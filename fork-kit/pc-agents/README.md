@@ -424,25 +424,37 @@ tailnet, so the kit runs the reporter itself. In the machine file's `pc-agents` 
 
 `hostKey` is the caretaker's ssh host key, as its known_hosts line has it after the host. `globs`, `pins` and
 `pinNames` are `caretaker report`'s (absolute or `~/`, the agent's home). `gid` (optional, default 1199) is the
-reporter's group. Setup then:
+reporter's group.
+
+**Order:** first install and set up a kit release that knows `caretakerReport`, then add it to the machine file and
+run `pc-agents setup` straight away. The walls check every two minutes fails closed and stops T3: an older kit
+refuses the unknown key, and a new kit fails the `report`, file and `units` walls until setup has made them.
+
+Setup then:
 
 - makes the group `pc-agents-report` with that gid (refused, nothing changed, when another group has that gid or the
-  group has members) and the key `/etc/pc-agents/report/key` (root's, mode 0640, that group);
-- copies the caretaker into the release folder and writes `pc-agents-report.service` (oneshot, as the agent with
-  group `pc-agents-report`, the caretaker's host alone, the agent's home read-only, everything on its command line
-  from the machine file, never from the agent's own `~/.config/caretaker/report.json`) and `.timer` (every minute);
-- lets that group alone through the firewall, to that host and port only (`meta skgid`; nft resolves a control group
-  once when the firewall loads, and the oneshot unit's is gone between runs);
+  group has members) and the key `/etc/pc-agents/report/key` (root's, mode 0600; an older kit's 0640 for the group is
+  closed on the next setup);
+- copies the caretaker into the release folder and writes `pc-agents-report.service` (oneshot, as root with only
+  `CAP_SETUID CAP_SETGID`, the caretaker's host alone, the agent's home read-only, everything on its command line from
+  the machine file, never from the agent's own `~/.config/caretaker/report.json`) and `.timer` (every minute);
 - prints the line that pins the key to `caretaker receive NAME` in `authorized_keys` on the caretaker's machine.
 
-The agent is never in the group (the `agent` wall), so it cannot read the key or pass the firewall, and it cannot
-ptrace or read the memory of the reporter (that needs the same group too). It can stop a run (its own uid). The
-reporter runs `git` on the agent's checkouts (`worktree list`, `for-each-ref`; global and system git config off): if
-a checkout's own config made git run code, that code would have the key and the caretaker's host:port, where the
-forced command takes only this machine's reports, which the agent could forge. A forged report can at most hide a
-branch the agent already can delete itself. The `report` wall checks the group and the key; the `units` wall the two
-units. Remove `caretakerReport` and run setup: the units and known_hosts go (the key and the group stay, so turning it
-on again needs no new pin).
+Root sends the reports (`caretaker report --gather-as AGENT:pc-agents-report`): it reads the list and pins through a
+`caretaker` run as the agent's uid with that group alone, so `git` (`worktree list`, `for-each-ref`; global and system
+git config off) never runs as root on the agent's checkouts, and the key and the ssh client stay in root's processes.
+The agent cannot read the key, signal or trace them, or get a core dump of them (a process of its own uid that
+crashes gives it one, ptrace blocked or not; the reading process holds no key). The agent is never in the group (the
+`agent` wall), so it cannot trace or change the reading process either; it can stop a run (its own uid). Root's
+socket passes the firewall like every non-agent one; the unit's `IPAddressAllow` keeps it to the caretaker's host.
+
+What is left to trust is git on the agent's checkouts: if a checkout's own config made git run code, that code (the
+agent's uid and the group, no key) could change the reports this machine sends. A forged worktree list can hide a
+branch the agent already can delete itself; a forged empty pins list could let the caretaker delete a kit tag this
+machine runs on (the pins are root's files under `/opt/pc-agents`, but they travel through the same reading process).
+The `report` wall checks the group and the key; the `units` wall the two units. Changing only the reporter's settings
+does not restart T3 (its files are not T3's). Remove `caretakerReport` and run setup: the units and known_hosts go
+(the key and the group stay, so turning it on again needs no new pin).
 
 ## Plain Linux box (`"platform": "linux"`)
 

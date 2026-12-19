@@ -41,8 +41,9 @@ UNITS = (UNIT, WALLS + '.service', WALLS + '.timer', UPDATE + '.service', UPDATE
 STATIC = (WALLS + '.service', UPDATE + '.service', NETWORK)   # no [Install]: run by a timer or by T3's unit
 TIMERS = (WALLS + '.timer', UPDATE + '.timer')   # enabled and running with T3 (the update one does nothing when off)
 # The caretaker reporter (caretakerReport in the machine file; README "Caretaker reporter"): the agent's worktree list
-# and pins, sent every minute over ssh to the caretaker's machine. It runs as the agent with the group REPORT_GROUP
-# (the agent is never in it), which alone reads the key and alone passes the firewall, to that host and port only.
+# and pins, sent every minute over ssh to the caretaker's machine. Root sends them with a key only root reads; it
+# reads them through a process of the agent's uid with the group REPORT_GROUP alone (the agent is never in it), so
+# git never runs as root on the agent's checkouts, and the agent can neither trace that process nor reach the key.
 REPORT = 'pc-agents-report'
 REPORT_GROUP = 'pc-agents-report'
 REPORT_UNITS = (REPORT + '.service', REPORT + '.timer')
@@ -70,7 +71,7 @@ ARCHIVE_MAX, SUMS_MAX, JSON_MAX = 1 << 30, 1 << 16, 16 << 20   # largest downloa
 UNPACKED_MAX = 4 << 30   # the most an archive may unpack to (bytes)
 CHECK = OPT + '/current/sbin/pc-agents'
 REPORT_DIR = STATE + '/report'
-REPORT_KEY = REPORT_DIR + '/key'   # root's, mode 0640, group REPORT_GROUP: the agent alone cannot read it
+REPORT_KEY = REPORT_DIR + '/key'   # root's, mode 0600: only the reporter's root process reads it
 REPORT_HOSTS = REPORT_DIR + '/known_hosts'
 CARETAKER = OPT + '/current/caretaker/bin/caretaker'
 HOST_NS = '/usr/bin/nsenter --net=/proc/1/ns/net -- '   # runs what follows in the host's network namespace
@@ -195,7 +196,7 @@ REPORT_SPEC = {
     'name': (str, machine_file.REQUIRED, lambda v: None if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', v) else
              'letters, digits, ".", "_" and "-" (what `caretaker receive NAME` takes)'),
     'host': (str, machine_file.REQUIRED, lambda v: is_ip_list([v], False) or
-             (None if ':' not in v else 'an IPv4 address (the firewall lets the reporter through over IPv4 only)')),
+             (None if ':' not in v else 'an IPv4 address (the reporter\'s unit lets it reach HOST/32 alone)')),
     'port': (int, machine_file.REQUIRED, lambda v: None if 1 <= v <= 65535 else '1 to 65535'),
     'user': (str, machine_file.REQUIRED, lambda v: None if re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', v) else
              'a user name on the caretaker\'s machine'),
@@ -558,19 +559,15 @@ def firewall(c):
     namespace starts reaches the host itself (but devPorts at HOST_IP with keepUserManager). agent_dnat: T3's port
     on the host's own addresses goes to the namespace (in a table ip of its own, NAT_TABLE: `fib` there needs only
     nft_fib_ipv4, which WSL2's kernel has, not nft_fib_inet); agent_snat: the namespace's traffic leaves as the host's.
-    With caretakerReport, agent_out lets the reporter's group (REPORT_GROUP: its unit's, never the agent's) through to
-    the caretaker's host and port alone, before every drop: by gid, which nft reads from the socket as it is made,
-    not by the unit's control group (resolved once when the firewall loads, gone when the oneshot unit's ends)."""
+    The caretaker reporter sends as root (skuid != the agent's): its unit's IPAddressAllow keeps it to that host."""
     allow4 = no_overlap([a for a in c['allow'] if ':' not in a])
     allow6 = no_overlap([a for a in c['allow'] if ':' in a])
     from4 = no_overlap([a for a in c['peers'] + c['allow'] if ':' not in a])   # a peer may be inside an allowed net
     port, dev, kept = c['port'], dev_ports(c), c['keepUserManager']
     h, dnat = f'"{VETH_HOST}"', f'fib daddr type local tcp dport {port} dnat to {AGENT_IP}'
-    r = c['caretakerReport']
-    report = [f'meta skgid {r["gid"]} ip daddr {r["host"]} tcp dport {r["port"]} accept'] if r else []
     rules = {
         'agent_out': ('filter hook output priority filter', [
-            f'meta skuid != {c["agentUid"]} accept', 'ct state established,related accept', *report,
+            f'meta skuid != {c["agentUid"]} accept', 'ct state established,related accept',
             *([f'oifname "lo" tcp dport {{ {dev} }} accept'] if kept else []), 'oifname "lo" drop',
             *([f'ip daddr {nft_set(allow4)} accept'] if allow4 else []),
             *([f'ip6 daddr {nft_set(allow6)} accept'] if allow6 else []),
@@ -602,9 +599,13 @@ def firewall(c):
 
 def report_files(c):
     """The reporter's files (caretakerReport): its known_hosts (the caretaker's host key alone) and its units. It
-    runs as the agent with REPORT_GROUP, takes everything from its command line (root's, from the machine file; never
-    the agent's ~/.config/caretaker/report.json), reads the agent's home read-only, and reaches the caretaker's host
-    alone. The agent can stop it (its uid), never read its key or memory (ptrace needs the same group too)."""
+    runs as root, takes everything from its command line (root's, from the machine file; never the agent's
+    ~/.config/caretaker/report.json), sees the agent's home read-only, and reaches the caretaker's host alone. It
+    reads the list and pins through `caretaker` run as the agent's uid with REPORT_GROUP alone (--gather-as: git never
+    runs as root on the agent's checkouts) and sends them itself, so the key and the ssh client stay in root's
+    processes: the agent can neither signal nor read them, nor get a core dump of them (a crash of a process of its
+    own uid gives it one, ptrace or not). It can stop the reading process (its uid), never trace or change it (that
+    needs the same group too)."""
     r = c['caretakerReport']
     if not r:
         return {}
@@ -612,8 +613,8 @@ def report_files(c):
                     '-o', f'UserKnownHostsFile={REPORT_HOSTS}', '-o', 'GlobalKnownHostsFile=/dev/null',
                     '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no', '-o', 'BatchMode=yes',
                     '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', f'{r["user"]}@{r["host"]}'])
-    args = ' '.join([f'"{ssh}"', *r['globs'], *(f'--pins {g}' for g in r['pins']),
-                     *(f'--pin-names {g}' for g in r['pinNames'])])
+    args = ' '.join([f'--gather-as {USER}:{REPORT_GROUP}', f'--ssh "{ssh}"', *r['globs'],
+                     *(f'--pins {g}' for g in r['pins']), *(f'--pin-names {g}' for g in r['pinNames'])])
     hosts = f'[{r["host"]}]:{r["port"]} {r["hostKey"]}\n' if r['port'] != 22 else f'{r["host"]} {r["hostKey"]}\n'
     sd = '/etc/systemd/system/'
     return {
@@ -625,16 +626,14 @@ After=network-online.target
 
 [Service]
 Type=oneshot
-User={USER}
-Group={REPORT_GROUP}
 Environment=HOME={HOME} PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
-ExecStart=/usr/bin/python3 -I -B {CARETAKER} report --ssh {args}
+ExecStart=/usr/bin/python3 -I -B {CARETAKER} report {args}
 TimeoutStartSec=2min
 Nice=10
 MemoryMax=512M
 UMask=0077
 NoNewPrivileges=yes
-CapabilityBoundingSet=
+CapabilityBoundingSet=CAP_SETUID CAP_SETGID
 ProtectSystem=strict
 ProtectHome=tmpfs
 BindReadOnlyPaths={HOME}
