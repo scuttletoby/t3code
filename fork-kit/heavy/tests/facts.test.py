@@ -4782,7 +4782,9 @@ class OwnJob(Case):
         d = self.facts('--mb', '0')[1]
         self.assertEqual(d['memory']['freeMb'], real, d)
         self.assertEqual(self.facts('--mb', str(real))[0], hf.EXIT_FREE)
-        self.assertEqual(self.facts('--mb', str(real + 1))[0], hf.EXIT_BUSY, 'never past the real memory')
+        code, d = self.facts('--mb', str(real + 1))
+        self.assertEqual(code, hf.EXIT_BUSY, 'never past the real memory')
+        self.assertIn(f'; own job holds {real} MB', d['reason'], 'a refusal inside its job names the room it holds')
         self.m.write('/proc/pressure/memory', psi(50))
         os.unlink(self.m.cache)
         code, d = self.facts('--mb', '64')
