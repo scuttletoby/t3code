@@ -6464,8 +6464,14 @@ MUTATIONS = {
         "            d.pop('needsUnsure', None)\n", "",
         'FixRed.test_a_guessed_workflow_push_need_that_gh_confirms_is_kept_for_good'),
     'memory: this machine\'s pressure is the capacity rule\'s level': (
-        "'swapTotalMb': vals.get('SwapTotal'), 'pressure': heavy_level(heavy)}", "'swapTotalMb': vals.get('SwapTotal'), 'pressure': 'none'}",
+        "'swapTotalMb': vals.get('SwapTotal'), 'pressure': heavy_level(heavy, timeout)}", "'swapTotalMb': vals.get('SwapTotal'), 'pressure': 'none'}",
         'Memory.test_this_machine_is_read_from_meminfo_and_the_capacity_rules_level'),
+    'memory: no level from the kit reads this machine\'s PSI': (
+        "        r['pressure'] = psi_level(psi)\n", "        pass\n",
+        'Memory.test_a_kit_without_a_level_and_machine_pressure_starts_nothing_here'),
+    'memory: PSI some at the rule\'s limit is elevated': (
+        "some >= PSI_ELEVATED_SOME or", "some > 100 or",
+        'Memory.test_this_machines_psi_is_read_by_the_capacity_rules_own_psi_limits'),
     'memory: a linked machine\'s none is not calm': (
         "        if self.cfg['machines'][name].get('environmentId'):\n            return True\n", "",
         'Memory.test_a_linked_machines_pressure_none_never_passes_low_swap_as_calm'),
@@ -7692,14 +7698,75 @@ class Memory(Base):
         for level in ('elevated', 'severe'):                  # heavy exits 75 when busy: its level still holds
             heavy = self.heavy(f"echo '{{\"level\": \"{level}\"}}'; exit 75\n")
             self.assertEqual(sf.read_local_memory(mi, heavy)['pressure'], level)
-        # no level is unknown, never calm (an empty or some-only PSI file is the rule's own unreadable, elevated)
+        # no level from the kit: this machine's own PSI read stands in; neither is unknown, never calm (an empty or
+        # some-only PSI file is the rule's own unreadable, elevated)
+        gone = os.path.join(self.tmp, 'kit', 'gone')
+        psi = self.write('proc/pressure/memory', 'some avg10=12.00 avg60=1.00 avg300=0.00 total=9\n'
+                         'full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
         for body in ("echo '{}'", 'echo \'{"level": "calm"}\'', 'echo []', 'echo not json', 'exit 1'):
             with self.subTest(body):
-                self.assertIsNone(sf.read_local_memory(mi, self.heavy(body + '\n'))['pressure'])
-        self.assertIsNone(sf.read_local_memory(mi, os.path.join(self.tmp, 'kit', 'gone'))['pressure'])
+                self.assertIsNone(sf.read_local_memory(mi, self.heavy(body + '\n'), gone)['pressure'])
+                self.assertEqual(sf.read_local_memory(mi, self.heavy(body + '\n'), psi)['pressure'], 'elevated')
+        self.assertIsNone(sf.read_local_memory(mi, gone, gone)['pressure'])
+        self.assertEqual(sf.read_local_memory(mi, gone, psi)['pressure'], 'elevated')
+        heavy = self.heavy('exec sleep 5\n')                  # a slow kit (likeliest under pressure) is no answer
+        t = time.monotonic()
+        self.assertEqual(sf.read_local_memory(mi, heavy, psi, timeout=0.3)['pressure'], 'elevated')
+        self.assertLess(time.monotonic() - t, 3)
         self.write('proc/meminfo', 'MemTotal: 16384000 kB\n')
         with self.assertRaises(KeyError):
             sf.read_local_memory(mi, heavy)                   # no MemAvailable: this machine is skipped
+
+    def test_this_machines_psi_is_read_by_the_capacity_rules_own_psi_limits(self):
+        path = os.path.join(self.tmp, 'psi')
+
+        def level(text):
+            with open(path, 'w') as f:
+                f.write(text)
+            return sf.psi_level(path)
+        line = 'some avg10={} avg60=0.00 avg300=0.00 total=1\nfull avg10={} avg60=0.00 avg300=0.00 total=1\n'
+        for some, full, want in (('0.00', '0.00', 'none'), ('9.99', '1.99', 'none'), ('10.00', '0.00', 'elevated'),
+                                 ('0.00', '2.00', 'elevated'), ('50.00', '9.99', 'elevated'),
+                                 ('50.00', '10.00', 'severe'), ('100.00', '100.00', 'severe')):
+            with self.subTest(some=some, full=full):
+                self.assertEqual(level(line.format(some, full)), want)
+        # unreadable: the rule counts it elevated, but where the kit gives no level this read only stands in, and an
+        # odd file is not taken as calm either: unknown
+        for odd in ('', 'some avg10=50.00 avg60=0.00 avg300=0.00 total=1\n', line.format('nan', '0.00'),
+                    line.format('0.00', 'inf'), line.format('-1.00', '0.00'), line.format('100.01', '0.00'),
+                    line.format('x', '0.00'), 'some\nfull\n', 'some 1 2\nfull 3 4\n'):
+            with self.subTest(odd=odd):
+                self.assertIsNone(level(odd))
+        self.assertIsNone(sf.psi_level(os.path.join(self.tmp, 'no-psi')))
+        rule = os.path.join(os.path.dirname(os.path.dirname(KIT)), 'packages', 'shared', 'src', 'capacity',
+                            'capacity-rule.json')
+        with open(rule) as f:
+            p = json.load(f)['pressure']                      # the limits are the shipped rule's, one copy each
+        self.assertEqual((sf.PSI_ELEVATED_SOME, sf.PSI_ELEVATED_FULL, sf.PSI_SEVERE_FULL),
+                         (p['elevated']['psiSomeAvg10Pct'], p['elevated']['psiFullAvg10Pct'],
+                          p['severe']['psiFullAvg10Pct']))
+
+    def test_a_kit_without_a_level_and_machine_pressure_starts_nothing_here(self):
+        # #2220: heavy facts failing or slow (likeliest under memory pressure) left this machine with no brake while
+        # its swap was above the floor; the in-process PSI read brakes there as the rule's limits say
+        mi = self.write('proc/meminfo', 'MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n'
+                        'SwapTotal: 4194304 kB\nSwapFree: 4194304 kB\n')            # ample memory and swap
+        psi = self.write('proc/pressure/memory', 'some avg10=25.00 avg60=9.00 avg300=2.00 total=9\n'
+                         'full avg10=0.50 avg60=0.10 avg300=0.00 total=1\n')
+        self.w.api.mem = {'env-north': {'availableMb': 100, 'totalMb': 8192, 'pressure': 'none'}}   # no room there
+        self.item('w1')
+        for name, heavy in (('exits 1', self.heavy('exit 1\n')), ('times out', self.heavy('exec sleep 5\n')),
+                            ('missing', os.path.join(self.tmp, 'kit', 'gone'))):
+            with self.subTest(name):
+                self.w.memory = lambda: sf.read_local_memory(mi, heavy, psi, timeout=0.3)
+                self.run_filler()
+                self.assertEqual(self.w.api.starts, [])
+                self.assertTrue(any('local memory pressure elevated' in l for l in self.log_lines()))
+        self.write('proc/pressure/memory', 'some avg10=0.00 avg60=0.00 avg300=0.00 total=9\n'
+                   'full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
+        self.run_filler()                                     # calm again: it starts
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.machine_of('w1'), 'local')
 
     def test_bad_memory_settings_and_needs_are_refused(self):
         for bad in ({'maxAgents': -1}, {'maxAgents': 'many'}, {'memoryFloorMb': 'x'}):

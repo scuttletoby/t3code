@@ -39,7 +39,8 @@
         "apps/server/src/serviceLauncher.ts",
         "apps/server/src/usage/UsagePacingGate.ts",
         "docs/fork/**",
-        "fork-kit/slot-filler/**"
+        "fork-kit/slot-filler/**",
+        "packages/shared/src/capacity/capacity-rule.json"
       ],
       "why": "its own folder, the fork files a trace of its tests reaches, and the other paths its files name (bounded by what the kit_tests job checks out)"
     }
