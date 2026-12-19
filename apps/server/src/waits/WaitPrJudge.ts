@@ -18,6 +18,7 @@ import * as PullRequestService from "../pullRequest/PullRequestService.ts";
 import { type PullRequestTargetError, resolveTarget } from "../pullRequest/pullRequestTarget.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
+import { normalizeThreadPullRequestKey } from "../sourceControl/threadPullRequests.ts";
 import type { WaitJudge } from "./WaitJudges.ts";
 
 /** A pull request's seen head is forgotten when no wait has read it for this long. */
@@ -37,9 +38,9 @@ const clip = (text: string) =>
  * Without a remote, only when no pin and no project of T3 with that repository gives the host.
  */
 const NO_REMOTE_PREFIX = "This thread's project has no remote on a pull request host T3 knows";
-const NO_REMOTE = `${NO_REMOTE_PREFIX}, so the pull request's host is unknown. Name its repository (owner/repo) if a project in T3 has it as its remote, or wait from a thread whose project's remote is on the pull request's host.`;
+const NO_REMOTE = `${NO_REMOTE_PREFIX}, so the pull request's host is unknown. Name the pull request by its URL (pr.url).`;
 const noProjectWith = (repository: string) =>
-  `${NO_REMOTE_PREFIX}, and no project in T3 has ${repository} as its remote, so the host to read is unknown. Wait from a thread whose project's remote is on the pull request's host, or add a project with that remote to T3.`;
+  `${NO_REMOTE_PREFIX}, and no project in T3 has ${repository} as its remote, so the host to read is unknown. Name the pull request by its URL (pr.url).`;
 const NO_REPOSITORY =
   "T3 cannot tell this project's repository from its remote. Name the pull request's repository.";
 const NO_URL_SHAPE =
@@ -178,18 +179,15 @@ export const makePrJudge = Effect.fn("WaitPrJudge.make")(function* () {
       spec.repository ??
       (identity === null ? null : sourceControlDefinitions.repositorySelector(identity));
     if (repository === null) return remoteProblem(NO_REPOSITORY, registering);
-    // A wait keeps the host and repository of its first read: a later remote change (a
-    // fork's remote flipped to upstream) must not end it from another pull request's number.
-    const target = yield* Effect.result(
-      resolveTarget(
-        {
-          repository,
-          number: spec.number,
-          ...(spec.host === undefined ? {} : { host: spec.host }),
-        },
-        withRemote,
-      ),
-    );
+    // A wait keeps its first read's host and repository: a later remote change must not end it
+    // from another pull request's number. A pinned host is read by key as it is, never rebuilt
+    // into a URL (that would refuse hosts without a public URL shape: Azure, self-hosted).
+    const target =
+      spec.host === undefined
+        ? yield* Effect.result(resolveTarget({ repository, number: spec.number }, withRemote))
+        : Result.succeed(
+            normalizeThreadPullRequestKey({ host: spec.host, repository, number: spec.number }),
+          );
     if (Result.isFailure(target)) return targetProblem(target.failure, registering);
     const ref: PullRequestRef = {
       projectId: context.projectId,
