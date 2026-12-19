@@ -9,7 +9,7 @@ const { parseRawDiff } = require("./fork-schema-check.cjs");
 
 // An edit passes for the one pull request (number from the Actions event) an entry names. Read at
 // <rev> only (CI: the default branch), so a pull request cannot approve itself. A run without a pull
-// request (Fork tests daily over main's commits) applies the entries of the pull requests merged in
+// request (Fork tests full over main's commits) applies the entries of the pull requests merged in
 // its range instead: see approvedInRange.
 const APPROVALS = ".github/fork-upstream-files-approvals.json";
 
@@ -139,7 +139,7 @@ function subjectPullRequest(subject) {
 }
 
 /**
- * For a run without a pull request (the daily run over main's commits): path -> what approved it, for
+ * For a run without a pull request (Fork tests full over main's commits): path -> what approved it, for
  * each of `files` whose every changing commit in the range (`subjectsFor(file)`: the subjects of
  * the first-parent commits that change it) came from a pull request an entry approves for that
  * file. One commit without an approved pull request, or no commit found, leaves the file refused.

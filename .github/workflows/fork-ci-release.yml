@@ -10,7 +10,7 @@ name: Fork CI release
 # `none`; that scan's own run plans it again. By hand it releases `source` (main's tip when empty). It releases only a commit on
 # main, only once that commit's push secret scan is green (.github/fork-ci-release.json requiredCheck), only when no
 # newer main commit is released already, and only when the release files changed, so most merges plan `none` and
-# stop there. Fork tests daily no longer gates it: its reds open the daily issue and become fix pull requests; the
+# stop there. Fork tests full no longer gates it: its reds become fix pull requests (the nightly audit); the
 # kits' own install self-check and rollback (fork-kit/gardener fork-align kits) and the smoke test below stay the
 # floor. A burst of merges queues one run (GitHub cancels the older waiting one; the newer covers it: it plans the
 # tip, comparing the release files from the released source). A refusal is a red run and opens an issue (alert):

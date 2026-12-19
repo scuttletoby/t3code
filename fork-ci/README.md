@@ -143,8 +143,8 @@ by hand (`source`: a main commit; empty for main's tip). It runs
 [`.github/scripts/fork-ci-release.py`](../.github/scripts/fork-ci-release.py) on that commit. It
 makes a release only when the commit is on main, its push's `Secret scan` is green (the config's
 `requiredCheck`, `requiredWorkflow` and `requiredEvents`), no newer main commit is released already,
-and the release files changed. The night's full suite (Fork tests daily) does not gate it: its reds
-open an issue that becomes a fix pull request, and each kit's install self-check and rollback
+and the release files changed. The night's full suite (Fork tests full) does not gate it: the nightly
+audit turns its reds into fix pull requests, and each kit's install self-check and rollback
 (`fork-align kits`) is the floor on the machines. A refused or failed
 run opens an issue. The new commit's parent is the previous release. The script pushes branch
 `ci-release` and tag `ci/vN` in one atomic push, and never forces either. A second run on the same
