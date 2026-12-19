@@ -9,7 +9,7 @@ import json, os, re, shutil, signal, stat, subprocess, sys, tempfile, time, unit
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fake_distro import CONFIG, KIT, REPO, SHA1, SHA2, Case, before_netns, blob, cli, k  # noqa: E402
+from fake_distro import CONFIG, KIT, REPO, SHA1, SHA2, Case, before_host_bind, before_netns, blob, cli, k  # noqa: E402
 
 DPKG = '--force-confdef --force-confold --configure -a'   # how setup runs dpkg: no config-file question
 # apt-get's options: no config-file question, and a wait for dpkg's lock (apt-get's own locks are retried by setup)
@@ -856,7 +856,9 @@ UNIT = '/etc/systemd/system/t3code-agents.service'
 # #1047 changed it on purpose by EXIT_130 alone (exit 130: success, and restarted unless systemd stopped it): the unit without those lines is still the one before (OLD_UNIT_SHA).
 # #1771 changed it on purpose by NO_DRIVES alone: /mnt is an empty tmpfs, no longer in InaccessiblePaths= (OLD_HIDDEN).
 # #2132 changed it on purpose by fake_distro.OWN_NETNS alone: T3 in the agent's own network namespace (BEFORE_NETNS_SHA without it).
-DEFAULT_UNIT_SHA = '9b9bc0ecf46448a071c844d583067dfbcd61debe13a4f962b49015095bf3744e'
+# The T3CODE_LAN fix changed it on purpose by fake_distro.HOST_BIND alone: T3 bound by name (BEFORE_HOST_BIND_SHA without it).
+DEFAULT_UNIT_SHA = '98e7c0f6626f4a0a409720b29d53f4998eb47efa6e9dee90c27ec31e26d4e393'
+BEFORE_HOST_BIND_SHA = '9b9bc0ecf46448a071c844d583067dfbcd61debe13a4f962b49015095bf3744e'
 BEFORE_NETNS_SHA = '939a76f64472a4d4985c6ada223d047b2afdf1e5aa171fd340eb6b2fd3be1fd1'
 OLD_UNIT_SHA = '11263b1dddb775e704fec1371ee56b99965581a35cfee361c3e02f8e8e98142a'
 EXIT_130 = ("# 130: T3's own exit on SIGTERM (a stop), not a failure (#1047); restarted all the same when the SIGTERM "
@@ -880,6 +882,7 @@ class Gpu(Case):
         c = k.config()
         self.assertIs(c['gpu'], False)
         self.assertEqual(k.sha(k.render(c)[UNIT][0]), DEFAULT_UNIT_SHA)
+        self.assertEqual(k.sha(before_host_bind(k.render(c)[UNIT][0])), BEFORE_HOST_BIND_SHA)
         before = before_netns(k.render(c)[UNIT][0])
         self.assertEqual(k.sha(before), BEFORE_NETNS_SHA)
         older = before.replace(f'{NO_DRIVES}\n{HIDDEN_WSL}\n', OLD_HIDDEN + '\n', 1)

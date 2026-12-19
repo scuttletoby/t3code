@@ -11,7 +11,7 @@ import os, shutil, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fake_distro import CONFIG, LINUX_CONFIG, SHA1, Case, before_netns, cli, k  # noqa: E402
+from fake_distro import CONFIG, LINUX_CONFIG, SHA1, Case, before_host_bind, before_netns, cli, k  # noqa: E402
 
 UNITS = 'enable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer'
 # The sandbox lines that differ between the two kinds; every other line is the same on both
@@ -330,7 +330,9 @@ class OldMachineFile(Case):
 # (#1027 item 3): with no setting (or "gpu": false) it stays byte for byte this one.
 # #1047 changed it on purpose by the exit 130 lines alone (setup.test.py EXIT_130): without them, OLD_LINUX_UNIT_SHA.
 # #2132 changed it on purpose by fake_distro.OWN_NETNS alone: without them, BEFORE_NETNS_LINUX_SHA.
-LINUX_UNIT_SHA = '64590597ace012e085977d75800fcfae241c23d835ff3e1f96b78306f44dfb40'
+# The T3CODE_LAN fix changed it on purpose by fake_distro.HOST_BIND alone: without them, BEFORE_HOST_BIND_LINUX_SHA.
+LINUX_UNIT_SHA = '5a34eafdd92b79a4bb0c66f035b1047f2ef6c3f685f6aa653f7da7d31ea79f51'
+BEFORE_HOST_BIND_LINUX_SHA = '64590597ace012e085977d75800fcfae241c23d835ff3e1f96b78306f44dfb40'
 BEFORE_NETNS_LINUX_SHA = '537093869000c3344819ea49606b0dbc36c28e8ebc4553d6ed4d4318ffb790f3'
 OLD_LINUX_UNIT_SHA = '6cb2a94d01fbb9b59c0b4c614c297a18591e6b236e4e8ee74a9f27e821519141'
 EXIT_130 = ("# 130: T3's own exit on SIGTERM (a stop), not a failure (#1047); restarted all the same when the SIGTERM "
@@ -361,6 +363,7 @@ class LinuxGpu(Linux):
         c = k.config()
         self.assertIs(c['gpu'], False)
         self.assertEqual(k.sha(k.render(c)[UNIT][0]), LINUX_UNIT_SHA)
+        self.assertEqual(k.sha(before_host_bind(k.render(c)[UNIT][0])), BEFORE_HOST_BIND_LINUX_SHA)
         before = before_netns(k.render(c)[UNIT][0])
         self.assertEqual(k.sha(before), BEFORE_NETNS_LINUX_SHA)
         self.assertEqual(k.sha(before.replace(EXIT_130, '', 1)), OLD_LINUX_UNIT_SHA)
@@ -666,7 +669,7 @@ class Adopt(Linux):
         unit = self.read('/etc/systemd/system/t3code-agents.service')
         for line in ('User=builder', 'Group=builder', 'After=user@1200.service',
                      'BindPaths=/home/builder -/run/user/1200/docker.sock',
-                     'Environment=HOME=/home/builder T3CODE_HOME=/home/builder/.t3 T3CODE_PORT=3800 T3CODE_LAN=true'):
+                     'Environment=HOME=/home/builder T3CODE_HOME=/home/builder/.t3 T3CODE_PORT=3800 T3CODE_HOST=0.0.0.0'):
             self.assertIn('\n' + line + '\n', unit)
         # never the runtime folder: it holds the user manager's bus and private socket
         self.assertNotRegex(unit, r'BindPaths=.* -/run/user/1200(\s|$)')
