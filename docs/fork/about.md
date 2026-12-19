@@ -112,10 +112,9 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
   secret card or pairing card it waits on, here and on linked machines, so a blocked sub-agent no
   longer sits unseen. Always on. Showing every such prompt in the thread you read is _coming soon_
   ([#808](https://github.com/scuttletoby/t3code/issues/808)).
-- **Work panel.** A thread's side panel shows the CI of its pull requests and its sub-agents', how
-  full each repository's CI queue is, and one bar for the fleet: agent slots in use, free memory,
-  busy CI runners and each account's room left. You see how full the setup is before you start more
-  work, without opening GitHub. Settings → Fork → Work panel.
+- **Memory in the sidebar.** Right-click the sidebar and tick Memory: its foot shows the memory in
+  use on each of your machines and in total, so you see how full the setup is before you start more
+  work. Off until you turn it on, per device.
 
 ### All your machines
 

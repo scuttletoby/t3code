@@ -29,7 +29,7 @@ const TEXT = {
   },
   gardener: {
     label: "Gardener",
-    hint: "This thread is its project's gardener (threadRoles in the settings); the orchestrator's side panel shows its last run.",
+    hint: "This thread is its project's gardener (threadRoles in the settings).",
   },
 } as const;
 
