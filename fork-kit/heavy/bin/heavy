@@ -208,7 +208,8 @@ def own_cgroup():
 def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup), else None. One rule with
     lib/heavy_facts.py heavy_scope_of (its own job's credit): tests/facts.test.py OneScopeRule checks they agree (the
-    same body, and the same answers); plain heavy loads no kit module, so this copy stays."""
+    same body, and the same answers); plain heavy loads only the small lib/heavy_signals.py, not lib/heavy_facts.py,
+    so this copy stays."""
     if not cgroup or not slice_cg:
         return None
     parent, _, leaf = cgroup.rpartition('/')
@@ -517,7 +518,7 @@ def others_can_swap(path):
     """True when a folder above `path` (links resolved) is not root's or this user's, or a group or others can write it
     and it is not sticky: someone else could swap a part of the path after it was checked (#951; lib/heavy_sweep.py
     others_can_swap and lib/heavy_facts.py swappable, the same rule: tests/facts.test.py OneRule checks they agree;
-    plain heavy loads no kit module, so this copy stays)."""
+    plain heavy loads only the small lib/heavy_signals.py, not those modules, so this copy stays)."""
     uid, at = os.geteuid(), path
     while at != '/':
         at = os.path.dirname(at)
@@ -775,6 +776,21 @@ class ScopeGuard:
             self.w = None
 
 
+def signal_waits():
+    """lib/heavy_signals.py, heavy's one wait for blocked signals (CPython 3.12 sigtimedwait can hand back a siginfo
+    of uninitialised memory after a stop and continue, skyrpg #2647); loaded once, before the probe forks."""
+    if not _SIGNALS:
+        _SIGNALS.append(kit_module('heavy_signals'))
+    return _SIGNALS[0]
+
+
+_SIGNALS = []
+
+
+def wait_signal(wanted, timeout=None):
+    return signal_waits().wait_signal(wanted, timeout)
+
+
 def load_prctl():
     try:   # loaded before a fork: the child only calls it
         import ctypes
@@ -791,6 +807,7 @@ class GroupProbe:
     def __init__(self, signals):
         self.pid = None
         prctl = load_prctl()
+        signal_waits()                      # loaded now: the probe child only calls it
         try:
             r_cmd, self.w_cmd = os.pipe()
             self.r_ack, w_ack = os.pipe()
@@ -813,7 +830,7 @@ class GroupProbe:
                     prctl(PR_SET_PDEATHSIG, int(signal.SIGKILL), 0, 0, 0)
                     prctl(PR_SET_NAME, PROBE_NAME, 0, 0, 0)
                 while os.read(r_cmd, 1):                      # 'd': drain; end of file: heavy is done
-                    while signal.sigtimedwait(signals, 0) is not None:
+                    while wait_signal(signals, 0) is not None:
                         pass
                     os.write(w_ack, b'k')
             finally:
@@ -1121,7 +1138,7 @@ def run(argv, cfg, job=None):
 
 
 def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask=None, started=None):
-
+    signal_waits()      # a kit that cannot load it fails here, before any signal is blocked or a guard exists
     ignored = [s for s in WATCH + FORWARD if signal.getsignal(s) == signal.SIG_IGN]
     watch = [s for s in WATCH if s not in ignored]
     forward = [s for s in FORWARD if s not in ignored]
@@ -1178,19 +1195,18 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
         wanted = watch + forward + [signal.SIGCHLD]
         if sampler is not None:         # a queued job: look at its memory every few seconds for its peak
             wait = sampler.interval if deadline is None else min(sampler.interval, deadline - time.monotonic())
-            info = signal.sigtimedwait(wanted, max(0.0, wait))
+            info = wait_signal(wanted, wait)
             if info is None:
                 sampler.sample()
         else:
-            info = (signal.sigwaitinfo(wanted) if deadline is None
-                    else signal.sigtimedwait(wanted, max(0.0, deadline - time.monotonic())))
+            info = wait_signal(wanted, None if deadline is None else deadline - time.monotonic())
         if info is None or info.si_signo == signal.SIGCHLD:
             continue
         sig = info.si_signo
         # A sender that signals heavy and then the whole group (timeout(1)) has done both after this moment; the
         # same signal again now is the same event, not a second signal.
         time.sleep(0.05)
-        while signal.sigtimedwait([sig], 0) is not None:
+        while wait_signal([sig], 0) is not None:
             pass
         group = probe.got(sig) and same_group(child.pid)    # the command got this one itself
         probe.drain()
@@ -1339,8 +1355,8 @@ def self_check():
 
 
 def kit_module(name):
-    """lib/<name>.py of this kit, loaded only when a verb or option needs it (plain heavy never does), by the kit's
-    one loader (lib/kit_load.py, #800 item 5)."""
+    """lib/<name>.py of this kit, loaded only when it is needed (plain heavy loads only lib/heavy_signals.py), by the
+    kit's one loader (lib/kit_load.py, #800 item 5)."""
     lib = os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib')
     sys.path[:] = [lib] + [p for p in sys.path if p != lib]
     if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != lib:
