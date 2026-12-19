@@ -13,21 +13,23 @@ Config (the `reserve` object of the usage-guard config, ~/.config/usage-guard/co
   readOnlyAgentTypes    native Agent subagent types that cannot write (count as read-only)
   minReasonChars        shortest reason accepted (default 10)
   staleMarginPoints     a reading older than maxAgeMinutes still counts while it is this many points or more below
-                        the line (default 10): usage only grows inside a week, so it cannot have crossed the line
-                        unseen by much
+                        the line (default 10) and no older than staleMaxMinutes: usage only grows inside a week, so
+                        within a few hours it cannot have crossed the line unseen
+  staleMaxMinutes       the oldest reading the margin is trusted for (default 240); older is usage unknown
   log                   JSON-lines log of each decision in reserve mode (default
                         ~/.local/state/usage-guard/reserve.jsonl)
 Top-level `cacheDir` and `maxAgeMinutes` are the usage guard's own.
 
 A start declares itself important with one line in its text: `[important:<kind>] <reason>`. Read-only work is never
 declared, only shown by its shape: a native Agent of a read-only subagent type, or an MCP start with
-`outsideInput: true` (read-only host tools) or `interactionMode: "plan"`.
+`interactionMode: "plan"` (leaving plan mode needs approval). `outsideInput` is not read-only: it limits only T3 host
+tools, and the thread keeps Edit, Write and Bash.
 
 Safe side: a reading that cannot be trusted (missing, empty, corrupt, no checkedAt, ahead of the clock, older than
-maxAgeMinutes and less than staleMarginPoints below the line, a bad reserve config, a fault in this code) counts as
+maxAgeMinutes and less than staleMarginPoints below the line or older than staleMaxMinutes, a bad reserve config, a fault in this code) counts as
 reserve mode with the usage unknown: important work still starts, the rest waits. A reading at or above the line
 stays in reserve however old it is (usage only grows inside a window) until the window's resetsAt passes: then the
-window counts as a new week at 0% used, so reserve mode ends by itself.
+window counts as a new week at 0% used from that time, so reserve mode ends by itself (its age counts from resetsAt).
 """
 import datetime
 import json
@@ -39,6 +41,7 @@ DEFAULT_WINDOWS = ('seven_day',)
 DEFAULT_MAX_AGE_MINUTES = 45    # usage-guard's own default for maxAgeMinutes
 DEFAULT_MIN_REASON = 10
 DEFAULT_STALE_MARGIN = 10
+DEFAULT_STALE_MAX_MINUTES = 240
 DEFAULT_LOG = '~/.local/state/usage-guard/reserve.jsonl'
 # A reference a reader can follow: an issue or PR number, a run, or a commit.
 REFERENCE = r'#\d+|/(issues|pull)/\d+|/actions/runs/\d+|\brun\s+\d{5,}|\b[0-9a-f]{7,40}\b'
@@ -53,7 +56,7 @@ DEFAULT_KINDS = {
 READ_ONLY = 'read-only'
 DEFAULT_READ_ONLY_AGENT_TYPES = ('Explore', 'Plan', 'claude-code-guide', 'web-fetch')
 RESERVE_KEYS = ('usedPercentByAccount', 'windows', 'importantKinds', 'readOnlyAgentTypes', 'minReasonChars',
-                'staleMarginPoints', 'log')
+                'staleMarginPoints', 'staleMaxMinutes', 'log')
 KIND_NAME = re.compile(r'^[a-z0-9_-]+$')
 MARKER = re.compile(r'^[ \t>*-]*(?:\d+[.)][ \t]*)?\[(?i:important):\s*([A-Za-z0-9_-]+)\s*\][ \t]*(.*)$', re.M)
 FUTURE_SKEW_S = 60
@@ -116,7 +119,8 @@ def config(cfg):
     ro = r.get('readOnlyAgentTypes', list(DEFAULT_READ_ONLY_AGENT_TYPES))
     if not isinstance(ro, list) or not all(isinstance(x, str) for x in ro):
         return None, 'reserve.readOnlyAgentTypes must be a list of names'
-    for key, default in (('minReasonChars', DEFAULT_MIN_REASON), ('staleMarginPoints', DEFAULT_STALE_MARGIN)):
+    for key, default in (('minReasonChars', DEFAULT_MIN_REASON), ('staleMarginPoints', DEFAULT_STALE_MARGIN),
+                         ('staleMaxMinutes', DEFAULT_STALE_MAX_MINUTES)):
         v = r.get(key, default)
         if not _number(v) or v < 0:
             return None, f'reserve.{key} must be a number of 0 or more'
@@ -149,6 +153,7 @@ def _account_state(cfg, r, acct, line, now):
     wanted = set(r.get('windows', DEFAULT_WINDOWS))
     found = 0
     worst = None
+    reset_at = []                     # when each window is known to have restarted at 0%, or None
     for w in windows:
         if not isinstance(w, dict) or not isinstance(w.get('id'), str) or w['id'] not in wanted:
             continue
@@ -157,12 +162,15 @@ def _account_state(cfg, r, acct, line, now):
         if not _number(used) or used < 0:
             return True, None, f'corrupt usage reading (window {w["id"]})'
         resets = w.get('resetsAt')
+        known = None
         if resets is not None:
             try:
                 if _time(resets) <= now:
                     used = 0          # the window reset since this reading: a new week
+                    known = _time(resets)
             except Exception:  # noqa: BLE001
                 return True, None, f'corrupt usage reading (window {w["id"]} resetsAt)'
+        reset_at.append(known)
         if worst is None or used > worst:
             worst = used
     if not found:
@@ -173,16 +181,20 @@ def _account_state(cfg, r, acct, line, now):
         checked = _time(lim.get('checkedAt'))
     except Exception:  # noqa: BLE001
         return True, None, 'usage reading has no checkedAt'
-    age = (now - checked).total_seconds() / 60
+    # A reset window was 0% at its resetsAt, so it is known from then; any other from checkedAt.
+    age = (now - min(max(checked, k) if k else checked for k in reset_at)).total_seconds() / 60
     max_age = cfg.get('maxAgeMinutes', DEFAULT_MAX_AGE_MINUTES)
     if not _number(max_age):
         max_age = DEFAULT_MAX_AGE_MINUTES
     if age < -FUTURE_SKEW_S / 60:
         return True, None, 'usage reading is ahead of the clock'
     margin = r.get('staleMarginPoints', DEFAULT_STALE_MARGIN)
+    stale_max = r.get('staleMaxMinutes', DEFAULT_STALE_MAX_MINUTES)
     if age > max_age and worst > line - margin:
         return True, None, (f'usage reading is {age:.0f} min old (limit {_fmt(max_age)}) and was within '
                             f'{_fmt(margin)} points of the line')
+    if age > max(max_age, stale_max):
+        return True, None, f'usage reading is {age:.0f} min old (limit {_fmt(max(max_age, stale_max))})'
     return False, 100 - worst, None
 
 
@@ -209,7 +221,7 @@ def state(cfg, now):
 
 def declared(r, texts, read_only=None):
     """(kind, reason) of the first valid important marker in `texts`, or (None, why none counts). `read_only` is
-    what shows a start cannot write (a read-only subagent type, outsideInput, plan mode), else None: read-only
+    what shows a start cannot write (a read-only subagent type, plan mode), else None: read-only
     work counts by that shape alone, never by a marker."""
     if read_only:
         return READ_ONLY, read_only
@@ -242,11 +254,10 @@ def read_only_agent(r, agent_type):
 
 
 def read_only_start(inp):
-    """The shape that shows an MCP child start cannot write (T3's read-only host tools or plan mode), else None."""
+    """The shape that shows an MCP child start cannot write (plan mode: leaving it needs approval), else None.
+    outsideInput is not such a shape: it limits only T3 host tools, the thread keeps Edit, Write and Bash."""
     if not isinstance(inp, dict):
         return None
-    if inp.get('outsideInput') is True:
-        return 'outsideInput (read-only host tools)'
     if inp.get('interactionMode') == 'plan':
         return 'interactionMode plan'
     return None
@@ -277,7 +288,7 @@ def refusal(st, r, why_not=None):
     return (f'{headline(st)}; only important work starts; queue it for after the weekly reset. '
             'Important work names itself with one line "[important:<kind>] <reason>" in its prompt; kinds: '
             + '; '.join(f'{k} ({v.get("about", "")})' for k, v in kinds.items())
-            + '; read-only work counts by its shape (a read-only agent type, outsideInput or plan mode)'
+            + '; read-only work counts by its shape (a read-only agent type or plan mode)'
             + (f'. Not counted: {why_not}' if why_not else '') + '.')
 
 
