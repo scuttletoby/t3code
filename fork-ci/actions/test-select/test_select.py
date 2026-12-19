@@ -142,6 +142,13 @@ def push_before(event_path):
     return before
 
 
+def given_base(base):
+    """The base input: a full commit SHA (a branch name could move between the fetch and the diff); AllTests else."""
+    if not re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', base) or ZERO_SHA.fullmatch(base):
+        raise AllTests(f'the base input {base[:40]!r} is not a full commit SHA')
+    return base
+
+
 class Partial:
     """A path whose start is known and whose rest is not (ROOT / name). prefix '' = nothing known."""
     __slots__ = ('prefix',)
@@ -1899,6 +1906,9 @@ def main(argv=None):
     p.add_argument('--event', help='the event name (required unless --check-config)')
     p.add_argument('--changed', help='a file with the changed paths, one per line (a caller that already has its '
                    "CI's list of them; else git)")
+    p.add_argument('--base', default='',
+                   help="a push: pick from this commit (a full SHA on HEAD's first-parent line, e.g. the last one "
+                        "whose tests passed) instead of the event's before; empty: the before")
     p.add_argument('--root', default='.')
     p.add_argument('--out', default='')
     p.add_argument('--check-config', action='store_true',
@@ -1941,7 +1951,7 @@ def main(argv=None):
                 ref = os.environ.get('GITHUB_REF', '')
                 if not ref.startswith('refs/heads/'):   # a tag (a release) or an unknown ref: never a part
                     raise AllTests(f'a push to {ref or "an unknown ref"} (not a branch) runs every test')
-                base = push_before(os.environ.get('GITHUB_EVENT_PATH', ''))
+                base = given_base(a.base) if a.base else push_before(os.environ.get('GITHUB_EVENT_PATH', ''))
             cwd = os.getcwd()
             os.chdir(root)
             try:
@@ -1957,6 +1967,8 @@ def main(argv=None):
         everything = False
         head = (f'selected {len(chosen)} of {len(every)} test files' if chosen else
                 f'no tool test touched: 0 of {len(every)} test files take in the {len(changed)} changed paths')
+        if a.base and a.event == 'push' and not a.changed:
+            head += f' (changed since the base input {a.base[:10]})'
         lines = [head] + lines
     except AllTests as e:
         chosen, everything, lines = every, True, [f'all {len(every)} test files: {e}']
