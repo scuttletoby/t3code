@@ -2,8 +2,9 @@
 
 A composite action that answers one question about a pull request: **which test files can its change reach?** A
 test file runs when a changed path is one of its inputs; the rest need not run on that pull request. Anything it
-cannot work out runs every test (or, when it is one test's own unknown, always runs that test), and every run that is
-not a pull request (the default branch, a merge queue, a schedule, a manual run) runs every test.
+cannot work out runs every test (or, when it is one test's own unknown, always runs that test). A push picks the same
+way from what it pushed ([The change on push](#the-change-on-push)); every other run (a merge queue, a schedule, a
+manual run) runs every test.
 
 It is the general half. The project half is a JSON config in the calling repository: the test files, the paths that
 always run every test (the runner, shared helpers and fixtures), and extra folders imports load from.
@@ -17,7 +18,7 @@ jobs:
   tooling:
     steps:
       - uses: actions/checkout@<sha> # the default ref: on pull_request GitHub's merge commit ($GITHUB_SHA)
-        with: { fetch-depth: 0 } # the merge base must be there
+        with: { fetch-depth: 0 } # the merge base (a push: its before commit) must be there
       - id: select
         uses: scuttletoby/t3code/fork-ci/actions/test-select@<release sha> # ci/vN
         with:
@@ -38,7 +39,7 @@ holds every test when `all` is not `false`, so a caller may also just run the li
 
 | Output   | Value                                                                                      |
 | -------- | ------------------------------------------------------------------------------------------ |
-| `all`    | `false` only when a pull request's tests were picked; `true` for every test                |
+| `all`    | `false` only when a pull request's or a push's tests were picked; `true` for every test    |
 | `count`  | how many test files the list holds                                                         |
 | `total`  | how many test files the config names                                                       |
 | `list`   | a file with the test files to run, one per line, in config order                           |
@@ -214,9 +215,22 @@ The step log names the reason (`run X: always (file:line: why)`):
 
 `inputs` turns the first two kinds off for a test whose own file it declares (see Config).
 
+## The change on push
+
+A push picks from the pushed range: the event's `before` (the branch's commit before the push) .. HEAD, which must be
+`$GITHUB_SHA`, with `before` on HEAD's first-parent line ([docs-scope's rule](../docs-scope/README.md) for a base). Every
+test runs for a push to a tag (a release), and when `before` is missing or all zeros (a new branch), or is not on that
+line (a force push). A `before` the
+checkout lacks is fetched first (retried after a connection error; a shallow checkout is left as it is, and runs every
+test). A full checkout lacks only a commit that is not HEAD's ancestor, so the fetch there only confirms a force push.
+
+Unlike docs-scope's base, `before` need not have passed: when push A went red or was cancelled and push B then changes
+something else, B's run does not run A's tests again. Run every test on a schedule (any event other than
+`pull_request` and `push` runs every test), so such a break shows within a night.
+
 ## Every test runs when
 
-- the event is not `pull_request`;
+- the event is neither `pull_request` nor `push`, or a push has no range to diff (above);
 - the change is unknown or empty (HEAD must be GitHub's merge commit: [docs-scope's rule](../docs-scope/README.md));
 - the config, a workflow file or an `always_all` path changed;
 - a Python file among a test's inputs does not parse;

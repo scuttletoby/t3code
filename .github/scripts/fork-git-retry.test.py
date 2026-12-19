@@ -108,8 +108,8 @@ class Copies(unittest.TestCase):
                 with self.subTest(label):
                     self.assertEqual(copy, FUNCTION, f"{label}: git_retry differs from fork-git-retry.sh")
         # The shared checkout (19 jobs), the secret scan's step and its script, check_record's lookup, the daily fork
-        # checks' range step.
-        self.assertEqual(n, 23)
+        # checks' range step, test-select's fetch of a push's before commit.
+        self.assertEqual(n, 24)
 
     def test_the_checkout_action_sources_the_helper(self):
         text = (ROOT / "fork-ci/actions/checkout/action.yml").read_text()
