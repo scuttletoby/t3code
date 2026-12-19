@@ -1,9 +1,21 @@
 {
-  "why": "A lineage row for a task delegated to a linked machine (RemoteSubagentRow, fork issue 1599) drew a plain robot icon while that machine could not be reached, as its provider came only from the machine there, and looked like a normal running row. One import, one hook call after upstream's connected read, one spread after the icon's provider prop that sets its driver from the hook when it finds one (the machine there's provider while known, else the parent machine's provider with the task record's instance, else that instance's own driver name), and an \"offline\" mark after the machine's label while that machine's connection is down or failing (components/fork/remoteChild). Tested in remoteChildLook.logic.test.ts. Drop these lines if upstream keeps the record's provider for remote rows.",
+  "why": "A lineage row for a task delegated to a linked machine (RemoteSubagentRow, fork issue 1599) drew a plain robot icon while that machine could not be reached, as its provider came only from the machine there, and looked like a normal running row. One import, one hook call after upstream's connected read, one spread after the icon's provider prop that sets its driver from the hook when it finds one (the machine there's provider while known, else the parent machine's provider with the task record's instance, else that instance's own driver name), and an \"offline\" mark after the machine's label while that machine's connection is down or failing (components/fork/remoteChild). Tested in remoteChildLook.logic.test.ts. Drop these lines if upstream keeps the record's provider for remote rows. An orchestrator's gardener and sub-orchestrators are pinned above its Lineage list (fork issue 2110, components/fork/lineagePins): one import, one hook call, one filter that leaves pinned threads out of the list below, the pins counted where upstream decides whether the panel shows, and one pinned-rows element above the list with upstream's providers and open handler. Tested in components/fork/lineagePins.",
   "added": [
     "import * as ForkRemoteChild from \"../fork/remoteChild/ForkRemoteChildLook\"; // Fork (remote child look)",
     "const forkLook = ForkRemoteChild.useRemoteChildLook(props); // Fork (fork issue 1599)",
     "{...(forkLook.driver ? { driver: forkLook.driver } : {})} // Fork (fork issue 1599): else from the task record",
-    "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}"
+    "{forkLook.offline ? <ForkRemoteChild.OfflineMark /> : null}",
+    "import * as ForkLineagePins from \"../fork/lineagePins/ForkLineagePins\"; // Fork (lineage pins)",
+    "const forkPins = ForkLineagePins.useForkLineagePins(props.environmentId, props.threadId); // Fork (lineage pins)",
+    ".filter((row) => !forkPins.some((pin) => pin.thread.id === row.threadId)) // Fork (lineage pins)",
+    "(forkPins.length > 0 || // Fork (lineage pins)",
+    "related.length > 0 ||",
+    "forkPins.length > 0 || // Fork (lineage pins)",
+    "<ForkLineagePins.ForkLineagePinnedRows",
+    "pins={forkPins}",
+    "providers={providers}",
+    "providerEntries={providerEntries}",
+    "onOpen={openThread}",
+    "/>"
   ]
 }
