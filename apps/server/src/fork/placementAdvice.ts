@@ -144,7 +144,7 @@ const verdictText = (names: Names, verdict: MachineVerdict, slow: ReadonlySet<st
   }`;
 
 /** The verdicts as one sentence list, ending in a single full stop (the reasons end in one). */
-const verdictsText = (
+export const verdictsText = (
   names: Names,
   verdicts: ReadonlyArray<MachineVerdict>,
   slow: ReadonlySet<string>,
@@ -351,12 +351,16 @@ export const make = Effect.fnUntraced(function* () {
   /**
    * Every machine's verdict and the engine's pick, from this machine's reads and each linked
    * machine's. Enforce passes `onlyFullAccess` (a link of narrower access is not asked) and the
-   * machines this call already sent the task to and that refused it (`exclude`). Its reads bound
-   * themselves; the caller bounds the whole.
+   * machines that refused it (`exclude`); a full machine's spill ranks in any mode (`mode`). Its
+   * reads bound themselves; the caller bounds the whole.
    */
   const rank = Effect.fn("PlacementAdvice.rank")(function* (
     input: AdviceInput,
-    options: { readonly onlyFullAccess?: boolean; readonly exclude?: ReadonlySet<string> } = {},
+    options: {
+      readonly onlyFullAccess?: boolean;
+      readonly exclude?: ReadonlySet<string>;
+      readonly mode?: "enforce";
+    } = {},
   ) {
     const placement = yield* readPlacementForThisOs(input.settings);
     const scope = yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext);
@@ -427,7 +431,7 @@ export const make = Effect.fnUntraced(function* () {
       read.filter((entry) => entry.slow).map((entry) => entry.machine.environmentId),
     );
     const result = choosePlacement({
-      mode: placement.mode,
+      mode: options.mode ?? placement.mode,
       task: {
         runtimeMode: input.runtimeMode,
         needs: resolveProjectSettings(input.settings, input.projectId).settings.placementNeeds,

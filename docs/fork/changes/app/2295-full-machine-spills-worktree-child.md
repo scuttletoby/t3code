@@ -1,0 +1,5 @@
+- Change: A `delegate_task` worktree child that names no machine and that this machine refuses with `slots_full` goes to the linked machine with the most free room that fits (placement's rules, in any placement mode, from the parent's pushed commit); the reply says where. Only when no linked machine takes it is the call refused, naming each machine and why. Servers on one host (a Windows server and its WSL one) report one host key, and their room is counted once.
+- Why: An orchestrator on a full machine waited while linked machines sat idle.
+- Setting: `server.agentSlots`
+- Default: on, with agent slots
+- PR: [#2295](https://github.com/scuttletoby/t3code/pull/2295)
