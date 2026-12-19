@@ -14,7 +14,12 @@ minutes; each tick, for each entry of the config:
 The run list, not the state file, is what stops a second run: a dispatch sent but not recorded (stopped half-way),
 a lost or broken state file, or a clock that jumped back all end at step 4, which finds the run. Missed slots
 while the host was off end in one run for the latest slot only. A rate limit (or under MIN_REMAINING calls left)
-stops the tick and pauses all entries until GitHub's reset (at most an hour). GitHub's late `schedule` run for a slot
+stops the tick and pauses all entries until GitHub's reset (at most an hour). GitHub's rate-limit refusal is that pause,
+not an error: every token of one GitHub user shares one budget, and something else can use it up (this kit's own calls
+are mostly free 304s), so the entry reports `paused`, keeps no backoff of its own and the tick exits 0; the first
+tick after the reset calls again. A pause is never silent: status.json says `ok: false` with `pausedUntil`, and the
+owner gets one `api-budget` message through the alert channel, at most one an hour (`budgetTriedAt` in the state
+file, saved before the send). GitHub's late `schedule` run for a slot
 already started here ends early with `schedule-kick late-check` (late.py) as the workflow's first job.
 
 Two more parts share the config, the GitHub login and the API budget: `heads` (heads.py, in the same tick) sends
@@ -89,8 +94,8 @@ FILE defaults to $XDG_CONFIG_HOME/schedule-kick/config.json (~/.config/...), DIR
 $XDG_STATE_HOME/schedule-kick (~/.local/state/...). --run-as, started as root: the config and the token files are
 root's and read as root, then everything else runs as USER (README, Keep-on as its own user).
 See fork-kit/schedule-kick/README.md.
-Exit: 0 fine, 1 an entry failed or the tick broke (the next tick tries again), 2 the config was refused
-(nothing sent)."""
+Exit: 0 fine (a rate-limit pause included), 1 an entry failed or the tick broke (the next tick tries again), 2 the
+config was refused (nothing sent)."""
 
 
 class ConfigError(Exception):
@@ -711,10 +716,9 @@ def kick_one(entry, api, state, now, folder):
             api.dispatch(entry.repo, entry.workflow, entry.ref, entry.inputs)
             result = 'dispatched'
     except ApiError as e:
+        if e.rate_limited:      # the budget, not this entry: the pause holds every entry, no backoff of its own
+            return 'paused', f'GitHub API budget used up: paused until {iso(limited(state, now, e))} ({e})'
         fail(state, entry.key, now, str(e))
-        if e.rate_limited:
-            pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after
-                  else epoch(e.reset))
         return 'error', str(e)
     state['entries'][entry.key] = {'cron': entry.cron.line, 'slot': iso(slot), 'result': result, 'at': iso(now)}
     return result, f'slot {iso(slot)}: ' + ('a run exists' if result == 'ran' else
@@ -723,14 +727,22 @@ def kick_one(entry, api, state, now, folder):
 
 def pause(state, now, until=None):
     """Every entry waits until GitHub's reset: PAUSE without one (or one already past), at most MAX_WAIT. A pause
-    already running that ends later stays (a retry-after, then the same answer's low budget with a nearer reset)."""
+    already running that ends later stays (a retry-after, then the same answer's low budget with a nearer reset).
+    Returns the end of the pause now in force."""
     if until is None or until <= now:
         until = now + PAUSE
     until = min(until, now + MAX_WAIT)
     current = waiting_until(state.get('pauseUntil'), now)
     if current is not None and current > until:
-        return
+        return current
     state['pauseUntil'] = iso(until)
+    return until
+
+
+def limited(state, now, e):
+    """GitHub refused a call for the rate limit (ApiError e): pause for its retry-after, else until its reset.
+    Returns the end of the pause."""
+    return pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after else epoch(e.reset))
 
 
 def tick(cfg, state_dir, api, now=None, out=sys.stdout, err=sys.stderr, alert=None):
@@ -758,21 +770,19 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
     status, failed, run_counts = {}, False, {}      # run_counts: the heads' run cap, one count a repository a tick
     paused = waiting_until(state.get('pauseUntil'), now)
 
-    def heads_alert(text):
+    def heads_alert(text, **event):
         from .keepon import channel_alert
-        sent, why = (alert or channel_alert)(text)
+        sent, why = (alert or channel_alert)(text, **event)
         if not sent:
             print(f'schedule-kick: alert not sent ({why}): {text}', file=err)
         return sent
-
-    def limited(e):
-        pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after else epoch(e.reset))
 
     jobs = [(e.key, f'{e.repo} {e.workflow}', lambda e=e: kick_one(e, api, state, now, folder),
              lambda e, m: fail(state, e.key, now, m), e) for e in cfg.entries]
     jobs += [(h.key, f'{h.repo} {h.workflow} heads',
               lambda h=h: headsmod.reconcile(h, api, state, now, parse_time, waiting_until, BACKOFF, MAX_WAIT,
-                                             lambda: write_json(state_path, state), limited, heads_alert,
+                                             lambda: write_json(state_path, state),
+                                             lambda e: limited(state, now, e), heads_alert,
                                              lambda: getattr(api, 'remaining', None) is not None
                                              and api.remaining < MIN_REMAINING, run_counts),
               lambda h, m: headsmod.fail(state, h.key, now, m, BACKOFF, MAX_WAIT), h) for h in cfg.heads]
@@ -808,9 +818,30 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
     else:
         state.pop('pauseUntil', None)           # over, or a time the clock jumped back from
     write_json(state_path, state)
-    write_json(os.path.join(folder, 'status.json'),
-               {'version': VERSION, 'at': iso(now), 'ok': not failed, 'config': cfg.path, 'entries': status})
+    tick_status = {'version': VERSION, 'at': iso(now), 'ok': not failed and paused is None, 'config': cfg.path,
+                   'entries': status}
+    if paused is not None:
+        tick_status['pausedUntil'] = iso(paused)
+    write_json(os.path.join(folder, 'status.json'), tick_status)
+    if paused is not None:
+        _tell_pause(state, state_path, now, paused, heads_alert)
     return 1 if failed else 0
+
+
+def _tell_pause(state, state_path, now, paused, send):
+    """The owner hears of a pause once (keep-on's api-budget message, keep-on's hourly limit): any tick in a pause
+    sends it unless one was tried within the hour, so a tick stopped before the send leaves it to the next one. The
+    try is saved first: a send that hangs and is stopped waits its hour too."""
+    from .keepon import ALERT_EVERY, BUDGET_EVENT
+    last = state.get('budgetTriedAt')
+    if isinstance(last, str) and iso(now - ALERT_EVERY) < last <= iso(now):
+        return
+    state['budgetTriedAt'] = iso(now)
+    write_json(state_path, state)
+    send(f'schedule-kick: the GitHub API budget of its token is used up or nearly (GitHub refused a call, or few '
+         f'calls are left): no scheduled run or heads dispatch goes out until {iso(paused)}. Every token of one '
+         'GitHub user shares that budget, so something else is using it up. The tick goes on by itself after it.',
+         event=BUDGET_EVENT)
 
 
 # -- command line ---------------------------------------------------------------------------------------------------

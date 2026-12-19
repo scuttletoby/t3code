@@ -94,7 +94,8 @@
     "fork-ci/actions/weakened-tests/weakened_tests.test.py",
     "fork-ci/lanes/lanes.test.py",
     "fork-ci/laws/laws.test.py",
-    "fork-ci/actions/issue-state/issue_state.test.py"
+    "fork-ci/actions/issue-state/issue_state.test.py",
+    "fork-ci/actions/board-sync/board_sync.test.py"
   ],
   "always_all": [
     {
@@ -849,6 +850,16 @@
         "fork-ci/actions/root-cause/**"
       ],
       "why": "its own folder and the config it reads"
+    },
+    {
+      "test": "fork-ci/actions/board-sync/**",
+      "reads": [
+        ".t3code/issues.json",
+        "fork-ci/actions/board-sync/**",
+        "fork-ci/actions/issue-state/**",
+        "fork-ci/actions/root-cause/**"
+      ],
+      "why": "its own folder, the config it reads by default, and issue-state's and root-cause's pull request text readers it imports"
     }
   ]
 }
