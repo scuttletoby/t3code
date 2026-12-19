@@ -2368,6 +2368,7 @@ it.layer(
             deriveProviderInstanceConfigMap,
             serverSettings,
             path,
+            stateDir: "/state",
             rawProviderInstanceId,
             env,
           }),
@@ -2423,6 +2424,7 @@ it.layer(
         deriveProviderInstanceConfigMap,
         serverSettings,
         path,
+        stateDir: "/state",
         rawProviderInstanceId: "configured_home",
         env: undefined,
       });
@@ -2443,6 +2445,36 @@ it.layer(
     ),
   );
 
+  it.effect("signs an added Codex provider in to its own shadow home, as the driver does", () =>
+    Effect.gen(function* () {
+      const path = yield* Path.Path;
+      const serverSettings = yield* ServerSettings.ServerSettingsService;
+      const resolve = (rawProviderInstanceId: string) =>
+        TerminalManager.resolveProviderInstanceTerminalEnvironment({
+          deriveProviderInstanceConfigMap,
+          serverSettings,
+          path,
+          stateDir: "/state",
+          rawProviderInstanceId,
+          env: undefined,
+        });
+
+      expect((yield* resolve("codex_added")).env.CODEX_HOME).toBe(
+        path.join("/state", "providers", "codex", "codex_added", "shadow"),
+      );
+      expect((yield* resolve("codex")).env.CODEX_HOME).toBeUndefined();
+    }).pipe(
+      Effect.provide(
+        ServerSettings.layerTest({
+          providerInstances: {
+            [ProviderInstanceId.make("codex")]: { driver: ProviderDriverKind.make("codex") },
+            [ProviderInstanceId.make("codex_added")]: { driver: ProviderDriverKind.make("codex") },
+          },
+        }),
+      ),
+    ),
+  );
+
   it.effect.each([
     { name: "keeps an inherited SQLite home", host: { CODEX_SQLITE_HOME: "/db" }, expected: "/db" },
     { name: "points a shadow home at the shared databases", host: {}, expected: "shared" },
@@ -2457,6 +2489,7 @@ it.layer(
             deriveProviderInstanceConfigMap,
             serverSettings,
             path,
+            stateDir: "/state",
             rawProviderInstanceId,
             env,
           }).pipe(Effect.provideService(HostProcess.Environment, host)),
@@ -2497,6 +2530,7 @@ it.layer(
             deriveProviderInstanceConfigMap,
             serverSettings,
             path,
+            stateDir: "/state",
             rawProviderInstanceId,
             env,
           }).pipe(Effect.provideService(HostProcess.Environment, host)),
