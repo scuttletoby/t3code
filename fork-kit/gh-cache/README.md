@@ -10,7 +10,7 @@ script that runs instead of `gh` and calls GitHub's own `gh` for everything it d
 | REST GET: `gh api PATH` (`-H`, `--jq`, `-p`, `--hostname`, `-X GET` allowed)                                                                                                                               | asks with `If-None-Match: <stored ETag>`. A **304** prints the stored output: always fresh, and GitHub does not count an authorised 304 against the rate limit. A 200 stores the output and the ETag                                                                                                                                         |
 | GraphQL reads: `gh pr view N`, `gh pr checks N`, `gh issue view N`, `gh pr list`, `gh issue list`, `gh api graphql` with no `mutation`                                                                     | answered from the cache for `ttl_seconds` (20). Concurrent identical calls wait for one request (a lock per call)                                                                                                                                                                                                                            |
 | Board reads: `gh project item-list N --owner X`, `gh project field-list N --owner X` (`--limit`, `--format`, `--jq`, `--query`, `--field`)                                                                 | a probe reads the board's update times first (1 GraphQL point per 100 items; the real call costs 101 per 100, as gh reads every item's field values). The same board as when the stored output was fetched, and that output younger than `project_max_age_seconds` (600): the stored output. Concurrent identical calls wait for one request |
-| `gh run watch`, `gh pr checks --watch`                                                                                                                                                                     | the real `gh`, polling no faster than `watch_min_interval_seconds` (60): a faster or missing `-i`/`--interval` becomes `--interval=60`. gh's own 3 s and 10 s cost about 2400 and 360 requests an hour per watcher, inside one process                                                                                                       |
+| `gh run watch`, `gh pr checks --watch`                                                                                                                                                                     | the real `gh`, polling no faster than `watch_min_interval_seconds` (60): a faster or missing `-i`/`--interval` becomes `--interval=60` (a floor below gh's own interval changes nothing). gh's own 3 s and 10 s cost about 2400 and 360 requests an hour per watcher, inside one process                                                                                                       |
 | every write (`pr merge/edit/create/comment`, `issue ...`, `api -X POST/PATCH/PUT/DELETE`, `-f`/`-F`/`--input` without `-X GET`, a GraphQL `mutation`, `run rerun`, ...) and anything it does not recognise | runs the real `gh`, and drops the cached GraphQL reads of that repository before and after it (all of them when the repository is not named), so the caller's next read is fresh                                                                                                                                                             |
 | other reads (`--paginate`, `--template`, `--include`, `--silent`, `run view`, job logs, `auth`, a terminal on stdout, ...)                                                                                 | runs the real `gh` (`exec`, nothing added)                                                                                                                                                                                                                                                                                                   |
 
@@ -59,6 +59,8 @@ Cache: `$XDG_CACHE_HOME/gh-cache` (`~/.cache/gh-cache`), mode 0700.
 | `project_max_age_seconds`    | `600`   | the oldest stored board read the probe may confirm                                           |
 | `stats`                      | `true`  | one line per call in `stats.jsonl` in the cache folder                                       |
 | `watch_min_interval_seconds` | `60`    | the fastest `run watch` / `pr checks --watch` polls (`0`: gh's own interval)                 |
+| `low_budget_remaining`       | `1000`  | below this many REST requests left (real headers), recent REST answers are served (`0`: off) |
+| `low_budget_max_age_seconds` | `60`    | how recent a REST answer must be to be served while the budget is low                        |
 
 ## Install (one user, no root)
 
@@ -90,10 +92,13 @@ gh-cache prune                           # entries and locks older than a day
 `rest/304` and `ttl/hit` are requests that cost no quota; a `project/hit` costs only its probe; `rest/miss`, `ttl/miss`, `*/fail`, `read/pass` and
 `write/pass` went to GitHub.
 
-**The real REST budget.** Every REST answer's `X-RateLimit-*` headers are kept (`quota-<resource>.json` in the cache
+**The real REST budget.** Every REST answer's `X-RateLimit-*` headers are kept (`quota-<login>-<resource>.json` in the cache
 folder) and `gh-cache stats` shows the newest. Trust those over `gh api rate_limit`: that endpoint can report a
 different counter than the one the account's REST calls run out (seen: 4700 left there while every REST call got 403
 with `X-RateLimit-Remaining: 0`). A REST call that meets a used-up limit gets one more stderr line: when it resets.
+While fewer than `low_budget_remaining` are left before the reset, a REST GET whose stored answer was confirmed in the
+last `low_budget_max_age_seconds` and not dropped by a write since is served without asking (`rest/saved`): every
+poller on the machine then sees a change up to a minute later, and together they cannot spend the rest of the hour.
 Calls the wrapper passes on (`run view`, `--paginate`, `run watch`, other tools' own HTTP) spend the same budget
 without a line in the stats.
 
