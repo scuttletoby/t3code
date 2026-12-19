@@ -449,6 +449,12 @@ kit's journal, the step is an ordinary `verify` with a version, which every read
 nothing staged it refuses (it cannot tell the build). Prune never takes an adopting run as the run the live build
 was switched from (it took no copy): the switch before it still counts.
 
+`t3-golive copy` runs when the live T3 already runs the target ("nothing to do" is the switch's answer, not a
+copy's). Its restart puts the main process on the target, and its `verify` records the build it restarted, as it
+does for any live build. So when no golive run verified that target yet, the copy first asks the same checks as
+the adopt above (all but the main process, which the restart puts right) and refuses, changing nothing, if one
+fails. After it, `switch` says nothing to do.
+
 ### In-app updates go through the switch (`updateCommand`, `bin/t3-golive-update`, #1656)
 
 On a golive-managed home every update is a switch. The fork server setting `updateCommand` (Settings → Fork,
