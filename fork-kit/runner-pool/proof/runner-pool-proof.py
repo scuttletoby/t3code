@@ -268,8 +268,7 @@ def gate_and_memory(S, name):
     mx, sw = cgread(sl, 'memory.max').strip(), cgread(sl, 'memory.swap.max').strip()
     check(mx == str(MEMORY_MB << 20) and sw == '0', f'{name}: slice {sl}: memory.max {mx}, memory.swap.max {sw}')
     allow = run('systemctl', 'show', '--property=IPAddressAllow', '--value', sl).stdout.split()
-    check(sorted(allow) == sorted(f'{pool.LOCALHOST} {pool.DOCKER_POOL}'.split()),
-          f'{name}: slice allows only localhost and Docker\'s pool ({" ".join(allow)})')
+    check(sorted(allow) == sorted(pool.LOCALHOST.split()), f'{name}: slice allows only localhost ({" ".join(allow)})')
     # A container holding 300 MB: the slice's memory.current grows by it (the container is in the slice).
     before = int(cgread(sl, 'memory.current'))
     cmd = ['systemd-run', '--quiet', '--collect', '--service-type=exec', '--wait', '--pipe', f'--slice={sl}'] + \
@@ -646,7 +645,7 @@ class Host:
             for u in (s.user, s.duser):
                 run('pkill', '-KILL', '-u', u, check_=False)
             self.step(f'unmount {name}', unmount_all, [s.state, s.job, s.run, s.gate_dir, s.drun, s.data])
-            self.step(f'subids {name}', pool.drop_subids, s, duid)
+            self.step(f'subids {name}', pool.drop_subids, s)
             for u in (s.duser, s.user):
                 self.step(f'userdel {u}', run, 'userdel', '--', u)
             for p in (pool.RUN + '/.state/' + name + '/slice',):
@@ -850,15 +849,17 @@ def main(argv):
         check(r.returncode == 1 and status(S, a) == 'quarantined', f'{a}: a wipe mark left by a wipe that stopped '
               f'half-way: quarantined ({status(S, a)})')
         S.tool('unquarantine', a)
-        # A stale folder of the slot's (old state): lease refuses, the slot stays dirty, a wipe clears it.
+        # A stale folder of the slot's (old state): lease refuses and wipes what it met; a wipe again changes nothing.
         os.mkdir(sa.run)
         r = S.tool('lease', a, '--job-unit', f'runner-pool-job@{a}.service', '--netns', 'rpproof-1', '--class',
                    'proof', '--memory-mb', str(MEMORY_MB), '--cpu-percent', '200', '--job-paths', S.job_paths,
                    '--resolv', S.resolv, check_=False)
         st = status(S, a)
-        check(r.returncode != 0 and st != 'clean', f'{a}: a stale /run folder: lease refused, slot not clean ({st})')
+        check(r.returncode != 0 and 'is there already' in r.stderr and st == 'clean' and not os.path.lexists(sa.run)
+              and not os.path.lexists(sa.lease), f'{a}: a stale /run folder: lease refused, its wipe removed the '
+              f'folder, no lease ({st})')
         r = S.tool('wipe', a, check_=False)
-        check(r.returncode == 0 and status(S, a) == 'clean', f'{a}: then a wipe clears it ({status(S, a)})')
+        check(r.returncode == 0 and status(S, a) == 'clean', f'{a}: a wipe again changes nothing ({status(S, a)})')
 
         for name in names:
             s = pool.Slot(name)

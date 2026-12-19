@@ -333,11 +333,11 @@ def root_dir(path, mode):
 
 
 def new_dir(path, mode, uid, gid):
-    """A new, empty folder: one there already is something a wipe left (refused; the slot stays dirty)."""
+    """A new, empty folder: one there already is something a wipe left (refused; the lease's wipe removes it)."""
     try:
         os.mkdir(path, 0o700)
     except FileExistsError:
-        raise PoolError(f'{path} is there already (a wipe stopped half-way?): refused, the slot stays dirty')
+        raise PoolError(f'{path} is there already (a wipe stopped half-way?): refused')
     os.chown(path, uid, gid, follow_symlinks=False)
     os.chmod(path, mode)
 
@@ -836,10 +836,10 @@ def wipe(name, ignore_marker=False):
     if os.path.lexists(slot.lease) and not lease_:
         evidence.append(f'{slot.lease} does not parse')
 
-    def step(what, fn, *args):
+    def step(what, fn, *args, **kw):
         """Any failure of a step is evidence: a wipe ends clean or quarantined, never in a crash."""
         try:
-            return fn(*args)
+            return fn(*args, **kw)
         except Exception as e:
             evidence.append(f'{what}: {type(e).__name__}: {e}'[:500])
     inside = (step('cgroup.kill', kill_slice, slice_name) or False) if slice_name else False
