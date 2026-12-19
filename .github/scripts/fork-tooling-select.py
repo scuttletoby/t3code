@@ -175,8 +175,8 @@ TRACE_EXEMPT = {
         '.github/scripts/fork-temp-files.test.sh',
         '.github/scripts/fork-tooling-select.test.py',
         '.github/scripts/fork-workflow-triggers.test.cjs',
-        # They pin fork-checks.yml's call from Fork tests daily (owner 12-18), so they read or name
-        # fork-tests-daily.yml, which calls fork-tests.yml and through it the runner; they run neither.
+        # They pin fork-checks.yml's call from Fork tests full (owner 12-18), so they read or name
+        # fork-tests-full.yml, which calls fork-tests.yml and through it the runner; they run neither.
         '.github/scripts/fork-schema-check.test.cjs',
         '.github/scripts/fork-upstream-files-check.test.cjs',
         'fork-kit/agent-guards/tests/kitcmds.test.py',
@@ -252,7 +252,7 @@ def in_tooling_job(t, runs):
 
 def secret_gate(root, event, changed_path, switch):
     """'true' unless this is a pull request that changes none of the scanner's own files (the map's reads of its
-    tests), whatever else it runs: the daily run always runs them. Anything unclear is 'true'."""
+    tests), whatever else it runs: Fork tests full always runs them. Anything unclear is 'true'."""
     if event != 'pull_request' or (switch or '').strip().lower() == SWITCH_OFF:
         return 'true'
     try:

@@ -6,7 +6,7 @@
   },
   "suites": [
     {
-      "workflow": "fork-tests-daily.yml"
+      "workflow": "fork-tests-full.yml"
     }
   ],
   "deployed": {

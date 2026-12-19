@@ -14,7 +14,7 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                It is told by the repository's id, not its name: a rename or transfer keeps the id, so
                a required check is never skipped by one (a skipped required check counts as passed).
                One exception, HOME_EXEMPT: fork-checks.yml (pull_request_target, and called only by Fork
-               tests daily, whose job holds HOME).
+               tests full, whose job holds HOME).
   checkout     no actions/checkout with persist-credentials: false (its cleanup fails on upstream's
                gitlinks); every plain-git checkout is the one shared step, run here end to end
                against a repository with a gitlink, no .gitmodules and a tag named like the branch.
@@ -110,17 +110,18 @@ copies that must fail (so a check that stops seeing its problem goes red too):
   pr-checks-nightly  the owner's own pull request blocks only on build and typecheck, the tests of the changed
                code and the secret scan (owner 12-18): in fork-tests.yml the lints, the upstream compares,
                the fork lines in upstream files and the fork-checks steps skip on it and its head runs and
-               run in every other run (Fork tests daily's call too).
+               run in every other run (a push to main and Fork tests full's call too); the nightly audit
+               runs Fork tests full.
   light-owner  the light lane is the owner's only (owner 12-18, a public repository): author_association
                OWNER or an App bot <owner>-...-agents[bot]; another author's pull request (a collaborator,
                a look-alike bot) gets every check, every vitest file, every tooling test and fork-checks.yml
                on its own commits; a head run applies the same rule to its pull request's author.
   checks-daily fork-checks.yml's check job skips on the owner's pull_request_target events, runs on every other
-               author's over that pull request's commits, and runs every step when Fork tests daily calls it
+               author's over that pull request's commits, and runs every step when Fork tests full calls it
                on main, over the main commits since that workflow's last green run, so a red run's commits
                are checked again (its range step, run here on a scratch repository: an ancestor, past a red
-               run, a rebased copy, none, no green run, a pull request); its finding fails the daily run's
-               alert; outside_pr still fails an outside pull request on every event (#1090).
+               run, a rebased copy, none, no green run, a pull request); its finding fails that run, which
+               the nightly audit runs; outside_pr still fails an outside pull request on every event (#1090).
   windows      fork-windows-tests.yml (a report, never in the merge path) runs by hand only (#1858),
                reads only, cancels an older run, hides no red result, keeps the recorded steps of
                upstream's windows-tests.yml and a 120-minute limit on hosted Windows, has a leg for every part
@@ -255,7 +256,7 @@ def guarded(condition, guards=(PR_GUARD,)):
 OUTSIDE_JOB = "outside_pr"
 OUTSIDE_IF = f"{HOME} && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository"
 # The one workflow whose jobs may lack HOME (#1858 item 5): on pull_request_target a copy of the fork runs it only
-# against that copy's own pull requests, and its only other trigger is workflow_call from Fork tests daily, whose job
+# against that copy's own pull requests, and its only other trigger is workflow_call from Fork tests full, whose job
 # holds HOME. Its outside_pr keeps the if: without HOME, and either form passes. (Its edits are no longer owner-only:
 # fork-schema-check.cjs passes them as guard files, for the merge gate's critical lenses.)
 HOME_EXEMPT = {"fork-checks.yml"}
@@ -4096,16 +4097,16 @@ STEP_ENV = {"FORK_CI_TEST_SHARD": "${{ matrix.shard }}/${{ strategy.job-total }}
             SELECT_VAR: SELECT_VALUE}
 STEP_IFS = {"matrix.shard == 1"}
 JOB_KEYS = {"name", "if", "needs", "runs-on", "timeout-minutes", "strategy", "permissions", "steps"}
-# Each skips only on a push to main whose tree a green full suite already tested (`tested_by`, #1390): fork_ci_result
-# then names that run (fork-tested-tree.test.py).
-JOB_IFS = {"${{ " + PR_GUARD + " && (!needs.changes.outputs.tested_by) }}",
+# Each skips only on a push to main whose caches a green full push run already saved (`warmed_by`, #1390):
+# fork_ci_result then names that run (fork-tested-tree.test.py).
+JOB_IFS = {"${{ " + PR_GUARD + " && (!needs.changes.outputs.warmed_by) }}",
            "${{ " + PR_GUARD + " && (!cancelled() && needs.changes.result != 'skipped' && "
-           "needs.changes.outputs.test != 'false' && !needs.changes.outputs.tested_by) }}"}
+           "needs.changes.outputs.test != 'false' && !needs.changes.outputs.warmed_by) }}"}
 # The jobs that run only tooling tests skip on a pull request none of whose affected tooling tests is theirs (#1390:
 # fork-tooling-select.py's gates, each named as its job), or on a push to main whose tree a green full suite already
-# tested (`tested_by`); each only by those gates.
+# saved the caches of (`warmed_by`); each only by those gates.
 GATED_JOBS = ("tooling_tests",)
-GATED_JOB_IFS = {j: "${{ " + PR_GUARD + f" && (needs.changes.outputs.{j} != 'false' && !needs.changes.outputs.tested_by) }}}}" for j in GATED_JOBS}
+GATED_JOB_IFS = {j: "${{ " + PR_GUARD + f" && (needs.changes.outputs.{j} != 'false' && !needs.changes.outputs.warmed_by) }}}}" for j in GATED_JOBS}
 TEST_FORMS = (
     "a fork test step's run is only lines of these forms, each optionally ending in 2>&1, with no trailing # comment: "
     f"`[VAR=value ...] node {RUNNER} [<path prefix> | '!<path prefix>' ...]` (a part of the fork's tests), "
@@ -4377,9 +4378,9 @@ RECORD_UPLOAD = {
     "with": {"name": "fork-test-records-${{ github.job }}-${{ strategy.job-index }}-${{ github.run_attempt }}",
              "path": RECORDS_DIR + "/", "if-no-files-found": "error", "retention-days": 7},
 }
-# Both record steps skip only on a push whose tree a green full suite already tested (no listed test ran; the
-# `changes` job sets `tested_by` on a push to main only, #1390, fork-tested-tree.test.py); no other if:.
-RECORD_IF = "${{ !needs.changes.outputs.tested_by }}"
+# Both record steps skip only on a push whose caches a green full push run already saved (no listed test ran; the
+# `changes` job sets `warmed_by` on a push to main only, #1390, fork-tested-tree.test.py); no other if:.
+RECORD_IF = "${{ !needs.changes.outputs.warmed_by }}"
 RECORD_DOWNLOAD = {
     "name": "Download the fork test records",
     "if": RECORD_IF,
@@ -6026,7 +6027,7 @@ FULL_RESULT_CASES = [
                                                                          changes="cancelled", result="failure"), False),
     ("a plain dispatch of another ref (tests ref, not this head)", full_result_ctx(
         "workflow_dispatch", tier="full", inputs={"ref": "main", "head": False}), False),
-    ("a release or the daily run (workflow_call with ref)", full_result_ctx("schedule", tier="full",
+    ("a release or Fork tests full (workflow_call with ref)", full_result_ctx("workflow_dispatch", tier="full",
                                                                            inputs={"ref": "abc"}), False),
     ("a push (full)", full_result_ctx("pull_request", "synchronize", "full"), True),
     ("a new pull request (full)", full_result_ctx("pull_request", "opened", "full"), True),
@@ -6138,11 +6139,12 @@ for label, mutate in {
 # A head run (workflow_dispatch with head=true, fork-kit/schedule-kick's heads) on a pull request's branch must never be
 # weaker than that pull request's own run, since its fork-ci-result lands on the same head: it tests the pull request's
 # merge commit (whose head parent is the run's commit), scans for secrets as that pull request's run (head_ref) and runs
-# the macOS lint; like it, it skips the checks that run only daily (pr-checks-nightly). On main it is a release run of
+# the macOS lint; like it, it skips the checks that run only at night (pr-checks-nightly). On main it is a release run of
 # main's tip.
 HEAD_RUN_EXPR = "${{ inputs.head == true }}"
-SECRETS_IF = ("${{ " + PR_GUARD + " && "
-              "(inputs.ref == '' || (inputs.head && github.ref_name != github.event.repository.default_branch)) }}")
+# A push to main skips the scan too: Fork secret scan scans every push itself (fork_ci_result's PUSH_RUN lets it skip).
+SECRETS_IF = ("${{ " + PR_GUARD + " && ((inputs.ref == '' && github.event_name != 'push') || "
+              "(inputs.head && github.ref_name != github.event.repository.default_branch)) }}")
 # fork_ci_result lets `secrets` skip only in a release run: never in a head run on a pull request's branch, where
 # SECRETS_IF runs it (so a skip there is no reason to pass).
 RESULT_RELEASE = "${{ inputs.ref != '' && !(inputs.head && github.ref_name != github.event.repository.default_branch) }}"
@@ -6232,16 +6234,17 @@ for label, edit in {
 # --- pr-checks-nightly (owner 12-18) -------------------------------------------------------------
 # The owner's own pull request blocks only on build and typecheck, the tests of the changed code and the secret scan
 # (a dev environment). These steps of fork-tests.yml skip on such a pull request and its head runs (NOT_LIGHT: they
-# burn no minutes there) and run in every other run, so Fork tests daily, which calls fork-tests.yml on main, runs
-# them each day. The fork-checks steps of fork_ci_result keep the same rule (policies); fork-checks.yml: checks-daily.
+# burn no minutes there) and run in every other run: a push to main that runs its jobs, and Fork tests full, which
+# calls fork-tests.yml on main and which the nightly audit runs each night (.github/nightly-audit.json). The fork-checks steps of fork_ci_result keep the same rule (policies); fork-checks.yml: checks-daily.
 NIGHTLY_STEPS = {"workflows": ["Lint fork workflows (actionlint)", "Lint the fleet launcher (shellcheck)",
                                "Compare upstream's test jobs with the recorded copy",
                                "Compare upstream's setup-ci-deps with the fork's copy"]}
 # The fork's script tests still run on a pull request (the tests of the changed code).
 PR_STEPS = {"workflows": ["Fork script tests"]}
-# Another author's pull request (and its head runs) only: the daily run's fork-checks covers the rest.
+# Another author's pull request (and its head runs) only: Fork tests full's fork-checks covers the rest.
 SEAM_STEP = "Fork lines in upstream files"
-DAILY_FILE = "fork-tests-daily.yml"
+FULL_FILE = "fork-tests-full.yml"
+AUDIT_FILE = root / ".github/nightly-audit.json"
 OWNER_LOGIN = HOME_REPO.split("/")[0]
 
 
@@ -6278,13 +6281,22 @@ NIGHTLY_RUNS = [
      tests_ctx("pull_request", ref_name="1/merge", pr=True, login=f"{OWNER_LOGIN}-x[bot]", assoc="NONE"), True, False),
     ("a head run on another author's pull request's branch",
      tests_ctx("workflow_dispatch", head=True, ref_name="feature"), True, False),
-    ("Fork tests daily's call (a schedule)", tests_ctx("schedule", head=False), False, False),
+    ("Fork tests full's call (a dispatch)", tests_ctx("workflow_dispatch", head=False), False, False),
+    ("a push to main", tests_ctx("push"), False, False),
     ("a dispatch with ref", tests_ctx("workflow_dispatch", head=False, ref_name="feature"), False, False),
     ("a head run on main", tests_ctx("workflow_dispatch", head=True), False, False),
 ]
 
 
-def pr_nightly_problems(tests, daily):
+def nightly_suites(audit):
+    """The workflows the nightly audit dispatches (.github/nightly-audit.json's suites)."""
+    try:
+        return {s.get("workflow") for s in json.loads(audit).get("suites") or []}
+    except (ValueError, AttributeError):
+        return set()
+
+
+def pr_nightly_problems(tests, full, audit):
     problems, jobs = [], tests.get("jobs") or {}
     for job_id, name in [(j, n) for steps in (NIGHTLY_STEPS, PR_STEPS, {"workflows": [SEAM_STEP]})
                          for j, ns in steps.items() for n in ns]:
@@ -6301,15 +6313,21 @@ def pr_nightly_problems(tests, daily):
                 got = f"cannot be evaluated ({e})"
             if got is not want:
                 problems.append(f"fork-tests.yml: {job_id}: {name!r} {'runs' if got is True else 'skips'} on {label}")
-    if not any(job.get("uses") == "./.github/workflows/fork-tests.yml" and "schedule" in triggers(daily)
-               for job in (daily.get("jobs") or {}).values()):
-        problems.append(f"{DAILY_FILE}: no scheduled call of fork-tests.yml (the daily-only steps would never run)")
+    if not any(job.get("uses") == "./.github/workflows/fork-tests.yml" for job in (full.get("jobs") or {}).values()) \
+            or "workflow_dispatch" not in triggers(full):
+        problems.append(f"{FULL_FILE}: no dispatchable call of fork-tests.yml (the night-only steps would never run)")
+    if FULL_FILE not in nightly_suites(audit):
+        problems.append(f"nightly-audit.json: its suites do not run {FULL_FILE} (the night-only steps would never run)")
+    if (root / ".github/workflows/fork-tests-daily.yml").exists():
+        problems.append("fork-tests-daily.yml is back (a timer; the nightly audit runs the full suite, owner 12-19)")
     return problems
 
 
-problems = pr_nightly_problems(real.get("fork-tests.yml", {}), real.get(DAILY_FILE, {}))
+AUDIT_TEXT = AUDIT_FILE.read_text() if AUDIT_FILE.exists() else ""
+problems = pr_nightly_problems(real.get("fork-tests.yml", {}), real.get(FULL_FILE, {}), AUDIT_TEXT)
 check("pr-checks-nightly: the lints and upstream compares skip on the owner's pull request and its head runs, run on "
-      "another author's, in Fork tests daily's call and every other run; the fork script tests still run on a pull "
+      "another author's, on a push, in Fork tests full's call (run by the nightly audit) and every other run; the fork "
+      "script tests still run on a pull "
       "request", not problems, "; ".join(problems))
 
 
@@ -6325,7 +6343,7 @@ for label, edit in {
     "actionlint on a pull request again": lambda t, d: _nightly_step(t, NIGHTLY_STEPS["workflows"][0]).pop("if"),
     "the drift compare on the owner's pull request": lambda t, d: _nightly_step(
         t, NIGHTLY_STEPS["workflows"][2]).__setitem__("if", "${{ github.event_name != 'pull_request' }}"),
-    "the setup-ci-deps compare skipped in the daily run too": lambda t, d: _nightly_step(
+    "the setup-ci-deps compare skipped in the night run too": lambda t, d: _nightly_step(
         t, NIGHTLY_STEPS["workflows"][3]).__setitem__("if", "${{ github.event_name == 'workflow_dispatch' }}"),
     "the fork script tests skipped on a pull request": lambda t, d: _nightly_step(t, "Fork script tests").__setitem__(
         "if", "${{ " + NOT_LIGHT + " }}"),
@@ -6337,12 +6355,15 @@ for label, edit in {
         t, t["jobs"]["changes"]["outputs"]["light"].replace("format('{0}-', github.repository_owner)", "''")),
     "a head run never light": lambda t, d: _light_expr(
         t, t["jobs"]["changes"]["outputs"]["light"].replace(" || steps.resolve.outputs.light == 'true'", "")),
-    "Fork tests daily without its schedule": lambda t, d: d.__setitem__(True, {"workflow_dispatch": None}),
+    "Fork tests full not calling fork-tests.yml": lambda t, d: d["jobs"].pop("tests"),
+    "the nightly audit not running Fork tests full": lambda t, d: d.__setitem__("audit", '{"suites": []}'),
+    "the lints skipped on a push": lambda t, d: _nightly_step(t, NIGHTLY_STEPS["workflows"][0]).__setitem__(
+        "if", "${{ github.event_name != 'push' && " + NOT_LIGHT + " }}"),
 }.items():
-    tests_wf, daily_wf = copy.deepcopy(real.get("fork-tests.yml", {})), copy.deepcopy(real.get(DAILY_FILE, {}))
+    tests_wf, full_wf = copy.deepcopy(real.get("fork-tests.yml", {})), copy.deepcopy(real.get(FULL_FILE, {}))
     try:
-        edit(tests_wf, daily_wf)
-        caught = bool(pr_nightly_problems(tests_wf, daily_wf))
+        edit(tests_wf, full_wf)
+        caught = bool(pr_nightly_problems(tests_wf, full_wf, full_wf.pop("audit", AUDIT_TEXT)))
     except Exception as e:
         caught, label = False, label + f" (crashed: {e!r})"
     check(f"pr-checks-nightly: {label} fails", caught)
@@ -6423,10 +6444,10 @@ for label, edit in {
 # --- checks-daily (owner 12-18; was checks-edited, #1090, #1134) ---------------------------------------------
 # fork-checks.yml checks none of the owner's own pull requests: its check job skips on their pull_request_target
 # events, so such a pull request never waits for it (light-owner: another author's pull request is checked on every
-# event, over its own commits), and runs every step when Fork tests daily calls it on main. There its range step
-# starts at the commit the daily workflow's last green run checked (or that commit's rebased copy; a red run does
-# not move it, so its commits are checked again) and the three checks judge that range: a finding fails the check
-# job, and with it the daily run's alert. outside_pr still fails an outside pull request on every pull_request_target
+# event, over its own commits), and runs every step when Fork tests full calls it on main. There its range step
+# starts at the commit that workflow's last green run checked (or that commit's rebased copy; a red run does not
+# move it, so its commits are checked again) and the three checks judge that range: a finding fails the check job,
+# and with it the Fork tests full run the nightly audit dispatched (a red suite queues its fix there). outside_pr still fails an outside pull request on every pull_request_target
 # event (it needs no check of this file to run).
 CHECKS_FILE = "fork-checks.yml"
 CHECK_NAME = "No database schema changes"
@@ -6484,17 +6505,11 @@ def steps_that_run(job, ctx):
     return [st.get("name", "") for st in job.get("steps") or [] if gh_eval(expression(st.get("if", "success()")), sctx)]
 
 
-def daily_alert_result(alert, needs):
-    env = next((st.get("env") or {} for st in alert.get("steps") or [] if "RESULT" in (st.get("env") or {})), {})
-    return gh_eval(expression(env.get("RESULT", "''")), {"needs": {j: {"result": r} for j, r in needs.items()}},
-                   raw=True)
-
-
-def checks_daily_problems(wf, daily):
+def checks_daily_problems(wf, full, audit):
     problems = []
     if triggers(wf) != {"pull_request_target", "workflow_call"}:
         problems.append(f"{CHECKS_FILE}: triggers {sorted(triggers(wf))}, not pull_request_target (outside_pr) and "
-                        "workflow_call (Fork tests daily)")
+                        "workflow_call (Fork tests full)")
     on = wf.get(True, wf.get("on")) or {}
     types = set(((on.get("pull_request_target") or {}) if isinstance(on, dict) else {}).get("types") or [])
     if not {"opened", "synchronize", "reopened"} <= types:
@@ -6514,7 +6529,7 @@ def checks_daily_problems(wf, daily):
                 problems.append(f"{CHECKS_FILE}/{check_job}: {label} runs only {steps_that_run(job, ctx)}")
             if bool(gh_eval(expression(jobs["outside_pr"].get("if", "true")), ctx)) is not outside:
                 problems.append(f"{CHECKS_FILE}/outside_pr: {'does not run' if outside else 'runs'} on {label}")
-        for event in ("schedule", "workflow_dispatch"):
+        for event in ("workflow_dispatch",):
             ctx = called_run(event)
             if not gh_eval(expression(job.get("if", "true")), ctx) or gh_eval(
                     expression(jobs["outside_pr"].get("if", "true")), ctx):
@@ -6538,31 +6553,24 @@ def checks_daily_problems(wf, daily):
         if str(st.get("run", "")).strip() != run or any(env.get(k) != v for k, v in RANGE_ENV.items()):
             problems.append(f"{CHECKS_FILE}/{check_job}: {name!r} is not `{run}` over the range "
                             f"({', '.join(f'{k}: {v}' for k, v in RANGE_ENV.items())})")
-    djobs = daily.get("jobs") or {}
-    callers = [j for j, dj in djobs.items() if dj.get("uses") == f"./.github/workflows/{CHECKS_FILE}"]
+    fjobs = full.get("jobs") or {}
+    callers = [j for j, fj in fjobs.items() if fj.get("uses") == f"./.github/workflows/{CHECKS_FILE}"]
     if len(callers) != 1:
-        return problems + [f"{DAILY_FILE}: not exactly one job calls {CHECKS_FILE}"]
+        return problems + [f"{FULL_FILE}: not exactly one job calls {CHECKS_FILE}"]
     caller = callers[0]
-    if not gh_eval(expression(djobs[caller].get("if", "true")),
+    if not gh_eval(expression(fjobs[caller].get("if", "true")),
                    {"github": {"repository_id": HOME_ID, "ref": "refs/heads/main"}}):
-        problems.append(f"{DAILY_FILE}/{caller}: does not run on main")
-    alert = djobs.get("alert") or {}
-    needs = alert.get("needs") or []
-    if caller not in ([needs] if isinstance(needs, str) else needs):
-        problems.append(f"{DAILY_FILE}/alert: does not need {caller} (a finding would open no issue)")
-    for want, results in (("failure", {"tests": "success", caller: "failure"}),
-                          ("cancelled", {"tests": "success", caller: "cancelled"}),
-                          ("failure", {"tests": "failure", caller: "success"}),
-                          ("success", {"tests": "success", caller: "success"})):
-        got = daily_alert_result(alert, results)
-        if got != want:
-            problems.append(f"{DAILY_FILE}/alert: RESULT is {got!r}, not {want!r}, for {results}")
+        problems.append(f"{FULL_FILE}/{caller}: does not run on main")
+    # A finding fails the run (a called job's failure fails its caller's run); the nightly audit dispatches it and
+    # queues a fix for a red suite. No alert job of its own.
+    if FULL_FILE not in nightly_suites(audit):
+        problems.append(f"nightly-audit.json: does not run {FULL_FILE} (a finding would reach no one)")
     return problems
 
 
-problems = checks_daily_problems(real.get(CHECKS_FILE, {}), real.get(DAILY_FILE, {}))
+problems = checks_daily_problems(real.get(CHECKS_FILE, {}), real.get(FULL_FILE, {}), AUDIT_TEXT)
 check("checks-daily: fork-checks.yml's check job skips on the owner's pull request events, runs every check on another "
-      "author's and over the range when Fork tests daily calls it, whose alert reports its finding; outside_pr fails "
+      "author's and over the range when Fork tests full calls it, which the nightly audit runs; outside_pr fails "
       "an outside pull request on every event", not problems, "; ".join(problems))
 
 
@@ -6581,7 +6589,7 @@ for label, mutate in {
         .__setitem__("if", "${{ " + PR_GUARD + " && github.event_name != 'pull_request_target' }}"),
     "the check job judging the default branch, not the range's head": lambda wf, d: _check_step(
         wf, "Refuse schema and migration changes")["env"].__setitem__("HEAD_SHA", "${{ github.sha }}"),
-    "no workflow_call (the daily cannot call it)": lambda wf, d: wf[True].pop("workflow_call"),
+    "no workflow_call (Fork tests full cannot call it)": lambda wf, d: wf[True].pop("workflow_call"),
     "a check skipped when called": lambda wf, d: _check_step(wf, "Fork lines in upstream files").__setitem__(
         "if", "${{ github.event_name == 'pull_request_target' }}"),
     "no seam step": lambda wf, d: check_steps(wf).remove(_check_step(wf, "Fork lines in upstream files")),
@@ -6593,17 +6601,15 @@ for label, mutate in {
     "outside_pr skipped on an edit": lambda wf, d: wf["jobs"]["outside_pr"].__setitem__(
         "if", "${{ github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository "
               "&& github.event.action != 'edited' }}"),
-    "Fork tests daily without its fork_checks job": lambda wf, d: d["jobs"].pop("fork_checks"),
-    "the daily alert not needing fork_checks": lambda wf, d: d["jobs"]["alert"].__setitem__(
-        "needs", ["seen", "tests"]),
-    "the daily alert's result without fork_checks": lambda wf, d: [
-        st["env"].__setitem__("RESULT", "${{ needs.tests.result }}")
-        for st in d["jobs"]["alert"]["steps"] if "RESULT" in (st.get("env") or {})],
+    "Fork tests full without its fork_checks job": lambda wf, d: d["jobs"].pop("fork_checks"),
+    "fork_checks skipped on main": lambda wf, d: d["jobs"]["fork_checks"].__setitem__(
+        "if", "${{ github.ref != 'refs/heads/main' }}"),
+    "the nightly audit not running Fork tests full": lambda wf, d: d.__setitem__("audit", '{"suites": []}'),
 }.items():
-    wf, daily_wf = copy.deepcopy(real.get(CHECKS_FILE, {})), copy.deepcopy(real.get(DAILY_FILE, {}))
+    wf, full_wf = copy.deepcopy(real.get(CHECKS_FILE, {})), copy.deepcopy(real.get(FULL_FILE, {}))
     try:
-        mutate(wf, daily_wf)
-        caught = bool(checks_daily_problems(wf, daily_wf))
+        mutate(wf, full_wf)
+        caught = bool(checks_daily_problems(wf, full_wf, full_wf.pop("audit", AUDIT_TEXT)))
     except Exception as e:
         caught, label = False, label + f" (crashed: {e!r})"
     check(f"checks-daily: {label} fails", caught)
@@ -6653,7 +6659,7 @@ def range_problems():
     (bin_dir / "gh").write_text('#!/bin/sh\nprintf \'%s\\n\' "$@" > "$GH_ARGS"\n[ "$GH_FAIL" = 1 ] && exit 1\n'
                                 'exec jq -r "$4" "$GH_RUNS"\n')
     (bin_dir / "gh").chmod(0o755)
-    runs_url = "repos/o/r/actions/workflows/fork-tests-daily.yml/runs?branch=main&status=success&per_page=1"
+    runs_url = "repos/o/r/actions/workflows/fork-tests-full.yml/runs?branch=main&status=success&per_page=1"
     problems = []
     for i, (label, head, runs, want, pr) in enumerate([(*case, None) for case in [
         ("the newest green run's commit, an ancestor (a cancelled run skipped)", f3,
@@ -6674,7 +6680,7 @@ def range_problems():
         out.touch()
         r = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", run], cwd=ws / ".", env={
             **base_env, "GITHUB_SERVER_URL": f"file://{tmp / 'srv'}", "GITHUB_REPOSITORY": "o/r",
-            "GITHUB_WORKFLOW_REF": "o/r/.github/workflows/fork-tests-daily.yml@refs/heads/main",
+            "GITHUB_WORKFLOW_REF": "o/r/.github/workflows/fork-tests-full.yml@refs/heads/main",
             "GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(ws), "HEAD_SHA": head, "BRANCH": "main", "GH_TOKEN": "x",
             "GH_ARGS": str(ws / "gh-args"), "GH_RUNS": str(ws / "runs.json"), "GH_FAIL": "1" if runs == "fail" else "",
             "EVENT_NAME": "pull_request_target" if pr else "workflow_call", "PR_BASE_SHA": pr[0] if pr else "",
@@ -6695,7 +6701,7 @@ def range_problems():
 
 
 problems = range_problems()
-check("checks-daily: the range starts at the last green daily run's commit, past red runs (or its rebased copy, or "
+check("checks-daily: the range starts at the last green night run's commit, past red runs (or its rebased copy, or "
       "its newest first parent's when it was dropped, with a warning; empty when a newer run checked this commit; "
       "the last 24 hours when there is none) and fails when it cannot tell; on a pull request it is that pull "
       "request's base..head", not problems, "; ".join(problems))

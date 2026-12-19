@@ -237,7 +237,7 @@ def write_tree(repo, entries):
 # Only the check runs of requiredWorkflow count, and only its runs on the source branch that one of requiredEvents
 # started. The fork names its light check of main: Fork secret scan (fork-secret-scan.yml), which every push to main
 # runs on exactly the pushed commit; its job is "Secret scan" (fork-ci-release.test.py derives the name from the
-# workflow). Owner 12-19: releases follow main on the light checks by day; the full suite (Fork tests daily) runs at
+# workflow). Owner 12-19: releases follow main on the light checks by day; the full suite (Fork tests full) runs at
 # night and its reds become fix pull requests, it no longer holds a release back. A push to main is trusted: only
 # a merge (or the owner) can push there (ruleset "main: CI before merge"). Not trusted: pull_request runs (they test a
 # merge commit), any run on another branch, and events the config does not name.
