@@ -1,5 +1,5 @@
 {
-  "why": "The fleet usage handler `fork.fleetUsage` (fork issue 1146) is one line that hands the request to the fork file fork/fleetUsage/fleetUsage.ts, which reads each service it needs only if it is there, so upstream's handler requirements and ws tests do not change. The MCP profile facts handler `fork.mcpProfileFacts` (fork issue 875) is one line that hands the request to the fork file fork/mcpProfileFacts.ts, which reads each store it needs only if it is there, so upstream's handler requirements and ws tests do not change. A save of accountThreadRules drops the rules of deleted threads (fork/accountThreadRulesPrune.ts): one import and one layer line in the /ws route's connection layers that wraps the settings service the handlers get, reading which threads exist with the SQL client the next upstream line gives, so the settings handler and server.ts do not change. The guard approvals handlers `fork.guardApprovals` and `fork.guardApprovalDecide` (fork issue 2156) are one line each that hand the request to the fork file fork/guardApprovals/guardApprovalsRpc.ts, which reads its own services only if they are there, so upstream's handler requirements and ws tests do not change.",
+  "why": "The fleet usage handler `fork.fleetUsage` (fork issue 1146) is one line that hands the request to the fork file fork/fleetUsage/fleetUsage.ts, which reads each service it needs only if it is there, so upstream's handler requirements and ws tests do not change. The MCP profile facts handler `fork.mcpProfileFacts` (fork issue 875) is one line that hands the request to the fork file fork/mcpProfileFacts.ts, which reads each store it needs only if it is there, so upstream's handler requirements and ws tests do not change. A save of accountThreadRules drops the rules of deleted threads (fork/accountThreadRulesPrune.ts): one import and one layer line in the /ws route's connection layers that wraps the settings service the handlers get, reading which threads exist with the SQL client the next upstream line gives, so the settings handler and server.ts do not change. The owner views `fork.ownerRead` and `fork.ownerAct` are one line each that hand the request to the fork file fork/ownerViews/ownerViewsRpc.ts, which reads its own services only if they are there, so upstream's handler requirements and ws tests do not change.",
   "added": [
     "import * as ForkFleetUsage from \"./fork/fleetUsage/fleetUsage.ts\"; // Fork (fleet usage)",
     "\"fork.fleetUsage\": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)",
@@ -9,11 +9,11 @@
     "Layer.provide(AccountThreadRulesPrune.layerPruningSettings), // Fork: settings saves"
   ],
   "announced": {
-    "since": "2026-12-18",
+    "since": "2026-12-19",
     "added": [
-      "import * as ForkGuardApprovals from \"./fork/guardApprovals/guardApprovalsRpc.ts\"; // Fork (guard approvals)",
-      "\"fork.guardApprovals\": (input) => ForkGuardApprovals.list(input), // Fork (guard approvals)",
-      "\"fork.guardApprovalDecide\": (input) => ForkGuardApprovals.decide(input), // Fork (guard approvals)"
+      "import * as ForkOwnerViews from \"./fork/ownerViews/ownerViewsRpc.ts\"; // Fork (owner views)",
+      "\"fork.ownerRead\": (input) => ForkOwnerViews.read(input), // Fork (owner views)",
+      "\"fork.ownerAct\": (input) => ForkOwnerViews.act(input), // Fork (owner views)"
     ]
   }
 }
