@@ -10,6 +10,7 @@ import * as PlatformError from "effect/PlatformError";
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { keepsLocalEntries as keepsForkShadowHome } from "../../fork/codexKeptShadowHomes.ts"; // Fork
 
 export interface CodexHomeLayout {
   readonly mode: "direct" | "authOverlay";
@@ -406,7 +407,7 @@ const ensureShadowAuthIsPrivate = Effect.fn("CodexHomeLayout.ensureShadowAuthIsP
 
 export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome")(function* (
   layout: CodexHomeLayout,
-  keepLocalEntries = false, // Fork: an added instance's own shadow home keeps its files
+  keepLocalEntries = keepsForkShadowHome(layout), // Fork: an added instance's own shadow home keeps its files
 ) {
   if (layout.mode !== "authOverlay") return;
   const effectiveHomePath = layout.effectiveHomePath;
