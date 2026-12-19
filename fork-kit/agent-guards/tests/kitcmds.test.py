@@ -739,17 +739,23 @@ class Precheck(Base):
                       'the seam check reads the remote main\'s config, as CI does')
 
     def test_the_lists_are_the_ones_ci_applies_to_this_branch_s_pull_request(self):
-        """#2203: the owner's pull request (or an owner's App bot's) skips fork-checks.yml, and Fork tests daily judges
-        it once merged by its tip's lists, so a new seam entry with its line passes; anyone else's, or a pull request
-        whose author cannot be told, or one in another repository (no daily run there either), is judged by the base's
-        lists. The rule is the workflow's if:, as REF has it."""
+        """#2203: the owner's pull request (or an owner's App bot's) skips fork-checks.yml's checks, and Fork tests daily
+        judges it once merged by its tip's lists, so a new seam entry with its line passes; anyone else's, or a pull
+        request whose author or pusher cannot be told, or one in another repository (no daily run there either), is
+        judged by the base's lists. The rule is the workflow's job if: and light-lane step, as REF has them."""
         up = os.path.join(self.tmp, 'up.git')
         git('init', '-q', '--bare', '-b', 'main', up, cwd=self.tmp)
         git('push', '-q', up, 'main', cwd=self.repo)
         follow = {'version': 1, 'upstream': 'up/stream', 'seriesBranch': 'main', 'channel': 'nightly'}
         with open(os.path.join(REPO_TOP, kitcmds.WORKFLOW_EXPR)) as f:
             expr = f.read()
-        self.on_main(lambda: self.commit({'.github/fork-follow.json': json.dumps(follow), kitcmds.WORKFLOW_EXPR: expr}))
+        light = {}
+        for f in (kitcmds.LIGHT_LANE_SCRIPT, '.github/fork-light-lane.json'):   # REF's light lane, as the fork's
+            with open(os.path.join(REPO_TOP, f)) as fh:
+                light[f] = fh.read()
+        bot_id = json.loads(light['.github/fork-light-lane.json'])['bot_ids'][0]
+        self.on_main(lambda: self.commit({'.github/fork-follow.json': json.dumps(follow), kitcmds.WORKFLOW_EXPR: expr,
+                                          **light}))
         for real, url in ((git('remote', 'get-url', 'origin', cwd=self.repo), 'https://github.com/o/r.git'),
                           (up, 'https://github.com/up/stream.git')):
             git('config', '-f', self.env['GIT_CONFIG_GLOBAL'], f'url.{real}.insteadOf', url, cwd=self.tmp)
@@ -757,16 +763,20 @@ class Precheck(Base):
         git('checkout', '-q', '-f', '-B', 'seam', 'origin/main', cwd=self.repo)
         self.commit({'README.md': 'r\nfork line\n', '.github/fork-seams.json': json.dumps(
             {'files': {'README.md': {'why': 'test', 'added': ['fork line']}}, 'forkFiles': ['src/', 'tools/']})})
+        ids = {'o': 1, 'o-fix-agents[bot]': bot_id, 'someone': 5}
         self.fake('gh', 'p = sys.argv[2]\n'
                         'if os.environ.get("FAKE_GH_FAIL"): sys.exit(1)\n'
+                        f'ids = {ids!r}\n'
                         'print(os.environ.get("FAKE_PULLS", "[]") if p.startswith("repos/o/r/pulls?") else json.dumps('
-                        '{"login": os.environ["FAKE_LOGIN"]} if p == "user" else '
+                        '{"login": os.environ["FAKE_LOGIN"], "id": ids[os.environ["FAKE_LOGIN"]]} if p == "user" else '
                         '{"id": int(os.environ.get("FAKE_ID", 1455037189)), "full_name": "o/r", '
-                        '"owner": {"login": "o"}}))')
-        repo = {'id': 1455037189, 'full_name': 'o/r', 'owner': {'login': 'o'}}
-        bot_pr = json.dumps([{'number': 7, 'user': {'login': 'o-fix-agents[bot]'}, 'author_association': 'NONE',
-                              'base': {'repo': repo}, 'head': {'repo': {'full_name': 'o/r'}}}])
-        for env, skips in (({'FAKE_LOGIN': 'o'}, True), ({'FAKE_PULLS': bot_pr}, True),
+                        '"owner": {"login": "o", "id": 1}}))')
+        repo = {'id': 1455037189, 'full_name': 'o/r', 'owner': {'login': 'o', 'id': 1}}
+        bot_pr = json.dumps([{'number': 7, 'user': {'login': 'o-fix-agents[bot]', 'id': bot_id},
+                              'author_association': 'NONE', 'base': {'repo': repo}, 'head': {'repo': {'full_name': 'o/r'}}}])
+        for env, skips in (({'FAKE_LOGIN': 'o'}, True),
+                           ({'FAKE_PULLS': bot_pr, 'FAKE_LOGIN': 'o-fix-agents[bot]'}, True),
+                           ({'FAKE_PULLS': bot_pr, 'FAKE_LOGIN': 'someone'}, False),   # someone else pushes to it
                            ({'FAKE_LOGIN': 'someone'}, False), ({'FAKE_GH_FAIL': '1'}, False),
                            ({'FAKE_LOGIN': 'o', 'FAKE_ID': '1'}, False)):   # another repository: no daily run
             with self.subTest(**env):
