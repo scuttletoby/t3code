@@ -1,0 +1,11 @@
+{
+  "why": "Fork playtest steps reuse the terminal's environment rule (shouldExcludeTerminalEnvKey is exported). An added Codex provider instance with no home of its own gets its own shadow home, so each instance keeps its own sign-in (auth.json); the logic lives in the fork-owned apps/server/src/fork/codexInstanceHome.ts. A terminal of an added Codex instance gets the same CODEX_HOME as its driver: the state folder is passed in and the decoded settings get the instance's shadow home.",
+  "added": [
+    "import { withCodexShadowHome } from \"../fork/codexInstanceHome.ts\";",
+    "/** Also used by fork playtest steps, which get the same environment rule. */",
+    "export function shouldExcludeTerminalEnvKey(key: string): boolean {",
+    "readonly stateDir?: string; // Fork: an added Codex instance's own shadow home",
+    "const config = withCodexShadowHome(input, instance, decodeCodexSettings(instance.config ?? {}));",
+    "stateDir: config.stateDir,"
+  ]
+}
