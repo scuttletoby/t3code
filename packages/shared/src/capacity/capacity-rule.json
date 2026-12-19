@@ -46,7 +46,7 @@
       "availableAtLeastMarginPercent": 150
     },
     "swapFillingMb": 64,
-    "elevatedConfirmSeconds": 10,
+    "elevatedConfirmSeconds": 25,
     "elevatedClearSeconds": 60,
     "severeClearSeconds": 120
   },

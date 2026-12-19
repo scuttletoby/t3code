@@ -208,7 +208,8 @@ def raw_level(prule, r, margin, previous_swap_free=None):
 
 def next_pressure(prule, raw, previous, now_ms):
     """capacityPressure.ts nextPressure: severe at once; from "ok" up to "elevated" only on the second elevated read
-    in a row, at least elevatedConfirmSeconds after the first (elevatedSeenMs keeps when that was), at once when a part
+    in a row, at least elevatedConfirmSeconds after the first (elevatedSeenMs keeps when that was; reads closer to it,
+    elevated or not, are the same sample), at once when a part
     could not be read, without a clock, or with a clock that went back; no previous state: the raw level."""
     level, calm, trend_known, unread = raw
     if level == 'severe':
@@ -216,15 +217,18 @@ def next_pressure(prule, raw, previous, now_ms):
     if previous is None:
         return {'level': level, 'calmSinceMs': None}
     if previous.get('level') == 'ok':
-        if level == 'ok':
-            return {'level': 'ok', 'calmSinceMs': None}
         seen = previous.get('elevatedSeenMs')
+        same_sample = (is_num(seen) and is_num(now_ms)                 # closer than elevatedConfirmSeconds to the
+                       and seen <= now_ms < seen + prule['elevatedConfirmSeconds'] * 1000)     # first: one sample
+        pending = {'level': 'ok', 'calmSinceMs': None, **({'elevatedSeenMs': seen} if same_sample else {})}
+        if level == 'ok':
+            return pending
         if unread or not is_num(now_ms):
             return {'level': 'elevated', 'calmSinceMs': None}
         if not is_num(seen):                    # the first elevated read: one sample is no trend yet
             return {'level': 'ok', 'calmSinceMs': None, 'elevatedSeenMs': now_ms}
-        if seen <= now_ms < seen + prule['elevatedConfirmSeconds'] * 1000:     # the same sample again
-            return {'level': 'ok', 'calmSinceMs': None, 'elevatedSeenMs': seen}
+        if same_sample:
+            return pending
         return {'level': 'elevated', 'calmSinceMs': None}       # a second sample, or a clock that went back
 
     def step_down(to, seconds):
