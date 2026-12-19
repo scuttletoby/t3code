@@ -1,0 +1,6 @@
+{
+  "why": "Guard approvals (fork issue 1824, #2146): the Codex profile sets T3CODE_GUARD_APPROVALS_DIR in the agent's shell env, and that folder differs per machine, so a replayed thread request drops it as upstream drops T3CODE_THREAD_ID. One line after upstream's filter, so no upstream line changes. Drop it if guard approvals stop passing the folder through the shell env.",
+  "added": [
+    "delete owned[\"shell_environment_policy.set.T3CODE_GUARD_APPROVALS_DIR\"]; // Fork (guard approvals folder varies per machine)"
+  ]
+}
