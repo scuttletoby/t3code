@@ -107,6 +107,16 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             one shown lets it through. About tidiness too, so what it cannot tell passes: a title or body it cannot
             read (a variable, a command's output but `$(cat ..)`), another machine's command (ssh), a tool call that
             names a project but no repo, and a list gh cannot give within 4 s.
+  unitFreeze (12-19: an agent froze the CI and heavy slices to speed its own copy; the thaw crashed heavy) a unit of
+            ruleGuard.sharedUnits (globs over unit names; default ci.slice, heavy.slice, *runner*, *merge-queue*: the
+            CI runners, heavy and merge queues every agent's work runs in) frozen or stopped in place: `systemctl
+            [--user] freeze UNIT` and `systemctl kill -s STOP|TSTP|TTIN|TTOU UNIT` (also SIG.., numbers, `-sSTOP`,
+            `--signal=`, a signal in a variable), through systemd-run and the other wrappers; a D-Bus call to systemd
+            (busctl, gdbus, dbus-send) of FreezeUnit, or KillUnit/QueueSignalUnit with a stop signal, or Freeze/Kill
+            on the unit's object path; a write (`>`, tee) to a cgroup.freeze file under its cgroup. A name without
+            a suffix is a .service (as systemctl reads it), a slice counts for the slices it sits in (`ci-x.slice` is
+            in `ci.slice`), and a variable or a glob as the unit is refused (it may name one). Also in text that runs
+            on another machine. `systemctl thaw`, `status` and a plain `kill` pass.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before
@@ -136,18 +146,19 @@ prMerge, curl to the merge API, the fork's MCP merge tool and a gh alias when gh
 a `$(..)` in the path (a command's output) and `find -delete`; for secretRead, a file named in a variable (`cat
 "$F"`), a folder searched whole (`grep -r KEY .`), a copy read later (`cp .env x; cat x`), a loop reading it (`while
 read ..; done < .env`), a symlink to one, `git show`/`git diff` of one, `sed 'r FILE'`, awk's getline, openssl `-in`
-and an interpreter that opens it.
+and an interpreter that opens it; for unitFreeze, `kill -STOP PID` / `pkill -STOP` of a runner's processes (no unit
+is named), a unit that sits in a shared slice by its own name (list it), `systemctl stop`, and `set-property`.
 
 ruleGuard.off names rules to turn off. A broken ruleGuard part keeps the built-in defaults and says so on every call.
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code shows
 as a hook error and then runs the command. Exit 2 (refuse) is only ever the answer to a pattern it found. It writes
 nothing but issueDuplicates' cache. Tests: fork-kit/agent-guards/tests/rule-guard.test.py (and fast.test.py: the fast path).
 """
-import fnmatch, json, os, re, shlex, shutil, subprocess, sys
+import fnmatch, json, os, re, shlex, shutil, signal, subprocess, sys
 
 NAME = 'rule-guard'
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
-         'issueLabels', 'issueDuplicates')
+         'issueLabels', 'issueDuplicates', 'unitFreeze')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -165,6 +176,7 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'}],
     'issueLabels': {}, 'issueDuplicates': [], 'directMergeRepos': [],
+    'sharedUnits': ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*'],
     'testJobs': False, 'testKind': 'test', 'testMb': 768,
     'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
         {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']},
@@ -2520,6 +2532,146 @@ def secret_read_reason(cmd, ws, p):
     return None
 
 
+# unitFreeze (12-19): what stops a unit's processes in place. A name with no unit suffix is a .service to systemctl
+UNIT_SUFFIXES = ('.service', '.socket', '.target', '.device', '.mount', '.automount', '.swap', '.timer', '.path',
+                 '.slice', '.scope')
+STOPS = ('STOP', 'TSTP', 'TTIN', 'TTOU')   # the signals that stop a process until a CONT
+STOP_NUMBERS = {str(int(getattr(signal, 'SIG' + s))) for s in STOPS}
+SYSTEMCTL_SHORT = 'tpsnoHMP'   # systemctl's one-letter flags that take a value
+SYSTEMCTL_LONG = {'--type', '--property', '--state', '--signal', '--kill-whom', '--kill-value', '--job-mode', '--root',
+                  '--image', '--image-policy', '--lines', '--output', '--host', '--machine', '--what', '--message',
+                  '--timestamp', '--when', '--drop-in', '--preset-mode', '--boot-loader-entry', '--boot-loader-menu',
+                  '--reboot-argument', '--check-inhibitors', '--root-shift'}
+DBUS_CLIENTS = {'busctl', 'gdbus', 'dbus-send'}
+# systemd's D-Bus methods that freeze or signal a unit: on the manager (the unit's name is an argument) or on the
+# unit's own object (/org/freedesktop/systemd1/unit/<escaped name>); value: whether it takes a signal
+DBUS_METHODS = {'FreezeUnit': False, 'KillUnit': True, 'QueueSignalUnit': True, 'Freeze': False, 'Kill': True,
+                'QueueSignal': True}
+UNIT_PATH = '/org/freedesktop/systemd1/unit/'
+WRITES = ('>', '>>', '>|', '<>', '&>', '&>>')
+UNIT_REASON = (f'Refused by {NAME}: {{}} would stall CI or shared work in place: {{}}. ruleGuard.sharedUnits lists '
+               'the CI runner, heavy and merge-queue units and slices that every agent\'s CI and jobs run in; a frozen '
+               'or SIGSTOPped one stalls everyone\'s checks, and the thaw after one such freeze (12-19) crashed heavy. '
+               'Freezing them so your own step runs faster is a manual workaround, and the rule is root causes only: '
+               'if the machine is too busy for your step, find out what holds it (`heavy queue`, `heavy facts`), make '
+               'your step lighter, run it as a heavy job (`heavy --kind <kind> -- <command>`) or later, and file an '
+               'issue for the cause you find. Stopping a shared unit is the owner\'s call. `systemctl status` and '
+               '`systemctl thaw` pass.')
+
+
+def shared_unit(word, named=True):
+    """How the unit (or a slice holding it: `a-b.slice` sits in `a.slice`) of one argument is one of
+    ruleGuard.sharedUnits, as text for the reason, else None. named: a systemctl argument (no suffix: .service). A
+    variable or a glob may name one: refused, since it cannot be told."""
+    shown = word.replace(HID, '$..')
+    if HID in word or any(c in word for c in '*?['):
+        return f'`{shown}` may name one of ruleGuard.sharedUnits (a variable or a glob: it cannot be told which)'
+    name = word if word.endswith(UNIT_SUFFIXES) or not named else word + '.service'
+    names = [name]
+    if name.endswith('.slice'):
+        parts = name[:-len('.slice')].split('-')
+        names += ['-'.join(parts[:i]) + '.slice' for i in range(len(parts) - 1, 0, -1)]
+    for n in names:
+        for pat in SETTINGS['sharedUnits']:
+            if fnmatch.fnmatchcase(n, pat):
+                inside = '' if n == name else f', which sits in `{n}`'
+                return f'`{name}`{inside} matches `{pat}` of ruleGuard.sharedUnits'
+    return None
+
+
+def systemctl_parts(args):
+    """(the words that are no flag, the values given to --signal/-s) of systemctl's arguments."""
+    pos, sigs, i = [], [], 0
+    while i < len(args):
+        w = args[i]
+        i += 1
+        if w == '--':
+            pos += args[i:]
+            break
+        if w.startswith('--'):
+            flag, eq, value = w.partition('=')
+            is_signal = len(flag) > 4 and '--signal'.startswith(flag)   # getopt takes a unique prefix: --sig
+            if (flag in SYSTEMCTL_LONG or is_signal) and not eq:
+                value, i = (args[i] if i < len(args) else ''), i + 1
+            if is_signal:
+                sigs.append(value)
+        elif len(w) > 1 and w[0] == '-':
+            for j, ch in enumerate(w[1:], 1):
+                if ch in SYSTEMCTL_SHORT:
+                    value = w[j + 1:]
+                    if not value:
+                        value, i = (args[i] if i < len(args) else ''), i + 1
+                    if ch == 's':
+                        sigs.append(value)
+                    break
+        else:
+            pos.append(w)
+    return pos, sigs
+
+
+def stop_signal(value):
+    """Whether a signal given to systemctl or a D-Bus call may stop the processes (one it cannot read may)."""
+    v = value.strip('\'"')
+    return HID in v or v.upper().removeprefix('SIG') in STOPS or v in STOP_NUMBERS
+
+
+def systemctl_reason(args):
+    pos, sigs = systemctl_parts(args)
+    if not pos:
+        return None
+    verb, units = pos[0], pos[1:]
+    if verb == 'freeze':
+        what = '`systemctl freeze`'
+    elif verb == 'kill' and any(stop_signal(s) for s in sigs):
+        what = f'`systemctl kill -s {next(s for s in sigs if stop_signal(s)).replace(HID, "$..")}`'
+    else:
+        return None
+    hit = next((h for h in map(shared_unit, units) if h), None)
+    return UNIT_REASON.format(what, hit) if hit else None
+
+
+def dbus_reason(name, args):
+    """A D-Bus call to systemd (busctl, gdbus, dbus-send) that freezes or stops a unit of ruleGuard.sharedUnits."""
+    ws = []
+    for a in args:   # --object-path=X, string:X, int32:19, gdbus's 'X' (GVariant text)
+        a = a.partition('=')[2] if a.startswith('--') and '=' in a else a
+        ws.append(re.sub(r'^(?:string|int32|uint32|objpath):', '', a).strip('\'"'))
+    if not any('org.freedesktop.systemd1' in w for w in ws):
+        return None
+    method = next((m for w in ws for m in DBUS_METHODS if w == m or w.endswith('.' + m)), None)
+    if not method or (DBUS_METHODS[method] and not any(stop_signal(w) for w in ws if w.isdigit() or HID in w)):
+        return None
+    units = [w for w in ws if w.endswith(UNIT_SUFFIXES) or (HID in w and not w.startswith('-'))]
+    units += [re.sub(r'_([0-9a-f]{2})', lambda m: chr(int(m.group(1), 16)), w[len(UNIT_PATH):])
+              for w in ws if w.startswith(UNIT_PATH)]
+    hit = next((h for h in (shared_unit(u, named=False) for u in units) if h), None)
+    return UNIT_REASON.format(f'`{name}` calling systemd\'s {method}', hit) if hit else None
+
+
+def cgroup_freeze_reason(cmd, ws, k):
+    """A write to the cgroup.freeze file of a shared unit's cgroup (`echo 1 > ../ci.slice/cgroup.freeze`, tee)."""
+    paths = [t for op, t in cmd.redirs if op in WRITES]
+    if base(ws[k]) == 'tee':
+        paths += [w for w in ws[k + 1:] if not w.startswith('-')]
+    for p in paths:
+        if base(p) != 'cgroup.freeze':
+            continue
+        parts = [d for d in p.split('/')[:-1] if d.endswith(UNIT_SUFFIXES) or HID in d]
+        hit = next((h for h in (shared_unit(d, named=False) for d in parts) if h), None)
+        if hit:
+            return UNIT_REASON.format('a write to a cgroup.freeze file', hit)
+    return None
+
+
+def unit_freeze_reason(cmd, ws, k):
+    name = base(ws[k])
+    if name == 'systemctl':
+        return systemctl_reason(ws[k + 1:])
+    if name in DBUS_CLIENTS:
+        return dbus_reason(name, ws[k + 1:])
+    return cgroup_freeze_reason(cmd, ws, k)
+
+
 def decide_create(tool, tool_input, cwd=None):
     """The refusal reason for a call of T3's `create_issue` tool (#1769), or None. It files into `scope`, else into the
     thread's project: the repo gh would pick too. A `projectId` alone names a project only T3 knows."""
@@ -2561,6 +2713,10 @@ def reasons(cmd, ctx, depth=0):
                      if op == '<' and secret_file(t)), None)
     raws = cmd.raws if len(cmd.raws) == len(ws) else list(ws)   # env -S split the words: no source text for them
     name = base(ws[k])
+    if 'unitFreeze' not in OFF:   # also on another machine: its CI runners are shared too
+        why = ctx.run(unit_freeze_reason, cmd, ws, k)
+        if why:
+            return why
     if name == 'git':
         return git_reasons(cmd, ws, raws, k, ctx, depth)
     if name == 'gh':
