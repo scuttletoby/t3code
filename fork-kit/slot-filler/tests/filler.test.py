@@ -163,6 +163,7 @@ class FakeWorld:
         self.unreadable = set() # repos gh's token cannot read
         self.graphql_stale = {} # PR number -> what a cached (old) GraphQL answer says about it
         self.fresh_calls = []   # gh calls made past the gh cache (GH_CACHE=off)
+        self.fresh_down = set() # PR numbers whose read past the gh cache fails
         self.issues = {}        # n -> {'title', 'labels'}: the open issues
         self.gh_calls = []
         self.gh_down = False
@@ -221,6 +222,8 @@ class FakeWorld:
 
     def gh_fresh(self, args):
         self.fresh_calls.append(args)
+        if len(args) > 2 and args[2].isdigit() and int(args[2]) in self.fresh_down:
+            raise RuntimeError('gh: HTTP 502')
         return self.gh(args)
 
     def gh_partial(self, args):
@@ -1685,16 +1688,23 @@ class PickTime(Base):
 
     def test_an_unreadable_pr_waits_and_one_bad_pr_spoils_no_batch(self):
         self.w.prs[8] = dict(green(), state='MERGED')
+        self.w.prs[9] = green()
+        self.w.graphql_stale[9] = dict(green(), state='MERGED')    # an old cached answer ...
+        self.w.fresh_down = {9}                                    # ... that cannot be confirmed now
         self.item('care-6', pr=6, head=HEAD)      # GitHub has no #6 (null node, gh exits 1): read alone, unreadable
         self.item('care-8', pr=8, head=HEAD)
+        self.item('care-9', pr=9, head=HEAD, priority=1)
+        self.item('rebase-9', pr=9, head=HEAD, priority=1)
+        self.item('l9', kind='lens', readyWhen={'type': 'pr-green', 'pr': 9})   # read after them: never retired
         self.run_filler()
         self.assertEqual(self.started_ids(), [])
-        self.assertTrue(os.path.exists(os.path.join(self.q, 'care-6.json')))
-        self.assertIsNone(self.cancelled('care-6'))
-        self.assertTrue(any('waiting care-6: PR #6 unreadable' in l for l in self.log_lines()))
+        for iid in ('care-6', 'care-9', 'rebase-9', 'l9'):
+            self.assertTrue(os.path.exists(os.path.join(self.q, iid + '.json')), iid)
+            self.assertIsNone(self.cancelled(iid), iid)
+            self.assertTrue(any(f'waiting {iid}: PR #{iid[-1]} unreadable' in l for l in self.log_lines()), iid)
         self.assertTrue(any('not starting care-8: PR #8 is merged' in l for l in self.log_lines()))
         self.assertEqual(sum(a[:2] == ['api', 'graphql'] for a in self.w.gh_calls), 1)
-        self.assertEqual([a[2] for a in self.w.fresh_calls], ['8'])
+        self.assertEqual(sorted(a[2] for a in self.w.fresh_calls), ['8', '9'])    # a failed confirm: once a run
         # the partial answer was used for #8 (read again only past the cache, to confirm the drop), #6 read alone
         self.assertEqual(sorted(a[2] for a in self.w.gh_calls if 'state,headRefOid,isDraft,labels' in a), ['6', '8'])
 
@@ -1705,9 +1715,11 @@ class PickTime(Base):
                             'title': 'Fix review findings on #7'}]
         self.item('care-7', pr=7, head=HEAD)
         self.item('care-8', pr=8, head=HEAD, priority=1)
-        self.item('rebase-8', pr=8, head=HEAD)    # started in the same run as care-8: not two writers on #8
+        self.item('rebase-8', pr=8, head=HEAD)    # care-8 may have started in this run: not two writers on #8
+        self.w.api.refuse_next = [('orchestration_error', 'local did not answer.')]   # no clear answer for care-8
         self.run_filler()
-        self.assertEqual(self.started_ids(), ['care-8'])
+        self.assertTrue(any('no clear answer for care-8' in l for l in self.log_lines()))
+        self.assertEqual(self.started_ids(), [])
         self.assertTrue(os.path.exists(os.path.join(self.q, 'care-7.json')))
         self.assertTrue(any('waiting care-7: PR #7 is in hand (live child "Fix review findings on #7")' in l
                             for l in self.log_lines()))
@@ -1716,6 +1728,7 @@ class PickTime(Base):
         self.w.api.live = []
         self.run_filler()
         self.assertIn('care-7', self.started_ids())
+        self.assertNotIn('rebase-8', self.started_ids())
 
 
 class ReadyWhen(Base):
@@ -6756,6 +6769,27 @@ MUTATIONS = {
     'autostep: hand work holds by every number it names': (
         "            for x in item_id_variants(iid or it.get('id'), it):\n                got.update(int(m) for m in ID_NUM_RE.findall(x))",
         "            pass", 'Autostep.test_hand_work_holds_by_every_pull_request_number_it_names'),
+    'pick time: a merged or closed PR drops its item': (
+        "return f'{pr} is {p[\"state\"].lower()}', True", "return None, False",
+        'PickTime.test_a_merged_pr_is_dropped_and_one_call_reads_the_whole_batch'),
+    'pick time: a moved head drops its item': (
+        "return f'{pr} head moved from {head[:7]} to {p[\"head\"][:7]}', True", "return None, False",
+        'PickTime.test_a_moved_head_is_dropped_never_on_an_old_cached_answer'),
+    'pick time: a drop is confirmed past the gh cache': (
+        "p = self.pr(n, repo, fresh=True)", "pass",
+        'PickTime.test_a_moved_head_is_dropped_never_on_an_old_cached_answer'),
+    'pick time: a failed confirm leaves the PR unreadable for the run': (
+        "self.unconfirmed_prs[key] = str(e)[:120]", "pass",
+        'PickTime.test_an_unreadable_pr_waits_and_one_bad_pr_spoils_no_batch'),
+    'pick time: a PR in hand holds its writer': (
+        "return f'{pr} is in hand ({\"; \".join(who[:3])})', False", "return None, False",
+        'PickTime.test_a_pr_in_hand_waits_and_starts_once_free'),
+    'pick time: a start in this run owns its PR': (
+        "self.started_prs.setdefault((str(self.item_repo(it)).lower(), it['pr']), it['id'])", "pass",
+        'PickTime.test_a_pr_in_hand_waits_and_starts_once_free'),
+    'pick time: one GraphQL call reads the whole batch': (
+        "self.prefetch_prs(list(batch) or [it])", "self.prefetch_prs([it])",
+        'PickTime.test_a_merged_pr_is_dropped_and_one_call_reads_the_whole_batch'),
     'settled children free their slot': (
         "if not c.get('live', c.get('status') not in SETTLED):", "if False:",
         'SlotCounting.test_live_children_count_per_machine_and_settled_ones_do_not'),
