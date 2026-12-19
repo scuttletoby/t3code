@@ -141,7 +141,10 @@ without printing it).
   dropped at pick time"): its run could only be wasted, and whoever made it makes a new one for a new head. A writer
   whose PR another agent works on (a live started item naming it, a live child whose title names it: the rule that
   holds back a fix-red writer, or an item started for it earlier in the same run) waits instead, and so does one
-  whose PR cannot be read; such waits retire like any other (see [Retired](#retired)). An item with `head` but no
+  whose PR cannot be read; such waits retire like any other (see [Retired](#retired)). When that confirming read
+  fails, the PR counts as unreadable for the rest of the run (every item and check on it waits, none acts on the old
+  answer, and it is not asked again until the next run); an item started with no clear answer still holds its PR for
+  that run. An item with `head` but no
   `pr`, or a short sha, is refused when it is read.
 - `repo` (optional, `"owner/name"`): the repository the item's PRs live in (its `pr`, `prs`, `readyWhen` and
   `waitsFor` PRs).
