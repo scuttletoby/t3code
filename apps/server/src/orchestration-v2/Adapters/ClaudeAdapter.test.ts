@@ -4415,12 +4415,14 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
       yield* h.finishTurn();
       assert.deepEqual(
         h.harness.eventsOf("thread_model_selection.updated").map((e) => e.modelChange),
-        [{ from: "claude-opus-5-5", to: "claude-opus-4-8" }],
+        [], // Fork: claudeModelDowngrade refuses the fallback, the thread keeps its model
       );
 
       yield* h.startTurn("Continue.", { modelSelection: { ...opus, model: "claude-opus-4-8" } });
       assert.equal(h.claude.processCount(), 1);
       assert.deepEqual(h.claude.selectionWrites(), [
+        { model: "claude-opus-5-5" }, // Fork: claudeModelDowngrade sets the asked model again
+        { effortLevel: "medium", fastMode: false, ultracode: null }, // Fork: and its effort
         { model: "claude-opus-4-8" },
         { effortLevel: "high", fastMode: false, ultracode: null },
       ]);

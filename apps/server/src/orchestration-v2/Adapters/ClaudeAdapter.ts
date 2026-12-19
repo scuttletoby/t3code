@@ -13187,6 +13187,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             if (
               message.subtype === "model_refusal_fallback" &&
               message.scope !== "local" &&
+              Downgrade.followsRefusalFallback && // Fork: no model downgrade
               input.replayed !== true
             ) {
               const slug = (id: string) =>
