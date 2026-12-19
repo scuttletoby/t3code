@@ -1681,6 +1681,61 @@
       }
     },
     {
+      "name": "cold swap nearly full with plenty available stays ok",
+      "why": "A real reading: 768 of 8191 MB swap free (under 15%) on a 31932 MB machine with 19121 MB available and calm PSI. Swap free is 768 MB at the last read too: nothing is being pushed out, so swap fullness alone is no signal. Available is far above the margin, so the level stays ok and the writer fits.",
+      "facts": "measured-host-now",
+      "patch": {
+        "totalMb": 31932,
+        "availableMb": 19121,
+        "swap": {
+          "totalMb": 8191,
+          "freeMb": 768
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "swapFreeMb": 768
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-writer"
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "level": "ok"
+      }
+    },
+    {
+      "name": "cold swap nearly full and filling is one elevated sample, never severe",
+      "why": "The same reading, but swap free fell from 900 to 768 MB since the last read: by 132 MB, more than swapFillingMb (64), while under 15% free, so this read is elevated. The read before was not elevated (no elevatedSeenMs), so one sample stays ok and keeps when it saw it. Swap never makes a read severe; the writer fits.",
+      "facts": "measured-host-now",
+      "patch": {
+        "totalMb": 31932,
+        "availableMb": 19121,
+        "swap": {
+          "totalMb": 8191,
+          "freeMb": 768
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "swapFreeMb": 900
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-writer"
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "level": "ok",
+        "elevatedSeenMs": 1000000
+      }
+    },
+    {
       "name": "swap trend not known yet keeps the wait but never ends it",
       "why": "Previous state without a swap read (a restart): the swap trend is unknown. The read is otherwise calm, so the 60 s wait (since 1000000) goes on, but it ends only on a read that can see whether swap is filling: still elevated at 60 s.",
       "facts": "measured-host-now",
