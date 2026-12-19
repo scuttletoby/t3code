@@ -1,0 +1,21 @@
+{
+  "why": "PR watches skip the full detail reread (#2305): the GitHub watch fingerprint sets coversDetail while its own check counts show a pending check, so a sweep rereads the detail only when the counts move or no check is counted yet. Upstream's GitLab fingerprint already sets coversDetail; upstream's GitHub one does not. Drop this seam when upstream's GitHub fingerprint sets coversDetail.",
+  "added": [
+    "readonly coversDetail: boolean;",
+    "const PENDING_STATES = new Set([",
+    "\"QUEUED\",",
+    "\"IN_PROGRESS\",",
+    "\"PENDING\",",
+    "\"WAITING\",",
+    "\"REQUESTED\",",
+    "\"EXPECTED\",",
+    "]);",
+    "const countsPending = (counts: StateCounts) =>",
+    "(counts ?? []).some(({ state, count }) => count > 0 && PENDING_STATES.has(state));",
+    "// While a counted check is pending, every check finishing moves the counts. With none counted,",
+    "// the watch may be waiting on runs that have no checks yet, which only the detail read sees.",
+    "coversDetail:",
+    "countsPending(contexts?.checkRunCountsByState ?? null) ||",
+    "countsPending(contexts?.statusContextCountsByState ?? null),"
+  ]
+}
