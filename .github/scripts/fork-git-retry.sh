@@ -10,7 +10,8 @@
 # Bounds: 4 tries, waiting 5, 10 and 20 s between them (GIT_RETRY_WAITS, seconds separated by spaces: one try more than
 # waits), each try at most GIT_RETRY_TRY seconds (90) and all of them, waits included, at most GIT_RETRY_TOTAL seconds
 # (150): no try starts once the total is spent. A caller with a bigger fetch sets bigger bounds for its call
-# (`GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=360 git_retry fetch ...`). GIT_RETRY_STDIN: a file each try reads as its stdin
+# (`GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=360 git_retry fetch ...`). A checkout after a blob:none fetch fetches the files'
+# contents itself (a hung TLS connect there once held a step 5 minutes), so it goes through git_retry too. GIT_RETRY_STDIN: a file each try reads as its stdin
 # (for `fetch --stdin`; a stdin redirected to the call itself would be used up by the first try).
 #
 # One source: this file. A step that runs before the checkout (the checkout itself) or must not run the checkout's code
@@ -20,7 +21,7 @@
 git_retry() {
   local net real waits err code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
   net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
-  net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
+  net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|SSL connection timeout|gnutls_handshake'
   net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
   net+='|was not closed cleanly|transfer closed with|Empty reply from server'
   real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'

@@ -188,6 +188,8 @@ NET = [
     "fatal: unable to access 'https://github.com/o/r/': OpenSSL SSL_read: SSL_ERROR_SYSCALL, errno 0",
     "error: RPC failed; curl 92 HTTP/2 stream 5 was not closed cleanly: CANCEL (err 8)\nfatal: early EOF",
     "fatal: unable to access 'https://github.com/o/r/': Empty reply from server",
+    "fatal: unable to access 'https://github.com/o/r/': SSL connection timeout\n"
+    "fatal: could not fetch 1111111111111111111111111111111111111111 from promisor remote",
 ]
 REAL = [
     "fatal: couldn't find remote ref refs/heads/gone",
@@ -258,16 +260,20 @@ class Helper(unittest.TestCase):
 
     def test_default_bounds_fit_every_checkout(self):
         """The defaults: waits 5, 10, 20 s, 90 s a try, 150 s in all. With the 5 s kill grace, the checkout's worst case
-        stays inside a bounded checkout step and leaves at least 2 minutes of every job's timeout to its other steps."""
+        (the fetch, then the checkout's own fetch of the files' contents: 180 s a try, 270 s in all) stays inside a
+        bounded checkout step and leaves at least 2 minutes of every job's timeout to its other steps."""
         self.assertIn('${GIT_RETRY_WAITS:-5 10 20}', FUNCTION)
         self.assertIn('${GIT_RETRY_TRY:-90}', FUNCTION)
         self.assertIn('${GIT_RETRY_TOTAL:-150}', FUNCTION)
-        worst = 150 + 5
+        checkout = "GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout"
         for path in sorted(WORKFLOWS.glob("fork-*.y*ml")):
             for job_id, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 for step in job.get("steps") or []:
-                    if "git_retry fetch" not in str(step.get("run", "")) or "GIT_RETRY_TOTAL=" in str(step["run"]):
+                    run = str(step.get("run", ""))
+                    fetch = [line for line in run.splitlines() if "git_retry fetch" in line]
+                    if not fetch or any("GIT_RETRY_TOTAL=" in line for line in fetch):
                         continue
+                    worst = 150 + 5 + (270 + 5 if checkout in run else 0)
                     with self.subTest(f"{path.name}/{job_id}"):
                         if "timeout-minutes" in step:
                             self.assertLess(worst, step["timeout-minutes"] * 60)
@@ -312,6 +318,11 @@ for a in "$@"; do
     (( n > REFUSE )) || to="http://127.0.0.1:{port}/"
     break
   fi
+  if [[ "$a" == checkout ]]; then     # its fetch of the files' contents (blob:none) runs inside it
+    n=$(( $(cat "$FETCH_COUNT.checkout" 2>/dev/null || echo 0) + 1 )); echo "$n" > "$FETCH_COUNT.checkout"
+    (( n > ${{REFUSE_CHECKOUT:-0}} )) || to="http://127.0.0.1:{port}/"
+    break
+  fi
 done
 exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
 """)
@@ -350,7 +361,8 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
         for history, ref in (("tip", self.sha), ("full", "main")):
             with self.subTest(history):
                 p, fetches, took, dest = self.run_step(self.checkout["run"], {"REF": ref, "HISTORY": history,
-                                                                              "SPARSE": "/.github/scripts/"}, 1)
+                                                                              "SPARSE": "/.github/scripts/",
+                                                                              "REFUSE_CHECKOUT": "1"}, 1)
                 self.assertEqual(p.returncode, 0, p.stderr)
                 self.assertEqual(fetches, 2)
                 self.assertEqual(self.head(dest), self.sha)
@@ -358,7 +370,9 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
                 self.assertRegex(p.stderr, r"Failed to connect to 127\.0\.0\.1 port \d+")
                 self.assertIn("::warning::git fetch: a connection error on try 1 (exit 128); trying again in 5 s",
                               p.stderr)
-                self.assertGreaterEqual(took, 5)
+                self.assertIn("from promisor remote", p.stderr)     # the checkout's own fetch, refused once
+                self.assertIn("::warning::git checkout: a connection error on try 1", p.stderr)
+                self.assertGreaterEqual(took, 10)
 
     def test_checkout_bad_ref_fails_at_once(self):
         for label, ref in (("an unknown commit", "1" * 40), ("an unknown branch", "gone")):
@@ -371,15 +385,21 @@ exec {REAL_GIT} -c "url.$to.insteadOf=https://github.example/" "$@"
                 self.assertNotIn("::warning::", p.stderr)
 
     def test_old_checkout_fails_on_the_first_refusal(self):
-        """The step as it was (one plain git fetch) fails where the step now passes: the fixture reproduces the flake."""
+        """The step as it was (plain git fetch and checkout) fails where the step now passes: the fixture reproduces both
+        flakes."""
         run = self.checkout["run"]
         old = run[:run.index("# git_retry: a copy")] + run[run.index("\n}\n", run.index("git_retry() {")) + 3:]
-        old = old.replace("git_retry fetch", "git fetch")
+        old = old.replace("git_retry fetch", "git fetch").replace(
+            "GIT_RETRY_TRY=180 GIT_RETRY_TOTAL=270 git_retry checkout", "git checkout")
         self.assertNotIn("git_retry", old)
         p, fetches, _, _ = self.run_step(old, {"REF": self.sha, "HISTORY": "tip", "SPARSE": ""}, 1)
         self.assertEqual(p.returncode, 128, p.stderr)
         self.assertEqual(fetches, 1)
         self.assertRegex(p.stderr, r"Failed to connect to 127\.0\.0\.1 port \d+")
+        # and a plain checkout fails on the first refusal of its own fetch of the files' contents (a pull request run once failed so)
+        p, _, _, _ = self.run_step(old, {"REF": self.sha, "HISTORY": "tip", "SPARSE": "", "REFUSE_CHECKOUT": "1"}, 0)
+        self.assertNotEqual(p.returncode, 0, p.stderr)
+        self.assertIn("from promisor remote", p.stderr)
 
 
 if __name__ == "__main__":
