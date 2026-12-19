@@ -850,7 +850,7 @@ class UserInstall(unittest.TestCase):
         for k, v in dict(HOME=home, DEST=os.path.join(home, 'kit'), UNITS=os.path.join(home, 'units'),
                          REPORT_CONFIG=os.path.join(home, 'report.json'), KEY=os.path.join(home, '.ssh', 'key'),
                          PLIST=os.path.join(home, 'job.plist'), PC_AGENTS=(os.path.join(self.tmp, 'pc-agents'),),
-                         STEP=0).items():
+                         STEP=0, NOTE=0).items():
             setattr(m, k, v)
         self.m, self.calls, self.answers = m, [], {}
 
@@ -875,38 +875,86 @@ class UserInstall(unittest.TestCase):
 
     def report(self):
         import contextlib, io
-        with contextlib.redirect_stdout(io.StringIO()):
+        self.out = io.StringIO()
+        with contextlib.redirect_stdout(self.out):
             return self.m.report_install('box', 'ssh keeper@100.70.0.5', ['~/projects/*'])
 
     def test_linux_done_only_when_the_timer_unit_s_own_run_succeeded(self):
-        self.answers[('systemctl', '--user', 'start')] = [(1, '')]
-        self.answers[('systemctl', '--user', 'show')] = [(0, '255\n')]
+        unit = 'ActiveState={}\nResult={}\nExecMainStatus={}\nExecMainPID={}\nInvocationID={}\n'.format
+        self.answers[('systemctl', '--user', 'show')] = [
+            (0, unit('inactive', 'success', 0, 0, '')),           # before: never ran
+            (0, unit('inactive', 'success', 0, 0, '')),           # queued, not started yet
+            (0, unit('activating', 'success', 0, 77, 'a')),       # running: told, with its pid
+            (0, unit('failed', 'exit-code', 255, 0, 'a'))]
         with self.assertRaises(SystemExit) as e:
             self.report()
         self.assertIn('first scheduled run FAILED: exit 255', str(e.exception))
-        self.assertIn(['systemctl', '--user', 'start', 'caretaker-report.service'], self.calls)
+        self.assertIn('still running', self.out.getvalue())
+        self.assertIn('(pid 77)', self.out.getvalue())
+        self.assertIn(['systemctl', '--user', 'start', '--no-block', 'caretaker-report.service'], self.calls)
         self.assertTrue(os.path.exists(os.path.join(self.m.UNITS, 'caretaker-report.timer')))
-        # run again once the key is pinned: the run succeeds, the key is made once
-        self.answers.clear()
+        # run again once the key is pinned: the old run's state is not taken for the new run; the key is made once
+        self.answers[('systemctl', '--user', 'show')] = [
+            (0, unit('failed', 'exit-code', 255, 0, 'a')), (0, unit('failed', 'exit-code', 255, 0, 'a')),
+            (0, unit('inactive', 'success', 0, 0, 'b'))]
         self.report()
         self.assertEqual(sum(c[0] == 'ssh-keygen' for c in self.calls), 1)
 
-    def test_macos_a_privacy_prompt_for_its_python_fails_loudly_with_the_path(self):
+    def test_linux_a_run_going_at_reinstall_is_waited_out_not_taken_for_the_new_one(self):
+        unit = 'ActiveState={}\nResult={}\nExecMainStatus={}\nExecMainPID={}\nInvocationID={}\n'.format
+        self.answers[('systemctl', '--user', 'show')] = [
+            (0, unit('activating', 'success', 0, 5, 'a')),        # the timer's run, with the old report.json
+            (0, unit('inactive', 'success', 0, 0, 'a')),          # it succeeded: not ours
+            (0, unit('inactive', 'success', 0, 0, 'a')),          # ours queued
+            (0, unit('failed', 'core-dump', 11, 0, 'b'))]
+        with self.assertRaises(SystemExit) as e:
+            self.report()
+        self.assertIn('killed by signal 11', str(e.exception))
+        start = self.calls.index(['systemctl', '--user', 'start', '--no-block', 'caretaker-report.service'])
+        self.assertEqual(sum(c[:3] == ['systemctl', '--user', 'show'] for c in self.calls[:start]), 2)
+
+    def test_linux_a_start_systemd_refuses_is_told_not_waited_on(self):
+        self.answers[('systemctl', '--user', 'show')] = [
+            (0, 'ActiveState=inactive\nResult=success\nInvocationID=a\n'),
+            (0, 'ActiveState=failed\nResult=start-limit-hit\nInvocationID=a\n')]
+        with self.assertRaises(SystemExit) as e:
+            self.report()
+        self.assertIn('start-limit-hit', str(e.exception))
+
+    def test_windows_a_run_that_just_started_is_not_taken_for_its_end(self):
+        self.answers[('powershell',)] = [
+            (0, 'Ready|0|T0\n'),            # before
+            (0, 'Ready|267009|T1\n'),       # state read before the start, info after: still running
+            (0, 'Running|267009|T1\n'),
+            (0, 'Ready|1|T1\n')]
+        import contextlib, io
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.m.first_run_task(), (1, None))
+        self.assertEqual(sum(c[0] == 'powershell' for c in self.calls), 4)
+
+    def test_macos_a_privacy_prompt_for_its_run_fails_loudly_with_the_path(self):
         sys.platform = 'darwin'
         py = os.path.realpath(sys.executable)
-        self.answers[('launchctl', 'print')] = [(0, 'state = running\n\tpid = 4242\n')]
-        tcc = (f'14:05:27.932 AUTHREQ_SUBJECT: msgID=4242.7, subject={py}\n'
-               '14:05:27.935 AUTHREQ_SUBJECT: msgID=99.1, subject=/Applications/Other.app\n'
-               '14:05:27.940 AUTHREQ_PROMPTING: msgID=99.1, service=kTCCServiceSystemPolicyDocumentsFolder\n')
-        self.answers[('log', 'show')] = [(0, tcc), (0, tcc + tcc.replace('99.1', '4242.7'))]
+        job = '\tstate = running\n\truns = 1\n\tpid = 95434\n\tlast exit code = (never exited)\n'
+        # real macOS 26 lines (log show --style compact): another program's prompt, then the run's own
+        def prompt(pid):
+            return ('2026-12-19 14:05:27.940 Df tccd[37295:a6ea22c] [com.apple.TCC:access] AUTHREQ_PROMPTING: '
+                    'msgID=66638.11678, service=kTCCServiceSystemPolicyDocumentsFolder, subject=Sub:{/Library/'
+                    'Frameworks/Python.framework/Versions/3.14/bin/python3.14}Resp:{TCCDProcess: identifier=python3, '
+                    f'pid={pid}, auid=501, euid=501, responsible_path=/Library/Frameworks/Python.framework/Versions/'
+                    '3.14/bin/python3.14, binary_path=/Library/Frameworks/Python.framework/Versions/3.14/Resources/'
+                    'Python.app/Contents/MacOS/Python},\n')
+        self.answers[('launchctl', 'print')] = [(0, job)]
+        self.answers[('/usr/bin/log', 'show')] = [(0, prompt(954340)), (0, prompt(954340) + prompt(95434))]
         with self.assertRaises(SystemExit) as e:
             self.report()
         self.assertIn(f'privacy prompt for {py}', str(e.exception))
         self.assertIn('Full Disk Access', str(e.exception))
-        self.assertEqual(sum(c[:2] == ['log', 'show'] for c in self.calls), 2)   # another app's prompt: waits on
+        self.assertIn('(pid 95434)', self.out.getvalue())                        # told while it waited
+        self.assertEqual(sum(c[:2] == ['/usr/bin/log', 'show'] for c in self.calls), 2)
         # granted: launchd's run exits 0 and it is done
-        self.answers[('launchctl', 'print')] = [(0, 'state = running\n'), (0, 'last exit code = 0\n')]
-        self.answers[('log', 'show')] = [(0, '')]
+        self.answers[('launchctl', 'print')] = [(0, job), (0, '\tstate = not running\n\tlast exit code = 0\n')]
+        self.answers[('/usr/bin/log', 'show')] = [(0, '')]
         self.report()
 
     def test_a_pc_agents_machine_gets_nothing_written(self):
