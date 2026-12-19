@@ -1587,7 +1587,7 @@ class Links(Base):
         R0 on the clone. The live T3 makes and removes folders and links all the time (t3-write-* temp folders of its
         atomic write, provider temp and usage homes, agents' scratch with node_modules links): a folder it removes,
         or replaces with a file, after its parent is listed and before the walk lists it is left out, at any depth,
-        and so is a link it removes while the kit resolves it; the rehearsal runs (home-server 12-19: every rehearsal
+        and so is a link it removes while the kit resolves it; the rehearsal runs (a server, 12-19: every rehearsal
         refused "run again"). A folder replaced with a link is still seen as that link, and userdata itself replaced
         during a walk still refuses "run again"."""
         userdata = os.path.join(self.m.home, 'userdata')

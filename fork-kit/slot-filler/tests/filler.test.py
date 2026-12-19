@@ -2026,10 +2026,10 @@ class StopsHalfWay(Base):
     def test_a_machine_that_did_not_answer_is_named_unreachable(self):
         self.cfg['machines']['local']['maxAgents'] = 0
         self.cfg['machines']['north']['maxAgents'] = 2
-        self.w.api.refuse_next = [('orchestration_error', 'rift WSL did not answer at https://rift:3773.')]
+        self.w.api.refuse_next = [('orchestration_error', 'north WSL did not answer at https://north:3773.')]
         self.item('w1')
         self.run_filler()
-        self.assertTrue(any('no clear answer for w1 on north: orchestration_error: machine unreachable: rift WSL '
+        self.assertTrue(any('no clear answer for w1 on north: orchestration_error: machine unreachable: north WSL '
                             'did not answer' in l for l in self.log_lines()), self.log_lines())
         self.assertFalse(any('parent idle' in l for l in self.log_lines()))
 

@@ -158,7 +158,7 @@ def _live_links(home, done='nothing was changed'):
     (after its parent's listing) is taken as that link and not walked into. A folder moved during the walk to a part
     already walked is missed whether or not the walk sees it go (moved before its parent is listed, nothing fails),
     so refusing on a gone folder caught it only by timing, never as a guarantee, and it refused every rehearsal of a
-    busy home (home-server 12-19); a link made after a walk is not seen either. userdata itself gone or replaced
+    busy home (a server, 12-19); a link made after a walk is not seen either. userdata itself gone or replaced
     (another file id after the walk) refuses: "run again"; any other error refuses, naming the path."""
     userdata = os.path.normpath(os.path.join(home, 'userdata'))
     if not os.path.isdir(userdata):
