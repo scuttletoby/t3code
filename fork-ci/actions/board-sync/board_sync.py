@@ -25,8 +25,10 @@ ACTIONS = ('remove', 'done', 'keep')
 BATCH = 20                 # mutations or reads in one GraphQL call
 ATTEMPTS = 6               # tries of one call that GitHub refused for load (rate limit, 5xx); then the run fails red
 FIXED = '<!-- board-sync: fixed by #{pr} -->'
-TRANSIENT = re.compile(r'rate.?limit|secondary|abuse|timed? ?out|timeout|\b50[0234]\b|connection reset|\bEOF\b|'
-                       r'temporar|try again|was submitted too quickly', re.IGNORECASE)
+TRUSTED = {'OWNER', 'MEMBER', 'COLLABORATOR'}   # pull request authors whose text may close issues and edit bodies
+RATE = re.compile(r'rate.?limit|secondary|abuse|submitted too quickly', re.IGNORECASE)
+TRANSPORT = re.compile(r'timeout|timed out|connection reset|connection refused|\bEOF\b|TLS handshake|no such host|'
+                       r'temporar', re.IGNORECASE)
 
 
 class ConfigError(Exception):
@@ -34,7 +36,12 @@ class ConfigError(Exception):
 
 
 class Unclear(Exception):
-    """GitHub did not answer, or answered something that cannot be acted on: nothing more is written for that item."""
+    """GitHub did not answer, or answered something that cannot be acted on: nothing more is written for that item.
+    `transient`: GitHub refused it for load or the connection failed, so the same call may work later."""
+
+    def __init__(self, text, transient=False):
+        super().__init__(text)
+        self.transient = transient
 
 
 # ---------------------------------------------------------------------------------------------------------- config
@@ -234,7 +241,7 @@ def with_state_line(body, number, line, heading, create):
         elif not fenced and BREAK.match(lines[j]):
             end = j
             break
-    mine = re.compile(rf'#{number}(?![0-9])')
+    mine = re.compile(rf': #{number} merged\b')   # the line this tool writes; another mention of #number is not it
     if any(mine.search(text) for text in lines[start + 1:end]):
         return body
     at = end
@@ -250,6 +257,24 @@ def with_state_line(body, number, line, heading, create):
 
 
 # ------------------------------------------------------------------------------------------------------ GitHub I/O
+
+def transient(r):
+    """Whether a failed `gh` call was refused for load or lost on the way, from GitHub's own signals only: a GraphQL
+    error of type RATE_LIMITED, the HTTP status (429, 5xx, a 403 for a rate limit), or no HTTP answer at all (the
+    connection). Never from the answer's data or an error's wording around a status: those hold user text."""
+    try:
+        data = json.loads(r.stdout or 'null')
+    except ValueError:
+        data = None
+    if isinstance(data, dict) and data.get('errors'):
+        return any(isinstance(e, dict) and e.get('type') == 'RATE_LIMITED' for e in data['errors'])
+    err = r.stderr or ''
+    codes = re.findall(r'\bHTTP (\d{3})\b', err)
+    if codes:   # gh ends its message with the status: the last one is the answer's own
+        code = int(codes[-1])
+        return code in (429, 500, 502, 503, 504) or (code == 403 and bool(RATE.search(err)))
+    return bool(TRANSPORT.search(err) or RATE.search(err))
+
 
 def gh_run(args, token=None, stdin=None):
     env = dict(os.environ)
@@ -270,8 +295,7 @@ class GitHub:
         for attempt in range(ATTEMPTS):
             self.calls += 1
             r = self.run(args, self.token, stdin)
-            if r.returncode == 0 or not retry or attempt == ATTEMPTS - 1 or \
-                    not TRANSIENT.search((r.stderr or '') + (r.stdout or '')[:2000]):
+            if r.returncode == 0 or not retry or attempt == ATTEMPTS - 1 or not transient(r):
                 return r
             pause = 5 * 2 ** attempt
             self.log(f'board-sync: GitHub refused a call for load ({(r.stderr or "").strip()[:120]}); again in {pause}s')
@@ -290,17 +314,18 @@ class GitHub:
         except ValueError:
             data = None
         if not isinstance(data, dict):
-            raise Unclear(f'GitHub did not answer: {(r.stderr or "no data").strip()[:200]}')
+            raise Unclear(f'GitHub did not answer: {(r.stderr or "no data").strip()[:200]}', transient(r))
         errors = [e for e in data.get('errors') or [] if e.get('type') != 'NOT_FOUND']
         if errors or (r.returncode and not data.get('errors')):
-            raise Unclear(f'GitHub refused: {(errors[0].get("message") if errors else r.stderr or "").strip()[:200]}')
+            raise Unclear(f'GitHub refused: {(errors[0].get("message") if errors else r.stderr or "").strip()[:200]}',
+                          transient(r))
         return data.get('data') or {}
 
     def rest(self, method, path, data=None, retry=True):
         args = ['api', '-X', method, path] + (['--input', '-'] if data is not None else [])
         r = self._call(args, stdin=json.dumps(data) if data is not None else None, retry=retry)
         if r.returncode:
-            raise Unclear(f'{method} {path} failed: {(r.stderr or "").strip()[:200]}')
+            raise Unclear(f'{method} {path} failed: {(r.stderr or "").strip()[:200]}', transient(r))
         try:
             return json.loads(r.stdout) if r.stdout.strip() else None
         except ValueError:
@@ -310,7 +335,7 @@ class GitHub:
 LABELS = 'labels(first: 100) { nodes { name } }'
 CONTENT = ('__typename ... on Issue { id number state ' + LABELS + ' repository { nameWithOwner } } '
            '... on PullRequest { id number state ' + LABELS + ' repository { nameWithOwner } }')
-VALUES = ('fieldValues(first: 50) { nodes { ... on ProjectV2ItemFieldSingleSelectValue { name field { '
+VALUES = ('fieldValues(first: 50) { nodes { ... on ProjectV2ItemFieldSingleSelectValue { name updatedAt field { '
           '... on ProjectV2SingleSelectField { name } } } } }')
 
 
@@ -331,64 +356,85 @@ class Repo:
         return found
 
     def item(self, number):
-        """Issue or pull request `number` of this repository: {kind, id, number, state, labels, title, body, and for a
-        pull request baseRefName, headRefOid, closing}. None when the number does not exist here (or moved away)."""
+        """Issue or pull request `number` of this repository: {kind, id, number, state, labels, title, body, for an
+        issue reopenedAt (its last reopening), for a pull request baseRefName, headRefOid, cross, mergedAt, author
+        (its association), trusted, closing}. None when the number does not exist here (or moved away)."""
         found = self._repository(
             'issueOrPullRequest(number: $n) { __typename ... on Issue { id number state title body ' + LABELS + ' '
-            'repository { nameWithOwner } } ... on PullRequest { id number state title body baseRefName headRefOid '
-            'isCrossRepository ' + LABELS + ' repository { nameWithOwner } closingIssuesReferences(first: 50) { '
-            'nodes { number repository { nameWithOwner } } } } }', n=number).get('issueOrPullRequest')
+            'repository { nameWithOwner } timelineItems(itemTypes: [REOPENED_EVENT], last: 1) { nodes { '
+            '... on ReopenedEvent { createdAt } } } } ... on PullRequest { id number state title body baseRefName '
+            'headRefOid isCrossRepository mergedAt authorAssociation ' + LABELS + ' repository { nameWithOwner } '
+            'closingIssuesReferences(first: 50) { nodes { number repository { nameWithOwner } } } } }',
+            n=number).get('issueOrPullRequest')
         if not found or found.get('number') != number or \
                 found['repository']['nameWithOwner'].lower() != self.repo.lower():
             return None
         out = {'kind': found['__typename'], 'id': found['id'], 'number': number, 'state': found['state'],
                'labels': [x['name'] for x in found['labels']['nodes']], 'title': found['title'] or '',
                'body': found['body'] or ''}
-        if out['kind'] == 'PullRequest':
+        if out['kind'] == 'Issue':
+            reopened = [x for x in (found.get('timelineItems') or {}).get('nodes') or [] if x and x.get('createdAt')]
+            out['reopenedAt'] = reopened[-1]['createdAt'] if reopened else None
+        else:
             out.update(baseRefName=found['baseRefName'], headRefOid=found['headRefOid'],
-                       cross=found['isCrossRepository'],
+                       cross=found['isCrossRepository'], mergedAt=found.get('mergedAt'),
+                       author=found.get('authorAssociation'), trusted=found.get('authorAssociation') in TRUSTED,
                        closing=[x['number'] for x in found['closingIssuesReferences']['nodes']
                                 if x['repository']['nameWithOwner'].lower() == self.repo.lower()])
         return out
 
     def open_items(self, connection):
-        """Every open issue (`issues`) or pull request (`pullRequests`): [{kind, id, number, state, labels}]. A list
-        that does not add up to GitHub's own count is refused (no backfill from a partial answer)."""
+        """Every open issue (`issues`) or pull request (`pullRequests`, not those from a fork): [{kind, id, number,
+        state, labels}]. A list that does not add up to GitHub's own count is refused (no backfill from a partial
+        answer)."""
         out, after = [], None
+        cross = ' isCrossRepository' if connection == 'pullRequests' else ''
         while True:
             page = self._repository(f'{connection}(first: 100, states: OPEN, after: $after) {{ totalCount pageInfo {{ '
-                                    f'hasNextPage endCursor }} nodes {{ id number state {LABELS} }} }}',
+                                    f'hasNextPage endCursor }} nodes {{ id number state{cross} {LABELS} }} }}',
                                     after=after)[connection]
             out += [{'kind': 'Issue' if connection == 'issues' else 'PullRequest', 'id': x['id'], 'number': x['number'],
-                     'state': x['state'], 'labels': [lab['name'] for lab in x['labels']['nodes']]} for x in page['nodes']]
+                     'state': x['state'], 'labels': [lab['name'] for lab in x['labels']['nodes']],
+                     'cross': bool(x.get('isCrossRepository'))} for x in page['nodes']]
             if not page['pageInfo']['hasNextPage']:
                 break
             after = page['pageInfo']['endCursor']
         if len(out) != page['totalCount']:
             raise Unclear(f'{connection}: read {len(out)} of {page["totalCount"]}; nothing is backfilled from a part')
-        return out
+        return [x for x in out if not x.pop('cross')]
 
-    def unlabeled(self, number):
-        """The names of the labels ever taken off issue or pull request `number` (its last 100 such events)."""
-        events = ('timelineItems(itemTypes: [UNLABELED_EVENT], last: 100) { nodes { ... on UnlabeledEvent { label { '
-                  'name } } } }')
+    def unlabeled(self, number, since=None):
+        """The names of the labels taken off issue or pull request `number` after `since` (an ISO time; None: ever),
+        from its last 100 such events."""
+        events = ('timelineItems(itemTypes: [UNLABELED_EVENT], last: 100) { nodes { ... on UnlabeledEvent { createdAt '
+                  'label { name } } } }')
         found = self._repository('issueOrPullRequest(number: $n) { ... on Issue { ' + events + ' } '
                                  '... on PullRequest { ' + events + ' } }', n=number).get('issueOrPullRequest') or {}
         return {(x.get('label') or {}).get('name') for x in (found.get('timelineItems') or {}).get('nodes') or []
-                if x} - {None}
+                if x and (since is None or (x.get('createdAt') or '') > since)} - {None}
 
     def pulls_of_commit(self, sha):
-        """The numbers of this repository's pull requests whose head is `sha`."""
+        """The numbers of this repository's pull requests whose head is `sha` on a branch of this repository (a fork's
+        pull request can carry the same commit, and is never read here)."""
         if not re.fullmatch(r'[0-9a-f]{40}', sha or ''):
             return []
         found = self.gh.rest('GET', f'repos/{self.repo}/commits/{sha}/pulls?per_page=100') or []
+        mine = lambda side: ((side or {}).get('repo') or {}).get('full_name', '').lower() == self.repo.lower()
         return sorted({p['number'] for p in found if (p.get('head') or {}).get('sha') == sha
-                       and ((p.get('base') or {}).get('repo') or {}).get('full_name', '').lower() == self.repo.lower()})
+                       and mine(p.get('base')) and mine(p.get('head'))})
 
     def has_comment(self, number, marker):
-        data = self._repository('issue(number: $n) { comments(last: 100) { nodes { body } } }', n=number)
-        nodes = ((data.get('issue') or {}).get('comments') or {}).get('nodes') or []
-        return any(marker in (c.get('body') or '') for c in nodes)
+        """Whether any comment of issue `number` (every page) holds `marker`."""
+        after = None
+        while True:
+            page = (self._repository('issue(number: $n) { comments(first: 100, after: $after) { pageInfo { '
+                                     'hasNextPage endCursor } nodes { body } } }', n=number, after=after)
+                    .get('issue') or {}).get('comments') or {}
+            if any(marker in (c.get('body') or '') for c in page.get('nodes') or []):
+                return True
+            if not (page.get('pageInfo') or {}).get('hasNextPage'):
+                return False
+            after = page['pageInfo']['endCursor']
 
     def comment(self, number, body):
         # never tried again on its own: a comment GitHub took before a lost answer would be posted twice. The marker
@@ -399,7 +445,9 @@ class Repo:
         self.gh.rest('PATCH', f'repos/{self.repo}/issues/{number}', {'state': 'closed', 'state_reason': 'completed'})
 
     def set_body(self, number, body):
-        self.gh.rest('PATCH', f'repos/{self.repo}/issues/{number}', {'body': body})
+        # never tried again with the same text: a body read before the pause would undo edits made during it. The
+        # caller reads the body again and plans the change again (Sync._state_line).
+        self.gh.rest('PATCH', f'repos/{self.repo}/issues/{number}', {'body': body}, retry=False)
 
 
 class Board:
@@ -446,8 +494,13 @@ class Board:
     def _values(item):
         return {v['field']['name']: v['name'] for v in item['fieldValues']['nodes'] if v and v.get('field')}
 
+    @staticmethod
+    def _updated(item):
+        """{field: when its value was last set}."""
+        return {v['field']['name']: v.get('updatedAt') for v in item['fieldValues']['nodes'] if v and v.get('field')}
+
     def card(self, content_id, project_id):
-        """(item id, {field: option}, archived) of the content's card on this board, or None."""
+        """(item id, {field: option}, archived, {field: updatedAt}) of the content's card on this board, or None."""
         data = self.gh.graphql('query($id: ID!) { node(id: $id) { ... on Issue { projectItems(first: 50, '
                                'includeArchived: true) { nodes { id isArchived project { id } ' + VALUES + ' } } } '
                                '... on PullRequest { projectItems(first: 50, includeArchived: true) { nodes { id '
@@ -457,12 +510,12 @@ class Board:
             raise Unclear(f'{content_id}: its board cards are not readable with the board token')
         for x in node['projectItems']['nodes']:
             if x and x['project']['id'] == project_id:
-                return x['id'], self._values(x), x['isArchived']
+                return x['id'], self._values(x), x['isArchived'], self._updated(x)
         return None
 
     def cards(self, project_id):
-        """Every card of the board: [{id, archived, values, content}] (content None for a draft). Refused when the
-        pages do not add up to the board's own count."""
+        """Every card of the board: [{id, archived, values, updated, content}] (content None for a draft). Refused
+        when the pages do not add up to the board's own count."""
         out, after = [], None
         while True:
             data = self.gh.graphql('query($id: ID!, $after: String) { node(id: $id) { ... on ProjectV2 { items(first: '
@@ -475,6 +528,7 @@ class Board:
             for x in page['nodes']:
                 c = x.get('content') or {}
                 out.append({'id': x['id'], 'archived': x['isArchived'], 'values': self._values(x),
+                            'updated': self._updated(x),
                             'content': None if c.get('__typename') not in ('Issue', 'PullRequest') else {
                                 'kind': c['__typename'], 'id': c['id'], 'number': c['number'], 'state': c['state'],
                                 'repo': c['repository']['nameWithOwner'],
@@ -577,7 +631,8 @@ class Sync:
             return
         item = {**item, 'working': working}
         if history_needed(self.cfg, item, found[1] if found else None):
-            item['unlabeled'] = self.repo.unlabeled(item['number'])
+            # only labels taken off after the status was set: a status a person set later stays
+            item['unlabeled'] = self.repo.unlabeled(item['number'], found[3].get(self.cfg['status']['field']))
         p = plan(self.cfg, item, found[1] if found else None)
         if p[0] or p[1]:
             self._apply(meta, [(f'#{item["number"]}', item['id'], found, p)])
@@ -597,18 +652,35 @@ class Sync:
         if not pr or pr['kind'] != 'PullRequest':
             self._say(f'#{number}: not a pull request of {self.repo.repo}; skipped')
             return None
-        self.card(pr)
-        named, fixes = touched(pr, self.repo.repo)
+        if pr['cross']:
+            self._say(f'#{number}: from a fork; never read (its text is not trusted to move or close issues)')
+            return None
+        named, fixes = touched(pr, self.repo.repo) if pr['trusted'] else ([], [])
+        if not pr['trusted']:
+            self._say(f'#{number}: its author ({pr["author"]}) has no write access: its card only, the issues it '
+                      'names are left alone')
+        # The issue side first, then the board: a board error (an expired token, a renamed option) must not cost a
+        # merge its closes and lines. Each card is tried; the first error makes the run red at the end.
         if pr['state'] == 'MERGED':
             for n in fixes:
                 self._close_fixed(n, pr)
             if self.cfg['currentState']:
                 for n in named:
                     self._state_line(n, pr)
-        for n in named:
-            issue = self.repo.item(n)
-            if issue and issue['kind'] == 'Issue':
-                self.card(issue, working=pr['state'] == 'OPEN')
+        failed = None
+        for n in [None, *named]:
+            try:
+                if n is None:
+                    self.card(pr)
+                    continue
+                issue = self.repo.item(n)
+                if issue and issue['kind'] == 'Issue':
+                    self.card(issue, working=pr['state'] == 'OPEN')
+            except (Unclear, ConfigError) as e:
+                self._say(f'#{n or number}: its card failed: {e}')
+                failed = failed or e
+        if failed:
+            raise failed
         return pr
 
     def _close_fixed(self, n, pr):
@@ -617,6 +689,9 @@ class Sync:
             return
         if self.cfg['ownerLabel'] in issue['labels']:
             self._say(f'#{n}: #{pr["number"]} says it fixes it, but it waits for an owner decision: left open')
+            return
+        if (issue['reopenedAt'] or '') > (pr['mergedAt'] or ''):
+            self._say(f'#{n}: reopened after #{pr["number"]} was merged: a person wants it open; left open')
             return
         self._say(f'#{n}: closed, fixed by #{pr["number"]} (merged into {pr["baseRefName"]})')
         if self.dry:
@@ -629,19 +704,30 @@ class Sync:
         self.writes += 1
 
     def _state_line(self, n, pr):
-        issue = self.repo.item(n)
-        if not issue or issue['kind'] != 'Issue':
-            return
+        """Read, plan, write; on a refusal for load, read and plan again before the next try (never the old text)."""
         cs = self.cfg['currentState']
         day = datetime.datetime.now(datetime.timezone.utc).strftime('%m-%d')
         line = f'- {day}: #{pr["number"]} merged ({it.one_line(pr["title"])[:160]})'
-        body = with_state_line(issue['body'], pr['number'], line, cs['heading'], cs['create'])
-        if body == issue['body']:
-            return
-        self._say(f'#{n}: "Current state" gets {line}')
-        if not self.dry:
-            self.repo.set_body(n, body)
+        for attempt in range(ATTEMPTS):
+            issue = self.repo.item(n)
+            if not issue or issue['kind'] != 'Issue':
+                return
+            body = with_state_line(issue['body'], pr['number'], line, cs['heading'], cs['create'])
+            if body == issue['body']:
+                return
+            if attempt == 0:
+                self._say(f'#{n}: "Current state" gets {line}')
+            if self.dry:
+                return
+            try:
+                self.repo.set_body(n, body)
+            except Unclear as e:
+                if not e.transient or attempt == ATTEMPTS - 1:
+                    raise
+                self.repo.gh.sleep(5 * 2 ** attempt)
+                continue
             self.writes += 1
+            return
 
     def backfill(self):
         """Adds every open issue (and pull request, when they are added) that has no card, and brings every card of
@@ -665,10 +751,11 @@ class Sync:
                 continue
             item = c['content']
             if history_needed(self.cfg, item, c['values']):
-                item = {**item, 'unlabeled': self.repo.unlabeled(item['number'])}
+                item = {**item, 'unlabeled': self.repo.unlabeled(item['number'],
+                                                                 c['updated'].get(self.cfg['status']['field']))}
             p = plan(self.cfg, item, c['values'])
             if p[0] or p[1]:
-                todo.append((f'#{c["content"]["number"]}', c['content']['id'], (c['id'], c['values'], False), p))
+                todo.append((f'#{c["content"]["number"]}', c['content']['id'], (c['id'], c['values'], False, {}), p))
         self._say(f'backfill: {len(cards)} cards read, {len(wanted)} open items, {len(todo)} to change')
         if todo:
             self._apply(meta, todo)
@@ -676,15 +763,17 @@ class Sync:
 
 def from_event(sync, name, payload, repo):
     """The items of one Actions event: issues and issue_comment (the issue; a pull request's comment is skipped),
-    pull_request (the pull request), workflow_run of a pull_request run in this repository (the pull requests whose head
-    the run had)."""
+    workflow_run of a pull_request run in this repository (the pull requests whose head the run had). pull_request and
+    pull_request_target are refused."""
     if name in ('issues', 'issue_comment'):
         issue = payload.get('issue') or {}
         if issue.get('pull_request') or not isinstance(issue.get('number'), int):
             return sync._say('not an issue event; nothing to do')
         return sync.issue(issue['number'])
     if name in ('pull_request', 'pull_request_target'):
-        return sync.pr(payload['pull_request']['number'])
+        # a pull_request run has the pull request's own workflow and config; pull_request_target hands its code the
+        # secrets. Either way the tokens would meet text or code the pull request controls.
+        raise Unclear(f'a {name} event is refused: use the relay and its workflow_run (README.md "Workflows")')
     if name == 'workflow_run':
         run = payload.get('workflow_run') or {}
         if run.get('event') != 'pull_request':
@@ -723,8 +812,15 @@ def cli(argv=None, env=None, run=gh_run, out=print, sleep=time.sleep):
     if cfg is None:
         out(f'board-sync: {args.config} has no "board" section; off')
         return 0
-    # BOARD_TOKEN unset: the gh login (a person's local run). Set but empty: an Actions run whose secret is missing.
+    # Unset tokens mean the gh login only in a person's own run. In Actions a stored login on a self-hosted runner
+    # must never stand in: an empty repository token is red, an empty or unset board token skips the board.
+    actions = env.get('GITHUB_ACTIONS') == 'true'
+    if actions and not env.get('GH_TOKEN'):
+        out('::error::board-sync: the repository token is empty; refusing to fall back to a stored gh login')
+        return 1
     board_token = env.get('BOARD_TOKEN')
+    if actions and board_token is None:
+        board_token = ''
     board = None
     if board_token is None or board_token:
         board = Board(GitHub(run, board_token, sleep, out), cfg['project']['owner'], cfg['project']['number'])

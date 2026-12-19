@@ -34,28 +34,32 @@ def write_config(data):
 
 class Fake:
     """GitHub behind `gh`: issues and pull requests of o/r, their comments, and project 5 of o. Records which token
-    each call used. `fail`: [(substring of the call, error text, times)] makes matching calls fail."""
+    each call used. `fail`: [(substring of the call, error text, times[, what a person does meanwhile])] makes matching
+    calls fail. Card values carry the time they were set (`now` for the fake's own writes)."""
 
     def __init__(self):
         self.items, self.comments, self.cards, self.calls, self.fail = {}, {}, {}, [], []
         self.next_card = 0
-        self.page = 2      # board and list pages, small so paging runs
+        self.page = 2      # board, list and comment pages, small so paging runs
+        self.now = '2026-12-19T12:00:00Z'
 
     def issue(self, n, labels=(), state='OPEN', body='', title=None):
         self.items[n] = {'kind': 'Issue', 'id': f'I{n}', 'number': n, 'state': state, 'labels': list(labels),
-                         'title': title or f'Issue {n}', 'body': body, 'repo': REPO}
+                         'title': title or f'Issue {n}', 'body': body, 'repo': REPO, 'reopened': None}
         return self.items[n]
 
-    def pull(self, n, body, state='OPEN', labels=(), closing=(), base='main', repo=REPO):
+    def pull(self, n, body, state='OPEN', labels=(), closing=(), base='main', repo=REPO, cross=False,
+             author='MEMBER', head=None):
         self.items[n] = {'kind': 'PullRequest', 'id': f'P{n}', 'number': n, 'state': state, 'labels': list(labels),
                          'title': f'Pull {n}', 'body': body, 'repo': repo, 'base': base, 'closing': list(closing),
-                         'head': f'{n:040x}'}
+                         'head': head or f'{n:040x}', 'cross': cross, 'author': author}
         return self.items[n]
 
     def card(self, content_id, archived=False, **values):
         self.next_card += 1
         cid = f'C{self.next_card}'
-        self.cards[cid] = {'content': content_id, 'values': dict(values), 'archived': archived}
+        self.cards[cid] = {'content': content_id, 'values': dict(values), 'archived': archived,
+                           'updated': {k: '2026-12-10T00:00:00Z' for k in values}}
         return cid
 
     def card_of(self, content_id):
@@ -67,9 +71,11 @@ class Fake:
     def __call__(self, args, token, stdin):
         text = ' '.join(args)
         self.calls.append((token, text))
-        for k, (part, error, times) in enumerate(self.fail):
+        for k, (part, error, times, *meanwhile) in enumerate(self.fail):
             if part in text and times:
-                self.fail[k] = (part, error, times - 1)
+                self.fail[k] = (part, error, times - 1, *meanwhile)
+                for act in meanwhile:
+                    act()
                 return subprocess.CompletedProcess(args, 1, '', error)
         if args[:2] == ['api', 'graphql']:
             query = args[3][len('query='):]
@@ -87,13 +93,18 @@ class Fake:
                'body': x['body'], 'labels': {'nodes': [{'name': n} for n in x['labels']]},
                'repository': {'nameWithOwner': x['repo']}}
         if x['kind'] == 'PullRequest':
-            out.update(baseRefName=x['base'], headRefOid=x['head'], isCrossRepository=x['repo'] != REPO,
+            out.update(baseRefName=x['base'], headRefOid=x['head'], isCrossRepository=x['cross'],
+                       mergedAt='2026-12-19T10:00:00Z' if x['state'] == 'MERGED' else None,
+                       authorAssociation=x['author'],
                        closingIssuesReferences={'nodes': [{'number': n, 'repository': {'nameWithOwner': REPO}}
                                                           for n in x['closing']]})
+        else:
+            out['timelineItems'] = {'nodes': [{'createdAt': x['reopened']}] if x['reopened'] else []}
         return out
 
     def values(self, card):
-        return {'nodes': [{'name': v, 'field': {'name': k}} for k, v in card['values'].items()] + [{}]}
+        return {'nodes': [{'name': v, 'updatedAt': card['updated'].get(k), 'field': {'name': k}}
+                          for k, v in card['values'].items()] + [{}]}
 
     def by_id(self, content_id):
         return next(x for x in self.items.values() if x['id'] == content_id)
@@ -101,15 +112,19 @@ class Fake:
     def graphql(self, q, v, token):
         board = 'projectV2' in q or 'projectItems' in q or 'ProjectV2' in q
         assert token == ('board' if board else 'repo'), f'{q[:60]} used the {token} token'
-        if 'UNLABELED_EVENT' in q:
-            names = self.items[v['n']].get('unlabeled', [])
-            return {'repository': {'issueOrPullRequest': {'timelineItems': {'nodes': [{'label': {'name': n}}
-                                                                                        for n in names] + [{}]}}}}
+        if 'UNLABELED_EVENT' in q:   # entries: a label name (taken off just after `now`) or (name, time)
+            events = [(e, '2026-12-19T12:30:00Z') if isinstance(e, str) else e
+                      for e in self.items[v['n']].get('unlabeled', [])]
+            return {'repository': {'issueOrPullRequest': {'timelineItems': {'nodes': [
+                {'createdAt': at, 'label': {'name': n}} for n, at in events] + [{}]}}}}
         if 'issueOrPullRequest' in q:
             x = self.items.get(v['n'])
             return {'repository': {'issueOrPullRequest': self.node(x) if x else None}}
-        if 'comments(last' in q:
-            return {'repository': {'issue': {'comments': {'nodes': [{'body': b} for b in self.comments.get(v['n'], [])]}}}}
+        if 'comments(first' in q:
+            found, start = self.comments.get(v['n'], []), int(v.get('after', 0))
+            return {'repository': {'issue': {'comments': {
+                'nodes': [{'body': b} for b in found[start:start + self.page]],
+                'pageInfo': {'hasNextPage': start + self.page < len(found), 'endCursor': str(start + self.page)}}}}}
         if 'states: OPEN' in q:
             kind = 'Issue' if 'issues(' in q else 'PullRequest'
             found = sorted((x for x in self.items.values() if x['kind'] == kind and x['state'] == 'OPEN'
@@ -119,6 +134,7 @@ class Fake:
             conn = {'totalCount': len(found), 'pageInfo': {'hasNextPage': start + self.page < len(found),
                                                            'endCursor': str(start + self.page)},
                     'nodes': [{'id': x['id'], 'number': x['number'], 'state': x['state'],
+                               **({'isCrossRepository': x['cross']} if kind == 'PullRequest' else {}),
                                'labels': {'nodes': [{'name': n} for n in x['labels']]}} for x in page]}
             return {'repository': {'issues' if kind == 'Issue' else 'pullRequests': conn}}
         if 'projectV2(number' in q:
@@ -153,6 +169,7 @@ class Fake:
             field, option = v[f'f{k}'][1:], v[f'o{k}']
             assert option.startswith(field + '/'), (field, option)
             self.cards[v[f'i{k}']]['values'][field] = option.split('/', 1)[1]
+            self.cards[v[f'i{k}']]['updated'][field] = self.now
             out[alias] = {'projectV2Item': {'id': v[f'i{k}']}}
         for alias, k in re.findall(r'\b(d(\d+)): deleteProjectV2Item', q):
             self.cards.pop(v[f'i{k}'], None)
@@ -172,7 +189,9 @@ class Fake:
             return {}
         m = re.fullmatch(r'repos/o/r/commits/([0-9a-f]+)/pulls\?per_page=100', path)
         if method == 'GET' and m:
-            return [{'number': x['number'], 'head': {'sha': x['head']}, 'base': {'repo': {'full_name': REPO}}}
+            return [{'number': x['number'],
+                     'head': {'sha': x['head'], 'repo': {'full_name': 'x/fork' if x['cross'] else REPO}},
+                     'base': {'repo': {'full_name': REPO}}}
                     for x in self.items.values() if x['kind'] == 'PullRequest' and x['head'] == m.group(1)]
         raise AssertionError(f'{method} {path}')
 
@@ -182,8 +201,8 @@ class Run:
         self.fake, self.config, self.out = fake, write_config(config or CONFIG), []
         self.sleeps = []
 
-    def __call__(self, *argv, board_token='board', event=None):
-        env = {'GH_TOKEN': 'repo'}
+    def __call__(self, *argv, board_token='board', event=None, actions=False, token='repo'):
+        env = {'GH_TOKEN': token, **({'GITHUB_ACTIONS': 'true'} if actions else {})}
         if board_token is not None:
             env['BOARD_TOKEN'] = board_token
         if event:
@@ -244,6 +263,16 @@ class Rules(unittest.TestCase):
         self.assertEqual(bs.plan(done, issue(state='CLOSED'), {'Status': 'Todo'}), (None, {'Status': 'Done'}))
         self.assertEqual(bs.plan(done, issue(state='CLOSED'), {'Status': 'Done'}), (None, {}))
 
+    def test_retry_only_on_githubs_own_load_signals(self):
+        done = lambda err, out='': bs.transient(subprocess.CompletedProcess([], 1, out, err))
+        self.assertTrue(done('gh: Server Error (HTTP 502)'))
+        self.assertTrue(done('gh: API rate limit exceeded for user ID 1. (HTTP 403)'))
+        self.assertTrue(done('Post "https://api.github.com/graphql": net/http: TLS handshake timeout'))
+        self.assertTrue(done('gh: x', json.dumps({'errors': [{'type': 'RATE_LIMITED', 'message': 'x'}]})))
+        self.assertFalse(done('gh: Validation Failed: body mentions #502 and a timeout (HTTP 422)'))
+        self.assertFalse(done('gh: Resource not accessible (HTTP 403)'))
+        self.assertFalse(done('gh: x', json.dumps({'errors': [{'type': 'FORBIDDEN', 'message': 'try again timeout'}]})))
+
     def test_named_and_fixed_issues(self):
         pr = {'number': 9, 'body': 'Fixes #3\nPart of #4: done S1\nThis does not fix #5 yet.', 'closing': [6]}
         self.assertEqual(bs.touched(pr, REPO), ([3, 4, 6], [3, 6]))
@@ -262,6 +291,9 @@ class Rules(unittest.TestCase):
         self.assertEqual(add(fenced), fenced + '\n- 12-19: #9 merged (x)')
         self.assertEqual(add('## Current statements\nx'), '## Current state\n\n- 12-19: #9 merged (x)\n\n'
                                                            '## Current statements\nx')
+        # only its own line counts as written: a note naming #9 is not it
+        self.assertEqual(add('## Current state\n- waits on #9'),
+                         '## Current state\n- waits on #9\n- 12-19: #9 merged (x)')
         self.assertEqual(bs.with_state_line('x', 9, '- l', '## Current state', False), 'x')
 
 
@@ -286,8 +318,8 @@ class Runs(unittest.TestCase):
         self.gh.items[3].update(labels=['prio:low'], unlabeled=['status:blocked'])
         self.run('event', event=('issue_comment', {'issue': {'number': 3}}))
         self.assertEqual(self.card('I3')['Status'], 'Todo')
-        self.gh.cards[next(iter(self.gh.cards))]['values']['Status'] = 'Blocked'   # a person, no label
-        self.gh.items[3]['unlabeled'] = []
+        card = self.gh.cards[next(iter(self.gh.cards))]           # a person sets Blocked after the label went
+        card['values']['Status'], card['updated']['Status'] = 'Blocked', '2026-12-19T13:00:00Z'
         self.assertEqual(self.run('event', event=event), (0, 0))
         self.gh.items[3]['state'] = 'CLOSED'
         self.assertEqual(self.run('event', event=event), (0, 1))
@@ -317,19 +349,23 @@ class Runs(unittest.TestCase):
         self.assertIsNone(self.gh.card_of('I3'))
         self.assertEqual(self.card('I4')['Status'], 'In progress')  # #9 set it, and a person may hold it: it stays
         self.assertEqual(self.run('pr', 9), (0, 0))                   # a rerun: nothing more
+        self.gh.items[3].update(state='OPEN', reopened='2026-12-19T11:00:00Z')   # a person reopens it after the merge
+        self.assertEqual(self.run('pr', 9)[0], 0)
+        self.assertEqual(self.gh.items[3]['state'], 'OPEN')
 
     def test_a_run_stopped_after_the_comment_is_finished_by_the_next_without_a_second_comment(self):
         self.gh.issue(3)
+        self.gh.comments[3] = ['a', 'b', 'c']                         # the marker lands on the second page
         self.gh.pull(9, 'Fixes #3', state='MERGED')
         self.gh.fail = [('PATCH repos/o/r/issues/3', 'HTTP 422: Validation Failed', 1)]
         self.assertEqual(self.run('pr', 9)[0], 1)
-        self.assertEqual((self.gh.items[3]['state'], len(self.gh.comments[3])), ('OPEN', 1))
+        self.assertEqual((self.gh.items[3]['state'], len(self.gh.comments[3])), ('OPEN', 4))
         self.assertEqual(self.run('pr', 9)[0], 0)
-        self.assertEqual((self.gh.items[3]['state'], len(self.gh.comments[3])), ('CLOSED', 1))
+        self.assertEqual((self.gh.items[3]['state'], len(self.gh.comments[3])), ('CLOSED', 4))
 
     def test_load_refusals_are_tried_again_then_red_and_a_comment_never_blindly(self):
         self.gh.issue(3)
-        self.gh.fail = [('addProjectV2ItemById', 'API rate limit exceeded', 2)]
+        self.gh.fail = [('addProjectV2ItemById', 'gh: API rate limit exceeded (HTTP 403)', 2)]
         self.assertEqual(self.run('issue', 3)[0], 0)
         self.assertEqual(self.run.sleeps, [5, 10])
         self.gh.issue(4)
@@ -340,6 +376,13 @@ class Runs(unittest.TestCase):
         self.gh.fail = [('/comments', 'HTTP 502: Bad Gateway', 1)]
         self.assertEqual(self.run('pr', 9)[0], 1)
         self.assertEqual(len([c for t, c in self.gh.calls if 'POST' in c]), 1)
+        # a body write refused for load is planned again from the body as it is then: a person's edit meanwhile stays
+        self.gh.issue(5, body='## Current state\n- old')
+        self.gh.pull(10, 'Part of #5: S1', state='MERGED')
+        edit = lambda: self.gh.items[5].update(body='## Current state\n- old\n- a person')
+        self.gh.fail = [('PATCH repos/o/r/issues/5', 'HTTP 502: Bad Gateway', 1, edit)]
+        self.assertEqual(self.run('pr', 10)[0], 0)
+        self.assertRegex(self.gh.items[5]['body'], r'- a person\n- \d\d-\d\d: #10 merged')
 
     def test_workflow_run_event_finds_the_pull_request_and_skips_other_repositories(self):
         self.gh.issue(3)
@@ -351,14 +394,39 @@ class Runs(unittest.TestCase):
         foreign = {**run, 'head_repository': {'full_name': 'x/r'}}
         self.assertEqual(self.run('event', event=('workflow_run', {'workflow_run': foreign})), (0, 0))
         self.assertIn('another repository', ' '.join(self.run.out))
+        event = ('pull_request', {'pull_request': {'number': 9}})
+        self.assertEqual(self.run('event', event=event)[0], 1)           # never on a pull_request run's own config
 
-    def test_without_the_board_token_the_issue_side_still_runs(self):
+    def test_fork_and_outside_pull_requests_never_move_close_or_edit_issues(self):
+        for n in (3, 4, 5):
+            self.gh.issue(n, body='## Current state')
+        own = self.gh.pull(9, 'Part of #3: S1', state='MERGED')
+        self.gh.pull(10, 'Fixes #4', state='MERGED', cross=True, head=own['head'])     # a fork with the same commit
+        self.gh.pull(11, 'Fixes #5', state='MERGED', author='CONTRIBUTOR', head=own['head'])   # a writer's branch
+        run = {'event': 'pull_request', 'head_sha': own['head'], 'head_repository': {'full_name': REPO},
+               'pull_requests': []}
+        self.assertEqual(self.run('event', event=('workflow_run', {'workflow_run': run}))[0], 0)
+        self.assertIn('#9 merged', self.gh.items[3]['body'])
+        for n in (4, 5):
+            self.assertEqual((self.gh.items[n]['state'], self.gh.items[n]['body'], self.gh.card_of(f'I{n}')),
+                             ('OPEN', '## Current state', None))
+        self.assertEqual(self.run('pr', 10), (0, 0))
+        self.assertEqual(self.gh.items[4]['state'], 'OPEN')
+
+    def test_without_or_with_a_broken_board_token_the_issue_side_still_runs(self):
         self.gh.issue(3)
         self.gh.pull(9, 'Fixes #3', state='MERGED')
-        self.assertEqual(self.run('pr', 9, board_token='')[0], 0)
+        self.assertEqual(self.run('pr', 9, board_token=None, actions=True)[0], 0)   # in Actions: never the gh login
         self.assertIn('::warning::', self.run.out[0])
         self.assertEqual(self.gh.items[3]['state'], 'CLOSED')
         self.assertEqual(self.gh.cards, {})
+        self.gh.issue(4)
+        self.gh.pull(10, 'Fixes #4', state='MERGED')
+        self.gh.fail = [('projectV2(number', 'gh: Bad credentials (HTTP 401)', 99)]   # an expired board token
+        self.assertEqual(self.run('pr', 10)[0], 1)                     # red, but the issue side is done
+        self.assertEqual(self.gh.items[4]['state'], 'CLOSED')
+        self.gh.fail = []
+        self.assertEqual(self.run('pr', 10, actions=True, token='')[0], 1)   # an empty repository token: red
 
     def test_backfill_adds_missing_cleans_closed_and_refuses_a_partial_board(self):
         for n in (1, 2, 3):
@@ -366,6 +434,7 @@ class Runs(unittest.TestCase):
         self.gh.issue(4, state='CLOSED')
         self.gh.pull(8, 'x', state='MERGED')
         self.gh.pull(9, 'x')
+        self.gh.pull(10, 'x', cross=True)                                   # from a fork: never added
         self.gh.card('I1', Status='In progress', Area='World')
         self.gh.card('I4', Status='Todo')
         self.gh.card('P8', Status='In progress')
@@ -384,6 +453,7 @@ class Runs(unittest.TestCase):
         self.assertEqual(self.card('P9')['Status'], 'In progress')
         self.assertIsNone(self.gh.card_of('I4'))
         self.assertIsNone(self.gh.card_of('P8'))
+        self.assertIsNone(self.gh.card_of('P10'))
         self.assertIsNotNone(self.gh.card_of('I50'))
         self.assertIsNotNone(self.gh.card_of('I51'))
         self.assertEqual(self.run('backfill'), (0, 0))

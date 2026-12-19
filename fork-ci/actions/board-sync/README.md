@@ -14,35 +14,46 @@ timer: a board that is brought up to date once a day is out of date the rest of 
 
 An issue "named" by a pull request: a line of its body in [issue-state](../issue-state/README.md)'s forms (`Fixes #N`,
 `Part of #N: ...`) or one of GitHub's own closing references. "Fixes": a clear `Fixes #N` line or a GitHub closing
-reference. An issue with the owner-question label (`ownerLabel`) is never closed by it, only named in the log.
+reference. An issue with the owner-question label (`ownerLabel`) is never closed by it, only named in the log; nor is
+one a person reopened after the merge.
+
+Only a pull request from a branch of the repository whose author has write access (`OWNER`, `MEMBER`,
+`COLLABORATOR`) moves, closes or edits the issues it names. One from a fork is never read (backfill skips it too); one
+from an author without write access gets its own card only. Its text is not trusted: anyone can open a pull request on
+an existing branch, and a body can be edited after the merge.
 
 ## Runs again, stops half-way, old state
 
 Every run reads the item as it is now (never the event's copy) and writes only what differs, so:
 
 - **Again:** the same event twice, or a rerun, writes nothing the second time. Adding a card that exists returns it;
-  the fixed comment carries a marker and is not posted twice; a "Current state" section that names the pull request
-  already gets no second line.
+  the fixed comment carries a marker (every comment page is read) and is not posted twice; a "Current state" section
+  that has the pull request's own `: #N merged` line gets no second one. An issue reopened after the merge stays open.
 - **Half-way:** a run that stopped after the comment and before the close is finished by the next run of the same pull
   request or issue (the marker stops a second comment). A card added without its fields gets them on the next event of
   that item.
 - **Old or empty state:** an item without a card gets one on its next event; one without a Status gets the label one or
   the new one. A dropped event (concurrency keeps one pending run) is caught by the next event of the same item, and
   `backfill` once catches up a whole board (a new board, or an outage). Archived cards and other repositories' cards are
-  never touched. A board whose pages do not add up to its own count is never backfilled from.
+  never touched. A board whose pages do not add up to its own count is never backfilled from. A label status is reset
+  only for a label taken off after the status was last set (a person may set it by hand later).
+- **A broken board token** (expired, scope taken away): the issue side of the pull request (closes, lines) is done
+  first; the run is red afterwards.
 
-GitHub refusing a call for load (rate limit, 5xx) is tried again with a growing pause, at most six times, then the run
-fails red. A comment is never posted again without the marker check first.
+GitHub refusing a call for load is tried again with a growing pause, at most six times, then the run fails red. Load is
+read from GitHub's own signals only: the HTTP status (429, 5xx, a 403 rate limit), a GraphQL `RATE_LIMITED` error, or
+no answer at all; never from the answer's text. A comment is never posted again without the marker check first, and a
+body write is never sent again with the text read before the pause: it is read and planned again.
 
 One limit: GitHub has no compare-and-set for an issue body, so a person or another tool (issue-state's merge, a second
-merge naming the same issue) that writes the body in the same seconds can undo the "Current state" line, or have its own
-edit undone. The run reads the body right before it writes, which keeps that window to about a second.
+merge naming the same issue) that writes the body in the same second can undo the "Current state" line, or have its own
+edit undone. The run reads the body right before each write, which keeps that window to about a second.
 
 ## Workflows
 
 Pull request code never runs: a pull request event gets a relay workflow without secrets or a checkout, and its
 `workflow_run` (which runs the default branch's workflow) does the work with the tokens. `issues` events always run the
-default branch's workflow.
+default branch's workflow. A `pull_request` or `pull_request_target` event given to the action itself is refused (red).
 
 ```yaml
 # .github/workflows/board-pr.yml: the relay
@@ -78,8 +89,9 @@ jobs:
   sync:
     if: github.event_name == 'issues' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository)
     runs-on: ubuntu-latest
+    environment: board # holds BOARD_TOKEN; deployment branches: the default branch only
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           sparse-checkout: .t3code/issues.json
           sparse-checkout-cone-mode: false
@@ -88,19 +100,21 @@ jobs:
           board-token: ${{ secrets.BOARD_TOKEN }}
 ```
 
-A pull request from a fork of the repository is left to its own events (its card comes from the issues it names when
-they change, or from `backfill`).
+A pull request from a fork of the repository is never read by board-sync, here or in `backfill`.
 
 ## Token
 
 The workflow token reads and writes the issues. The board needs its own, as `board-token`:
 
 - **A user-owned project:** a classic personal access token with the `project` and `repo` scopes, made by the owner of
-  the project, saved as an Actions secret (for example `BOARD_TOKEN`). Fine-grained tokens, GitHub Apps and the
-  workflow token cannot reach a user's project.
+  the project. Fine-grained tokens, GitHub Apps and the workflow token cannot reach a user's project. Such a token can
+  write every repository of its owner, so save it as an **environment** secret (for example `BOARD_TOKEN` in an
+  environment `board` whose deployment branches are the default branch only), not a repository secret: a workflow on
+  any other branch then cannot read it. `workflow_run` and `issues` runs are on the default branch, so they get it.
 - **An organization project:** a GitHub App token or a fine-grained token with the organization's Projects permission.
 
-An empty `board-token` (the secret is missing) skips the board with a warning; the issue side still runs.
+An empty `board-token` (the secret is missing) skips the board with a warning; the issue side still runs. In Actions an
+empty repository `token` is a red run: a `gh` login stored on a self-hosted runner never stands in for either token.
 
 ## Backfill
 
@@ -112,7 +126,8 @@ python3 fork-ci/actions/board-sync/board_sync.py backfill --repo OWNER/NAME --co
 
 It reads the whole board and every open issue (and pull request, with `pullRequests.add`) first, refuses to write from a
 partial read, then adds what has no card, sets its fields, and applies the closed and merged rules to this repository's
-cards. Running it again changes nothing. Without `BOARD_TOKEN` in the environment it uses the `gh` login.
+cards. Running it again changes nothing. Outside Actions, without `BOARD_TOKEN` in the environment it uses the `gh`
+login.
 
 ## Config
 
