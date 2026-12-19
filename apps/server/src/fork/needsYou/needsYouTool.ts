@@ -35,7 +35,7 @@ export const NeedsYouStepToolResult = Schema.Struct({
 export type NeedsYouStepToolResult = typeof NeedsYouStepToolResult.Type;
 
 const AFTER_RECORD =
-  "The owner sees it on Waiting on you as needing them at this machine. Do not wait for it: go on with other work, or end the turn, and check later with `id`.";
+  "The owner sees it on Waiting on you, and as a card in the orchestrator thread your chain leads to, as needing them at this machine. Do not wait for it: go on with other work, or end the turn, and check later with `id`.";
 
 const refused = (reason: string, id: string | null = null): NeedsYouStepToolResult => ({
   state: "refused",

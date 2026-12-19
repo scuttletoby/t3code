@@ -17,7 +17,7 @@ import { createPortal } from "react-dom";
 import type { ThreadStructureVisibleTurnItem } from "@t3tools/client-runtime/state/shell";
 
 import { useQuietThreadProjection } from "../../../state/entities";
-import { useEnvironment } from "../../../state/environments";
+import { readPrimaryEnvironmentId, useEnvironment } from "../../../state/environments";
 import { useEnvironmentScope } from "../../../state/session";
 import { buildThreadRouteParams } from "../../../threadRoutes";
 import { environmentThreadDetails, threadEnvironment } from "../../../state/threads";
@@ -27,6 +27,8 @@ import { ComposerPendingApprovalActions } from "../../chat/ComposerPendingApprov
 import { LinkRequestCard } from "../../chat/LinkRequestCard";
 import { SecretRequestCard } from "../../chat/SecretRequestCard";
 import { Button } from "../../ui/button";
+import { markNeedsYouStepDone } from "../ownerQuestions/needsYouStepsApi";
+import { doneNotSaved } from "../ownerQuestions/needsYouSteps.logic";
 import { type AnswerHere, answerCardItem } from "./promptMirrorAnswer.logic";
 
 const NO_ITEMS: ReadonlyArray<ThreadStructureVisibleTurnItem> = [];
@@ -50,6 +52,7 @@ export function PromptMirrorMachineName({
 export function PromptMirrorAnswer({ answer }: { readonly answer: AnswerHere }) {
   if (answer.kind === "approval") return <ApprovalAnswer answer={answer} />;
   if (answer.kind === "question") return <OpenThreadAnswer answer={answer} />;
+  if (answer.kind === "step") return <StepDoneAnswer answer={answer} />;
   return <CardAnswer answer={answer} kind={answer.kind} />;
 }
 
@@ -70,6 +73,50 @@ function OpenThreadAnswer({ answer }: { readonly answer: AnswerHere }) {
       >
         Open its thread
       </Button>
+    </div>
+  );
+}
+
+/**
+ * A step only a person at that machine can take: its Done, sent to this app's own server, which
+ * keeps the step. A step on another machine is marked done on that machine's page. The card goes
+ * on the mirror's next read.
+ */
+function StepDoneAnswer({ answer }: { readonly answer: AnswerHere }) {
+  const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
+  const [error, setError] = useState<string | null>(null);
+  if (answer.threadRef.environmentId !== readPrimaryEnvironmentId()) return null;
+  return (
+    <div className="flex flex-col gap-2 text-xs">
+      <div>
+        <Button
+          size="sm"
+          variant="outline"
+          disabled={state !== "idle"}
+          onClick={() => {
+            setState("saving");
+            setError(null);
+            markNeedsYouStepDone(answer.promptId).then(
+              (done) => {
+                const issue = doneNotSaved(done);
+                setError(issue === null ? null : `Not saved: ${issue}.`);
+                setState(issue === null ? "saved" : "idle");
+              },
+              (cause: unknown) => {
+                setError(cause instanceof Error ? cause.message : "Done was not saved.");
+                setState("idle");
+              },
+            );
+          }}
+        >
+          {state === "saved" ? "Done" : "Mark done"}
+        </Button>
+      </div>
+      {error !== null ? (
+        <p role="alert" className="text-destructive">
+          {error}
+        </p>
+      ) : null}
     </div>
   );
 }

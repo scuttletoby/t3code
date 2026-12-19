@@ -1,6 +1,7 @@
 /**
  * Fork (issue 808): every open person prompt of every thread here, and linked machines' that lead
- * here, with the thread a person reads for it. Derived on each read, keyed by machine + thread +
+ * here, with the thread a person reads for it. A step a thread recorded with `needs_you_step` is
+ * one too (kind `step`, issue 2269), so it reaches the orchestrator as the other prompts do. Derived on each read, keyed by machine + thread +
  * prompt id; only linked machines' last answers are held, in memory. Labels only; wakes no agent.
  */
 import {
@@ -41,6 +42,8 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
+import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
+import type { StepRecord } from "./needsYou/needsYouSteps.ts";
 import {
   type ChainThread,
   READING_CHAIN_MAX,
@@ -54,6 +57,11 @@ import * as ThreadStarters from "./threadStarters.ts";
 
 /** A linked machine's own prompts whose chain leads to the caller: its link token only. */
 export const PROMPT_INDEX_PEER_PATH = "/api/fork/prompt-index-peer";
+/**
+ * The query a caller that reads `step` prompts adds. A build without it is never sent one: its
+ * answer decoder knows only the kinds it was built with, so one step would refuse the whole answer.
+ */
+export const PEER_WITH_STEPS = "with=steps";
 
 /** Threads with open prompts read per index, newest first: more is not a real fleet. */
 const MAX_THREADS = 100;
@@ -258,7 +266,8 @@ const keyOf = (here: EnvironmentId, entry: Pick<MirrorEntry, "machine" | "childT
 
 /**
  * The index cards a thread here shows: prompts whose reading thread it is, less its own (its view
- * shows them) and its open tasks' threads (the task cards cover them), each prompt once.
+ * shows them) and its open tasks' threads (the task cards cover them), each prompt once. A step
+ * shows even then: neither a thread's view nor a task card shows one.
  */
 export const cardsFor = (
   index: ReadonlyArray<IndexEntry>,
@@ -276,7 +285,8 @@ export const cardsFor = (
   );
   return index.flatMap(({ entry, reading }) => {
     if (reading.type !== "thread" || reading.environmentId !== here) return [];
-    if (reading.threadId !== threadId || covered.has(keyOf(here, entry))) return [];
+    if (reading.threadId !== threadId) return [];
+    if (entry.kind !== "step" && covered.has(keyOf(here, entry))) return [];
     const key = `${keyOf(here, entry)}\u0000${entry.promptId ?? ""}`;
     if (seen.has(key)) return [];
     seen.add(key);
@@ -360,16 +370,64 @@ const promptsOfThread = (threads: Threads, threadId: ThreadId) =>
       ),
     );
 
-/** Every open prompt here. */
-const localPrompts = (threads: Threads, candidates: Effect.Effect<ReadonlyArray<ThreadId>>) =>
-  candidates.pipe(
-    Effect.flatMap((ids) =>
-      Effect.forEach(ids, (threadId) => promptsOfThread(threads, threadId), {
-        concurrency: READ_CONCURRENCY,
-      }),
+/**
+ * The open steps here as prompts, oldest first; none for a thread archived, deleted or not here
+ * (the "Waiting on you" page still lists every open step).
+ */
+const stepPrompts = (threads: Threads, steps: Effect.Effect<ReadonlyArray<StepRecord>>) =>
+  steps.pipe(
+    Effect.map((records) =>
+      records
+        .filter((record) => record.state === "open" && PROMPT_ID.test(record.threadId))
+        .toSorted((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))
+        .slice(0, MAX_THREADS),
+    ),
+    Effect.flatMap((open) =>
+      Effect.forEach(
+        open,
+        (record) =>
+          threads.getThreadShell(ThreadId.make(record.threadId)).pipe(
+            Effect.map((shell): ReadonlyArray<IndexedPrompt> =>
+              shell === null || shell.archivedAt !== null || shell.deletedAt !== null
+                ? []
+                : [
+                    {
+                      threadId: shell.id,
+                      title: shell.title,
+                      kind: "step",
+                      promptId: record.id,
+                      label: record.step,
+                    },
+                  ],
+            ),
+            Effect.orElseSucceed(() => [] as ReadonlyArray<IndexedPrompt>),
+          ),
+        { concurrency: READ_CONCURRENCY },
+      ),
     ),
     Effect.map((found) => found.flat()),
   );
+
+/** Every open prompt here, the steps after the others. */
+const localPrompts = (
+  threads: Threads,
+  candidates: Effect.Effect<ReadonlyArray<ThreadId>>,
+  steps: Effect.Effect<ReadonlyArray<StepRecord>>,
+) =>
+  Effect.all(
+    [
+      candidates.pipe(
+        Effect.flatMap((ids) =>
+          Effect.forEach(ids, (threadId) => promptsOfThread(threads, threadId), {
+            concurrency: READ_CONCURRENCY,
+          }),
+        ),
+        Effect.map((found) => found.flat()),
+      ),
+      stepPrompts(threads, steps),
+    ],
+    { concurrency: 2 },
+  ).pipe(Effect.map(([prompts, open]) => [...prompts, ...open]));
 
 /** The walk's reads over this server's services. */
 const walkSources = (input: {
@@ -481,7 +539,7 @@ const makePeerReader = (
       );
       const response = yield* noRedirects.execute(
         HttpClientRequest.get(
-          `${peer.value.url}${PROMPT_INDEX_PEER_PATH}?environmentId=${encodeURIComponent(here)}`,
+          `${peer.value.url}${PROMPT_INDEX_PEER_PATH}?environmentId=${encodeURIComponent(here)}&${PEER_WITH_STEPS}`,
         ).pipe(HttpClientRequest.bearerToken(peer.value.token), HttpClientRequest.acceptJson),
       );
       if (response.status === 503) return { type: "unreachable" } as const;
@@ -572,10 +630,12 @@ const peerPrompts = (
   world: ReadingWorld,
   caller: EnvironmentId,
   sessionId: string,
+  withSteps: boolean,
 ): PeerPrompts =>
   index.flatMap(({ entry, reading }) =>
     entry.machine === null &&
     entry.kind !== null &&
+    (withSteps || entry.kind !== "step") &&
     entry.promptId !== null &&
     reading.type === "thread" &&
     reading.environmentId === caller &&
@@ -607,6 +667,8 @@ export interface PromptIndexReader {
 /** Builds the reader over this server's services; a service a server lacks reads as none. */
 export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options?: {
   readonly candidates?: Effect.Effect<ReadonlyArray<ThreadId>>;
+  /** The steps recorded here (every state); by default the server's `needs-you-steps.json`. */
+  readonly steps?: Effect.Effect<ReadonlyArray<StepRecord>>;
   readonly readPeer?: ReadPeer;
 }) {
   const threads = yield* ThreadManagement.ThreadManagementService;
@@ -629,6 +691,18 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
           ),
         )
       : Effect.succeed([] as ReadonlyArray<ThreadId>));
+  const steps =
+    options?.steps ??
+    (yield* makeNeedsYouStore).read.pipe(
+      Effect.flatMap((read) =>
+        read.ok
+          ? Effect.succeed(read.records)
+          : // The page names an unreadable file; the cards show the other prompts.
+            Effect.logWarning("prompt index: the needs-you steps cannot be read", {
+              issue: read.issue,
+            }).pipe(Effect.as([] as ReadonlyArray<StepRecord>)),
+      ),
+    );
   const readPeer =
     options?.readPeer ??
     (Option.isSome(links) && Option.isSome(http)
@@ -664,7 +738,7 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     linked: ReadonlySet<EnvironmentId> | "any",
     peers: ReadonlyArray<PeerFound>,
   ) {
-    const local = yield* localPrompts(threads, candidates);
+    const local = yield* localPrompts(threads, candidates, steps);
     const roles = (yield* settings.getSettings.pipe(
       Effect.map((value) => value.threadRoles),
       Effect.orElseSucceed(() => ({ assistant: null, orchestrators: {} }) as const),
@@ -704,15 +778,17 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
   const peerRead = yield* Effect.cachedWithTTL(resolve("any", []), SHARED_READ);
   /**
    * This machine's own prompts whose chain leads to `caller`, for that machine's index, asked over
-   * the link session `sessionId`; `null` (refused): the caller named this machine.
+   * the link session `sessionId`; `null` (refused): the caller named this machine. Steps only for
+   * a caller that reads them (`withSteps`).
    */
   const forPeer = Effect.fn("PromptIndex.forPeer")(function* (
     caller: EnvironmentId,
     sessionId: string,
+    withSteps: boolean,
   ): Effect.fn.Return<PeerPrompts | null> {
     if (caller === here) return null;
     const { index, world } = yield* peerRead;
-    return peerPrompts(index, world, caller, sessionId);
+    return peerPrompts(index, world, caller, sessionId, withSteps);
   });
 
   return { reader: { here, read } satisfies PromptIndexReader, forPeer };
@@ -732,13 +808,17 @@ export const handlePeer = Effect.fn("fork.promptIndex.handlePeer")(function* (
   if (request.headers.origin !== undefined) return text("Not Found", 404);
   const client = yield* auth.authenticateMcpClient(request).pipe(Effect.option);
   if (Option.isNone(client) || !client.value.peerLink) return text("Not Found", 404);
-  const caller = decodeEnvironmentId(
-    new URL(request.url, "http://link.invalid").searchParams.get("environmentId"),
-  );
+  const query = new URL(request.url, "http://link.invalid").searchParams;
+  const caller = decodeEnvironmentId(query.get("environmentId"));
+  const withSteps = query.getAll("with").includes(PEER_WITH_STEPS.slice("with=".length));
   if (Option.isNone(caller) || !PROMPT_ID.test(caller.value)) {
     return text("environmentId is required", 400);
   }
-  const prompts = yield* forPeer(caller.value as EnvironmentId, client.value.sessionId).pipe(
+  const prompts = yield* forPeer(
+    caller.value as EnvironmentId,
+    client.value.sessionId,
+    withSteps,
+  ).pipe(
     Effect.asSome,
     Effect.catchCause(() => Effect.succeedNone),
   );
@@ -775,6 +855,7 @@ export class PromptIndexService extends Context.Service<
     readonly forPeer: (
       caller: EnvironmentId,
       sessionId: string,
+      withSteps: boolean,
     ) => Effect.Effect<PeerPrompts | null>;
   }
 >()("t3/fork/promptIndex/PromptIndexService") {}

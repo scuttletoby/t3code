@@ -10,7 +10,11 @@ import { EnvironmentId, NodeId, ThreadId } from "./baseSchemas.ts";
 export const PROMPT_MIRROR_PATH = "/api/fork/prompt-mirror";
 export const PROMPT_INDEX_PATH = "/api/fork/prompt-index";
 
-export const MirrorKind = Schema.Literals(["question", "approval", "secret", "pairing"]);
+/**
+ * `step`: a step only a person at that machine can take (`needs_you_step`); its label is the step.
+ * A linked machine is sent one only when it asks for steps (prompt-index peer `with=steps`).
+ */
+export const MirrorKind = Schema.Literals(["question", "approval", "secret", "pairing", "step"]);
 export type MirrorKind = typeof MirrorKind.Type;
 
 /** Why a task's prompts are not known now: a linked machine's reasons, or a thread here unreadable. */

@@ -244,6 +244,38 @@ describe("prompt mirror cards", () => {
     expect(promptMirrorAnswerCard(REF, connected)(entry())).toBeNull();
   });
 
+  it("a child's needs-you step names the step; marked done here only for this machine's", () => {
+    const step = (machine: unknown) =>
+      entry({
+        taskId: null,
+        task: "back up photos",
+        kind: "step",
+        promptId: "step-1",
+        label: "Allow the disk access prompt",
+        machine,
+      });
+    const linked = step({ environmentId: "env-b", label: "Build box" });
+    const [there] = cards([linked], ["env-b"]);
+    expect(there!.title).toBe(
+      "Thread “back up photos” on Build box waits on a step by you: Allow the disk access prompt",
+    );
+    expect(text(there!.description)).toBe(
+      "Only a person at Build box can do it. Mark it done on that machine's Waiting on you page.",
+    );
+    // This machine's step: the card holds its Done, sent to this app's own server.
+    const here = promptMirrorAnswerCard(REF, ["env-a"] as never)(step(null)) as unknown as Record<
+      "card",
+      { props: unknown }
+    >;
+    expect(here.card.props).toEqual({
+      answer: {
+        threadRef: { environmentId: "env-a", threadId: "thread-child" },
+        kind: "step",
+        promptId: "step-1",
+      },
+    });
+  });
+
   it("a task whose prompts are not known shows a card with the reason, never nothing", () => {
     const [unknown] = cards([
       entry({
