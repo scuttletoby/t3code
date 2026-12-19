@@ -75,6 +75,12 @@ _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
 import t3_api, t3_codex_usage, usage_reserve  # noqa: E402
+try:   # the owner's fast day: a daytime review start is refused (common/daytime_review.py, owner 12-19)
+    import daytime_review  # noqa: E402
+except ImportError as _e:   # a missing module holds every review item (never starts one unchecked); writers run
+    daytime_review, DAYTIME_REVIEW_MISSING = None, f'common/daytime_review.py cannot load ({_e})'
+else:
+    DAYTIME_REVIEW_MISSING = None
 
 KINDS = ('writer', 'lens', 'other')
 # The check before a lens or writer starts and before the ready label (fork issue #888, review and context): the
@@ -2685,7 +2691,11 @@ class Filler:
             gate refuses that head whatever the lens says, so the body is fixed first;
           - a lens or writer whose `round` is past dispatchCheck.roundCap: no lens round can read its result, and
             the gate fails the head (a person decides).
-        GitHub unreadable: the item waits, as for readyWhen."""
+        GitHub unreadable: the item waits, as for readyWhen. Before all of these: a review start in the day
+        (daytime_problem)."""
+        day = self.daytime_problem(it)
+        if day:
+            return day
         kind = it.get('kind')
         if kind not in ('lens', 'writer'):
             return None
@@ -2831,6 +2841,28 @@ class Filler:
         with contextlib.suppress(FileNotFoundError):
             os.remove(path)
         self.log(f'not starting {it["id"]}: {why}; dropped at pick time, moved to {d}')
+
+    def daytime_problem(self, it):
+        """None unless the item is a review (kind lens, role review, or a title that is a review round or a fix of
+        review findings) that neither belongs to the nightly audit's open night nor carries the owner's own request
+        (common/daytime_review.py): daytime pull requests merge on green with no review (owner 12-19). Such an item
+        is not started and not deleted: its parent is told once, and it starts if the reason goes (a night opens
+        that names it)."""
+        title, role, kind = it.get('title'), it.get('role'), it.get('kind')
+        if daytime_review is None:
+            if kind == 'lens' or role == 'review':
+                return self.refuse_start(it, 'daytime:lib', f'a review item, and {DAYTIME_REVIEW_MISSING}: it waits')
+            return None
+        shape = daytime_review.review_shape(title, '', role=role, kind=kind)
+        if not shape:
+            return None
+        texts = [it.get('id'), title, self.brief_of(it.get('brief'), {})]
+        ok, how = daytime_review.decide(shape, texts, self.w.now(),
+                                        self.cfg.get('nightlyAuditStateDir') or daytime_review.DEFAULT_STATE_DIR)
+        if ok:
+            return None
+        return self.refuse_start(it, 'daytime', daytime_review.refusal(f'item {it.get("id")}', how)
+                                 + ' Delete it, or keep it for the night')
 
     def refuse_start(self, it, key, why):
         """`why` the item does not start, told once per item and reason to its parent; returned for the log."""

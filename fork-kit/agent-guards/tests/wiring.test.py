@@ -58,6 +58,7 @@ class Entries(unittest.TestCase):
                                  ('PreToolUse', 'Bash|Monitor', [600]),   # leak-guard: a big push is read whole
                                  ('PreToolUse', 'Bash|Monitor|Read|Grep', [60]),   # rule-guard (#1220, #870)
                                  ('PreToolUse', issuedup.TOOL_MATCHER, [60]),   # rule-guard (#1769)
+                                 ('PreToolUse', wiring.REVIEW_START_MATCHER, [60]),   # review-guard (owner 12-19)
                                  ('PreToolUse', leak.POST_TOOLS_MATCHER, [600]),
                                  ('PreToolUse', 'Bash', [60]), ('PreToolUse', 'Read', [60]),
                                  ('PreToolUse', '', [60]), ('PostToolUse', '', [60]),   # overseer-guard
@@ -261,7 +262,7 @@ class Check(unittest.TestCase):
     def test_the_kit_entries_pass(self):
         code, lines = self.run_check(self.settings)
         self.assertEqual(code, 0, '\n'.join(lines))
-        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 27, '\n'.join(lines))
+        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 29, '\n'.join(lines))
         self.assertEqual(lines[-1], 'check: test settings: OK')
         # lens A nit: the hooks ran with HOME in check's own temporary folder; nothing (log, cache, state) is
         # written in the caller's HOME
@@ -279,7 +280,7 @@ class Check(unittest.TestCase):
                                                     hook=os.path.join(fx.BIN, 'leak-guard')))
         code, lines = self.run_check(self.settings)
         self.assertEqual(code, 0, '\n'.join(lines))
-        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 28, '\n'.join(lines))
+        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 30, '\n'.join(lines))
         self.assertIn('PASS leak-guard (PreToolUse) a comment that holds pattern line 2', '\n'.join(lines))
 
     def test_facts_hook_with_a_home_folder_table_wants_and_gets_context(self):

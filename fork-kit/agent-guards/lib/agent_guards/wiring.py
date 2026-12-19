@@ -20,7 +20,7 @@ first checks that the hook file is there, so a missing hook fails the way its ki
   facts-hook, poll-loop-guard,
   read-size-guard,
   batch-nudge, rule-guard,
-  budgeted-files-guard
+  budgeted-files-guard, review-guard
 
 actions-disable-guard, capacity-pipe-guard, leak-guard, memory-index-guard and rule-guard run on every Bash call, so their entries start
 the hook through agent-guards-fast (FAST) when that file is there: it passes what the hook surely passes and runs the
@@ -42,13 +42,15 @@ from agent_guards.issuedup import TOOL_MATCHER as CREATE_ISSUE_MATCHER
 from agent_guards.leak import POST_TOOLS_MATCHER
 
 BIN = '/usr/local/bin'
+# the tools that start a child agent or a review (review-guard)
+REVIEW_START_MATCHER = r'^(Agent|Task|Skill|mcp__.+__(delegate_task|lens_start|t3_thread_launch|create_threads))$'
 DROP_IN_NAME = 'agent-guards.json'
 MANAGED_DIR = '/etc/claude-code'                  # Claude Code's managed settings folder on Linux
 DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
          'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
-         'leak-guard', 'rule-guard', 'overseer-guard', 'budgeted-files-guard')
+         'leak-guard', 'rule-guard', 'overseer-guard', 'budgeted-files-guard', 'review-guard')
 CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
 # a gated hook runs only in a session whose environment carries its marker (overseer-guard: T3's server sets it)
 GATES = {'overseer-guard': ('T3CODE_THREAD_ROLE', 'overseer')}
@@ -69,6 +71,7 @@ WHAT_IS_LOST = {
     'rule-guard': 'hook skipped, the written-rule patterns are NOT checked',
     'overseer-guard': 'hook skipped, an overseer\'s turn is NOT limited',
     'budgeted-files-guard': 'hook skipped, the budgeted files are NOT checked',
+    'review-guard': 'hook skipped, daytime review starts are NOT refused',
 }
 # No hook's work is cut off because a machine is slow (#1891). Claude Code needs a number, so it is one that no working
 # hook reaches: CLOSED_SECONDS for the hooks that refuse when they are cut off, OPEN_SECONDS for the ones that are
@@ -89,6 +92,7 @@ ENTRIES = (
     ('PreToolUse', POST_TOOLS_MATCHER, ['leak-guard']),   # the fork's GitHub post tools (MCP)
     ('PreToolUse', 'Bash|Monitor|Read|Grep', ['rule-guard']),   # Read, Grep: secretRead (#870)
     ('PreToolUse', CREATE_ISSUE_MATCHER, ['rule-guard']),   # issueDuplicates (#1769)
+    ('PreToolUse', REVIEW_START_MATCHER, ['review-guard']),   # daytime review starts (owner 12-19)
     ('PreToolUse', None, ['overseer-guard']),
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['memory-index-guard']),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', ['batch-nudge']),
