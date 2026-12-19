@@ -1,7 +1,7 @@
 /**
  * Fork (fleet usage, fork issue 1146): the clock a fleet answer is aged by. It ticks every minute
  * on its own, so a kept answer (the server stopped answering) goes stale even while the page's
- * `now` stands still. A reader of `asLimitAccounts` (the work panel) passes this too.
+ * `now` stands still.
  */
 import { useNowMinute } from "../../../hooks/useNowMinute";
 

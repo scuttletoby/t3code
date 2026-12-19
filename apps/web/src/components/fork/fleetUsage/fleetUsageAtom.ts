@@ -1,7 +1,7 @@
 /**
  * Fork (fleet usage, fork issue 1146): the `fork.fleetUsage` read of the server this client is
  * connected to, refreshed once a minute while something shows it. The server answers every reader
- * from one round, so a second reader (the work panel's usage row) asks no machine again.
+ * from one round, so a second reader asks no machine again.
  */
 import { useAtomValue } from "@effect/atom-react";
 import { createEnvironmentRpcQueryAtomFamily } from "@t3tools/client-runtime/state/runtime";
@@ -29,7 +29,7 @@ const lastReceivedByEnvironment = new Map<EnvironmentId, ReceivedFleetUsage>();
  * The last answer and when this client received it (`null`: none yet, no server, or a version
  * without it). A failed refresh keeps the last answer with its own time, and rereading a server's
  * cached round keeps the first arrival time for that `answeredAt`, so it ages and goes stale
- * (`mergeFleetPresentations`, `asLimitAccounts` with `useFleetUsageNow`) instead of resetting.
+ * (`mergeFleetPresentations` with `useFleetUsageNow`) instead of resetting.
  */
 export const forkFleetUsageAtom = Atom.make((get): ReceivedFleetUsage | null => {
   const environmentId = get(primaryEnvironmentIdAtom);

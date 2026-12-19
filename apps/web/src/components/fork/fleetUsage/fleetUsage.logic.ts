@@ -1,7 +1,6 @@
 /**
  * Fork (fleet usage, fork issues 1146 & 1553): age and fold linked-machine usage readings into the
- * original Usage tab presentations (one deduped list using the original per-provider bars) and adapt
- * them for the work panel.
+ * original Usage tab presentations (one deduped list using the original per-provider bars).
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import {
@@ -118,26 +117,6 @@ function agedFleetUsage(
       };
     }),
   };
-}
-
-/**
- * The fleet's accounts in the shape upstream's `LimitAccount` has for the work panel's usage row
- * (`usageAccounts` there), aged to `now`: an unknown account carries its reason as
- * `limits.unavailable`.
- */
-export function asLimitAccounts(received: ReceivedFleetUsage | null, now: number) {
-  return (agedFleetUsage(received, now)?.accounts ?? []).map((account) => ({
-    key: account.key,
-    driver: account.driver,
-    displayName: account.plan ? `${account.name} · ${account.plan}` : account.name,
-    email: undefined,
-    limits: {
-      windows: account.state === "known" ? account.windows : [],
-      ...(account.state === "known"
-        ? {}
-        : { unavailable: { message: account.reason ?? "No machine has a fresh reading." } }),
-    },
-  }));
 }
 
 const isDriver = Schema.is(ProviderDriverKind);

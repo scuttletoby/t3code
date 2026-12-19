@@ -1,5 +1,5 @@
 {
-  "why": "Fork settings live in forkSettings.ts; settings.ts takes them with one spread per struct (the client settings patch's spread saves the client fork settings: the owner-questions page switch, the calm sidebar's toggle and the work panel's switch). automaticUpdates stays inline: upstream's pending setting has the same name and place.",
+  "why": "Fork settings live in forkSettings.ts; settings.ts takes them with one spread per struct (the client settings patch's spread saves the client fork settings: the owner-questions page switch, the calm sidebar's toggle and the sidebar's Memory section). automaticUpdates stays inline: upstream's pending setting has the same name and place.",
   "added": [
     "import * as ForkSettings from \"./forkSettings.ts\";",
     "export * from \"./forkSettings.ts\";",

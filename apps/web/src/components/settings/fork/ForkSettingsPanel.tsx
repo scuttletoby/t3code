@@ -51,7 +51,7 @@ import {
   UsagePacingAdvancedRows,
   UsagePacingPrimaryRows,
 } from "./UsagePacingSettings";
-import { WorkPanelRow } from "./WorkPanelSettings";
+import { SidebarMemoryRow } from "./SidebarMemorySettings";
 
 const PROJECT_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
   "mcp-profiles",
@@ -162,8 +162,8 @@ export function ForkSettingsPanel() {
       </SettingsSection>
       <SettingsSection id="fork-interface-section" title="Interface">
         <OwnerQuestionsRow />
-        <WorkPanelRow />
         <CalmSidebarRow />
+        <SidebarMemoryRow />
         <AssistantLookRow />
       </SettingsSection>
       <ForkAdvancedSection
