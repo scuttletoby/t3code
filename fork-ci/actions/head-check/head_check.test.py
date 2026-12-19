@@ -2632,8 +2632,9 @@ class Runs(unittest.TestCase):
         self.assertIn('::error::', out)
         self.assertEqual(self.read_file('output'), 'result=fail\n')
         # The default branch's tip (checkout mode: the config's commit) unread, or one GitHub names that cannot be
-        # fetched: never a pass, nothing else read. Bare, the gate named it (--base): it is never read here.
-        for tip, want in (([(1, '')] * H.ATTEMPTS, 1), ([(0, '{"data": {"repository": null}}')] * H.ATTEMPTS, 1),
+        # fetched: refused (nothing of the head was judged), never a pass, nothing else read. Bare, the gate named it (--base): it is never read here.
+        for tip, want in (([(1, '')] * H.ATTEMPTS, H.REFUSED),
+                          ([(0, '{"data": {"repository": null}}')] * H.ATTEMPTS, H.REFUSED),
                           ('e' * 40, H.REFUSED)):
             with self.subTest(tip=tip):
                 calls = []

@@ -489,8 +489,8 @@ def path_row(mode, judgement, warnings=()):
 
 def decide(repo, n, config_path, checkout, required, pass_drafts, gh, sleep, out, problems):
     """The one rule path of both modes: (code, ok, reason, rows). code is REFUSED (every problem printed at once; only
-    the default branch's tip is read from GitHub before), 1 for a failed head (or a pull request or a default branch
-    tip GitHub would not give), 0 for a pass. With a `review` block in the default branch's config, the path rules are
+    the default branch's tip is read from GitHub before, and one GitHub would not give is refused too), 1 for a failed
+    head (or a pull request GitHub would not give), 0 for a pass. With a `review` block in the default branch's config, the path rules are
     judged first: a change they cannot judge is REFUSED (fail closed, in either mode), and in `enforce` their lenses
     join `required`."""
     cfg, paths = None, None
@@ -499,10 +499,11 @@ def decide(repo, n, config_path, checkout, required, pass_drafts, gh, sleep, out
     if not problems:
         # Bare, the base is the default branch's tip the gate read from GitHub's API just now (head_gate.preflight).
         tip, why = (checkout.merge_parents()[0], None) if checkout.bare else default_tip(repo, gh, sleep)
-        if tip is None:
-            return 1, False, (f'could not read the default branch\'s tip from GitHub after {ATTEMPTS} tries, so the '
-                              f'config that judges the head is not known: {why}'), []
-        cfg = tip_config(checkout, config_path, tip, problems, out)
+        if tip is None:   # refused, not failed: nothing of the head was judged, and its author has nothing to fix
+            problems.append(f'could not read the default branch\'s tip from GitHub after {ATTEMPTS} tries, so the '
+                            f'config that judges the head is not known: {why}')
+        else:
+            cfg = tip_config(checkout, config_path, tip, problems, out)
     if cfg is not None:
         why = merged_config_problem(checkout, config_path)
         if why:

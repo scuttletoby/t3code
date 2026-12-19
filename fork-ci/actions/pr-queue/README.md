@@ -998,7 +998,24 @@ Before the request `<repo>#head-check <head> config <blob>` is added to
 default-branch config, whatever GitHub answered and however many runs follow; the
 re-run reads the same config the queue read, so its note then matches and nothing
 re-runs it again. Only a newer config on the default branch (a new key) can ask
-again, once. A run that stops after the record and before the request, a record
+again, once. The record is checked before the Actions API is read, and a
+finished job's note is kept in `STATE.notes`, so a pull request told once costs
+no more reads on each run after. "Once" is per state file: a project that runs
+the queue with two `--state-file` paths gets up to one re-run per state file
+(still bounded); the reusable workflow refuses a run on any branch but the
+default one, whose config is the one the check reads. Each run that lists every
+open pull request (fewer than `list_limit`) drops the keys of heads that are no
+open pull request's head any more, and the notes of jobs no open pull request's
+checks link, so neither file grows for ever; a pull request closed and opened
+again at the same head can so get one more re-run per config.
+
+One window costs at most one re-run: the queue reads its config from its own
+checkout of the default branch, made when its run started, and the check reads
+the tip when it runs. When the default branch changed the config in between, a
+check judged under the newer config names a blob the queue does not know yet,
+so the queue re-runs it once, keyed by its own older blob. That re-run reads the
+newest config again, and the next queue run, whose checkout holds it, finds the
+note equal to its own blob and settles it. A run that stops after the record and before the request, a record
 that cannot be read or written, a refused request, or a head check that fails
 again under a config already asked for, is told on the pull request ("was judged
 under an older config": re-run it by hand or push), never re-run. A job with no
@@ -1143,7 +1160,7 @@ is `/` or ends in `..`, a config error, or a git older than 2.43
 (`merge-tree --write-tree` that honours `GIT_ATTR_SOURCE`). A `/` or `/.` at
 the end of `--state-file`, `--cache` or `--lock-file` is dropped: the queue
 names its other files (`CACHE.merge`, `CACHE.new`, `CACHE.old-*`, `STATE.lock`,
-`STATE.fsck-known`, `STATE.bad`, `STATE.bad-*`, `STATE.told-bad`, `STATE.reruns`) by adding to those paths, and they belong beside the cache
+`STATE.fsck-known`, `STATE.bad`, `STATE.bad-*`, `STATE.told-bad`, `STATE.reruns`, `STATE.notes`) by adding to those paths, and they belong beside the cache
 and the plan, not inside.
 
 `--state-file` (`STATE`) holds the plan of the run that turned auto-merge off:

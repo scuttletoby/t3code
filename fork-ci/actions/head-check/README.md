@@ -97,14 +97,16 @@ It passes when:
 - it is a draft and `pass-drafts` is `true`.
 
 It fails (exit 1), never passes, when anything is unknown: GitHub cannot be
-read after three tries (also the default branch's tip, so the config that
-judges the head is not known), its answer is malformed, the checkout's merge commit
+read after three tries, its answer is malformed, the checkout's merge commit
 merges another head than the one GitHub reports (a newer push has its own
 run), or the read commit is not in the checkout and cannot be fetched (GitHub
 no longer has it, or the checkout kept no credentials: see Usage).
 
 It refuses to start (exit 2, before it reads the pull request, every reason at
-once; in checkout mode after it read the default branch's tip) on
+once; in checkout mode after it read the default branch's tip) on a default
+branch tip GitHub does not give after three tries (the config that judges the
+head is not known; nothing of the head is judged, so its author has nothing to
+fix),
 a config error (also a default branch tip without the config, or one that is
 not in the checkout and cannot be fetched), a missing pull
 request number (not a `pull_request` event), a lens name in `required-lenses`
