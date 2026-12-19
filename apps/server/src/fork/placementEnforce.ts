@@ -71,7 +71,7 @@ const WHY_REFUSED_BEFORE =
 
 /** Joined to this machine's `slots_full` when no linked machine took the child. */
 export const SPILL_NONE_PREFIX = "No linked machine took it either:";
-export const SPILL_SHARED =
+const SPILL_SHARED =
   "Only a worktree child moves to a linked machine with room (isolation \"worktree\", from the parent's pushed commit); a shared child works in this machine's folder.";
 
 /** A call that already went to a linked machine here, whose pick is gone (the store was lost). */
