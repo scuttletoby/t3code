@@ -56,6 +56,7 @@ export const MCP_T3_TOOLKIT_GROUPS: Readonly<Record<string, McpT3ToolGroup | nul
   waits: "waits",
   workflow: "workflows",
   feedback: "feedback",
+  homeWidgets: "widgets",
   message: null,
   toolSearch: null,
 };

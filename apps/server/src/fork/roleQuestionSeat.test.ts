@@ -18,6 +18,7 @@ import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter"
 import { materializeReplayTranscriptWorkspace } from "@t3tools/provider-testing/replayTranscript";
 import { checkpointWorkspace } from "@t3tools/provider-testing/replayWorkspace";
 import { formatClaudeResumeCompactionQuestion } from "@t3tools/shared/claudeCompaction";
+import * as CodexReplay from "effect-codex-app-server/replay";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
@@ -33,7 +34,7 @@ import { ServerConfig } from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
 import * as ClaudeAdapter from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
-import { CodexOrchestratorReplayHarness } from "../orchestration-v2/Adapters/CodexAdapter.testkit.ts";
+import * as CodexAdapterTestkit from "../orchestration-v2/Adapters/CodexAdapter.testkit.ts";
 import { provideDeterministicTestRuntime } from "../../testkit/DeterministicRuntime.ts";
 import {
   materializeFixtureInput,
@@ -474,7 +475,7 @@ describe("RoleQuestionSeat in the Codex adapter", () => {
         status: "open",
       });
       const workspace = yield* checkpointWorkspace(fixture.name);
-      const transcript = yield* CodexOrchestratorReplayHarness.decodeTranscript(
+      const transcript = yield* CodexAdapterTestkit.CodexOrchestratorReplayHarness.decodeTranscript(
         materializeReplayTranscriptWorkspace(
           materializeReplayTranscriptRuntimeInstructions(
             withQuestions(rootTurnId, rootReply)(recorded),
@@ -513,12 +514,19 @@ describe("RoleQuestionSeat in the Codex adapter", () => {
           runtimePolicyOverride: { ...variant.runtimePolicyOverride, cwd: workspace },
         },
         {
-          ...CodexOrchestratorReplayHarness,
-          makeProviderAdapterRegistryLayer: (replay, options) =>
-            CodexOrchestratorReplayHarness.makeProviderAdapterRegistryLayer(replay, options).pipe(
-              // The scenario's own store (one in-memory database), where MCP profiles read threads.
-              Layer.provide(Layer.merge(settings, SqlitePersistence.layerMemory)),
-            ),
+          ...CodexAdapterTestkit.CodexOrchestratorReplayHarness,
+          // The adapter reads these settings; MCP profiles read threads from the scenario's own
+          // store (one in-memory database).
+          makeProviderAdapterRegistryLayer: (replay) =>
+            Layer.unwrap(
+              Effect.map(CodexReplay.makeReplayDriver(replay), (driver) =>
+                CodexAdapterTestkit.layer({
+                  transcript: replay,
+                  driver,
+                  settings: settings.pipe(Layer.orDie),
+                }),
+              ),
+            ).pipe(Layer.provide(SqlitePersistence.layerMemory.pipe(Layer.orDie))),
         },
       ).pipe(provideDeterministicTestRuntime);
       // The root's question was answered at once with the kept reply (the replay checks the frame)

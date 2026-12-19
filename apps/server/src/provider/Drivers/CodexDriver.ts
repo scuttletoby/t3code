@@ -79,6 +79,7 @@ import {
   codexHomeLaunchArgs,
   codexSharedConfigChanges,
   materializeCodexShadowHome,
+  resolveCodexHomeLayout,
   withCodexSqliteHome,
 } from "./CodexHomeLayout.ts";
 import { makeManagedCodexProvider } from "./CodexManagedProvider.ts";
@@ -237,11 +238,12 @@ export const CodexDriver: ProviderDriver<
       yield* mergeProviderInstanceEnvironment(environment, yield* HostProcess.Environment),
     );
     const environmentHome = instanceEnv.CODEX_HOME;
-    const homeConfig =
+    const inheritedHome =
       !config.homePath.trim() && environmentHome?.trim()
         ? { ...config, homePath: environmentHome }
         : config;
-    const homeLayout = yield* ForkCodexHome.layout(homeConfig, { instanceId, config, environment });
+    const homeConfig = yield* ForkCodexHome.config(inheritedHome, instanceId, config, environment);
+    const homeLayout = yield* resolveCodexHomeLayout(homeConfig);
     const processEnv = withCodexSqliteHome(homeLayout, instanceEnv);
     let login = { changed: Deferred.makeUnsafe<void>(), account: "" };
     const continuationIdentity = codexContinuationIdentity(homeLayout);

@@ -11,7 +11,11 @@ import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
 
 import * as ServerConfig from "../config.ts";
-import { CodexShadowHomeFileSystemError } from "../provider/Drivers/CodexHomeLayout.ts";
+import {
+  CodexShadowHomeFileSystemError,
+  materializeCodexShadowHome,
+  resolveCodexHomeLayout,
+} from "../provider/Drivers/CodexHomeLayout.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -64,22 +68,16 @@ it.layer(layer)("fork Codex instance home", (it) => {
     return path.resolve(path.join(stateDir, "providers", "codex", instanceId, "shadow"));
   });
 
+  const configOf = (homeConfig: CodexSettings, id: string, own: CodexSettings = existingSetup) =>
+    ForkCodexHome.config(homeConfig, ProviderInstanceId.make(id), own, []);
+
   it.effect(
     "gives an added Codex instance its own sign-in home; the default one keeps the shared home",
     () =>
       Effect.gen(function* () {
         const { sharedHome, homeConfig } = yield* sharedHomeIn();
-        // As the driver passes them: its own settings, and the home an inherited CODEX_HOME filled.
-        const layoutOf = (id: string) =>
-          ForkCodexHome.layout(homeConfig, {
-            instanceId: ProviderInstanceId.make(id),
-            config: existingSetup,
-            environment: [],
-          });
-
-        const main = yield* layoutOf("codex");
-        expect(main.mode).toBe("direct");
-        const added = yield* layoutOf("codex_2");
+        expect(yield* configOf(homeConfig, "codex")).toBe(homeConfig);
+        const added = yield* resolveCodexHomeLayout(yield* configOf(homeConfig, "codex_2"));
         expect(added.mode).toBe("authOverlay");
         expect(added.sharedHomePath).toBe(sharedHome);
         expect(added.effectiveHomePath).toBe(yield* shadowOf("codex_2"));
@@ -87,12 +85,8 @@ it.layer(layer)("fork Codex instance home", (it) => {
           added.effectiveHomePath,
         );
         // A home the instance names itself is its own choice.
-        const named = yield* ForkCodexHome.layout(homeConfig, {
-          instanceId: ProviderInstanceId.make("codex_3"),
-          config: { ...existingSetup, homePath: sharedHome },
-          environment: [],
-        });
-        expect(named.mode).toBe("direct");
+        const named = { ...existingSetup, homePath: sharedHome };
+        expect(yield* configOf(homeConfig, "codex_3", named)).toBe(homeConfig);
       }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.scoped),
   );
 
@@ -107,13 +101,12 @@ it.layer(layer)("fork Codex instance home", (it) => {
         yield* fs.writeFileString(path.join(sharedHome, "config.toml"), 'model = "shared"\n');
         yield* fs.writeFileString(path.join(sharedHome, "history.jsonl"), "");
 
-        const layout = yield* ForkCodexHome.layout(homeConfig, {
-          instanceId: ProviderInstanceId.make("codex_local"),
-          config: existingSetup,
-          environment: [],
-        });
+        const config = yield* configOf(homeConfig, "codex_local");
+        // The driver and the adapter each resolve their own layout from it, and set it up again.
+        const layout = yield* resolveCodexHomeLayout(config);
         expect(layout.effectiveHomePath).toBe(shadowHome);
         expect(ForkCodexHome.keepsLocalEntries(layout)).toBe(true);
+        yield* materializeCodexShadowHome(layout, ForkCodexHome.keepsLocalEntries(layout));
         expect(yield* fs.readFileString(path.join(shadowHome, "config.toml"))).toBe(
           'model = "local"\n',
         );
@@ -126,19 +119,13 @@ it.layer(layer)("fork Codex instance home", (it) => {
   it.effect("keeps an added instance's sign-in private when symlinks are denied", () =>
     Effect.gen(function* () {
       const { fs, path, homeConfig } = yield* sharedHomeIn();
-      const layoutOf = withoutSymlinks(
-        ForkCodexHome.layout(homeConfig, {
-          instanceId: ProviderInstanceId.make("codex_no_symlinks"),
-          config: existingSetup,
-          environment: [],
-        }),
-      );
+      const configNow = withoutSymlinks(configOf(homeConfig, "codex_no_symlinks"));
       const privateHome = yield* shadowOf("codex_no_symlinks");
 
-      expect((yield* layoutOf).effectiveHomePath).toBe(privateHome);
+      expect(yield* configNow).toMatchObject({ homePath: privateHome, shadowHomePath: "" });
       // Codex records conversations in the private home; a restart must keep using it.
       yield* fs.makeDirectory(path.join(privateHome, "sessions"), { recursive: true });
-      expect((yield* layoutOf).effectiveHomePath).toBe(privateHome);
+      expect(yield* configNow).toMatchObject({ homePath: privateHome, shadowHomePath: "" });
     }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.scoped),
   );
 
