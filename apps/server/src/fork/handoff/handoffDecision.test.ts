@@ -12,6 +12,7 @@ import {
   handoffDecision,
   handoffHardLine,
   handoffSizeGuard,
+  startsSessionBackgroundWork,
 } from "./handoffDecision.ts";
 
 const NOW = 1_000_000_000;
@@ -150,24 +151,29 @@ describe("handoffDecision: what a size handoff goes past", () => {
     });
   });
 
-  it("waits on the session's background work: below the hard line without end, from there until its limit", () => {
+  it("waits on the session's background work from the backstop only until its limit", () => {
     const at = (over: Partial<HandoffFacts>) =>
       handoffDecision(facts({ ...line, blockers: [background], ...over }));
     const untilMs = NOW + MINUTE;
     const over = { backgroundUntilMs: NOW };
-    expect(at({ usedTokens: 154_999, ...over })).toEqual({ kind: "wait", blockers: [background] });
-    expect(at({ usedTokens: 155_000, backgroundUntilMs: untilMs })).toEqual({
-      kind: "wait",
-      blockers: [background],
-      untilMs,
-    });
-    expect(at({ usedTokens: 155_000, ...over })).toEqual({
-      kind: "handoff",
-      reason: "size",
-      ...IDS,
-      passed: [background],
-    });
-    // No compact point known, or a 0 margin: no hard line, so the limit alone bounds the wait.
+    // Below the hard line too: an orchestrator always has background work, so a wait without end
+    // left Claude's compaction to act first.
+    for (const usedTokens of [150_000, 155_000]) {
+      expect(at({ usedTokens, backgroundUntilMs: untilMs })).toEqual({
+        kind: "wait",
+        blockers: [background],
+        untilMs,
+      });
+      expect(at({ usedTokens, ...over })).toEqual({
+        kind: "handoff",
+        reason: "size",
+        ...IDS,
+        passed: [background],
+      });
+    }
+    // No limit known (no task to time): it waits for the work as before.
+    expect(at({ usedTokens: 150_000 })).toEqual({ kind: "wait", blockers: [background] });
+    // No compact point known, or a 0 margin (no hard line): the same.
     for (const none of [{ compactAtTokens: undefined }, { refuseMarginTokens: 0 }]) {
       expect(at({ ...none, backgroundUntilMs: untilMs })).toMatchObject({ kind: "wait", untilMs });
       expect(at({ ...none, ...over })).toMatchObject({ kind: "handoff", passed: [background] });
@@ -235,6 +241,26 @@ describe("handoffSizeGuard: a tool call in a turn past the size backstop", () =>
     expect(at("Read", HANDOFF_WRAP_UP_READ_BYTES)).toBe("note");
     expect(at("Read", HANDOFF_WRAP_UP_READ_BYTES + 1)).toBe("refuse");
     expect(at("Read")).toBe("refuse");
+  });
+
+  it("refuses starting background work from the backstop: the handoff waits for it", () => {
+    const starts = (name: string, input: unknown) => startsSessionBackgroundWork(name, input);
+    expect(starts("Agent", { prompt: "x" })).toBe(true);
+    expect(starts("Agent", { prompt: "x", run_in_background: false })).toBe(false);
+    expect(starts("Monitor", {})).toBe(true);
+    expect(starts("Agent", { run_in_background: false, isolation: "remote" })).toBe(true);
+    // A running agent may wait for its lead's reply.
+    expect(starts("SendMessage", { to: "a" })).toBe(false);
+    expect(starts("Bash", { command: "x", run_in_background: true })).toBe(true);
+    expect(starts("Bash", { command: "x" })).toBe(false);
+    expect(starts("mcp__t3-code__delegate_task", {})).toBe(false);
+    const guard = handoffSizeGuard({
+      usedTokens: 151_400,
+      hardLine,
+      tool: { name: "Agent", startsBackground: true },
+    });
+    expect(guard.kind).toBe("refuse");
+    expect(guard.text).toContain("delegate_task");
   });
 });
 
