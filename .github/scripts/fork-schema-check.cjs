@@ -876,17 +876,29 @@ function promisorRemotes() {
     .map((match) => match[1]);
 }
 
+/** Every object id this repository has, read without fetching anything. */
+function localObjects() {
+  return new Set(
+    git(["cat-file", "--batch-all-objects", "--batch-check=%(objectname)"]).split("\n"),
+  );
+}
+
 /**
  * Partial clone: fetch the changed files' blobs in one batch, not one lazy fetch per blob (a
- * whole-fork range is thousands of round trips). Each try may take a minute; failing every try
+ * whole-fork range is thousands of round trips). Only the blobs not here yet are asked for, as
+ * git_fetch_blobs (fork-git-retry.sh) does: one made here (fork-follow picks commits onto a
+ * prepared series first) or fetched from elsewhere (upstream) is on no promisor remote, which
+ * refuses the whole batch for it ("not our ref"). Each try may take a minute; failing every try
  * fails the check (fail closed).
  */
 function prefetchBlobs(entries) {
   const [remote] = promisorRemotes();
+  if (!remote) return;
+  const here = localObjects();
   const blobs = [...new Set(entries.flatMap((entry) => [entry.oldBlob, entry.newBlob]))].filter(
-    Boolean,
+    (blob) => blob && !here.has(blob),
   );
-  if (!remote || blobs.length === 0) return;
+  if (blobs.length === 0) return;
   const args = [
     "-c",
     "fetch.negotiationAlgorithm=noop",
