@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
 import type { CleanPauseToolCall } from "./cleanPause.ts";
+import { startsSessionBackgroundWork } from "./handoff/handoffDecision.ts";
 
 /**
  * What the gate answers: the call runs, runs with a `note` for the agent (the handoff's wrap-up,
@@ -27,6 +28,8 @@ export type CleanPauseCheck = (ask: {
   readonly readPath?: string | undefined;
   /** A Claude sub-agent's call: its own context, not the thread's, grows. */
   readonly subagent?: boolean | undefined;
+  /** The call starts or wakes the session's background work (`startsSessionBackgroundWork`). */
+  readonly startsBackground?: boolean | undefined;
 }) => Promise<CleanPauseGateAnswer>;
 
 /** Claude is about to compact the thread's session (its PreCompact hook). */
@@ -100,6 +103,7 @@ export const cleanPauseHook = (threadId: ThreadId): HookCallbackMatcher => ({
           tool: { id, name },
           ...(typeof readPath === "string" ? { readPath } : {}),
           ...(typeof input.agent_id === "string" ? { subagent: true } : {}),
+          ...(startsSessionBackgroundWork(name, toolInput) ? { startsBackground: true } : {}),
         };
       } catch {
         return {};
@@ -128,13 +132,14 @@ export const cleanPauseHook = (threadId: ThreadId): HookCallbackMatcher => ({
 /**
  * The PreCompact matcher for one thread's Claude queries: Claude is about to compact the session.
  * It only reports (a handoff thread compacting is a slip the handoff service logs, issue 877) and
- * never blocks: a context past its window has no other way on.
+ * never blocks: a context past its window has no other way on. A sub-agent compacting its own
+ * context (`agent_id` set) is not the thread's session, so it is not reported.
  */
 export const compactReportHook = (threadId: ThreadId): HookCallbackMatcher => ({
   hooks: [
     async (input) => {
       try {
-        if (input.hook_event_name === "PreCompact") {
+        if (input.hook_event_name === "PreCompact" && typeof input.agent_id !== "string") {
           compactReport?.({ threadId, trigger: String(input.trigger) });
         }
       } catch {
