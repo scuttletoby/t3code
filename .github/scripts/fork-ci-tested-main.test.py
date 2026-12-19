@@ -90,14 +90,12 @@ class TestedStep(unittest.TestCase):
         o = self.run_step(checkout=self.repo.head, EVENT='pull_request', BASE_REF='main', PR_HEAD=self.repo.head)
         self.assertEqual(o, {'tested_main': ''})
 
-    def test_a_cheap_pull_request_run_records_none(self):
-        # #1858: a push runs the cheap tier, no full run of that main commit, so the conveyor must not count it as one.
-        # The full run (fork:merge-ready) records it, though it ran only the affected tooling tests.
-        args = dict(EVENT='pull_request', BASE_REF='main', PR_HEAD=self.repo.head, RUN_REF='refs/pull/7/merge',
-                    RUN_SHA=self.repo.merge)
-        self.assertEqual(self.run_step(TIER='cheap', **args), {'tested_main': ''})
-        self.assertEqual(self.run_step(TIER='full', **args), {'tested_main': self.repo.main})
-        self.assertEqual(self.run_step(TIER='', **args), {'tested_main': self.repo.main})
+    def test_a_pull_request_push_run_records_its_main_commit(self):
+        # #1858: every push runs the full run, so its run records the main commit the conveyor merges on, though it
+        # ran only the affected tooling tests.
+        o = self.run_step(EVENT='pull_request', BASE_REF='main', PR_HEAD=self.repo.head, RUN_REF='refs/pull/7/merge',
+                          RUN_SHA=self.repo.merge)
+        self.assertEqual(o, {'tested_main': self.repo.main})
 
     def test_stacked_pull_request_records_none(self):
         o = self.run_step(EVENT='pull_request', BASE_REF='other', PR_HEAD=self.repo.head)
@@ -191,7 +189,7 @@ class Wiring(unittest.TestCase):
         self.assertEqual(changes['outputs']['tested_main'], '${{ steps.tested.outputs.tested_main }}')
         self.assertEqual(tested['env']['RESOLVED'], '${{ steps.resolve.outputs.sha }}')
         self.assertEqual(tested['env']['PR_BASE'], '${{ steps.resolve.outputs.pr_base }}')
-        self.assertEqual(tested['env']['TIER'], "${{ steps.tooling.outputs.tier || 'full' }}")
+        self.assertNotIn('TIER', tested['env'], '#1858: every pull request run is full; no tier holds the record back')
         self.assertLess(names.index('Tooling tests to run'), names.index('Tested main'))
         self.assertIn('pr_base=', step('changes', 'Resolve the commit to test')['run'])
         post = step('fork_ci_result', 'Tested main')

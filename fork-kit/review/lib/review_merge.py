@@ -54,8 +54,9 @@ CODE_DIRS = ('fork-kit/review/lib', 'fork-ci/actions/head-check', 'fork-ci/actio
 # The fork's CI result. GitHub's required check holds a red head too, but a login the ruleset lets bypass merges past
 # it, so the conveyor reads the check itself (#1873). A green full run counts, one of only the changed parts too
 # (#1858); a config that does not require the check asks for none. A full run is one that posted TESTED_MAIN (the main
-# commit it tested, a notice of fork-tests.yml's fork_ci_result): a pull request's push runs only the cheap tier, whose
-# green says nothing about the app jobs and posts none (#1858: fork:merge-ready starts the full run). How old that main
+# commit it tested, a notice of fork-tests.yml's fork_ci_result). Every pull request push runs the full run (#1858);
+# a head whose newest run is from before that may have only a cheap-tier run, whose green says nothing about the app
+# jobs and posts none. How old that main
 # commit may be is the conveyor's call (fork-merge-skip.cjs), not this command's.
 CI_CHECK = 'fork-ci-result'
 TESTED_MAIN = 'tested main'
@@ -191,12 +192,12 @@ def newest_run(repo, sha, name, gh):
 def ci_problem(repo, sha, cfg, gh):
     """None when the newest CI_CHECK run on `sha` is green, by GitHub Actions and a full run (it posted TESTED_MAIN), or
     when the config does not require that check, and the newest run of each of the config's `label_run_checks` (checks
-    only the label's full run posts, such as fork-full-result) is green and by GitHub Actions too; else why the pull
-    request is held. Only the newest counts: a newer red or unfinished run holds, whatever an older one said, a green
-    re-run after a red one merges, and a newer cheap run holds after a full one (a push after the label starts a full
-    run of the new head)."""
-    relabel = ('take fork:merge-ready off and put it back (that starts a new full run; re-labelling cancels a full run '
-               'that is going)')
+    only a full run posts, such as fork-full-result) is green and by GitHub Actions too; else why the pull request is
+    held. Only the newest counts: a newer red or unfinished run holds, whatever an older one said, a green re-run after
+    a red one merges, and a newer cheap run (from before every push ran the full run, #1858) holds after a full one."""
+    fresh = ('push, close and reopen the pull request, or dispatch a head run on its branch (gh workflow run '
+             'fork-tests.yml --ref <the pull request\'s branch> -f ref=<the head> -f head=true); a re-run keeps the '
+             'old run\'s workflow file and base')
     if CI_CHECK in cfg.required_checks:
         run, why = newest_run(repo, sha, CI_CHECK, gh)
         if why:
@@ -213,24 +214,25 @@ def ci_problem(repo, sha, cfg, gh):
             return f'could not read the notices of {CI_CHECK} on {sha[:12]}: {why or "not a list"}'
         if not any(isinstance(n, dict) and n.get('annotation_level') == 'notice' and n.get('title') == TESTED_MAIN
                    and pr_queue.SHA.fullmatch(str(n.get('message') or '').strip()) for n in notes):
-            return (f'{CI_CHECK} on {sha[:12]} is green but no full run (no `{TESTED_MAIN}` notice): a push runs only '
-                    f'the cheap tier, and fork:merge-ready starts the full run; wait for it. Only if no Fork tests run '
-                    f'is queued or running on this head: {relabel}')
+            return (f'{CI_CHECK} on {sha[:12]} is green but no full run on main (no `{TESTED_MAIN}` notice): a '
+                    f'run from before every push ran the full run (#1858), or a stacked pull request\'s run of its '
+                    f'parent branch (retargeted to main since, which starts no run). Wait while a Fork tests run is '
+                    f'queued or running on this head; else {fresh}')
     # GitHub's ruleset holds a head without them too, but the conveyor would call a merge GitHub refuses on every pass.
     for name in cfg.label_run_checks:
         run, why = newest_run(repo, sha, name, gh)
         if why:
             return why
         if run is None:
-            return (f'{sha[:12]} has no {name} run: only the full run fork:merge-ready starts posts it, as one of its '
-                    f'last jobs. Wait while that run still has jobs going; if it has finished without one (or started '
-                    f'before {name} existed): {relabel}')
+            return (f'{sha[:12]} has no {name} run: only a full run posts it, as one of its last jobs. Wait while '
+                    f'that run still has jobs going; if it has finished without one (a run from before every push ran '
+                    f'the full run, or before {name} existed): {fresh}')
         state = run['conclusion'] if run['status'] == 'completed' else run['status']
         if run['status'] != 'completed':
             return f'{name} on {sha[:12]} is {state}: wait for it'
         if state != 'success':
             return (f'{name} on {sha[:12]} is {state}, not green: fix it, re-run its failed jobs (Actions, "Re-run '
-                    f'failed jobs"), or {relabel}')
+                    f'failed jobs"), or {fresh}')
         if (run.get('app') or {}).get('slug') != 'github-actions':
             return f'{name} on {sha[:12]} is not by GitHub Actions'
     return None

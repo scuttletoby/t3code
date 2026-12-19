@@ -6361,11 +6361,10 @@ class Wiring(unittest.TestCase):
                          ('route', "inputs.ref == '' && !steps.already.outputs.tested_by",
                           'python3 -I .github/scripts/fork-fleet.py route'))
         want = {'FLEET_MODE': f'${{{{ vars.{CFG["variable"]} }}}}',
-                # A cheap-tier run routes on the cheap step's gates (#1858), a fork-only or partly fork-owned pull
-                # request on the fork_only step's, whenever they printed them, else on the detector's with the
-                # typecheck gate (upstream's detector has none since #53461; fork-owned-paths.test.py).
-                'GATES': "${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || "
-                         "steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs)"
+                # A fork-only or partly fork-owned pull request routes on the fork_only step's gates, whenever it
+                # printed them, else on the detector's with the typecheck gate (upstream's detector has none since
+                # #53461; fork-owned-paths.test.py).
+                'GATES': "${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs)"
                          " || steps.typecheck_gate.outputs.gates }}"}
         want.update({p['beacon']: f'${{{{ vars.{p["beacon"]} }}}}' for p in CFG['pools']})
         self.assertEqual(step['env'], want)

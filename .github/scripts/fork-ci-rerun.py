@@ -37,7 +37,8 @@ THE rules, in one place (the facts, patterns and numbers are CONFIG's, .github/f
   closed. GitHub's "canceled by" (signs.cancelled_by) on any failed job leaves it red: a person's cancel stands.
   A run whose branch has moved on, or is gone, is not re-run. Nor is a pull request run with a newer run of the workflow
   on the same commit that is queued, running or ran a job (#1858): its re-run would join the pull request's concurrency
-  group and cancel that run (the fork:merge-ready label's full run), or put a cheap-tier result over it.
+  group and cancel that run, or put an older kind of result over it (a cheap-tier run's over a full one: runs from
+  before every push ran the full run).
 - With CONFIG skip_when (fleet mode), a run that qualifies is only reported, once.
 Visible and durable: every re-run (and every fleet-mode report) is first a comment on one tracking issue (CONFIG
 notice: opened once, by github-actions, then a comment per re-run with the run, the signs and the numbers), then a
@@ -571,10 +572,11 @@ def full_run(cfg, jobs):
 
 def newer_run(cfg, gh, run, jobs):
     """A pull request run's newer run of the workflow on the same commit that its re-run would cancel (same concurrency
-    group: queued or running) or put an older kind of result over (a cheap-tier run over the label's full run, #1858):
-    'run <id> (<state>)' or None. `jobs`: the run's own. A newer run whose jobs all skipped (a `labeled` run for another
-    label) ran nothing and does not count, nor does a completed cheap run after a full one: the full run's re-run
-    cancels nothing and reports the stronger result (else that red full run would stay red until a re-label)."""
+    group: queued or running) or put an older kind of result over (a cheap-tier run over a full one, #1858):
+    'run <id> (<state>)' or None. `jobs`: the run's own. Every push now runs the full run; cheap and `labeled` runs are
+    the history of runs from before that, still read here. A newer run whose jobs all skipped (a `labeled` run for
+    another label) ran nothing and does not count, nor does a completed cheap run after a full one: the full run's
+    re-run cancels nothing and reports the stronger result (else that red full run would stay red until a new push)."""
     if run.get('event') != 'pull_request':
         return None
     rid, sha = int(run['id']), urllib.parse.quote(str(run.get('head_sha') or ''), safe='')
@@ -751,8 +753,8 @@ def quoted(text):
 def rerun(gh, run, record, newer=lambda: None):
     """GitHub's own re-run of failed jobs (and the jobs after them), once: (True, how) when this pass asked for it.
     record() writes the durable notice first, so a reply lost after GitHub took the request still leaves the why.
-    newer() is asked again right before the request: a run started since the decision (fork:merge-ready added
-    meanwhile, #1858) would be cancelled by the re-run, so the run is left (its notice says a missing attempt means the
+    newer() is asked again right before the request: a run started since the decision (a head run, or a close and
+    reopen, meanwhile) would be cancelled by the re-run, so the run is left (its notice says a missing attempt means the
     request did not go through)."""
     rid, attempt = int(run['id']), int(run.get('run_attempt') or 1)
     fresh = gh.call(f'actions/runs/{rid}')

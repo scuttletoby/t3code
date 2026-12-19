@@ -323,7 +323,7 @@ check("workflow: the typecheck gate is the detector's, else (upstream's detector
       typecheck_gate({"typecheck": "false", "build": "true"})["typecheck"] == "false"
       and typecheck_gate({"build": "true"})["typecheck"] == "true" and typecheck_gate({"build": "false"})["typecheck"] == "false"
       and typecheck_gate({})["typecheck"] == "", steps["typecheck_gate"]["run"])
-# Its `gates` (the routing's and the cheap tier's fallback) are the detector's with that gate, as the script's gates().
+# Its `gates` (the routing's fallback) are the detector's with that gate, as the script's gates().
 OLD_DETECT = {"typecheck": "false", "build": "true", "test": "true", "test_packages": "@t3tools/evals @t3tools/scripts"}
 NEW_DETECT = {k: v for k, v in OLD_DETECT.items() if k != "typecheck"}
 check("workflow: ... and its gates JSON: an old detector's outputs as they are, a new one's with typecheck = build",
@@ -402,19 +402,14 @@ release = outputs(ctx("workflow_call", release=True, detect={}))
 check("workflow: a release run keeps every gate true", all(release.get(g) == "true" for g in UPSTREAM_GATES if g != "test_packages"),
       json.dumps(release))
 route_gates = steps.get("route", {}).get("env", {}).get("GATES", "")
-check("workflow: the runner routing gets the cheap tier's gates, else the fork_only step's, whenever they printed them, "
+check("workflow: the runner routing gets the fork_only step's gates, whenever it printed them, "
       "else the detector's with the typecheck gate",
-      route_gates == "${{ steps.cheap.outputs.typecheck && toJSON(steps.cheap.outputs) || "
-                     "steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}",
+      route_gates == "${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}",
       route_gates)
-cheap_gates = steps.get("cheap", {}).get("env", {}).get("GATES", "")
-check("workflow: the cheap tier starts from the fork_only step's gates, whenever it printed them, else the same fallback",
-      cheap_gates == "${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}",
-      cheap_gates)
-check("workflow: ... both run whenever the typecheck gate step does (it holds their fallback)",
+check("workflow: ... it runs whenever the typecheck gate step does (it holds its fallback)",
       steps["typecheck_gate"].get("if") == "inputs.ref == ''"
-      and all(steps[s].get("if", "").startswith("inputs.ref == '' ") for s in ("cheap", "route"))
-      and order.index("detect") < order.index("typecheck_gate") < order.index("cheap") < order.index("route"), str(order))
+      and steps["route"].get("if", "").startswith("inputs.ref == '' ")
+      and order.index("detect") < order.index("typecheck_gate") < order.index("route"), str(order))
 check("workflow: ... which it does exactly when it prints typecheck (with every other gate)",
       "typecheck" in UPSTREAM_GATES and runs_everything(["fork_only=false"]), route_gates)
 

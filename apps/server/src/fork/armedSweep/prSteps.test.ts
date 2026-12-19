@@ -248,7 +248,7 @@ describe("pull request steps: CI", () => {
       }),
     );
     if (typeof own === "string") throw new Error(own);
-    // A pull request push posts these; fork-full-result comes only from the fork:merge-ready label's full run.
+    // The head has these; fork-full-result (a label_run_check) is not posted yet, and the lenses do not wait for it.
     const checks = own.requiredChecks
       .filter((name) => name !== own.headCheck && name !== "fork-full-result")
       .map((name) => ({ name, state: "success" as const, completedAt: NOW - 5 * MIN }));
