@@ -459,8 +459,19 @@ export const WaitForInput = Schema.Struct({
   kind: WaitKind,
   pr: Schema.optionalKey(
     Schema.Struct({
-      number: PrNumber,
+      /** Needed unless `url` names the pull request. */
+      number: Schema.optionalKey(PrNumber),
       repository: Schema.optionalKey(PrRepository),
+      /**
+       * The pull request's web URL, read as T3's pull request tools read one: it gives the host,
+       * so the wait needs no remote in this thread's project.
+       */
+      url: Schema.optionalKey(
+        TrimmedNonEmptyString.check(Schema.isMaxLength(500)).annotate({
+          description:
+            "The pull request's URL. Gives its host, so no git remote is needed. Use it when this project's remote is not the PR's repository.",
+        }),
+      ),
       until: Schema.optionalKey(WaitPrUntil),
     }),
   ),
