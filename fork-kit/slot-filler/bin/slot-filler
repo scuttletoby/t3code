@@ -175,6 +175,11 @@ FLOOR_MB = 1024        # free memory (and swap, where the machine has swap) that
 SETTLE_S = 120         # a start's cost counts as pending this long: then its own memory shows in the reading
 FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a wrong clock): never pending
 LEVELS = {'ok': 'none', 'elevated': 'elevated', 'severe': 'severe'}   # the capacity rule's level -> a reading's pressure
+# This machine's memory PSI, read in-process only where heavy facts gives no level (the kit missing, slow or broken:
+# slow is likeliest under memory pressure, #2220), by the shipped capacity rule's own PSI limits (avg10 %,
+# packages/shared/src/capacity/capacity-rule.json pressure.elevated / pressure.severe; a test pins them).
+PSI_PATH = '/proc/pressure/memory'
+PSI_ELEVATED_SOME, PSI_ELEVATED_FULL, PSI_SEVERE_FULL = 10, 2, 10
 AREA_TTL_S = 15 * 60    # how long the area GitHub's answer gives a PR or issue is kept
 RETIRE_AFTER_DAYS = 7   # retire.afterDays: a queue or parked item waiting longer than this moves to retired/
 PR_BATCH = 50   # pull requests per pick-time GraphQL read (prefetch_prs): one call for a usual queue
@@ -1424,9 +1429,10 @@ def item_system(it):
 
 def heavy_level(path=HEAVY_PATH, timeout=HEAVY_TIMEOUT_S):
     """This machine's memory pressure level by the capacity rule, the one t3-capacity reports (the host kit's `heavy
-    facts` level, whose cache carries the rule's hold-down; one rule, never PSI limits of the filler's own): 'none'
+    facts` level, whose cache carries the rule's hold-down; one rule, no PSI limits of the filler's own): 'none'
     (the rule's ok), 'elevated' or 'severe'. None when the kit is missing, slow, broken or gives no level: unknown,
-    never calm. heavy exits 75 when busy; its answer still holds the level."""
+    never calm (read_local_memory then reads PSI by the rule's limits, psi_level). heavy exits 75 when busy; its
+    answer still holds the level."""
     if not os.access(path, os.X_OK):
         return None
     try:
@@ -1438,10 +1444,31 @@ def heavy_level(path=HEAVY_PATH, timeout=HEAVY_TIMEOUT_S):
     return LEVELS.get(level) if isinstance(level, str) else None
 
 
-def read_local_memory(meminfo='/proc/meminfo', heavy=HEAVY_PATH):
+def psi_level(path=PSI_PATH):
+    """This machine's memory pressure from one in-process read of its PSI file by the capacity rule's PSI limits
+    alone (no hold-down, no other signals): 'severe' (full avg10 >= PSI_SEVERE_FULL), 'elevated' (some >=
+    PSI_ELEVATED_SOME or full >= PSI_ELEVATED_FULL), else 'none'. None when the file is missing, or odd (no some or
+    full avg10, a value that is not a number from 0 to 100): unknown, never calm."""
+    try:
+        with open(path) as f:
+            avg = {p[0]: float(p[1][len('avg10='):]) for p in (line.split() for line in f)
+                   if len(p) > 1 and p[1].startswith('avg10=')}
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    some, full = avg.get('some'), avg.get('full')
+    if not all(v is not None and 0 <= v <= 100 for v in (some, full)):     # nan and inf fail the range too
+        return None
+    if full >= PSI_SEVERE_FULL:
+        return 'severe'
+    return 'elevated' if some >= PSI_ELEVATED_SOME or full >= PSI_ELEVATED_FULL else 'none'
+
+
+def read_local_memory(meminfo='/proc/meminfo', heavy=HEAVY_PATH, psi=PSI_PATH, timeout=HEAVY_TIMEOUT_S):
     """This machine's memory now: {'availableMb', 'totalMb', 'swapFreeMb', 'swapTotalMb', 'pressure'}, meminfo read
-    in-process, pressure heavy_level() ('none' | 'elevated' | 'severe', or None: unknown). Raises OSError, KeyError or
-    ValueError when /proc/meminfo cannot be read: the machine is then skipped for this pass."""
+    in-process, pressure heavy_level() ('none' | 'elevated' | 'severe'); where the kit gives no level (missing, slow,
+    broken) psi_level() stands in, so a kit that fails under memory pressure never leaves this machine without a
+    brake; None when neither says: unknown. Raises OSError, KeyError or ValueError when /proc/meminfo cannot be read:
+    the machine is then skipped for this pass."""
     vals = {}
     with open(meminfo) as f:
         for line in f:
@@ -1449,7 +1476,9 @@ def read_local_memory(meminfo='/proc/meminfo', heavy=HEAVY_PATH):
             if k in ('MemAvailable', 'MemTotal', 'SwapFree', 'SwapTotal'):
                 vals[k] = int(rest.split()[0]) // 1024
     r = {'availableMb': vals['MemAvailable'], 'totalMb': vals.get('MemTotal'), 'swapFreeMb': vals.get('SwapFree'),
-         'swapTotalMb': vals.get('SwapTotal'), 'pressure': heavy_level(heavy)}
+         'swapTotalMb': vals.get('SwapTotal'), 'pressure': heavy_level(heavy, timeout)}
+    if r['pressure'] is None:
+        r['pressure'] = psi_level(psi)
     return r
 
 
