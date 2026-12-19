@@ -51,6 +51,9 @@ def check_config(cfg, repos):
                 not isinstance(s.get('globs'), list) and not isinstance(s.get('command'), list)):
             raise PruneConfigError('each prune.worktrees entry needs "name" and "globs" (a list) or "command" (a list)')
         s.setdefault('required', True)
+        s.setdefault('environments', [])
+        if not isinstance(s['environments'], list) or not all(isinstance(x, str) and x for x in s['environments']):
+            raise PruneConfigError(f'prune.worktrees {s["name"]}: "environments" must list T3 environment ids')
     for s in p['pins']:
         if not isinstance(s, dict) or not re.fullmatch(r'[\w.-]+/[\w.-]+', s.get('repo') or '') or not isinstance(
                 s.get('paths'), list) or not s['paths']:
@@ -62,6 +65,8 @@ def check_config(cfg, repos):
         if not isinstance(rp, dict):
             raise PruneConfigError(f'{r["name"]}: "prune" must be an object')
         rp.setdefault('branches', True)
+        if rp['branches']:      # one delete path: a merged head goes through prune and all its keeps
+            r['deleteMergedBranches'] = False
         rp.setdefault('keep', [])
         rp.setdefault('keepTags', [])
         rp.setdefault('tags', [])
@@ -490,10 +495,11 @@ def _natural(s):
 # --------------------------------------------------------------------------------------------- the plan
 
 def _held(name, sha, kind, held):
-    """Why a ref is held back by the pass history (held: {'gone': {ref: [sha, time]}, 'failed': {ref: [sha, n]}})."""
+    """Why a ref is held back by the pass history (held: {'gone': {ref: [sha, time]}, 'failed': {ref: [sha, n]}};
+    a gone entry [sha, time, 'deleting'] is a DELETE not known to have gone out, and holds nothing)."""
     ref = f'{kind}/{name}'
     g = (held.get('gone') or {}).get(ref)
-    if isinstance(g, list) and g and g[0] == sha:
+    if isinstance(g, list) and len(g) == 2 and g[0] == sha:
         return 'put back after a delete (same commit)'
     f = (held.get('failed') or {}).get(ref)
     if isinstance(f, list) and len(f) == 2 and f[0] == sha and isinstance(f[1], int) and f[1] >= FAIL_LIMIT:
@@ -699,13 +705,19 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     log_path = os.path.join(sd, 'prune.jsonl')
     limit = p['maxPerPass'] if max_n is None else max_n
     trees, terrs, st['worktrees'] = worktree_branches(p['worktrees'], st['worktrees'], run_cmd)
+    # T3 does not say which branch a child on a linked machine works on: only that machine's worktrees can
+    unseen = set(getattr(work, 'live_envs', None) or ()) - {e for s in p['worktrees'] for e in s['environments']}
+    if unseen and trees is not None:
+        trees = None
+        terrs.append(f'a live agent runs on linked machine {", ".join(sorted(unseen))} and no worktree source lists '
+                     'it ("environments"); no branch is deleted this pass')
     pins, perr = None, None
     try:
         pins = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'))
     except (GhError, OSError, ValueError, KeyError, TypeError) as e:
         perr = f'pinned files: {e}; nothing is deleted'
     live = {'worktrees': trees, 'agents': agent_text(work), 'pins': pins}
-    out = {}
+    out, tag_shas, read_all = {}, set(), only is None
     for r in cfg['repos']:
         if not r.get('prune') or (only and r['name'] != only):
             if r['name'] in st['plans'] and not r.get('prune'):
@@ -724,7 +736,16 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             seen = read_repo(cg, repo, rp)
         except (GhError, ValueError, KeyError, TypeError) as e:
             s['errors'].append(f'read: {e}; nothing planned')
+            read_all = False
             continue
+        tag_shas |= {v[0] for v in (seen.get('tags') or {}).values()}
+        for ref, g in list(held['gone'].items()):    # a pass stopped around its DELETE: did the ref go?
+            kind, _, n = ref.partition('/')
+            if isinstance(g, list) and len(g) == 3 and kind in seen:
+                if n in seen[kind]:
+                    held['gone'].pop(ref)            # still there: it never went, so it is planned again
+                else:
+                    held['gone'][ref] = g[:2]        # it went: a return at that commit is a person's
         cands = []
         if rp['branches'] and None not in (live['worktrees'], live['agents'], live['pins']):
             try:
@@ -791,7 +812,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                    'archive': arch[(kind, sha)]}
 
             def before_write(ref=ref, sha=sha, rec=rec):
-                held['gone'][ref] = [sha, now]
+                held['gone'][ref] = [sha, now, 'deleting']
                 while len(held['gone']) > GONE_CAP:      # the oldest goes first
                     held['gone'].pop(min(held['gone'], key=lambda x: _when(held['gone'][x])))
                 _save(held_path, hf)
@@ -812,9 +833,12 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 s['skipped'].append({'ref': ref, 'why': res})
                 continue
             st['plans'][name]['refs'].pop(ref, None)
+            held['gone'][ref] = [sha, now]
             held['failed'].pop(ref, None)
             _log(log_path, dict(rec, result='deleted'))
             s['deleted'].append(rec)
+    if read_all:      # a tag's date is kept while a tag has that sha
+        st['dates'] = {k: v for k, v in st['dates'].items() if k in tag_shas}
     if save:
         _save(held_path, hf)
         st['etags'] = dict(cg.cache, **cg.kept()) if only else cg.kept()
@@ -824,7 +848,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
 
 
 def _when(v):
-    return v[1] if isinstance(v, list) and len(v) == 2 and isinstance(v[1], (int, float)) else 0
+    return v[1] if isinstance(v, list) and len(v) >= 2 and isinstance(v[1], (int, float)) else 0
 
 
 def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=None):
