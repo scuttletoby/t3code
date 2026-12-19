@@ -436,3 +436,8 @@ export function handoffDispatchDropped(
     handoffWriteChain(command.threadId, latest, projection.runs)?.write.runId === handoff.runId;
   return latest?.id !== handoff.runId && !written;
 }
+
+/** A handoff's own send (its write turn or its run): a held queue starts it (threadQueueGate.ts). */
+export const isHandoffSend = (threadId: ThreadId, messageId: string) =>
+  parseHandoffMessageId(threadId, messageId) !== null ||
+  parseHandoffWriteMessageId(threadId, messageId) !== null;
