@@ -105,25 +105,25 @@ jobs:
       - name: Remove an earlier run's caller and toolkit folders
         shell: bash
         run: rm -rf -- "${GITHUB_WORKSPACE:?}/caller" "${GITHUB_WORKSPACE:?}/toolkit"
-      # Both checkouts keep the default persist-credentials: `false` makes checkout's cleanup run `git submodule
-      # foreach`, which fails (exit 128) on a repository with gitlinks and no .gitmodules, as this one has. The next
-      # step drops the token instead.
+      # fork-ci/actions/checkout: its fetch and the sparse checkout's file fetches are tried again after a connection
+      # error (#2191). It keeps no token: the caller's (which may be private) reaches only that step's git processes.
       - name: Check out the caller's config
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
+          token: ${{ github.token }}
           path: caller
           ref: ${{ github.event.repository.default_branch }} # the default branch's config whatever the event's ref
           sparse-checkout: ${{ inputs.config }}
           sparse-checkout-cone-mode: false
       - name: Check out the queue at this workflow's own commit
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           repository: ${{ steps.toolkit.outputs.repo }}
           ref: ${{ steps.toolkit.outputs.sha }}
           path: toolkit
           sparse-checkout: fork-ci/actions/pr-queue
       # Neither checkout keeps the job's token, which notify_command (the project's own code) could read in the
-      # workspace or RUNNER_TEMP. Checkout v6 keeps it in $RUNNER_TEMP/git-credentials-*.config, which .git/config
+      # workspace or RUNNER_TEMP. The checkout action keeps none; this step still makes sure. Checkout v6 keeps it in $RUNNER_TEMP/git-credentials-*.config, which .git/config
       # includes (includeIf.<gitdir>.path); an older one keeps http.<url>.extraheader in .git/config. All of it goes,
       # and the step fails unless no extraheader is left in any config git reads there. The queue needs none: it reads
       # its config from the local checkout and fetches with its own login. Nothing to remove (a re-run) passes.

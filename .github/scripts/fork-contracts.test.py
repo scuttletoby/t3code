@@ -16,7 +16,9 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                One exception, HOME_EXEMPT: fork-checks.yml (pull_request_target, and called only by Fork
                tests full, whose job holds HOME).
   checkout     no actions/checkout with persist-credentials: false (its cleanup fails on upstream's
-               gitlinks); every plain-git checkout is the one shared step, run here end to end
+               gitlinks); no actions/checkout with sparse-checkout or filter (its file fetches have no
+               retry: fork-ci/actions/checkout, #2191) but those in OWN_SPARSE_CHECKOUT, each with its
+               reason; every plain-git checkout is the one shared step, run here end to end
                against a repository with a gitlink, no .gitmodules and a tag named like the branch.
   refusals     in fork-follow.yml no refusal is swallowed: a refusal step is only its script call
                (a whitelist), and no step before it in its job can change the shell (GITHUB_ENV,
@@ -596,13 +598,36 @@ def checkout_steps(wfs):
                 yield name, job_id, step
 
 
+# A sparse or filtered checkout is a partial clone: git fetches each file the checkout writes once, with no retry, and
+# actions/checkout retries only its own fetch (#2191). Those checkouts use fork-ci/actions/checkout, which retries both,
+# except these, each with its reason.
+OWN_SPARSE_CHECKOUT = {
+    ("fork-secret-scan.yml", "scan"):
+        "fetch-depth 0 brings every branch and tag, which the scan's lookups read; the action fetches one ref",
+    ("fork-tests.yml", "mobile_native_static_analysis"):
+        "macOS: the runner image has no timeout or gtimeout, which the action needs",
+    ("fork-windows-tests.yml", "test"):
+        "its steps are upstream's windows-tests.yml (fork-tests-drift.cjs --windows: names and pinned actions)",
+}
+
+
 def checkout_problems(wfs):
     problems = []
+    own = set()
     for name, wf in wfs.items():
         for job_id, step in steps(wf):
-            if str(step.get("uses", "")).startswith("actions/checkout@") and \
-                    str((step.get("with") or {}).get("persist-credentials", "true")).lower() == "false":
+            uses, with_ = str(step.get("uses", "")), step.get("with") or {}
+            if uses.startswith("actions/checkout@") and \
+                    str(with_.get("persist-credentials", "true")).lower() == "false":
                 problems.append(f"{name}/{job_id}: actions/checkout with persist-credentials: false")
+            if uses.startswith("actions/checkout@") and ("sparse-checkout" in with_ or "filter" in with_):
+                if (name, job_id) in OWN_SPARSE_CHECKOUT:
+                    own.add((name, job_id))
+                else:
+                    problems.append(f"{name}/{job_id}: actions/checkout with sparse-checkout or filter, whose file "
+                                    "fetches have no retry: use fork-ci/actions/checkout (#2191)")
+    problems += [f"{n}/{j}: listed in OWN_SPARSE_CHECKOUT, but has no sparse or filtered actions/checkout"
+                 for n, j in sorted(set(OWN_SPARSE_CHECKOUT) - own)]
     shared = list(checkout_steps(wfs))
     if not shared:
         return problems + ["no plain-git checkout step found"]
@@ -653,6 +678,13 @@ check("checkout: actions/checkout with persist-credentials: false fails",
       checkout_mutant(lambda w: w["fork-release.yml"]["jobs"]["publish"]["steps"].insert(0, {
           "uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803",
           "with": {"persist-credentials": False}})))
+check("checkout: a sparse or filtered actions/checkout (no retry of its file fetches) fails, the checkout action passes",
+      all(checkout_mutant(lambda w, key=key: w["fork-fleet.yml"]["jobs"]["sweep"]["steps"][0].update(
+          {"uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803", "with": {key: "x"}}))
+          for key in ("sparse-checkout", "filter"))
+      and not checkout_mutant(lambda w: w["fork-fleet.yml"]["jobs"]["sweep"]["steps"][0].update(
+          {"uses": "actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803", "with": {}}))
+      and checkout_mutant(lambda w: w["fork-secret-scan.yml"]["jobs"]["scan"]["steps"].clear()))
 check("checkout: a copy that drifts from the shared step fails",
       checkout_mutant(lambda w: first_step(w, "fork-follow.yml", "advance").__setitem__(
           "run", first_step(w, "fork-follow.yml", "advance")["run"].replace(" --no-recurse-submodules", ""))))
@@ -1125,9 +1157,10 @@ def head_gate_problems(wfs):
         uses = str(step.get("uses", ""))
         if "${{" in str(step.get("run", "")):
             problems.append(f"{label}: an expression inside run")
-        if uses and not re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", uses):
+        # owner/repo or an action's folder in it (fork-ci/actions/checkout), at a full commit id.
+        if uses and not re.fullmatch(r"[\w-][\w.-]*/[\w.-]+(?:/[\w-][\w.-]*)*@[0-9a-f]{40}", uses):
             problems.append(f"{label}: {uses} is not pinned by commit")
-        if uses.startswith("actions/checkout@"):
+        if uses.startswith(("actions/checkout@", "scuttletoby/t3code/fork-ci/actions/checkout@")):
             w = step.get("with") or {}
             if {k: w.get(k) for k in GATE_TOOLKIT} != GATE_TOOLKIT or w.get("path") != "toolkit" \
                     or set(w) != {"repository", "ref", "path", "sparse-checkout"}:
