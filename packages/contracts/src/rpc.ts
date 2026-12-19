@@ -539,6 +539,7 @@ import {
 import { VcsError } from "./vcs.ts";
 import { WsForkMcpProfileFactsRpc } from "./forkMcpProfileFacts.ts"; // Fork (MCP profile facts)
 import * as ForkOwnerViews from "./forkOwnerViews.ts"; // Fork (owner views)
+export * from "./forkContracts.ts"; // Fork: index.ts re-exports rpc.ts; kept out of the migrations' imports
 import { Project, ProjectMutation, ProjectMutationError } from "./project.ts";
 
 export const WS_METHODS = {

@@ -1,4 +1,0 @@
-{
-  "why": "Fork contracts that read upstream's domain modules (orchestrationV2.ts) are exported by forkContracts.ts, not by forkSettings.ts: settings.ts re-exports forkSettings.ts, and upstream's orchestrationV2.ts imports settings.ts (through assets, server, resourceTelemetry and ipc), so a settings module that imported orchestrationV2.ts back made a cycle that crashed at load (catch-up to v0.1.17-nightly.20261218.6431, #2095). One re-export line of a fork-owned file, the thinnest seam that removes the loop at its root; fork orchestrator approved, 2026-12-18 (#2148).",
-  "added": ["export * from \"./forkContracts.ts\";"]
-}
