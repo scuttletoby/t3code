@@ -267,6 +267,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
 import * as ForkRemoteParentRunRecord from "../fork/remoteParentRunRecord.ts"; // Fork: a remote task under the settled run
 import * as ForkLimitReport from "../fork/limitReportDelivery.ts"; // Fork: a usage limit stop is reported once
+import * as ForkThreadQueueGate from "../fork/threadQueueGate.ts"; // Fork: an owner's sends run first and alone
 
 const isMessageQuestionAnswer = Schema.is(
   Schema.Union([TrimmedNonEmptyString, Schema.NonEmptyArray(TrimmedNonEmptyString)]),
@@ -1957,6 +1958,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       .pipe(Effect.map((policy) => policy.cwd));
   const threadForkService = yield* ThreadForkServiceV2;
   const forkLimitReport = yield* ForkLimitReport.make; // Fork: a usage limit stop is reported once
+  const forkQueueGate = Option.getOrUndefined(
+    yield* Effect.serviceOption(ForkThreadQueueGate.ThreadQueueGate),
+  ); // Fork: an owner's sends run first and alone
   const threadDispatch = yield* ThreadCommandExecutor.ThreadCommandExecutor;
   // Usage snapshots repeat the running turn. Once the queue is empty, only parking
   // another steer under the thread lock can give this attempt something to deliver.
@@ -2908,6 +2912,21 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         projection = yield* readCommandProjection(threadId, recentRuns);
         storedQueuedRun = nextQueuedRun(projection);
       }
+      // Fork: a held queue starts only its owner's sends; the rest waits in order (fork/threadQueueGate.ts).
+      if (
+        forkQueueGate !== undefined &&
+        storedQueuedRun !== undefined &&
+        (yield* forkQueueGate.holds(
+          threadId,
+          storedQueuedRun,
+          projection.runs,
+          latestStartedRun(projection.runs),
+        ))
+      ) {
+        storedQueuedRun = queuedRunsInDeliveryOrder(projection).find(
+          (run) => run.queueHeld !== true && forkQueueGate.passes(threadId, run, projection.runs),
+        );
+      }
       // A wake that outlived some of its pull requests tells only the current ones.
       const currentWake =
         storedQueuedRun === undefined
@@ -3831,6 +3850,11 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Effect.flatMap((wakeLeftUnheld) =>
         wakeLeftUnheld === true ? startNextQueuedRunOnce(args[0]) : Effect.void,
       ),
+    );
+  // Fork: the queue goes on once its hold ends, as after the run that held it (a failed one holds).
+  if (forkQueueGate !== undefined)
+    yield* forkQueueGate.setStartQueue((threadId) =>
+      threadDispatch.withLock(threadId, startNextQueuedRun(threadId, { latestRunEnded: true })),
     );
 
   const readContinuationStartRetry = Effect.fnUntraced(function* (
@@ -9222,12 +9246,28 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       command.steerFollowUpOfRunId === undefined
         ? undefined
         : projection.runs.find((run) => run.id === command.steerFollowUpOfRunId);
-    const queueBehindRun = activeRun ?? worktreeMissingRun ?? steerFollowUpSource;
-    const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const startsOrQueuesRun =
       dispatchMode.type === "defer_start" ||
       dispatchMode.type === "start_immediately" ||
       dispatchMode.type === "queue_after_active";
+    // Fork: a held queue (fork/threadQueueGate.ts): a message meanwhile queues behind the ended turn.
+    const queueHeldRun =
+      forkQueueGate !== undefined &&
+      activeRun === undefined &&
+      startsOrQueuesRun &&
+      (yield* forkQueueGate.holds(
+        command.threadId,
+        {
+          userMessageId: command.messageId,
+          restartContinuationOfRunId: command.restartContinuationOfRunId,
+        },
+        projection.runs,
+        latestStartedRun(projection.runs),
+      ))
+        ? latestStartedRun(projection.runs)
+        : undefined;
+    const queueBehindRun = activeRun ?? worktreeMissingRun ?? queueHeldRun ?? steerFollowUpSource;
+    const pendingMergeBackTransfers = pendingMergeBackTransfersForThread(projection);
     const shouldQueue = queueBehindRun !== undefined && startsOrQueuesRun;
     // An explicit pick queued ahead reaches the thread only when its run starts. A goal or
     // restart command that stops the active run goes first, so nothing queued applies before it.
