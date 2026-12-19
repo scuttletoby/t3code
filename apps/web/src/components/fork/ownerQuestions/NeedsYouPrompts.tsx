@@ -51,11 +51,13 @@ export function NeedsYouPrompts({ rows }: { readonly rows: ReadonlyArray<Row> })
   const navigate = useNavigate();
   const connected = useConnectedEnvironmentIds();
   const primary = readPrimaryEnvironmentId();
-  if (rows.length === 0 || primary === null) return null;
+  // This machine's steps have their own list with its Done (NeedsYouSteps); a linked one's show here.
+  const shown = rows.filter((row) => !(row.entry.kind === "step" && row.entry.machine === null));
+  if (shown.length === 0 || primary === null) return null;
   return (
     <section aria-label="Prompts waiting in threads" className="flex flex-col gap-1">
       <h2 className="px-3 text-xs font-medium text-muted-foreground">Prompts waiting in threads</h2>
-      {rows.map((row) => {
+      {shown.map((row) => {
         const { entry, reading } = row;
         const answer = answerHere(
           entry,
