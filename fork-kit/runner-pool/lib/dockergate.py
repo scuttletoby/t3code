@@ -294,10 +294,13 @@ CONSOLE_SIZE = list_of(number)
 
 
 def endpoint():
+    # NetworkID picks the network ahead of the name it is listed under (moby's getNetworkID), so it could name the
+    # host network by ID: it and the other fields dockerd fills in itself must be empty.
     return obj(schema(IPAMConfig=obj(schema(IPv4Address=string, IPv6Address=string, LinkLocalIPs=strings)),
                       Links=strings, Aliases=strings, MacAddress=string, DriverOpts=must_be_empty, GwPriority=number,
-                      NetworkID=string, EndpointID=string, Gateway=string, IPAddress=string, IPPrefixLen=number,
-                      IPv6Gateway=string, GlobalIPv6Address=string, GlobalIPv6PrefixLen=number, DNSNames=strings))
+                      NetworkID=must_be_empty, EndpointID=must_be_empty, Gateway=must_be_empty,
+                      IPAddress=must_be_empty, IPPrefixLen=must_be_empty, IPv6Gateway=must_be_empty,
+                      GlobalIPv6Address=must_be_empty, GlobalIPv6PrefixLen=must_be_empty, DNSNames=strings))
 
 
 def container_create(job_dir):

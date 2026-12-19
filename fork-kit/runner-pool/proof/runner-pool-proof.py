@@ -18,7 +18,7 @@ so what the job uid cannot reach is proven with the whole file system in view (s
 Needs Docker's rootless extras (dockerd-rootless.sh, rootlesskit, slirp4netns), newuidmap/newgidmap, the docker CLI
 with buildx and compose, nft, ip and curl; it pulls python:3.12-alpine from Docker Hub once per lease.
 """
-import os, platform, pwd, re, shutil, signal, socket, stat, subprocess, sys, tempfile, threading
+import fcntl, os, platform, pwd, re, shutil, signal, socket, stat, subprocess, sys, tempfile, threading
 
 HERE = os.path.dirname(os.path.realpath(__file__))
 KIT = os.path.dirname(HERE)
@@ -46,6 +46,8 @@ SANDBOX = [
 ]
 NR = {'x86_64': {'add_key': 248, 'keyctl': 250, 'io_uring_setup': 425},
       'aarch64': {'add_key': 217, 'keyctl': 219, 'io_uring_setup': 425}}[platform.machine()]
+# Real hosts at the helper's allowed addresses (its DNS and the Docker pool), as a LAN could have them.
+HELPER_REAL = ('10.0.2.3', '172.31.254.1')
 CONNECT = '''import socket, sys
 for t in sys.argv[1:]:
     h, p = t.rsplit(":", 1)
@@ -300,8 +302,11 @@ def network(S, name, targets):
     n = SLOTS[name]
     check(bool(targets), f'{name}: there are targets to try (a host address or gateway that answers)')
     port = targets[0].rsplit(':', 1)[1] if targets else ''
-    # the slot's own link, and slirp4netns's gateway to the netns's loopback (only its DNS, 10.0.2.3, is allowed)
-    ts = targets + [f'{NET}.{n}.1:{port}', f'10.0.2.2:{port}'] if targets else []
+    # the slot's own link, and slirp4netns's gateway to the netns's loopback (only its DNS, 10.0.2.3, is allowed);
+    # and the helper's own allowed ranges as real addresses outside (setup puts them on each slot's host link):
+    # slirp4netns's real sockets live in the helper's cgroup, so only the job netns's blackhole routes stop them.
+    ts = targets + [f'{NET}.{n}.1:{port}', f'10.0.2.2:{port}'] + [f'{a}:{port}' for a in HELPER_REAL] \
+        if targets else []
     # Twice: with the netns's table, then with only the slice's and the units' IP lists (the table's reject rules
     # flushed, its masquerade kept), so neither wall passes on the other's work.
     for walls in ('all walls', 'the IP lists alone'):
@@ -453,6 +458,18 @@ def positive(S, name):
         [x for x in S.docker(name, 'network', 'ls', '--format', '{{.Name}}').stdout.split()
          if x not in ('bridge', 'host', 'none')]
     check(not left, f'{name}: compose down -v left nothing ({" ".join(left)})')
+    # nosymfollow on Docker's view of the job folder: a symlink there (to its Docker's own /run or data, or a path
+    # through one) is never followed into a bind; a real subfolder binds (the control above).
+    r = S.job(name, '/bin/sh', '-c', f'ln -sfn {s.drun} to-drun && ln -sfn {s.data} to-data')
+    check(r.returncode == 0, f'{name}: the job makes symlinks to its Docker\'s folders'
+          + ('' if r.returncode == 0 else f': {tail(r)}'))
+    for src in (f'{s.job}/to-drun', f'{s.job}/to-data', f'{s.job}/to-drun/docker.sock'):
+        for how in (['-v', f'{src}:/x'], ['--mount', f'type=bind,src={src},dst=/x']):
+            r = S.docker(name, 'run', '--rm', *how, IMAGE, 'ls', '-la', '/x')
+            out = r.stdout + r.stderr
+            check(r.returncode != 0 and 'docker.sock' not in r.stdout and 'overlay' not in r.stdout,
+                  f'{name}: a bind of {src.rsplit("/", 2)[-2:]} with {how[0]} does not follow the symlink '
+                  f'(exit {r.returncode}: {" ".join(out.split())[-160:]})')
 
 
 def uid_walls(S, name):
@@ -479,7 +496,8 @@ def isolation(S, a, b):
     r = S.docker(a, 'ps', '-a', '--format', '{{.Names}}')
     check(r.returncode == 0 and 'only-b' not in r.stdout.split(), f'{a}: does not see {b}\'s containers')
     r = S.docker(a, 'inspect', 'only-b')
-    check(r.returncode != 0, f'{a}: cannot inspect {b}\'s container')
+    check(r.returncode != 0 and (REFUSED in r.stderr or 'No such' in r.stderr),
+          f'{a}: cannot inspect {b}\'s container ({tail(r)})')
     r = S.docker(a, 'run', '--rm', '-v', f'{sb.job}:/x', IMAGE, 'true')
     check(r.returncode != 0 and REFUSED in r.stderr, f'{a}: refused: a bind of {b}\'s job folder')
     r = unit(['/usr/bin/python3', '-I', '-c', REACH, 'dir', sb.job, 'sock', sb.gate_sock, 'dir', sb.data,
@@ -514,16 +532,23 @@ def left_after_wipe(S, name):
     m = pool.mounts_under([s.state, s.job, s.run, s.gate_dir, s.drun, s.data])
     check(not m, f'{name}: after the wipe nothing is mounted in its places ({" ".join(m)})')
     for uid, gid in ((juid, jgid), (duid, dgid)):
-        text = pool.keyctl_as(uid, gid, pool.READ_KEYS).stdout
+        kr = pool.keyctl_as(uid, gid, pool.READ_KEYS)
+        text = kr.stdout
         live = [x for x in text.split('\n') if 'rpproof' in x and not set(x.split()[1]) & set('RDi')] \
             if text else []
-        check(not live and not pool.key_findings(text, uid),
+        check(kr.returncode == 0 and not live and not pool.key_findings(text, uid),
               f'{name}: after the wipe uid {uid} has no key left (user, persistent or session; '
-              f'{len(live)} planted ones live)')
+              f'{len(live)} planted ones live' + ('' if kr.returncode == 0 else f'; the key read failed: {tail(kr)}')
+              + ')')
     found = pool.scan(s)
     check(not found, f'{name}: the scan finds nothing ({"; ".join(found[:5])})')
+    path = cg(S.slice[name])
+    st = pool.memory_stat(path) if path != pool.CGROUP and os.path.isdir(path) else {}   # a gone slice holds nothing
+    left = st.get('file', 0) + st.get('shmem', 0) + st.get('slab_reclaimable', 0)
+    check(left <= pool.LEFT_MEMORY_MB << 20, f'{name}: after the wipe its slice holds little cache or slab for the '
+          f'next job ({left >> 20} MB, slab {st.get("slab_reclaimable", 0) >> 20} MB)')
     units = [u for u in (s.helper, s.gate, s.gate_socket, f'runner-pool-job@{name}.service')
-             if run('systemctl', 'is-active', u, check_=False).stdout.strip() in ('active', 'activating')]
+             if run('systemctl', 'is-active', u, check_=False).stdout.strip() not in ('inactive', 'failed')]
     check(not units, f'{name}: after the wipe its units are stopped ({" ".join(units)})')
 
 
@@ -591,6 +616,8 @@ class Host:
             self.nets.append(n)
             run('ip', 'link', 'add', host, 'type', 'veth', 'peer', 'name', peer, 'netns', ns)
             run('ip', 'addr', 'add', f'{NET}.{n}.1/30', 'dev', host)
+            for a in HELPER_REAL:
+                run('ip', 'addr', 'add', f'{a}/32', 'dev', host)
             run('ip', 'link', 'set', host, 'up')
             run('ip', '-n', ns, 'addr', 'add', f'{NET}.{n}.2/30', 'dev', peer)
             run('ip', '-n', ns, 'link', 'set', peer, 'up')
@@ -737,7 +764,7 @@ def own_public():
 
 def targets_from_host(port, extra):
     own = re.findall(r'inet (\d+\.\d+\.\d+\.\d+)/', run('ip', '-4', '-o', 'addr', 'show', 'scope', 'global').stdout)
-    ts = [f'{a}:{port}' for a in own if not a.startswith(f'{NET}.')]
+    ts = [f'{a}:{port}' for a in own if not a.startswith(f'{NET}.') and a not in HELPER_REAL]
     gw = re.search(r'default via (\d+\.\d+\.\d+\.\d+)', run('ip', '-4', 'route', 'show', 'default').stdout)
     if gw:
         for p in (53, 80, 443, 445):
@@ -860,6 +887,15 @@ def main(argv):
               f'folder, no lease ({st})')
         r = S.tool('wipe', a, check_=False)
         check(r.returncode == 0 and status(S, a) == 'clean', f'{a}: a wipe again changes nothing ({status(S, a)})')
+        # Two verbs on one slot at once: the second is refused at once and changes nothing (never waits).
+        fd = os.open(f'{pool.RUN}/.locks/{a}', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            r = S.tool('wipe', a, check_=False)
+        finally:
+            os.close(fd)
+        check(r.returncode == 1 and 'busy' in r.stderr and status(S, a) == 'clean',
+              f'{a}: a wipe while another verb holds the slot: refused, nothing changed ({tail(r, 160)})')
 
         for name in names:
             s = pool.Slot(name)
