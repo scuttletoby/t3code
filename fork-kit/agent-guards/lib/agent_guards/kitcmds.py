@@ -672,7 +672,7 @@ def has_fork_checks(top, ref):
 
 # Which lists judge the change ($DEFAULT_SHA, the checks' --config-ref) is the rule CI applies to this branch's pull
 # request: REF's fork-checks.yml job if: (REF's fork_workflow_expr.gh_eval, the evaluator the workflow tests use) on
-# the pull request's author. A job that runs judges it by REF's lists; a skipped one leaves it to Fork tests daily,
+# the pull request's author. A job that runs judges it by REF's lists; a skipped one leaves it to Fork tests full,
 # which judges main by its tip's lists, so HEAD's (a new seam entry with its line passes, #2203). Anything unknown:
 # REF's lists (a false red, never a false green).
 WORKFLOW_EXPR = '.github/scripts/fork_workflow_expr.py'
@@ -717,7 +717,7 @@ def pull_request_event(top, base):
 
 def config_ref(prog, top, base, default, head, tmp):
     """$DEFAULT_SHA for the fork checks: HEAD when REF's fork-checks.yml skips its checks on this branch's pull
-    request (Fork tests daily judges it once merged, by its tip's lists), else REF's commit (default)."""
+    request (Fork tests full judges it once merged, by its tip's lists), else REF's commit (default)."""
     wf, expr = _show(top, base, FORK_CHECKS_WORKFLOW), _show(top, base, WORKFLOW_EXPR)
     try:
         if expr is None:
@@ -742,16 +742,18 @@ def config_ref(prog, top, base, default, head, tmp):
         cond = conds.pop()
         ctx, who = pull_request_event(top, base)
         runs = mod.gh_eval(cond, ctx)
-        # Fork tests daily calls the workflow from a schedule: no pull request (another repository's id skips both)
-        daily = mod.gh_eval(cond, {'github': {**ctx['github'], 'event_name': 'schedule', 'event': {}}})
+        # Fork tests full (the nightly audit's dispatch) calls the workflow: no pull request (another repository's id skips
+        # both)
+        daily = mod.gh_eval(cond, {'github': {**ctx['github'], 'event_name': 'workflow_dispatch', 'event': {}}})
     except Exception as e:     # REF's code and gh's answers: anything unknown keeps REF's lists
         _say(prog, f'note: cannot tell the rule CI applies to this branch\'s pull request ({e}): the lists at {base}')
         return default
     if runs or not daily:
         _say(prog, f'the pull request ({who}) is checked by fork-checks.yml: the lists at {base}' if runs else
-             f'note: fork-checks.yml runs neither on the pull request ({who}) nor daily here: the lists at {base}')
+             f'note: fork-checks.yml runs neither on the pull request ({who}) nor in Fork tests full here: '
+             f'the lists at {base}')
         return default
-    _say(prog, f'the pull request ({who}) skips fork-checks.yml; Fork tests daily judges it once merged: '
+    _say(prog, f'the pull request ({who}) skips fork-checks.yml; Fork tests full judges it once merged: '
                'the lists at HEAD')
     return head
 
