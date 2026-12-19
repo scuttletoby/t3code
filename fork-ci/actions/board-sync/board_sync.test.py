@@ -269,6 +269,10 @@ class Rules(unittest.TestCase):
         self.assertTrue(done('gh: API rate limit exceeded for user ID 1. (HTTP 403)'))
         self.assertTrue(done('Post "https://api.github.com/graphql": net/http: TLS handshake timeout'))
         self.assertTrue(done('gh: x', json.dumps({'errors': [{'type': 'RATE_LIMITED', 'message': 'x'}]})))
+        self.assertTrue(done('gh: HTTP 502: Bad Gateway (https://api.github.com/graphql)',   # a GraphQL timeout
+                             json.dumps({'errors': [{'message': 'Something went wrong: maybe a timeout'}]})))
+        self.assertTrue(done('gh: Something went wrong', json.dumps({'errors': [{'message': (   # the same with a 200
+            'Something went wrong while executing your query. This may be the result of a timeout.')}]})))
         self.assertFalse(done('gh: Validation Failed: body mentions #502 and a timeout (HTTP 422)'))
         self.assertFalse(done('gh: Resource not accessible (HTTP 403)'))
         self.assertFalse(done('gh: x', json.dumps({'errors': [{'type': 'FORBIDDEN', 'message': 'try again timeout'}]})))
@@ -355,11 +359,13 @@ class Runs(unittest.TestCase):
 
     def test_a_run_stopped_after_the_comment_is_finished_by_the_next_without_a_second_comment(self):
         self.gh.issue(3)
+        self.gh.issue(4)
         self.gh.comments[3] = ['a', 'b', 'c']                         # the marker lands on the second page
-        self.gh.pull(9, 'Fixes #3', state='MERGED')
+        self.gh.pull(9, 'Fixes #3\nFixes #4', state='MERGED')
         self.gh.fail = [('PATCH repos/o/r/issues/3', 'HTTP 422: Validation Failed', 1)]
-        self.assertEqual(self.run('pr', 9)[0], 1)
+        self.assertEqual(self.run('pr', 9)[0], 1)                     # red, but #3's failure does not stop #4
         self.assertEqual((self.gh.items[3]['state'], len(self.gh.comments[3])), ('OPEN', 4))
+        self.assertEqual(self.gh.items[4]['state'], 'CLOSED')
         self.assertEqual(self.run('pr', 9)[0], 0)
         self.assertEqual((self.gh.items[3]['state'], len(self.gh.comments[3])), ('CLOSED', 4))
 
@@ -425,6 +431,7 @@ class Runs(unittest.TestCase):
         self.gh.fail = [('projectV2(number', 'gh: Bad credentials (HTTP 401)', 99)]   # an expired board token
         self.assertEqual(self.run('pr', 10)[0], 1)                     # red, but the issue side is done
         self.assertEqual(self.gh.items[4]['state'], 'CLOSED')
+        self.assertEqual(self.gh.fail[0][2], 97)                       # the board is read once (user, org), not per card
         self.gh.fail = []
         self.assertEqual(self.run('pr', 10, actions=True, token='')[0], 1)   # an empty repository token: red
 

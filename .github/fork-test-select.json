@@ -854,11 +854,12 @@
     {
       "test": "fork-ci/actions/board-sync/**",
       "reads": [
+        ".t3code/issues.json",
         "fork-ci/actions/board-sync/**",
         "fork-ci/actions/issue-state/**",
         "fork-ci/actions/root-cause/**"
       ],
-      "why": "its own folder and issue-state's and root-cause's pull request text readers it imports"
+      "why": "its own folder, the config it reads by default, and issue-state's and root-cause's pull request text readers it imports"
     }
   ]
 }

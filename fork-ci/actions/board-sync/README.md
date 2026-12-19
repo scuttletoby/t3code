@@ -20,7 +20,9 @@ one a person reopened after the merge.
 Only a pull request from a branch of the repository whose author has write access (`OWNER`, `MEMBER`,
 `COLLABORATOR`) moves, closes or edits the issues it names. One from a fork is never read (backfill skips it too); one
 from an author without write access gets its own card only. Its text is not trusted: anyone can open a pull request on
-an existing branch, and a body can be edited after the merge.
+an existing branch, and a body can be edited after the merge. The author check is GitHub's author association: in an
+organization, `MEMBER` is any member and a `COLLABORATOR` may have read access only, so it fits a user-owned repository
+or an organization whose members and collaborators all write. A pull request opened by an app or a bot is never trusted.
 
 ## Runs again, stops half-way, old state
 
@@ -38,16 +40,20 @@ Every run reads the item as it is now (never the event's copy) and writes only w
   never touched. A board whose pages do not add up to its own count is never backfilled from. A label status is reset
   only for a label taken off after the status was last set (a person may set it by hand later).
 - **A broken board token** (expired, scope taken away): the issue side of the pull request (closes, lines) is done
-  first; the run is red afterwards.
+  first; the run is red afterwards. Each issue is tried on its own: one that always fails (locked, a body too long)
+  makes the run red but never stops the others.
 
 GitHub refusing a call for load is tried again with a growing pause, at most six times, then the run fails red. Load is
-read from GitHub's own signals only: the HTTP status (429, 5xx, a 403 rate limit), a GraphQL `RATE_LIMITED` error, or
-no answer at all; never from the answer's text. A comment is never posted again without the marker check first, and a
+read from GitHub's own signals only: the HTTP status (429, 5xx, a 403 rate limit), a GraphQL `RATE_LIMITED` error or
+GitHub's fixed "Something went wrong while executing your query" timeout, or no answer at all; never from user text.
+A board that cannot be read fails once per run: its other cards get the same error without reading it again. A comment is never posted again without the marker check first, and a
 body write is never sent again with the text read before the pause: it is read and planned again.
 
 One limit: GitHub has no compare-and-set for an issue body, so a person or another tool (issue-state's merge, a second
 merge naming the same issue) that writes the body in the same second can undo the "Current state" line, or have its own
-edit undone. The run reads the body right before each write, which keeps that window to about a second.
+edit undone. The run reads the body right before each write, which keeps that window to about a second. Likewise an
+issue run and a pull request run can set the same card's Status seconds apart (the later one wins), and a status label
+taken off while a run is setting its status can leave that status on the card until someone changes it.
 
 ## Workflows
 
@@ -111,6 +117,7 @@ The workflow token reads and writes the issues. The board needs its own, as `boa
   write every repository of its owner, so save it as an **environment** secret (for example `BOARD_TOKEN` in an
   environment `board` whose deployment branches are the default branch only), not a repository secret: a workflow on
   any other branch then cannot read it. `workflow_run` and `issues` runs are on the default branch, so they get it.
+  Each run of a job with an environment adds an entry to the repository's Deployments list (no harm, some noise).
 - **An organization project:** a GitHub App token or a fine-grained token with the organization's Projects permission.
 
 An empty `board-token` (the secret is missing) skips the board with a warning; the issue side still runs. In Actions an

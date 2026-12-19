@@ -27,6 +27,7 @@ ATTEMPTS = 6               # tries of one call that GitHub refused for load (rat
 FIXED = '<!-- board-sync: fixed by #{pr} -->'
 TRUSTED = {'OWNER', 'MEMBER', 'COLLABORATOR'}   # pull request authors whose text may close issues and edit bodies
 RATE = re.compile(r'rate.?limit|secondary|abuse|submitted too quickly', re.IGNORECASE)
+GRAPHQL_TIMEOUT = 'Something went wrong while executing your query'   # GitHub's own text for a timed-out query
 TRANSPORT = re.compile(r'timeout|timed out|connection reset|connection refused|\bEOF\b|TLS handshake|no such host|'
                        r'temporar', re.IGNORECASE)
 
@@ -266,13 +267,14 @@ def transient(r):
         data = json.loads(r.stdout or 'null')
     except ValueError:
         data = None
-    if isinstance(data, dict) and data.get('errors'):
-        return any(isinstance(e, dict) and e.get('type') == 'RATE_LIMITED' for e in data['errors'])
     err = r.stderr or ''
     codes = re.findall(r'\bHTTP (\d{3})\b', err)
-    if codes:   # gh ends its message with the status: the last one is the answer's own
+    if codes:   # gh ends its message with the status: the last one is the answer's own (a 502 may carry errors too)
         code = int(codes[-1])
         return code in (429, 500, 502, 503, 504) or (code == 403 and bool(RATE.search(err)))
+    if isinstance(data, dict) and data.get('errors'):
+        return any(isinstance(e, dict) and (e.get('type') == 'RATE_LIMITED' or (
+            not e.get('type') and str(e.get('message', '')).startswith(GRAPHQL_TIMEOUT))) for e in data['errors'])
     return bool(TRANSPORT.search(err) or RATE.search(err))
 
 
@@ -456,12 +458,23 @@ class Board:
     def __init__(self, gh, owner, number):
         self.gh, self.owner, self.number = gh, owner, number
         self._meta = None
+        self._meta_error = None
 
     def meta(self, cfg):
         """{'id': project id, 'fields': {name: {'id', 'options': {name: id}}}}; every configured field and option must
-        exist (a renamed option is a red run, never a silent skip)."""
-        if self._meta:
-            return self._meta
+        exist (a renamed option is a red run, never a silent skip). A failure is kept: the run's other cards get it at
+        once instead of reading again (an outage would cost each card its own retries)."""
+        if self._meta_error:
+            raise self._meta_error
+        if not self._meta:
+            try:
+                self._meta = self._read_meta(cfg)
+            except (Unclear, ConfigError) as e:
+                self._meta_error = e
+                raise
+        return self._meta
+
+    def _read_meta(self, cfg):
         q = ('query($login: String!, $n: Int!) { %s(login: $login) { projectV2(number: $n) { id closed fields(first: 50) '
              '{ nodes { ... on ProjectV2SingleSelectField { id name options { id name } } } } } } }')
         data = None
@@ -487,8 +500,7 @@ class Board:
             missing = sorted(options - set(fields[name]['options']))
             if missing:
                 raise ConfigError(f'the project field {name!r} has no option {missing[0]!r}')
-        self._meta = {'id': data['id'], 'closed': data.get('closed', False), 'fields': fields}
-        return self._meta
+        return {'id': data['id'], 'closed': data.get('closed', False), 'fields': fields}
 
     @staticmethod
     def _values(item):
@@ -660,28 +672,30 @@ class Sync:
             self._say(f'#{number}: its author ({pr["author"]}) has no write access: its card only, the issues it '
                       'names are left alone')
         # The issue side first, then the board: a board error (an expired token, a renamed option) must not cost a
-        # merge its closes and lines. Each card is tried; the first error makes the run red at the end.
+        # merge its closes and lines. Each step is tried on its own (one locked issue must not stop the others); the
+        # first error makes the run red at the end.
+        steps = []
         if pr['state'] == 'MERGED':
-            for n in fixes:
-                self._close_fixed(n, pr)
+            steps += [(n, 'close', lambda n=n: self._close_fixed(n, pr)) for n in fixes]
             if self.cfg['currentState']:
-                for n in named:
-                    self._state_line(n, pr)
+                steps += [(n, 'state line', lambda n=n: self._state_line(n, pr)) for n in named]
+        steps.append((number, 'card', lambda: self.card(pr)))
+        steps += [(n, 'card', lambda n=n: self._issue_card(n, pr)) for n in named]
         failed = None
-        for n in [None, *named]:
+        for n, what, step in steps:
             try:
-                if n is None:
-                    self.card(pr)
-                    continue
-                issue = self.repo.item(n)
-                if issue and issue['kind'] == 'Issue':
-                    self.card(issue, working=pr['state'] == 'OPEN')
+                step()
             except (Unclear, ConfigError) as e:
-                self._say(f'#{n or number}: its card failed: {e}')
+                self._say(f'#{n}: its {what} failed: {e}')
                 failed = failed or e
         if failed:
             raise failed
         return pr
+
+    def _issue_card(self, n, pr):
+        issue = self.repo.item(n)
+        if issue and issue['kind'] == 'Issue':
+            self.card(issue, working=pr['state'] == 'OPEN')
 
     def _close_fixed(self, n, pr):
         issue = self.repo.item(n)
