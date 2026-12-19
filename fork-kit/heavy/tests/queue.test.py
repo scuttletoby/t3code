@@ -56,22 +56,21 @@ def read_line(p, timeout=60.0):
 
 
 class FakeHost:
-    """A temporary cgroup tree for the slice and its scopes, a meminfo file, the machine's memory pressure file
-    (/proc/pressure/memory), a queue root and a state folder."""
+    """A temporary cgroup tree for the slice and its scopes, a meminfo file, the machine's pressure level by the
+    capacity rule (as `heavy facts` answers it), a queue root and a state folder."""
 
     def __init__(self, hq, budget_mb=5120):
         self.dir = tempfile.mkdtemp(prefix='heavy-queue-test-')
         self.cg_root = os.path.join(self.dir, 'cg')
         self.meminfo = os.path.join(self.dir, 'meminfo')
-        self.machine_psi = os.path.join(self.dir, 'pressure-memory')
         os.makedirs(os.path.join(self.dir, 'run'))
         self.queue_root = os.path.join(self.dir, 'run', 'heavy-queue')
         self.state = os.path.join(self.dir, 'state')
         self.set_slice(used_mb=0)
         self.set_avail(16000)
-        self.set_machine_psi()
+        self.set_level('ok')
         self.box = hq.Box('heavy.slice', SLICE_CG, budget_mb * MB, cg_root=self.cg_root, meminfo=self.meminfo,
-                          queue_root=self.queue_root, state_dir=self.state, machine_psi=self.machine_psi)
+                          queue_root=self.queue_root, state_dir=self.state, level=lambda: self.level)
 
     def close(self):
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -110,14 +109,9 @@ class FakeHost:
                     + f'SwapTotal: {swap_total_mb * 1024} kB\n'
                     + ('' if swap_free_mb is None else f'SwapFree: {swap_free_mb * 1024} kB\n'))
 
-    def set_machine_psi(self, full10=0.0, some60=0.0, text=None):
-        """The machine's /proc/pressure/memory; full10 None: no such file (a kernel without PSI)."""
-        if full10 is None:
-            os.unlink(self.machine_psi)
-            return
-        with open(self.machine_psi, 'w') as f:
-            f.write(text if text is not None else f'some avg10=0.00 avg60={some60:.2f} avg300=0.00 total=1\n'
-                                                  f'full avg10={full10:.2f} avg60=0.00 avg300=0.00 total=1\n')
+    def set_level(self, level, why=None):
+        """The machine's level as the capacity rule's reader answers it (bin/heavy machine_level); None: no answer."""
+        self.level = (level, why)
 
     def log(self):
         try:
@@ -382,37 +376,39 @@ class QueueTests(unittest.TestCase):
         self.assertTrue(self.decide(100, keep=False)[0])
         self.host.set_avail(1123, swap_total_mb=4096, swap_free_mb=0)     # the box check still holds it
         self.assertFalse(self.decide(100, keep=False)[0])
+        self.host.set_level('severe')
         self.host.set_avail(2124, swap_total_mb=0, swap_free_mb=0)        # no swap at all: no swap check
         self.assertTrue(self.decide(100, keep=False)[0])
-        self.host.set_avail(2124, swap_total_mb=4096, swap_free_mb=900)
-        self.host.set_slice(used_mb=0, full10=6.0)      # real pressure still holds it
+        self.host.set_avail(2124, swap_total_mb=4096, swap_free_mb=0)     # swapFreeMinMb 0: the swap check is off
         self.assertFalse(self.decide(100, keep=False)[0])
+        self.assertTrue(self.decide(100, keep=False, swapFreeMinMb=0)[0])
 
     def test_low_swap_waits_while_the_machine_is_under_memory_pressure(self):
-        # swap is a machine-wide state: a quiet slice says nothing about other slices swapping hard (skyrpg#2514)
+        # swap is a machine-wide state: a quiet slice says nothing about other slices swapping hard (skyrpg#2514).
+        # The level is the capacity rule's (t3-capacity's), never limits of the queue's own: elevated holds a start
+        # at full avg10 2 %, below the slice brake's pressureFull10 5, and with capacityCheck false too
         self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=214)
-        for full10, some60, admit in ((0.0, 0.0, True), (6.0, 0.0, False), (0.0, 11.0, False)):
-            with self.subTest(full10=full10, some60=some60):
-                self.host.set_machine_psi(full10, some60)
-                ok, why, _ = self.decide(100, keep=False)
+        for level, admit in (('ok', True), ('elevated', False), ('severe', False)):
+            with self.subTest(level=level):
+                self.host.set_level(level)
+                ok, why, _ = self.decide(100, keep=False, capacityCheck=False)
                 self.assertEqual(ok, admit, why)
                 if not admit:
-                    self.assertIn('swap free 214 MB is under swapFreeMinMb 1024 MB and the machine is under memory '
-                                  'pressure', why)
-        self.host.set_machine_psi(6.0, 11.0)
+                    self.assertIn(f'swap free 214 MB is under swapFreeMinMb 1024 MB and the machine memory pressure '
+                                  f'is {level}', why)
         self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=2000)    # enough swap: no machine check
         self.assertTrue(self.decide(100, keep=False)[0])
 
     def test_low_swap_with_unknown_machine_pressure_waits(self):
-        # no PSI file, or one without both figures: never an admit on free memory alone (as capacity_rule.py)
+        # no answer from the rule's reader, a reader that fails, or none at all: never an admit on free memory alone
         self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=214)
-        for name, text in (('missing', None), ('garbled', 'some avg10=0.00 total=1\n'),
-                           ('not a number', 'some avg60=x\nfull avg10=0.00\n')):
+
+        def broken():
+            raise OSError('heavy facts cannot run')
+        for name, reader in (('no answer', lambda: (None, 'heavy facts gave no answer within 5 s')),
+                             ('not a level', lambda: ('calm', None)), ('broken', broken), ('no reader', None)):
             with self.subTest(name):
-                if text is None:
-                    self.host.set_machine_psi(None)
-                else:
-                    self.host.set_machine_psi(text=text)
+                self.host.box.level = reader
                 ok, why, _ = self.decide(100, keep=False)
                 self.assertFalse(ok)
                 self.assertIn('and the machine memory pressure is unknown', why)
@@ -805,8 +801,8 @@ class QueueTests(unittest.TestCase):
         give_back = self.clock.now() + hq.LOCK_TIMEOUT + 10     # an admit command that took 40 s of its 50 s
         self.clock.hooks.append(lambda c: c.t >= give_back and fcntl.flock(fd, fcntl.LOCK_UN))
         q = self.queue(admitCommand=['/bin/true'], admitTimeoutSeconds=50)
-        self.assertEqual(q.lock_wait(), hq.LOCK_TIMEOUT + 50)
-        self.assertEqual(self.q.lock_wait(), hq.LOCK_TIMEOUT)   # no admit command: the plain wait
+        self.assertEqual(q.lock_wait(), hq.LOCK_TIMEOUT + 50 + hq.LEVEL_SECONDS)   # and one level ask (low swap)
+        self.assertEqual(self.q.lock_wait(), hq.LOCK_TIMEOUT + hq.LEVEL_SECONDS)   # no admit command: the plain wait
         hq.record_peak(q, 'gradle', 1000)
         self.assertEqual(hq.read_peaks(self.host.state)[0], {'gradle': [1000]})
         self.assertEqual(hq.status(q)['queue'], {'running': 0, 'waiting': 0})
@@ -1815,11 +1811,12 @@ MUTATIONS = {
                            'if False:', 'test_memory_pressure_admits_nobody'),
     'the swap floor': ('            if swap_free < floor:\n', '            if False:\n',
                        'test_low_swap_waits_while_the_machine_is_under_memory_pressure'),
-    'machine pressure holds low swap': ("if psi[0] > cfg['pressureFull10'] or psi[1] > cfg['pressureSome60']:",
-                                        'if False:', 'test_low_swap_waits_while_the_machine_is_under_memory_pressure'),
-    'unknown machine pressure holds low swap': ("psi = facts.get('machinePsi')\n",
-                                                "psi = facts.get('machinePsi') or (0.0, 0.0)\n",
+    'machine pressure holds low swap': ("                if level != 'ok':\n", '                if False:\n',
+                                        'test_low_swap_waits_while_the_machine_is_under_memory_pressure'),
+    'unknown machine pressure holds low swap': ('                if level is None:\n', '                if False:\n',
                                                 'test_low_swap_with_unknown_machine_pressure_waits'),
+    'a machine without swap skips the swap check': ('        if floor and swap_total != 0:', '        if floor:',
+                                                    'test_low_swap_counts_only_with_memory_pressure'),
     'no SwapFree figure is no admit': ('            if swap_free is None:\n',
                                        '            if swap_free is None:\n                swap_free = floor\n'
                                        '            if False:\n',

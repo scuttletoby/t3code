@@ -174,7 +174,7 @@ HEAVY_TIMEOUT_S = 5
 FLOOR_MB = 1024        # free memory (and swap, where the machine has swap) that every start leaves on its machine
 SETTLE_S = 120         # a start's cost counts as pending this long: then its own memory shows in the reading
 FUTURE_SKEW_S = 60     # a start time further ahead than this is unreadable (a wrong clock): never pending
-PSI_SOME, PSI_FULL = 10.0, 2.0   # memory pressure avg10 (%) at which nothing starts there (as capacity_rule's elevated)
+LEVELS = {'ok': 'none', 'elevated': 'elevated', 'severe': 'severe'}   # the capacity rule's level -> a reading's pressure
 AREA_TTL_S = 15 * 60    # how long the area GitHub's answer gives a PR or issue is kept
 RETIRE_AFTER_DAYS = 7   # retire.afterDays: a queue or parked item waiting longer than this moves to retired/
 RETIRE_PRS_TTL_S = 15 * 60   # how long one repository's list of closed pull requests is kept for parked items
@@ -1421,10 +1421,25 @@ def item_system(it):
     return next((n[len(LABEL_OS):] for n in it.get('needs') or [] if isinstance(n, str) and n in OS_NEEDS), None)
 
 
-def read_local_memory(meminfo='/proc/meminfo', psi='/proc/pressure/memory'):
-    """This machine's memory now, read in-process (no subprocess): {'availableMb', 'totalMb', 'swapFreeMb',
-    'swapTotalMb', 'pressure'}. pressure is 'none' | 'elevated' | 'severe' from memory PSI avg10 (some >= PSI_SOME or
-    full >= PSI_FULL is elevated, full >= 10 severe), or None on a kernel without PSI. Raises OSError, KeyError or
+def heavy_level(path=HEAVY_PATH, timeout=HEAVY_TIMEOUT_S):
+    """This machine's memory pressure level by the capacity rule, the one t3-capacity reports (the host kit's `heavy
+    facts` level, whose cache carries the rule's hold-down; one rule, never PSI limits of the filler's own): 'none'
+    (the rule's ok), 'elevated' or 'severe'. None when the kit is missing, slow, broken or gives no level: unknown,
+    never calm. heavy exits 75 when busy; its answer still holds the level."""
+    if not os.access(path, os.X_OK):
+        return None
+    try:
+        r = subprocess.run([path, 'facts'], capture_output=True, text=True, timeout=timeout)
+        d = json.loads(r.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
+        return None
+    level = d.get('level') if isinstance(d, dict) else None
+    return LEVELS.get(level) if isinstance(level, str) else None
+
+
+def read_local_memory(meminfo='/proc/meminfo', heavy=HEAVY_PATH):
+    """This machine's memory now: {'availableMb', 'totalMb', 'swapFreeMb', 'swapTotalMb', 'pressure'}, meminfo read
+    in-process, pressure heavy_level() ('none' | 'elevated' | 'severe', or None: unknown). Raises OSError, KeyError or
     ValueError when /proc/meminfo cannot be read: the machine is then skipped for this pass."""
     vals = {}
     with open(meminfo) as f:
@@ -1433,14 +1448,7 @@ def read_local_memory(meminfo='/proc/meminfo', psi='/proc/pressure/memory'):
             if k in ('MemAvailable', 'MemTotal', 'SwapFree', 'SwapTotal'):
                 vals[k] = int(rest.split()[0]) // 1024
     r = {'availableMb': vals['MemAvailable'], 'totalMb': vals.get('MemTotal'), 'swapFreeMb': vals.get('SwapFree'),
-         'swapTotalMb': vals.get('SwapTotal'), 'pressure': None}
-    try:
-        with open(psi) as f:
-            avg = {line.split()[0]: float(line.split()[1].split('=')[1]) for line in f if line.strip()}
-        r['pressure'] = ('severe' if avg.get('full', 0) >= 10 else
-                         'elevated' if avg.get('some', 0) >= PSI_SOME or avg.get('full', 0) >= PSI_FULL else 'none')
-    except (OSError, IndexError, ValueError):
-        pass
+         'swapTotalMb': vals.get('SwapTotal'), 'pressure': heavy_level(heavy)}
     return r
 
 
@@ -4537,18 +4545,28 @@ class Filler:
                           f'needed, {floor} MB kept free)')
         # Low swap alone is cold pages of idle processes: it counts only with memory pressure (the machine rule;
         # 12-18 full swap beside 12 GB available held every start). Pressure elevated or severe returned above, so
-        # it holds a start here only while the pressure is unknown (no PSI there): unknown never passes as calm.
+        # it holds a start here while that is not known to be calm (swap_counts).
         st, sf = r.get('swapTotalMb'), r.get('swapFreeMb')
         if (self.swap_counts(name) and whole_mb(st) and whole_mb(sf) is not None
                 and sf < min(floor, st // 2)):
             return None, (f'{name} low on swap ({sf} of {st} MB free, {min(floor, st // 2)} MB kept free) and its '
-                          'memory pressure is unknown')
+                          'memory pressure is not known to be calm')
         return left, None
 
-    def swap_counts(self, name):
-        """Whether low swap on that machine holds a start: not while its memory reading says no pressure
-        ('none'); with pressure, or no reading, or a reading without a pressure level, it does."""
+    def swap_counts(self, name, level=None):
+        """Whether low swap on that machine holds a start: not while the capacity rule's level there is ok. level:
+        t3-capacity's `level=` from a capacity command's line, which decides when given. Else only this machine's
+        own reading can say calm ('none': heavy facts' level, heavy_level); no level there (no kit, no answer) is
+        unknown and counts. A linked machine's 'none' never counts as calm: its T3 also reports 'none' when it could
+        not read PSI (after a few unread samples, or with the host's PSI left out), so low swap there holds. A machine
+        whose reading shows no swap at all (SwapTotal 0) never holds on swap: its swapfree is 0 for good."""
         r = self.reading(name)
+        if isinstance(r, dict) and r.get('swapTotalMb') == 0:
+            return False
+        if level is not None:
+            return level != 'ok'
+        if self.cfg['machines'][name].get('environmentId'):
+            return True
         return not (isinstance(r, dict) and r.get('pressure') == 'none')
 
     def needs_workflow_push(self, it):
@@ -4792,9 +4810,11 @@ class Filler:
         if free:
             line = next((l for l in (out or '').splitlines() if 'available=' in l), '')
             vals = dict(re.findall(r'(\w+)=(\d+)MB', line))
+            level = re.search(r'(?:^|\s)level=(\S+)', line)       # t3-capacity --long: the rule's level there
             try:
                 ok = (int(vals['available']) >= int(free.get('availableMb', 0))
-                      and (int(vals['swapfree']) >= int(free.get('swapfreeMb', 0)) or not self.swap_counts(name)))
+                      and (int(vals['swapfree']) >= int(free.get('swapfreeMb', 0))
+                           or not self.swap_counts(name, level.group(1) if level else None)))
             except (KeyError, ValueError):
                 return f'{name} capacity unreadable ({" ".join(command)})'
             return None if ok else f'{name} low on memory ({line.strip()[:80]})'
