@@ -8,7 +8,9 @@ description: >-
   config has a `board` section. Never checks out or runs pull request code. Usage: README.md next to this file.
 inputs:
   command:
-    description: event (the run's GitHub event), issue, pr or backfill (once, adds every open item without a card).
+    description: >-
+      event (the run's GitHub event), issue, pr or backfill (once, adds every open item without a card; with done-days
+      also the recently finished ones, in Done).
     required: false
     default: event
   number:
@@ -19,6 +21,16 @@ inputs:
     description: The project's issues config (its `board` section), a path in the checkout.
     required: false
     default: .t3code/issues.json
+  done-days:
+    description: >-
+      backfill only: also adds the issues closed and pull requests merged in the last N days to the board in the done
+      status (where the config's closed rule is `done`). 0 is off.
+    required: false
+    default: "0"
+  budget-floor:
+    description: backfill only, under this many GraphQL points left on the board token it waits once for the reset.
+    required: false
+    default: "3300"
   dry-run:
     description: true prints what it would write and writes nothing.
     required: false
@@ -50,10 +62,15 @@ runs:
         NUMBER: ${{ inputs.number }}
         CONFIG: ${{ inputs.config }}
         DRY_RUN: ${{ inputs.dry-run }}
+        DONE_DAYS: ${{ inputs.done-days }}
+        BUDGET_FLOOR: ${{ inputs.budget-floor }}
         REPO: ${{ inputs.repo }}
       run: |
         case "$COMMAND" in
-          event|backfill) args=("$COMMAND") ;;
+          event) args=("$COMMAND") ;;
+          backfill) [[ "$DONE_DAYS" =~ ^[0-9]+$ && "$BUDGET_FLOOR" =~ ^[0-9]+$ ]] || {
+                      echo "::error::board-sync: done-days and budget-floor are whole numbers"; exit 1; }
+                    args=(backfill --done-days "$DONE_DAYS" --budget-floor "$BUDGET_FLOOR") ;;
           issue|pr) [[ "$NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "::error::board-sync: $COMMAND needs a number"; exit 1; }
                     args=("$COMMAND" "$NUMBER") ;;
           *) echo "::error::board-sync: command ${COMMAND@Q} is not event, issue, pr or backfill"; exit 1 ;;

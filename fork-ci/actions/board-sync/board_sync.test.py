@@ -1,7 +1,7 @@
 """board-sync: the rules (pure functions) and every run against a fake GitHub that keeps issues, comments and the board,
 so reruns, half runs and old state act on real left-over state. Run: python3 fork-ci/actions/board-sync/board_sync.test.py
 """
-import json, os, re, subprocess, sys, tempfile, unittest
+import datetime, json, os, re, subprocess, sys, tempfile, unittest
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -19,6 +19,11 @@ CONFIG = {'board': {
     'currentState': {'heading': '## Current state'}}}
 OPTIONS = {'Status': ['Todo', 'In progress', 'Done', 'Blocked', 'Needs owner'],
            'Priority': ['P0 now', 'P1 high', 'P3 low'], 'Area': ['Chat', 'World', 'Other']}
+
+
+def ago(days):
+    """An ISO time `days` before the real now (the done backfill counts back from the real clock)."""
+    return (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
 def cfg(**board):
@@ -42,6 +47,7 @@ class Fake:
         self.next_card = 0
         self.page = 2      # board, list and comment pages, small so paging runs
         self.now = '2026-12-19T12:00:00Z'
+        self.rate = {'limit': 5000, 'remaining': 4900, 'resetAt': ago(-0.01)}
 
     def issue(self, n, labels=(), state='OPEN', body='', title=None):
         self.items[n] = {'kind': 'Issue', 'id': f'I{n}', 'number': n, 'state': state, 'labels': list(labels),
@@ -110,6 +116,8 @@ class Fake:
         return next(x for x in self.items.values() if x['id'] == content_id)
 
     def graphql(self, q, v, token):
+        if 'rateLimit' in q:
+            return {'rateLimit': self.rate}
         board = 'projectV2' in q or 'projectItems' in q or 'ProjectV2' in q
         assert token == ('board' if board else 'repo'), f'{q[:60]} used the {token} token'
         if 'UNLABELED_EVENT' in q:   # entries: a label name (taken off just after `now`) or (name, time)
@@ -136,6 +144,21 @@ class Fake:
                     'nodes': [{'id': x['id'], 'number': x['number'], 'state': x['state'],
                                **({'isCrossRepository': x['cross']} if kind == 'PullRequest' else {}),
                                'labels': {'nodes': [{'name': n} for n in x['labels']]}} for x in page]}
+            return {'repository': {'issues' if kind == 'Issue' else 'pullRequests': conn}}
+        m = re.search(r'states: (CLOSED|MERGED)', q)
+        if m:   # newest-updated first; `at` is when it closed or merged, `updated` its last change (default `at`)
+            kind = 'Issue' if 'issues(' in q else 'PullRequest'
+            found = sorted((x for x in self.items.values() if x['kind'] == kind and x['state'] == m.group(1)
+                            and x['repo'] == REPO), key=lambda x: x.get('updated') or x['at'], reverse=True)
+            start = int(v.get('after', 0))
+            when = 'closedAt' if kind == 'Issue' else 'mergedAt'
+            conn = {'pageInfo': {'hasNextPage': start + self.page < len(found), 'endCursor': str(start + self.page)},
+                    'nodes': [{'id': x['id'], 'number': x['number'], 'state': x['state'], when: x['at'],
+                               'updatedAt': x.get('updated') or x['at'],
+                               **({'isCrossRepository': x['cross']} if kind == 'PullRequest' else {}),
+                               'labels': {'nodes': [{'name': n} for n in x['labels']]}}
+                              for x in found[start:start + self.page]]}
+            self.listed = getattr(self, 'listed', 0) + len(conn['nodes'])
             return {'repository': {'issues' if kind == 'Issue' else 'pullRequests': conn}}
         if 'projectV2(number' in q:
             if 'organization(' in q or v['n'] != 5:
@@ -260,8 +283,17 @@ class Rules(unittest.TestCase):
         self.assertFalse(bs.history_needed(c, issue('status:blocked'), {'Status': 'Blocked'}))
         self.assertFalse(bs.history_needed(c, issue(), {'Status': 'In progress'}))
         done = cfg(issues={'onClose': 'done'})
-        self.assertEqual(bs.plan(done, issue(state='CLOSED'), {'Status': 'Todo'}), (None, {'Status': 'Done'}))
-        self.assertEqual(bs.plan(done, issue(state='CLOSED'), {'Status': 'Done'}), (None, {}))
+        self.assertEqual(bs.plan(done, issue(state='CLOSED'), {'Status': 'Todo'}),
+                         (None, {'Status': 'Done', 'Area': 'Other'}))       # done cards get their area too
+        self.assertEqual(bs.plan(done, issue(state='CLOSED'), {'Status': 'Done', 'Area': 'Other'}), (None, {}))
+        # the done backfill adds a finished item without a card; never under `remove`, nor a pull request off the board
+        self.assertEqual(bs.plan(done, issue('area:world', state='CLOSED'), None, add_closed=True),
+                         ('add', {'Status': 'Done', 'Area': 'World'}))
+        self.assertEqual(bs.plan(done, issue(state='CLOSED'), None), (None, {}))
+        self.assertEqual(bs.plan(c, issue(state='CLOSED'), None, add_closed=True), (None, {}))
+        nopr = cfg(pullRequests={'add': False, 'onMerge': 'done'})
+        self.assertEqual(bs.plan(nopr, {'kind': 'PullRequest', 'state': 'MERGED', 'labels': []}, None,
+                                 add_closed=True), (None, {}))
 
     def test_retry_only_on_githubs_own_load_signals(self):
         done = lambda err, out='': bs.transient(subprocess.CompletedProcess([], 1, out, err))
@@ -464,6 +496,41 @@ class Runs(unittest.TestCase):
         self.assertIsNotNone(self.gh.card_of('I50'))
         self.assertIsNotNone(self.gh.card_of('I51'))
         self.assertEqual(self.run('backfill'), (0, 0))
+
+    def test_done_backfill_adds_recent_finished_work_once_and_waits_for_the_budget(self):
+        done = {'board': {**CONFIG['board'], 'issues': {'onClose': 'done'}, 'pullRequests': {'onMerge': 'done'}}}
+        run = Run(self.gh, done)
+        at = lambda x, days, updated=None: x.update(at=ago(days), **({'updated': ago(updated)} if updated else {}))
+        at(self.gh.issue(60, ['prio:high', 'area:world'], state='CLOSED'), 2)
+        at(self.gh.issue(61, state='CLOSED'), 40)                           # finished before the window
+        at(self.gh.issue(62, state='CLOSED'), 50, updated=1)                # old, only commented on lately
+        at(self.gh.issue(63, state='CLOSED'), 3)
+        self.gh.card('I63', archived=True)                                  # archived (by hand or auto): left alone
+        at(self.gh.issue(64, state='CLOSED'), 5)
+        self.gh.card('I64', Status='Todo')
+        at(self.gh.pull(70, 'x', state='MERGED'), 1)
+        at(self.gh.pull(71, 'x', state='MERGED', cross=True), 1)            # from a fork: never added
+        at(self.gh.pull(72, 'x', state='CLOSED'), 1)                        # closed unmerged: not finished work
+        for _ in range(30):                                                 # older than the window: never read
+            n = 100 + _
+            at(self.gh.issue(n, state='CLOSED'), 60 + _)
+        self.assertEqual(run('backfill', '--done-days', 30, '--dry-run'), (0, 0))
+        self.assertEqual(len(self.gh.cards), 2)
+        self.gh.rate.update(remaining=100)                                  # under the floor: one wait, then on
+        self.assertEqual(run('backfill', '--done-days', 30)[0], 0)
+        self.assertEqual(len(run.sleeps), 1)
+        self.assertEqual(self.card('I60'), {'Status': 'Done', 'Priority': 'P1 high', 'Area': 'World'})
+        self.assertEqual(self.card('I64'), {'Status': 'Done', 'Area': 'Other'})
+        self.assertEqual(self.card('P70'), {'Status': 'Done', 'Area': 'Other'})
+        for gone in ('I61', 'I62', 'P71', 'P72', 'I100'):
+            self.assertIsNone(self.gh.card_of(gone), gone)
+        self.assertEqual(self.gh.card_of('I63')['values'], {})
+        self.assertLess(self.gh.listed, 30)                                 # the read stopped at the window's end
+        self.gh.rate.update(remaining=4900)
+        self.assertEqual(run('backfill', '--done-days', 30), (0, 0))       # again: nothing to write
+        self.assertEqual(len(run.sleeps), 1)
+        with self.assertRaises(SystemExit):                                 # backfill only
+            run('issue', 60, '--done-days', 3)
 
     def test_a_project_without_a_configured_option_is_a_red_run(self):
         self.gh.issue(3)
