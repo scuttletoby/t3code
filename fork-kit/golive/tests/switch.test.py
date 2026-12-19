@@ -12,7 +12,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import back_fixture as bx  # noqa: E402
 import golive_fixture as fx  # noqa: E402
-from golive import back, check, coldcopy, config, handoff, journal, keptruntime, live, strays, switch  # noqa: E402
+from golive import back, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, strays, \
+    switch  # noqa: E402
 
 HOOK = '''#!{python} -I
 import json, sys
@@ -280,7 +281,8 @@ class SwitchBase(unittest.TestCase):
         self.assertEqual(after[-1], 'post')  # the jobs the switch paused go on only now
         for call in ('stop', 'disable', 'pre'):
             self.assertNotIn(call, after)
-        self.assertEqual(self.names('started'), ['follows', 'plan', 'update', 'verify', 'post-hooks'])
+        # the user's t3, still on the fork build the switch moved it to, goes to the build W2 verified
+        self.assertEqual(self.names('started'), ['follows', 'plan', 'update', 'verify', 'links', 'post-hooks'])
         self.assertEqual(self.last_run()['end']['result'], 'ok')
         self.assertIsNone(journal.unfinished(self.m.state))
         calls = len(self.calls())
@@ -341,6 +343,21 @@ class Switch(SwitchBase):
         self.assertEqual(again['nothing'], 'already-on-target')
         self.assertEqual(len(self.calls()), n)
         self.assertEqual(self.steps(), [])
+
+    def test_upstream_s_script_launcher_is_repointed_like_a_link(self):
+        """Upstream's install and `t3 update` write a script launcher, not a link: the switch rewrites it too, by a
+        staging file renamed over it, and verify reads it."""
+        os.remove(self.link)
+        launchers.write_script(self.link, self.m.path(f'home/runtime/versions/{fx.LIVE}/t3'))
+        self.rehearsed()
+        self.switch()
+        self.assertEqual(self.done('verify')[0]['result'], 'verified')
+        self.assertFalse(os.path.islink(self.link))
+        with open(self.link, encoding='utf-8') as f:
+            self.assertEqual(f.read(), launchers.script_text(self.m.path(f'home/runtime/versions/{fx.TARGET}/t3')))
+        self.assertEqual(os.stat(self.link).st_mode & 0o777, 0o755)
+        self.assertEqual(self.done('update')[0]['links'], [self.link])
+        self.assertEqual(os.listdir(os.path.dirname(self.link)), ['t3'])  # no staging file left
 
     def test_the_old_runtime_is_kept_outside_the_home_before_the_stop(self):
         self.rehearsed()
@@ -770,8 +787,10 @@ class WayBack(SwitchBase):
                                                                    'lock)'})
         self.assertEqual(self.done('runtime', run)[0]['putBack'], True)  # the update pruned it: put back from kept
         self.assertEqual(run['end']['result'], 'failed')  # the owner looks, then settles
-        self.assertEqual(self.names(run=run)[-6:], ['runtime', 'stop-service', 'restore', 'update', 'verify',
-                                                    'rolled-back'][-5:] + ['post-hooks'])
+        self.assertEqual(self.names(run=run)[-7:], ['stop-service', 'restore', 'update', 'verify', 'links',
+                                                    'rolled-back', 'post-hooks'])
+        # the switch moved the user's t3 to the target; W1 moves it back to the build it runs
+        self.assertEqual(os.path.realpath(self.link), self.m.path(f'home/runtime/versions/{fx.LIVE}/t3'))
 
     def test_a_server_that_dies_mid_verify_goes_back(self):
         self.rehearsed()
@@ -1694,6 +1713,34 @@ class Pieces(unittest.TestCase):
         self.assertIn(f'HOME={root}', out)
         self.assertNotIn('T3CODE_RELEASE_BASE_URL', out)
         self.assertNotIn('SOME_TOKEN', out)
+
+    def test_only_this_home_s_launchers_move(self):
+        """A launcher of another install, a user's own wrapper, a script nobody can run, and a missing default t3
+        are not this home's launchers: repoint leaves them byte for byte (upstream's findPosixLaunchers)."""
+        root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, root)
+        home, other = os.path.join(root, 'home'), os.path.join(root, 'other')
+        for h in (home, other):
+            os.makedirs(os.path.join(h, 'runtime', 'versions', 'v1'))
+        mine, foreign, wrapper, dead = (os.path.join(root, n) for n in ('mine', 'foreign', 'wrapper', 'dead'))
+        launchers.write_script(mine, os.path.join(home, 'runtime/versions/v1/t3'))
+        launchers.write_script(foreign, os.path.join(other, 'runtime/versions/v1/t3'))
+        launchers.write_script(dead, os.path.join(home, 'runtime/versions/v1/t3'))
+        os.chmod(dead, 0o644)
+        with open(wrapper, 'w', encoding='utf-8') as f:
+            f.write(launchers.script_text(os.path.join(home, 'runtime/versions/v1/t3')) + 'echo mine\n')
+        os.chmod(wrapper, 0o755)
+        with open(os.path.join(home, 'runtime', 'launchers'), 'w', encoding='utf-8') as f:
+            f.write(''.join(f'\n{p}\n' for p in (mine, foreign, wrapper, dead)))
+        def read(path):
+            with open(path, 'rb') as f:
+                return f.read()
+        before = {p: read(p) for p in (foreign, wrapper, dead)}
+        with mock.patch.dict(os.environ, {'T3CODE_INSTALL_BIN_DIR': os.path.join(root, 'no-bin')}):
+            self.assertEqual(launchers.repoint(home, 'v2'), [mine])
+            self.assertEqual(launchers.repoint(home, 'v2'), [], 'run again: nothing left to move')
+        self.assertEqual({p: read(p) for p in before}, before)
+        self.assertEqual(launchers.script_target(mine), os.path.join(home, 'runtime/versions/v2/t3'))
 
     def test_the_cli_runs_switch_detached_and_refuses_here_inside_the_service(self):
         m = fx.Machine()
