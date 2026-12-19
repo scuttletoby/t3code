@@ -23,6 +23,7 @@ CURRENT = LIBEXEC + '/current'
 PRIV_AS = LIBEXEC + '/gh-as'
 MINT = LIBEXEC + '/gh-mint'
 WRAPPER = '/usr/local/bin/gh-as'
+GIT_HELPER = '/usr/local/bin/git-credential-gh-apps'
 ADMIN = '/usr/local/sbin/gh-apps-admin'
 VARLIB = '/var/lib/gh-apps'
 RUN = VARLIB + '/run'
@@ -157,7 +158,10 @@ def load_config():
         raise Refused(f'{CONFIG}: gh_path must be an absolute path')
     if not (isinstance(agents, list) and agents and all(isinstance(a, str) and USER_RE.match(a) for a in agents)):
         raise Refused(f'{CONFIG}: agent_users must be a non-empty list of user names')
-    return {'gh_path': gh, 'agent_users': agents}
+    git_credential = data.get('git_credential', False)
+    if not isinstance(git_credential, bool):
+        raise Refused(f'{CONFIG}: git_credential must be true or false')
+    return {'gh_path': gh, 'agent_users': agents, 'git_credential': git_credential}
 
 
 def app_names():

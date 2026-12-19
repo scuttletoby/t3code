@@ -1,0 +1,822 @@
+#!/usr/bin/env python3
+# gh-cache wrapper: this file is not GitHub's gh. GH_CACHE_WRAPPER_MARKER
+"""gh-cache: one cached GitHub reader per machine (fork-kit/gh-cache/README.md).
+
+Installed as `gh` (a link named gh, first on PATH) it stands in for GitHub's gh:
+
+  REST GET (`gh api PATH`)         asks again with If-None-Match; a 304 serves the stored output (free, still fresh)
+  GraphQL reads (`gh pr view N`,   served from the cache for `ttl_seconds` (20); concurrent identical calls wait for
+  `gh pr list`, `gh issue view N`, one request
+  `gh issue list`, `gh pr checks N`,
+  `gh api graphql` with no mutation)
+  `gh project item-list N` and     a cheap probe (1 point a page) reads the board's update times first; an unchanged
+  `gh project field-list N`        board serves the stored output (younger than project_max_age_seconds, 600)
+  everything else                  the real gh; a write drops the cached GraphQL reads of its repository
+
+GH_CACHE=off (one call) or "enabled": false (config) is the real gh. Any cache error is the real gh. Only what the
+real gh printed with exit 0 is stored, byte for byte, keyed by the whole command line, the folder, the GH_/GITHUB_
+variables and the login file. Never a token or a header.
+
+Run under any other name (gh-cache):
+
+  gh-cache stats [--minutes N]     hits, 304s and misses per hour from the stats file
+  gh-cache prune                   delete entries older than a day
+  gh-cache where                   the real gh, the config, the cache folder
+"""
+import base64, errno, fcntl, hashlib, json, os, random, re, signal, subprocess, sys, tempfile, time
+
+MARKER = b'GH_CACHE_WRAPPER_MARKER'
+DEFAULTS = {'enabled': True, 'real_gh': '', 'ttl_seconds': 20, 'stale_on_error_seconds': 120,
+            'lock_wait_seconds': 30, 'project_max_age_seconds': 600, 'stats': True}
+PRUNE_AGE = 86400
+STATS_MAX = 20 * 1024 * 1024
+
+
+class Skip(Exception):
+    """Not something the cache can answer exactly: the real gh runs it."""
+
+
+# ---------------------------------------------------------------- setup
+
+def config_path():
+    return os.environ.get('GH_CACHE_CONFIG') or os.path.join(
+        os.environ.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'gh-cache', 'config.json')
+
+
+def load_config():
+    """The settings; a missing file is the defaults. A broken one raises (the caller runs the real gh)."""
+    conf = dict(DEFAULTS)
+    try:
+        with open(config_path(), 'rb') as f:
+            data = json.loads(f.read())
+    except FileNotFoundError:
+        return conf
+    if not isinstance(data, dict):
+        raise ValueError('config is not an object')
+    conf.update(data)
+    return conf
+
+
+def cache_dir():
+    return os.path.join(os.environ.get('XDG_CACHE_HOME') or os.path.expanduser('~/.cache'), 'gh-cache')
+
+
+def is_wrapper(path):
+    try:
+        with open(path, 'rb') as f:
+            return MARKER in f.read(512)
+    except OSError:
+        return True
+
+
+def real_gh(conf):
+    """GitHub's gh: the config's absolute path, else the first gh on PATH that is not a wrapper (never itself)."""
+    own = os.path.realpath(__file__)
+    named = conf.get('real_gh') or ''
+    if os.path.isabs(named) and os.access(named, os.X_OK) and os.path.realpath(named) != own and not is_wrapper(named):
+        return named
+    for folder in os.environ.get('PATH', os.defpath).split(os.pathsep):
+        path = os.path.join(folder or '.', 'gh')
+        if os.path.isfile(path) and os.access(path, os.X_OK) and os.path.realpath(path) != own and not is_wrapper(path):
+            return path
+    return None
+
+
+def exec_real(gh, argv):
+    if not gh:
+        sys.stderr.write('gh-cache: no real gh found (set "real_gh" in %s)\n' % config_path())
+        os._exit(127)
+    os.environ['GH_CACHE_INNER'] = '1'
+    os.execv(gh, [gh] + argv)
+
+
+def run_child(gh, argv, data=None):
+    """The real gh as a child with this process's stdin/stdout/stderr (or `data` as stdin); its exit code."""
+    env = dict(os.environ, GH_CACHE_INNER='1')
+    child = subprocess.Popen([gh] + argv, env=env, stdin=subprocess.PIPE if data is not None else None)
+    def forward(sig, _frame):
+        try:
+            child.send_signal(sig)
+        except OSError:
+            pass
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, forward)
+    if data is not None:
+        try:
+            child.stdin.write(data)
+        except BrokenPipeError:
+            pass
+        child.stdin.close()
+    code = child.wait()
+    return 128 - code if code < 0 else code
+
+
+# ---------------------------------------------------------------- reading the command line
+
+API_VALUE = {'-H': 'header', '--header': 'header', '-q': 'jq', '--jq': 'jq', '-X': 'method', '--method': 'method',
+             '--hostname': 'hostname', '-p': 'preview', '--preview': 'preview', '-f': 'field', '--raw-field': 'field',
+             '-F': 'field', '--field': 'field', '--input': 'input', '-t': 'template', '--template': 'template',
+             '--cache': 'cache'}
+API_BOOL = {'--paginate', '--slurp', '-i', '--include', '--silent', '--verbose'}
+LIST_VALUE = {'-R', '--repo', '--json', '-q', '--jq', '-t', '--template', '-A', '--author', '-a', '--assignee',
+              '-B', '--base', '-H', '--head', '-l', '--label', '-L', '--limit', '-S', '--search', '-s', '--state',
+              '--app', '--mention', '-m', '--milestone'}
+LIST_BOOL = {'-c', '--comments', '-d', '--draft', '--required'}
+TTL_COMMANDS = {('pr', 'view'), ('pr', 'list'), ('pr', 'checks'), ('issue', 'view'), ('issue', 'list')}
+READ_VERBS = {'view', 'list', 'status', 'checks', 'diff', 'download', 'watch', 'search', 'token', 'browse'}
+PROJECT_COMMANDS = {'item-list', 'field-list'}
+PROJECT_VALUE = {'--format', '-q', '--jq', '-L', '--limit', '--owner', '--query', '-t', '--template', '--field',
+                 '--field-id'}
+READ_TOP = {'event', 'auth', 'version', '--version', '-v', 'help', '--help', '-h', 'completion', 'search', 'browse', 'status',
+            'config', 'alias', 'extension', 'gpg-key', 'ssh-key', 'attestation'}
+
+
+def split_flags(tokens, value_flags, bool_flags):
+    """[(flag, value)], [positionals]; Skip on a flag it does not know or a `--`."""
+    flags, plain, i = [], [], 0
+    while i < len(tokens):
+        t = tokens[i]
+        i += 1
+        if t == '--':
+            raise Skip('--')
+        if not t.startswith('-') or t == '-':
+            plain.append(t)
+            continue
+        if t.startswith('--') and '=' in t:
+            name, value = t.split('=', 1)
+        elif not t.startswith('--') and len(t) > 2 and t[:2] in value_flags:
+            name, value = t[:2], t[2:]
+        else:
+            name, value = t, None
+        if name in value_flags:
+            if value is None:
+                if i >= len(tokens):
+                    raise Skip('flag without value')
+                value = tokens[i]
+                i += 1
+            flags.append((name, value))
+        elif name in bool_flags and value is None:
+            flags.append((name, None))
+        else:
+            raise Skip('unknown flag ' + name)
+    return flags, plain
+
+
+def repo_scope(name):
+    """'owner/repo' in lower case from -R/GH_REPO forms (OWNER/REPO, HOST/OWNER/REPO, a URL), else None."""
+    if not name:
+        return None
+    name = re.sub(r'^[a-z]+://', '', name.strip().lower()).rstrip('/')
+    if name.endswith('.git'):
+        name = name[:-4]
+    parts = [p for p in name.split('/') if p]
+    return '/'.join(parts[-2:]) if len(parts) >= 2 else None
+
+
+def api_path_scope(path):
+    m = re.match(r'^/?repos/([^/{}?]+)/([^/{}?]+)', path)
+    return (m.group(1) + '/' + m.group(2)).lower() if m else None
+
+
+def jq_unsafe(expr):
+    """A jq expression whose output does not come from the response alone."""
+    return re.search(r'\b(now|env|input|inputs|input_filename|\$ENV|\$__loc__)\b', expr) is not None
+
+
+def graphql_query(flags, input_data):
+    """The query text of a `gh api graphql` call; Skip when it cannot be read exactly."""
+    query = None
+    for name, value in flags:
+        if name in ('-f', '--raw-field', '-F', '--field'):
+            key, _, val = value.partition('=')
+            if name in ('-F', '--field') and val.startswith('@'):
+                raise Skip('field from a file')
+            if key == 'query':
+                query = val
+    if input_data is not None:
+        try:
+            doc = json.loads(input_data)
+        except ValueError:
+            raise Skip('input is not JSON') from None
+        if isinstance(doc, dict) and isinstance(doc.get('query'), str):
+            query = doc['query']
+    if query is None:
+        raise Skip('no query')
+    return query
+
+
+def classify(argv, env):
+    """(kind, scope): 'rest' (a REST GET the cache answers), 'ttl' (a pr/issue read), 'project' (a board read the
+    probe answers), 'graphql' (`gh api graphql`:
+    classify_graphql decides), 'write' (anything that may change GitHub, and any shape it does not know) or 'read'
+    (a read it passes on). scope: 'owner/repo', or None when unknown (the folder decides)."""
+    if not argv:
+        return 'read', None
+    top = argv[0]
+    if top == 'api':
+        try:
+            flags, plain = split_flags(argv[1:], API_VALUE, API_BOOL)
+        except Skip:
+            return 'write', None        # a shape it does not know: treated as a write (drops entries, never cached)
+        names = {n for n, _ in flags}
+        method = next((v.upper() for n, v in flags if n in ('-X', '--method')), None)
+        path = plain[0] if len(plain) == 1 else None
+        if path is None:
+            return 'write', None
+        if path.lstrip('/') == 'graphql':
+            return 'graphql', None
+        scope = api_path_scope(path) or repo_scope(env.get('GH_REPO'))
+        has_body = names & {'-f', '--raw-field', '-F', '--field', '--input'}
+        if (method or ('POST' if has_body else 'GET')) != 'GET':
+            return 'write', scope
+        if has_body or names & (API_BOOL | {'-t', '--template', '--cache'}) or '/logs' in path:
+            return 'read', scope
+        return 'rest', scope
+    if len(argv) >= 2 and (top, argv[1]) in TTL_COMMANDS:
+        return 'ttl', None
+    if top == 'project' and len(argv) >= 2 and argv[1] in PROJECT_COMMANDS:
+        return 'project', None
+    if top in READ_TOP or (len(argv) >= 2 and argv[1] in READ_VERBS):
+        return 'read', None
+    scope = None
+    for i, t in enumerate(argv):
+        if t in ('-R', '--repo') and i + 1 < len(argv):
+            scope = repo_scope(argv[i + 1])
+        elif t.startswith('--repo='):
+            scope = repo_scope(t[7:])
+    return 'write', scope or repo_scope(env.get('GH_REPO'))
+
+
+# ---------------------------------------------------------------- the store
+
+class Store:
+    def __init__(self, root, conf):
+        self.root, self.conf = root, conf
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        if os.stat(root).st_uid != os.getuid():
+            raise OSError(errno.EPERM, 'cache folder owned by another user')
+        os.chmod(root, 0o700)
+        for sub in ('e', 'lock', 'inval'):
+            os.makedirs(os.path.join(root, sub), mode=0o700, exist_ok=True)
+
+    def path(self, sub, name):
+        return os.path.join(self.root, sub, name)
+
+    def write_atomic(self, sub, name, data):
+        fd, tmp = tempfile.mkstemp(dir=os.path.join(self.root, sub), prefix='.part-')
+        try:
+            with os.fdopen(fd, 'wb') as f:
+                f.write(data)
+            os.replace(tmp, self.path(sub, name))
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def get(self, key):
+        try:
+            with open(self.path('e', key), 'rb') as f:
+                entry = json.loads(f.read())
+            entry['out'] = base64.b64decode(entry['out'])
+            entry['err'] = base64.b64decode(entry['err'])
+            return entry
+        except FileNotFoundError:
+            return None
+        except (ValueError, KeyError, TypeError):
+            return None                 # a damaged entry is no entry
+
+    def put(self, key, entry):
+        doc = dict(entry, out=base64.b64encode(entry['out']).decode(), err=base64.b64encode(entry['err']).decode())
+        self.write_atomic('e', key, json.dumps(doc).encode())
+
+    def scope_name(self, scope):
+        return hashlib.sha256((scope or '?').encode()).hexdigest()[:24]
+
+    def dropped_at(self, scope):
+        """When this scope's entries were last dropped by a write (0: never)."""
+        names = [self.scope_name(scope), 'ALL'] if scope else [self.scope_name(None), 'ALL']
+        newest = 0.0
+        for name in names:
+            try:
+                with open(self.path('inval', name), 'rb') as f:
+                    newest = max(newest, float(f.read() or 0))
+            except (FileNotFoundError, ValueError):
+                pass
+        return newest
+
+    def drop(self, scope):
+        """A write to `scope` (None: unknown repository): its entries, and the folder-decided ones, are old now."""
+        now = repr(time.time()).encode()
+        names = [self.scope_name(scope), self.scope_name(None)] if scope else ['ALL']
+        for name in names:
+            self.write_atomic('inval', name, now)
+
+    def lock(self, key):
+        """An exclusive lock on `key`, or None after lock_wait_seconds (the caller then runs on its own)."""
+        fd = os.open(self.path('lock', key), os.O_RDWR | os.O_CREAT, 0o600)
+        deadline = time.monotonic() + float(self.conf.get('lock_wait_seconds', 30))
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(fd)
+                    return None
+                time.sleep(0.05)
+
+    def prune(self, age=PRUNE_AGE):
+        cutoff, gone = time.time() - age, 0
+        for sub in ('e', 'lock'):
+            folder = os.path.join(self.root, sub)
+            for name in os.listdir(folder):
+                p = os.path.join(folder, name)
+                try:
+                    if os.lstat(p).st_mtime < cutoff:
+                        os.unlink(p)
+                        gone += 1
+                except OSError:
+                    pass
+        return gone
+
+
+def stat(root, conf, kind, result, cmd):
+    if not conf.get('stats', True):
+        return
+    try:
+        path = os.path.join(root, 'stats.jsonl')
+        try:
+            if os.path.getsize(path) > STATS_MAX:
+                os.replace(path, path + '.1')
+        except FileNotFoundError:
+            pass
+        line = json.dumps({'t': round(time.time(), 3), 'k': kind, 'r': result, 'c': cmd}) + '\n'
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+# ---------------------------------------------------------------- answering
+
+PLACEHOLDER = re.compile(r'\{(owner|repo|branch)\}')
+
+
+def identity(env):
+    """What decides the answers besides the command line: the GH_/GITHUB_ variables (a token only inside the key
+    hash) and the gh login file. Never stored."""
+    parts = sorted((k, v) for k, v in env.items()
+                   if (k.startswith(('GH_', 'GITHUB_')) and not k.startswith('GH_CACHE'))
+                   or k in ('NO_COLOR', 'CLICOLOR', 'CLICOLOR_FORCE'))
+    conf_dir = env.get('GH_CONFIG_DIR') or os.path.join(
+        env.get('XDG_CONFIG_HOME') or os.path.expanduser('~/.config'), 'gh')
+    try:
+        with open(os.path.join(conf_dir, 'hosts.yml'), 'rb') as f:
+            hosts = hashlib.sha256(f.read()).hexdigest()
+    except FileNotFoundError:
+        hosts = ''
+    return parts, conf_dir, hosts
+
+
+def make_key(kind, argv, env, extra, with_folder):
+    """The entry's name: a hash of everything that decides the answer. The folder only when it decides the
+    repository ({owner}/{repo}/{branch}, or pr/issue without -R)."""
+    material = json.dumps([1, kind, argv, os.getcwd() if with_folder else '', identity(env),
+                           hashlib.sha256(extra).hexdigest()])
+    return hashlib.sha256(material.encode()).hexdigest()
+
+
+def capture(gh, argv, data):
+    env = dict(os.environ, GH_CACHE_INNER='1')
+    done = subprocess.run([gh] + argv, env=env, input=data if data is not None else b'',
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return done.returncode, done.stdout, done.stderr
+
+
+def split_include(out):
+    """(status, headers {lower name: value}, body) of `gh api --include` output; ValueError when it is not that."""
+    end = out.find(b'\r\n\r\n')
+    if end < 0 or not out.startswith(b'HTTP/'):
+        raise ValueError('no header block')
+    lines = out[:end].decode('latin-1').split('\r\n')
+    status = int(lines[0].split()[1])
+    headers = {}
+    for line in lines[1:]:
+        name, _, value = line.partition(':')
+        headers[name.strip().lower()] = value.strip()
+    return status, headers, out[end + 4:]
+
+
+RETRYABLE = re.compile(rb'rate limit|HTTP 5\d\d|HTTP 429|\b50[234]\b|Bad Gateway|Service Unavailable|Gateway Time',
+                       re.IGNORECASE)
+
+
+def safe_put(store, key, entry):
+    """Store an answer; a failure only means no entry (the answer is already in hand: never a second call)."""
+    try:
+        store.put(key, entry)
+    except Exception:
+        pass
+
+
+def rest_shape(argv):
+    for name, value in split_flags(argv[1:], API_VALUE, API_BOOL)[0]:
+        if name in ('-H', '--header') and value.split(':', 1)[0].strip().lower() in (
+                'if-none-match', 'if-modified-since', 'authorization'):
+            raise Skip('own conditional or auth header')
+        if name in ('-q', '--jq') and jq_unsafe(value):
+            raise Skip('jq reads more than the response')
+
+
+def answer_rest(store, conf, gh, argv, key):
+    """(code, out, err, result) of a REST GET: If-None-Match with the stored ETag; a 304 serves the stored output."""
+    entry = store.get(key)
+    started = time.time()
+    extra = ['--include'] + (['-H', 'If-None-Match: ' + entry['etag']] if entry and entry.get('etag') else [])
+    code, out, err = capture(gh, argv + extra, None)
+    try:
+        status, headers, body = split_include(out)
+    except ValueError:
+        return code or 1, out, err, 'fail'       # no answer from GitHub (no network): what gh said
+    if status == 304 and entry:
+        entry['at'] = started
+        safe_put(store, key, entry)              # renews its age for stale_on_error and the pruner
+        return 0, entry['out'], entry['err'], '304'
+    if status == 200 and code == 0:
+        etag = headers.get('etag')
+        if etag and '\n' not in etag:
+            safe_put(store, key, {'v': 1, 'kind': 'rest', 'at': started, 'etag': etag, 'out': body, 'err': err})
+        return 0, body, err, 'miss'
+    limited = status in (429, 500, 502, 503, 504) or (status == 403 and headers.get('x-ratelimit-remaining') == '0')
+    if limited and entry and started - entry['at'] < float(conf['stale_on_error_seconds']):
+        return 0, entry['out'], entry['err'] + b'gh-cache: GitHub answered %d: served a stored answer\n' % status, 'stale'
+    return code or 1, body, err, 'fail'
+
+
+def ttl_shape(argv):
+    """The -R repository of a `gh pr|issue view|list|checks` line whose answer the cache can give exactly; Skip
+    otherwise."""
+    flags, plain = split_flags(argv[2:], LIST_VALUE, LIST_BOOL)
+    if argv[1] in ('view', 'checks'):
+        if len(plain) != 1 or not re.match(r'^(#?\d+|https://\S+/(pull|issues)/\d+)$', plain[0]):
+            raise Skip('no number: the folder\'s branch decides')
+    elif plain:
+        raise Skip('unexpected argument')
+    for name, value in flags:
+        if name in ('-t', '--template'):
+            raise Skip('template')
+        if name in ('-q', '--jq') and jq_unsafe(value):
+            raise Skip('jq reads more than the response')
+    return next((repo_scope(v) for n, v in flags if n in ('-R', '--repo')), None)
+
+
+def is_checks_verdict(argv, code, out, err):
+    """`gh pr checks` exits 1 when a check failed and 8 when one is pending, with the list on stdout and nothing on
+    stderr; every error prints to stderr. Such an exit is an answer, stored like exit 0."""
+    return argv[:2] == ['pr', 'checks'] and code in (1, 8) and bool(out) and not err
+
+
+def answer_ttl(store, conf, gh, argv, key, scope, data):
+    """(code, out, err, result) of a GraphQL read: a stored answer younger than ttl_seconds and no write since, else
+    one request for all concurrent identical calls."""
+    ttl, stale = float(conf['ttl_seconds']), float(conf['stale_on_error_seconds'])
+
+    def fresh(entry, limit):
+        return bool(entry) and time.time() - entry['at'] < limit and entry['at'] > store.dropped_at(scope)
+
+    entry = store.get(key)
+    if fresh(entry, ttl):
+        return entry.get('code', 0), entry['out'], entry['err'], 'hit'
+    fd = store.lock(key)
+    try:
+        entry = store.get(key)
+        if fresh(entry, ttl):
+            return entry.get('code', 0), entry['out'], entry['err'], 'hit'
+        started = time.time()
+        code, out, err = capture(gh, argv, data)
+        if code == 0 or is_checks_verdict(argv, code, out, err):
+            safe_put(store, key, {'v': 1, 'kind': 'ttl', 'at': started, 'code': code, 'out': out, 'err': err})
+            return code, out, err, 'miss'
+        if RETRYABLE.search(err) and fresh(entry, stale):
+            note = b'gh-cache: GitHub failed: served a stored answer\n'
+            return entry.get('code', 0), entry['out'], entry['err'] + note, 'stale'
+        return code, out, err, 'fail'
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+# A board's state for `gh project item-list|field-list`, 1 GraphQL point a page of 100 items (the real calls cost
+# 101 a page: gh reads every item's field values). An item's updatedAt moves when one of its field values changes,
+# its content's (issue, pull request, draft) when the title, body, labels or assignees do; adding, removing or
+# archiving an item changes the list; linked pull requests (they do not move the issue's updatedAt) are read; the
+# fields (with their options and iterations) are read whole. Not seen: a label, milestone, user, team or repository
+# renamed or edited elsewhere; project_max_age_seconds bounds that.
+PROJECT_PROBE = '''query($number: Int!, $first: Int!, $after: String, $query: String, $fields: Boolean!,
+    $items: Boolean!%s) {
+  %s
+}
+fragment P on ProjectV2 {
+  id updatedAt closed title
+  fields(first: 100) @include(if: $fields) {
+    totalCount
+    nodes {
+      ... on ProjectV2FieldCommon { id name dataType updatedAt }
+      ... on ProjectV2SingleSelectField { options { id name color description } }
+      ... on ProjectV2IterationField { configuration { duration startDay
+        iterations { id title startDate duration } completedIterations { id title startDate duration } } }
+    }
+  }
+  items(first: $first, after: $after, query: $query) @include(if: $items) {
+    totalCount
+    pageInfo { hasNextPage endCursor }
+    nodes { id updatedAt isArchived type
+      content { ... on Issue { updatedAt } ... on PullRequest { updatedAt } ... on DraftIssue { updatedAt } }
+      linked: fieldValueByName(name: "Linked pull requests") {
+        ... on ProjectV2ItemFieldPullRequestValue { pullRequests(first: 20) { nodes { id } } } } }
+  }
+}'''
+PROBE_OWNER = ('repositoryOwner(login: $login) { ... on User { projectV2(number: $number) { ...P } } '
+               '... on Organization { projectV2(number: $number) { ...P } } }')
+PROBE_VIEWER = 'viewer { projectV2(number: $number) { ...P } }'
+PROBE_PAGES = 20
+
+
+def project_shape(argv):
+    """(owner, number, limit, query, items) of `gh project item-list|field-list N --owner X`; Skip otherwise."""
+    flags, plain = split_flags(argv[2:], PROJECT_VALUE, set())
+    if len(plain) != 1 or not re.match(r'^\d+$', plain[0]):
+        raise Skip('no project number: gh asks')
+    owner, limit, query = None, 30, None
+    for name, value in flags:
+        if name in ('-t', '--template'):
+            raise Skip('template')
+        if name in ('-q', '--jq') and jq_unsafe(value):
+            raise Skip('jq reads more than the response')
+        if name == '--owner':
+            owner = value
+        elif name in ('-L', '--limit'):
+            if not re.match(r'^\d+$', value) or int(value) < 1:
+                raise Skip('limit')
+            limit = int(value)
+        elif name == '--query':
+            query = value
+    if not owner:
+        raise Skip('no owner: gh asks')
+    if argv[1] == 'item-list' and limit > 100 * PROBE_PAGES:
+        raise Skip('board too big to probe')
+    return owner, int(plain[0]), limit, query, argv[1] == 'item-list'
+
+
+def project_mark(gh, shape):
+    """A hash of the board's state over the items the call lists (all pages up to its limit); Skip when the probe
+    fails or the board is too big to probe."""
+    owner, number, limit, query, items = shape
+    viewer = owner == '@me'
+    text = PROJECT_PROBE % (('', PROBE_VIEWER) if viewer else (', $login: String!', PROBE_OWNER))
+    pages, after, got = [], None, 0
+    while True:
+        variables = {'number': number, 'first': max(1, min(100, limit - got)), 'after': after, 'query': query,
+                     'fields': not pages, 'items': items}
+        if not viewer:
+            variables['login'] = owner
+        code, out, _ = capture(gh, ['api', 'graphql', '--input', '-'],
+                               json.dumps({'query': text, 'variables': variables}).encode())
+        try:
+            doc = json.loads(out) if code == 0 else None
+        except ValueError:
+            doc = None
+        if not isinstance(doc, dict) or doc.get('errors') or not isinstance(doc.get('data'), dict):
+            raise Skip('probe failed')
+        project = (doc['data'].get('viewer' if viewer else 'repositoryOwner') or {}).get('projectV2')
+        if not isinstance(project, dict):
+            raise Skip('no such project')
+        if not pages and project.get('fields', {}).get('totalCount', 0) > 100:
+            raise Skip('more than 100 fields')
+        if not items:
+            project.pop('updatedAt', None)      # it moves on every item edit; the fields carry their own times
+        pages.append(project)
+        if not items:
+            break
+        page = project['items']
+        got += len(page['nodes'])
+        if not page['pageInfo']['hasNextPage'] or got >= limit:
+            break
+        if len(pages) >= PROBE_PAGES:
+            raise Skip('board too big to probe')
+        after = page['pageInfo']['endCursor']
+    return hashlib.sha256(json.dumps(pages, sort_keys=True).encode()).hexdigest()
+
+
+def answer_project(store, conf, gh, argv, key, shape):
+    """(code, out, err, result) of a board read: the stored output when the probe sees the board as it was when
+    that output was fetched, else one request for all concurrent identical calls. The output is stored only when a
+    probe before and one after the fetch agree: the board did not change while it was read. Writes elsewhere do
+    not drop these entries: the probe sees GitHub itself."""
+    max_age = float(conf.get('project_max_age_seconds', 600))
+
+    def usable(entry):
+        return bool(entry) and entry.get('mark') == mark and time.time() - entry['at'] < max_age
+
+    mark = project_mark(gh, shape)
+    entry = store.get(key)
+    if usable(entry):
+        return entry.get('code', 0), entry['out'], entry['err'], 'hit'
+    fd = store.lock(key)
+    try:
+        entry = store.get(key)
+        if usable(entry):
+            return entry.get('code', 0), entry['out'], entry['err'], 'hit'
+        started = time.time()
+        code, out, err = capture(gh, argv, None)
+        if code != 0:
+            return code, out, err, 'fail'
+        try:
+            settled = project_mark(gh, shape) == mark
+        except Exception:
+            settled = False
+        if settled:
+            safe_put(store, key, {'v': 1, 'kind': 'project', 'at': started, 'mark': mark, 'code': 0, 'out': out,
+                                  'err': err})
+        return code, out, err, 'miss'
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def classify_graphql(argv):
+    """(kind, data, extra) of `gh api graphql`: a mutation (or a shape it cannot read) is a write, a query a TTL read,
+    one with --paginate and the like a plain read. data: stdin when --input - (read once, passed on); extra: the
+    input's bytes, part of the key."""
+    data = None
+    try:
+        flags, _ = split_flags(argv[2:], API_VALUE, API_BOOL)
+        source = next((v for n, v in flags if n == '--input'), None)
+        if source == '-':
+            data = sys.stdin.buffer.read()
+            extra = data
+        elif source is not None:
+            with open(source, 'rb') as f:
+                extra = f.read()
+        else:
+            extra = b''
+        query = graphql_query(flags, extra if source is not None else None)
+        if re.search(r'\b(mutation|subscription)\b', query):
+            return 'write', data, b''
+        names = {n for n, _ in flags}
+        if names & (API_BOOL | {'-t', '--template', '--cache', '-X', '--method'}) or any(
+                n in ('-q', '--jq') and jq_unsafe(v) for n, v in flags):
+            return 'read', data, b''
+        return 'ttl', data, extra
+    except Exception:
+        return 'write', data, b''
+
+
+def safe_drop(store, scope):
+    try:
+        store.drop(scope)
+    except Exception:
+        pass
+
+
+def passthrough(gh, argv, data):
+    if data is None:
+        exec_real(gh, argv)
+    sys.exit(run_child(gh, argv, data))
+
+
+def main(argv):
+    """The wrapper. Anything unexpected is the real gh."""
+    try:
+        conf = load_config()
+    except Exception:
+        conf = None
+    gh = real_gh(conf or DEFAULTS)
+    env = os.environ
+    if conf is None or not conf.get('enabled', True) or not gh or env.get('GH_CACHE_INNER') \
+            or env.get('GH_CACHE', '').lower() in ('off', '0', 'false', 'no'):
+        exec_real(gh, argv)
+    cmd = 'api graphql' if argv[:2] == ['api', 'graphql'] else 'api' if argv[:1] == ['api'] else ' '.join(argv[:2])
+    root, data, extra, store = cache_dir(), None, b'', None
+    try:
+        kind, scope = classify(argv, env)
+        if kind == 'graphql':
+            kind, data, extra = classify_graphql(argv)
+        if kind != 'read':
+            store = Store(root, conf)
+            if random.random() < 0.01:
+                store.prune()
+    except Exception:
+        passthrough(gh, argv, data)
+    if kind == 'read':
+        stat(root, conf, 'read', 'pass', cmd)
+        passthrough(gh, argv, data)
+    if kind == 'write':
+        # dropped before (no read starting now keeps an old answer) and after (none fetched meanwhile survives)
+        safe_drop(store, scope)
+        code = run_child(gh, argv, data)
+        safe_drop(store, scope)
+        stat(root, conf, 'write', 'pass', cmd)
+        sys.exit(code)
+    if os.isatty(1) or env.get('GH_FORCE_TTY'):
+        stat(root, conf, kind, 'tty', cmd)
+        passthrough(gh, argv, data)
+    try:
+        placeholders = any(PLACEHOLDER.search(a) for a in argv) or PLACEHOLDER.search(extra.decode('utf-8', 'replace'))
+        if kind == 'rest':
+            rest_shape(argv)
+            key = make_key('rest', argv, env, b'', placeholders)
+            code, out, err, result = answer_rest(store, conf, gh, argv, key)
+        elif kind == 'project':
+            shape = project_shape(argv)
+            key = make_key('project', argv, env, b'', False)
+            code, out, err, result = answer_project(store, conf, gh, argv, key, shape)
+        else:
+            named = ttl_shape(argv) if argv[0] != 'api' else None
+            scope = named or repo_scope(env.get('GH_REPO'))
+            with_folder = bool(placeholders) or (argv[0] != 'api' and not named)
+            key = make_key('ttl', argv, env, extra, with_folder)
+            code, out, err, result = answer_ttl(store, conf, gh, argv, key, scope, data)
+    except Skip:
+        stat(root, conf, kind, 'skip', cmd)
+        passthrough(gh, argv, data)
+    except Exception as ex:
+        stat(root, conf, kind, 'error:' + type(ex).__name__, cmd)
+        passthrough(gh, argv, data)
+    stat(root, conf, kind, result, cmd)
+    for stream, payload in ((sys.stdout, out), (sys.stderr, err)):
+        try:
+            stream.buffer.write(payload)
+            stream.buffer.flush()
+        except BrokenPipeError:
+            pass
+    sys.exit(code)
+
+
+# ---------------------------------------------------------------- gh-cache (management)
+
+def manage(argv):
+    import argparse
+    parser = argparse.ArgumentParser(prog='gh-cache', description='Stats and upkeep of the gh-cache wrapper.')
+    sub = parser.add_subparsers(dest='cmd', required=True)
+    p = sub.add_parser('stats', help='hits, 304s and misses per hour')
+    p.add_argument('--minutes', type=float, default=60)
+    p.add_argument('--json', action='store_true')
+    sub.add_parser('prune', help='delete entries older than a day')
+    sub.add_parser('where', help='the real gh, the config and the cache folder')
+    args = parser.parse_args(argv)
+    conf = load_config()
+    root = cache_dir()
+    if args.cmd == 'where':
+        print(json.dumps({'real_gh': real_gh(conf), 'config': config_path(), 'cache': root,
+                          'enabled': bool(conf.get('enabled', True))}, indent=1))
+        return 0
+    if args.cmd == 'prune':
+        print('pruned', Store(root, conf).prune())
+        return 0
+    since = time.time() - args.minutes * 60
+    counts, first = {}, None
+    for name in ('stats.jsonl.1', 'stats.jsonl'):
+        try:
+            with open(os.path.join(root, name), 'rb') as f:
+                for line in f:
+                    try:
+                        row = json.loads(line)
+                    except ValueError:
+                        continue
+                    if row.get('t', 0) < since:
+                        continue
+                    first = row['t'] if first is None else min(first, row['t'])
+                    k = '%s/%s' % (row.get('k'), row.get('r'))
+                    counts[k] = counts.get(k, 0) + 1
+        except FileNotFoundError:
+            pass
+    span_h = max((time.time() - first) / 3600 if first else 0, 1 / 60)
+    gql_saved = counts.get('ttl/hit', 0) + counts.get('ttl/stale', 0) + counts.get('project/hit', 0)
+    served = counts.get('rest/304', 0) + counts.get('rest/stale', 0) + gql_saved
+    summary = {'minutes': round(span_h * 60, 1), 'counts': counts,
+               'per_hour': {k: round(v / span_h) for k, v in sorted(counts.items())},
+               'saved_per_hour': round(served / span_h),
+               'graphql_saved_per_hour': round(gql_saved / span_h),
+               'rest_saved_per_hour': round((counts.get('rest/304', 0) + counts.get('rest/stale', 0)) / span_h)}
+    if args.json:
+        print(json.dumps(summary, indent=1))
+    else:
+        print('gh-cache, last %.0f min (per hour):' % summary['minutes'])
+        for k, v in summary['per_hour'].items():
+            print('  %-22s %6d' % (k, v))
+        print('  saved: %d/h (GraphQL %d/h, REST %d/h)' % (
+            summary['saved_per_hour'], summary['graphql_saved_per_hour'], summary['rest_saved_per_hour']))
+    return 0
+
+
+if __name__ == '__main__':
+    if os.path.basename(sys.argv[0]) == 'gh':
+        main(sys.argv[1:])
+    else:
+        sys.exit(manage(sys.argv[1:]))

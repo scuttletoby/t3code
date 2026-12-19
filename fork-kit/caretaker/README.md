@@ -54,6 +54,31 @@ touched. A local copy is in `<stateDir>/report-NAME.md`. Listed:
   name;
 - what could not be read this run, and runs held by the bulk guard.
 
+**One red writer per (PR, head, failing checks).** A red PR's failing checks are the names of its failed runs at
+the head (read with the CI runs, ETag: free when unchanged). A red writer starts once for a PR, its head and those
+checks; only a new head or a check that newly fails at the same head starts another. Its brief asks it, when it
+stops without a push, to end its PR comment with a `<!-- caretaker-red head=... checks=[...] -->` line; before
+queueing, the caretaker reads the PR's comments since the head commit, and a line that covers this head and these
+checks means the cause is told: no writer, and the report links that comment. Only a line by someone with write
+access (OWNER, MEMBER or COLLABORATOR) counts, and only one whose checks are a list of names; any other is skipped.
+Comments are read in write mode only. A red writer waits until every run at the head has finished, so a slow check
+that fails later is in the first writer's checks, not a reason for a second writer; a run that has not finished
+after `writerHours` since the last push shows up in the report as needing a look.
+
+**Parked PRs.** A PR with a label in `parkedLabels` (default `["parked"]`) or a parked reason in its title
+("(parked for upstream #123)", "[parked]" or a title that starts with "parked:") is red or idle on purpose: no
+writer of any kind, no CI reads, and the report lists it under **Parked** with the reason (the label, or the title's
+words up to the closing bracket). A title that only mentions parking ("Show parked PRs") is not parked.
+
+**Red main (`mainRed`, opt-in per repository).** The newest finished run of each listed workflow on the default
+branch is read every run (with the ETag of the last answer: unchanged is a free 304). When it failed, timed out or
+could not start, a **Fix first** line goes above everything else in the report: how many runs in a row are red,
+since which commit, the failed jobs and steps (read once per run). With `threadId` and the T3 `server`, the
+caretaker also tells that thread at once, in write mode only, through T3's notify (no model call), and again every
+`remindMinutes` (120; 0 = once) while it stays red. A green run ends the line; nothing is sent for that. Unfinished,
+cancelled and skipped runs and runs of pull requests say nothing. `fixLabel` names the label that makes the fix PR
+merge before anything else (the message asks for it).
+
 The daily gardener report stays the safety net. Daytime fast lane (every kind `"queue"`): an open PR that does not
 wait on the owner and that no live writer has is caretaker work, so the only open work left is the owner's. The
 nightly audit keeps its own to-do list; the caretaker never holds a PR open for it.
@@ -69,8 +94,12 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
 - **Bulk guard.** More than 5 issue closes, 25 branch deletes or 5 queue cancels planned for one repository in
   one run (times `maxClosingScale`) does none of that type and reports it.
 - **Budget.** A run starts only with `minRemaining` GraphQL and REST points left (default 1000 each). A normal
-  run reads open PRs, 3 days of merged PRs and the issues they name; a board every `every.board` minutes; files
-  every `every.docs` minutes; 21 days of merged PRs once a day.
+  run reads open PRs; 3 days of merged PRs and the issues they name only when a PR was merged or a merged PR
+  changed since the last scan, the last scan planned writes, or `every.merged` minutes (30) passed (the newest
+  merged PR comes with the open-PR read); a board every `every.board` minutes; files every `every.docs` minutes;
+  21 days of merged PRs once a day. PR pages hold 49, not 50: GitHub prices that page at 1 point instead of 2. The
+  Actions runs of a red PR's head are read with the ETag of the last answer (kept in the state file): an unchanged
+  list comes back as 304, which costs no rate limit (`notModified` in the run's `gh` counts).
 - **Only what is configured.** It reads and writes only the repositories in `repos` and the boards in `boards`;
   a board card of another repository is ignored, a file line naming another repository is kept.
 - **Public reports.** What is published names `#N` references and file base names only; home paths, addresses,
@@ -84,10 +113,106 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
 - _It stops half-way:_ the state file is written at the end. A run that stopped plans again from GitHub's state;
   a writer it queued is the same id; a queue cancel writes the marked copy before it removes the queue file; the
   journal reader skips a cut line.
-- _It meets old or empty state:_ missing keys in an old state file are filled; an empty state starts every grace
+- _It meets old or empty state:_ missing keys in an old state file are filled (no merged mark or ETag: read
+  everything again; an entry that is not one is ignored); an empty state starts every grace
   from now (no writer at once); `--dry-run` and `mode: "shadow"` write nothing and keep the plan in
   `<stateDir>/plan.json`; the first run in a new mode reads everything again (full scan, boards, files), so the
   switch from shadow to write does at once what the shadow run planned.
+- _Red writers:_ the queued entry keeps the checks it covers. An entry from before checks were kept, or queued
+  while they could not be read, covers every check at its head (unknown never starts a second writer). Lost state:
+  the writer's id carries the head and the checks, so the slot filler's add is the same item, and a told cause is
+  found again in the PR's comments.
+- _Red main:_ the message's request id is made from the streak (the repository's short name, the workflow, the
+  oldest red run back to the last green one, and the reminder number), so a run again or a run that stopped after
+  the message and before the state is saved sends the same message, which T3 sends once; T3 down or refusing: in
+  the report, and asked again (down) or not (refused) on the next run. Empty state: the streak is found again from
+  the runs; only a streak longer than the 20 runs read keeps its id from the state.
+
+## Branch and tag pruning (`prune` in the config)
+
+Live, with no ages: a branch or tag is deleted on the pass after the one that planned it, as soon as nothing live
+uses it. Merged-PR branches go at once through GitHub's "automatically delete head branches"; the caretaker takes
+the rest (closed unmerged PRs, branches with no PR, unreferenced tags) every `every.prune` minutes (default 5).
+
+A **branch** is kept while any of these holds: it is the default branch, protected, named in `prune.keep` or
+`protectedBranches`, or GitHub Pages publishes from it; an open PR has it as head or base, in this repository or
+in its parent or a `prRepos` repository (a fork's PR to upstream); a worktree on any configured source has it
+checked out (local name or upstream name, or mid-rebase or bisect while detached); an Actions run on it is queued,
+waiting or in progress; a pinned file names it; a live T3 agent's title, or a queued or started slot-filler item's
+title, prompt or brief, names it. When live use is not known, no branch is deleted that pass: no worktree source
+configured, a required source that fails or lists no worktree (globs that match no checkout count as failing),
+a `filler.queueDir` that is not there,
+no `parents` to ask T3 about, T3 not answering, or pinned files not read. A branch put back by hand at the commit
+it was deleted at is kept.
+
+A **tag** is only looked at when it matches a `prune.tags` family. It is kept while a GitHub Release uses it, it
+is in `keepTags`, it is one of the newest `keep` of its family (`order` date or name; `group: "dir"` keeps the
+newest N per folder, e.g. per `backup/<branch>/`), or a pinned file names it (`prune.pins`: the files under those
+paths in that repository's default branch, or `ref`, e.g. workflows that pin `ci/vNN`). A tag whose date could not
+be read is kept. If the pinned files could not be read (or one is over 1 MB), nothing is deleted. For families
+whose names carry a timestamp (`backup/<branch>-YYYYMMDD`), `"order": "name"` needs no date reads.
+
+How a delete happens:
+
+1. Pass 1 plans it (`<stateDir>/prune-plan.json`); nothing is deleted. A dry run (`caretaker prune`) or `"mode":
+   "shadow"` also plans (it "arms" the next pass), so the first real pass only deletes what a dry run listed.
+   `caretaker run --dry-run` plans without saving anything.
+2. The next pass plans it again at the **same sha**, within three passes of the plan (an older plan does not
+   count); only then is it "ready". A push or a new use in between drops it.
+3. More ready deletes than `maxPerPass` in one repository: none of them (the bulk guard); `caretaker prune --write
+   --max N` does a known backlog in one go.
+4. Each ready ref is first copied into a local bare archive (`<archiveDir>/<owner>__<name>.git`, ref
+   `refs/caretaker/<heads|tags>/<sha>`, fetched from `gitUrl`, default `https://github.com/{repo}.git`); a ref
+   that did not arrive is not deleted. The worktrees are read again after the archive.
+5. Right before the DELETE it reads the ref again: same sha; for a tag no GitHub Release; for a branch no open PR
+   (here or in the parent or `prRepos`) and no Actions run that is not completed. A delete GitHub refuses three
+   times at one commit is held until the ref moves. For a tag: no Release in the list read again (a `/` in the
+   name is safe) and no Actions run on it that is not completed.
+6. Every step goes to `<stateDir>/prune.jsonl` (`deleting`, then `deleted` or `failed`, with sha, reason and
+   archive ref). What was deleted and what GitHub refused is saved in `<stateDir>/prune-held.json` before each
+   DELETE, so a pass that stops half-way still knows it.
+
+Restore: `gh api repos/OWNER/REPO/git/refs -f ref=refs/heads/BRANCH -f sha=SHA` (or `refs/tags/TAG`, with the tag
+object's sha for an annotated tag); the sha is in `prune.jsonl` and the commit is in the archive (`git -C <archive> push https://github.com/OWNER/REPO.git
+refs/caretaker/heads/SHA:refs/heads/BRANCH` if GitHub no longer has it).
+
+Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota), refs come from
+`git/matching-refs` in one call, and the pinned files are read by blob sha and cached.
+
+```json
+"prune": {
+  "mode": "shadow",
+  "maxPerPass": 25,
+  "archiveDir": "~/.local/state/caretaker/archive",
+  "worktrees": [
+    { "name": "this machine", "globs": ["<checkout dirs>/*"] },
+    { "name": "other machine", "command": ["ssh", "<host>", "caretaker", "worktrees", "<checkout dirs>/*"] }
+  ],
+  "pins": [{ "repo": "OWNER/REPO", "paths": [".github"] }]
+}
+```
+
+and per repository in `repos[]`:
+
+```json
+"prune": {
+  "branches": true,
+  "keep": ["release", "release/*", "queue/*", "fork-follow/*", "gh-readonly-queue/*"],
+  "prRepos": [],
+  "keepTags": ["ci/*"],
+  "tags": [{ "match": "backup/*", "keep": 2, "order": "name", "group": "dir" }],
+  "archiveSeed": "<a local clone, for a fast archive>"
+}
+```
+
+State question for pruning: _runs again_: a deleted ref is gone from GitHub's list and never planned again; a
+half-done delete (`deleting` without `deleted`) is read again next pass. _Stops half-way_: the state file is written
+at the end of a pass, so the next pass compares with the last full plan and deletes only what that plan and its
+own fresh read agree on (same ref, same sha); every delete is logged before it is sent; the archive is first built
+in a `.part` folder and renamed. _Old or empty state_: a missing or broken `prune-state.json`
+starts from scratch (pass 1 only plans); a plan from another sha, another repository (a changed `repo`), the first
+state format, or older than three passes never counts. The public report shows only a count of prune problems; the
+details stay in the local `prune-plan.json`.
 
 ## Config (`~/.config/caretaker/config.json`, private)
 
@@ -115,6 +240,7 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
       "deleteMergedBranches": true,
       "cancelFinishedQueueItems": false,
       "skipLabels": ["hold"],
+      "parkedLabels": ["parked"],
       "protectedBranches": [],
       "ownerLabel": "status:needs-owner-decision",
       "stuck": {
@@ -128,6 +254,12 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
         "infra": "rerun",
         "flakyTests": ["<a known flaky test's name in the log>"],
         "maxReruns": 5
+      },
+      "mainRed": {
+        "workflows": ["<daily full run on main>.yml"],
+        "threadId": "<thread that fixes main>",
+        "remindMinutes": 120,
+        "fixLabel": "<label that merges a PR first>"
       },
       "writer": {
         "parentThreadId": "<thread>",
@@ -162,6 +294,8 @@ closed or merged items.
 ```
 caretaker run [--config FILE] [--dry-run]    one cycle (the timer runs this); --dry-run writes nothing
 caretaker status [--config FILE]             the last cycle's numbers
+caretaker prune [--repo NAME] [--write] [--max N]
+                                             branch and tag pruning; without --write a dry run that prints the list
 caretaker-user-install [--config FILE]       copy to ~/.local/share/fork-kit/caretaker and start the 5-minute timer
 caretaker-user-install --uninstall           stop it; config, state and journal stay
 ```
@@ -171,10 +305,13 @@ Rollout: install with `"mode": "shadow"`, read `<stateDir>/plan.json` after one 
 ## Tests
 
 `python3 -I -B fork-kit/caretaker/tests/caretaker.test.py`: the rules, the read-again before each write, and the
-state question against a fake GitHub.
+state question against a fake GitHub. `tests/prune.test.py`: pruning (plan then delete, read again, unknown live
+use, bulk guard, old state, bad config) against a fake GitHub, and the archive and worktree reader against real git.
 
 ## General vs project
 
 General (this kit): the rules, the safety, the report and the installer, for any repositories, boards and files.
 Project (private config only): which repositories, boards, report issues, handoff files, parent threads, model,
-writer brief headers and machine names.
+the red-main workflows, thread and fix label,
+writer brief headers and machine names; for pruning, the worktree folders and commands, pinned files, keep lists
+and tag families.

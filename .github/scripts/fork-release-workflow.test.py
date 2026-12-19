@@ -88,9 +88,39 @@ bad = [j for j, s in all_steps() if str(s.get("uses", "")).startswith("actions/c
 check("no job uses actions/checkout", not bad, ", ".join(bad))
 plain = {j for j, s in all_steps() if s.get("name") == "Checkout" and "git init" in str(s.get("run", ""))}
 check("every job that checks out uses the plain-git step, with no token",
-      plain == {"preflight", "build_bundle", "assemble", "publish"}
+      plain == {"preflight", "build_bundle", "route", "release_watch", "assemble", "publish"}
       and all("github.token" not in yaml.safe_dump(s) and "secrets." not in yaml.safe_dump(s)
               for _, s in all_steps() if s.get("name") == "Checkout"), ", ".join(sorted(plain)))
+
+# The release pool (.github/fork-fleet.md, "The release pool"): route and its watch run the fleet
+# script of this workflow's own commit, never of the commit being built; only the macOS jobs may go
+# to the owner's Mac, and only for route's own attempt (a re-run of failed jobs is GitHub-hosted).
+for job_id in ("route", "release_watch"):
+    ck = next((s for j, s in all_steps() if j == job_id and s.get("name") == "Checkout"), {})
+    check(f"{job_id}: checks out the fleet script at github.workflow_sha", (ck.get("env") or {}) == {
+        "REF": "${{ github.workflow_sha }}", "HISTORY": "tip",
+        "SPARSE": "/.github/fork-fleet.json /.github/scripts/"})
+check("route has no token and never fails the release",
+      jobs["route"].get("permissions") == {} and jobs["route"]["steps"][-1].get("continue-on-error") is True)
+check("of this workflow's own jobs only release_watch may cancel the run (actions: write; tests calls fork-tests.yml)",
+      jobs["release_watch"].get("permissions") == {"actions": "write"}
+      and [j for j, job in jobs.items() if (job.get("permissions") or {}).get("actions") == "write"]
+      == ["tests", "release_watch"])
+attempt = "needs.route.outputs.attempt == github.run_attempt && "
+mac_build = jobs["desktop_mac_arm64"]["with"]["runner"]
+mac_verify = jobs["verify_mac_signature"]["runs-on"]
+check("the macOS build goes to route's labels for route's own attempt only, else GitHub-hosted",
+      mac_build == "${{ " + attempt + "needs.route.outputs.mac_build || vars.FORK_MACOS_RUNNER || 'macos-26' }}")
+check("the macOS signature check goes to route's labels for route's own attempt only, else GitHub-hosted",
+      mac_verify == "${{ " + attempt + "needs.route.outputs.mac_verify && fromJSON(needs.route.outputs.mac_verify)"
+      " || vars.FORK_MACOS_RUNNER || 'macos-26' }}")
+other = [j for j, job in jobs.items() if j not in ("desktop_mac_arm64", "verify_mac_signature")
+         and "needs.route" in yaml.safe_dump({k: v for k, v in job.items() if k in ("runs-on", "with")})]
+check("no other job's runner comes from route", not other, ", ".join(other))
+check("release-desktop.yml takes a label or a JSON list of labels",
+      desktop[True]["workflow_call"]["inputs"]["runner"]["type"] == "string"
+      and desktop["jobs"]["build"]["runs-on"]
+      == "${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}")
 
 release_steps = [(j, s) for j, s in all_steps() if str(s.get("uses", "")).startswith("softprops/action-gh-release@")]
 check("one release-action step", len(release_steps) == 1)

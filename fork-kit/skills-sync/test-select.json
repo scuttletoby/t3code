@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/skills-sync/tests/skills_sync.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/skills-sync/**",
+      "reads": ["fork-kit/skills-sync/**"],
+      "why": "its own folder only: the test runs the tool on a stand-in home in a temporary folder"
+    }
+  ]
+}

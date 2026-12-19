@@ -1,0 +1,104 @@
+# nightly-audit: once a night per project, full suites and review lenses over what merged, findings turned into work
+
+The night half of a fast lane. During the day changes merge on green checks alone (the fast lane marks such merges
+`review:deferred-nightly`); at night this tool reviews and tests everything that merged, and turns what it finds into
+work. One host runs it for several projects; each project's facts live in that project's own repository.
+
+## What one night does
+
+Per project, once a night, inside the project's window (UTC, from its config):
+
+1. **Target**: the head of the project's branch at the start of the night. Everything below is about that one commit.
+2. **Full suites**: the project's suite workflows on the target, only when the target is not the last passed commit.
+   A run that already tests the target (the project's own scheduled nightly, a push run) is used instead of a new
+   one. A stopped (cancelled) run is started again, up to `maxAttempts`; it never counts as a pass. A red suite queues
+   one fix writer (`na-red-<project>-<sha12>`).
+3. **Review lenses**: over every first-parent commit since the last audited commit, one unit per merged pull request
+   (`(#N)` or `Merge pull request #N`). Units whose files are all in `ignorePaths` are skipped. One lens group per
+   unit while that stays within `maxGroups` (default 10), else one per area (`areas`, else the folder most of its
+   files are in, `areaDepth` levels deep, default 1), the
+   smallest folded together; critical and normal changes are never in one group.
+   - every group: one Opus 5.5 high lens (`na-<project>-<yyyymmdd>-<group>-a`);
+   - a critical group (a path in `criticalPaths`, or one the merge gate's own review rules weigh critical, read from
+     `criticalFrom`): a second, independent lens (`...-b`) on the slot filler's `audit-second` job kind: Neon high
+     when it has usage, else Opus high. It never waits for Neon (see the host setup below).
+
+   Lenses are queued through the [slot filler](../slot-filler/README.md) (`slot-filler --json add`, idempotent by id)
+   and report as one comment each on the night's report issue (label `nightly-audit`).
+
+4. **Findings become work**, as each lens reports:
+   - a blocker or major: a fix writer for that report (`<lens item>-fix`), through the slot filler; it lands through
+     the fast lane like any change;
+   - a `decision:` line: one issue labelled `status:needs-owner-decision` (the only thing that reaches the owner);
+   - minors of otherwise clean reports: one writer for all of them at the end of the night.
+5. **End of the night** (suites done and every lens reported, also after the window): the markers move, the report
+   issue gets a summary, and a clean night closes its issue and the earlier open ones.
+
+## Markers and state
+
+`<stateDir>/<project>/state.json` (default `~/.local/state/nightly-audit/`), written whole and atomically after every
+step:
+
+- `lastAudited`: every merge up to here was reviewed (all lens reports in). Moves at the end of a night only.
+- `lastPassed`: the full suites passed on this commit. Moves only on a pass of every suite on the same commit.
+- `lastDeployed`: the head of the newest successful run of the project's `deployed.workflow`.
+
+Finished nights are kept in `nights/<night>.json`, briefs in `briefs/`, one line per step in `nightly-audit.log`.
+
+## The state question
+
+- **Runs again** (every 10 minutes): each step is written down before and after its side effect. Queued items are
+  idempotent by id, the report issue and decision issues are found again by a hidden token, a dispatched run is found
+  again by its time when its id was lost. Nothing is queued, filed or dispatched twice.
+- **Stops half-way**: the markers move only at the end of a night, so a stopped run, a red or cancelled suite or a
+  missing report never advances them. The next step goes on from the saved state.
+- **A missed night**: the next night supersedes the open one (a comment on its issue) and covers what is left: units
+  already reported are kept in a ledger and never reviewed twice, the markers still point where they were.
+- **Old or empty state**: no state, no last audited commit, a marker the branch no longer contains (history
+  rewritten) or a state file that cannot be read (set aside as `state.json.unreadable-<time>`): a full baseline over
+  the commits since `baselineSince` (default: the last `baselineDays`, 2), never less review.
+- **Another run at the same time**: a lock; the second exits 0 at once.
+- Outside a window it reads a project's config at most every 6 hours, so it costs no API calls between nights.
+
+## Project config: `.github/nightly-audit.json` in the project
+
+Read at the target commit; no file means the project is off. See [project.example.json](project.example.json).
+
+| Key                                                                   | Meaning                                                                                                    |
+| --------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `version`                                                             | `1`                                                                                                        |
+| `window`                                                              | `{"start": "HH:MM" UTC, "hours": 4}`: when a night starts; it finishes whenever its work is done           |
+| `suites`                                                              | `[{"workflow": "file.yml", "inputs": {...}}]`: dispatched on the branch; `{sha}` in an input is the target |
+| `deployed`                                                            | `{"workflow": "deploy.yml"}` (optional): its newest successful run is `lastDeployed`                       |
+| `criticalFrom`                                                        | the merge gate's config (`review.rules`), so the night uses the gate's own critical paths                  |
+| `criticalPaths`, `ignorePaths`                                        | globs in the gate's dialect (`**` whole segments, `*` within one)                                          |
+| `areas`, `areaDepth`                                                  | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                   |
+| `lensPrompt`                                                          | a path in the project the lenses also apply                                                                |
+| `lens`, `writer`                                                      | `{"priority": n}`; writer also `capacityMb`                                                                |
+| `baselineSince`, `baselineDays`, `maxGroups`, `maxAttempts`, `branch` | see above                                                                                                  |
+
+## Host config: `~/.config/nightly-audit/config.json`
+
+See [nightly-audit.example.json](nightly-audit.example.json). `projects[]`: `name`, `repo`, optional `checkout` (a
+path the briefs name), `item` (fields added to every queued item, such as the slot filler's `repo` or
+`parentThreadId`), `config` (another path of the project config). `slotFiller`: the filler command (argv, without
+`add`).
+
+The slot filler needs the `audit-second` job kind in its `modelTiers` (Neon high first, then Opus high; not
+`requiresDifferentFamily`, which would make the second reviewer wait for Neon):
+
+```json
+"audit-second": {"soleReviewer": false, "requiresDifferentFamily": false, "models": [
+  {"provider": "antigravity", "model": "gemini-4-neon", "effort": "high", "family": "google", "soleReviewer": false},
+  {"provider": "claude", "model": "claude-opus-5-5", "effort": "high", "family": "claude", "soleReviewer": false}]}
+```
+
+## Install and use
+
+```sh
+fork-kit/nightly-audit/bin/nightly-audit-user-install [--config FILE]   # systemd user timer, every 10 minutes
+nightly-audit plan [--project NAME] [--now 2026-12-19T01:05:00Z]        # what a run would do now; changes nothing
+nightly-audit status                                                    # markers and the open night per project
+```
+
+Tests: `python3 -I -B fork-kit/nightly-audit/tests/audit.test.py`.

@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "window": {
+    "start": "04:00",
+    "hours": 4
+  },
+  "suites": [
+    {
+      "workflow": "fork-tests-daily.yml"
+    }
+  ],
+  "deployed": {
+    "workflow": "fork-release.yml"
+  },
+  "criticalFrom": ".github/fork-pr-queue.json",
+  "ignorePaths": ["docs/fork/ci-tests/**"],
+  "writer": {
+    "priority": 5,
+    "capacityMb": 1536
+  },
+  "lens": {
+    "priority": 3
+  },
+  "areaDepth": 2
+}

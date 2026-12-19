@@ -1,11 +1,13 @@
 {
   "required_checks": [
     "fork-ci-result",
+    "fork-full-result",
     "No database schema changes",
     "Outside pull request",
     "Issues named",
     "head_check"
   ],
+  "label_run_checks": ["fork-full-result"],
   "merge_method": "squash",
   "bot_logins": [],
   "lens_author_associations": ["OWNER"],
@@ -46,11 +48,13 @@
           ".github/fork-secret-sweep-gone-tips.txt",
           ".github/fork-server-test-seconds.json",
           ".github/fork-test-seconds.json",
+          ".github/fork-web-test-seconds.json",
           ".github/fork-test-select.json",
           ".github/fork-tests-upstream.json",
           ".github/fork-upstream.json",
           ".github/fork-upstream-files-approvals.json",
           ".github/fork-windows-tests-upstream.json",
+          ".github/nightly-audit.json",
           ".github/scripts/fork-schema-check.cjs",
           ".github/scripts/fork-schema-check.test.cjs",
           ".github/workflows/fork-checks.yml",

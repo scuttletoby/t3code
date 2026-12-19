@@ -506,14 +506,20 @@ def setup(source, sha):
     # as they are now) and before the firewall loads (nftables is one of them)
     if why := install_packages():
         return say(why) or 1
+    had = k.netns_id(k.NETNS_PATH)
     why = k.load_firewall()   # now, not after the install: a tightened firewall must not wait for a download
     if why:
         return say(why) or 1
+    if k.netns_id(k.NETNS_PATH) != had:   # a new namespace: a T3 running now is in an old one (or the host's)
+        mark()
     if c['keepUserManager']:   # the mask a run with keepUserManager off left: the agent's user manager may run again
         mask = f'/etc/systemd/system/user@{c["agentUid"]}.service'
         if (st := k.lstat(mask)) and stat.S_ISLNK(st.st_mode) and os.readlink(k.ROOT + mask) == '/dev/null':
             os.unlink(k.ROOT + mask)
     k.run(['/usr/bin/systemctl', 'daemon-reload'])   # systemd reads the units as written, even if the install fails
+    # an older kit's network unit (RemainAfterExit) stays active after the reload, and T3's next start would then not
+    # run it: inactive, every start of T3 runs it again (a run cut by this stop is redone, it fixes what is missing)
+    k.run(['/usr/bin/systemctl', 'stop', k.NETWORK])
     if c['platform'] == 'linux':   # every run (one stopped after the write too): a running sshd reads the kit's file
         k.run(['/usr/bin/systemctl', 'try-reload-or-restart', 'ssh.service'])   # none running: nothing to do
     for path in k.masks(c):
@@ -528,7 +534,7 @@ def setup(source, sha):
             'After a first run: wsl --terminate <this distro> from Windows, then run setup again'
             if c['platform'] == 'wsl2' else 'Fix each FAIL above, then run setup again')) or 3
     since = int(time.time()) - 1   # T3's journal from here on is this run's, not an earlier crash's
-    k.run(['/usr/bin/systemctl', 'reset-failed', k.UNIT])   # a rerun within the start limit's 10 minutes still starts
+    k.run(['/usr/bin/systemctl', 'reset-failed', k.UNIT, k.NETWORK])   # a rerun within the start limit's 10 minutes still starts
     ran = k.run(['/usr/bin/systemctl', 'is-active', k.UNIT]).returncode == 0
     r = k.run(['/usr/bin/systemctl', 'enable', '--now'] + units)
     if r.returncode == 0 and k.lstat(k.PENDING):
@@ -916,7 +922,7 @@ def own_walls(c, before_enable=False):
         got = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
         want = {'LoadState': 'loaded', 'FragmentPath': f'{k.UNIT_DIRS[0]}/{u}', 'DropInPaths': '',
                 'NeedDaemonReload': 'no'}
-        if u not in (k.WALLS + '.service', k.UPDATE + '.service') and not before_enable:   # those two: static
+        if u not in k.STATIC and not before_enable:
             want['UnitFileState'] = 'enabled'
         if u in k.TIMERS and not before_enable:   # enabled is not enough: a stopped timer runs nothing
             want['ActiveState'] = 'active'
@@ -958,10 +964,14 @@ def own_walls(c, before_enable=False):
         with open(k.ROOT + k.LOADED, encoding='utf-8', errors='replace') as f:
             saved = f.read()
     listing = k.nft_listing()
-    fw = 'table inet pc_agents is not loaded' if listing is None else None if saved == \
+    tables = f'table inet {k.TABLE} and table ip {k.NAT_TABLE}'
+    fw = f'{tables} are not both loaded' if listing is None else None if saved == \
         f'{k.sha(k.render(c)[k.STATE + "/firewall.nft"][0])}\n{listing}' else \
-        'the loaded table inet pc_agents is not the one from the kit\'s firewall.nft (pc-agents load-firewall)'
+        f'the loaded {tables} are not the ones from the kit\'s firewall.nft (pc-agents load-firewall)'
     out.append(('firewall', 'the kit\'s agent firewall is what is loaded', fw))
+    notes = k.network_notes()
+    out.append(('network', f'T3 runs in the agent\'s own network namespace ({k.NETNS}), not the host\'s' +
+                (' (note: ' + '; '.join(notes) + ')' if notes else ''), k.network_problem(before_enable)))
     gateway = None
     try:
         with open(k.ROOT + '/proc/net/route', encoding='utf-8') as f:
@@ -1227,15 +1237,15 @@ def serves(c, version):
     needed) within k.HTTP_WAIT seconds, or None. No request goes out before T3 says it is ready (READY) where the
     journal can tell; where it cannot (t3_ready None: nothing of this run there, or journalctl fails), the answer
     alone decides, as before, so a journal that keeps nothing never fails a T3 that serves."""
-    url = f'http://127.0.0.1:{c["port"]}/.well-known/t3/environment'
+    url = f'http://127.0.0.1:{c["port"]}/.well-known/t3/environment'   # in T3's network namespace (nsenter)
     end = time.monotonic() + k.HTTP_WAIT
     while (ready := t3_ready()) is False:
         if time.monotonic() >= end:
             return f'T3 did not say "{READY}" (journalctl -u {k.UNIT})'
         time.sleep(k.HTTP_STEP)
     while True:
-        r = k.run(['/usr/bin/curl', '-q', '-fsS', '--proto', '=http', '--noproxy', '*', '--max-time', '10', url],
-                  timeout=30)
+        r = k.run(['/usr/bin/nsenter', f'--net={k.NETNS_PATH}', '--', '/usr/bin/curl', '-q', '-fsS', '--proto',
+                   '=http', '--noproxy', '*', '--max-time', '10', url], timeout=30)
         try:
             got = json.loads(r.stdout).get('serverVersion') if r.returncode == 0 else None
         except (ValueError, AttributeError):

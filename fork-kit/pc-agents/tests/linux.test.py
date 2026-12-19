@@ -11,7 +11,7 @@ import os, shutil, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from fake_distro import CONFIG, LINUX_CONFIG, SHA1, Case, cli, k  # noqa: E402
+from fake_distro import CONFIG, LINUX_CONFIG, SHA1, Case, before_netns, cli, k  # noqa: E402
 
 UNITS = 'enable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer'
 # The sandbox lines that differ between the two kinds; every other line is the same on both
@@ -329,7 +329,9 @@ class OldMachineFile(Case):
 # T3's unit on a plain Linux box as fake_distro's LINUX_CONFIG gives it, before the `gpu` setting reached linux
 # (#1027 item 3): with no setting (or "gpu": false) it stays byte for byte this one.
 # #1047 changed it on purpose by the exit 130 lines alone (setup.test.py EXIT_130): without them, OLD_LINUX_UNIT_SHA.
-LINUX_UNIT_SHA = '537093869000c3344819ea49606b0dbc36c28e8ebc4553d6ed4d4318ffb790f3'
+# #2132 changed it on purpose by fake_distro.OWN_NETNS alone: without them, BEFORE_NETNS_LINUX_SHA.
+LINUX_UNIT_SHA = '64590597ace012e085977d75800fcfae241c23d835ff3e1f96b78306f44dfb40'
+BEFORE_NETNS_LINUX_SHA = '537093869000c3344819ea49606b0dbc36c28e8ebc4553d6ed4d4318ffb790f3'
 OLD_LINUX_UNIT_SHA = '6cb2a94d01fbb9b59c0b4c614c297a18591e6b236e4e8ee74a9f27e821519141'
 EXIT_130 = ("# 130: T3's own exit on SIGTERM (a stop), not a failure (#1047); restarted all the same when the SIGTERM "
             "was not\n# systemd's stop (an agent's kill or pkill in the unit): systemd never restarts after `systemctl "
@@ -359,7 +361,9 @@ class LinuxGpu(Linux):
         c = k.config()
         self.assertIs(c['gpu'], False)
         self.assertEqual(k.sha(k.render(c)[UNIT][0]), LINUX_UNIT_SHA)
-        self.assertEqual(k.sha(k.render(c)[UNIT][0].replace(EXIT_130, '', 1)), OLD_LINUX_UNIT_SHA)
+        before = before_netns(k.render(c)[UNIT][0])
+        self.assertEqual(k.sha(before), BEFORE_NETNS_LINUX_SHA)
+        self.assertEqual(k.sha(before.replace(EXIT_130, '', 1)), OLD_LINUX_UNIT_SHA)
         self.machine({**LINUX_CONFIG, 'gpu': False})
         self.assertEqual(k.render(k.config()), k.render(c))
         self.assertFalse([x for x in k.sandbox(c) if 'nvidia' in x or 'dxg' in x])
@@ -439,7 +443,8 @@ class LinuxGpu(Linux):
         self.no_driver_note(self.gpu_line(out))
         code, out = self.setup_run()
         self.assertEqual(code, 0, out)
-        self.assertFalse([x for x in self.log() if x.startswith(('stop', 'disable', 'kill'))], self.log())
+        self.assertFalse([x for x in self.log() if x.startswith(('stop', 'disable', 'kill'))
+                          and x != 'stop pc-agents-network.service'], self.log())
         self.assertEqual(self.read(UNIT), unit)
         self.driver()   # back after the next boot: the unit never changed, so no setup run is needed
         self.seen(*DRIVER)

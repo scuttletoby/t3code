@@ -2,6 +2,7 @@
 gh-as wrapper through sudo. The agent's one sudoers rule allows exactly this program.
 
   gh-as --app NAME --repo OWNER/NAME -- gh <args>
+  gh-as --git-credential --repo OWNER/NAME     (started by git-credential-gh-apps)
 
 It checks the app and repository against the root-owned config, reads the arguments with the same table as the
 wrapper (here every file path is refused: files arrive on stdin), applies the guard, asks gh-mint (as the keys
@@ -9,6 +10,9 @@ user) for a token, and runs the configured gh in an empty folder with a clean en
 through with the token (and anything that looks like a token or key) replaced by [redacted]. Each run has its own
 folder under /var/lib/gh-apps/run and holds a lock on it; the lock is handed to gh, so a run whose gh-as was killed
 keeps its folder until gh ends, and the next run removes only folders whose lock is free.
+
+--git-credential is the one place an agent gets a raw token: only when the owner turned it on for this host
+("git_credential": true in config.json), for the one App set up for that repository, printed on stdout for git.
 """
 import contextlib, fcntl, os, re, shutil, signal, stat, subprocess, sys, tempfile, threading
 
@@ -223,9 +227,32 @@ def execute(gh, args, env, data, lock):
     return 128 - code if code < 0 else code
 
 
+def git_credential(repo):
+    """The token for the one App set up for repo, on stdout, for git (git-credential-gh-apps). Off unless the owner
+    turned it on: the agent then holds a token gh-as's command guard does not bind (README, What it stops)."""
+    if not c.REPO_RE.match(repo):
+        raise Refused(f'--repo {repo!r}: must be OWNER/NAME')
+    c.require_user(c.RUN_USER)
+    if not c.load_config()['git_credential']:
+        raise Refused('git credentials are off on this host (the owner turns them on with the installer\'s '
+                      '--git-credential)')
+    app = c.app_for_repo(repo)
+    c.require_only_app(app)
+    os.chdir('/')
+    sys.stdout.write(get_token(app) + '\n')
+    sys.stdout.flush()
+
+
 def main(argv):
     app_name = repo = None
     args = list(argv)
+    if len(args) == 3 and args[:2] == ['--git-credential', '--repo']:
+        try:
+            git_credential(args[2])
+            return 0
+        except (Refused, OSError) as e:
+            note(e if isinstance(e, Refused) else (e.strerror or type(e).__name__))
+            return 1
     try:
         seen = set()
         while args and args[0] in ('--app', '--repo') and len(args) > 1 and args[0] not in seen:

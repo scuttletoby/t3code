@@ -279,15 +279,22 @@ describe("capacity rule", () => {
       nowMs: CAPACITY_RULE.pressure.elevatedClearSeconds * 1000,
     });
     expect(third).toMatchObject({ admit: true, level: "ok" });
-    // The same swap filling by more than `swapFillingMb` since the last read: elevated at once.
+    // The same swap filling by more than `swapFillingMb` since the last read: a first elevated read waits for a
+    // second one at least `elevatedConfirmSeconds` later, still filling.
+    const fallMb = CAPACITY_RULE.pressure.swapFillingMb + 1;
     const filling = capacityDecision(CAPACITY_RULE, {
-      facts: facts({
-        swap: { totalMb: 4096, freeMb: 300 - CAPACITY_RULE.pressure.swapFillingMb - 1 },
-      }),
+      facts: facts({ swap: { totalMb: 4096, freeMb: 300 - fallMb } }),
       ask: { kind: "agent-light" },
       previous: third.pressure,
       nowMs: 70_000,
     });
-    expect(filling.level).toBe("elevated");
+    expect(filling.pressure).toMatchObject({ level: "ok", elevatedSeenMs: 70_000 });
+    const stillFilling = capacityDecision(CAPACITY_RULE, {
+      facts: facts({ swap: { totalMb: 4096, freeMb: 300 - 2 * fallMb } }),
+      ask: { kind: "agent-light" },
+      previous: filling.pressure,
+      nowMs: 70_000 + CAPACITY_RULE.pressure.elevatedConfirmSeconds * 1000,
+    });
+    expect(stillFilling.level).toBe("elevated");
   });
 });

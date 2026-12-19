@@ -1,0 +1,11 @@
+{
+  "why": "The sidebar's Memory section (fork/sidebarMemory, client.sidebarMemoryEnabled): memory used on each machine and in total, in the footer above the utility menu. Off by default, and then it draws nothing.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-19",
+    "added": [
+      "import { ForkSidebarMemory } from \"../fork/sidebarMemory/ForkSidebarMemory\"; // Fork: sidebar Memory section",
+      "<ForkSidebarMemory />"
+    ]
+  }
+}

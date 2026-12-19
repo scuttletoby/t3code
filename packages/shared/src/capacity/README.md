@@ -12,7 +12,10 @@ three files).
 [agent-units.json](agent-units.json) names the agents whose scope units carry their capacity kind
 (`t3code-claude-writer-<8 hex>.scope`): the units both the server's slot gate and the host kit learn agent costs
 from (dynamic slots D5; heavy-install copies it). [agent-learning.json](agent-learning.json) holds the cases both
-sides answer the same way (learned costs, unit names). Tests only.
+sides answer the same way (learned costs, unit names). Tests only. A learned agent cost is the p95 of its kind's
+runs that ended in the last 24 hours (the highest 5 % left out, at least one) x 1.15, rounded up to 128 MB, within
+`learnedBounds`; below 10 runs in that window only above the start cost; no run in it: the start cost. Each run
+keeps when it ended (`{mb, atMs}`); a run with no time (an older file's bare MB) counts as old.
 
 [free-fixtures.json](free-fixtures.json) holds the cases every free/v1 reader (`fork-kit/common/FREE.md`, the answer
 of `heavy facts`) must judge the same way: the kit's `fork-kit/common/free_contract.py` and the server's
@@ -80,10 +83,16 @@ the last read, and swap full of old cold pages is no signal. `calm` needs no sta
 first after a start) may start the calm wait but never ends it: the step down waits for a read that sees the
 trend. PSI is the worst of the machine's (`psi`) and the box's the piece
 goes into (`boxPsi`): a box can stall at its cap while the machine has free memory, and the machine can stall
-while one box is calm. An unreadable PSI, box PSI, swap or OS level is `elevated`. Up at once; `severe` steps
+while one box is calm. An unreadable PSI, box PSI, swap or OS level is `elevated`. Up to `severe` at once. From
+`ok` up to `elevated` only on the second elevated read in a row, at least `elevatedConfirmSeconds` (the PSI avg10
+window) after the first, so one spike is no trend: the first keeps `ok` and notes its time in `elevatedSeenMs`,
+a read that is not elevated clears it, and reads closer together than `elevatedConfirmSeconds` (a burst of asks, a
+cached read) are the same sample. Still at once: a part that could not be read, no clock, a clock that went back
+before `elevatedSeenMs`, and no previous state. `severe` steps
 down to `elevated` after `severeClearSeconds` without severe readings, `elevated` to `ok` after
-`elevatedClearSeconds` of readings under the `calm` limits. The caller keeps `{level, calmSinceMs, swapFreeMb}` between
-reads, one per box it asks for (the level includes that box's PSI); no previous state means the raw level; no
+`elevatedClearSeconds` of readings under the `calm` limits. The caller keeps `{level, calmSinceMs, swapFreeMb,
+elevatedSeenMs}` between reads, one per box it asks for (the level includes that box's PSI); a kept state without
+`elevatedSeenMs` (an older caller's) has none pending; no previous state means the raw level; no
 clock means no step down; a clock that went back restarts the wait.
 
 **CPU brake (`cpu`, optional).** `pressureSomeAvg10Pct` and `loadPerCorePercent`: one more job is refused while
@@ -184,7 +193,7 @@ container's. Process-tree demand for macOS and Windows comes with the basic tier
 - Facts: the named set (or the object), then `patch` replaces whole top-level keys.
 - `floors` / `ceilings` replace the rule's for this vector.
 - `ask: {kind, declaredMb?}` runs one decision. `expect` may hold `admit`, `reason`, `level`, `calmSinceMs`,
-  `freeMb`, `marginMb`, `owedMb`, `reservedMb`, `costMb` (`null` for the numbers when unreadable); only the keys
+  `elevatedSeenMs`, `freeMb`, `marginMb`, `owedMb`, `reservedMb`, `costMb` (`null` for the numbers when unreadable); only the keys
   given are compared.
 - `fill: [{kind, count, declaredMb?}]` asks again and again, as at second zero: each admitted piece joins the
   live pieces with `demandMb: null`; a step stops at its first refusal. `expect` holds `admitted` (per step)

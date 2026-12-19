@@ -36,6 +36,8 @@ fork-kit/
 .github/fork-*
 # The quarantine ledger (one file per entry; read by fork-ci-tests.cjs only).
 .github/fork-quarantine/
+# The nightly audit's project config (fork-kit/nightly-audit reads it by this general name in every project).
+.github/nightly-audit.json
 # Read by app jobs or the runner routing every app job uses.
 !.github/scripts/fork-fleet.py
 !.github/scripts/fork-ci-pressure.py
@@ -44,6 +46,8 @@ fork-kit/
 !.github/fork-test-seconds.json
 !.github/scripts/fork-server-shards.cjs
 !.github/fork-server-test-seconds.json
+!.github/scripts/fork-web-shards.cjs
+!.github/fork-web-test-seconds.json
 !.github/scripts/fork-vitest-gc-check.cjs
 !.github/scripts/fork-typecheck-failures.py
 !.github/fork-fleet.json

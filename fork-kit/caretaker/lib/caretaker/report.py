@@ -12,7 +12,8 @@ from .gh import GhError
 MARK = '<!-- caretaker-report:%s -->'
 WORDS = {'board.status': 'board cards moved', 'issue.close': 'delivered issues closed',
          'branch.delete': 'merged branches deleted', 'queue.writer': 'stuck-PR writers queued',
-         'queue.doc': 'doc tidy writers queued', 'queue.cancel': 'queued writers for finished PRs cancelled'}
+         'queue.doc': 'doc tidy writers queued', 'queue.cancel': 'queued writers for finished PRs cancelled',
+         'prune.branch': 'unused branches deleted', 'prune.tag': 'unused tags deleted'}
 HIDE = [(re.compile(r'(?:/home|/Users|/root)/\S*'), '<path>'),
         (re.compile(r'\b\d{1,3}(?:\.\d{1,3}){3}(?::\d+)?\b'), '<address>'),
         (re.compile(r'\b(?:thread:|mcp:launch:)\S+'), '<thread>'),
@@ -30,11 +31,20 @@ def public(text):
 def render(name, mode, findings, done_24h, errors, now, every_min):
     """(markdown, digest of everything but the time)."""
     todo = [f for f in findings if not f['handled']]
-    handled = [f for f in findings if f['handled']]
+    handled = [f for f in findings if f['handled'] and not f.get('parked')]
+    parked = [f for f in findings if f.get('parked')]
     counts = {}
     for r in done_24h:
         counts[r['type']] = counts.get(r['type'], 0) + 1
     body = []
+    top = [f for f in todo if f.get('top')]
+    if top:
+        # a red default branch holds every merge that trusts it: above everything else
+        body.append(f'**Fix first ({len(top)})**')
+        for f in sorted(top, key=lambda f: (f['kind'], f['ref'])):
+            body.append(f'- {f["ref"]}: {f["text"]} → {f["next"]} `{f["kind"]}`')
+        body.append('')
+        todo = [f for f in todo if not f.get('top')]
     fixed = ', '.join(f'{n} {WORDS.get(t, t)}' for t, n in sorted(counts.items())) or 'nothing'
     body.append(f'Fixed by itself in the last 24 h: {fixed}.')
     if todo:
@@ -50,6 +60,10 @@ def render(name, mode, findings, done_24h, errors, now, every_min):
         refs = sorted({f['ref'] for f in handled})
         body.append(f'\n**In hand ({len(handled)})**: ' + ', '.join(refs[:40])
                     + (' …' if len(refs) > 40 else '') + ' (an agent or a queued writer has each).')
+    if parked:
+        # parked on purpose (red or idle by design): no writer, and the reason in sight
+        body.append(f'\n**Parked ({len(parked)})**: ' + '; '.join(f'{f["ref"]} ({f["text"]})'
+                                                              for f in sorted(parked, key=lambda f: f['ref'])[:40]))
     if errors:
         body.append('\n**Not read this run** (nothing was changed from these): '
                     + '; '.join(sorted(set(errors)))[:800])

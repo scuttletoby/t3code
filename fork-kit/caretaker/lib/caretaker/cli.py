@@ -3,11 +3,16 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
 
   caretaker run [--config FILE] [--dry-run]     one cycle (the timer's command); --dry-run writes nothing
   caretaker status [--config FILE]              the last cycle's numbers
+  caretaker prune [--config FILE] [--repo NAME] [--write [--max N]]
+                                                branch and tag pruning now: a dry run that lists (and arms) the plan,
+                                                or with --write the real deletes of what the last pass planned
+  caretaker worktrees GLOB...                   the branches the checkouts here hold, as `git worktree list
+                                                --porcelain` (for a "command" worktree source on another machine)
 
 Exit 0 done (or another run holds the lock), 1 a repository or board could not be read, 2 bad config."""
-import argparse, fcntl, json, os, re, sys, time, urllib.parse
+import argparse, fcntl, json, os, re, subprocess, sys, time, urllib.parse
 
-from . import apply as applymod, docs, report, rules, snapshot
+from . import apply as applymod, docs, mainred, prune, report, rules, snapshot
 from .gh import Gh, GhError
 from .work import Work
 
@@ -16,7 +21,7 @@ STUCK = {'conflict': 'report', 'red': 'report', 'green': 'report', 'idle': 'repo
          'idleHours': 72, 'writerHours': 6, 'maxPerRun': 2,
          'infra': 'report', 'infraSteps': rules.INFRA_STEPS, 'flakyTests': [], 'maxReruns': 5,
          'summaryJobs': rules.SUMMARY_JOBS}
-EVERY = {'run': 5, 'board': 10, 'docs': 15, 'full': 1440, 'heartbeat': 60}
+EVERY = {'run': 5, 'board': 10, 'docs': 15, 'full': 1440, 'heartbeat': 60, 'merged': 30, 'prune': 5}
 MERGED_DAYS, FULL_DAYS = 3, 21
 
 
@@ -67,12 +72,27 @@ def load_config(path):
             raise ConfigError(f'{r["name"]}: a stuck kind set to "queue" needs writer.parentThreadId')
         r.setdefault('skipLabels', [])
         r.setdefault('ownerLabel', 'status:needs-owner-decision')
+        r.setdefault('parkedLabels', ['parked'])
+        if not isinstance(r['parkedLabels'], list) or not all(isinstance(x, str) and x for x in r['parkedLabels']):
+            raise ConfigError(f'{r["name"]}: parkedLabels must be a list of label names')
         r.setdefault('protectedBranches', [])
         r.setdefault('deleteMergedBranches', False)
         r.setdefault('closeDelivered', False)
         r.setdefault('issueState', False)
         r.setdefault('linkLines', False)
         r.setdefault('cancelFinishedQueueItems', False)
+        mr = r.get('mainRed')
+        if mr is not None:
+            wfs = mr.get('workflows') if isinstance(mr, dict) else None
+            if not isinstance(wfs, list) or not wfs or not all(
+                    isinstance(w, str) and mainred.WORKFLOW.match(w) for w in wfs):
+                raise ConfigError(f'{r["name"]}: mainRed.workflows must list workflow file names (name.yml)')
+            mr.setdefault('remindMinutes', 120)
+            if not isinstance(mr['remindMinutes'], int) or mr['remindMinutes'] < 0:
+                raise ConfigError(f'{r["name"]}: mainRed.remindMinutes must be 0 (never) or more minutes')
+            for k in ('threadId', 'fixLabel'):
+                if mr.get(k) is not None and (not isinstance(mr[k], str) or not mr[k]):
+                    raise ConfigError(f'{r["name"]}: mainRed.{k} must be text')
         repos.append(r)
     if not repos:
         raise ConfigError('"repos" is empty')
@@ -111,6 +131,10 @@ def load_config(path):
             raise ConfigError('"filler" needs command (a list), queueDir and stateDir')
         f['queueDir'], f['stateDir'] = expand(f['queueDir']), expand(f['stateDir'])
     cfg['filler'] = f
+    try:
+        prune.check_config(cfg, repos)
+    except prune.PruneConfigError as e:
+        raise ConfigError(str(e))
     return cfg
 
 
@@ -120,6 +144,9 @@ class T3:
     def __init__(self, server):
         import t3_api
         self.c = t3_api.Client(server.get('url'), expand(server.get('tokenFile')), server.get('timeoutSeconds', 60))
+
+    def notify(self, thread, request_id, text):
+        return self.c.notify(thread, request_id, text)
 
     def children(self, parent):
         status, data = self.c._call('GET', '/api/fork/delegate?parentThreadId=' + urllib.parse.quote(parent, safe=''))
@@ -149,18 +176,30 @@ def _due(st, key, minutes, now):
 
 
 def _ci_read(gh, r, prs, rs, state, now, errs):
-    """Red heads whose finished runs failed before their tests ran: {PR number: (rerun, again)} (rules.plan_ci).
-    A run attempt's jobs are read once (cached in the state by run and attempt); a job log only when the repository
-    names known flaky tests. Infra failures are kept per runner for the runner alert."""
+    """Red heads: ({PR number: (rerun, again)} for those whose finished runs failed before their tests ran
+    (rules.plan_ci; only with stuck.infra 'rerun'), {PR number: [names of its failed runs]}: the failing checks a red
+    writer is keyed by, {PR number: [names of its runs not finished]}: a red writer waits for them). A run attempt's jobs are read once (cached in the state by run and attempt); a job log only
+    when the repository names known flaky tests. Infra failures are kept per runner for the runner alert."""
     st, repo, skip = r['stuck'], r['repo'], set(r['skipLabels'])
-    cache, used, out = rs.get('ci') or {}, set(), {}
+    cache, used, out, failing, running = rs.get('ci') or {}, set(), {}, {}, {}
+    etags = rs.get('runsEtag') if isinstance(rs.get('runsEtag'), dict) else {}
+    heads = set()
     seen_jobs = {e.get('job') for e in state['runnerEvents']}
     for pr in prs:
         if (pr['checks'] not in ('FAILURE', 'ERROR') or pr['fork'] or r['ownerLabel'] in pr['labels']
+                or rules.parked(pr, r.get('parkedLabels') or ())
                 or any(l in skip for l in pr['labels'])):
             continue
         try:
-            runs = snapshot.head_runs(gh, repo, pr['head'])
+            heads.add(pr['head'])
+            runs = snapshot.head_runs(gh, repo, pr['head'], etags)
+            failing[pr['number']] = sorted({x['name'] for x in runs if x['status'] == 'completed'
+                                            and x['conclusion'] in rules.FAILED})
+            busy = sorted({x['name'] for x in runs if x['status'] != 'completed'})
+            if busy:
+                running[pr['number']] = busy
+            if st['infra'] != 'rerun':
+                continue
             causes = {}
             for run_ in runs:
                 if run_['status'] != 'completed' or run_['conclusion'] not in rules.FAILED:
@@ -199,7 +238,8 @@ def _ci_read(gh, r, prs, rs, state, now, errs):
         except GhError as e:
             errs.append(f'CI runs of #{pr["number"]} ({e})')
     rs['ci'] = {k: v for k, v in cache.items() if k in used}
-    return out
+    rs['runsEtag'] = {k: v for k, v in etags.items() if k in heads}
+    return out, failing, running
 
 
 def cycle(cfg, gh, work, now, dry_run=False, run=None):
@@ -254,13 +294,17 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         ctxs[name] = ctx
         actions = []
         try:
-            default, prs = snapshot.open_prs(gh, repo)
+            default, prs, mark = snapshot.open_prs(gh, repo)
             open_by_repo[repo.lower()] = prs
         except GhError as e:
             errors[name].append(f'open PRs ({e})')
             continue
-        ci = _ci_read(gh, r, prs, rs, state, now, errors[name]) if r['stuck']['infra'] == 'rerun' else {}
-        a, f, keys = rules.plan_prs(r, prs, work, rs['seen'], rs['queued'], now, ci)
+        if r.get('mainRed'):
+            t3 = getattr(work, 't3', None)
+            findings[name] += mainred.check(gh, r, default, rs, now, write, t3.notify if t3 else None, errors[name])
+        ci, failing, running = (_ci_read(gh, r, prs, rs, state, now, errors[name])
+                                if r['stuck']['infra'] == 'rerun' or r['stuck']['red'] == 'queue' else ({}, {}, {}))
+        a, f, keys = rules.plan_prs(r, prs, work, rs['seen'], rs['queued'], now, ci, failing, running)
         rs['seen'] = {k: v for k, v in rs['seen'].items() if k in keys}
         rs['queued'] = {k: v for k, v in rs['queued'].items() if now - v['at'] < 14 * 86400}
         ctx['queued'] = rs['queued']
@@ -274,31 +318,44 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         actions += writers
         full = _due(rs, 'lastFull', cfg['every']['full'], now)
         days = FULL_DAYS if full else MERGED_DAYS
-        try:
-            merged, complete = snapshot.merged_prs(gh, repo, applymod.iso(now - days * 86400),
-                                                   max_pages=30 if full else 8)
-            nums = rules.issue_numbers(r, merged)
-            stored = {int(k) for k in (rs.get('openDelivered') or {})}
-            issues = snapshot.items(gh, repo, nums | stored) if nums | stored else {}
-            a, f = rules.plan_merged(r, merged, issues, prs, default, now, rs['leave'])
-            seen_refs = {x['ref'] for x in f}
-            # delivered-but-open issues from older scans stay listed until they are closed or the next full scan
-            keep = {} if full else {k: v for k, v in (rs.get('openDelivered') or {}).items()
-                                    if f'#{k}' not in seen_refs and issues.get(int(k))
-                                    and not issues[int(k)]['closed']}
-            for x in f:
-                if x['kind'] == 'issue.delivered-open':
-                    keep[x['ref'][1:]] = x
-            rs['openDelivered'] = keep
-            f += [v for k, v in keep.items() if f'#{k}' not in seen_refs]
-            findings[name] += f
-            actions += a
-            if full and complete:
-                rs['lastFull'] = now
-            if not complete:
-                errors[name].append('merged PRs: only part read (page cap)')
-        except GhError as e:
-            errors[name].append(f'merged PRs ({e})')
+        # the merged scan (pages of merged PRs and the issues they close) only when a PR was merged or a merged PR
+        # changed since the last scan, the last scan planned writes, or every.merged minutes passed
+        if not full and mark is not None and rs.get('mergedMark') == mark and not _due(
+                rs, 'mergedScanAt', cfg['every']['merged'], now):
+            kept = rs.get('mergedFindings')
+            findings[name] += [x for x in kept if isinstance(x, dict)] if isinstance(kept, list) else []
+        else:
+            rs.pop('mergedMark', None)
+            try:
+                merged, complete = snapshot.merged_prs(gh, repo, applymod.iso(now - days * 86400),
+                                                       max_pages=30 if full else 8)
+                nums = rules.issue_numbers(r, merged)
+                stored = {int(k) for k in (rs.get('openDelivered') or {})}
+                issues = snapshot.items(gh, repo, nums | stored) if nums | stored else {}
+                a, f = rules.plan_merged(r, merged, issues, prs, default, now, rs['leave'])
+                seen_refs = {x['ref'] for x in f}
+                # delivered-but-open issues from older scans stay listed until closed or the next full scan
+                keep = {} if full else {k: v for k, v in (rs.get('openDelivered') or {}).items()
+                                        if f'#{k}' not in seen_refs and issues.get(int(k))
+                                        and not issues[int(k)]['closed']}
+                for x in f:
+                    if x['kind'] == 'issue.delivered-open':
+                        keep[x['ref'][1:]] = x
+                rs['openDelivered'] = keep
+                f += [v for k, v in keep.items() if f'#{k}' not in seen_refs]
+                findings[name] += f
+                actions += a
+                if full and complete:
+                    rs['lastFull'] = now
+                if complete:
+                    # planned writes are checked by a fresh scan on the next run; a scan that plans none is kept
+                    rs['mergedFindings'], rs['mergedScanAt'] = f, now
+                    if mark is not None and not a:
+                        rs['mergedMark'] = mark
+                if not complete:
+                    errors[name].append('merged PRs: only part read (page cap)')
+            except GhError as e:
+                errors[name].append(f'merged PRs ({e})')
         if r['cancelFinishedQueueItems'] and cfg['filler'] and work.live is not None:
             entries = work.queued_for_closed(repo)
             if entries:
@@ -405,8 +462,25 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
         if to in findings:
             findings[to] += f
 
+    # ------------------------------------------------------------------------------------------------- prune
+    if cfg.get('prune') and _due(state, 'pruneAt', cfg['every']['prune'], now):
+        try:
+            got = prune.run_pass(cfg, gh, work, now, write and cfg['prune']['mode'] == 'write', save=not dry_run)
+        except Exception as e:      # noqa: pruning is one part; the rest of the pass and the report go on
+            print(f'caretaker: prune stopped: {type(e).__name__}: {e}', file=sys.stderr)
+            got = {r['name']: {'errors': ['stopped'], 'planned': [], 'deleted': [],
+                               'skipped': []} for r in cfg['repos'] if r.get('prune')}
+        for n, v in got.items():     # the report may be public: a count only (the details name local folders)
+            if v['errors']:
+                errors[n].append(f'prune: {len(v["errors"])} problem(s), see prune-plan.json on the caretaker host')
+            summary['repos'][n]['prune'] = {k: len(v[k]) for k in ('planned', 'deleted', 'skipped')}
+        if not dry_run:
+            state['pruneAt'] = now
+
     # ------------------------------------------------------------------------------------------------- reports
-    done_24h = journal.since(now - 86400)
+    done_24h = journal.since(now - 86400) + [
+        dict(x, type='prune.' + ('tag' if x.get('ref', '').startswith('tags/') else 'branch'))
+        for x in applymod.Journal(os.path.join(sd, 'prune.jsonl')).since(now - 86400) if x.get('result') == 'deleted']
     for r in cfg['repos']:
         name = r['name']
         rs = state['repos'][name]
@@ -436,10 +510,26 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='caretaker')
-    ap.add_argument('command', choices=('run', 'status'))
+    ap.add_argument('command', choices=('run', 'status', 'prune', 'worktrees'))
+    ap.add_argument('globs', nargs='*', help='worktrees: checkout folder globs on this machine')
+    ap.add_argument('--repo')
+    ap.add_argument('--write', action='store_true')
+    ap.add_argument('--max', type=int)
     ap.add_argument('--config', default=DEFAULT_CONFIG)
     ap.add_argument('--dry-run', action='store_true')
     a = ap.parse_args(argv)
+    if a.command == 'worktrees':     # for a "command" worktree source on another machine: no config, no lock
+        if not a.globs:
+            print('caretaker worktrees: give one or more checkout folder globs', file=sys.stderr)
+            return 2
+        try:
+            sys.stdout.write(prune.worktrees_text(a.globs))
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f'caretaker worktrees: {e}', file=sys.stderr)
+            return 1
+        return 0
+    if a.globs:
+        ap.error('folder globs only go with "worktrees"')
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
@@ -485,6 +575,19 @@ def main(argv=None):
         f = cfg['filler']
         parents = cfg.get('parents') or []
         work = Work(f.get('queueDir'), f.get('defaultRepo'), parents, t3).load()
+        if a.command == 'prune':
+            if not cfg.get('prune'):
+                print('caretaker: no "prune" in the config', file=sys.stderr)
+                return 2
+            if a.repo and a.repo not in {r['name'] for r in cfg['repos'] if r.get('prune')}:
+                print(f'caretaker: no repo entry {a.repo} with "prune"', file=sys.stderr)
+                return 2
+            if a.max is not None and a.max < 0:
+                print('caretaker: --max must be 0 or more', file=sys.stderr)
+                return 2
+            got = prune.run_pass(cfg, gh, work, now, a.write, only=a.repo, max_n=a.max)
+            print(prune.table(got))
+            return 1 if any(v['errors'] for v in got.values()) else 0
         s = cycle(cfg, gh, work, now, dry_run=a.dry_run)
         line = ' '.join(f'{n}:{v.get("done", 0)}d/{v.get("would", 0)}w/{v.get("skip", 0)}s/'
                         f'{v.get("findings", 0)}f' for n, v in s['repos'].items())

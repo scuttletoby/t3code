@@ -1,9 +1,12 @@
 """What GitHub says now, as plain dicts. Every list is read whole or the read fails (GhError): a page missing, a
 count that does not add up or an answer with errors is never taken for "there is nothing" (README, "Safety")."""
 import re
+import urllib.parse
 
 from .gh import GhError
 
+# Pages of 49, not 50: GitHub prices a query at (connections it may read) / 100, rounded, so 1 + 49 * 3 (labels,
+# commits, closing issues) costs 1 point a page where 50 cost 2.
 PR_FIELDS = '''number title isDraft state merged mergedAt closedAt updatedAt createdAt headRefName headRefOid
 baseRefName isCrossRepository mergeable body
 labels(first: 30) { nodes { name } }
@@ -13,16 +16,19 @@ closingIssuesReferences(first: 20) { nodes { number repository { nameWithOwner }
 OPEN_PRS = '''query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
     defaultBranchRef { name }
-    pullRequests(states: OPEN, first: 50, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
+    pullRequests(states: OPEN, first: 49, after: $after, orderBy: {field: CREATED_AT, direction: ASC}) {
       totalCount pageInfo { hasNextPage endCursor }
       nodes { %s }
+    }
+    lastMerged: pullRequests(states: MERGED, first: 1, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number updatedAt }
     }
   }
 }''' % PR_FIELDS
 
 MERGED_PRS = '''query($owner: String!, $name: String!, $after: String) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: MERGED, first: 50, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pullRequests(states: MERGED, first: 49, after: $after, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes { %s headRef { name target { oid } } }
     }
@@ -108,15 +114,21 @@ def pr_view(node):
 
 
 def open_prs(gh, repo):
-    """(default branch, [open pull requests]). Fails unless every page came and the count is GitHub's total."""
+    """(default branch, [open pull requests], merged mark). Fails unless every page came and the count is GitHub's
+    total. The merged mark ("number@updatedAt" of the merged PR updated last, '' when none, None when not read) changes
+    whenever a PR is merged or a merged PR changes: the merged scan is skipped while it stays the same."""
     owner, name = split(repo)
-    out, after, total, default = [], None, None, None
+    out, after, total, default, mark = [], None, None, None, None
     for _ in range(40):
         data = gh.graphql(OPEN_PRS, {'owner': owner, 'name': name, 'after': after})
         r = data.get('repository')
         if not r:
             raise GhError(f'{repo}: repository not readable')
         default = (r.get('defaultBranchRef') or {}).get('name')
+        lm = r.get('lastMerged')
+        if mark is None and isinstance(lm, dict) and isinstance(lm.get('nodes'), list):
+            n = (lm['nodes'] or [None])[0]
+            mark = f'{n.get("number")}@{n.get("updatedAt")}' if isinstance(n, dict) else ''
         conn = r['pullRequests']
         total = conn.get('totalCount')
         out += [pr_view(n) for n in conn.get('nodes') or [] if n]
@@ -127,7 +139,7 @@ def open_prs(gh, repo):
         raise GhError(f'{repo}: too many open pull requests to read')
     if total is None or len(out) != total or not default:
         raise GhError(f'{repo}: open pull requests read {len(out)} of {total}: a partial answer, not used')
-    return default, out
+    return default, out, mark
 
 
 def merged_prs(gh, repo, since, max_pages=10):
@@ -159,6 +171,23 @@ def one_pr(gh, repo, number):
     if not node:
         raise GhError(f'{repo}#{number}: not readable', missing=True)
     return pr_view(node)
+
+
+def pr_comments(gh, repo, number, since=None, pages=10):
+    """[{url, body, association}] of a pull request's comments (updated since `since`, an ISO time, when given), read whole or a
+    GhError."""
+    split(repo)
+    q = f'&since={urllib.parse.quote(since, safe="")}' if since else ''
+    out = []
+    for page in range(1, pages + 1):
+        data = gh.rest('GET', f'repos/{repo}/issues/{int(number)}/comments?per_page=100&page={page}{q}')
+        if not isinstance(data, list):
+            raise GhError(f'{repo}#{number}: comments not readable')
+        out += [{'url': c.get('html_url') or '', 'body': c.get('body') or '', 'association': c.get('author_association')}
+                for c in data if isinstance(c, dict)]
+        if len(data) < 100:
+            return out
+    raise GhError(f'{repo}#{number}: more than {pages * 100} comments: not read whole')
 
 
 def items(gh, repo, numbers):
@@ -285,12 +314,32 @@ def _run_view(r):
             'conclusion': r.get('conclusion'), 'attempt': int(r.get('run_attempt') or 1), 'head': r.get('head_sha')}
 
 
-def head_runs(gh, repo, sha):
-    """The newest Actions run of each workflow for one head commit, or a GhError (a list cut short is not used)."""
+def _cached(entry):
+    """A cache entry of head_runs as the state file holds it, or None when it is not one (old or hand-edited state)."""
+    if not isinstance(entry, dict) or not isinstance(entry.get('etag'), str) or not entry['etag']:
+        return None
+    runs = entry.get('runs')
+    keys = ('id', 'name', 'workflow', 'status', 'conclusion', 'attempt', 'head')
+    if not isinstance(runs, list) or not all(isinstance(r, dict) and all(k in r for k in keys) for r in runs):
+        return None
+    return entry
+
+
+def head_runs(gh, repo, sha, cache=None):
+    """The newest Actions run of each workflow for one head commit, or a GhError (a list cut short is not used).
+    With `cache` ({sha: {etag, runs}}, kept in the state file) the read is conditional: GitHub's 304 "unchanged"
+    costs no rate limit and gives back the runs read last time; a new answer replaces the entry."""
     split(repo)
     if not SHA.match(sha or ''):
         raise GhError(f'{repo}: not a head commit: {sha!r}')
-    data = gh.rest('GET', f'repos/{repo}/actions/runs?head_sha={sha}&per_page=100')
+    path = f'repos/{repo}/actions/runs?head_sha={sha}&per_page=100'
+    if cache is None:
+        data = gh.rest('GET', path)
+    else:
+        old = _cached(cache.get(sha))
+        data, etag = gh.get_if_changed(path, old['etag'] if old else None)
+        if old and data is None and etag == old['etag']:
+            return [dict(r) for r in old['runs']]
     runs = (data or {}).get('workflow_runs') if isinstance(data, dict) else None
     total = (data or {}).get('total_count') if isinstance(data, dict) else None
     if not isinstance(runs, list) or not isinstance(total, int) or total != len(runs):
@@ -301,7 +350,38 @@ def head_runs(gh, repo, sha):
             w = r.get('workflow_id')
             if w not in newest or r['id'] > newest[w]['id']:
                 newest[w] = r
-    return [_run_view(r) for r in newest.values()]
+    views = [_run_view(r) for r in newest.values()]
+    if cache is not None:
+        if etag:
+            cache[sha] = {'etag': etag, 'runs': [dict(r) for r in views]}
+        else:
+            cache.pop(sha, None)
+    return views
+
+
+def branch_runs(gh, repo, workflow, branch, cache, page=20):
+    """The newest `page` runs of one workflow on one branch, newest first, each a run view with `event` and
+    `created`. Read with the ETag kept in `cache` ({workflow: {etag, runs}}): a 304 gives back the runs read last
+    time and costs no rate limit."""
+    split(repo)
+    path = (f'repos/{repo}/actions/workflows/{workflow}/runs?branch={urllib.parse.quote(branch, safe="")}'
+            f'&per_page={int(page)}'
+            '&exclude_pull_requests=true')
+    old = _cached(cache.get(workflow))
+    data, etag = gh.get_if_changed(path, old['etag'] if old else None)
+    if old and data is None and etag == old['etag']:
+        return [dict(r) for r in old['runs']]
+    runs = (data or {}).get('workflow_runs') if isinstance(data, dict) else None
+    if not isinstance(runs, list):
+        raise GhError(f'{repo}: runs of {workflow} on {branch}: not a list of runs, not used')
+    views = sorted((dict(_run_view(r), event=r.get('event') or '', created=r.get('created_at') or '')
+                    for r in runs if isinstance(r, dict) and isinstance(r.get('id'), int)),
+                   key=lambda v: v['id'], reverse=True)
+    if etag:
+        cache[workflow] = {'etag': etag, 'runs': [dict(v) for v in views]}
+    else:
+        cache.pop(workflow, None)
+    return views
 
 
 def run(gh, repo, run_id):

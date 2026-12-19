@@ -1,0 +1,271 @@
+#!/usr/bin/python3 -IB
+"""clock-install: install, uninstall or check the clock kit, as root (fork-kit/clock/README.md).
+
+  clock-install install --source KIT_FOLDER --sha RELEASE_SHA [--timer | --no-timer]
+  clock-install uninstall
+  clock-install self-check
+
+install copies bin/clock-check, sbin/clock-install, lib/clock/, systemd/, macos/, windows/, README.md and
+fork-kit/common/{kit_install,machine_file,alert}.py of one release into /usr/local/libexec/fork-clock/versions/<sha>/
+(with MANIFEST.sha256), checks the copy, switches the link `current` to it and links /usr/local/bin/clock-check and
+/usr/local/sbin/clock-install to it. Then it sets up the role the machine file's "clock" section names (none: role
+system): owner (chrony on the host's PTP clock, the only time daemon), follower (no time daemon) or system (the
+distro's own; what an earlier role masked is given back). With the timer (the default; --no-timer removes it) it
+writes and starts fork-clock-check.timer, a check every 10 minutes as root. The timer choice is kept in
+/etc/fork-clock/config.json, so a run without either option keeps it. It prints what it changed. Safe to run again,
+and to stop at any step; one installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
+"""
+import os, subprocess, sys
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path[:0] = [os.path.join(_kit, 'lib'), _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
+try:
+    import kit_install  # noqa: E402
+    import machine_file  # noqa: E402
+    from clock import chrony, settings  # noqa: E402
+except ImportError as e:     # a copy without common/kit_install.py (changed or partly removed by hand)
+    sys.exit(f'clock-install: cannot load its installer code ({e}): install again with the bootstrap, as '
+             'root (fork-kit/clock/README.md, Install)')
+
+UNIT_DIR = '/etc/systemd/system'
+UNITS = ('fork-clock-check.service', 'fork-clock-check.timer')
+TIMER = 'fork-clock-check.timer'
+HEADER = '# clock kit: written by clock-install.'
+TIMESYNCD = 'systemd-timesyncd.service'
+CHRONYD = '/usr/sbin/chronyd'
+ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'DEBIAN_FRONTEND': 'noninteractive'}
+
+
+class ClockInstaller(kit_install.Installer):
+    PROG = 'clock-install'
+    PROGRAM = __file__
+    KIT = 'clock'
+    ETC = '/etc/fork-clock'
+    LIBEXEC = '/usr/local/libexec/fork-clock'
+    LINKS = {'/usr/local/bin/clock-check': 'bin/clock-check',
+             '/usr/local/sbin/clock-install': 'sbin/clock-install'}
+    SOURCE_FILES = ('bin/clock-check', 'sbin/clock-install', 'README.md', 'common/kit_install.py',
+                    'common/machine_file.py', 'common/alert.py', 'macos/install.sh',
+                    'macos/org.fork-kit.clock-check.plist', 'windows/set-w32time.ps1') \
+        + tuple(f'systemd/{u}' for u in UNITS)
+    EXECUTABLE = frozenset({'bin/clock-check', 'sbin/clock-install'})
+    PACKAGE = 'clock'
+    MODULES = ('__init__', 'chrony', 'cli', 'judge', 'roles', 'settings', 'sntp')
+    HELP = ('bin/clock-check', 'clock-check check')
+    HAS_CONFIG = True
+    KIT_STEPS = ('role', 'timer')
+
+    def add_install_options(self, parser):
+        parser.add_argument('--timer', dest='timer', action='store_true', default=None)
+        parser.add_argument('--no-timer', dest='timer', action='store_false')
+
+    # -- the host ---------------------------------------------------------------------------------------------------
+
+    def cmd(self, *argv):
+        """(exit code, output) of a command on the real host. Under a test PREFIX it only records the call (tests
+        put their own in its place)."""
+        if self.PREFIX:
+            self.calls = getattr(self, 'calls', []) + [argv]
+            return 0, ''
+        try:
+            done = subprocess.run(argv, capture_output=True, text=True, timeout=900, env=ENV)
+        except (OSError, subprocess.TimeoutExpired) as ex:
+            return 127, str(ex)
+        return done.returncode, (done.stdout + done.stderr).strip()
+
+    def must(self, *argv):
+        code, out = self.cmd(*argv)
+        if code:
+            raise self.Refused(f'`{" ".join(argv)}` failed ({out[-300:] or f"exit {code}"}): fix it and run again '
+                               '(each step is safe to run again)')
+        return out
+
+    def chrony_unit(self):
+        """chrony.service (Debian, Ubuntu) or chronyd.service (elsewhere)."""
+        for folder in ('/usr/lib/systemd/system', '/lib/systemd/system'):
+            if os.path.exists(self.p(f'{folder}/chronyd.service')) and not \
+                    os.path.exists(self.p(f'{folder}/chrony.service')):
+                return 'chronyd.service'
+        return 'chrony.service'
+
+    def read_text(self, path):
+        try:
+            with open(self.p(path), encoding='utf-8') as f:
+                return f.read()
+        except FileNotFoundError:
+            return None
+
+    def ours_file(self, path):
+        real = self.p(path)
+        return not os.path.islink(real) and (self.read_text(path) or '').startswith(HEADER)
+
+    # -- what we masked: kept before each mask, so a stop half-way still gives it back ------------------------------
+
+    def masked(self):
+        return [u for u in (self.read_text(self.ETC + '/masked') or '').split() if u]
+
+    def keep_masked(self, units):
+        self.write_file(self.ETC + '/masked', ''.join(u + '\n' for u in units), mode=0o644)
+
+    def mask(self, units):
+        """Stops, disables and masks each unit (a link in /etc to /dev/null: package updates and the distro's
+        drop-ins cannot start it). A unit someone else masked is left alone and never given back by us."""
+        mine = self.masked()
+        for unit in units:
+            code, state = self.cmd('systemctl', 'is-enabled', unit)
+            if state.strip() == 'masked':
+                continue
+            if unit not in mine:
+                mine.append(unit)
+                self.keep_masked(mine)
+            self.cmd('systemctl', 'disable', '--now', unit)       # fails only for a unit not installed: fine
+            self.must('systemctl', 'mask', unit)
+            self.say(f'stopped, disabled and masked {unit}')
+
+    def give_back(self, keep=()):
+        """Unmasks what this kit masked (but `keep`); the distro's preset decides whether it runs again."""
+        mine = self.masked()
+        for unit in [u for u in mine if u not in keep]:
+            self.must('systemctl', 'unmask', unit)
+            if self.cmd('systemctl', 'preset', unit)[0] == 0 and \
+                    self.cmd('systemctl', 'is-enabled', unit)[1].strip() == 'enabled':
+                self.cmd('systemctl', 'start', unit)
+            mine.remove(unit)
+            self.keep_masked(mine)
+            self.say(f'unmasked {unit} (its distro default applies again)')
+
+    def unconfigure_chrony(self):
+        """This kit's chrony file gone and chrony.conf as it was; True when that changed something."""
+        changed = False
+        if self.ours_file(chrony.CONF):
+            os.unlink(self.p(chrony.CONF))
+            self.say(f'removed {chrony.CONF}')
+            changed = True
+        main = self.read_text(chrony.MAIN)
+        if main is not None and chrony.restore(main) != main:
+            self.write_main(chrony.restore(main))
+            self.say(f'{chrony.MAIN}: its own sources are back')
+            changed = True
+        return changed
+
+    def write_main(self, text):
+        mode = os.stat(self.p(chrony.MAIN)).st_mode & 0o7777
+        self.write_file(chrony.MAIN, text, mode=mode)
+
+    # -- the roles --------------------------------------------------------------------------------------------------
+
+    def owner(self):
+        unit = self.chrony_unit()
+        if not os.path.exists(self.p(CHRONYD)):
+            self.must('apt-get', 'install', '-y', '--no-install-recommends', 'chrony')
+            self.say('installed chrony')
+        self.give_back(keep=[u for u in self.masked() if u != unit])     # an earlier follower masked chrony
+        main = self.read_text(chrony.MAIN)
+        if main is None or not chrony.includes_conf_dir(main):
+            raise self.Refused(f'{chrony.MAIN} is missing or does not read {chrony.CONF_DIR} (`confdir '
+                               f'{chrony.CONF_DIR}`): this kit knows the Debian and Ubuntu chrony layout only')
+        changed = self.write_file(chrony.CONF, chrony.render())
+        if changed:
+            self.say(f'wrote {chrony.CONF}: the host clock ({chrony.PHC}) is chrony\'s only source')
+        if chrony.disable_sources(main) != main:
+            self.write_main(chrony.disable_sources(main))
+            self.say(f'{chrony.MAIN}: commented out its sources and step rule (marked {chrony.MARK.strip()!r})')
+            changed = True
+        self.mask([TIMESYNCD])
+        self.must('systemctl', 'enable', unit)
+        if changed or self.cmd('systemctl', 'is-active', unit)[0]:
+            self.must('systemctl', 'restart', unit)
+            self.say(f'restarted {unit}')
+        if self.cmd('systemctl', 'is-active', unit)[0]:
+            raise self.Refused(f'{unit} does not run after a restart: see `systemctl status {unit}`, fix it and run '
+                               'again')
+
+    def follower(self):
+        self.unconfigure_chrony()
+        self.mask([TIMESYNCD, self.chrony_unit()])
+
+    def system(self):
+        unit = self.chrony_unit()
+        if self.unconfigure_chrony() and self.cmd('systemctl', 'is-active', unit)[0] == 0:
+            self.must('systemctl', 'restart', unit)
+            self.say(f'restarted {unit} with its own sources')
+        self.give_back()
+
+    # -- the installer's hooks --------------------------------------------------------------------------------------
+
+    def unit_paths(self):
+        return [f'{UNIT_DIR}/{u}' for u in UNITS]
+
+    def plan(self, a):
+        timer = a.timer if a.timer is not None else bool(self.read_config().get('timer', True))
+        try:
+            cfg = settings.read(self.p(machine_file.default_path()), self.ROOT_UID)
+        except machine_file.MachineFileError as ex:
+            raise self.Refused(f'the machine file\'s clock section: {ex}') from None
+        if cfg['role'] == 'owner' and not os.path.exists(self.p(chrony.PHC)):
+            raise self.Refused(f'role owner needs the host\'s clock device {chrony.PHC}, which is not here: the owner '
+                               'role is for a Hyper-V guest such as a WSL2 distro; pick role follower or system')
+        foreign = [u for u in self.unit_paths() if os.path.lexists(self.p(u)) and not self.ours_file(u)]
+        if timer and foreign:
+            raise self.Refused(f'{foreign[0]} exists and was not written by this kit: remove it and run again, or '
+                               'run with --no-timer to leave it alone')
+        return {'timer': timer, 'role': cfg['role']}
+
+    def config(self, a, plan):
+        return {'version': 1, 'timer': plan['timer']}
+
+    def kit_step(self, step, a, plan, dest):
+        if step == 'role':
+            getattr(self, plan['role'])()
+            self.say(f'role {plan["role"]}: set up')
+            return
+        if not plan['timer']:
+            self.take_timer_off()
+            return
+        written = False
+        for name, path in zip(UNITS, self.unit_paths()):
+            self.ensure_dir(UNIT_DIR)
+            with open(os.path.join(dest, 'systemd', name), encoding='utf-8') as f:
+                if self.write_file(path, f.read()):
+                    self.say(f'wrote {path}')
+                    written = True
+        if written:
+            self.must('systemctl', 'daemon-reload')
+        if written or self.cmd('systemctl', 'is-active', TIMER)[0]:
+            self.must('systemctl', 'enable', '--now', TIMER)
+            self.say(f'enabled and started {TIMER} (a check every 10 minutes; `clock-check status` checks now)')
+
+    def take_timer_off(self):
+        units = [u for u in self.unit_paths() if self.ours_file(u)]
+        if not units:
+            return
+        self.cmd('systemctl', 'disable', '--now', TIMER)
+        for path in units:
+            os.unlink(self.p(path))
+            self.say(f'removed {path}')
+        self.cmd('systemctl', 'daemon-reload')
+
+    def kit_rows(self, plan):
+        rows = [(path, 'file', kit_install.sha256_file(self.p(path))) for path in self.unit_paths()] \
+            if plan['timer'] else []
+        if plan['role'] == 'owner':
+            rows.append((chrony.CONF, 'file', kit_install.sha256_file(self.p(chrony.CONF))))
+        return rows
+
+    def kit_uninstall(self):
+        self.take_timer_off()
+        self.system()
+
+    def installed_summary(self, plan):
+        return ', timer on (a check every 10 minutes)' if plan['timer'] else ', no timer'
+
+
+INSTALLER = ClockInstaller()
+
+
+def main(argv, stop_after=None):
+    return INSTALLER.main(argv, stop_after, doc=__doc__)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

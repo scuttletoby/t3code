@@ -8,7 +8,7 @@ import json, os, re, sys, tempfile, time, unittest
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
 sys.dont_write_bytecode = True
-from caretaker import apply, cli, docs, rules, snapshot  # noqa: E402
+from caretaker import apply, cli, docs, report, rules, snapshot  # noqa: E402
 from caretaker.gh import GhError  # noqa: E402
 
 NOW = 1_800_000_000.0
@@ -41,8 +41,9 @@ class World:
     def __init__(self):
         self.prs, self.issues, self.branches, self.items = {}, {}, {}, {}
         self.timeline, self.comments = {}, {}
-        self.writes, self.partial, self.calls = [], False, {'rest': 0, 'graphql': 0, 'writes': 0}
+        self.writes, self.partial, self.calls = [], False, {'rest': 0, 'graphql': 0, 'writes': 0, 'notModified': 0}
         self.runs, self.logs, self.partial_runs = {}, {}, False                      # Actions runs {id: run + 'jobs'}; job logs {job id: text}
+        self.on_main = {}                                                           # workflow file: run ids on main
 
     def text(self, path):
         self.calls['rest'] += 1
@@ -50,7 +51,8 @@ class World:
 
     def _run(self, r):
         return {'id': r['id'], 'name': r['name'], 'workflow_id': r['workflow_id'], 'status': r['status'],
-                'conclusion': r['conclusion'], 'run_attempt': r['attempt'], 'head_sha': r['head']}
+                'conclusion': r['conclusion'], 'run_attempt': r['attempt'], 'head_sha': r['head'],
+                'event': r.get('event', 'push'), 'created_at': r.get('created', iso(NOW))}
 
     def _pr_node(self, p):
         n = {k: p[k] for k in ('number', 'title', 'isDraft', 'state', 'merged', 'mergedAt', 'closedAt', 'updatedAt',
@@ -100,8 +102,10 @@ class World:
         if query == snapshot.OPEN_PRS:
             nodes = [self._pr_node(p) for p in self.prs.values() if p['state'] == 'OPEN']
             total = len(nodes) + (1 if self.partial else 0)
+            last = sorted((p for p in self.prs.values() if p['merged']), key=lambda p: p['updatedAt'])[-1:]
             return {'repository': {'defaultBranchRef': {'name': 'main'}, 'pullRequests': {
-                'totalCount': total, 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes}}}
+                'totalCount': total, 'pageInfo': {'hasNextPage': False, 'endCursor': None}, 'nodes': nodes},
+                'lastMerged': {'nodes': [{'number': p['number'], 'updatedAt': p['updatedAt']} for p in last]}}}
         if query == snapshot.MERGED_PRS:
             nodes = sorted((self._pr_node(p) for p in self.prs.values() if p['merged']),
                            key=lambda x: x['updatedAt'], reverse=True)
@@ -131,8 +135,22 @@ class World:
             return {'repository': {f'i{n}': self._item(n) for n in nums}}
         raise AssertionError('unexpected query ' + query[:80])
 
+    def get_if_changed(self, path, etag=None):
+        """Like Gh: a 304 (counted apart) when the answer hashes to the ETag sent."""
+        data = self.rest('GET', path)
+        new = 'W/"%s"' % hash(json.dumps(data, sort_keys=True))
+        if etag == new:
+            self.calls['rest'] -= 1
+            self.calls['notModified'] += 1
+            return None, etag
+        return data, new
+
     def rest(self, method, path, body=None):
         self.calls['rest'] += 1
+        m = re.match(r'repos/o/r/actions/workflows/([\w.-]+)/runs\?branch=main&', path)
+        if method == 'GET' and m:
+            ids = sorted(self.on_main.get(m.group(1), []), reverse=True)
+            return {'total_count': len(ids), 'workflow_runs': [self._run(self.runs[i]) for i in ids]}
         if path.startswith('repos/o/r/actions/runs'):
             m = re.match(r'repos/o/r/actions/runs(?:/(\d+))?(/jobs|/rerun-failed-jobs)?(?:\?(.*))?$', path)
             rid, sub, q = m.groups()
@@ -191,7 +209,8 @@ class World:
             self.writes.append(('edit', path))
             return {}
         if method == 'GET' and '/comments' in path:
-            return [c for c in self.comments.values() if path.startswith(c['issue'])]
+            return [dict(c, html_url=f'https://github.com/o/r/pull/{c["id"]}') for c in self.comments.values()
+                    if path.startswith(c['issue'])]
         raise AssertionError(f'unexpected {method} {path}')
 
 
@@ -255,6 +274,18 @@ class Rules(unittest.TestCase):
         a, f, _ = rules.plan_prs(day, prs, Nobody(), seen, {}, NOW)
         self.assertEqual([(x['kind'], x['pr']) for x in a], [('green', 6), ('idle', 7)])
         self.assertEqual([(x['kind'], x['ref']) for x in f if not x['handled']], [('pr.owner', '#10')])
+        # parked on purpose (red by design, waiting for upstream): no writer of any kind, listed with its reason
+        # (a title that only mentions parking is not parked)
+        pk = [view(pr(40, checks='FAILURE', title='Desktop updates (parked for upstream #17588)')),
+              view(pr(41, mergeable='CONFLICTING', labels=['parked'])), view(pr(42, title='Un-parked: go')),
+              view(pr(43, title='Caretaker: parked PRs get none; show parked PRs')),
+              view(pr(44, checks='FAILURE', title='[parked] waits for the new API'))]
+        sk = {f'{k}:{n}:{pk[i]["head"][:12]}': NOW - 3600 for i, (k, n) in enumerate(
+            [('red', 40), ('conflict', 41), ('green', 42), ('green', 43), ('red', 44)])}
+        pa, pf, _ = rules.plan_prs(dict(day, parkedLabels=['parked']), pk, Nobody(), sk, {}, NOW)
+        self.assertEqual([x['pr'] for x in pa], [42, 43])
+        text = report.render('r', 'write', pf, [], [], NOW, 5)[0]
+        self.assertIn('**Parked (3)**: #40 (parked for upstream #17588); #41 (label parked); #44 (parked)', text)
         self.assertEqual(rules.plan_prs(rcfg(), prs[:2], Nobody(), seen, {}, NOW)[0], [], 'report mode: idleHours')
 
     def test_ci_cause_rerun_once_then_the_bypass_writer(self):
@@ -494,6 +525,58 @@ class Cycle(unittest.TestCase):
         self.assertNotIn(('close', 3), self.w.writes)
         self.assertEqual(s['repos']['r']['errors'], [])
 
+    def test_red_writer_once_per_head_and_failing_check_and_none_when_its_cause_is_told(self):
+        w = self.w
+        w.prs[30] = pr(30, checks='FAILURE')
+        head = w.prs[30]['headRefOid']
+        w.runs[601] = {'id': 601, 'name': 'Lint', 'workflow_id': 1, 'status': 'completed', 'conclusion': 'failure',
+                       'attempt': 1, 'head': head, 'jobs': []}
+        lint = f'care-r-red-30-{head[:7]}-' + apply.digest('Lint')[:6]
+        self.cycle(NOW)
+        self.cycle(NOW + 3600)                             # quiet past the grace: one writer for (#30, head, Lint)
+        self.cycle(NOW + 3700)                             # runs again: no second one
+        self.assertEqual([i for i in self.added if '-red-' in i], [lint])
+        with open(os.path.join(self.tmp, 'items', lint + '.json')) as f:
+            brief = json.load(f)['brief']
+        with open(brief) as f:
+            self.assertIn(rules.red_mark(head, ['Lint']), f.read())
+        # the writer told the cause in a comment; the state is lost: that comment, not a second writer
+        # (a mark with a typo is skipped, not a crash; a mark by someone without write access does not count)
+        w.comments[88] = {'id': 88, 'issue': 'repos/o/r/issues/30/comments', 'author_association': 'OWNER',
+                          'body': f'<!-- caretaker-red head={head} checks=[[1]] -->'}
+        w.comments[90] = {'id': 90, 'issue': 'repos/o/r/issues/30/comments', 'author_association': 'OWNER',
+                          'body': 'stale base, not this PR\n' + rules.red_mark(head, ['Lint'])}
+        self.assertIsNone(rules.red_told([{'body': rules.red_mark(head, ['Lint']), 'association': 'NONE'}], head,
+                                         ['Lint']))
+        os.remove(os.path.join(self.tmp, 'state.json'))
+        self.cycle(NOW + 3800)
+        self.cycle(NOW + 7400)
+        self.cycle(NOW + 7500)
+        self.assertEqual([i for i in self.added if '-red-' in i], [lint])
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertIn('its cause is in a PR comment at this head', f.read())
+        # a check that newly fails at the same head: one more writer, for it
+        w.runs[602] = dict(w.runs[601], id=602, name='Tests', workflow_id=2)
+        self.cycle(NOW + 7600)
+        self.cycle(NOW + 7700)
+        self.assertEqual([i for i in self.added if '-red-' in i], [lint, f'care-r-red-30-{head[:7]}-' + apply.digest('Lint\nTests')[:6]])
+        # an entry from before checks were kept (or with unreadable checks) covers every check at its head
+        self.assertTrue(rules.covered({'id': 'w', 'at': NOW}, ['Tests']))
+        self.assertFalse(rules.covered({'id': 'w', 'at': NOW, 'checks': ['Lint']}, ['Lint', 'Tests']))
+        # a check still running when the PR turns red: the writer waits for it, then one writer for all of them
+        w.prs[31] = pr(31, checks='FAILURE')
+        h31 = w.prs[31]['headRefOid']
+        w.runs[611] = dict(w.runs[601], id=611, head=h31)
+        w.runs[612] = dict(w.runs[611], id=612, name='Build', workflow_id=2, status='in_progress', conclusion=None)
+        self.cycle(NOW + 8000)
+        self.cycle(NOW + 11700)
+        self.assertEqual([i for i in self.added if '-red-31-' in i], [])
+        w.runs[612].update(status='completed', conclusion='failure')
+        self.cycle(NOW + 11800)
+        self.cycle(NOW + 11900)
+        self.assertEqual([i for i in self.added if '-red-31-' in i],
+                         [f'care-r-red-31-{h31[:7]}-' + apply.digest('Build\nLint')[:6]])
+
     def test_red_before_tests_reruns_once_then_bypass_writer_and_names_the_runner(self):
         w = self.w
         self.cfg['repos'][0]['stuck']['infra'] = 'rerun'
@@ -540,6 +623,52 @@ class Cycle(unittest.TestCase):
         self.assertEqual(len([x for x in w.writes if x[0] == 'rerun']), 2)
         self.assertEqual(len({i for i in self.added if '-infra-' in i}), 1)
 
+    def test_unchanged_reads_cost_no_quota_and_any_change_reads_again(self):
+        w = self.w
+        self.cfg['repos'][0]['stuck']['infra'] = 'rerun'
+        self.cfg['every']['board'] = 10
+        w.prs[20] = pr(20, checks='FAILURE')
+        w.runs[601] = {'id': 601, 'name': 'Fast', 'workflow_id': 1, 'status': 'completed', 'conclusion': 'failure',
+                       'attempt': 1, 'head': w.prs[20]['headRefOid'], 'jobs': [
+                           {'id': 6010, 'name': 'tests', 'conclusion': 'failure', 'runner': 'r',
+                            'steps': [['Run tests', 'failure']]}]}
+        state = os.path.join(self.tmp, 'state.json')
+
+        def calls(now):
+            w.calls = {'rest': 0, 'graphql': 0, 'writes': 0, 'notModified': 0}
+            s = self.cycle(now)
+            self.assertEqual(s['repos']['r']['errors'], [])
+            return dict(w.calls)
+
+        calls(NOW)                                         # plans the close of #3: the next run scans again
+        calls(NOW + 60)
+        quiet = calls(NOW + 120)                           # nothing changed: open PRs only, runs list unchanged (304)
+        self.assertEqual((quiet['graphql'], quiet['rest'], quiet['notModified']), (1, 0, 1))
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertIn('#20', f.read())                 # the red PR's finding is still reported
+        w.prs[12] = pr(12, state='MERGED', merged=True, mergedAt=iso(NOW + 150), closedAt=iso(NOW + 150),
+                       updatedAt=iso(NOW + 150), closes=[4])
+        w.runs[601]['attempt'] = 2                         # a merge and a new run attempt: both read again
+        busy = calls(NOW + 180)
+        self.assertGreater(busy['graphql'], 1)
+        self.assertEqual(busy['notModified'], 0)
+        self.assertIn(('close', 4), w.writes)
+        calls(NOW + 240)
+        self.assertEqual(calls(NOW + 300)['graphql'], 1)
+        self.assertGreater(calls(NOW + 240 + 1800)['graphql'], 1)   # every.merged minutes: scanned anyway
+        # old, empty or hand-edited state: everything is read again, nothing breaks
+        with open(state) as f:
+            st = json.load(f)
+        st['repos']['r']['runsEtag'] = {w.prs[20]['headRefOid']: {'etag': 'x', 'runs': 'bad'}}
+        st['repos']['r']['mergedMark'] = 7
+        with open(state, 'w') as f:
+            json.dump(st, f)
+        again = calls(NOW + 240 + 1860)
+        self.assertEqual((again['notModified'], again['graphql'] > 1), (0, True))
+        os.remove(state)
+        again = calls(NOW + 240 + 1920)
+        self.assertEqual((again['notModified'], again['graphql'] > 1), (0, True))
+
     def test_partial_or_unreadable_answers_close_nothing(self):
         self.w.partial = True                              # open PRs and board: a count that does not add up
         s = self.cycle()
@@ -550,6 +679,27 @@ class Cycle(unittest.TestCase):
         self.cycle(NOW + 3600, work=Nobody(unknown=True))  # T3 unreadable: nobody is known to be free
         self.assertEqual(self.added, [])
 
+    def test_prune_writes_only_when_both_modes_say_write_and_its_details_stay_local(self):
+        from caretaker import prune
+        calls, real = [], prune.run_pass
+
+        def fake(cfg, gh, work, now, write, save=True, **k):
+            calls.append((write, save))
+            return {'r': {'errors': ['worktrees /home/someone/x: gone'], 'planned': [], 'deleted': [], 'skipped': []}}
+        prune.run_pass = fake
+        try:
+            for i, (mode, pmode, dry) in enumerate((('shadow', 'write', False), ('write', 'shadow', False),
+                                                    ('write', 'write', True), ('write', 'write', False))):
+                self.cfg.update(mode=mode, prune={'mode': pmode})
+                cli.cycle(self.cfg, self.w, Nobody(), NOW + i * 3600, dry_run=dry, run=self.run_filler)
+        finally:
+            prune.run_pass = real
+        self.assertEqual(calls, [(False, True), (False, True), (False, False), (True, True)])
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            text = f.read()
+        self.assertIn('prune: 1 problem', text)
+        self.assertNotIn('/home/someone', text, 'the report may be public: a count, no local paths')
+
     def test_old_state_file_and_corrupt_journal_are_read(self):
         with open(os.path.join(self.tmp, 'state.json'), 'w') as f:
             json.dump({'repos': {'r': {'seen': {'old': 1}}}}, f)         # an older state: keys added since missing
@@ -559,6 +709,107 @@ class Cycle(unittest.TestCase):
         self.assertEqual(s['repos']['r']['errors'], [])
         with open(os.path.join(self.tmp, 'state.json')) as f:
             self.assertNotIn('old', json.load(f)['repos']['r']['seen'])
+
+    def test_red_main_is_the_top_line_told_once_reminded_and_gone_when_green(self):
+        w, told = self.w, []
+        self.cfg['repos'][0]['mainRed'] = {'workflows': ['daily.yml'], 'threadId': 'orch', 'remindMinutes': 120,
+                                           'fixLabel': 'merge-first'}
+        t3 = type('T3', (), {'down': False})()
+
+        def notify(thread, rid, text):
+            if t3.down:
+                raise OSError('T3 down')
+            told.append((thread, rid, text))
+            return {'state': 'sent'}
+        t3.notify = notify
+        work = Nobody()
+        work.t3 = t3
+
+        def main_run(rid, conclusion, event='push', jobs=()):
+            w.runs[rid] = {'id': rid, 'name': 'Daily', 'workflow_id': 7, 'status': 'completed',
+                           'conclusion': conclusion, 'attempt': 1, 'head': f'{rid:040x}', 'event': event,
+                           'jobs': list(jobs) or [{'id': rid * 10, 'name': 'Tests / Lint', 'conclusion': conclusion,
+                                                   'runner': 'r', 'steps': [['Lint', conclusion]]}]}
+            w.on_main.setdefault('daily.yml', []).append(rid)
+        main_run(601, 'success')
+        main_run(602, 'failure')
+        main_run(603, 'cancelled')                          # says nothing either way
+        main_run(604, 'failure')
+        main_run(605, 'failure', event='pull_request')      # a PR's run: not main's verdict
+        s = self.cycle(work=work)
+        self.assertEqual(len(told), 1)
+        self.assertEqual(told[0][0], 'orch')
+        self.assertIn('Tests / Lint: Lint', told[0][2])
+        self.assertIn('merge-first', told[0][2])
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            text = f.read()
+        self.assertLess(text.index('**Fix first (1)**'), text.index('Fixed by itself'))
+        self.assertIn('2 run(s) red in a row', text)
+        self.assertEqual(s['repos']['r']['errors'], [])
+        # runs again: unchanged runs come back as 304 (no rate limit), nothing told again
+        before = w.calls['notModified']
+        self.cycle(NOW + 300, work=work)
+        self.assertEqual(len(told), 1)
+        self.assertGreater(w.calls['notModified'], before)
+        # stops half-way (the message went, the state was not saved): told again with the same request id, which T3
+        # sends once
+        os.remove(os.path.join(self.tmp, 'state.json'))
+        self.cycle(NOW + 360, work=work)
+        self.assertEqual([x[1] for x in told], [told[0][1]] * 2)
+        # T3 down at the reminder: in the report, and the same message is asked again on the next run
+        t3.down = True
+        s = self.cycle(NOW + 360 + 7200, work=work)
+        self.assertTrue(any('T3 not told' in e for e in s['repos']['r']['errors']))
+        t3.down = False
+        self.cycle(NOW + 360 + 7500, work=work)
+        self.assertEqual(len(told), 3)
+        self.assertNotEqual(told[2][1], told[0][1])
+        self.assertIn('Still red after', told[2][2])
+        # shadow mode tells nobody; a green run ends the streak and its line, and sends nothing
+        self.cfg['mode'] = 'shadow'
+        self.cycle(NOW + 360 + 15000, work=work)
+        self.assertEqual(len(told), 3)
+        self.cfg['mode'] = 'write'
+        main_run(606, 'success')
+        self.cycle(NOW + 360 + 15300, work=work)
+        self.assertEqual(len(told), 3)
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertNotIn('Fix first', f.read())
+        with open(os.path.join(self.tmp, 'state.json')) as f:
+            self.assertEqual(json.load(f)['repos']['r']['mainRed']['streaks'], {})
+        # red again later: a new streak, told at once
+        main_run(607, 'timed_out')
+        self.cycle(NOW + 360 + 15600, work=work)
+        self.assertEqual(len(told), 4)
+        self.assertIn(':607:0', told[3][1])
+        # a hand-edited or old state entry is read without a crash and without a second message
+        sp = os.path.join(self.tmp, 'state.json')
+        with open(sp) as f:
+            st = json.load(f)
+        st['repos']['r']['mainRed']['streaks']['daily.yml'].update(facts='x', jobs=5, finding='junk')
+        with open(sp, 'w') as f:
+            json.dump(st, f)
+        s = self.cycle(NOW + 360 + 15700, work=work)
+        self.assertEqual((len(told), s['repos']['r']['errors']), (4, []))
+        # its failed run is being run again: unknown, not green; the line stays until a run says green
+        w.runs[607].update(status='in_progress', conclusion=None, attempt=2)
+        self.cycle(NOW + 360 + 15800, work=work)
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            self.assertIn('**Fix first (1)**', f.read())
+        # T3 refuses the reminder: in the report on every run, and that message is not asked again
+        w.runs[607].update(status='completed', conclusion='failure')
+        refused = []
+        t3.notify = lambda thread, rid, text: refused.append(rid) or {'state': 'refused', 'code': 'gone'}
+        for t in (NOW + 360 + 15600 + 7300, NOW + 360 + 15600 + 7600):
+            s = self.cycle(t, work=work)
+            self.assertIn('main red: T3 refused the message (gone)', s['repos']['r']['errors'])
+        self.assertEqual(len(refused), 1)
+        cfg = dict(rcfg(), mainRed={'workflows': ['../x']})
+        path = os.path.join(self.tmp, 'cfg.json')
+        with open(path, 'w') as f:
+            json.dump({'mode': 'write', 'repos': [cfg]}, f)
+        with self.assertRaises(cli.ConfigError):
+            cli.load_config(path)
 
 
 if __name__ == '__main__':
