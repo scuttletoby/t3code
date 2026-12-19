@@ -20,6 +20,7 @@ import {
 } from "@t3tools/client-runtime/state/runtime";
 import {
   defaultInstanceIdForDriver,
+  isRemovedBuiltInProviderInstance,
   type EnvironmentId,
   type AcpRegistryUrlAuthAction,
   PROVIDER_DISPLAY_NAMES,
@@ -785,6 +786,7 @@ export function EnvironmentProviderSettings({
     if (
       hasDefaultSlot &&
       !slotTakenByOtherDriver &&
+      !isRemovedBuiltInProviderInstance(settings, defaultInstanceId) && // Fork
       (driver === "codex" ||
         driver === "claudeAgent" ||
         isDirty ||
