@@ -43,6 +43,7 @@ class Config:
     notify_timeout_seconds: int = 30
     priority_labels: tuple = ()   # label names, earliest first: their PRs are updated first (README.md, "Priority")
     label_run_checks: tuple = ()  # required checks only the ready label's run posts (README.md, "Config")
+    fast: object = None           # FastRules: the fast lane (fast_lane.py, README.md "Fast lane"), or None
     # The git blob id of the file this was read from (pr_queue.committed_config, head_check.tip_config), never a JSON
     # key: the head check names it in its run (CONFIG_NOTE), and the queue re-runs a check judged under another one.
     blob: str = field(default='', compare=False)
@@ -93,6 +94,91 @@ def _review(v):
     return review_config.parse_review(v, 'review') is not None
 
 
+@dataclass(frozen=True)
+class Unrelated:
+    """fast.unrelated: the evidence that a red required check was not caused by the pull request (fast_lane.py)."""
+    issue_label: str
+    paths: dict = None            # {check: (glob, ...)}
+    shared: tuple = ()            # a change to any of these can break every check: no `paths` evidence then
+    base_red: bool = False
+    never: frozenset = frozenset()
+
+
+@dataclass(frozen=True)
+class FastRules:
+    ready: str = 'auto-merge'     # 'auto-merge', 'label:<name>' or 'open'
+    hold_labels: tuple = ()
+    authors: tuple = ()           # () = every author
+    unrelated: object = None      # Unrelated, or None: no owner bypass, a red required check always waits
+
+
+FAST_KEYS = {'ready', 'hold_labels', 'authors', 'unrelated'}
+UNRELATED_KEYS = {'issue_label', 'paths', 'shared', 'base_red', 'never'}
+
+
+def _names(v):
+    return isinstance(v, list) and all(map(_text, v)) and len(set(v)) == len(v)
+
+
+def _fast(v):
+    """The `fast` block (README.md, "Fast lane"); a ConfigError names what is wrong in it."""
+    bad = []
+    if not isinstance(v, dict):
+        raise ConfigError('fast must be a JSON object (README.md, "Fast lane")')
+    bad += [f'fast: unknown key {k!r} (known: {", ".join(sorted(FAST_KEYS))})' for k in v if k not in FAST_KEYS]
+    ready = v.get('ready', 'auto-merge')
+    if not (ready in ('auto-merge', 'open') or (isinstance(ready, str) and ready.startswith('label:')
+                                                 and _text(ready[6:]) and len(ready) <= 56)):
+        bad.append(f'fast.ready is {json.dumps(ready)[:60]}: must be "auto-merge", "open" or "label:<name>"')
+    for key in ('hold_labels', 'authors'):
+        if key in v and not (_names(v[key]) and all(len(x) <= 50 for x in v[key])):
+            bad.append(f'fast.{key} must be a list of distinct names')
+    u = v.get('unrelated')
+    if u is not None:
+        if not isinstance(u, dict):
+            bad.append('fast.unrelated must be a JSON object')
+        else:
+            bad += [f'fast.unrelated: unknown key {k!r} (known: {", ".join(sorted(UNRELATED_KEYS))})'
+                    for k in u if k not in UNRELATED_KEYS]
+            if not (_text(u.get('issue_label')) and len(u.get('issue_label')) <= 50):
+                bad.append('fast.unrelated.issue_label is missing: the label of the follow-up issues (at most 50 '
+                           'characters)')
+            if 'never' in u and not _names(u['never']):
+                bad.append('fast.unrelated.never must be a list of distinct check names')
+            if 'shared' in u and not _names(u['shared']):
+                bad.append('fast.unrelated.shared must be a list of distinct globs')
+            if u.get('paths') and 'shared' not in u:   # the project says what can break every check (its workflows)
+                bad.append('fast.unrelated.shared is missing: with paths, the globs a change to which can break every '
+                           'check (the workflow files at least; [] only when nothing can)')
+            if 'base_red' in u and not isinstance(u['base_red'], bool):
+                bad.append('fast.unrelated.base_red must be true or false')
+            paths = u.get('paths', {})
+            if not (isinstance(paths, dict) and all(_text(k) and _names(g) and g != [] for k, g in paths.items())):
+                bad.append('fast.unrelated.paths must map check names to non-empty lists of distinct globs')
+            if not bad:   # a glob that matches nothing would make its check "untouched" by every change
+                import review_config
+                for g in [g for gs in paths.values() for g in gs] + list(u.get('shared', ())):
+                    why = review_config.glob_problem(g)
+                    if why:
+                        bad.append(f'fast.unrelated glob {g!r}: {why}')
+    if not bad and ready == 'open' and not v.get('authors'):
+        bad.append('fast.ready "open" with no authors: anyone\'s pull request would merge once its checks pass (name '
+                   'the authors, or arm with auto-merge or a label)')
+    if bad:
+        raise ConfigError('; '.join(bad))
+    return True
+
+
+def _fast_rules(v):
+    u = v.get('unrelated')
+    if u is not None:
+        u = Unrelated(issue_label=u['issue_label'], paths={k: tuple(g) for k, g in u.get('paths', {}).items()},
+                      shared=tuple(u.get('shared', ())),
+                      base_red=u.get('base_red', False), never=frozenset(u.get('never', ())))
+    return FastRules(ready=v.get('ready', 'auto-merge'), hold_labels=tuple(v.get('hold_labels', ())),
+                     authors=tuple(v.get('authors', ())), unrelated=u)
+
+
 # key: (required, check, what a valid value is)
 KEYS = {
     'required_checks': (True, lambda v: isinstance(v, list) and v != [] and all(map(_text, v)) and len(set(v)) == len(v),
@@ -132,6 +218,7 @@ KEYS = {
     'label_run_checks': (False, lambda v: isinstance(v, list) and all(map(_text, v)) and len(set(v)) == len(v),
                          'a list of distinct check names from required_checks, never head_check: the required checks '
                          'only the run the ready label starts posts (README.md, "Config")'),
+    'fast': (False, _fast, 'the fast lane block (README.md, "Fast lane")'),
 }
 
 
@@ -166,6 +253,14 @@ def parse(text, where='config'):
                 problems.append(f'{key} is {json.dumps(raw[key])[:80]}: must be {what}')
     if not problems and 'head_check' in raw and raw['head_check'] not in raw['required_checks']:
         problems.append(f'head_check {raw["head_check"]!r} is not one of required_checks')
+    u = (raw.get('fast') or {}).get('unrelated') if isinstance(raw.get('fast'), dict) else None
+    if not problems and isinstance(u, dict):
+        named = set(u.get('never', ())) | set(u.get('paths', {}))
+        if named - set(raw['required_checks']):   # a typo would quietly drop the guard (never) or the evidence
+            problems.append('fast.unrelated names a check that is not one of required_checks: '
+                            + ', '.join(sorted(named - set(raw['required_checks']))))
+        elif raw.get('head_check') in set(u.get('paths', {})):
+            problems.append('fast.unrelated.paths maps head_check: the lens gate is never bypassed')
     if not problems and 'head_check_app' in raw and 'head_check' not in raw:
         problems.append('head_check_app without head_check: there is no check for the App to post')
     if not problems and set(raw.get('label_run_checks', ())) - (set(raw['required_checks']) - {raw.get('head_check')}):
@@ -186,6 +281,8 @@ def parse(text, where='config'):
         raw['priority_labels'] = tuple(raw['priority_labels'])
     if 'label_run_checks' in raw:
         raw['label_run_checks'] = tuple(raw['label_run_checks'])
+    if 'fast' in raw:
+        raw['fast'] = _fast_rules(raw['fast'])
     return Config(required_checks=frozenset(raw.pop('required_checks')), bot_logins=tuple(raw.pop('bot_logins')),
                   lens_author_associations=tuple(raw.pop('lens_author_associations')),
                   override_prefix=override['prefix'], override_association=override['author_association'], **raw)

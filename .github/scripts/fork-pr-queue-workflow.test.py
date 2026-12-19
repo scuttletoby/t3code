@@ -83,24 +83,26 @@ def refusal(event="push", config=".github/pr-queue.json", job_context=GOOD_JOB, 
         return r, out.read()
 
 
-for event in ("push", "schedule", "workflow_dispatch"):
+for event in ("push", "schedule", "workflow_dispatch", "workflow_run", "check_suite", "status", "pull_request_target"):
     r, out = refusal(event)
     check(f"refusal: a {event} run goes on and names the toolkit's repository and commit",
           r.returncode == 0 and out == f"repo=owner/toolkit\nsha={SHA}\n", f"{r.returncode} {r.stdout} {out!r}")
-for event in ("pull_request", "pull_request_target", "issue_comment", "workflow_run", "merge_group", ""):
+for event in ("pull_request", "issue_comment", "merge_group", "check_run", ""):
     r, out = refusal(event)
     check(f"refusal: a {event or 'unnamed'} event fails and writes no output",
           r.returncode == 1 and out == "" and "refused on a" in r.stdout, f"{r.returncode} {r.stdout}")
 # The queue reads its config from the caller's checkout of the run's ref: only the default branch's is the config the
 # head check reads, so a run on another branch would judge (and re-run head checks) by that branch's config.
 for event, ref, default in (("workflow_dispatch", "refs/heads/feature", "main"), ("push", "refs/heads/feature", "main"),
-                            ("workflow_dispatch", "refs/tags/v1", "main"), ("workflow_dispatch", "refs/heads/main", "")):
+                            ("workflow_dispatch", "refs/tags/v1", "main"), ("workflow_dispatch", "refs/heads/main", ""),
+                            ("pull_request_target", "refs/heads/feature", "main")):
     r, out = refusal(event, ref=ref, default=default)
     check(f"refusal: a {event} run on {ref} (default branch {default or 'unknown'}) fails and writes no output",
           r.returncode == 1 and out == "" and "runs only on the default branch" in r.stdout, f"{r.returncode} {r.stdout}")
-r, out = refusal("schedule", ref="", default="")
-check("refusal: a schedule run (always the default branch; its event names no repository) goes on",
-      r.returncode == 0, f"{r.returncode} {r.stdout}")
+for event in ("schedule", "status"):   # GitHub runs these (and workflow_run, check_suite) on the default branch
+    r, out = refusal(event, ref="", default="" if event == "schedule" else "main")
+    check(f"refusal: a {event} run (always the default branch's workflow; it may name no ref) goes on",
+          r.returncode == 0, f"{r.returncode} {r.stdout}")
 for label, ctx in (("an empty job context", ""), ("no workflow_sha (an old runner)", '{"status": "success"}'),
                    ("a sha that is a branch name", GOOD_JOB.replace(SHA, "main")),
                    ("a repository that is no owner/name", GOOD_JOB.replace("owner/toolkit", "owner/toolkit/x")),
@@ -169,8 +171,9 @@ with tempfile.TemporaryDirectory(prefix="fork-pr-queue-ws-") as top:
 pinned = all(re.fullmatch(r"actions/checkout@[0-9a-f]{40}", str(s.get("uses"))) for s in (caller, toolkit))
 check("both checkouts are actions/checkout pinned by commit", pinned)
 cw, tw = caller.get("with") or {}, toolkit.get("with") or {}
-check("the caller's checkout holds only the config, in its own folder",
-      cw == {"path": "caller", "sparse-checkout": "${{ inputs.config }}", "sparse-checkout-cone-mode": False}, str(cw))
+check("the caller's checkout holds only the default branch's config, in its own folder (never a pull request's)",
+      cw == {"path": "caller", "ref": "${{ github.event.repository.default_branch }}",
+             "sparse-checkout": "${{ inputs.config }}", "sparse-checkout-cone-mode": False}, str(cw))
 check("the toolkit is checked out at this workflow's own repository and commit, not the caller's",
       tw.get("repository") == "${{ steps.toolkit.outputs.repo }}" and tw.get("ref") == "${{ steps.toolkit.outputs.sha }}"
       and set(tw) == {"repository", "ref", "path", "sparse-checkout"}, str(tw))

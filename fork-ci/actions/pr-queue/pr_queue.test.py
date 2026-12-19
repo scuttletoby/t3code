@@ -6792,5 +6792,351 @@ class PriorityLabels(unittest.TestCase):
                 config.parse(json.dumps({**CFG_RAW, 'priority_labels': bad}))
 
 
+# --- the fast lane (config `fast`, fast_lane.py, README.md "Fast lane") ------------------------------------------------
+FAST_RAW = {k: v for k, v in CFG_RAW.items() if k != 'head_check'}
+FAST_RAW['fast'] = {'ready': 'auto-merge', 'hold_labels': ['hold'], 'authors': ['owner', 'owner-agents'],
+                    'unrelated': {'issue_label': 'ci:unrelated-failure', 'never': ['build'],
+                                  'paths': {'review-check': ['docs/**'], 'test': ['tests/**']}, 'shared': ['ci/**'],
+                                  'base_red': True}}
+REQUIRED_RULE = {'type': 'required_status_checks', 'ruleset_id': 7, 'parameters': {'required_status_checks': [
+    {'context': c} for c in ('build', 'test', 'review-check')]}}
+
+
+def fast_check(name, conclusion, url=None, workflow='CI', started='2026-12-19T01:00:00Z'):
+    return {'__typename': 'CheckRun', 'name': name, 'workflowName': workflow, 'status': 'COMPLETED' if conclusion else
+            'IN_PROGRESS', 'conclusion': conclusion, 'startedAt': started,
+            'detailsUrl': url or f'https://github.com/{REPO}/actions/runs/1/job/{len(name)}'}
+
+
+class FastGh:
+    """`gh` for the fast lane: the open PRs, their views, their files, the base's checks and branch rules, the gate
+    App's runs and the issues; every write is recorded, and a merge takes the PR off the list (GitHub's state, the only
+    state the fast lane keeps). base: {(sha, check): conclusion or {'conclusion', 'status', 'workflow'}}; rules: the
+    ruleset rules of main ('fail': the read fails); protection: its classic rules (None: not protected); recheck:
+    {n: fields} a later read of PR n shows; runs: the workflow runs on every head; app_runs: an App's runs (the gate
+    App's, or the one a rule pins a check to; 'app' in fail: that read fails); can_bypass: what a ruleset says of the
+    token. A base run has its workflow's event and branch ('event', 'branch'; default a push to main)."""
+    def __init__(self, prs, files=None, base=None, issues=(), refuse_admin=False, fail=(), rules=(REQUIRED_RULE,),
+                 protection=None, recheck=None, runs=None, app_runs=(), can_bypass='always'):
+        self.prs = {p['number']: p for p in prs}
+        self.files, self.base, self.issues = files or {}, base or {}, list(issues)
+        self.refuse_admin, self.fail, self.writes, self.comments = refuse_admin, set(fail), [], {}
+        self.rules, self.protection, self.recheck, self.can_bypass = rules, protection, recheck or {}, can_bypass
+        self.runs = [{'status': 'in_progress', 'workflowName': 'CI'}] if runs is None else runs
+        self.app_runs, self.suites = list(app_runs), []
+
+    def __call__(self, *a):
+        a = list(a)
+        if a[:2] == ['pr', 'list']:
+            return ok(json.dumps(list(self.prs.values())))
+        if a[:2] == ['pr', 'view']:
+            n = int(a[2])
+            p = self.prs.get(n)
+            return ok(json.dumps({**(p or {}), 'number': n, 'state': 'OPEN' if p else 'MERGED',
+                                  'headRefOid': (p or {}).get('headRefOid', ''),
+                                  'comments': [{'body': b, 'viewerDidAuthor': True} for b in self.comments.get(n, [])],
+                                  **(self.recheck.get(n, {}) if p else {})}))
+        if a[:2] == ['run', 'list']:
+            return ok(json.dumps(self.runs))
+        url = next((x for x in a if x.startswith('repos/')), '')
+        if a[0] == 'api' and '/rules/branches/' in url:
+            return failed() if self.rules == 'fail' else ok(''.join(json.dumps(r) + '\n' for r in self.rules))
+        if a[0] == 'api' and '/rulesets/' in url:
+            return failed() if self.can_bypass == 'fail' else ok(self.can_bypass + '\n')
+        if a[0] == 'api' and url.endswith('/protection'):
+            return failed('gh: Branch not protected (HTTP 404)') if self.protection is None \
+                else ok(json.dumps(self.protection))
+        if a[0] == 'api' and '/files' in url:
+            if 'files' in self.fail:
+                return failed()
+            n = int(url.split('/pulls/')[1].split('/')[0])
+            return ok('\n'.join(self.files.get(n, [])) + '\n')
+        if a[0] == 'api' and '/commits?sha=' in a[1]:
+            return failed() if 'base' in self.fail else ok('\n'.join(['d4' * 20, 'e5' * 20]) + '\n')
+        if a[0] == 'api' and '/actions/runs?check_suite_id=' in url:
+            got = self.suites[int(url.split('=')[1]) - 1]
+            return ok(json.dumps([{'name': got.get('workflow', 'CI'), 'event': got.get('event', 'push'),
+                                   'head_branch': got.get('branch', 'main')}]))
+        if a[0] == 'api' and '/check-runs?' in a[1]:
+            sha = a[1].split('/commits/')[1].split('/')[0]
+            query = urllib.parse.parse_qs(a[1].split('?', 1)[1])
+            name = query['check_name'][0]
+            if 'app_id' in query:
+                if 'app' in self.fail:
+                    return failed()
+                return ok(json.dumps({'check_runs': [{'name': name, 'app': {'id': int(query['app_id'][0])},
+                                                      'started_at': '2026-12-19T02:00:00Z', **r}
+                                                     for r in self.app_runs]}))
+            got = self.base.get((sha, name))
+            got = {'conclusion': got} if isinstance(got, str) else got
+            runs = []
+            if got:
+                self.suites.append(got)
+                runs = [{'name': name, 'status': got.get('status', 'completed'), 'conclusion': got.get('conclusion'),
+                         'completed_at': '2026-12-19T00:00:00Z', 'html_url': f'https://github.com/{REPO}/runs/9',
+                         'check_suite': {'id': len(self.suites)}}]
+            return ok(json.dumps({'check_runs': runs}))
+        if a[0] == 'api' and a[1].endswith('/status'):
+            return ok(json.dumps({'statuses': []}))
+        if a[:2] == ['issue', 'list']:
+            return failed() if 'issues' in self.fail else ok(json.dumps(self.issues))
+        self.writes.append(a)
+        if a[:2] == ['label', 'create']:
+            return failed('label already exists')
+        if a[:2] == ['issue', 'reopen']:
+            next(i for i in self.issues if i['number'] == int(a[2]))['state'] = 'OPEN'
+            return ok()
+        if a[:2] == ['issue', 'create']:
+            num = 900 + len(self.issues)
+            self.issues.append({'number': num, 'title': a[a.index('--title') + 1], 'state': 'OPEN'})
+            return ok(f'https://github.com/{REPO}/issues/{num}\n')
+        if a[:2] == ['pr', 'comment']:
+            self.comments.setdefault(int(a[2]), []).append(a[a.index('--body') + 1])
+            return ok()
+        if a[:2] == ['pr', 'merge']:
+            n = int(a[2])
+            if '--admin' in a and self.refuse_admin:
+                return failed('GraphQL: Repository rule violations found')
+            if a[a.index('--match-head-commit') + 1] != self.prs[n]['headRefOid']:
+                return failed('Head branch was modified')
+            del self.prs[n]
+            return ok()
+        return failed(f'FastGh: unexpected {a[:3]}')
+
+    def kinds(self):
+        return [(w[0], w[1], w[2] if w[0] == 'pr' else '', '--admin' in w) for w in self.writes]
+
+
+class FastLane(unittest.TestCase):
+    CFG = config.parse(json.dumps(FAST_RAW))
+
+    def pr(self, n, checks=None, **kw):
+        checks = {'build': 'SUCCESS', 'test': 'SUCCESS', 'review-check': 'SUCCESS', **(checks or {})}
+        return {'number': n, 'title': f'pr {n}', 'isDraft': False, 'autoMergeRequest': {'enabledAt': 'x'},
+                'mergeStateStatus': 'BLOCKED' if 'FAILURE' in checks.values() else 'CLEAN',
+                'createdAt': f'2026-12-19T00:00:{n:02}Z', 'headRefOid': f'{n:02}' * 20, 'baseRefName': 'main',
+                'labels': [], 'author': {'login': 'owner'}, 'isCrossRepository': False, 'reviewDecision': '',
+                'statusCheckRollup': [fast_check(c, v) for c, v in checks.items() if v != 'none'], **kw}
+
+    def sweep(self, gh, cfg=None, dry=False, write=None):
+        with tempfile.TemporaryDirectory() as d:
+            q = make_queue(d, cfg=cfg or self.CFG)
+            q.gh, q.gh_write = gh, write or gh
+            code, out = run_quiet(lambda: Q.fast_lane.FastLane(q).sweep(dry))
+        self.assertEqual(code, 0, out)
+        return out
+
+    def test_every_green_ready_pr_merges_in_one_sweep_at_its_head(self):
+        gh = FastGh([self.pr(1), self.pr(2), self.pr(3, {'test': None}), self.pr(4, isDraft=True),
+                     self.pr(5, autoMergeRequest=None), self.pr(6, labels=[{'name': 'Hold'}]),
+                     self.pr(7, author={'login': 'app/stranger'}), self.pr(8, author={'login': 'app/owner-agents'}),
+                     self.pr(9, {'test': 'none'})])
+        out = self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('pr', 'merge', '1', False), ('pr', 'merge', '2', False),
+                                      ('pr', 'merge', '8', False)], out)
+        self.assertTrue(all(w[w.index('--match-head-commit') + 1] == f'{w[2]:0>2}' * 20 for w in gh.writes))
+        self.assertNotIn('update-branch', out + repr(gh.writes))
+
+    def test_a_conflict_is_told_once_per_head_and_never_merged(self):
+        gh = FastGh([self.pr(1, mergeStateStatus='DIRTY')])
+        self.sweep(gh)
+        self.sweep(gh)   # runs again: the comment of the same head is there
+        self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)])
+        self.assertIn('merge conflict with main', gh.comments[1][0])
+
+    def test_a_red_shown_unrelated_files_one_issue_comments_and_merges_with_the_bypass(self):
+        # the write token (a fine-grained one) may not read check runs: every rollup read goes through the read token
+        gh = FastGh([self.pr(1, {'test': 'FAILURE'})], files={1: ['src/a.py']})
+        write = lambda *a: failed('Resource not accessible by personal access token') \
+            if 'statusCheckRollup' in ''.join(a) else gh(*a)
+        out = self.sweep(gh, write=write)
+        self.assertEqual(gh.kinds(), [('label', 'create', '', False), ('issue', 'create', '', False),
+                                      ('pr', 'comment', '1', False), ('pr', 'merge', '1', True)], out)
+        body = gh.writes[1][gh.writes[1].index('--body') + 1]
+        self.assertIn('/actions/runs/1/job/4', body)
+        self.assertIn('fast.unrelated.paths', body)
+        self.assertIn('ci:unrelated-failure', gh.writes[1])
+        self.assertIn('#900', gh.comments[1][0])
+
+    def test_stopped_after_the_issue_the_next_run_reuses_it_and_merges(self):
+        gh = FastGh([self.pr(1, {'test': 'FAILURE'})], files={1: ['src/a.py']}, refuse_admin=True)
+        self.sweep(gh)   # issue and comment, then GitHub refuses the admin merge: told once
+        self.assertIn('owner bypass refused', gh.comments[1][-1])
+        gh.refuse_admin, gh.writes, gh.issues[0]['state'] = False, [], 'CLOSED'
+        self.sweep(gh)   # the same issue, opened again (it failed this way again), never a second one
+        self.assertEqual(gh.kinds(), [('label', 'create', '', False), ('issue', 'reopen', '', False),
+                                      ('pr', 'merge', '1', True)])
+        self.assertEqual([(i['number'], i['state']) for i in gh.issues], [(900, 'OPEN')])
+
+    def test_a_red_with_no_evidence_is_told_and_waits(self):
+        gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: ['docs/x.md']},
+                    base={('d4' * 20, 'review-check'): 'SUCCESS'})
+        self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)])
+        self.assertIn('required check review-check is red', gh.comments[1][0])
+
+    def test_a_check_listed_never_is_never_bypassed_even_when_red_on_the_base(self):
+        gh = FastGh([self.pr(1, {'build': 'FAILURE'})], base={('d4' * 20, 'build'): 'FAILURE'})
+        self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)])
+
+    def test_paths_evidence_needs_the_complete_file_list_touching_none_of_the_checks_paths(self):
+        # a change to a shared path (the project's workflows) can break every check: no paths evidence then
+        for files, fail, want in ((['src/a.py'], (), True), (['docs/x.md'], (), False), (['src/a.py'], ('files',), False),
+                                  (['src/a.py', 'ci/build.yml'], (), False)):
+            with self.subTest(files=files, fail=fail):
+                gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: files}, fail=fail)
+                self.sweep(gh)
+                self.assertEqual(('pr', 'merge', '1', True) in gh.kinds(), want)
+
+    def test_base_red_evidence_is_the_newest_finished_result_on_the_base_from_the_same_workflow(self):
+        # the newest base commit has no result; the one before it decides. Only a check run of the red item's own
+        # workflow counts, and one still running there decides nothing.
+        # A run for a pull request (a merged one's head) or for another branch is not the base's result.
+        for got, fail, want in (('FAILURE', (), True), ('SUCCESS', (), False), ('FAILURE', ('base',), False),
+                                ({'conclusion': 'FAILURE', 'workflow': 'Other'}, (), False),
+                                ({'conclusion': 'FAILURE', 'event': 'pull_request'}, (), False),
+                                ({'conclusion': 'FAILURE', 'branch': 'feature'}, (), False),
+                                ({'status': 'in_progress', 'conclusion': None}, (), False)):
+            with self.subTest(got=got, fail=fail):
+                gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: ['docs/x.md']},
+                            base={('e5' * 20, 'review-check'): got}, fail=fail)
+                self.sweep(gh)
+                self.assertEqual(('pr', 'merge', '1', True) in gh.kinds(), want)
+
+    def test_the_bypass_refuses_when_the_branch_rules_need_more_than_the_queue_judges(self):
+        # an admin merge skips every rule of the base branch: each one the queue does not judge stops it
+        review = {'type': 'pull_request', 'ruleset_id': 8, 'parameters': {'required_approving_review_count': 1}}
+        extra = {'type': 'required_status_checks', 'ruleset_id': 8,
+                 'parameters': {'required_status_checks': [{'context': 'deploy'}]}}
+        for gh_kw, pr_kw, want in (({}, {}, True),
+                                   ({'rules': 'fail'}, {}, False),
+                                   ({'rules': (REQUIRED_RULE, extra)}, {}, False),
+                                   ({'rules': (REQUIRED_RULE, {'type': 'required_deployments'})}, {}, False),
+                                   ({'protection': {'required_signatures': {'enabled': True}}}, {}, False),
+                                   ({'protection': {'enforce_admins': {'enabled': True}}}, {}, False),
+                                   ({'protection': {'required_pull_request_reviews': {
+                                       'require_last_push_approval': True}}}, {}, False),
+                                   ({'can_bypass': 'never'}, {}, False),
+                                   ({'can_bypass': 'fail'}, {}, False),
+                                   ({'rules': (REQUIRED_RULE, {**review, 'parameters': {
+                                       'required_review_thread_resolution': True}})}, {}, False),
+                                   ({'rules': (REQUIRED_RULE, review)}, {'reviewDecision': 'REVIEW_REQUIRED'}, False),
+                                   ({'rules': (REQUIRED_RULE, review)}, {'reviewDecision': 'APPROVED'}, True),
+                                   ({}, {'reviewDecision': 'CHANGES_REQUESTED'}, False),
+                                   ({}, {'isCrossRepository': True}, False),
+                                   ({}, {'mergeStateStatus': 'BEHIND'}, False)):
+            with self.subTest(gh=gh_kw, pr=pr_kw):
+                gh = FastGh([self.pr(1, {'test': 'FAILURE'}, **pr_kw)], files={1: ['src/a.py']}, **gh_kw)
+                out = self.sweep(gh)
+                self.assertEqual(('pr', 'merge', '1', True) in gh.kinds(), want, out)
+                self.assertNotIn(('issue', 'create', '', False), [] if want else gh.kinds())
+
+    def test_the_pr_is_read_again_before_the_admin_merge(self):
+        # a new head, another red, or a hold label between the sweep's list and the bypass: no issue, no merge
+        for later in ({'headRefOid': 'ab' * 20}, {'labels': [{'name': 'hold'}]},
+                      {'statusCheckRollup': [fast_check('build', 'FAILURE'), fast_check('test', 'FAILURE'),
+                                             fast_check('review-check', 'SUCCESS')]}):
+            with self.subTest(later=later):
+                gh = FastGh([self.pr(1, {'test': 'FAILURE'})], files={1: ['src/a.py']}, recheck={1: later})
+                self.sweep(gh)
+                self.assertEqual(gh.kinds(), [])
+
+    def test_a_red_run_of_a_required_name_counts_even_when_a_newer_run_passed(self):
+        # build's newest run passed, but another workflow's job of that name failed: the admin merge would skip it
+        p = self.pr(1, {'review-check': 'FAILURE'})
+        p['statusCheckRollup'].insert(0, fast_check('build', 'FAILURE', workflow='Other', started='2026-12-19T00:30:00Z'))
+        gh = FastGh([p], files={1: ['src/a.py']})
+        self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)])
+        self.assertIn('required check build is red', gh.comments[1][0])
+
+    def test_only_the_gate_apps_run_counts_for_head_check(self):
+        raw = {**FAST_RAW, 'head_check': 'review-check', 'head_check_app': 5,
+               'fast': {**FAST_RAW['fast'], 'unrelated': {**FAST_RAW['fast']['unrelated'], 'paths': {'test': ['tests/**']}}}}
+        cfg = config.parse(json.dumps(raw))
+        for app, want in (({'status': 'completed', 'conclusion': 'failure'}, []),
+                          ({'status': 'completed', 'conclusion': 'success'}, [('pr', 'merge', '1', False)])):
+            with self.subTest(app=app):
+                gh = FastGh([self.pr(1)], app_runs=[app])   # the rollup's review-check passed: a job of that name
+                self.sweep(gh, cfg=cfg)
+                self.assertEqual([k for k in gh.kinds() if k[1] == 'merge'], want)
+                self.assertEqual(bool(gh.comments), not want)
+
+    def test_the_bypass_judges_the_runs_the_rules_count(self):
+        # a check the rules pin to an App counts only that App's runs (a job of that name from anyone else does not),
+        # and any run of a required check still going waits, an older one too: the admin merge would not wait for it
+        pin = (dict(REQUIRED_RULE, parameters={'required_status_checks': [
+            {'context': 'build', 'integration_id': 9}, {'context': 'test'}, {'context': 'review-check'}]}),)
+        classic = {'required_status_checks': {'checks': [{'context': 'build', 'app_id': 9}]}}
+        done = lambda c: {'status': 'completed', 'conclusion': c}
+        older = fast_check('build', None, started='2026-12-19T00:30:00Z')
+        for rollup, gh_kw, want in (({'test': 'FAILURE'}, {}, True),
+                                    ({'test': 'FAILURE'}, {'rules': pin, 'app_runs': [done('success')]}, True),
+                                    ({'test': 'FAILURE'}, {'protection': classic, 'app_runs': [done('failure')]}, None),
+                                    ({'test': 'FAILURE'}, {'rules': pin, 'app_runs': [done('failure')]}, None),
+                                    ({'test': 'FAILURE'}, {'rules': pin, 'app_runs': [{'status': 'in_progress'}]}, None),
+                                    ({'test': 'FAILURE'}, {'rules': pin, 'fail': ('app',)}, None),
+                                    ({'test': 'FAILURE', 'older': older}, {}, None),
+                                    ({'build': 'FAILURE'}, {'rules': pin, 'app_runs': [done('success')]}, False)):
+            with self.subTest(rollup=rollup, gh=gh_kw):
+                p = self.pr(1, {k: v for k, v in rollup.items() if k != 'older'})
+                p['statusCheckRollup'] += [rollup['older']] if 'older' in rollup else []
+                gh = FastGh([p], files={1: ['src/a.py']}, **gh_kw)
+                out = self.sweep(gh)
+                self.assertEqual([k[3] for k in gh.kinds() if k[1] == 'merge'], [] if want is None else [want], out)
+
+    def test_a_check_that_never_reports_while_nothing_runs_is_told_once(self):
+        # the queue's own run (or the one waiting in its group) is not a workflow that still moves the head
+        gh = FastGh([self.pr(1, {'test': 'none'})], runs=[{'status': 'completed', 'workflowName': 'CI'},
+                                                          {'status': 'in_progress', 'workflowName': 'PR queue'}])
+        with unittest.mock.patch.dict(os.environ, {'GITHUB_WORKFLOW': 'PR queue'}):
+            self.sweep(gh)
+            self.sweep(gh)
+        self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)])
+        self.assertIn('required check test', gh.comments[1][0])
+
+    def test_no_bypass_while_another_required_check_runs_or_the_issues_cannot_be_read(self):
+        gh = FastGh([self.pr(1, {'test': 'FAILURE', 'build': None}), self.pr(2, {'test': 'FAILURE'})], fail=('issues',))
+        self.sweep(gh)
+        self.assertEqual([k for k in gh.kinds() if k[0] != 'label'], [])
+
+    def test_a_dry_run_writes_nothing(self):
+        gh = FastGh([self.pr(1), self.pr(2, {'test': 'FAILURE'}), self.pr(3, mergeStateStatus='DIRTY')])
+        out = self.sweep(gh, dry=True)
+        self.assertEqual(gh.writes, [])
+        self.assertIn('bypass #2', out)
+
+    def test_main_runs_the_fast_lane_after_finishing_an_old_plan(self):
+        with tempfile.TemporaryDirectory() as d:
+            q = make_queue(d, cfg=self.CFG)
+            gh = q.gh = q.gh_write = FastGh([self.pr(1)])
+            with unittest.mock.patch.object(Q.Queue, 'recover', return_value=0) as rec:
+                code, out = run_quiet(q.main)
+        self.assertEqual((code, rec.call_count, gh.kinds()), (0, 1, [('pr', 'merge', '1', False)]), out)
+
+    def test_the_fast_block_is_checked(self):
+        self.assertIsNone(self.CFG.head_check)
+        self.assertEqual(self.CFG.fast.unrelated.paths, {'review-check': ('docs/**',), 'test': ('tests/**',)})
+        self.assertEqual(self.CFG.fast.unrelated.shared, ('ci/**',))
+        self.assertIsNone(CFG.fast)
+        for bad, says in (({'ready': 'sometimes'}, 'fast.ready'), ({'speed': 1}, 'unknown key'),
+                          ({'unrelated': {'never': ['build']}}, 'issue_label is missing'),
+                          ({'unrelated': {'issue_label': 'x', 'known': ['test']}}, 'unknown key'),
+                          ({'unrelated': {'issue_label': 'x', 'shared': [], 'paths': {'test': []}}}, 'fast.unrelated.paths'),
+                          ({'unrelated': {'issue_label': 'x', 'shared': [], 'paths': {'test': ['src**']}}}, 'whole segment'),
+                          ({'unrelated': {'issue_label': 'x', 'shared': [], 'paths': {'test': ['src/']}}}, 'empty, . or .. segment'),
+                          ({'unrelated': {'issue_label': 'x', 'shared': 'ci/**'}}, 'shared must be'),
+                          ({'unrelated': {'issue_label': 'x', 'paths': {'test': ['src/**']}}}, 'shared is missing'),
+                          ({'unrelated': {'issue_label': 'x', 'never': ['biuld']}}, 'not one of required_checks'),
+                          ({'ready': 'open', 'unrelated': {'issue_label': 'x'}}, 'no authors'),
+                          ({'ready': 'open'}, 'no authors')):
+            with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, says):
+                config.parse(json.dumps({**FAST_RAW, 'fast': bad}))
+        with self.assertRaisesRegex(config.ConfigError, 'maps head_check'):
+            config.parse(json.dumps({**CFG_RAW, 'fast': {'unrelated': {'issue_label': 'x', 'shared': [],
+                                                                     'paths': {'review-check': ['docs/**']}}}}))
+
+
 if __name__ == '__main__':
     unittest.main()
