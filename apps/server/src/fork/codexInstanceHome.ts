@@ -15,6 +15,7 @@ import {
   resolveCodexHomeLayout,
 } from "../provider/Drivers/CodexHomeLayout.ts";
 import { ProviderDriverError } from "../provider/Errors.ts";
+import * as KeptShadowHomes from "./codexKeptShadowHomes.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("codex");
 
@@ -58,10 +59,6 @@ function shadowHomeErrorText(error: { readonly message: string }): string {
   return symlink ? `${error.message} ${WINDOWS_SYMLINK_NOTE}` : error.message;
 }
 
-// Shadow homes `config` set up, by path: every later materialize of one (the driver's and the
-// adapter's, each from its own layout) keeps the files Codex wrote there.
-const keptShadowHomes = new Set<string>();
-
 /**
  * The Codex settings an instance runs with, from upstream's inherited home settings. An added
  * instance gets a shadow home linked to the shared one; when linking fails (no symlinks, or a
@@ -86,7 +83,7 @@ export const config = Effect.fn("ForkCodexHome.config")(function* (
       instanceId,
       cause: cause.message,
     }).pipe(Effect.as({ ...inheritedHome, homePath: privateHome, shadowHomePath: "" }));
-  keptShadowHomes.add(privateHome);
+  KeptShadowHomes.keep(privateHome);
   return yield* materializeCodexShadowHome(shadowLayout, true).pipe(
     Effect.as<CodexSettings>(shadowConfig),
     Effect.catchTags({
@@ -105,12 +102,6 @@ export const config = Effect.fn("ForkCodexHome.config")(function* (
     ),
   );
 });
-
-/** For upstream's own materialize calls: a shadow home `config` set up keeps its local entries. */
-export const keepsLocalEntries = (homeLayout: CodexHomeLayout): boolean =>
-  homeLayout.mode === "authOverlay" &&
-  homeLayout.effectiveHomePath !== undefined &&
-  keptShadowHomes.has(homeLayout.effectiveHomePath);
 
 /** As managed accounts do, so settings can warn when two instances share one auth.json. */
 export const runtimePaths = (homeLayout: CodexHomeLayout) => ({
