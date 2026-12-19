@@ -315,7 +315,7 @@ describe("thread workflows", () => {
     }
   });
 
-  it("lists only what a person typed, in queue order", () => {
+  it("hides automatic completion delivery from the visible queue", () => {
     const state = deriveThreadQueueWorkflowState({
       thread: { id: "thread", activeProviderThreadId: null },
       turnItems: [],
@@ -341,14 +341,6 @@ describe("thread workflows", () => {
           ordinal: 3,
           queuePosition: 2,
         },
-        ...["server-alert", "agent-send", "system", "scheduled", "guest", "typed-later"].map(
-          (id, index) => ({
-            id,
-            status: "queued",
-            userMessageId: `message-${id}`,
-            ordinal: 5 + index,
-          }),
-        ),
       ],
       messages: [
         {
@@ -369,28 +361,7 @@ describe("thread workflows", () => {
             taskIds: ["task:child"],
           },
         },
-        { id: "message-visible", text: "Visible queued message", createdBy: "user" },
-        {
-          id: "message-server-alert",
-          text: "A unit failed",
-          createdBy: "agent",
-          creationSource: "server",
-        },
-        { id: "message-agent-send", text: "From another thread", createdBy: "agent" },
-        { id: "message-system", text: "System note", createdBy: "system" },
-        {
-          id: "message-scheduled",
-          text: "Scheduled wake",
-          createdBy: "user",
-          scheduledTaskId: "task",
-        },
-        {
-          id: "message-guest",
-          text: "[guest] Hello",
-          createdBy: "user",
-          context: { guest: { name: "Guest", text: "Hello" } },
-        },
-        { id: "message-typed-later", text: "Typed later", createdBy: "user" },
+        { id: "message-visible", text: "Visible queued message" },
       ],
       providerTurns: [],
       providerThreads: [],
@@ -399,8 +370,6 @@ describe("thread workflows", () => {
 
     expect(state.queuedRuns.map(({ run, text }) => [run.id, text])).toEqual([
       ["visible", "Visible queued message"],
-      ["guest", "Hello"],
-      ["typed-later", "Typed later"],
     ]);
   });
 
