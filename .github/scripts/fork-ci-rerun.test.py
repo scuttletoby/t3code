@@ -1308,8 +1308,8 @@ class Scope(Rerun):
                 self.assertLeft(gh, *sweep(gh)[:2], 'has moved on or is gone')
 
     def test_a_newer_run_on_the_same_commit_is_not_cancelled_by_a_re_run(self):
-        # #1858: a re-run joins the pull request's concurrency group, so it would cancel the label's full run, or put
-        # a cheap result over it. A newer run that ran nothing (another label) does not count, nor does a cheap run
+        # #1858: a re-run joins the pull request's concurrency group, so it would cancel a newer full run, or put an
+        # old cheap run's result over it. A newer run that ran nothing (another label) does not count, nor does a cheap run
         # that has ended after a full one (the full run's re-run cancels nothing and reports the stronger result).
         full_job = job(32, CFG['full_run_job'], 'failure', steps=[])
         for status, conclusion, jobs, full, left in (
