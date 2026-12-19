@@ -509,12 +509,25 @@ def _kill_tree(p, win):
         pass
 
 
+def _fixed_folder(g):
+    """The part of a folder glob before its first wildcard (the whole path when it has none)."""
+    parts = g.replace('\\', '/').split('/')
+    for i, p in enumerate(parts):
+        if glob.has_magic(p):
+            return '/'.join(parts[:i]) or ('/' if i else '.')
+    return g
+
+
 def glob_branches(globs):
     """Branches held by the checkouts these folder globs match (their worktrees, a rebase or bisect in progress, and
-    the remote name a local branch tracks). A git call that fails, or globs that match no checkout, is an error."""
+    the remote name a local branch tracks). A git call that fails, or a glob whose fixed folder is missing (moved, a
+    typo), is an error. An existing folder with no checkout in it is an answer: nothing is checked out there."""
     got, seen = set(), set()
     for g in globs:
-        for d in sorted(glob.glob(os.path.expanduser(g))):
+        g = os.path.expanduser(g)
+        if not os.path.isdir(_fixed_folder(g)):
+            raise OSError(f'{_fixed_folder(g)} (from {g}) is not a folder')
+        for d in sorted(glob.glob(g)):
             if not os.path.isdir(d) or not os.path.exists(os.path.join(d, '.git')):
                 continue
             common = _common_dir(d)
@@ -532,8 +545,6 @@ def glob_branches(globs):
                 ln, _, up = line.partition('\0')
                 if ln in local and '/' in up:
                     got.add(up.split('/', 1)[1])
-    if not seen:
-        raise OSError('no checkout matched its globs')
     return got
 
 

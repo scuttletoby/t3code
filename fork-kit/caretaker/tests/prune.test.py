@@ -598,8 +598,13 @@ class RealGit(unittest.TestCase):
                os.path.join(self.d, '*')]
         names2, errs2, _c = prune.worktree_branches([{'name': 'there', 'command': cmd}], {})
         self.assertEqual((errs2, names2), ([], names))
-        bad = subprocess.run(cmd[:-1] + [os.path.join(self.d, 'nothing-*')], capture_output=True, text=True)
-        self.assertEqual((bad.returncode, bad.stdout), (1, ''), 'no checkout found: an error, not "none"')
+        bad = subprocess.run(cmd[:-1] + [os.path.join(self.d, 'moved', '*')], capture_output=True, text=True)
+        self.assertEqual((bad.returncode, bad.stdout), (1, ''), 'a missing folder: an error, not "none"')
+        os.makedirs(os.path.join(self.d, 'empty'))   # an agent user with no checkouts: a valid, empty answer
+        none = subprocess.run(cmd[:-1] + [os.path.join(self.d, 'empty', '*', '*')], capture_output=True, text=True)
+        self.assertEqual(none.returncode, 0, none.stderr)
+        self.assertEqual(prune.worktree_branches([{'name': 'idle', 'command': cmd[:-1] + [
+            os.path.join(self.d, 'empty', '*', '*')]}], {})[:2], (set(), []))
         # the same pushed through `caretaker report` to `caretaker receive NAME` (ssh stands in for a shell here)
         cfgp = os.path.join(self.d, 'cfg.json')
         with open(cfgp, 'w') as f:

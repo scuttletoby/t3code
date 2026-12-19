@@ -146,8 +146,9 @@ in its parent or a `prRepos` repository (a fork's PR to upstream); a worktree on
 checked out (local name or upstream name, or mid-rebase or bisect while detached); an Actions run on it is queued,
 waiting or in progress; a pinned file names it; a live T3 agent's title, or a queued or started slot-filler item's
 title, prompt or brief, names it. When live use is not known, no branch is deleted that pass: no worktree source
-configured, a required source that fails or lists no worktree (globs that match no checkout count as failing,
-and so does a machine whose pushed list did not arrive since the previous pass started),
+configured, a required source that fails or lists no worktree (a glob whose fixed folder is missing counts as failing,
+and so does a machine whose pushed list did not arrive since the previous pass started; an existing folder with no
+checkout in it is a valid answer: nothing checked out there),
 a `filler.queueDir` that is not there, no `parents` to ask T3 about, T3 not answering, a live T3 agent on a linked
 machine that no worktree source lists in `environments` (T3 does not say which branch such an agent works on), or
 pinned files not read. A branch put back by hand at the commit it was deleted at is kept.
