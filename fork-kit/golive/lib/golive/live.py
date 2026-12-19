@@ -138,6 +138,19 @@ def _proc(pid):
     return exe, int(stat[stat.rindex(')') + 2:].split()[1])
 
 
+def service_build(home, service_main_pid):
+    """The build the boot service's main process (upstream's `__service-launcher`) runs, when its binary is a runtime
+    of this home; else None (no such process, or another binary: nothing is claimed). An in-app update of upstream
+    starts the new server under the launcher it has (#1656): until the service restarts, the main process stays on
+    the old build, and a tool that takes the build from the main process takes the old one."""
+    proc = _proc(service_main_pid) if type(service_main_pid) is int and service_main_pid > 0 else None
+    if proc is None:
+        return None
+    versions = os.path.realpath(os.path.join(home, 'runtime', 'versions'))
+    m = re.fullmatch(re.escape(versions) + r'/([^/]+)/t3', proc[0])
+    return m.group(1) if m else None
+
+
 def live_server(home, service_main_pid):
     """The server serving `home`, found from its own runtime file and its process (never from PATH):
     {'pid', 'version', 'binary', 'host', 'port'} (host: None when the record names none). NotLive with the reason when

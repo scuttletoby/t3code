@@ -1431,6 +1431,17 @@ class Status(BackBase):
         self.assertIn(self.copy, out)
         self.assertEqual(self.m.snapshot(), before)
 
+    def test_a_build_that_knows_update_command_fails_until_it_names_the_kit(self):
+        # #1656: the button of a build with updateCommand installs past the kit until updateCommand is the kit's
+        self.live_report(fork={'settings': {'automaticUpdates': False, 'updateCommandSet': False}})
+        code, out = self.status()
+        self.assertEqual(code, 1, out)
+        self.assertIn('FAIL  updates through the kit: updateCommand is not set: the Update button installs past', out)
+        self.m.write('home/userdata/settings.json', json.dumps({'updateCommand': check.UPDATE_COMMAND}))
+        code, out = self.status()
+        self.assertEqual(code, 0, out)
+        self.assertIn(f'ok    updates through the kit: updateCommand runs {check.UPDATE_COMMAND}', out)
+
     def test_down_is_a_clear_answer_and_no_report_runs(self):
         self.adapter.stop()
         code, out = self.status()

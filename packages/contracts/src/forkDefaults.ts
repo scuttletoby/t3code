@@ -50,6 +50,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "updateCommand",
+    default: "",
+    off: true,
+    reason:
+      "T3 installs its own updates. A machine whose updates another tool runs (the go-live kit) names that tool's command here.",
+    decidedIn: "#1656",
+  },
+  {
+    scope: "server",
     key: "activityProbe",
     default: true,
     off: false,

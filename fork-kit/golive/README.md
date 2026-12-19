@@ -429,6 +429,45 @@ switch-guard --run <id> --lose-work-since <copy time>` (or `t3-golive back --way
 time>`), as `back` asks: a wrong time refuses. Starting the old build again (the run was stopped before its update)
 needs no consent on any boot. Then `settle`.
 
+### A target that is already live (#1656)
+
+When `check` finds the live server already on the target (T3 was moved there outside the kit: an in-app update of
+a build that did not hand it to the kit, or by hand), the switch stops, starts and copies nothing. If the newest
+verified build in the journal is the target, there is nothing to do. Otherwise it checks the live target as its
+own verify would, against what it can know without a stop: the boot service active, enabled and serving this home;
+its main process (upstream's `__service-launcher`) and its server on the target (after an in-app update the
+launcher stays on the old build until the service restarts: then it refuses and says to restart T3 at a quiet
+point, e.g. with `t3-golive copy`); the service state naming it with nothing pending, no marker, no stray server,
+HTTP answering; the build's report clean with no pending or unknown migration; its runtime byte for byte the
+staged target archive; every `t3` launcher of the home on it; counts not below the newest `reportCounts` in the
+journal. All hold: it journals a `verify` step of the target (`adopted: true`), so `status`, `back` and `settle`
+expect that build as after a switch. Any fails: it refuses and records nothing. A target older than the newest
+verified build is refused (that is `back`'s). No rehearsal is asked for: a rehearsal foretells a move, and this one
+is done; its result is what is checked. The state question: run again, it says nothing to do; stopped half-way, the
+step is throwaway (it only reads), so there is nothing to settle and the next switch checks again; on an older
+kit's journal, the step is an ordinary `verify` with a version, which every reader already understands; with
+nothing staged it refuses (it cannot tell the build). Prune never takes an adopting run as the run the live build
+was switched from (it took no copy): the switch before it still counts.
+
+### In-app updates go through the switch (`updateCommand`, `bin/t3-golive-update`, #1656)
+
+On a golive-managed home every update is a switch. The fork server setting `updateCommand` (Settings → Fork,
+Automatic updates, Advanced; person-only) names the program T3 hands its updates to, instead of installing them itself: the Update
+button, a client's request and automatic updates alike. Set it to
+`/usr/local/libexec/t3-golive/current/bin/t3-golive-update` (`t3-golive update-request` with no arguments). T3 runs
+it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `T3CODE_UPDATE_CURRENT_VERSION` and
+`T3CODE_UPDATE_ORIGIN` (`manual`: a person, or `automatic`) set, and waits up to two minutes. It refuses unless the
+asked build is `targetVersion`, `check` passes and the last rehearsal passed for the staged build from the live
+one; then it starts `t3-golive switch` detached (manual: now, SSH clients included, as `--owner-says-go
+--ssh-clients-ok`; automatic: at the quiet point, which needs `quietCommand`) and exits 0. The switch runs the
+pre hooks, the copy, the rehearsed build's update, the verify and the post hooks, and restarts T3 itself. A refusal
+exits 1 and its first line is what T3 shows, e.g. `golive: another golive run is active: switch (pid ..., since
+...)` while a switch runs (one run at a time: the request never races it). `check` refuses while automatic updates
+are on and `updateCommand` is not this kit's `bin/t3-golive-update`; `status` fails then, and also when the live
+build knows `updateCommand` (its report has `fork.settings.updateCommandSet`) and it is not the kit's. A build older
+than the setting cannot store it: `check` and `status` say so in a note, and the first switch to a build that has
+it is a `t3-golive switch`.
+
 ## Backups and disk (`keepCopies`, `lib/golive/prune.py`)
 
 Every `copy` and every `switch` writes a whole cold copy of `userdata/` into `backupDir` (a T3 home of 12-14 GB
@@ -943,7 +982,8 @@ paused; a switch with no way back begun says to take one);
 the service state (the version the last golive run verified, no update pending); no marker; the live server
 (`server-runtime.json`, a live pid of that version, started by the service); that server answers HTTP (see
 "Which address is asked" below); the t3 launcher links upstream recorded (`runtime/launchers`)
-lead to that version; and the live fork build's report: read cleanly, no pending or unknown
+lead to that version; the service's main process is that version when it is a runtime of this home; updates go
+through the kit (`updateCommand`, above); and the live fork build's report: read cleanly, no pending or unknown
 migration, project and thread counts not below the newest `reportCounts` in the journal (the newest run that
 journalled any: a copy after the switch replaces the switch's). It lists the fork features that are on (each with where: server, policy, project or thread), the provider
 instances, the copies on disk with their sizes (complete, incomplete, a removal stopped half-way, kept files) and the

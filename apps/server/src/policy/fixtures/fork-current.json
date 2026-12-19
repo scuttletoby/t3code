@@ -177,6 +177,10 @@
       },
       "locked": true
     },
+    "updateCommand": {
+      "value": "",
+      "locked": true
+    },
     "usagePacing": {
       "value": {},
       "locked": true
