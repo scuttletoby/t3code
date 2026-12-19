@@ -800,7 +800,7 @@ def empty_lenses_problem(checkout, config_path):
     """None when an empty required-lenses input may stand: the config at the base tip has a `review` block in enforce,
     so the path rules name the lenses. Else why the head fails (no block, shadow, or a config that cannot be read)."""
     problems = []
-    cfg = head_check.base_config(checkout, config_path, problems)
+    cfg = head_check.tip_config(checkout, config_path, checkout.bare[0], problems)   # the base is the tip
     if cfg is None:
         return '; '.join(problems)
     if cfg.review is not None and cfg.review.mode == 'enforce':

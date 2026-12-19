@@ -13,7 +13,7 @@ words for that state, so a guide that promises something else goes red.
 No network, no GitHub: the gate's reads are replaced by fakes (git only for a throwaway repository, and for the tags);
 the rules and the row text are the real code.
 """
-import json, os, re, subprocess, sys, tempfile, unittest
+import json, os, re, subprocess, sys, tempfile, types, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True   # no __pycache__ next to the scripts
@@ -314,11 +314,16 @@ class Rows(unittest.TestCase):
                          'round 1 of 4; no blocker or major open')
 
 
+# The bare checkout the merge command judges in (head_gate.repository): the base is the default branch's tip, so decide
+# reads no tip from GitHub. Only its two shas are read: tip_config, which reads the config from it, is faked.
+CHECKOUT = types.SimpleNamespace(bare=('b' * 40, 'a' * 40), merge_parents=lambda: ('b' * 40, 'a' * 40))
+
+
 def run_decide(mode, rounds, verdict=(True, 'every lens read the head', [('code', True, 'read abc')]),
-               block=True, required=None, judgement=None, paths=None, base=None, seen=None):
+               block=True, required=None, judgement=None, paths=None, read_config=None, seen=None):
     """head_check.decide with the gate's reads faked: (code, ok, reason, rows). judgement: the path rules' Judgement;
-    paths: what path_judgement says instead ((None, why): it cannot judge); base: base_config's side effect instead of
-    the parsed config; seen: a list that gets the lenses decide requires (what it hands verdict)."""
+    paths: what path_judgement says instead ((None, why): it cannot judge); read_config: tip_config's side effect
+    instead of the parsed config; seen: a list that gets the lenses decide requires (what it hands verdict)."""
     cfg = parsed(mode) if block else config.parse(json.dumps(BASE))
     hit = review_judge.Hit('code', 'normal', ('x.py',))
     judgement = judgement or review_judge.Judgement('normal', ('code',), (hit,), (), 1)
@@ -331,13 +336,14 @@ def run_decide(mode, rounds, verdict=(True, 'every lens read the head', [('code'
         if seen is not None:
             seen.append(dict(required))
         return verdict
-    with mock.patch.object(H, 'base_config', **({'side_effect': base} if base else {'return_value': cfg})), \
+    read = {'side_effect': read_config} if read_config else {'return_value': cfg}
+    with mock.patch.object(H, 'tip_config', **read), \
             mock.patch.object(H, 'merged_config_problem', return_value=None), \
             mock.patch.object(H, 'path_judgement', return_value=paths or (judgement, None)), \
             mock.patch.object(H, 'read_pr', return_value=(pr, None)), \
             mock.patch.object(H, 'review_rounds', return_value=rounds), \
             mock.patch.object(H, 'verdict', side_effect=judged):
-        return H.decide('o/p', 7, '.github/pr-queue.json', object(), required or {'code': 'code'}, False, no_gh,
+        return H.decide('o/p', 7, '.github/pr-queue.json', CHECKOUT, required or {'code': 'code'}, False, no_gh,
                         lambda s: None, lambda line: None, [])
 
 
@@ -440,19 +446,19 @@ class StoppedHalfWay(unittest.TestCase):
         self.assertIn('The owner step below', bullet)
         for cfg, want in ((config.parse(json.dumps(BASE)), 'fails'), (parsed('shadow'), 'fails'),
                           (parsed('enforce'), None)):
-            with mock.patch.object(H, 'base_config', return_value=cfg):
-                problem = G.empty_lenses_problem(object(), '.github/pr-queue.json')
+            with mock.patch.object(H, 'tip_config', return_value=cfg):
+                problem = G.empty_lenses_problem(CHECKOUT, '.github/pr-queue.json')
             if want is None:
                 self.assertIsNone(problem)
             else:
                 self.assertIn('required-lenses names no lens (it is empty)', problem)
 
-    def test_an_unreadable_base_config_fails_an_empty_input_too(self):
-        def unreadable(checkout, path, problems):
+    def test_an_unreadable_tip_config_fails_an_empty_input_too(self):
+        def unreadable(checkout, path, tip, problems, out=None):
             problems.append('the config cannot be read')
             return None
-        with mock.patch.object(H, 'base_config', side_effect=unreadable):
-            self.assertEqual(G.empty_lenses_problem(object(), '.github/pr-queue.json'), 'the config cannot be read')
+        with mock.patch.object(H, 'tip_config', side_effect=unreadable):
+            self.assertEqual(G.empty_lenses_problem(CHECKOUT, '.github/pr-queue.json'), 'the config cannot be read')
 
     def test_the_owner_step_reverts_by_hand_then_dispatches_the_backfill(self):
         said = owner_step()
@@ -484,14 +490,14 @@ class StoppedHalfWay(unittest.TestCase):
         self.assertIsNotNone(listed)
         items = [x.strip() for x in re.split(r', ', listed[1])]
 
-        def unparsable(checkout, path, problems):
+        def unparsable(checkout, path, tip, problems, out=None):
             problems.append('the config does not parse')
             return None
         rounds = (review_judge.Rounds(1, False, False, (), ()), None)
         cases = {
             'no merge base': dict(rounds=rounds, paths=(None, 'no merge base of the base and the head')),
             'a failed diff': dict(rounds=rounds, paths=(None, 'git diff failed')),
-            'a config that does not parse': dict(rounds=rounds, base=unparsable),
+            'a config that does not parse': dict(rounds=rounds, read_config=unparsable),
             'lens comments that cannot be read': dict(rounds=(None, 'GitHub said no')),
         }
         self.assertEqual(items, list(cases))
@@ -521,8 +527,8 @@ class EmptyInputFloor(unittest.TestCase):
         enforce = step(5)
         self.assertIn('a change that only rules with `"lenses": []` match needs no lens at all', enforce)
         self.assertIn('matches agent instruction files such as `AGENTS.md` and `CLAUDE.md`', enforce)
-        with mock.patch.object(H, 'base_config', return_value=parsed('enforce')):
-            self.assertIsNone(G.empty_lenses_problem(object(), CONFIG_PATH))   # the empty input may stand
+        with mock.patch.object(H, 'tip_config', return_value=parsed('enforce')):
+            self.assertIsNone(G.empty_lenses_problem(CHECKOUT, CONFIG_PATH))   # the empty input may stand
         review = parsed('enforce').review
         for path in ('AGENTS.md', 'tools/CLAUDE.md', 'docs/notes.txt'):
             judgement = self.judged(review, path)

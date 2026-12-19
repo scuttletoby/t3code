@@ -44,6 +44,36 @@ checkout through `git_retry`. It checks out only into an empty path and keeps no
 ([README](actions/checkout/README.md)). The release now holds `.github/scripts/fork-git-retry.sh`, which the action
 sources.
 
+### head-check and pr-queue: the head check reads the default branch's config now; the queue re-runs one judged under an older config once
+
+The head check (checkout mode) read the queue config from the merge commit's base, and a re-run reuses that merge
+commit, so an armed pull request whose check failed before the default branch's config changed (a `review.mode`
+switch away from `enforce`) stayed red under the old rules, and the queue passed it over. Now the check asks GitHub
+for the default branch's tip (one GraphQL call, retried as its other reads; unreadable: refused, exit 2),
+fetches it by sha if the checkout lacks it, and reads the config from it (missing or not parsing: refused, exit 2).
+The path rules still diff the head against its merge base. The bare gate (`head_gate`) is unchanged: it already
+passed the tip as `--base`. The job writes the config's blob sha as an annotation titled `pr_queue head-check config`
+(git's null id when the tip has no config).
+
+The queue re-runs that job, once per head and default-branch config, when the head check is an armed pull request's
+only red required check, is a plain Actions job (no `head_check_app`), and its note names another blob than the
+config the queue read. The key goes into `STATE.reruns` before the request, so no later run asks again; a check that
+cannot be re-run (asked before, record unreadable, refused) is told on the pull request ("was judged under an older
+config") with the way out. Green pull requests and other reds are not touched. The record is checked before the
+Actions API is read, a finished job's note is kept in `STATE.notes` (read once; a job without one is kept so only
+when a later run finds none either), and both files drop what no open pull
+request names any more. "Once" is per state file. The reusable workflow `fork-pr-queue.yml` now refuses a run on any
+ref but the default branch (a dispatch or push on another branch read that branch's config).
+
+**Upgrade**: move the pin. A caller that starts the queue on another branch than the default one (a dispatch from
+a feature branch) is refused now: start it from the default branch. The check's token needs nothing new (it reads the repository already). The
+re-run needs the queue's token to hold `actions: write`, as the re-run of an older failed run already did; a queue
+that does not run (its updates switched off) re-runs nothing. Reds from a release before this one carry no note, so
+the queue never re-runs them, and a re-run by hand runs the old release again (GitHub keeps the run's merge commit
+and workflow file): after the move, give each a new merge commit (push, update the branch, or close and reopen the
+pull request). The check fetches the tip when its checkout lacks it, with the checkout's credentials, as it already
+fetches the read commit (README, Usage).
+
 ### test-select and test-select/trace: `include`, a config split into fragment files; duplicate entries refused (#2068)
 
 The config may name JSON fragment files in the optional `include` (a list of repository globs, for example

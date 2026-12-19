@@ -6,7 +6,7 @@ wrong list of required checks would update, wait for or pass over the wrong PRs,
 anything a project must decide; only timings have defaults.
 """
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 MERGE_METHODS = ('merge', 'squash', 'rebase')
 # GitHub's CommentAuthorAssociation values a stranger cannot get: the repository's owner, a member of its organisation,
@@ -43,6 +43,9 @@ class Config:
     notify_timeout_seconds: int = 30
     priority_labels: tuple = ()   # label names, earliest first: their PRs are updated first (README.md, "Priority")
     label_run_checks: tuple = ()  # required checks only the ready label's run posts (README.md, "Config")
+    # The git blob id of the file this was read from (pr_queue.committed_config, head_check.tip_config), never a JSON
+    # key: the head check names it in its run (CONFIG_NOTE), and the queue re-runs a check judged under another one.
+    blob: str = field(default='', compare=False)
 
     def ready(self, n):
         """The command that re-arms PR n after a lens read, as the project writes it."""
