@@ -259,7 +259,9 @@ class Case(unittest.TestCase):
 
     def setUp(self):
         k.SETTLE, k.SETTLE_STEP = self.settle, 0.01
-        k.LOCK_WAIT, k.LOCK_STEP = 0.3, 0.01   # 300 s and 5 s on a machine
+        # 300 s and 5 s on a machine. Here a held lock ends when the fake releases it (a count), not on this budget:
+        # 0.3 s ran out on a loaded runner (#2296). A test of a lock held past the wait sets LOCK_WAIT = 0.
+        k.LOCK_WAIT, k.LOCK_STEP = 60, 0.01
         # No power cut in a fake root, so when a write reaches the disk is not tested here: fsync only costs time.
         fsync = mock.patch.object(os, 'fsync', lambda fd: None)
         fsync.start()
