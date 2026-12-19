@@ -4,5 +4,6 @@
  * settings.ts (through assets, server, resourceTelemetry and ipc), and a settings module that imported
  * it back would crash at load. index.ts re-exports this file.
  */
+export * from "./forkOwnerViews.ts"; // its role-question views read forkRoleQuestions.ts
 export * from "./forkRoleQuestions.ts";
 export * from "./threadRolesRule.ts";
