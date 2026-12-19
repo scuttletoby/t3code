@@ -220,14 +220,31 @@ OWN_NETNS = (  # (#2132's line, the line before it)
     ('IPAddressAllow=100.101.102.103/32 169.254.211.1/32\nNetworkNamespacePath=/run/netns/pc-agents\n',
      'IPAddressAllow=100.101.102.103/32\nSocketBindDeny=any\nSocketBindAllow=tcp:3800\nSocketBindAllow=tcp:4100-4199\n'))
 
+# T3's unit lines the T3CODE_LAN fix changed (T3 bound by name in its namespace: T3CODE_LAN's private-network check
+# closed every connection on the link-local veth), as (now, before), for CONFIG and LINUX_CONFIG
+HOST_BIND = (
+    ("# every address of the agent's namespace (its loopback and the veth), by name: T3CODE_LAN's private-network check "
+     "would\n# close every connection, as it refuses a link-local end (AGENT_IP) and sees only HOST_IP; the firewall "
+     "checks sources\n", ''),
+    (' T3CODE_HOST=0.0.0.0\n', ' T3CODE_LAN=true\n'))
 
-def before_netns(unit):
-    """T3's unit as the kit wrote it before #2132: for the tests that pin the unit's sha."""
-    for now, before in OWN_NETNS:
+
+def undo(unit, lines):
+    for now, before in lines:
         if now not in unit:
             raise AssertionError(f'not in the unit: {now!r}')
         unit = unit.replace(now, before, 1)
     return unit
+
+
+def before_host_bind(unit):
+    """T3's unit as the kit wrote it before the T3CODE_LAN fix: for the tests that pin the unit's sha."""
+    return undo(unit, HOST_BIND)
+
+
+def before_netns(unit):
+    """T3's unit as the kit wrote it before #2132 (and the T3CODE_LAN fix): for the tests that pin the unit's sha."""
+    return undo(before_host_bind(unit), OWN_NETNS)
 
 
 DRVFS = '43 29 0:43 / /mnt/c rw,noatime - 9p drvfs rw\n44 29 0:44 / /c rw,noatime - 9p drvfs rw\n'

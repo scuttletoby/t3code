@@ -482,17 +482,19 @@ class Unit(Case):
 
     def test_loopback(self):
         """The agent's localhost is its own network namespace's (any port: builds, test servers), so other distros'
-        and the host's localhost servers are out of reach. T3's port alone is forwarded in (from peers, allow and
-        public addresses); what the namespace sends out keeps the walls; nothing it starts reaches the host."""
+        and the host's localhost servers are out of reach. T3's port alone is forwarded in, from peers and allow alone
+        (T3 sees a masqueraded peer as the host's end, so it binds by name: its LAN check would close every connection
+        on the link-local veth); what the namespace sends out keeps the walls; nothing it starts reaches the host."""
         files = k.render(k.config())
         unit = files['/etc/systemd/system/t3code-agents.service'][0]
         nft = files['/etc/pc-agents/firewall.nft'][0]
         self.assertNotIn('SocketBind', unit)
+        self.assertIn(' T3CODE_HOST=0.0.0.0\n', unit)
+        self.assertNotIn('T3CODE_LAN=', unit)
         for rule in ('iifname "pca-host" ip daddr { 0.0.0.0/8, ', 'iifname "pca-host" meta nfproto ipv4 accept\n'
                      '\t\tiifname "pca-host" drop\n',
                      'oifname "pca-host" ct status dnat ip saddr { 100.101.102.103/32 } tcp dport 3800 accept\n'
-                     '\t\toifname "pca-host" ip saddr { 0.0.0.0/8, ',
-                     '\t\toifname "pca-host" ct status dnat tcp dport 3800 accept\n\t\toifname "pca-host" drop\n',
+                     '\t\toifname "pca-host" drop\n',
                      'chain agent_in {\n\t\ttype filter hook input priority filter; policy accept;\n'
                      '\t\tiifname "pca-host" ct state established,related accept\n\t\tiifname "pca-host" drop\n',
                      # DNAT in a table ip of its own: WSL2's kernel has nft_fib_ipv4 but not nft_fib_inet
