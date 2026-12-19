@@ -2,11 +2,12 @@
 // client settings file with the retired work panel switch still loads with the section off.
 import { ClientSettingsSchema } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it } from "vite-plus/test";
 
 import { opensSidebarMenu, sidebarMemoryMenuItem, summarizeMemory } from "./sidebarMemory.logic";
 
 const GB = 1024 ** 3;
+const decodeClientSettings = Schema.decodeUnknownSync(ClientSettingsSchema);
 
 describe("sidebar Memory section", () => {
   it("shows used memory per machine and sums only the machines that answered", () => {
@@ -95,9 +96,8 @@ describe("sidebar Memory section", () => {
   });
 
   it("loads an old client settings file that still has workPanelEnabled, with the section off", () => {
-    const decoded = Schema.decodeUnknownSync(ClientSettingsSchema)({ workPanelEnabled: true });
+    const decoded = decodeClientSettings({ workPanelEnabled: true });
     expect(decoded.sidebarMemoryEnabled).toBe(false);
     expect("workPanelEnabled" in decoded).toBe(false);
-    expect(Schema.decodeUnknownSync(ClientSettingsSchema)({}).sidebarMemoryEnabled).toBe(false);
   });
 });

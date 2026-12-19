@@ -1,11 +1,7 @@
 /**
- * Fork (sidebar Memory section): memory used on each machine this device has switched on, and the
- * sum over them, at the foot of the sidebar. Right-click the sidebar to show or hide it
- * (`sidebarMemoryEnabled`, this device only, off by default). It reads upstream's live host sample
- * (`serverEnvironment.liveHostResources`, the query the thread's Machine load card reads): while
- * the section is on, the sidebar is open and the window is visible, that query asks each
- * connected machine every 15 seconds, once per machine however many places read it.
- * Docs: docs/fork/settings/client.sidebarMemoryEnabled.md.
+ * Fork (sidebar Memory section): memory used per switched-on machine and in total. It reads the
+ * Machine load card's live host query (every 15 s per machine, shared) only while the section is
+ * on, the sidebar open and the window visible. Docs: docs/fork/settings/client.sidebarMemoryEnabled.md.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this section is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
@@ -64,9 +60,7 @@ const machinesMemoryAtom = Atom.make((get): ReadonlyArray<MachineMemoryInput> =>
       : null;
     const sample = AsyncResult.isSuccess(result)
       ? result.value
-      : previous !== null &&
-          // oxlint-disable-next-line effecttsgo/global-date -- `AsyncResult` timestamps come from `Date.now`.
-          Date.now() - previous.timestamp < STALE_LIMIT_MS
+      : previous !== null && Date.now() - previous.timestamp < STALE_LIMIT_MS
         ? previous.value
         : null;
     machines.push({
@@ -152,7 +146,7 @@ function SidebarMemoryRows() {
     <section aria-labelledby="fork-sidebar-memory-heading" className="flex flex-col gap-0.5">
       <h2
         id="fork-sidebar-memory-heading"
-        className="px-2.5 text-[11px] font-medium tracking-wide text-muted-foreground/80 uppercase"
+        className="px-2.5 text-2xs font-medium tracking-wide text-muted-foreground/80 uppercase"
       >
         Memory
       </h2>

@@ -110,11 +110,9 @@ const NATIVE_MENU_SELECTOR =
   "a[href], input, textarea, select, [contenteditable]:not([contenteditable='false'])";
 
 /**
- * Whether a right-click on the sidebar opens its section menu. Not when a row already opened its
- * own menu (it prevents the default), not on selected text or where the browser's own menu
- * belongs (links, text fields, editable text), and not when the click came from outside the
- * sidebar's own DOM: React passes a right-click on a portaled menu or dialog up the component tree
- * to the sidebar's handler (upstream's SidebarThreadGroup heading checks the same).
+ * Whether a right-click opens the sidebar's menu: not over a row's own menu (default prevented),
+ * selected text, links or text fields, and only in the sidebar's own DOM, since React passes
+ * right-clicks on portaled menus and dialogs up to it (as SidebarThreadGroup checks).
  */
 export function opensSidebarMenu(
   event: {
