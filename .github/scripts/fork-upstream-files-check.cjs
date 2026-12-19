@@ -8,7 +8,9 @@ const fs = require("node:fs");
 const { parseRawDiff } = require("./fork-schema-check.cjs");
 
 // An edit passes for the one pull request (number from the Actions event) an entry names. Read at
-// <rev> only (CI: the default branch), so a pull request cannot approve itself.
+// <rev> only (CI: the default branch), so a pull request cannot approve itself. A run without a pull
+// request (Fork tests daily over main's commits) applies the entries of the pull requests merged in
+// its range instead: see approvedInRange.
 const APPROVALS = ".github/fork-upstream-files-approvals.json";
 
 function git(args) {
@@ -125,6 +127,36 @@ function approvedFor(approvals, pr) {
   return approved;
 }
 
+/**
+ * The pull request a main commit came from, by its subject: the "(#N)" a squash merge puts last, or
+ * "Merge pull request #N". undefined for a commit with none (a direct push, an upstream commit's
+ * own number is not last after the fork's). No API call, so it costs no GitHub quota.
+ */
+function subjectPullRequest(subject) {
+  const match = subject.match(/\(#(\d+)\)\s*$/) ?? subject.match(/^Merge pull request #(\d+)\b/);
+  const number = match ? Number(match[1]) : undefined;
+  return Number.isSafeInteger(number) && number > 0 ? number : undefined;
+}
+
+/**
+ * For a run without a pull request (the daily run over main's commits): path -> what approved it, for
+ * each of `files` whose every changing commit in the range (`subjectsFor(file)`: the subjects of
+ * the first-parent commits that change it) came from a pull request an entry approves for that
+ * file. One commit without an approved pull request, or no commit found, leaves the file refused.
+ */
+function approvedInRange(approvals, files, subjectsFor) {
+  const approved = new Map();
+  for (const file of files) {
+    const prs = [...new Set(subjectsFor(file).map(subjectPullRequest))];
+    if (prs.length === 0) continue;
+    const links = prs.map((pr) => approvedFor(approvals, pr).get(file));
+    if (links.every(Boolean)) {
+      approved.set(file, prs.map((pr, i) => `for #${pr} by ${links[i]}`).join(", "));
+    }
+  }
+  return approved;
+}
+
 /** The pull request number of the Actions event, or undefined (no event, or not a pull request). */
 function eventPullRequest(eventPath = process.env.GITHUB_EVENT_PATH) {
   if (!eventPath) return undefined;
@@ -154,18 +186,34 @@ function main(argv) {
     );
     return 2;
   }
+  const mergeBase = git(["merge-base", base, head]).trim();
   let approved = new Map();
   if (configRef) {
+    let approvals;
+    let pr;
     try {
-      approved = approvedFor(parseApprovals(textAt(configRef, APPROVALS)), eventPullRequest());
+      approvals = parseApprovals(textAt(configRef, APPROVALS));
+      pr = eventPullRequest();
     } catch (error) {
       console.error(
         `${APPROVALS} at ${configRef} cannot be read: ${error instanceof Error ? error.message : error}`,
       );
       return 1;
     }
+    approved =
+      pr === undefined
+        ? approvedInRange(approvals, listed, (file) =>
+            git(["log", "--first-parent", "--format=%s", `${mergeBase}..${head}`, "--", file])
+              .split("\n")
+              .filter(Boolean),
+          )
+        : new Map(
+            [...approvedFor(approvals, pr)].map(([file, link]) => [
+              file,
+              `for this pull request by ${link}`,
+            ]),
+          );
   }
-  const mergeBase = git(["merge-base", base, head]).trim();
   const changed = parseRawDiff(
     git(["diff", "--raw", "-z", "--no-abbrev", "--no-renames", "--no-ext-diff", mergeBase, head]),
   ).map((entry) => entry.path);
@@ -173,8 +221,7 @@ function main(argv) {
     atBase: (file) => entryAt(base, file),
     atHead: (file) => entryAt(head, file),
     approved: new Set(approved.keys()),
-    onApproved: (file) =>
-      console.log(`${file}: changed, approved for this pull request by ${approved.get(file)}`),
+    onApproved: (file) => console.log(`${file}: changed, approved ${approved.get(file)}`),
   });
   if (reasons.length === 0) {
     console.log(
@@ -195,7 +242,15 @@ function main(argv) {
   return 1;
 }
 
-module.exports = { approvedFor, findUpstreamFileChanges, parseApprovals, parseArgs, parseList };
+module.exports = {
+  approvedFor,
+  approvedInRange,
+  findUpstreamFileChanges,
+  parseApprovals,
+  parseArgs,
+  parseList,
+  subjectPullRequest,
+};
 
 if (require.main === module) {
   const argv = process.argv.slice(2);

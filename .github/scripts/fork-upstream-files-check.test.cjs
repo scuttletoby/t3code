@@ -14,6 +14,7 @@ const { CHECK_FILES } = require("./fork-schema-check.cjs");
 const SCRIPT = path.join(__dirname, "fork-upstream-files-check.cjs");
 const REPO_ROOT = path.join(__dirname, "..", "..");
 const WORKFLOW = path.join(REPO_ROOT, ".github", "workflows", "fork-checks.yml");
+const DAILY = path.join(REPO_ROOT, ".github", "workflows", "fork-tests-daily.yml");
 const APPROVALS = ".github/fork-upstream-files-approvals.json";
 
 // The list is one config line in the workflow; the tests read it there, so they follow it.
@@ -87,8 +88,11 @@ test("the config line lists files that this commit has", () => {
   }
 });
 
-// Why the workflow does not run the check as intended; empty when it does.
-function workflowProblems(workflow) {
+// Why the workflows do not run the check as intended; empty when it does. Since owner 12-18 the check job skips on
+// the owner's own pull requests (another author's runs over its own commits) and Fork tests daily calls the workflow
+// on main, over the main commits since its last green run (fork-contracts.test.py, checks-daily and light-owner,
+// evaluates the if: expressions; this pins the step and the call).
+function workflowProblems(workflow, daily) {
   const problems = [];
   const expect = (ok, why) => ok || problems.push(why);
   const step = workflow.match(
@@ -104,18 +108,18 @@ function workflowProblems(workflow) {
   );
   expect(
     /^ {10}DEFAULT_SHA: \$\{\{ github\.sha \}\}$/m.test(body),
-    "the approvals are not read from the default branch",
+    "the approvals are not read from the main commit the run checks",
   );
   expect(CONFIG_LINE.test(body), "the list is not the step's UPSTREAM_FILES line");
   expect(
-    // A copy (a title or body edit) skips it; nothing else may.
-    /^ {8}if: \$\{\{ !cancelled\(\) && env\.ONLY_COPY != 'true' \}\}$/m.test(body),
-    "the step is skipped when the schema step refuses",
+    // Runs when the schema step refused too; only a missing range (the range step failed) skips it.
+    /^ {8}if: \$\{\{ !cancelled\(\) && steps\.range\.outputs\.base != '' \}\}$/m.test(body),
+    "the step is skipped when the schema step refuses, or runs without a range",
   );
   expect(
-    /^ {10}BASE_SHA: \$\{\{ github\.event\.pull_request\.base\.sha \}\}$/m.test(body) &&
-      /^ {10}HEAD_SHA: \$\{\{ github\.event\.pull_request\.head\.sha \}\}$/m.test(body),
-    "the step does not judge the pull request's base and head",
+    /^ {10}BASE_SHA: \$\{\{ steps\.range\.outputs\.base \}\}$/m.test(body) &&
+      /^ {10}HEAD_SHA: \$\{\{ steps\.range\.outputs\.head \}\}$/m.test(body),
+    "the step does not judge the range (the main commits since the last green daily run, or a pull request's)",
   );
   expect(
     /run: node --test .*fork-upstream-files-check\.test\.cjs/.test(workflow),
@@ -125,43 +129,115 @@ function workflowProblems(workflow) {
   const jobs = workflow.split(/^ {2}(?=\w+:\n)/m);
   const job = jobs.find((part) => part.includes('fork-upstream-files-check.cjs --config-ref "'));
   expect(job?.startsWith("no_schema_changes:"), "the step is not in the no_schema_changes job");
+  expect(
+    /^ {4}if: \$\{\{ .*&& \(github\.event_name != 'pull_request_target' \|\| !\(github\.event\.pull_request\.author_association == 'OWNER' \|\| .*\)\)\) \}\}$/m.test(
+      job ?? "",
+    ),
+    "the check job does not skip on the owner's pull requests",
+  );
+  expect(/^ {2}workflow_call:$/m.test(workflow), "Fork tests daily cannot call the workflow");
+  // Fork tests daily calls it on main, and its alert reports a finding.
+  const dailyJobs = daily.split(/^ {2}(?=\w+:\n)/m);
+  const caller = dailyJobs.find((part) =>
+    /^ {4}uses: \.\/\.github\/workflows\/fork-checks\.yml$/m.test(part),
+  );
+  expect(caller, "Fork tests daily does not call the workflow");
+  const callerIf = caller?.match(/^ {4}if: (.*)$/m)?.[1];
+  expect(
+    callerIf === undefined ||
+      /^\$\{\{ github\.repository_id == '\d+' && github\.ref == 'refs\/heads\/main' \}\}$/.test(
+        callerIf,
+      ),
+    "Fork tests daily's call does not run on main",
+  );
+  const callerName = caller?.match(/^(\w+):/)?.[1];
+  const alert = dailyJobs.find((part) => part.startsWith("alert:"));
+  const needs = alert?.match(/^ {4}needs: \[([^\]]*)\]$/m)?.[1].split(/,\s*/) ?? [];
+  expect(
+    callerName !== undefined && needs.includes(callerName),
+    "Fork tests daily's alert does not report the check's finding",
+  );
   return problems;
 }
 
-test("the workflow runs the check in the schema job, on the PR's base and head, with the list", () => {
-  assert.deepEqual(workflowProblems(fs.readFileSync(WORKFLOW, "utf8")), []);
+const read = () => [fs.readFileSync(WORKFLOW, "utf8"), fs.readFileSync(DAILY, "utf8")];
+
+test("the check runs in the schema job over the main commits since the last green daily run in Fork tests daily, and on other authors' pull requests", () => {
+  assert.deepEqual(workflowProblems(...read()), []);
 });
 
 test("a workflow that drops, skips or mis-feeds the check fails the contract", () => {
-  const workflow = fs.readFileSync(WORKFLOW, "utf8");
+  const [workflow, daily] = read();
   const mutants = {
-    "no list": workflow.replace(CONFIG_LINE, ""),
-    "no if": workflow.replace(
-      /^ {8}if: \$\{\{ !cancelled\(\) && env\.ONLY_COPY != 'true' \}\}\n/m,
-      "",
-    ),
-    "skipped unless a copy": workflow.replace(
-      /^( {6}- name: Refuse changes to upstream files[^\n]*\n {8}if: \$\{\{ )!cancelled\(\) && /m,
-      "$1",
-    ),
-    "approvals from the head": workflow.replace(
-      /(never from the PR\.\n {10}DEFAULT_SHA: )\$\{\{ github\.sha \}\}/,
-      "$1${{ github.event.pull_request.head.sha }}",
-    ),
-    "no approvals ref": workflow.replace('--config-ref "$DEFAULT_SHA" ', ""),
-    "base for head": workflow.replace(
-      /"\$BASE_SHA" "\$HEAD_SHA" "\$UPSTREAM_FILES"/,
-      '"$HEAD_SHA" "$HEAD_SHA" "$UPSTREAM_FILES"',
-    ),
-    "no tests": workflow.replace(" .github/scripts/fork-upstream-files-check.test.cjs", ""),
-    "no step": workflow.replace(
-      /^ {6}- name: Refuse changes to upstream files[^\n]*\n(?: {8}.*\n)+/m,
-      "",
-    ),
+    "no list": [workflow.replace(CONFIG_LINE, ""), daily],
+    "no if": [
+      workflow.replace(
+        /^ {8}if: \$\{\{ !cancelled\(\) && steps\.range\.outputs\.base != '' \}\}\n/m,
+        "",
+      ),
+      daily,
+    ],
+    "skipped when the schema step refuses": [
+      workflow.replace(
+        /^( {6}- name: Refuse changes to upstream files[^\n]*\n {8}if: \$\{\{ )!cancelled\(\) && /m,
+        "$1",
+      ),
+      daily,
+    ],
+    "approvals from the range's start": [
+      workflow.replace(
+        /(- name: Refuse changes to upstream files[^]*? {10}DEFAULT_SHA: )\$\{\{ github\.sha \}\}/,
+        "$1${{ steps.range.outputs.base }}",
+      ),
+      daily,
+    ],
+    "no approvals ref": [workflow.replace('--config-ref "$DEFAULT_SHA" ', ""), daily],
+    "base for head": [
+      workflow.replace(
+        /"\$BASE_SHA" "\$HEAD_SHA" "\$UPSTREAM_FILES"/,
+        '"$HEAD_SHA" "$HEAD_SHA" "$UPSTREAM_FILES"',
+      ),
+      daily,
+    ],
+    "the pull request's base again": [
+      workflow.replace(
+        /(- name: Refuse changes to upstream files[^]*? {10}BASE_SHA: )\$\{\{ steps\.range\.outputs\.base \}\}/,
+        "$1${{ github.event.pull_request.base.sha }}",
+      ),
+      daily,
+    ],
+    "no tests": [
+      workflow.replace(" .github/scripts/fork-upstream-files-check.test.cjs", ""),
+      daily,
+    ],
+    "no step": [
+      workflow.replace(/^ {6}- name: Refuse changes to upstream files[^\n]*\n(?: {8}.*\n)+/m, ""),
+      daily,
+    ],
+    "runs on the owner's pull requests": [
+      workflow.replace(
+        / && \(github\.event_name != 'pull_request_target' \|\| .*\)\)\) \}\}$/m,
+        " }}",
+      ),
+      daily,
+    ],
+    "not callable": [workflow.replace(/^ {2}workflow_call:\n/m, ""), daily],
+    "dropped from the daily run": [
+      workflow,
+      daily.replace(/^ {4}uses: \.\/\.github\/workflows\/fork-checks\.yml\n/m, ""),
+    ],
+    "skipped in the daily run": [
+      workflow,
+      daily.replace(/^( {2}fork_checks:\n(?: {4}.*\n|\s*#.*\n)*? {4}if: \$\{\{ )/m, "$1false && "),
+    ],
+    "the daily alert ignores it": [
+      workflow,
+      daily.replace(/^( {4}needs: \[[^\]\n]*?), fork_checks\]/m, "$1]"),
+    ],
   };
-  for (const [label, text] of Object.entries(mutants)) {
-    assert.notEqual(text, workflow, label);
-    assert.notDeepEqual(workflowProblems(text), [], label);
+  for (const [label, [text, dailyText]] of Object.entries(mutants)) {
+    assert.ok(text !== workflow || dailyText !== daily, label);
+    assert.notDeepEqual(workflowProblems(text, dailyText), [], label);
   }
 });
 
@@ -303,7 +379,8 @@ test("e2e: an approval on main lets only its pull request edit the file; others 
       approved.output.includes(`${file}: changed, approved for this pull request by https://`),
       approved.output,
     );
-    // Another pull request, a run without an event (a machine), and no config ref stay refused.
+    // Another pull request, a run without an event (its commit "pr" names no pull request), and no
+    // config ref stay refused.
     assert.equal(repo.check(base, head, undefined, { configRef: main, pr: 8 }).code, 1);
     assert.equal(repo.check(base, head, undefined, { configRef: main }).code, 1);
     assert.equal(repo.check(base, head, undefined, { pr: 7 }).code, 1);
@@ -346,6 +423,39 @@ test("e2e: an approval on main lets only its pull request edit the file; others 
         /fork-upstream-files-approvals\.json at \w+ cannot be read/,
         text,
       );
+    }
+  } finally {
+    repo.done();
+  }
+});
+
+test("e2e: the daily run (no pull request) passes an approved edit merged in its range; an unapproved one fails it", () => {
+  const { subjectPullRequest } = require(SCRIPT);
+  assert.equal(subjectPullRequest("feat: a (#881) (#1993)"), 1993);
+  assert.equal(subjectPullRequest("Merge pull request #12 from o/b"), 12);
+  assert.equal(subjectPullRequest("fix: no number"), undefined);
+  const repo = scratchRepo();
+  try {
+    const file = LISTED[0];
+    const approval = JSON.stringify({
+      approvals: [{ pr: 7, files: [file], decision: "https://example.invalid/decision" }],
+    });
+    const base = repo.commit(UPSTREAM_TREE, "upstream");
+    repo.commit({ [APPROVALS]: approval }, "approve the edit (#6)");
+    const approvedEdit = repo.commit({ [file]: `${UPSTREAM_TREE[file]}// fork\n` }, "edit it (#7)");
+    const green = repo.check(base, approvedEdit, undefined, { configRef: approvedEdit });
+    assert.equal(green.code, 0, green.output);
+    assert.ok(green.output.includes(`${file}: changed, approved for #7 by https://`), green.output);
+    // Another pull request's edit of the same file in the range, or a commit without one, fails it.
+    for (const subject of ["edit it again (#8)", "edit it directly"]) {
+      repo.git("checkout", "-q", "--detach", approvedEdit);
+      const red = repo.commit(
+        { [file]: `${UPSTREAM_TREE[file]}// fork\n// ${subject}\n` },
+        subject,
+      );
+      const result = repo.check(base, red, undefined, { configRef: red });
+      assert.equal(result.code, 1, `${subject}: ${result.output}`);
+      assert.ok(result.output.includes(`- ${file}: this branch changes it`), result.output);
     }
   } finally {
     repo.done();
