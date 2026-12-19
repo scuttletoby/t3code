@@ -23882,5 +23882,14 @@
   "4b0d04596075e4c8": "Chaque dépôt utilise le compte par défaut. Ajoutez un remplacement pour utiliser un autre identifiant pour un propriétaire ou un dépôt.",
   "1c62629150f90c20": "Tous les dépôts de ce propriétaire",
   "d474542c17ada902": "Ajouter un remplacement",
+  "170b2b69dc0026b7": [
+    "Partage sa connexion Codex avec ",
+    ["providers"],
+    ". Se connecter ici change aussi le compte pour ceux-ci. Donnez au fournisseur ajouté son propre chemin de home miroir, ou laissez son home vide."
+  ],
+  "79778397a1a901e0": [
+    ["providers"],
+    " se connecte déjà à ce home Codex. Les deux utiliseraient un seul compte, et se connecter à l'un change les deux. Laissez le home vide pour donner à ce fournisseur sa propre connexion."
+  ],
   "8077d6efcae6cf94": "Chargement des tickets"
 }

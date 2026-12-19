@@ -129,7 +129,10 @@ export class CodexShadowHomeFileSystemError extends Schema.TaggedError<CodexShad
 ) {
   override get message(): string {
     const target = this.targetPath === undefined ? "" : ` to '${this.targetPath}'`;
-    return `Codex shadow home filesystem operation '${this.operation}' failed for '${this.path}'${target}.`;
+    const message = `Codex shadow home filesystem operation '${this.operation}' failed for '${this.path}'${target}.`;
+    return this.operation === "symlink"
+      ? `${message} Keeping this provider's Codex sign-in separate needs symbolic links: on Windows, turn on Developer Mode.`
+      : message;
   }
 }
 
@@ -406,6 +409,10 @@ const ensureShadowAuthIsPrivate = Effect.fn("CodexHomeLayout.ensureShadowAuthIsP
 
 export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome")(function* (
   layout: CodexHomeLayout,
+  options?: {
+    /** Keep a real entry already in the shadow home (other than a known shared directory) local. */
+    readonly keepLocalEntries?: boolean;
+  },
 ) {
   if (layout.mode !== "authOverlay") return;
   const effectiveHomePath = layout.effectiveHomePath;
@@ -502,22 +509,32 @@ export const materializeCodexShadowHome = Effect.fn("materializeCodexShadowHome"
         effectiveHomePath,
         entryName,
       });
+      if (KNOWN_SHARED_DIRECTORY_NAMES.has(entryName)) return linked;
       // Without Developer Mode, Windows refuses to symlink a file, and Codex then creates its own
       // copy in the shadow home. Either way the entry stays local instead of disabling the provider.
-      return isWindows && !KNOWN_SHARED_DIRECTORY_NAMES.has(entryName)
-        ? linked.pipe(
-            Effect.catchIf(
-              (error) =>
-                error._tag === "CodexShadowHomeEntryConflictError" ||
-                (error._tag === "CodexShadowHomeFileSystemError" && error.operation === "symlink"),
-              (error) =>
-                Effect.logDebug("Codex shadow home entry is not shared.", {
-                  entryName,
-                  detail: error.message,
-                }),
-            ),
-          )
-        : linked;
+      return linked.pipe(
+        Effect.catchIf(
+          (error) =>
+            isWindows &&
+            error._tag === "CodexShadowHomeFileSystemError" &&
+            error.operation === "symlink",
+          (error) =>
+            Effect.logDebug("Codex shadow home entry is not shared.", {
+              entryName,
+              detail: error.message,
+            }),
+        ),
+        Effect.catchIf(
+          (error) =>
+            (isWindows || options?.keepLocalEntries === true) &&
+            error._tag === "CodexShadowHomeEntryConflictError",
+          (error) =>
+            Effect.logWarning("Codex shadow home keeps its own copy of a shared entry.", {
+              entryName,
+              detail: error.message,
+            }),
+        ),
+      );
     },
     { discard: true },
   );

@@ -23466,5 +23466,14 @@
   "4b0d04596075e4c8": "Every repository uses the default account. Add an override to use another login for one owner or repository.",
   "1c62629150f90c20": "All of this owner's repositories",
   "d474542c17ada902": "Add override",
+  "170b2b69dc0026b7": [
+    "Shares its Codex sign-in with ",
+    ["providers"],
+    ". Signing in here switches the account for those too. Give the added provider its own shadow home path, or leave its home empty."
+  ],
+  "79778397a1a901e0": [
+    ["providers"],
+    " already signs in to this Codex home. Both would use one account, and signing in to either switches both. Leave the home empty to give this provider its own sign-in."
+  ],
   "8077d6efcae6cf94": "Loading issues"
 }

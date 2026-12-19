@@ -23607,5 +23607,14 @@
   "4b0d04596075e4c8": "Alla repon använder standardkontot. Lägg till en åsidosättning för att använda en annan inloggning för en ägare eller ett repo.",
   "1c62629150f90c20": "Alla repon som ägaren har",
   "d474542c17ada902": "Lägg till åsidosättning",
+  "170b2b69dc0026b7": [
+    "Delar sin Codex-inloggning med ",
+    ["providers"],
+    ". Att logga in här byter kontot för dem också. Ge den tillagda leverantören en egen skuggkatalog eller lämna dess hemkatalog tom."
+  ],
+  "79778397a1a901e0": [
+    ["providers"],
+    " loggar redan in i den här Codex-hemkatalogen. Båda skulle använda ett konto, och inloggning i någon av dem byter båda. Lämna hemkatalogen tom så får leverantören en egen inloggning."
+  ],
   "8077d6efcae6cf94": "Läser in ärenden"
 }

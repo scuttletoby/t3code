@@ -23783,5 +23783,14 @@
   "4b0d04596075e4c8": "Todos os repositórios usam a conta padrão. Adicione uma substituição para usar outro login em um proprietário ou repositório.",
   "1c62629150f90c20": "Todos os repositórios deste proprietário",
   "d474542c17ada902": "Adicionar substituição",
+  "170b2b69dc0026b7": [
+    "Compartilha o login do Codex com ",
+    ["providers"],
+    ". Entrar aqui também troca a conta nesses. Dê ao provedor adicionado seu próprio caminho de home sombra ou deixe o home vazio."
+  ],
+  "79778397a1a901e0": [
+    ["providers"],
+    " já entra neste home do Codex. Os dois usariam uma única conta, e entrar em qualquer um troca os dois. Deixe o home vazio para que este provedor tenha seu próprio login."
+  ],
   "8077d6efcae6cf94": "Carregando issues"
 }
