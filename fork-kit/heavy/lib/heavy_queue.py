@@ -17,10 +17,10 @@ owed     for every admitted job: the part of its reservation it has not used yet
          job that has not grown yet still holds its room, and a job that has grown is counted once
 
 and the slice is not under memory pressure (full avg10 > pressureFull10 or some avg60 > pressureSome60), and the
-machine has swapFreeMinMb of swap free or, short of that, no memory pressure on the whole machine
-(/proc/pressure/memory, same limits: low swap alone is cold pages, it counts only with memory pressure; low swap with
-that file missing or garbled, or with no SwapFree or MemAvailable figure, waits; not checked on a machine without
-swap), and then the optional admitCommand
+machine has swapFreeMinMb of swap free or, short of that, the capacity rule's memory pressure level of the machine
+is ok (the level t3-capacity reports, from `heavy facts`: low swap alone is cold pages, it counts only with memory
+pressure; low swap with that level unknown, or with no SwapFree or MemAvailable figure, waits; not checked on a
+machine without swap), and then the optional admitCommand
 (the machine's own check, argv with {mb} filled in, run under the queue lock with a time limit) exits 0; any other
 exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it
 by the jobs behind it until it is admitted; the pass limit still holds for it). Waiting jobs go in order of
@@ -95,6 +95,8 @@ WAITS_MAX_BYTES = 1 << 20
 SAMPLE_SECONDS = 3
 CAPACITY_SECONDS = 7        # one `heavy facts` answer (heavy_facts.ANSWER_SECONDS, 5) and its hold (HOLD_LOCK_SECONDS,
                             # 2) under the queue lock
+LEVEL_SECONDS = 5           # one `heavy facts` answer for the machine's pressure level (low swap only)
+LEVELS = ('ok', 'elevated', 'severe')   # the capacity rule's pressure levels (lib/capacity_rule.py)
 
 
 _LIB = os.path.dirname(os.path.realpath(__file__))
@@ -105,6 +107,8 @@ import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
 
 # fork-kit/common/machine_file.py: in the version folder once installed, next to the kit in the repository
 machine_file = kit_load.load('fork_kit_machine_file', 'common/machine_file.py', __file__)
+# heavy's one wait for blocked signals (lib/heavy_signals.py: CPython 3.12 sigtimedwait can return garbage)
+wait_signal = kit_load.load('heavy_signals', 'lib/heavy_signals.py', __file__).wait_signal
 
 
 def _at_least(low, high=None):
@@ -302,25 +306,6 @@ def pressure(folder):
     return full10, some60
 
 
-def machine_pressure(path):
-    """(full avg10, some avg60) of the machine's /proc/pressure/memory; None when the file is missing, unreadable or
-    lacks either figure (no PSI on this kernel, or garbled). Unlike pressure(), never read as 0: the low-swap rule
-    refuses on None, as lib/capacity_rule.py counts unreadable PSI as elevated."""
-    full10 = some60 = None
-    try:
-        for line in _read(path).splitlines():
-            words = dict(w.split('=', 1) for w in line.split()[1:] if '=' in w)
-            if line.startswith('full '):
-                full10 = float(words['avg10'])
-            elif line.startswith('some '):
-                some60 = float(words['avg60'])
-    except (OSError, ValueError, KeyError):
-        return None
-    if full10 is None or some60 is None or not all(0 <= p <= 100 for p in (full10, some60)):
-        return None
-    return full10, some60
-
-
 def meminfo_figures(meminfo):
     """{'MemAvailable', 'SwapTotal', 'SwapFree'} in bytes; a figure that cannot be read is missing."""
     out = {}
@@ -345,13 +330,15 @@ class Box:
     """Where the figures come from. heavy builds one from the slice; the tests build one on a fake cgroup tree."""
 
     def __init__(self, slice_name, slice_cg, limit_bytes, cg_root='/sys/fs/cgroup', meminfo='/proc/meminfo',
-                 queue_root=None, state_dir=None, resolve=None, machine_psi='/proc/pressure/memory'):
+                 queue_root=None, state_dir=None, resolve=None, level=None):
         self.slice_name = slice_name
         self.slice_cg = slice_cg            # '' while the slice is not active; resolve() asks again
         self.limit_bytes = limit_bytes      # memory.high, else memory.max, of the slice (None: neither)
         self.cg_root = cg_root
         self.meminfo = meminfo
-        self.machine_psi = machine_psi      # the whole machine's memory pressure (the low-swap rule)
+        # () -> (level or None, why): the capacity rule's memory pressure level of the whole machine, as t3-capacity
+        # reports it (bin/heavy: `heavy facts`, whose cache carries the rule's hold-down); None: no reader, unknown
+        self.level = level
         self.queue_dir = os.path.join(queue_root or f'/run/user/{os.getuid()}/heavy-queue', slice_name)
         self.state_dir = state_dir or os.path.join(os.path.expanduser('~'), '.local', 'state', 'heavy')
         self.resolve = resolve
@@ -376,8 +363,18 @@ class Box:
                           f'heavy.queue.budgetMb')
         mem = meminfo_figures(self.meminfo)
         return {'budget': budget - cfg['headroomMb'] * MB, 'used': used or 0, 'full10': full10, 'some60': some60,
-                'avail': mem.get('MemAvailable'), 'swapTotal': mem.get('SwapTotal'), 'swapFree': mem.get('SwapFree'),
-                'machinePsi': machine_pressure(self.machine_psi)}
+                'avail': mem.get('MemAvailable'), 'swapTotal': mem.get('SwapTotal'), 'swapFree': mem.get('SwapFree')}
+
+    def machine_level(self):
+        """(level, why): the machine's level by the capacity rule, or (None, why it is unknown). Asked only when swap
+        is low, so a calm machine with swap to spare runs no `heavy facts` for it."""
+        if self.level is None:
+            return None, 'no capacity rule reader'
+        try:
+            level, why = self.level()
+        except Exception as e:          # the reader itself failed: unknown, never ok
+            return None, f'{e.__class__.__name__}: {e}'
+        return (level, why) if level in LEVELS else (None, why or f'no level in the answer ({level!r})')
 
     def scope_used(self, scope):
         folder = self.folder(scope) if scope else None
@@ -441,16 +438,16 @@ class Queue:
             (self.sleep or time.sleep)(seconds)
             return
         if self.sleep is None:
-            info = signal.sigtimedwait(self.sigs, seconds)
+            info = wait_signal(self.sigs, seconds)
         else:                       # tests: a fake clock, then a look at what is pending
             self.sleep(seconds)
-            info = signal.sigtimedwait(self.sigs, 0)
+            info = wait_signal(self.sigs, 0)
         if info is not None:
             raise Stopped(info.si_signo)
 
     def stop_pending(self):
         if self.sigs:
-            info = signal.sigtimedwait(self.sigs, 0)
+            info = wait_signal(self.sigs, 0)
             if info is not None:
                 raise Stopped(info.si_signo)
 
@@ -486,7 +483,7 @@ class Queue:
     def lock_wait(self):
         """How long the verbs and the peaks wait for the queue lock: longer than one admit command can hold it."""
         return LOCK_TIMEOUT + (self.cfg['admitTimeoutSeconds'] if self.cfg.get('admitCommand') else 0) + \
-            (CAPACITY_SECONDS if self.capacity else 0)
+            (CAPACITY_SECONDS if self.capacity else 0) + (LEVEL_SECONDS if self.box.level is not None else 0)
 
     def __enter__(self):
         self.take(self.monotonic() + self.lock_wait())
@@ -600,10 +597,10 @@ class Queue:
         # only while the whole machine waits for memory (12-13: 214 MB of swap free beside 22 GB available held CI
         # an hour; 12-18: full swap held every job for 1 GB of available memory beside 12 GB available and ~1 %
         # pressure). The job's own room in MemAvailable is the box check above, with no swap extra on top.
-        # Swap is a machine-wide state: the slice's own pressure (the
-        # brake above) says nothing about other slices swapping hard, so the machine's PSI counts here, and a PSI
-        # that cannot be read waits (a wrong admit is the worst outcome; lib/capacity_rule.py counts it elevated).
-        # A figure missing from meminfo is never a silent pass.
+        # Swap is a machine-wide state: the slice's own pressure (the brake above) says nothing about other slices
+        # swapping hard, so the machine's level counts here: the capacity rule's, the one t3-capacity reports (one
+        # rule: never limits of heavy's own), so it holds with capacityCheck false too. A level that cannot be read
+        # waits (a wrong admit is the worst outcome). A figure missing from meminfo is never a silent pass.
         swap_total, swap_free = facts.get('swapTotal'), facts.get('swapFree')
         floor = cfg['swapFreeMinMb'] * MB
         if floor and swap_total != 0:       # SwapTotal 0: a machine without swap; missing: unknown, so checked
@@ -611,15 +608,14 @@ class Queue:
                 return False, 'swap free unknown (no SwapFree figure in meminfo): cannot tell free swap', fig
             if swap_free < floor:
                 low = f'swap free {_mb(swap_free)} MB is under swapFreeMinMb {cfg["swapFreeMinMb"]} MB'
-                psi = facts.get('machinePsi')
                 if box_room is None:
                     return False, f'{low} and available memory is unknown (no MemAvailable figure in meminfo)', fig
-                if psi is None:
-                    return False, (f'{low} and the machine memory pressure is unknown (its PSI file is missing, '
-                                   f'unreadable or garbled): cannot tell cold pages from swapping'), fig
-                if psi[0] > cfg['pressureFull10'] or psi[1] > cfg['pressureSome60']:
-                    return False, (f'{low} and the machine is under memory pressure (full avg10 {psi[0]:.1f}%, '
-                                   f'some avg60 {psi[1]:.1f}%)'), fig
+                level, why = self.box.machine_level()
+                if level is None:
+                    return False, (f'{low} and the machine memory pressure is unknown ({why}): cannot tell cold '
+                                   f'pages from swapping'), fig
+                if level != 'ok':
+                    return False, f'{low} and the machine memory pressure is {level} (the capacity rule)', fig
 
         def need(t):
             return min(t.mb * MB, budget)
@@ -1053,10 +1049,10 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
             stuck.check(waited, f'waiting for capacity for {_dur(waited)}, not free yet: {why}')
             seconds = max(0.0, min(poll_s, limit - waited + 0.01))
             if sleep is None:
-                info = signal.sigtimedwait(sigs, seconds) if sigs else time.sleep(seconds)
+                info = wait_signal(sigs, seconds) if sigs else time.sleep(seconds)
             else:                       # tests: a fake clock, then a look at what is pending
                 sleep(seconds)
-                info = signal.sigtimedwait(sigs, 0) if sigs else None
+                info = wait_signal(sigs, 0) if sigs else None
             if info is not None:
                 raise Stopped(info.si_signo)
     finally:
@@ -1068,7 +1064,7 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
 def stopped_already():
     """Raise Stopped for an INT/TERM/HUP that is pending (blocked, as enter(keep_blocked=True) leaves them)."""
     sigs = [s for s in STOP_SIGS if signal.getsignal(s) != signal.SIG_IGN]
-    info = signal.sigtimedwait(sigs, 0) if sigs else None
+    info = wait_signal(sigs, 0) if sigs else None
     if info is not None:
         raise Stopped(info.si_signo)
 

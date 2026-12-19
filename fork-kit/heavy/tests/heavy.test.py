@@ -214,9 +214,9 @@ class Heavy(unittest.TestCase):
 
     def check_script(self, name, free, before=''):
         """A fake `heavy facts` (HEAVY_CHECK_HEAVY): runs the shell text BEFORE, then answers one valid free/v1 object,
-        free or busy, dated now."""
+        free or busy, dated now, at level ok (the queue asks the level too while swap is low)."""
         code = ('import datetime, json, sys; at = datetime.datetime.now(datetime.timezone.utc).isoformat(); '
-                f'print(json.dumps({{"v": 1, "free": {free}, "at": at, "notes": [], "reason": "test busy"}})); '
+                f'print(json.dumps({{"v": 1, "free": {free}, "at": at, "level": "ok", "notes": [], "reason": "test busy"}})); '
                 f'sys.exit({0 if free else 75})')
         return self.script(name, f'{before}\nexec "{sys.executable}" -I -c {shlex.quote(code)}')
 
@@ -796,7 +796,7 @@ class Heavy(unittest.TestCase):
                     f'n, end = {{s: 0 for s in sigs}}, time.monotonic() + {seconds}\n'
                     'while (left := end - time.monotonic()) > 0:\n'
                     '    info = signal.sigtimedwait(sigs, left)\n'
-                    '    if info:\n'
+                    '    if info is not None and info.si_signo in n:   # a stop past the deadline: garbage (skyrpg #2647)\n'
                     '        n[info.si_signo] += 1\n'
                     'print(f"int={n[signal.SIGINT]} usr1={n[signal.SIGUSR1]}", flush=True)\n')
         os.chmod(path, 0o755)
