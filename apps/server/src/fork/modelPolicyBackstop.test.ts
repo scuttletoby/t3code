@@ -316,6 +316,7 @@ describe("the backstop's fix round 1 (#876 M4)", () => {
       "message.dispatch",
       "provider.switch",
       "queued-run.edit",
+      "runtime-request.respond",
       "thread.create",
       "thread.model-selection.set",
     ]);

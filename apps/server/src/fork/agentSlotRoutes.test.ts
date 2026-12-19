@@ -1038,6 +1038,8 @@ describe("scheduled runs through the agent slot gate (#706)", () => {
     lastRunAt: "bookkeeping of runs",
     lastRunStatus: "bookkeeping of runs",
     lastRunError: "bookkeeping of runs (a waiting note)",
+    lastRunQueued: "bookkeeping of runs",
+    lastRunInProgress: "bookkeeping of runs",
     runCount: "bookkeeping of runs",
     webhook: "the endpoint and its token: a delivery already came in",
     blockedByPolicy: "derived from the managed policy, not stored on the row",

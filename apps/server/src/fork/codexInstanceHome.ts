@@ -58,32 +58,37 @@ function shadowHomeErrorText(error: { readonly message: string }): string {
   return symlink ? `${error.message} ${WINDOWS_SYMLINK_NOTE}` : error.message;
 }
 
-const forkShadowLayouts = new WeakSet<CodexHomeLayout>();
+// Shadow homes `config` set up, by path: every later materialize of one (the driver's and the
+// adapter's, each from its own layout) keeps the files Codex wrote there.
+const keptShadowHomes = new Set<string>();
 
 /**
- * The driver's home layout from upstream's `homeConfig`. An added instance gets a shadow home
- * linked to the shared one (files Codex wrote there stay local); when linking fails (no symlinks,
- * or a shared directory it already owns) that folder runs as a private home, sign-in still apart.
+ * The Codex settings an instance runs with, from upstream's inherited home settings. An added
+ * instance gets a shadow home linked to the shared one; when linking fails (no symlinks, or a
+ * shared directory it already owns) that folder runs as a private home, sign-in still apart.
  */
-export const layout = Effect.fn("ForkCodexHome.layout")(function* (
-  homeConfig: CodexSettings,
-  instance: CodexInstance,
+export const config = Effect.fn("ForkCodexHome.config")(function* (
+  inheritedHome: CodexSettings,
+  instanceId: ProviderInstanceId,
+  instanceConfig: CodexSettings,
+  environment: ReadonlyArray<{ readonly name: string }> | undefined,
 ) {
   const { stateDir } = yield* ServerConfig.ServerConfig;
+  const instance = { instanceId, config: instanceConfig, environment };
   const shadowHomePath = instanceShadowHomePath(instance, stateDir, yield* Path.Path);
-  if (shadowHomePath === undefined) return yield* resolveCodexHomeLayout(homeConfig);
-  const shadowConfig = { ...homeConfig, shadowHomePath };
+  if (shadowHomePath === undefined) return inheritedHome;
+  const shadowConfig = { ...inheritedHome, shadowHomePath };
   const shadowLayout = yield* resolveCodexHomeLayout(shadowConfig);
   const privateHome = shadowLayout.effectiveHomePath;
+  if (privateHome === undefined) return inheritedHome;
   const usePrivateHome = <E extends { readonly message: string }>(cause: E) =>
-    privateHome === undefined
-      ? Effect.fail(cause)
-      : Effect.logWarning("Codex shared state is not linked; using a private Codex home.", {
-          instanceId: instance.instanceId,
-          cause: cause.message,
-        }).pipe(Effect.as({ ...homeConfig, homePath: privateHome, shadowHomePath: "" }));
-  const config = yield* materializeCodexShadowHome(shadowLayout, true).pipe(
-    Effect.as(shadowConfig),
+    Effect.logWarning("Codex shared state is not linked; using a private Codex home.", {
+      instanceId,
+      cause: cause.message,
+    }).pipe(Effect.as({ ...inheritedHome, homePath: privateHome, shadowHomePath: "" }));
+  keptShadowHomes.add(privateHome);
+  return yield* materializeCodexShadowHome(shadowLayout, true).pipe(
+    Effect.as<CodexSettings>(shadowConfig),
     Effect.catchTags({
       CodexShadowHomeFileSystemError: (cause) =>
         cause.operation === "symlink" ? usePrivateHome(cause) : Effect.fail(cause),
@@ -93,20 +98,19 @@ export const layout = Effect.fn("ForkCodexHome.layout")(function* (
       (cause) =>
         new ProviderDriverError({
           driver: DRIVER_KIND,
-          instanceId: instance.instanceId,
+          instanceId,
           detail: shadowHomeErrorText(cause),
           cause,
         }),
     ),
   );
-  const result = yield* resolveCodexHomeLayout(config);
-  if (config === shadowConfig) forkShadowLayouts.add(result);
-  return result;
 });
 
-/** For upstream's own materialize call: a shadow home `layout` made keeps its local entries. */
+/** For upstream's own materialize calls: a shadow home `config` set up keeps its local entries. */
 export const keepsLocalEntries = (homeLayout: CodexHomeLayout): boolean =>
-  forkShadowLayouts.has(homeLayout);
+  homeLayout.mode === "authOverlay" &&
+  homeLayout.effectiveHomePath !== undefined &&
+  keptShadowHomes.has(homeLayout.effectiveHomePath);
 
 /** As managed accounts do, so settings can warn when two instances share one auth.json. */
 export const runtimePaths = (homeLayout: CodexHomeLayout) => ({

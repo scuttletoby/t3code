@@ -15,7 +15,11 @@ import {
   ManagedUpdatesPolicy,
 } from "@t3tools/contracts/managedPolicy";
 import { ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts/providerInstance";
-import { DEFAULT_SERVER_SETTINGS, ServerSettings } from "@t3tools/contracts/settings";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  FORK_SERVER_SETTING_KEYS,
+  ServerSettings,
+} from "@t3tools/contracts/settings";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { ManagedPolicyFileError } from "@t3tools/shared/managedPolicyFile";
 
@@ -586,7 +590,9 @@ it.layer(layerPolicy)("ManagedPolicy.load", (it) => {
             }),
           ),
         ].toSorted();
-        const missingSettings = manageableTopLevelKeys.filter((key) => !(key in settings));
+        const missingSettings = manageableTopLevelKeys
+          .filter((key) => !FORK_SERVER_SETTING_KEYS.includes(key)) // Fork: in fixtures/fork-current.json
+          .filter((key) => !(key in settings));
         assert.deepEqual(
           missingSettings,
           [],
