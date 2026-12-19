@@ -3,7 +3,7 @@
 Fork only. A release run (`fork-release.yml`) passes `split_tests` to `fork-tests.yml`: its `Test`,
 `Test Web` and `Test Server` jobs then run several shards each, cut by measured seconds, so the
 release waits for the longest shard instead of the whole suite on one runner (owner 12-18). Every
-other run (pull requests, Fork tests daily, a head run) keeps one shard each, so fleet routing
+other run (pull requests, Fork tests full, a head run) keeps one shard each, so fleet routing
 (`.github/fork-fleet.json`, one shard per job) is unchanged; a release run is always GitHub-hosted.
 
 ## The counts

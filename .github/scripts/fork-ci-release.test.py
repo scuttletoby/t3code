@@ -356,11 +356,11 @@ q = World("checks")
 for verdict, want in (("pending", "none"), ("failure", "refused"), ("missing", "refused"), ("success", "ok")):
     kind, msg = q.run(required=lambda sha, v=verdict: (v, f"secret scan {v}"))
     check(f"required check {verdict}: {want}", kind == want, str(msg))
-SCAN, DAILY = ".github/workflows/fork-secret-scan.yml", ".github/workflows/fork-tests-daily.yml"
+SCAN, FULL = ".github/workflows/fork-secret-scan.yml", ".github/workflows/fork-tests-full.yml"
 PUSH, DISPATCH, OTHER = 505, 506, 502  # check suite ids
 wf_runs = [{"id": 5, "event": "push", "path": SCAN, "head_branch": "main", "status": "completed", "check_suite_id": PUSH},
            {"id": 6, "event": "workflow_dispatch", "path": SCAN, "head_branch": "main", "status": "completed", "check_suite_id": DISPATCH},
-           {"id": 2, "event": "schedule", "path": DAILY, "head_branch": "main", "status": "completed", "check_suite_id": OTHER},
+           {"id": 2, "event": "workflow_dispatch", "path": FULL, "head_branch": "main", "status": "completed", "check_suite_id": OTHER},
            {"id": 7, "event": "push", "path": SCAN, "head_branch": "feature", "status": "completed", "check_suite_id": 507},
            {"id": 3, "event": "pull_request", "path": SCAN, "head_branch": "main", "status": "completed", "check_suite_id": 503}]
 EV = tuple(CFG["requiredEvents"])
@@ -385,7 +385,7 @@ for label, runs, want in (
          [dict(run(1, "completed", "success"), name="Tests / fork-ci-result")], "missing"),
         ("a push scan that passed is green", [run(1, "completed", "success")], "success"),
         ("a green scan run by hand does not count", [run(1, "completed", "success", suite=DISPATCH)], "missing"),
-        ("a green daily run does not count", [run(1, "completed", "success", suite=OTHER)], "missing"),
+        ("a green Fork tests full run does not count", [run(1, "completed", "success", suite=OTHER)], "missing"),
         ("a green re-run after a red run releases", [run(1, "completed", "failure"), run(2, "completed", "success")],
          "success"),
         ("an old pass, a new failure", [run(1, "completed", "success"), run(2, "completed", "failure")], "failure"),
@@ -933,9 +933,9 @@ check("config: the scan job runs on a push to main", bool(gh_eval(scan_if, {"git
     "event": {"deleted": False, "repository": {"default_branch": "main"}}}})))
 check("config: the scan workflow starts on a push to main",
       (scan_wf.get(True) or scan_wf.get("on"))["push"] == {"branches": [cfg["sourceBranch"]]})
-daily = yaml.safe_load((root / ".github/workflows/fork-tests-daily.yml").read_text())
-check("daily: the night's full run starts no release (releases follow main by day; its reds become fix PRs)",
-      "fork-ci-release" not in json.dumps(daily["jobs"]), str(list(daily["jobs"])))
+full = yaml.safe_load((root / ".github/workflows/fork-tests-full.yml").read_text())
+check("full: the night's full run starts no release (releases follow main by day; its reds become fix PRs)",
+      "fork-ci-release" not in json.dumps(full["jobs"]), str(list(full["jobs"])))
 check("workflow: the plan job writes nothing (plan, no token)",
       "fork-ci-release.py plan --require-check" in json.dumps(jobs["plan"]) and "FORK_PUSH" not in json.dumps(jobs["plan"]))
 smoke_uses = [s.get("uses", "") for s in jobs["smoke"]["steps"] if s.get("uses")]

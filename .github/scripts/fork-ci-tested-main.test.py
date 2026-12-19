@@ -125,7 +125,7 @@ class TestedStep(unittest.TestCase):
         self.assertEqual(o, {'tested_main': self.repo.main})
 
     def test_release_run_of_main_by_name_or_its_own_commit_records_the_resolved_commit(self):
-        # Fork tests daily calls it with ref = github.sha, the commit it runs on.
+        # Fork tests full calls it with ref = github.sha, the commit it runs on.
         for ref in ('main', self.repo.main):
             with self.subTest(ref=ref):
                 o = self.run_step(checkout=self.repo.main, EVENT='workflow_dispatch', RUN_REF='refs/heads/main', REF=ref,
@@ -186,7 +186,10 @@ class Wiring(unittest.TestCase):
         self.assertNotIn('if', tested, 'the tested step must run in every mode')
         self.assertGreater(names.index('Tested main'), names.index('Resolve the commit to test'))
         self.assertEqual(tested['id'], 'tested')
-        self.assertEqual(changes['outputs']['tested_main'], '${{ steps.tested.outputs.tested_main }}')
+        # A push to main whose caches were warm skips every test job: it tested no main commit, so it posts none
+        # (and so no fork-full-result).
+        self.assertEqual(changes['outputs']['tested_main'],
+                         "${{ !steps.warm.outputs.warmed_by && steps.tested.outputs.tested_main || '' }}")
         self.assertEqual(tested['env']['RESOLVED'], '${{ steps.resolve.outputs.sha }}')
         self.assertEqual(tested['env']['PR_BASE'], '${{ steps.resolve.outputs.pr_base }}')
         self.assertNotIn('TIER', tested['env'], '#1858: every pull request run is full; no tier holds the record back')
@@ -199,7 +202,7 @@ class Wiring(unittest.TestCase):
         scope = step('fork_ci_result', 'Tooling scope')
         self.assertNotIn('if', scope, 'a red run must not carry the tooling notice')
         self.assertEqual(scope['env'], {'TOOLING': '${{ needs.changes.outputs.tooling }}',
-                                        'TESTED_BY': '${{ needs.changes.outputs.tested_by }}',
+                                        'WARMED_BY': '${{ needs.changes.outputs.warmed_by }}',
                                         'REF': '${{ inputs.ref }}', 'HEAD_RUN': '${{ inputs.head == true }}'})
 
     def test_the_notice_comes_after_every_check_of_fork_ci_result(self):
@@ -241,14 +244,14 @@ class Notice(unittest.TestCase):
             ('a pull request that ran some', {'TOOLING': '["a.test.py"]'}, 'chosen'),
             ('a pull request that ran none', {'TOOLING': '[]'}, 'chosen'),
             ('no answer from changes', {'TOOLING': ''}, 'chosen'),
-            ("a push whose tree another run tested", {'TESTED_BY': '123'}, 'none'),
+            ("a push whose caches main already held", {'WARMED_BY': '123'}, 'none'),
             ('a head run (the conveyor, the refusals\' command)', {'REF': sha, 'HEAD_RUN': 'true'}, 'all'),
             ('main dispatched on a branch', {'REF': 'main'}, 'another commit'),
-            ('a train, the daily run or a release', {'REF': sha}, 'another commit'),
+            ('a train, Fork tests full or a release', {'REF': sha}, 'another commit'),
         ]
         for name, env, scope in rows:
             with self.subTest(name):
-                out, _ = self.post(name='Tooling scope', **{'TOOLING': 'all', 'TESTED_BY': '', 'REF': '',
+                out, _ = self.post(name='Tooling scope', **{'TOOLING': 'all', 'WARMED_BY': '', 'REF': '',
                                                             'HEAD_RUN': 'false', **env})
                 self.assertEqual(out.strip(), f'::notice title=tooling tests::{scope}')
 

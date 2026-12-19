@@ -319,8 +319,8 @@ class Coverage(unittest.TestCase):
     def test_every_gate_a_parts_job_reads_is_one_its_full_run_names(self):
         # A `changes` output a job reads (its if:, a step's if:, an env) can narrow what it tests: the part must name
         # it, or a narrowed run would be recorded as full. Outputs that only route, name or skip the whole job do not.
-        not_narrowing = {'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'probe_seconds', 'tested_by',
-                         'tested_by_url', 'tested_main', 'tested_tree', 'tier', 'shards', 'timings'}
+        not_narrowing = {'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'probe_seconds', 'warmed_by',
+                         'warmed_by_url', 'tested_main', 'tested_tree', 'tier', 'shards', 'timings'}
         for part, (job, full) in parts_map().items():
             spec = WF['jobs'][job]
             if part == 'tooling_map':   # one step of Lint, with no if: of its own

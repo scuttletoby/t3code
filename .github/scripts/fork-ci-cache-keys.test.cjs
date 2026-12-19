@@ -141,8 +141,8 @@ test("a key without the commit at its end fails: one entry per commit", () => {
   );
 });
 
-test("a build output saves on a push, a schedule and, for the pull request alone, a pull request", () => {
-  for (const event of ["push", "schedule", "pull_request"])
+test("a build output saves on a push and, for the pull request alone, a pull request", () => {
+  for (const event of ["push", "pull_request"])
     assert.deepEqual(check(workflow({ saveIf: `github.event_name == '${event}'` })), [], event);
 });
 
@@ -152,6 +152,8 @@ test("a build output saved on an event it does not name, after a failure, or by 
     "always()",
     "${{ !cancelled() }}",
     "github.event_name == 'pull_request_target'",
+    // No timer saves main's caches: the push that misses them does (fork-tested-tree.py).
+    "github.event_name == 'schedule'",
     "github.event_name == 'push' || github.event_name == 'workflow_run'",
     "github.event_name != 'push'",
   ]) {
