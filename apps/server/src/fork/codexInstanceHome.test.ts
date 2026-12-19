@@ -20,6 +20,7 @@ import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceReg
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
 import * as ForkCodexHome from "./codexInstanceHome.ts";
+import * as KeptShadowHomes from "./codexKeptShadowHomes.ts";
 
 const existingSetup = {
   ...Schema.decodeSync(CodexSettings)({}),
@@ -101,17 +102,25 @@ it.layer(layer)("fork Codex instance home", (it) => {
         yield* fs.writeFileString(path.join(sharedHome, "config.toml"), 'model = "shared"\n');
         yield* fs.writeFileString(path.join(sharedHome, "history.jsonl"), "");
 
-        const config = yield* configOf(homeConfig, "codex_local");
-        // The driver and the adapter each resolve their own layout from it, and set it up again.
-        const layout = yield* resolveCodexHomeLayout(config);
-        expect(layout.effectiveHomePath).toBe(shadowHome);
-        yield* materializeCodexShadowHome(layout);
-        expect(yield* fs.readFileString(path.join(shadowHome, "config.toml"))).toBe(
-          'model = "local"\n',
+        // The instance runs in its own scope.
+        const layout = yield* Effect.scoped(
+          Effect.gen(function* () {
+            const config = yield* configOf(homeConfig, "codex_local");
+            // The driver and the adapter each resolve their own layout from it, and set it up again.
+            const layout = yield* resolveCodexHomeLayout(config);
+            expect(layout.effectiveHomePath).toBe(shadowHome);
+            yield* materializeCodexShadowHome(layout);
+            expect(yield* fs.readFileString(path.join(shadowHome, "config.toml"))).toBe(
+              'model = "local"\n',
+            );
+            expect(yield* fs.readLink(path.join(shadowHome, "history.jsonl"))).toBe(
+              path.join(sharedHome, "history.jsonl"),
+            );
+            return layout;
+          }),
         );
-        expect(yield* fs.readLink(path.join(shadowHome, "history.jsonl"))).toBe(
-          path.join(sharedHome, "history.jsonl"),
-        );
+        // Once it stops, the folder is not kept any more, as after a restart.
+        expect(KeptShadowHomes.keepsLocalEntries(layout)).toBe(false);
       }).pipe(Effect.provideService(HostProcess.Platform, "linux"), Effect.scoped),
   );
 
