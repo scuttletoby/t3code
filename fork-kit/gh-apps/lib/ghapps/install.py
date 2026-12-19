@@ -2,6 +2,7 @@
 
   gh-apps-install install --source DIR --sha SHA --agent-user USER [--gh-path PATH]   (default: the installed
                                                     config's gh path, else /usr/bin/gh)
+                          [--git-credential | --no-git-credential]   (default: as installed, else off)
   gh-apps-install uninstall
   gh-apps-install self-check
 
@@ -17,9 +18,10 @@ no step leaves a key readable by an agent or a broken sudoers file):
            the NEW version's gh-mint; a failure leaves the old version live (on an upgrade) or nothing reachable
   switch   config.json, then the link current switched in one step, then the fixed links gh-as and gh-mint
   sudoers  one file, checked with visudo -cf before it is moved into place
-  wrapper  /usr/local/bin/gh-as
+  wrapper  /usr/local/bin/gh-as and /usr/local/bin/git-credential-gh-apps
   cleanup  each agent's old copies (~/.cache/gh-apps, ~/.local/bin/gh-as and gh-app-token), removed as that agent;
-           old keys in ~/.config/gh-apps count as leaked: they are not imported, only reported
+           old keys in ~/.config/gh-apps count as leaked: they are not imported, only reported. With git
+           credentials on, each agent's ~/.gitconfig asks the App helper first for github.com (lib/ghapps/gitcred.py)
   record   /etc/gh-apps/installed.tsv: every path, kind, owner, mode and hash (what self-check reads)
 
 Uninstall removes the sudoers file first, then everything the record and the fixed layout name, keys included,
@@ -27,7 +29,7 @@ and the two users.
 """
 import contextlib, grp, hashlib, json, os, pwd, re, shutil, stat, subprocess, sys, tempfile
 
-from . import common as c
+from . import common as c, gitcred
 from .common import Refused
 
 STEPS = ('users', 'folders', 'tool', 'selftest', 'switch', 'sudoers', 'wrapper', 'cleanup', 'record')
@@ -36,11 +38,12 @@ USERADD, USERDEL, GROUPDEL = '/usr/sbin/useradd', '/usr/sbin/userdel', '/usr/sbi
 NOLOGIN = '/usr/sbin/nologin'
 NO_LOGIN_SHELLS = {NOLOGIN, '/sbin/nologin', '/usr/bin/nologin', '/bin/false', '/usr/bin/false'}
 SHADOW = '/etc/shadow'
-SOURCE_FILES = ('bin/gh-as', 'libexec/gh-as', 'libexec/gh-mint', 'sbin/gh-apps-admin', 'sbin/gh-apps-install',
-                'lib/ghapps/__init__.py', 'lib/ghapps/common.py', 'lib/ghapps/policy.py', 'lib/ghapps/mint.py',
-                'lib/ghapps/run.py', 'lib/ghapps/wrapper.py', 'lib/ghapps/install.py', 'lib/ghapps/admin.py',
-                'README.md')
-EXECUTABLE = {'bin/gh-as', 'libexec/gh-as', 'libexec/gh-mint', 'sbin/gh-apps-admin', 'sbin/gh-apps-install'}
+SOURCE_FILES = ('bin/gh-as', 'bin/git-credential-gh-apps', 'libexec/gh-as', 'libexec/gh-mint', 'sbin/gh-apps-admin',
+                'sbin/gh-apps-install', 'lib/ghapps/__init__.py', 'lib/ghapps/common.py', 'lib/ghapps/policy.py',
+                'lib/ghapps/mint.py', 'lib/ghapps/run.py', 'lib/ghapps/wrapper.py', 'lib/ghapps/gitcred.py',
+                'lib/ghapps/install.py', 'lib/ghapps/admin.py', 'README.md')
+EXECUTABLE = {'bin/gh-as', 'bin/git-credential-gh-apps', 'libexec/gh-as', 'libexec/gh-mint', 'sbin/gh-apps-admin',
+              'sbin/gh-apps-install'}
 OLD_CACHE = ('.cache/gh-apps',)
 OLD_TOOLS = ('.local/bin/gh-as', '.local/bin/gh-app-token')
 OLD_KEYS = '.config/gh-apps'
@@ -63,7 +66,8 @@ def links():
     """(link, target) of the fixed links; targets inside the kit are relative where they can be."""
     return [(c.PRIV_AS, 'current/libexec/gh-as'), (c.MINT, 'current/libexec/gh-mint'),
             (c.ADMIN, c.p(c.LIBEXEC) + '/current/sbin/gh-apps-admin'),
-            (c.WRAPPER, c.p(c.LIBEXEC) + '/current/bin/gh-as')]
+            (c.WRAPPER, c.p(c.LIBEXEC) + '/current/bin/gh-as'),
+            (c.GIT_HELPER, c.p(c.LIBEXEC) + '/current/bin/git-credential-gh-apps')]
 
 
 class Ops:
@@ -142,6 +146,10 @@ class Ops:
                               env={'PATH': c.SAFE_PATH, 'LANG': 'C.UTF-8', 'HOME': pw.pw_dir},
                               stdin=subprocess.DEVNULL, capture_output=True, timeout=180)
         return proc.returncode, proc.stdout.decode('utf-8', 'replace'), proc.stderr.decode('utf-8', 'replace')
+
+    def agent_git(self, user, args):
+        """The fixed git, as an agent user, on that user's own settings."""
+        return self.run_as(user, [c.GIT, *args])
 
 
 def _gr(gid):
@@ -301,9 +309,10 @@ def sudoers_text(agents):
         if not c.USER_RE.match(a):
             raise Refused(f'bad agent user name {a!r}')
     defaults = f'env_reset, !setenv, secure_path="{c.SAFE_PATH}"'
-    # gh-mint prints a token: sudo's I/O logging (log_output), if a host turns it on, must never keep it
+    # gh-mint prints a token, and so does gh-as --git-credential: sudo's I/O logging (log_output), if a host turns
+    # it on, must never keep it
     return (f'# gh-apps kit: written by gh-apps-install. Do not edit: run the installer again.\n'
-            f'Defaults!{c.PRIV_AS} {defaults}\n'
+            f'Defaults!{c.PRIV_AS} {defaults}, !log_output\n'
             f'Defaults!{c.MINT} {defaults}, !log_output\n'
             + ''.join(f'{a} ALL=({c.RUN_USER}) NOPASSWD: {c.PRIV_AS}\n' for a in agents)
             + f'{c.RUN_USER} ALL=({c.KEYS_USER}) NOPASSWD: {c.MINT}\n')
@@ -422,7 +431,7 @@ def self_check(skipped=None):
                     problems.append(f'{rel}/MANIFEST.sha256: changed since install')
             except OSError:
                 pass
-    for path in (c.WRAPPER, c.PRIV_AS, c.MINT):
+    for path in (c.WRAPPER, c.GIT_HELPER, c.PRIV_AS, c.MINT):
         try:
             c.trusted_chain(c.p(path), 'installed program')
         except Refused as e:
@@ -430,9 +439,32 @@ def self_check(skipped=None):
     return problems
 
 
+def git_problems(ops=None):
+    """With git credentials on: what stops git from asking the App helper first, for each agent user (as root) or
+    for the agent running this. Off, or anyone else: nothing to check."""
+    try:
+        cfg = c.load_config()
+    except Refused:
+        return []
+    if not cfg['git_credential']:
+        return []
+    if os.geteuid() == c.ROOT_UID:
+        ops = ops or Ops()
+        users = [u for u in cfg['agent_users'] if c.ids(u) is not None]
+        return [f'agent {u}: {p_}' for u in users for p_ in gitcred.problems(lambda a, u=u: ops.agent_git(u, a))]
+    if not any((c.ids(u) or (None,))[0] == os.getuid() for u in cfg['agent_users']):
+        return []
+
+    def git(args):
+        proc = subprocess.run([c.GIT, *args], stdin=subprocess.DEVNULL, capture_output=True, cwd='/', timeout=30,
+                              env={'PATH': c.SAFE_PATH, 'LANG': 'C.UTF-8', 'HOME': os.path.expanduser('~')})
+        return proc.returncode, proc.stdout.decode('utf-8', 'replace'), proc.stderr.decode('utf-8', 'replace')
+    return gitcred.problems(git)
+
+
 def self_check_main():
     skipped = []
-    problems = self_check(skipped)
+    problems = self_check(skipped) + git_problems()
     if problems:
         for p_ in problems:
             print(f'gh-apps self-check: {p_}', file=sys.stderr)
@@ -465,13 +497,16 @@ def check_inputs(ops, source, sha, agent, gh_path):
     c.trusted_chain(c.p(gh_path), 'gh')
 
 
-def install(source, sha, agent, gh_path=None, ops=None, stop_after=None):
-    """gh_path None: keep the installed config's gh path (an upgrade), else /usr/bin/gh."""
+def install(source, sha, agent, gh_path=None, ops=None, stop_after=None, git_credential=None):
+    """gh_path None: keep the installed config's gh path (an upgrade), else /usr/bin/gh. git_credential None: keep
+    the installed config's value, else off."""
     ops = ops or Ops()
     old = {}
     with contextlib.suppress(Refused):
         old = c.load_config() if os.path.lexists(c.p(c.CONFIG)) else {}
     gh_path = gh_path or old.get('gh_path') or c.DEFAULT_GH
+    was_on = old.get('git_credential', False)
+    git_on = was_on if git_credential is None else bool(git_credential)
     check_inputs(ops, source, sha, agent, gh_path)
 
     def done(step):
@@ -535,7 +570,8 @@ def install(source, sha, agent, gh_path=None, ops=None, stop_after=None):
     with contextlib.suppress(FileNotFoundError):
         with open(c.p(c.CONFIG), encoding='utf-8') as f:
             old_config = f.read()
-    write_file(ops, c.CONFIG, json.dumps({'version': 1, 'gh_path': gh_path, 'agent_users': agents}, indent=2) + '\n')
+    write_file(ops, c.CONFIG, json.dumps({'version': 1, 'gh_path': gh_path, 'agent_users': agents,
+                                          'git_credential': git_on}, indent=2) + '\n')
     switch_link(c.CURRENT, f'versions/{sha}')
     for link, target in links()[:3]:   # gh-as, gh-mint (sudo's fixed paths) and the root-only admin command
         switch_link(link, target)
@@ -557,11 +593,14 @@ def install(source, sha, agent, gh_path=None, ops=None, stop_after=None):
     place_sudoers(ops, agents)
     if done('sudoers'):
         return
-    switch_link(*links()[3])
+    for link, target in links()[3:]:
+        switch_link(link, target)
     if done('wrapper'):
         return
     for user in agents:
         cleanup_old(ops, user)
+        if git_on or was_on:
+            git_setting(ops, user, git_on)
     if done('cleanup'):
         return
     rows = record_rows(sha)
@@ -593,13 +632,36 @@ def cleanup_old(ops, user):
             'new key for each App, delete the old ones on GitHub, then delete this folder.')
 
 
+def git_setting(ops, user, on):
+    """On: the agent's git asks the App helper first for github.com, then its own. Off: the helper line goes."""
+    try:
+        ops.home_of(user)
+    except KeyError:
+        return   # a kept agent user that no longer exists
+    git = lambda args: ops.agent_git(user, args)  # noqa: E731
+    if not on:
+        if gitcred.remove(git):
+            say(f'agent {user}: git no longer asks {c.GIT_HELPER}')
+        return
+    for change in gitcred.setup(git):
+        say(f'agent {user}: git setting {change}')
+    for problem in gitcred.problems(git):   # e.g. a system or include setting after it that resets the list
+        say(f'agent {user}: WARNING: {problem}')
+
+
 def uninstall(ops=None):
     ops = ops or Ops()
     if os.geteuid() != c.ROOT_UID:
         raise Refused('run this as root')
+    cfg = {}
+    with contextlib.suppress(Refused):
+        cfg = c.load_config() if os.path.lexists(c.p(c.CONFIG)) else {}
     for path in (c.SUDOERS, c.SUDOERS + '.new'):   # first: nothing reachable any more
         with contextlib.suppress(FileNotFoundError):
             os.unlink(c.p(path))
+    if cfg.get('git_credential'):
+        for user in cfg['agent_users']:
+            git_setting(ops, user, False)
     for link, _ in links():
         if os.path.islink(c.p(link)):
             os.unlink(c.p(link))
@@ -623,12 +685,16 @@ def main(argv):
     i.add_argument('--sha', required=True)
     i.add_argument('--agent-user', required=True)
     i.add_argument('--gh-path', default=None, help='default: the installed config\'s gh path, else /usr/bin/gh')
+    g = i.add_mutually_exclusive_group()
+    g.add_argument('--git-credential', dest='git_credential', action='store_true', default=None,
+                   help='agents\' git gets App tokens for repositories with an App (README: what it does not stop)')
+    g.add_argument('--no-git-credential', dest='git_credential', action='store_false')
     sub.add_parser('uninstall')
     sub.add_parser('self-check')
     a = ap.parse_args(argv)
     try:
         if a.cmd == 'install':
-            install(os.path.abspath(a.source), a.sha, a.agent_user, a.gh_path)
+            install(os.path.abspath(a.source), a.sha, a.agent_user, a.gh_path, git_credential=a.git_credential)
         elif a.cmd == 'uninstall':
             uninstall()
         else:
