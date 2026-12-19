@@ -65,8 +65,8 @@ CLAUDE_BOOLEAN_IDS = ('fastMode', 'thinking')
 # A pick of such a row must name its effort there, or the driver runs its default or the parent's level.
 DRIVER_EFFORT_IDS = {
     CLAUDE_DRIVER: 'effort',          # apps/server/src/claudeModelOptions.ts
-    'codex': 'reasoningEffort',       # apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts
-    'fx': 'effort',                   # packages/provider-fx/src/server/acpSupport.ts FX_EFFORT_CONFIG_ID
+    'codex': 'reasoningEffort',       # apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts
+    'fx': 'effort',                   # packages/provider-fx/src/server/constants.ts FX_EFFORT_CONFIG_ID
     'grok': 'reasoningEffort',        # retired built-in, still used by older linked servers
     'kiro': 'reasoningEffort',        # packages/provider-kiro/src/server/adapter.ts applyKiroEffort
     'muse': 'reasoningEffort',        # packages/provider-muse/src/server/adapter.ts selectionEffort
@@ -83,7 +83,7 @@ AGENT_NAMED_EFFORT_DRIVERS = ('acpRegistry', 'antigravity', 'cursor')
 KNOWN_DRIVER_KINDS = tuple(DRIVER_EFFORT_IDS) + AGENT_NAMED_EFFORT_DRIVERS
 # Option ids of a built-in driver that pick an agent, which brings settings the guard cannot see: an OpenCode "agent"
 # (packages/provider-opencode/src/server/adapter.ts turnPromptOptions; its own prompt, tools and settings) and a
-# Kiro "mode" (packages/provider-kiro/src/server/acpSupport.ts KIRO_AGENT_CONFIG_ID, which switches Kiro's agent and
+# Kiro "mode" (packages/provider-kiro/src/server/constants.ts KIRO_AGENT_CONFIG_ID, which switches Kiro's agent and
 # with it the agent's own model). Never an option that changes neither, and never read as an effort (#629, #638).
 DRIVER_MODEL_OPTION_IDS = {'kiro': ('mode',), 'opencode': ('agent',)}
 CLAUDE_EFFORT_ID = DRIVER_EFFORT_IDS[CLAUDE_DRIVER]

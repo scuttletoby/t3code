@@ -2417,9 +2417,9 @@ class Contract(unittest.TestCase):
         'ClaudeDriver': ('apps/server/src/provider/Drivers/ClaudeDriver.ts',
                          [('apps/server/src/claudeModelOptions.ts', READ)]),
         'CodexDriver': ('apps/server/src/provider/Drivers/CodexDriver.ts',
-                        [('apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts', READ)]),
+                        [('apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts', READ)]),
         'FxDriver': ('packages/provider-fx/src/client.ts', [
-            ('packages/provider-fx/src/server/acpSupport.ts', r'const FX_EFFORT_CONFIG_ID = "{}";'),
+            ('packages/provider-fx/src/server/constants.ts', r'const FX_EFFORT_CONFIG_ID = "{}";'),
             ('packages/provider-fx/src/server/acpSupport.ts',
              r'getModelSelectionStringOptionValue\(modelSelection, FX_EFFORT_CONFIG_ID\)')]),
         'KiroDriver': ('packages/provider-kiro/src/client.ts', [('packages/provider-kiro/src/server/adapter.ts', READ)]),
@@ -2534,7 +2534,7 @@ class Contract(unittest.TestCase):
         self.assertRegex(self.read_repo('packages/provider-opencode/src/server/adapter.ts'),
                          r'getModelSelectionStringOptionValue\(turn\.modelSelection, "agent"\)')
         # a Kiro mode switches Kiro's agent (#638 review, lens B minor 3)
-        self.assertRegex(self.read_repo('packages/provider-kiro/src/server/acpSupport.ts'),
+        self.assertRegex(self.read_repo('packages/provider-kiro/src/server/constants.ts'),
                          r'export const KIRO_AGENT_CONFIG_ID = "mode";')
         self.assertRegex(self.read_repo('packages/provider-kiro/src/server/adapter.ts'),
                          r'getModelSelectionStringOptionValue\(modelSelection, KIRO_AGENT_CONFIG_ID\)')

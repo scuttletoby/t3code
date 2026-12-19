@@ -95,8 +95,8 @@ Where the effort is read:
   | Driver kind   | Effort id         | Read in                                                             |
   | ------------- | ----------------- | ------------------------------------------------------------------- |
   | `claudeAgent` | `effort`          | `apps/server/src/claudeModelOptions.ts`                             |
-  | `codex`       | `reasoningEffort` | `apps/server/src/orchestration-v2/Adapters/CodexAdapterV2.ts`       |
-  | `fx`          | `effort`          | `packages/provider-fx/src/server/acpSupport.ts`                     |
+  | `codex`       | `reasoningEffort` | `apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts`         |
+  | `fx`          | `effort`          | `packages/provider-fx/src/server/constants.ts`                      |
   | `grok`        | `reasoningEffort` | Retired built-in, kept for older linked servers                     |
   | `kiro`        | `reasoningEffort` | `packages/provider-kiro/src/server/adapter.ts`                      |
   | `muse`        | `reasoningEffort` | `packages/provider-muse/src/server/adapter.ts`                      |
@@ -110,7 +110,7 @@ Where the effort is read:
   `effortOptionIds` on a built-in driver's row adds ids to the pinned one: a pick must name both.
 
 - **Agent options.** T3's OpenCode driver also reads `agent` (`turnPromptOptions` in its `adapter.ts`), and Kiro's
-  `mode` (`KIRO_AGENT_CONFIG_ID` in its `acpSupport.ts`) switches Kiro's agent. An agent brings its own prompt, tools
+  `mode` (`KIRO_AGENT_CONFIG_ID` in its `constants.ts`) switches Kiro's agent. An agent brings its own prompt, tools
   and settings, which the guard cannot see (T3 still sends the model, and the effort when the pick names it, so the
   agent cannot change those through the pick; it is refused anyway, fail closed). So an `opencode` row refuses
   `agent`, and a `kiro` row `mode`, in `otherOptionIds` and in `effortOptionIds` (#638 review), and a pick that
