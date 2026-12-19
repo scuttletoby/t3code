@@ -207,6 +207,65 @@ class Gate(unittest.TestCase):
                     f'POST /build?networkmode={mode} HTTP/1.1\r\nHost: docker\r\nContent-Type: application/x-tar\r\n'
                     'Content-Length: 0\r\n\r\n').encode())
 
+    def test_network_never_host(self):
+        for net in ('host', 'HOST', 'abc123', 'deadbeef'):
+            with self.subTest(net):
+                self.refused('POST', '/containers/create', self.create({'NetworkMode': net}))
+                self.refused('POST', '/containers/create', self.create(
+                    NetworkingConfig={'EndpointsConfig': {net: {}}}))
+                self.refused('POST', f'/networks/{net}/connect', {'Container': 'a'})
+        self.passes('POST', '/containers/create', self.create({'NetworkMode': 'proj_default'},
+                                                              NetworkingConfig={'EndpointsConfig': {'proj_default': {}}}))
+        self.passes('POST', '/networks/proj_default/connect', {'Container': 'a'})
+
+    def upgrade(self, answer, then):
+        """An upgrade request with `then` sent right behind it; dockerd answers `answer` and keeps the connection.
+        (what reached dockerd after the request, what the client got)."""
+        client, server = socket.socketpair()
+        t = threading.Thread(target=dockergate.handle, args=(server, self.upstream, self.table))
+        t.start()
+        client.sendall(self.req('POST', '/containers/abc/attach?stream=1&stdout=1',
+                                headers=('Connection: Upgrade', 'Upgrade: tcp')) + then)
+        up, _ = self.listener.accept()
+        reader = dockergate.Reader(up)
+        reader.until(b'\r\n\r\n', 1 << 16)
+        up.sendall(answer)
+        after = bytes(reader.buf)
+        up.settimeout(5)
+        try:
+            while True:
+                data = up.recv(65536)
+                if not data:
+                    break
+                after += data
+                if answer.startswith(b'HTTP/1.1 101'):
+                    break
+        except socket.timeout:
+            self.fail('the gate kept the connection to dockerd open')
+        up.close()
+        got = b''
+        while True:
+            data = client.recv(65536)
+            if not data:
+                break
+            got += data
+        client.close()
+        t.join()
+        return after, got
+
+    def test_upgrade_only_after_dockerd_switched(self):
+        evil = self.req('POST', '/containers/create', self.create({'Privileged': True}))
+        for answer in (b'HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}',
+                       b'HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n',
+                       b'HTTP/1.1 500 Error\r\nTransfer-Encoding: chunked\r\n\r\n2\r\n{}\r\n0\r\n\r\n'):
+            with self.subTest(answer[:12]):
+                after, got = self.upgrade(answer, evil)
+                self.assertEqual(after, b'', 'bytes after a failed upgrade reached dockerd')
+                self.assertIn(b'Connection: close', got)
+        after, got = self.upgrade(b'HTTP/1.1 101 UPGRADED\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nout', b'in')
+        self.assertEqual(after, b'in')
+        self.assertTrue(got.endswith(b'out'))
+
     def test_framing(self):
         for what, raw in [
             ('both lengths', b'POST /containers/create HTTP/1.1\r\nContent-Length: 2\r\nTransfer-Encoding: chunked'

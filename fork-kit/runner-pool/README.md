@@ -17,9 +17,11 @@ launcher that runs the job unit itself (the runner, its file view and network) b
   - `scan`, `status`, `unquarantine`.
 - `lib/pool.py`: what the verbs do.
 - `lib/dockergate.py`: the gate. It runs as the `-d` user (Python standard library only) and listens on the job's
-  socket `/run/runner-pool/<slot>/docker.sock` (mode 0660, the job's group). It forwards a Docker API request only
-  when every part of it is known and allowed. Anything else gets a 403 that names why
-  (`runner-pool dockergate: refused: ...`).
+  socket `/run/runner-pool/<slot>.gate/docker.sock` (mode 0660, the job's group). It forwards a Docker API request
+  only when every part of it is known and allowed. Anything else gets a 403 that names why
+  (`runner-pool dockergate: refused: ...`). An upgrade request (attach, exec start, BuildKit session) becomes a raw
+  stream only after dockerd has switched (101, or 200 with a raw-stream type); any other answer is relayed and the
+  connection is closed, so no unchecked request can follow it.
 - `proof/runner-pool-proof.py`: the live proof (needs root). Two throwaway slots show every wall holds on this host.
   It prints `ok`/`FAIL` per wall and removes all it made.
 - `tests/`: the gate's refusals and what the docker CLI, buildx and Compose send; subuid parsing and overlaps; slot
@@ -42,7 +44,8 @@ It is added only when no line of anyone else overlaps it, and its lines are writ
 | Folder                               | Owner         | What it is                                                                                              |
 | ------------------------------------ | ------------- | ------------------------------------------------------------------------------------------------------- |
 | `/var/lib/runner-pool/job/<slot>`    | the job       | The job's folder (0710). Containers bind from here only.                                                |
-| `/run/runner-pool/<slot>`            | the job       | Its run folder, holding the gate's socket.                                                              |
+| `/run/runner-pool/<slot>`            | the job       | Its run folder.                                                                                         |
+| `/run/runner-pool/<slot>.gate`       | root          | The gate's socket folder (0750, the job's group), so the job cannot swap the socket.                    |
 | `/run/runner-pool/<slot>-d`          | the `-d` user | Its run folder, holding dockerd's own socket.                                                           |
 | `/var/lib/runner-pool/docker/<slot>` | the `-d` user | dockerd's data-root (0700).                                                                             |
 | `/run/runner-pool/.state/<slot>`     | root          | lease.json, the slice name, the `clean` and `wiping` marks, and the helper's and the gate's file views. |
@@ -55,9 +58,10 @@ It is added only when no line of anyone else overlaps it, and its lines are writ
 - uses the job's network namespace;
 - has a delegated cgroup: rootlesskit (no detach-netns, own pid and cgroup namespaces) moves itself and dockerd into
   a child of it, so the cgroupfs driver gives each container its own cgroup beside them (inside the slice);
-- allows one private address on top of the slice's: 10.0.2.3, slirp4netns's DNS forwarder inside the rootless
-  network, for dockerd's and the containers' name lookups (slirp4netns asks the lease's public servers; its gateway
-  to loopback, 10.0.2.2, is off);
+- allows, on top of the slice's, 10.0.2.3 (slirp4netns's DNS forwarder inside the rootless network, for dockerd's
+  and the containers' name lookups; slirp4netns asks the lease's public servers; its gateway to loopback, 10.0.2.2,
+  is off) and Docker's own pool 172.31.0.0/16, which the job itself cannot reach;
+- has ProtectProc=invisible, and binds the job's folder nosymfollow, nosuid and nodev;
 - uses the containerd image store and daemon.json builder entitlements off;
 - has the systemd walls rootless Docker can live with (no syscall filter, namespace or address-family limits).
 
@@ -67,19 +71,22 @@ It is added only when no line of anyone else overlaps it, and its lines are writ
 - has no network;
 - has the full systemd walls, with no new privileges and an empty capability set.
 
-**Slice.** `runner-pool-<repo>-<class>-<N>.slice` has:
+**Slice.** `runner-pool-<repo>-<class>-<N>.slice` (a `-` in the repo or class becomes `_`, since a dash in a slice
+name means a level) has:
 
 - MemoryMax and MemorySwapMax=0;
 - CPUQuota and TasksMax;
-- IPAddressDeny of every private range except localhost and Docker's own pool (172.31.0.0/16), as one
-  IPAddressAllow (set-property keeps one drop-in per property, so a second one would replace the first).
+- IPAddressDeny of every private range, all of IPv6, and the lease's `--deny` addresses (the host's own public
+  ones); IPAddressAllow of localhost only. A unit's lists join its slice's and an allow wins, so the slice allows
+  nothing a unit inside it could not use. Each property is set once (set-property keeps one drop-in per property).
 
 ## A job's life
 
 ```sh
 runner-pool slot-add web-1           # once; again changes nothing
 runner-pool lease web-1 --job-unit runner-pool-job@web-1.service --netns <ns> --class build \
-  --memory-mb 4096 --cpu-percent 200 --job-paths <fork-fleet-job-paths.txt> --resolv <resolv.conf>
+  --memory-mb 4096 --cpu-percent 200 --job-paths <fork-fleet-job-paths.txt> --resolv <resolv.conf> \
+  --deny <the host's public addresses>
 # start the job unit in the printed slice, with ExecStopPost=+runner-pool wipe web-1, then:
 runner-pool docker-up web-1          # prints the job's DOCKER_HOST socket
 ```
@@ -105,9 +112,14 @@ When the scan finds nothing, the slot is `clean`. When it finds something, the s
 - Each step either finishes or leaves a mark. A wipe writes `wiping` first. A wipe that finds that mark left by an
   earlier wipe treats it as evidence and quarantines.
 - A lease refuses a slot that is quarantined, leased or not clean (it wipes first when the slot is not clean). It
-  refuses any of its folders that is already there.
+  refuses any of its folders that is already there. It writes lease.json last; when any step before fails, it wipes
+  the slot and passes the error on.
+- Every wipe step runs even when one before it failed; a failed step is evidence. The wipe removes `wiping` before it
+  writes `clean`. Deleting walks the tree without following links and without recursion, so a deep tree cannot stop
+  it.
 - `slot-add` run again checks the users' shape and the exact subid lines, and adds nothing.
-- `slot-remove` wipes first and refuses a quarantined slot.
+- `slot-remove` wipes first and refuses a quarantined slot. Run again after it stopped half-way, it removes what is
+  left (the subid lines by the `-d` user's name, then the users that still exist).
 
 ## Proof
 
