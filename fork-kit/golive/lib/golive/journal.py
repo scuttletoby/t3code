@@ -11,7 +11,9 @@ A run is: begin, then per step "started" and "done" (with its facts, such as has
 A run needs settling when it stopped (killed, or the machine went down) or ended with an error after its first
 step started: either can leave a half-applied state. Every later run reports it, and a changing run refuses to
 start until the owner puts the home right and runs `t3-golive settle` (settle()). A run that failed or was
-killed before its first step changed nothing (every change is made inside a step) and needs no settling.
+killed before its first step changed nothing (every change is made inside a step) and needs no settling; so does
+one whose every step was started with throwaway=True: such a step changes only a new folder of the run's own that
+nothing uses (a copy's pre-copy, which has no manifest), never the home.
 
 The rule every changing command keeps (fork #186): every change is made inside `r.step()`, and pre-checks run
 before the first step. Kit code that changes something calls `r.require_step()` first, so a change outside a step
@@ -273,9 +275,15 @@ def read(state_dir):
 def needs_settling(run):
     """True when the run stopped half-way, or ended with an error, after its first step started, and the owner
     has not settled it. Killed before its first step (a copy waiting for a quiet point), it changed nothing."""
-    if run['settled'] is not None or not run['steps'] or run.get('scratch'):
+    if run['settled'] is not None or not run['steps'] or run.get('scratch') or only_throwaway(run):
         return False  # a scratch run (rehearse) changes only its own clone, which its next run throws away
     return run['end'] is None or run['end']['result'] not in ('ok', 'refused')
+
+
+def only_throwaway(run):
+    """True when the run started steps and every one was started with throwaway=True (see the module text)."""
+    started = [s for s in run['steps'] if s['phase'] == 'started']
+    return bool(started) and all((s['data'] or {}).get('throwaway') is True for s in started)
 
 
 def unfinished(state_dir):

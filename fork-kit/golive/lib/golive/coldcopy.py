@@ -2,6 +2,11 @@
 (userdata/: the database with its WAL, settings and the other small files) into a new folder in backupDir, reads
 both sides back (SHA256 must match), writes the manifest LAST, starts the same build again and checks it runs.
 
+The copy is made in two passes so T3 is stopped only for what changed (fork: a home of a million small files kept
+T3 down for half an hour): the pre-copy (precopy()) copies everything while T3 still runs, without a sync per file,
+then syncs the folder once and reads the copy back; after the stop the final pass (finish_copy()) walks the stopped
+home again and copies only what is not provably the same as what the pre-copy read (see _same_since).
+
 A copy folder without a finished manifest is incomplete and is never used (incomplete_copies lists them; the kit
 deletes no data). A copy never goes over an old one, and restore() keeps a copy of every file it replaces under a
 name with a time in it (kept_files lists them), and records which kept files are the old home until it is done.
@@ -10,7 +15,7 @@ Every change is made inside a journalled step (journal.py); the checks and the w
 A guard (a second detached unit, started before T3 stops) waits for the run to end however it ends and starts T3
 again if the run left it stopped, so a killed copy cannot leave T3 down.
 """
-import datetime, hashlib, json, os, sqlite3, stat, subprocess, sys, time
+import contextlib, ctypes, datetime, errno, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, time
 
 from golive import check as check_mod, handoff, journal, live, osadapter, strays
 
@@ -26,6 +31,17 @@ OWNER_LOCK = 'server-owner.sqlite'  # upstream's ownership lock (serverOwnership
 RESTORE_TEMP, ASIDE = '.golive-restore-', '.golive-aside-'
 RESTORE_MARK = 'golive-restore-unfinished.json'  # in userdata/ from before a restore's first removal until it is done
 SKIP = frozenset({'logs', 'server-runtime.json', OWNER_LOCK, OWNER_LOCK + '-journal', RESTORE_MARK})
+# Upstream's atomic write (packages/shared/src/atomicWrite.ts) makes a temp folder t3-write-<6 chars> beside the file
+# it replaces and removes it after the rename: it never holds the home's data, at any depth, so it is never copied
+# (a copy that walked into one while it went away failed: the laptop's first copy of 12-18).
+T3_WRITE_TEMP = re.compile(r't3-write-[A-Za-z0-9]{6}')
+# A pre-copied file counts as unchanged at the stop only if its change time (ctime: set by the kernel on every write,
+# truncate, chmod or rename onto it; no program can set it back) is the same as when the pre-copy read it AND is older
+# than the pre-copy's start by this much. The kernel stamps ctime from a coarse clock (a tick of a few ms), so a write
+# in the same tick as the pre-copy's look could leave ctime as it was; a file changed this close to the start, or
+# later, is copied again in the stop window instead (as git's index does with "racily clean" files). This holds while
+# the clock is not set back by more than this during a copy.
+RACY_NS = 2 * 10**9
 QUIET_GAP, STOP_WAIT, START_WAIT, POLL = 60, 120, 180, 1.0  # seconds; tests make them small
 GUARD_WAIT = 30  # seconds for the guard to say it waits, before T3 may stop
 GUARD_LOG = 'guard.log'
@@ -73,7 +89,8 @@ def _in_time(deadline):
 
 
 def _copy_file(src, dst, deadline, mode):
-    """Copy src to a new file dst (never over one) and return (bytes, sha256 of what was read); fsynced."""
+    """Copy src to a new file dst (never over one) and return (bytes, sha256 of what was read); fsynced. The stop
+    window's copy: few files (the final pass), so one sync each is cheap and names the file that failed."""
     h, size = hashlib.sha256(), 0
     fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
     try:
@@ -96,12 +113,24 @@ def _raise(error):
     raise error  # os.walk's onerror: an unreadable folder stops the copy instead of being skipped in silence
 
 
-def plan(userdata, skip=frozenset()):
+def _sig(st):
+    """What says a file is still the one that was read: same inode, size, mtime, ctime and mode."""
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
+
+
+def plan(userdata, skip=frozenset(), live=False, sigs=None):
     """What a copy takes from userdata/: [{'path', 'kind', 'bytes', 'mode'[, 'target']}] top-down, and the total
     bytes. Plain files, folders and links; anything else (a socket, a fifo) is left out and named. A folder that
-    cannot be read raises OSError (a copy that says complete must hold everything)."""
+    cannot be read raises OSError (a copy that says complete must hold everything). T3's write temp folders
+    (T3_WRITE_TEMP) are never taken. live=True: T3 runs and may change the home while it is walked, so an entry or
+    folder below userdata/ that is gone when it is looked at (FileNotFoundError only) is left out: it is no longer
+    there; every other error still raises. sigs: a dict that gets _sig() of each planned file."""
+    def onerror(error):
+        if live and isinstance(error, FileNotFoundError) and error.filename != userdata:
+            return  # a folder T3 removed between its parent's listing and its own
+        raise error
     entries, total, left_out = [], 0, []
-    for d, dirs, names in os.walk(userdata, onerror=_raise):
+    for d, dirs, names in os.walk(userdata, onerror=onerror):
         rel_d = os.path.relpath(d, userdata)
         for n in sorted(dirs + names):
             rel = n if rel_d == '.' else f'{rel_d}/{n}'
@@ -110,15 +139,27 @@ def plan(userdata, skip=frozenset()):
                 if n in dirs:
                     dirs.remove(n)
                 continue
-            st = os.lstat(os.path.join(d, n))
+            try:
+                st = os.lstat(os.path.join(d, n))
+                target = os.readlink(os.path.join(d, n)) if stat.S_ISLNK(st.st_mode) else None
+            except FileNotFoundError:
+                if not (live or (n in dirs and T3_WRITE_TEMP.fullmatch(n))):
+                    raise
+                st = None  # gone: T3 removed it (live), or a write temp folder went away
+            if st is None or (stat.S_ISDIR(st.st_mode) and T3_WRITE_TEMP.fullmatch(n)):
+                if n in dirs:
+                    dirs.remove(n)
+                continue
             mode = stat.S_IMODE(st.st_mode)
             if stat.S_ISLNK(st.st_mode):
-                entries.append({'path': rel, 'kind': 'link', 'target': os.readlink(os.path.join(d, n))})
+                entries.append({'path': rel, 'kind': 'link', 'target': target})
             elif stat.S_ISDIR(st.st_mode):
                 entries.append({'path': rel, 'kind': 'dir', 'mode': mode})
             elif stat.S_ISREG(st.st_mode):
                 entries.append({'path': rel, 'kind': 'file', 'bytes': st.st_size, 'mode': mode})
                 total += st.st_size
+                if sigs is not None:
+                    sigs[rel] = _sig(st)
             else:
                 left_out.append(rel)
         dirs.sort()
@@ -198,6 +239,186 @@ def copy_userdata(run, home, dest, deadline, skip=frozenset(), inside=False):
     return entries, total, left_out
 
 
+def _syncfs(path):
+    """One sync of the filesystem that holds path (syncfs(2)): the pre-copy's files and folders reach the disk in one
+    go, not one fsync each, and a write-back error is reported (Linux 5.8 and later), as an fsync would."""
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), path)
+    finally:
+        os.close(fd)
+
+
+def _precopy_file(src, dst, mode):
+    """The pre-copy of one file, while T3 runs: (bytes, sha256 of what was read, _sig before the read, _sig after),
+    or None when src is gone or is no longer a plain file (T3 changed it: the final pass decides). Not synced here
+    (precopy syncs the folder once)."""
+    try:
+        fd_in = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError as e:
+        if e.errno in (errno.ENOENT, errno.ELOOP):  # gone, or a link now: not the file the walk saw
+            return None
+        raise
+    try:
+        before = os.fstat(fd_in)
+        if not stat.S_ISREG(before.st_mode):
+            return None
+        h, size = hashlib.sha256(), 0
+        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+        try:
+            while chunk := os.read(fd_in, CHUNK):
+                h.update(chunk)
+                size += len(chunk)
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(fd, view):]
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
+        return size, h.hexdigest(), _sig(before), _sig(os.fstat(fd_in))
+    finally:
+        os.close(fd_in)
+
+
+def precopy(run, home, dest, made):
+    """The pre-copy (in a step, while T3 runs): every planned entry of the live home into the new folder
+    dest/userdata, one sync of the folder at the end, then every copied file read back from disk. Returns what it
+    holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled)}: settled when the file did not
+    change while it was read and its ctime is older than the pre-copy's start by RACY_NS (_same_since). What T3
+    removes or replaces while this runs is left out or taken as it was: finish_copy() puts it right after the stop.
+    dest is new (never over an old copy): once this made it, it is appended to made (dropped_if_unused's list), so
+    only a folder this run made is ever removed. A pre-copy that fails leaves it for the caller to remove (drop)."""
+    run.require_step('pre-copy')
+    userdata, out = os.path.join(home, 'userdata'), os.path.join(dest, 'userdata')
+    began = time.time_ns()
+    entries, _, _ = plan(userdata, live=True)
+    os.makedirs(os.path.dirname(dest), mode=0o700, exist_ok=True)
+    os.mkdir(dest, 0o700)  # FileExistsError: never over an old copy
+    made.append(dest)
+    os.mkdir(out, 0o700)
+    held = {}
+    for e in entries:
+        rel = e['path']
+        src, dst = os.path.join(userdata, rel), os.path.join(out, rel)
+        if e['kind'] == 'dir':
+            os.mkdir(dst, 0o700)
+            held[rel] = ('dir',)
+        elif e['kind'] == 'link':
+            os.symlink(e['target'], dst)
+            held[rel] = ('link', e['target'])
+        else:
+            got = _precopy_file(src, dst, e['mode'])
+            if got is not None:
+                size, digest, before, after = got
+                settled = (after == before and size == before[2] and before[4] < began - RACY_NS)
+                held[rel] = ('file', digest, before, settled)
+    _syncfs(dest)
+    for rel, h in held.items():
+        if h[0] == 'file':
+            got = _hash(os.path.join(out, rel), drop_cache=True)
+            if got != h[1]:
+                raise RuntimeError(f'pre-copy read-back: {os.path.join(out, rel)} has sha256 {got}, the pre-copy '
+                                   f'read {h[1]}')
+    return held
+
+
+def _same_since(held, entry, sigs):
+    """True when the pre-copy's entry stands for the stopped home's entry as it is: the same kind; a link to the
+    same target; a file whose _sig is what the pre-copy saw, settled (see RACY_NS)."""
+    if entry is None or held[0] != entry['kind']:  # gone from the stopped home, or another kind now
+        return False
+    if held[0] == 'link':
+        return held[1] == entry['target']
+    return held[0] == 'dir' or (held[3] and held[2] == sigs.get(entry['path']))
+
+
+def finish_copy(run, home, dest, deadline, held):
+    """The final pass (in the step "cold-copy", T3 stopped, within the stop limit): walks the stopped home and makes
+    dest/userdata exactly its plan. What the pre-copy (held) holds that is the same (_same_since) stays, with the
+    sha256 the pre-copy read and read back; the rest is removed (deepest first) and what the home has is copied as
+    copy_userdata does, one fsync each. Returns (entries, total, left_out, fresh): fresh are the files copied
+    now, the only ones the stop window's read-back must read (both sides). Only the folders whose entries changed
+    now are synced again (the pre-copy synced the rest)."""
+    run.require_step('cold copy')
+    userdata, out = os.path.join(home, 'userdata'), os.path.join(dest, 'userdata')
+    sigs = {}
+    entries, total, left_out = plan(userdata, sigs=sigs)
+    planned = {e['path']: e for e in entries}
+    stale = {rel for rel, h in held.items() if not _same_since(h, planned.get(rel), sigs)}
+    touched = set()
+    for rel in sorted(stale, key=lambda r: r.count('/'), reverse=True):  # a folder's entries before the folder
+        _in_time(deadline)
+        path = os.path.join(out, rel)
+        if held[rel][0] == 'dir':
+            os.rmdir(path)  # its entries went first; anything else in it is not the pre-copy's: stop, never delete
+        else:
+            os.unlink(path)
+        touched.add(os.path.dirname(rel))
+    fresh = []
+    for e in entries:
+        rel = e['path']
+        if rel in held and rel not in stale:
+            if e['kind'] == 'file':
+                e['sha256'] = held[rel][1]
+            continue
+        _in_time(deadline)
+        src, dst = os.path.join(userdata, rel), os.path.join(out, rel)
+        if e['kind'] == 'dir':
+            os.mkdir(dst, 0o700)
+        elif e['kind'] == 'link':
+            os.symlink(e['target'], dst)
+        else:
+            size, e['sha256'] = _copy_file(src, dst, deadline, e['mode'])
+            if size != e['bytes']:
+                raise RuntimeError(f'{src} changed size while T3 was stopped ({e["bytes"]} -> {size} bytes)')
+            fresh.append(e)
+        touched.add(os.path.dirname(rel))
+    for rel in sorted(touched, key=lambda r: r.count('/'), reverse=True):
+        path = os.path.join(out, rel)
+        if os.path.isdir(path) and not os.path.islink(path):
+            _fsync_dir(path)
+    _fsync_dir(out)
+    _fsync_dir(dest)
+    _fsync_dir(os.path.dirname(dest))
+    return entries, total, left_out, fresh
+
+
+def drop(run, backup_dir, dest):
+    """Remove this run's own pre-copy (in a step), when the run ends before the stop: it has no manifest, is never
+    used and is as big as the home. Only a folder named as a copy, right inside backupDir, and with no manifest."""
+    run.require_step('drop pre-copy')
+    name = os.path.basename(dest)
+    if (os.path.dirname(dest) != backup_dir or not name.startswith(('t3-copy-', 't3-switch-'))
+            or os.path.lexists(os.path.join(dest, MANIFEST))):
+        raise RuntimeError(f'{dest} is not a pre-copy this run may remove')
+    if os.path.lexists(dest):
+        shutil.rmtree(dest)
+
+
+@contextlib.contextmanager
+def dropped_if_unused(run, backup_dir, dest, copying):
+    """Around a run from its pre-copy on: a refusal or error that ends the run before its stop-window copy began
+    (copying() still false; a stop that failed included, raised once T3 runs again) removes the pre-copy (step
+    "drop-pre-copy") as the run ends, if this run made it (the list this yields, which precopy fills). Once the
+    copy in the stop window began, the folder is kept, as every copy after a failure is (an incomplete one is never
+    used; the owner looks)."""
+    made = []
+    try:
+        yield made
+    except BaseException as e:
+        if not made or copying() or not isinstance(e, Exception):
+            raise  # a kill-like interrupt leaves it, as a kill does: status names it as an incomplete copy
+        try:
+            with run.step('drop-pre-copy', dest=dest, throwaway=True):
+                drop(run, backup_dir, dest)
+        except Exception as d:  # noqa: BLE001  (the run's own error comes first)
+            e.add_note(f'its pre-copy {dest} could not be removed ({type(d).__name__}: {d}); it has no manifest and is '
+                       'never used')
+        raise
+
+
 def read_back(home, dest, entries, deadline):
     """Read both sides from disk again: the copy and the source must both match the hash taken while copying."""
     for e in entries:
@@ -261,7 +482,8 @@ def verify_copy(copy_dir):
 def incomplete_copies(backup_dir):
     """Read only: [(folder, bytes)] of the copy folders (t3-copy-*, and the switch's t3-switch-*) in backup_dir with
     no finished manifest, left by a copy killed or failed half-way. They are never used, and the kit deletes no
-    data: the owner removes them (a copy names them, and a refusal for free disk counts them)."""
+    data (only a run's own pre-copy when that run ends before it copied at the stop: dropped_if_unused): the owner
+    removes them (a copy names them, and a refusal for free disk counts them)."""
     try:
         names = sorted(n for n in os.listdir(backup_dir) if n.startswith(('t3-copy-', 't3-switch-')))
     except FileNotFoundError:
@@ -1116,7 +1338,7 @@ def _home_problem(cfg):
 
 def _plan_total(cfg):
     try:
-        return plan(os.path.join(cfg.home, 'userdata'))[1]
+        return plan(os.path.join(cfg.home, 'userdata'), live=True)[1]
     except OSError as e:
         raise journal.Refused(f'the T3 home cannot be read in full ({e}); nothing was changed') from None
 
@@ -1258,98 +1480,107 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
         dest = os.path.join(cfg.backup_dir, f't3-copy-{_stamp()}-{server["version"]}')
         if os.path.lexists(dest):
             raise journal.Refused(f'{dest} already exists; a copy never goes over another: try again in a second')
-        with run.step('guard') as facts:
-            unit = facts['unit'] = f't3-golive-guard-{os.getpid()}-{os.urandom(3).hex()}'
+        say(f'pre-copy of the home into {dest}, while T3 runs')
+        copying = []  # set as the stop window's copy begins: from then the folder is the run's copy, kept
+        with dropped_if_unused(run, cfg.backup_dir, dest, lambda: bool(copying)) as made:
+            with run.step('pre-copy', dest=dest, throwaway=True) as facts:
+                held = precopy(run, cfg.home, dest, made)
+                facts['files'] = sum(h[0] == 'file' for h in held.values())
+            with run.step('guard') as facts:
+                unit = facts['unit'] = f't3-golive-guard-{os.getpid()}-{os.urandom(3).hex()}'
+                try:
+                    adapter.run_detached(unit, [KIT_BIN, 'guard', '--run', run.id])
+                    facts['waiting'] = _guard_waiting(cfg.state_dir, run.id)
+                except osadapter.AdapterError as e:
+                    facts.update(waiting=False, error=str(e))
+            look = f'look at: journalctl --user -u {unit}, and {os.path.join(cfg.state_dir, GUARD_LOG)}'
+            if not facts['waiting']:
+                raise journal.Refused(f'the guard {unit} did not come up within {GUARD_WAIT} s'
+                                      f'{": " + facts["error"] if "error" in facts else ""}; T3 was not stopped; '
+                                      f'{look}')
+            failed_hook = _hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
+            if failed_hook is None and not owner_says_go:
+                ok, detail = quiet_now(cfg, server['version'])
+                failed_hook = None if ok else f'not quiet any more: {detail}'
+            if failed_hook is None:  # the last look before the stop
+                failed_hook = _server_changed(cfg, adapter, server) or _home_problem(cfg)
+            if failed_hook is None and not _guard_alive(adapter, unit):
+                failed_hook = f'the guard {unit} is not running any more ({look})'
+            # before the marker: a run refused here leaves none behind for SSH launches to wait on
+            failed_hook = failed_hook or _blind(cfg, adapter, server) or open_gap(cfg.home)
+            if failed_hook is not None:
+                again = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
+                if again:  # jobs may stay paused: not a clean refusal, the owner must look (settle)
+                    raise RuntimeError(f'{failed_hook}; T3 was not stopped; then a post hook failed: {again}')
+                raise journal.Refused(f'{failed_hook}; T3 was not stopped')
+            say(f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy')
+            error, lock, stopping, watch = None, None, False, None
             try:
-                adapter.run_detached(unit, [KIT_BIN, 'guard', '--run', run.id])
-                facts['waiting'] = _guard_waiting(cfg.state_dir, run.id)
-            except osadapter.AdapterError as e:
-                facts.update(waiting=False, error=str(e))
-        look = f'look at: journalctl --user -u {unit}, and {os.path.join(cfg.state_dir, GUARD_LOG)}'
-        if not facts['waiting']:
-            raise journal.Refused(f'the guard {unit} did not come up within {GUARD_WAIT} s'
-                                  f'{": " + facts["error"] if "error" in facts else ""}; T3 was not stopped; {look}')
-        failed_hook = _hooks(run, 'pre-hooks', cfg.pre_hooks, cfg.home)
-        if failed_hook is None and not owner_says_go:
-            ok, detail = quiet_now(cfg, server['version'])
-            failed_hook = None if ok else f'not quiet any more: {detail}'
-        if failed_hook is None:  # the last look before the stop
-            failed_hook = _server_changed(cfg, adapter, server) or _home_problem(cfg)
-        if failed_hook is None and not _guard_alive(adapter, unit):
-            failed_hook = f'the guard {unit} is not running any more ({look})'
-        # before the marker: a run refused here leaves none behind for SSH launches to wait on
-        failed_hook = failed_hook or _blind(cfg, adapter, server) or open_gap(cfg.home)
-        if failed_hook is not None:
-            again = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
-            if again:  # jobs may stay paused: not a clean refusal, the owner must look (settle)
-                raise RuntimeError(f'{failed_hook}; T3 was not stopped; then a post hook failed: {again}')
-            raise journal.Refused(f'{failed_hook}; T3 was not stopped')
-        say(f'stopping {osadapter.UNIT} (t3 {server["version"]}, pid {server["pid"]}) for the copy')
-        error, lock, stopping, watch = None, None, False, None
-        try:
-            # From before the stop until T3 runs again: a server a desktop app's SSH launch starts on the home is
-            # stopped (strays.py); one that ran while the copy was made fails the copy (it may miss its writes).
-            watch = strays.Watch(cfg.home, adapter.own_unit())
-            with run.step('stop-service', version=server['version'], pid=server['pid'], ownerSaysGo=owner_says_go,
-                          marker=handoff.marker_path(cfg.home)):
-                stopping = True
-                adapter.stop()
-                _wait_stopped(adapter, server['pid'])
-                lock = hold_owner_lock(os.path.join(cfg.home, 'userdata'), STOP_WAIT)
-                if handoff.adopt(cfg.home, lock):  # held until the start hands the home over
-                    lock = None
-                _same_after_stop(cfg, server)
-            strays.checkpoint(run, watch, say)
-            deadline = _clock() + cfg.stop_limit_seconds
-            with run.step('cold-copy', dest=dest) as facts:
-                entries, total, left_out = copy_userdata(run, cfg.home, dest, deadline)
-                facts.update(files=sum(e['kind'] == 'file' for e in entries), bytes=total, leftOut=left_out)
-            strays.checkpoint(run, watch, say, copied=True)
-            with run.step('read-back') as facts:
-                read_back(cfg.home, dest, entries, deadline)
-                facts['sha256'] = {e['path']: e['sha256'] for e in entries if e['path'] in _family(live.DATABASE)}
-            strays.checkpoint(run, watch, say, copied=True)
-            with run.step('manifest') as facts:
-                write_manifest(run, dest, {
-                    'manifestVersion': MANIFEST_VERSION, 'complete': True, 'createdAt': _stamp(), 'runId': run.id,
-                    'home': cfg.home, 'liveVersion': server['version'], 'bytes': total, 'files': entries,
-                    'leftOut': left_out})
-                facts['manifest'] = os.path.join(dest, MANIFEST)
-                facts['reportCounts'] = result.get('counts')  # read by check before the wait; `back` compares
-        except BaseException as e:
-            error = e
-        finally:
-            if lock is not None:
-                lock.close()
-        errors = [error] if error is not None else []
-        if stopping:
-            # After an update caught at the stop the service starts the build its state names (or upstream's
-            # launcher finishes or rolls back the pending update): wait for whichever build, and say which runs.
-            updated = isinstance(error, UpdateAtStop)
-            restart_error, again = _restart(run, cfg, adapter, server, say, None if updated else server['version'])
-            if restart_error is not None:
-                errors.append(restart_error)
-            elif updated:
-                error.add_note(f'T3 runs again, on t3 {again["version"]} (pid {again["pid"]})')
-        if watch is not None:  # it ran until T3 ran again: what it stopped since the last step is journalled now
-            watch.close()
-            try:
-                strays.journal_stops(run, watch, say)
+                # From before the stop until T3 runs again: a server a desktop app's SSH launch starts on the home is
+                # stopped (strays.py); one that ran while the copy was made fails the copy (it may miss its writes).
+                watch = strays.Watch(cfg.home, adapter.own_unit())
+                with run.step('stop-service', version=server['version'], pid=server['pid'], ownerSaysGo=owner_says_go,
+                              marker=handoff.marker_path(cfg.home)):
+                    stopping = True
+                    adapter.stop()
+                    _wait_stopped(adapter, server['pid'])
+                    lock = hold_owner_lock(os.path.join(cfg.home, 'userdata'), STOP_WAIT)
+                    if handoff.adopt(cfg.home, lock):  # held until the start hands the home over
+                        lock = None
+                    _same_after_stop(cfg, server)
+                strays.checkpoint(run, watch, say)
+                deadline = _clock() + cfg.stop_limit_seconds
+                with run.step('cold-copy', dest=dest) as facts:
+                    copying.append(True)
+                    entries, total, left_out, fresh = finish_copy(run, cfg.home, dest, deadline, held)
+                    facts.update(files=sum(e['kind'] == 'file' for e in entries), bytes=total, leftOut=left_out,
+                                 copiedAtStop=len(fresh), bytesAtStop=sum(e['bytes'] for e in fresh))
+                strays.checkpoint(run, watch, say, copied=True)
+                with run.step('read-back') as facts:
+                    read_back(cfg.home, dest, fresh, deadline)  # the rest the pre-copy read back, and is unchanged
+                    facts['sha256'] = {e['path']: e['sha256'] for e in entries if e['path'] in _family(live.DATABASE)}
+                strays.checkpoint(run, watch, say, copied=True)
+                with run.step('manifest') as facts:
+                    write_manifest(run, dest, {
+                        'manifestVersion': MANIFEST_VERSION, 'complete': True, 'createdAt': _stamp(), 'runId': run.id,
+                        'home': cfg.home, 'liveVersion': server['version'], 'bytes': total, 'files': entries,
+                        'leftOut': left_out})
+                    facts['manifest'] = os.path.join(dest, MANIFEST)
+                    facts['reportCounts'] = result.get('counts')  # read by check before the wait; `back` compares
+            except BaseException as e:
+                error = e
+            finally:
+                if lock is not None:
+                    lock.close()
+            errors = [error] if error is not None else []
+            if stopping:
+                # After an update caught at the stop the service starts the build its state names (or upstream's
+                # launcher finishes or rolls back the pending update): wait for whichever build, and say which runs.
+                updated = isinstance(error, UpdateAtStop)
+                restart_error, again = _restart(run, cfg, adapter, server, say, None if updated else server['version'])
+                if restart_error is not None:
+                    errors.append(restart_error)
+                elif updated:
+                    error.add_note(f'T3 runs again, on t3 {again["version"]} (pid {again["pid"]})')
+            if watch is not None:  # it ran until T3 ran again: what it stopped since the last step is journalled now
+                watch.close()
+                try:
+                    strays.journal_stops(run, watch, say)
+                except BaseException as e:
+                    errors.append(e)
+            try:  # a journal that cannot be written stops this too: the guard then runs the post hooks
+                failed_hook = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
+                if failed_hook:
+                    errors.append(RuntimeError(f'post hook failed: {failed_hook}'))
             except BaseException as e:
                 errors.append(e)
-        try:  # a journal that cannot be written stops this too: the guard then runs the post hooks
-            failed_hook = _hooks(run, 'post-hooks', cfg.post_hooks, cfg.home)
-            if failed_hook:
-                errors.append(RuntimeError(f'post hook failed: {failed_hook}'))
-        except BaseException as e:
-            errors.append(e)
-        if errors:
-            first = errors[0]
-            for later in errors[1:]:
-                first.add_note(f'then: {type(later).__name__}: {later}')
-            raise first
-        return {'copy': dest, 'bytes': total, 'liveVersion': server['version'], 'leftOut': left_out,
-                'incompleteCopies': [f for f, _ in incomplete], 'keptFiles': [f for f, _ in kept]}
+            if errors:
+                first = errors[0]
+                for later in errors[1:]:
+                    first.add_note(f'then: {type(later).__name__}: {later}')
+                raise first
+            return {'copy': dest, 'bytes': total, 'liveVersion': server['version'], 'leftOut': left_out,
+                    'incompleteCopies': [f for f, _ in incomplete], 'keptFiles': [f for f, _ in kept]}
 
 
 def guard(cfg, adapter, run_id):
