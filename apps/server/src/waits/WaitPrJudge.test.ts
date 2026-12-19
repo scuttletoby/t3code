@@ -554,7 +554,8 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
         assert.strictEqual(mismatch.code, "invalid");
         assert.include(mismatch.message, "names #9, not #8");
         const made = yield* register(before, prWait({ url, until: "merged" }), BARE_PROJECT);
-        assert.strictEqual(made.state, "waiting");
+        if (made.state !== "waiting")
+          return assert.fail(`expected a waiting wait, got ${made.state}`);
         assert.deepStrictEqual(host.reads, ["detail github.com other/gadgets#9 stale:false"]);
         const [stored] = yield* storedWaits(filePath);
         assert.deepStrictEqual(stored?.spec, {

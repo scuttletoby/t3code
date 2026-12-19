@@ -179,11 +179,9 @@ export const makePrJudge = Effect.fn("WaitPrJudge.make")(function* () {
       spec.repository ??
       (identity === null ? null : sourceControlDefinitions.repositorySelector(identity));
     if (repository === null) return remoteProblem(NO_REPOSITORY, registering);
-    // A wait keeps the host and repository of its first read: a later remote change (a
-    // fork's remote flipped to upstream) must not end it from another pull request's number.
-    // A pinned host (a first read's, or a pull request URL's) is the pull request's key as it
-    // is: building a URL from it would refuse every host without a public URL shape (Azure,
-    // self-hosted), though the pull request service reads by key and routes by host itself.
+    // A wait keeps its first read's host and repository: a later remote change must not end it
+    // from another pull request's number. A pinned host is read by key as it is, never rebuilt
+    // into a URL (that would refuse hosts without a public URL shape: Azure, self-hosted).
     const target =
       spec.host === undefined
         ? yield* Effect.result(resolveTarget({ repository, number: spec.number }, withRemote))
