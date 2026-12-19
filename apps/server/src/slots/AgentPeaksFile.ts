@@ -1,6 +1,6 @@
 /**
- * Fork (dynamic slots D5): each agent kind's last run peaks in the state folder's `agent-peaks.json`,
- * so learned costs survive a restart. A missing or undecodable file holds no runs; a failed read or
+ * Fork (dynamic slots D5): each agent kind's last run peaks, with when each run ended (a cost counts
+ * the last 24 hours), in the state folder's `agent-peaks.json`, so learned costs survive a restart. A missing or undecodable file holds no runs; a failed read or
  * write is logged and the gate goes on from memory. A file this server could not read, or a newer
  * server's (found at load or at any later write), is never written over.
  */
