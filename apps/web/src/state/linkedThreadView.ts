@@ -3,6 +3,7 @@ import { scopedThreadKey, scopeThreadRef } from "@t3tools/client-runtime/environ
 import type { SideThreadOpenIntent } from "@t3tools/client-runtime/side-thread";
 import {
   connectLinkedEnvironment,
+  type LinkedEnvironmentConnection,
   type LinkedThreadOpen,
   resolveLinkedThreadOpen,
 } from "@t3tools/client-runtime/linked-thread";
@@ -181,6 +182,100 @@ const linkedEnvironmentConnectAtom = Atom.family((key: string) =>
   ),
 );
 
+/** The environment to connect to, and the connected one whose link to it asks for the pairing. */
+export interface LinkedEnvironmentPairingTarget {
+  readonly viaEnvironmentId: EnvironmentId;
+  readonly environmentId: EnvironmentId;
+  readonly label: string;
+}
+
+/**
+ * Pairs this client with a linked environment in one step: the linking environment asks it over
+ * the link for a sign-in for this client, which is saved like any pairing. Without `mayPair` the
+ * linking environment would refuse, so the user is left to pair with a code of their own.
+ */
+function usePairThroughLink() {
+  const quiet = { reportFailure: false, reportDefect: false } as const;
+  const requestPairing = useAtomCommand(peerLinkEnvironment.pairClient, quiet);
+  const reaches = useAtomCommand(reachesEnvironment, quiet);
+  const pair = useAtomCommand(connectPairing, quiet);
+  return (
+    target: LinkedEnvironmentPairingTarget,
+    mayPair = true,
+  ): Promise<LinkedEnvironmentConnection> =>
+    connectLinkedEnvironment({
+      label: target.label,
+      requestPairing: async () => {
+        if (!mayPair) return null;
+        const result = await requestPairing({
+          environmentId: target.viaEnvironmentId,
+          input: { environmentId: target.environmentId },
+        });
+        return result._tag === "Success" ? result.value : null;
+      },
+      reaches: async (host) => {
+        const result = await reaches({ host, environmentId: target.environmentId });
+        return result._tag === "Success" && result.value;
+      },
+      pair: async ({ host, pairingCode }) => {
+        const result = await pair({
+          host,
+          pairingCode,
+          expectedEnvironmentId: target.environmentId,
+        });
+        return result._tag === "Success";
+      },
+    });
+}
+
+/** A machine the client knows only through other environments' links to it. */
+export interface LinkedEnvironmentTarget extends AddEnvironmentPrefill {
+  /** Connected environments whose link to it has full access, so each can pair this client there. */
+  readonly via: ReadonlyArray<EnvironmentId>;
+}
+
+/** Why the one-step pairing did not connect, for the pairing-code dialog to say. */
+export type LinkedEnvironmentPairingFailure = Exclude<
+  LinkedEnvironmentConnection,
+  { readonly type: "connected" }
+>;
+
+/**
+ * Adds a machine known only through a link: in one step through the first link that can pair
+ * this client there, else with a pairing code of the user's own. `addWithCode` opens the
+ * pairing-code dialog; `failure` is null when no link could be asked.
+ */
+export function useAddLinkedEnvironment(
+  addWithCode: (
+    prefill: AddEnvironmentPrefill,
+    failure: LinkedEnvironmentPairingFailure | null,
+  ) => void,
+) {
+  const pairThroughLink = usePairThroughLink();
+  return async (target: LinkedEnvironmentTarget): Promise<LinkedEnvironmentConnection | null> => {
+    let failure: LinkedEnvironmentPairingFailure | null = null;
+    for (const viaEnvironmentId of target.via) {
+      const outcome = await pairThroughLink({
+        viaEnvironmentId,
+        environmentId: target.environmentId,
+        label: target.label,
+      });
+      if (outcome.type === "connected") return outcome;
+      // A link that reached the machine knows its address better than the map does.
+      if (failure === null || failure.type === "unreachable") failure = outcome;
+    }
+    addWithCode(
+      {
+        environmentId: target.environmentId,
+        label: failure?.label ?? target.label,
+        host: (failure?.type === "manual" ? failure.host : null) ?? target.host,
+      },
+      failure,
+    );
+    return failure;
+  };
+}
+
 /**
  * Connects this client to the environment `surface`'s thread lives in. One step when the linking
  * environment can get a pairing for this client: the thread then opens there, in place of the
@@ -197,10 +292,7 @@ export function useConnectLinkedEnvironment(
   const mayPair = useAtomValue(
     peerLinkEnvironment.pairClient.permissionAtom(surface.viaEnvironmentId),
   );
-  const quiet = { reportFailure: false, reportDefect: false } as const;
-  const requestPairing = useAtomCommand(peerLinkEnvironment.pairClient, quiet);
-  const reaches = useAtomCommand(reachesEnvironment, quiet);
-  const pair = useAtomCommand(connectPairing, quiet);
+  const pairThroughLink = usePairThroughLink();
   const [state, setState] = useAtom(
     linkedEnvironmentConnectAtom(
       `${panelRef === null ? "main" : scopedThreadKey(panelRef)}:${surface.id}`,
@@ -230,30 +322,8 @@ export function useConnectLinkedEnvironment(
       (panelRef === null ||
         selectActiveRightPanelSurface(useRightPanelStore.getState().byThreadKey, panelRef)?.id ===
           surface.id);
-    const outcome = await connectLinkedEnvironment({
-      label: surface.label,
-      requestPairing: async () => {
-        // Without it the linking environment refuses; the user can still pair by hand.
-        if (!mayPair) return null;
-        const result = await requestPairing({
-          environmentId: surface.viaEnvironmentId,
-          input: { environmentId: surface.environmentId },
-        });
-        return result._tag === "Success" ? result.value : null;
-      },
-      reaches: async (host) => {
-        const result = await reaches({ host, environmentId: surface.environmentId });
-        return result._tag === "Success" && result.value;
-      },
-      pair: async ({ host, pairingCode }) => {
-        const result = await pair({
-          host,
-          pairingCode,
-          expectedEnvironmentId: surface.environmentId,
-        });
-        return result._tag === "Success";
-      },
-    }).finally(stopWatchingTab);
+    // Without it the linking environment refuses; the user can still pair by hand.
+    const outcome = await pairThroughLink(surface, mayPair).finally(stopWatchingTab);
     if (outcome.type === "unreachable") {
       setState({ phase: "unreachable", label: outcome.label });
       return outcome;
