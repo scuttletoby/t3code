@@ -4440,8 +4440,9 @@ test("fork-checks checks fork lines counted from upstream on main's full history
     .filter((line) => /fetch .*origin "\$HEAD_SHA"$/.test(line));
   assert.equal(tipFetch.length, 1);
   assert.doesNotMatch(tipFetch[0], /--depth/);
+  // In a run block, after the fetch of the blobs it reads (#2191).
   assert.deepEqual(runs(read("fork-tests.yml")), [
-    "        run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD",
+    "          node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD",
   ]);
   // Fork tests daily calls it.
   assert.match(

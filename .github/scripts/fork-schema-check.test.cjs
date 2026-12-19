@@ -650,7 +650,8 @@ function prCodeProblems(workflow) {
   // The only checkout is of github.sha (the range step's HEAD_SHA): main's tip when Fork tests daily calls it, the
   // default branch on a pull request (its scripts; the pull request's commits are only diffed).
   // Through git_retry (#2191): the checkout fetches the files it writes, and git's own fetch of them has no retry.
-  const checkouts = code.match(/git(?:_retry)? (checkout|switch|worktree|reset|read-tree)\b.*/g) ?? [];
+  const checkouts =
+    code.match(/git(?:_retry)? (checkout|switch|worktree|reset|read-tree)\b.*/g) ?? [];
   expect(
     checkouts.length > 0 &&
       checkouts.every((c) => c === 'git_retry checkout -q -f --detach "$HEAD_SHA"'),
