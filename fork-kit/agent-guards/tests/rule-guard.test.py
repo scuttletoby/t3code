@@ -2,7 +2,7 @@
 """Tests of fork-kit/agent-guards/bin/rule-guard (the Claude Code PreToolUse hook for the written rules that cost a lot
 when broken once, #1220): a CI-skip marker in a commit message, `git stash` in a shared worktree, a T3 CLI that is not
 the running server's, a write to the upstream repo, a whole-repo knip or test run, an unquoted heredoc with backticks,
-a PR merged or its branch updated with gh, a recursive rm of a path with an unguarded variable, reading a secrets or
+a recursive rm of a path with an unguarded variable, reading a secrets or
 key file (Bash, and the Read and Grep tools; #870), a new issue without its labels (#1255) or close to one the repo has
 (#1769).
 The guard is loaded with no machine file (the defaults: no upstream repo, no T3 binary) and, in Configured, with one.
@@ -121,17 +121,6 @@ REFUSED = [
     ('heredoc', 'tee /tmp/b.md >/dev/null <<END\nthe `x` word\nEND'),
     ('heredoc', 'gh issue comment 5 --body "$(cat <<EOF\nsee `facts`\nEOF\n)"'),
     ('heredoc', "bash -c 'cat > b.md <<EOF\nuse `vp`\nEOF'"),
-    # #870: merges go through the conveyor's label, not gh
-    ('prMerge', 'gh pr merge 12 --squash'),
-    ('prMerge', 'gh pr merge 12 --auto --squash'),
-    ('prMerge', 'gh pr merge https://github.com/o/r/pull/12 --merge --delete-branch'),
-    ('prMerge', 'gh pr update-branch 12'),
-    ('prMerge', 'gh pr update-branch 12 --rebase'),
-    ('prMerge', 'gh api -X PUT repos/o/r/pulls/12/merge'),
-    ('prMerge', 'gh api --method=PUT /repos/o/r/pulls/12/update-branch'),
-    ('prMerge', "gh api repos/{owner}/{repo}/pulls/12/merge -f merge_method=squash"),
-    ('prMerge', "bash -c 'gh pr merge 12 --squash'"),
-    ('prMerge', 'cd ~/w && gh pr merge 12 -s'),
     # #870: recursive rm of a path with a variable that may be empty
     ('rmVar', 'rm -rf $WT'),
     ('rmVar', 'rm -rf "$WT/build"'),
@@ -166,39 +155,6 @@ REFUSED = [
     ('secretRead', 'jq . < .env.json'),
     ('secretRead', 'export $(cat .env | xargs)'),
     ('secretRead', "ssh host 'cat ~/.ssh/id_rsa'"),
-    # #870 fix round 1: gh's flags before the verb, GraphQL, the REST merges endpoint, gh aliases
-    ('prMerge', 'gh -R o/r pr merge 12'),
-    ('prMerge', 'gh --repo o/r pr merge 12'),
-    ('prMerge', 'gh --repo=o/r pr merge 12 --squash'),
-    ('prMerge', 'gh -Ro/r pr merge 12'),
-    ('prMerge', 'gh pr -R o/r merge 12'),
-    ('prMerge', 'gh pr --repo o/r update-branch 12'),
-    ('prMerge', 'gh -R o/r pr --repo=o/r update-branch 12'),
-    ('prMerge', 'gh pr merge 12 --subject --help'),                  # `--help` is the subject: it merges
-    ('prMerge', "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { x } }'"),
-    ('prMerge', "gh api graphql -f query='mutation { updatePullRequestBranch(input: {}) { x } }'"),
-    ('prMerge', "gh api graphql -F query='mutation { enablePullRequestAutoMerge(input: {}) { x } }'"),
-    ('prMerge', "gh api graphql --raw-field='query=mutation { m: mergeBranch(input: {}) { x } }'"),
-    ('prMerge', "gh api graphql -fquery='mutation { enqueuePullRequest(input: {}) { x } }'"),
-    ('prMerge', "gh -R o/r api graphql -f query='mutation { mergePullRequest(input: {}) { x } }'"),
-    ('prMerge', 'gh api graphql -F query=@/nonexistent-rule-guard/q.graphql'),   # a file it cannot read
-    ('prMerge', 'gh api graphql --input /nonexistent-rule-guard/body.json'),
-    ('prMerge', 'gh api graphql --input -'),                         # stdin from wherever: not known
-    ('prMerge', 'gh api graphql -F query=@-'),
-    ('prMerge', 'gh api graphql -f query="$Q"'),
-    ('prMerge', 'some-tool | gh api graphql --input -'),
-    ('prMerge', "gh api graphql --input - <<'EOF'\n{\"query\": \"mutation { mergePullRequest(input: {}) { x } }\"}\n"
-                "EOF"),
-    ('prMerge', "cat > /nonexistent-rule-guard/q <<'EOF'\nmutation { mergePullRequest(input: {}) { x } }\nEOF\n"
-                "gh api graphql -F query=@/nonexistent-rule-guard/q"),
-    ('prMerge', 'gh api -X POST repos/o/r/merges -f base=main -f head=x'),
-    ('prMerge', 'gh api repos/{owner}/{repo}/merges -f base=main -f head=x'),
-    ('prMerge', 'gh api -X PUT "$ENDPOINT"'),                        # an endpoint it cannot read
-    ('prMerge', 'gh api -X PUT repos/o/r/pulls/12/$WHAT'),
-    ('prMerge', "gh alias set m 'pr merge'"),
-    ('prMerge', "gh alias set --shell m 'gh pr merge \"$1\"'"),
-    ('prMerge', "gh alias set u '!gh pr update-branch $1'"),
-    ('prMerge', 'gh alias import /nonexistent-rule-guard/aliases.yml'),
     ('rmVar', 'rm --rec -f "$WT/x"'),                                # GNU takes a unique prefix of --recursive
     ('rmVar', 'rm --recur --force "$WT/x"'),
     ('rmVar', 'rm --r "$WT"'),
@@ -339,6 +295,14 @@ PASSED = [
     'gh api repos/o/r/pulls/12/merge',                    # GET: is it merged?
     'git merge origin/main',
     'echo "gh pr merge 12"',
+    # owner 12-19: agents merge by hand again (prMerge removed), in any form
+    'gh pr merge 12 --squash',
+    'gh pr merge 2318 -R o/r --admin --squash',
+    'gh -R o/r pr merge 12 --auto --squash',
+    'gh pr update-branch 12',
+    'gh api -X PUT repos/o/r/pulls/12/merge -f merge_method=squash',
+    "gh api graphql -f query='mutation { mergePullRequest(input: {pullRequestId: \"x\"}) { x } }'",
+    "gh alias set m 'pr merge'",
     # #870: rm with no variable, a guarded one, or not recursive
     'rm -rf build dist',
     'rm -rf "${WT:?}/build"',
@@ -436,7 +400,7 @@ class Rules(unittest.TestCase):
 
     def test_each_rule_refuses_its_pattern_with_the_reason_and_the_fix(self):
         words = {'ciSkip': 'CI-skip marker', 'gitStash': 'git stash', 't3Cli': 'T3 CLI', 'heavy': 'whole',
-                 'heredoc': 'unquoted heredoc', 'prMerge': 'fork:merge-ready', 'rmVar': ':?}',
+                 'heredoc': 'unquoted heredoc', 'rmVar': ':?}',
                  'secretRead': 'secret', 'unitFreeze': 'root causes only'}
         for rule, cmd in REFUSED:
             with self.subTest(cmd=cmd):
@@ -458,9 +422,8 @@ class Rules(unittest.TestCase):
                 for cmd in ('git commit -F msg.txt', f'git commit --file={d}/msg.txt', f'git -C {d} commit -F msg.txt'):
                     with self.subTest(cmd=cmd, want=want):
                         self.assertEqual(G.decide(cmd, d) is not None, want)
-                # gh pr merge is refused anyway (prMerge); the marker's reason comes first
-                why = G.decide('gh pr merge 3 --squash --body-file msg.txt', d)
-                self.assertIn('CI-skip marker' if want else 'fork:merge-ready', why)
+                why = G.decide('gh pr merge 3 --squash --body-file msg.txt', d)   # the squash commit's message
+                self.assertEqual(why is not None and 'CI-skip marker' in why, want, why)
             self.assertIsNone(G.decide('git commit -F missing.txt', d))   # nothing to read: no marker found
             with open(os.path.join(d, 'msg.txt'), 'w') as f:
                 f.write('subject [skip ci]\n')
@@ -484,8 +447,6 @@ class Rules(unittest.TestCase):
         self.assertIn("<<'EOF'", G.decide('cat > b <<EOF\n`x`\nEOF'))
         self.assertIn('vp test run <file>', G.decide('vp test'))
         self.assertIn('ruleGuard.t3Binaries', G.decide('t3 serve'))
-        self.assertIn('fork:merge-ready', G.decide('gh pr merge 3 --squash'))
-        self.assertIn('git merge origin/main', G.decide('gh pr update-branch 3'))
         self.assertIn('"${WT:?}/build"', G.decide('rm -rf "$WT/build"'))
         self.assertIn('`$WT`', G.decide('rm -rf "$WT/build"'))
         self.assertIn('set -a', G.decide('cat .env'))
@@ -540,8 +501,7 @@ class Tools(unittest.TestCase):
         with mock.patch.object(G, 'OFF', {'secretRead'}):
             self.assertIsNone(G.decide_tool('Read', {'file_path': '/w/.env'}))
             self.assertIsNone(G.decide('cat .env'))
-        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar'}):
-            self.assertIsNone(G.decide('gh pr merge 3 --squash'))
+        with mock.patch.object(G, 'OFF', {'rmVar'}):
             self.assertIsNone(G.decide('rm -rf "$WT"'))
 
     def test_the_same_command_twice_gives_the_same_answer(self):
@@ -556,64 +516,13 @@ class Tools(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 G.decide(cmd, '/tmp')   # no error
         self.assertIsNone(G.decide('gh -R o/r', '/tmp'))
-        self.assertIsNotNone(G.decide('gh -R o/r pr merge', '/tmp'))   # the half command still merges (gh asks)
-
-
-class MergeFiles(unittest.TestCase):
-    """#870 fix round 1: a GraphQL query in a file or on stdin is read when it can be, refused when it cannot; gh's
-    own aliases are judged as what they expand to."""
-
-    def test_a_query_file_is_read(self):
-        with tempfile.TemporaryDirectory() as d:
-            for name, text in (('m.graphql', 'mutation { mergePullRequest(input: {}) { x } }'),
-                               ('q.graphql', 'query { viewer { login } }'),
-                               ('m.json', '{"query": "mutation { updatePullRequestBranch(input: {}) { x } }"}'),
-                               ('q.json', '{"query": "query { viewer { login } }"}')):
-                with open(os.path.join(d, name), 'w') as f:
-                    f.write(text)
-            for cmd, refused in (('gh api graphql -F query=@m.graphql', True),
-                                 ('gh api graphql -F query=@q.graphql', False),
-                                 ('gh api graphql --field=query=@m.graphql', True),
-                                 ('gh api graphql -f query=@m.graphql', False),   # -f sends the text `@m.graphql`
-                                 ('gh api graphql --input m.json', True), ('gh api graphql --input=q.json', False),
-                                 ('gh api graphql --input - < m.json', True),
-                                 ('gh api graphql --input - < q.json', False),
-                                 ('cat q.json | gh api graphql --input -', False),
-                                 ('cat m.json | gh api graphql --input -', True),
-                                 ('gh api graphql -F query=@missing.graphql', True)):
-                with self.subTest(cmd=cmd):
-                    self.assertEqual(G.decide(cmd, d) is not None, refused, G.decide(cmd, d))
-            self.assertIsNotNone(G.decide('gh api graphql -F query=@q.graphql', None))   # no folder: unknown
-
-    def test_an_alias_of_gh_s_config_is_judged_as_what_it_runs(self):
-        with tempfile.TemporaryDirectory() as d:
-            with open(os.path.join(d, 'config.yml'), 'w') as f:
-                f.write("version: 1\ngit_protocol: https\naliases:\n    co: pr checkout\n    m: pr merge $1 --squash\n"
-                        "    'up': '!gh pr update-branch \"$1\"'\n    blk: |\n        pr merge\n"
-                        "prompt: enabled\n")
-            with mock.patch.dict(os.environ, {'GH_CONFIG_DIR': d}):
-                self.assertIn('fork:merge-ready', G.decide('gh m 12', '/tmp'))
-                self.assertIn('git merge origin/main', G.decide('gh up 12', '/tmp'))
-                self.assertIn('cannot read', G.decide('gh blk 12', '/tmp'))   # a YAML block: not read
-                self.assertIsNone(G.decide('gh co 12', '/tmp'))
-                self.assertIsNone(G.decide('gh prompt 12', '/tmp'))         # no alias of that name
-            with open(os.path.join(d, 'a.yml'), 'w') as f:
-                f.write('co: pr checkout\n')
-            self.assertIsNone(G.decide('gh alias import a.yml', d))
-            with open(os.path.join(d, 'a.yml'), 'w') as f:
-                f.write('m: pr merge\n')
-            self.assertIsNotNone(G.decide('gh alias import a.yml', d))
-            self.assertIsNotNone(G.decide('gh alias import -', d))         # stdin from elsewhere
-        with mock.patch.dict(os.environ, {'GH_CONFIG_DIR': '/nonexistent-rule-guard'}):
-            self.assertIsNone(G.decide('gh m 12', '/tmp'))   # an old or missing config: no alias known
 
 
 class OldSettings(unittest.TestCase):
     def test_an_old_machine_file_turns_the_rules_off_as_before(self):
         """State question: ruleGuard.off written before this round still turns each new check off."""
-        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar', 'secretRead'}):
-            for cmd in ('gh -R o/r pr merge 1', "gh api graphql -f query='mutation { mergePullRequest }'",
-                        "gh alias set m 'pr merge'", 'rm --rec "$X"', "trap 'rm -rf $X' EXIT", 'cat .ENV',
+        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar', 'secretRead'}):   # prMerge: removed, still taken
+            for cmd in ('rm --rec "$X"', "trap 'rm -rf $X' EXIT", 'cat .ENV',
                         'echo "$(<.env)"', 'cp .env /dev/stdout'):
                 with self.subTest(cmd=cmd):
                     self.assertIsNone(G.decide(cmd, '/tmp'))
@@ -1276,103 +1185,6 @@ class IssueLabels(unittest.TestCase):
         self.assertEqual(self.calls(), [])
 
 
-class DirectMerge(unittest.TestCase):
-    """#870: the repos of ruleGuard.directMergeRepos (no merge conveyor) take a pull request's merge by hand."""
-    SHA = '0a1b2c3d' * 5
-    # {}: the repo. Each passes for a listed repo and is refused for any other
-    MERGES = (
-        'gh pr merge 12 -R {} --merge', 'gh pr merge --rebase --delete-branch --repo {} 12\n',
-        f'env -u GH_TOKEN gh pr merge 12 -R {{}} --squash --auto --match-head-commit {SHA}',
-        'gh pr merge https://github.com/{}/pull/12 --squash')
-    # each refused, also for a listed repo: one row per way around the form
-    NEVER = (
-        # a flag or a word that is not in the form, or is there twice
-        'gh pr merge 12 -R {} --squash --admin', 'gh pr merge 12 -R {} --squash --admin=true',
-        'gh pr merge 12 -R {} --squash -t= --repo=o/r', 'gh pr merge 12 -R {} --squash -b= -Ro/r',
-        'gh pr merge 12 -R {} --squash --subject x', 'gh pr merge 12 -R {} -sd', 'gh pr merge 12 -R {} -- --squash',
-        'gh pr merge 12 -R {} -R o/r', 'gh pr merge 12 13 -R {}', 'gh pr merge 12 -R {} --match-head-commit 0a1b2c3',
-        # no pull request or repo named, or another one
-        'gh pr merge -R {} --squash', 'gh pr merge my-branch -R {}', 'gh pr merge 12 -R', 'GH_REPO={} gh pr merge 12',
-        'gh pr merge https://github.com/o/r/pull/1 -R {}', 'gh pr merge https://github.com/{}/pull/1 -R o/r',
-        'gh pr merge https://git.example.com/{}/pull/1', 'gh pr merge 12 -R git.example.com/{}',
-        # characters the shell reads
-        "gh pr merge 12 -R {} '--admin'", 'gh pr merge 12 -R {} --ad\\min', 'gh pr merge 12 -R {} $FLAGS',
-        'gh pr merge 12 -R {} `cat f`', 'gh pr merge 12 -R {} --a{{dmin,uto}}', 'gh pr merge 12 -R {} --a*',
-        'gh pr merge 12 -R {} \\\n--admin', 'gh pr merge 12 -R {} --squash < f',
-        # a wrapper, or text handed on
-        "env -S 'gh pr merge 12 -R {} --squash --subject x\\_--admin'", 'env -i gh pr merge 12 -R {}',
-        'sudo gh pr merge 12 -R {}', "bash -c 'gh pr merge 12 -R {} --squash'", 'eval gh pr merge 12 -R {}',
-        "bash <<EOF\ngh pr merge 12 -R {} --squash --subject '$X'\nEOF", '(gh pr merge 12 -R {} --squash)',
-        'echo 12 --admin | xargs gh pr merge -R {} --squash',
-        "echo 'x --admin' | xargs -I@ bash -c 'gh pr merge 12 -R {} --squash --subject @'",
-        # another command in the call: it may change what gh is, or its host
-        'export GH_""HOST=git.example.com; gh pr merge 12 -R {} --squash',
-        'GH_HOST=git.example.com gh pr merge 12 -R {}',
-        'gh() {{ command gh "$@" --admin; }}\ngh pr merge 12 -R {} --squash',
-        'gh pr merge 12 -R {} --squash && gh pr merge 3 -R o/r --squash', 'cd /tmp\ngh pr merge 12 -R {} --squash',
-        # other ways to merge
-        'gh pr update-branch 12 -R {}', 'gh api -X PUT repos/{}/pulls/12/merge',   # REST has no --admin to refuse
-        "gh -R {} api graphql -f query='mutation {{ mergePullRequest(input: {{}}) {{ x }} }}'",
-        "gh alias set m 'pr merge 12 -R {} --squash'")
-
-    def setUp(self):
-        self.tmp = tempfile.mkdtemp(prefix='rule-guard-test-')
-        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
-        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
-        kept = {k: v for k, v in os.environ.items() if k not in ('GH_HOST', 'GH_REPO')}
-        env = mock.patch.dict(os.environ, kept, clear=True)
-        env.start()
-        self.addCleanup(env.stop)
-
-    def load(self, part):
-        return fx.load_hook('rule-guard', fx.machine_file(self.tmp, {'ruleGuard': part}))
-
-    def test_a_listed_repo_takes_every_kind_of_merge_and_no_other_repo_does(self):
-        g = self.load({'directMergeRepos': ['Example-Fork/Repo']})
-        self.assertIsNone(g.SETTINGS_PROBLEM)
-        for cmd in self.MERGES:
-            for repo, passes in ((FORK, True), (FORK.upper(), True), (FORK + '2', False), ('o/r', False)):
-                with self.subTest(cmd=cmd, repo=repo):
-                    why = g.decide(cmd.format(repo), '/tmp')
-                    self.assertIsNone(why) if passes else self.assertIn('fork:merge-ready', why or '')
-
-    def test_what_is_no_plain_merge_of_a_listed_repo_stays_refused(self):
-        g = self.load({'directMergeRepos': [FORK]})
-        for cmd in self.NEVER:
-            with self.subTest(cmd=cmd):
-                self.assertIn('fork:merge-ready', g.decide(cmd.format(FORK), '/tmp') or '')
-        with mock.patch.dict(os.environ, GH_HOST='git.example.com'):
-            self.assertIn('fork:merge-ready', g.decide(self.MERGES[0].format(FORK), '/tmp') or '')
-
-    def test_the_refusal_for_a_listed_repo_shows_a_command_that_passes(self):
-        g = self.load({'directMergeRepos': ['o/r', FORK]})
-        for cmd in ('cd /tmp && gh pr merge 12 -R {} --squash', 'gh api -X PUT repos/{}/pulls/12/merge'):
-            why = g.decide(cmd.format(FORK), '/tmp')
-            shown = re.search(r'`(gh pr merge \d+ -R [^`]+)`', why).group(1)
-            self.assertIn(f' {FORK} ', shown)
-            self.assertIsNone(g.decide(shown, '/tmp'))
-        self.assertNotIn(f' {FORK} ', g.decide(f'gh pr merge 12 -R {FORK}2', '/tmp'))   # not another repo's
-
-    def test_an_upstream_repo_stays_refused_when_listed(self):
-        g = self.load({'directMergeRepos': [UP], 'upstreamRepos': [UP]})
-        self.assertIn('upstream repository', g.decide(f'gh pr merge 12 -R {UP} --squash', '/tmp') or '')
-
-    def test_no_list_an_old_one_and_a_malformed_one_refuse_as_before(self):
-        """State question: an empty, missing or broken setting and a kit lib older than the hook let nothing through."""
-        for part, problem in (({}, False), ({'directMergeRepos': []}, False), ({'issueLabels': {}}, False),
-                              ({'directMergeRepos': FORK}, True), ({'directMergeRepos': None}, True),
-                              ({'directMergeRepos': {FORK: True}}, True), ({'directMergeRepos': [FORK, 1]}, True),
-                              ({'directMergeRepos': ['example-fork/*']}, True), ({'directMergeRepos': ['repo']}, True)):
-            with self.subTest(part=part):
-                g = self.load(part)
-                self.assertEqual(bool(g.SETTINGS_PROBLEM), problem)
-                for cmd in self.MERGES:
-                    self.assertIn('fork:merge-ready', g.decide(cmd.format(FORK), '/tmp') or '', cmd)
-        g = self.load({'directMergeRepos': [FORK]})
-        del g.SETTINGS['directMergeRepos']
-        self.assertIn('fork:merge-ready', g.decide(f'gh pr merge 12 -R {FORK} --squash', '/tmp') or '')
-
-
 class IssueDuplicates(unittest.TestCase):
     """#1769: a new issue for a repo of ruleGuard.issueDuplicates is compared with the issues it has. gh is a stand-in
     on PATH that answers the GraphQL call with <name of the repo>.json (no file: it fails) and writes down the repo it
@@ -1706,8 +1518,7 @@ class Hook(unittest.TestCase):
     def test_globs_and_other_spellings_are_refused_as_the_hook_runs(self):
         """#870 fix round 1: as Claude Code runs the hook (in fast.test.py: through the installed
         agent-guards-fast entry, whose fast check must send these to the hook)."""
-        for cmd in ('cat .e*', 'cat *.pe?', 'head ~/.aws/cred*', 'cat .ENV', 'cat .e{nv,x}', 'gh -R o/r pr merge 1',
-                    "gh api graphql -f query='mutation { mergePullRequest(input: {}) { x } }'"):
+        for cmd in ('cat .e*', 'cat *.pe?', 'head ~/.aws/cred*', 'cat .ENV', 'cat .e{nv,x}'):
             with self.subTest(cmd=cmd):
                 r = self.run_it(cmd)
                 self.assertEqual(r.returncode, 2, r.stderr)
