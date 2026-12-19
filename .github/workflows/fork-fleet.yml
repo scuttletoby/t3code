@@ -20,20 +20,31 @@ name: Fork fleet sweep
 # .github/scripts/fork-fleet.py sweep; runbook .github/fork-fleet.md.
 # By hand only since the fork CI cleanup: CI_RUNNERS is github, so no job goes to the fleet
 # and a sweep has nothing to do; put the schedule back with the fleet.
+#
+# The rescue (rescue_release): when a Fork release run ends other than green, a trusted run
+# whose macOS jobs did not finish on the release pool (the owner's Mac: no runner took a job
+# within release.stuck_seconds and the release watch cancelled the run, or the Mac's job did
+# not succeed) has its failed jobs re-run. The re-run does not re-run the release's route,
+# so those jobs are GitHub-hosted; it is triggered by github-actions, not a trusted actor, so
+# its own end is left alone: one rescue per run. fork-fleet.py rescue-release.
 on:
   workflow_dispatch:
+  workflow_run:
+    workflows: [Fork release]
+    types: [completed]
 
 permissions:
   contents: read
 
 concurrency:
-  group: fork-fleet-sweep
+  # A rescue has a group of its own per release run: a pending sweep would otherwise replace it.
+  group: ${{ github.event_name == 'workflow_run' && format('fork-fleet-rescue-{0}', github.event.workflow_run.id) || 'fork-fleet-sweep' }}
   cancel-in-progress: false
 
 jobs:
   sweep:
     name: Sweep
-    if: github.repository_id == '1455037189'
+    if: github.repository_id == '1455037189' && github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-24.04
     # A retry, not a refusal (#1892): a pass keeps nothing and every GitHub call has its own 30 s limit, so a pass
     # this long is stuck; it ends red and the next tick (10 min) does the whole pass again. A longer limit would
@@ -57,3 +68,26 @@ jobs:
           FLEET_MODE: ${{ vars.CI_RUNNERS }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -I .github/scripts/fork-fleet.py sweep
+
+  rescue_release:
+    name: Rescue release
+    if: github.repository_id == '1455037189' && github.event_name == 'workflow_run' && github.event.workflow_run.conclusion != 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          sparse-checkout: |
+            /.github/fork-fleet.json
+            /.github/scripts/fork-fleet.py
+          sparse-checkout-cone-mode: false
+
+      - name: Re-run what the release pool did not finish, GitHub-hosted
+        env:
+          RELEASE_RUN_ID: ${{ github.event.workflow_run.id }}
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/fork-fleet.py rescue-release

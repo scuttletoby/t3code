@@ -54,9 +54,10 @@ class DeskKey(unittest.TestCase):
         self.home = os.path.join(self.tmp, 'home')
         os.mkdir(self.home)
         cfg = dk.ff.load()
-        # only this test's desk pools: the release's own desk pool (pc) is left out by name, never by the function
-        # under test; vm stays, so a non-desk pool is always there to be refused
+        # only this test's desk pools: the repository's own desk pools (pc, and the release pool) are left out by
+        # name, never by the function under test; vm stays, so a non-desk pool is always there to be refused
         cfg['pools'] = [p for p in cfg['pools'] if p['name'] != 'pc'] + [desk('desk'), desk('desk2')]
+        cfg.pop('release')
         assert 'vm' in [p['name'] for p in cfg['pools']]
         self.config = os.path.join(self.tmp, 'fleet.json')
         with open(self.config, 'w') as f:
@@ -91,8 +92,9 @@ class DeskKey(unittest.TestCase):
         st = os.lstat(self.keys)
         return self.content(), st.st_ino, st.st_mtime_ns, st.st_mode
 
-    def test_the_releases_pc_pool_is_a_desk_pool(self):
-        self.assertEqual(dk.desk_pools(dk.ff.load()), ['pc'])   # a typo in its launch would only show on the host
+    def test_the_desk_pools_are_pc_and_the_release_pool(self):
+        # a typo in a launch would only show on the host; the release pool (the owner's Mac) is a desk pool too
+        self.assertEqual(dk.desk_pools(dk.ff.load()), ['pc', 'mac'])
 
     def test_add_to_empty_home_then_again_then_remove(self):
         self.assertEqual(self.run_tool('add', 'desk', stdin=PUB1)[0], 0)
