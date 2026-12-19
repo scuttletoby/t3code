@@ -40,5 +40,44 @@
         "description": "Audits, gardener, general-vs-project, roadmaps"
       }
     ]
+  },
+  "board": {
+    "project": { "owner": "scuttletoby", "number": 2 },
+    "status": {
+      "field": "Status",
+      "new": "Ready",
+      "working": "In Progress",
+      "done": "Done",
+      "labels": {
+        "status:needs-owner-decision": "Waiting",
+        "status:blocked": "Paused",
+        "status:in-progress": "In Progress",
+        "parked": "Later"
+      }
+    },
+    "fields": {
+      "Priority": {
+        "labels": { "prio:high": "P1", "prio:medium": "P2", "prio:low": "P3" },
+        "follow": true,
+        "keep": ["P0"]
+      },
+      "Area": {
+        "labels": {
+          "area:ci": "CI",
+          "area:release": "Release",
+          "area:ui": "Desktop",
+          "area:agents": "Agents",
+          "area:token-efficiency": "Agents",
+          "area:guards": "Tooling",
+          "area:machines": "Tooling",
+          "area:process": "Tooling",
+          "area:server-move": "Tooling"
+        }
+      }
+    },
+    "issues": { "onClose": "done" },
+    "pullRequests": { "add": true, "onMerge": "done", "onClose": "remove" },
+    "closeFixed": false,
+    "currentState": null
   }
 }
