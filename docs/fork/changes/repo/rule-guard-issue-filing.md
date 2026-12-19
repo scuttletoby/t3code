@@ -2,3 +2,4 @@
 - Why: a project that checks every new issue for overlap and writes its relation line at filing time keeps its issues current at that event; a raw `gh issue create` skips both.
 - Setting: the machine file's `agent-guards.ruleGuard.issueCheckedRepos` (`[{"repo": "owner/name", "use": "the command"}]`)
 - Default: off (no repository)
+- PR: [#2274](https://github.com/scuttletoby/t3code/pull/2274)
