@@ -169,6 +169,14 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "update-command",
+    title: "Run updates with a program",
+    to: FORK_PAGE,
+    searchTerms: ["updateCommand go-live golive update button install program"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "handoff",
     title: "Hand off instead of compacting",
     to: FORK_PAGE,

@@ -206,6 +206,7 @@ def _look(cfg, adapter, version, before, binary, build=None):
     except (live.NotLive, osadapter.AdapterError) as e:
         return [str(e)]
     said = [f'the server runs t3 {server["version"]}'] if server['version'] != version else []
+    said += back_mod.launcher_wrong(cfg, svc, version)
     if active != version or pending:
         said.append(f'the service state names t3 {active}{" with an update pending" if pending else ""}')
     said += [f'marker {m}' for m in live.markers(cfg.home)]
@@ -562,13 +563,55 @@ def run_switch(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fals
         return _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok)
 
 
+def _adopt(run, cfg, adapter, say):
+    """The check found the live T3 already on the target (#1656: T3 was moved there outside the kit, by an in-app
+    update of a build that did not hand it to the kit, or by hand). Nothing to do when the journal's newest verified
+    build is the target already. Else this verifies the live target with the switch's own checks and journals a
+    'verify' step for it, so status, back and settle expect it as they expect a switched build: the build runs right
+    and steadily (back.runs_right), its runtime is byte for byte the staged target archive (_identity), every t3
+    launcher of the home runs it, and the counts are not below the newest ones the journal holds. No rehearsal is
+    asked for: it foretells a move, and this move is done; its result is what is checked. A target older than the
+    newest verified build is refused (a downgrade is `t3-golive back`'s). Nothing is stopped, started or written to
+    the home. The step is throwaway (journal.py): it only reads, so a stop half-way needs no settling, and the next
+    switch adopts again from the start."""
+    runs = [r for r in journal.read(cfg.state_dir)[0] if r['id'] != run.id]
+    target = cfg.target_version
+    verified = next((v for v in map(back_mod._verified, reversed(runs)) if v), None)
+    if verified == target:
+        say(f'the live T3 already runs {target}, verified: nothing to do')
+        return {'nothing': 'already-on-target'}
+    if verified is not None and live.compare_versions(target, verified) < 0:
+        raise journal.Refused(f't3 {target} runs, older than t3 {verified}, the last build a golive run verified: a '
+                              'switch never records a downgrade; `t3-golive back` lists the ways back')
+    try:
+        archive = live.staged_archive(cfg.stage_dir, target)[0]
+        sha = live.staged_build(cfg.stage_dir, target)[1]
+    except live.NotLive as e:
+        raise journal.Refused(f't3 {target} runs but is not recorded as verified, and the switch cannot check it is '
+                              f'the target build: {e}') from None
+    report, why = back_mod.runs_right(cfg, adapter, target)
+    wrong = [why] if report is None else _identity(cfg, archive, sha)
+    wrong += [f'the t3 {kind} {path} points at t3 {at}' for kind, path, at in launchers.found(cfg.home) if at != target]
+    before = next((c for c in (back_mod._facts(r, 'reportCounts') for r in reversed(runs)) if isinstance(c, dict)), {})
+    now = back_mod._counts(report) if report is not None else {}
+    wrong += [f'{k}: {before[k]} in the journal, {now.get(k)} now' for k in live.COUNTS
+              if report is not None and type(before.get(k)) is int
+              and not (type(now.get(k)) is int and now[k] >= before[k])]
+    if wrong:
+        raise journal.Refused(f't3 {target} runs but is not recorded as verified, and the switch\'s checks do not '
+                              f'hold: {"; ".join(wrong[:8])}. Nothing was changed')
+    with run.step('verify', version=target, adopted=True, throwaway=True) as facts:
+        facts.update(version=target, sha256=sha, adopted=True, result=FINAL['verify'], reportCounts=now)
+    say(f'the live T3 already runs {target}; it passed the switch\'s checks and is recorded as the verified build')
+    return {'adopted': target}
+
+
 def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
     with journal.run(cfg.state_dir, 'switch') as run:
         coldcopy.drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
         p = _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok)
         if p is None:
-            say(f'the live T3 already runs {cfg.target_version}: nothing to do')
-            return {'nothing': 'already-on-target'}
+            return _adopt(run, cfg, adapter, say)
         dest = p['dest']
         say(f'pre-copy of the home into {dest}, while T3 runs')
         # a refusal or error before the stop began removes this run's pre-copy; from then it is kept
@@ -884,6 +927,45 @@ def _said_to(out):
         except (OSError, ValueError):
             pass
     return say
+
+
+UPDATE_ORIGINS = ('manual', 'automatic')
+
+
+def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
+    """`t3-golive update-request`, which bin/t3-golive-update runs for the fork setting updateCommand (#1656): T3
+    hands every in-app update to it (the button, a client's request, automatic updates), so a golive-managed home has
+    one install path, the switch. env (what T3 sets): T3CODE_UPDATE_TARGET_VERSION, the build asked for, and
+    T3CODE_UPDATE_ORIGIN, 'manual' (a person: the switch goes now, SSH clients included, as --owner-says-go
+    --ssh-clients-ok) or 'automatic' (it waits for golive.quietCommand's quiet point). Read only until it starts the
+    switch detached (main_switch), which runs the pre hooks, the copy, the rehearsed build's update, the verify and
+    the post hooks, and restarts T3 itself. Exit 0: the switch started. Else the first line on stdout says why (T3
+    shows it), e.g. while another golive run holds the lock ("another golive run is active: switch ...")."""
+    def refuse(why):
+        print(f'golive: {why}', file=out)
+        return 1
+
+    asked, origin = env.get('T3CODE_UPDATE_TARGET_VERSION', '').strip(), env.get('T3CODE_UPDATE_ORIGIN', '')
+    if origin not in UPDATE_ORIGINS:
+        return refuse(f'T3CODE_UPDATE_ORIGIN is {origin!r}, not one of {", ".join(UPDATE_ORIGINS)}: T3 runs this')
+    if asked != cfg.target_version:
+        return refuse(f'this machine moves to t3 {cfg.target_version} (golive.targetVersion), not t3 {asked or "?"}: '
+                      'set it as the target, stage, copy and rehearse it first')
+    manual = origin == 'manual'
+    if not manual and cfg.quiet_command is None:
+        return refuse('automatic updates wait for a quiet point, and the machine file has no golive.quietCommand')
+    code, result = check_mod.run_check(cfg, adapter, ssh_clients_ok=manual)
+    if result.get('nothing') == 'already-on-target':
+        return refuse(f't3 {cfg.target_version} already runs here')
+    if code != 0:
+        failed = [f'{c["name"]}: {c["detail"]}' for c in result['checks'] if not c['ok']]
+        return refuse('; '.join(failed + result['info']) or 'the check refused')
+    try:
+        sha = live.staged_build(cfg.stage_dir, cfg.target_version)[1]
+        passed_rehearsal(cfg, result['live']['version'], sha)
+    except (live.NotLive, journal.Refused) as e:
+        return refuse(str(e))
+    return main_switch(cfg, adapter, False, manual, out, err, ssh_clients_ok=manual)
 
 
 def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False):

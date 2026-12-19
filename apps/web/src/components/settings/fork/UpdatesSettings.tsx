@@ -1,5 +1,5 @@
 /**
- * Fork: automatic updates (`automaticUpdates`, `automaticUpdatesQuietCommand`). Server-wide, so a
+ * Fork: updates (`automaticUpdates`, `automaticUpdatesQuietCommand`, `updateCommand`). Server-wide, so a
  * project screen does not show it. Every write is an ordinary settings patch from the person at the
  * screen; agents cannot change it.
  */
@@ -99,12 +99,55 @@ export function AutomaticUpdatesQuietCommandRow() {
   );
 }
 
+function UpdateCommandRow() {
+  const searchableSetting = useSearchableSetting();
+  const updateSettings = useUpdateScopedSettings();
+  const { targets } = useSettingsScope();
+  const command = useScopedSettings((settings) => settings.updateCommand);
+  const mixed = targetsDiffer(targets, (settings) => settings.updateCommand);
+  return (
+    <SettingsRow
+      serverScoped
+      {...searchableSetting("update-command")}
+      settingKeys={["updateCommand"]}
+      mixed={mixed}
+      description={
+        mixed
+          ? MIXED
+          : `A program (full path) that installs every update instead of T3: Update, clients and automatic updates. Its refusal is shown. Empty: T3 installs them. ${defaultIs("updateCommand")}`
+      }
+      resetAction={
+        !mixed && command !== "" ? (
+          <SettingResetButton
+            ariaLabel="Reset update program to default"
+            onClick={() => updateSettings({ updateCommand: "" })}
+          />
+        ) : null
+      }
+      control={
+        mixed ? null : (
+          <CommitTextField
+            value={command}
+            ariaLabel="Program that runs updates"
+            placeholder="/usr/local/libexec/t3-golive/current/bin/t3-golive-update"
+            onCommit={(text, revert) => {
+              updateSettings({ updateCommand: text.trim() }, { onFailed: revert });
+              return null;
+            }}
+          />
+        )
+      }
+    />
+  );
+}
+
 export function UpdatesSettings() {
   return (
     <SettingsSection id="updates-section" title="Automatic updates">
       <AutomaticUpdatesRow />
-      <AdvancedSettings targetIds={["automatic-updates-quiet-command"]}>
+      <AdvancedSettings targetIds={["automatic-updates-quiet-command", "update-command"]}>
         <AutomaticUpdatesQuietCommandRow />
+        <UpdateCommandRow />
       </AdvancedSettings>
     </SettingsSection>
   );

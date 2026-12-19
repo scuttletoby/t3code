@@ -30,6 +30,7 @@ const pacingAccount = DEFAULT_USAGE_PACING_INSTANCE_SETTINGS;
 export const FORK_DEFAULT_TEXT = {
   automaticUpdates: onOff(D.automaticUpdates),
   automaticUpdatesQuietCommand: textOrEmpty(D.automaticUpdatesQuietCommand),
+  updateCommand: textOrEmpty(D.updateCommand),
   usagePacingGate: labelOf(USAGE_PACING_GATE_OPTIONS, D.usagePacingGate),
   usagePacingLowerEffort: textOrEmpty(formatLowerEffort(D.usagePacingLowerEffort)),
   usagePacingExemptLenses: onOff(D.usagePacingExempt.lenses),

@@ -212,37 +212,60 @@ def live_report(cfg, adapter):
     return (None, changed) if changed else (report, None)
 
 
+def launcher_wrong(cfg, svc, version):
+    """[] when the boot service's main process runs `version` (or is no runtime of this home: nothing to tell),
+    else why (live.service_build): a verified build runs as the service's main process too, not only as its server."""
+    at = live.service_build(cfg.home, svc.get('mainPid'))
+    return [] if at in (None, version) else [
+        f'{osadapter.UNIT}\'s main process (pid {svc.get("mainPid")}) still runs t3 {at}: the service was not '
+        f'restarted since its server went to t3 {version}, and a tool that takes the build from the main process '
+        'takes the old one; restart T3 at a quiet point (`t3-golive copy` stops it, copies the home and starts it '
+        'again)']
+
+
+def runs_right(cfg, adapter, version):
+    """(report, None) when T3 runs `version`, right now and steadily: the boot service active, enabled and serving
+    this home, its server on that build with the service state naming it and nothing pending, no markers and no
+    stray server, http answering, and the build's own report (returned) reading the home cleanly with no pending or
+    unknown migrations. (None, why) when not. May raise (the service manager, a server that goes away)."""
+    svc = adapter.service()
+    if not (svc['active'] and svc['enabled'] and check_mod._same_dir(svc['home'], cfg.home)):
+        return None, f'{osadapter.UNIT} is not active, enabled and serving this home'
+    server = live.live_server(cfg.home, svc['mainPid'])
+    if server['version'] != version:
+        return None, f't3 {server["version"]} runs, not t3 {version}'
+    wrong = launcher_wrong(cfg, svc, version)
+    if wrong:
+        return None, wrong[0]
+    found = strays.find(cfg.home)
+    if found:
+        return None, strays.problem(found)
+    ok, said = live.http_answers(server)
+    if not ok:
+        return None, said
+    report, why = live_report(cfg, adapter)  # steady: service state, nothing pending, no markers, unchanged
+    if report is None:
+        return None, why
+    db = _d(report.get('database'))
+    if report.get('ok') is not True or db.get('pendingMigrations') != [] or db.get('unknownMigrations') != []:
+        return None, (f'its report is not clean (ok: {report.get("ok")}, pending migrations: '
+                      f'{db.get("pendingMigrations")}, unknown: {db.get("unknownMigrations")})')
+    return report, None
+
+
 def went_forward(cfg, adapter, run):
-    """(version, None) when T3 runs, right now and steadily, the build `run` last updated to: the boot service
-    active, enabled and serving this home, its server on that build with the service state naming it and nothing
-    pending, no markers and no stray server, http answering, and the build's own report reading the home with no
-    pending or unknown migrations, and (a switch) all of its verify's look against the stopped home's facts and
-    the build install-target checked: settle records it as verified (journal.settle). (None, why) when not;
-    (None, None) when the run updated nothing. Never raises."""
+    """(version, None) when T3 runs, right now and steadily, the build `run` last updated to (runs_right), and (a
+    switch) all of its verify's look against the stopped home's facts and the build install-target checked: settle
+    records it as verified (journal.settle). (None, why) when not; (None, None) when the run updated nothing. Never
+    raises."""
     aimed = next((s['data'].get('version') for s in reversed(run['steps']) if (s['step'], s['phase']) ==
                   ('update', 'started') and isinstance(s.get('data'), dict)), None)
     if not aimed:
         return None, None
     try:
-        svc = adapter.service()
-        if not (svc['active'] and svc['enabled'] and check_mod._same_dir(svc['home'], cfg.home)):
-            return None, f'{osadapter.UNIT} is not active, enabled and serving this home'
-        server = live.live_server(cfg.home, svc['mainPid'])
-        if server['version'] != aimed:
-            return None, f't3 {server["version"]} runs, not t3 {aimed} (the build the run went to)'
-        found = strays.find(cfg.home)
-        if found:
-            return None, strays.problem(found)
-        ok, said = live.http_answers(server)
-        if not ok:
-            return None, said
-        report, why = live_report(cfg, adapter)  # steady: service state, nothing pending, no markers, unchanged
+        report, why = runs_right(cfg, adapter, aimed)
         if report is None:
             return None, why
-        db = _d(report.get('database'))
-        if report.get('ok') is not True or db.get('pendingMigrations') != [] or db.get('unknownMigrations') != []:
-            return None, (f'its report is not clean (ok: {report.get("ok")}, pending migrations: '
-                          f'{db.get("pendingMigrations")}, unknown: {db.get("unknownMigrations")})')
         done = {s['step']: s['data'] for s in run['steps'] if s['phase'] == 'done' and isinstance(s.get('data'), dict)}
         if 'before' in done:  # a switch: design 4.5 against the stopped home's facts, and the build it checked
             from golive import switch as switch_mod  # here: switch imports this module
@@ -829,6 +852,12 @@ def _report(cfg, adapter, add, notes, runs):
                if not (type(now.get(k)) is int and type(before.get(k)) is int and now[k] >= before[k])]
         add('counts', not low, '; '.join(low) or f'projects {now["projects"]}, threads {now["threads"]}: not below '
                                                  'the counts before the switch')
+    automatic, button, note = check_mod.update_path(cfg, report)  # #1656: every update a switch
+    if note is not None:
+        notes.append(note)
+    else:
+        add('updates through the kit', not (automatic or button),
+            automatic or button or f'updateCommand runs {check_mod.UPDATE_COMMAND}')
     on = fork.get('featuresOn')
     notes.append(f'fork features on: {live.features_on(fork)}' if on else 'fork features: all off')
     notes.append(f'fork switches: {json.dumps(_d(fork.get("features")), sort_keys=True)}')
@@ -906,9 +935,11 @@ def _status(cfg, adapter, add, notes, seen):
         active, pending = live.service_state(cfg.home)
         expected = expected or active
         add('service state', active == expected and not pending, f'names t3 {active}'
-            + (f', expected t3 {expected} (the last build a golive run verified; if T3 was taken to t3 {active} by '
-               'hand after a run that went there and it is right, `t3-golive settle --reason "<what you did>"` '
-               'records it)' if active != expected else '')
+            + (f', expected t3 {expected} (the last build a golive run verified; ' + (
+                f't3 {active} is the target: `t3-golive switch` checks the live build and records it as verified)'
+                if active == cfg.target_version else
+                f'if T3 was taken to t3 {active} by hand after a run that went there and it is right, '
+                '`t3-golive settle --reason "<what you did>"` records it)') if active != expected else '')
             + (f'; an update to {_d(pending).get("targetVersion")} is pending' if pending else ''))
     except live.NotLive as e:
         add('service state', False, str(e))
@@ -924,6 +955,9 @@ def _status(cfg, adapter, add, notes, seen):
         add('live server', False, str(e))
         return 'restarting'
     seen['server'] = server
+    wrong = launcher_wrong(cfg, svc, expected)
+    add('service main process', not wrong, wrong[0] if wrong else
+        f'pid {svc["mainPid"]}: t3 {live.service_build(cfg.home, svc["mainPid"]) or "(not a runtime of this home)"}')
     add('live server', server['version'] == expected, f't3 {server["version"]}, pid {server["pid"]}, port '
         f'{server["port"]}' + (f'; expected t3 {expected}' if server['version'] != expected else ''))
     add('http', *live.http_answers(server))
