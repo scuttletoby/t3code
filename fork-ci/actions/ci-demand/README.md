@@ -8,6 +8,10 @@ python3 -I ci_demand.py --repo OWNER/REPO --days 7 --cache "$XDG_CACHE_HOME/ci-d
 python3 -I ci_demand.py --config .github/fleet.json --since 2026-11-01 --until 2026-11-07 --cache DIR --json
 ```
 
+`--run ID` (repeatable) in place of the days reads only those runs, for a `workflow_run` event: each run's own page,
+asked for every time and saved once the run is completed (keyed by its attempt), and its jobs pages (cached as below).
+`scorecard.py` counts a run saved this way on the day it was created, before that day's list can be saved.
+
 It needs `gh`, logged in with read access to the repository's Actions. Outside a workflow, run it pinned like any
 fork-ci file: `pinned.py --config <pin config> run ci-demand ci_demand.py <args>` ([pinned](../pinned/README.md)).
 
@@ -94,15 +98,23 @@ Two choices to keep in mind when comparing before and after:
 
 ## Scorecard: time and cost per delivered change
 
-`scorecard.py` is a second command, over files that exist already. It makes no request. Once a day it writes a private
-snapshot of how long changes took from accepted to verified delivery, what they cost, and what could not be counted.
+`scorecard.py` is a second command, over files that exist already. It makes no request. It writes a private snapshot
+per UTC day of how long changes took from accepted to verified delivery, what they cost, and what could not be counted.
+There is no timer: the caller runs it on each event that brings rows (a pull request closed or merged, a CI run
+finished, new agent run records), after it has saved that item's rows and pages:
 
 ```sh
-python3 -I ci_demand.py --config .github/fleet.json --days 2 --cache "$CACHE"
+python3 -I ci_demand.py --config .github/fleet.json --run "$RUN_ID" --cache "$CACHE"   # a workflow_run event
+python3 -I ci_demand.py --config .github/fleet.json --days 2 --cache "$CACHE"          # the lists of the days over
 python3 -I scorecard.py --config .github/fleet.json --archive "$ARCHIVE" --cache "$CACHE" --state "$STATE" [--day DAY] [--json]
 ```
 
-`--day` is a finished UTC day (default yesterday). `--state` must be a private folder outside every repository (one
+The `--days 2` run asks only for list pages not saved yet or older than 12 hours and jobs of runs not saved yet. Without `--day`, `scorecard.py` makes
+today's snapshot so far and every earlier day that is still open: one whose snapshot was made before the day was over or
+while CI pages of it were missing (`final: false`), one that is damaged, and each day after the newest snapshot (no
+event came on it). A day once `final` is made again only with `--day DAY` (any day up to today). A day that is not over
+has no run list yet: its CI runs are the ones saved with `--run`, and the missing list is no gap until the day is over.
+The newest day is printed in full, the others in one line each (`also_made` in `--json`). `--state` must be a private folder outside every repository (one
 inside a git checkout, or equal to, inside or around `--archive` or `--cache`, is refused): it is made 0700 and holds
 `<project>/<rollout>/<day>.json` and `<project>/baseline.json`. `--archive` and `--cache` are only read. Exit codes: 0
 complete, 2 bad arguments or an unusable folder, 3 written but with `gaps` (or the saved snapshot was kept, see below).
@@ -162,6 +174,10 @@ gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
 
 ### Runs again, stops half-way, old or empty state
 
+- Each run reads every file again, never an event's copy, and writes a snapshot only when its bytes change. A run that
+  stopped half-way, a dropped event or a late row of an open day is made good by the next run without `--day`; with no
+  saved snapshot it makes today only. Two runs at once each write whole files (a rename), but the caller should run
+  them one after another (a lock it waits on, never one that skips), so that the later one reads the newer files.
 - The same files give the same bytes; an export made twice counts once.
 - A snapshot holds only rows dated up to its day, so an old day can be made again when rows arrive late. A CI run that
   was not over by the end of that day has no result on it; one that was over and was re-run after it has lost its result

@@ -10,6 +10,8 @@ the counting rules and the config are in README.md ("Scorecard").
 
 A snapshot of a day is made from the rows dated up to the end of that day, so the same files give the same bytes on
 every run. What cannot be joined, read or found is in the result: never a zero, never left out.
+Without --day it is the command for each event (a merged pull request, a finished CI run, new run records): it makes
+today's snapshot so far and every earlier day that is still open (see open_days), so no timer is needed.
 One self-contained file like ci_demand.py, so that `pinned.py run` can run it: the few helpers both need are in both.
 Exit: 0 complete, 2 bad arguments or an unusable folder, 3 the result has gaps (they are listed as `gaps`).
 """
@@ -263,10 +265,12 @@ def read_events(source, cfg, end, other, ignored):
     return [seen[k] for k in sorted(seen)]
 
 
-def read_ci(source, cfg, end):
+def read_ci(source, cfg, end, over=True):
     """({run id: run}, runs on list pages that were not saved, days without a list, parts of days without a list) from
-    the pages ci_demand.py saved: every job of every attempt once. It does not save a list page while a run on it goes
-    on. A run whose newest attempt has not all its jobs saved (ci_demand.py stopped half-way) is `no_jobs`: its
+    the pages ci_demand.py saved: every job of every attempt once. A run's own page (`ci_demand.py --run`, saved for a
+    finished run) counts like its row on a list page. A day that is not `over` has no list yet (ci_demand.py saves a
+    list page only once its day is over): its runs are the ones whose own page was saved, and it is not a gap.
+    ci_demand.py does not save a list page while a run on it goes on. A run whose newest attempt has not all its jobs saved (ci_demand.py stopped half-way) is `no_jobs`: its
     minutes and its result are not known. So is a run with a saved job or jobs page of a newer attempt than its saved
     list page: ci_demand.py keys a jobs page by the attempt its list page named, but GitHub answers with every attempt
     that exists when it is asked (a re-run between the two), so the conclusion on the list page is of an older attempt
@@ -290,7 +294,8 @@ def read_ci(source, cfg, end):
             if m and when(m.group(1)) < end:
                 got = windows.setdefault((when(m.group(1)), when(m.group(2))), [0, 0])
                 got[0], got[1] = max(got[0], body['total_count']), got[1] + len(body['workflow_runs'])
-            for r in body.get('workflow_runs', []):
+            one = re.match(re.escape(prefix) + r'/[0-9]+#attempt=[0-9]+$', key)
+            for r in [body] if one else body.get('workflow_runs', []):
                 at, rid, attempt = when(r['created_at']), name_of(r['id']), count(r.get('run_attempt')) or 1
                 if at is None or rid is None:
                     raise ValueError
@@ -337,7 +342,7 @@ def read_ci(source, cfg, end):
             r['rerun_later'] = later[r['id']] > max([0, *(j['attempt'] for j in jobs)]) > 0
         r['done'] = max((j['done'] for j in jobs), default=None)
         source.took(r['at'])
-    unlisted, holes, days, last = 0, 0, {s.date() for s, _ in windows}, end.date() - DAY
+    unlisted, holes, days, last = 0, 0, {s.date() for s, _ in windows}, end.date() - DAY * (1 if over else 2)
     first = min(days) if days else last
     no_list = [str(first + n * DAY) for n in range((last - first).days + 1) if first + n * DAY not in days]
 
@@ -679,7 +684,11 @@ def backlog_at(rows):
     return count_at
 
 
-def build(cfg, args, day):
+def over(day):
+    return day_start(day + DAY).timestamp() <= now()
+
+
+def build(cfg, args, day, is_over):
     """(the snapshot without its comparisons, the windows per rollout, gaps)."""
     end = day_start(day + DAY)
     sources = {k: Source(os.path.join(args.archive, k)) for k in ('events', 'releases', 'agents')}
@@ -687,7 +696,7 @@ def build(cfg, args, day):
     other, ignored = {'events': 0, 'agents': 0}, {}
     events = sorted(read_events(sources['events'], cfg, end, other, ignored)
                     + read_events(sources['releases'], cfg, end, other, ignored), key=lambda e: e['at'])
-    ci, unlisted, no_list, holes = read_ci(sources['ci'], cfg, end)
+    ci, unlisted, no_list, holes = read_ci(sources['ci'], cfg, end, over=is_over)
     joined = Joined(cfg, events, ci, read_agents(sources['agents'], cfg, end, other),
                     other, sources)
     rows = [row_of(ch, joined, sources, end) for _, ch in sorted(joined.changes.items())]
@@ -801,7 +810,8 @@ def baseline(cfg, folder, windows, joined, hold=None):
 
 def snapshot(cfg, args, day):
     """(document, path, what happened to the file)"""
-    doc, windows, joined = build(cfg, args, day)
+    is_over = over(day)   # once: a day that ends during the run is judged one way throughout
+    doc, windows, joined = build(cfg, args, day, is_over)
     top = os.path.join(args.state, cfg['project'])
     folder = os.path.join(top, doc['rollout'])
     for d in (args.state, top, folder):
@@ -841,6 +851,7 @@ def snapshot(cfg, args, day):
         'against_baseline': compare(base['window'], after, cfg['stages']) if base else None}
         for name, (before, after) in windows.items()}
     doc['gaps'] = [{'kind': k, 'text': t} for k, t in joined.gaps]
+    doc['final'] = is_over and not ci_gaps   # else open: the next run without --day makes it again
     doc = tidy(doc)
     if fewer:
         doc['gaps'].append({'kind': 'coverage_lost', 'text': f'fewer rows than the saved snapshot of this day ({fewer}): '
@@ -854,6 +865,29 @@ def snapshot(cfg, args, day):
     return doc, path, what
 
 
+def open_days(cfg, state, today):
+    """The days a run without --day makes: today so far, every day after the newest saved snapshot (none were made
+    while no event came), and every earlier day whose saved snapshot is open: made before its day was over or while
+    CI pages of it were missing (`final` false), or damaged. Snapshots of older versions (no `final`) were made after
+    their day: final. So a run that stopped half-way, or a late page or row of a day still open, is finished by the
+    next run, and a day once final is made again only with --day."""
+    top, final = os.path.join(state, cfg['project']), {}
+    for p in glob.glob(os.path.join(glob.escape(top), '*', '*.json')):
+        try:
+            day = dt.date.fromisoformat(os.path.basename(p)[:-5])
+        except ValueError:
+            continue
+        try:
+            doc = load(p, 'coverage')
+        except ValueError:
+            doc = {'final': False}   # damaged: made again
+        if doc is not None:   # None: gone since the listing (another run tidied it)
+            final[day] = final.get(day, True) and doc.get('final', True) is True
+    newest = max([d for d in final if d <= today], default=today)
+    return sorted({d for d, ok in final.items() if not ok and d <= today}
+                  | {newest + n * DAY for n in range(1, (today - newest).days + 1)} | {today})
+
+
 def span(s):
     if s is None:
         return '-'
@@ -864,7 +898,8 @@ def span(s):
 def text(doc, path, what):
     w = doc['last_days']
     val = lambda v: '-' if v is None else v
-    out = [f'{doc["project"]} {doc["day"]} (rollout {doc["rollout"]}): {what} {path}',
+    out = [f'{doc["project"]} {doc["day"]} (rollout {doc["rollout"]}): {what} {path}'
+           + ('' if doc.get('final', True) else ' (open: the next run makes it again)'),
            f'last {w["days"]} active days: {w["delivered"]} delivered, accepted to verified p50 '
            f'{span(w["elapsed_s"]["p50"])}, p90 {span(w["elapsed_s"]["p90"])} (n {w["elapsed_s"]["n"]})',
            '  stages p50/p90: ' + ', '.join(f'{k} {span(v["p50"])}/{span(v["p90"])} (n {v["n"]})'
@@ -890,21 +925,29 @@ def main(argv=None):
     for name, what in (('config', "the project's JSON file"), ('archive', 'the folder of exported rows'),
                        ('cache', 'the --cache folder of ci_demand.py'), ('state', 'the private folder for snapshots')):
         ap.add_argument(f'--{name}', required=True, help=what)
-    ap.add_argument('--day', help='a finished UTC day (default yesterday)')
+    ap.add_argument('--day', help='make this UTC day only (default: today so far and every day still open)')
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args(argv)
     try:
         today = dt.datetime.fromtimestamp(now(), dt.timezone.utc).date()
-        day = dt.date.fromisoformat(args.day) if args.day else today - DAY
-        if day >= today:
-            raise ValueError(f'--day {day} is not over yet (UTC)')
+        day = dt.date.fromisoformat(args.day) if args.day else None
+        if day is not None and day > today:
+            raise ValueError(f'--day {day} has not begun yet (UTC)')
         state_folder(args.state, (('archive', args.archive), ('cache', args.cache)))
-        doc, path, what = snapshot(read_config(args.config), args, day)
+        cfg = read_config(args.config)
+        made = [snapshot(cfg, args, d) for d in ([day] if day else open_days(cfg, args.state, today))]
     except (ValueError, OSError) as e:
         print(f'scorecard: {shown(e)}', file=sys.stderr)
         return 2
-    print(json.dumps({**doc, 'file': path, 'result': what}, indent=1) if args.json else text(doc, path, what))
-    return 3 if doc['gaps'] else 0
+    doc, path, what = made[-1]   # the newest day in full; the earlier ones made by this run in one line each
+    others = [{'day': d['day'], 'file': p, 'result': w, 'final': d['final'], 'gaps': len(d['gaps'])}
+              for d, p, w in made[:-1]]
+    if args.json:
+        print(json.dumps({**doc, 'file': path, 'result': what, 'also_made': others}, indent=1))
+    else:
+        print('\n'.join([f'{cfg["project"]} {o["day"]}: {o["result"]} {o["file"]}, {o["gaps"]} gaps'
+                         + ('' if o['final'] else ' (open)') for o in others] + [text(doc, path, what)]))
+    return 3 if any(d['gaps'] for d, _, _ in made) else 0
 
 
 if __name__ == '__main__':
