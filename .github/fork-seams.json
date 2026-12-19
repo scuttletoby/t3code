@@ -13,7 +13,7 @@
     "apps/server/src/cloud/selfUpdate.ts": 4,
     "apps/server/src/config.ts": 2,
     "apps/server/src/mcp/McpHttpServer.ts": 14,
-    "apps/server/src/mcp/toolkits/project/handlers.test.ts": 48,
+    "apps/server/src/mcp/toolkits/project/handlers.test.ts": 38,
     "apps/server/src/orchestration-v2/EffectWorker.ts": 27,
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": 127,
     "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts": 95,
@@ -236,6 +236,18 @@
     "packages/shared/src/usageLimits.ts": {
       "lines": 1,
       "gone": 1
+    },
+    ".github/workflows/release-desktop.yml": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/web/src/components/chat/ThreadRelationshipsControl.tsx": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/web/src/components/usage/UsageLimitsPooled.tsx": {
+      "lines": 2,
+      "gone": 2
     }
   }
 }
