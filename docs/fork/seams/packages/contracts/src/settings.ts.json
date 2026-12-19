@@ -15,13 +15,8 @@
     "* one when it lands (upstream defaults it on). A file saying `autoUpdateServer` is renamed on load.",
     "*/",
     "automaticUpdates: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),",
-    "automaticUpdates: Schema.optionalKey(Schema.Boolean),"
-  ],
-  "announced": {
-    "since": "2026-12-19",
-    "added": [
-      "if (ForkSettings.isRemovedBuiltInProviderInstance(settings, instanceId)) return false; // Fork",
-      "key === \"removedBuiltInProviderInstances\" || // Fork: removing a provider is provider authority"
-    ]
-  }
+    "automaticUpdates: Schema.optionalKey(Schema.Boolean),",
+    "if (ForkSettings.isRemovedBuiltInProviderInstance(settings, instanceId)) return false; // Fork",
+    "key === \"removedBuiltInProviderInstances\" || // Fork: removing a provider is provider authority"
+  ]
 }

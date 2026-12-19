@@ -23,6 +23,7 @@ const WHOLE_ONLY = [
   "placement",
   "placementNeeds",
   "playtest",
+  "removedBuiltInProviderInstances",
   "reviewRules",
   "roleQuestionsWait",
   "stopFinishedChildren",

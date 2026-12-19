@@ -3,6 +3,7 @@
  * unusable interval left out with a warning, so it reads as its default instead of failing the
  * whole file (which resets every setting). The next save removes it from the file.
  */
+import { readRemovedBuiltInProviderInstances } from "@t3tools/contracts";
 import { dropUnusableStoredIntervals } from "@t3tools/shared/forkSettingsPatch";
 import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";
@@ -12,9 +13,29 @@ import * as Schema from "effect/Schema";
 
 import { renameRetiredAutoUpdateKeys } from "../cloud/autoUpdateSettings.ts";
 
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+/**
+ * The file's entries for removed built-in instances left out (forkRemovedProviderInstances.ts): the
+ * list wins over an entry a hand edit or an older build kept, and the next save drops it from the file.
+ */
+const dropRemovedProviderInstances = (parsed: unknown): unknown => {
+  if (!isRecord(parsed) || !isRecord(parsed.providerInstances)) return parsed;
+  const stored = parsed.providerInstances;
+  const removed: ReadonlyArray<string> = readRemovedBuiltInProviderInstances(
+    parsed.removedBuiltInProviderInstances,
+  );
+  if (!removed.some((id) => Object.hasOwn(stored, id))) return parsed;
+  const providerInstances = Object.fromEntries(
+    Object.entries(stored).filter(([id]) => !removed.includes(id)),
+  );
+  return { ...parsed, providerInstances };
+};
+
 /** The parsed file as the decode reads it, and each interval left out; pure, for the fork report. */
 export const readSettingsFile = (parsed: unknown) =>
-  dropUnusableStoredIntervals(renameRetiredAutoUpdateKeys(parsed));
+  dropUnusableStoredIntervals(dropRemovedProviderInstances(renameRetiredAutoUpdateKeys(parsed)));
 
 const warnUnusableIntervals = (dropped: ReadonlyArray<unknown>) =>
   dropped.length === 0

@@ -1,5 +1,6 @@
 import {
   defaultInstanceIdForDriver,
+  isRemovedBuiltInProviderInstance,
   ProviderDriverKind,
   ProviderInstanceId,
   providerInstanceConfigEnabledFlag,
@@ -61,6 +62,7 @@ export const deriveProviderInstanceConfigMap = (
     if (driver.metadata.hasDefaultInstance === false) continue;
     const instanceId = defaultInstanceIdForDriver(driver.driverKind);
     if (instanceId in merged) continue;
+    if (isRemovedBuiltInProviderInstance(settings, instanceId)) continue; // Fork
     merged[instanceId] = { driver: driver.driverKind };
   }
 

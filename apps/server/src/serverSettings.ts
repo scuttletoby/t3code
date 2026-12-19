@@ -12,6 +12,7 @@ import {
   type ProviderInstanceMutation,
   defaultInstanceIdForDriver,
   isProviderDriverKind,
+  isRemovedBuiltInProviderInstance,
   ProviderDriverKind,
   ProviderInstanceId,
   resolveProviderInstanceEnabled,
@@ -837,6 +838,7 @@ function fallbackTextGenerationProvider(
     (instanceId, driver) =>
       // A default instance id can be configured with another driver.
       isDriverAllowed(settings.providerInstances[instanceId]?.driver ?? driver) &&
+      !isRemovedBuiltInProviderInstance(settings, instanceId) && // Fork
       resolveProviderInstanceEnabled(
         settings.providerInstances[instanceId] ?? { driver, config: {} },
       ),

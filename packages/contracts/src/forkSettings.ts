@@ -50,6 +50,10 @@ import {
 import { PlaytestSettingsFromSettingsFile, PlaytestSettingsPatch } from "./playtest.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import {
+  RemovedBuiltInProviderInstances,
+  RemovedBuiltInProviderInstancesFromSettingsFile,
+} from "./forkRemovedProviderInstances.ts";
+import {
   ReviewRulesFromSettingsFile,
   ReviewRulesPatch,
   ReviewRulesProjectPatch,
@@ -107,6 +111,7 @@ export * from "./forkNeedsYouSteps.ts";
 export * from "./forkOwnerQuestionList.ts";
 export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
+export * from "./forkRemovedProviderInstances.ts";
 export * from "./forkSupervisor.ts";
 export * from "./handoff.ts";
 export * from "./mcpProfile.ts";
@@ -238,6 +243,13 @@ export const ForkServerSettingsFields = {
    * it as an open owner question and the call returns "not answered yet" at once.
    */
   roleQuestionsWait: RoleQuestionsWaitFromSettingsFile,
+  /**
+   * Built-in default provider instances (such as `codex`) removed for good: not added back on start,
+   * not listed, not started; none. A bad entry drops alone (forkRemovedProviderInstances.ts).
+   */
+  removedBuiltInProviderInstances: RemovedBuiltInProviderInstancesFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed([])),
+  ),
 };
 
 /** A key of {@link ForkServerSettingsFields}. */
@@ -304,6 +316,8 @@ export const ForkServerSettingsPatchFields = {
   /** Strict ids; `true` marks a thread, `null` removes its mark. */
   hostToolsOutsideInput: Schema.optionalKey(HostToolsOutsideInputPatch),
   roleQuestionsWait: Schema.optionalKey(Schema.Boolean),
+  /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
+  removedBuiltInProviderInstances: Schema.optionalKey(RemovedBuiltInProviderInstances),
 } satisfies Record<ForkServerSettingKey, unknown>;
 
 /**
@@ -389,6 +403,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   // could otherwise remove a mark, which gives its thread the write tools back.
   hostToolsOutsideInput: { replaceEntries: { maxEntries: HOST_TOOLS_OUTSIDE_INPUT_MAX } },
   roleQuestionsWait: "replace",
+  // One list: a save replaces it whole.
+  removedBuiltInProviderInstances: "replace",
 };
 
 /**
