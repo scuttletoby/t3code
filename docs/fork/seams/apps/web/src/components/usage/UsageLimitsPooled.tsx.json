@@ -1,9 +1,14 @@
 {
-  "why": "The Usage tab's limits (fork issues 1146 & 1553) fold linked-machine readings into upstream's per-provider pooled bars (deduped, freshest reading wins, no separate card): one namespace import, one hook call and presentations binding before upstream's pool collection, and one combined reset-credits element under each provider section (#2108); all inert while the server it is connected to has no linked machine (components/fork/fleetUsage).",
+  "why": "The Usage tab's limits (fork issues 1146 & 1553) fold linked-machine readings into upstream's per-provider pooled bars (deduped, freshest reading wins, no separate card): one namespace import, one hook call and presentations binding before upstream's pool collection, and one combined reset-credits element under each provider section (#2108); all inert while the server it is connected to has no linked machine (components/fork/fleetUsage). One provider's accounts combine into one bar (fork issue 2108): upstream's pool list and notice list each pass through one fork function (combinePoolAccounts, withoutCoveredNotices), which replaces those two upstream lines.",
   "added": [
     "import * as ForkFleetUsage from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
     "const forkFleet = ForkFleetUsage.useFleetUsage(presentations, now); // Fork (fleet usage)",
     "presentations = forkFleet.presentations; // Fork (fleet usage)",
-    "<ForkFleetUsage.CombinedResetCredits pool={pool} now={now} />"
+    "<ForkFleetUsage.CombinedResetCredits pool={pool} now={now} />",
+    "const pools = ForkFleetUsage.combinePoolAccounts(",
+    "collectLimitPools(collectLimitAccounts(presentations), now),",
+    "now,",
+    "); // Fork (combined usage bars)",
+    "const notices = collectLimitNotices(ForkFleetUsage.withoutCoveredNotices(presentations), m); // Fork (combined usage bars)"
   ]
 }

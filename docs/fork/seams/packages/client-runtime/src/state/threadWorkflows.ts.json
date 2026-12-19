@@ -1,0 +1,7 @@
+{
+  "why": "The queued list shows only what a person typed (fork issue 2107): messages an agent, the system or a scheduled task sent stay queued and the server delivers them in order, but they are left out of the visible list, as upstream does for delegated completions and notifications. One import and one call that adds those message ids to upstream's hidden set (forkThreadQueue.ts). Tested in forkThreadQueue.test.ts. Drop it if upstream hides machine-sent messages itself.",
+  "added": [
+    "import { addMachineSentMessageIds } from \"./forkThreadQueue.ts\"; // Fork (queued list)",
+    "addMachineSentMessageIds(automaticCompletionMessageIds, projection.messages); // Fork (queued list)"
+  ]
+}

@@ -41,14 +41,5 @@
     "}); // Fork (send when ready)",
     "{...forkSendProps}",
     "...forkPromptMirrorItems, // Fork (prompt mirror)"
-  ],
-  "announced": {
-    "since": "2026-11-30",
-    "added": [
-      "import { ForkQuickReply, useForkQuickReply } from \"./fork/assistantLook/quickReplies\"; // Fork (quick replies)",
-      "const forkQuickReply = useForkQuickReply(routeThreadKey, composerRef, onComposerSendStable); // Fork (quick replies)",
-      "<ForkQuickReply value={forkQuickReply}>",
-      "</ForkQuickReply>"
-    ]
-  }
+  ]
 }
