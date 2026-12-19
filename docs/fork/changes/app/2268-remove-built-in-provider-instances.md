@@ -1,0 +1,5 @@
+- Change: Server setting `removedBuiltInProviderInstances` lists built-in default provider instances (for example `codex`) that are removed, not only turned off: a listed one is not added back on start, its stored entry is dropped, a save that adds it back by id is refused, and it is left out of the instances, the text-generation fallback, the usage views and the provider settings. Threads that still name it show the provider as unavailable; taking the id off the list brings the default back.
+- Why: Upstream adds every built-in driver's default instance back on each start, so a machine whose accounts live in named instances still lists and can start the built-in one; the owner wants the same instances on every machine.
+- Setting: `server.removedBuiltInProviderInstances`
+- Default: off
+- PR: [#2268](https://github.com/scuttletoby/t3code/pull/2268)
