@@ -1632,7 +1632,7 @@
     },
     {
       "name": "elevated by swap nearly full",
-      "why": "600 of 4096 MB swap free is under 15%, and it fell from 800 MB at the last read: by 200 MB, more than swapFillingMb (64), so swap is filling. The read before (10 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
+      "why": "600 of 4096 MB swap free is under 15%, and it fell from 800 MB at the last read: by 200 MB, more than swapFillingMb (64), so swap is filling. The read before (25 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
       "facts": "measured-host-now",
       "patch": {
         "swap": {
@@ -1651,7 +1651,7 @@
         "level": "ok",
         "calmSinceMs": null,
         "swapFreeMb": 800,
-        "elevatedSeenMs": 990000
+        "elevatedSeenMs": 975000
       },
       "nowMs": 1000000
     },
@@ -2092,7 +2092,7 @@
     },
     {
       "name": "two elevated reads in a row: elevated",
-      "why": "PSI full 2% is the elevated limit. The read before was elevated too (elevatedSeenMs, 10 s earlier: pressure.elevatedConfirmSeconds), so this second sample in a row takes the level up.",
+      "why": "PSI full 2% is the elevated limit. The read before was elevated too (elevatedSeenMs, 25 s earlier: pressure.elevatedConfirmSeconds), so this second sample in a row takes the level up.",
       "facts": "measured-host-now",
       "patch": {
         "psi": {
@@ -2103,7 +2103,7 @@
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
-        "elevatedSeenMs": 990000
+        "elevatedSeenMs": 975000
       },
       "nowMs": 1000000,
       "ask": {
@@ -2117,7 +2117,7 @@
     },
     {
       "name": "the same sample again stays ok",
-      "why": "A read 9 s after the first elevated one (under pressure.elevatedConfirmSeconds, 10): asks a moment apart read the same 10 s PSI average, so it is no second sample. The level stays ok and keeps the first time.",
+      "why": "A read 24 s after the first elevated one (1 s under pressure.elevatedConfirmSeconds, 25): asks a moment apart read the same decaying PSI average, so it is no second sample. The level stays ok and keeps the first time.",
       "facts": "measured-host-now",
       "patch": {
         "psi": {
@@ -2128,7 +2128,7 @@
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
-        "elevatedSeenMs": 991000
+        "elevatedSeenMs": 976000
       },
       "nowMs": 1000000,
       "ask": {
@@ -2137,7 +2137,51 @@
       "expect": {
         "admit": true,
         "level": "ok",
-        "elevatedSeenMs": 991000
+        "elevatedSeenMs": 976000
+      }
+    },
+    {
+      "name": "a first elevated read long ago still confirms",
+      "why": "PSI full 2% is the elevated limit. The first elevated read was 100 s ago (elevatedSeenMs 900000), at least pressure.elevatedConfirmSeconds (25): nothing is known about the time between (a caller that asks seldom), so this is the second in a row: elevated.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 0,
+          "fullAvg10Pct": 2
+        }
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "elevatedSeenMs": 900000
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "level": "elevated",
+        "calmSinceMs": null
+      }
+    },
+    {
+      "name": "a read that is not elevated inside the same sample keeps the row",
+      "why": "No stall and swap not filling: this read is not elevated. But it is 10 s after the first elevated read (elevatedSeenMs 990000), under pressure.elevatedConfirmSeconds (25): the same sample, so the row stays and a later elevated read still confirms. The level stays ok; the ask fits.",
+      "facts": "measured-host-now",
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "elevatedSeenMs": 990000
+      },
+      "nowMs": 1000000,
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "level": "ok",
+        "elevatedSeenMs": 990000
       }
     },
     {
@@ -2979,7 +3023,7 @@
     },
     {
       "name": "#800 both ways: filling swap exactly at the elevated share",
-      "why": "Swap 600 of 4000 MB free is 15%, not under pressure.elevated.swapFreeBelowPercent (15); it fell 100 MB (filling): still ok. The read before was elevated (elevatedSeenMs 10 s earlier): this one is not, so the row ends and nothing is kept.",
+      "why": "Swap 600 of 4000 MB free is 15%, not under pressure.elevated.swapFreeBelowPercent (15); it fell 100 MB (filling): still ok. The read before was elevated (elevatedSeenMs 25 s earlier): this one is not, so the row ends and nothing is kept.",
       "facts": "host-12gb-idle",
       "patch": {
         "swap": {
@@ -2991,7 +3035,7 @@
         "level": "ok",
         "calmSinceMs": null,
         "swapFreeMb": 700,
-        "elevatedSeenMs": 990000
+        "elevatedSeenMs": 975000
       },
       "nowMs": 1000000,
       "ask": {
@@ -3060,7 +3104,7 @@
     },
     {
       "name": "#800 both ways: swap that fell one MB more than swapFillingMb is filling",
-      "why": "Swap 100 of 4000 free (2.5%, under 15%) fell from 165: by 65 MB, more than pressure.swapFillingMb (64): filling, elevated. The read before (10 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
+      "why": "Swap 100 of 4000 free (2.5%, under 15%) fell from 165: by 65 MB, more than pressure.swapFillingMb (64): filling, elevated. The read before (25 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
       "facts": "host-12gb-idle",
       "patch": {
         "swap": {
@@ -3072,7 +3116,7 @@
         "level": "ok",
         "calmSinceMs": null,
         "swapFreeMb": 165,
-        "elevatedSeenMs": 990000
+        "elevatedSeenMs": 975000
       },
       "nowMs": 1000000,
       "ask": {
