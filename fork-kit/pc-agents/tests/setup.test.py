@@ -1184,8 +1184,8 @@ class Readme(unittest.TestCase):
 
 
 class Reporter(Case):
-    """The caretaker reporter (caretakerReport): a kit unit, as the agent with a group of its own that alone reads
-    the key and alone passes the firewall, to the caretaker's host and port only."""
+    """The caretaker reporter (caretakerReport): a kit unit that sends as root with a key only root reads, to the
+    caretaker's host alone, reading through a process of the agent's uid with a group of its own."""
     REPORT = {'name': 'box-wsl', 'host': '100.70.0.5', 'port': 2222, 'user': 'keeper',
               'hostKey': 'ssh-ed25519 ' + 'A' * 68, 'globs': ['~/.t3/worktrees/*/*', '~/projects/*'],
               'pinNames': ['/opt/pc-agents/[0-9a-f]*']}
@@ -1199,20 +1199,18 @@ class Reporter(Case):
         self.ready()
         self.assertEqual(self.log('groupadd'), ['--gid 1199 pc-agents-report'])
         self.assertIn('pc-agents-report:x:1199:', self.read('/etc/group').splitlines())
-        self.assertEqual(stat.S_IMODE(os.stat(self.path(self.KEY)).st_mode), 0o640)
+        self.assertEqual(stat.S_IMODE(os.stat(self.path(self.KEY)).st_mode), 0o600)
         unit = self.read('/etc/systemd/system/pc-agents-report.service')
-        for line in ('User=agent', 'Group=pc-agents-report', 'NoNewPrivileges=yes', 'IPAddressDeny=any',
+        self.assertNotRegex(unit, r'(?m)^(User|Group)=')   # root's: the agent gets no core dump of the key holder
+        for line in ('CapabilityBoundingSet=CAP_SETUID CAP_SETGID\n', 'NoNewPrivileges=yes', 'IPAddressDeny=any',
                      'IPAddressAllow=100.70.0.5/32', 'BindReadOnlyPaths=/home/agent', 'ProtectHome=tmpfs',
-                     'ExecStart=/usr/bin/python3 -I -B /opt/pc-agents/current/caretaker/bin/caretaker report --ssh '
-                     '"/usr/bin/ssh -F none -p 2222 -i /etc/pc-agents/report/key -o IdentitiesOnly=yes -o '
+                     'ExecStart=/usr/bin/python3 -I -B /opt/pc-agents/current/caretaker/bin/caretaker report '
+                     '--gather-as agent:pc-agents-report --ssh "/usr/bin/ssh -F none -p 2222 -i /etc/pc-agents/report/key -o IdentitiesOnly=yes -o '
                      'UserKnownHostsFile=/etc/pc-agents/report/known_hosts',
                      'keeper@100.70.0.5" ~/.t3/worktrees/*/* ~/projects/* --pin-names /opt/pc-agents/[0-9a-f]*'):
             self.assertIn(line, unit)
         self.assertEqual(self.read('/etc/pc-agents/report/known_hosts'), '[100.70.0.5]:2222 ssh-ed25519 ' + 'A' * 68 + '\n')
-        nft = self.read('/etc/pc-agents/firewall.nft')
-        accept = nft.index('meta skgid 1199 ip daddr 100.70.0.5 tcp dport 2222 accept')
-        self.assertLess(accept, nft.index('100.64.0.0/10'))   # before the drop of the caretaker's range
-        self.assertLess(nft.index('meta skuid != 1100 accept'), accept)   # the agent's uid only
+        self.assertNotIn('skgid', self.read('/etc/pc-agents/firewall.nft'))   # no hole for the agent's uid
         self.assertIn('enable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer '
                       'pc-agents-report.timer', self.log())
         for src, (dst, _) in k.CODE.items():
@@ -1237,11 +1235,27 @@ class Reporter(Case):
         code, out = self.check()
         self.assertEqual(code, 1)
         self.assertIn('FAIL  report', out)
-        os.chmod(self.path(self.KEY), 0o640)
+        os.chmod(self.path(self.KEY), 0o640)   # an older kit's: the group read it
+        code, out = self.check()
+        self.assertIn('FAIL  report', out)
+        os.chmod(self.path(self.KEY), 0o600)
         self.write('/etc/group', self.read('/etc/group').replace('pc-agents-report:x:1199:', 'pc-agents-report:x:1199:agent'))
         code, out = self.check()
         self.assertIn('FAIL  report', out)
         self.assertIn('FAIL  agent', out)
+
+    def test_an_older_kit_s_group_key_is_closed_and_reporter_changes_keep_t3_running(self):
+        self.ready()
+        os.chmod(self.path(self.KEY), 0o640)   # as the kit before root sent the reports left it
+        os.unlink(self.path('/log/systemctl'))
+        self.machine({**CONFIG, 'caretakerReport': {**self.REPORT, 'globs': ['~/projects/*']}})
+        code, out = self.setup_run()
+        self.assertEqual(code, 0, out)
+        self.assertEqual(stat.S_IMODE(os.stat(self.path(self.KEY)).st_mode), 0o600)
+        self.assertIn('caretaker report --gather-as agent:pc-agents-report', self.read(
+            '/etc/systemd/system/pc-agents-report.service'))
+        self.assertNotIn('restart t3code-agents.service', self.log())
+        self.assertEqual(self.check()[0], 0)
 
     def test_stopped_while_making_the_key_then_run_again(self):
         self.write(self.KEY + '.new', 'half a key')
