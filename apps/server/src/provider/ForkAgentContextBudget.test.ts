@@ -30,12 +30,16 @@ import { LANE_TOOLS } from "../fork/lanes/laneToolsVisibility.ts";
 import { HOST_READ_TOOLS } from "../hostTools/hostReadTools.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import budget from "./forkAgentContextBudget.json" with { type: "json" };
+import { BackgroundPolicy } from "../background/BackgroundPolicy.ts";
+import { SessionStore } from "../auth/SessionStore.ts";
 
 // Registration only stores tool definitions, so the handlers' services are never called.
 const toolHandlerServices = Layer.mergeAll(
   Layer.mock(ThreadManagementService)({}),
   Layer.mock(Waits)({}),
   Layer.mock(LaneStore)({}),
+  Layer.mock(BackgroundPolicy)({}),
+  Layer.mock(SessionStore)({ cookieName: "unused", legacyCookieName: undefined }),
   Layer.mock(RemoteDelegation)({}),
   Layer.mock(PeerForwarding)({}),
   Layer.mock(Playtest)({ filePath: "unused" }),

@@ -34,6 +34,9 @@ import {
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import * as ProjectService from "../../../project/ProjectService.ts";
 import * as ServerSettings from "../../../serverSettings.ts";
+import * as SessionStore from "../../../auth/SessionStore.ts";
+import * as BackgroundPolicy from "../../../background/BackgroundPolicy.ts";
+import { OwnerDeviceToolResult } from "../../../fork/ownerDevice/ownerDeviceTool.ts";
 import { ThreadRolesToolResult } from "../../../fork/threadRolesTool.ts";
 import { LensArmToolInput, LensArmToolResult } from "../../../fork/reviewRules/lensArmTool.ts";
 import { RolePassToolInput, RolePassToolResult } from "../../../fork/threadRolePassTool.ts";
@@ -399,6 +402,27 @@ const NeedsYouStepTool = Tool.make("needs_you_step", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (owner asks in one place, issue 2269): which connected T3 app the person is using now.
+const OwnerDeviceTool = Tool.make("owner_device", {
+  description:
+    "Which connected T3 app (machine) the owner is using now, from its activity reports. Read only.",
+  // No `parameters`: see t3_thread_roles.
+  success: OwnerDeviceToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies: [
+    McpInvocationContext.McpInvocationContext,
+    BackgroundPolicy.BackgroundPolicy,
+    SessionStore.SessionStore,
+  ],
+})
+  .annotate(Tool.Title, "Show the owner's app in use")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 // Fork (host tools, issue 885): Stage 1's read tools on a linked computer (docs/fork/host-tools.md §9). Listed only for
 // a thread whose project may use host tools here (hostToolsVisibility.ts) and to a linked machine, whose call reaches
 // the computer with no thread; any other outside client is not offered them.
@@ -473,6 +497,7 @@ export const WaitsToolkit = Toolkit.make(
   LaneReleaseTool,
   HandoffNowTool,
   NeedsYouStepTool,
+  OwnerDeviceTool,
   HostReadTool,
   HostStatTool,
   HostListTool,

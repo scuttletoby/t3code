@@ -1,0 +1,5 @@
+- Change: The T3 tool `owner_device` tells an agent which connected T3 app (desktop app, browser or phone app, by its sign-in label) the owner is using now, from the activity reports the apps already send, or that nobody has used one lately.
+- Why: An orchestrator could not tell which machine the owner was at, so a step only a person at one machine can take was asked without saying where, and the owner missed asks on a machine they were not using.
+- Setting: none
+- Default: always
+- PR: [#2269](https://github.com/scuttletoby/t3code/issues/2269)
