@@ -944,6 +944,15 @@ checkout:
   leave it out. Each refusal is told to the item's parent once (per item and reason, per head for a label), never only
   logged, and so is a label that waits for a check with no run on the head at all; a check still running, or GitHub
   unreadable, only waits.
+- `nightlyAuditStateDir` (optional, default `~/.local/state/nightly-audit`): the nightly audit's `stateDir`. Before
+  every other check, an item that is a review (kind `lens`, role `review`, or a title that is a review round of a
+  pull request or a fix of review findings) starts only when its id, title or brief names an item of the audit's
+  open night (`na-<project>-<yyyymmdd>-...`; the audit's `state.json` decides, not the clock) or carries the owner's
+  own request (`[owner-asked-review] "<the owner's words>" (owner <date>)`): daytime pull requests merge on green
+  with no review (owner 12-19; the rule is `fork-kit/common/daytime_review.py`, shared with agent-guards'
+  `review-guard`). Any other such item is held, not deleted: its parent is told once, and it starts by itself if a
+  night opens that names it. No setting turns this off. A filler without `common/daytime_review.py` holds every
+  `lens` and `review` item and says so.
 - `roleProfiles` (optional): `{"<kind>": "<MCP profile name>"}`. Each child of that kind starts with that profile
   (`narrowMcpProfile` of delegate_task; T3 refuses one wider than the parent's, so it can only take tools away). Set
   `lens` to a read-only profile (GitHub reads and the repository); writers keep theirs. Every lens task also says
