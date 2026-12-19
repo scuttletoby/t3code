@@ -37,6 +37,7 @@ def main(argv):
     le.add_argument('--tasks', type=int, default=4096)
     le.add_argument('--job-paths', required=True)
     le.add_argument('--resolv', required=True)
+    le.add_argument('--deny', nargs='*', default=[], help="the host's own public IPv4 addresses (launcher's own_address)")
     st = sub.add_parser('status')
     st.add_argument('slot', nargs='*')
     a = p.parse_args(argv)
@@ -51,7 +52,7 @@ def main(argv):
             pool.slot_remove(a.slot)
         elif a.verb == 'lease':
             pool.lease(a.slot, a.job_unit, a.netns, a.cls, a.memory_mb, a.cpu_percent, a.tasks, a.job_paths, a.resolv,
-                       os.path.join(KIT, 'lib'))
+                       os.path.join(KIT, 'lib'), a.deny)
         elif a.verb == 'docker-up':
             pool.docker_up(a.slot)
         elif a.verb == 'wipe':
@@ -68,6 +69,9 @@ def main(argv):
                 print(row)
     except pool.PoolError as e:
         pool.say(str(e))
+        return 1
+    except Exception as e:   # never a quiet crash: what failed is said; a wipe ends clean or quarantined itself
+        pool.say(f'{a.verb} failed: {type(e).__name__}: {e}')
         return 1
     return 0
 

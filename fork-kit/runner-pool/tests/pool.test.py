@@ -182,7 +182,41 @@ class Walls(unittest.TestCase):
         names = [p.split('=')[0] for p in pool.slice_props(4096, 200, 4096)]
         self.assertEqual(len(names), len(set(names)), names)
         allow = dict(p.split('=', 1) for p in pool.slice_props(4096, 200, 4096))['IPAddressAllow'].split()
-        self.assertEqual(sorted(allow), sorted(['127.0.0.0/8', '::1/128', pool.DOCKER_POOL]))
+        self.assertEqual(sorted(allow), ['127.0.0.0/8', '::1/128'])   # Docker's networks: the helper unit only
+
+    def test_slices_never_nest(self):
+        """A dash is a slice level: no slot's slice may be another's, or its parent (a wipe kills the whole slice)."""
+        names = [pool.Slot(n).slice(c) for n, c in (('a-1', 'b-c'), ('a-b-1', 'c'), ('web-1', 'x'), ('web-x-1-2', 'z'),
+                                                    ('web-1', 'x-1'))]
+        self.assertEqual(len(set(names)), len(names), names)
+        for a in names:
+            for b in names:
+                self.assertFalse(b != a and b.startswith(a[:-len('.slice')] + '-'), (a, b))
+
+
+class Delete(unittest.TestCase):
+    def test_deep_tree_and_links(self):
+        """A job can nest folders deeper than Python's stack; a link in the tree is removed, never followed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            keep = os.path.join(tmp, 'keep')
+            os.mkdir(keep)
+            write(os.path.join(keep, 'f'), 'x')
+            top = os.path.join(tmp, 'job')
+            os.mkdir(top)
+            fd = os.open(top, os.O_RDONLY)
+            for i in range(sys.getrecursionlimit() + 100):
+                os.mkdir('d', dir_fd=fd)
+                nfd = os.open('d', os.O_RDONLY, dir_fd=fd)
+                os.close(fd)
+                fd = nfd
+            os.symlink(keep, 'link', dir_fd=fd)
+            os.mkdir('.rp-up-1', dir_fd=fd)
+            os.close(fd)
+            evidence = []
+            pool.delete([top], evidence)
+            self.assertEqual(evidence, [])
+            self.assertFalse(os.path.lexists(top))
+            self.assertEqual(read(os.path.join(keep, 'f')), 'x')
 
 
 if __name__ == '__main__':
