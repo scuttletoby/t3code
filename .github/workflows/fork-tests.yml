@@ -605,9 +605,10 @@ jobs:
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts
+            /packages/provider-fx/src/server/constants.ts
             /packages/provider-kiro/src/client.ts
-            /packages/provider-kiro/src/server/acpSupport.ts
             /packages/provider-kiro/src/server/adapter.ts
+            /packages/provider-kiro/src/server/constants.ts
             /packages/provider-muse/src/client.ts
             /packages/provider-muse/src/server/adapter.ts
             /packages/provider-opencode/src/client.ts
@@ -800,9 +801,10 @@ jobs:
             /packages/provider-cursor/src/client.ts
             /packages/provider-fx/src/client.ts
             /packages/provider-fx/src/server/acpSupport.ts
+            /packages/provider-fx/src/server/constants.ts
             /packages/provider-kiro/src/client.ts
-            /packages/provider-kiro/src/server/acpSupport.ts
             /packages/provider-kiro/src/server/adapter.ts
+            /packages/provider-kiro/src/server/constants.ts
             /packages/provider-muse/src/client.ts
             /packages/provider-muse/src/server/adapter.ts
             /packages/provider-opencode/src/client.ts

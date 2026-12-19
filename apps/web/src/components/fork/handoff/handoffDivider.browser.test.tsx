@@ -183,8 +183,23 @@ function seedProjection(input: {
       runId: row.message.runId,
     })),
     visibleTurnItems: input.rows.flatMap((row) =>
-      row.projectedItem ? [{ item: row.projectedItem.item }] : [],
+      row.projectedItem
+        ? [{ sourceItemId: row.projectedItem.item.id, item: row.projectedItem.item }]
+        : [],
     ),
+    // Upstream's item support (resolveV2ItemSupport) reads the items and these lists; the rows here
+    // have no attempts, nodes, provider records or requests.
+    turnItems: input.rows.flatMap((row) => (row.projectedItem ? [row.projectedItem.item] : [])),
+    attempts: [],
+    checkpoints: [],
+    contextHandoffs: [],
+    contextTransfers: [],
+    nodes: [],
+    providerSessions: [],
+    providerThreads: [],
+    providerTurns: [],
+    runtimeRequests: [],
+    subagents: [],
   };
   const quietAtom = Atom.make<unknown>({ environmentId: ENV, projection });
   return vi.spyOn(environmentThreadDetails, "quietThreadAtom").mockReturnValue(quietAtom as never);
@@ -298,6 +313,9 @@ function activeFindHighlight(): { readonly text: string; readonly rowId: string 
 /** The text a person sees: hidden elements (upstream's divider and bubble under the line) have none. */
 const visibleText = (container: HTMLElement) => container.innerText.replace(/\s+/g, " ").trim();
 
+/** The gray line as drawn: upstream's work-row divider sets the tokens after the label with no dot. */
+const drawnLine = (text: string) => handoffLineSummary(text).replace(" · ", " ");
+
 /** The dividers a person sees: those whose box is laid out (upstream's hidden one has none). */
 const visibleDividers = (container: HTMLElement) =>
   [...container.querySelectorAll<HTMLElement>("div")]
@@ -313,15 +331,15 @@ const visibleDividers = (container: HTMLElement) =>
 
 describe("handoff line (HO5)", () => {
   it("shows a handoff's first message as one gray line with tokens and a fold chevron", async () => {
-    const expectedLine = handoffLineSummary(HANDOFF_TEXT);
-    expect(expectedLine).toMatch(/^Context handed off · ~\d+ tokens$/);
-    expect(expectedLine).not.toContain("Handoff 3");
+    const summary = handoffLineSummary(HANDOFF_TEXT);
+    expect(summary).toMatch(/^Context handed off · ~\d+ tokens$/);
+    expect(summary).not.toContain("Handoff 3");
     expect(formatHandoffTokens("")).toBeNull();
     expect(formatHandoffTokens("   ")).toBeNull();
     expect(formatHandoffTokens("a".repeat(16_800))).toBe("~4.20K tokens");
 
     await using screen = await renderRow(handoffRow());
-    expect(visibleText(screen.container)).toBe(expectedLine);
+    expect(visibleText(screen.container)).toBe(drawnLine(HANDOFF_TEXT));
     const chevron = screen.container.querySelector("[data-fork-handoff-chevron]");
     expect(chevron).not.toBeNull();
     expect(chevron!.classList.contains("rotate-180")).toBe(false);
@@ -336,11 +354,11 @@ describe("handoff line (HO5)", () => {
     await page.getByRole("button", { name: "Show what was handed off" }).click();
     expect(chevron!.classList.contains("rotate-180")).toBe(true);
     expect(visibleText(screen.container)).toBe(
-      `${expectedLine} ${HANDOFF_TEXT}`.replace(/\s+/g, " "),
+      `${drawnLine(HANDOFF_TEXT)} ${HANDOFF_TEXT}`.replace(/\s+/g, " "),
     );
     await page.getByRole("button", { name: "Hide the handoff" }).click();
     expect(chevron!.classList.contains("rotate-180")).toBe(false);
-    expect(visibleText(screen.container)).toBe(expectedLine);
+    expect(visibleText(screen.container)).toBe(drawnLine(HANDOFF_TEXT));
   });
 
   it("folds request, notes reply, and handoff message into one gray line with clean thread find", async () => {
@@ -388,8 +406,8 @@ describe("handoff line (HO5)", () => {
     expect(visibleText(rowEl(notes.id))).toBe("");
     expect(visibleText(rowEl(meta.id))).toBe("");
     expect(visibleText(rowEl(retry.id))).toBe("");
-    expect(visibleDividers(screen.container)).toEqual([handoffLineSummary(HANDOFF_TEXT)]);
-    expect(visibleText(rowEl(handoff.id))).toBe(handoffLineSummary(HANDOFF_TEXT));
+    expect(visibleDividers(screen.container)).toEqual([drawnLine(HANDOFF_TEXT)]);
+    expect(visibleText(rowEl(handoff.id))).toBe(drawnLine(HANDOFF_TEXT));
 
     // Clicking opens request + notes + handoff message (with the counter inside); clicking again closes.
     const buttons = screen.container.querySelectorAll<HTMLButtonElement>(
@@ -406,7 +424,7 @@ describe("handoff line (HO5)", () => {
     screen.container
       .querySelector<HTMLButtonElement>('button[aria-label="Hide the handoff"]')!
       .click();
-    await expect.poll(() => visibleText(rowEl(handoff.id))).toBe(handoffLineSummary(HANDOFF_TEXT));
+    await expect.poll(() => visibleText(rowEl(handoff.id))).toBe(drawnLine(HANDOFF_TEXT));
 
     // Thread find across all rows (including the retry): hidden companion rows contribute nothing
     // themselves, retry does not duplicate handoff-body hits, and real Find selection opens the fold
@@ -581,7 +599,7 @@ describe("handoff line (HO5)", () => {
     const rowEl = (id: string) =>
       screen.container.querySelector<HTMLElement>(`[data-timeline-row-id="${id}"]`)!;
 
-    const expectedNotesLine = `Handoff notes · ${formatHandoffTokens(NOTES_TEXT)}`;
+    const expectedNotesLine = `Handoff notes ${formatHandoffTokens(NOTES_TEXT)}`;
     expect(visibleText(rowEl(notes.id))).toBe(expectedNotesLine);
     expect(visibleText(rowEl(meta.id))).toBe("");
     // Find selection on the relocated request opens the orphan notes panel even when offscreen.
@@ -660,7 +678,7 @@ describe("handoff line (HO5)", () => {
       const row = messageRow({ id: `handoff:${THREAD}:run-7${suffix}`, text });
       expect(handoffNumber(row), suffix).toBe(12);
       await using screen = await renderRow(row);
-      expect(visibleDividers(screen.container)).toEqual([handoffLineSummary(text)]);
+      expect(visibleDividers(screen.container)).toEqual([drawnLine(text)]);
     }
   });
 
@@ -752,7 +770,7 @@ describe("slot filler line (#1614)", () => {
     await using screen = await renderRow(
       messageRow({ id: fillerId, text: startText, item: { freshContext: false } }),
     );
-    const line = 'Slot filler · starting "#1578 code lens round 2" on mac';
+    const line = 'Slot filler starting "#1578 code lens round 2" on mac';
     expect(visibleText(screen.container)).toBe(line);
     expect(screen.container.querySelector("[data-fork-slot-filler-line]")).not.toBeNull();
     expect(screen.container.querySelector(".text-destructive")).toBeNull();
@@ -772,7 +790,7 @@ describe("slot filler line (#1614)", () => {
         messageRow({ id: fillerId, text: refusal, item: { freshContext: false } }),
       );
       expect(visibleText(screen.container)).toBe(
-        "Slot filler · w-1600 refused on rift-wsl: slots_full; nothing started",
+        "Slot filler w-1600 refused on rift-wsl: slots_full; nothing started",
       );
       expect(screen.container.querySelector(".text-destructive")).not.toBeNull();
     }

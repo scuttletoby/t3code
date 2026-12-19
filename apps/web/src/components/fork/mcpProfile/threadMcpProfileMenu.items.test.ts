@@ -42,7 +42,7 @@ const settings = Schema.decodeSync(ServerSettings)({
 });
 
 describe("the thread menu's MCP profile entry", () => {
-  it("is in the menu, just before Copy, when its caller fills it", () => {
+  it("is in the menu, just before the copy items (Copy link first), when its caller fills it", () => {
     const forkMcpProfile = mcpProfileMenuState(
       settings,
       "t1",
@@ -52,7 +52,7 @@ describe("the thread menu's MCP profile entry", () => {
     );
     const ids = buildThreadActionMenuItems({ ...baseState, forkMcpProfile }).map((item) => item.id);
     expect(ids).toContain("mcp-profile");
-    expect(ids[ids.indexOf("mcp-profile") + 1]).toBe("copy");
+    expect(ids[ids.indexOf("mcp-profile") + 1]).toBe("copy-thread");
     // The host tools' Outside input item (issue 885) rides on it, right after it.
     const outsideInput = {
       threadId: "t1",
@@ -69,7 +69,7 @@ describe("the thread menu's MCP profile entry", () => {
     expect(withItem.slice(at, at + 3)).toEqual([
       "mcp-profile",
       "host-tools:outside-input:mark",
-      "copy",
+      "copy-thread",
     ]);
   });
 
