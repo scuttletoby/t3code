@@ -401,6 +401,7 @@ describe("MessagesTimeline work rows", () => {
       if (top !== settledScrollTop && top !== clampedScrollTop) shortfalls.push(distance());
     });
 
+    void props.listRef.current!.scrollToEnd({ animated: true }); // Fork: a smooth follow still runs
     await screen.rerender(timeline(shrunkInset));
     await vi.waitFor(() => {
       expect(viewport.textContent).toContain("Previous result.");

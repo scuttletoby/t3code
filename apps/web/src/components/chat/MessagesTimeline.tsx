@@ -129,6 +129,7 @@ import { type HandoffTimelineRun } from "./V2LifecycleRow";
 import { TimelineSystemDivider } from "./TimelineSystemDivider";
 
 import { TimelineMinimap } from "./TimelineMinimap";
+import { useForkInsetSettlePin } from "../fork/insetSettlePin/useForkInsetSettlePin";
 import {
   type TimelineRowSharedState,
   type TimelineRowActivityState,
@@ -1410,6 +1411,7 @@ const ConversationTimeline = memo(function ConversationTimeline({
           !insetSettling
         ? TIMELINE_MAINTAIN_SCROLL_AT_END_SMOOTH
         : TIMELINE_MAINTAIN_SCROLL_AT_END;
+  const forkSettlePin = useForkInsetSettlePin(listRef, insetSettling, maintainScrollAtEnd);
   // Legend animates every end pin of an animated list and queues resize pins behind a running
   // smooth scroll, so narrowing the timeline or shrinking its height pushes the live end away.
   // The scroll observer fires before Legend's item ResizeObserver, so also pin after rewrapped
@@ -1459,11 +1461,13 @@ const ConversationTimeline = memo(function ConversationTimeline({
       if (previous === null || (previous.width === width && previous.height === height)) return;
       markLayoutResized();
       pinEndOnResize(previous.height);
+      forkSettlePin(previous.height);
     },
   );
   const handleItemSizeChanged = useStableCallback(() => {
     scheduleMinimapRefresh();
     if (layoutResizedRef.current) pinEndOnResize();
+    forkSettlePin();
   });
   // The content lane only moves or changes width with the viewport, the chat
   // width setting or the canvas insets (which resize its row frame), never with
