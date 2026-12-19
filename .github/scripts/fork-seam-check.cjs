@@ -410,10 +410,10 @@ const AFTER_REBASE_RISE =
   " after the rebase onto this base (upstream's own change did it, not a fork pull request): rebase by hand as docs/fork/updates.md says and raise the {count} in the rebased series before pushing it, or push it and then raise the {count} with a list-only pull request to main; fork-follow lowers a count after a rebase, but never raises one (raising one is the owner's review).";
 
 /**
- * Changed files outside the seams. An unlisted upstream file may not change or go (unless `removed` names it).
- * A "pending" one holds its ceiling from upstream (too high: `ceilings`, after a rebase `notes`; exceeded: `rises`;
- * `lowered.pending` gets the lowered count). On a PR it may not grow or gain a fork line; a change sets its `ownPending`
- * ceiling to exactly what is left (`ownLost`: lines put back), or a list-only change moves it to `ownFiles`, listing them.
+ * Changed files outside the seams. An unlisted upstream file may not change or go (unless `removed` names it); one only
+ * the range's start list (`rangeBaseFiles`) has, gaining no line, goes to findLostLines. A "pending" one holds its ceiling from
+ * upstream (too high: `ceilings`, after a rebase `notes`; exceeded: `rises`; `lowered.pending` the new count). On a PR it
+ * may not grow or gain a fork line; a change sets `ownPending` to what is left (`ownLost`) or moves it to `ownFiles`.
  */
 function findUnlistedChanges(
   config,
@@ -429,6 +429,7 @@ function findUnlistedChanges(
     ownPending,
     ownFiles = {},
     ownLost = {},
+    rangeBaseFiles,
     lowered,
   },
 ) {
@@ -464,6 +465,8 @@ function findUnlistedChanges(
       unproven = ` Judged line by line: this change's ${generated.proof} is not main's, so it proves nothing (change that test in its own pull request, or update the branch from main).`;
     }
     const added = total(addedLines(base, head));
+    // Fork lines taken out with their entry: findLostLines judges what goes by the merge-base's.
+    if (!upstream && added === 0 && Object.hasOwn(rangeBaseFiles ?? {}, file)) continue;
     const entry = upstream
       ? "."
       : ' (if it is a fork file upstream does not have, add it to "forkFiles").';
@@ -609,36 +612,71 @@ function findUnlistedChanges(
 }
 
 /**
- * Upstream lines a seam or pending file lost: `lines` not kept in order, `gone` whose text is gone.
- * From upstream both are held to its "lost" entry (0 when unlisted); a rise after a rebase goes to
- * `rises`. On a PR only "added" lines may go: an announced line in main's file is upstream's.
- * `lowered.lost` gets each entry a run from upstream finds too high: its counts ({0, 0}: remove it).
+ * Upstream lines a seam or pending file lost (`lines` out of order, `gone` text gone), held from upstream
+ * to its "lost" entry (0 when unlisted; a rise after a rebase: `rises`; too high: `lowered.lost`). On a PR
+ * only "added" lines may go, also the copies `rangeBaseFiles` (a range judged by its tip's list: the merge-base's)
+ * lists beyond it, all of them together; an announced line in main's file is upstream's.
  */
 function findLostLines(
   config,
-  { atBase, atHead, upstream, afterRebase = false, lowered, restorable, staleLost },
+  {
+    atBase,
+    atHead,
+    upstream,
+    afterRebase = false,
+    lowered,
+    restorable,
+    staleLost,
+    rangeBaseFiles,
+    isForkFile = () => false,
+  },
 ) {
   const reasons = [];
   const ceilings = [];
   const rises = [];
   const notes = [];
   const lost = config.lost ?? {};
-  const files = Object.entries(config.files).map(([file, seam]) => [
-    file,
-    lineCounts(seam.added.join("\n")),
-  ]);
+  const listedIn = new Map(
+    Object.entries(config.files).map(([file, seam]) => [file, lineCounts(seam.added.join("\n"))]),
+  );
+  // The range's start list's copies beyond the tip's: they may go only all together (see `gone` below).
+  const extraIn = new Map();
+  if (!upstream) {
+    for (const [file, seam] of Object.entries(rangeBaseFiles ?? {})) {
+      if (Object.hasOwn(config.pending ?? {}, file) || isForkFile(file)) continue;
+      const listed = listedIn.get(file) ?? new Map();
+      const extra = new Map();
+      for (const [line, count] of lineCounts(seam.added.join("\n"))) {
+        if (count > (listed.get(line) ?? 0)) extra.set(line, count - (listed.get(line) ?? 0));
+      }
+      if (extra.size === 0) continue;
+      listedIn.set(file, listed);
+      extraIn.set(file, extra);
+    }
+  }
+  const files = [...listedIn];
   if (upstream) for (const file of Object.keys(config.pending ?? {})) files.push([file, new Map()]);
   const say = (count, what) => `${count} upstream line${count === 1 ? "" : "s"} ${what}`;
   const what = {
     lines: "deleted, moved or re-indented",
     gone: "deleted or changed (its text is gone)",
   };
-  for (const [file, listed] of files) {
+  for (let [file, listed] of files) {
     const base = atBase(file);
     const head = atHead(file);
     if (base === undefined || head === undefined) continue; // Refused (or noted) elsewhere.
     const lines = lostLines(orderedLines(base), orderedLines(head));
     const gone = addedLines(head, base); // [line, copies the head has fewer of]
+    const extra = extraIn.get(file);
+    if (extra !== undefined) {
+      // Only when every such copy went: one kept would leave a fork line unlisted, and the line that
+      // did go upstream's.
+      const goneOf = new Map(gone);
+      if ([...extra].every(([line, copies]) => (goneOf.get(line) ?? 0) >= copies)) {
+        listed = new Map(listed);
+        for (const [line, copies] of extra) listed.set(line, (listed.get(line) ?? 0) + copies);
+      }
+    }
     if (!upstream) {
       // Main's pending lines mix with upstream's, so only seam files: their listed lines may go,
       // not move (a moved `}` looks like upstream's).
@@ -1983,6 +2021,14 @@ function check(argv) {
     }
   }
   const baseFiles = baseList?.files;
+  // A range judged by its tip's list (Fork tests daily: --config-ref is the head) may take fork lines
+  // out with their entry: the merge-base's list counts too. Never on a pull request, whose merge-base
+  // is any old main the author picks.
+  const rangeBaseFiles =
+    parsed.configRef !== undefined &&
+    git(["rev-parse", configRef]).trim() === git(["rev-parse", head]).trim()
+      ? baseFiles
+      : undefined;
   const lowered =
     parsed.loweredList === undefined
       ? undefined
@@ -2000,6 +2046,7 @@ function check(argv) {
     ownPending,
     ownFiles,
     ownLost,
+    rangeBaseFiles,
     lowered,
   });
   // The own list's edits that only upstream can check, counted below.
@@ -2028,6 +2075,8 @@ function check(argv) {
     lowered,
     restorable,
     staleLost,
+    rangeBaseFiles,
+    isForkFile,
   });
   const spare = findSpareSeamLines(config.files, {
     atBase,

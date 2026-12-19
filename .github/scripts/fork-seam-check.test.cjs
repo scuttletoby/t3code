@@ -535,51 +535,41 @@ const realGit = (args, options = {}) =>
     ...options,
     env: { ...process.env, GIT_NO_LAZY_FETCH: "1", GIT_TERMINAL_PROMPT: "0" },
   });
-const realGitConfig = (key) => {
-  try {
-    return realGit(["config", "--get-regexp", key]);
-  } catch {
-    return ""; // Exit 1: no such key.
-  }
-};
-/** The remote git's lazy read would fetch from (extensions.partialclone first, then the first
- * remote marked promisor), or undefined: not a partial clone, every blob is here. */
-const realPromisor = () => {
-  const named = realGitConfig("^extensions\\.partialclone$").match(/^\S+ (.+)$/m)?.[1];
-  if (named) return named;
-  return realGitConfig("^remote\\..*\\.promisor$").match(/^remote\.(.+)\.promisor true$/im)?.[1];
-};
-/** Fetches, in one request, the HEAD blobs of `files` that are not on disk (a sparse checkout's). */
+/** Fetches, in one request, the HEAD blobs of `files` that are not on disk (a sparse checkout's),
+ * through the check's helper (git_fetch_blobs: retried; nothing in a full clone). Bare, a
+ * connection that hung held this file past its 240 s; a try gets 20 s (a fetch takes a few). */
 function prefetchReal(files) {
   const absent = [...new Set(files)].filter(
     (file) => !realFetched.has(file) && !fs.existsSync(path.join(REPO_ROOT, file)),
   );
   if (absent.length === 0) return;
-  const remote = realPromisor();
-  if (remote !== undefined) {
-    const ids = realGit(["ls-tree", "-z", "--full-tree", "HEAD", "--", ...absent])
-      .split("\0")
-      .map((record) => record.match(/^\d+ blob ([0-9a-f]+)\t/)?.[1])
-      .filter(Boolean);
-    if (ids.length > 0) {
-      // The fetch git's own lazy read runs, for all ids at once, without starting a background gc.
-      realGit(
-        [
-          "-c",
-          "fetch.negotiationAlgorithm=noop",
-          "fetch",
-          "--quiet",
-          "--no-tags",
-          "--no-write-fetch-head",
-          "--recurse-submodules=no",
-          "--no-auto-maintenance",
-          "--filter=blob:none",
-          "--stdin",
-          remote,
-        ],
-        { input: `${ids.join("\n")}\n` },
-      );
-    }
+  const ids = realGit(["ls-tree", "-z", "--full-tree", "HEAD", "--", ...absent])
+    .split("\0")
+    .map((record) => record.match(/^\d+ blob ([0-9a-f]+)\t/)?.[1])
+    .filter(Boolean);
+  if (ids.length > 0) {
+    execFileSync(
+      "bash",
+      [
+        "-c",
+        '. "$1" && git_fetch_blobs /dev/stdin',
+        "bash",
+        path.join(__dirname, "fork-git-retry.sh"),
+      ],
+      {
+        cwd: REPO_ROOT,
+        input: `${ids.join("\n")}\n`,
+        stdio: ["pipe", "ignore", "inherit"],
+        env: {
+          ...process.env,
+          GIT_NO_LAZY_FETCH: "1",
+          GIT_TERMINAL_PROMPT: "0",
+          GIT_RETRY_TRY: "20",
+          GIT_RETRY_TOTAL: "60",
+          GIT_RETRY_WAITS: "5 10",
+        },
+      },
+    );
   }
   for (const file of absent) realFetched.add(file);
 }
@@ -643,6 +633,12 @@ function viteRouterOptions(source) {
 // (fork-owned-reads.test.py), since a fork-only change to it would skip the app jobs. The proof test
 // pins what the plugin resolves these options to (its defaults: src/routes/, src/routeTree.gen.ts).
 test("the generated-file table names the route tree and routes folder vite.config.ts generates with", () => {
+  // Every file this test reads, in one fetch.
+  prefetchReal([
+    "apps/web/tsr.config.json",
+    "apps/web/vite.config.ts",
+    ...[...GENERATED].flatMap(([file, { proof }]) => [file, proof]),
+  ]);
   const read = (file) => {
     try {
       return readReal(file);
@@ -960,6 +956,73 @@ test("a pull request that widens or drops its own list is judged by main's list"
     git("rm", "-rfq", ".");
     const bare = commit({ "x.txt": "x\n" }, "no list");
     assert.equal(run("--config-ref", bare, main, widened).status, 3);
+  });
+});
+
+// Fork tests daily judges a range of main commits by main's tip list, which no longer lists the fork
+// lines a commit in the range took out with their entry: those were fork lines at the range's start
+// (the merge-base's list), not upstream's, so they may go.
+test("a range judged by its tip's list may take fork lines out with their entry, and no upstream line", () => {
+  withRepo(({ git, commit, run, publish }) => {
+    const B = { "b.ts": "b();\n" };
+    const up = commit({ ...BASE, ...B }, "upstream");
+    publish(up);
+    git("checkout", "-q", "-b", "fork");
+    const bSeam = { "b.ts": { why: "test", added: ["forkB();"] } };
+    const start = commit(
+      { ...seams({ files: { ...SEAM, ...bSeam } }), ...SEAMED, "b.ts": "forkB();\nb();\n" },
+      "main at the last green run",
+    );
+    const keepImport = { "a.ts": { why: "test", added: [SEAM["a.ts"].added[0]] } };
+    const range = (name, files) => {
+      git("checkout", "-q", "-f", "-B", name, start);
+      return commit(files, name);
+    };
+    const daily = (tip) => run("--config-ref", tip, start, tip);
+    const takenOut = { "a.ts": SEAMED["a.ts"].replace("  ...fork,\n", ""), ...B };
+    const tip = range("out", { ...seams({ files: keepImport }), ...takenOut });
+    const passed = daily(tip);
+    assert.equal(passed.status, 0, passed.stdout + passed.stderr);
+    // An upstream line taken out with them is still refused, in a file that keeps its entry or not.
+    const lostA = range("lost-a", {
+      ...seams({ files: keepImport }),
+      ...takenOut,
+      "a.ts": takenOut["a.ts"].replace("  a: 1,\n", ""),
+    });
+    assert.match(daily(lostA).stderr, /a\.ts: 1 upstream line deleted, moved or re-indented/);
+    const lostB = range("lost-b", { ...seams({ files: keepImport }), ...takenOut, "b.ts": "" });
+    assert.match(daily(lostB).stderr, /b\.ts: 1 upstream line deleted, moved or re-indented/);
+    // A fork line added where the tip's list has no entry is refused as before.
+    const added = range("added", {
+      ...seams({ files: keepImport }),
+      ...takenOut,
+      "b.ts": "forkC();\nb();\n",
+    });
+    assert.match(daily(added).stderr, /b\.ts: upstream file with 1 fork line but no entry/);
+    // The entry dropped with one of its two copies kept: that copy is an unlisted fork line, refused.
+    git("checkout", "-q", "-f", "-B", "two", up);
+    const twoSeam = { "b.ts": { why: "test", added: ["forkB();", "forkB();"] } };
+    const two = commit(
+      {
+        ...seams({ files: { ...SEAM, ...twoSeam } }),
+        ...SEAMED,
+        "b.ts": "forkB();\nforkB();\nb();\n",
+      },
+      "two copies",
+    );
+    git("checkout", "-q", "-f", "-B", "one-kept", two);
+    const oneKept = commit(
+      { ...seams({ files: keepImport }), ...takenOut, "b.ts": "forkB();\nb();\n" },
+      "one kept",
+    );
+    assert.match(run("--config-ref", oneKept, two, oneKept).stderr, /b\.ts: 1 upstream line/);
+    // A pull request is judged by main's list alone: from an old main whose list had b.ts, it may
+    // not drop upstream's line once main took the entry out.
+    const pr = range("pr", { "b.ts": "forkB();\n" });
+    assert.match(
+      run("--config-ref", tip, start, pr).stderr,
+      /b\.ts: upstream file whose lines this change deletes/,
+    );
   });
 });
 
