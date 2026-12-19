@@ -319,11 +319,11 @@ class Prune(unittest.TestCase):
         trees = [{'name': 'here', 'command': ['tree-list']}, {'name': 'mac', 'report': True, 'environments': ['env-m']}]
         machines = os.path.join(self.sd, 'machines')
         srcs = trees
-        mac_list = prune.REPORT_HEAD + 'worktree /m/a\nbranch refs/heads/lonely\n\n'
+        mac_list = prune.payload(prune.REPORT_HEAD, 'worktree /m/a\nbranch refs/heads/lonely\n\n')
 
         def passes(t, at=None):     # a pass at time t (reports arrive at `at`, None: none)
             if at is not None:
-                prune.receive(machines, srcs, 'mac', mac_list.encode(), at)
+                prune.receive(machines, srcs, 'mac', mac_list, at)
             return prune.run_pass(self.cfg(worktrees=trees), self.hub, Work(), t, True, run_cmd=tree_cmd(),
                                   archive_fn=fake_archive, fetch=self.hub.fetch)['r']
         s = passes(NOW, NOW - 1)        # no earlier pass (also old state): its report cannot be dated, unknown
@@ -340,11 +340,12 @@ class Prune(unittest.TestCase):
         self.assertNotIn('heads/late', self.hub.deletes)
         self.assertTrue(any('stopped reporting' in e for e in s['errors']))
         # receive refuses what is not a report from a configured machine, and keeps the last good list
-        for name, data, why in (('pc', mac_list, 'not a "report"'), ('mac', 'hello', 'first line'),
-                                ('mac', prune.REPORT_HEAD, 'no worktree'),
-                                ('mac', prune.REPORT_HEAD + 'x' * prune.MAX_REPORT, 'bytes')):
+        for name, data, why in (('pc', mac_list, 'not a "report"'), ('mac', b'hello', 'first line'),
+                                ('mac', prune.payload(prune.REPORT_HEAD, ''), 'no worktree'),
+                                ('mac', mac_list[:-9], 'cut off'),     # ssh cut part way: never half a list
+                                ('mac', prune.payload(prune.REPORT_HEAD, 'x' * prune.MAX_REPORT), 'bytes')):
             with self.assertRaisesRegex(ValueError, why):
-                prune.receive(machines, srcs, name, data.encode(), NOW + 1300)
+                prune.receive(machines, srcs, name, data, NOW + 1300)
         with open(os.path.join(machines, 'mac', 'worktrees.json')) as f:
             self.assertEqual(json.load(f)['received'], NOW + 590)
         with self.assertRaises(prune.PruneConfigError):
@@ -361,8 +362,9 @@ class Prune(unittest.TestCase):
         c = config(self.sd, worktrees=trees)
         c['prune']['pins'].append({'name': 'mac', 'report': True, 'repos': [REPO]})
         prune.check_config(c, c['repos'])
-        tree_list = (prune.REPORT_HEAD + 'worktree /m/a\nbranch refs/heads/main\n\n').encode()
-        pins = (prune.PINS_HEAD + f'/opt/kit/versions/{sha("t2")}\n').encode()     # v2's commit runs on the mac
+        tree_list = prune.payload(prune.REPORT_HEAD, 'worktree /m/a\nbranch refs/heads/main\n\n')
+        pins = prune.payload(prune.PINS_HEAD, f'/opt/kit/versions/{sha("t2")}\n')     # v2's commit runs on the mac
+        cut = prune.payload(prune.PINS_HEAD, f'/opt/kit/versions/{sha("t2")}\n/opt/kit/versions/{sha("t0")}\n')
         recv = lambda data, at: prune.receive(machines, trees, 'mac', data, at, c['prune']['pins'])
 
         def passes(t, *payloads):   # a pass at time t, after the mac pushed its worktrees (and these pins) at t - 10
@@ -373,7 +375,7 @@ class Prune(unittest.TestCase):
                 except ValueError:
                     pass
             return prune.run_pass(c, self.hub, Work(), t, True, run_cmd=tree_cmd(), archive_fn=fake_archive,
-                                  fetch=self.hub.fetch)['r']
+                                  fetch=self.hub.fetch, clock=lambda: 0)['r']     # the test's times only
         tags = lambda s: [x['ref'] for x in s['planned'] if x['ref'].startswith('tags/')]
         self.hub.tags['v0'] = (sha('t0'), 'commit')
         s = passes(NOW, pins)               # first pass after an install, or old state: nothing to compare with
@@ -387,11 +389,16 @@ class Prune(unittest.TestCase):
         # an older tag the pins do not name would go next; each case below holds it (and plans no tag at all)
         self.hub.tags['v00'], self.hub.dates[sha('t00')] = (sha('t00'), 'commit'), 0
         for t, payloads, why in ((900, (), 'stopped reporting'),          # worktrees fresh, pins not sent
-                                 (1200, (pins, prune.PINS_HEAD.encode()), 'empty'),
-                                 (1500, (pins, prune.PINS_HEAD.encode() + b'x' * prune.MAX_REPORT), 'bytes')):
+                                 (1200, (pins, prune.payload(prune.PINS_HEAD, ' \n')), 'empty'),
+                                 (1350, (pins, cut[:-60]), 'cut off'),   # ssh cut part way: its last pin lost
+                                 (1500, (pins, prune.payload(prune.PINS_HEAD, 'x' * prune.MAX_REPORT)), 'bytes')):
             s = passes(NOW + t, *payloads)
             self.assertEqual(tags(s), [], why)
             self.assertTrue(any('mac' in e and why in e for e in s['errors']), (why, s['errors']))
+        recv(pins, NOW + 86400)             # stamped while this host's clock ran a day ahead, then put right
+        s = passes(NOW + 1650)
+        self.assertEqual(tags(s), [])
+        self.assertTrue(any('ran ahead' in e for e in s['errors']), s['errors'])
         os.remove(os.path.join(machines, 'mac', 'pins.json'))
         s = passes(NOW + 1800)
         self.assertTrue(any('no pins report' in e for e in s['errors']))
@@ -403,10 +410,12 @@ class Prune(unittest.TestCase):
         # receive takes pins only for a configured "report" pin source; such a source names no globs or command
         with self.assertRaisesRegex(ValueError, 'not a "report" pin source'):
             prune.receive(machines, trees, 'pc', pins, NOW)
-        with self.assertRaises(prune.PruneConfigError):
+        for bad in ({'name': 'mac', 'report': True, 'globs': ['x']}, {'name': '../x', 'report': True},
+                    {'repo': REPO, 'paths': ['a'], 'report': True}):
             c2 = config(self.sd)
-            c2['prune']['pins'].append({'name': 'mac', 'report': True, 'globs': ['x']})
-            prune.check_config(c2, c2['repos'])
+            c2['prune']['pins'].append(bad)
+            with self.assertRaises(prune.PruneConfigError, msg=bad):
+                prune.check_config(c2, c2['repos'])
 
     def test_backlog_goes_n_per_pass_oldest_first(self):
         self.hub.released = []                      # v1 and v2 (older than the newest 2; v3 is pinned) go too
@@ -714,6 +723,12 @@ class RealGit(unittest.TestCase):
         self.assertEqual(prune.report_branches(os.path.join(self.d, 'state', 'machines'), 'mac', 0), names)
         self.assertEqual(prune.report_pins(os.path.join(self.d, 'state', 'machines'), 'mac', 0),
                          '{"sha": "abc"}\n' + src + '\n')
+        # pins it cannot read (a moved kit): sent as an empty report, so the last good pins stop counting at once
+        rep = subprocess.run(cmd[:4] + ['report', '--ssh', f'sh -c "{recv}"', os.path.join(self.d, '*'),
+                                        '--pins', os.path.join(self.d, 'moved-*.json')], capture_output=True, text=True)
+        self.assertEqual(rep.returncode, 1, rep.stderr)
+        with self.assertRaisesRegex(OSError, 'refused'):
+            prune.report_pins(os.path.join(self.d, 'state', 'machines'), 'mac', 0)
         # a stuck git on Windows: no process groups there (taskkill), never an AttributeError from os.killpg
         p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
         prune._kill_tree(p, True)
