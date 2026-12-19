@@ -728,8 +728,10 @@ export function enforceStep(
   const whole = stepped.marginMb !== null;
   // The swap trend compares with a kept reading, replaced once it is `SWAP_TREND_MIN_MS` old: a
   // burst of asks keeps the older swap free in the state (a clock that went back takes the new one).
+  // A read that starts an elevated row takes its own: the second read must see swap fill again.
   const keepSwap =
     whole &&
+    stepped.pressure.elevatedSeenMs !== reading.nowMs &&
     typeof state.pressure.swapFreeMb === "number" &&
     typeof stepped.pressure.swapFreeMb === "number" &&
     state.swapAtMs !== null &&

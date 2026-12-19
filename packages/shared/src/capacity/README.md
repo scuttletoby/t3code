@@ -84,10 +84,11 @@ first after a start) may start the calm wait but never ends it: the step down wa
 trend. PSI is the worst of the machine's (`psi`) and the box's the piece
 goes into (`boxPsi`): a box can stall at its cap while the machine has free memory, and the machine can stall
 while one box is calm. An unreadable PSI, box PSI, swap or OS level is `elevated`. Up to `severe` at once. From
-`ok` up to `elevated` only on the second elevated read in a row, at least `elevatedConfirmSeconds` (the PSI avg10
-window) after the first, so one spike is no trend: the first keeps `ok` and notes its time in `elevatedSeenMs`,
-a read that is not elevated clears it, and reads closer together than `elevatedConfirmSeconds` (a burst of asks, a
-cached read) are the same sample. Still at once: a part that could not be read, no clock, a clock that went back
+`ok` up to `elevated` only on the second elevated read in a row, at least `elevatedConfirmSeconds` after the first
+(PSI avg10 decays to 1/e in 10 s, so one burst under the severe line falls under the elevated lines in about 23 s),
+so one spike is no trend: the first keeps `ok` and notes its time in `elevatedSeenMs`; reads closer to it than
+`elevatedConfirmSeconds` (a burst of asks, a cached read), elevated or not, are the same sample and keep it; a later
+read that is not elevated clears it, and a later elevated one, however long after, confirms. Still at once: a part that could not be read, no clock, a clock that went back
 before `elevatedSeenMs`, and no previous state. `severe` steps
 down to `elevated` after `severeClearSeconds` without severe readings, `elevated` to `ok` after
 `elevatedClearSeconds` of readings under the `calm` limits. The caller keeps `{level, calmSinceMs, swapFreeMb,
