@@ -1196,7 +1196,8 @@ class PathRules(unittest.TestCase):
         code, out = self.check(base, self.w.commit(folder, [base]), EVERY_LENS)
         self.assertEqual(code, H.REFUSED, out)
         self.assertIn(f'merged, this pull request leaves {CONFIG_PATH} as a tree, not a file', out)
-        for name, cfg in (('no review block', CFG_RAW), ('enforce in a good order', review_cfg('enforce'))):
+        for name, cfg in (('no review block', CFG_RAW), ('enforce in a good order', review_cfg('enforce')),
+                          ('no head_check: no head gate', {k: v for k, v in CFG_RAW.items() if k != 'head_check'})):
             with self.subTest(name):   # a config that parses merges as before
                 code, out = self.check(base, self.w.commit(self.tree(cfg, **{'docs/a.md': 'a\n'}), [base]), EVERY_LENS)
                 self.assertEqual(code, 0, out)
