@@ -378,8 +378,14 @@ class HookTest(HookCase):
 
     def test_a_failing_guard_passes_text_no_rule_needs(self):
         crash = {'ACTIONS_DISABLE_GUARD_TEST_CRASH': '1'}
+        for name, text in (('x.sh', 'gh workflow disable ci.yml\n'), ('ok.sh', 'echo fine\n')):
+            with open(os.path.join(self.home, name), 'w') as f:
+                f.write(text)
         for event, env, want in (
                 ({'tool_name': 'Bash', 'tool_input': {'command': 'tools/check.sh && ls'}}, crash, 'passed'),
+                ({'tool_name': 'Bash', 'tool_input': {'command': 'bash ./ok.sh'}, 'cwd': self.home}, crash, 'passed'),
+                # the trigger word is in the script file it read, not in the command
+                ({'tool_name': 'Bash', 'tool_input': {'command': 'bash ./x.sh'}, 'cwd': self.home}, crash, 'refused'),
                 ({'tool_name': 'Bash', 'tool_input': {'command': 'gh workflow disable 1'}}, crash, 'refused'),
                 ({'tool_name': 'Bash', 'tool_input': {'command': 'g"h" workflow dis""able 1'}}, crash, 'refused'),
                 ({'tool_name': 'Bash', 'tool_input': {'command': 'codex exec x'}}, crash, 'refused'),

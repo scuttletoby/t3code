@@ -10,7 +10,7 @@ Python 3 standard library only; Linux and macOS (Windows needs extra rights for 
 yet). Run it from a checkout of the fork or a copy of `bin/skills-sync`; `install` copies itself for the timer.
 
 ```sh
-skills-sync apply   --config CONFIG [--dry-run] [--quiet]
+skills-sync apply   --config CONFIG [--dry-run] [--quiet]   # exit 1: a link failed, a source is missing, a skill is malformed
 skills-sync check   --config CONFIG     # exit 1 when a link is due or a skill is malformed; writes nothing
 skills-sync list    --config CONFIG     # each agent folder's entries, link targets and skill checks
 skills-sync install --config CONFIG [--every 1h]   # Linux: systemd user timer + path unit, runs apply now
