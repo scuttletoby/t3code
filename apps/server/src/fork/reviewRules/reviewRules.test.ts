@@ -75,6 +75,8 @@ const FIELDS: Record<string, ReadonlyArray<string> | null> = {
   written: ["name", "lens", "reviewer", "head", "body", "comment", "refused", "expect"],
   // Run by lensStartRun.test.ts: parseQueueConfig takes a `review.rounds` value exactly when review_config does.
   round_configs: ["name", "rounds", "reads"],
+  // Run by lensStartRun.test.ts: parseQueueConfig refuses exactly the queue configs config.parse refuses.
+  queue_configs: ["name", "config", "refused"],
   rounds: [
     "name",
     "config",
