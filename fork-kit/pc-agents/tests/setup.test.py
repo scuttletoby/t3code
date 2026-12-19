@@ -507,11 +507,13 @@ class Setup(Case):
     def test_a_lock_held_past_the_wait_is_named_with_its_own_fix(self):
         """A lock still held after the wait (5 minutes on a machine): the advice is to wait for the other apt-get or
         dpkg, not to fix the network; nothing is installed, and the next run goes on."""
-        k.LOCK_WAIT = 0   # one try: the wait is over, however long that try took
         for name, failed in (('dpkg-locked', 'dpkg --configure -a failed'),
                              ('apt-locked-update', 'apt-get update failed'),
                              ('apt-locked-install', 'apt-get install failed')):
             with self.subTest(lock=name):
+                # One try: the wait is over, however long that try took. Set in each subtest: setUp() at its end
+                # puts back setUp's 60 s wait, which a lock that is never let go spins through (#2309).
+                k.LOCK_WAIT = 0
                 self.ready()
                 os.unlink(self.path('/log/packages/libatomic1'))
                 self.write('/log/packages/unzip', 'install ok unpacked')
@@ -522,6 +524,7 @@ class Setup(Case):
                 self.assertIn('Could not get lock' if 'apt' in name else 'locked by another process', out)
                 self.assertIn('Another apt-get or dpkg still runs', out)
                 self.assertNotIn('network', out)
+                self.assertEqual(self.read('/log/' + name), '999999\n', 'the held lock was tried more than once')
                 self.assertFalse(os.path.exists(self.path('/log/packages/libatomic1')))
                 os.unlink(self.path('/log/' + name))
                 code, out = self.setup_run()
