@@ -8,6 +8,9 @@ minutes, with no model calls (fork-kit/caretaker/README.md).
                                                 or with --write the real deletes of what the last pass planned
   caretaker worktrees GLOB...                   the branches the checkouts here hold, as `git worktree list
                                                 --porcelain` (for a "command" worktree source on another machine)
+  caretaker pins GLOB... [--names GLOB...]      the pinned text here: each file a GLOB matches, each path a --names
+                                                GLOB matches; fails if any glob matches nothing (for a
+                                                "command" pin source on another machine)
 
 Exit 0 done (or another run holds the lock), 1 a repository or board could not be read, 2 bad config."""
 import argparse, fcntl, json, os, re, subprocess, sys, time, urllib.parse
@@ -510,26 +513,28 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(prog='caretaker')
-    ap.add_argument('command', choices=('run', 'status', 'prune', 'worktrees'))
-    ap.add_argument('globs', nargs='*', help='worktrees: checkout folder globs on this machine')
+    ap.add_argument('command', choices=('run', 'status', 'prune', 'worktrees', 'pins'))
+    ap.add_argument('globs', nargs='*', help='worktrees: checkout folder globs; pins: pin file and folder globs')
     ap.add_argument('--repo')
     ap.add_argument('--write', action='store_true')
     ap.add_argument('--max', type=int)
     ap.add_argument('--config', default=DEFAULT_CONFIG)
     ap.add_argument('--dry-run', action='store_true')
+    ap.add_argument('--names', nargs='+', default=[], help='pins: globs whose matching paths are the pin')
     a = ap.parse_args(argv)
-    if a.command == 'worktrees':     # for a "command" worktree source on another machine: no config, no lock
-        if not a.globs:
-            print('caretaker worktrees: give one or more checkout folder globs', file=sys.stderr)
+    if a.command in ('worktrees', 'pins'):     # for a "command" source on another machine: no config, no lock
+        if not a.globs and not (a.command == 'pins' and a.names):
+            print(f'caretaker {a.command}: give one or more globs', file=sys.stderr)
             return 2
         try:
-            sys.stdout.write(prune.worktrees_text(a.globs))
+            sys.stdout.write(prune.worktrees_text(a.globs) if a.command == 'worktrees' else
+                             prune.local_pin_text(a.globs, a.names) + '\n')
         except (OSError, subprocess.TimeoutExpired) as e:
-            print(f'caretaker worktrees: {e}', file=sys.stderr)
+            print(f'caretaker {a.command}: {e}', file=sys.stderr)
             return 1
         return 0
-    if a.globs:
-        ap.error('folder globs only go with "worktrees"')
+    if a.globs or a.names:
+        ap.error('globs only go with "worktrees" or "pins"')
     try:
         cfg = load_config(expand(a.config))
     except ConfigError as e:
