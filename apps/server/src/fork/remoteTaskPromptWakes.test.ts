@@ -40,6 +40,7 @@ const NOTHING: RemoteTaskPrompts.TaskPrompts = {
   questions: [],
   approval: null,
   secrets: [],
+  pairings: [],
 };
 const asking = (requestId = question): RemoteTaskPrompts.TaskPrompts => ({
   ...NOTHING,
