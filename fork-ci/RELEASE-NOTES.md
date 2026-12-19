@@ -13,6 +13,16 @@ nothing.
 
 ## After ci/v14
 
+### ci-demand: the scorecard is made on each event, not once a day
+
+`ci_demand.py --run ID` reads one CI run (a `workflow_run` event) and saves its own page once it is completed.
+`scorecard.py` without `--day` now makes today's snapshot so far and every earlier day still open (made before its day
+was over, CI pages missing, damaged, or no snapshot since), instead of yesterday only; `--day` accepts today. A snapshot
+has `final`, and `--json` has `also_made` (the earlier days of the run) and `runs` (ci_demand.py).
+
+**Upgrade**: replace a daily timer with a run per event (README, "Scorecard"): `--run` for a finished CI run, then
+`--days 2`, then `scorecard.py` without `--day`, one run at a time under a lock it waits on.
+
 ### pr-queue: the fast lane, `fast`; event triggers; owner bypass for an unrelated red
 
 With the new optional `fast` block (actions/pr-queue/README.md, "Fast lane") a run merges every ready pull request

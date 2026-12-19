@@ -202,6 +202,19 @@ class State(Case):
         code, doc = self.numbers()
         self.assertEqual((code, len(self.calls()) - n, doc['requests'], doc['cached']), (0, 0, 0, 6))
 
+    def test_a_run_event_reads_that_run_only_and_saves_it_once_it_is_completed(self):
+        run = copy.deepcopy(PAGES[DAY2]['workflow_runs'][0])   # run 201, created on day 2, completed
+        going = {**run, 'status': 'in_progress', 'conclusion': None}
+        self.serve({f'{R}/201': [ok(going), ok(run)], J201: [ok(PAGES[J201])]})
+        for done in (False, True):   # the same event again (or a dropped one's next): the run is asked for again
+            code, doc = self.numbers(days=('--run', '201', '--run', '201'))
+            saved = M.Api(self.cache, 1, 1).cached(f'{R}/201#attempt=1', 'run')
+            self.assertEqual((code, doc['runs'], doc['days']['2026-11-02']['runs'], saved == run), (0, [201], 1, done))
+        self.numbers(days=('--run', '201'))
+        self.assertEqual([c[-1] for c in self.calls()], [f'{R}/201', J201, f'{R}/201', J201, f'{R}/201'],
+                         'GET only; the jobs page of the completed run is read from the cache')
+        self.assertTrue(all(c[:3] == ['api', '-X', 'GET'] for c in self.calls()))
+
     def test_unfinished_pages_are_not_cached(self):
         p = copy.deepcopy(PAGES)
         p[DAY2]['workflow_runs'][0].update(status='in_progress', conclusion=None)
@@ -897,7 +910,9 @@ class Arguments(Case):
                            (('--repo', 'a/b'), ('--days', '0')),
                            (('--repo', 'a/b'), ('--days', '1', '--since', '2026-11-01')),
                            (('--repo', 'a/b'), ('--since', '2026-11-02', '--until', '2026-11-01')),
-                           (('--repo', 'a/b'), ('--since', '2026-11-02'))):
+                           (('--repo', 'a/b'), ('--since', '2026-11-02')),
+                           (('--repo', 'a/b'), ('--run', '12x')),
+                           (('--repo', 'a/b'), ('--run', '12', '--days', '1'))):
             self.assertEqual(self.run_main(repo=repo, days=days)[0], 2, (repo, days))
         self.assertEqual(self.calls(), [])
 
