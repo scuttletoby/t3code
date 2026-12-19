@@ -136,6 +136,19 @@ partial read, then adds what has no card, sets its fields, and applies the close
 cards. Running it again changes nothing. Outside Actions, without `BOARD_TOKEN` in the environment it uses the `gh`
 login.
 
+**Finished work too:** `--done-days 30` also adds every issue closed and pull request merged (not from a fork) in the
+last 30 days that has no card, in the done status with its other fields from its labels, so a board that starts now
+still shows the last month's finished work. Only where the rule is `done` (`issues.onClose`, `pullRequests.onMerge`);
+a pull request closed unmerged is not finished work. Archived cards stay archived (a board's auto-archive is not undone).
+The lists are read newest-updated first and stop at the first item updated before the window; an item that changes
+while the pages are read can be missed and is picked up by a rerun. With an Actions `workflow_dispatch`, the inputs are
+`command: backfill` and `done-days: 30`.
+
+Writes go in groups of 20 items. Before each group it reads the board token's GraphQL budget: under `--budget-floor`
+points left (default 3300 of 5000, at most two thirds of the token's own limit; 0 is off) it waits once for GitHub's
+reset, then goes on. That token's budget is shared with every other tool that uses it. A run stopped half-way is
+finished by the next one.
+
 ## Config
 
 ```json

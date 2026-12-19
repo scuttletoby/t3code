@@ -11,7 +11,9 @@ same item finishes the work. Two tokens: the repository's own token reads and wr
   board_sync.py pr N                       pull request N: its card, the issues it names, and after a merge their
                                            closing and "Current state" line
   board_sync.py backfill                   once, for a new board or after an outage: adds every open issue and pull
-                                           request that has no card, and cleans the cards of closed ones
+                                           request that has no card, and cleans the cards of closed ones;
+                                           --done-days N also adds the issues closed and pull requests merged in the
+                                           last N days, in the done status (only where the closed rule is `done`)
 Common: --repo OWNER/NAME --config .t3code/issues.json [--dry-run]
 """
 import argparse, datetime, fnmatch, json, os, re, subprocess, sys, time
@@ -145,28 +147,47 @@ def first_match(mapping, labels):
     return None
 
 
-def plan(cfg, item, current):
+def field_values(cfg, item, values):
+    """The other single-select fields (not Status) one item's labels ask for: {field: option}, before the diff."""
+    want = {}
+    for name, f in cfg['fields'].items():
+        cur_f = values.get(name)
+        if cur_f in f['keep']:
+            continue
+        labelled = first_match(f['labels'], item['labels'])
+        if labelled and (f['follow'] or not cur_f):
+            want[name] = labelled
+        elif not cur_f and not labelled and f['default']:
+            want[name] = f['default']
+    return want
+
+
+def plan(cfg, item, current, add_closed=False):
     """What the card of one issue or pull request should get: ('add' | 'remove' | None, {field: option}).
 
     item: {'kind': 'Issue' | 'PullRequest', 'state': 'OPEN' | 'CLOSED' | 'MERGED', 'labels': [...],
            'working': an open pull request names this issue,
            'unlabeled': the labels ever taken off it (history_needed says when it is read), None when not read}
     current: {field: option} of its card, None when it has no card.
+    add_closed: a closed or merged item without a card gets one when its rule is `done` (the backfill of finished
+    work); otherwise only items that have a card are moved when they close.
     Only fields that differ are in the result, so an item already in step plans nothing (a rerun writes nothing)."""
     st, on = cfg['status'], current is not None
     values = current or {}
+    if item['kind'] == 'PullRequest' and not cfg['pullRequests']['add'] and not on:
+        return None, {}
     if item['state'] != 'OPEN':
         if item['kind'] == 'Issue':
             rule = cfg['issues']['onClose']
         else:
             rule = cfg['pullRequests']['onMerge' if item['state'] == 'MERGED' else 'onClose']
-        if not on or rule == 'keep':
+        if rule == 'keep' or not (on or (add_closed and rule == 'done')):
             return None, {}
         if rule == 'remove':
             return 'remove', {}
-        return None, ({st['field']: st['done']} if values.get(st['field']) != st['done'] else {})
-    if item['kind'] == 'PullRequest' and not cfg['pullRequests']['add'] and not on:
-        return None, {}
+        # done: the status, and the other fields from its labels (a "Done by area" view needs the area)
+        want = {st['field']: st['done'], **field_values(cfg, item, values)}
+        return ('add' if not on else None), {k: v for k, v in want.items() if values.get(k) != v}
     working = item['kind'] == 'PullRequest' or item.get('working', False)
     want = {}
     cur = values.get(st['field'])
@@ -183,15 +204,7 @@ def plan(cfg, item, current):
         want[st['field']] = st['working'] if working else st['new']
     elif working and cur == st['new']:
         want[st['field']] = st['working']
-    for name, f in cfg['fields'].items():
-        cur_f = values.get(name)
-        if cur_f in f['keep']:
-            continue
-        labelled = first_match(f['labels'], item['labels'])
-        if labelled and (f['follow'] or not cur_f):
-            want[name] = labelled
-        elif not cur_f and not labelled and f['default']:
-            want[name] = f['default']
+    want.update(field_values(cfg, item, values))
     return ('add' if not on else None), {k: v for k, v in want.items() if values.get(k) != v}
 
 
@@ -404,6 +417,30 @@ class Repo:
         if len(out) != page['totalCount']:
             raise Unclear(f'{connection}: read {len(out)} of {page["totalCount"]}; nothing is backfilled from a part')
         return [x for x in out if not x.pop('cross')]
+
+    def finished_items(self, connection, since):
+        """The issues closed (`issues`) or pull requests merged (`pullRequests`, not those from a fork) at or after
+        `since` (an ISO time): [{kind, id, number, state, labels}]. Read newest-updated first and stopped at the first
+        one updated before `since`: closing or merging updates an item, so no older one can have finished later. No
+        total to check against (the read stops early); an item updated while the pages are read can move past the
+        cursor and be missed, which a rerun picks up."""
+        state, when = ('CLOSED', 'closedAt') if connection == 'issues' else ('MERGED', 'mergedAt')
+        cross = ' isCrossRepository' if connection == 'pullRequests' else ''
+        out, after = [], None
+        while True:
+            page = self._repository(f'{connection}(first: 100, states: {state}, after: $after, orderBy: {{field: '
+                                    f'UPDATED_AT, direction: DESC}}) {{ pageInfo {{ hasNextPage endCursor }} nodes {{ '
+                                    f'id number state updatedAt {when}{cross} {LABELS} }} }}', after=after)[connection]
+            for x in page['nodes']:
+                if (x.get('updatedAt') or '') < since:
+                    return out
+                if (x.get(when) or '') >= since and not x.get('isCrossRepository'):
+                    out.append({'kind': 'Issue' if connection == 'issues' else 'PullRequest', 'id': x['id'],
+                                'number': x['number'], 'state': x['state'],
+                                'labels': [lab['name'] for lab in x['labels']['nodes']]})
+            if not page['pageInfo']['hasNextPage']:
+                return out
+            after = page['pageInfo']['endCursor']
 
     def unlabeled(self, number, since=None):
         """The names of the labels taken off issue or pull request `number` after `since` (an ISO time; None: ever),
@@ -743,10 +780,33 @@ class Sync:
             self.writes += 1
             return
 
-    def backfill(self):
+    def _wait_for_budget(self, floor):
+        """Under `floor` GraphQL points left on the board token: one pause until GitHub's reset (the budget is shared
+        with every other tool on that token, so a long backfill must not take all of it). Then it goes on."""
+        if not floor or self.dry:
+            return
+        r = self.board.gh.graphql('query { rateLimit { limit remaining resetAt } }').get('rateLimit') or {}
+        left, limit = r.get('remaining'), r.get('limit')
+        if isinstance(limit, int) and limit > 0:
+            floor = min(floor, limit * 2 // 3)   # a token with a smaller hourly limit still gets work done each hour
+        if not isinstance(left, int) or left >= floor:
+            return
+        try:
+            reset = datetime.datetime.strptime(r.get('resetAt') or '', '%Y-%m-%dT%H:%M:%SZ').replace(
+                tzinfo=datetime.timezone.utc)
+            pause = (reset - datetime.datetime.now(datetime.timezone.utc)).total_seconds() + 30
+        except ValueError:
+            pause = 3600
+        pause = int(min(3600, max(60, pause)))
+        self._say(f'backfill: {left} GraphQL points left, under {floor}: waiting {pause}s for the reset')
+        self.board.gh.sleep(pause)
+
+    def backfill(self, done_days=0, budget_floor=0):
         """Adds every open issue (and pull request, when they are added) that has no card, and brings every card of
-        this repository in step (the closed and merged rules, labels changed while no event ran). Reads the whole board and the open lists first; a partial read
-        stops it before any write."""
+        this repository in step (the closed and merged rules, labels changed while no event ran). With `done_days`,
+        also adds the issues closed and pull requests merged in the last that many days, in the done status (where
+        that rule is `done`). Reads the whole board and the open lists first; a partial read stops it before any
+        write. Writes go in groups of BATCH items, each after a budget check (`budget_floor`)."""
         if not self.board:
             raise Unclear('backfill needs the board token')
         meta = self.board.meta(self.cfg)
@@ -756,10 +816,21 @@ class Sync:
         wanted = self.repo.open_items('issues')
         if self.cfg['pullRequests']['add']:
             wanted += self.repo.open_items('pullRequests')
+        finished = []
+        if done_days:
+            since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=done_days)).strftime(
+                '%Y-%m-%dT%H:%M:%SZ')
+            if self.cfg['issues']['onClose'] == 'done':
+                finished += self.repo.finished_items('issues', since)
+            if self.cfg['pullRequests']['add'] and self.cfg['pullRequests']['onMerge'] == 'done':
+                finished += self.repo.finished_items('pullRequests', since)
+            self._say(f'backfill: {len(finished)} items closed or merged since {since} (rule `done`)')
         todo = []
-        for item in wanted:
+        for item in wanted + finished:
             if (item['kind'], item['number']) not in ours:
-                todo.append((f'#{item["number"]}', item['id'], None, plan(self.cfg, item, None)))
+                p = plan(self.cfg, item, None, add_closed=True)
+                if p[0] or p[1]:
+                    todo.append((f'#{item["number"]}', item['id'], None, p))
         for c in ours.values():   # open cards too: labels that changed while no event ran
             if c['archived']:
                 continue
@@ -771,8 +842,9 @@ class Sync:
             if p[0] or p[1]:
                 todo.append((f'#{c["content"]["number"]}', c['content']['id'], (c['id'], c['values'], False, {}), p))
         self._say(f'backfill: {len(cards)} cards read, {len(wanted)} open items, {len(todo)} to change')
-        if todo:
-            self._apply(meta, todo)
+        for i in range(0, len(todo), BATCH):
+            self._wait_for_budget(budget_floor)
+            self._apply(meta, todo[i:i + BATCH])
 
 
 def from_event(sync, name, payload, repo):
@@ -813,9 +885,17 @@ def cli(argv=None, env=None, run=gh_run, out=print, sleep=time.sleep):
     a.add_argument('--repo', required=True)
     a.add_argument('--config', default='.t3code/issues.json')
     a.add_argument('--dry-run', action='store_true')
+    a.add_argument('--done-days', type=int, default=0,
+                   help='backfill only: also add the items closed or merged in the last N days, in the done status')
+    a.add_argument('--budget-floor', type=int, default=3300,
+                   help='backfill only: under this many GraphQL points left, wait for the reset once (0: off)')
     args = a.parse_args(argv)
     if args.command in ('issue', 'pr') and not args.number:
         a.error(f'{args.command} needs the number')
+    if args.done_days < 0 or args.budget_floor < 0:
+        a.error('--done-days and --budget-floor are 0 or more')
+    if args.command != 'backfill' and args.done_days:
+        a.error('--done-days is for backfill only')
     if not re.fullmatch(r'[\w.-]+/[\w.-]+', args.repo):
         a.error('--repo must be OWNER/NAME')
     try:
@@ -853,7 +933,7 @@ def cli(argv=None, env=None, run=gh_run, out=print, sleep=time.sleep):
         elif args.command == 'pr':
             sync.pr(args.number)
         else:
-            sync.backfill()
+            sync.backfill(args.done_days, args.budget_floor)
     except (Unclear, ConfigError) as e:
         out(f'::error::board-sync: {e}')
         return 1
