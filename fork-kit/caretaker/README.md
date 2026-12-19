@@ -31,6 +31,10 @@ names it. When T3 cannot be asked, nobody is known to be free and no writer is q
 resolver from the merge conveyor or catch-up-rebase is a queue item, so it goes first; the caretaker's grace is the
 fallback.
 
+Each queued writer names its PR and head (`pr`, `head`): the slot filler reads the PR again right before it starts it
+and drops it when the PR merged, closed or got a new head in the meantime, or holds it while someone else works on it
+(see the slot filler's `head` field).
+
 ## What it only reports
 
 One comment per repository on its report issue (`reportIssue`; the gardener's report issue where there is one),

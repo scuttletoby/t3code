@@ -1570,7 +1570,7 @@ class Tool:
             os.replace(brief + '.tmp', brief)
             w = self.cu.get('writer') or {}
             item = {'id': item_id, 'title': f'Rebase #{n} onto {self.branch}', 'kind': 'writer', 'pr': n,
-                    'brief': brief,
+                    'head': head, 'brief': brief,
                     'priority': w.get('priority', self.cu['priority'])}
             if keep:
                 item['keepWhenMergeable'] = True

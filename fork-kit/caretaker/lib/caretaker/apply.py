@@ -204,7 +204,7 @@ class Applier:
                 return 'skip', f'its cause is already in a PR comment at this head ({url})', None
         brief = self._brief(iid, w, self._task(a, repo, words, cfg['ownerLabel']))
         item = {'id': iid, 'title': f'{a["kind"]} #{a["pr"]}: {a["title"]}'[:120], 'kind': 'writer',
-                'brief': brief, 'repo': repo, 'pr': a['pr'],
+                'brief': brief, 'repo': repo, 'pr': a['pr'], 'head': a['head'],
                 'priority': w.get('priority', 5), 'parentThreadId': w['parentThreadId']}
         for k in ('model', 'effort', 'machines', 'account', 'capacityMb'):
             if w.get(k) is not None:
