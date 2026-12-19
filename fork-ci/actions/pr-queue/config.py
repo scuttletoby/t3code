@@ -95,8 +95,8 @@ def _review(v):
 class Unrelated:
     """fast.unrelated: the evidence that a red required check was not caused by the pull request (fast_lane.py)."""
     issue_label: str
-    known: frozenset = frozenset()
     paths: dict = None            # {check: (glob, ...)}
+    shared: tuple = ('.github/**',)   # a change to any of these can break every check: no `paths` evidence then
     base_red: bool = False
     never: frozenset = frozenset()
 
@@ -110,7 +110,7 @@ class FastRules:
 
 
 FAST_KEYS = {'ready', 'hold_labels', 'authors', 'unrelated'}
-UNRELATED_KEYS = {'issue_label', 'known', 'paths', 'base_red', 'never'}
+UNRELATED_KEYS = {'issue_label', 'paths', 'shared', 'base_red', 'never'}
 
 
 def _names(v):
@@ -140,16 +140,24 @@ def _fast(v):
             if not (_text(u.get('issue_label')) and len(u.get('issue_label')) <= 50):
                 bad.append('fast.unrelated.issue_label is missing: the label of the follow-up issues (at most 50 '
                            'characters)')
-            for key in ('known', 'never'):
-                if key in u and not _names(u[key]):
-                    bad.append(f'fast.unrelated.{key} must be a list of distinct check names')
+            if 'never' in u and not _names(u['never']):
+                bad.append('fast.unrelated.never must be a list of distinct check names')
+            if 'shared' in u and not _names(u['shared']):
+                bad.append('fast.unrelated.shared must be a list of distinct globs')
             if 'base_red' in u and not isinstance(u['base_red'], bool):
                 bad.append('fast.unrelated.base_red must be true or false')
             paths = u.get('paths', {})
             if not (isinstance(paths, dict) and all(_text(k) and _names(g) and g != [] for k, g in paths.items())):
                 bad.append('fast.unrelated.paths must map check names to non-empty lists of distinct globs')
-            if not bad and set(u.get('known', ())) & set(u.get('never', ())):
-                bad.append('fast.unrelated: a check is both known and never')
+            if not bad:   # a glob that matches nothing would make its check "untouched" by every change
+                import review_config
+                for g in [g for gs in paths.values() for g in gs] + list(u.get('shared', ())):
+                    why = review_config.glob_problem(g)
+                    if why:
+                        bad.append(f'fast.unrelated glob {g!r}: {why}')
+        if not bad and ready == 'open' and not v.get('authors'):
+            bad.append('fast.unrelated with ready "open" and no authors: anyone\'s pull request could be merged with '
+                       'the owner bypass (name the authors, or arm with auto-merge or a label)')
     if bad:
         raise ConfigError('; '.join(bad))
     return True
@@ -158,8 +166,8 @@ def _fast(v):
 def _fast_rules(v):
     u = v.get('unrelated')
     if u is not None:
-        u = Unrelated(issue_label=u['issue_label'], known=frozenset(u.get('known', ())),
-                      paths={k: tuple(g) for k, g in u.get('paths', {}).items()},
+        u = Unrelated(issue_label=u['issue_label'], paths={k: tuple(g) for k, g in u.get('paths', {}).items()},
+                      shared=tuple(u.get('shared', ('.github/**',))),
                       base_red=u.get('base_red', False), never=frozenset(u.get('never', ())))
     return FastRules(ready=v.get('ready', 'auto-merge'), hold_labels=tuple(v.get('hold_labels', ())),
                      authors=tuple(v.get('authors', ())), unrelated=u)
@@ -242,6 +250,14 @@ def parse(text, where='config'):
                         '`fast`, works without one)')
     if not problems and 'head_check' in raw and raw['head_check'] not in raw['required_checks']:
         problems.append(f'head_check {raw["head_check"]!r} is not one of required_checks')
+    u = (raw.get('fast') or {}).get('unrelated') if isinstance(raw.get('fast'), dict) else None
+    if not problems and isinstance(u, dict):
+        named = set(u.get('never', ())) | set(u.get('paths', {}))
+        if named - set(raw['required_checks']):   # a typo would quietly drop the guard (never) or the evidence
+            problems.append('fast.unrelated names a check that is not one of required_checks: '
+                            + ', '.join(sorted(named - set(raw['required_checks']))))
+        elif raw.get('head_check') in set(u.get('paths', {})):
+            problems.append('fast.unrelated.paths maps head_check: the lens gate is never bypassed')
     if not problems and 'head_check_app' in raw and 'head_check' not in raw:
         problems.append('head_check_app without head_check: there is no check for the App to post')
     if not problems and set(raw.get('label_run_checks', ())) - (set(raw['required_checks']) - {raw.get('head_check')}):

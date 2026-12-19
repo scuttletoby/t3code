@@ -1389,8 +1389,8 @@ ready, goes through every open ready pull request (oldest first) and:
   "authors": [],
   "unrelated": {
     "issue_label": "ci:unrelated-failure",
-    "known": ["infra-smoke"],
     "paths": {"plugins": ["plugins/**"]},
+    "shared": [".github/**"],
     "base_red": true,
     "never": ["secrets"]
   }
@@ -1407,13 +1407,27 @@ ready, goes through every open ready pull request (oldest first) and:
 The evidence, each enough on its own; anything unsure (a read that failed, a file list GitHub cut at 3,000 files)
 counts as caused by the change:
 
-- `known`: the check is a known flaky or infrastructure check;
 - `paths`: the check tests only these paths (the same globs as "Review rules"), and the pull request changes none of
-  them (both names of a renamed file count);
-- `base_red`: the check's newest finished result on the base branch, at most 5 commits back, failed too.
+  them and none of the `shared` paths (default `[".github/**"]`: a workflow change can break any check). Both names
+  of a renamed file count;
+- `base_red`: on the newest base commit (at most 5 back) that has a run of the check from the same workflow as the
+  red one, that run failed too. Only check runs count (anyone with write access can post a commit status), and a run
+  still going there decides nothing.
 
-`never` lists checks that are never bypassed, such as a secret scan (a public repository's). `issue_label` is made if
-it is missing. The queue's token must be the repository owner's (an admin), and the branch rules must let admins
+`never` lists checks that are never bypassed, such as a secret scan (a public repository's); `head_check` never is
+either. Every check named in `never` or `paths` must be one of `required_checks` (a typo would drop the guard).
+A red run of a required check's name counts even when a newer run of that name passed. A pull request from another
+repository is never bypassed, and `unrelated` with `"ready": "open"` needs `authors`. `issue_label` is made if it is
+missing.
+
+The admin merge skips every rule of the base branch, so before it the queue reads them (rulesets and classic
+protection, with the queue's token) and refuses the bypass when they need something it does not judge: a required
+check that is not in `required_checks`, an approving review the pull request does not have (or a review that
+requests changes), signed commits, resolved conversations, a locked branch, linear history with `merge_method`
+"merge", or any other rule kind. It also needs GitHub's merge state to be BLOCKED or UNSTABLE (blocked only by the
+checks), and right before the admin merge it reads the pull request again: the same head, still ready, the same red
+checks and nothing else red or running. Turn "Require branches to be up to date" off: the fast lane brings nothing up
+to date. The queue's token must be the repository owner's (an admin), and the branch rules must let admins
 bypass them (classic protection: "Do not allow bypassing" off; a ruleset: the owner on the bypass list), or GitHub
 refuses the admin merge and the pull request is told (`bypass-refused`).
 

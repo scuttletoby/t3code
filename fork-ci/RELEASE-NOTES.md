@@ -17,14 +17,17 @@ nothing.
 
 With the new optional `fast` block (actions/pr-queue/README.md, "Fast lane") a run merges every ready pull request
 whose required checks passed, at once, at the head they ran on: no branch update, no re-run, no train. A red required
-check that evidence shows the change did not cause (`unrelated`: a known check, a check whose paths the pull request
-does not touch, or the same check red on the base) merges with the owner bypass (`--admin`) after one follow-up issue
-per check and pull request (`issue_label`). Anything unsure waits. `head_check` is optional with `fast`. The reusable
+check that evidence shows the change did not cause (`unrelated`: a check whose paths the pull request does not touch,
+nor the `shared` ones, or the same check from the same workflow red on the base) merges with the owner bypass
+(`--admin`) after one follow-up issue per check and pull request (`issue_label`). The bypass first reads the base
+branch's rules and refuses when they need anything the queue does not judge (another required check, a review,
+signatures and more), never takes a pull request from another repository, and reads the pull request again right
+before the admin merge. Anything unsure waits. `head_check` is optional with `fast`. The reusable
 workflow now also runs on `workflow_run`, `check_suite`, `status` and `pull_request_target` (never `pull_request`),
 and reads the config from the caller's default branch.
 
 **Upgrade**: move the pin first (an older release refuses the `fast` key), adding `fast_lane.py` to a pinned file list.
-For the bypass, the queue's token must be an admin's and the branch rules must let admins bypass them. Swap the
+For the bypass, the queue's token must be an admin's and the branch rules must let admins bypass them. Turn "Require branches to be up to date" off. Swap the
 caller's `schedule` for the event triggers in the README's example.
 
 ### test-select and test-select/trace: `include`, a config split into fragment files; duplicate entries refused (#2068)

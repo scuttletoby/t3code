@@ -15,10 +15,17 @@ One sweep (FastLane.sweep), oldest pull request first:
     `issue_label`), one comment on the PR, then an admin merge of that same head. Anything unsure is related: the
     pull request is told once per head and waits for a fix.
 The evidence for "not caused by this change" (config `unrelated`), each enough on its own:
-  - `known`: the check is listed as a known flaky or infrastructure check;
-  - `paths`: the check is mapped to paths and the pull request changes none of them (the complete file list);
-  - `base_red`: the same check's newest finished result on the base branch, at most BASE_DEPTH commits back, failed.
-  `never` lists checks that are never bypassed (a secret scan). A read that fails decides nothing.
+  - `paths`: the check is mapped to paths and the pull request changes none of them (the complete file list) and
+    none of the `shared` paths (default .github/**: workflows, which can break any check);
+  - `base_red`: on the newest base commit (at most BASE_DEPTH back) that has a run of the check from the same
+    workflow, that run finished red. A run still going there decides nothing.
+  `never` lists checks that are never bypassed (a secret scan); head_check (the lens gate) never is either. A read
+  that fails decides nothing.
+The admin merge skips every branch rule, so the bypass first reads the base branch's rules (rulesets and classic
+protection) and refuses when GitHub requires anything the queue does not judge: a required check that is not in
+required_checks, a review the PR does not have (reviewDecision APPROVED), a requested change, or any other rule kind
+(signatures, deployments, ...). A cross-repository pull request is never bypassed. Right before the admin merge the
+pull request is read again: same head, still ready, the same red checks and nothing else red or running.
 State question: run again = every pull request judged anew from GitHub (a merged one is gone from the list; an issue
 with the same title is reused, the PR comment is said once per head). Stopped half-way: issues filed but no merge =
 the next run finds them and merges; merged but no comment = nothing lost but the comment (the issue names the PR).
@@ -33,7 +40,12 @@ import review_glob
 BASE_DEPTH = 5   # base commits read back for the newest finished result of a check (base_red)
 RED = ('FAILURE', 'ERROR', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED')
 FIELDS = ('number,title,isDraft,autoMergeRequest,mergeStateStatus,createdAt,statusCheckRollup,headRefOid,'
-          'baseRefName,labels,author,url')
+          'baseRefName,labels,author,url,isCrossRepository,reviewDecision')
+RECHECK = 'state,headRefOid,isDraft,autoMergeRequest,mergeStateStatus,statusCheckRollup,labels,author,reviewDecision'
+BYPASS_STATES = ('BLOCKED', 'UNSTABLE')   # GitHub refuses a plain merge for a red check; anything else is not ours
+# Rule kinds an admin merge may pass: the checks and the review are judged below, the rest do not stop a merge.
+RULES_OK = {'required_status_checks', 'pull_request', 'deletion', 'non_fast_forward', 'creation',
+            'required_linear_history'}
 FILES_MAX = 3000   # GitHub lists at most this many files of a pull request: more and the list is not complete
 BYPASS_MARK = 'pr_queue fast lane: owner bypass'
 
@@ -57,7 +69,7 @@ class FastLane:
 
     def __init__(self, q):
         self.q, self.cfg, self.fast, self.repo = q, q.cfg, q.cfg.fast, q.repo
-        self.base_cache, self.label_ready = {}, False
+        self.base_cache, self.rules_cache, self.wf_cache, self.label_ready = {}, {}, {}, False
 
     # --- which pull requests ----------------------------------------------------------------------------------------
     def ready(self, p):
@@ -75,7 +87,8 @@ class FastLane:
 
     # --- the checks -------------------------------------------------------------------------------------------------
     def verdict(self, p):
-        """('green'|'wait'|'red', {check: item} of the red ones, [names still running or never reported])."""
+        """('green'|'wait'|'red', {check: item} of the red ones, [names still running or never reported]). p's rollup
+        has been through Queue.gate_rollup (only the gate App's head_check counts)."""
         rollup = p.get('statusCheckRollup') or []
         states = self.q.required_now(rollup)
         reds = self.q.red_checks(p)
@@ -83,6 +96,80 @@ class FastLane:
         if reds:
             return 'red', reds, waiting
         return ('wait' if waiting else 'green'), {}, waiting
+
+    def red_anywhere(self, p):
+        """Required check names with ANY red item on the head, whichever run or workflow posted it. The plain merge
+        has GitHub's rules as a second gate; the admin merge does not, so a job named like a required check that
+        passes later must not hide a real red from the bypass."""
+        name = lambda c: c.get('name') or c.get('context')
+        return {name(c) for c in p.get('statusCheckRollup') or []
+                if name(c) in self.cfg.required_checks and (c.get('conclusion') or c.get('state') or '').upper() in RED}
+
+    def rules_problem(self, p):
+        """Why GitHub's rules for p's base require something the queue does not judge (so no admin merge), or None.
+        A failed read is a problem."""
+        base = p.get('baseRefName') or ''
+        if base not in self.rules_cache:
+            self.rules_cache[base] = self.read_rules(base)
+        got = self.rules_cache[base]
+        if isinstance(got, str):
+            return got
+        checks, review, other = got
+        if checks - self.cfg.required_checks:
+            return f'{base} requires {", ".join(sorted(checks - self.cfg.required_checks))}, not in required_checks'
+        if other:
+            return f'{base} has rules the queue does not judge: {", ".join(sorted(other))}'
+        decision = p.get('reviewDecision') or ''
+        if decision == 'CHANGES_REQUESTED':
+            return 'a review requests changes'
+        if review and decision != 'APPROVED':
+            return f'{base} requires an approving review and the pull request has none'
+        return None
+
+    def read_rules(self, base):
+        """(required check names, review needed, {other rule kinds}) for `base` from its rulesets and its classic
+        rules (read with the write token: the classic ones need admin), or a string saying why they could not be read."""
+        if not re.fullmatch(r'[\w./-]+', base):
+            return 'no base branch to read the rules of'
+        b = urllib.parse.quote(base, safe='')
+        r = self.q.gh_write('api', '--paginate', f'repos/{self.repo}/rules/branches/{b}', '--jq', '.[]|tojson')
+        if r.returncode != 0:
+            return f'the rules of {base} could not be read: {r.stderr.strip()[:150]}'
+        checks, review, other = set(), False, set()
+        try:
+            for rule in (json.loads(x) for x in r.stdout.split('\n') if x.strip()):
+                kind, par = rule.get('type'), rule.get('parameters') or {}
+                if kind == 'required_status_checks':
+                    checks |= {c['context'] for c in par.get('required_status_checks') or []}
+                elif kind == 'pull_request':
+                    review |= bool(par.get('required_approving_review_count') or par.get('require_code_owner_review'))
+                    if par.get('required_review_thread_resolution'):
+                        other.add('pull_request thread resolution')
+                elif kind == 'required_linear_history' and self.cfg.merge_method == 'merge':
+                    other.add(kind)
+                elif kind not in RULES_OK:
+                    other.add(str(kind))
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return f'the rules of {base} could not be read: not the JSON GitHub sends'
+        r = self.q.gh_write('api', f'repos/{self.repo}/branches/{b}/protection')
+        if r.returncode != 0:
+            if 'Branch not protected' in (r.stdout or '') + (r.stderr or ''):
+                return checks, review, other
+            return f'the classic rules of {base} could not be read: {r.stderr.strip()[:150]}'
+        try:
+            got = json.loads(r.stdout)
+            rsc = got.get('required_status_checks') or {}
+            checks |= set(rsc.get('contexts') or []) | {c['context'] for c in rsc.get('checks') or []}
+            rev = got.get('required_pull_request_reviews') or {}
+            review |= bool(rev.get('required_approving_review_count') or rev.get('require_code_owner_reviews'))
+            for key in ('required_signatures', 'required_conversation_resolution', 'lock_branch'):
+                if (got.get(key) or {}).get('enabled'):
+                    other.add(key)
+            if (got.get('required_linear_history') or {}).get('enabled') and self.cfg.merge_method == 'merge':
+                other.add('required_linear_history')
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return f'the classic rules of {base} could not be read: not the JSON GitHub sends'
+        return checks, review, other
 
     def files(self, n):
         """Every path the pull request changes (both names of a renamed file), or None when the list could not be read
@@ -97,10 +184,12 @@ class FastLane:
             return None
         return names
 
-    def base_result(self, base, check):
-        """(conclusion, link, sha) of `check`'s newest finished result on base branch `base`, at most BASE_DEPTH
-        commits back, or None (none finished, or a read failed). Read once per run and check."""
-        key = (base, check)
+    def base_result(self, base, check, workflow):
+        """(conclusion, link, sha) of `check`'s run on the newest commit of base branch `base` (at most BASE_DEPTH
+        back) that has a run of it from workflow `workflow` (check runs only: a commit status can be posted by anyone
+        with write access), or None: none, still running there, or a read failed. Read once per run, check and
+        workflow."""
+        key = (base, check, workflow)
         if key in self.base_cache:
             return self.base_cache[key]
         self.base_cache[key] = None
@@ -110,39 +199,55 @@ class FastLane:
         for sha in shas:
             q = urllib.parse.urlencode({'check_name': check, 'filter': 'latest', 'per_page': 100})
             runs = self.q.gh('api', f'repos/{self.repo}/commits/{sha}/check-runs?{q}')
-            st = self.q.gh('api', f'repos/{self.repo}/commits/{sha}/status')
             try:
                 found = [c for c in json.loads(runs.stdout)['check_runs'] if c.get('name') == check]
-                found = [((c.get('conclusion') or '').upper(), c.get('completed_at') or '', c.get('html_url'))
-                         for c in found if c.get('status') == 'completed']
-                found += [((s.get('state') or '').upper(), s.get('updated_at') or '', s.get('target_url'))
-                          for s in json.loads(st.stdout)['statuses']
-                          if s.get('context') == check and s.get('state') in ('success', 'failure', 'error')]
-            except (ValueError, KeyError, TypeError):
-                print(f'{base} {sha[:12]}: the results of {check} could not be read: a failed read decides nothing')
+                found = [c for c in found if self.workflow_of(c) == workflow]
+            except (ValueError, KeyError, TypeError, LookupError):
+                print(f'{base} {sha[:12]}: the runs of {check} could not be read: a failed read decides nothing')
                 return None
-            if found:
-                concl, _, link = max(found, key=lambda f: f[1])
-                self.base_cache[key] = (concl, link, sha)
-                return self.base_cache[key]
+            if not found:
+                continue
+            if any(c.get('status') != 'completed' for c in found):
+                return None   # a fix may be running there: unsure
+            c = max(found, key=lambda c: c.get('completed_at') or '')
+            self.base_cache[key] = ((c.get('conclusion') or '').upper(), c.get('html_url'), sha)
+            return self.base_cache[key]
         return None
+
+    def workflow_of(self, run):
+        """The workflow name of a check run (through its check suite), '' for a run of no workflow; LookupError when
+        it could not be read."""
+        suite = (run.get('check_suite') or {}).get('id')
+        if not suite:
+            return ''
+        if suite not in self.wf_cache:
+            r = self.q.gh('api', f'repos/{self.repo}/actions/runs?check_suite_id={suite}', '--jq',
+                          '[.workflow_runs[].name]')
+            try:
+                names = json.loads(r.stdout) if r.returncode == 0 else None
+            except ValueError:
+                names = None
+            if not isinstance(names, list):
+                raise LookupError(suite)
+            self.wf_cache[suite] = names[0] if names else ''
+        return self.wf_cache[suite]
 
     def unrelated(self, p, check, files):
         """(True, evidence) when the change did not cause `check`'s red, else (False, why not). Fail closed."""
         u = self.fast.unrelated
         if u is None:
             return False, 'the config has no fast.unrelated rules'
-        if check in u.never:
-            return False, f'{check} is never bypassed (fast.unrelated.never)'
-        if check in u.known:
-            return True, f'{check} is a known flaky or infrastructure check (fast.unrelated.known)'
+        if check in u.never or check == self.cfg.head_check:
+            return False, f'{check} is never bypassed (fast.unrelated.never, or head_check)'
         globs = u.paths.get(check)
-        if globs and files is not None and not any(review_glob.matches_any(globs, f) for f in files):
+        if globs and files is not None and not any(review_glob.matches_any(globs, f) for f in files) \
+                and not any(review_glob.matches_any(u.shared, f) for f in files):
             return True, (f'{check} tests only {", ".join(globs)} (fast.unrelated.paths), and this pull request '
-                          f'changes none of them ({len(files)} files)')
-        if u.base_red:
+                          f'changes none of them, nor {", ".join(u.shared)} ({len(files)} files)')
+        item = self.q.red_checks(p).get(check) or {}
+        if u.base_red and item.get('__typename') == 'CheckRun':
             base = p.get('baseRefName') or ''
-            got = self.base_result(base, check) if base else None
+            got = self.base_result(base, check, item.get('workflowName') or '') if base else None
             if got and got[0] in RED:
                 return True, f'{check} failed on {base} too (commit {got[2][:12]}: {got[1] or "no link"})'
         return False, 'no evidence that this change did not cause it'
@@ -175,21 +280,25 @@ class FastLane:
         """One issue per check and pull request (the same title is reused, open or closed); its number, or None."""
         n, label = p['number'], self.fast.unrelated.issue_label
         title = issue_title(check, n)
-        r = self.q.gh('issue', 'list', '--repo', self.repo, '--label', label, '--state', 'all', '--limit', '200',
-                      '--json', 'number,title')
+        r = self.q.gh('issue', 'list', '--repo', self.repo, '--label', label, '--state', 'all', '--limit', '1000',
+                      '--json', 'number,title,state')
         try:
-            have = [i['number'] for i in json.loads(r.stdout) if i.get('title') == title] if r.returncode == 0 else None
+            have = [(i['number'], i.get('state')) for i in json.loads(r.stdout) if i.get('title') == title] \
+                if r.returncode == 0 else None
         except (ValueError, KeyError, TypeError):
             have = None
         if have is None:
             print(f'#{n}: the {label} issues could not be read: no issue filed twice, so no bypass this run')
             return None
         if have:
-            return min(have)
+            num, state = min(have)
+            if state != 'OPEN':   # it failed this way again: open it again, so it is seen
+                self.q.gh_write('issue', 'reopen', str(num), '--repo', self.repo)
+            return num
         link = item.get('detailsUrl') or item.get('targetUrl') or 'no link'
         body = (f'Required check `{check}` failed on #{n} (head {p.get("headRefOid", "")[:12]}): {link}\n\n'
                 f'Evidence that #{n} did not cause it: {evidence}.\n\n'
-                f'The merge queue\'s fast lane merged #{n} with the owner bypass (pr-queue README, "Fast lane"). '
+                f'The merge queue\'s fast lane is merging #{n} with the owner bypass (pr-queue README, "Fast lane"). '
                 'Fix the cause of this red here.')
         r = self.q.gh_write('issue', 'create', '--repo', self.repo, '--title', title, '--label', label, '--body', body)
         m = re.search(r'/issues/(\d+)', r.stdout or '')
@@ -216,8 +325,40 @@ class FastLane:
             return False
         return True
 
+    def still(self, p, judged):
+        """Read p again right before an admin step: None when it is as judged (same head, still ready, the same red
+        checks and nothing else red, running or missing, a merge state GitHub refuses only for the red), else why not."""
+        n, head = p['number'], (p.get('headRefOid') or '').lower()
+        r = self.q.gh_write('pr', 'view', str(n), '--repo', self.repo, '--json', RECHECK)
+        try:
+            now = json.loads(r.stdout) if r.returncode == 0 else None
+        except ValueError:
+            now = None
+        if not isinstance(now, dict):
+            return 'it could not be read again'
+        if now.get('state') != 'OPEN' or (now.get('headRefOid') or '').lower() != head or now.get('isDraft'):
+            return 'it changed (closed, a new head or a draft)'
+        now = {**p, **now, 'number': n}
+        rollup = self.q.gate_rollup(now.get('statusCheckRollup'), head, n)
+        if rollup is None:
+            return f'its {self.cfg.head_check} check could not be read'
+        now['statusCheckRollup'] = rollup
+        ok, why = self.ready(now)
+        if not ok:
+            return why
+        kind, reds, waiting = self.verdict(now)
+        if kind != 'red' or waiting or set(reds) | self.red_anywhere(now) != set(judged):
+            return 'its checks changed'
+        if now.get('mergeStateStatus') not in BYPASS_STATES:
+            return f'merge state {now.get("mergeStateStatus")}'
+        return self.rules_problem(now)
+
     def bypass(self, p, reds, judged):
         n, head = p['number'], p['headRefOid']
+        why = self.still(p, judged)
+        if why:
+            print(f'#{n}: no bypass this run: {why}')
+            return False
         if not self.ensure_label():
             return False
         lines = []
@@ -228,13 +369,17 @@ class FastLane:
             lines.append(f'- `{check}`: {judged[check]}. Follow-up: #{num}')
         if not self.say_bypass(n, head, lines):
             return False
+        why = self.still(p, judged)   # the issues and the comment took a while: judge once more
+        if why:
+            print(f'#{n}: no bypass this run: {why}')
+            return False
         if self.merge(n, head, admin=True):
             print(f'#{n}: merged with the owner bypass ({", ".join(sorted(reds))} unrelated)')
             return True
         self.q.tell(n, head, 'owner bypass refused by GitHub',
-                    'The fast lane found every red required check unrelated, but GitHub refused the admin merge: '
-                    'the queue\'s token must be the repository owner\'s, and the branch rules must allow admins to '
-                    'bypass them.', kind='bypass-refused')
+                    'The fast lane found every red required check unrelated, but GitHub refused the admin merge '
+                    '(the queue\'s log has GitHub\'s answer). When it names permissions: the queue\'s token must be '
+                    'the repository owner\'s, and the branch rules must let admins bypass them.', kind='bypass-refused')
         return False
 
     # --- the sweep --------------------------------------------------------------------------------------------------
@@ -248,6 +393,9 @@ class FastLane:
         if not isinstance(prs, list):
             print(f'gh pr list failed: {r.stderr.strip()[:300] or "no JSON list"}')
             return 1
+        if len(prs) >= self.cfg.list_limit:
+            print(f'WARNING: gh listed {len(prs)} open PRs, the list_limit: GitHub lists the newest first, so the '
+                  'oldest ones may be missing. Raise list_limit (at most 100) or close old PRs')
         merged = 0
         for p in sorted(prs, key=lambda p: p.get('createdAt') or ''):
             n, head = p.get('number'), (p.get('headRefOid') or '').lower()
@@ -256,6 +404,11 @@ class FastLane:
             ok, why = self.ready(p)
             if not ok:
                 continue
+            rollup = self.q.gate_rollup(p.get('statusCheckRollup'), head, n)
+            if rollup is None:
+                print(f'skip #{n}: its {self.cfg.head_check} check from the gate App is unknown (see above)')
+                continue
+            p = {**p, 'statusCheckRollup': rollup}
             if p.get('mergeStateStatus') == 'DIRTY':
                 base = p.get('baseRefName') or 'its base'
                 print(f'skip #{n}: merge conflict with {base}')
@@ -268,26 +421,51 @@ class FastLane:
             kind, reds, waiting = self.verdict(p)
             if kind == 'wait':
                 print(f'#{n}: waiting for {", ".join(waiting)}')
+                stuck = self.q.stuck(p) if not dry else None
+                if stuck:   # nothing runs on the head any more and a check ended without passing or never came
+                    self.q.tell_red(n, head, stuck[0], stuck[1],
+                                    self.q.stuck_fix(stuck[1], p.get('baseRefName') or 'its base'), kind='stuck',
+                                    link=self.q.check_link(p, stuck[0]))
                 continue
             if kind == 'green':
                 print(f'merge #{n} {(p.get("title") or "")[:70]}: every required check passed')
-                if not dry and self.merge(n, head):
-                    merged += 1
+                if not dry:
+                    if self.merge(n, head):
+                        merged += 1
+                    else:
+                        self.q.tell(n, head, f'merge refused by GitHub (merge state {p.get("mergeStateStatus")})',
+                                    'Every required check passed but GitHub refused the merge (the queue\'s log has '
+                                    'its answer): a review the branch rules need, or "up to date" required (the fast '
+                                    'lane brings nothing up to date: turn that rule off).', kind='refused')
                 continue
             if waiting:   # a red one, and others not finished: nothing to bypass yet
                 print(f'#{n}: {", ".join(sorted(reds))} red, still waiting for {", ".join(waiting)}')
                 continue
-            files = self.files(n) if self.fast.unrelated and any(c in self.fast.unrelated.paths for c in reds) else None
+            red_all = set(reds) | self.red_anywhere(p)
+            u = self.fast.unrelated
+            files = self.files(n) if u and any(c in u.paths for c in red_all) else None
             judged, related = {}, []
-            for check in sorted(reds):
+            for check in sorted(red_all):
                 ok, why = self.unrelated(p, check, files)
-                (judged.__setitem__(check, why) if ok else related.append(f'{check} ({why})'))
-            if related:
-                print(f'skip #{n}: required check {"; ".join(related)}')
-                if not dry:
-                    check = sorted(reds)[0]
-                    self.q.tell_red(n, head, check, link=self.q.red_link(p, check))
+                (judged.__setitem__(check, why) if ok else related.append((check, why)))
+            if not related and p.get('isCrossRepository'):
+                related.append((sorted(red_all)[0], 'a pull request from another repository is never bypassed'))
+            if not related and p.get('mergeStateStatus') not in BYPASS_STATES:
+                print(f'skip #{n}: red, merge state {p.get("mergeStateStatus")}: no bypass')
                 continue
+            if not related and (why := self.rules_problem(p)):
+                related.append((sorted(red_all)[0], f'no admin merge: {why}'))
+            if related:
+                print(f'skip #{n}: required check {"; ".join(f"{c} ({w})" for c, w in related)}')
+                if not dry:   # the first check the change may have caused, not the first red by name
+                    check, why = related[0]
+                    self.q.tell_red(n, head, check, link=self.q.red_link(p, check),
+                                    fix=f'The fast lane cannot merge it past this red ({why[:200]}). Fix the cause '
+                                        'and push')
+                continue
+            reds = {c: reds.get(c) or next((x for x in p['statusCheckRollup'] if (x.get('name') or x.get('context')) == c
+                                            and (x.get('conclusion') or x.get('state') or '').upper() in RED), {})
+                    for c in red_all}
             print(f'bypass #{n}: ' + '; '.join(f'{c}: {w}' for c, w in sorted(judged.items())))
             if not dry and self.bypass(p, reds, judged):
                 merged += 1
