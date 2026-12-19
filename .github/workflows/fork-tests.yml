@@ -480,8 +480,8 @@ jobs:
 
       # An app-only release (fork-release.yml passes app_only): the T3 app ships, the host tools do not. The tooling
       # job (every kit, action, fleet walls and root test, and the secret scan's) tests host tools, which ship in Fork
-      # CI release, gated by Fork tests daily's full suite; so it skips here. The short jobs (workflows, lint) keep
-      # their tooling tests, as a pull request's selection does (`tooling` lists them, so the records check holds
+      # CI release (their pull requests ran them; Fork tests daily runs them all at night); so it skips here. The
+      # short jobs (workflows, lint) keep their tooling tests, as a pull request's selection does (`tooling` lists them, so the records check holds
       # every one). From the tested commit's own list. Fail closed: a list it cannot read runs every test. Not a full
       # suite (`tooling` is not `all`), so no tested-tree mark. A head run ignores it. Test: fork-tooling-select.test.py.
       - name: App-only release skips the tooling job
