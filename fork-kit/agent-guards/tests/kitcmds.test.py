@@ -738,6 +738,40 @@ class Precheck(Base):
         self.assertIn(['--config-ref', main], [c[2:4] for c in self.calls('fork-seam-check.cjs')],
                       'the seam check reads the remote main\'s config, as CI does')
 
+    def test_the_lists_are_the_ones_ci_applies_to_this_branch_s_pull_request(self):
+        """#2203: the owner's pull request (or an owner's App bot's) skips fork-checks.yml, and Fork tests daily judges
+        it once merged by its tip's lists, so a new seam entry with its line passes; anyone else's, or a pull request
+        whose author cannot be told, is judged by the base's lists. The rule is the workflow's if:, as REF has it."""
+        up = os.path.join(self.tmp, 'up.git')
+        git('init', '-q', '--bare', '-b', 'main', up, cwd=self.tmp)
+        git('push', '-q', up, 'main', cwd=self.repo)
+        follow = {'version': 1, 'upstream': 'up/stream', 'seriesBranch': 'main', 'channel': 'nightly'}
+        with open(os.path.join(REPO_TOP, kitcmds.WORKFLOW_EXPR)) as f:
+            expr = f.read()
+        self.on_main(lambda: self.commit({'.github/fork-follow.json': json.dumps(follow), kitcmds.WORKFLOW_EXPR: expr}))
+        for real, url in ((git('remote', 'get-url', 'origin', cwd=self.repo), 'https://github.com/o/r.git'),
+                          (up, 'https://github.com/up/stream.git')):
+            git('config', '-f', self.env['GIT_CONFIG_GLOBAL'], f'url.{real}.insteadOf', url, cwd=self.tmp)
+        git('remote', 'set-url', 'origin', 'https://github.com/o/r.git', cwd=self.repo)
+        git('checkout', '-q', '-f', '-B', 'seam', 'origin/main', cwd=self.repo)
+        self.commit({'README.md': 'r\nfork line\n', '.github/fork-seams.json': json.dumps(
+            {'files': {'README.md': {'why': 'test', 'added': ['fork line']}}, 'forkFiles': ['src/', 'tools/']})})
+        self.fake('gh', 'p = sys.argv[2]\n'
+                        'if os.environ.get("FAKE_GH_FAIL"): sys.exit(1)\n'
+                        'print(os.environ.get("FAKE_PULLS", "[]") if p.startswith("repos/o/r/pulls?") else json.dumps('
+                        '{"login": os.environ["FAKE_LOGIN"]} if p == "user" else '
+                        '{"id": 1455037189, "full_name": "o/r", "owner": {"login": "o"}}))')
+        repo = {'id': 1455037189, 'full_name': 'o/r', 'owner': {'login': 'o'}}
+        bot_pr = json.dumps([{'number': 7, 'user': {'login': 'o-fix-agents[bot]'}, 'author_association': 'NONE',
+                              'base': {'repo': repo}, 'head': {'repo': {'full_name': 'o/r'}}}])
+        for env, skips in (({'FAKE_LOGIN': 'o'}, True), ({'FAKE_PULLS': bot_pr}, True),
+                           ({'FAKE_LOGIN': 'someone'}, False), ({'FAKE_GH_FAIL': '1'}, False)):
+            with self.subTest(**env):
+                r = self.precheck('--push', env=env)
+                self.assertEqual(r.returncode, 0 if skips else 1, r.stdout + r.stderr)
+                self.assertEqual('the lists at HEAD' in r.stdout, skips, r.stdout)
+                self.assertEqual('upstream file with 1 fork line but no entry' in r.stderr, not skips, r.stderr)
+
     def test_every_node_check_step_of_the_workflow_runs_with_no_second_list(self):
         def extra_step():
             wf = os.path.join(self.repo, FORK_CHECK_FILES[0])

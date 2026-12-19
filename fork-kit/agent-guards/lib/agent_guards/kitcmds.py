@@ -3,7 +3,7 @@ fork-ci-why (why a pull request's required checks fail), fork-clone (a blob-less
 fork-precheck (format, lint and test what a change touches), fork-quickfix (format a pull request's changed files and
 push them). Python 3 standard library only; each command's
 `main(argv)` returns its exit code. Tests: fork-kit/agent-guards/tests/kitcmds.test.py."""
-import fcntl, filecmp, hashlib, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+import fcntl, filecmp, hashlib, importlib.util, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
 
 from agent_guards import facts
 
@@ -557,7 +557,9 @@ formatted (vp fmt), then linted (vp lint), with the vp of the checkout's package
 the words before its `vp check` come first (`effect-tsgo vp lint` where it is `effect-tsgo vp check`). Then the fork checks behind most "Fork checks" reds run as that workflow
 runs them (.github/workflows/fork-checks.yml at REF, with REF's scripts): the schema check, the upstream-files check
 and the seam check, on the commits from the merge-base to HEAD (uncommitted changes are not in them); only a failing
-check's lines are printed. Then the test files the change touches (changed test files, and each changed source file's
+check's lines are printed. Their lists are REF's, as on a pull request, unless that workflow's if: skips this
+branch's pull request (the open one, else one the gh user opens; the owner's skips it): then HEAD's, as Fork tests
+daily judges it once merged. Then the test files the change touches (changed test files, and each changed source file's
 own NAME.test.* beside it, else in the nearest tests/ folder: its own folder's, then each one above) run, once the
 machine's capacity check (t3-capacity [--kind KIND], where it is installed) says OK, each as a heavy job (heavy
 --kind test) where the machine file's ruleGuard.testJobs is on. *.test.py: python3 -B;
@@ -667,6 +669,87 @@ def has_fork_checks(top, ref):
     return None if code else any(FORK_CHECK_SCRIPT.fullmatch(f) for f in out.splitlines())
 
 
+# Which lists judge the change ($DEFAULT_SHA, the checks' --config-ref) is the rule CI applies to this branch's pull
+# request: REF's fork-checks.yml job if: (REF's fork_workflow_expr.gh_eval, the evaluator the workflow tests use) on
+# the pull request's author. A job that runs judges it by REF's lists; a skipped one leaves it to Fork tests daily,
+# which judges main by its tip's lists, so HEAD's (a new seam entry with its line passes, #2203). Anything unknown:
+# REF's lists (a false red, never a false green).
+WORKFLOW_EXPR = '.github/scripts/fork_workflow_expr.py'
+GITHUB_REMOTE = re.compile(r'github\.com[:/]([\w.-]+)/([\w.-]+?)(?:\.git)?/?$')
+
+
+def _gh_json(path):
+    code, out, err = _run([GH, 'api', path], timeout=30)
+    if code != 0:
+        raise ValueError(f'gh api {path.split("?")[0]}: {(err.strip().splitlines() or [f"exit {code}"])[-1][:160]}')
+    return json.loads(out)
+
+
+def pull_request_event(top, base):
+    """(the pull_request_target context of this branch's pull request, who opened it) for gh_eval: the open one,
+    else one the gh user would open now. Raises ValueError when that cannot be told."""
+    remote = base.partition('/')[0]
+    code, url, _ = _run([GIT, '-C', top, 'config', '--get', f'remote.{remote}.url'], timeout=10)
+    m = GITHUB_REMOTE.search(url.strip()) if code == 0 else None
+    if not m:
+        raise ValueError(f'{base} is not a GitHub remote\'s branch')
+    repo = f'{m[1]}/{m[2]}'
+    code, branch, _ = _run([GIT, '-C', top, 'symbolic-ref', '--short', 'HEAD'], timeout=10)
+    pulls = _gh_json(f'repos/{repo}/pulls?state=open&head={m[1]}:{branch.strip()}') if code == 0 else []
+    if len(pulls) > 1:
+        raise ValueError(f'{len(pulls)} open pull requests from {branch.strip()}')
+    if pulls:
+        pr = pulls[0]
+        base_repo, who = pr['base']['repo'], f'#{pr["number"]} by {pr["user"]["login"]}'
+    else:
+        base_repo, login = _gh_json(f'repos/{repo}'), _gh_json('user')['login']
+        owner = base_repo['owner']['login']
+        # GitHub's association for the one who would open it: only an owner's is certain from here
+        pr = {'user': {'login': login}, 'author_association': 'OWNER' if login.lower() == owner.lower() else 'NONE',
+              'head': {'repo': {'full_name': base_repo['full_name']}}}
+        who = f'by {login}, not open yet'
+    return {'github': {'event_name': 'pull_request_target', 'repository_id': str(base_repo['id']),
+                       'repository': base_repo['full_name'], 'repository_owner': base_repo['owner']['login'],
+                       'event': {'pull_request': pr}}}, who
+
+
+def config_ref(prog, top, base, default, head, tmp):
+    """$DEFAULT_SHA for the fork checks: HEAD when REF's fork-checks.yml skips its checks on this branch's pull
+    request (Fork tests daily judges it once merged, by its tip's lists), else REF's commit (default)."""
+    wf, expr = _show(top, base, FORK_CHECKS_WORKFLOW), _show(top, base, WORKFLOW_EXPR)
+    try:
+        if expr is None:
+            raise ValueError(f'{WORKFLOW_EXPR} is not in {base}')
+        ifs, jobs, job = {}, set(), None
+        for line in (wf or '').splitlines():
+            if (j := re.match(r'  ([\w-]+):\s*$', line)):
+                job = j[1]
+            elif job and (c := re.match(r'    if: \$\{\{ (.*) \}\}\s*$', line)):
+                ifs[job] = c[1]
+            elif job and FORK_CHECK_STEP.match(line):
+                jobs.add(job)
+        conds = {ifs.get(j) for j in jobs}
+        if len(conds) != 1 or None in conds:
+            raise ValueError(f'the fork check steps in {base}\'s {FORK_CHECKS_WORKFLOW} are not under one job if:')
+        path = os.path.join(tmp, 'fork_workflow_expr.py')
+        with open(path, 'w') as fh:
+            fh.write(expr)
+        spec = importlib.util.spec_from_file_location('fork_workflow_expr', path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        ctx, who = pull_request_event(top, base)
+        runs = mod.gh_eval(conds.pop(), ctx)
+    except (ValueError, KeyError, TypeError, OSError, SyntaxError) as e:
+        _say(prog, f'note: cannot tell the rule CI applies to this branch\'s pull request ({e}): the lists at {base}')
+        return default
+    if runs:
+        _say(prog, f'the pull request ({who}) is checked by fork-checks.yml: the lists at {base}')
+        return default
+    _say(prog, f'the pull request ({who}) skips fork-checks.yml; Fork tests daily judges it once merged: '
+               'the lists at HEAD')
+    return head
+
+
 def fork_checks(prog, top, base):
     """Runs the fork checks; returns (the failed steps' names, whether they ran), printing only failing lines. A base
     without them (no fork-checks.yml and no fork check script: a project that uses the fork's CI) is a note."""
@@ -680,9 +763,10 @@ def fork_checks(prog, top, base):
     if has_fork_checks(top, base) is False:
         _say(prog, f'no fork checks in this project ({FORK_CHECKS_WORKFLOW} is not in {base}): skipped')
         return [], False
-    values = {'DEFAULT_SHA': default.strip(), 'BASE_SHA': mb.strip(), 'HEAD_SHA': head.strip()}
     tmp = tempfile.mkdtemp(prefix='fork-precheck-')
     try:
+        values = {'DEFAULT_SHA': config_ref(prog, top, base, default.strip(), head.strip(), tmp),
+                  'BASE_SHA': mb.strip(), 'HEAD_SHA': head.strip()}
         cmds, problem = fork_check_commands(top, base, values, tmp)
         if cmds is None:
             _say(prog, f'fork checks FAILED: {problem}', err=True)
