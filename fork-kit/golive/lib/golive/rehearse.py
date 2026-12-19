@@ -147,24 +147,28 @@ def _live_links(home, done='nothing was changed'):
     """[(link, where it leads: its real path)] of every link in the live userdata, at any depth, also in the folders
     the copy skips (links are not followed into). The live T3 reads and writes where they lead, so that is live data
     too. Links inside a folder a link leads to are not walked (the copy does not follow them either). The live T3 runs
-    meanwhile: a folder it removes, or replaces with a file, during the walk refuses the run with "run again" (the
-    walk cannot tell whether it was moved, links and all, to a part already walked). T3's write temp folders
-    (coldcopy.T3_WRITE_TEMP: made and removed by every atomic write, never holding the home's data) are not walked
-    into, as the copy never takes them: one that went away during the walk refused every rehearsal of a busy home
-    (home-server 12-19)."""
-    userdata = os.path.join(home, 'userdata')
+    meanwhile and makes and removes folders all the time (its atomic write's t3-write-* temp folder, provider temp
+    and usage homes, agents' scratch): a folder below userdata that is gone, or a file now, when the walk comes to
+    list it is left out, as the copy's live walk does (coldcopy.plan, LIVE_GONE). Its links went with it, or were
+    moved: a folder moved to a part already walked goes unseen whether or not the walk sees it go (moved before its
+    parent is listed, nothing fails), so refusing on a gone folder held nothing and refused every rehearsal of a busy
+    home (home-server 12-19). A gone or replaced userdata itself still refuses: "run again"."""
+    userdata = os.path.normpath(os.path.join(home, 'userdata'))
     if not os.path.isdir(userdata):
         return []
+
+    def onerror(error):
+        if error.errno in coldcopy.LIVE_GONE and os.path.normpath(error.filename or userdata) != userdata:
+            return  # removed, or made a file, by the live T3 between its parent's listing and its own
+        raise error
     found = []
     try:
-        for d, dirs, names in os.walk(userdata, onerror=coldcopy._raise):
+        for d, dirs, names in os.walk(userdata, onerror=onerror):
             found += [(os.path.join(d, n), os.path.realpath(os.path.join(d, n))) for n in sorted(dirs + names)
                       if os.path.islink(os.path.join(d, n))]
-            dirs[:] = [n for n in dirs if not coldcopy.T3_WRITE_TEMP.fullmatch(n)]
-    except (FileNotFoundError, NotADirectoryError) as e:  # the walk lists only folders: one is gone or a file now
-        raise journal.Refused(f'a folder of the live userdata {userdata} was removed or replaced during the walk '
-                              f'({e}), by the live T3 most likely: run again, as the kit cannot tell where its links '
-                              f'lead; {done}') from None
+    except (FileNotFoundError, NotADirectoryError) as e:  # userdata itself is gone or a file now
+        raise journal.Refused(f'the live userdata {userdata} was removed or replaced during the walk ({e}): run '
+                              f'again, as the kit cannot tell where its links lead; {done}') from None
     except OSError as e:
         raise journal.Refused(f'the live userdata {userdata} cannot be read ({e}): the kit cannot tell where its links '
                               f'lead; {done}') from None

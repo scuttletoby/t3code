@@ -1582,40 +1582,41 @@ class Links(Base):
                 os.unlink(link)
         self.rehearse()  # with the link gone, the run passes again
 
-    def test_a_live_folder_removed_or_made_a_file_during_any_of_the_three_walks_says_run_again(self):
+    def test_a_live_folder_removed_or_made_a_file_during_any_of_the_three_walks_is_left_out(self):
         """The kit walks the live userdata three times: R0, the clone step's guard (before the old folder goes) and
-        R0 on the clone. A folder the live T3 removes, or replaces with a file, during any of them refuses the run
-        (after R0: fails it) saying run again, never "cannot be read": before the removal nothing was changed, after
-        the clone only the rehearsal folder was redone and nothing ran on it. The run again passes."""
+        R0 on the clone. The live T3 makes and removes folders all the time (t3-write-* temp folders of its atomic
+        write, provider temp and usage homes, agents' scratch): one it removes, or replaces with a file, after its
+        parent is listed and before the walk lists it is left out, at any depth, as the copy's live walk does, and
+        the rehearsal runs (home-server 12-19: every rehearsal refused "run again")."""
         userdata = os.path.join(self.m.home, 'userdata')
-        goes = os.path.join(userdata, 'goes')
+        goes = [os.path.join(userdata, 'goes'), os.path.join(userdata, 'providers', 't3-write-Zz9Yy8')]
         walk, append = os.walk, journal.Run._append
         preflights = lambda: [c for c in self.stub_calls() if c['argv'][0] == '__service-preflight']  # noqa: E731
-        armed = []  # the change to make in the next walk of the live userdata
+        armed, changed = [], []  # the change to make in the next walk of the live userdata; the folders it hit
 
         def walk_and_change(top, *a, **kw):
-            for i, step in enumerate(walk(top, *a, **kw)):
+            for step in walk(top, *a, **kw):
                 yield step
-                if armed and i == 0 and os.path.normpath(top) == userdata and os.path.isdir(goes):
-                    os.rmdir(goes)  # listed by the walk, gone (or a file) before it is read
-                    if armed[0] == 'made a file':
-                        with open(goes, 'w') as f:
-                            f.write('x')
-                    armed.clear()
-        self.rehearse()  # an old rehearsal folder to keep
-        for walk_no, at, needle, done in ((1, None, 'cannot tell where its links lead', 'nothing was changed'),
-                                          (2, 'started', 'the clone step: ', 'nothing was changed'),
-                                          (3, 'done', 'R0 on the clone: ', 'only the rehearsal folder was redone')):
+                for g in goes:  # listed by the walk, gone (or a file) before it is read
+                    if armed and os.path.dirname(g) == os.path.normpath(step[0]) and os.path.isdir(g):
+                        shutil.rmtree(g)
+                        if armed[0] == 'made a file':
+                            with open(g, 'w') as f:
+                                f.write('x')
+                        changed.append(g)
+        self.rehearse()  # an old rehearsal folder
+        for walk_no, at in ((1, None), (2, 'started'), (3, 'done')):
             for change in ('removed', 'made a file'):
                 with self.subTest(walk=walk_no, change=change):
                     armed.clear()
-                    if os.path.isfile(goes):  # left by a subtest that failed
-                        os.unlink(goes)
-                    os.makedirs(goes, exist_ok=True)
-                    old, ran = self.m.snapshot(self.root()), len(preflights())
-
-                    def seen(snap, whole=walk_no == 1):  # past R0 (walk 2), its lock probe in the old clone has moved
-                        return snap if whole else {k: v if v[0] else v[:2] + v[3:] for k, v in snap.items()}  # mtimes
+                    changed.clear()
+                    for g in goes:
+                        if os.path.isfile(g):
+                            os.unlink(g)
+                        os.makedirs(g, exist_ok=True)
+                        with open(os.path.join(g, 'contents.tmp'), 'w') as f:
+                            f.write('{}')
+                    ran = len(preflights())
                     if at is None:
                         armed.append(change)
 
@@ -1625,42 +1626,9 @@ class Links(Base):
                         append(run, event, **fields)
                     with mock.patch.object(os, 'walk', walk_and_change), \
                             mock.patch.object(journal.Run, '_append', arm):
-                        text = self.refused(needle) if walk_no == 1 else self.failed(needle)
-                    self.assertFalse(armed, 'the change was made during the walk')
-                    self.assertIn('removed or replaced during the walk', text)
-                    self.assertIn('run again', text)
-                    self.assertIn(done, text)
-                    if walk_no < 3:
-                        self.assertEqual(seen(self.m.snapshot(self.root())), seen(old), 'the old folder is kept')
-                    self.assertEqual(len(preflights()), ran, 'nothing ran on the clone')
-                    if os.path.isfile(goes):
-                        os.unlink(goes)
-                    self.rehearse()  # the run again passes
-
-    def test_a_t3_write_temp_folder_that_goes_away_during_the_walks_never_refuses(self):
-        """T3's atomic write makes a t3-write-<6> folder beside the file and removes it after the rename, many times a
-        second on a busy home: the walks of the live userdata never go into one, so one that goes away while they run
-        (home-server 12-19: every rehearsal refused 'run again') lets the rehearsal pass. Real folders still refuse
-        (the test above)."""
-        userdata = os.path.join(self.m.home, 'userdata')
-        temps = [os.path.join(userdata, 't3-write-Ab12Cd'), os.path.join(userdata, 'providers', 't3-write-Zz9Yy8')]
-        walk, removed = os.walk, []
-
-        def walk_and_remove(top, *a, **kw):
-            for step in walk(top, *a, **kw):
-                yield step
-                for t in temps:  # listed by the walk, gone before it would be read
-                    if os.path.dirname(t) == os.path.normpath(step[0]) and os.path.isdir(t):
-                        os.remove(os.path.join(t, 'settings.json'))
-                        os.rmdir(t)
-                        removed.append(t)
-        for t in temps:
-            os.makedirs(t)
-            with open(os.path.join(t, 'settings.json'), 'w') as f:
-                f.write('{}')
-        with mock.patch.object(os, 'walk', walk_and_remove):
-            self.rehearse()
-        self.assertEqual(sorted(removed), sorted(temps), 'each temp folder went away during a walk')
+                        self.rehearse()
+                    self.assertEqual(sorted(set(changed)), sorted(goes), 'each folder went during a walk')
+                    self.assertGreater(len(preflights()), ran, 'the rehearsal ran on the clone')
 
     def test_a_live_link_to_the_backups_folder_under_another_name_is_caught_by_file_id(self):
         """A bind mount gives a folder a second name that real paths cannot see through; the mount list does not
