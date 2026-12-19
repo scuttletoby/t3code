@@ -35,6 +35,8 @@ SKIP = frozenset({'logs', 'server-runtime.json', OWNER_LOCK, OWNER_LOCK + '-jour
 # it replaces and removes it after the rename: it never holds the home's data, at any depth, so it is never copied
 # (a copy that walked into one while it went away failed: the laptop's first copy of 12-18).
 T3_WRITE_TEMP = re.compile(r't3-write-[A-Za-z0-9]{6}')
+# live walks (plan(live=True)): what T3 removed (ENOENT) or replaced by another kind (ENOTDIR, EINVAL) meanwhile
+LIVE_GONE = (errno.ENOENT, errno.ENOTDIR, errno.EINVAL)
 # A pre-copied file counts as unchanged at the stop only if its change time (ctime: set by the kernel on every write,
 # truncate, chmod or rename onto it; no program can set it back) is the same as when the pre-copy read it AND is older
 # than the pre-copy's start by this much. The kernel stamps ctime from a coarse clock (a tick of a few ms), so a write
@@ -123,11 +125,12 @@ def plan(userdata, skip=frozenset(), live=False, sigs=None):
     bytes. Plain files, folders and links; anything else (a socket, a fifo) is left out and named. A folder that
     cannot be read raises OSError (a copy that says complete must hold everything). T3's write temp folders
     (T3_WRITE_TEMP) are never taken. live=True: T3 runs and may change the home while it is walked, so an entry or
-    folder below userdata/ that is gone when it is looked at (FileNotFoundError only) is left out: it is no longer
-    there; every other error still raises. sigs: a dict that gets _sig() of each planned file."""
+    folder below userdata/ that is gone or changed kind when it is looked at (ENOENT; ENOTDIR, a folder now a file;
+    EINVAL, a link now something else) is left out: the final pass takes it as it is then; every other error still
+    raises. sigs: a dict that gets _sig() of each planned file."""
     def onerror(error):
-        if live and isinstance(error, FileNotFoundError) and error.filename != userdata:
-            return  # a folder T3 removed between its parent's listing and its own
+        if live and error.errno in LIVE_GONE and error.filename != userdata:
+            return  # a folder T3 removed or replaced between its parent's listing and its own
         raise error
     entries, total, left_out = [], 0, []
     for d, dirs, names in os.walk(userdata, onerror=onerror):
@@ -142,14 +145,18 @@ def plan(userdata, skip=frozenset(), live=False, sigs=None):
             try:
                 st = os.lstat(os.path.join(d, n))
                 target = os.readlink(os.path.join(d, n)) if stat.S_ISLNK(st.st_mode) else None
-            except FileNotFoundError:
-                if not (live or (n in dirs and T3_WRITE_TEMP.fullmatch(n))):
+            except OSError as e:
+                if not ((live and e.errno in LIVE_GONE)
+                        or (e.errno == errno.ENOENT and n in dirs and T3_WRITE_TEMP.fullmatch(n))):
                     raise
-                st = None  # gone: T3 removed it (live), or a write temp folder went away
+                st = None  # gone or replaced: T3 changed it (live), or a write temp folder went away
             if st is None or (stat.S_ISDIR(st.st_mode) and T3_WRITE_TEMP.fullmatch(n)):
                 if n in dirs:
                     dirs.remove(n)
                 continue
+            if n in dirs and not stat.S_ISDIR(st.st_mode):
+                dirs.remove(n)  # listed as a folder, a link or file now (T3 swapped it): the walk goes only where the
+                # plan has a folder, so nothing is ever planned below a link (a copy never writes through one)
             mode = stat.S_IMODE(st.st_mode)
             if stat.S_ISLNK(st.st_mode):
                 entries.append({'path': rel, 'kind': 'link', 'target': target})
@@ -251,7 +258,7 @@ def _syncfs(path):
         os.close(fd)
 
 
-def _precopy_file(src, dst, mode):
+def _precopy_file(src, dst):
     """The pre-copy of one file, while T3 runs: (bytes, sha256 of what was read, _sig before the read, _sig after),
     or None when src is gone or is no longer a plain file (T3 changed it: the final pass decides). Not synced here
     (precopy syncs the folder once)."""
@@ -274,7 +281,7 @@ def _precopy_file(src, dst, mode):
                 view = memoryview(chunk)
                 while view:
                     view = view[os.write(fd, view):]
-            os.fchmod(fd, mode)
+            os.fchmod(fd, stat.S_IMODE(before.st_mode))  # the mode of the file read, not the walk's look at the name
         finally:
             os.close(fd)
         return size, h.hexdigest(), _sig(before), _sig(os.fstat(fd_in))
@@ -285,8 +292,9 @@ def _precopy_file(src, dst, mode):
 def precopy(run, home, dest, made):
     """The pre-copy (in a step, while T3 runs): every planned entry of the live home into the new folder
     dest/userdata, one sync of the folder at the end, then every copied file read back from disk. Returns what it
-    holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled)}: settled when the file did not
-    change while it was read and its ctime is older than the pre-copy's start by RACY_NS (_same_since). What T3
+    holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled, copy _sig)}: settled when the file
+    did not change while it was read and its ctime is older than the pre-copy's start by RACY_NS (_same_since); copy
+    _sig is the copy's file as this left it (finish_copy checks that nothing changed it since). What T3
     removes or replaces while this runs is left out or taken as it was: finish_copy() puts it right after the stop.
     dest is new (never over an old copy): once this made it, it is appended to made (dropped_if_unused's list), so
     only a folder this run made is ever removed. A pre-copy that fails leaves it for the caller to remove (drop)."""
@@ -309,7 +317,7 @@ def precopy(run, home, dest, made):
             os.symlink(e['target'], dst)
             held[rel] = ('link', e['target'])
         else:
-            got = _precopy_file(src, dst, e['mode'])
+            got = _precopy_file(src, dst)
             if got is not None:
                 size, digest, before, after = got
                 settled = (after == before and size == before[2] and before[4] < began - RACY_NS)
@@ -321,6 +329,7 @@ def precopy(run, home, dest, made):
             if got != h[1]:
                 raise RuntimeError(f'pre-copy read-back: {os.path.join(out, rel)} has sha256 {got}, the pre-copy '
                                    f'read {h[1]}')
+            held[rel] = h + (_sig(os.lstat(os.path.join(out, rel))),)
     return held
 
 
@@ -332,6 +341,18 @@ def _same_since(held, entry, sigs):
     if held[0] == 'link':
         return held[1] == entry['target']
     return held[0] == 'dir' or (held[3] and held[2] == sigs.get(entry['path']))
+
+
+def _still_there(path, held):
+    """True when the pre-copy's entry at path (in the copy) is as the pre-copy left it: the folder waits for the stop,
+    often for long, and an owner or a tool may remove or change what is in it meanwhile."""
+    try:
+        st = os.lstat(path)
+        if held[0] == 'link':
+            return stat.S_ISLNK(st.st_mode) and os.readlink(path) == held[1]
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISDIR(st.st_mode) if held[0] == 'dir' else _sig(st) == held[4]
 
 
 def finish_copy(run, home, dest, deadline, held):
@@ -346,15 +367,19 @@ def finish_copy(run, home, dest, deadline, held):
     sigs = {}
     entries, total, left_out = plan(userdata, sigs=sigs)
     planned = {e['path']: e for e in entries}
-    stale = {rel for rel, h in held.items() if not _same_since(h, planned.get(rel), sigs)}
+    stale = {rel for rel, h in held.items()
+             if not (_same_since(h, planned.get(rel), sigs) and _still_there(os.path.join(out, rel), h))}
     touched = set()
     for rel in sorted(stale, key=lambda r: r.count('/'), reverse=True):  # a folder's entries before the folder
         _in_time(deadline)
         path = os.path.join(out, rel)
-        if held[rel][0] == 'dir':
-            os.rmdir(path)  # its entries went first; anything else in it is not the pre-copy's: stop, never delete
-        else:
-            os.unlink(path)
+        try:
+            if held[rel][0] == 'dir':
+                os.rmdir(path)  # its entries went first; anything else in it is not the pre-copy's: stop, never delete
+            else:
+                os.unlink(path)
+        except FileNotFoundError:
+            pass  # removed from the copy since the pre-copy (_still_there): copied again below
         touched.add(os.path.dirname(rel))
     fresh = []
     for e in entries:
@@ -397,19 +422,24 @@ def drop(run, backup_dir, dest):
         shutil.rmtree(dest)
 
 
+# the steps that stop T3 (copy, switch): from the first of them on, a run's pre-copy folder is its copy, kept
+STOP_STEPS = ('stop-service', 'stopping')
+
+
 @contextlib.contextmanager
-def dropped_if_unused(run, backup_dir, dest, copying):
-    """Around a run from its pre-copy on: a refusal or error that ends the run before its stop-window copy began
-    (copying() still false; a stop that failed included, raised once T3 runs again) removes the pre-copy (step
-    "drop-pre-copy") as the run ends, if this run made it (the list this yields, which precopy fills). Once the
-    copy in the stop window began, the folder is kept, as every copy after a failure is (an incomplete one is never
-    used; the owner looks)."""
+def dropped_if_unused(run, backup_dir, dest, stopping):
+    """Around a run from its pre-copy on: a refusal or error that ends the run while stopping() is false (copy: no
+    copy at the stop began, and T3 was never stopped or runs again, verified; switch: before the stop) removes the
+    pre-copy (step "drop-pre-copy") as the run ends, if this run made it (the
+    list this yields, which precopy fills). From the stop on, the folder is kept, as every copy after a failure is
+    (an incomplete one is never used; the owner looks): never a home-sized delete while T3 may be down. A kill, or a
+    drop that could not run, leaves it for the next run (drop_left_pre_copies)."""
     made = []
     try:
         yield made
     except BaseException as e:
-        if not made or copying() or not isinstance(e, Exception):
-            raise  # a kill-like interrupt leaves it, as a kill does: status names it as an incomplete copy
+        if not made or stopping() or not isinstance(e, Exception):
+            raise  # a kill-like interrupt leaves it, as a kill does: the next run removes it
         try:
             with run.step('drop-pre-copy', dest=dest, throwaway=True):
                 drop(run, backup_dir, dest)
@@ -417,6 +447,32 @@ def dropped_if_unused(run, backup_dir, dest, copying):
             e.add_note(f'its pre-copy {dest} could not be removed ({type(d).__name__}: {d}); it has no manifest and is '
                        'never used')
         raise
+
+
+def drop_left_pre_copies(run, backup_dir, state_dir):
+    """Before a run's pre-copy (the lock held): remove the pre-copy folders earlier runs left behind (killed, or their
+    own drop failed) that are still unused: the journal names each one as that run's pre-copy, the run never began to
+    stop T3 (STOP_STEPS), and the folder has no manifest (drop). Each in a step "drop-pre-copy"; one that cannot be
+    removed (an OSError) is journalled as the step's error and stays (status names it): it never blocks this run.
+    Returns the folders it looked at."""
+    runs, _ = journal.read(state_dir)
+    left = []
+    for r in runs:
+        started = [s for s in r['steps'] if s['phase'] == 'started']
+        if r['id'] == run.id or any(s['step'] in STOP_STEPS for s in started):
+            continue
+        for s in started:
+            dest = (s['data'] or {}).get('dest') if s['step'] == 'pre-copy' else None
+            if (not isinstance(dest, str) or os.path.dirname(dest) != backup_dir or not os.path.lexists(dest)
+                    or dest in left):
+                continue  # gone already, or in a backupDir this machine no longer uses: the owner's (status)
+            with run.step('drop-pre-copy', dest=dest, run=r['id'], throwaway=True) as facts:
+                try:
+                    drop(run, backup_dir, dest)
+                except OSError as e:  # it stays, named by status; this run's own copy goes on
+                    facts['error'] = f'{type(e).__name__}: {e}'
+            left.append(dest)
+    return left
 
 
 def read_back(home, dest, entries, deadline):
@@ -435,7 +491,7 @@ def write_manifest(run, dest, manifest):
     run.require_step('manifest')
     tmp = os.path.join(dest, f'.{MANIFEST}.tmp')
     with open(tmp, 'x', encoding='utf-8') as f:
-        json.dump(manifest, f, indent=1, sort_keys=True)
+        json.dump(manifest, f, separators=(',', ':'), sort_keys=True)  # compact: a million entries, in the stop window
         f.flush()
         os.fsync(f.fileno())
     os.rename(tmp, os.path.join(dest, MANIFEST))
@@ -482,7 +538,7 @@ def verify_copy(copy_dir):
 def incomplete_copies(backup_dir):
     """Read only: [(folder, bytes)] of the copy folders (t3-copy-*, and the switch's t3-switch-*) in backup_dir with
     no finished manifest, left by a copy killed or failed half-way. They are never used, and the kit deletes no
-    data (only a run's own pre-copy when that run ends before it copied at the stop: dropped_if_unused): the owner
+    data (only a run's own pre-copy when that run ends before it began to stop T3: dropped_if_unused): the owner
     removes them (a copy names them, and a refusal for free disk counts them)."""
     try:
         names = sorted(n for n in os.listdir(backup_dir) if n.startswith(('t3-copy-', 't3-switch-')))
@@ -1464,6 +1520,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
         why = _home_problem(cfg) or _blind(cfg, adapter, server)
         if why is not None:
             raise journal.Refused(f'{why}; nothing was changed')
+        drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
         incomplete, kept = incomplete_copies(cfg.backup_dir), kept_files(cfg.home)
         if incomplete or kept:
             say(_room_note(incomplete, kept)[2:])
@@ -1481,8 +1538,11 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
         if os.path.lexists(dest):
             raise journal.Refused(f'{dest} already exists; a copy never goes over another: try again in a second')
         say(f'pre-copy of the home into {dest}, while T3 runs')
-        copying = []  # set as the stop window's copy begins: from then the folder is the run's copy, kept
-        with dropped_if_unused(run, cfg.backup_dir, dest, lambda: bool(copying)) as made:
+        # the folder is the run's copy, kept (dropped_if_unused), once the copy at the stop began, and from the stop
+        # until T3 is verified running again: never a home-sized delete while T3 may be down
+        keep = {'stopped': False, 'copying': False, 'runsAgain': False}
+        with dropped_if_unused(run, cfg.backup_dir, dest,
+                               lambda: keep['copying'] or (keep['stopped'] and not keep['runsAgain'])) as made:
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
                 held = precopy(run, cfg.home, dest, made)
                 facts['files'] = sum(h[0] == 'file' for h in held.values())
@@ -1519,6 +1579,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 # From before the stop until T3 runs again: a server a desktop app's SSH launch starts on the home is
                 # stopped (strays.py); one that ran while the copy was made fails the copy (it may miss its writes).
                 watch = strays.Watch(cfg.home, adapter.own_unit())
+                keep['stopped'] = True
                 with run.step('stop-service', version=server['version'], pid=server['pid'], ownerSaysGo=owner_says_go,
                               marker=handoff.marker_path(cfg.home)):
                     stopping = True
@@ -1531,7 +1592,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 strays.checkpoint(run, watch, say)
                 deadline = _clock() + cfg.stop_limit_seconds
                 with run.step('cold-copy', dest=dest) as facts:
-                    copying.append(True)
+                    keep['copying'] = True
                     entries, total, left_out, fresh = finish_copy(run, cfg.home, dest, deadline, held)
                     facts.update(files=sum(e['kind'] == 'file' for e in entries), bytes=total, leftOut=left_out,
                                  copiedAtStop=len(fresh), bytesAtStop=sum(e['bytes'] for e in fresh))
@@ -1558,6 +1619,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                 # launcher finishes or rolls back the pending update): wait for whichever build, and say which runs.
                 updated = isinstance(error, UpdateAtStop)
                 restart_error, again = _restart(run, cfg, adapter, server, say, None if updated else server['version'])
+                keep['runsAgain'] = restart_error is None
                 if restart_error is not None:
                     errors.append(restart_error)
                 elif updated:

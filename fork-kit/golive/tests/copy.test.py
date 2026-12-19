@@ -738,6 +738,70 @@ class PreCopy(CopyBase):
         with mock.patch.object(os, 'lstat', lambda p: lstat(p, PermissionError)), self.assertRaises(PermissionError):
             coldcopy.plan(userdata, live=True)
 
+    def test_a_folder_t3_swaps_for_a_link_mid_walk_is_never_walked_into(self):
+        # Listed as a folder, a link when looked at: nothing below it is planned, so no copy writes through a link.
+        userdata, real_lstat, real_readlink = self.m.path('home/userdata'), os.lstat, os.readlink
+        swapped = os.path.join(userdata, 'attachments', 'a1')
+        link = os.path.join(userdata, 'attachments', 'latest')
+        with mock.patch.object(os, 'lstat', lambda p: real_lstat(link if p == swapped else p)), \
+                mock.patch.object(os, 'readlink', lambda p: real_readlink(link if p == swapped else p)):
+            planned = {e['path']: e['kind'] for e in coldcopy.plan(userdata, live=True)[0]}
+        self.assertEqual(planned['attachments/a1'], 'link')
+        self.assertEqual([p for p in planned if p.startswith('attachments/a1/')], [])
+
+    def test_a_pre_copied_file_removed_or_changed_in_the_copy_folder_meanwhile_is_copied_again(self):
+        # The folder waits for the stop, often long: what someone removed or changed in it is never trusted.
+        copied = self.stop_window_copies()
+
+        def someone_edits_the_copy():
+            [name] = self.copies()
+            out = os.path.join(self.m.backups, name, 'userdata')
+            os.remove(os.path.join(out, 'attachments/a1/photo.png'))
+            with open(os.path.join(out, 'settings.json'), 'a') as f:
+                f.write('x')
+        self.adapter.on = {'stop': someone_edits_the_copy}
+        with mock.patch.object(coldcopy, 'RACY_NS', 0):
+            result = self.copy()
+        self.assertEqual(sorted(copied), ['attachments/a1/photo.png', 'settings.json'])
+        self.assert_the_copy_is_the_stopped_home(result['copy'])
+
+    def test_a_pre_copy_is_kept_while_t3_may_be_down_and_removed_once_it_runs_again(self):
+        # No home-sized delete may hold T3 down: after a failed stop the folder goes only once T3 runs, verified.
+        self.distinct_stamps()
+
+        def fails(*a):
+            raise RuntimeError('the server did not go')
+        with mock.patch.object(coldcopy, '_wait_stopped', fails), \
+                mock.patch.object(coldcopy, '_wait_started', side_effect=RuntimeError('no server came up')), \
+                self.assertRaises(RuntimeError):
+            self.copy()
+        self.assertEqual(len(self.copies()), 1)
+        self.assertNotIn('drop-pre-copy', [step for step, _ in self.steps()])
+        coldcopy.guard(config.load(), self.adapter, self.last_run()['id'])
+        journal.settle(self.m.state, 'T3 runs; the kept folder is the owner\'s')
+
+        with mock.patch.object(coldcopy, '_wait_stopped', fails), self.assertRaises(RuntimeError):
+            self.copy()
+        self.assertEqual(len(self.copies()), 1, 'this run removed its own once T3 ran again')
+        self.assertEqual(self.steps()[-2:], [('drop-pre-copy', 'started'), ('drop-pre-copy', 'done')])
+
+    def test_a_failed_removal_keeps_a_refusal_a_refusal_and_the_next_run_removes_the_folder(self):
+        self.distinct_stamps()
+        self.codes('pre', 3)
+        with mock.patch.object(coldcopy.shutil, 'rmtree', side_effect=PermissionError(errno.EACCES, 'no')), \
+                self.assertRaises(journal.Refused) as e:
+            self.copy()
+        self.assertIn('could not be removed', ' '.join(getattr(e.exception, '__notes__', ())))
+        self.assertEqual(self.last_run()['end']['result'], 'refused')
+        self.assertIsNone(journal.unfinished(self.m.state))
+        [left] = self.copies()
+
+        self.codes('pre', 0)
+        result = self.copy(owner_says_go=True)
+        self.assertEqual(self.copies(), [os.path.basename(result['copy'])])
+        self.assertNotEqual(left, os.path.basename(result['copy']))
+        self.assertEqual(self.steps()[:2], [('drop-pre-copy', 'started'), ('drop-pre-copy', 'done')])
+
 
 class Guard(CopyBase):
     def test_a_copy_killed_while_t3_is_stopped_is_put_right_by_the_guard_and_reported(self):
@@ -825,6 +889,10 @@ class Guard(CopyBase):
         code, result = check.run_check(config.load(), self.adapter)
         self.assertEqual(code, 0, result)
         self.assertIn('its own pre-copy folder', ' '.join(result['info']))
+        # The next run removes it first: the journal names it as that run's pre-copy, and that run never stopped T3.
+        self.distinct_stamps()
+        result = self.copy(owner_says_go=True)
+        self.assertEqual(self.copies(), [os.path.basename(result['copy'])])
 
     def test_a_copy_killed_mid_copy_has_no_manifest_and_the_guard_starts_t3(self):
         run = self.killed('''

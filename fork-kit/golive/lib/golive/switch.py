@@ -516,6 +516,7 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     why = coldcopy._home_problem(cfg) or _blind(cfg, adapter, server)
     if why is not None:
         raise journal.Refused(f'{why}; nothing was changed')
+    coldcopy.drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
     try:
         keep_bytes = keptruntime.plan_keep(cfg, server['version'], cfg.free_floor_mb * MB)
     except ValueError as e:
@@ -592,8 +593,8 @@ def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
             return {'nothing': 'already-on-target'}
         dest = p['dest']
         say(f'pre-copy of the home into {dest}, while T3 runs')
-        # a refusal or error before the stop window's copy began removes this run's pre-copy; from then it is kept
-        with coldcopy.dropped_if_unused(run, cfg.backup_dir, dest, lambda: p.get('copying', False)) as made:
+        # a refusal or error before the stop began removes this run's pre-copy; from then it is kept
+        with coldcopy.dropped_if_unused(run, cfg.backup_dir, dest, lambda: p.get('stopping', False)) as made:
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
                 p['held'] = coldcopy.precopy(run, cfg.home, dest, made)
                 facts['files'] = sum(h[0] == 'file' for h in p['held'].values())
@@ -668,6 +669,7 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         # From before the stop until the verify (and any way back) ends: a server a desktop app's SSH launch starts
         # on the home is stopped (strays.py), never left to take the home.
         watch = strays.Watch(cfg.home, adapter.own_unit())
+        p['stopping'] = True  # from here the copy folder is kept, whatever happens (dropped_if_unused)
         with run.step('stopping', **rec, marker=handoff.marker_path(cfg.home)) as facts:
             adapter.stop()
             coldcopy._wait_stopped(adapter, server['pid'])
@@ -680,7 +682,6 @@ def _switch_on(run, cfg, adapter, owner_says_go, say, p, rec, unit, stops):
         checkpoint()
         deadline = coldcopy._clock() + cfg.stop_limit_seconds
         with run.step('cold-copy', dest=dest, copy=dest) as facts:
-            p['copying'] = True  # from here the copy folder is kept, whatever happens (dropped_if_unused)
             entries, total, left_out, fresh = coldcopy.finish_copy(run, cfg.home, dest, deadline, p['held'])
             extras = _copy_extras(cfg, adapter.service()['unitPath'], dest, deadline)
             facts.update(bytes=total, leftOut=left_out, extras=len(extras), copiedAtStop=len(fresh),

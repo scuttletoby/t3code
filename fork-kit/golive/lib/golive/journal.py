@@ -364,7 +364,8 @@ class Run:
         try:
             yield done
         except BaseException:
-            self._broken = name
+            if not (facts or {}).get('throwaway'):  # a throwaway step changed only the run's own unused folder
+                self._broken = name
             raise
         finally:
             self._step = None
