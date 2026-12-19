@@ -53,6 +53,7 @@ import { NeedsYouPairing, usePairingWaits } from "./NeedsYouPairing";
 import { NeedsYouPrompts, usePromptIndexRows } from "./NeedsYouPrompts";
 import { NeedsYouServerUpdates, useServerUpdatesNeedingYou } from "./NeedsYouServerUpdates";
 import { NeedsYouSteps, useNeedsYouSteps } from "./NeedsYouSteps";
+import { GuardApprovalsSection, useGuardApprovals } from "../guardApprovals/GuardApprovals";
 import { OwnerQuestionAnswer } from "./OwnerQuestionAnswer";
 
 import { readOfDetail } from "./waitingOnYou.logic";
@@ -127,6 +128,7 @@ export function WaitingOnYouPage() {
   const issuesSupported = useIssuesSupported();
   const openLink = useOpenLink(null);
   const machineSteps = useNeedsYouSteps();
+  const guardApprovals = useGuardApprovals();
   const providersByEnvironment = useEnvironmentProviders();
   const catalog = useAtomValue(environmentCatalog.catalogValueAtom);
   const onMachines = needsYou(
@@ -158,6 +160,7 @@ export function WaitingOnYouPage() {
     allList.refresh();
     labelledList.refresh();
     machineSteps.refresh();
+    guardApprovals.refresh();
   };
   const retry = () => {
     allList.retry();
@@ -211,7 +214,8 @@ export function WaitingOnYouPage() {
               onMachines.signedOut.length +
                 serverUpdates.rows.length +
                 pairing.count +
-                promptRows.length,
+                promptRows.length +
+                guardApprovals.rows.length,
               machineSteps.view,
             )}
           </EmptyTitle>
@@ -320,6 +324,7 @@ export function WaitingOnYouPage() {
             <NeedsYouServerUpdates view={serverUpdates} environments={environments} />
             <NeedsYouPairing view={pairing} />
             <NeedsYouSteps steps={machineSteps} />
+            <GuardApprovalsSection approvals={guardApprovals} />
             {body}
           </WorkspacePageContainer>
         </div>
