@@ -351,6 +351,63 @@ class Prune(unittest.TestCase):
             c = config(self.sd, worktrees=[{'name': '../x', 'report': True}])
             prune.check_config(c, c['repos'])
 
+    def test_machine_pushed_pins(self):
+        """A machine with no inbound ssh pushes its pins on the same transport (`caretaker report` -> `caretaker
+        receive NAME` -> machines/NAME/pins.json). They keep a tag only when they arrived after the previous pass
+        started; missing, stale, empty or oversize: no tag of its repositories goes, branches still do (its
+        worktree list stays fresh)."""
+        machines = os.path.join(self.sd, 'machines')
+        trees = [{'name': 'here', 'command': ['tree-list']}, {'name': 'mac', 'report': True}]
+        c = config(self.sd, worktrees=trees)
+        c['prune']['pins'].append({'name': 'mac', 'report': True, 'repos': [REPO]})
+        prune.check_config(c, c['repos'])
+        tree_list = (prune.REPORT_HEAD + 'worktree /m/a\nbranch refs/heads/main\n\n').encode()
+        pins = (prune.PINS_HEAD + f'/opt/kit/versions/{sha("t2")}\n').encode()     # v2's commit runs on the mac
+        recv = lambda data, at: prune.receive(machines, trees, 'mac', data, at, c['prune']['pins'])
+
+        def passes(t, *payloads):   # a pass at time t, after the mac pushed its worktrees (and these pins) at t - 10
+            recv(tree_list, t - 10)
+            for i, data in enumerate(payloads):
+                try:
+                    recv(data, t - 9 + i)
+                except ValueError:
+                    pass
+            return prune.run_pass(c, self.hub, Work(), t, True, run_cmd=tree_cmd(), archive_fn=fake_archive,
+                                  fetch=self.hub.fetch)['r']
+        tags = lambda s: [x['ref'] for x in s['planned'] if x['ref'].startswith('tags/')]
+        self.hub.tags['v0'] = (sha('t0'), 'commit')
+        s = passes(NOW, pins)               # first pass after an install, or old state: nothing to compare with
+        self.assertEqual(tags(s), [])
+        self.assertTrue(any('mac' in e and 'no tag is deleted' in e for e in s['errors']))
+        s = passes(NOW + 300, pins)         # fresh: v2 kept, v0 planned, then deleted
+        self.assertEqual((s['kept']['tag v2'], tags(s)), ('its sha is in a pinned file', ['tags/v0']))
+        passes(NOW + 600, pins)
+        self.assertIn('tags/v0', self.hub.deletes)
+        self.assertNotIn('tags/v2', self.hub.deletes)
+        # an older tag the pins do not name would go next; each case below holds it (and plans no tag at all)
+        self.hub.tags['v00'], self.hub.dates[sha('t00')] = (sha('t00'), 'commit'), 0
+        for t, payloads, why in ((900, (), 'stopped reporting'),          # worktrees fresh, pins not sent
+                                 (1200, (pins, prune.PINS_HEAD.encode()), 'empty'),
+                                 (1500, (pins, prune.PINS_HEAD.encode() + b'x' * prune.MAX_REPORT), 'bytes')):
+            s = passes(NOW + t, *payloads)
+            self.assertEqual(tags(s), [], why)
+            self.assertTrue(any('mac' in e and why in e for e in s['errors']), (why, s['errors']))
+        os.remove(os.path.join(machines, 'mac', 'pins.json'))
+        s = passes(NOW + 1800)
+        self.assertTrue(any('no pins report' in e for e in s['errors']))
+        self.assertEqual(tags(s), [])
+        self.assertIn('heads/closed', self.hub.deletes, 'branches still go')
+        self.assertNotIn('tags/v00', self.hub.deletes)
+        s = passes(NOW + 2100, pins)        # it reports again: v00 is planned
+        self.assertEqual(tags(s), ['tags/v00'])
+        # receive takes pins only for a configured "report" pin source; such a source names no globs or command
+        with self.assertRaisesRegex(ValueError, 'not a "report" pin source'):
+            prune.receive(machines, trees, 'pc', pins, NOW)
+        with self.assertRaises(prune.PruneConfigError):
+            c2 = config(self.sd)
+            c2['prune']['pins'].append({'name': 'mac', 'report': True, 'globs': ['x']})
+            prune.check_config(c2, c2['repos'])
+
     def test_backlog_goes_n_per_pass_oldest_first(self):
         self.hub.released = []                      # v1 and v2 (older than the newest 2; v3 is pinned) go too
         self.run_pass()
@@ -640,12 +697,18 @@ class RealGit(unittest.TestCase):
         cfgp = os.path.join(self.d, 'cfg.json')
         with open(cfgp, 'w') as f:
             json.dump({'mode': 'shadow', 'stateDir': os.path.join(self.d, 'state'), 'repos': [{'name': 'r', 'repo': 'o/r'}],
-                       'prune': {'worktrees': [{'name': 'mac', 'report': True}]}}, f)
+                       'prune': {'worktrees': [{'name': 'mac', 'report': True}],
+                                 'pins': [{'name': 'mac', 'report': True}]}}, f)
+        with open(os.path.join(self.d, 'pin.json'), 'w') as f:
+            f.write('{"sha": "abc"}')
         recv = ' '.join([sys.executable, '-I', '-B', cmd[3], '--config', cfgp, 'receive', 'mac', '#'])
-        rep = subprocess.run(cmd[:4] + ['report', '--ssh', f'sh -c "{recv}"', os.path.join(self.d, '*')],
+        rep = subprocess.run(cmd[:4] + ['report', '--ssh', f'sh -c "{recv}"', os.path.join(self.d, '*'),
+                                        '--pins', os.path.join(self.d, 'pin.json'), '--pin-names', src],
                              capture_output=True, text=True)
         self.assertEqual(rep.returncode, 0, rep.stderr)
         self.assertEqual(prune.report_branches(os.path.join(self.d, 'state', 'machines'), 'mac', 0), names)
+        self.assertEqual(prune.report_pins(os.path.join(self.d, 'state', 'machines'), 'mac', 0),
+                         '{"sha": "abc"}\n' + src + '\n')
         # a stuck git on Windows: no process groups there (taskkill), never an AttributeError from os.killpg
         p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
         prune._kill_tree(p, True)
