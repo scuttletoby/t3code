@@ -23,6 +23,7 @@ jobs:
         uses: scuttletoby/t3code/fork-ci/actions/test-select@<release sha> # ci/vN
         with:
           config: .github/test-select.json # default
+          # base: <sha>   # optional, a push only: pick from this commit instead of the event's before
       - env:
           ALL: ${{ steps.select.outputs.all }}
           LIST: ${{ steps.select.outputs.list }}
@@ -228,9 +229,27 @@ Unlike docs-scope's base, `before` need not have passed: when push A went red or
 something else, B's run does not run A's tests again. Run every test on a schedule (any event other than
 `pull_request` and `push` runs every test), so such a break shows within a night.
 
+### The `base` input
+
+A caller that must not leave a red or unfinished push untested can pass `base`: a push then picks from that commit
+instead of `before`, e.g. the last commit of the branch whose tests passed. Push B after a red push A then runs the
+tests A's change reaches too, and only those, instead of every test. The caller finds that commit (its own CI
+history); the action only checks it. It must be a full commit SHA on HEAD's first-parent line, like `before`, and is
+fetched the same way when the checkout lacks it. Anything else (a branch name, all zeros, another branch's commit, a
+commit the remote lacks) runs every test, and so does a `base` equal to HEAD (no change). The step log's first line
+ends with `(changed since the base input <sha>)`. A pull request ignores `base`: it always picks from its merge base.
+
+```yaml
+- id: select
+  uses: scuttletoby/t3code/fork-ci/actions/test-select@<release sha> # ci/vN
+  with:
+    base: ${{ steps.last-green.outputs.sha }} # empty: the push's before
+```
+
 ## Every test runs when
 
-- the event is neither `pull_request` nor `push`, or a push has no range to diff (above);
+- the event is neither `pull_request` nor `push`, or a push has no range to diff, or its `base` input is not a
+  commit on HEAD's first-parent line (above);
 - the change is unknown or empty (HEAD must be GitHub's merge commit: [docs-scope's rule](../docs-scope/README.md));
 - the config, a workflow file or an `always_all` path changed;
 - a Python file among a test's inputs does not parse;

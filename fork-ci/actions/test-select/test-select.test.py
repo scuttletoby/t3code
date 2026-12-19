@@ -109,7 +109,7 @@ class Repo(CleanEnv):
         self.git('merge', '-q', '--no-ff', '-m', 'merge', 'pr')
 
     def select(self, event='pull_request', sha=None, head_sha=None, config=CONFIG_PATH, rc=0, before=None,
-               ref='refs/heads/main'):
+               ref='refs/heads/main', base=None):
         """(all, chosen, stdout). The runner's view: $GITHUB_SHA is HEAD, the event's pull_request.head.sha HEAD^2
         (and a push's `before`, when given)."""
         out, event_path = os.path.join(self.d, '.output'), os.path.join(self.d, '.event.json')
@@ -121,7 +121,8 @@ class Repo(CleanEnv):
             json.dump({'pull_request': {'head': {'sha': head_sha}}, **({} if before is None else {'before': before})}, f)
         env = {**os.environ, **ENV, 'GITHUB_OUTPUT': out, 'GITHUB_SHA': head if sha is None else sha,
                'GITHUB_EVENT_PATH': event_path, 'RUNNER_TEMP': self.d, 'GITHUB_REF': ref}
-        r = subprocess.run([sys.executable, '-I', SCRIPT, '--config', config, '--event', event], cwd=self.d,
+        r = subprocess.run([sys.executable, '-I', SCRIPT, '--config', config, '--event', event,
+                            *(() if base is None else ('--base', base))], cwd=self.d,
                            capture_output=True, env=env)
         stdout = r.stdout.decode()
         self.assertEqual(r.returncode, rc, r.stderr.decode() + stdout)
@@ -1140,6 +1141,25 @@ class Push(Repo):
         self.assertEqual((everything, chosen), (False, []), out)
         self.assertTrue(out.startswith('no tool test touched: '), out)
 
+    def test_the_base_input(self):   # a push after a red one: from the last green commit, not the event's before
+        self.base({'tests/test_tool.py': 'import sys\nsys.path.insert(0, "tools")\nimport alone\n'})
+        green = self.basesha
+        self.commit('a push whose tests went red', {'tools/alone.py': 'X = 2\n'})
+        side = self.commit('this push', {'README.md': 'y\n'})
+        before = self.git('rev-parse', 'HEAD^')
+        everything, chosen, out = self.select(event='push', before=before, base=green)
+        self.assertEqual((everything, chosen), (False, ['tests/test_tool.py']), out)
+        self.assertIn(f'(changed since the base input {green[:10]})', out.splitlines()[0])
+        self.git('checkout', '-q', '-b', 'other', green)
+        off = self.commit('another branch', {'tools/sub/x.py': ''})
+        self.git('checkout', '-q', 'main')
+        for base, why in (('main', 'is not a full commit SHA'), ('0' * 40, 'is not a full commit SHA'),
+                          (off, 'not on the first-parent line'), (side, 'the change touches no file')):
+            with self.subTest(base=base):
+                everything, chosen, out = self.select(event='push', before=before, base=base)
+                self.assertEqual((everything, chosen), (True, self.every()), out)
+                self.assertIn(why, out.splitlines()[0])
+
     def test_a_new_branch_or_no_before(self):   # before all zeros (GitHub's new-branch push), none, or no range
         self.base({})
         self.commit('push', {'tools/alone.py': 'X = 2\n'})
@@ -1375,7 +1395,8 @@ class Action(CleanEnv):
         runs = re.findall(r'^\s*run: (.*)$', self.text, re.M)
         self.assertEqual(runs, ['exec python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path . --require',   # the git-clean check of this pinned SHA
                                 '|',   # a push's before commit fetched (git through this SHA's git_retry, no file of the checkout)
-                                'python3 -I "$GITHUB_ACTION_PATH/test_select.py" --config "$CONFIG" --event "$EVENT"'])
+                                'python3 -I "$GITHUB_ACTION_PATH/test_select.py" --config "$CONFIG" --event "$EVENT" '
+                                '--base "$BASE"'])
         helper = '. "$GITHUB_ACTION_PATH/../../../.github/scripts/fork-git-retry.sh"\n'
         self.assertEqual(fetch_step().count(helper), 1)
         self.assertNotRegex(fetch_step().replace(helper, ''), r'\$GITHUB_WORKSPACE|\./|\bsource\b|(^|\s)\. ')
