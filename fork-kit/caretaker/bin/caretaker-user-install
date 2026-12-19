@@ -3,8 +3,10 @@
 
   caretaker-user-install [--config FILE]     copy, check the config, start the timer
   caretaker-user-install --uninstall         stop the timer, remove the copy (config, state and journal stay)
-  caretaker-user-install --report NAME --ssh 'SSH COMMAND' GLOB...
-                                             an agent machine: send its worktree list to the caretaker's machine
+  caretaker-user-install --report NAME --ssh 'SSH COMMAND' GLOB... [--pins GLOB]... [--pin-names GLOB]...
+                                             an agent machine: send its worktree list (and its pins: the text of
+                                             each --pins file, the path of each --pin-names match) to the
+                                             caretaker's machine
                                              every minute (`caretaker report`; Linux systemd user timer, macOS
                                              launchd, Windows scheduled task); makes ~/.ssh/caretaker-report and
                                              prints the line that pins its key to `caretaker receive NAME` there
@@ -115,8 +117,9 @@ def _xml(t):
     return t.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;')
 
 
-def report_install(name, ssh, globs):
-    """An agent machine's reporter: no caretaker config here, only report.json (ssh command + globs). Runs once
+def report_install(name, ssh, globs, pins=(), pin_names=()):
+    """An agent machine's reporter: no caretaker config here, only report.json (ssh command, globs and the pin
+    globs whose text it sends too: what `caretaker pins PINS --names PIN_NAMES` prints there). Runs once
     before it schedules anything, so a list it cannot read or send is an error now, not a silent minute job."""
     if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', name):
         sys.exit('caretaker-user-install: --report NAME: letters, digits, ".", "_" and "-" only')
@@ -126,7 +129,10 @@ def report_install(name, ssh, globs):
     with open(KEY + '.pub') as f:
         pub = ' '.join(f.read().split()[:2])
     copy_kit(lambda new: None)
-    _write(REPORT_CONFIG, json.dumps({'name': name, 'ssh': ssh, 'globs': globs}, indent=1) + '\n')
+    rc = {'name': name, 'ssh': ssh, 'globs': globs}
+    if pins or pin_names:
+        rc.update(pins=list(pins), pinNames=list(pin_names))
+    _write(REPORT_CONFIG, json.dumps(rc, indent=1) + '\n')
     py = sys.executable
     entry = os.path.join(DEST, 'bin', 'caretaker')
     print('Pin this key on the caretaker\'s machine (one line in ~/.ssh/authorized_keys there):')
@@ -193,6 +199,10 @@ def main():
     ap.add_argument('--uninstall', action='store_true')
     ap.add_argument('--report', metavar='NAME', help='install the worktree reporter of an agent machine')
     ap.add_argument('--ssh', help='--report: the ssh command to the caretaker\'s machine (one string)')
+    ap.add_argument('--pins', action='append', default=[], metavar='GLOB',
+                    help='--report: a pin file glob whose text is sent too (repeat for more)')
+    ap.add_argument('--pin-names', action='append', default=[], metavar='GLOB',
+                    help='--report: a glob whose matching paths (e.g. versions/<sha> folders) are sent as pins')
     ap.add_argument('--report-uninstall', action='store_true')
     ap.add_argument('globs', nargs='*', help='--report: checkout folder globs on this machine')
     a = ap.parse_intermixed_args()
@@ -201,9 +211,9 @@ def main():
     if a.report:
         if not a.ssh or not a.globs:
             ap.error('--report needs --ssh and one or more checkout folder globs')
-        return report_install(a.report, a.ssh, a.globs)
-    if a.globs or a.ssh:
-        ap.error('--ssh and folder globs only go with --report')
+        return report_install(a.report, a.ssh, a.globs, a.pins, a.pin_names)
+    if a.globs or a.ssh or a.pins or a.pin_names:
+        ap.error('--ssh, --pins, --pin-names and folder globs only go with --report')
     if a.uninstall:
         return uninstall()
     return install(os.path.abspath(os.path.expanduser(a.config)))
