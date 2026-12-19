@@ -676,6 +676,8 @@ SHEBANG = re.compile(r'#!\s*(?:\S*/)?(?:env\s+(?:-\S+\s+)*)?' + SHELL.pattern.rs
 # the folder the command runs in (the event's cwd, then a plain `cd DIR` in it), for a script file's relative path
 WHERE = {'cwd': None}
 SCRIPTS = []   # (real path, sha256) of each script file read for this command: an approval is for these texts too
+# for a guard that fails half-way: the script file being read (its text unknown) and the texts read so far
+READ = {'open': None, 'texts': []}
 
 
 def follow_cd(words):
@@ -712,22 +714,28 @@ def script_text(path, need_shebang):
         if not WHERE['cwd'] or not os.path.isabs(WHERE['cwd']):
             return None
         path = os.path.join(WHERE['cwd'], path)
+    READ['open'] = path
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, 'O_NONBLOCK', 0))   # a FIFO never hangs the hook
         try:
             st = os.fstat(fd)
             if not (st.st_mode & 0o170000 == 0o100000) or st.st_size > MAX_SCRIPT:
-                return None
-            data = os.read(fd, MAX_SCRIPT + 1)
+                data = None
+            else:
+                data = os.read(fd, MAX_SCRIPT + 1)
         finally:
             os.close(fd)
     except OSError:
-        return None
-    text = data.decode('utf-8', 'replace')
+        data = None
+    text = data.decode('utf-8', 'replace') if data is not None else ''
     first = text.split('\n', 1)[0]
-    if len(data) > MAX_SCRIPT or (need_shebang and (data.startswith(b'\x7fELF') or b'\0' in data[:512] or (
-            first.startswith('#!') and not SHEBANG.match(first)))):
+    if data is None or len(data) > MAX_SCRIPT or (need_shebang and (data.startswith(b'\x7fELF') or b'\0' in data[:512]
+                                                                    or (first.startswith('#!')
+                                                                        and not SHEBANG.match(first)))):
+        READ['open'] = None
         return None
+    READ['texts'].append(text)
+    READ['open'] = None
     entry = (os.path.realpath(path), hashlib.sha256(data).hexdigest())
     if entry not in SCRIPTS:
         SCRIPTS.append(entry)
@@ -838,6 +846,7 @@ def reason(what):
 def decide(cmd, cwd=None):
     """None to let the command run, else the refusal. cwd: the folder it runs in (a script file's relative path)."""
     del SCRIPTS[:]
+    READ.update(open=None, texts=[])
     if not cmd:
         return None
     WHERE['cwd'] = cwd
@@ -1202,15 +1211,17 @@ def answer():
             alarm(0)
             return passed()
         cmd = (ev.get('tool_input') or {}).get('command') or ''
+        why = decide(cmd, ev.get('cwd') if isinstance(ev.get('cwd'), str) else None)
         if env.get('ACTIONS_DISABLE_GUARD_TEST_CRASH'):
             raise RecursionError('test crash')
-        why = decide(cmd, ev.get('cwd') if isinstance(ev.get('cwd'), str) else None)
     except BaseException as e:   # noqa: BLE001 - Slow, a crash or a broken event: see TRIGGER
         alarm(0)
         if isinstance(e, (KeyboardInterrupt, SystemExit)):
             raise
         text = cmd or raw
-        if raw is not None and not could_refuse(text):   # an event never read whole is refused
+        # an event never read whole is refused, and so is a script file the guard was reading or read with such a word
+        if raw is not None and not could_refuse(text) and not READ['open'] and \
+                not any(could_refuse(t) for t in READ['texts']):
             return passed()
         raw = raw or ''
         why = SLOW if isinstance(e, Slow) else reason(

@@ -907,7 +907,8 @@ class Audit:
     def fix_brief(self, p, cur, g, iid, r):
         out = [f'# Nightly audit fix: {p["repo"]}, {g["key"]}', '',
                f'A nightly audit lens found problems in changes merged to `{cur["config"]["branch"]}`. Report: '
-               f'{r.get("url")} (issue #{g.get("issue") or cur["issue"]}, lens item `{iid}`).', '', '## Findings (as reported)', '']
+               f'{r.get("url")} (issue #{g.get("issue") or cur["issue"]}, lens item `{iid}`).', '',
+               '## Findings (as reported)', '']
         for k in ('blocker', 'major', 'minor'):
             out.append(f'- {k}: {r["raw"].get(k, "none")}')
         out += ['', '## The changes', '']
@@ -924,8 +925,8 @@ class Audit:
         if self.dry:
             return
         self.ensure_label(p, DECISION_LABEL, 'Needs a decision from the owner')
-        body = '\n'.join([token, f'The nightly audit (issue #{g.get("issue") or cur["issue"]}, {r.get("url")}) found something that '
-                                 'needs a decision:', '', *[f'- {d}' for d in r['decision']], '',
+        body = '\n'.join([token, f'The nightly audit (issue #{g.get("issue") or cur["issue"]}, {r.get("url")}) found '
+                                 'something that needs a decision:', '', *[f'- {d}' for d in r['decision']], '',
                           'Recommendation and detail: the lens report linked above.'])
         got = self.gh.api(f'repos/{p["repo"]}/issues', 'POST',
                           {'title': f'Nightly audit: {r["decision"][0][:80]}', 'body': body,
