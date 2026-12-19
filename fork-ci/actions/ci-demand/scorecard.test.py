@@ -76,7 +76,7 @@ class Scorecard(unittest.TestCase):
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = M.main(['--config', cfg, '--archive', self.archive, '--cache', self.cache, '--state', self.state,
-                           '--day', f'2026-11-{day:02d}', *more])
+                           *(('--day', f'2026-11-{day:02d}') if day else ()), *more])
         return code, out.getvalue(), err.getvalue()
 
     def card(self, day=10):
@@ -88,6 +88,7 @@ class Scorecard(unittest.TestCase):
         with open(doc['file'], 'rb') as f:
             self.assertEqual((again['result'], f.read()), ('unchanged', first))
         self.assertEqual({**again, 'result': None}, {**doc, 'result': None})
+        self.assertEqual(doc['also_made'], [], 'with --day only that day')
         self.changes = {c['change']: c for c in doc['changes']}
         return doc
 
@@ -292,6 +293,60 @@ class Scorecard(unittest.TestCase):
             listed(None)
             self.assertNotIn('runs_not_listed', self.kinds(self.card()))
 
+    def run_page(self, rid, sha, start, minutes, conclusion='success'):
+        """A run saved by `ci_demand.py --run` (a workflow_run event): its own page and its jobs, no list page."""
+        with mock.patch.object(ci_demand, 'now', lambda: NOW):
+            api, base = ci_demand.Api(self.cache, 1, 1), f'repos/acme/widgets/actions/runs/{rid}'
+            api.save(f'{base}#attempt=1', {'id': rid, 'head_sha': sha, 'path': '.github/workflows/ci.yml',
+                                           'status': 'completed', 'conclusion': conclusion, 'created_at': start,
+                                           'run_attempt': 1})
+            done = (dt.datetime.fromisoformat(start[:-1]) + dt.timedelta(minutes=minutes)).isoformat() + 'Z'
+            api.save(f'{base}/jobs?filter=all&per_page=100&page=1#attempt=1', {'total_count': 1, 'jobs': [
+                {'id': rid * 10, 'run_attempt': 1, 'head_sha': sha, 'status': 'completed', 'labels': [],
+                 'conclusion': conclusion, 'runner_name': 'r', 'created_at': start, 'started_at': start,
+                 'completed_at': done}]})
+
+    def event_run(self, clock):
+        """A run for an event (no --day) at `clock`: {day: (result, final)} of what it made."""
+        with mock.patch.object(M, 'now', lambda: clock):
+            code, out, _ = self.run_main(None, '--json')
+        doc = json.loads(out)
+        return code, doc, {o['day']: (o['result'], o['final']) for o in [*doc['also_made'], doc]}
+
+    def test_an_event_makes_today_so_far_with_the_runs_saved_one_by_one(self):
+        self.rows('events', [ev('pushed', t(10, 1), 1, revision='a1')])
+        self.ci((11, 'a1', t(9, 1), [(1, 4)], 'success'), day=9)   # yesterday is listed
+        self.run_page(12, 'a1', t(10, 2), 6)   # today: only its workflow_run event saved it
+        code, doc, made = self.event_run(NOW - 20 * 86400 - 12 * 3600)   # 2026-11-10T12:00Z, nothing saved yet
+        self.assertEqual(made, {'2026-11-10': ('written', False)}, 'empty state: today only')
+        self.assertEqual((doc['ci']['runs'], doc['ci']['runner_minutes']), (2, 10))
+        self.assertEqual(self.changes_of(doc)['1']['milestones']['green'], t(10, 2, 6))
+        self.assertNotIn('runs_not_listed', self.kinds(doc), 'today has no list yet: not a gap')
+
+    def changes_of(self, doc):
+        return {c['change']: c for c in doc['changes']}
+
+    def test_an_event_finishes_each_open_day_and_a_final_day_is_left_alone(self):
+        self.rows('events', [ev('pushed', t(10, 1), 1, revision='a1')])
+        self.run_page(12, 'a1', t(10, 2), 6)
+        day10, day11, day13 = (NOW - (31 - d) * 86400 + 12 * 3600 for d in (10, 11, 13))   # noon UTC
+        self.event_run(day10)
+        _, doc, made = self.event_run(day11)   # day 10 is over but its list is not saved: still open
+        self.assertEqual(made, {'2026-11-10': ('written', False), '2026-11-11': ('written', False)})   # now a gap
+        self.rows('events', [ev('pushed', t(10, 1), 1, revision='a1'), ev('merged', t(10, 23), 1)])   # a late row
+        self.ci((12, 'a1', t(10, 2), [(1, 6)], 'success'), day=10)
+        _, doc, made = self.event_run(day13)   # no event on day 12: made too
+        self.assertEqual(made, {'2026-11-10': ('written', True), '2026-11-11': ('written', False),
+                                '2026-11-12': ('written', False), '2026-11-13': ('written', False)})
+        with open(doc['also_made'][0]['file']) as f:
+            self.assertEqual(self.changes_of(json.load(f))['1']['state'], 'merged_not_released', 'the late row')
+        _, _, made = self.event_run(day13)
+        self.assertEqual(made, {d: ('unchanged', False) for d in ('2026-11-11', '2026-11-12', '2026-11-13')},
+                         'days 11 and 12 have no list: open until it is saved; day 10 is final')
+        with open(doc['also_made'][0]['file'], 'w') as f:
+            f.write('{"v": 1')   # damaged: made again
+        self.assertEqual(self.event_run(day13)[2]['2026-11-10'], ('written', True))
+
     def test_lost_rows_never_replace_a_fuller_snapshot(self):
         self.rows('events', [ev('accepted', t(10), 1), ev('accepted', t(10), 2)])
         path = self.card()['file']
@@ -392,8 +447,8 @@ class Scorecard(unittest.TestCase):
             self.card_config.update(bad)
             self.assertEqual(self.run_main(10)[0], 2, bad)
             self.card_config = good
-        with mock.patch.object(M, 'now', lambda: NOW - 86400):
-            self.assertEqual(self.run_main(30)[0], 2, 'today is not over')
+        with mock.patch.object(M, 'now', lambda: NOW - 2 * 86400):
+            self.assertEqual(self.run_main(30)[0], 2, 'a day that has not begun')
         self.card_config['rollouts'] = [{'revision': 'w', 'at': t(5)}]
         os.makedirs(os.path.join(self.state, 'widgets'), exist_ok=True)
         with open(os.path.join(self.state, 'widgets', 'baseline.json'), 'w') as f:

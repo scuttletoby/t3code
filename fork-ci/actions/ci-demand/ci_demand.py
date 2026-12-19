@@ -5,13 +5,16 @@ For every UTC day of a date range (a run belongs to the day it was created): CI 
 started -> completed time, all attempts), runs per workflow file, queue wait (job created -> started; p50, p90, max)
 per runner label set, and the share of completed runs that ended cancelled or failed.
 
-  python3 -I ci_demand.py (--repo OWNER/REPO | --config FILE) (--days N | --since DAY --until DAY)
+  python3 -I ci_demand.py (--repo OWNER/REPO | --config FILE) (--days N | --since DAY --until DAY | --run ID...)
                           --cache DIR [--max-requests N] [--reserve N] [--json]
 
 A re-run's attempts count on the day the run was created (a re-run of a run created before the range is not
 counted), and queue wait includes time a job waits for an environment approval, not only for a runner.
 
---days N is the N full UTC days before today. --config reads `ciDemand.repo` from a JSON file of the project.
+--days N is the N full UTC days before today. --run ID (repeatable) reads only those runs, for a workflow_run event:
+each run's own page (saved once the run is completed, keyed by its attempt, so scorecard.py counts it on the day
+it was created before that day's list can be saved) and its jobs. --config reads `ciDemand.repo` from a JSON file
+of the project.
 It only ever sends GET requests (`gh api -X GET`): it never writes to GitHub. Rate limit: it stops before
 X-RateLimit-Remaining falls below --reserve (default 20% of X-RateLimit-Limit, so a workflow token's 1000
 an hour works too) and after --max-requests requests; on 403/429 it waits Retry-After or
@@ -258,8 +261,10 @@ def job_ok(j):
 
 
 def page_ok(body, kind):
-    """A runs-list (`kind` 'workflow_runs') or jobs ('jobs') page that has the fields the counting uses, of their
-    types (a saved file can hold anything; a missing field would count as no runs or no jobs)."""
+    """A runs-list (`kind` 'workflow_runs'), one run ('run') or jobs ('jobs') page that has the fields the counting
+    uses, of their types (a saved file can hold anything; a missing field would count as no runs or no jobs)."""
+    if kind == 'run':
+        return run_ok(body)
     if not (isinstance(body, dict) and is_count(body.get('total_count')) and isinstance(body.get(kind), list)):
         return False
     return all(map(run_ok if kind == 'workflow_runs' else job_ok, body[kind]))
@@ -276,6 +281,8 @@ def saved_ok(body, kind):
     start and end (else it would count as 0 seconds); and a list that is empty only when `total_count` is 0 (the
     paging never asks for a page past the end, so an emptied list would count as no runs or no jobs; should GitHub's
     count ever run ahead of its list, that empty last page is fetched again each run: a request more, numbers right)."""
+    if kind == 'run':
+        return body.get('status') == 'completed' and all(k in body for k in SAVED_FIELDS['workflow_runs'])
     if not body[kind] and body['total_count'] > 0:
         return False
     for x in body[kind]:
@@ -316,6 +323,18 @@ def list_runs(api, repo, start, end, out):
         if not runs or seen >= total:
             return
         page += 1
+
+
+def one_run(api, repo, rid, out):
+    """The run `rid` into `out`, asked for every time (a re-run changes it); saved once it is completed."""
+    ep = f'repos/{repo}/actions/runs/{rid}'
+    body = api.get(ep, 'run')
+    if body['id'] != int(rid):
+        raise ApiError(f'{ep}: the answer is run {body["id"]}')
+    if saved_ok(body, 'run'):
+        api.save(f'{ep}#attempt={body.get("run_attempt") or 1}', body)
+    out[body['id']] = body
+    api.check()
 
 
 def run_jobs(api, repo, run):
@@ -446,6 +465,13 @@ def text(out):
 
 
 def day_range(args, today):
+    if args.run:
+        if args.days is not None or args.since or args.until:
+            raise ValueError('--run or a day range, not both')
+        bad = [x for x in args.run if not re.fullmatch(r'[0-9]+', x)]
+        if bad:
+            raise ValueError(f'--run takes a run id: {shown(bad[0])}')
+        return None, None
     if args.days is not None:
         if args.since or args.until:
             raise ValueError('--days or --since/--until, not both')
@@ -486,6 +512,7 @@ def main(argv=None):
     ap.add_argument('--days', type=int)
     ap.add_argument('--since')
     ap.add_argument('--until')
+    ap.add_argument('--run', action='append', default=[], help='only this run (repeatable), for a workflow_run event')
     ap.add_argument('--cache', required=True)
     ap.add_argument('--max-requests', type=int, default=2000)
     ap.add_argument('--reserve', type=int, help=f'leave this much of the rate limit to others '
@@ -506,8 +533,10 @@ def main(argv=None):
     runs, jobs, stopped, listed = {}, {}, None, False
     job_errors, consecutive_errors = [], 0
     try:
-        day = since
-        while day <= until:   # one query per day keeps each window small (the 1000-run cap) and its pages cacheable
+        for rid in dict.fromkeys(args.run):
+            one_run(api, repo, rid, runs)
+        day = since   # None with --run
+        while day is not None and day <= until:   # one query per day: small windows (the 1000-run cap), cacheable pages
             start = dt.datetime.combine(day, dt.time(), dt.timezone.utc)
             list_runs(api, repo, start, start + dt.timedelta(seconds=86399), runs)
             day += dt.timedelta(days=1)
@@ -543,7 +572,8 @@ def main(argv=None):
     incomplete = '; '.join(reasons) or None
     out = report(summarize(runs, jobs))
     missing = sum(r['runs_without_jobs'] for k, r in out.items() if k != 'total')
-    head = f'{repo} {since}..{until} (UTC days, by run creation): {api.requests} requests, {api.hits} cached pages'
+    what = f'runs {", ".join(dict.fromkeys(args.run))}' if args.run else f'{since}..{until}'
+    head = f'{repo} {what} (UTC days, by run creation): {api.requests} requests, {api.hits} cached pages'
     if incomplete:
         head += (f'; INCOMPLETE: {incomplete}, ' + ('' if listed else 'run list not finished, ') + f'{missing} runs without jobs'
                  + ('' if api.save_failed else '; run again with the same --cache'))
@@ -551,7 +581,8 @@ def main(argv=None):
         head += f'; cache not written ({shown(api.save_failed)})' + (
             ', so a run again asks for the same pages: fix --cache first' if incomplete else '')
     if args.json:
-        print(json.dumps({'repo': repo, 'since': str(since), 'until': str(until), 'requests': api.requests,
+        print(json.dumps({'repo': repo, 'since': since and str(since), 'until': until and str(until),
+                          'runs': sorted(map(int, set(args.run))), 'requests': api.requests,
                           'cached': api.hits, 'incomplete': incomplete, 'run_list_complete': listed,
                           'cache_write_failed': api.save_failed, 'cache_cleanup_failed': api.cleanup_failed,
                           'days': out}, indent=1))
