@@ -793,6 +793,34 @@ class Precheck(Base):
         self.assertEqual([w[0] for w in self.words('vp')], ['fmt', 'lint'])
         self.assertTrue(all(c[1] == self.repo for c in self.calls('vp')))
 
+    def test_fmt_and_lint_run_with_the_vp_of_the_check_script_ci_runs(self):
+        """#2175: CI runs package.json's `check` script (`effect-tsgo vp check` in the fork: only that Oxlint knows the
+        lint config's plugin). fmt and lint run with the words before its `vp check`, the first one from the
+        checkout's node_modules/.bin; tests keep vp. Not installed, or a launcher it cannot run: fails, never plain vp."""
+        self.capacity()
+        pkg = os.path.join(self.repo, 'package.json')
+        write(pkg, json.dumps({'devDependencies': {'vite-plus': '1'},
+                               'scripts': {'check': 'vp run typecheck && effect-tsgo vp check'}}))
+        r = self.precheck('--no-fork-checks')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("effect-tsgo (package.json's check script runs `effect-tsgo vp check`) is not installed", r.stderr)
+        self.assertIn('FAILED: fmt and lint (no vp)', r.stdout)
+        write(os.path.join(self.repo, 'node_modules', '.bin', 'effect-tsgo'), f'#!{sys.executable}\n{LOGGER}'
+              'sys.exit(1 if sys.argv[2] == "lint" and os.environ.get("FAKE_LINT_FAIL") else 0)', 0o755)
+        r = self.precheck('--no-fork-checks')
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([w[:2] for w in self.words('effect-tsgo')], [['vp', 'fmt'], ['vp', 'lint']])
+        self.assertTrue(all(c[1] == self.repo for c in self.calls('effect-tsgo')), 'run from the checkout\'s top')
+        self.assertEqual({tuple(w[:2]) for w in self.words('vp')}, {('test', 'run')},
+                         'tests keep vp; fmt and lint never plain vp')
+        r = self.precheck('--push', '--no-fork-checks', env={'FAKE_LINT_FAIL': '1'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('FAILED: lint (exit 1)', r.stdout)
+        write(pkg, json.dumps({'devDependencies': {'vite-plus': '1'}, 'scripts': {'check': 'X=1 vp check'}}))
+        r = self.precheck('--no-tests', '--no-fork-checks')
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('runs only plain words before `vp check`', r.stderr)
+
     def test_a_project_that_is_not_a_vp_project_runs_its_own_commands_else_notes_there_are_none(self):
         """An npm project (no vite-plus, no vp anywhere): no index, an old index without precheck, or an empty list
         runs no vp and fails nothing; its precheck commands run from the top, once, and their failure fails. Run
