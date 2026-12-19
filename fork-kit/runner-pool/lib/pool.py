@@ -12,7 +12,7 @@ its processes; a member of the job's group, so dockerd can read the job folder).
   /var/lib/runner-pool/quarantine/<slot>  a quarantined slot's evidence (survives a reboot)
 
 Marks in /run are gone after a boot: every slot is then dirty and is wiped before its next lease."""
-import ctypes, ipaddress, json, os, pwd, grp, re, select, shutil, signal, stat, subprocess, sys, time
+import ctypes, fcntl, ipaddress, json, os, pwd, grp, re, select, shutil, signal, stat, subprocess, sys, time
 
 RUN = '/run/runner-pool'
 LIB = '/var/lib/runner-pool'
@@ -41,8 +41,15 @@ DAEMON_JSON = {
 # (systemd's PrivateTmp folders on the host outlive the ExecStopPost that wipes, and the scan would race their removal).
 PRIVATE_TMP = '/tmp:size=1G,mode=1777 /var/tmp:size=1G,mode=1777 /dev/shm:size=1G,mode=1777'
 SYSCALLS = {'x86_64': {'keyctl': 250}, 'aarch64': {'keyctl': 219}}
-KEYCTL_CLEAR, KEYCTL_INVALIDATE, KEYCTL_GET_PERSISTENT = 7, 21, 22
-SCAN_PLACES = ('/tmp', '/var/tmp', '/dev/shm', '/dev/mqueue')
+KEYCTL_JOIN_SESSION_KEYRING, KEYCTL_CLEAR, KEYCTL_INVALIDATE, KEYCTL_GET_PERSISTENT = 1, 7, 21, 22
+# The crash folders too: apport writes a crash (and its core) owned by the crashing uid, which the next job of the
+# slot's would read. The helper and the gate run with LimitCORE=0; a crash file of the slot's ids found here is
+# evidence.
+SCAN_PLACES = ('/tmp', '/var/tmp', '/dev/shm', '/dev/mqueue', '/var/crash', '/var/lib/apport/coredump',
+               '/var/lib/systemd/coredump')
+# The slot's two /run folders are tmpfs mounts of their own, so a job cannot fill the host's /run (their pages count
+# against the slice's memory as well).
+RUN_TMPFS_MB = 256
 
 
 class PoolError(Exception):
@@ -54,18 +61,48 @@ def say(msg):
 
 
 def enter_host_mounts():
-    """ExecStopPost=+ runs with full privileges, yet (systemd 255) still in the job unit's mount namespace: its own
-    empty /run, /tmp and /var/tmp, its file view. Every verb works on the host's, so it joins PID 1's first."""
-    if os.readlink('/proc/self/ns/mnt') == os.readlink('/proc/1/ns/mnt'):
-        return
-    fd = os.open('/proc/1/ns/mnt', os.O_RDONLY | os.O_CLOEXEC)
-    try:
-        os.setns(fd, os.CLONE_NEWNS)   # also sets this process's root and working folder to that namespace's /
-    except OSError as e:
-        raise PoolError(f"cannot join the host's mount namespace: {e}") from None
-    finally:
-        os.close(fd)
+    """ExecStopPost=+ runs with full privileges, yet (systemd 255) still in the job unit's mount and IPC namespaces:
+    its own empty /run, /tmp and /var/tmp, its file view, its own System V objects. Every verb works on the host's,
+    so it joins PID 1's first."""
+    for kind, flag in (('ipc', os.CLONE_NEWIPC), ('mnt', os.CLONE_NEWNS)):
+        if os.readlink(f'/proc/self/ns/{kind}') == os.readlink(f'/proc/1/ns/{kind}'):
+            continue
+        fd = os.open(f'/proc/1/ns/{kind}', os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            os.setns(fd, flag)   # mnt: also sets this process's root and working folder to that namespace's /
+        except OSError as e:
+            raise PoolError(f"cannot join the host's {kind} namespace: {e}") from None
+        finally:
+            os.close(fd)
     os.chdir('/')
+
+
+def slot_lock(name):
+    """One root verb per slot at a time (lease, wipe, slot-add, slot-remove, unquarantine). Never waits: a wipe that
+    waited for a lease's wipe would deadlock it (that wipe waits for the slice, this one included, to empty), and
+    the holder does the work anyway. The lock goes with this process."""
+    slot = Slot(name)
+    root_dir(RUN, 0o711)
+    root_dir(RUN + '/.locks', 0o700)
+    fd = os.open(f'{RUN}/.locks/{slot.name}', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(fd)
+        raise PoolError(f'slot {name} is busy: another runner-pool verb runs on it (changed nothing)') from None
+    return fd
+
+
+def join_own_session_keyring():
+    """As the job unit's ExecStopPost the wipe holds that unit's session keyring, owned by the job uid: the kernel
+    would never collect it while the wipe waits for exactly that. A new anonymous session keyring of root's drops
+    the reference."""
+    nr = SYSCALLS.get(os.uname().machine, {}).get('keyctl')
+    if nr is None:
+        raise PoolError(f'no keyctl number known for {os.uname().machine}')
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.syscall(nr, ctypes.c_long(KEYCTL_JOIN_SESSION_KEYRING), ctypes.c_long(0)) < 0:
+        raise PoolError(f'cannot join a session keyring of its own: {os.strerror(ctypes.get_errno())}')
 
 
 # ---- names ---------------------------------------------------------------------------------------------------------
@@ -435,6 +472,7 @@ LOCALHOST = '127.0.0.0/8 ::1/128'
 # gives (public servers). Only the helper unit allows it; slirp4netns's own sockets to real addresses stay under the
 # slice's deny, and its host gateway (10.0.2.2) is off (--disable-host-loopback, dockerd-rootless.sh's default).
 SLIRP_DNS = '10.0.2.3/32'
+HELPER_ALLOW = f'{SLIRP_DNS} {DOCKER_POOL}'
 
 
 def slice_props(memory_mb, cpu_percent, tasks, deny=()):
@@ -503,10 +541,17 @@ def lease(name, job_unit, netns, cls, memory_mb, cpu_percent, tasks, job_paths, 
         new_dir(slot.run, 0o700, juid, jgid)
         new_dir(slot.gate_dir, 0o750, 0, jgid)
         new_dir(slot.drun, 0o700, duid, dgid)
+        for d, uid, gid in ((slot.run, juid, jgid), (slot.drun, duid, dgid)):
+            run('mount', '-t', 'tmpfs', '-o', f'size={RUN_TMPFS_MB}m,mode=0700,uid={uid},gid={gid},nosuid,nodev',
+                'runner-pool', d)
         new_dir(slot.job, 0o710, juid, jgid)
         new_dir(slot.data, 0o700, duid, dgid)
         binds, resolv, _ = build_views(slot, job_paths, resolv, code_dir)
         set_slice(slice_name, memory_mb, cpu_percent, tasks, deny)
+        # The helper's IP allow (Docker's pool, slirp's DNS) also covers slirp4netns's real sockets in the job's
+        # netns: there those ranges lead nowhere, so the allow reaches only what is inside rootlesskit's own netns.
+        for net in HELPER_ALLOW.split():
+            run('ip', '-n', netns, 'route', 'replace', 'blackhole', net)
         replace_file(slot.lease, json.dumps({'slot': name, 'job_unit': job_unit, 'netns': netns, 'class': cls,
                                              'slice': slice_name, 'code_dir': code_dir, 'binds': binds,
                                              'resolv': resolv}) + '\n')
@@ -547,9 +592,10 @@ def helper_props(slot, lease_, juid, jgid, duid, dgid):
         '-E', 'DOCKERD_ROOTLESS_ROOTLESSKIT_FLAGS=--pidns --cgroupns --evacuate-cgroup2=dockerd',
         '-E', 'DOCKERD_ROOTLESS_ROOTLESSKIT_DETACH_NETNS=false',
         # A unit's IP lists join its slice's, and an allow wins: this one covers dockerd and the containers (child
-        # cgroups of this unit: Docker's own networks, the slirp DNS forwarder) and nothing of the job's.
-        '-p', f'IPAddressAllow={SLIRP_DNS} {DOCKER_POOL}',
-        '-p', 'ProtectProc=invisible',
+        # cgroups of this unit: Docker's own networks, the slirp DNS forwarder) and nothing of the job's. It covers
+        # slirp4netns too: lease makes those ranges blackholes in the job's netns.
+        '-p', f'IPAddressAllow={HELPER_ALLOW}',
+        '-p', 'ProtectProc=invisible', '-p', 'LimitCORE=0',
     ]
 
 
@@ -571,7 +617,7 @@ def gate_props(slot, lease_, juid, jgid, duid, dgid):
         '-p', 'RestrictNamespaces=yes', '-p', 'RestrictRealtime=yes', '-p', 'RestrictSUIDSGID=yes',
         '-p', 'LockPersonality=yes', '-p', 'MemoryDenyWriteExecute=yes', '-p', 'CapabilityBoundingSet=',
         '-p', 'SystemCallFilter=@system-service', '-p', 'SystemCallFilter=~@privileged @resources',
-        '-p', 'SystemCallArchitectures=native', '-p', 'UMask=0077',
+        '-p', 'SystemCallArchitectures=native', '-p', 'UMask=0077', '-p', 'LimitCORE=0',
     ]
 
 
@@ -592,6 +638,11 @@ def docker_up(name):
         *helper_props(slot, lease_, juid, jgid, duid, dgid), '--', rootless,
         '--data-root', slot.data, '--config-file', '/etc/docker/daemon.json',
         '--exec-opt', 'native.cgroupdriver=cgroupfs', '--host', f'unix://{slot.drun}/docker.sock')
+    try:
+        check_nosymfollow(slot)
+    except PoolError:
+        run('systemctl', 'stop', slot.helper, check=False)
+        raise
     job = lease_['job_unit']
     run('systemd-run', '--quiet', '--collect', f'--unit={slot.gate}', f'--slice={sl}',
         f'--socket-property=ListenStream={slot.gate_sock}', f'--socket-property=SocketUser={slot.duser}',
@@ -601,6 +652,22 @@ def docker_up(name):
         *gate_props(slot, lease_, juid, jgid, duid, dgid), '--', '/usr/bin/python3', '-I', '-B',
         '/runner-pool/dockergate.py', '--upstream', f'{slot.drun}/docker.sock', '--job-dir', slot.job)
     print(slot.gate_sock)
+
+
+def check_nosymfollow(slot):
+    """The gate allows a bind by its path inside the job folder; only nosymfollow on dockerd's view of that folder
+    keeps a link there from leading to dockerd's own socket or data. Fails closed unless the running helper has it."""
+    pid = run('systemctl', 'show', '--property=MainPID', '--value', slot.helper).stdout.strip()
+    if not pid.isdigit() or pid == '0':
+        raise PoolError(f'{slot.helper} has no main process')
+    opts = None
+    for line in read_text(f'/proc/{pid}/mountinfo').split('\n'):
+        f = line.split(' ')
+        if len(f) > 5 and f[4].replace('\\040', ' ') in (slot.job, slot.view + slot.job):
+            opts = f[5].split(',')   # the last one listed is the one on top
+    if opts is None or 'nosymfollow' not in opts:
+        raise PoolError(f'dockerd\'s view of {slot.job} is not nosymfollow ({",".join(opts or ["not mounted"])}): '
+                        'refused')
 
 
 # ---- wipe (W2) -----------------------------------------------------------------------------------------------------
@@ -842,13 +909,19 @@ def wipe(name, ignore_marker=False):
             return fn(*args, **kw)
         except Exception as e:
             evidence.append(f'{what}: {type(e).__name__}: {e}'[:500])
+    step('own session keyring', join_own_session_keyring)
+    before = len(evidence)
     inside = (step('cgroup.kill', kill_slice, slice_name) or False) if slice_name else False
+    killed = len(evidence) == before
     # Inside the job unit's ExecStopPost a blocking stop would wait for the stop that runs it.
     step('stop the units', run, 'systemctl', 'stop', *(('--no-block',) if inside else ()), slot.gate_socket,
          slot.gate, slot.helper, check=False)
     places = [slot.view, slot.gate_view, slot.job, slot.run, slot.gate_dir, slot.drun, slot.data]
     step('unmount', unmount, places, evidence)
-    step('delete', delete, places, evidence)
+    if killed:
+        step('delete', delete, places, evidence)
+    else:   # a process that may still live could write on while it deletes: left for the person who looks
+        evidence.append('not deleted: the slice was not killed')
     uids = ((juid, jgid), (duid, dgid))
     step('clear keys', clear_keys, uids, evidence)
     step('wait for keys', wait_keys_collected, slot, uids, evidence)

@@ -21,11 +21,12 @@ launcher that runs the job unit itself (the runner, its file view and network) b
   only when every part of it is known and allowed. Anything else gets a 403 that names why
   (`runner-pool dockergate: refused: ...`). An upgrade request (attach, exec start, BuildKit session) becomes a raw
   stream only after dockerd has switched (101, or 200 with a raw-stream type); any other answer is relayed and the
-  connection is closed, so no unchecked request can follow it.
+  connection is closed, so no unchecked request can follow it. A network's endpoint settings may not name a network
+  or address of their own (dockerd would take a `NetworkID` there over the network's name, and so reach `host`).
 - `proof/runner-pool-proof.py`: the live proof (needs root). Two throwaway slots show every wall holds on this host.
   It prints `ok`/`FAIL` per wall and removes all it made.
 - `tests/`: the gate's refusals and what the docker CLI, buildx and Compose send; subuid parsing and overlaps; slot
-  names; the job paths list; the proof's job walls kept in step with the launcher's `sandbox()`.
+  names; the per-slot lock; the job paths list; the proof's job walls kept in step with the launcher's `sandbox()`.
 
 ## A slot
 
@@ -44,9 +45,9 @@ It is added only when no line of anyone else overlaps it, and its lines are writ
 | Folder                               | Owner         | What it is                                                                                              |
 | ------------------------------------ | ------------- | ------------------------------------------------------------------------------------------------------- |
 | `/var/lib/runner-pool/job/<slot>`    | the job       | The job's folder (0710). Containers bind from here only.                                                |
-| `/run/runner-pool/<slot>`            | the job       | Its run folder.                                                                                         |
+| `/run/runner-pool/<slot>`            | the job       | Its run folder (its own tmpfs of 256 MB, so a job cannot fill `/run`).                                  |
 | `/run/runner-pool/<slot>.gate`       | root          | The gate's socket folder (0750, the job's group), so the job cannot swap the socket.                    |
-| `/run/runner-pool/<slot>-d`          | the `-d` user | Its run folder, holding dockerd's own socket.                                                           |
+| `/run/runner-pool/<slot>-d`          | the `-d` user | Its run folder, holding dockerd's own socket (its own tmpfs of 256 MB too).                             |
 | `/var/lib/runner-pool/docker/<slot>` | the `-d` user | dockerd's data-root (0700).                                                                             |
 | `/run/runner-pool/.state/<slot>`     | root          | lease.json, the slice name, the `clean` and `wiping` marks, and the helper's and the gate's file views. |
 
@@ -60,8 +61,13 @@ It is added only when no line of anyone else overlaps it, and its lines are writ
   a child of it, so the cgroupfs driver gives each container its own cgroup beside them (inside the slice);
 - allows, on top of the slice's, 10.0.2.3 (slirp4netns's DNS forwarder inside the rootless network, for dockerd's
   and the containers' name lookups; slirp4netns asks the lease's public servers; its gateway to loopback, 10.0.2.2,
-  is off) and Docker's own pool 172.31.0.0/16, which the job itself cannot reach;
-- has ProtectProc=invisible, and binds the job's folder nosymfollow, nosuid and nodev;
+  is off) and Docker's own pool 172.31.0.0/16, which the job itself cannot reach. slirp4netns's real sockets in the
+  job's network namespace are in this unit too, so the lease makes both ranges blackhole routes there: those
+  addresses never leave the namespace, whatever is on the LAN;
+- has ProtectProc=invisible, and binds the job's folder nosymfollow, nosuid and nodev. Nothing else keeps a job's
+  symlink from taking a bind to dockerd's own files, so `docker-up` reads the helper's mount table and stops it when
+  nosymfollow is missing;
+- has LimitCORE=0 (as has the gate), so a crash leaves no core file of the slot's;
 - uses the containerd image store and daemon.json builder entitlements off;
 - has the systemd walls rootless Docker can live with (no syscall filter, namespace or address-family limits).
 
@@ -92,14 +98,19 @@ runner-pool docker-up web-1          # prints the job's DOCKER_HOST socket
 ```
 
 **The wipe**, in order (as the job unit's `ExecStopPost=+`, which systemd still runs in the job's mount namespace:
-every verb first joins the host's, and the kit must be installed where the job's view shows it, under `/usr`):
+every verb first joins the host's IPC and mount namespaces, and the kit must be installed where the job's view shows
+it, under `/usr`):
 
-1. Kill the slice.
-2. Stop the gate and the helper.
-3. Unmount and delete the slot's folders and dockerd's data.
-4. Clear the users' keyrings and wait for the kernel to collect them.
-5. Scan for anything of the slot's uids, gids or subuid range: processes, files in the slot's folders and in `/tmp`,
-   `/var/tmp`, `/dev/shm` and `/dev/mqueue`, SysV IPC, and keys.
+1. Join a session keyring of its own. As the job unit's `ExecStopPost`, the wipe holds that unit's session keyring,
+   which the job uid owns, and the kernel would never collect it while the wipe waits.
+2. Kill the slice.
+3. Stop the gate and the helper.
+4. Unmount and delete the slot's folders and dockerd's data. When the kill failed, nothing is deleted (a live
+   process could still write there): the slot is quarantined.
+5. Clear the users' keyrings and wait for the kernel to collect them.
+6. Scan for anything of the slot's uids, gids or subuid range: processes, files in the slot's folders and in `/tmp`,
+   `/var/tmp`, `/dev/shm`, `/dev/mqueue` and the crash folders (`/var/crash`, apport's and systemd's coredumps), SysV
+   IPC, and keys.
 
 When the scan finds nothing, the slot is `clean`. When it finds something, the slot is quarantined:
 
@@ -109,6 +120,8 @@ When the scan finds nothing, the slot is `clean`. When it finds something, the s
 
 **The state question.** What happens when a part runs again, stops half-way, or meets old or empty state:
 
+- One verb per slot at a time (`slot-add`, `slot-remove`, `lease`, `wipe`, `unquarantine`): a second one is refused at
+  once and changes nothing. It never waits: a wipe waiting for a lease's wipe would deadlock it.
 - Each step either finishes or leaves a mark. A wipe writes `wiping` first. A wipe that finds that mark left by an
   earlier wipe treats it as evidence and quarantines.
 - A lease refuses a slot that is quarantined, leased or not clean (it wipes first when the slot is not clean). It
