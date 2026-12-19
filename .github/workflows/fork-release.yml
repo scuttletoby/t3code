@@ -209,8 +209,8 @@ jobs:
       # Test, Test Web and Test Server run several shards each, cut by measured seconds (fork-tests.yml's `shards`
       # step, .github/fork-test-timings.md). To roll back: drop this line.
       split_tests: true
-      # The app ships here, not the host tools: their tests (fork-tests.yml's tooling job) gate Fork CI release
-      # through Fork tests daily instead. Every app job still runs. To roll back: drop this line.
+      # The app ships here, not the host tools: their tests (fork-tests.yml's tooling job) run on their pull requests
+      # and at night in Fork tests daily. Every app job still runs. To roll back: drop this line.
       app_only: true
 
   # Where the macOS build and its signature check run (.github/fork-fleet.md, "The release pool"): the

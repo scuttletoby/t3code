@@ -1,8 +1,9 @@
 {
-  "_comment": "The fork-ci release (.github/scripts/fork-ci-release.py, fork-ci/README.md). paths: the only files a release commit holds (fork-kit: host kits, installed from a release commit; the desk and heavy kits also read the fleet scripts and the capacity rule files listed here), at the same paths as on sourceBranch; fork-ci-release.test.py fails when a kit installer reads a file outside them. legacyTags: tags made before release commits existed (they name a sourceBranch commit, not a release commit, and stay where they are). requiredCheck: the check a release needs green on its source, from a run of requiredWorkflow on sourceBranch (fork-ci-release.test.py derives the name from that workflow).",
+  "_comment": "The fork-ci release (.github/scripts/fork-ci-release.py, fork-ci/README.md). paths: the only files a release commit holds (fork-kit: host kits, installed from a release commit; the desk and heavy kits also read the fleet scripts and the capacity rule files listed here), at the same paths as on sourceBranch; fork-ci-release.test.py fails when a kit installer reads a file outside them. legacyTags: tags made before release commits existed (they name a sourceBranch commit, not a release commit, and stay where they are). requiredCheck: the check a release needs green on its source, from a run of requiredWorkflow on sourceBranch that one of requiredEvents started (fork-ci-release.test.py derives the name from that workflow). Owner 12-19: releases follow main on its light check (the secret scan of the push), not on the night's full suite; fork-ci-release.yml starts on that check's run (workflow_run).",
   "sourceBranch": "main",
-  "requiredCheck": "Tests / fork-ci-result",
-  "requiredWorkflow": ".github/workflows/fork-tests-daily.yml",
+  "requiredCheck": "Secret scan",
+  "requiredWorkflow": ".github/workflows/fork-secret-scan.yml",
+  "requiredEvents": ["push"],
   "branch": "ci-release",
   "tagPrefix": "ci/v",
   "legacyTags": ["ci/v1"],

@@ -488,8 +488,8 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
 def app_only(root):
     """(outputs, reason) of an app-only release run (APP_ONLY=true; fork-release.yml): the tooling tests of the short
     jobs (workflows, lint) and none of the tooling job's (the kit, action, fleet walls and root tests and the secret
-    scan's: they test host tools, which ship in Fork CI release, gated by Fork tests daily's full suite). The tier
-    stays full: every app job runs. Fail closed: anything it cannot read runs every test."""
+    scan's: they test host tools, which ship in Fork CI release; their pull requests ran them, the night runs them
+    all). The tier stays full: every app job runs. Fail closed: anything it cannot read runs every test."""
     try:
         runs = run_by(root)
         chosen = [t for t in tooling_tests(root) if not in_tooling_job(t, runs)]
