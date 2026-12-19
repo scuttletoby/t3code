@@ -1511,6 +1511,20 @@ def _blind(cfg, adapter, server):
     return handoff.handover_blind(cfg.home, [server['version'], handoff.ANY_BUILD], server['version'], adapter.service)
 
 
+def _live_target_problem(cfg, adapter, run):
+    """A copy of a home whose live T3 already runs the target restarts it and journals it as verified, as it does
+    any live build: e.g. to put the service's main process on a build an in-app update moved T3 to (switch._adopt
+    names this way). When no golive run verified that target yet, it must first pass the switch's adopt checks
+    (switch.adopt_problems; the main process is what the restart puts right), else the copy refuses."""
+    from golive import switch  # it uses this module
+    runs = [r for r in journal.read(cfg.state_dir)[0] if r['id'] != run.id]
+    if switch._newest_verified(runs) != cfg.target_version:
+        wrong = switch.adopt_problems(cfg, adapter, runs, main_process=False)[0]
+        if wrong:
+            raise journal.Refused(f't3 {cfg.target_version} runs but no golive run verified it, and the switch\'s '
+                                  f'checks do not hold: {"; ".join(wrong[:8])}; nothing was changed')
+
+
 def run_copy(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False):
     """The practice stop, in this process. Returns the result dict; raises journal.Refused (nothing changed or
     all undone), journal.Busy / Unfinished, or the error that ended a run (it then needs settling). When more
@@ -1525,8 +1539,10 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
         drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
         code, result = check_mod.run_check(cfg, adapter, own_run=run, ssh_clients_ok=ssh_clients_ok)
         failed = [f'{c["name"]}: {c["detail"]}' for c in result['checks'] if not c['ok']]
-        if code != 0 or result.get('nothing'):
+        if code != 0:
             raise journal.Refused('; '.join(failed + result['info']) or 'check refused')
+        if result.get('nothing') == 'already-on-target':  # "nothing to do" is the switch's answer, not a copy's
+            _live_target_problem(cfg, adapter, run)
         server = result['live']
         # and whether the kit can tell the new launcher after the stop: before the wait, the guard and the pre hooks,
         # so a refusal touches nothing and waits for nothing (#580)

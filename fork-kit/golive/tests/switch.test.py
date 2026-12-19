@@ -813,6 +813,25 @@ class AlreadyLive(SwitchBase):
         self.assertEqual(live.service_build(self.m.home, launcher.pid), fx.LIVE)
         self.assertIsNone(live.service_build(self.m.home, os.getpid()))
 
+    def test_an_old_main_process_is_put_right_by_the_copy_the_refusal_names(self):
+        self.moved_outside()
+        copy = lambda: coldcopy.run_copy(config.load(), self.adapter, True, say=self.said.append)  # noqa: E731
+        with open(self.m.path(f'home/runtime/versions/{fx.TARGET}/lib/runtime.txt'), 'a') as f:
+            f.write('changed')
+        with self.assertRaises(journal.Refused) as cm:  # the copy records what it restarts: adopt's checks first
+            copy()
+        self.assertIn('not the rehearsed build', str(cm.exception))
+        shutil.rmtree(self.m.path(f'home/runtime/versions/{fx.TARGET}'))
+        self.moved_outside()
+        with mock.patch.object(live, 'service_build', return_value=fx.LIVE):
+            self.refused('main process', '`t3-golive copy`')
+        copy()  # a live target is no refusal for a copy
+        self.assertEqual(self.last_run()['end']['result'], 'ok')
+        self.assertEqual(self.calls()[-3:], ['stop', 'start', 'post'])
+        code, lines = back.status(config.load(), self.adapter)
+        self.assertEqual([line for line in lines if line.startswith('FAIL')], [])
+        self.assertEqual(self.switch(), {'nothing': 'already-on-target'})
+
 
 class UpdateRequest(SwitchBase):
     """#1656: T3 hands an in-app update to updateCommand (bin/t3-golive-update): it starts the switch or says why."""
