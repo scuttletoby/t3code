@@ -1330,8 +1330,11 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 
 Each run reads every online machine's memory once, when an item could start there or the idle alarm asks: this
 machine's from `/proc/meminfo` (`MemAvailable`, `SwapFree`) in-process and its pressure level from the host kit's
-`heavy facts` (the capacity rule's level, the one t3-capacity gives: ok, elevated or severe; no answer is unknown), the linked
-ones in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A start there fits when
+`heavy facts` (the capacity rule's level, the one t3-capacity gives: ok, elevated or severe). Where the kit gives no
+level (missing, slower than 5 s, a broken answer: slow is likeliest under memory pressure) the filler reads
+`/proc/pressure/memory` itself, once, by the rule's PSI limits (avg10: full >= 10 % severe, some >= 10 % or full >= 2 %
+elevated, no hold-down); no file or an odd one is unknown. The linked ones are read
+in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A start there fits when
 
 `available - pending - cost - floor >= 0`
 
