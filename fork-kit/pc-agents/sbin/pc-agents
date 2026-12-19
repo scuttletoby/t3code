@@ -481,7 +481,14 @@ def report_ready(c):
         return why
     os.makedirs(k.ROOT + k.REPORT_DIR, mode=0o755, exist_ok=True)
     key, new = k.ROOT + k.REPORT_KEY, k.ROOT + k.REPORT_KEY + '.new'
-    if not os.path.exists(key):
+    st = k.lstat(k.REPORT_KEY)
+    # an older kit's key (0640 for REPORT_GROUP): its ssh ran as the agent's uid, whose core dump held the key, so the
+    # key may be out: a new one replaces it (a stop before its rename leaves the old one, replaced next run)
+    exposed = bool(st and (stat.S_IMODE(st.st_mode) & 0o077 or not k.ROOT and st.st_gid != 0))
+    if exposed:
+        say(f'caretaker reporter: {k.REPORT_KEY} was readable by group {k.REPORT_GROUP} (an older kit): replaced; '
+            'replace its pin on the caretaker\'s machine with the line below')
+    if exposed or not os.path.exists(key):
         for p in (new, new + '.pub'):
             if os.path.lexists(p):
                 os.unlink(p)
@@ -501,9 +508,10 @@ def report_ready(c):
             pub = ' '.join(f.read().split()[:2])
     except FileNotFoundError:
         pub = '(missing: ssh-keygen -y -f ' + k.REPORT_KEY + ')'
+    src = f',from="{",".join(r["from"])}"' if r['from'] else ''
     say(f'caretaker reporter {r["name"]}: pin its key on the caretaker\'s machine, one line in '
         f'~{r["user"]}/.ssh/authorized_keys there: command="<caretaker bin> receive {r["name"]} --config <its '
-        f'config>",restrict {pub} caretaker-report:{r["name"]}')
+        f'config>",restrict{src} {pub} caretaker-report:{r["name"]}')
     return None
 
 

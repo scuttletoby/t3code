@@ -204,6 +204,9 @@ REPORT_SPEC = {
                 lambda v: None if re.fullmatch(r'(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/]{40,800}={0,2}',
                                                v) else 'the caretaker\'s ssh host key: TYPE BASE64, as its known_hosts '
                 'line has it after the host'),
+    # where the caretaker sees this machine's reports come from: the pin line's from="..." (a copied key is no use
+    # from anywhere else); [] : no from= (say so in the pin by hand)
+    'from': (list, [], lambda v: is_ip_list(v, True) if v else None),
     'gid': (int, 1199, lambda v: None if 1000 <= v < 60000 else '1000 to 59999'),
     'globs': (list, machine_file.REQUIRED, lambda v: globs_problem(v, True)),
     'pins': (list, [], lambda v: globs_problem(v, False)),
