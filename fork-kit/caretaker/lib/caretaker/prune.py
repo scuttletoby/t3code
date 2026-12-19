@@ -1213,7 +1213,8 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         tags_ready = [c for c in ready if c[0] == 'tags']
         if tags_ready:      # ... and the pins (a deploy or a rollback may have put an old build live meanwhile)
             try:
-                again, _n, unread2 = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd)
+                again, _n, unread2 = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd, machines,
+                                               since, now)    # pushed pins too (none: report sources unread)
                 why2 = unread2.get('*') or unread2.get(repo.lower())
             except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
                 again, why2 = None, f'pinned files: {e}'
