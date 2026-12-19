@@ -6,8 +6,11 @@
 import type { ThreadStructureVisibleTurnItem } from "@t3tools/client-runtime/state/shell";
 import type { EnvironmentId, MirrorEntry, ScopedThreadRef } from "@t3tools/contracts";
 
-/** A card the owner answers here; a question is answered by opening its thread. */
-export type AnswerKind = "secret" | "pairing" | "approval" | "question";
+/**
+ * A card the owner answers here; a question is answered by opening its thread, a step (one only a
+ * person at that machine can take) is marked done.
+ */
+export type AnswerKind = "secret" | "pairing" | "approval" | "question" | "step";
 
 export interface AnswerHere {
   /** The task's thread, on the machine that asked. */
