@@ -741,7 +741,8 @@ class Precheck(Base):
     def test_the_lists_are_the_ones_ci_applies_to_this_branch_s_pull_request(self):
         """#2203: the owner's pull request (or an owner's App bot's) skips fork-checks.yml, and Fork tests daily judges
         it once merged by its tip's lists, so a new seam entry with its line passes; anyone else's, or a pull request
-        whose author cannot be told, is judged by the base's lists. The rule is the workflow's if:, as REF has it."""
+        whose author cannot be told, or one in another repository (no daily run there either), is judged by the base's
+        lists. The rule is the workflow's if:, as REF has it."""
         up = os.path.join(self.tmp, 'up.git')
         git('init', '-q', '--bare', '-b', 'main', up, cwd=self.tmp)
         git('push', '-q', up, 'main', cwd=self.repo)
@@ -760,12 +761,14 @@ class Precheck(Base):
                         'if os.environ.get("FAKE_GH_FAIL"): sys.exit(1)\n'
                         'print(os.environ.get("FAKE_PULLS", "[]") if p.startswith("repos/o/r/pulls?") else json.dumps('
                         '{"login": os.environ["FAKE_LOGIN"]} if p == "user" else '
-                        '{"id": 1455037189, "full_name": "o/r", "owner": {"login": "o"}}))')
+                        '{"id": int(os.environ.get("FAKE_ID", 1455037189)), "full_name": "o/r", '
+                        '"owner": {"login": "o"}}))')
         repo = {'id': 1455037189, 'full_name': 'o/r', 'owner': {'login': 'o'}}
         bot_pr = json.dumps([{'number': 7, 'user': {'login': 'o-fix-agents[bot]'}, 'author_association': 'NONE',
                               'base': {'repo': repo}, 'head': {'repo': {'full_name': 'o/r'}}}])
         for env, skips in (({'FAKE_LOGIN': 'o'}, True), ({'FAKE_PULLS': bot_pr}, True),
-                           ({'FAKE_LOGIN': 'someone'}, False), ({'FAKE_GH_FAIL': '1'}, False)):
+                           ({'FAKE_LOGIN': 'someone'}, False), ({'FAKE_GH_FAIL': '1'}, False),
+                           ({'FAKE_LOGIN': 'o', 'FAKE_ID': '1'}, False)):   # another repository: no daily run
             with self.subTest(**env):
                 r = self.precheck('--push', env=env)
                 self.assertEqual(r.returncode, 0 if skips else 1, r.stdout + r.stderr)

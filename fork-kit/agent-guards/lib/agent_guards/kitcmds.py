@@ -4,6 +4,7 @@ fork-precheck (format, lint and test what a change touches), fork-quickfix (form
 push them). Python 3 standard library only; each command's
 `main(argv)` returns its exit code. Tests: fork-kit/agent-guards/tests/kitcmds.test.py."""
 import fcntl, filecmp, hashlib, importlib.util, json, os, re, shlex, shutil, subprocess, sys, tempfile, time
+import urllib.parse
 
 from agent_guards import facts
 
@@ -695,7 +696,8 @@ def pull_request_event(top, base):
         raise ValueError(f'{base} is not a GitHub remote\'s branch')
     repo = f'{m[1]}/{m[2]}'
     code, branch, _ = _run([GIT, '-C', top, 'symbolic-ref', '--short', 'HEAD'], timeout=10)
-    pulls = _gh_json(f'repos/{repo}/pulls?state=open&head={m[1]}:{branch.strip()}') if code == 0 else []
+    head = urllib.parse.quote(f'{m[1]}:{branch.strip()}', safe=':')
+    pulls = _gh_json(f'repos/{repo}/pulls?state=open&head={head}') if code == 0 else []
     if len(pulls) > 1:
         raise ValueError(f'{len(pulls)} open pull requests from {branch.strip()}')
     if pulls:
@@ -737,13 +739,17 @@ def config_ref(prog, top, base, default, head, tmp):
         spec = importlib.util.spec_from_file_location('fork_workflow_expr', path)
         mod = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(mod)
+        cond = conds.pop()
         ctx, who = pull_request_event(top, base)
-        runs = mod.gh_eval(conds.pop(), ctx)
-    except (ValueError, KeyError, TypeError, OSError, SyntaxError) as e:
+        runs = mod.gh_eval(cond, ctx)
+        # Fork tests daily calls the workflow from a schedule: no pull request (another repository's id skips both)
+        daily = mod.gh_eval(cond, {'github': {**ctx['github'], 'event_name': 'schedule', 'event': {}}})
+    except Exception as e:     # REF's code and gh's answers: anything unknown keeps REF's lists
         _say(prog, f'note: cannot tell the rule CI applies to this branch\'s pull request ({e}): the lists at {base}')
         return default
-    if runs:
-        _say(prog, f'the pull request ({who}) is checked by fork-checks.yml: the lists at {base}')
+    if runs or not daily:
+        _say(prog, f'the pull request ({who}) is checked by fork-checks.yml: the lists at {base}' if runs else
+             f'note: fork-checks.yml runs neither on the pull request ({who}) nor daily here: the lists at {base}')
         return default
     _say(prog, f'the pull request ({who}) skips fork-checks.yml; Fork tests daily judges it once merged: '
                'the lists at HEAD')
