@@ -532,9 +532,11 @@ class Tick(Temp):
                            {'repo': R2, 'workflow': 'b.yml', 'cron': '*/10 * * * *', 'ref': 'main'}])
         reset = int((NOW + datetime.timedelta(minutes=20)).timestamp())
         self.api.fail['list'] = github.ApiError('HTTP 403 rate limit', rate_limited=True, reset=reset)
-        self.assertEqual(self.tick(cfg, self.api), 1)
+        self.assertEqual(self.tick(cfg, self.api), 0)                  # a pause, not a failure of the unit
         self.assertEqual(len(self.api.calls), 1)                       # the second entry was not called
-        self.assertEqual(self.status()['entries'][f'{R2} b.yml']['result'], 'paused')
+        self.assertEqual([e['result'] for e in self.status()['entries'].values()], ['paused', 'paused'])
+        self.assertTrue(self.status()['ok'])
+        self.assertNotIn('failures', self.state()['entries'].get(f'{R1} a.yml', {}))     # no backoff of its own
         del self.api.fail['list']
         self.tick(cfg, self.api, now=NOW + datetime.timedelta(minutes=19))
         self.assertEqual(len(self.api.calls), 1)
@@ -715,7 +717,7 @@ class Faults(Temp):
                 shutil.rmtree(self.state_dir, True)
                 self.api.calls.clear()
                 self.api.fail['list'] = github.ApiError('HTTP 403 rate limit', rate_limited=True, reset=reset)
-                self.assertEqual(self.tick(self.two, self.api), 1)
+                self.assertEqual(self.tick(self.two, self.api), 0)
                 self.assertEqual(self.state()['pauseUntil'], '2026-11-21T13:00:30Z')
                 self.assertEqual(len(self.api.calls), 1)
 
@@ -754,7 +756,7 @@ class Faults(Temp):
 
     def test_a_secondary_limit_pauses_for_its_retry_after(self):
         self.api.fail['dispatch'] = github.ApiError('HTTP 403 secondary', rate_limited=True, retry_after=1200)
-        self.assertEqual(self.tick(self.two, self.api), 1)
+        self.assertEqual(self.tick(self.two, self.api), 0)
         self.assertEqual(self.state()['pauseUntil'], '2026-11-21T13:05:30Z')
         self.assertEqual(self.status()['entries'][f'{R2} b.yml']['result'], 'paused')
 
@@ -1258,8 +1260,8 @@ MUTATIONS = {
     'few calls left: until the reset': ('kick', "            pause(state, now, max(resets) if resets else None)",
                                         '            pause(state, now)',
                                         'Faults.test_few_calls_left_pauses_until_githubs_reset'),
-    'secondary limit: retry-after': ('kick', '            pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after',
-                                     '            pause(state, now, None if e.retry_after',
+    'secondary limit: retry-after': ('kick', 'pause(state, now, now + datetime.timedelta(seconds=e.retry_after) if e.retry_after',
+                                     'pause(state, now, None if e.retry_after',
                                      'Faults.test_a_secondary_limit_pauses_for_its_retry_after'),
     'wait after an error': ('kick', '    if wait is not None:', '    if False:',
                             'Tick.test_an_error_waits_and_doubles_never_a_tight_loop'),

@@ -416,13 +416,18 @@ class Heads(unittest.TestCase):
         self.assertEqual(self.tick(NOW)[0], 1)
 
     def test_a_rate_limit_pauses_the_tick(self):
+        # a refusal is a pause, not an error: exit 0, `paused`, no wait of the entry's own; after the reset it calls
         self.api.fail['graphql'] = github.ApiError('rate limited', rate_limited=True, retry_after=600)
-        self.tick(NOW)
+        self.assertEqual(self.tick(NOW)[0], 0)
+        self.assertEqual(self.status()['result'], 'paused')
+        self.assertNotIn('retryAfter', self.state()['heads'].get(f'heads {REPO} {WF}', {}))
         del self.api.fail['graphql']
         self.api.answer = answer()
         code, out = self.tick(NOW + datetime.timedelta(minutes=5))
         self.assertEqual(self.status()['result'], 'paused')
         self.assertEqual(len([c for c in self.api.calls if c[0] == 'graphql']), 1)
+        self.assertEqual(self.tick(NOW + datetime.timedelta(minutes=11))[0], 0)
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'graphql']), 2)
 
     def test_a_low_graphql_budget_pauses(self):
         self.api.answer = answer(remaining=50)

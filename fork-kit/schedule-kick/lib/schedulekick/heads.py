@@ -31,8 +31,10 @@ sent again (alerted once); its next push brings the new file. Any other 422 is a
 alone waits (5 minutes, then 10) and is refused after HEAD_TRIES, while the heads after it go on in the same pass.
 Any other error is about the whole entry (a 422 for a workflow that is switched off at that moment, #517, a 5xx, no
 network, the login): the entry waits (5 minutes, doubling, at most an hour; the count is kept across passes whose
-GraphQL read works, and ends only with a pass that has no such error) and tries again; a rate limit pauses the tick
-(kick.py), and a REST budget under kick.py's minimum stops the dispatches of the pass. Every attempt counts toward
+GraphQL read works, and ends only with a pass that has no such error) and tries again. GitHub's rate-limit refusal is
+no error of the entry: it pauses the tick (kick.py) and the entry reports `paused` (no wait of its own; a head whose
+dispatch was refused keeps its mark as it was, so it is sent after the reset); a REST budget under kick.py's minimum
+stops the dispatches of the pass. Every attempt counts toward
 maxPerPass. Marks of a head missing from one snapshot (moved while GitHub answered, off the first page) are kept
 for MARK_DAYS, so it is not sent again when it comes back.
 
@@ -234,11 +236,18 @@ def run_count(entry, api, now, counts):
 def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, save=lambda: None,
               limited=lambda e: None, alert=lambda text: True, budget_low=lambda: False, counts=None):
     """(result, message) for one heads entry; state['heads'][key] updated in place. save() writes the state (called
-    before each dispatch, so a head is recorded as sent before it is sent); limited(e) on a rate limit (kick.py
-    pauses the tick); alert(text) for a head that is lost or refused (once each), true when the message went out;
-    budget_low() true stops the dispatches of this pass (the REST budget; kick.py then pauses); `counts` is the tick's
-    own dict of run counts, shared by the entries of one repository (run_count)."""
+    before each dispatch, so a head is recorded as sent before it is sent); limited(e) on a rate-limit refusal (kick.py
+    pauses the tick and returns the pause's end; the entry reports `paused`, not an error); alert(text) for a head
+    that is lost or refused (once each), true when the message went out; budget_low() true stops the dispatches of
+    this pass (the REST budget; kick.py then pauses); `counts` is the tick's own dict of run counts, shared by the
+    entries of one repository (run_count)."""
     b = _bucket(state, entry.key)
+    refusals = []               # the rate-limit refusals of this pass: a pause, not an error
+
+    def refused(e, what):
+        until = limited(e)
+        refusals.append(f'GitHub API budget used up{f": paused until {iso(until)}" if until else ""} ({what}: {e})')
+
     wait = waiting_until(b.get('retryAfter'), now)
     if wait is not None:
         if blocked(b) is not None:
@@ -248,16 +257,18 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
         # the quiet check goes on while the entry waits: the heads first seen without a run, as last read
         notes = []
         quiet_alert = _quiet(entry, api, b, now, parse_time, [t for t in map(parse_time, b['seen'].values()) if t],
-                             save, limited, alert, notes)
-        return ('error', f'{quiet_alert}; {message}') if quiet_alert else ('waiting', '; '.join([message] + notes))
+                             save, lambda e: refused(e, 'the quiet check'), alert, notes)
+        return ('error', f'{quiet_alert}; {message}') if quiet_alert else \
+            ('waiting', '; '.join([message] + refusals + notes))
     owner, name = entry.repo.split('/')
     try:
         data = api.graphql(entry.repo, QUERY, {'owner': owner, 'name': name})
         heads, notes = snapshot(data, entry.repo, entry.workflow)
     except ApiError as e:
-        fail(state, entry.key, now, str(e), backoff, most)
         if e.rate_limited:
-            limited(e)
+            refused(e, 'the pull request read')
+            return 'paused', refusals[0]
+        fail(state, entry.key, now, str(e), backoff, most)
         return 'error', str(e)
     limit = data.get('rateLimit') if isinstance(data, dict) else None
     if isinstance(limit, dict) and type(limit.get('remaining')) is int:
@@ -318,11 +329,12 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
                 runs = run_count(entry, api, now, {} if counts is None else counts)
                 found = tuple(runs)
             except ApiError as e:
-                entry_error = True
+                entry_error = True          # the wait of earlier errors is kept, as after any failed call
+                if e.rate_limited:
+                    refused(e, 'run count')
+                    break
                 fail(state, entry.key, now, str(e), backoff, most)
                 errors.append(f'run count: {e}')
-                if e.rate_limited:
-                    limited(e)
                 break
         if runs[0] >= entry.runs_per_10 or runs[1] >= entry.runs_per_hour:
             if tried or now - since < entry.max_hold:
@@ -363,6 +375,9 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
             else:
                 del b['sent'][h.sha]
             entry_error = True
+            if e.rate_limited:
+                refused(e, f'{h.what} {h.sha[:12]}')
+                break
             if actions_blocked(e):
                 hit = True
                 # a steady, cheap recheck, not the doubling wait: the block adds nothing to `failures`, so the first
@@ -377,8 +392,6 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
                 break
             fail(state, entry.key, now, str(e), backoff, most)
             errors.append(f'{h.what} {h.sha[:12]}: {e}')
-            if e.rate_limited:
-                limited(e)
             break
         answered = True
         sent.append(f'{h.what} {h.sha[:12]} ({h.branch})')
@@ -389,8 +402,8 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
         b.pop('blocked', None)
         notes.append(f'GitHub no longer blocks Actions on {entry.repo} (since {was["since"]})' if answered
                      else f'no head waits for a run: the block noted since {was["since"]} is let go')
-    quiet_alert = _quiet(entry, api, b, now, parse_time, waits, save, limited, alert, notes) \
-        if blocked(b) is None else None
+    quiet_alert = _quiet(entry, api, b, now, parse_time, waits, save, lambda e: refused(e, 'the quiet check'), alert,
+                         notes) if blocked(b) is None else None
     if not entry_error:
         # a pass with no error about the whole entry ends its wait; one with an error kept counting (fail)
         for k in ('failures', 'retryAfter', 'error'):
@@ -414,8 +427,9 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
                      f'{LOST_MINUTES} minutes (not sent again): ' + ', '.join(lost))
     if quiet_alert:
         parts.append(quiet_alert)
-    parts += errors + notes
-    result = 'error' if errors or lost or quiet_alert else ('dispatched' if sent else 'ran')
+    parts += errors + refusals + notes
+    result = 'error' if errors or lost or quiet_alert else \
+        'paused' if refusals else 'dispatched' if sent else 'ran'
     return result, '; '.join(parts)
 
 
@@ -449,9 +463,10 @@ def _quiet(entry, api, b, now, parse_time, waits, save, limited, alert, notes):
     try:
         last = api.latest_run(entry.repo)
     except ApiError as e:
-        notes.append(f'cannot read the newest run of {entry.repo} (the quiet check): {e}')
         if e.rate_limited:
             limited(e)
+        else:
+            notes.append(f'cannot read the newest run of {entry.repo} (the quiet check): {e}')
         return None
     at = parse_time(last) if last is not None else None
     if at is not None and now - at < entry.quiet:
