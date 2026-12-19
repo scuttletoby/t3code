@@ -172,7 +172,8 @@ How a delete happens:
    name is safe) and no Actions run on it that is not completed.
 6. Every step goes to `<stateDir>/prune.jsonl` (`deleting`, then `deleted` or `failed`, with sha, reason and
    archive ref). What was deleted and what GitHub refused is saved in `<stateDir>/prune-held.json` before each
-   DELETE, so a pass that stops half-way still knows it.
+   DELETE, so a pass that stops half-way still knows it: a ref the next pass still finds at that commit was never
+   deleted and is tried again; one it finds gone and later back at that commit is kept.
 
 Restore: `gh api repos/OWNER/REPO/git/refs -f ref=refs/heads/BRANCH -f sha=SHA` (or `refs/tags/TAG`, with the tag
 object's sha for an annotated tag); the sha is in `prune.jsonl` and the commit is in the archive (`git -C <archive> push https://github.com/OWNER/REPO.git
