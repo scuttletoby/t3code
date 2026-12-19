@@ -79,6 +79,11 @@ on:
     types: [opened, synchronize, reopened, labeled]
   workflow_call:
     inputs:
+      split_tests:
+        description: Split release run (fork-release.yml) - Test, Test Web and Test Server run several shards each
+        required: false
+        type: boolean
+        default: false
       ref:
         description: Commit to test
         required: true
@@ -218,6 +223,11 @@ jobs:
       # app job), here only. fork-ci-rerun.py reads no note from a job whose end step took this long
       # (.github/fork-ci-rerun.json probe_limit_seconds is the same number: fork-ci-pressure.test.py).
       probe_seconds: "40"
+      # Each test job's shards (the `shards` step): a split release run runs several, every other run one.
+      # .github/fork-fleet.json's shards match the one (the fleet takes no release job).
+      shards: ${{ steps.shards.outputs.shards || '{"test":[1],"test_web":[1],"test_server":[1]}' }}
+      # 'true' when the `timings` step uploaded the tables a split run's shards cut by.
+      timings: ${{ steps.timings.outputs.artifact-id && 'true' || 'false' }}
     steps:
       - name: Checkout
         if: inputs.ref == ''
@@ -339,6 +349,9 @@ jobs:
         with:
           ref: ${{ inputs.head && github.sha || inputs.ref }}
           sparse-checkout: |
+            /.github/fork-server-test-seconds.json
+            /.github/fork-test-seconds.json
+            /.github/fork-web-test-seconds.json
             /package.json
             /.github/scripts/fork-git-retry.sh
             /.github/fork-ci-tests.txt
@@ -392,6 +405,46 @@ jobs:
           echo "Testing $sha (from \`$REF\`) in every job."
           echo "Release run: every job tests \`$sha\` (from \`$REF\`)." >> "$GITHUB_STEP_SUMMARY"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      # A split release run (fork-release.yml passes split_tests, owner 12-18): Test, Test Web and Test Server run
+      # several shards each, cut by measured seconds, so the release waits for the longest shard, not for the whole
+      # suite on one runner. Every other run keeps one shard each. Why these counts: .github/fork-test-timings.md.
+      - name: Split release shards
+        id: shards
+        if: inputs.ref != '' && inputs.split_tests == true
+        run: echo 'shards={"test":[1,2],"test_web":[1,2],"test_server":[1,2,3,4,5,6]}' >> "$GITHUB_OUTPUT"
+
+      # The timing tables the shards cut by: the newest a split release run measured (its Timings job saves them),
+      # else, table by table, the commit's own. One artifact, so every shard of this run reads the same tables.
+      - name: Restore the measured test times
+        if: steps.shards.outputs.shards
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: fork-test-timings
+          key: fork-test-timings-v1-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fork-test-timings-v1-
+
+      - name: Pick the test times
+        if: steps.shards.outputs.shards
+        run: |
+          mkdir -p fork-test-timings
+          for table in fork-server-test-seconds.json fork-test-seconds.json fork-web-test-seconds.json; do
+            if node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' "fork-test-timings/$table" 2> /dev/null; then
+              echo "$table: measured by an earlier split release run"
+            else
+              cp ".github/$table" "fork-test-timings/$table"
+              echo "$table: the commit's own"
+            fi
+          done
+
+      - name: Upload the test times
+        id: timings
+        if: steps.shards.outputs.shards
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: fork-test-timings
+          path: fork-test-timings/
+          if-no-files-found: error
 
       # Release runs test the whole commit. upstream's release.yml has no macOS lint.
       # A head run also runs the macOS lint, as a pull request run may.
@@ -1376,9 +1429,9 @@ jobs:
       fail-fast: false
       matrix:
         # One shard since the fork CI cleanup (owner 12-12: compute over wall time): each shard paid
-        # its own setup (dependencies, Electron, apt) for about five minutes of tests.
-        # .github/fork-fleet.json's test shards must match.
-        shard: [1]
+        # its own setup (dependencies, Electron, apt) for about five minutes of tests. A split release run: two
+        # (the `changes` job's shards). .github/fork-fleet.json's test shards match the one.
+        shard: ${{ fromJSON(needs.changes.outputs.shards).test }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1399,6 +1452,14 @@ jobs:
       - name: Note memory pressure at the start
         timeout-minutes: 1
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
+
+      # A split release run: the timing tables the `changes` job picked replace the commit's own (every shard the same).
+      - name: Use the measured test times
+        if: needs.changes.outputs.timings == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-test-timings
+          path: .github
 
       # A shard with nothing to run says so in the summary and stops here.
       - name: Pick this shard's packages
@@ -1619,8 +1680,9 @@ jobs:
       fail-fast: false
       matrix:
         # One shard since the fork CI cleanup (owner 12-12: compute over wall time; about 13 minutes
-        # for the full suite). .github/fork-fleet.json's test_web shards must match.
-        shard: [1]
+        # for the full suite). A split release run: two (the `changes` job's shards). .github/fork-fleet.json's
+        # test_web shards match the one.
+        shard: ${{ fromJSON(needs.changes.outputs.shards).test_web }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1641,6 +1703,14 @@ jobs:
       - name: Note memory pressure at the start
         timeout-minutes: 1
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
+
+      # A split release run: the timing tables the `changes` job picked replace the commit's own (every shard the same).
+      - name: Use the measured test times
+        if: needs.changes.outputs.timings == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-test-timings
+          path: .github
 
       - name: Setup Vite+
         uses: ./.github/actions/fork-setup-ci-deps
@@ -1714,7 +1784,16 @@ jobs:
           script=$(jq -r .scripts.test package.json)
           no_tests=""
           if [[ -n "$CHANGED" && "$script" != *--passWithNoTests* ]]; then no_tests=--passWithNoTests; fi
-          eval "$script --shard=$SHARD $CHANGED $no_tests"
+          if [[ "$SHARD" == 1/1 ]]; then
+            eval "$script --shard=$SHARD $CHANGED $no_tests"
+          else
+            # Several shards: this shard's files cut by measured seconds (fork-web-shards.cjs), not vitest's
+            # --shard, which cuts by count: the browser files take about seven times the unit files' time.
+            list=$(node ../../.github/scripts/fork-web-shards.cjs --shard "$SHARD")
+            mapfile -t files <<< "$list"
+            echo "Test Web $SHARD: ${#files[@]} files"
+            eval "$script $CHANGED $no_tests" '"${files[@]}"'
+          fi
 
       # A push to main, Fork tests daily and a pull request (its own) save, as the test job's step says.
       - name: Save Vitest module cache
@@ -1753,8 +1832,10 @@ jobs:
         # Fork: 6, not upstream's 8. Balanced by measured seconds (the Test step) each runs ~240 s of tests,
         # under the Test jobs, and two fewer runners pay the ~70 s setup (fork issue 1090).
         # One shard since the fork CI cleanup (owner 12-12): the six each paid setup for about a minute of
-        # tests; test:cached skips files whose inputs a cached run already passed.
-        shard: [1]
+        # tests; test:cached skips files whose inputs a cached run already passed. A split release run: six again
+        # (the `changes` job's shards), as a release with no cache hits ran about 25-33 minutes on one.
+        # .github/fork-fleet.json's test_server shards match the one.
+        shard: ${{ fromJSON(needs.changes.outputs.shards).test_server }}
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
@@ -1774,6 +1855,14 @@ jobs:
       - name: Note memory pressure at the start
         timeout-minutes: 1
         run: 'timeout -k 5 "${{ needs.changes.outputs.probe_seconds }}" python3 -I .github/scripts/fork-ci-pressure.py start || echo "::warning::fork-ci-pressure: start stopped (exit $?), no numbers; the job goes on"'
+
+      # A split release run: the timing tables the `changes` job picked replace the commit's own (every shard the same).
+      - name: Use the measured test times
+        if: needs.changes.outputs.timings == 'true'
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-test-timings
+          path: .github
 
       - name: Setup Vite+
         uses: ./.github/actions/fork-setup-ci-deps
@@ -1982,6 +2071,94 @@ jobs:
       - name: Lint mobile native sources
         run: vp run lint:mobile
 
+  # A split release run only: refreshes the timing tables from this run's Test, Test Web and Test Server logs and saves
+  # them for the next split run (.github/fork-test-timings.md), so the cut follows the tests without a hand refresh.
+  # Only when every shard passed (a failed shard's times are not the whole picture). It fails loudly (the quiet law of
+  # fork-contracts.test.py) and fork_ci_result needs it; "Re-run failed jobs" re-runs only it. Not a split run: skipped
+  # (the `timings` gate is false). Test: fork-test-timings.test.cjs.
+  timings:
+    name: Test timings
+    needs: [changes, test, test_web, test_server]
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!cancelled() && needs.changes.outputs.timings == 'true' && needs.test.result == 'success' && needs.test_web.result == 'success' && needs.test_server.result == 'success') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    # actions: read for this run's job list and logs.
+    permissions:
+      actions: read
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          ref: ${{ needs.changes.outputs.sha }}
+          # The whole tree, as the shards have it: Test's --refresh lists the workspace's packages and test files.
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      # The tables this run's shards cut by, over the commit's own: the base the new times merge into.
+      - name: Use the measured test times
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fork-test-timings
+          path: .github
+
+      # This attempt's shard jobs (each job's latest attempt, so a re-run of one shard counts its new log).
+      - name: Save this run's test logs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN: ${{ github.run_id }}
+          LOGS: ${{ runner.temp }}/test-logs
+        run: |
+          mkdir -p "$LOGS/server" "$LOGS/web" "$LOGS/test"
+          gh api --paginate "repos/$REPO/actions/runs/$RUN/jobs?filter=latest&per_page=100" \
+            -q '.jobs[] | select(.conclusion == "success") | "\(.id) \(.name)"' > "$LOGS/jobs.txt"
+          while read -r id name; do
+            if [[ "$name" =~ (^|/ )"Test Server "[0-9]+$ ]]; then kind="server"
+            elif [[ "$name" =~ (^|/ )"Test Web "[0-9]+$ ]]; then kind="web"
+            elif [[ "$name" =~ (^|/ )"Test "[0-9]+$ ]]; then kind="test"
+            else continue
+            fi
+            # A blip gets two more tries; a log that still will not come fails the job (re-run it alone).
+            for try in 1 2 3; do
+              gh api --allow-escape-sequences "repos/$REPO/actions/jobs/$id/logs" > "$LOGS/$kind/$RUN-$id.log" && break
+              [[ $try == 3 ]] && exit 1
+              sleep 10
+            done
+            echo "$kind: $name"
+          done < "$LOGS/jobs.txt"
+
+      # Each table: this run's times (the table's own --refresh) merged into the one the shards used. A table whose
+      # refresh finds no times (every file a cache hit) stays as it was.
+      - name: Refresh the tables
+        env:
+          LOGS: ${{ runner.temp }}/test-logs
+          FRESH: ${{ runner.temp }}/fresh-timings
+        run: |
+          mkdir -p "$FRESH" fork-test-timings
+          refresh() { # <table> <kind> <refresh command...>: the merged table into fork-test-timings/
+            local table=$1 kind=$2
+            shift 2
+            if "$@" --logs "$LOGS/$kind" --out "$FRESH/$table"; then
+              node .github/scripts/fork-test-timings.cjs ".github/$table" "$FRESH/$table" "fork-test-timings/$table" ${UNDER:+--under "$UNDER"}
+            else
+              echo "::warning::$table: no times from this run's logs; kept as it was"
+              cp ".github/$table" "fork-test-timings/$table"
+            fi
+          }
+          UNDER=apps/server refresh fork-server-test-seconds.json server node .github/scripts/fork-server-shards.cjs --refresh
+          UNDER='' refresh fork-test-seconds.json test node .github/scripts/fork-test-seconds.cjs
+          UNDER=apps/web refresh fork-web-test-seconds.json web node .github/scripts/fork-web-shards.cjs --refresh
+
+      - name: Save the tables for the next split run
+        if: runner.environment == 'github-hosted'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: fork-test-timings
+          key: fork-test-timings-v1-${{ github.run_id }}-${{ github.run_attempt }}
+
   # What this run tested, part by part (#1858, fork-ci check-record; the parts and what each reads:
   # .github/fork-check-record.json), and what a check record would have let it skip. In shadow mode: no job reads the
   # plan, so nothing skips on it yet.
@@ -2179,7 +2356,7 @@ jobs:
           # Every `changes` output: the ones above, and those that do not narrow what a job tests.
           KNOWN = {gate for _, full in PARTS.values() for gate in full} | {
               'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main', 'tested_tree',
-              'tested_by', 'tested_by_url', 'probe_seconds'}
+              'tested_by', 'tested_by_url', 'probe_seconds', 'shards', 'timings'}
 
           try:
               needs = json.loads(os.environ.get('RESULTS') or 'null')
@@ -2293,6 +2470,7 @@ jobs:
         test_server,
         mobile_native_static_analysis,
         check_record,
+        timings,
       ]
     runs-on: ubuntu-24.04
     # 87: the fork-checks steps' worst case and 5 min for the rest (fork-contracts.test.py, policies).
@@ -2326,7 +2504,8 @@ jobs:
             secrets: "release run: the commit was scanned on its way to main",
             tooling_tests: "a pull request none of whose affected tooling tests is a kit, action, fleet walls, root or secret scan test",
             outside_pr: "not a pull request from another fork",
-            fleet_watch: "no job of this run went to the fleet"
+            fleet_watch: "no job of this run went to the fleet",
+            timings: "not a split release run, or a shard failed"
           }'
           # The jobs the cheap tier skips (`changes` tier, see the header).
           # shellcheck disable=SC2016
@@ -2764,11 +2943,12 @@ jobs:
           # scan's own tests run for a scanner change and in the daily run only).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'tested_by', 'tested_by_url',
-                       'secret_tests'}
+                       'secret_tests', 'shards', 'timings'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
-          # secret scan, which a release run skips and a skipping push still runs, the check record), or
-          # judged apart (the macOS lint, which runs only for some changes).
-          NOT_SUITE = {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis', 'check_record'}
+          # secret scan, which a release run skips and a skipping push still runs, the check record, the timing
+          # refresh), or judged apart (the macOS lint, which runs only for some changes).
+          NOT_SUITE = {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis', 'check_record',
+                       'timings'}
 
           def judge(results):
               if not isinstance(results, dict) or not isinstance(results.get('changes'), dict):

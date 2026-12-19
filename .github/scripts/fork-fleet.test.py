@@ -253,7 +253,7 @@ class FakeGitHub:
             return {'jobs': copy.deepcopy(self.jobs[int(m[1])])}
         if m := re.fullmatch(r'GET actions/runs/(\d+)', route):
             return copy.deepcopy(self.runs[int(m[1])])
-        if m := re.fullmatch(r'POST actions/runs/(\d+)/(cancel|rerun)', route):
+        if m := re.fullmatch(r'POST actions/runs/(\d+)/(cancel|rerun|rerun-failed-jobs)', route):
             if m[2] == 'cancel' and self.on_cancel:
                 self.on_cancel(int(m[1]))
             return {}
@@ -1100,7 +1100,7 @@ class FakeLauncher:
         self.refreshed = 0
 
     def run(self, cmd, input=None, capture_output=True, text=True, timeout=None):
-        launch = POOLS[self.pool]['launch']
+        launch = (POOLS.get(self.pool) or ff.release_pool(CFG))['launch']
         assert cmd[:len(launch)] == launch and capture_output and text and timeout, cmd
         verb, args = cmd[len(launch)], cmd[len(launch) + 1:]
         if self.fail == verb:
@@ -1132,6 +1132,246 @@ class FakeLauncher:
         else:
             raise AssertionError(cmd)
         return subprocess.CompletedProcess(cmd, code, out, '')
+
+
+MAC = ff.release_pool(CFG)
+RELEASE = CFG['release']['workflow']
+RELEASE_KEYS = [j['job'] for j in CFG['release']['jobs']]
+
+
+def mac_labels(key, nonce=NONCE, attempt=1):
+    return [MAC['label'], f'{MAC["label"]}-{key}-{nonce}-a{attempt}']
+
+
+def release_env(**over):
+    """A manual release run on main by the owner, as its jobs see it."""
+    return env(**{'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_WORKFLOW_REF': f'{REPO}/{RELEASE}@refs/heads/main',
+                  **over})
+
+
+class ReleasePool(unittest.TestCase):
+    """The owner's Mac for fork-release.yml's macOS jobs (.github/fork-fleet.md, The release pool): only a manual run
+    of the release workflow on a trusted branch by a trusted actor; GitHub-hosted for everything else, and a fallback
+    when the Mac does not take a job."""
+
+    def test_a_manual_release_on_main_by_the_owner_is_trusted(self):
+        self.assertIsNone(ff.refused(CFG, release_env(), PUSH))
+        self.assertIsNone(ff.run_refused(CFG, FakeGitHub(), a_run(event='workflow_dispatch', path=RELEASE)))
+
+    def test_every_other_release_run_is_refused(self):
+        follow = f'{REPO}/.github/workflows/fork-follow.yml@refs/heads/main'
+        cases = {
+            'the upstream sync\'s release (a workflow_call carries the caller\'s workflow ref)':
+                (env(GITHUB_EVENT_NAME='schedule', GITHUB_WORKFLOW_REF=follow), PUSH),
+            'the sync\'s release when its caller was started by hand': (release_env(GITHUB_WORKFLOW_REF=follow), PUSH),
+            'a push run of the release workflow': (release_env(GITHUB_EVENT_NAME='push'), PUSH),
+            'a pull request run of the release workflow': (release_env(**PR_ENV), pr()),
+            'a manual run of another branch': (release_env(GITHUB_REF='refs/heads/fork/x',
+                                                           GITHUB_WORKFLOW_REF=f'{REPO}/{RELEASE}@refs/heads/fork/x'),
+                                               PUSH),
+            'a manual run of a tag': (release_env(GITHUB_REF='refs/tags/v1',
+                                                  GITHUB_WORKFLOW_REF=f'{REPO}/{RELEASE}@refs/tags/v1'), PUSH),
+            'a manual run whose workflow ref is another branch': (
+                release_env(GITHUB_WORKFLOW_REF=f'{REPO}/{RELEASE}@refs/heads/fork/x'), PUSH),
+            'a stranger\'s manual run': (release_env(GITHUB_ACTOR='someone', GITHUB_TRIGGERING_ACTOR='someone'), PUSH),
+            'a re-run by github-actions (the rescue\'s own)': (
+                release_env(GITHUB_TRIGGERING_ACTOR='github-actions[bot]'), PUSH),
+            'a manual run of another repository': (release_env(), {'repository': {'full_name': 'someone/t3code'}}),
+        }
+        for name, (e, event) in cases.items():
+            with self.subTest(name):
+                self.assertIsNotNone(ff.refused(CFG, e, event))
+        for name, run in {'the sync\'s release as GitHub records it': a_run(event='schedule',
+                                                                            path='.github/workflows/fork-follow.yml'),
+                          'the rescue\'s re-run': a_run(event='workflow_dispatch', path=RELEASE, attempt=2,
+                                                        triggering='github-actions[bot]'),
+                          'a manual run of another branch': a_run(event='workflow_dispatch', path=RELEASE,
+                                                                  branch='fork/x')}.items():
+            with self.subTest(name):
+                self.assertIsNotNone(ff.run_refused(CFG, FakeGitHub(), run))
+
+    def test_the_config_is_checked(self):
+        def broken(change):
+            cfg = copy.deepcopy(CFG)
+            change(cfg)
+            return ff.check_config(cfg)
+        cases = {
+            'the release workflow trusted as fork-tests\' own': lambda c: c['trusted']['workflows'].append(RELEASE),
+            'a pool that waits': lambda c: c['release']['pool'].__setitem__('waits', True),
+            'a pool label shared with fork-tests\' pool': lambda c: c['release']['pool'].__setitem__(
+                'label', CFG['pools'][0]['label']),
+            'a pool name shared with fork-tests\' pool': lambda c: c['release']['pool'].__setitem__(
+                'name', CFG['pools'][0]['name']),
+            'the fork-tests setting': lambda c: c['release'].__setitem__('variable', CFG['variable']),
+            'no stuck_seconds': lambda c: c['release'].pop('stuck_seconds'),
+            'a job twice': lambda c: c['release']['jobs'].append(dict(c['release']['jobs'][0])),
+            'a static pool': lambda c: c['release']['pool'].__setitem__('static', True),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.assertNotEqual(broken(change), [])
+
+    def test_a_release_job_names_the_release_pool_only(self):
+        hit = ff.fleet_job(CFG, mac_labels('mac_build', attempt=2))
+        self.assertEqual((hit[0]['name'], hit[1], hit[2]), (MAC['name'], 'mac_build', 2))
+        self.assertIsNone(ff.fleet_job(CFG, mac_labels('lint')))   # a fork-tests job on the Mac
+        self.assertIsNone(ff.fleet_job(CFG, job_labels(WAITING, 'mac_build')))   # a release job on fork-tests' pool
+        release, tests = a_run(event='workflow_dispatch', path=RELEASE), a_run()
+        self.assertIsNone(ff.workflow_mismatch(CFG, MAC, release))
+        self.assertIsNotNone(ff.workflow_mismatch(CFG, MAC, tests))
+        self.assertIsNotNone(ff.workflow_mismatch(CFG, POOLS[WAITING], release))
+        self.assertIsNone(ff.workflow_mismatch(CFG, POOLS[WAITING], tests))
+
+    def route(self, e=None, event=PUSH, mode='', beat=None):
+        e = dict(release_env() if e is None else e, FLEET_MODE=mode)
+        if beat is not None:
+            e[MAC['beacon']] = beat
+        return quiet(ff.route_release, CFG, e, event, now=lambda: T0, nonce=NONCE)
+
+    def test_route_sends_the_macos_jobs_to_a_free_mac(self):
+        got, _ = self.route(beat=beacon(1), e=release_env(GITHUB_RUN_ATTEMPT='3'))
+        self.assertEqual(got, {k: mac_labels(k, attempt=3) for k in RELEASE_KEYS})
+
+    def test_route_keeps_everything_hosted_otherwise(self):
+        stale = beacon(1, at=T0 - CFG['beacon_fresh_seconds'] - 1)
+        cases = {
+            'no heartbeat (the Mac\'s dispatcher never ran)': dict(),
+            'a stale heartbeat (the Mac sleeps, or its link is down)': dict(beat=stale),
+            'no free slot (on battery, lid closed, memory short)': dict(beat=beacon(0)),
+            'the setting is github': dict(beat=beacon(1), mode='github'),
+            'an unknown setting': dict(beat=beacon(1), mode='fleet'),
+            'the sync\'s release': dict(beat=beacon(1), e=env(
+                GITHUB_EVENT_NAME='schedule',
+                GITHUB_WORKFLOW_REF=f'{REPO}/.github/workflows/fork-follow.yml@refs/heads/main')),
+            'a manual run of another branch': dict(beat=beacon(1), e=release_env(
+                GITHUB_REF='refs/heads/fork/x', GITHUB_WORKFLOW_REF=f'{REPO}/{RELEASE}@refs/heads/fork/x')),
+        }
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.route(**kw)[0], {})
+
+    def test_route_release_writes_its_outputs(self):
+        with tempfile.TemporaryDirectory() as d:
+            out, ev = os.path.join(d, 'out'), os.path.join(d, 'event.json')
+            with open(ev, 'w') as f:
+                json.dump(PUSH, f)
+            e = dict(release_env(), GITHUB_OUTPUT=out, GITHUB_EVENT_PATH=ev, FLEET_MODE='')
+            quiet(ff.cmd_route_release, CFG, e)
+            with open(out) as f:
+                hosted = dict(line.split('=', 1) for line in f.read().splitlines())
+            self.assertEqual(hosted, {'attempt': '1', 'watch': 'false', 'want': '0', **{k: '' for k in RELEASE_KEYS}})
+            os.remove(out)
+            e[MAC['beacon']] = beacon(1, at=time.time())
+            quiet(ff.cmd_route_release, CFG, e)
+            with open(out) as f:
+                got = dict(line.split('=', 1) for line in f.read().splitlines())
+            self.assertEqual((got['watch'], got['want']), ('true', str(len(RELEASE_KEYS))))
+            self.assertEqual([json.loads(got[k])[0] for k in RELEASE_KEYS], [MAC['label']] * len(RELEASE_KEYS))
+
+    def watch(self, jobs, want=2, appear=None):
+        gh = FakeGitHub()
+        gh.add(a_run(status='in_progress', event='workflow_dispatch', path=RELEASE), *jobs)
+        clock = [T0]
+
+        def sleep(s):
+            clock[0] += s
+            if appear and clock[0] - T0 >= appear[0]:
+                gh.jobs[5] = appear[1]
+        e = {'GITHUB_RUN_ID': '5', 'GITHUB_RUN_ATTEMPT': '1', 'FLEET_WANT': str(want)}
+        got, log = quiet(ff.watch, CFG, e, gh, now=lambda: clock[0], sleep=sleep, release=True)
+        return got, gh.writes(), clock[0] - T0, log
+
+    def test_the_watch_cancels_a_release_the_mac_does_not_take(self):
+        got, writes, waited, log = self.watch([a_job(11, mac_labels('mac_build'))])
+        self.assertEqual((got, writes, waited),
+                         (1, [('POST', 'actions/runs/5/cancel')], CFG['release']['stuck_seconds']))
+        self.assertIn('rescue', log)
+
+    def test_the_watch_waits_for_the_check_job_listed_after_the_build(self):
+        build = a_job(11, mac_labels('mac_build'), status='in_progress', runner='r')
+        done = dict(build, status='completed', conclusion='success')
+        late_verify = a_job(12, mac_labels('mac_verify'), created=T0 + 600)
+        got, writes, waited, _ = self.watch([build], appear=(600, [done, late_verify]))
+        self.assertEqual((got, writes), (1, [('POST', 'actions/runs/5/cancel')]))
+        self.assertEqual(waited, 600 + CFG['release']['stuck_seconds'])
+
+    def test_the_watch_ends_when_the_mac_job_failed(self):
+        failed = a_job(11, mac_labels('mac_build'), status='completed', runner='r', conclusion='failure')
+        got, writes, waited, log = self.watch([failed])
+        self.assertEqual((got, writes, waited), (0, [], 0))
+
+    def rescue(self, run, *jobs):
+        gh = FakeGitHub()
+        gh.add(run, *jobs)
+        got, log = quiet(ff.rescue_release, CFG, {'RELEASE_RUN_ID': str(run['id'])}, gh)
+        return got, gh.writes(), log
+
+    def test_the_rescue_re_runs_what_the_mac_did_not_finish_hosted(self):
+        done = dict(event='workflow_dispatch', path=RELEASE, status='completed')
+        bound = CFG['release']['stuck_seconds']
+        cases = {
+            'no runner took the build (the watch cancelled the run)': (
+                a_run(**done, conclusion='cancelled'),
+                a_job(11, mac_labels('mac_build'), status='completed', conclusion='cancelled', completed=T0 + bound)),
+            'the build failed on the Mac': (
+                a_run(**done, conclusion='failure'),
+                a_job(11, mac_labels('mac_build'), status='completed', runner='r', conclusion='failure',
+                      completed=T0 + 60)),
+            'the Mac\'s runner went away during the check': (
+                a_run(**done, conclusion='failure'),
+                a_job(12, mac_labels('mac_verify'), status='completed', runner='r', conclusion='cancelled',
+                      completed=T0 + 60)),
+        }
+        for name, (run, job) in cases.items():
+            with self.subTest(name):
+                got, writes, _ = self.rescue(run, job)
+                self.assertEqual((got, writes), (0, [('POST', 'actions/runs/5/rerun-failed-jobs')]))
+
+    def test_the_rescue_leaves_everything_else_alone(self):
+        done = dict(event='workflow_dispatch', path=RELEASE, status='completed')
+        ran = a_job(11, mac_labels('mac_build'), status='completed', runner='r', conclusion='failure',
+                    completed=T0 + 60)
+        cases = {
+            'a green run': (a_run(**done, conclusion='success'), ran),
+            'its own re-run (github-actions: one rescue per run)': (
+                a_run(**done, conclusion='failure', attempt=2, triggering='github-actions[bot]'), ran),
+            'another workflow\'s run': (a_run(status='completed', conclusion='failure'), ran),
+            'a hosted release that failed': (a_run(**done, conclusion='failure'),
+                                             a_job(11, ['macos-26'], status='completed', runner='GitHub Actions 1',
+                                                   conclusion='failure', completed=T0 + 60)),
+            'a run the owner cancelled while the Mac built': (a_run(**done, conclusion='cancelled'),
+                                                              dict(ran, conclusion='cancelled')),
+        }
+        for name, (run, job) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.rescue(run, job)[:2], (0, []))
+
+    def test_the_mac_dispatcher_starts_a_runner_for_a_manual_release_only(self):
+        fake = FakeLauncher(MAC['name'])
+        hosts = {MAC['name']: ff.Host(MAC, run=fake.run)}
+        gh = FakeGitHub()
+        gh.add(a_run(5, event='workflow_dispatch', path=RELEASE), a_job(11, mac_labels('mac_build')))
+        gh.add(a_run(6, event='workflow_dispatch', path=RELEASE, branch='fork/x'),
+               a_job(12, mac_labels('mac_build', nonce='1' * 16)))
+        gh.add(a_run(7), a_job(13, mac_labels('mac_build', nonce='2' * 16)))   # fork-tests naming the Mac's labels
+        _, log = quiet(ff.dispatch_pass, CFG, gh, hosts, ff.new_state(), now=lambda: T0)
+        self.assertIn('not of a trusted branch', log)
+        self.assertIn('serves .github/workflows/fork-release.yml only', log)
+        self.assertEqual([n for n, _ in fake.started], [f'{MAC["label"]}-11'])
+        self.assertEqual(fake.fits_asked, [CFG['release']['jobs'][0]['memory_mb']])
+
+
+class WorkerAboveMac(unittest.TestCase):
+    def test_macos_reads_each_parent_from_ps(self):
+        table = {40: ('python3', 30), 30: ('bash', 20), 20: ('Runner.Worker', 10), 10: ('Runner.Listener', 1)}
+        self.assertEqual(ff.worker_above(40, proc='/no-such-proc', parent=table.get), 20)
+        self.assertIsNone(ff.worker_above(30, proc='/no-such-proc', parent={30: ('bash', 1)}.get))
+        self.assertIsNone(ff.worker_above(30, proc='/no-such-proc', parent={}.get))
+
+    def test_ps_parent_reads_a_full_path_command(self):
+        def ps(argv, **kw):
+            return subprocess.CompletedProcess(argv, 0, '  20 /Users/x/runner/bin/Runner.Worker\n', '')
+        self.assertEqual(ff.ps_parent(30, run=ps), ('Runner.Worker', 20))
 
 
 class Dispatch(unittest.TestCase):
@@ -5957,6 +6197,12 @@ class Wiring(unittest.TestCase):
                 self.assertEqual(spec['runs-on'], self.expected_runs_on(j))
                 self.assertEqual(spec['needs'], 'changes')
                 shards = (spec.get('strategy') or {}).get('matrix', {}).get('shard')
+                if isinstance(shards, str):
+                    # The `changes` job's shards: a split release run's (GitHub-hosted, never routed) or the one-shard
+                    # default every routed run takes, which must match fork-fleet.json.
+                    self.assertEqual(shards, '${{ fromJSON(needs.changes.outputs.shards).%s }}' % j['job'])
+                    default = re.search(r"\|\| '(\{.*?\})' \}\}$", jobs['changes']['outputs']['shards']).group(1)
+                    shards = json.loads(default)[j['job']]
                 self.assertEqual(len(shards) if shards else None, j.get('shards'))
 
     def test_test_web_collects_chromium_garbage_after_every_file_and_checks_vitest_reads_it(self):

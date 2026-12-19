@@ -517,6 +517,10 @@ class ByOwner:
     graphql, runs_created = _routed('graphql'), _routed('runs_created')     # heads.py's pass and its run cap
     workflows, enable = _routed('workflows'), _routed('enable')
     actions_enabled, turn_actions_on = _routed('actions_enabled'), _routed('turn_actions_on')
+    latest_run = _routed('latest_run')                                  # heads.py's quiet check
+    branch_exists = _routed('branch_exists')                            # keepon.py's Actions probe
+    # every call heads.py, keepon.py and kick.py make on `api` is routed above, or is a budget or deadline():
+    # AuthByOwner.test_by_owner_answers_every_call_its_callers_make reads the calls from their source
 
     def __init__(self, cfg, login=_login):
         self.cfg = cfg

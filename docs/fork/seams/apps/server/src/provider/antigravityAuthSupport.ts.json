@@ -1,0 +1,10 @@
+{
+  "why": "Machine guard hooks for Antigravity (fork-kit/provider-hooks): T3 runs Antigravity in a private GEMINI_HOME and links only rules, skills and MCP config from ~/.gemini, so the guard hooks installed as ~/.gemini/config/hooks.json never reach T3's Antigravity sessions. One more entry in the linked-files list carries it (copied on Windows, like the others).",
+  "added": [],
+  "announced": {
+    "since": "2026-12-19",
+    "added": [
+      "[\"config\", \"hooks.json\"], // Fork: machine guard hooks (fork-kit/provider-hooks)"
+    ]
+  }
+}

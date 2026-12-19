@@ -188,13 +188,12 @@ its scope as a job).
   highest of the last 20 runs covers them once one run's look sees the spike, and the slice's
   `memory.high`/`memory.max` still stop a real overrun.
 - **When it fits:** reservation <= budget - used - owed, and <= MemAvailable - `vmReserveMb` - owed, the slice is
-  not under memory pressure, and swap free is at least `swapFreeMinMb` or, short of that, MemAvailable -
-  `vmReserveMb` - owed still holds the reservation plus `swapFreeMinMb` and the whole machine is not under memory
-  pressure (`/proc/pressure/memory`, same `pressureFull10`/`pressureSome60` limits; low swap beside plenty of free
-  memory is cold pages of idle processes, not a reason to wait). Swap is a machine-wide state, so with low swap the
-  machine's pressure counts, not only the slice's; low swap with that file missing or garbled, or a meminfo without
-  a SwapFree or MemAvailable figure, waits (a wrong admit is the worst outcome). Skipped on a machine without
-  swap. budget
+  not under memory pressure, and swap free is at least `swapFreeMinMb` or, short of that, the whole machine is not
+  under memory pressure (`/proc/pressure/memory`, same `pressureFull10`/`pressureSome60` limits; low or full swap
+  without memory pressure is cold pages of idle processes, not a reason to wait, and asks no memory on top). Swap is
+  a machine-wide state, so with low swap the machine's pressure counts, not only the slice's; low swap with that
+  file missing or garbled, or a meminfo without a SwapFree or MemAvailable figure, waits (a wrong admit is the
+  worst outcome). Skipped on a machine without swap. budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
   that is not clean cache, plus its swap (cache that can be dropped does not count); owed = for each admitted job,
   the part of its reservation its scope has not used yet (so a job that has not grown yet still holds its room, and
@@ -771,9 +770,11 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
   are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
   than 30 s (read once, a failed start) counts only when it used more than its kind's cost, and never lowers it. Each kind costs what T3's own agent learning
-  gives for its runs (the highest of the last 20 runs without the top 15 %, at least one run, x 1.15, rounded up to 128 MB; so
-  one huge run never sets a cost; the start cost until 10 runs,
-  then never below half of it, never above 4x it; one shared case file, `agent-learning.json`, checks both). Two
+  gives for its runs (the p95 of the runs that ended in the last 24 hours: the top 5 % left out, at least one run,
+  x 1.15, rounded up to 128 MB; so one huge run never sets a cost, and an old spike stops pricing agents after a
+  day; the start cost until 10 runs in that window and when there is none, then never below half of it, never above
+  4x it; one shared case file, `agent-learning.json`, checks both). Each run keeps when it ended; the runs of an
+  older `agent-runs.json` have no time, so they count as old (its live scopes are kept). Two
   readers at once record a run once: under the file lock a scope that is no longer followed is followed again
   only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
   scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents cost
@@ -855,7 +856,9 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   swap it (one not root's or this user's, or one others can write that is not sticky like `/tmp`). None of these: no
   cache (a note). The folder is opened once without following a link, and every cache and hold file is reached
   through that open folder, so one swapped for a link after its check is never followed. Pressure levels carry from it (at most
-  5 minutes old) so calm must last before a level drops. Without a cache folder, with a cache file that is there
+  5 minutes old) so calm must last before a level drops, and a level goes up from "ok" to "elevated" only on a
+  second elevated reading at least 10 s after the first (`elevatedConfirmSeconds`; a cached reading or a burst of
+  calls is the same sample; unreadable and severe still go up at once). Without a cache folder, with a cache file that is there
   but cannot be used (broken, from the future, other settings in `$HEAVY_FACTS_CACHE`), or with no file of its own
   yet but another cache file of this user's written in the last 5 minutes beside it (another version, as once after
   an update, or other settings), nothing carries, so the call starts "elevated" (only the rule's floors admit; never

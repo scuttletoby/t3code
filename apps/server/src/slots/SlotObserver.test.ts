@@ -1667,6 +1667,14 @@ describe("SlotGate enforce mode", () => {
     peaksFile: Layer.Layer<AgentPeaksFile.AgentPeaksFile> | null = null,
   ) => afterRuns([mb, mb], peaksFile);
 
+  /** Each kind's run peaks (MB) of `peaks`, without the times the runs ended. */
+  const mbsOf = (peaks: AgentPeaks | undefined) =>
+    peaks === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(peaks).map(([kind, runs]) => [kind, runs.map((r) => r.mb)]),
+        );
+
   /** A peaks file in memory: `loaded` to load, and each write kept in `saves`, after `writable`. */
   const memoryPeaksFile = (
     saves: Array<AgentPeaks>,
@@ -1714,10 +1722,9 @@ describe("SlotGate enforce mode", () => {
       const text = yield* fs.readFileString(
         path.join(baseDir, "userdata", AgentPeaksFile.AGENT_PEAKS_FILE),
       );
-      assert.deepStrictEqual(JSON.parse(text), {
-        version: 1,
-        peaks: { [LIGHT_KIND]: [1000, 1000] },
-      });
+      const file = JSON.parse(text) as { version: number; peaks: AgentPeaks };
+      assert.strictEqual(file.version, 2);
+      assert.deepStrictEqual(mbsOf(file.peaks), { [LIGHT_KIND]: [1000, 1000] });
       // A new gate over the same folder still owes 1152 MB (on main: back to 384 MB, allowed).
       const [next, shown] = yield* afterRestart(peaksFileIn(baseDir));
       assert.strictEqual(next.type, "refuse");
@@ -1809,7 +1816,7 @@ describe("SlotGate enforce mode", () => {
           // No ask: the timer's reading sees l1 gone (on main only the next decision did).
           yield* TestClock.adjust(Duration.seconds(30));
           yield* settle;
-          assert.deepStrictEqual(saves, [{ [LIGHT_KIND]: [1000] }]);
+          assert.deepStrictEqual(saves.map(mbsOf), [{ [LIGHT_KIND]: [1000] }]);
         }),
         memoryPeaksFile(saves),
       );
@@ -1864,7 +1871,7 @@ describe("SlotGate enforce mode", () => {
           assert.isTrue(answered, "an ask waited for the hung save");
           return yield* Fiber.join(asks);
         }),
-        memoryPeaksFile(saves, writable, { [LIGHT_KIND]: [1000] }),
+        memoryPeaksFile(saves, writable, { [LIGHT_KIND]: [{ mb: 1000, atMs: 0 }] }),
       );
       // The learned cost applied at once, and the newest peaks reached the disk by the stop.
       assert.deepStrictEqual(
@@ -1872,7 +1879,7 @@ describe("SlotGate enforce mode", () => {
         ["refuse", "refuse"],
       );
       assert.deepInclude(answers[2]?.last, { reason: "budget", costMb: 1152 });
-      assert.deepStrictEqual(saves.at(-1), { [LIGHT_KIND]: [1000, 1000] });
+      assert.deepStrictEqual(mbsOf(saves.at(-1)), { [LIGHT_KIND]: [1000, 1000] });
     }),
   );
 
@@ -1887,19 +1894,27 @@ describe("SlotGate enforce mode", () => {
         const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
         yield* fs.makeDirectory(stateDir, { recursive: true });
         // Twenty 1 MB runs (a tiny or hostile file) learn 128 MB: the floor, 50 % of 384, wins.
+        const runs = (mb: number) => Array.from({ length: 20 }, () => ({ mb, atMs: 0 }));
         yield* fs.writeFileString(
           file,
-          JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: Array(20).fill(1) } }),
+          JSON.stringify({ version: 2, peaks: { [LIGHT_KIND]: runs(1) } }),
         );
         const [, floor] = yield* afterRestart(peaksFileIn(baseDir));
         assert.deepInclude(floor?.last, { rule: "allow", reason: "fits", costMb: 192 });
         // Runs that are no readings (zero, negative) are no runs: the start cost.
         yield* fs.writeFileString(
           file,
-          `{ "version": 1, "peaks": { "${LIGHT_KIND}": [${Array(20).fill(0).join(", ")}, -1, 1e400] } }`,
+          `{ "version": 2, "peaks": { "${LIGHT_KIND}": ${JSON.stringify(runs(0)).slice(0, -1)}, { "mb": -1, "atMs": 0 }, { "mb": 1e400, "atMs": 0 }] } }`,
         );
         const [, bad] = yield* afterRestart(peaksFileIn(baseDir));
         assert.deepInclude(bad?.last, { rule: "allow", reason: "fits", costMb: 384 });
+        // A version 1 file's runs have no time: old, no runs, the start cost (never their highest).
+        yield* fs.writeFileString(
+          file,
+          JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: Array(20).fill(1) } }),
+        );
+        const [, old] = yield* afterRestart(peaksFileIn(baseDir));
+        assert.deepInclude(old?.last, { rule: "allow", reason: "fits", costMb: 384 });
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
 
@@ -1911,13 +1926,13 @@ describe("SlotGate enforce mode", () => {
       const stateDir = path.join(baseDir, "userdata");
       const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
       yield* fs.makeDirectory(stateDir, { recursive: true });
-      const newer = JSON.stringify({ version: 2, kinds: { [LIGHT_KIND]: { runs: [5000] } } });
+      const newer = JSON.stringify({ version: 3, kinds: { [LIGHT_KIND]: { runs: [5000] } } });
       yield* fs.writeFileString(file, newer);
       // This server still learns in memory (1152 MB after two 1000 MB runs)...
       const [next, shown] = yield* afterTwoRuns(1000, peaksFileIn(baseDir));
       assert.strictEqual(next.type, "refuse");
       assert.deepInclude(shown?.last, { reason: "budget", costMb: 1152 });
-      // ...and leaves the newer file alone (on main: written over as version 1).
+      // ...and leaves the newer file alone (on main: written over as version 2).
       assert.strictEqual(yield* fs.readFileString(file), newer);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -1929,7 +1944,7 @@ describe("SlotGate enforce mode", () => {
       const path = yield* Path.Path;
       const stateDir = path.join(baseDir, "userdata");
       const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
-      const newer = JSON.stringify({ version: 2, kinds: { [LIGHT_KIND]: { runs: [5000] } } });
+      const newer = JSON.stringify({ version: 3, kinds: { [LIGHT_KIND]: { runs: [5000] } } });
       const world = enforceWorld(3_800);
       world.threads = [...TWO_RUNNING];
       yield* run(
@@ -1945,7 +1960,7 @@ describe("SlotGate enforce mode", () => {
         }),
         peaksFileIn(baseDir),
       );
-      // On main: written over as version 1 (the newer file was checked for only at load).
+      // On main: written over as version 2 (the newer file was checked for only at load).
       assert.strictEqual(yield* fs.readFileString(file), newer);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
   );
@@ -1960,7 +1975,10 @@ describe("SlotGate enforce mode", () => {
       const stateDir = path.join(baseDir, "userdata");
       const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
       yield* fs.makeDirectory(stateDir, { recursive: true });
-      const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: Array(20).fill(5000) } });
+      const kept = JSON.stringify({
+        version: 2,
+        peaks: { [LIGHT_KIND]: Array.from({ length: 20 }, () => ({ mb: 5000, atMs: 0 })) },
+      });
       yield* fs.writeFileString(file, kept);
       // The read fails (EACCES): start costs, learned in memory only...
       const [next, shown] = yield* withAccessDenied(
@@ -2008,7 +2026,10 @@ describe("SlotGate enforce mode", () => {
         );
         // The second try worked: the stop writes nothing more.
         // On main: one try; the stop took the failed write for written.
-        assert.deepStrictEqual(tries, [{ [LIGHT_KIND]: [1000] }, { [LIGHT_KIND]: [1000] }]);
+        assert.deepStrictEqual(tries.map(mbsOf), [
+          { [LIGHT_KIND]: [1000] },
+          { [LIGHT_KIND]: [1000] },
+        ]);
       }),
   );
 
@@ -2050,7 +2071,7 @@ describe("SlotGate enforce mode", () => {
       const stateDir = path.join(baseDir, "userdata");
       const file = path.join(stateDir, AgentPeaksFile.AGENT_PEAKS_FILE);
       yield* fs.makeDirectory(stateDir, { recursive: true });
-      const kept = JSON.stringify({ version: 1, peaks: { [LIGHT_KIND]: [300] } });
+      const kept = JSON.stringify({ version: 2, peaks: { [LIGHT_KIND]: [{ mb: 300, atMs: 0 }] } });
       yield* fs.writeFileString(file, kept);
       const warnings: Array<string> = [];
       const saved = yield* Queue.unbounded<boolean>();

@@ -307,10 +307,30 @@ def result_job_problems(name, job, jobs):
     return problems
 
 
-def pr_guard_problems(name, wf):
+def workflow_run_problems(name, wf, workflows):
+    """workflow_run runs with this repository's token and secrets on another workflow's end: allowed only on the end
+    (types: [completed]) of named fork workflows that no pull request can start (fork-fleet.yml's release rescue)."""
+    spec = (wf.get(True, wf.get("on")) or {}).get("workflow_run") if isinstance(wf.get(True, wf.get("on")), dict) else None
+    if not isinstance(spec, dict) or spec.get("types") != ["completed"] or not spec.get("workflows") \
+            or set(spec) - {"workflows", "types"}:
+        return [f"{name}: workflow_run must name its workflows and types: [completed] only"]
+    by_name = {w.get("name"): (n, w) for n, w in workflows.items()}
+    out = []
+    for wanted in spec["workflows"]:
+        if wanted not in by_name:
+            out.append(f"{name}: workflow_run names {wanted!r}, not a fork workflow")
+        elif triggers(by_name[wanted][1]) & (PR_EVENTS | {"workflow_run"}):
+            out.append(f"{name}: workflow_run follows {wanted!r}, which a pull request (or another workflow_run) starts")
+    return out
+
+
+def pr_guard_problems(name, wf, workflows=None):
     events = triggers(wf)
-    problems = [f"{name}: trigger {e} is not allowed (only {', '.join(sorted(ALLOWED_EVENTS))})"
-                for e in sorted(events - ALLOWED_EVENTS)]
+    problems = [f"{name}: trigger {e} is not allowed (only {', '.join(sorted(ALLOWED_EVENTS))}, and workflow_run "
+                "on the end of a fork workflow no pull request starts)"
+                for e in sorted(events - ALLOWED_EVENTS - {"workflow_run"})]
+    if "workflow_run" in events:
+        problems += workflow_run_problems(name, wf, real if workflows is None else workflows)
     if events & PR_EVENTS:
         jobs = wf.get("jobs") or {}
         problems += outside_job_problems(name, jobs.get(OUTSIDE_JOB))
@@ -340,6 +360,18 @@ def mutant_flagged(name, mutate):
     except (KeyError, ValueError, IndexError):  # nothing to break: the shape is missing, a FAIL above
         return False
     return bool(pr_guard_problems(name, wf))
+
+
+def _on(wf):
+    return wf[True] if True in wf else wf["on"]
+
+
+check("pr-guard: workflow_run after a workflow a pull request starts is flagged",
+      mutant_flagged("fork-fleet.yml", lambda wf: _on(wf)["workflow_run"].__setitem__("workflows", ["Fork tests"])))
+check("pr-guard: workflow_run on more than a completed run is flagged",
+      mutant_flagged("fork-fleet.yml", lambda wf: _on(wf)["workflow_run"].__setitem__("types", ["requested"])))
+check("pr-guard: workflow_run of a workflow that is not a fork workflow is flagged",
+      mutant_flagged("fork-fleet.yml", lambda wf: _on(wf)["workflow_run"].__setitem__("workflows", ["CI"])))
 
 
 def set_if(job, value):
@@ -575,8 +607,9 @@ check("checkout: no actions/checkout drops credentials, every plain-git checkout
 shared = list(checkout_steps(real))
 release_jobs = {j for n, j, _ in shared if n == "fork-release.yml"}
 follow_jobs = {j for n, j, _ in shared if n == "fork-follow.yml"}
-check("checkout: fork-release.yml's preflight, build_bundle, assemble and publish use it",
-      release_jobs == {"preflight", "build_bundle", "assemble", "publish"}, ", ".join(sorted(release_jobs)))
+check("checkout: fork-release.yml's preflight, route, release_watch, build_bundle, assemble and publish use it",
+      release_jobs == {"preflight", "route", "release_watch", "build_bundle", "assemble", "publish"},
+      ", ".join(sorted(release_jobs)))
 check("checkout: fork-follow.yml's guard, plan, advance and report use it",
       follow_jobs == {"guard", "plan", "advance", "report"}, ", ".join(sorted(follow_jobs)))
 
@@ -3967,6 +4000,8 @@ def required_mutant(mutate):
 for label, mutate in {
     "the Issues named job renamed": lambda wfs: wfs["fork-issue-check.yml"]["jobs"]["issues"].update(name="Issues"),
     "the issue check on push only": lambda wfs: wfs["fork-issue-check.yml"].update({True: {"push": None}}),
+    "fork_full_result never named plainly": lambda wfs: wfs["fork-tests.yml"]["jobs"]["fork_full_result"].update(
+        name="fork-full-result (no full run)"),
 }.items():
     check(f"required: {label} fails", bool(required_mutant(mutate)))
 
