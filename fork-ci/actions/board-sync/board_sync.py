@@ -515,19 +515,23 @@ class Board:
         exist (a renamed option is a red run, never a silent skip). A failure is kept: the run's other cards get it at
         once instead of reading again (an outage would cost each card its own retries)."""
         if not self._meta and not self._meta_error:
-            self._read(cfg)
+            try:
+                self._read(cfg)
+            except (Unclear, ConfigError) as e:
+                self._meta_error = self._meta_error or e
         if self._meta_error:
             raise self._meta_error
         return self._meta
 
     def _read(self, cfg, extra='', decl='', **variables):
         """One call: the project (meta) and `extra`, a selection beside it (a card, so an event's first card costs one
-        call, not two). Returns the call's data; the meta, or its failure, is kept."""
+        call, not two). Returns the call's data. A project that is not there or lacks a configured option is kept as
+        the run's meta failure; a failed call is not (it may be the card's part: Board.card reads the project alone)."""
         self.fields = [cfg['status']['field'], *cfg['fields']]
         q = ('query($login: String!, $n: Int!' + decl + ') { ' + META % ('u', 'user') + ' ' +
              META % ('o', 'organization') + ' ' + extra + ' }')
+        data = self.gh.graphql(q, login=self.owner, n=self.number, **variables)
         try:
-            data = self.gh.graphql(q, login=self.owner, n=self.number, **variables)
             self._meta = self._meta_of(cfg, data)
         except (Unclear, ConfigError) as e:
             self._meta_error = e
@@ -577,7 +581,13 @@ class Board:
             meta = self.meta(cfg)
             data = self.gh.graphql('query($id: ID!' + decl + ') { ' + extra + ' }', id=content_id, **names)
         else:
-            data = self._read(cfg, extra, ', $id: ID!' + decl, id=content_id, **names)
+            try:
+                data = self._read(cfg, extra, ', $id: ID!' + decl, id=content_id, **names)
+            except Unclear:
+                if self._meta_error:
+                    raise
+                self.meta(cfg)   # the project alone: its failure is the run's; if it reads, the card's part failed
+                raise
             meta = self._meta
         node = data.get('node')
         if not node or 'projectItems' not in node:

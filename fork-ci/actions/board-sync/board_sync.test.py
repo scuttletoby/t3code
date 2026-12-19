@@ -472,7 +472,13 @@ class Runs(unittest.TestCase):
         self.gh.fail = [('projectV2(number', 'gh: Bad credentials (HTTP 401)', 99)]   # an expired board token
         self.assertEqual(self.run('pr', 10)[0], 1)                     # red, but the issue side is done
         self.assertEqual(self.gh.items[4]['state'], 'CLOSED')
-        self.assertEqual(self.gh.fail[0][2], 98)                       # the board is read once (user, org), not per card
+        self.assertEqual(self.gh.fail[0][2], 97)   # with the first card, then the project alone: 2 calls, not per card
+        self.gh.fail = []
+        self.gh.issue(5)
+        self.gh.pull(11, 'Closes #5')
+        self.gh.fail = [('projectItems', 'gh: Resource not accessible (HTTP 403)', 1)]   # only the pull request's card
+        self.assertEqual(self.run('pr', 11)[0], 1)                     # red, but the project read alone and #5 moved
+        self.assertEqual(self.card('I5')['Status'], 'In progress')
         self.gh.fail = []
         self.assertEqual(self.run('pr', 10, actions=True, token='')[0], 1)   # an empty repository token: red
 
