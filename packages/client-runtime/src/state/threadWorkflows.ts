@@ -10,6 +10,7 @@ import type { M } from "gt-i18n";
 
 import { compactionBlocksSteering } from "./composerDispatch.ts";
 import type { ThreadStructure } from "./models.ts";
+import { addMachineSentMessageIds } from "./forkThreadQueue.ts"; // Fork (queued list)
 
 type Projection = ThreadStructure;
 type Run = Projection["runs"][number];
@@ -182,21 +183,17 @@ export function getUserQueuedThreadRuns(
 ): ReadonlyArray<Run> {
   if (!projection.runs.some((run) => run.status === "queued")) return [];
 
-  // Fork: only what a person typed is listed; the server still delivers the rest in queue order.
-  const machineSentMessageIds = new Set(
+  const automaticCompletionMessageIds = new Set(
     projection.messages
       .filter(
         (message) =>
-          message.delegatedCompletion !== undefined ||
-          message.notification !== undefined ||
-          message.createdBy === "agent" ||
-          message.createdBy === "system" ||
-          message.scheduledTaskId !== undefined,
+          message.delegatedCompletion !== undefined || message.notification !== undefined,
       )
       .map((message) => message.id),
   );
+  addMachineSentMessageIds(automaticCompletionMessageIds, projection.messages); // Fork (queued list)
   return projection.runs.filter(
-    (run) => run.status === "queued" && !machineSentMessageIds.has(run.userMessageId),
+    (run) => run.status === "queued" && !automaticCompletionMessageIds.has(run.userMessageId),
   );
 }
 

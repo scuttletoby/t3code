@@ -1,0 +1,10 @@
+{
+  "why": "This upstream test mocks every atom to read false, so the fork's lineage pins hook (fork issue 2110) would throw; one mock makes it return no pins. Drop it with the pins lines in ThreadRelationshipsControl.tsx.",
+  "added": [
+    "// Fork (lineage pins): every atom reads `false` here, so the pins read none.",
+    "vi.mock(import(\"../fork/lineagePins/ForkLineagePins\"), async (original) => ({",
+    "...(await original()),",
+    "useForkLineagePins: (() => []) as never,",
+    "}));"
+  ]
+}
