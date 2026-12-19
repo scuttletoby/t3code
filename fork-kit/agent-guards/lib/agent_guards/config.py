@@ -39,7 +39,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "stateDir": "~/.local/state/overseer-guard"},
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"], "issueLabels": {"owner/name": ["type:", "size:"]},
-                       "issueDuplicates": ["owner/name"], "directMergeRepos": ["owner/name"],
+                       "issueDuplicates": ["owner/name"],
                        "issueCheckedRepos": [{"repo": "owner/name", "use": "proj issue new"}],
                        "sharedUnits": ["ci.slice", "heavy.slice", "*runner*", "*merge-queue*"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
@@ -201,8 +201,10 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
                       'git', 'facts', 'true']
 
 
+# rule-guard's patterns (ruleGuard.off). prMerge was removed 12-19 (agents merge by hand again): the name is still
+# taken and does nothing, so a machine file that lists it stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
-         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling')   # rule-guard's patterns (ruleGuard.off)
+         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling')
 # rule-guard's sharedUnits (unitFreeze, 12-19): systemd units and slices no agent may freeze or stop in place, as globs
 # over unit names: the CI runners, heavy and the merge queues every agent's work runs in. A machine lists its own
 SHARED_UNITS = ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*']
@@ -439,7 +441,7 @@ SPEC = {
         't3Binaries': (list, [], _paths),
         'issueLabels': (dict, {}, _issue_labels),
         'issueDuplicates': (list, [], _exact_repos),
-        'directMergeRepos': (list, [], _exact_repos),
+        'directMergeRepos': (list, [], _exact_repos),   # read by nothing since prMerge's removal (12-19)
         'issueCheckedRepos': (list, [], _issue_checked),
         'sharedUnits': (list, SHARED_UNITS, _units),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
