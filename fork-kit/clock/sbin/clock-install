@@ -32,7 +32,7 @@ UNITS = ('fork-clock-check.service', 'fork-clock-check.timer')
 TIMER = 'fork-clock-check.timer'
 HEADER = '# clock kit: written by clock-install.'
 TIMESYNCD = 'systemd-timesyncd.service'
-CHRONYD = '/usr/sbin/chronyd'
+PENDING = '/etc/fork-clock/chrony-restart-pending'
 ENV = {'PATH': '/usr/sbin:/usr/bin:/sbin:/bin', 'LANG': 'C.UTF-8', 'DEBIAN_FRONTEND': 'noninteractive'}
 
 
@@ -134,61 +134,80 @@ class ClockInstaller(kit_install.Installer):
             self.keep_masked(mine)
             self.say(f'unmasked {unit} (its distro default applies again)')
 
-    def unconfigure_chrony(self):
-        """This kit's chrony file gone and chrony.conf as it was; True when that changed something."""
-        changed = False
-        if self.ours_file(chrony.CONF):
-            os.unlink(self.p(chrony.CONF))
-            self.say(f'removed {chrony.CONF}')
-            changed = True
-        main = self.read_text(chrony.MAIN)
-        if main is not None and chrony.restore(main) != main:
-            self.write_main(chrony.restore(main))
-            self.say(f'{chrony.MAIN}: its own sources are back')
-            changed = True
-        return changed
+    def drop_in_path(self, unit):
+        return f'{UNIT_DIR}/{unit}.d/{chrony.DROP_IN}'
 
-    def write_main(self, text):
-        mode = os.stat(self.p(chrony.MAIN)).st_mode & 0o7777
-        self.write_file(chrony.MAIN, text, mode=mode)
+    # -- a chrony restart owed: kept before either chrony file changes, gone only once chrony runs with them, so a
+    # -- run stopped between the change and the restart still restarts it next time ---------------------------------
+
+    def restart_owed(self):
+        return os.path.exists(self.p(PENDING))
+
+    def owe_restart(self, owed):
+        if owed:
+            self.ensure_dir(self.ETC)
+            self.write_file(PENDING, 'chrony runs with old settings until it restarts\n', mode=0o644)
+        elif self.restart_owed():
+            os.unlink(self.p(PENDING))
+
+    def unconfigure_chrony(self, unit):
+        """This kit's chrony files gone (the packaged settings apply again)."""
+        paths = [p for p in (chrony.CONF, self.drop_in_path(unit)) if self.ours_file(p)]
+        if paths:
+            self.owe_restart(True)
+        for path in paths:
+            os.unlink(self.p(path))
+            self.say(f'removed {path}')
+        try:
+            os.rmdir(self.p(os.path.dirname(self.drop_in_path(unit))))
+        except OSError:
+            pass
 
     # -- the roles --------------------------------------------------------------------------------------------------
 
     def owner(self):
         unit = self.chrony_unit()
-        if not os.path.exists(self.p(CHRONYD)):
+        if not os.path.exists(self.p(chrony.CHRONYD)):
+            self.must('apt-get', 'update')
             self.must('apt-get', 'install', '-y', '--no-install-recommends', 'chrony')
-            self.say('installed chrony')
+            self.say('installed chrony (apt removes systemd-timesyncd with it)')
+            unit = self.chrony_unit()
         self.give_back(keep=[u for u in self.masked() if u != unit])     # an earlier follower masked chrony
-        main = self.read_text(chrony.MAIN)
-        if main is None or not chrony.includes_conf_dir(main):
-            raise self.Refused(f'{chrony.MAIN} is missing or does not read {chrony.CONF_DIR} (`confdir '
-                               f'{chrony.CONF_DIR}`): this kit knows the Debian and Ubuntu chrony layout only')
-        changed = self.write_file(chrony.CONF, chrony.render())
-        if changed:
-            self.say(f'wrote {chrony.CONF}: the host clock ({chrony.PHC}) is chrony\'s only source')
-        if chrony.disable_sources(main) != main:
-            self.write_main(chrony.disable_sources(main))
-            self.say(f'{chrony.MAIN}: commented out its sources and step rule (marked {chrony.MARK.strip()!r})')
-            changed = True
+        files = {chrony.CONF: chrony.render(), self.drop_in_path(unit): chrony.drop_in()}
+        if any(self.read_text(path) != text for path, text in files.items()):
+            self.owe_restart(True)
+        for path, text in files.items():
+            self.ensure_dir(os.path.dirname(path))
+            if self.write_file(path, text, mode=0o644):
+                self.say(f'wrote {path}')
         self.mask([TIMESYNCD])
         self.must('systemctl', 'enable', unit)
-        if changed or self.cmd('systemctl', 'is-active', unit)[0]:
+        if self.restart_owed() or self.cmd('systemctl', 'is-active', unit)[0]:
+            self.must('systemctl', 'daemon-reload')
             self.must('systemctl', 'restart', unit)
-            self.say(f'restarted {unit}')
+            self.say(f'restarted {unit}: the host clock ({chrony.PHC}) is its only source')
         if self.cmd('systemctl', 'is-active', unit)[0]:
             raise self.Refused(f'{unit} does not run after a restart: see `systemctl status {unit}`, fix it and run '
                                'again')
+        self.owe_restart(False)
 
     def follower(self):
-        self.unconfigure_chrony()
-        self.mask([TIMESYNCD, self.chrony_unit()])
+        unit = self.chrony_unit()
+        self.unconfigure_chrony(unit)
+        if self.restart_owed():
+            self.must('systemctl', 'daemon-reload')
+        self.mask([TIMESYNCD, unit])
+        self.owe_restart(False)                 # chrony is stopped: nothing runs with the old settings
 
     def system(self):
         unit = self.chrony_unit()
-        if self.unconfigure_chrony() and self.cmd('systemctl', 'is-active', unit)[0] == 0:
-            self.must('systemctl', 'restart', unit)
-            self.say(f'restarted {unit} with its own sources')
+        self.unconfigure_chrony(unit)
+        if self.restart_owed():
+            self.must('systemctl', 'daemon-reload')
+            if self.cmd('systemctl', 'is-active', unit)[0] == 0:
+                self.must('systemctl', 'restart', unit)
+                self.say(f'restarted {unit} with its packaged settings')
+            self.owe_restart(False)
         self.give_back()
 
     # -- the installer's hooks --------------------------------------------------------------------------------------
@@ -205,6 +224,10 @@ class ClockInstaller(kit_install.Installer):
         if cfg['role'] == 'owner' and not os.path.exists(self.p(chrony.PHC)):
             raise self.Refused(f'role owner needs the host\'s clock device {chrony.PHC}, which is not here: the owner '
                                'role is for a Hyper-V guest such as a WSL2 distro; pick role follower or system')
+        mine = (chrony.CONF, self.drop_in_path(self.chrony_unit()))
+        foreign = [p for p in mine if os.path.lexists(self.p(p)) and not self.ours_file(p)]
+        if cfg['role'] == 'owner' and foreign:
+            raise self.Refused(f'{foreign[0]} exists and was not written by this kit: remove it and run again')
         foreign = [u for u in self.unit_paths() if os.path.lexists(self.p(u)) and not self.ours_file(u)]
         if timer and foreign:
             raise self.Refused(f'{foreign[0]} exists and was not written by this kit: remove it and run again, or '
@@ -249,7 +272,8 @@ class ClockInstaller(kit_install.Installer):
         rows = [(path, 'file', kit_install.sha256_file(self.p(path))) for path in self.unit_paths()] \
             if plan['timer'] else []
         if plan['role'] == 'owner':
-            rows.append((chrony.CONF, 'file', kit_install.sha256_file(self.p(chrony.CONF))))
+            rows += [(path, 'file', kit_install.sha256_file(self.p(path)))
+                     for path in (chrony.CONF, self.drop_in_path(self.chrony_unit()))]
         return rows
 
     def kit_uninstall(self):

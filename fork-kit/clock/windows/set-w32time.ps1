@@ -31,7 +31,10 @@ function Test-Elevated {
 }
 
 function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
-  $out = & $Exe @Arguments 2>&1 | Out-String
+  # Windows PowerShell 5.1 turns each stderr line of a native command into an error record; with 'Stop' that throws
+  # even at exit 0. Here the exit code alone decides.
+  $ErrorActionPreference = 'Continue'
+  $out = & $Exe @Arguments 2>&1 | ForEach-Object { "$_" } | Out-String
   if ($LASTEXITCODE -ne 0) {
     throw "$Exe $($Arguments -join ' ') failed (exit $LASTEXITCODE): $($out.Trim())"
   }
@@ -78,10 +81,19 @@ try {
   exit 1
 }
 
+# What it shows now: a report only, never a reason to fail after the settings are in
 Write-Output ''
-Invoke-Checked 'w32tm' @('/query', '/status') | Write-Output
+try {
+  Invoke-Checked 'w32tm' @('/query', '/status') | Write-Output
+} catch {
+  Write-Output "w32time status: $($_.Exception.Message)"
+}
 $first = ($Peers[0] -split ',')[0]
 Write-Output ''
 Write-Output "Offset from ${first} (one sample; it should be well under 1 s):"
-& w32tm /stripchart "/computer:$first" /dataonly /samples:1 2>&1 | Write-Output
+try {
+  Invoke-Checked 'w32tm' @('/stripchart', "/computer:$first", '/dataonly', '/samples:1') | Write-Output
+} catch {
+  Write-Output "no sample: $($_.Exception.Message)"
+}
 exit 0
