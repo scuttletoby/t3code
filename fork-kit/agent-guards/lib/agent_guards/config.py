@@ -37,6 +37,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"], "issueLabels": {"owner/name": ["type:", "size:"]},
                        "issueDuplicates": ["owner/name"], "directMergeRepos": ["owner/name"],
+                       "sharedUnits": ["ci.slice", "heavy.slice", "*runner*", "*merge-queue*"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
                        "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...]},
@@ -146,6 +147,14 @@ def _repos(value):
     return None
 
 
+def _units(value):
+    for v in value:
+        if not isinstance(v, str) or not re.fullmatch(r'[A-Za-z0-9@:._*?\[\]-]{1,128}', v):
+            return ('every entry must be a systemd unit name or a glob of one (letters, digits, @ : . _ - * ? [ ]), '
+                    f'not {v!r}')
+    return None
+
+
 def _exact_repos(value):
     for v in value:
         if not isinstance(v, str) or not re.fullmatch(r'[\w.-]+/[\w.-]+', v):
@@ -177,7 +186,10 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
 
 
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
-         'issueLabels', 'issueDuplicates')   # rule-guard's patterns (ruleGuard.off)
+         'issueLabels', 'issueDuplicates', 'unitFreeze')   # rule-guard's patterns (ruleGuard.off)
+# rule-guard's sharedUnits (unitFreeze, 12-19): systemd units and slices no agent may freeze or stop in place, as globs
+# over unit names: the CI runners, heavy and the merge queues every agent's work runs in. A machine lists its own
+SHARED_UNITS = ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*']
 # rule-guard's heavyCommands: whole-repo runs that belong to CI, not to a shared machine (#1220). A row's "words" are
 # the command's first words (globs allowed), its "scopedBy" the flags that narrow it to a part; any other argument
 # that is no flag (a file, a filter) narrows it too
@@ -406,6 +418,7 @@ SPEC = {
         'issueLabels': (dict, {}, _issue_labels),
         'issueDuplicates': (list, [], _exact_repos),
         'directMergeRepos': (list, [], _exact_repos),
+        'sharedUnits': (list, SHARED_UNITS, _units),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
         'testJobs': (bool, False, None),
         'testCommands': (list, TEST_COMMANDS, None),
