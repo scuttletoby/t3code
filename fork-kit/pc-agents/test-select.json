@@ -49,6 +49,8 @@
         "apps/server/src/serverRuntimeState.ts",
         "apps/server/src/serviceLauncher.ts",
         "apps/server/src/usage/UsagePacingGate.ts",
+        "fork-kit/caretaker/**",
+        "fork-kit/common/t3_api.py",
         "fork-kit/desk/**",
         "fork-kit/pc-agents/**",
         "packages/shared/src/capacity/README.md",

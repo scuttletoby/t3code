@@ -125,6 +125,8 @@ def preflight(c, files):
         st = k.lstat(path)
         if st and not (stat.S_ISLNK(st.st_mode) and os.readlink(k.ROOT + path) == '/dev/null'):
             bad.append(f'{path} exists and is not a mask (a link to /dev/null)')
+    if c['caretakerReport'] and (why := k.report_group_problem(c)):
+        bad.append(why)
     # here, as failing only the check after the writes would take T3 down; last, as a refused setup asks systemd nothing
     if not bad and (why := managed_problem(c, t3_root())):
         bad.append(why)
@@ -413,16 +415,17 @@ def run_locked(argv, env):
         time.sleep(k.LOCK_STEP)
 
 
-def install_packages():
+def install_packages(extra=()):
     """Install the k.PACKAGES that are not (fully) installed; held counts as installed. A dpkg run stopped half-way
     (`dpkg --audit` names a package, or dpkg_interrupted()) is finished first (apt-get refuses until it is). Nothing
     asks a question (stdin is /dev/null): a changed config file is kept, debconf takes its defaults, and a lock
     apt-daily holds is waited for (run_locked). apt and dpkg run under LC_ALL=C: LOCKED reads their English (sudo
     keeps the caller's LANG). Returns why not, or None."""
-    r = k.run(['/usr/bin/dpkg-query', '-W', '-f=${Package}\t${Status}\n', *k.PACKAGES])
+    packages = k.PACKAGES + tuple(extra)
+    r = k.run(['/usr/bin/dpkg-query', '-W', '-f=${Package}\t${Status}\n', *packages])
     have = {p for p, _, status in (line.partition('\t') for line in r.stdout.splitlines())
             if status.endswith(' ok installed')}
-    missing = [p for p in k.PACKAGES if p not in have]
+    missing = [p for p in packages if p not in have]
     if not missing:
         return None
     say('installing ' + ' '.join(missing))
@@ -446,6 +449,60 @@ def install_packages():
                        'now) or '
                        f'package sources, run `apt-get update && apt-get install -y {" ".join(missing)}` as root, '
                        'then setup again'))
+    return None
+
+
+def report_ready(c):
+    """The caretaker reporter's group and key (caretakerReport), made when missing; or, without one in the machine
+    file, the reporter an earlier run set up stopped and its files gone. Safe to stop anywhere: the key is made beside
+    and renamed in (its .pub first), its owner and mode set on every run. Returns why not, or None."""
+    r = c['caretakerReport']
+    if not r:
+        done, gone = k.record(), []
+        for path in [k.REPORT_HOSTS] + [f'/etc/systemd/system/{u}' for u in k.REPORT_UNITS]:
+            st = k.lstat(path)
+            if st and stat.S_ISREG(st.st_mode) and k.file_sha(path) in done.get(path, ()):
+                gone.append(path)
+        if gone:
+            k.run(['/usr/bin/systemctl', 'disable', '--now', k.REPORT_UNITS[1]])
+            k.run(['/usr/bin/systemctl', 'stop', k.REPORT_UNITS[0]])
+            for path in gone:
+                os.unlink(k.ROOT + path)
+                done.pop(path, None)
+            keep(done)
+            say(f'caretaker reporter removed (its key {k.REPORT_KEY} and group {k.REPORT_GROUP} stay)')
+        return None
+    if k.gid(k.REPORT_GROUP) is None:
+        g = k.run(['/usr/sbin/groupadd', '--gid', str(r['gid']), k.REPORT_GROUP])
+        if g.returncode:
+            return f'groupadd {k.REPORT_GROUP} failed: {g.stderr.strip()[-300:]}'
+    if why := k.report_group_problem(c):
+        return why
+    os.makedirs(k.ROOT + k.REPORT_DIR, mode=0o755, exist_ok=True)
+    key, new = k.ROOT + k.REPORT_KEY, k.ROOT + k.REPORT_KEY + '.new'
+    if not os.path.exists(key):
+        for p in (new, new + '.pub'):
+            if os.path.lexists(p):
+                os.unlink(p)
+        g = k.run(['/usr/bin/ssh-keygen', '-q', '-t', 'ed25519', '-N', '', '-C', f'caretaker-report:{r["name"]}',
+                   '-f', k.REPORT_KEY + '.new'])
+        if g.returncode:
+            return f'ssh-keygen failed: {g.stderr.strip()[-300:]}'
+        os.replace(new + '.pub', key + '.pub')
+        os.replace(new, key)
+    for p, mode in ((key, 0o640), (key + '.pub', 0o644)):
+        if os.path.exists(p):
+            if not k.ROOT:
+                os.chown(p, 0, r['gid'] if p == key else 0)
+            os.chmod(p, mode)
+    try:
+        with open(key + '.pub', encoding='utf-8') as f:
+            pub = ' '.join(f.read().split()[:2])
+    except FileNotFoundError:
+        pub = '(missing: ssh-keygen -y -f ' + k.REPORT_KEY + ')'
+    say(f'caretaker reporter {r["name"]}: pin its key on the caretaker\'s machine, one line in '
+        f'~{r["user"]}/.ssh/authorized_keys there: command="<caretaker bin> receive {r["name"]} --config <its '
+        f'config>",restrict {pub} caretaker-report:{r["name"]}')
     return None
 
 
@@ -504,7 +561,9 @@ def setup(source, sha):
         keep(done)
     # The packages after the files (apt-get resolves through the kit's own resolv.conf, the machine file's nameservers
     # as they are now) and before the firewall loads (nftables is one of them)
-    if why := install_packages():
+    if why := install_packages(('openssh-client',) if c['caretakerReport'] else ()):
+        return say(why) or 1
+    if why := report_ready(c):
         return say(why) or 1
     had = k.netns_id(k.NETNS_PATH)
     why = k.load_firewall()   # now, not after the install: a tightened firewall must not wait for a download
@@ -527,7 +586,7 @@ def setup(source, sha):
     why, _ = install_t3(c, done)
     if why:
         return say(why + ' (run setup again; T3 restarts once it succeeds)') or 1
-    units = [k.UNIT, *k.TIMERS]
+    units = [k.UNIT, *k.timers(c)]
     if check(False, before_enable=True) != 0:
         k.run(['/usr/bin/systemctl', 'disable', '--now'] + units)
         return say('a wall does not hold, so T3 is not enabled. ' + (
@@ -912,11 +971,11 @@ def own_walls(c, before_enable=False):
          if os.path.isdir(f'{k.ROOT}{k.HOME}/{p}') and os.listdir(f'{k.ROOT}{k.HOME}/{p}')]
     out.append(('user-units', f'{k.USER}\'s user units run in its user manager (keepUserManager)' if kept else
                 f'{k.USER} has no systemd user units', units and 'found ~/' + ', ~/'.join(units)))
-    extra = [f'{d}/{n}' for d in k.UNIT_DIRS for u in k.UNITS
+    extra = [f'{d}/{n}' for d in k.UNIT_DIRS for u in k.units(c)
              for n in k.dropin_dirs(u) + ([u] if d != k.UNIT_DIRS[0] else []) if k.lstat(f'{d}/{n}')]
     out.append(('drop-ins', 'no drop-in or other copy of the kit\'s units', extra and 'found ' + ', '.join(extra[:5])))
     seen = []
-    for u in k.UNITS:   # what systemd has loaded, not only what is on disk
+    for u in k.units(c):   # what systemd has loaded, not only what is on disk
         r = k.run(['/usr/bin/systemctl', 'show', '-p',
                    'LoadState,FragmentPath,DropInPaths,UnitFileState,NeedDaemonReload,ActiveState', u])
         got = dict(line.split('=', 1) for line in r.stdout.splitlines() if '=' in line)
@@ -924,11 +983,21 @@ def own_walls(c, before_enable=False):
                 'NeedDaemonReload': 'no'}
         if u not in k.STATIC and not before_enable:
             want['UnitFileState'] = 'enabled'
-        if u in k.TIMERS and not before_enable:   # enabled is not enough: a stopped timer runs nothing
+        if u in k.timers(c) and not before_enable:   # enabled is not enough: a stopped timer runs nothing
             want['ActiveState'] = 'active'
         seen += [f'{u}: {key}={got.get(key)!r}' for key, v in want.items() if r.returncode or got.get(key) != v]
     out.append(('units', 'systemd runs the kit\'s units as written, enabled, the timers running',
                 seen and '; '.join(seen[:3])))
+    if rep := c['caretakerReport']:
+        st, gid = k.lstat(k.REPORT_KEY), os.getegid() if k.ROOT else rep['gid']
+        why = k.report_group_problem(c) or (f'no group {k.REPORT_GROUP}' if k.gid(k.REPORT_GROUP) is None else None)
+        if not why and st is None:
+            why = f'{k.REPORT_KEY} is missing (pc-agents setup makes it)'
+        elif not why and not (stat.S_ISREG(st.st_mode) and st.st_uid == k.OWNER and st.st_gid == gid
+                              and stat.S_IMODE(st.st_mode) == 0o640):
+            why = f'{k.REPORT_KEY} is not a file of uid {k.OWNER}, group {gid}, mode 0640'
+        out.append(('report', f'the caretaker reporter\'s key is root\'s, read by group {k.REPORT_GROUP} alone '
+                    '(no members)', why))
     shell = k.login_shell(k.USER)
     out.append(('agent', f'one login user, {k.USER}, in no group but its own, with no login shell' if wsl2 else
                 f'{k.USER} is the kit\'s: its uid, home and own group only, with no login shell',

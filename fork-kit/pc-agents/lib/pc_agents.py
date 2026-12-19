@@ -40,6 +40,13 @@ NETWORK = 'pc-agents-network.service'   # loads the firewall and makes NETNS bef
 UNITS = (UNIT, WALLS + '.service', WALLS + '.timer', UPDATE + '.service', UPDATE + '.timer', NETWORK)
 STATIC = (WALLS + '.service', UPDATE + '.service', NETWORK)   # no [Install]: run by a timer or by T3's unit
 TIMERS = (WALLS + '.timer', UPDATE + '.timer')   # enabled and running with T3 (the update one does nothing when off)
+# The caretaker reporter (caretakerReport in the machine file; README "Caretaker reporter"): the agent's worktree list
+# and pins, sent every minute over ssh to the caretaker's machine. It runs as the agent with the group REPORT_GROUP
+# (the agent is never in it), which alone reads the key and alone passes the firewall, to that host and port only.
+REPORT = 'pc-agents-report'
+REPORT_GROUP = 'pc-agents-report'
+REPORT_UNITS = (REPORT + '.service', REPORT + '.timer')
+STATIC += (REPORT_UNITS[0],)
 UPDATE_STATE = STATE + '/auto-update.json'   # the automatic update's journal and last result (root's, never the agent's)
 LOCK = '/run/pc-agents/setup.lock'   # setup and the automatic update take it: never two at once
 KEEP_VERSIONS = 3   # T3 version folders kept after an automatic update: the new one, the one before (rollback), one more
@@ -62,6 +69,10 @@ RELEASE_CALLERS = ('fork-release.yml', 'fork-follow.yml')   # what may run it: i
 ARCHIVE_MAX, SUMS_MAX, JSON_MAX = 1 << 30, 1 << 16, 16 << 20   # largest download the kit takes of each (bytes)
 UNPACKED_MAX = 4 << 30   # the most an archive may unpack to (bytes)
 CHECK = OPT + '/current/sbin/pc-agents'
+REPORT_DIR = STATE + '/report'
+REPORT_KEY = REPORT_DIR + '/key'   # root's, mode 0640, group REPORT_GROUP: the agent alone cannot read it
+REPORT_HOSTS = REPORT_DIR + '/known_hosts'
+CARETAKER = OPT + '/current/caretaker/bin/caretaker'
 HOST_NS = '/usr/bin/nsenter --net=/proc/1/ns/net -- '   # runs what follows in the host's network namespace
 WALLS_PY = OPT + '/current/walls/fork-fleet-walls.py'
 # Walls of fork-fleet-walls/wsl2 (and /linux) that are about the fleet launcher's job units. Here the job unit is T3's
@@ -117,6 +128,12 @@ CODE = {'fork-kit/pc-agents/sbin/pc-agents': ('sbin/pc-agents', 0o755),
         '.github/scripts/fork-fleet-job-paths.txt': ('walls/fork-fleet-job-paths.txt', 0o644),
         'fork-kit/pc-agents/lib/attestation.py': ('lib/attestation.py', 0o644),
         'fork-kit/pc-agents/lib/sigstore-trust.json': ('lib/sigstore-trust.json', 0o644)}
+# The caretaker's own files, as caretaker-user-install copies them (its bin finds lib/ and common/ beside it)
+CARETAKER_LIB = ('apply', 'cli', 'docs', 'gh', '__init__', 'mainred', 'prune', 'report', 'rules', 'snapshot', 'work')
+CODE['fork-kit/caretaker/bin/caretaker'] = ('caretaker/bin/caretaker', 0o755)
+CODE['fork-kit/common/t3_api.py'] = ('caretaker/common/t3_api.py', 0o644)
+for _n in CARETAKER_LIB:
+    CODE[f'fork-kit/caretaker/lib/caretaker/{_n}.py'] = (f'caretaker/lib/caretaker/{_n}.py', 0o644)
 for _w, _m in (('linux', 0o755), ('wsl2', 0o755), ('linux.fixture.json', 0o644), ('wsl2.fixture.json', 0o644)):
     CODE['.github/scripts/fork-fleet-walls/' + _w] = ('walls/fork-fleet-walls/' + _w, _m)
 
@@ -160,6 +177,36 @@ SPEC = {
                   '/home/NAME: one folder under /home (the unit hides every other home)'),
     'sudoRules': (list, [], lambda v: rules_problem(v)),
     'keepUserManager': (bool, False, None),
+    'caretakerReport': (dict, {}, None),   # {} : no reporter; else REPORT_SPEC (config() checks it)
+}
+# A path glob the reporter's unit passes on its command line: absolute or under the agent's home (~/), of characters
+# systemd and the shell take as they are (no blank, quote, %, $ or backslash)
+REPORT_GLOB = re.compile(r'(~/|/)[A-Za-z0-9._/*?\[\]-]{0,200}')
+
+
+def globs_problem(value, need):
+    if need and not value or len(value) > 32:
+        return ('1' if need else '0') + ' to 32 globs'
+    bad = next((g for g in value if not isinstance(g, str) or not REPORT_GLOB.fullmatch(g)), None)
+    return None if bad is None else f'{bad!r}: an absolute or ~/ path glob of letters, digits and . _ / * ? [ ] -'
+
+
+REPORT_SPEC = {
+    'name': (str, machine_file.REQUIRED, lambda v: None if re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,63}', v) else
+             'letters, digits, ".", "_" and "-" (what `caretaker receive NAME` takes)'),
+    'host': (str, machine_file.REQUIRED, lambda v: is_ip_list([v], False) or
+             (None if ':' not in v else 'an IPv4 address (the firewall lets the reporter through over IPv4 only)')),
+    'port': (int, machine_file.REQUIRED, lambda v: None if 1 <= v <= 65535 else '1 to 65535'),
+    'user': (str, machine_file.REQUIRED, lambda v: None if re.fullmatch(r'[a-z_][a-z0-9_-]{0,31}', v) else
+             'a user name on the caretaker\'s machine'),
+    'hostKey': (str, machine_file.REQUIRED,
+                lambda v: None if re.fullmatch(r'(ssh-ed25519|ecdsa-sha2-nistp256|ssh-rsa) [A-Za-z0-9+/]{40,800}={0,2}',
+                                               v) else 'the caretaker\'s ssh host key: TYPE BASE64, as its known_hosts '
+                'line has it after the host'),
+    'gid': (int, 1199, lambda v: None if 1000 <= v < 60000 else '1000 to 59999'),
+    'globs': (list, machine_file.REQUIRED, lambda v: globs_problem(v, True)),
+    'pins': (list, [], lambda v: globs_problem(v, False)),
+    'pinNames': (list, [], lambda v: globs_problem(v, False)),
 }
 REPO_NAME = re.compile(r'[A-Za-z0-9][A-Za-z0-9-]{0,38}/(?!\.+$)[A-Za-z0-9._-]{1,100}')   # not `.` or `..`
 AUTO_UPDATE = {'enabled': (bool, machine_file.REQUIRED, None),
@@ -284,9 +331,45 @@ def config():
             f'{where}.sudoRules: {bad!r} is not `{c["agentUser"]} HOST=(RUNAS) [TAG:] COMMAND[, COMMAND]`: HOST ALL '
             'or a host name, RUNAS ALL or user names, no alias, no SETENV, each COMMAND an absolute path with plain '
             'arguments (no wildcard, no ALL)')
+    if c['caretakerReport']:
+        c['caretakerReport'] = r = machine_file.fields(c['caretakerReport'], REPORT_SPEC, where + '.caretakerReport')
+        if r['gid'] == c['agentUid']:
+            raise machine_file.MachineFileError(f'{where}.caretakerReport.gid: not the agent\'s own ({c["agentUid"]}): '
+                                                'the agent must never have the reporter\'s group')
     global USER, HOME
     USER, HOME = c['agentUser'], c['agentHome']
     return c
+
+
+def units(c):
+    """The kit's units on this machine: UNITS, and the reporter's when the machine file has one."""
+    return UNITS + (REPORT_UNITS if c['caretakerReport'] else ())
+
+
+def timers(c):
+    """The kit's timers on this machine, enabled and running with T3."""
+    return TIMERS + (REPORT_UNITS[1:] if c['caretakerReport'] else ())
+
+
+def report_group_problem(c):
+    """Why the reporter's group is not REPORT_GROUP with the machine file's gid and no members (none of another
+    name has that gid), or None. Missing is fine before setup (need=False): setup makes it."""
+    r = c['caretakerReport']
+    _, groups = users()
+    have = gid(REPORT_GROUP)
+    if have is not None and have != r['gid']:
+        return f'group {REPORT_GROUP} has gid {have}, not caretakerReport.gid {r["gid"]}: set one to the other'
+    try:
+        with open(ROOT + '/etc/group', encoding='utf-8') as f:
+            other = next((p[0] for p in (line.split(':') for line in f)
+                          if len(p) > 2 and p[2] == str(r['gid']) and p[0] != REPORT_GROUP), None)
+    except FileNotFoundError:
+        other = None
+    if other:
+        return f'gid {r["gid"]} (caretakerReport.gid) is group {other}\'s: pick a free gid'
+    if groups.get(REPORT_GROUP):
+        return f'group {REPORT_GROUP} has members ({", ".join(groups[REPORT_GROUP])}): it must have none'
+    return None
 
 
 def fork_downloads(c):
@@ -474,15 +557,20 @@ def firewall(c):
     connections into it, to T3's port (from `peers` and `allow`, or a public address). agent_in: nothing the
     namespace starts reaches the host itself (but devPorts at HOST_IP with keepUserManager). agent_dnat: T3's port
     on the host's own addresses goes to the namespace (in a table ip of its own, NAT_TABLE: `fib` there needs only
-    nft_fib_ipv4, which WSL2's kernel has, not nft_fib_inet); agent_snat: the namespace's traffic leaves as the host's."""
+    nft_fib_ipv4, which WSL2's kernel has, not nft_fib_inet); agent_snat: the namespace's traffic leaves as the host's.
+    With caretakerReport, agent_out lets the reporter's group (REPORT_GROUP: its unit's, never the agent's) through to
+    the caretaker's host and port alone, before every drop: by gid, which nft reads from the socket as it is made,
+    not by the unit's control group (resolved once when the firewall loads, gone when the oneshot unit's ends)."""
     allow4 = no_overlap([a for a in c['allow'] if ':' not in a])
     allow6 = no_overlap([a for a in c['allow'] if ':' in a])
     from4 = no_overlap([a for a in c['peers'] + c['allow'] if ':' not in a])   # a peer may be inside an allowed net
     port, dev, kept = c['port'], dev_ports(c), c['keepUserManager']
     h, dnat = f'"{VETH_HOST}"', f'fib daddr type local tcp dport {port} dnat to {AGENT_IP}'
+    r = c['caretakerReport']
+    report = [f'meta skgid {r["gid"]} ip daddr {r["host"]} tcp dport {r["port"]} accept'] if r else []
     rules = {
         'agent_out': ('filter hook output priority filter', [
-            f'meta skuid != {c["agentUid"]} accept', 'ct state established,related accept',
+            f'meta skuid != {c["agentUid"]} accept', 'ct state established,related accept', *report,
             *([f'oifname "lo" tcp dport {{ {dev} }} accept'] if kept else []), 'oifname "lo" drop',
             *([f'ip daddr {nft_set(allow4)} accept'] if allow4 else []),
             *([f'ip6 daddr {nft_set(allow6)} accept'] if allow6 else []),
@@ -510,6 +598,71 @@ def firewall(c):
             f'\tchain {chain} {{\n\t\ttype {hook}; policy accept;\n' + ''.join(f'\t\t{r}\n' for r in body) + '\t}\n'
             for chain, (hook, body) in chains.items()) + '}\n'
     return HEAD + table('inet', TABLE, rules) + table('ip', NAT_TABLE, nat)
+
+
+def report_files(c):
+    """The reporter's files (caretakerReport): its known_hosts (the caretaker's host key alone) and its units. It
+    runs as the agent with REPORT_GROUP, takes everything from its command line (root's, from the machine file; never
+    the agent's ~/.config/caretaker/report.json), reads the agent's home read-only, and reaches the caretaker's host
+    alone. The agent can stop it (its uid), never read its key or memory (ptrace needs the same group too)."""
+    r = c['caretakerReport']
+    if not r:
+        return {}
+    ssh = ' '.join(['/usr/bin/ssh', '-F', 'none', '-p', str(r['port']), '-i', REPORT_KEY, '-o', 'IdentitiesOnly=yes',
+                    '-o', f'UserKnownHostsFile={REPORT_HOSTS}', '-o', 'GlobalKnownHostsFile=/dev/null',
+                    '-o', 'StrictHostKeyChecking=yes', '-o', 'UpdateHostKeys=no', '-o', 'BatchMode=yes',
+                    '-o', 'ConnectTimeout=10', '-o', 'ServerAliveInterval=15', f'{r["user"]}@{r["host"]}'])
+    args = ' '.join([f'"{ssh}"', *r['globs'], *(f'--pins {g}' for g in r['pins']),
+                     *(f'--pin-names {g}' for g in r['pinNames'])])
+    hosts = f'[{r["host"]}]:{r["port"]} {r["hostKey"]}\n' if r['port'] != 22 else f'{r["host"]} {r["hostKey"]}\n'
+    sd = '/etc/systemd/system/'
+    return {
+        REPORT_HOSTS: (hosts, 0o644),
+        sd + REPORT_UNITS[0]: (HEAD + f'''[Unit]
+Description=caretaker reporter {r["name"]}: the agent's worktree list to the caretaker (pc-agents kit)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User={USER}
+Group={REPORT_GROUP}
+Environment=HOME={HOME} PATH=/usr/bin:/bin GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+ExecStart=/usr/bin/python3 -I -B {CARETAKER} report --ssh {args}
+TimeoutStartSec=2min
+Nice=10
+MemoryMax=512M
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths={HOME}
+InaccessiblePaths=-/mnt -/media -/run/media -/tmp/.X11-unix -/run/tailscale -/run/docker.sock -/run/containerd
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateIPC=yes
+ProtectProc=invisible
+IPAddressDeny=any
+IPAddressAllow={r["host"]}/32
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+LockPersonality=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+SystemCallArchitectures=native
+''', 0o644),
+        # every minute after the last run ended (a slow one never overlaps the next)
+        sd + REPORT_UNITS[1]: (HEAD + f'[Unit]\nDescription=caretaker reporter {r["name"]} every minute\n\n[Timer]\n'
+                               'OnActiveSec=30s\nOnUnitInactiveSec=1min\nAccuracySec=5s\n\n[Install]\n'
+                               'WantedBy=timers.target\n', 0o644),
+    }
 
 
 def render(c):
@@ -596,6 +749,7 @@ WantedBy=multi-user.target
         sd + UPDATE + '.timer': (HEAD + '[Unit]\nDescription=pc-agents automatic T3 update, hourly\n\n[Timer]\n'
                                  'OnActiveSec=10min\nOnUnitActiveSec=1h\nRandomizedDelaySec=20min\n\n[Install]\n'
                                  'WantedBy=timers.target\n', 0o644),
+        **report_files(c),
     }
 
 
