@@ -1,11 +1,7 @@
 {
   "why": "Upstream adds every built-in driver's default instance (`codex`, `claudeAgent`, ...) here when the settings do not name it, so a default the owner turned off is still listed and started. The fork's `removedBuiltInProviderInstances` (forkRemovedProviderInstances.ts in contracts) lists defaults the owner removed; the import and one `continue` keep a listed id out of the derived instances. An empty list, the default, leaves upstream's behaviour.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-19",
-    "added": [
-      "isRemovedBuiltInProviderInstance,",
-      "if (isRemovedBuiltInProviderInstance(settings, instanceId)) continue; // Fork"
-    ]
-  }
+  "added": [
+    "isRemovedBuiltInProviderInstance,",
+    "if (isRemovedBuiltInProviderInstance(settings, instanceId)) continue; // Fork"
+  ]
 }
