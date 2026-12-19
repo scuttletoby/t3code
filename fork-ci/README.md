@@ -80,6 +80,7 @@ Each action's README has a full example, every input and output, and what happen
 | [weakened-tests](actions/weakened-tests/README.md)   | reports (never fails) the existing tests a pull request deletes, skips or weakens                      | `config`, `token`                         | `status`, `count`, `missing_why`                  | `.github/weakened-tests.json` (optional: added patterns)  |
 | [root-cause](actions/root-cause/README.md)           | a bug-fix pull request's body names its cause at `file:line` and its changed regression test           | `mode`, `labels`, `title`, `token`        | `status`, `missing`, `issues`                     | none                                                      |
 | [issue-state](actions/issue-state/README.md)         | a pull request body says what it does to issues; merging it ticks, adds and closes them                | `command`, `config`, `dry-run`, `token`   | `status`                                          | `.t3code/issues.json` (`state`)                           |
+| [board-sync](actions/board-sync/README.md)           | keeps a Project (v2) board and the issues current on each issue and pull request event                 | `command`, `config`, `board-token`        | none                                              | `.t3code/issues.json` (`board`)                           |
 | [owner-questions](actions/owner-questions/)          | lists the open owner questions; `label` mode keeps the label on just the waiting ones                  | `config`, `mode`, `template`, `token`     | `count`, `changed`, `questions`, `incomplete`     | `.t3code/issues.json` (optional)                          |
 | [issue-labels](actions/issue-labels/README.md)       | size:big from sub-issues, status:blocked from "blocked by" links, stale agent claims off               | `command`, `apply`, `hours`, `token`      | none                                              | `.t3code/issues.json` (`labels`)                          |
 | [secret-scan](actions/secret-scan/README.md)         | gitleaks (pinned, checksum-checked) over a PR's or push's commits, or the whole history; redacted      | `mode`, `upstream`, `token`               | none                                              | `.gitleaks.toml` (optional, default branch)               |
@@ -134,11 +135,13 @@ sleeps, and each failure kept as a fixed test before its fix merges. Projects li
 
 ## How a release is made
 
-[`.github/workflows/fork-ci-release.yml`](../.github/workflows/fork-ci-release.yml) follows main: the
-green secret scan of each push to main (`fork-secret-scan.yml`) starts it for exactly the commit it
-scanned, and it can also be started by hand (`source`: a main commit; empty for main's tip). It runs
+[`.github/workflows/fork-ci-release.yml`](../.github/workflows/fork-ci-release.yml) follows main: each
+finished secret scan of a push to main (`fork-secret-scan.yml`) starts it, and it plans main's tip
+as it is then (scans finish out of order, so only the tip is sure to be planned last; a tip whose
+scan has not finished plans nothing, and that scan's own run plans it again). It can also be started
+by hand (`source`: a main commit; empty for main's tip). It runs
 [`.github/scripts/fork-ci-release.py`](../.github/scripts/fork-ci-release.py) on that commit. It
-makes a release only when the commit is on main, that push's `Secret scan` is green (the config's
+makes a release only when the commit is on main, its push's `Secret scan` is green (the config's
 `requiredCheck`, `requiredWorkflow` and `requiredEvents`), no newer main commit is released already,
 and the release files changed. The night's full suite (Fork tests daily) does not gate it: its reds
 open an issue that becomes a fix pull request, and each kit's install self-check and rollback
