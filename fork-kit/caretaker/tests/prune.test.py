@@ -37,6 +37,7 @@ class Hub:
         self.dates = {sha('t1'): 1, sha('t2'): 2, sha('t3'): 3, sha('t4'): 4, sha('t5'): 5, sha('t0'): 0}
         self.released = ['v1']
         self.assets = {}                    # tag: its Release's file digests ('sha256:<hex>' or None)
+        self.messages = {}                  # annotated tag sha: its message
         self.prs = [  # n, head, sha, state, merged, base
             (1, 'merged', sha('m'), 'closed', True, 'main'), (2, 'closed', sha('c'), 'closed', False, 'main'),
             (3, 'open-head', sha('oh'), 'open', False, 'stack-base'), (4, 'stack-base', sha('sb'), 'open', False, 'main')]
@@ -120,7 +121,8 @@ class Hub:
         if '/git/tags/' in base or '/git/commits/' in base:
             s = base.rsplit('/', 1)[1]
             when = '2026-01-01T00:00:0%dZ' % self.dates[s]
-            return {'tagger': {'date': when}, 'object': {'sha': sha('commit of ' + s), 'type': 'commit'}} \
+            return {'tagger': {'date': when}, 'object': {'sha': sha('commit of ' + s), 'type': 'commit'},
+                    'message': self.messages.get(s, 'notes\n')} \
                 if '/git/tags/' in base else {'committer': {'date': when}}
         if '/git/blobs/' in base:
             s = base.rsplit('/', 1)[1]
@@ -371,6 +373,7 @@ class Prune(unittest.TestCase):
         s = self.run_pass(archive_fn=lambda *a: {})
         self.assertEqual(self.hub.deletes, [])
         self.assertEqual({x['why'] for x in s['skipped']}, {'not in the archive'})
+        self.assertEqual(self.held()['failed'][REPO]['tags/v2'], [sha('t2'), 1], 'counted: held after FAIL_LIMIT')
         calls = []
 
         def checkout_during_archive(cmd, **k):      # the archive took long and someone checked out lonely
@@ -466,12 +469,13 @@ class Prune(unittest.TestCase):
         os.makedirs(os.path.join(lib, 'kit', 'versions', sha('commit of ' + sha('t0'))))
         with open(os.path.join(conf, 'kit', 'pin.json.bak-old'), 'w') as f:
             json.dump({'sha': sha('t2').upper()}, f)
-        here = {'name': 'this machine', 'globs': [conf + '/*/pin.json*'], 'names': [lib + '/*/versions/*']}
+        here = {'name': 'this machine', 'globs': [conf + '/*/pin.json*'], 'names': [lib + '/*/versions/*'],
+                'repos': [REPO]}
 
         def cfg(*sources, releases='delete'):
             c = config(self.sd)
             c['prune']['pins'] += list(sources)
-            c['repos'][0]['prune']['tags'][0]['releases'] = releases
+            c['repos'][0]['prune']['tags'][0].update(releases=releases, liveSource='this machine')
             prune.check_config(c, c['repos'])
             return c
         s = self.run_pass(cfg=cfg(here))
@@ -491,7 +495,39 @@ class Prune(unittest.TestCase):
                              (['sha256:' + 'cd' * 32, None], 'has no sha256')):
             self.hub.assets['v1'] = digests
             self.assertIn(why, self.run_pass(cfg=cfg(here, live))['kept']['tag v1'])
+        # no Release (or not every file on it): a sha256 its tag message names keeps it (release tags list their jars)
+        self.hub.assets, self.hub.tags['v1'], self.hub.dates[sha('t1b')] = {}, (sha('t1b'), 'tag'), 1
+        self.hub.messages[sha('t1b')] = 'v1\n\njar: a.jar sha256=' + 'AB' * 32 + '\n'
+        self.assertIn('tag message', self.run_pass(cfg=cfg(here, live))['kept']['tag v1'])
+        self.hub.tags['v1'] = (sha('t1'), 'tag')
+        # between the plan and the delete (the archive takes minutes): a build of it put live, or its Releases
+        # changed: it stays this pass
+        self.run_pass(cfg=cfg(here, live))
+
+        def goes_live(*a):
+            with open(os.path.join(self.sd, 'live.txt'), 'a') as f:
+                f.write('ab' * 32 + '\n')
+            return fake_archive(*a)
+
+        def new_release_file(*a):
+            self.hub.assets['v1'] = self.hub.assets['v1'] + ['sha256:' + 'ef' * 32]
+            return fake_archive(*a)
+        for change, why in ((goes_live, 'pins read again after the archive'),
+                            (new_release_file, 'changed since the plan')):
+            with open(os.path.join(self.sd, 'live.txt'), 'w') as f:
+                f.write('node-a plugins/b.jar ' + '12' * 32 + '\n')
+            self.hub.assets['v1'] = ['sha256:' + 'ab' * 32]
+            s = self.run_pass(cfg=cfg(here, live), archive_fn=change)
+            self.assertIn(why, {x['ref']: x['why'] for x in s['skipped']}.get('tags/v1', ''), s['skipped'])
+        self.assertNotIn('tags/v1', self.hub.deletes)
         self.hub.assets = {}
+        self.run_pass(cfg=cfg(here, releases='keep'))        # kept: its plan ends
+        # deleting Releases needs the family's named, required machine pin source that lists the repository (what
+        # runs, by sha256); a source that covers every repository by default does not count
+        for sources in ((), (dict(here, name='elsewhere'),), (dict(here, repos=[]),), (dict(here, repos=['x/y']),),
+                        (dict(here, required=False),)):
+            with self.assertRaisesRegex(prune.PruneConfigError, 'needs "liveSource"'):
+                cfg(*sources)
         # a required machine source not read, or read only in part: no tag of the repositories it pins goes
         # (branches still do). Matches nothing, one of its globs matches nothing, a "globs" match is a folder (only
         # its name would be read), a file older than maxAgeHours, its command fails
