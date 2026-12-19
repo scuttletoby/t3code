@@ -1820,8 +1820,8 @@ def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup `slice_cg`), else None.
     One rule with bin/heavy heavy_scope_of (in_heavy_scope: a nested run), so the caller heavy facts credits with its
     own job is exactly a caller heavy runs nested, whose start check never runs (tests/facts.test.py OneScopeRule
-    checks the two copies agree: the same body, and the same answers; plain heavy loads no kit module, so that copy
-    stays). Only the scope itself: a cgroup below it is
+    checks the two copies agree: the same body, and the same answers; plain heavy loads only the small
+    lib/heavy_signals.py, not this module, so that copy stays). Only the scope itself: a cgroup below it is
     not nested for heavy, so a heavy started there runs its own start check, which must never get the job's room."""
     if not cgroup or not slice_cg:
         return None
