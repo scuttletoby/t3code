@@ -30,6 +30,7 @@ LOADED = '/run/pc-agents/firewall.loaded'   # sha256 of the firewall file and `n
 # out (masqueraded; the firewall's forward chain keeps the walls) and forwards T3's port to it. load-firewall makes it.
 NETNS, VETH_HOST, VETH_AGENT = 'pc-agents', 'pca-host', 'pca-agent'
 NETNS_PATH = '/run/netns/' + NETNS
+NETNS_MADE = '/run/pc-agents/netns.made'   # NETNS_PATH's device and inode when load-firewall made it: any other is remade
 HOST_IP, AGENT_IP = '169.254.211.1', '169.254.211.2'
 IP = '/usr/bin/ip'   # iproute2's (Debian and Ubuntu: /usr/bin/ip, with /usr/sbin/ip a link to it)
 IP_FORWARD = '/proc/sys/net/ipv4/ip_forward'
@@ -459,7 +460,8 @@ def nft_set(items):
 
 
 def no_overlap(items):
-    """items (IPv4 networks) without those inside an earlier or wider one: nft refuses overlapping set elements."""
+    """items (networks of one IP version) without those inside an earlier or wider one: nft refuses overlapping set
+    elements."""
     nets = [ipaddress.ip_network(a, strict=False) for a in items]
     return [a for i, (a, n) in enumerate(zip(items, nets))
             if not any(o.supernet_of(n) and (o != n or j < i) for j, o in enumerate(nets) if j != i)]
@@ -473,8 +475,8 @@ def firewall(c):
     namespace starts reaches the host itself (but devPorts at HOST_IP with keepUserManager). agent_dnat: T3's port
     on the host's own addresses goes to the namespace (in a table ip of its own, NAT_TABLE: `fib` there needs only
     nft_fib_ipv4, which WSL2's kernel has, not nft_fib_inet); agent_snat: the namespace's traffic leaves as the host's."""
-    allow4 = [a for a in c['allow'] if ':' not in a]
-    allow6 = [a for a in c['allow'] if ':' in a]
+    allow4 = no_overlap([a for a in c['allow'] if ':' not in a])
+    allow6 = no_overlap([a for a in c['allow'] if ':' in a])
     from4 = no_overlap([a for a in c['peers'] + c['allow'] if ':' not in a])   # a peer may be inside an allowed net
     port, dev, kept = c['port'], dev_ports(c), c['keepUserManager']
     h, dnat = f'"{VETH_HOST}"', f'fib daddr type local tcp dport {port} dnat to {AGENT_IP}'
@@ -541,6 +543,9 @@ Environment=PATH={HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin SHELL=/bin/bash
 # in the host's network namespace (where the firewall, the routes and the other units are), not the agent's
 ExecStartPre=+{HOST_NS}{CHECK} load-firewall
 ExecStartPre=+{HOST_NS}{CHECK} check
+# last: systemd joined {NETNS_PATH} as it was when this start began, so a namespace load-firewall made again above is
+# not the one T3 would run in (an old one, or the host's): fail this start, Restart= then starts T3 in the new one
+ExecStartPre=/bin/sh -c '[ "$$(/usr/bin/stat -Lc %%d:%%i /proc/self/ns/net)" = "$$(/usr/bin/stat -Lc %%d:%%i {NETNS_PATH})" ] || {{ echo "T3 would not run in {NETNS_PATH} as it is now: starting again" >&2; exit 1; }}'
 ExecStart={runtime(c)}/t3 serve
 Restart=on-failure
 RestartSec=30
@@ -670,12 +675,15 @@ def ensure_network():
     ns, host = netns_id(NETNS_PATH), netns_id('/proc/1/ns/net')
     if host is None or netns_id('/proc/self/ns/net') != host:   # else `ip` below would change another namespace
         return 'load-firewall runs in the host\'s network namespace only (that of pid 1)'
-    # missing, a left-over file that is no namespace, or one that is the host's (`ip netns attach`): the veth and
-    # the default route below would then go to the host's own namespace
-    if ns is None or ns == host or ns[0] != host[0] or ip('-n', NETNS, 'link', 'show', 'lo'):
+    # missing, a left-over file that is no namespace, or any namespace this did not make (the host's own, `ip netns
+    # attach`, or another process's): the veth and the default route below would go there
+    if ns is None or ns == host or ns[0] != host[0] or made_netns() != ns or ip('-n', NETNS, 'link', 'show', 'lo'):
         ip('netns', 'delete', NETNS)
         if why := ip('netns', 'add', NETNS):
             return why
+        if (ns := netns_id(NETNS_PATH)) is None or ns == host:
+            return f'ip netns add {NETNS} made no namespace of its own at {NETNS_PATH}'
+        save(NETNS_MADE, f'{ns[0]} {ns[1]}\n')
     if ip('-n', NETNS, 'link', 'show', VETH_AGENT):   # a new namespace, or its veth gone: a host end left is stale
         ip('link', 'delete', VETH_HOST)
         if why := ip('link', 'add', VETH_HOST, 'type', 'veth', 'peer', 'name', VETH_AGENT, 'netns', NETNS):
@@ -704,17 +712,30 @@ def netns_id(path):
     return st.st_dev, st.st_ino
 
 
+def made_netns():
+    """(device, inode) NETNS_MADE holds (NETNS_PATH's when load-firewall made it), or None."""
+    try:
+        with open(ROOT + NETNS_MADE, encoding='ascii') as f:
+            dev, ino = f.read().split()
+        return int(dev), int(ino)
+    except (OSError, ValueError):
+        return None
+
+
 def network_problem(before_enable=False):
     """Why NETNS is not the agent's own network namespace with T3 in it, or None. before_enable: T3 has not started."""
     ns, host = netns_id(NETNS_PATH), netns_id('/proc/1/ns/net')
-    if ns is None or host is None or ns[0] != host[0] or ns == host:
-        return f'{NETNS_PATH} is not a network namespace of its own (pc-agents load-firewall makes it)'
+    if ns is None or host is None or ns[0] != host[0] or ns == host or made_netns() != ns:
+        return f'{NETNS_PATH} is not the network namespace pc-agents load-firewall made (it makes it again)'
     if before_enable:
         return None
-    for _ in range(2):   # a T3 that restarted between the two looks: once more
+    pid = seen = None
+    for _ in range(2):   # T3 restarting between the looks (its pid gone, or a new one): once more
         pid = props(run(['/usr/bin/systemctl', 'show', '-p', 'MainPID', UNIT]).stdout).get('MainPID', '0')
-        if pid in ('', '0') or netns_id(f'/proc/{pid}/ns/net') == ns:
+        if pid in ('', '0') or (seen := netns_id(f'/proc/{pid}/ns/net')) == ns:
             return None
+    if seen is None:   # still unreadable: a T3 that is ending; its next start checks the namespace (the unit's last step)
+        return None
     return f'T3 (pid {pid}) does not run in {NETNS_PATH}; restart it: systemctl restart {UNIT}'
 
 
@@ -732,14 +753,14 @@ def network_notes():
     if forward != '1' or not os.path.exists(f'{ROOT}/sys/class/net/{VETH_HOST}'):
         notes.append(f'no link out ({VETH_HOST} gone or IPv4 forwarding off): pc-agents load-firewall makes it again')
     r = run(['/usr/sbin/nft', 'list', 'chains'])
-    table = chain = None
+    table, chain = 'none', None
     drops = []
     for line in r.stdout.splitlines() if r.returncode == 0 else ():
         if m := re.match(r'table (\S+ \S+) \{', line.strip()):
             table = m.group(1)
         elif m := re.match(r'chain (\S+) \{', line.strip()):
             chain = m.group(1)
-        elif 'hook forward' in line and re.search(r'policy drop;', line):
+        elif 'hook forward' in line and 'policy drop;' in line and table.split()[0] in ('ip', 'ip6', 'inet'):
             drops.append(f'{table} {chain}')
     if drops:
         notes.append(f'a forward chain drops by default ({", ".join(drops)}): unless it accepts {VETH_HOST} both '

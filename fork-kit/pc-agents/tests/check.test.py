@@ -465,6 +465,9 @@ class Unit(Case):
         network = files['/etc/systemd/system/pc-agents-network.service'][0]
         self.assertIn('\nExecStart=/opt/pc-agents/current/sbin/pc-agents load-firewall\n', network)
         self.assertNotIn('RemainAfterExit', network)   # inactive once done: every start and restart of T3 runs it again
+        last = [x for x in unit.splitlines() if x.startswith('ExecStartPre=')][-1]   # systemd joined it as the start began
+        self.assertEqual(last.split(' ||')[0], 'ExecStartPre=/bin/sh -c \'[ "$$(/usr/bin/stat -Lc %%d:%%i /proc/self/ns/net)" = '
+                         '"$$(/usr/bin/stat -Lc %%d:%%i /run/netns/pc-agents)" ]')
         self.assertIn('\nStartLimitBurst=5\n', unit)
         self.assertIn('\nRestartPreventExitStatus=77\n', unit)   # a policy T3 cannot apply is not retried
         self.assertIn('\nSuccessExitStatus=130\n', unit)   # T3's exit on SIGTERM: a stop is not a failure
@@ -507,6 +510,10 @@ class Unit(Case):
         self.machine({**CONFIG, 'allow': ['100.64.0.0/10']})   # a peer inside an allowed net: nft refuses overlaps
         nft = k.render(k.config())['/etc/pc-agents/firewall.nft'][0]
         self.assertIn('ip saddr { 100.64.0.0/10 } tcp dport 3800 accept', nft)
+        self.machine({**CONFIG, 'allow': ['10.0.0.0/8', '10.1.0.0/16', 'fd00::/8', 'fd00:1::/32']})
+        nft = k.render(k.config())['/etc/pc-agents/firewall.nft'][0]
+        self.assertIn('ip daddr { 10.0.0.0/8 } accept', nft)
+        self.assertIn('ip6 daddr { fd00::/8 } accept', nft)
         for bad in ('80-90', '5000-4000', '4100', '4100-70000', ' 4100-4199', 4100):
             with self.subTest(devPorts=bad):
                 self.machine({**CONFIG, 'devPorts': bad})
@@ -544,11 +551,12 @@ class Unit(Case):
         self.walled()
         self.assertNotIn('(note:', self.check()[1])
         self.write('/proc/sys/net/ipv4/ip_forward', '0\n')
-        self.write('/log/nft-loaded', self.read('/log/nft-loaded') + 'table ip filter {\n\tchain FORWARD {\n'
-                   '\t\ttype filter hook forward priority filter; policy drop;\n\t}\n}\n')
+        self.write('/log/nft-loaded', self.read('/log/nft-loaded') + ''.join(
+            f'table {t} {{\n\tchain FORWARD {{\n\t\ttype filter hook forward priority filter; policy drop;\n\t}}\n}}\n'
+            for t in ('ip filter', 'bridge filter')))   # a bridge's forward chain sees no routed IPv4
         out = self.check()[1]
         self.assertIn('no link out (pca-host gone or IPv4 forwarding off)', out)
-        self.assertIn('a forward chain drops by default (ip filter FORWARD)', out)
+        self.assertIn('a forward chain drops by default (ip filter FORWARD):', out)
 
     def test_config(self):
         # The kit passes these; T3 itself tells a complete object from a partial one and does not start on a partial.

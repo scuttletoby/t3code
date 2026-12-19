@@ -524,12 +524,18 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   a write, followed by an edit of the machine file, is not mistaken for a hand edit.
 - **The agent's network namespace:** `load-firewall` (setup, `pc-agents-network.service` before every T3 start and
   restart, and T3's own start) keeps what holds and fixes what is missing: a namespace that is gone (a distro
-  restart), not one, or the host's own (`ip netns attach`) is made again, a veth pair whose agent end is gone is made again (a stale host end removed first), and addresses,
+  restart), not one, or any it did not make itself (the host's own by `ip netns attach`, another's; it keeps the one
+  it made in `/run/pc-agents/netns.made`) is made again, a veth pair whose agent end is gone is made again (a stale host end removed first), and addresses,
   links, the default route and IPv4 forwarding are set (`replace`: the same every time). A new namespace marks a
-  restart pending, so a T3 still in the old one restarts; until then the `network` wall fails. Upgrading from a kit
+  restart pending, so a T3 still in the old one restarts; until then the `network` wall fails. systemd joins the
+  namespace once, as a start of T3 begins, so the unit's last step before T3 compares T3's namespace with the one at
+  `/run/netns/pc-agents` and fails that start when they differ; `Restart=` then starts T3 in the new one. Upgrading from a kit
   without the namespace restarts T3 once (its unit changed). A `pc-agents-network.service` that fails leaves T3 down
   only where the namespace is missing; T3's `Restart=` then tries again, the network unit first. **Downgrading** to a
-  kit without the namespace: first `nft delete table ip pc_agents_nat` and `ip netns delete pc-agents` (as root).
+  kit without the namespace: first `nft delete table ip pc_agents_nat`, `ip netns delete pc-agents`,
+  `rm /etc/systemd/system/pc-agents-network.service` and `systemctl daemon-reload` (as root). A kit of #2143 made
+  a host-bound `/run/netns/pc-agents` the agent's, and set the default route there: on such a host check
+  `ip route` and put the host's own default route back.
   The older kit replaces only `table inet pc_agents`, so a DNAT left behind would send T3's port into the empty
   namespace, and T3 could not be reached. A new T3 version is installed by
   root after the new firewall is loaded, so a slow or failed download never leaves the old firewall in place.

@@ -517,6 +517,9 @@ def setup(source, sha):
         if (st := k.lstat(mask)) and stat.S_ISLNK(st.st_mode) and os.readlink(k.ROOT + mask) == '/dev/null':
             os.unlink(k.ROOT + mask)
     k.run(['/usr/bin/systemctl', 'daemon-reload'])   # systemd reads the units as written, even if the install fails
+    # an older kit's network unit (RemainAfterExit) stays active after the reload, and T3's next start would then not
+    # run it: inactive, every start of T3 runs it again (a run cut by this stop is redone, it fixes what is missing)
+    k.run(['/usr/bin/systemctl', 'stop', k.NETWORK])
     if c['platform'] == 'linux':   # every run (one stopped after the write too): a running sshd reads the kit's file
         k.run(['/usr/bin/systemctl', 'try-reload-or-restart', 'ssh.service'])   # none running: nothing to do
     for path in k.masks(c):

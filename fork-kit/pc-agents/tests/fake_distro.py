@@ -206,6 +206,11 @@ OWN_NETNS = (  # (#2132's line, the line before it)
      'After=network-online.target\n'),
     ('# in the host\'s network namespace (where the firewall, the routes and the other units are), not the agent\'s\n', ''),
     ('/usr/bin/nsenter --net=/proc/1/ns/net -- ', ''), ('/usr/bin/nsenter --net=/proc/1/ns/net -- ', ''),
+    ('# last: systemd joined /run/netns/pc-agents as it was when this start began, so a namespace load-firewall made '
+     'again above is\n# not the one T3 would run in (an old one, or the host\'s): fail this start, Restart= then starts '
+     'T3 in the new one\nExecStartPre=/bin/sh -c \'[ "$$(/usr/bin/stat -Lc %%d:%%i /proc/self/ns/net)" = '
+     '"$$(/usr/bin/stat -Lc %%d:%%i /run/netns/pc-agents)" ] || { echo "T3 would not run in /run/netns/pc-agents as it '
+     'is now: starting again" >&2; exit 1; }\'\n', ''),
     ('IPAddressAllow=100.101.102.103/32 169.254.211.1/32\nNetworkNamespacePath=/run/netns/pc-agents\n',
      'IPAddressAllow=100.101.102.103/32\nSocketBindDeny=any\nSocketBindAllow=tcp:3800\nSocketBindAllow=tcp:4100-4199\n'))
 
@@ -324,12 +329,17 @@ class Case(unittest.TestCase):
         copy = tempfile.mkdtemp(prefix='pc-agents-kept-')
         self.addCleanup(shutil.rmtree, copy, ignore_errors=True)
         subprocess.run(['cp', '-a', self.root + '/.', copy + '/'], check=True)   # -a keeps hard links (T3's netns)
+        self.kept_made = getattr(self, 'kept_made', {})
+        self.kept_made[copy] = k.made_netns() is not None and k.made_netns() == k.netns_id(k.NETNS_PATH)
         return copy
 
     def restore(self, copy):
         """The fake root as keep() copied it, at the same path (the fake tools find the root from their own path)."""
         shutil.rmtree(self.root)
         subprocess.run(['cp', '-a', copy, self.root], check=True)
+        if getattr(self, 'kept_made', {}).get(copy):   # new inodes: the made namespace is the copy's
+            ns = k.netns_id(k.NETNS_PATH)
+            self.write(k.NETNS_MADE, f'{ns[0]} {ns[1]}\n')
 
     def path(self, p):
         return self.root + p
@@ -435,7 +445,9 @@ class Case(unittest.TestCase):
 
     def same_files(self, skip=()):
         """snapshot() as two runs that end the same must leave it: each path's kind and mode, owner, group and content
-        (not its mtime or inode), but the paths in skip."""
-        return {p: (v[0], v[1], v[2], v[5]) for p, v in self.snapshot().items() if p not in skip}
+        (not its mtime or inode), but the paths in skip. k.NETNS_MADE holds an inode: whether it is the namespace's."""
+        made = k.made_netns() == k.netns_id(k.NETNS_PATH)
+        return {p: (v[0], v[1], v[2], made if p == k.NETNS_MADE else v[5])
+                for p, v in self.snapshot().items() if p not in skip}
 
 
