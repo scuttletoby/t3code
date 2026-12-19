@@ -532,15 +532,22 @@ export const claudeMcpProfileForThread = Effect.fn("ClaudeMcpProfile.forThread")
   return isRefusal(plan) ? yield* plan : plan;
 });
 
-const PLAN_KEYS = new WeakMap<object, { readonly key: string | undefined }>();
+/**
+ * The plan's key, carried on the turn's MCP overrides as an own enumerable symbol property: a
+ * spread copy keeps it (upstream's key line gets `{ ...mcpOverrides, environmentKey }`, not the
+ * object the plan was made for), and JSON and the SDK's options never see it.
+ */
+const PLAN_KEY = Symbol("ClaudeMcpProfile.planKey");
+
+type PlanKeyHolder = { readonly [PLAN_KEY]?: { readonly key: string | undefined } };
 
 /**
- * The plan's part of the live-query key (`undefined` for `all`), found by the turn's MCP overrides,
+ * The plan's part of the live-query key (`undefined` for `all`), found on the turn's MCP overrides,
  * the only input of upstream's key line. Overrides with no plan get a key no planned turn has, so
  * such a turn never reuses a process a profile started (a pure function, as upstream's test asks).
  */
 export const planKeyFor = (mcpOverrides: object): string | undefined =>
-  (PLAN_KEYS.get(mcpOverrides) ?? { key: "unplanned" }).key;
+  ((mcpOverrides as PlanKeyHolder)[PLAN_KEY] ?? { key: "unplanned" }).key;
 
 /**
  * The plan's key part, or `undefined` for `all`. NUL keeps the joined names apart. A change of T3
@@ -1111,7 +1118,11 @@ export const makeClaudeMcpProfiles = Effect.gen(function* () {
     overrides: McpOverrides,
   ) {
     const plan = yield* planFor(thread, overrides);
-    PLAN_KEYS.set(overrides, { key: planKey(plan) });
+    Object.defineProperty(overrides, PLAN_KEY, {
+      value: { key: planKey(plan) },
+      enumerable: true,
+      configurable: true,
+    });
     return plan;
   });
 });
