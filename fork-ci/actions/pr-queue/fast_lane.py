@@ -8,7 +8,9 @@ One sweep (FastLane.sweep), oldest pull request first:
     `hold_labels` label, one by an author not in `authors` (when set: a public repository's owner-only lane).
   - a merge conflict (DIRTY, CONFLICTING): told once per head (notify_command too); its author resolves it. GitHub
     cannot update a branch that conflicts, so nothing else can move it.
-  - every required check's newest run passed: merged now, `--match-head-commit` the head the checks ran on.
+  - every required check's newest run passed, counted as the base's rules count them (as_ruled: a check they pin to
+    an App only by that App's runs), nothing of them still running, and no rule the queue does not judge: merged now
+    by GitHub's REST merge pinned to the head the checks ran on (merge()).
   - a required check running or never reported: left for the next run (an event starts it).
   - a required check red: each red one is judged (unrelated()). Every one of them shown by evidence not to be caused by
     the change, and every other required check passed: the OWNER BYPASS. One follow-up issue per check and PR (label
@@ -46,6 +48,9 @@ RED = ('FAILURE', 'ERROR', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED')
 FIELDS = ('number,title,isDraft,autoMergeRequest,mergeStateStatus,createdAt,statusCheckRollup,headRefOid,'
           'baseRefName,labels,author,url,isCrossRepository,reviewDecision')
 RECHECK = 'state,headRefOid,isDraft,autoMergeRequest,mergeStateStatus,statusCheckRollup,labels,author,reviewDecision'
+# A failed merge call that is no refusal: the head or the base moved (HTTP 409, or 405 "Base branch was modified"),
+# GitHub failed, or the call gave no answer (pr_queue.run_gh's "(stuck)").
+NOT_REFUSED_RE = re.compile(r'branch was modified|HTTP (409|5[0-9][0-9])|\(stuck\)', re.I)
 BYPASS_STATES = ('BLOCKED', 'UNSTABLE')   # GitHub refuses a plain merge for a red check; anything else is not ours
 # Rule kinds an admin merge may pass: the checks and the review are judged below, the rest do not stop a merge.
 RULES_OK = {'required_status_checks', 'pull_request', 'deletion', 'non_fast_forward', 'creation',
@@ -331,15 +336,29 @@ class FastLane:
 
     # --- writes -----------------------------------------------------------------------------------------------------
     def merge(self, n, head, admin=False):
-        """Merge PR n at `head`; True when it is merged (this call or already). A failed call is read back."""
-        a = ['pr', 'merge', str(n), '--repo', self.repo, f'--{self.cfg.merge_method}', '--match-head-commit', head]
-        r = self.q.gh_write(*a, *(['--admin'] if admin else []))
+        """Merge PR n at `head`: True when it is merged (this call or before), False when GitHub refused it, None when
+        nothing shows a refusal (the head or the base moved, the PR closed, no answer, GitHub failed, or it could not be
+        read back): nobody is told and the next run judges it anew. The plain merge is GitHub's REST merge pinned to the
+        head, so GitHub judges its rules at that moment; `gh pr merge` would first stop on its own read of
+        mergeStateStatus, which GitHub can leave BLOCKED after the last required check passed. The token is the
+        owner's and the rules may let it pass them, so the sweep judges what the rules count before either merge."""
+        if admin:
+            r = self.q.gh_write('pr', 'merge', str(n), '--repo', self.repo, f'--{self.cfg.merge_method}',
+                                '--match-head-commit', head, '--admin')
+        else:
+            r = self.q.gh_write('api', '-X', 'PUT', f'repos/{self.repo}/pulls/{n}/merge', '-f', f'sha={head}',
+                                '-f', f'merge_method={self.cfg.merge_method}', '--silent')
         if r.returncode == 0:
             return True
-        pr = self.q.view(n)
+        pr = self.q.view(n)   # the call may have merged it and lost the answer
         if pr and pr.get('state') == 'MERGED':
             return True
-        print(f'#{n}: the merge was refused: {r.stderr.strip()[:300]}')
+        err = (r.stderr or '').strip()[:300]
+        if (not pr or pr.get('state') != 'OPEN' or (pr.get('headRefOid') or '').lower() != head.lower()
+                or NOT_REFUSED_RE.search(err)):
+            print(f'#{n}: not merged this run, the next run judges it again: {err or "no answer"}')
+            return None
+        print(f'#{n}: the merge was refused: {err}')
         return False
 
     def ensure_label(self):
@@ -456,9 +475,12 @@ class FastLane:
         if why:
             print(f'#{n}: no bypass this run: {why}')
             return False
-        if self.merge(n, head, admin=True):
+        got = self.merge(n, head, admin=True)
+        if got:
             print(f'#{n}: merged with the owner bypass ({", ".join(sorted(reds))} unrelated)')
             return True
+        if got is None:
+            return False
         self.q.tell(n, head, 'owner bypass refused by GitHub',
                     'The fast lane found every red required check unrelated, but GitHub refused the admin merge '
                     '(the queue\'s log has GitHub\'s answer). When it names permissions: the queue\'s token must be '
@@ -510,33 +532,38 @@ class FastLane:
                                     self.q.stuck_fix(stuck[1], p.get('baseRefName') or 'its base'), kind='stuck',
                                     link=self.q.check_link(p, stuck[0]))
                 continue
-            if kind == 'green':
-                print(f'merge #{n} {(p.get("title") or "")[:70]}: every required check passed')
-                if not dry:
-                    if self.merge(n, head):
-                        merged += 1
-                    else:
-                        self.q.tell(n, head, f'merge refused by GitHub (merge state {p.get("mergeStateStatus")})',
-                                    'Every required check passed but GitHub refused the merge (the queue\'s log has '
-                                    'its answer): a review the branch rules need, or "up to date" required (the fast '
-                                    'lane brings nothing up to date: turn that rule off).', kind='refused')
-                continue
             if waiting:   # a red one, and others not finished: nothing to bypass yet
                 print(f'#{n}: {", ".join(sorted(reds))} red, still waiting for {", ".join(waiting)}')
                 continue
-            p = self.as_ruled(p)   # from here on the admin merge may follow: judge what the rules count
+            p = self.as_ruled(p)   # any merge may follow (the owner's token may pass the rules): judge what they count
             if p is None:
                 print(f'skip #{n}: the runs its branch rules count could not be read')
                 continue
             kind, reds, waiting = self.verdict(p)
             running = self.unfinished_anywhere(p) | set(waiting)
-            if kind == 'green' and not running:   # the red was not the pinned App's: GitHub's rules judge a plain merge
-                print(f'merge #{n}: every run its branch rules count passed')
-                if not dry and self.merge(n, head):
+            if kind == 'green' and not running:
+                why = self.rules_problem(p)   # the owner's token may pass the rules: no merge past one not judged here
+                if why:
+                    print(f'skip #{n}: every check passed, but {why}')
+                    if not dry and not isinstance(self.rules(p.get('baseRefName') or ''), str):   # a failed read: next run
+                        self.q.tell(n, head, 'not merged by the fast lane',
+                                    f'Every required check passed, but the fast lane does not merge it: {why[:200]}. '
+                                    'GitHub merges it once its rules are met (auto-merge), or change the rule.',
+                                    kind='refused')
+                    continue
+                print(f'merge #{n} {(p.get("title") or "")[:70]}: every run its branch rules count passed')
+                got = None if dry else self.merge(n, head)
+                if got:
                     merged += 1
+                elif got is False:
+                    self.q.tell(n, head, f'merge refused by GitHub (merge state {p.get("mergeStateStatus")})',
+                                'Every required check passed but GitHub refused the merge (the queue\'s log has its '
+                                'answer): when it names permissions, the queue\'s token must be the repository '
+                                'owner\'s; "up to date" required: the fast lane brings nothing up to date, turn that '
+                                'rule off.', kind='refused')
                 continue
             if kind != 'red' or running:
-                print(f'#{n}: red, still waiting for {", ".join(sorted(running)) or "the runs its rules count"}')
+                print(f'#{n}: still waiting for {", ".join(sorted(running)) or "the runs its rules count"}')
                 continue
             red_all = set(reds) | self.red_anywhere(p)
             u = self.fast.unrelated
