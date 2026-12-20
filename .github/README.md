@@ -41,73 +41,27 @@ Prompts are polite suggestions. If you want agents working while you sleep, the 
 
 Plenty of good tools now let you drive multiple AI subscriptions in one app, spin up parallel worktrees, or schedule background agents. What is still rare is putting the whole loop under one open-source roof: cross-provider delegation, rolling-window subscription pacing with ordered failover, live hardware capacity guards, and your own fast-lane CI and merge conveyor.
 
-Split into two tables by theme so it stays easy to read at normal width.
+Here is how this fork compares with the tools people most often weigh it against: the big coding agents and the closest multi-agent orchestrators.
 
-### Providers, orchestration, and autonomy
+| Feature                      | **This fork** | T3 Code            | Claude Code | Codex              | Cursor             | Copilot            | Conductor | Vibe Kanban    | Gas Town |
+| ---------------------------- | ------------- | ------------------ | ----------- | ------------------ | ------------------ | ------------------ | --------- | -------------- | -------- |
+| Multi-provider subscriptions | **Yes**       | Yes                | No          | No                 | Partly             | Partly<sup>2</sup> | Yes       | Yes            | Yes      |
+| Cross-provider delegation    | **Yes**       | Yes                | Partly      | Partly             | Partly             | Partly             | No        | No             | Yes      |
+| Usage pacing and failover    | **Yes**       | Partly<sup>1</sup> | No          | No                 | No                 | No                 | No        | No             | No       |
+| Scheduled tasks              | **Yes**       | Yes                | Yes         | Yes                | Yes                | Yes                | No        | No             | Partly   |
+| Multi-machine fleet          | **Yes**       | Partly             | Partly      | Partly             | Partly<sup>3</sup> | No                 | Partly    | No<sup>4</sup> | Partly   |
+| Own CI and merge conveyor    | **Yes**       | No                 | No          | No                 | No                 | No                 | No        | No             | Yes      |
+| Capacity and hard guards     | **Yes**       | Partly             | Partly      | Partly             | Partly             | Partly             | No        | No             | Partly   |
+| Self-hosted, open source     | **Yes**       | Yes                | No          | Partly<sup>5</sup> | No                 | No                 | No        | Yes            | Yes      |
 
-| Tool                             | Multi-provider subscriptions     | Cross-provider delegation | Usage pacing and failover       | Scheduled tasks         |
-| -------------------------------- | -------------------------------- | ------------------------- | ------------------------------- | ----------------------- |
-| **This fork**                    | **Yes** (multi-account)          | **Yes**                   | **Yes**                         | **Yes** (from T3)       |
-| T3 Code (upstream)               | Yes                              | Yes                       | Partly<sup>1</sup>              | Yes (tasks, workflows)  |
-| Conductor                        | Yes                              | No (parallel workspaces)  | No                              | No                      |
-| Nimbalyst _(was Crystal)_        | Yes (Claude, Codex)              | No (parallel workspaces)  | No                              | No                      |
-| Claude Squad                     | Yes (CLI profiles)               | No (tmux sessions)        | No                              | No                      |
-| Vibe Kanban                      | Yes (10+ CLIs)                   | No (kanban tasks)         | No                              | No                      |
-| Sculptor                         | Yes (harnesses, BYOK)            | No (parallel tasks)       | No                              | No                      |
-| Emdash                           | Yes (20+ CLIs)                   | No (parallel tasks)       | No                              | No                      |
-| Gas Town                         | Yes (multi-CLI)                  | Yes (Mayor to workers)    | No                              | Partly (watchdogs)      |
-| Paperclip                        | Yes (BYOA adapters)              | Yes (org chart)           | Partly (spend caps)<sup>2</sup> | Yes (heartbeats)        |
-| OpenHands                        | Partly (API, ACP)                | Partly (SDK, ACP)         | No                              | Yes (Automation Server) |
-| OpenCode                         | Partly (API, OAuth)<sup>3</sup>  | Partly (subagents)        | No                              | No                      |
-| Cline                            | Partly (API, BYOK)               | No (single loop)          | No                              | No (CLI scriptable)     |
-| Kilo Code<sup>4</sup>            | Partly (API, gateway)            | Partly (subagents)        | No                              | No (CLI scriptable)     |
-| Zed                              | Yes (via ACP)                    | No (parallel threads)     | No                              | No                      |
-| Cursor _(Cloud Agents)_          | Partly (plan, BYOK)              | Partly (multi-agent)      | No                              | Yes (Automations)       |
-| Claude Code / Desktop            | No (Anthropic only)              | Partly (Claude teams)     | No                              | Yes (Cloud, Desktop)    |
-| OpenAI Codex _(CLI, app, cloud)_ | No (OpenAI only)                 | Partly (Codex threads)    | No                              | Yes (Automations)       |
-| GitHub Copilot _(coding agent)_  | Partly (Agent HQ)<sup>5</sup>    | Partly (Agent HQ)         | No                              | Yes (Automations)       |
-| Devin                            | Partly (multi-model)<sup>6</sup> | Partly (multi-session)    | Partly (ACU budgets)            | Yes (Automations)       |
-| Factory _(Droids)_               | Partly (BYOK in CLI)             | Yes (Missions)            | No                              | Partly (`droid exec`)   |
-| Warp _(Oz)_                      | Yes (Claude, Codex, Warp)        | Partly (Oz platform)      | No                              | Yes (`oz schedule`)     |
-| Google Jules<sup>7</sup>         | No (Gemini only)                 | No                        | No                              | Partly (API, triggers)  |
+Compared as of December 2026; tell us if something changed. Claude Code covers the CLI and Desktop app, Codex covers the CLI, app, and cloud, Cursor covers its Cloud Agents, and Copilot means the GitHub Copilot coding agent.
 
-### Fleet, shipping, and ownership
-
-| Tool                             | Multi-machine fleet                  | Own CI and merge conveyor | Capacity and hard guards       | Self-hosted, open source                  |
-| -------------------------------- | ------------------------------------ | ------------------------- | ------------------------------ | ----------------------------------------- |
-| **This fork**                    | **Yes** (own fleet)                  | **Yes** (queue, audits)   | **Yes** (slots, policy, hooks) | **Yes** (MIT)                             |
-| T3 Code (upstream)               | Partly (linked, load balance)        | No                        | Partly (permission modes)      | Yes (MIT)                                 |
-| Conductor                        | Partly (macOS, cloud VMs)            | No (PR creation)          | No                             | No (closed)                               |
-| Nimbalyst _(was Crystal)_        | No (local, mobile)                   | No                        | No                             | Yes (MIT, local)                          |
-| Claude Squad                     | No (single host)                     | No                        | No                             | Yes (AGPL-3.0, local)                     |
-| Vibe Kanban                      | No (local-first)<sup>8</sup>         | No (PR creation)          | No                             | Yes (Apache-2.0)                          |
-| Sculptor                         | No (local desktop)                   | Partly (verify loops)     | Partly (containers)            | Yes (MIT, local)                          |
-| Emdash                           | Partly (local, SSH)                  | No (CI status, PRs)       | No                             | Yes (Apache-2.0)                          |
-| Gas Town                         | Partly (git / Dolt sync)             | Yes (Refinery queue)      | Partly (git hooks)             | Yes (MIT)                                 |
-| Paperclip                        | Partly (LAN, Tailscale)              | No                        | Partly (approvals, caps)       | Yes (MIT)                                 |
-| OpenHands                        | Partly (Docker, remote VMs)          | No                        | Partly (sandboxes)             | Yes (MIT)                                 |
-| OpenCode                         | No (single host)                     | No                        | Partly (plan / build)          | Yes (MIT)                                 |
-| Cline                            | No                                   | No                        | Partly (step approvals)        | Yes (Apache-2.0)                          |
-| Kilo Code<sup>4</sup>            | No                                   | Partly (PR review agent)  | Partly (modes)                 | Yes (MIT)                                 |
-| Zed                              | Partly (Remote SSH)                  | No                        | Partly (editor gating)         | Yes (GPL-3.0 / Apache-2.0)                |
-| Cursor _(Cloud Agents)_          | Partly (BYO workers)<sup>9</sup>     | No (PRs, CI fixes)        | Partly (VM sandboxes)          | No (closed)                               |
-| Claude Code / Desktop            | Partly (remote control)              | No (PRs, GitHub hooks)    | Partly (hooks, sandboxes)      | No (closed)                               |
-| OpenAI Codex _(CLI, app, cloud)_ | Partly (local, cloud)                | No (PR reviews)           | Partly (CLI sandboxes)         | Partly (CLI Apache-2.0; app/cloud closed) |
-| GitHub Copilot _(coding agent)_  | No (GitHub cloud)                    | No (GitHub Actions)       | Partly (GitHub perms)          | No (closed)                               |
-| Devin                            | Partly (local to cloud)              | No (self-test, PRs)       | Partly (cloud sandboxes)       | No (closed)                               |
-| Factory _(Droids)_               | Partly (enterprise self-host)        | Partly (CI auto-fix)      | Partly (enterprise policy)     | No (closed)                               |
-| Warp _(Oz)_                      | Partly (BYO K8s workers)<sup>9</sup> | No (PRs, audits)          | Partly (Docker / K8s)          | No (closed)                               |
-| Google Jules<sup>7</sup>         | No (Google cloud)                    | No                        | Partly (cloud VMs)             | No (closed)                               |
-
-Compared as of December 2026; tell us if something changed.
-
-<sub><sup>1</sup> Upstream T3 Code resumes paused threads after a usage limit resets, but does not pace rolling windows or fail over across accounts. <sup>2</sup> Paperclip enforces hard monthly and per-agent spend caps (pausing at 100%) rather than rolling-window subscription pacing and account failover. <sup>3</sup> OpenCode supports ChatGPT Plus/Pro OAuth, a local Claude Code bridge, API keys, and OpenCode Go/Console. <sup>4</sup> Roo Code was archived on May 15, 2026; users moved to Cline, Kilo Code, or community forks. <sup>5</sup> GitHub Copilot Agent HQ runs multiple providers (including Claude and Codex) under GitHub billing rather than separate personal subscriptions. <sup>6</sup> Devin routes across Cognition and frontier-lab models under ACU billing rather than your own subscriptions. <sup>7</sup> Google Jules entered read-only mode on November 11, 2026 and winds down permanently on December 31, 2026 (folded into Google Antigravity). <sup>8</sup> Bloop AI wound down hosted Vibe Kanban services; the open-source app continues locally. <sup>9</sup> Cursor Self-Hosted Machines and Warp Oz self-hosted Kubernetes workers run compute on your hardware while orchestration stays vendor-hosted.</sub>
+<sub><sup>1</sup> Upstream T3 Code resumes paused threads after a usage limit resets, but does not pace rolling windows or fail over across accounts. <sup>2</sup> GitHub Copilot Agent HQ runs multiple providers (including Claude and Codex) under GitHub billing rather than separate personal subscriptions. <sup>3</sup> Cursor Self-Hosted Machines run compute on your hardware while orchestration stays vendor-hosted. <sup>4</sup> Vibe Kanban is local-first; Bloop AI wound down its hosted services, and the open-source app continues locally. <sup>5</sup> The Codex CLI is open source (Apache-2.0); the Codex app and cloud are closed.</sub>
 
 ## Things we dream about
 
 None of these are planned or promised. They are just the ideas we keep daydreaming about when we imagine where a personal fleet of machines and agents could go next.
 
-- **Walk-and-talk steering from your phone.** Go for a walk, talk to the assistant for two minutes about a rough idea, and let it ask one or two sharp questions back before drafting a spec, kicking off the right project orchestrator, and only pinging you again when there is a real fork in the road.
 - **A morning briefing that feels like a good standup.** Wake up to a sixty-second digest on your phone: what landed overnight, what the nightly audit caught and fixed, how much weekly headroom is left across your plans, and the two decisions actually waiting on you, with interactive previews you can tap through over coffee.
 - **Lid-close live migration.** Shut your laptop mid-refactor and have the running agent pause cleanly between tool calls, hand its worktree and session state over to a home server, and keep going ten seconds later without dropping a step or losing a test run.
 - **Cross-provider sparring by default.** For risky changes, let one provider write the patch, a completely different provider try to break it with fresh edge-case tests, and a third judge the diff — only calling you over if they genuinely disagree.
