@@ -155,7 +155,10 @@ describe("assistant keeper", () => {
       const resolved = resolveMcpProfile(settings, [
         { threadId: ThreadId.make("t3-assistant"), delegated: false },
       ]);
-      assert.strictEqual(resolved._tag === "Resolved" && resolved.profile.builtinTools, "none");
+      assert.deepStrictEqual(resolved._tag === "Resolved" ? resolved.profile : null, {
+        servers: [],
+        t3Tools: ["read", "start", "message"],
+      });
       // Run again (a settings push, the timer, a second trigger): nothing more.
       const again = yield* server.run;
       assert.strictEqual(again._tag === "Some" && again.value._tag, "Kept");
@@ -426,8 +429,13 @@ describe("the kept assistant's thread", () => {
       instanceId: "claudeWork",
       model: "claude-x",
     } as never);
-    // No usable Claude: no other provider can drop built-in tools.
-    assert.isNull(assistantModelSelection([provider("codex", "codex", [{ slug: "gpt" }])]));
+    // No usable Claude: falls back to Codex (which also applies servers: []).
+    assert.deepStrictEqual(
+      assistantModelSelection([provider("codex", "codex", [{ slug: "gpt" }])]),
+      { instanceId: "codex", model: "gpt" } as never,
+    );
+    // Providers that do not apply servers: [] (such as opencode) are not picked.
+    assert.isNull(assistantModelSelection([provider("oc", "opencode", [{ slug: "m" }])]));
     const off = provider("claudeAgent", "claudeAgent", [{ slug: "c" }], { enabled: false });
     const gone = provider("claudeAgent", "claudeAgent", [{ slug: "c" }], {
       availability: "unavailable",

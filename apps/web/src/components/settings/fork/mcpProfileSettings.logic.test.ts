@@ -39,7 +39,7 @@ const LEAN = { servers: ["docs"], t3Tools: ["threads", "orchestration"] };
 describe("the T3 tool group hints", () => {
   it("names the whole groups each narrow group is part of, and none for a whole group", () => {
     expect(mcpT3GroupHint("read")).toBe(
-      "part of orchestration, threads and projects: reading only",
+      "part of orchestration, threads, projects, environment, waits, lanes, pull-requests, issues, worktree and widgets: reading only",
     );
     expect(mcpT3GroupHint("start")).toBe("part of orchestration and projects: starting threads");
     expect(mcpT3GroupHint("message")).toBe("part of orchestration: writing to threads");
