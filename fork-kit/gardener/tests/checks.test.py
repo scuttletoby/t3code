@@ -474,6 +474,100 @@ class Worktrees(Check):
         self.assertNotIn('git ', found['worktree of branch wt-proc']['fix'])
         self.assertIn('worktree remove', found['worktree of branch wt-archived']['fix'])
 
+    def test_fix_safely_removes_only_clean_unused_github_merged_worktrees(self):
+        """With fix=True (and not dryRun), clean unlocked worktrees whose PR GitHub confirms merged (including squash
+        merges) and with no live process or live T3 thread are removed; dirty, locked, in-use, or unconfirmed ones stay."""
+        import sqlite3
+        origin = os.path.join(self.tmp, 'origin.git')
+        self.git(self.tmp, 'init', '-q', '--bare', origin)
+        self.git(self.root, 'remote', 'add', 'origin', origin)
+        self.git(self.root, 'push', '-q', 'origin', 'main')
+        self.git(self.root, 'fetch', '-q', 'origin')
+        trees = os.path.join(self.tmp, 'trees')
+        # 1. clean squash-merged PR worktree -> removed
+        self.branch_with_commit('wt-squash')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'wt-squash'), 'wt-squash')
+        # 2. clean regular-merged PR worktree -> removed
+        self.merged('wt-regular')
+        self.git(self.root, 'push', '-q', 'origin', 'main')
+        self.git(self.root, 'fetch', '-q', 'origin')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'wt-regular'), 'wt-regular')
+        # 3. dirty merged PR worktree -> kept
+        self.branch_with_commit('wt-dirty')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'wt-dirty'), 'wt-dirty')
+        with open(os.path.join(trees, 'wt-dirty', 'untracked.txt'), 'w') as f:
+            f.write('keep me')
+        # 4. live process cwd inside merged PR worktree -> kept
+        self.branch_with_commit('wt-proc')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'wt-proc'), 'wt-proc')
+        # 5. live T3 thread bound to merged PR worktree -> kept
+        self.branch_with_commit('wt-t3')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'wt-t3'), 'wt-t3')
+        # 6. locked merged PR worktree -> kept
+        self.branch_with_commit('wt-locked')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'wt-locked'), 'wt-locked')
+        self.git(self.root, 'worktree', 'lock', os.path.join(trees, 'wt-locked'))
+        # 7. local-only merge without a GitHub PR -> kept
+        self.merged('wt-local-only')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'wt-local-only'), 'wt-local-only')
+
+        self.git(self.root, 'remote', 'set-url', 'origin', 'https://github.com/example-owner/app.git')
+        prs = [
+            {'number': 101 + i, 'headRefName': b, 'headRefOid': self.git(self.root, 'rev-parse', f'refs/heads/{b}'),
+             'isCrossRepository': False, 'state': 'MERGED'}
+            for i, b in enumerate(('wt-squash', 'wt-regular', 'wt-dirty', 'wt-proc', 'wt-t3', 'wt-locked'))
+        ]
+        gh = self.script('gh', f'import json; print(json.dumps({prs!r}))')
+
+        home = os.path.join(self.tmp, 't3home')
+        db_dir = os.path.join(home, '.t3', 'userdata')
+        os.makedirs(db_dir)
+        db = sqlite3.connect(os.path.join(db_dir, 'statev2.sqlite'))
+        try:
+            db.execute('CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT)')
+            db.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, '
+                       'archived_at TEXT, deleted_at TEXT, payload_json TEXT)')
+            db.execute('INSERT INTO projection_projects VALUES (?, ?, NULL)', ('p1', self.root))
+            db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?)',
+                       ('t1', 'p1', json.dumps({'worktreePath': os.path.join(trees, 'wt-t3'), 'branch': 'wt-t3'})))
+            db.commit()
+        finally:
+            db.close()
+
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                cwd=os.path.join(trees, 'wt-proc'),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def stop():
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.addCleanup(stop)
+        self.env = dict(self.env, HOME=home)
+
+        # dryRun never removes anything even with fix=True
+        dry = self.run_check('worktrees', fix=True, gh=gh, dryRun=True)
+        self.assertNotIn('worktrees.removed', self.ids(dry))
+        self.assertTrue(os.path.isdir(os.path.join(trees, 'wt-squash')))
+        self.assertTrue(os.path.isdir(os.path.join(trees, 'wt-regular')))
+
+        # real fix run removes only wt-squash and wt-regular
+        found = self.run_check('worktrees', fix=True, gh=gh)
+        removed = {f['where'] for f in found if f['id'] == 'worktrees.removed'}
+        self.assertEqual(removed, {os.path.join(trees, 'wt-squash'), os.path.join(trees, 'wt-regular')})
+        self.assertFalse(os.path.exists(os.path.join(trees, 'wt-squash')))
+        self.assertFalse(os.path.exists(os.path.join(trees, 'wt-regular')))
+        for kept in ('wt-dirty', 'wt-proc', 'wt-t3', 'wt-locked', 'wt-local-only'):
+            self.assertTrue(os.path.isdir(os.path.join(trees, kept)), kept)
+        # local branches stay untouched; repeat run is idempotent (no more removals)
+        branches = self.git(self.root, 'branch', '--list')
+        self.assertIn('wt-squash', branches)
+        self.assertIn('wt-regular', branches)
+        again = self.run_check('worktrees', fix=True, gh=gh)
+        self.assertNotIn('worktrees.removed', self.ids(again))
+
     def test_a_repos_option_under_home_stays_expandable_in_hints(self):
         """A repos option given as ~/... is quoted after its ~/, so the hint still works when pasted."""
         import shlex
