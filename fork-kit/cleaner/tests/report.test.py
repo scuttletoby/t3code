@@ -96,8 +96,8 @@ class Classes(Case):
         cf = self.c.config
         sources = [s for _, s in cf.CLASSES]
         self.assertEqual(sorted(s for s in sources if isinstance(s, str)),
-                         ['rule:agent-scratch', 'rule:clones', 'rule:compress-cold', 'rule:dedupe', 'rule:docker',
-                          'rule:idle', 'rule:pack-backups', 'rule:tmp', 'rule:worktrees'])
+                         ['rule:agent-scratch', 'rule:checkpoints', 'rule:clones', 'rule:compress-cold', 'rule:dedupe',
+                          'rule:docker', 'rule:idle', 'rule:pack-backups', 'rule:tmp', 'rule:worktrees'])
         self.assertEqual(sorted(p for s in sources if isinstance(s, tuple) for p in s), sorted(cf.MUST_KEEP))
         self.assertEqual(cf.MUST_KEEP, cf.AGENT_HOMES + cf.T3_DATA)
         # Every rule of the rule list (rules.RULES, which plan() runs) has its class, and every class names a rule.
@@ -126,12 +126,14 @@ class Classes(Case):
         os.chmod(loose, 0o300)
         backups = self.mkdir('backups')
         os.chmod(backups, 0o300)
+        cp_repo = self.mkdir('cp-repo')
         cfg = self.repo_cfg(docker={'enabled': True}, tmp={'root': self.tmp, 'patterns': {'job-*': 1}},
                             compressCold={'folders': [{'path': cold, 'days': 7}]},
                             dedupe={'folders': [{'path': dd, 'days': 7}]},
                             agentScratch={'enabled': True, 'root': scratch},
                             idle={'folders': [{'root': idle, 'days': 7}]},
-                            clones={'roots': [{'root': loose}]}, backups={'folder': backups})
+                            clones={'roots': [{'root': loose}]}, backups={'folder': backups},
+                            checkpoints={'repos': [cp_repo]})
 
         def dangling():
             raise self.c.facts.Unreadable('Docker is down')

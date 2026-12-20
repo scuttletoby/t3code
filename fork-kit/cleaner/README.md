@@ -22,6 +22,7 @@ delete with what they would, and deletes nothing.
 | compress     | `lib/cleaner/compress.py`               | `compress-cold`: cold files replaced by a checked zstd copy           |
 | dedupe       | `lib/cleaner/dedupe.py`                 | `dedupe`: the same bytes in two files become one hard link            |
 | pack         | `lib/cleaner/pack.py`                   | `pack-backups`: old backup folders packed, read back, then removed    |
+| checkpoints  | `lib/cleaner/checkpoints.py`            | `checkpoints`: prune old T3 checkpoint refs while keeping live ones   |
 | `plan`,`run` | `lib/cleaner/engine.py`                 | the two commands, the lock and the log                                |
 | `report`     | `lib/cleaner/report.py`                 | one line: GB per class, and what runs freed                           |
 | `compare`    | `lib/cleaner/compare.py`                | its plan next to the dry runs of the tools it replaces                |
@@ -1069,6 +1070,10 @@ The `cleaner` section of the machine file ([common](../common/README.md)). A who
 | `backups.folder`                         | none                                      | the update backups folder (see `pack-backups`); none: the rule is off                                     |
 | `backups.keep`                           | 2                                         | newest backups per prefix kept as they are (1 or more)                                                    |
 | `backups.prefixes`                       | `["t3-copy-", "t3-switch-"]`              | name prefixes of backup folders                                                                           |
+| `checkpoints.repos`                      | none                                      | git repositories whose T3 checkpoint refs (`refs/t3/...`) are pruned; empty: the rule is off              |
+| `checkpoints.days`                       | 7                                         | days a settled or archived thread's checkpoint ref must be old before pruning (1 or more)                 |
+| `checkpoints.supersededDays`             | 7                                         | days a superseded provider-thread checkpoint of a live thread must be old before pruning (1 or more)      |
+| `checkpoints.workspaces`                 | none                                      | more T3 databases (patterns) to consult; T3's own (`~/.t3*/userdata/state*.sqlite`) are always read       |
 | `docker.enabled`                         | false                                     | turns the rule on                                                                                         |
 | `docker.days`                            | 7                                         | age of an unused anonymous volume (7 or more)                                                             |
 | `tmp.root`                               | `/tmp`                                    | the temp folder                                                                                           |
@@ -1283,6 +1288,13 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
   `.git` is `not a clone` and never read further.
 - **pack-backups, it runs again:** the newest stay, each packed one is an archive now, and an archive is never
   looked at again; `keep` counts the folders of each prefix only.
+- **checkpoints, it runs again / stops half-way / old or empty state:** pruned refs are gone so a second run is a
+  no-op. Deletion uses one atomic `git update-ref --no-deref -z --stdin` compare-and-swap transaction followed by
+  `git gc --prune=1.hour.ago`; stopping mid-run leaves either the old refs or the pruned refs intact. Missing or empty
+  T3 databases prune nothing (refs whose scope or thread is not in any local database are always kept); unreadable or
+  corrupt databases fail closed (exit 1, nothing deleted). Live threads keep `ordinal/0`, every checkpoint of their
+  active provider thread and its parent baseline, any unrecorded/newer baseline, run-fork ancestry, and in-flight
+  outbox threads.
 - **tmp, an orphaned worktree stopped half-way:** as any temp entry: `half deleted`, judged no more.
 - **tmp, the drive or repository of a worktree comes back:** a worktree whose git folder may be elsewhere is
   `unknown parent` and kept; once the drive is mounted again or `git worktree repair` ran, the next run judges it

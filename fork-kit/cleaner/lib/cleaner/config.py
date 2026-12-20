@@ -44,6 +44,7 @@ CLASSES = (
     ('idle folders', 'rule:idle'),
     ('loose clones', 'rule:clones'),
     ('update backups', 'rule:pack-backups'),
+    ('checkpoint repos', 'rule:checkpoints'),
     ('agent tool homes', AGENT_HOMES),
     ('T3 data', T3_DATA),
     ('build caches', None),
@@ -57,6 +58,7 @@ MIN_LOG_LINES = 10
 MIN_COLD_DAYS = 7        # compress-cold: a file is compressed no sooner than this after it was last changed or read
 MIN_KEEP_FREE_GB = 1     # compress-cold: the disk keeps at least this much free with a whole copy written
 MIN_IDLE_DAYS = 7        # idle: an entry goes no sooner than this after anything in it last changed
+MIN_CHECKPOINT_DAYS = 1  # checkpoints: settled/archived/superseded refs go no sooner than this
 MAX_IDLE_DEPTH = 8       # idle: `holds` looks this many folders down at most
 # Folders compress-cold never takes, whatever the section says, nor a folder inside one or holding one: Claude Code
 # reads its transcripts as plain text (resume, usage scans), so they stay as they are (#468).
@@ -216,6 +218,7 @@ SPEC = {
     'idle': (dict, {}, None),
     'clones': (dict, {}, None),
     'backups': (dict, {}, None),
+    'checkpoints': (dict, {}, None),
 }
 # `fork-cleaner report` (report.py, #982): under warnFreeGB free on the home folder's disk the line ends with a LOW DISK
 # warning naming the largest folders in the home folder. 0 turns the warning off.
@@ -343,6 +346,14 @@ BACKUPS_SPEC = {
     'keep': (int, 2, _at_least(1)),
     'prefixes': (list, BACKUP_PREFIXES, lambda value: _prefixes(value)),
 }
+# checkpoints (checkpoints.py): prune T3 checkpoint refs (`refs/t3/...`) of deleted, settled/archived, and
+# superseded live provider-thread sessions in listed git repositories, always keeping refs a live thread can restore.
+CHECKPOINTS_SPEC = {
+    'repos': (list, (), _paths),
+    'days': (int, 7, _at_least(MIN_CHECKPOINT_DAYS)),
+    'supersededDays': (int, 7, _at_least(MIN_CHECKPOINT_DAYS)),
+    'workspaces': (list, (), _globs_abs),    # more T3 databases to consult; WORKSPACE_GLOBS always included
+}
 SOURCE_NAME = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$')
 
 
@@ -404,6 +415,10 @@ KEY_KINDS = {
     # folder is packed and read back before it goes; no archive is deleted).
     'backups': 'picks', 'backups.folder': 'picks', 'backups.keep': 'floor', 'backups.prefixes': 'picks',
     'roots.regenerable': 'loosens',
+    # checkpoints: repos picks which git repositories to prune; days/supersededDays have floors; workspaces adds
+    # more T3 databases (every matched DB's live threads are kept).
+    'checkpoints': 'picks', 'checkpoints.repos': 'picks', 'checkpoints.days': 'floor',
+    'checkpoints.supersededDays': 'floor', 'checkpoints.workspaces': 'keeps more',
 }
 
 
@@ -620,6 +635,21 @@ class Config:
                 if _holds(other, self.backup_folder) or _holds(self.backup_folder, other):
                     raise machine_file.MachineFileError(f'{where}.backups.folder: {backups["folder"]} is, holds or is '
                                                         f'inside {other}, a folder another rule deletes from')
+
+        checkpoints = machine_file.fields(values['checkpoints'], CHECKPOINTS_SPEC, f'{where}.checkpoints')
+        self.checkpoint_days = checkpoints['days']
+        self.checkpoint_superseded_days = checkpoints['supersededDays']
+        self.checkpoint_workspaces = tuple(dict.fromkeys(
+            self._expand(g) for g in (*WORKSPACE_GLOBS, *checkpoints['workspaces'])
+        ))
+        checkpoint_repos = []
+        for text in checkpoints['repos']:
+            repo = self._expand(text)
+            if _holds(repo, self.home):
+                raise machine_file.MachineFileError(f'{where}.checkpoints.repos: {text} is the home folder or holds it')
+            if repo not in checkpoint_repos:
+                checkpoint_repos.append(repo)
+        self.checkpoint_repos = tuple(checkpoint_repos)
 
         daily = machine_file.fields(values['daily'], DAILY_SPEC, f'{where}.daily')
         self.daily_mode, self.old_timers, self.daily_keep_days = daily['mode'], tuple(daily['oldTimers']), daily['keepDays']
