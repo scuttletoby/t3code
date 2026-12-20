@@ -2,7 +2,6 @@
   "//": "Upstream files with fork lines, and every line the fork may add to each (indentation and blank lines ignored): one entry file per upstream file, docs/fork/seams/<upstream path>.json, holding its \"why\", \"added\" and \"announced\" (docs/fork/seams/README.md). This file holds the rest. Checked by .github/scripts/fork-seam-check.cjs against the base branch's copy of the list; see docs/fork/updates.md. A new line is first announced in its entry (\"announced\": {\"since\": day, \"added\": [lines]}), then added by a later pull request that moves it to \"added\" (docs/fork/updates.md, Adding a seam line).",
   "//pending": "Upstream files whose fork lines predate counting every upstream file, each with its ceiling: the most fork lines it may hold against upstream (counted from upstream, as fork-follow runs the check). To move into fork files or pin as seams; lower a ceiling when lines move out and take a file off when none are left. A pull request may change them but not grow them.",
   "pending": {
-    "README.md": 10,
     "apps/desktop/src/electron/ElectronShell.ts": 3,
     "apps/desktop/vite.config.ts": 2,
     "apps/server/src/background/BackgroundPolicy.ts": 1,
@@ -58,6 +57,7 @@
   },
   "//forkFiles": "Files upstream does not have that are not named as fork files (a fork, fork-*, forkName or FORK_* folder or file). A pull request's run, which has no upstream commit, takes them for the fork's own. dir/ is everything under it, ** any folders, * any characters but /, !path never. A pattern that matches an upstream file fails the check from upstream.",
   "forkFiles": [
+    ".github/README.md",
     ".github/nightly-audit.json",
     ".github/scripts/.gitignore",
     ".github/secret_scanning.yml",
