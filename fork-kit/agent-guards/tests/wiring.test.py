@@ -59,6 +59,7 @@ class Entries(unittest.TestCase):
                                  ('PreToolUse', 'Bash|Monitor|Read|Grep', [60]),   # rule-guard (#1220, #870)
                                  ('PreToolUse', issuedup.TOOL_MATCHER, [60]),   # rule-guard (#1769)
                                  ('PreToolUse', wiring.REVIEW_START_MATCHER, [60]),   # review-guard (owner 12-19)
+                                 ('PreToolUse', wiring.USAGE_GUARD_MATCHER, [600]),   # usage-guard (Agent|Task + MCP)
                                  ('PreToolUse', leak.POST_TOOLS_MATCHER, [600]),
                                  ('PreToolUse', 'Bash', [60]), ('PreToolUse', 'Read', [60]),
                                  ('PreToolUse', '', [60]), ('PostToolUse', '', [60]),   # overseer-guard
@@ -98,6 +99,13 @@ class Entries(unittest.TestCase):
                 with self.subTest(hook=hook, tool=tool):
                     self.assertIsNotNone(wiring.find({'hooks': wiring.hooks()}, hook, event, tool))
         self.assertIsNone(wiring.find({'hooks': wiring.hooks()}, 'actions-disable-guard', 'PreToolUse', 'Read'))
+        for tool in ('Agent', 'Task', 'mcp__t3-code__delegate_task', 'mcp__t3-code__t3_thread_launch',
+                     'mcp__t3-code__create_threads'):
+            with self.subTest(usage_guard=tool):
+                self.assertIsNotNone(wiring.find({'hooks': wiring.hooks()}, 'usage-guard', 'PreToolUse', tool))
+        for tool in ('TaskCreate', 'Bash', 'Read'):
+            with self.subTest(usage_guard_skip=tool):
+                self.assertIsNone(wiring.find({'hooks': wiring.hooks()}, 'usage-guard', 'PreToolUse', tool))
 
     def test_matches_reads_the_matcher_as_claude_code_does(self):
         for matcher, tool, want in ((None, 'Monitor', True), ('', 'Monitor', True), ('*', 'Monitor', True),
@@ -262,7 +270,7 @@ class Check(unittest.TestCase):
     def test_the_kit_entries_pass(self):
         code, lines = self.run_check(self.settings)
         self.assertEqual(code, 0, '\n'.join(lines))
-        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 29, '\n'.join(lines))
+        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 32, '\n'.join(lines))
         self.assertEqual(lines[-1], 'check: test settings: OK')
         # lens A nit: the hooks ran with HOME in check's own temporary folder; nothing (log, cache, state) is
         # written in the caller's HOME
@@ -280,7 +288,7 @@ class Check(unittest.TestCase):
                                                     hook=os.path.join(fx.BIN, 'leak-guard')))
         code, lines = self.run_check(self.settings)
         self.assertEqual(code, 0, '\n'.join(lines))
-        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 30, '\n'.join(lines))
+        self.assertEqual(sum(ln.startswith('PASS') for ln in lines), 33, '\n'.join(lines))
         self.assertIn('PASS leak-guard (PreToolUse) a comment that holds pattern line 2', '\n'.join(lines))
 
     def test_facts_hook_with_a_home_folder_table_wants_and_gets_context(self):

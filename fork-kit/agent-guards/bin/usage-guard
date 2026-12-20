@@ -52,8 +52,8 @@ def main():
         if not isinstance(cfg, dict):
             raise ValueError("not an object")
     except FileNotFoundError:
-        if native:
-            return   # no guard set up on this machine: the native tool was never guarded without one
+        if native or "USAGE_GUARD_CONFIG" not in os.environ:
+            return   # no guard config set up for this user (managed hook stays inactive until configured)
         refuse(f"config {CFG} unreadable (missing): start refused")
     except Exception as e:
         if native:   # reserve mode with the usage unknown: important work still starts

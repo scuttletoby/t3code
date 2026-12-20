@@ -45,7 +45,7 @@ except ImportError as e:     # a copy with a part missing: the bootstrap makes i
 HOOKS = wiring.HOOKS
 # Commands people and agents run, linked beside the hooks (the fork-* ones: COMMANDS.md, lib/agent_guards/kitcmds.py).
 COMMANDS = ('agent-guards', 'facts', 'fork-lens-packet', 'leak-scan', 'fork-ci-why', 'fork-clone', 'fork-precheck', 'fork-quickfix', 'budgeted-files')
-HELPERS = (wiring.FAST, 'usage-guard')   # usage-guard is wired separately with its own account config
+HELPERS = (wiring.FAST,)
 
 
 class AgentGuardsInstaller(kit_install.Installer):
