@@ -5556,21 +5556,28 @@ describe("HandoffService: a due handoff runs first and alone", () => {
     }),
   );
 
-  it.effect("a handoff refused for good lets the queue go", () =>
+  it.effect.each([
+    { when: "at its turn's end", work: null, endedAgoMs: 0 },
+    // A restart forgets the wait and the refusals; the turn's stored end still counts, so a
+    // subagent the old session still lists and its refusals hold the queue no longer.
+    { when: "after a restart an hour on", work: "subagent", endedAgoMs: 2 * HANDOFF_AGENT_WAIT_MS },
+  ] as const)("a handoff refused for good lets the queue go ($when)", ({ work, endedAgoMs }) =>
     Effect.gen(function* () {
+      const last = run({ completedAt: at(-endedAgoMs) });
       const { queueGate, starts, sent, events } = yield* gated({
-        session: { busy: false, ended: 0, stuck: true },
+        data: { ...working(sized(160_000), work), runs: [last] },
+        session: { busy: work !== null, ended: 0, stuck: true },
       });
-      expect(yield* ask(queueGate, childResult, ended)).toBe(true);
-      yield* Queue.offer(events, runUpdated(ended));
+      expect(yield* ask(queueGate, childResult, last)).toBe(true);
+      if (endedAgoMs === 0) yield* Queue.offer(events, runUpdated(last));
       yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
-      expect(queueGate.isHeld(threadId)).toBe(true);
+      expect(queueGate.isHeld(threadId)).toBe(endedAgoMs === 0);
       yield* pass(HANDOFF_AGENT_WAIT_MS + 2 * MINUTE_MS);
       expect(sent).toEqual([]);
       expect(queueGate.isHeld(threadId)).toBe(false);
       expect(starts).toEqual([threadId]);
       // Once let go, the same ended run is not decided again: the queue goes on.
-      expect(yield* ask(queueGate, childResult, ended)).toBe(false);
+      expect(yield* ask(queueGate, childResult, last)).toBe(false);
     }),
   );
 
