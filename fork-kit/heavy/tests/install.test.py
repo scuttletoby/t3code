@@ -113,6 +113,16 @@ class Install(unittest.TestCase):
                             '--help'], capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0)
         self.assertIn('heavy <command>', r.stdout)
+        # the installed kit packs its own t3-capacity as one file (#1711), and that file runs
+        pack = self.path(f'/usr/local/libexec/heavy/versions/{SHA1}/sbin/t3-capacity-pack')
+        self.assertEqual(os.stat(pack).st_mode & 0o777, 0o755)
+        one = os.path.join(self.root, 'one-t3-capacity')
+        r = subprocess.run([sys.executable, '-I', '-B', pack, one], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        r = subprocess.run([sys.executable, '-I', '-B', one, '--help'], capture_output=True, text=True, timeout=60,
+                           env={**os.environ, 'XDG_CACHE_HOME': os.path.join(self.root, 'cache')})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('t3-capacity', r.stdout)
 
     def test_runs_again_and_changes_nothing(self):
         self.assertEqual(self.install('--memory-max', '6G')[0], 0)
