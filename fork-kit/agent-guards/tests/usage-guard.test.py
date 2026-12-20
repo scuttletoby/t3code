@@ -294,6 +294,128 @@ class UsageGuard(unittest.TestCase):
             self.assertTrue(any(x['tool'].endswith('create_threads') and x['kind'] == 'red-main'
                                 and not x['started'] for x in lines))
 
+    def test_reserve_per_provider(self):
+        """Reserve mode gates only the target provider's account; another provider below its line (or with no
+        reserve configured) passes; unknown targets fail closed to the parent's account."""
+        with tempfile.TemporaryDirectory() as folder:
+            caches = Path(folder) / 'caches'
+            caches.mkdir()
+            cfg, log = Path(folder) / 'guard.json', Path(folder) / 'state' / 'reserve.jsonl'
+            at = lambda m: (NOW + datetime.timedelta(minutes=m)).isoformat()  # noqa: E731
+
+            def claude_reading(used):
+                return json.dumps({'usageLimits': {'checkedAt': at(-5), 'windows': [
+                    {'id': 'seven_day', 'kind': 'weekly', 'usedPercent': used, 'resetsAt': at(60)}]}})
+
+            def neon_reading(weekly, session=25, third_party=100):
+                return json.dumps({'usageLimits': {'checkedAt': at(-5), 'windows': [
+                    {'id': 'gemini-5h', 'kind': 'session', 'usedPercent': session, 'resetsAt': at(60)},
+                    {'id': 'gemini-weekly', 'kind': 'weekly', 'usedPercent': weekly, 'resetsAt': at(60)},
+                    {'id': '3p-weekly', 'kind': 'weekly', 'usedPercent': third_party, 'resetsAt': at(60)}]}})
+
+            both_cfg = {
+                'cacheDir': str(caches), 'maxAgeMinutes': 90,
+                'inheritByConfigDir': {str(Path(folder) / 'claude'): 'claudeAgent'},
+                'reserve': {'usedPercentByAccount': {'claudeAgent': 60, 'antigravity': 60}, 'log': str(log)},
+            }
+            claude_only_cfg = {
+                **both_cfg,
+                'reserve': {'usedPercentByAccount': {'claudeAgent': 60}, 'log': str(log)},
+            }
+
+            def run(tool, inp, claude_cache, neon_cache, conf):
+                for name, content in (('claudeAgent', claude_cache), ('antigravity', neon_cache)):
+                    p = caches / (name + '.json')
+                    if content is None:
+                        p.unlink(missing_ok=True)
+                    else:
+                        p.write_text(content)
+                cfg.write_text(json.dumps(conf))
+                env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'),
+                           USAGE_GUARD_CONFIG=str(cfg))
+                env.pop('CLAUDE_PROJECT_DIR', None)
+                ev = {'tool_name': tool, 'tool_input': inp, 'session_id': 's2'}
+                return subprocess.run(
+                    [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
+                    input=json.dumps(ev), capture_output=True, text=True, env=env)
+
+            delegate = 'mcp__t3-code__delegate_task'
+            launch = 'mcp__t3-code__t3_thread_launch'
+            create = 'mcp__t3-code__create_threads'
+            plain_agent = {'description': 'tidy docs', 'prompt': 'Tidy the docs.'}
+            important_neon = {'task': '[important:red-main] main CI red since run 12345678',
+                              'target': {'providerInstanceId': 'antigravity', 'model': 'gemini-4-neon'}}
+            claude_hi, claude_lo = claude_reading(62), claude_reading(20)
+            neon_hi, neon_lo = neon_reading(65), neon_reading(20)
+
+            for label, tool, inp, c_cache, n_cache, conf, reason in (
+                # Claude at reserve + Neon target below line -> allowed
+                ('claude reserve + neon instance below line', delegate,
+                 {'task': 'Work.', 'target': {'providerInstanceId': 'antigravity', 'model': 'gemini-4-neon'}},
+                 claude_hi, neon_lo, both_cfg, None),
+                ('claude reserve + neon driverKind below line', delegate,
+                 {'task': 'Work.', 'target': {'driverKind': 'antigravity', 'model': 'gemini-4-neon'}},
+                 claude_hi, neon_lo, both_cfg, None),
+                ('claude reserve + neon model below line', delegate,
+                 {'task': 'Work.', 'target': {'model': 'gemini-4-neon'}},
+                 claude_hi, neon_lo, both_cfg, None),
+                ('claude reserve + neon t3_thread_launch below line', launch,
+                 {'title': 'w', 'message': 'Work.',
+                  'modelSelection': {'instanceId': 'antigravity', 'model': 'gemini-4-neon'}},
+                 claude_hi, neon_lo, both_cfg, None),
+                ('claude reserve + neon create_threads below line', create,
+                 {'threads': [{'prompt': 'Work.', 'target': {'providerInstanceId': 'antigravity'}}]},
+                 claude_hi, neon_lo, both_cfg, None),
+                ('claude reserve + neon with old config (no antigravity entry)', delegate,
+                 {'task': 'Work.', 'target': {'providerInstanceId': 'antigravity', 'model': 'gemini-4-neon'}},
+                 claude_hi, None, claude_only_cfg, None),
+                # Claude at reserve + Claude target -> refused
+                ('claude reserve + claude instance', delegate,
+                 {'task': 'Work.', 'target': {'providerInstanceId': 'claudeAgent'}},
+                 claude_hi, neon_lo, both_cfg, 'claudeAgent at 38% left'),
+                ('claude reserve + native Agent', 'Agent', plain_agent,
+                 claude_hi, neon_lo, both_cfg, 'claudeAgent at 38% left'),
+                ('claude reserve + mixed create_threads refuses whole', create,
+                 {'threads': [{'prompt': 'Work.', 'target': {'providerInstanceId': 'antigravity'}},
+                              {'prompt': 'Work.', 'target': {'providerInstanceId': 'claudeAgent'}}]},
+                 claude_hi, neon_lo, both_cfg, 'claudeAgent at 38% left'),
+                # Neon at reserve + Neon target -> refused (while Claude below line still allowed)
+                ('neon reserve + neon target refused', delegate,
+                 {'task': 'Work.', 'target': {'providerInstanceId': 'antigravity', 'model': 'gemini-4-neon'}},
+                 claude_lo, neon_hi, both_cfg, 'antigravity at 35% left'),
+                ('neon reserve + neon driverKind refused', delegate,
+                 {'task': 'Work.', 'target': {'driverKind': 'antigravity'}},
+                 claude_lo, neon_hi, both_cfg, 'antigravity at 35% left'),
+                ('neon reserve + neon marked important allowed', delegate, important_neon,
+                 claude_lo, neon_hi, both_cfg, None),
+                ('neon reserve + claude target below line allowed', delegate,
+                 {'task': 'Work.', 'target': {'providerInstanceId': 'claudeAgent'}},
+                 claude_lo, neon_hi, both_cfg, None),
+                ('neon missing cache fails closed for neon only', delegate,
+                 {'task': 'Work.', 'target': {'providerInstanceId': 'antigravity'}},
+                 claude_lo, None, both_cfg, 'antigravity usage unknown'),
+                ('neon empty cache fails closed for neon only', delegate,
+                 {'task': 'Work.', 'target': {'providerInstanceId': 'antigravity'}},
+                 claude_lo, '', both_cfg, 'antigravity usage unknown'),
+                # Unknown target -> fails closed to parent's account (as today)
+                ('unknown target: omitted inherits parent', delegate, {'task': 'Work.'},
+                 claude_hi, neon_lo, both_cfg, 'claudeAgent at 38% left'),
+                ('unknown target: unrecognized providerInstanceId', delegate,
+                 {'task': 'Work.', 'target': {'providerInstanceId': 'mystery'}},
+                 claude_hi, neon_lo, both_cfg, 'claudeAgent at 38% left'),
+                ('unknown target: unrecognized driverKind', delegate,
+                 {'task': 'Work.', 'target': {'driverKind': 'mystery'}},
+                 claude_hi, neon_lo, both_cfg, 'claudeAgent at 38% left'),
+                ('unknown target: unrecognized model', delegate,
+                 {'task': 'Work.', 'target': {'model': 'mystery-9000'}},
+                 claude_hi, neon_lo, both_cfg, 'claudeAgent at 38% left'),
+            ):
+                with self.subTest(case=label):
+                    result = run(tool, inp, c_cache, n_cache, conf)
+                    self.assertEqual(result.returncode, 2 if reason else 0, result.stderr)
+                    if reason:
+                        self.assertIn(reason, result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
