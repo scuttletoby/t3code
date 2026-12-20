@@ -13,8 +13,11 @@ worktree has no uncommitted or untracked files. No worktree with uncommitted or 
 branch in use by a live T3 thread or process, gets a removal hint. Fix hints use `git branch -d` for branches in the
 base, and `git branch -D` only when GitHub confirmed a merged pull request covering the branch's tip.
 Fix hints quote every name (a branch name may hold `;`, `$`, ...).
-With "fix": true it runs `git worktree prune` (which removes only the records of worktrees whose folder is gone)
-and nothing else; removing a worktree or branch is the cleaner kit's job (fork-kit/cleaner), or a person's.
+With "fix": true (and not a dry run) it runs `git worktree prune` (records of worktrees whose folder is gone) and
+safely removes unlocked merged worktrees (without `--force`, keeping the local branch) only when ALL hold: GitHub
+confirms a merged pull request covering the branch tip (squash merges included), the worktree is clean (no modified
+or untracked files and no git operation in progress), no live process uses it, and no live T3 thread is bound to it.
+Everything else is report only.
 
 Options:
   repos       [path]: the repositories (default: the project root); relative to the root, absolute or "~/"
@@ -373,6 +376,10 @@ class LiveState:
             self._procs = _read_process_paths()
         return self._procs
 
+    def refresh_processes(self):
+        """Re-read live process paths right before removing a worktree."""
+        self._procs = _read_process_paths()
+
     def branch_in_use(self, repo, branch):
         """Reason string if a live T3 thread is using this branch (or T3 state is unreadable), else None."""
         _, by_root, any_branches, unreadable = self._load_t3()
@@ -427,6 +434,21 @@ def dirty(path):
     except (OSError, subprocess.SubprocessError):
         return True
     return p.returncode != 0 or bool(p.stdout.strip())
+
+
+IN_PROGRESS = ('rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG')
+
+
+def in_progress(path):
+    """True when a git operation (rebase, merge, cherry-pick, revert, bisect) is under way, or gitdir unreadable."""
+    try:
+        p = git(path, 'rev-parse', '--absolute-git-dir', ok=(0, 128))
+    except (OSError, subprocess.SubprocessError):
+        return True
+    if p.returncode != 0 or not p.stdout.strip():
+        return True
+    gitdir = p.stdout.strip()
+    return any(os.path.exists(os.path.join(gitdir, name)) for name in IN_PROGRESS)
 
 
 def delete_flag(force_delete):
@@ -516,9 +538,27 @@ for r in opt.get('repos') or [root]:
                      f'untracked files{lock}', t['worktree'], 'commit them (a new pull request) or drop them; then '
                      'remove the worktree')
             else:
-                flag = delete_flag(force_delete)
-                emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}{lock}', t['worktree'],
-                     f'git -C {qp(r)} worktree remove {q(t["worktree"])} && git -C {qp(r)} branch {flag} {q(branch)}')
+                wt = t['worktree']
+                removed = False
+                if ctx['fix'] and not ctx.get('dryRun') and not t.get('locked') and not os.path.islink(wt):
+                    pr_num = prs.find(branch, allow_head_fallback=True)
+                    if pr_num is not None and not in_progress(wt):
+                        live.refresh_processes()
+                        in_use_now = live.worktree_in_use(wt, repo, branch)
+                        if in_use_now:
+                            emit('worktrees.merged', 'info', f'worktree of branch {branch}: {why}, but {in_use_now}',
+                                 wt, 'wait until the thread or process finishes before removing it')
+                            continue
+                        if not dirty(wt):
+                            rm = git(repo, 'worktree', 'remove', wt, ok=(0, 128))
+                            if rm.returncode == 0:
+                                emit('worktrees.removed', 'info',
+                                     f'removed clean merged worktree of branch {branch} (PR #{pr_num})', wt)
+                                removed = True
+                if not removed:
+                    flag = delete_flag(force_delete)
+                    emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}{lock}', wt,
+                         f'git -C {qp(r)} worktree remove {q(wt)} && git -C {qp(r)} branch {flag} {q(branch)}')
             continue
         if kind == 'gone':
             emit('worktrees.upstream-gone', 'info', f'worktree of branch {branch}: {why}{lock}', t['worktree'],
@@ -538,7 +578,7 @@ for r in opt.get('repos') or [root]:
                 emit('worktrees.stale', 'info', f'worktree of branch {branch}: last commit {age} days ago, not '
                      f'merged{lock}', t['worktree'], 'finish it, or remove it if the work is dropped')
     if prunable:
-        if ctx['fix']:
+        if ctx['fix'] and not ctx.get('dryRun'):
             git(repo, 'worktree', 'prune')
             emit('worktrees.pruned', 'info', f'pruned {len(prunable)} worktree record(s) whose folder was gone', r)
         else:
