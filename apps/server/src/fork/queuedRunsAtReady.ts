@@ -122,7 +122,8 @@ const resumeHeldQueues = Effect.gen(function* () {
       ORDER BY sequence ASC
     `;
     // A handoff or write-turn send that recovery cancelled before it started (e.g. continuation
-    // off or resend limit hit) is no work cut: resume the queue so the thread is not stranded.
+    // off or resend limit hit) is no work cut: no send starts it again (handoffRunRemoved), so
+    // the queue goes on here and the next turn end decides again.
     const handoffsCut = new Set<string>(
       runs.flatMap((run) =>
         run.status === "cancelled" &&
