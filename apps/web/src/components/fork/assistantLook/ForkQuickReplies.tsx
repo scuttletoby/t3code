@@ -1,7 +1,8 @@
 /**
- * Fork (assistant look, quick replies): buttons for a finished assistant reply's closing `replies`
- * fence, until the owner writes after it; off while a turn runs or waits on an approval or a
- * question; nothing outside the assistant look. The look's CSS hides the fence (assistantLook.css).
+ * Fork (assistant look): renders the animated mascot avatar beside assistant bubbles and quick
+ * reply buttons for a finished assistant reply's closing `replies` fence, until the owner writes
+ * after it; off while a turn runs or waits on an approval or a question; nothing outside the
+ * assistant look. The look's CSS hides the fence (assistantLook.css).
  */
 import { useAtomValue } from "@effect/atom-react";
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
@@ -14,6 +15,7 @@ import { environmentThreadShells } from "../../../state/threads";
 import type { ChatMessage } from "../../../types";
 import { TimelineRowCtx } from "../../chat/timelineRowContext";
 import { Button } from "../../ui/button";
+import { AssistantMascot, useMascotMood } from "./AssistantMascot";
 import { parseQuickReplies, pressQuickReply } from "./quickReplies";
 import { useForkAssistantLook } from "./useForkAssistantLook";
 
@@ -42,23 +44,45 @@ const latestUserMessageAtAtom = Atom.family((threadKey: string) =>
 );
 
 export function ForkQuickReplies({ message }: { readonly message: ChatMessage }) {
-  if (message.role !== "assistant" || message.streaming) return null;
-  const replies = parseQuickReplies(message.text);
-  if (replies === null) return null;
-  return <QuickReplyButtons createdAt={message.createdAt} replies={replies} />;
+  if (message.role !== "assistant") return null;
+  return <AssistantMessageExtras message={message} />;
+}
+
+function AssistantMessageExtras({ message }: { readonly message: ChatMessage }) {
+  const threadKey = use(TimelineRowCtx).routeThreadKey;
+  const look = useForkAssistantLook(threadKey);
+  if (look !== "assistant") return null;
+  return <AssistantLookRowContent message={message} threadKey={threadKey} />;
+}
+
+function AssistantLookRowContent(props: {
+  readonly message: ChatMessage;
+  readonly threadKey: string;
+}) {
+  const { message, threadKey } = props;
+  const latestUserMessageAt = useAtomValue(latestUserMessageAtAtom(threadKey));
+  const isLatestTurnReply =
+    latestUserMessageAt === null || message.createdAt >= latestUserMessageAt;
+  const mood = useMascotMood(message.streaming, isLatestTurnReply ? "idle" : "still");
+  const replies = message.streaming ? null : parseQuickReplies(message.text);
+  const showReplies = replies !== null && isLatestTurnReply;
+
+  return (
+    <>
+      <span data-fork-assistant-avatar="">
+        <AssistantMascot mood={mood} className="size-full" />
+      </span>
+      {showReplies ? <QuickReplyButtons threadKey={threadKey} replies={replies} /> : null}
+    </>
+  );
 }
 
 function QuickReplyButtons(props: {
-  readonly createdAt: string;
+  readonly threadKey: string;
   readonly replies: ReadonlyArray<string>;
 }) {
-  const threadKey = use(TimelineRowCtx).routeThreadKey;
   const composerRef = useComposerHandleContext();
-  const look = useForkAssistantLook(threadKey);
-  const busy = useAtomValue(threadBusyAtom(threadKey));
-  const latestUserMessageAt = useAtomValue(latestUserMessageAtAtom(threadKey));
-  if (look !== "assistant") return null;
-  if (latestUserMessageAt !== null && latestUserMessageAt > props.createdAt) return null;
+  const busy = useAtomValue(threadBusyAtom(props.threadKey));
   return (
     <ul data-fork-quick-replies="" className="mt-1.5 flex flex-wrap gap-1.5">
       {props.replies.map((reply) => (
@@ -70,7 +94,7 @@ function QuickReplyButtons(props: {
             size="compact"
             className="h-auto min-h-7 whitespace-normal text-start"
             disabled={busy}
-            onClick={() => pressQuickReply(threadKey, composerRef?.current, reply)}
+            onClick={() => pressQuickReply(props.threadKey, composerRef?.current, reply)}
           >
             {reply}
           </Button>

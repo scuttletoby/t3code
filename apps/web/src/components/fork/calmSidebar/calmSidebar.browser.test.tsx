@@ -157,16 +157,30 @@ describe("thread header role badge", () => {
       .toHaveTextContent("Orchestrator");
   });
 
-  it("the assistant shows Assistant", async () => {
+  it("the assistant shows Assistant with its neutral mascot badge and thinks while active", async () => {
     state.shell = shell("helper");
     await using screen = await render(
       <ForkThreadRoleBadge
         threadRef={{ environmentId: local, threadId: ThreadId.make("helper") }}
       />,
     );
-    await expect
-      .element(screen.getByTestId("fork-thread-role-badge"))
-      .toHaveTextContent("Assistant");
+    const badge = screen.getByTestId("fork-thread-role-badge");
+    await expect.element(badge).toHaveTextContent("Assistant");
+    const mascot = screen.container.querySelector<HTMLElement>("[data-fork-mascot]");
+    expect(mascot?.dataset.mood).toBe("idle");
+    expect(badge.element().className).not.toContain("bg-info");
+
+    state.shell = shell("helper", {
+      runtime: { status: "running", activeRunId: null, updatedAt: "2026-11-01T00:00:00.000Z" },
+    });
+    await using active = await render(
+      <ForkThreadRoleBadge
+        threadRef={{ environmentId: local, threadId: ThreadId.make("helper") }}
+      />,
+    );
+    expect(active.container.querySelector<HTMLElement>("[data-fork-mascot]")?.dataset.mood).toBe(
+      "thinking",
+    );
   });
 
   it("a thread without a role, or an archived role thread, shows no badge", async () => {
