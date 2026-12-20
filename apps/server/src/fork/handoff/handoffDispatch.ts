@@ -374,6 +374,12 @@ export const resumeBehindStarted = Effect.fn("HandoffDispatch.resumeBehindStarte
 });
 
 /**
+ * Whether this T3 has the queue gate (threadQueueGate.ts): it starts a due handoff's queued run
+ * ahead of what queued before it, so the handoff needs no reorder and is never cancelled for one.
+ */
+const queueGated = Effect.map(Effect.serviceOption(ThreadQueueGate.ThreadQueueGate), Option.isSome);
+
+/**
  * The send of a handoff that waits queued behind its write turn: its run gets the text with the
  * notes and the model decided now. Upstream starts it when the turn's capture commits; a queue held
  * since (T3 stopped the write turn, it failed, or a restart) is resumed. The messages behind it stay
@@ -403,7 +409,7 @@ const fillQueued = Effect.fn("HandoffDispatch.fillQueued")(function* <E = never,
     );
   }
   const first = queuedRunsInDeliveryOrder(records)[0];
-  if (first !== undefined && first.id !== queued.id) {
+  if (first !== undefined && first.id !== queued.id && !(yield* queueGated)) {
     return yield* cancelQueued(own, queued, `queued run ${first.id} goes first`);
   }
   const text = typeof command.text === "string" ? command.text : yield* command.text;
@@ -454,7 +460,7 @@ const fillQueued = Effect.fn("HandoffDispatch.fillQueued")(function* <E = never,
 /**
  * Queues a handoff behind its running write turn, so what queues later runs in the new session. A
  * run queued before it is passed by a reorder; where upstream refuses that (a child result), the
- * handoff gives way. Anything but "sent" leaves the send after the write turn as it was.
+ * queue gate starts the handoff first, and without the gate the handoff gives way. Anything but "sent" leaves the send after the write turn as it was.
  */
 const dispatchBehindWrite = Effect.fn("HandoffDispatch.behindWrite")(function* <
   E = never,
@@ -533,7 +539,10 @@ const dispatchBehindWrite = Effect.fn("HandoffDispatch.behindWrite")(function* <
       ),
     );
   const after = yield* order;
-  return after.own === undefined || after.first?.id === after.own.id
+  // Upstream refuses some reorders (a queued child result). With the queue gate the handoff stays
+  // queued: the gate starts it first when the write turn ends. Cancelling it would waste the notes
+  // and, at the next turn end, start the same refused try again.
+  return after.own === undefined || after.first?.id === after.own.id || (yield* queueGated)
     ? ("sent" as const)
     : yield* cancelQueued(command, after.own, `queued run ${after.first?.id} goes first`);
 }, Effect.uninterruptible);
