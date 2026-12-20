@@ -1,0 +1,11 @@
+{
+  "why": "A machine known only through a link: its \"Add environment\" button is the fork-owned one (settings/fork/AddLinkedEnvironment.tsx: disabled with a spinner while the add runs), and the add target also names the connected environments whose full-access link can pair this client there (pairingVia, spread in; none adds nothing, so the target stays upstream's). The prop type takes that target and the add's promise. One namespace import; the logic is in the fork-owned addLinkedEnvironment.logic.ts (fork #2321).",
+  "added": [
+    "import * as LinkedAdd from \"./fork/AddLinkedEnvironment\"; // Fork: one-step add through a link",
+    "readonly onAddEnvironment: (target: AddEnvironmentPrefill & LinkedAdd.Via) => LinkedAdd.Added;",
+    "<LinkedAdd.AddLinkedEnvironmentButton",
+    "onAdd={() =>",
+    "...LinkedAdd.pairingVia(graph, incoming),",
+    "/>"
+  ]
+}

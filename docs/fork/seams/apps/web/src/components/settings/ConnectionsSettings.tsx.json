@@ -1,0 +1,8 @@
+{
+  "why": "The environments map's \"Add environment\" for a machine known only through a link pairs this client there in one step through a connected environment whose live link has full access, and falls back to upstream's pairing-code dialog (openAddEnvironment, unchanged), which then says why. One import, one hook call beside openAddEnvironment and the map's onAddEnvironment pointed at it; the logic is in the fork-owned settings/fork/AddLinkedEnvironment.tsx and addLinkedEnvironment.logic.ts (fork #2321).",
+  "added": [
+    "import { useAddThroughLink } from \"./fork/AddLinkedEnvironment\"; // Fork: one-step add through a link",
+    "const addThroughLink = useAddThroughLink(openAddEnvironment, setSavedBackendError); // Fork",
+    "onAddEnvironment={addThroughLink}"
+  ]
+}
