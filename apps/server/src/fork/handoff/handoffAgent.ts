@@ -37,11 +37,18 @@ export type HandoffAgentResult =
   /** Stopped by a person, or joined: the old session carries on and nothing is sent. */
   | { readonly ok: false; readonly reason: string; readonly noHandoff: true };
 
-/** A message other than the write turn's own prompt went into its run (steered in). */
+/** A person's message (other than the write turn's own prompt) went into its run (steered in). */
 export const handoffWriteJoined = (
   run: Pick<OrchestrationV2Run, "userMessageId">,
   items: ReadonlyArray<OrchestrationV2TurnItem>,
-) => items.some((item) => item.type === "user_message" && item.messageId !== run.userMessageId);
+) =>
+  items.some(
+    (item) =>
+      item.type === "user_message" &&
+      item.messageId !== run.userMessageId &&
+      item.createdBy === "user" &&
+      item.scheduledTaskId === undefined,
+  );
 
 /** Something other than T3's timeout stopped the turn: a person's Stop, or another agent's. */
 export const handoffWriteStopped = (items: ReadonlyArray<OrchestrationV2TurnItem>) =>

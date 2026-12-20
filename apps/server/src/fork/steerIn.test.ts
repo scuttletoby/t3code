@@ -486,6 +486,81 @@ const rows: ReadonlyArray<{ readonly name: string; readonly world: World } & Act
     expect: [],
   },
   {
+    name: "a handoff write turn takes no parked steer",
+    world: {
+      runs: [
+        {
+          ...target,
+          userMessageId: MessageId.make(`handoff-write:${threadId}:${earlier}:fallback`),
+        },
+        parkedFor("run:parked", earlier),
+      ],
+      messages: [
+        message(`handoff-write:${threadId}:${earlier}:fallback`, { text: "Write the handoff." }),
+        message("message:run:parked"),
+      ],
+    },
+    act: "turn_starts",
+    expect: [],
+  },
+  {
+    name: "a preparing handoff write turn takes no parked steer",
+    world: {
+      runs: [
+        {
+          ...preparing,
+          userMessageId: MessageId.make(`handoff-write:${threadId}:${earlier}`),
+        },
+        parkedFor("run:parked", earlier),
+      ],
+      messages: [
+        message(`handoff-write:${threadId}:${earlier}`, { text: "Write the handoff." }),
+        message("message:run:parked"),
+      ],
+    },
+    act: "run_starts",
+    expect: [],
+  },
+  {
+    name: "a restart continuation of a handoff write turn takes no parked steer",
+    world: {
+      runs: [
+        run("run:write-orig", {
+          ordinal: 1,
+          status: "cancelled",
+          userMessageId: MessageId.make(`handoff-write:${threadId}:${earlier}`),
+        }),
+        {
+          ...target,
+          ordinal: 2,
+          restartContinuationOfRunId: RunId.make("run:write-orig"),
+        },
+        parkedFor("run:parked", earlier),
+      ],
+      messages: turnMessages("run:parked"),
+    },
+    act: "turn_starts",
+    expect: [],
+  },
+  {
+    name: "a handoff run takes no parked steer",
+    world: {
+      runs: [
+        {
+          ...target,
+          userMessageId: MessageId.make(`handoff:${threadId}:${earlier}`),
+        },
+        parkedFor("run:parked", earlier),
+      ],
+      messages: [
+        message(`handoff:${threadId}:${earlier}`, { text: "[T3 handoff 1]" }),
+        message("message:run:parked"),
+      ],
+    },
+    act: "turn_starts",
+    expect: [],
+  },
+  {
     name: "a provider whose steer cancels running tools is not steered by itself",
     world: {
       runs: [target, parkedFor("run:parked", earlier)],

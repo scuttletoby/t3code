@@ -11,11 +11,14 @@ import {
   CommandId,
   EventId,
   MessageId,
+  NodeId,
   type OrchestrationV2Run,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ProviderThreadId,
+  ProviderTurnId,
+  ScheduledTaskId,
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
@@ -50,7 +53,12 @@ import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionM
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
 import * as ThreadQueueGate from "../threadQueueGate.ts";
 import { dispatchHandoff, type HandoffDispatchCommand } from "./handoffDispatch.ts";
-import { HANDOFF_LOUD_SUFFIX, handoffWriteIds, parseHandoffMessageId } from "./handoffFacts.ts";
+import {
+  HANDOFF_LOUD_SUFFIX,
+  handoffWriteIds,
+  isHandoffSend,
+  parseHandoffMessageId,
+} from "./handoffFacts.ts";
 import { makeEndBackgroundWork } from "./handoffEndWork.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
@@ -984,7 +992,7 @@ const claudeAdapter = (cwd: string, work: { running: boolean }) => {
             }),
           resumeThread: ({ providerThread }) => Effect.succeed(providerThread),
           startTurn: () => Effect.void,
-          steerTurn: () => Effect.die("unused"),
+          steerTurn: () => Effect.void,
           interruptTurn: () => Effect.void,
           respondToRuntimeRequest: () => Effect.die("unused"),
           readThreadSnapshot: () => Effect.die("unused"),
@@ -1186,4 +1194,180 @@ it.effect("two sends at once after a refusal make one handoff, with no false not
     assert.equal(handoffRuns(after.runs).length, 1);
     assert.isFalse(after.turnItems.some((item) => item.type === "system_notice"));
   }).pipe(Effect.provide(layerClaudeThread)),
+);
+
+it.effect(
+  "automated deliveries and scheduled sends never steer into a running handoff-write or handoff run",
+  () =>
+    Effect.gen(function* () {
+      const { work, selection, cwd } = yield* ClaudeThread;
+      work.running = false;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const gate = yield* ThreadQueueGate.ThreadQueueGate;
+      yield* gate.setOwner({
+        decide: () => Effect.undefined,
+        passes: isHandoffSend,
+      });
+
+      const startRunningTurn = (
+        threadId: ThreadId,
+        messageId: MessageId,
+        extra: { readonly freshContext?: true } = {},
+      ) =>
+        Effect.gen(function* () {
+          yield* orchestrator.dispatch({
+            type: "thread.create",
+            commandId: CommandId.make(`create:${threadId}`),
+            threadId,
+            projectId: ProjectId.make("project:handoff"),
+            title: threadId,
+            modelSelection: selection,
+            runtimeMode: "full-access",
+            interactionMode: "default",
+            branch: null,
+            worktreePath: cwd,
+            createdBy: "user",
+            creationSource: "web",
+          });
+          yield* orchestrator.dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make(`start:${threadId}:${messageId}`),
+            threadId,
+            messageId,
+            text: "Active turn",
+            attachments: [],
+            dispatchMode: { type: "start_immediately" },
+            createdBy: "agent",
+            creationSource: "server",
+            modelSelection: selection,
+            ...extra,
+          });
+          yield* worker.drain();
+          const proj = yield* orchestrator.getThreadProjection(threadId);
+          const active = proj.runs[0]!;
+          const now = yield* DateTime.now;
+          yield* sink.write({
+            events: [
+              {
+                id: EventId.make(`event:${active.id}:running`),
+                type: "run.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: { ...active, status: "running", startedAt: now },
+              },
+              {
+                id: EventId.make(`event:${active.id}:turn-running`),
+                type: "provider-turn.updated",
+                threadId,
+                runId: active.id,
+                occurredAt: now,
+                payload: {
+                  id: ProviderTurnId.make(`provider-turn:${active.id}`),
+                  providerThreadId: active.providerThreadId!,
+                  nodeId: active.rootNodeId!,
+                  runAttemptId: active.activeAttemptId!,
+                  nativeTurnRef: null,
+                  ordinal: 1,
+                  status: "running",
+                  startedAt: now,
+                  completedAt: null,
+                },
+              },
+            ],
+          });
+          return active;
+        });
+
+      const sendAutomatedWake = (threadId: ThreadId, tag: string) =>
+        orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`wake:${threadId}:${tag}`),
+          threadId,
+          messageId: MessageId.make(`message:wake:${tag}`),
+          text: "Child finished.",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          createdBy: "agent",
+          creationSource: "server",
+          notification: {
+            source: { kind: "delegated_task", taskIds: [NodeId.make(`task:${tag}`)] },
+            outcome: "completed",
+            summary: "Child finished",
+          },
+        });
+
+      // 1. Control: a normal running turn accepts the automated wake as a steer.
+      const normalThread = ThreadId.make("thread:steer-normal");
+      const normalRun = yield* startRunningTurn(normalThread, MessageId.make("message:normal"));
+      yield* sendAutomatedWake(normalThread, "normal");
+      const normalAfter = yield* orchestrator.getThreadProjection(normalThread);
+      assert.equal(normalAfter.runs.length, 1);
+      assert.isTrue(
+        normalAfter.turnItems.some(
+          (item) => item.type === "notification" && item.runId === normalRun.id,
+        ),
+      );
+
+      // 2. Running handoff-write turn and running handoff run: automated wakes & scheduled sends stay queued.
+      for (const [label, makeId, extra] of [
+        [
+          "write",
+          (id: ThreadId) => MessageId.make(handoffWriteIds(id, "run-source").messageId),
+          {},
+        ],
+        [
+          "handoff",
+          (id: ThreadId) => MessageId.make(`handoff:${id}:run-source`),
+          { freshContext: true as const },
+        ],
+      ] as const) {
+        const tid = ThreadId.make(`thread:steer-${label}`);
+        const active = yield* startRunningTurn(tid, makeId(tid), extra);
+        yield* sendAutomatedWake(tid, label);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          commandId: CommandId.make(`cron:${tid}`),
+          threadId: tid,
+          messageId: MessageId.make(`message:cron:${label}`),
+          scheduledTaskId: ScheduledTaskId.make("scheduled:daily"),
+          text: "Daily check",
+          attachments: [],
+          dispatchMode: { type: "queue_after_active" },
+          deliveryIntent: "auto",
+          createdBy: "user",
+          creationSource: "server",
+        });
+        const after = yield* orchestrator.getThreadProjection(tid);
+        const steeredIntoActive = after.turnItems.filter(
+          (item) =>
+            item.runId === active.id &&
+            (item.type === "notification" ||
+              (item.type === "user_message" && item.messageId !== active.userMessageId)),
+        );
+        assert.deepEqual(steeredIntoActive, [], `${label} turn must not be steered`);
+        const queuedWake = after.runs.find(
+          (r) => r.userMessageId === MessageId.make(`message:wake:${label}`),
+        );
+        const queuedCron = after.runs.find(
+          (r) => r.userMessageId === MessageId.make(`message:cron:${label}`),
+        );
+        assert.equal(queuedWake?.status, "queued");
+        assert.equal(queuedCron?.status, "queued");
+        // An unattended promotion of the queued scheduled send is also refused.
+        const promoted = yield* orchestrator
+          .dispatch({
+            type: "queued-message.promote-to-steer",
+            commandId: CommandId.make(`promote:${tid}`),
+            threadId: tid,
+            queuedRunId: queuedCron!.id,
+            targetRunId: active.id,
+            unattended: true,
+          })
+          .pipe(Effect.exit);
+        assert.isTrue(promoted._tag === "Failure");
+      }
+    }).pipe(Effect.provide(layerClaudeThread)),
 );

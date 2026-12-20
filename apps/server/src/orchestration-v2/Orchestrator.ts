@@ -9092,6 +9092,20 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     ) {
       dispatchMode = { type: "queue_after_active" };
     }
+    // Fork: a scheduled send never steers into a handoff write turn or handoff run.
+    if (
+      unattended &&
+      (dispatchMode.type === "steer_active" || dispatchMode.type === "restart_active")
+    ) {
+      const targetRunId = dispatchMode.targetRunId;
+      const target = projection.runs.find((run) => run.id === targetRunId);
+      if (
+        target !== undefined &&
+        forkQueueGate?.passes(command.threadId, target, projection.runs) === true
+      ) {
+        dispatchMode = { type: "queue_after_active" };
+      }
+    }
     const freshContext = command.freshContext === true;
     // A result is asked of one whole turn, so a send that declares one never joins a running turn.
     // A run that continues one cut short still owes that run's result.
@@ -9299,6 +9313,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       );
       if (
         active !== undefined &&
+        // Fork: never steer automated deliveries into a handoff write turn or handoff run.
+        forkQueueGate?.passes(command.threadId, active, projection.runs) !== true &&
         activeTurn !== undefined &&
         providerThread?.providerSessionId != null &&
         (!goalNotice || providerThread.goal?.status === "active") &&
@@ -14225,6 +14241,14 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           modelSelection,
           queuedMessage.attachments.length > 0,
         ))
+    ) {
+      return yield* unattendedRefusal;
+    }
+    // Fork: a scheduled promotion never steers into a handoff write turn or handoff run.
+    if (
+      command.unattended === true &&
+      target !== undefined &&
+      forkQueueGate?.passes(command.threadId, target, projection.runs) === true
     ) {
       return yield* unattendedRefusal;
     }
