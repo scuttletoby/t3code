@@ -1,15 +1,58 @@
-**This is a fork of [T3 Code](https://github.com/pingdotgg/t3code) for people who run a whole fleet of coding agents on their own machines and plans.** Upstream gives every agent one fast interface. This fork adds what it takes to leave them running: an assistant you talk to, threads that hand off instead of compacting, and limits that protect your machines and your subscriptions. It rebases onto upstream's newest release every day and ships it as `v<upstream>.fork.<n>`. Almost every fork feature starts off, and most are one switch away in **Settings → Fork**.
+# Fleet Fork
 
-- **An assistant for all your projects.** One long-lived thread you text like a person. It reads your threads, starts and messages work in any project, and finds each project's orchestrator by itself. It has only T3's read, start and message tools: no shell, no files, no web. Mail and calendar are _coming soon_.
-- **Orchestrators that keep going.** Give each project one orchestrator thread. When it grows big or sits idle, it hands off to a fresh session in the same thread with a written note, and keeps its sub-agents, watched pull requests and waits, where compaction would rewrite its context. Lanes split its work across long-lived sub-orchestrators: the lane tools are in, lanes that run by themselves are _coming soon_.
-- **A calm sidebar.** The assistant and your orchestrators sit on top, and every other thread folds into one group that counts what is waiting for you. Each device chooses, on web and phone. **Waiting on you** gathers the open owner questions of every connected server, and every provider that is signed out on one of your machines, in one inbox.
-- **All your machines, one fleet.** Built on upstream's linked environments. A task delegated to another machine is still followed when the call is cut off, and tells its parent what it waits on. The Usage tab shows every plan across your machines, an orchestrator's side panel shows each machine's agent slots and free memory at a glance, and agents see each machine's CPU and memory before they pick one.
-- **Machines that never drown.** Agent slots refuse a new agent above your limit per machine or account, or below a free-memory floor, and an agent can wait for a slot instead of retrying. The slot filler starts queued tasks as slots free up, finished sub-agents give their memory back, and the capacity guard keeps heavy builds and tests inside a capped slice.
-- **Plans that last the week.** Usage pacing keeps a share of every usage window free for you and spreads agents evenly over the rest. The pacing gate moves, lowers the effort of or holds delegated work that runs ahead of pace, and the account order moves work to your next account when one is spent. With agent slots on, upstream's resume after a usage limit waits for a free slot, so a reset never starts everything at once.
-- **Agents that wait, inside your rules.** Agents wait for a pull request, a file, a system service or your own check and are woken once, instead of polling. You choose which models and efforts they may pick, which tools each thread gets and how review lenses run, and agents start the lenses a pull request still needs. Playtest sessions let you try unfinished work on a test target, round after round.
-- **Current without babysitting.** A daily job rebases the fork onto upstream's newest release, runs the tests and releases only when they pass. A server that starts with the computer can update itself once no thread is working.
+**Turn every machine and AI subscription you own into one autonomous engineering team.**
 
-Every feature with why it is there, where to turn it on, and what is coming: [docs/fork/about.md](docs/fork/about.md). Install and every setting: [docs/fork/README.md](docs/fork/README.md). Every change: [FORK_CHANGES.md](FORK_CHANGES.md).
+Tell one assistant what you want built. It routes the work to each project's orchestrator, fans agents out across all your machines, paces your subscriptions, and lands green pull requests while you are away. Built as an unofficial fork of [T3 Code](https://github.com/pingdotgg/t3code) (not affiliated with or endorsed by T3 Tools, Inc.), it builds on upstream's fast control plane and adds everything it takes to run a whole fleet unsupervised.
+
+## Many machines, one team that never stalls
+
+Upstream T3 Code gives every coding agent one fast interface across desktop, web, and phone. This fork turns that interface into an always-on team that coordinates itself.
+
+- **One assistant, one calm inbox.** Talk to a single long-lived assistant across all your projects. It checks status, starts and messages each project's orchestrator, and folds the noise away so only real decisions reach **Waiting on you**.
+- **Orchestrators that delegate and never block.** Every project gets an orchestrator and dedicated lanes that fan work out in the background. Agents wait on pull requests, checks, or timers without polling and wake the instant something changes.
+- **Handoffs that never lose context.** Long threads never degrade through endless compaction. At natural task boundaries they hand off to a fresh session in the same thread, keeping every running sub-agent, watched pull request, and wait intact.
+- **Every machine acts as one pool.** Link your desktop, laptop, and Linux or Windows servers. Work lands automatically where memory and CPU are free, while live capacity limits and capped build slices keep every box responsive.
+- **Two people, one shared thread.** Collaborate in the same conversation while each person runs turns locally on their own machine and subscription. No shared credentials, no wasted token re-reads, and full control over what gets published.
+- **Current without babysitting.** A daily sync rebases onto upstream T3 Code's newest release, runs the suite, ships only when green, and updates servers only when idle.
+
+Every agent wakes on real events, never burns tokens polling, and stays as sharp on its thousandth turn as its first.
+
+## Every model, picked for the job and paced for the week
+
+- **The right model for every task.** Run Claude, Codex, Gemini, and local GPU models side by side under one policy. Hard architecture gets your strongest model, routine work runs cheaper, and policy enforces the match per role.
+- **Plans that last the week.** Usage-aware pacing reserves headroom for you in every window and spreads agent work evenly across the rest. Background tasks lower their effort, shift accounts, or wait before a limit ever trips.
+- **Ordered failover without a stampede.** When one account runs low, work moves cleanly to the next account in your order, pausing between tool calls so nothing runs twice. After a reset, threads resume one slot at a time instead of flooding the machine.
+- **One view across every account.** See live usage, free slots, and memory across every linked machine and provider in one place, even when no app window is open.
+
+## Ship fast by day, verify everything at night
+
+Prompts are polite suggestions. Real autonomy needs guard rails that cannot be talked past. By day, a fast-lane merge conveyor lands green pull requests the moment changed-code checks pass. By night, an automated audit runs full test suites and independent multi-model review lenses over everything that landed, turning real findings straight into queued fixes.
+
+- **Guard rails enforced in code, not trusted to prompts.** Per-thread tool profiles, model policies, secret and leak guards, capacity slices, and schema checks run as hard gates in hooks and CI.
+- **Walled sandboxes on your own hardware.** Self-hosted CI runners and agent sandboxes give every build and task its own container and memory cap, so a runaway job never takes down a machine.
+- **Playtest before you polish.** Try unfinished changes live on a test target round after round, then ship one clean pull request when it feels right.
+- **Opt-in by design.** Every fork feature layers cleanly onto upstream T3 Code. Turn on only what you want in **Settings → Fork**, or run the whole stack end to end.
+
+**A multi-machine agent fleet, usage-aware scheduling, and an enforced merge-and-audit pipeline: built on open-source T3 Code so you own the whole stack.**
+
+## Nothing else puts the whole stack together
+
+|                                                                         | This fork | Claude Desktop | Codex App | Cursor | Conductor |
+| ----------------------------------------------------------------------- | :-------: | :------------: | :-------: | :----: | :-------: |
+| Drive your own subscriptions across multiple providers                  |    ✅     |       ❌       |    ❌     |   🟡   |    ✅     |
+| Auto-place agents across your own Linux, macOS, and Windows machines    |    ✅     |       ❌       |    ❌     |   🟡   |    ❌     |
+| Usage-aware pacing and ordered failover across your accounts            |    ✅     |       ❌       |    ❌     |   ❌   |    ❌     |
+| Shared threads where each person runs locally on their own subscription |    ✅     |       ❌       |    ❌     |   ❌   |    ❌     |
+| Fast-lane merge conveyor with nightly multi-model audits                |    ✅     |       ❌       |    ❌     |   🟡   |    ❌     |
+| Open-source (MIT) and self-hosted                                       |    ✅     |       ❌       |    ❌     |   ❌   |    ❌     |
+
+<sub>🟡 = partly. Other tools as described on their own sites, December 2026.</sub>
+
+## Current state and setup
+
+This pitch describes the full system this fork is building toward. For what is live today, what is in progress, and where to turn each feature on, see [docs/fork/about.md](docs/fork/about.md). For fork installation and every setting, see [docs/fork/README.md](docs/fork/README.md). For every change over upstream, see [FORK_CHANGES.md](FORK_CHANGES.md).
+
+---
 
 <p align="center">
   <a href="https://t3.codes">
