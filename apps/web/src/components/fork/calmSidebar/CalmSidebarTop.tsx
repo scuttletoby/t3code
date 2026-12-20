@@ -5,7 +5,10 @@
  * With calm off, a kept assistant's thread alone. The assistant's heading wears its face.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
+import {
+  type EnvironmentThreadShell,
+  threadRuntimeIsActive,
+} from "@t3tools/client-runtime/state/models";
 import type { ReactNode } from "react";
 
 import { Badge } from "../../ui/badge";
@@ -58,7 +61,13 @@ export function CalmSidebarTop(props: {
     <>
       {assistants.length > 0 ? (
         <RoleHeading>
-          <AssistantFace />
+          <AssistantFace
+            mood={
+              assistants.some((row) => threadRuntimeIsActive(row.thread.runtime))
+                ? "thinking"
+                : "idle"
+            }
+          />
           Assistant
         </RoleHeading>
       ) : null}
