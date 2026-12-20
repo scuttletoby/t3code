@@ -1,10 +1,17 @@
 #!/usr/bin/python3 -IB
-"""worktrees: git worktrees and local branches that are merged, gone or stale. Reads git only, with no fetch:
-"merged" is as of the repository's last fetch. A branch whose tip is in the base but that shows no work of its own
-is not merged: whether a branch has commits of its own is the rule every kit shares (fork-kit/common/branch_work.py,
-which the cleaner kit reads too): an upstream of its own, or a commit in its reflog. A branch that was only made and
+"""worktrees: git worktrees and local branches that are merged, gone or stale. Reads git (no fetch) and, when a
+branch is not an ancestor of the base and origin is on GitHub, asks GitHub whether a pull request for it merged:
+"merged" is either an ancestor of the base (as of the repository's last fetch) or a branch whose tip is covered by a
+merged pull request of this repository (squash and rebase merges included). A gone upstream alone is never "merged":
+closed unmerged pull requests and branches with no pull request are reported as upstream-gone with no delete hint.
+A branch whose tip is in the base but that shows no work of its own is not merged: whether a branch has commits of
+its own is the rule every kit shares (fork-kit/common/branch_work.py, which the cleaner kit reads too): an upstream of
+its own, or a commit in its reflog. A local branch not checked out in any worktree, with no upstream, whose tip is an
+ancestor of the default remote branch counts as merged before that reflog check. A branch that was only made and
 rebased onto the base has none: it is "unused", a note only when it was made more than staleDays ago and its
-worktree has no uncommitted or untracked files. No worktree with uncommitted or untracked files gets a removal hint.
+worktree has no uncommitted or untracked files. No worktree with uncommitted or untracked files, and no worktree or
+branch in use by a live T3 thread or process, gets a removal hint. Fix hints use `git branch -d` for branches in the
+base, and `git branch -D` only when GitHub confirmed a merged pull request covering the branch's tip.
 Fix hints quote every name (a branch name may hold `;`, `$`, ...).
 With "fix": true it runs `git worktree prune` (which removes only the records of worktrees whose folder is gone)
 and nothing else; removing a worktree or branch is the cleaner kit's job (fork-kit/cleaner), or a person's.
@@ -16,7 +23,7 @@ Options:
               branch with no work of its own made longer ago
   ignore      [branch name patterns (fnmatch)] never reported
 """
-import datetime, fnmatch, os, re, shlex, subprocess, sys
+import datetime, fnmatch, glob, json, os, re, shlex, shutil, sqlite3, subprocess, sys
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 sys.path.insert(0, os.path.join(KIT, 'lib'))
 _COMMON = os.path.join(KIT, 'common')       # the installed copy; in a fork checkout, fork-kit/common
@@ -31,6 +38,16 @@ today = datetime.date.fromisoformat(ctx['today'])
 stale_days = int(opt.get('staleDays', 14))
 ignore = list(opt.get('ignore') or [])
 q = shlex.quote
+
+GITHUB_URL = re.compile(r'^(?:https?://(?:[^/@]+@)?|ssh://(?:[^/@]+@)?|git@)github\.com[:/]'
+                        r'([A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+?)(?:\.git)?/?$')
+OID = re.compile(r'^[0-9a-f]{40}$')
+PR_FIELDS = 'number,headRefName,headRefOid,isCrossRepository,state'
+PR_BULK_LIMIT = 200
+PR_HEAD_CAP = 20
+T3_WORKSPACE_GLOBS = ('~/.t3*/userdata/state*.sqlite',)
+T3_THREAD_TABLES = ('projection_threads', 'orchestration_v2_projection_threads')
+DELETED_SUFFIX = ' (deleted)'
 
 
 def qp(p):
@@ -56,11 +73,334 @@ def base_of(repo):
         return opt['base']
     p = git(repo, 'symbolic-ref', '-q', '--short', 'refs/remotes/origin/HEAD', ok=(0, 1))
     if p.returncode == 0 and p.stdout.strip():
-        return p.stdout.strip()
+        cand = p.stdout.strip()
+        if git(repo, 'rev-parse', '-q', '--verify', f'{cand}^{{commit}}', ok=(0, 1)).returncode == 0:
+            return cand
     for b in ('origin/main', 'main'):
         if git(repo, 'rev-parse', '-q', '--verify', f'{b}^{{commit}}', ok=(0, 1)).returncode == 0:
             return b
     return None
+
+
+def remote_base_ref(repo, base):
+    """Full refs/remotes/... ref when base resolves to a remote tracking commit, else None."""
+    if not base:
+        return None
+    ref = base if base.startswith('refs/remotes/') else f'refs/remotes/{base}'
+    if git(repo, 'rev-parse', '-q', '--verify', f'{ref}^{{commit}}', ok=(0, 1)).returncode == 0:
+        return ref
+    return None
+
+
+def is_ancestor(repo, branch, target):
+    """True when refs/heads/<branch> is an ancestor of target (False if not, or if shallow/missing prevents telling)."""
+    return git(repo, 'merge-base', '--is-ancestor', f'refs/heads/{branch}', target, ok=(0, 1, 128)).returncode == 0
+
+
+def github_repo_of(repo):
+    """'owner/repo' when origin points to github.com, else None."""
+    for args in (('remote', 'get-url', 'origin'), ('config', '--get', 'remote.origin.url')):
+        p = git(repo, *args, ok=(0, 1, 2, 128))
+        if p.returncode == 0:
+            m = GITHUB_URL.match(p.stdout.strip())
+            if m:
+                return m.group(1)
+    return None
+
+
+class MergedPRs:
+    """Lazy, fail-safe GitHub lookup of merged PRs for one repository. Never raises on gh errors."""
+
+    def __init__(self, repo, gh_repo):
+        self.repo = repo
+        self.gh_repo = gh_repo
+        self.failed = not gh_repo
+        self.bulk = None                # dict[headRefName -> list[row]] once fetched
+        self.bulk_full = False          # True when bulk hit PR_BULK_LIMIT (older PRs may need --head)
+        self.by_head = {}               # cache for fallback --head lookups
+        self.head_calls = 0
+
+    def _query(self, *extra):
+        try:
+            p = subprocess.run([ctx['gh'], 'pr', 'list', '-R', self.gh_repo, '--state', 'merged',
+                                '--json', PR_FIELDS, *extra], capture_output=True, text=True, timeout=60,
+                               stdin=subprocess.DEVNULL, env=dict(os.environ, GIT_TERMINAL_PROMPT='0', LC_ALL='C'))
+        except (OSError, subprocess.SubprocessError):
+            self.failed = True
+            return None
+        if p.returncode != 0:
+            self.failed = True
+            return None
+        try:
+            rows = json.loads(p.stdout)
+        except ValueError:
+            self.failed = True
+            return None
+        if not isinstance(rows, list):
+            self.failed = True
+            return None
+        return [r for r in rows if isinstance(r, dict) and type(r.get('number')) is int
+                and isinstance(r.get('headRefName'), str) and isinstance(r.get('headRefOid'), str)
+                and OID.match(r['headRefOid']) and r.get('isCrossRepository') is False
+                and r.get('state') == 'MERGED']
+
+    def _load_bulk(self):
+        if self.bulk is not None or self.failed:
+            return
+        rows = self._query('--limit', str(PR_BULK_LIMIT))
+        if rows is None:
+            return
+        self.bulk_full = len(rows) >= PR_BULK_LIMIT
+        self.bulk = {}
+        for r in rows:
+            self.bulk.setdefault(r['headRefName'], []).append(r)
+
+    def find(self, branch, allow_head_fallback=False):
+        """Merged PR number covering refs/heads/<branch>'s tip, or None. Never matches extra unmerged commits."""
+        if self.failed:
+            return None
+        tip = git(self.repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}^{{commit}}', ok=(0, 1)).stdout.strip()
+        if not tip:
+            return None
+        self._load_bulk()
+        if self.failed:
+            return None
+        rows = list((self.bulk or {}).get(branch, ()))
+        hit = self._match(branch, tip, rows)
+        if hit is not None:
+            return hit
+        if allow_head_fallback and self.bulk_full and branch not in self.by_head and self.head_calls < PR_HEAD_CAP:
+            self.head_calls += 1
+            extra = self._query('--limit', '20', f'--head={branch}')
+            self.by_head[branch] = extra or []
+            return self._match(branch, tip, self.by_head[branch])
+        return None
+
+    def _match(self, branch, tip, rows):
+        for r in rows:
+            oid = r['headRefOid']
+            if oid == tip or is_ancestor(self.repo, branch, oid):
+                return r['number']
+        return None
+
+
+def _norm_paths(path):
+    """Both normpath and realpath of an absolute path (for symlink-safe comparisons)."""
+    if not path or not path.startswith('/'):
+        return ()
+    n = os.path.normpath(path)
+    try:
+        r = os.path.realpath(n)
+    except OSError:
+        r = n
+    return (n,) if n == r else (n, r)
+
+
+def _path_uses(candidate, target):
+    """True when candidate is target or inside target."""
+    t = target.rstrip('/') or '/'
+    c = candidate.rstrip('/') or '/'
+    return c == t or t == '/' or c.startswith(t + '/')
+
+
+def _read_t3_live():
+    """(paths, branches_by_root, any_branches, unreadable) from T3's SQLite DBs (read-only).
+    Missing DBs mean no T3 on this machine; an existing DB that cannot be read sets unreadable=True (fail safe)."""
+    paths, by_root, any_branches, unreadable = set(), {}, set(), False
+    db_files = []
+    for pat in T3_WORKSPACE_GLOBS:
+        db_files.extend(sorted(glob.glob(os.path.expanduser(pat))))
+    for db_path in db_files:
+        try:
+            db = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
+        except sqlite3.Error:
+            unreadable = True
+            continue
+        try:
+            tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not tables.intersection(T3_THREAD_TABLES):
+                unreadable = True
+                continue
+            projects = {}
+            if 'projection_projects' in tables:
+                cols = {row[1] for row in db.execute('PRAGMA table_info(projection_projects)')}
+                if 'workspace_root' in cols:
+                    live = ' AND '.join(f'{c} IS NULL' for c in ('deleted_at', 'archived_at') if c in cols)
+                    id_col = 'project_id' if 'project_id' in cols else 'id' if 'id' in cols else None
+                    sel = f'{id_col}, workspace_root' if id_col else 'NULL, workspace_root'
+                    q_sql = f'SELECT {sel} FROM projection_projects WHERE workspace_root IS NOT NULL' + (
+                        f' AND {live}' if live else '')
+                    for pid, wroot in db.execute(q_sql):
+                        if isinstance(wroot, str) and wroot.startswith('/'):
+                            normed = _norm_paths(wroot)
+                            paths.update(normed)
+                            if pid is not None:
+                                projects[pid] = normed
+            for table in ('projection_threads', 'orchestration_v2_thread_launch_workflows'):
+                if table not in tables:
+                    continue
+                cols = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
+                conds = [f'{c} IS NULL' for c in ('deleted_at', 'archived_at') if c in cols]
+                if table == 'orchestration_v2_thread_launch_workflows' and 'status' in cols:
+                    conds.append("status NOT IN ('completed', 'failed', 'cancelled')")
+                wt_col = 'worktree_path' if 'worktree_path' in cols else 'NULL'
+                br_col = 'branch' if 'branch' in cols else 'NULL'
+                pr_col = 'project_id' if 'project_id' in cols else 'NULL'
+                q_sql = f'SELECT {wt_col}, {br_col}, {pr_col} FROM {table}' + (
+                    ' WHERE ' + ' AND '.join(conds) if conds else '')
+                for wt, br, pid in db.execute(q_sql):
+                    has_wt = isinstance(wt, str) and wt.startswith('/')
+                    if has_wt:
+                        paths.update(_norm_paths(wt))
+                    if isinstance(br, str) and br:
+                        roots = projects.get(pid) if pid in projects else ()
+                        if roots:
+                            for rt in roots:
+                                by_root.setdefault(rt, set()).add(br)
+                        elif not has_wt:
+                            any_branches.add(br)
+            if 'orchestration_v2_projection_threads' in tables:
+                cols = {row[1] for row in db.execute('PRAGMA table_info(orchestration_v2_projection_threads)')}
+                if 'payload_json' in cols:
+                    live = ' AND '.join(f'{c} IS NULL' for c in ('deleted_at', 'archived_at') if c in cols)
+                    pr_col = 'project_id' if 'project_id' in cols else 'NULL'
+                    q_sql = (f'SELECT payload_json, {pr_col} FROM orchestration_v2_projection_threads'
+                             + (f' WHERE {live}' if live else ''))
+                    for raw, pid in db.execute(q_sql):
+                        if not isinstance(raw, str):
+                            continue
+                        try:
+                            data = json.loads(raw)
+                        except ValueError:
+                            continue
+                        if not isinstance(data, dict):
+                            continue
+                        wt, br = data.get('worktreePath'), data.get('branch')
+                        has_wt = isinstance(wt, str) and wt.startswith('/')
+                        if has_wt and wt not in paths:
+                            paths.update(_norm_paths(wt))
+                        if isinstance(br, str) and br:
+                            roots = projects.get(pid) if pid in projects else ()
+                            if roots:
+                                for rt in roots:
+                                    by_root.setdefault(rt, set()).add(br)
+                            elif not has_wt:
+                                any_branches.add(br)
+        except sqlite3.Error:
+            unreadable = True
+        finally:
+            db.close()
+    return paths, by_root, any_branches, unreadable
+
+
+def _read_process_paths():
+    """Normalized paths currently used by live processes (cwd, root, exe, open fds, path cmdline args)."""
+    paths = set()
+    me = os.getpid()
+    if os.path.isdir('/proc'):
+        try:
+            entries = os.listdir('/proc')
+        except OSError:
+            return paths
+        for name in entries:
+            if not name.isdigit() or int(name) == me:
+                continue
+            base = os.path.join('/proc', name)
+            cwd = None
+            for link in ('cwd', 'root', 'exe'):
+                try:
+                    target = os.readlink(os.path.join(base, link))
+                except OSError:
+                    continue
+                if target.endswith(DELETED_SUFFIX):
+                    target = target[:-len(DELETED_SUFFIX)]
+                if target.startswith('/'):
+                    norm = os.path.normpath(target)
+                    paths.add(norm)
+                    if link == 'cwd':
+                        cwd = norm
+            try:
+                fds = os.listdir(os.path.join(base, 'fd'))
+            except OSError:
+                fds = ()
+            for fd in fds:
+                try:
+                    target = os.readlink(os.path.join(base, 'fd', fd))
+                except OSError:
+                    continue
+                if target.endswith(DELETED_SUFFIX):
+                    target = target[:-len(DELETED_SUFFIX)]
+                if target.startswith('/'):
+                    paths.add(os.path.normpath(target))
+            try:
+                with open(os.path.join(base, 'cmdline'), 'rb') as f:
+                    args = [a.decode('utf-8', 'surrogateescape') for a in f.read().split(b'\0') if a]
+            except OSError:
+                args = ()
+            for arg in args:
+                val = arg.split('=', 1)[1] if arg.startswith('-') and '=' in arg else arg
+                if val.startswith('/'):
+                    paths.add(os.path.normpath(val))
+                elif cwd and '/' in val and not val.startswith('-'):
+                    paths.add(os.path.normpath(os.path.join(cwd, val)))
+        return paths
+    if shutil.which('lsof'):
+        try:
+            p = subprocess.run(['lsof', '-d', 'cwd', '-Fn'], capture_output=True, text=True, timeout=30,
+                               stdin=subprocess.DEVNULL)
+            for line in p.stdout.splitlines():
+                if line.startswith('n/'):
+                    paths.add(os.path.normpath(line[1:]))
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return paths
+
+
+class LiveState:
+    """Lazily loaded snapshot of live T3 threads and live processes on this host."""
+
+    def __init__(self):
+        self._t3 = None
+        self._procs = None
+
+    def _load_t3(self):
+        if self._t3 is None:
+            self._t3 = _read_t3_live()
+        return self._t3
+
+    def _load_procs(self):
+        if self._procs is None:
+            self._procs = _read_process_paths()
+        return self._procs
+
+    def branch_in_use(self, repo, branch):
+        """Reason string if a live T3 thread is using this branch (or T3 state is unreadable), else None."""
+        _, by_root, any_branches, unreadable = self._load_t3()
+        if unreadable:
+            return 'T3 state could not be read'
+        if branch in any_branches:
+            return 'a live T3 thread is using it'
+        for rp in _norm_paths(repo):
+            if branch in by_root.get(rp, ()):
+                return 'a live T3 thread is using it'
+        return None
+
+    def worktree_in_use(self, wt_path, repo, branch):
+        """Reason string if a live T3 thread or process is using this worktree/branch, else None."""
+        t3_paths, _, _, unreadable = self._load_t3()
+        if unreadable:
+            return 'T3 state could not be read'
+        wt_forms = _norm_paths(wt_path)
+        for cand in t3_paths:
+            if any(_path_uses(cand, wt) for wt in wt_forms):
+                return 'a live T3 thread is using it'
+        br_reason = self.branch_in_use(repo, branch)
+        if br_reason:
+            return br_reason
+        for cand in self._load_procs():
+            if any(_path_uses(cand, wt) for wt in wt_forms):
+                return 'a live process is using it'
+        return None
 
 
 def own_work(repo, branch, base_branch):
@@ -89,14 +429,24 @@ def dirty(path):
     return p.returncode != 0 or bool(p.stdout.strip())
 
 
-def status(repo, branch, base, base_branch, gone):
-    """('merged', why), ('empty', (days, doubt) as own_work gives them) or (None, None)."""
-    if branch in gone:
-        return 'merged', 'its upstream branch is gone'
-    if base and git(repo, 'merge-base', '--is-ancestor', f'refs/heads/{branch}', base, ok=(0, 1)).returncode == 0:
+def delete_flag(force_delete):
+    """`-D` only after GitHub confirmed a merged PR covering the branch's tip; `-d` otherwise."""
+    return '-D' if force_delete else '-d'
+
+
+def status(repo, branch, base, base_branch, gone, prs):
+    """('merged', why, force_delete), ('empty', (days, doubt), False), ('gone', why, False) or (None, None, False)."""
+    if base and is_ancestor(repo, branch, base):
         has, why = own_work(repo, branch, base_branch)
-        return ('merged', f'merged into {base}') if has else ('empty', why)
-    return None, None
+        return ('merged', f'merged into {base}', False) if has else ('empty', why, False)
+    pr_num = prs.find(branch, allow_head_fallback=(branch in gone))
+    if pr_num is not None:
+        return 'merged', f'merged in PR #{pr_num}', True
+    if branch in gone:
+        why = ('upstream branch is gone, not verified merged' if prs.failed else
+               f'upstream branch is gone, not merged into {base or "base"} (unmerged or closed PR)')
+        return 'gone', why, False
+    return None, None, False
 
 
 def no_commits(why):
@@ -113,6 +463,8 @@ def no_commits_text(why):
     return 'no commits of its own' + (f', made {days} days ago' if days is not None else '')
 
 
+live = LiveState()
+
 for r in opt.get('repos') or [root]:
     repo = full(r)
     if not os.path.isdir(repo):
@@ -122,7 +474,10 @@ for r in opt.get('repos') or [root]:
         emit('worktrees.not-a-repo', 'warn', 'not a git repository', r, 'fix the check options')
         continue
     base = base_of(repo)
-    base_branch = base.split('/', 1)[1] if base and base.startswith('origin/') else base
+    remote_base = remote_base_ref(repo, base)
+    base_branch = (branch_work.upstream_branch(remote_base) if remote_base else
+                   base.split('/', 1)[1] if base and base.startswith('origin/') else base)
+    prs = MergedPRs(repo, github_repo_of(repo))
     gone = set()
     for line in git(repo, 'for-each-ref', '--format=%(refname:lstrip=2)\t%(upstream:track)', 'refs/heads').stdout \
             .splitlines():
@@ -148,22 +503,33 @@ for r in opt.get('repos') or [root]:
             continue                                 # the main worktree, a prunable record, a detached head
         if any(fnmatch.fnmatchcase(branch, pat) for pat in ignore):
             continue
-        kind, why = status(repo, branch, base, base_branch, gone)
+        kind, why, force_delete = status(repo, branch, base, base_branch, gone, prs)
         lock = ' (locked)' if t.get('locked') else ''
         if kind == 'merged':
+            in_use = live.worktree_in_use(t['worktree'], repo, branch)
+            if in_use:
+                emit('worktrees.merged', 'info', f'worktree of branch {branch}: {why}, but {in_use}{lock}',
+                     t['worktree'], 'wait until the thread or process finishes before removing it')
+                continue
             if dirty(t['worktree']):
                 emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}, but it has uncommitted or '
                      f'untracked files{lock}', t['worktree'], 'commit them (a new pull request) or drop them; then '
                      'remove the worktree')
             else:
+                flag = delete_flag(force_delete)
                 emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}{lock}', t['worktree'],
-                     f'git -C {qp(r)} worktree remove {q(t["worktree"])} && git -C {qp(r)} branch -d {q(branch)}')
+                     f'git -C {qp(r)} worktree remove {q(t["worktree"])} && git -C {qp(r)} branch {flag} {q(branch)}')
+            continue
+        if kind == 'gone':
+            emit('worktrees.upstream-gone', 'info', f'worktree of branch {branch}: {why}{lock}', t['worktree'],
+                 'inspect it and push a new pull request, or remove it by hand if the work is dropped')
             continue
         if kind == 'empty':
             if no_commits(why) and not dirty(t['worktree']):
-                emit('worktrees.unused', 'info', f'worktree of branch {branch}: unused, {no_commits_text(why)}{lock}',
-                     t['worktree'],
-                     'use it, or remove it if the work is dropped')
+                if not live.worktree_in_use(t['worktree'], repo, branch):
+                    emit('worktrees.unused', 'info', f'worktree of branch {branch}: unused, {no_commits_text(why)}{lock}',
+                         t['worktree'],
+                         'use it, or remove it if the work is dropped')
             continue
         p = git(repo, 'log', '-1', '--format=%ct', f'refs/heads/{branch}', ok=(0, 128))
         if p.returncode == 0 and p.stdout.strip():
@@ -179,15 +545,32 @@ for r in opt.get('repos') or [root]:
             for t in prunable:
                 emit('worktrees.prunable', 'info', 'worktree record whose folder is gone', t['worktree'],
                      f'git -C {qp(r)} worktree prune')
-    for line in git(repo, 'for-each-ref', '--format=%(refname:lstrip=2)', 'refs/heads').stdout.splitlines():
-        branch = line.strip()
+    for line in git(repo, 'for-each-ref', '--format=%(refname:lstrip=2)\t%(upstream)',
+                    'refs/heads').stdout.splitlines():
+        branch, _, up = line.partition('\t')
+        branch, up = branch.strip(), up.strip()
         if not branch or branch in in_trees or branch == base_branch:
             continue
         if any(fnmatch.fnmatchcase(branch, pat) for pat in ignore):
             continue
-        kind, why = status(repo, branch, base, base_branch, gone)
+        if not up and remote_base and is_ancestor(repo, branch, remote_base):
+            kind, why, force_delete = 'merged', f'merged into {base}', False
+        else:
+            kind, why, force_delete = status(repo, branch, base, base_branch, gone, prs)
         if kind == 'merged':
-            emit('branches.merged', 'info', f'branch {branch}: {why}', r, f'git -C {qp(r)} branch -d {q(branch)}')
+            in_use = live.branch_in_use(repo, branch)
+            if in_use:
+                emit('branches.merged', 'info', f'branch {branch}: {why}, but {in_use}', r,
+                     'wait until the thread finishes before removing it')
+            else:
+                flag = delete_flag(force_delete)
+                emit('branches.merged', 'info', f'branch {branch}: {why}', r,
+                     f'git -C {qp(r)} branch {flag} {q(branch)}')
+        elif kind == 'gone':
+            emit('branches.upstream-gone', 'info', f'branch {branch}: {why}', r,
+                 'inspect it and push a new pull request, or drop it by hand if the work is dropped')
         elif kind == 'empty' and no_commits(why):
-            emit('branches.no-commits', 'info', f'branch {branch}: {no_commits_text(why)}', r,
-                 f'git -C {qp(r)} branch -d {q(branch)} (if it is not needed)')
+            in_use = live.branch_in_use(repo, branch)
+            fix = ('wait until the thread finishes before removing it' if in_use else
+                   f'git -C {qp(r)} branch -d {q(branch)} (if it is not needed)')
+            emit('branches.no-commits', 'info', f'branch {branch}: {no_commits_text(why)}', r, fix)

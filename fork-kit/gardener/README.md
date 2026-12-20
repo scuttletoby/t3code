@@ -185,12 +185,16 @@ All report only, and none needs root. Options as in each script's header.
   issue names rows only of a table inside the repository; the machine's tables are only counted. Not installed:
   one note.
 - **worktrees**: git worktrees and local branches (`repos`, default the root) that are merged into the base
-  (`base`, default `origin/HEAD`, else `origin/main`, else `main`) or whose upstream is gone, and unmerged worktrees
-  whose last commit is older than `staleDays` (14). `ignore`: branch patterns. No fetch: "merged" is as of the
-  last fetch. A branch with no work of its own yet (a worktree just started, also one whose upstream is the base
-  itself) is not "merged". Fix hints quote every name and keep a leading `~/` expandable. With `fix`, it runs
-  `git worktree prune` (records of worktrees whose folder is gone) and nothing
-  else; removing worktrees and branches is the [cleaner](../cleaner/README.md) kit's job, or a person's.
+  (`base`, default `origin/HEAD`, else `origin/main`, else `main`) or whose pull request GitHub reports merged
+  (squash merges included; a gone upstream alone is reported as `upstream-gone` without a delete hint), and unmerged
+  worktrees whose last commit is older than `staleDays` (14). `ignore`: branch patterns. No fetch: "merged" is as of
+  the last fetch (plus GitHub merged PR check when `origin` is on GitHub). A worktree with no work of its own yet (or
+  tracking the base itself) is not "merged"; a non-worktree local branch with no upstream whose tip is an ancestor of
+  the default remote branch is "merged". Fix hints quote every name, keep a leading `~/` expandable, use `git branch -D`
+  only after GitHub confirms a merged PR covering the branch's tip, and never suggest removing a dirty worktree or a
+  worktree/branch used by a live T3 thread or process. With `fix`, it runs `git worktree prune` (records of worktrees
+  whose folder is gone) and nothing else; removing worktrees and branches is the [cleaner](../cleaner/README.md) kit's
+  job, or a person's.
 - **tool-turns**: whether this machine's Claude Code sessions batch their tool calls. One row (`tool-turns.week`,
   info) for each of the last two complete ISO weeks and the running one: tool turns, calls per tool turn, and the runs
   of single-read turns (2 or more turns in a row that each made one read-only call). When the turns in such runs, per
