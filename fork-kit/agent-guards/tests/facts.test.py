@@ -189,6 +189,33 @@ class Tables(unittest.TestCase):
         self.assertEqual(facts.check(self.found(self.place), 30, 60, TODAY)[0].split(': ', 1)[1],
                          'the table has no "Updated" column')
 
+    def test_retired_static_parked_and_custom_cadence_rows(self):
+        write(os.path.join(self.place, 'STATE.md'),
+              HEAD
+              + '| Old node | none | Retired (#12); deleted | gone | 2025-01-01 |\n'
+              + '| Fixed port | rule | Static: never moves | fixed | 2025-01-01 |\n'
+              + '| Tagged static | rule | Active note | fixed | 2025-01-01 (static) |\n'
+              + '| Planned host | none | Planned for 2027 | later | 2026-07-01 |\n'
+              + '| Parked old | none | Parked until rewrite | later | 2026-01-01 |\n'
+              + '| Tagged planned | none | Does not exist yet | later | 2026-07-01 (planned) |\n'
+              + '| Custom ok | none | Active | ok | 2026-09-01 (every 120d) |\n'
+              + '| Custom due | none | Active | ok | 2026-07-01 (every 120d) |\n'
+              + '| Active mentions retired | svc | Running; replaces retired svc | live | 2026-10-01 |\n'
+              + '| Retired bad date | none | Retired | gone | soon |\n')
+        out = facts.check(self.found(self.place), 30, 60, TODAY, parked_stale_days=180)
+        joined = '\n'.join(out)
+        self.assertEqual(len(out), 4, joined)
+        self.assertIn('"Parked old": Updated 2026-01-01 is 326 days old (parkedStaleDays 180)', out[0])
+        self.assertIn('"Custom due": Updated 2026-07-01 (every 120d) is 145 days old (every 120d)', out[1])
+        self.assertIn('"Active mentions retired": Updated 2026-10-01 is 53 days old (staleDays 30)', out[2])
+        self.assertIn('"Retired bad date": no date in Updated (\'soon\')', out[3])
+        # parkedStaleDays=0 suppresses stale warnings on parked/planned rows too
+        out_off = facts.check(self.found(self.place), 30, 60, TODAY, parked_stale_days=0)
+        self.assertEqual(len(out_off), 3, out_off)
+        self.assertNotIn('Parked old', '\n'.join(out_off))
+        # old config without parkedStaleDays defaults to 180
+        self.assertEqual(config.defaults('facts')['parkedStaleDays'], 180)
+
     def test_the_session_text_is_capped_as_a_whole(self):
         found = [facts.read_place(write(os.path.join(self.tmp, f't{k:02}', 'STATE.md'), HEAD + ''.join(
             f'| A rather long name of example thing {k}-{j} | a | on | w | 11-23 |\n' for j in range(10))), 'test')
