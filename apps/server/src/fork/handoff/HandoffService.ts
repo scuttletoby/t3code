@@ -1987,9 +1987,7 @@ export const make = Effect.gen(function* () {
   /** The thread's latest ended run, which a release settles: the owner judged it last. */
   const settledBy = (runs: ReadonlyArray<OrchestrationV2Run>) => {
     const latest = latestStartedRun(runs.filter((run) => run.status !== "queued"));
-    return latest?.status === "completed" || latest?.status === "failed"
-      ? (latest.id as RunId)
-      : undefined;
+    return latest !== undefined && RUN_ENDED.has(latest.status) ? (latest.id as RunId) : undefined;
   };
 
   const dueAtTurnEnd = Effect.fn("HandoffService.dueAtTurnEnd")(function* (
@@ -2002,16 +2000,24 @@ export const make = Effect.gen(function* () {
     const read = { ...thread, records: withoutQueued(thread.records) };
     const latest = latestStartedRun(read.records.runs);
     if (latest === undefined || latest.id !== runId) return undefined;
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     // A write turn's end carries its source's handoff on, as the event handler's loop does.
     const chain = handoffWriteChain(threadId, latest, read.records.runs);
     if (chain !== null) {
+      const notes = unsentNotes(threadId, read.records.runs, nowMs);
+      const carry =
+        carrying.has(latest.id) ||
+        (notes !== undefined &&
+          notes.run.id === latest.id &&
+          notes.endedAgoMs <= Duration.toMillis(HANDOFF_REARM_NOTES_LOOKBACK));
+      if (!carry) return undefined;
+      carrying.add(latest.id);
       const sourceRunId = chain.write.runId as RunId;
       yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, sourceRunId), {
         onlyIfMissing: true,
       });
       return sourceRunId;
     }
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
     if (!holdsQueue(handoffAtTurnEnd(decisionFacts(read, threadId, runId, nowMs)))) {
       return undefined;
     }
@@ -2108,13 +2114,24 @@ export const make = Effect.gen(function* () {
         if (read === null) return yield* withStores(dropBehindWrite(threadId));
         // A write turn is the latest run: the loop that started it was replaced (a late update of
         // its source run) or lost (a restart). Carry it on to its handoff, never skip it.
-        const latestRun = latestStartedRun(read.records.runs);
-        if (
-          latestRun !== undefined &&
-          handoffWriteChain(threadId, latestRun, read.records.runs) !== null
-        ) {
+        const latestRun = latestStartedRun(withoutQueued(read.records).runs);
+        const writeChain =
+          latestRun === undefined
+            ? null
+            : handoffWriteChain(threadId, latestRun, read.records.runs);
+        if (latestRun !== undefined && writeChain !== null) {
           yield* endSettle;
           if (!carriesOn(latestRun, DateTime.toEpochMillis(yield* DateTime.now))) return;
+          // After a restart the in-memory queue gate is empty: re-hold it for a non-idle write
+          // turn so what queued behind it waits for the handoff instead of starting first.
+          if (
+            queueGate !== undefined &&
+            (writeChain.write.fallback ||
+              writeChain.write.account ||
+              sizeDue(handoffThreadFacts(withoutQueued(read.records)), read.settings.sizeTokens))
+          ) {
+            yield* queueGate.hold(threadId, writeChain.write.runId as RunId);
+          }
           yield* finishWrite(threadId, latestRun, read.records.runs, waiting, undefined, new Set());
           return;
         }
@@ -2568,10 +2585,12 @@ export const make = Effect.gen(function* () {
       const threadId = run.threadId;
       if (run.status === "completed") {
         const thread = yield* projections.getThread(threadId);
-        const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {
-          runIds: [source.runId as RunId],
-        });
-        const sourceDone = runs[0]?.completedAt;
+        const { runs, turnItems } = yield* projections.getThreadRecords(
+          threadId,
+          ["runs", "turnItems"],
+          { turnItemRunIds: [run.id], turnItemTypes: ["run_interrupt_request"] },
+        );
+        const sourceDone = runs.find((candidate) => candidate.id === source.runId)?.completedAt;
         // Read before the handoff stays read: the handoff's own completion is nothing new.
         if (
           run.completedAt !== null &&
@@ -2586,21 +2605,41 @@ export const make = Effect.gen(function* () {
             visitedAt: DateTime.formatIso(run.completedAt),
           });
         }
+        // A handoff resent after a restart (or started while recovery held the queue) may leave
+        // user follow-ups `queueHeld: true` after it completes cleanly; resume them unless stopped.
+        if (!handoffWriteStopped(turnItems)) {
+          yield* withStores(resumeBehindStarted(run, runs));
+        }
         return;
       }
       // A stopped handoff stays stopped: the person's Stop is not overridden by a retry.
-      if (source.retry || run.status !== "failed") {
+      const retryableStatus =
+        run.status === "failed" || (run.status === "cancelled" && run.startedAt !== null);
+      if (source.retry || !retryableStatus) {
         return yield* Effect.logWarning("handoff not delivered; its text stays in the thread", {
           threadId,
           runId: run.id,
           status: run.status,
         });
       }
+      if (run.status === "cancelled") {
+        const { turnItems } = yield* projections.getThreadRecords(threadId, ["turnItems"], {
+          turnItemRunIds: [run.id],
+          turnItemTypes: ["run_interrupt_request"],
+        });
+        if (handoffWriteStopped(turnItems)) {
+          return yield* Effect.logWarning("handoff not delivered; its text stays in the thread", {
+            threadId,
+            runId: run.id,
+            status: run.status,
+          });
+        }
+      }
       const read = yield* readThread(threadId);
       const { messages } = yield* projections.getThreadRecords(threadId, ["messages"], {
         messageIds: [run.userMessageId],
       });
-      const message = messages[0];
+      const message = messages.find((candidate) => candidate.id === run.userMessageId);
       if (read === null || message === undefined) return;
       // The retry sends on the run's own model, which may not be the one the setting names now:
       // check that instance too, by the same rule. Off or gone: no retry; its text stays.
@@ -2668,9 +2707,7 @@ export const make = Effect.gen(function* () {
     runs: ReadonlyArray<OrchestrationV2Run>,
     nowMs: number,
   ) => {
-    const run = latestStartedRun(
-      handoffBehindWrite(threadId, runs) === undefined ? runs : withoutQueued({ runs }).runs,
-    );
+    const run = latestStartedRun(withoutQueued({ runs }).runs);
     const write = run === undefined ? undefined : handoffWriteChain(threadId, run, runs)?.write;
     if (run === undefined || write === undefined) return undefined;
     const endedAgoMs =
@@ -2678,6 +2715,28 @@ export const make = Effect.gen(function* () {
     return (run.status === "completed" || write.fallback) &&
       endedAgoMs <= Duration.toMillis(HANDOFF_REARM_NOTICE_LOOKBACK)
       ? { run, sourceRunId: write.runId as RunId, endedAgoMs }
+      : undefined;
+  };
+
+  /**
+   * A started handoff (or idle write turn) cancelled by server recovery within the notes lookback,
+   * which otherwise strands a recovery-held queue when upstream has no continuation for it.
+   */
+  const recoveryCancelledHandoff = (
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+    nowMs: number,
+  ) => {
+    const run = latestStartedRun(withoutQueued({ runs }).runs);
+    if (run === undefined || run.status !== "cancelled" || run.startedAt === null) return undefined;
+    const endedAgoMs =
+      run.completedAt === null ? 0 : nowMs - DateTime.toEpochMillis(run.completedAt);
+    if (endedAgoMs > Duration.toMillis(HANDOFF_REARM_NOTES_LOOKBACK)) return undefined;
+    const parsed = parseHandoffMessageId(threadId, run.userMessageId);
+    if (parsed !== null) return { kind: "handoff" as const, run, parsed };
+    const write = handoffWriteChain(threadId, run, runs)?.write;
+    return write !== undefined && !write.fallback
+      ? { kind: "idle-write" as const, run }
       : undefined;
   };
 
@@ -2725,7 +2784,9 @@ export const make = Effect.gen(function* () {
    * the size backstop waits for the next one, except past the hard line, where the turn was cut short
    * for its handoff. `unsentNotes` go on to their handoff. A thread that has a loop by now keeps it.
    */
-  const rearm = Effect.fn("HandoffService.rearm")(function* () {
+  const rearm = Effect.fn("HandoffService.rearm")(function* (
+    followUps: FiberMap.FiberMap<ThreadId>,
+  ) {
     const startMs = DateTime.toEpochMillis(yield* DateTime.now);
     const threads = yield* orchestrator.listActiveThreads();
     const lookbackMs = Duration.toMillis(HANDOFF_REARM_LOOKBACK);
@@ -2743,7 +2804,10 @@ export const make = Effect.gen(function* () {
           // A settled thread sends none, so one still queued goes too.
           if (entry.settledAt !== null) return yield* withStores(dropBehindWrite(entry.id));
           const { runs } = yield* projections.getThreadRecords(entry.id, ["runs"], {});
-          if (unsentNotes(entry.id, runs, startMs) === undefined) {
+          if (
+            unsentNotes(entry.id, runs, startMs) === undefined &&
+            recoveryCancelledHandoff(entry.id, runs, startMs) === undefined
+          ) {
             return yield* dropPassed(entry.id, runs);
           }
         }
@@ -2762,6 +2826,43 @@ export const make = Effect.gen(function* () {
             threadId: entry.id,
             runId: notes.run.id,
           });
+          return;
+        }
+        const cut = recoveryCancelledHandoff(entry.id, read.records.runs, startMs);
+        if (cut !== undefined) {
+          const after = yield* continuationOf(entry.id, cut.run);
+          if (after.kind !== "none") return;
+          const { turnItems } = yield* projections.getThreadRecords(entry.id, ["turnItems"], {
+            turnItemRunIds: [cut.run.id],
+            turnItemTypes: ["run_interrupt_request"],
+          });
+          if (handoffWriteStopped(turnItems)) return;
+          if (cut.kind === "handoff" && !cut.parsed.retry) {
+            yield* FiberMap.run(followUps, entry.id, handoffRunEnded(cut.run, cut.parsed));
+            yield* Effect.logInfo("handoff cancelled by recovery retried after a restart", {
+              threadId: entry.id,
+              runId: cut.run.id,
+            });
+            return;
+          }
+          if (read.records.runs.some((run) => run.status === "queued" && run.queueHeld === true)) {
+            yield* orchestrator
+              .dispatch({
+                type: "queue.resume",
+                commandId: CommandId.make(
+                  `server:handoff-recovery-resume:${entry.id}:${cut.run.id}`,
+                ),
+                threadId: entry.id,
+              })
+              .pipe(
+                Effect.catch((cause) =>
+                  Effect.logWarning("handoff recovery-held queue not resumed", {
+                    threadId: entry.id,
+                    cause,
+                  }),
+                ),
+              );
+          }
           return;
         }
         if (read.queued !== undefined) {
@@ -2958,7 +3059,7 @@ export const make = Effect.gen(function* () {
       ),
     );
     yield* forkParked(
-      rearm().pipe(
+      rearm(followUps).pipe(
         Effect.catchCauseIf(
           (cause) => !Cause.hasInterruptsOnly(cause),
           (cause) =>
