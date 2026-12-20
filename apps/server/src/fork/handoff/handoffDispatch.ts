@@ -618,8 +618,9 @@ const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, 
   if (queued !== undefined) return yield* fillQueued(command, read, queued, holds, endWork);
   // The retry starts at once, before the messages that wait behind the failed first send; so does
   // a handoff that holds the queue, before what queued since its source run ended.
-  const records =
-    handoff?.retry === true || (yield* queueHeld(command.threadId)) ? withoutQueued(read) : read;
+  const ownView: (now: HandoffRecords) => HandoffRecords =
+    handoff?.retry === true || (yield* queueHeld(command.threadId)) ? withoutQueued : (now) => now;
+  const records = ownView(read);
   const isThisSend = (run: OrchestrationV2Run) =>
     sameHandoffMessage(command.threadId, command.messageId, run.userMessageId);
   if (handoffDispatchDropped(command, records, holds)) {
@@ -677,7 +678,8 @@ const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, 
   const work = yield* endOldWork(
     command,
     latestStartedRun(records.runs)?.ordinal ?? 0,
-    (now) => handoffDispatchDropped(command, now, holds),
+    // The same view as the check above: what queued behind a held queue is no move on.
+    (now) => handoffDispatchDropped(command, ownView(now), holds),
     endWork,
   );
   if (work === "kept") return OLD_SESSION_AT_WORK;
