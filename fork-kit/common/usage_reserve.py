@@ -1,13 +1,15 @@
 """Usage reserve mode, shared by usage-guard and the slot filler.
 
-When an account's weekly window is at or above its configured reserve line, only important work starts: work that
-already runs goes on, new starts wait until the window resets. Read at the moment of a start; no state of its own.
-Reserve mode is global on purpose: any configured account in reserve slows every start on the machine (the owner's
-rule is "as little as possible running"), so list only accounts whose usage this machine reads.
+When an account's weekly window is at or above its configured reserve line, only important work starts on it: work
+that already runs goes on, new starts wait until the window resets. Read at the moment of a start; no state of its
+own. Callers may pass `accounts` to `state()` to gate per target account/provider (as usage-guard does, so one
+provider's reserve does not block another provider's starts) or omit it for the machine-wide view.
 
 Config (the `reserve` object of the usage-guard config, ~/.config/usage-guard/config.json; other keys are refused):
   usedPercentByAccount  {account: used percent at which reserve mode starts}; no entry = never in reserve
-  windows               window ids that count (default ["seven_day"])
+  windows               window ids that count for accounts without a windowsByAccount entry (default: seven_day for
+                        Claude/other accounts, gemini-weekly for antigravity*, weekly-kind window for codex*)
+  windowsByAccount      {account: [window id, ...]} per-account override of `windows`
   importantKinds        {kind: {"about": text, "evidence": regex the reason must match}}, merged over the built-in
                         kinds (a kind set to null is removed)
   readOnlyAgentTypes    native Agent subagent types that cannot write (count as read-only)
@@ -44,6 +46,8 @@ import os
 import re
 
 DEFAULT_WINDOWS = ('seven_day',)
+ANTIGRAVITY_WINDOWS = ('gemini-weekly',)
+CODEX_FALLBACK_WINDOWS = ('secondary',)
 DEFAULT_MAX_AGE_MINUTES = 45    # usage-guard's own default for maxAgeMinutes
 DEFAULT_MIN_REASON = 10
 DEFAULT_STALE_MARGIN = 10
@@ -61,8 +65,8 @@ DEFAULT_KINDS = {
 }
 READ_ONLY = 'read-only'
 DEFAULT_READ_ONLY_AGENT_TYPES = ('Explore', 'Plan', 'claude-code-guide', 'web-fetch')
-RESERVE_KEYS = ('usedPercentByAccount', 'windows', 'importantKinds', 'readOnlyAgentTypes', 'minReasonChars',
-                'staleMarginPoints', 'staleMaxMinutes', 'log', 'exemptProjects')
+RESERVE_KEYS = ('usedPercentByAccount', 'windows', 'windowsByAccount', 'importantKinds', 'readOnlyAgentTypes',
+                'minReasonChars', 'staleMarginPoints', 'staleMaxMinutes', 'log', 'exemptProjects')
 EXEMPT_KEYS = ('name', 'paths', 'projectIds', 'repos')
 EXEMPT = 'exempt-project'
 REPO_NAME = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
@@ -104,6 +108,11 @@ def config(cfg):
     wins = r.get('windows', list(DEFAULT_WINDOWS))
     if not isinstance(wins, list) or not wins or not all(isinstance(w, str) and w for w in wins):
         return None, 'reserve.windows must be a list of window ids'
+    wins_by_acct = r.get('windowsByAccount', {})
+    if not isinstance(wins_by_acct, dict) or not all(
+            isinstance(k, str) and k and isinstance(v, list) and v and all(isinstance(w, str) and w for w in v)
+            for k, v in wins_by_acct.items()):
+        return None, 'reserve.windowsByAccount must map account names to lists of window ids'
     extra = r.get('importantKinds', {})
     if not isinstance(extra, dict):
         return None, 'reserve.importantKinds must map kind names to objects'
@@ -196,6 +205,35 @@ def kinds_of(r):
     return (r or {}).get('importantKinds', DEFAULT_KINDS)
 
 
+def _is_antigravity(acct):
+    return acct == 'antigravity' or acct.startswith('antigravity_')
+
+
+def _is_codex(acct):
+    return acct == 'codex' or acct.startswith('codex_')
+
+
+def _match_windows(r, acct, windows):
+    """(matching window dicts, description of expected windows) for one account."""
+    by_acct = r.get('windowsByAccount')
+    if isinstance(by_acct, dict) and acct in by_acct:
+        wanted = set(by_acct[acct])
+    elif 'windows' in r:
+        wanted = set(r['windows'])
+    elif _is_antigravity(acct):
+        wanted = set(ANTIGRAVITY_WINDOWS)
+    elif _is_codex(acct):
+        weekly = [w for w in windows if isinstance(w, dict) and w.get('kind') == 'weekly']
+        if weekly:
+            return weekly, 'weekly'
+        wanted = set(CODEX_FALLBACK_WINDOWS)
+        return [w for w in windows if isinstance(w, dict) and isinstance(w.get('id'), str) and w['id'] in wanted], 'weekly'
+    else:
+        wanted = set(DEFAULT_WINDOWS)
+    matched = [w for w in windows if isinstance(w, dict) and isinstance(w.get('id'), str) and w['id'] in wanted]
+    return matched, '/'.join(sorted(wanted))
+
+
 def _account_state(cfg, r, acct, line, now):
     """(on, percent left or None, why) for one account."""
     cache_dir = cfg.get('cacheDir') or '~/.t3/caches'
@@ -212,17 +250,14 @@ def _account_state(cfg, r, acct, line, now):
             raise ValueError('no windows')
     except Exception as e:  # noqa: BLE001 - any unreadable reading is unknown
         return True, None, f'no usage reading ({type(e).__name__})'
-    wanted = set(r.get('windows', DEFAULT_WINDOWS))
-    found = 0
+    matched, expected = _match_windows(r, acct, windows)
     worst = None
     reset_at = []                     # when each window is known to have restarted at 0%, or None
-    for w in windows:
-        if not isinstance(w, dict) or not isinstance(w.get('id'), str) or w['id'] not in wanted:
-            continue
-        found += 1
+    for w in matched:
+        wid = w.get('id') if isinstance(w.get('id'), str) else 'window'
         used = w.get('usedPercent')
         if not _number(used) or used < 0:
-            return True, None, f'corrupt usage reading (window {w["id"]})'
+            return True, None, f'corrupt usage reading (window {wid})'
         resets = w.get('resetsAt')
         known = None
         if resets is not None:
@@ -231,12 +266,12 @@ def _account_state(cfg, r, acct, line, now):
                     used = 0          # the window reset since this reading: a new week
                     known = _time(resets)
             except Exception:  # noqa: BLE001
-                return True, None, f'corrupt usage reading (window {w["id"]} resetsAt)'
+                return True, None, f'corrupt usage reading (window {wid} resetsAt)'
         reset_at.append(known)
         if worst is None or used > worst:
             worst = used
-    if not found:
-        return True, None, 'usage reading has no ' + '/'.join(sorted(wanted)) + ' window'
+    if not matched:
+        return True, None, f'usage reading has no {expected} window'
     if worst >= line:
         return True, 100 - worst, None
     try:
@@ -260,9 +295,11 @@ def _account_state(cfg, r, acct, line, now):
     return False, 100 - worst, None
 
 
-def state(cfg, now):
-    """None when no reserve line is set up. Else a dict: on (bool), account, left (percent left or None when
-    unknown), why (why the usage is unknown, else None). Never raises: a fault counts as usage unknown."""
+def state(cfg, now, accounts=None):
+    """None when no reserve line applies (none set up, or none of `accounts` is listed). `accounts`: iterable of
+    account names to check, or None to check every configured account. Else a dict: on (bool), account, left
+    (percent left or None when unknown), why (why the usage is unknown, else None). Never raises: a fault counts as
+    usage unknown."""
     try:
         r, bad = config(cfg)
         if bad:
@@ -270,8 +307,14 @@ def state(cfg, now):
         lines = r.get('usedPercentByAccount', {})
         if not lines:
             return None
+        if accounts is None:
+            check_accts = sorted(lines)
+        else:
+            check_accts = sorted({a for a in accounts if a in lines})
+            if not check_accts:
+                return None
         first_off = None
-        for acct in sorted(lines):
+        for acct in check_accts:
             on, left, why = _account_state(cfg, r, acct, lines[acct], now)
             if on:
                 return {'on': True, 'account': acct, 'left': left, 'why': why}
