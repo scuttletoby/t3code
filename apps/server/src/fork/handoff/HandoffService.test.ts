@@ -3405,6 +3405,60 @@ describe("HandoffService, agent source", () => {
     SHORT_TIMEOUT_MS,
   );
 
+  it.effect.each([
+    { held: true, outcome: "stays queued for the queue gate" },
+    // Not held (an idle handoff, or a restart's empty gate): the child result runs first, in the
+    // old session.
+    { held: false, outcome: "gives way" },
+  ] as const)(
+    "a child result queued before the handoff: the handoff $outcome",
+    ({ held }) =>
+      Effect.gen(function* () {
+        // Seen live: upstream refuses to reorder a run ahead of a child result. The handoff was
+        // cancelled for it at every turn end, so the thread never handed off.
+        const queueGate = yield* ThreadQueueGate.make;
+        const state: Parameters<typeof harness>[0] = {
+          data: projection(usage.size),
+          settings: on,
+          write: { status: "running" },
+          queueGate,
+          onDispatch: (command) =>
+            Effect.gen(function* () {
+              if (command.type !== "message.dispatch") return;
+              if (!command.messageId.startsWith("handoff-write:")) return;
+              if (!held) yield* queueGate.release(threadId);
+              // The child result lands while the notes turn runs, before the handoff queues.
+              const ordinal = Math.max(...state.data.runs.map((one) => one.ordinal)) + 1;
+              state.data = {
+                ...state.data,
+                runs: [
+                  ...state.data.runs,
+                  run({
+                    id: RunId.make("child-run"),
+                    ordinal,
+                    userMessageId: MessageId.make("child-result:1"),
+                    status: "queued",
+                    startedAt: null,
+                    completedAt: null,
+                  }),
+                ],
+              };
+            }),
+        };
+        const { sent, emit } = yield* harness(state);
+        yield* emit(runUpdated(run()), "readThread", 1);
+        yield* settle;
+        yield* emit(null, "HandoffDispatch.dispatch", 1);
+        yield* TestClock.adjust(MINUTE_MS);
+        const handoff = state.data.runs.find((one) =>
+          one.userMessageId.startsWith(handoffMessageId),
+        );
+        expect(sent.filter((one) => one.type === "queued-run.cancel").length).toBe(held ? 0 : 1);
+        expect(handoff?.status).toBe(held ? "queued" : "cancelled");
+      }),
+    SHORT_TIMEOUT_MS,
+  );
+
   it.effect.each(["steers into", "stops"] as const)(
     "a person %s the running write turn: the handoff queued behind it is taken out",
     (act) =>
@@ -5578,6 +5632,47 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       expect(starts).toEqual([threadId]);
       // Once let go, the same ended run is not decided again: the queue goes on.
       expect(yield* ask(queueGate, childResult, last)).toBe(false);
+    }),
+  );
+
+  it.effect("handoff refused, queue still drains", () =>
+    Effect.gen(function* () {
+      // Seen live: the notes turn ran while a child result waited queued; the handoff run queued
+      // behind it was taken out before it started. Its resend makes no new run, so at the notes
+      // turn's end nothing may hold the queue for it.
+      const { state, queueGate, starts, sent } = yield* gated();
+      const write = run({
+        id: RunId.make("write-run"),
+        ordinal: 3,
+        userMessageId: MessageId.make(handoffWriteIds(threadId, ended.id).messageId),
+      });
+      state.data = {
+        ...state.data,
+        runs: [
+          ended,
+          run({
+            id: RunId.make("child-run"),
+            ordinal: 2,
+            userMessageId: MessageId.make(childResult),
+            status: "queued",
+            startedAt: null,
+            completedAt: null,
+          }),
+          write,
+          run({
+            id: RunId.make("handoff-run"),
+            ordinal: 4,
+            userMessageId: MessageId.make(handoffMessageId),
+            status: "cancelled",
+            startedAt: null,
+          }),
+        ],
+      };
+      expect(yield* ask(queueGate, childResult, write, state.data.runs)).toBe(false);
+      yield* pass(HANDOFF_SETTLE_MS + 2 * MINUTE_MS);
+      expect(queueGate.isHeld(threadId)).toBe(false);
+      expect(messages(sent)).toEqual([]);
+      expect(starts).toEqual([]);
     }),
   );
 
