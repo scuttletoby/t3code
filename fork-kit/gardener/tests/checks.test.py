@@ -1516,6 +1516,152 @@ class ReviewTiers(Check):
         with open(self.cache_file()) as f:
             self.assertNotIn('secret words', f.read())
 
+    # --- nightly audit coverage --------------------------------------------------------------------------------------
+
+    def commit_msg(self, msg, filename=None):
+        self.write(filename or f'f-{abs(hash(msg))}.txt', msg)
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-q', '-m', msg)
+        return self.git(self.root, 'rev-parse', 'HEAD')
+
+    def write_audit_state(self, state, subdir='app'):
+        root = os.path.join(self.tmp, f'na-state-{subdir}')
+        folder = os.path.join(root, subdir)
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, 'state.json'), 'w') as f:
+            json.dump(state, f)
+        return root
+
+    def test_nightly_audit_coverage_settles_audited_queued_and_pending_prs(self):
+        self.write('.github/nightly-audit.json', json.dumps({
+            'version': 1, 'branch': 'main', 'ignorePaths': ['mods/chat/ignored/**'],
+        }))
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-q', '-m', 'add nightly audit config')
+        self.commit_msg('feat: one (#1)')
+        sha6 = self.commit_msg('feat: custom squash title without pr number')
+        self.commit_msg('chore: ignored file (#8)')
+        last_audited = self.git(self.root, 'rev-parse', 'HEAD')
+        self.commit_msg('Merge pull request #2 from example/branch')
+        self.commit_msg('feat: three (#3)')
+        target = self.commit_msg('feat: four (#4)')
+        self.commit_msg('feat: five (#5)')
+
+        state_dir = self.write_audit_state({
+            'repo': 'example-owner/app',
+            'lastNight': '2026-11-23',
+            'markers': {'lastAudited': last_audited},
+            'units': {'pr2': {'reported': True, 'night': '2026-11-23'}},
+            'current': {
+                'state': 'open', 'night': '2026-11-23', 'target': target,
+                'units': {'pr3': {'pr': 3}, 'pr4': {'pr': 4}},
+                'groups': [{'key': 'g1', 'units': ['pr3']}],
+                'deferred': ['pr4'],
+            },
+        })
+        p6 = pr(6, ['mods/chat/C.java'])
+        p6['mergeCommit'] = {'oid': sha6}
+        nodes = [[
+            pr(1, ['mods/chat/C.java']),
+            pr(2, ['mods/chat/C.java']),
+            pr(3, ['mods/chat/C.java']),
+            pr(4, ['mods/chat/C.java']),
+            pr(5, ['mods/chat/C.java']),
+            p6,
+            pr(7, ['mods/chat/C.java']),
+            pr(8, ['mods/chat/ignored/X.java']),
+        ]]
+        found = self.check(self.fake_gh(nodes), {'tiersFile': TIERS_PATH, 'nightlyAuditState': state_dir})
+        got = self.by_pr(found)
+        self.assertEqual(sorted(got), ['#7', '#8'])
+        self.assertIn('not covered by the nightly audit', got['#7']['fix'])
+        notes = [f for f in found if f['id'] == 'review-tiers.nightly-audit']
+        self.assertEqual(len(notes), 1)
+        self.assertIn('covers 6 merged pull request(s)', notes[0]['text'])
+        self.assertIn('audited: 3, queued: 2, pending next night: 1', notes[0]['text'])
+        # Turning nightlyAuditConfig off falls back to daytime pull-request lenses for every PR.
+        found_off = self.check(self.fake_gh([[]]), {'tiersFile': TIERS_PATH, 'nightlyAuditConfig': False})
+        self.assertEqual(sorted(self.by_pr(found_off)), [f'#{i}' for i in range(1, 9)])
+
+    def test_nightly_audit_missing_or_stale_state_never_silently_skips(self):
+        self.write('.github/nightly-audit.json', json.dumps({'version': 1, 'branch': 'main'}))
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-q', '-m', 'add nightly audit config')
+        last_audited = self.commit_msg('feat: one (#1)')
+        self.commit_msg('feat: two (#2)')
+        gh = self.fake_gh([[
+            pr(1, ['mods/chat/C.java'], merged='2026-11-19T10:00:00Z'),
+            pr(2, ['mods/chat/C.java'], merged='2026-11-22T10:00:00Z'),
+        ]])
+        # Missing state: warns and judges every PR by daytime lenses (no hidden skip).
+        found = self.check(gh, {'tiersFile': TIERS_PATH, 'nightlyAuditState': os.path.join(self.tmp, 'missing')})
+        self.assertIn('review-tiers.audit-state-missing', self.ids(found))
+        self.assertEqual(sorted(self.by_pr(found)), ['#1', '#2'])
+        # Stale audit (lastNight 5 days old): warns, counts already-audited #1, flags pending #2.
+        stale_dir = self.write_audit_state({
+            'repo': 'example-owner/app', 'lastNight': '2026-11-18',
+            'markers': {'lastAudited': last_audited}, 'units': {}, 'current': None,
+        }, subdir='stale')
+        found = self.check(self.fake_gh([[]]), {'tiersFile': TIERS_PATH, 'nightlyAuditState': stale_dir})
+        self.assertIn('review-tiers.audit-stale', self.ids(found))
+        self.assertEqual(sorted(self.by_pr(found)), ['#2'])
+        # Rewritten history (lastAudited not on main) with active audit: PR merged >= lastNight is pending, older flagged.
+        rewritten_dir = self.write_audit_state({
+            'repo': 'example-owner/app', 'lastNight': '2026-11-22',
+            'markers': {'lastAudited': '0' * 40}, 'units': {}, 'current': None,
+        }, subdir='rewritten')
+        found = self.check(self.fake_gh([[]]), {'tiersFile': TIERS_PATH, 'nightlyAuditState': rewritten_dir})
+        self.assertNotIn('review-tiers.audit-stale', self.ids(found))
+        self.assertEqual(sorted(self.by_pr(found)), ['#1'])
+        # Bad options are refused.
+        for opts, why in (({'tiersFile': TIERS_PATH, 'nightlyAuditConfig': '../x.json'}, 'nightlyAuditConfig must be'),
+                          ({'tiersFile': TIERS_PATH, 'nightlyAuditState': ''}, 'nightlyAuditState must be'),
+                          ({'tiersFile': TIERS_PATH, 'nightlyAuditMaxAgeDays': 0}, 'nightlyAuditMaxAgeDays must be')):
+            with self.subTest(why=why):
+                self.check(self.fake_gh([[]]), opts, code=1)
+                self.assertIn(why, self.last_stderr)
+
+    def test_unknown_top_level_queue_config_keys_do_not_crash(self):
+        """A project may adopt a newer fork-ci queueConfig key (like `fast`) before the host upgrades gardener:
+        unknown top-level keys are noted and ignored instead of crashing, while bad known keys are still refused."""
+        self.repo(queue=dict(QUEUE, review=REVIEW, future_lane={'ready': 'auto-merge'}))
+        found = self.check(self.fake_gh([[pr(1, ['src/a.ts'])]]), {})
+        self.assertEqual(sorted(self.by_pr(found)), ['#1'])
+        notes = [f for f in found if f['id'] == 'review-tiers.queue-config-keys']
+        self.assertEqual(len(notes), 1)
+        self.assertEqual((notes[0]['severity'], notes[0]['where']), ('info', '.github/pr-queue.json'))
+        self.assertIn('future_lane', notes[0]['text'])
+        # A broken known key alongside an unknown key is still refused.
+        self.repo(queue=dict(QUEUE, merge_method='invalid', review=REVIEW, future_lane={'ready': 'auto-merge'}))
+        self.check(self.fake_gh([[]]), {}, code=1)
+        self.assertIn('merge_method', self.last_stderr)
+
+    def test_shadow_mode_reports_info_and_counts_nightly_audit(self):
+        """queueConfig review.mode == 'shadow' never emits skipped/short warnings; nightly audit still counts first."""
+        self.repo(queue=dict(QUEUE, review=dict(REVIEW, mode='shadow')))
+        nodes = [[pr(1, ['src/a.ts']), pr(2, ['ci/run.sh'])]]
+        found = self.check(self.fake_gh(nodes), {})
+        self.assertEqual(self.by_pr(found), {})
+        sh = [f for f in found if f['id'] == 'review-tiers.shadow']
+        self.assertEqual(len(sh), 1)
+        self.assertEqual((sh[0]['severity'], sh[0]['where']), ('info', '.github/pr-queue.json'))
+        self.assertIn('2 merged pull request(s)', sh[0]['text'])
+        # With nightly-audit active covering #1, #1 is counted in nightly-audit and #2 stays shadow info (no warn).
+        self.write('.github/nightly-audit.json', json.dumps({'version': 1, 'branch': 'main'}))
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-q', '-m', 'add nightly audit')
+        last_audited = self.commit_msg('feat: one (#1)')
+        state_dir = self.write_audit_state({
+            'repo': 'example-owner/app', 'lastNight': '2026-11-23',
+            'markers': {'lastAudited': last_audited}, 'units': {}, 'current': None,
+        }, subdir='shadow')
+        found2 = self.check(self.fake_gh([[]]), {'nightlyAuditState': state_dir})
+        self.assertEqual(self.by_pr(found2), {})
+        self.assertEqual([f['severity'] for f in found2 if f['id'] == 'review-tiers.nightly-audit'], ['info'])
+        sh2 = [f for f in found2 if f['id'] == 'review-tiers.shadow']
+        self.assertEqual(len(sh2), 1)
+        self.assertIn('1 merged pull request(s)', sh2[0]['text'])
+
 
 class CleanerDaily(Check):
     """A failed or missing daily run of the cleaner reaches the orchestrator as a finding of the gardener's issue."""
@@ -2667,6 +2813,16 @@ MUTATIONS = {
     'review-tiers: a low budget does not search': (
         'checks/review-tiers', '    if left < min_left:\n        emit(', '    if False:\n        emit(',
         'ReviewTiers.test_a_low_budget_searches_nothing_and_judges_the_cache'),
+    'review-tiers: stale nightly audit does not count pending pull requests': (
+        'checks/review-tiers', '    if not stale:\n        cur_target =', '    if True:\n        cur_target =',
+        'ReviewTiers.test_nightly_audit_missing_or_stale_state_never_silently_skips'),
+    'review-tiers: unknown top-level queueConfig keys do not crash': (
+        'checks/review-tiers', '        if not extra:\n            fail(', '        if True:\n            fail(',
+        'ReviewTiers.test_unknown_top_level_queue_config_keys_do_not_crash'),
+    'review-tiers: shadow mode does not emit skipped/short warnings': (
+        'checks/review-tiers', '        if shadow:\n            shadow_count += 1',
+        '        if False:\n            shadow_count += 1',
+        'ReviewTiers.test_shadow_mode_reports_info_and_counts_nightly_audit'),
     'a finding id is a dotted name': (
         'contract', "    if not ID.fullmatch(obj['id']):", "    if False:", 'Contract.test_parse_finding'),
     'a branch with no work of its own is not merged': (

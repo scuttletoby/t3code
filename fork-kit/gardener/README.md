@@ -405,6 +405,21 @@ All report only, and none needs root. Options as in each script's header.
   merge, but not the ones its tier asks for (warn at the top tier or critical, else info); `review-tiers.late`
   (info) the lenses before and after the merge together are enough: reviewing a pull request after its merge
   clears the warning and leaves this note.
+  **Nightly audit coverage**: when the repository has `.github/nightly-audit.json` at `base` (override with
+  `nightlyAuditConfig`, or set `false` to disable) for the checked `branch`, pull requests covered by
+  `fork-kit/nightly-audit` — already audited up to `markers.lastAudited` or reported in its ledger, queued/deferred/kept
+  in an open night, or merged after its watermark while the audit is active — are settled with one
+  `review-tiers.nightly-audit` note instead of daytime warnings. State is found by matching `repo` in
+  `nightlyAuditState` (a `state.json` file or state directory; default: `stateDir` from
+  `~/.config/nightly-audit/config.json`, else `~/.local/state/nightly-audit`). Never skips silently: missing or
+  unreadable state emits `review-tiers.audit-state-missing` (warn) and falls back to pull-request lenses; an audit
+  whose `lastNight` is older than `nightlyAuditMaxAgeDays` (default 2) emits `review-tiers.audit-stale` (warn) and
+  stops counting pending pull requests; paths matched by `ignorePaths` are not counted as audited.
+  **Shadow mode and newer queue keys**: when judging by the queue config's `review` block with `"mode": "shadow"`,
+  pull requests not covered by lenses or the nightly audit produce one `review-tiers.shadow` note instead of
+  `review-tiers.skipped` / `review-tiers.short` warnings. Unknown top-level keys in `queueConfig` added by a newer
+  `fork-ci` release are ignored with one `review-tiers.queue-config-keys` note instead of failing the check (known keys
+  and the `review` block are still validated strictly by the gate's parser).
   GitHub: `gh api rate_limit` (free) and one paged GraphQL search per run (`maxPages`, 8; give the check about 10
   seconds a page in its `timeoutSeconds`); below `minRemaining` (1000) points left this hour it does not search and
   judges from its cache. The cache (in `cacheDir`) keeps per pull request only what the verdict needs (paths, lens
