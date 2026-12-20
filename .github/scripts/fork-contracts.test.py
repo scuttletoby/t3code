@@ -6669,13 +6669,20 @@ for label, old, new in [
 CHECKS_FILE = "fork-checks.yml"
 CHECK_NAME = "No database schema changes"
 RANGE_ENV = {"BASE_SHA": "${{ steps.range.outputs.base }}", "HEAD_SHA": "${{ steps.range.outputs.head }}"}
-# step name: its run, exactly (kitcmds' fork-precheck reads these one-line node steps too).
+# main rewritten since the last pass (fork-follow's rebase): the range holds the rebase's own commits, which only a
+# check from upstream accepts, so the schema and seam checks judge main whole from the upstream commit it sits on (the
+# range step's upstream output), as fork-follow runs them; FORK_SEAM_FROM_UPSTREAM stands for --from-upstream.
+UPSTREAM_ENV = {**RANGE_ENV, "BASE_SHA": "${{ steps.range.outputs.upstream || steps.range.outputs.base }}"}
+# step name: its run, exactly (kitcmds' fork-precheck reads these one-line node steps too), and its env.
 CHECK_STEPS = {
-    "Refuse schema and migration changes": 'node .github/scripts/fork-schema-check.cjs "$BASE_SHA" "$HEAD_SHA"',
-    "Refuse changes to upstream files the fork leaves alone": 'node .github/scripts/fork-upstream-files-check.cjs '
-    '--config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA" "$UPSTREAM_FILES"',
-    "Fork lines in upstream files": 'node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" '
-    '"$HEAD_SHA"',
+    "Refuse schema and migration changes": ('node .github/scripts/fork-schema-check.cjs "$BASE_SHA" "$HEAD_SHA"',
+                                            UPSTREAM_ENV),
+    "Refuse changes to upstream files the fork leaves alone": ('node .github/scripts/fork-upstream-files-check.cjs '
+                                                               '--config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA" '
+                                                               '"$UPSTREAM_FILES"', RANGE_ENV),
+    "Fork lines in upstream files": ('node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" '
+                                     '"$HEAD_SHA"', {**UPSTREAM_ENV, "DEFAULT_SHA": "${{ github.sha }}",
+                                                     "FORK_SEAM_FROM_UPSTREAM": "${{ steps.range.outputs.upstream != '' }}"}),
 }
 
 
@@ -6777,12 +6784,12 @@ def checks_daily_problems(wf, full, audit):
     problems += light_step_problems(f"{CHECKS_FILE}/{check_job}", next(
         (st for st in job_steps if st.get("id") == "light"), None), "HEAD", "github.event_name == 'pull_request_target'")
     by_name = {st.get("name"): st for st in job_steps}
-    for name, run in CHECK_STEPS.items():
+    for name, (run, want_env) in CHECK_STEPS.items():
         st = by_name.get(name) or {}
         env = st.get("env") or {}
-        if str(st.get("run", "")).strip() != run or any(env.get(k) != v for k, v in RANGE_ENV.items()):
+        if str(st.get("run", "")).strip() != run or any(env.get(k) != v for k, v in want_env.items()):
             problems.append(f"{CHECKS_FILE}/{check_job}: {name!r} is not `{run}` over the range "
-                            f"({', '.join(f'{k}: {v}' for k, v in RANGE_ENV.items())})")
+                            f"({', '.join(f'{k}: {v}' for k, v in want_env.items())})")
     fjobs = full.get("jobs") or {}
     callers = [j for j, fj in fjobs.items() if fj.get("uses") == f"./.github/workflows/{CHECKS_FILE}"]
     if len(callers) != 1:
@@ -6856,15 +6863,16 @@ for label, mutate in {
 # answers the run list and each run's job list through jq with the real --jq filters. main: u1 <- f1 <- f2 <- f3;
 # `new` is main rebased by fork-follow: u1 <- u2 <- f1' <- f2' <- f3' <- f4 (same author, author time and subject);
 # `old` is main with one more commit, d, that the rebase dropped (--empty=drop: no copy on `new`); `side` holds a
-# commit main never had.
+# commit main never had. The upstream fork-follow.json names (up/r) is u1 <- u2 <- u3.
 def range_problems():
     job = (real.get(CHECKS_FILE, {}).get("jobs") or {}).get("no_schema_changes") or {}
     run = next((st.get("run") for st in job.get("steps") or [] if st.get("id") == "range"), None)
     if not run or not shutil.which("jq"):
         return ["no range step to run, or no jq here"]
     tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-checks-range-", dir=work))
-    srv, bin_dir = tmp / "srv/o/r", tmp / "bin"
+    srv, up, bin_dir = tmp / "srv/o/r", tmp / "srv/up/r", tmp / "bin"
     srv.mkdir(parents=True)
+    up.mkdir(parents=True)
     bin_dir.mkdir()
     base_env = {"PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp), "GIT_CONFIG_NOSYSTEM": "1",
                 "GIT_CONFIG_GLOBAL": str(tmp / "gitconfig"), "LC_ALL": "C"}
@@ -6884,12 +6892,15 @@ def range_problems():
         return git("rev-parse", "HEAD")
 
     git("init", "-q")
+    (srv / ".github").mkdir()
+    (srv / ".github/fork-follow.json").write_text('{"version": 1, "upstream": "up/r"}\n')
+    git("add", ".github/fork-follow.json")
     u1 = commit("upstream one", 72)
     f1, f2, f3 = commit("fork one", 48), commit("fork two", 30), commit("fork three", 1)
     git("checkout", "-q", "-b", "old", f3)
     d = commit("fork dropped", 1)
     git("checkout", "-q", "-b", "new", u1)
-    commit("upstream two", 2)
+    u2 = commit("upstream two", 2)
     f1n = commit("fork one", 48)
     commit("fork two", 30)
     f3n = commit("fork three", 1)
@@ -6899,6 +6910,10 @@ def range_problems():
     git("checkout", "-q", "-b", "merged", f3)
     git("merge", "-q", "--no-ff", "-m", "merge side", x)
     m = git("rev-parse", "HEAD")
+    git("checkout", "-q", "-b", "upstream", u2)
+    commit("upstream three", 1)
+    subprocess.run(["git", "clone", "-q", "--bare", "--single-branch", "--branch", "upstream", str(srv), str(up)],
+                   env=base_env, check=True, capture_output=True)
     # One line of arguments per call; GH_FAIL=runs or jobs fails that call.
     (bin_dir / "gh").write_text('#!/bin/sh\nprintf \'%s\\n\' "$*" >> "$GH_ARGS"\ncase "$2" in\n'
                                 '  */runs/*/jobs*) [ "$GH_FAIL" = jobs ] && exit 1; id=${2#*/runs/}; id=${id%%/*}\n'
@@ -6908,15 +6923,21 @@ def range_problems():
     runs_url = "repos/o/r/actions/workflows/fork-tests-full.yml/runs?branch=main&status=completed&per_page=100"
     problems = []
     # (label, head, finished runs newest first: (their schema check's conclusion, commit), FORK_CHECKS_BASE (the main
-    # commit checked by hand), the base wanted (None: the step fails), the pull request's base and head)
-    for i, (label, head, runs, hand, want, pr) in enumerate([(*case, None) for case in [
+    # commit checked by hand), the base wanted (None: the step fails; a pair: and the upstream commit main sits on,
+    # for main rewritten since the last pass), the pull request's base and head, the git config the run adds)
+    unreadable = {"GIT_CONFIG_COUNT": "1", "GIT_CONFIG_KEY_0": f"url.file://{tmp}/srv/gone/.insteadOf",
+                  "GIT_CONFIG_VALUE_0": f"file://{tmp}/srv/up/"}
+    for i, (label, head, runs, hand, want, pr, extra) in enumerate([(*case, None, {}) for case in [
         ("the newest run whose schema check passed, an ancestor (a failed and a cancelled check skipped)", f3,
          [("cancelled", f3), ("failure", f2), ("success", f1)], "", f1),
         ("a run whose tests passed but whose schema check failed does not count", f3,
          [("failure", f3), ("success", f2)], "", f2),
-        ("main rebased since: the commit's copy", f4, [("success", f3)], "", f3n),
-        ("main rebased and the commit dropped: the copy of the newest commit before it", f4, [("success", d)], "", f3n),
-        ("a commit main never had: from the newest commit both share (a wider range)", f4, [("success", x)], "", u1),
+        ("main rebased since: the commit's copy, and upstream's commit main sits on", f4, [("success", f3)], "",
+         (f3n, u2)),
+        ("main rebased and the commit dropped: the copy of the newest commit before it", f4, [("success", d)], "",
+         (f3n, u2)),
+        ("a commit main never had: from the newest commit both share (a wider range)", f4, [("success", x)], "",
+         (u1, u2)),
         ("a re-run of an older run: nothing to check", f2, [("success", f3)], "", f2),
         ("no run whose schema check passed: fails", f3, [("failure", f2)], "", None),
         ("no such run, FORK_CHECKS_BASE set: from there", f3, [], f1, f1),
@@ -6933,9 +6954,11 @@ def range_problems():
         ("FORK_CHECKS_BASE a merged side branch's commit (an ancestor, not on main's first parents): not used", m,
          [("success", f2)], x, f2),
         ("main rebased, the last pass's commit nowhere on it, FORK_CHECKS_BASE on it: the newer", f4,
-         [("success", x)], f1n, f1n),
+         [("success", x)], f1n, (f1n, u2)),
         ("a re-run of an older run, FORK_CHECKS_BASE set: still nothing to check", f2, [("success", f3)], f1, f2),
-    ]] + [("another author's pull request: its own commits, no run list", f3, [], "", u1, (u1, x))]):
+    ]] + [("another author's pull request: its own commits, no run list", f3, [], "", u1, (u1, x), {}),
+          ("main rebased, upstream unreadable: fails", f4, [("success", f3)], "", None, None, unreadable)]):
+        want, want_up = want if isinstance(want, tuple) else (want, "" if want and not pr else None)
         ws = tmp / f"ws{i}"
         ws.mkdir()
         listed = runs if isinstance(runs, list) else [("success", f1)]
@@ -6953,18 +6976,20 @@ def range_problems():
             "GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(ws), "HEAD_SHA": head, "BRANCH": "main", "GH_TOKEN": "x",
             "GH_ARGS": str(ws / "gh-args"), "GH_DIR": str(ws), "GH_FAIL": runs if isinstance(runs, str) else "",
             "HAND_BASE": hand, "EVENT_NAME": "pull_request_target" if pr else "workflow_call",
-            "PR_BASE_SHA": pr[0] if pr else "", "PR_HEAD_SHA": pr[1] if pr else ""},
+            "PR_BASE_SHA": pr[0] if pr else "", "PR_HEAD_SHA": pr[1] if pr else "", **extra},
             capture_output=True, text=True, timeout=120)
         outputs = dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
-        got, got_head = outputs.get("base"), outputs.get("head")
+        got, got_head, got_up = outputs.get("base"), outputs.get("head"), outputs.get("upstream")
         want_head = (pr[1] if pr else head) if want is not None else None
         calls = (ws / "gh-args").read_text().splitlines() if (ws / "gh-args").exists() else []
         calls_ok = calls == [] if pr else bool(calls) and calls[0].startswith(f"api {runs_url} ") and all(
             re.match(r"api repos/o/r/actions/runs/1\d\d/jobs\?filter=latest&per_page=100 ", c) for c in calls[1:])
         if (r.returncode == 0) != (want is not None) or got != want or got_head != want_head or not calls_ok \
+                or got_up != want_up \
                 or (want is None and "::error::" not in r.stdout + r.stderr and isinstance(runs, list)) \
                 or (runs == [("success", d)] and not re.search(f"::warning::.*{d}.*{f3}", r.stdout + r.stderr)):
-            problems.append(f"{label}: exit {r.returncode}, base {got}, head {got_head}, want {want}..{want_head}, "
+            problems.append(f"{label}: exit {r.returncode}, base {got}, head {got_head}, upstream {got_up}, want "
+                            f"{want}..{want_head} from {want_up}, "
                             f"gh {calls[:3]}: {(r.stdout + r.stderr).strip()[-300:]}")
     return problems
 
@@ -6973,7 +6998,8 @@ problems = range_problems()
 check("checks-daily: the range starts at the commit of the night workflow's last run whose schema check passed, past "
       "red checks (or the rebased copy of it or of the newest commit before it; nothing when a newer run checked it; "
       "FORK_CHECKS_BASE, the main commit checked by hand, when newer or when the runs give no start) and fails when it "
-      "cannot tell; on a pull request it is that pull request's base..head", not problems, "; ".join(problems))
+      "cannot tell; after a rewrite it also gives the upstream commit main sits on (failing when upstream cannot be "
+      "read); on a pull request it is that pull request's base..head", not problems, "; ".join(problems))
 
 # --- review-kit (#957) ---------------------------------------------------------------------------
 # The fork keeps its kit settings under its own name, so the general kit's tests do not name them (#957 item 5).
