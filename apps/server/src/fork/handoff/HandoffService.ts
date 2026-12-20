@@ -133,6 +133,7 @@ import {
   latestStartedRun,
   recordsAtRunEnd,
   runUnderWay,
+  sessionStartRun,
   threadAvailable,
   parseHandoffMessageId,
   parseHandoffWriteMessageId,
@@ -592,7 +593,7 @@ export const make = Effect.gen(function* () {
     // Only a turn whose end hands off is held: the turn end's own rule, as if it ended now.
     const records = yield* withStores(readHandoffRecords(threadId));
     const atEnd = handoffAtTurnEnd({
-      ...handoffThreadFacts(recordsAtRunEnd(records, run.id)),
+      ...(yield* factsFor(recordsAtRunEnd(records, run.id))),
       runId: run.id,
       threadId,
       mode: resolved.mode,
@@ -906,6 +907,84 @@ export const make = Effect.gen(function* () {
   const handsOffAtEnd = new Map<ThreadId, string | null>();
   // Threads whose size the guard could not read, logged once until it reads again.
   const sizeUnknownLogged = new Set<ThreadId>();
+  // First measured size of each fresh session (`providerThreadId`), before later model steps inside
+  // the handoff run overwrite its single `providerTurn` in place.
+  const MAX_TRACKED_SESSIONS = 512;
+  const sessionStartTokens = new Map<string, number>();
+  const sessionStartResolved = new Set<string>();
+  const noteSessionStartTokens = (
+    providerThreadId: string | null | undefined,
+    usedTokens: number | undefined,
+  ) => {
+    if (providerThreadId == null || usedTokens === undefined || !Number.isFinite(usedTokens)) {
+      return;
+    }
+    const existing = sessionStartTokens.get(providerThreadId);
+    if (existing !== undefined && existing <= usedTokens) return;
+    sessionStartTokens.delete(providerThreadId);
+    sessionStartTokens.set(providerThreadId, usedTokens);
+    for (const oldest of sessionStartTokens.keys()) {
+      if (sessionStartTokens.size <= MAX_TRACKED_SESSIONS) break;
+      sessionStartTokens.delete(oldest);
+      sessionStartResolved.delete(oldest);
+    }
+  };
+  const factsFor = Effect.fn("HandoffService.factsFor")(function* (records: HandoffRecords) {
+    const facts = handoffThreadFacts(records);
+    const active = records.thread.activeProviderThreadId;
+    if (active === null || sessionStartRun(records.runs)?.providerThreadId !== active) {
+      return facts;
+    }
+    let recorded = sessionStartTokens.get(active);
+    if (
+      !sessionStartResolved.has(active) &&
+      facts.startTokens !== undefined &&
+      facts.usedTokens !== undefined &&
+      facts.startTokens >= facts.usedTokens &&
+      (recorded === undefined || recorded >= facts.usedTokens) &&
+      typeof orchestrator.streamStoredEventsFrom === "function"
+    ) {
+      // After a restart, the handoff run's single providerTurn holds only its latest size (and a
+      // post-restart update may already have landed in memory): read its first stored measurement
+      // once and cache it for the session.
+      const first = yield* Stream.suspend(() =>
+        orchestrator.streamStoredEventsFrom({
+          threadId: records.thread.id,
+          afterSequence: 0,
+          eventType: "provider-turn.updated",
+        }),
+      ).pipe(
+        Stream.filter(
+          ({ event }) =>
+            event.type === "provider-turn.updated" &&
+            event.payload.providerThreadId === active &&
+            event.payload.tokenUsage !== undefined &&
+            Number.isFinite(event.payload.tokenUsage.usedTokens),
+        ),
+        Stream.runHead,
+        Effect.map(
+          Option.map(({ event }) =>
+            event.type === "provider-turn.updated"
+              ? event.payload.tokenUsage?.usedTokens
+              : undefined,
+          ),
+        ),
+        Effect.catchCauseIf(
+          (cause) => !Cause.hasInterruptsOnly(cause),
+          () => Effect.succeed(Option.none<number | undefined>()),
+        ),
+      );
+      const found = Option.getOrUndefined(first);
+      sessionStartResolved.add(active);
+      recorded =
+        found !== undefined && Number.isFinite(found) ? found : (recorded ?? facts.startTokens);
+      noteSessionStartTokens(active, recorded);
+    }
+    if (recorded === undefined) return facts;
+    return facts.startTokens === undefined || recorded < facts.startTokens
+      ? { ...facts, startTokens: recorded }
+      : facts;
+  });
 
   /**
    * The size guard's cheap read (issue 877), on every Claude tool call of a handoff thread: its
@@ -963,22 +1042,35 @@ export const make = Effect.gen(function* () {
     const run = runUnderWay(records.runs);
     if (run === undefined) return null;
     const atEndRecords = recordsAtRunEnd(records, run.id);
-    const facts = handoffThreadFacts(atEndRecords);
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    const atEnd = handoffAtTurnEnd({
-      ...facts,
-      runId: run.id,
-      threadId,
-      mode: "handoff",
-      source: reading.settings.source,
-      sizeTokens: reading.settings.sizeTokens,
-      idleTokens: reading.settings.idleTokens,
-      refuseMarginTokens: reading.settings.refuseMarginTokens,
-      backgroundUntilMs: backgroundWait(atEndRecords, nowMs).untilMs,
-      nowMs,
-    });
-    const handsOff =
-      atEnd.kind === "handoff" || (atEnd.kind === "wait" && atEnd.untilMs !== undefined);
+    const facts = yield* factsFor(atEndRecords);
+    const writeChain = handoffWriteChain(threadId, run, records.runs);
+    let handsOff: boolean;
+    if (writeChain !== null) {
+      // A write turn is already part of an in-progress handoff (often with the handoff run queued
+      // behind it): protect it from background work and tools past the hard line unless a person
+      // took the write turn back.
+      const writeItems = handoffWriteItems(writeChain.chain, records.turnItems);
+      handsOff =
+        threadAvailable(records.thread) &&
+        !handoffWriteTakenBack(writeChain.chain[0]!, writeItems) &&
+        facts.usedTokens !== undefined &&
+        facts.usedTokens >= reading.settings.sizeTokens;
+    } else {
+      const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+      const atEnd = handoffAtTurnEnd({
+        ...facts,
+        runId: run.id,
+        threadId,
+        mode: "handoff",
+        source: reading.settings.source,
+        sizeTokens: reading.settings.sizeTokens,
+        idleTokens: reading.settings.idleTokens,
+        refuseMarginTokens: reading.settings.refuseMarginTokens,
+        backgroundUntilMs: backgroundWait(atEndRecords, nowMs).untilMs,
+        nowMs,
+      });
+      handsOff = atEnd.kind === "handoff" || (atEnd.kind === "wait" && atEnd.untilMs !== undefined);
+    }
     if (!handsOff || facts.usedTokens === undefined) return null;
     const hardLine = handoffHardLine(facts.compactAtTokens, reading.settings.refuseMarginTokens);
     const pastLine = hardLine !== undefined && facts.usedTokens >= hardLine;
@@ -1242,7 +1334,7 @@ export const make = Effect.gen(function* () {
     // stale or spent during the write turn) sends nothing below the size backstop: a fresh
     // session on the spent account is what it was to avoid. The old session carries on.
     if (reason === "account" && read.account?.due !== true) {
-      const facts = handoffThreadFacts(read.records);
+      const facts = yield* factsFor(read.records);
       const size = facts.usedTokens;
       if (
         size === undefined ||
@@ -1638,7 +1730,7 @@ export const make = Effect.gen(function* () {
     const read = yield* readThread(threadId);
     if (read === null || read.queued !== undefined) return undefined;
     const started = withoutQueued(read.records);
-    if (reason === undefined && !sizeDue(handoffThreadFacts(started), read.settings.sizeTokens)) {
+    if (reason === undefined && !sizeDue(yield* factsFor(started), read.settings.sizeTokens)) {
       return undefined;
     }
     const source = started.runs.find((candidate) => candidate.id === parsed.runId);
@@ -1895,7 +1987,7 @@ export const make = Effect.gen(function* () {
         reason ??
         (parsed.account
           ? "account"
-          : parsed.fallback || sizeDue(handoffThreadFacts(read.records), read.settings.sizeTokens)
+          : parsed.fallback || sizeDue(yield* factsFor(read.records), read.settings.sizeTokens)
             ? "size"
             : "idle");
       if (!agent.ok) {
@@ -1985,24 +2077,26 @@ export const make = Effect.gen(function* () {
   });
 
   /** What a decision for `runId` reads, now. */
-  const decisionFacts = (
+  const decisionFacts = Effect.fn("HandoffService.decisionFacts")(function* (
     read: NonNullable<Effect.Success<ReturnType<typeof readThread>>>,
     threadId: ThreadId,
     runId: RunId,
     nowMs: number,
-  ) => ({
-    ...handoffThreadFacts(read.records),
-    runId,
-    threadId,
-    mode: read.mode,
-    source: read.settings.source,
-    sizeTokens: read.settings.sizeTokens,
-    idleTokens: read.settings.idleTokens,
-    refuseMarginTokens: read.settings.refuseMarginTokens,
-    accountDue: read.account?.due === true,
-    lastRunLimitHit: read.limitHitRunId === runId,
-    backgroundUntilMs: backgroundWait(read.records, nowMs).untilMs,
-    nowMs,
+  ) {
+    return {
+      ...(yield* factsFor(read.records)),
+      runId,
+      threadId,
+      mode: read.mode,
+      source: read.settings.source,
+      sizeTokens: read.settings.sizeTokens,
+      idleTokens: read.settings.idleTokens,
+      refuseMarginTokens: read.settings.refuseMarginTokens,
+      accountDue: read.account?.due === true,
+      lastRunLimitHit: read.limitHitRunId === runId,
+      backgroundUntilMs: backgroundWait(read.records, nowMs).untilMs,
+      nowMs,
+    };
   });
 
   /** A handoff that holds the queue: any but the idle one, which never waits for a busy thread. */
@@ -2045,7 +2139,7 @@ export const make = Effect.gen(function* () {
       return sourceRunId;
     }
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (!holdsQueue(handoffAtTurnEnd(decisionFacts(read, threadId, runId, nowMs)))) {
+    if (!holdsQueue(handoffAtTurnEnd(yield* decisionFacts(read, threadId, runId, nowMs)))) {
       return undefined;
     }
     if (pressed.get(threadId)?.runId !== runId) {
@@ -2174,18 +2268,18 @@ export const make = Effect.gen(function* () {
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const work = backgroundWait(read.records, nowMs);
-        const facts = decisionFacts(read, threadId, runId, nowMs);
+        const facts = yield* decisionFacts(read, threadId, runId, nowMs);
         let decision = handoffDecision({ ...facts, trigger });
         // A turn end that hands off for size, account or limit goes before what queued meanwhile
         // (the decider's view): it then holds the queue, and what queued reaches the fresh session.
         if (queueGate !== undefined && trigger === "turn-end" && !holdsQueue(decision)) {
           const alone = handoffDecision({
-            ...decisionFacts(
+            ...(yield* decisionFacts(
               { ...read, records: withoutQueued(read.records) },
               threadId,
               runId,
               nowMs,
-            ),
+            )),
             trigger,
           });
           if (holdsQueue(alone)) decision = alone;
@@ -2487,7 +2581,7 @@ export const make = Effect.gen(function* () {
   const askDecision = Effect.fn("HandoffService.askDecision")(function* (threadId: ThreadId) {
     const read = yield* readThread(threadId);
     if (read === null) return null;
-    const facts = handoffThreadFacts(read.records);
+    const facts = yield* factsFor(read.records);
     const runId = facts.lastRun?.id;
     const decision =
       runId === undefined
@@ -2800,9 +2894,9 @@ export const make = Effect.gen(function* () {
         if (read.queued !== undefined) {
           yield* dropPassed(entry.id, [...read.records.runs, read.queued]);
         }
-        const facts = handoffThreadFacts(read.records);
+        const facts = yield* factsFor(read.records);
         const last = facts.lastRun;
-        if (last?.kind !== "turn") return;
+        if (last?.kind !== "turn" && last?.kind !== "handoff") return;
         const hardLine = handoffHardLine(facts.compactAtTokens, read.settings.refuseMarginTokens);
         const cutShort =
           last.state === "completed" &&
@@ -2918,6 +3012,13 @@ export const make = Effect.gen(function* () {
             anyRequestOrRun = Deferred.makeUnsafe<void>();
             yield* Deferred.succeed(changed, undefined);
           }
+          if (event.type === "provider-turn.updated") {
+            noteSessionStartTokens(
+              event.payload.providerThreadId,
+              event.payload.tokenUsage?.usedTokens,
+            );
+            return;
+          }
           if (event.type !== "run.updated") return;
           const run = event.payload;
           const handoff = parseHandoffMessageId(run.threadId, run.userMessageId);
@@ -2938,7 +3039,8 @@ export const make = Effect.gen(function* () {
               run.status === "interrupted"
             )
               yield* FiberMap.run(followUps, run.threadId, handoffRunEnded(run, handoff));
-            return;
+            // A completed handoff run that did real work may itself be due for a handoff at turn end.
+            if (run.status !== "completed") return;
           }
           // The write turn's update wakes its wait (above); it is no turn end of its own. With no
           // loop on the thread (a restart mid write turn, or a loop that gave up waiting for its

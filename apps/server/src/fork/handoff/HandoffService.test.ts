@@ -207,6 +207,8 @@ const harness = (state: {
   gate?: Layer.Layer<SlotGate.SlotGate>;
   /** The orchestrator's queue gate (none: a server without one, nothing is held). */
   queueGate?: ThreadQueueGate.ThreadQueueGateShape;
+  /** Stored events returned by `orchestrator.streamStoredEventsFrom` (for restart recovery tests). */
+  storedEvents?: ReadonlyArray<OrchestrationV2DomainEvent>;
   /** The server's account order (none: no order, the default). */
   accountOrder?: ReadonlyArray<ProviderInstanceId>;
   /** The owner's per-thread rules for the order (none: every thread follows it). */
@@ -395,6 +397,20 @@ const harness = (state: {
     const dependencies = Layer.mergeAll(
       Layer.mock(Orchestrator.OrchestratorV2)({
         streamDomainEvents: Stream.fromQueue(events),
+        streamStoredEventsFrom: (input) =>
+          Stream.fromIterable(
+            (state.storedEvents ?? [])
+              .filter(
+                (event) =>
+                  (input?.threadId === undefined || event.threadId === input.threadId) &&
+                  (input?.eventType === undefined || event.type === input.eventType),
+              )
+              .map((event, index) => ({
+                sequence: index + 1,
+                commandId: null,
+                event,
+              })),
+          ),
         // The relay's view: the thread as its records show it, no live children.
         getAgentAwarenessSnapshot: () =>
           state.view === "fails"
@@ -1691,6 +1707,206 @@ describe("HandoffService", () => {
           });
           expect((yield* sizeGuard(bash)).kind).not.toBe("hold");
         }),
+      );
+
+      it.effect(
+        "inside a handoff-write turn (even with the handoff queued behind it): refuses background work and non-wrap-up tools past the hard line",
+        () =>
+          Effect.gen(function* () {
+            const writeId = MessageId.make(handoffWriteIds(threadId, runId).messageId);
+            const writeRunId = RunId.make("run-write");
+            const queuedHandoffId = RunId.make("run-handoff-queued");
+            const base = sized(160_000);
+            const withWrite = {
+              ...base,
+              runs: [
+                ...base.runs,
+                run({
+                  id: writeRunId,
+                  ordinal: 2,
+                  status: "running",
+                  userMessageId: writeId,
+                  completedAt: null,
+                }),
+                run({
+                  id: queuedHandoffId,
+                  ordinal: 3,
+                  status: "queued",
+                  userMessageId: handoffMessageId,
+                  startedAt: null,
+                  completedAt: null,
+                }),
+              ],
+              turnItems: [
+                turnItem(writeRunId, 1, {
+                  type: "user_message",
+                  messageId: writeId,
+                  text: "Write the handoff.",
+                }),
+              ],
+            };
+            const state: Parameters<typeof harness>[0] = { data: withWrite, settings: on };
+            const { sizeGuard } = yield* harness(state);
+            const agent = { id: "toolu_3", name: "Agent" };
+            // Past hard line: Bash and background work refused, Write noted.
+            expect((yield* sizeGuard(bash)).kind).toBe("hold");
+            expect((yield* sizeGuard(agent, undefined, true)).kind).toBe("hold");
+            expect((yield* sizeGuard(write)).kind).toBe("note");
+            // Under hard line (between sizeTokens and hardLine): background work refused, Bash noted.
+            state.data = { ...withWrite, providerTurns: sized(151_000).providerTurns };
+            expect((yield* sizeGuard(agent, undefined, true)).kind).toBe("hold");
+            expect((yield* sizeGuard(bash)).kind).toBe("note");
+            // Restart continuation of the write turn stays protected too.
+            const contRunId = RunId.make("run-write-cont");
+            state.data = {
+              ...withWrite,
+              runs: [
+                ...base.runs,
+                run({
+                  id: writeRunId,
+                  ordinal: 2,
+                  status: "cancelled",
+                  userMessageId: writeId,
+                }),
+                run({
+                  id: contRunId,
+                  ordinal: 3,
+                  status: "running",
+                  userMessageId: MessageId.make("message:continuation"),
+                  restartContinuationOfRunId: writeRunId,
+                  completedAt: null,
+                }),
+              ],
+              turnItems: [
+                ...withWrite.turnItems,
+                turnItem(contRunId, 1, {
+                  type: "user_message",
+                  messageId: "message:continuation",
+                  text: "Continue.",
+                }),
+              ],
+            };
+            expect((yield* sizeGuard(bash)).kind).toBe("hold");
+            // If a real person steers into the write turn, the handoff is aborted so the guard stands down.
+            state.data = {
+              ...withWrite,
+              turnItems: [
+                ...withWrite.turnItems,
+                turnItem(writeRunId, 2, {
+                  type: "user_message",
+                  messageId: "message:user-steer",
+                  text: "Actually keep going here",
+                }),
+              ],
+            };
+            expect((yield* sizeGuard(bash)).kind).toBe("run");
+          }),
+      );
+
+      it.effect(
+        "inside a handoff run that grows past its start size: size guard enforces and turn end hands off",
+        () =>
+          Effect.gen(function* () {
+            const handoffRunId = RunId.make("run-handoff");
+            const attemptId = RunAttemptId.make("attempt-handoff");
+            const makeData = (usedTokens: number, status: "running" | "completed" = "running") => {
+              const base = sized(usedTokens);
+              const [turn] = base.providerTurns;
+              return {
+                ...base,
+                runs: [
+                  run({
+                    id: handoffRunId,
+                    ordinal: 2,
+                    status,
+                    userMessageId: handoffMessageId,
+                    activeAttemptId: attemptId,
+                    completedAt: status === "completed" ? at() : null,
+                  }),
+                ],
+                providerTurns: [
+                  {
+                    ...turn!,
+                    runAttemptId: attemptId,
+                  },
+                ],
+              };
+            };
+            const state: Parameters<typeof harness>[0] = {
+              data: makeData(54_000),
+              settings: on,
+            };
+            const { sizeGuard, emit, sent } = yield* harness(state);
+            // First measurement of the fresh session arrives (54K) on its single providerTurn.
+            yield* emit(
+              {
+                id: EventId.make("event:turn:54k"),
+                type: "provider-turn.updated",
+                threadId,
+                runId: handoffRunId,
+                occurredAt: at(),
+                payload: state.data.providerTurns[0]!,
+              } as OrchestrationV2DomainEvent,
+              "readThread",
+              0,
+            );
+            yield* Effect.yieldNow;
+            yield* Effect.yieldNow;
+            expect((yield* sizeGuard(bash)).kind).toBe("run");
+            // The same providerTurn is overwritten in place to 160K as the handoff turn works.
+            state.data = makeData(160_000);
+            expect((yield* sizeGuard(bash)).kind).toBe("hold");
+            expect((yield* sizeGuard(write)).kind).toBe("note");
+            // When the grown handoff run completes, its turn end hands off cleanly.
+            state.data = makeData(160_000, "completed");
+            yield* emit(runUpdated(state.data.runs[0]!), "readThread", 1);
+            yield* settle;
+            yield* emit(null, "handOffWhenDue", 1);
+            expect(messages(sent).map((one) => one.messageId)).toEqual([
+              `handoff:${threadId}:${handoffRunId}`,
+            ]);
+          }),
+      );
+
+      it.effect(
+        "after a restart mid-handoff-run, recovers start size from stored events so size guard still refuses past hard line",
+        () =>
+          Effect.gen(function* () {
+            const handoffRunId = RunId.make("run-handoff");
+            const attemptId = RunAttemptId.make("attempt-handoff");
+            const at54k = sized(54_000);
+            const at160k = sized(160_000);
+            const firstTurn = { ...at54k.providerTurns[0]!, runAttemptId: attemptId };
+            const currentTurn = { ...at160k.providerTurns[0]!, runAttemptId: attemptId };
+            const { sizeGuard } = yield* harness({
+              data: {
+                ...at160k,
+                runs: [
+                  run({
+                    id: handoffRunId,
+                    ordinal: 2,
+                    status: "running",
+                    userMessageId: handoffMessageId,
+                    activeAttemptId: attemptId,
+                    completedAt: null,
+                  }),
+                ],
+                providerTurns: [currentTurn],
+              },
+              storedEvents: [
+                {
+                  id: EventId.make("event:stored:54k"),
+                  type: "provider-turn.updated",
+                  threadId,
+                  runId: handoffRunId,
+                  occurredAt: at(-MINUTE_MS),
+                  payload: firstTurn,
+                } as OrchestrationV2DomainEvent,
+              ],
+              settings: on,
+            });
+            expect((yield* sizeGuard(bash)).kind).toBe("hold");
+          }),
       );
     });
 
