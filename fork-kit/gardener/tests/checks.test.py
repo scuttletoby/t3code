@@ -129,6 +129,9 @@ class Worktrees(Check):
 
     def setUp(self):
         super().setUp()
+        self.home = os.path.join(self.tmp, 'empty-home')
+        os.makedirs(self.home)
+        self.env = {'HOME': self.home}
         self.git(self.root, 'init', '-q', '-b', 'main')
         self.write('a.txt', 'a')
         self.git(self.root, 'add', '.')
@@ -299,6 +302,178 @@ class Worktrees(Check):
         self.assertEqual([(f['id'], f['text']) for f in self.run_check('worktrees')],
                          [('branches.merged', 'branch pushed: merged into origin/main')])
 
+    def test_a_local_branch_with_no_upstream_in_origin_main_is_merged(self):
+        """#2336: a local branch not in any worktree, with no upstream, whose tip is an ancestor of the default
+        remote branch counts as merged before the reflog check (even with an expired/cut-short reflog). Checked-out
+        branches are skipped, and a branch 1 commit ahead is not merged."""
+        origin = os.path.join(self.tmp, 'origin.git')
+        self.git(self.tmp, 'init', '-q', '--bare', origin)
+        self.git(self.root, 'remote', 'add', 'origin', origin)
+        self.write('b.txt', 'b')
+        self.git(self.root, 'add', '.')
+        self.git(self.root, 'commit', '-q', '-m', 'two')
+        self.git(self.root, 'push', '-q', 'origin', 'main')
+        self.git(self.root, 'fetch', '-q', 'origin')
+        # Local branch with no upstream at an ancestor of origin/main and a cut-short reflog (creation expired).
+        old = dict(GIT_ENV, GIT_COMMITTER_DATE='2026-09-01T12:00:00+00:00')
+        subprocess.run(['git', '-C', self.root, 'checkout', '-q', '-b', 'pr-34', 'main'], check=True, env=old)
+        subprocess.run(['git', '-C', self.root, 'reset', '-q', '--hard', 'HEAD~1'], check=True, env=old)
+        self.git(self.root, 'checkout', '-q', 'main')
+        self.git(self.root, 'reflog', 'delete', 'refs/heads/pr-34@{1}')
+        # A branch checked out in a worktree (no upstream, at origin/main) must not get branches.merged / branch -d.
+        self.git(self.root, 'worktree', 'add', '-q', '-b', 'checked-out',
+                 os.path.join(self.tmp, 'trees', 'checked-out'), 'main')
+        # Main worktree on detached HEAD must not break the check or hide pr-34.
+        self.git(self.root, 'checkout', '-q', '--detach', 'HEAD')
+        found = self.run_check('worktrees', {'staleDays': 14})
+        self.assertEqual([(f['id'], f['text']) for f in found],
+                         [('branches.merged', 'branch pr-34: merged into origin/main')])
+        import shlex
+        self.assertEqual(shlex.split(found[0]['fix']), ['git', '-C', self.root, 'branch', '-d', 'pr-34'])
+        # Same branch 1 commit ahead of origin/main -> not merged.
+        self.git(self.root, 'checkout', '-q', 'pr-34')
+        self.write('ahead.txt', 'ahead')
+        self.git(self.root, 'add', '.')
+        self.git(self.root, 'commit', '-q', '-m', 'ahead')
+        self.git(self.root, 'checkout', '-q', 'main')
+        self.assertEqual(self.run_check('worktrees', {'staleDays': 14}), [])
+
+    def test_upstream_gone_is_not_merged_unless_in_base_or_github_merged_pr(self):
+        """Upstream `: gone` must not count as merged: closed unmerged PRs, branches with no PR, and branches with
+        extra commits past a merged PR get upstream-gone with no delete fix. Squash-merged PRs confirmed by GitHub
+        get `git branch -D`; branches already in origin/main keep `git branch -d`."""
+        import shlex
+        origin = os.path.join(self.tmp, 'origin.git')
+        self.git(self.tmp, 'init', '-q', '--bare', origin)
+        self.git(self.root, 'remote', 'add', 'origin', origin)
+        self.git(self.root, 'push', '-q', 'origin', 'main')
+        # 1. regular-gone: merged into origin/main, upstream deleted -> branches.merged with -d
+        self.branch_with_commit('regular-gone')
+        self.git(self.root, 'push', '-q', '-u', 'origin', 'regular-gone')
+        self.git(self.root, 'merge', '-q', '--ff-only', 'regular-gone')
+        self.git(self.root, 'push', '-q', 'origin', 'main')
+        self.git(self.root, 'push', '-q', 'origin', '--delete', 'regular-gone')
+        # 2. closed-pr: unmerged closed PR, upstream deleted -> branches.upstream-gone, no delete fix
+        self.branch_with_commit('closed-pr')
+        self.git(self.root, 'push', '-q', '-u', 'origin', 'closed-pr')
+        self.git(self.root, 'push', '-q', 'origin', '--delete', 'closed-pr')
+        # 3. no-pr-wt: worktree with upstream deleted, no PR -> worktrees.upstream-gone, no delete fix
+        self.branch_with_commit('no-pr-wt')
+        self.git(self.root, 'push', '-q', '-u', 'origin', 'no-pr-wt')
+        self.git(self.root, 'push', '-q', 'origin', '--delete', 'no-pr-wt')
+        trees = os.path.join(self.tmp, 'trees')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'no-pr-wt'), 'no-pr-wt')
+        # 4. squash-merged: local branch squash-merged in PR #42 -> branches.merged with -D
+        self.branch_with_commit('squash-merged')
+        self.git(self.root, 'push', '-q', '-u', 'origin', 'squash-merged')
+        self.git(self.root, 'push', '-q', 'origin', '--delete', 'squash-merged')
+        squash_oid = self.git(self.root, 'rev-parse', 'refs/heads/squash-merged')
+        # 5. squash-wt: worktree squash-merged in PR #43 -> worktrees.merged with -D
+        self.branch_with_commit('squash-wt')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'squash-wt'), 'squash-wt')
+        squash_wt_oid = self.git(self.root, 'rev-parse', 'refs/heads/squash-wt')
+        # 6. extra-after-merge: PR #44 merged at commit 1, local branch has commit 2 -> NOT merged
+        self.branch_with_commit('extra-after-merge')
+        extra_pr_oid = self.git(self.root, 'rev-parse', 'refs/heads/extra-after-merge')
+        self.git(self.root, 'checkout', '-q', 'extra-after-merge')
+        self.write('extra2.txt', 'two')
+        self.git(self.root, 'add', '.')
+        self.git(self.root, 'commit', '-q', '-m', 'extra-two')
+        self.git(self.root, 'checkout', '-q', 'main')
+        self.git(self.root, 'push', '-q', '-u', 'origin', 'extra-after-merge')
+        self.git(self.root, 'push', '-q', 'origin', '--delete', 'extra-after-merge')
+        self.git(self.root, 'fetch', '-q', '--prune', 'origin')
+        # Point origin URL at GitHub so the check queries gh (no fetch is ever run).
+        self.git(self.root, 'remote', 'set-url', 'origin', 'https://github.com/example-owner/app.git')
+
+        prs = [
+            {'number': 42, 'headRefName': 'squash-merged', 'headRefOid': squash_oid,
+             'isCrossRepository': False, 'state': 'MERGED'},
+            {'number': 43, 'headRefName': 'squash-wt', 'headRefOid': squash_wt_oid,
+             'isCrossRepository': False, 'state': 'MERGED'},
+            {'number': 44, 'headRefName': 'extra-after-merge', 'headRefOid': extra_pr_oid,
+             'isCrossRepository': False, 'state': 'MERGED'},
+            {'number': 45, 'headRefName': 'closed-pr', 'headRefOid': self.git(self.root, 'rev-parse', 'closed-pr'),
+             'isCrossRepository': False, 'state': 'CLOSED'},
+            {'number': 46, 'headRefName': 'no-pr-wt', 'headRefOid': self.git(self.root, 'rev-parse', 'no-pr-wt'),
+             'isCrossRepository': True, 'state': 'MERGED'},
+        ]
+        gh = self.script('gh', f'import json, sys; print(json.dumps({prs!r}))')
+        found = self.run_check('worktrees', gh=gh)
+        by_name = {f['text'].split(':')[0]: f for f in found}
+        self.assertEqual({k: v['id'] for k, v in by_name.items()}, {
+            'branch regular-gone': 'branches.merged',
+            'branch closed-pr': 'branches.upstream-gone',
+            'worktree of branch no-pr-wt': 'worktrees.upstream-gone',
+            'branch squash-merged': 'branches.merged',
+            'worktree of branch squash-wt': 'worktrees.merged',
+            'branch extra-after-merge': 'branches.upstream-gone',
+        })
+        self.assertEqual(shlex.split(by_name['branch regular-gone']['fix']),
+                         ['git', '-C', self.root, 'branch', '-d', 'regular-gone'])
+        self.assertEqual(shlex.split(by_name['branch squash-merged']['fix']),
+                         ['git', '-C', self.root, 'branch', '-D', 'squash-merged'])
+        self.assertEqual(shlex.split(by_name['worktree of branch squash-wt']['fix']),
+                         ['git', '-C', self.root, 'worktree', 'remove', os.path.join(trees, 'squash-wt'),
+                          '&&', 'git', '-C', self.root, 'branch', '-D', 'squash-wt'])
+        for k in ('branch closed-pr', 'worktree of branch no-pr-wt', 'branch extra-after-merge'):
+            self.assertNotIn('git ', by_name[k]['fix'], by_name[k])
+        # When gh fails, squash-merged branches fail safe (never marked merged or given -D).
+        bad_gh = self.script('gh', 'import sys; sys.exit(1)')
+        failed = {f['text'].split(':')[0]: f for f in self.run_check('worktrees', gh=bad_gh)}
+        self.assertEqual(failed['branch squash-merged']['id'], 'branches.upstream-gone')
+        self.assertNotIn('git ', failed['branch squash-merged']['fix'])
+        self.assertNotIn('worktree of branch squash-wt', failed)
+
+    def test_no_removal_hint_while_a_live_t3_thread_or_process_uses_it(self):
+        """A merged worktree or branch in use by a live T3 thread or a live process never gets a removal command,
+        while an archived thread's worktree still does."""
+        import sqlite3
+        home = os.path.join(self.tmp, 't3home')
+        db_dir = os.path.join(home, '.t3', 'userdata')
+        os.makedirs(db_dir)
+        trees = os.path.join(self.tmp, 'trees')
+        for b in ('wt-t3', 'wt-proc', 'wt-archived', 'br-t3'):
+            self.merged(b)
+        for b in ('wt-t3', 'wt-proc', 'wt-archived'):
+            self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, b), b)
+        db = sqlite3.connect(os.path.join(db_dir, 'state.sqlite'))
+        try:
+            db.execute('CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT)')
+            db.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, '
+                       'archived_at TEXT, deleted_at TEXT, payload_json TEXT)')
+            db.execute('INSERT INTO projection_projects VALUES (?, ?, NULL)', ('p1', self.root))
+            db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?)',
+                       ('t1', 'p1', json.dumps({'worktreePath': os.path.join(trees, 'wt-t3'), 'branch': 'wt-t3'})))
+            db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?)',
+                       ('t2', 'p1', json.dumps({'worktreePath': None, 'branch': 'br-t3'})))
+            db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, ?, NULL, ?)',
+                       ('t3', 'p1', '2026-11-20T00:00:00Z',
+                        json.dumps({'worktreePath': os.path.join(trees, 'wt-archived'), 'branch': 'wt-archived'})))
+            db.commit()
+        finally:
+            db.close()
+        proc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'],
+                                cwd=os.path.join(trees, 'wt-proc'),
+                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def stop():
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+        self.addCleanup(stop)
+        self.env = dict(self.env, HOME=home)
+        found = {f['text'].split(':')[0]: f for f in self.run_check('worktrees')}
+        self.assertIn('live T3 thread', found['worktree of branch wt-t3']['text'])
+        self.assertNotIn('git ', found['worktree of branch wt-t3']['fix'])
+        self.assertIn('live T3 thread', found['branch br-t3']['text'])
+        self.assertNotIn('git ', found['branch br-t3']['fix'])
+        self.assertIn('live process', found['worktree of branch wt-proc']['text'])
+        self.assertNotIn('git ', found['worktree of branch wt-proc']['fix'])
+        self.assertIn('worktree remove', found['worktree of branch wt-archived']['fix'])
+
     def test_a_repos_option_under_home_stays_expandable_in_hints(self):
         """A repos option given as ~/... is quoted after its ~/, so the hint still works when pasted."""
         import shlex
@@ -307,8 +482,8 @@ class Worktrees(Check):
         os.rename(self.root, os.path.join(home, 'my repo'))
         self.root = os.path.join(home, 'my repo')
         self.merged('plain')
-        with mock.patch.dict(os.environ, {'HOME': home}):
-            found = {f['id']: f for f in self.run_check('worktrees', {'repos': ['~/my repo']})}
+        self.env = dict(self.env, HOME=home)
+        found = {f['id']: f for f in self.run_check('worktrees', {'repos': ['~/my repo']})}
         fix = found['branches.merged']['fix']
         self.assertTrue(fix.startswith("git -C ~/'my repo' branch -d plain"), fix)
         self.assertEqual(shlex.split(fix)[2], '~/my repo')
@@ -2826,8 +3001,8 @@ MUTATIONS = {
     'a finding id is a dotted name': (
         'contract', "    if not ID.fullmatch(obj['id']):", "    if False:", 'Contract.test_parse_finding'),
     'a branch with no work of its own is not merged': (
-        'checks/worktrees', "return ('merged', f'merged into {base}') if has else ('empty', why)",
-        "return ('merged', f'merged into {base}')", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
+        'checks/worktrees', "return ('merged', f'merged into {base}', False) if has else ('empty', why, False)",
+        "return ('merged', f'merged into {base}', False)", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
     'a rebase is no commit of its own': (
         'common/branch_work.py', '    if any(WORK.match(s.strip()) for s in subjects):',
         "    if any(not s.startswith('branch: Created from') for s in subjects):",
@@ -2841,6 +3016,25 @@ MUTATIONS = {
     'worktrees: a reflog that cannot tell says so': (
         'checks/worktrees', '    if doubt:\n        return (', '    if False:\n        return (',
         'Worktrees.test_a_reflog_cut_short_says_it_cannot_tell'),
+    'worktrees: a local branch with no upstream in the remote default branch is merged': (
+        'checks/worktrees', '        if not up and remote_base and is_ancestor(repo, branch, remote_base):',
+        '        if False:', 'Worktrees.test_a_local_branch_with_no_upstream_in_origin_main_is_merged'),
+    'worktrees: upstream gone alone is not merged': (
+        'checks/worktrees', '    if pr_num is not None:\n        return \'merged\', f\'merged in PR #{pr_num}\', True',
+        '    if pr_num is not None or branch in gone:\n        return \'merged\', \'gone\', True',
+        'Worktrees.test_upstream_gone_is_not_merged_unless_in_base_or_github_merged_pr'),
+    'worktrees: squash-merged PRs use git branch -D': (
+        'checks/worktrees', "    return '-D' if force_delete else '-d'",
+        "    return '-d'",
+        'Worktrees.test_upstream_gone_is_not_merged_unless_in_base_or_github_merged_pr'),
+    'worktrees: no removal hint while a live T3 thread or process uses a worktree': (
+        'checks/worktrees', '            in_use = live.worktree_in_use(t[\'worktree\'], repo, branch)\n            if in_use:',
+        '            in_use = None\n            if in_use:',
+        'Worktrees.test_no_removal_hint_while_a_live_t3_thread_or_process_uses_it'),
+    'worktrees: no removal hint while a live T3 thread uses a branch': (
+        'checks/worktrees', '            in_use = live.branch_in_use(repo, branch)\n            if in_use:',
+        '            in_use = None\n            if in_use:',
+        'Worktrees.test_no_removal_hint_while_a_live_t3_thread_or_process_uses_it'),
     'worktrees: names in hints are quoted': (
         'checks/worktrees', 'q = shlex.quote\n', 'q = str\n', 'Worktrees.test_fix_hints_quote_names'),
     'an upstream that is the base branch is no work of its own': (
