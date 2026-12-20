@@ -72,7 +72,7 @@ def main():
     for t in targets:
         if not isinstance(t, dict):
             refuse("each thread must be an object: start refused")
-        check(cfg, t)
+        check(cfg, ev, tool, t)
     reserve_gate(cfg, ev, tool, targets, now)
 
 
@@ -124,8 +124,8 @@ def reserve_gate(cfg, ev, tool, targets, now, unreadable=None):
             refuse(usage_reserve.refusal(st, r, reason))
 
 
-def exempt_project(r, ev, tool, inp):
-    """The exempt project a start runs in, else None. A new top-level thread that names its T3 project
+def exempt_entry(r, ev, tool, inp):
+    """The exemptProjects entry a start runs in, else None. A new top-level thread that names its T3 project
     (t3_thread_launch projectId) is in that project, a scratch one in none; every other start (a child, native or
     delegate_task, or create_threads, which inherit) is in the caller's: the folder its session began in
     (CLAUDE_PROJECT_DIR, which a later cd does not change), else the hook input's cwd."""
@@ -133,9 +133,25 @@ def exempt_project(r, ev, tool, inp):
         if inp.get("scratch"):
             return None
         if inp.get("projectId"):
-            return usage_reserve.exempt(r, project_id=inp.get("projectId"))
+            return usage_reserve.exempt_entry(r, project_id=inp.get("projectId"))
     here = os.environ.get("CLAUDE_PROJECT_DIR") or ev.get("cwd")
-    return usage_reserve.exempt(r, directory=here)
+    return usage_reserve.exempt_entry(r, directory=here)
+
+
+def exempt_project(r, ev, tool, inp):
+    entry = exempt_entry(r, ev, tool, inp)
+    return entry["name"] if entry else None
+
+
+def project_max_used_percent(cfg, ev, tool, inp, acct):
+    """Project-scoped hard-stop override from reserve.exemptProjects for `acct`, or None. Fails closed when
+    reserve.exemptProjects does not validate."""
+    r, bad = usage_reserve.config(cfg)
+    if bad:
+        if bad.startswith("reserve.exemptProjects"):
+            refuse(f"{bad}: start refused")
+        return None
+    return usage_reserve.entry_max_used_percent(exempt_entry(r, ev, tool, inp), acct)
 
 
 def target_of(inp):
@@ -310,7 +326,7 @@ def provider_for(cfg, env, prov, model, driver=None):
         return None, model
     return prov, model
 
-def check(cfg, inp):
+def check(cfg, ev, tool, inp):
     env, prov, model, driver = target_of(inp)
     now = datetime.datetime.now(datetime.timezone.utc)
     inferred_driver = _normalize_driver(driver) or (None if driver else _driver_from_model(model))
@@ -318,7 +334,11 @@ def check(cfg, inp):
         refuse("name target.providerInstanceId so the Codex usage guard can check its instance")
     if driver == "codex" or (prov and (
             prov == "codex" or prov.startswith("codex_") or prov in (cfg.get("codexInstances") or []))):
-        problem = t3_codex_usage.usage_problem(cfg, env, prov, now)
+        codex_cfg = cfg
+        override = project_max_used_percent(cfg, ev, tool, inp, prov)
+        if override is not None:
+            codex_cfg = dict(cfg, maxUsedPercent=override, maxUsedPercentByAccount={})
+        problem = t3_codex_usage.usage_problem(codex_cfg, env, prov, now)
         if problem:
             refuse(problem)
         return
@@ -339,7 +359,17 @@ def check(cfg, inp):
         age = (now - datetime.datetime.fromisoformat(checked.replace("Z", "+00:00"))).total_seconds() / 60
     except Exception:
         refuse(f"usage data for {acct} has no checkedAt: start refused")
-    maxp = (cfg.get("maxUsedPercentByAccount") or {}).get(acct) or cfg.get("maxUsedPercent", 95)
+    maxp = project_max_used_percent(cfg, ev, tool, inp, acct)
+    if maxp is None:
+        by_acct = cfg.get("maxUsedPercentByAccount")
+        if by_acct is not None and not isinstance(by_acct, dict):
+            refuse("maxUsedPercentByAccount must be an object: start refused")
+        if isinstance(by_acct, dict) and acct in by_acct:
+            maxp = by_acct[acct]
+        else:
+            maxp = cfg.get("maxUsedPercent", 95)
+    if not usage_reserve.valid_percent(maxp):
+        refuse(f"invalid maxUsedPercent for {acct}: start refused")
     fam = next((f for f in ("fable", "opus", "sonnet", "haiku") if f in model.lower()), "")
     full = []
     for w in lim.get("windows") or []:

@@ -42,7 +42,8 @@ usage is read at the moment of the start ([`common/usage_reserve.py`](../common/
         "name": "<project>",
         "paths": ["/abs/project/root"],
         "projectIds": ["<T3 project id>"],
-        "repos": ["<owner>/<name>"]
+        "repos": ["<owner>/<name>"],
+        "maxUsedPercent": 100
       }
     ]
   }
@@ -63,9 +64,12 @@ caller's project, so the folder the caller's session began in (`CLAUDE_PROJECT_D
 change; else the hook input's `cwd`) must be one of `paths` or below it; T3 starts every child in its parent's
 checkout, worktree or project root, so a project's children stay exempt however deep the tree. A `t3_thread_launch`
 that names `projectId` runs in that project (one of `projectIds`), a `scratch` one in none. `repos` is the slot
-filler's (a parent thread's repository). Keep the real paths and ids in the machine's guard config, not here. The hard
-stop (`maxUsedPercent`) still holds for every project. A missing or empty list, an unknown folder or project: the
-reserve applies as before; a list that does not validate counts as a bad `reserve` config (below).
+filler's (a parent thread's repository). Keep the real paths and ids in the machine's guard config, not here. Optional
+`maxUsedPercent` (a percent `(0-100]` or `{account: percent}` map) on an `exemptProjects` entry overrides the global
+hard stop (`maxUsedPercent` / `maxUsedPercentByAccount`) for starts matched to that project; when omitted, the global
+hard stop still holds, and unmatched starts always keep the global limit. A missing or empty list, an unknown folder or
+project: the reserve and global hard stop apply as before; a list or `maxUsedPercent` value that does not validate fails
+closed (and counts as a bad `reserve` config).
 
 A start says it is important with one line in its prompt (any text field of the tool input):
 `[important:<kind>] <reason>`. The guard checks it: the kind must be configured, the reason long enough, and it must
