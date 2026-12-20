@@ -81,7 +81,7 @@ def main(argv):
             print(f'{r.root} (record repo): {r.note or "searched: " + ", ".join(r.folders)}')
         return 0
     if mode == '--check':
-        out = facts.check(found, c['staleDays'], c['maxRows'], today())
+        out = facts.check(found, c['staleDays'], c['maxRows'], today(), c['parkedStaleDays'])
         for line in out:
             print(f'{PROG} check: {line}')
         own = [p for p in found if p.source != facts.KIT_SOURCE]   # check() skips the kit's table too

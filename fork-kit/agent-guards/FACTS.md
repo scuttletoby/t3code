@@ -29,7 +29,11 @@ header starts with `Thing`; one row per thing:
   broken").
 - **Why**: the reason, in a few words.
 - **Updated**: `MM-DD` (the latest such date not more than a day ahead: this year, last year, or for `02-29` the last
-  leap year) or `YYYY-MM-DD`, each with any text after it (`11-23 (checked)`).
+  leap year) or `YYYY-MM-DD`, each with any text after it (`11-23 (checked)`). Optional cadence tags: `(retired)` or
+  `(static)` turns off stale warnings for that row, `(parked)` or `(planned)` uses `parkedStaleDays` (default 180;
+  `0` disables stale warnings), and `(every Nd)` sets an explicit N-day cadence. Without a tag in `Updated`, a row
+  whose `State now` (or `State`) starts with `Retired` or `Static` gets no stale warning, and one starting with
+  `Parked` or `Planned` uses `parkedStaleDays`. Missing or future dates are still reported on every row.
 
 Current state only: no history (that is in git and the issues) and no long documents. Only the first column (`Thing`)
 and the `Updated` column (found by its name) mean something to the code; the other columns are free text, and a table
@@ -46,15 +50,16 @@ turn). A new thing gets a row when it is made; a thing that is gone loses its ro
 The machine file's `"agent-guards"` section, part `"facts"` ([README.md](README.md), Settings). Every key is optional;
 with none, the hook and the command show only the kit's own table (below).
 
-| Key          | Default | What it is                                                                                       |
-| ------------ | ------- | ------------------------------------------------------------------------------------------------ |
-| `dirs`       | `[]`    | Tables for every session on the machine: a table file, or a folder whose `STATE.md` is the table |
-| `projects`   | `[]`    | `{"match", "dirs", "text", "name"}`: more tables, and a line of text, for one project's sessions |
-| `staleDays`  | `30`    | The gardener's check reports a row whose `Updated` is older                                      |
-| `maxRows`    | `60`    | The gardener's check reports a table with more rows                                              |
-| `indexLines` | `40`    | Things the session-start hook shows at most                                                      |
-| `indexChars` | `4000`  | Characters of the whole session-start context at most (project text and record line included)    |
-| `records`    | `[]`    | `{"path", "projectsDir", "shared"}`: record repos that `facts <words>` searches after the tables |
+| Key               | Default | What it is                                                                                                |
+| ----------------- | ------- | --------------------------------------------------------------------------------------------------------- |
+| `dirs`            | `[]`    | Tables for every session on the machine: a table file, or a folder whose `STATE.md` is the table          |
+| `projects`        | `[]`    | `{"match", "dirs", "text", "name"}`: more tables, and a line of text, for one project's sessions          |
+| `staleDays`       | `30`    | The gardener's check reports a row whose `Updated` is older                                               |
+| `parkedStaleDays` | `180`   | Stale cadence in days for `parked`/`planned` rows (`0` = no stale warning); `retired`/`static` never warn |
+| `maxRows`         | `60`    | The gardener's check reports a table with more rows                                                       |
+| `indexLines`      | `40`    | Things the session-start hook shows at most                                                               |
+| `indexChars`      | `4000`  | Characters of the whole session-start context at most (project text and record line included)             |
+| `records`         | `[]`    | `{"path", "projectsDir", "shared"}`: record repos that `facts <words>` searches after the tables          |
 
 A project's `match` is its remote as `host/owner/repo` (compared with the checkout's `origin` remote, any spelling:
 https, ssh, `.git`), or a folder (the session's folder is that one or below it). Never a glob over a shared worktrees
@@ -149,7 +154,9 @@ git is asked at most once with a 2 s timeout, and the record repo is only checke
 `facts --check` reads the tables of this folder (the machine's and this folder's project's; every project's with
 `--all`) and reports, changing nothing. It never reads the record repo.
 
-- a row whose `Updated` is older than `staleDays`, is more than a day in the future, or has no date it can read;
+- a row whose `Updated` is older than its cadence (`staleDays` by default, `parkedStaleDays` for `parked`/`planned`
+  rows, `(every Nd)` when tagged, none for `retired`/`static` rows), is more than a day in the future, or has no date
+  it can read;
 - a table with no `Updated` column, or with more than `maxRows` rows;
 - a row whose cell count differs from the header's, or a header with no `|---|` line;
 - an entry that is not there, a folder with no `STATE.md`, a file with no state table.

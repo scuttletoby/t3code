@@ -19,7 +19,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "processName": "claude", "note": ""},
     "leakGuard":      {"patternsFile": "/etc/fork-kit/leak-patterns", "maxPushBytes": 20000000,
                        "privateRepos": ["owner/private-repo"], "publicRepos": ["owner/public-upstream"]},
-    "facts":          {"dirs": [], "staleDays": 30, "maxRows": 60, "indexLines": 40, "indexChars": 4000,
+    "facts":          {"dirs": [], "staleDays": 30, "parkedStaleDays": 180, "maxRows": 60, "indexLines": 40, "indexChars": 4000,
                        "projects": [{"match": "github.com/owner/repo", "dirs": ["/srv/repo-facts"], "text": "",
                                      "name": "repo"}],
                        "records": [{"path": "/srv/records", "projectsDir": "projects",
@@ -90,6 +90,10 @@ def _paths(value):
 
 def _positive(value):
     return None if value > 0 else 'must be above 0'
+
+
+def _non_negative(value):
+    return None if value >= 0 else 'must be 0 or above'
 
 
 def _commands(value):
@@ -413,6 +417,7 @@ SPEC = {
     'facts': {
         'dirs': (list, [], _paths),
         'staleDays': (int, 30, _positive),
+        'parkedStaleDays': (int, 180, _non_negative),
         'maxRows': (int, 60, _positive),
         'indexLines': (int, 40, _positive),
         'indexChars': (int, 4000, _positive),
