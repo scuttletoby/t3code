@@ -34,7 +34,7 @@ def _settings():
         from agent_guards import config
         return config.load('facts')
     except BaseException as e:   # noqa: BLE001
-        return ({'dirs': [], 'staleDays': 30, 'maxRows': 60, 'indexLines': 40, 'indexChars': 4000, 'projects': [],
+        return ({'dirs': [], 'staleDays': 30, 'parkedStaleDays': 180, 'maxRows': 60, 'indexLines': 40, 'indexChars': 4000, 'projects': [],
                  'records': []},
                 f'cannot load the kit\'s config code ({type(e).__name__}: {e})')
 
