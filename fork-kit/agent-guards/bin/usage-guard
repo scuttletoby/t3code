@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """usage-guard: PreToolUse hook. Refuses starting a child agent (delegate_task, t3_thread_launch,
-create_threads) if the target Claude or Codex account cannot start, and, in usage reserve mode (common/usage_reserve.py:
-a configured account's weekly window at or above its reserve line), every child start that is not important,
-the native Agent tool included, unless it runs in a project the reserve exempts (reserve.exemptProjects).
+create_threads) if the target Claude or Codex account cannot start, and, in usage reserve mode (common/usage_reserve.py),
+refuses any non-important child start (the native Agent tool included) whose target account is at or above its reserve
+line, unless it runs in a project the reserve exempts (reserve.exemptProjects). Starts on another provider whose
+account is below its reserve line or has no reserve configured are not held back; unknown target providers fail closed
+to the parent's account.
 Config: ~/.config/usage-guard/config.json (account map, threshold, reserve). Exit 2 = refuse."""
 import datetime
 import json
 import os
+import re
 import sys
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -23,6 +26,12 @@ def refuse(msg):
 
 MCP_TOOLS = ("delegate_task", "t3_thread_launch", "create_threads")
 AGENT_TOOLS = ("Agent", "Task")   # Claude Code's native subagent tool (Task: its older name)
+KNOWN_DRIVERS = frozenset({
+    "claudeAgent", "claude",
+    "antigravity",
+    "codex",
+    "cursor", "fx", "opencode", "kiro", "pi", "muse", "acp-registry",
+})
 
 
 def main():
@@ -68,33 +77,49 @@ def main():
 
 
 def reserve_gate(cfg, ev, tool, targets, now, unreadable=None):
-    """Usage reserve mode: a call with any start that is not important is refused whole; each start's decision is
-    logged. Stateless: the same reading and input give the same answer on every run."""
-    if unreadable:
-        st, r = {"on": True, "account": "usage-guard config", "left": None, "why": unreadable}, None
-    else:
-        st = usage_reserve.state(cfg, now)
-        if not st or not st["on"]:
-            return
-        r = usage_reserve.config(cfg)[0]
+    """Usage reserve mode: applies to the account each start will run on. A call with any start whose account is in
+    reserve and that is not important is refused whole; each decision in reserve mode is logged. Stateless: the same
+    reading and input give the same answer on every run."""
     native = tool in AGENT_TOOLS
+    if unreadable:
+        r = None
+        gated = [(inp if isinstance(inp, dict) else {},
+                  {"on": True, "account": "usage-guard config", "left": None, "why": unreadable})
+                 for inp in targets]
+    else:
+        r, bad = usage_reserve.config(cfg)
+        if bad:
+            r = None
+            st = {"on": True, "account": "usage-guard config", "left": None, "why": bad}
+            gated = [(inp if isinstance(inp, dict) else {}, st) for inp in targets]
+        elif not r or not r.get("usedPercentByAccount"):
+            return
+        else:
+            gated = []
+            for raw in targets:
+                inp = raw if isinstance(raw, dict) else {}
+                accts = reserve_accounts_for(cfg, r, inp, native)
+                st = usage_reserve.state(cfg, now, accounts=accts)
+                if st and st["on"]:
+                    gated.append((inp, st))
+            if not gated:
+                return
     decided = []
-    for inp in targets:
-        inp = inp if isinstance(inp, dict) else {}
+    for inp, st in gated:
         project = exempt_project(r, ev, tool, inp)
         if project:
-            decided.append((inp, usage_reserve.EXEMPT, f"project {project}"))
+            decided.append((inp, st, usage_reserve.EXEMPT, f"project {project}"))
             continue
         shape = (usage_reserve.read_only_agent(r, inp.get("subagent_type")) if native
                  else usage_reserve.read_only_start(inp))
-        decided.append((inp, *usage_reserve.declared(r, usage_reserve.strings(inp), shape)))
-    started = all(kind for _, kind, _ in decided)
-    for inp, kind, reason in decided:
+        decided.append((inp, st, *usage_reserve.declared(r, usage_reserve.strings(inp), shape)))
+    started = all(kind for _, _, kind, _ in decided)
+    for inp, st, kind, reason in decided:
         title = inp.get("description") or inp.get("title") or ""
         usage_reserve.log(r, {"tool": tool, "account": st["account"], "left": st["left"], "unknown": st["why"],
                               "started": started, "kind": kind, "reason": str(reason)[:300],
                               "title": str(title)[:120], "session": ev.get("session_id"), "cwd": ev.get("cwd")}, now)
-    for _, kind, reason in decided:
+    for _, st, kind, reason in decided:
         if not kind:
             refuse(usage_reserve.refusal(st, r, reason))
 
@@ -122,25 +147,161 @@ def target_of(inp):
             refuse("target is invalid JSON: start refused")
     if not isinstance(tgt, dict):
         refuse("target must be an object: start refused")
+    ms = inp.get("modelSelection")
+    if ms is None:
+        ms = {}
+    elif not isinstance(ms, dict):
+        refuse("modelSelection must be an object: start refused")
     env = tgt.get("environmentId") or inp.get("environmentId")
     prov = tgt.get("providerInstanceId") or inp.get("providerInstanceId")
-    ms = inp.get("modelSelection") or {}
     prov = prov or ms.get("providerInstanceId") or ms.get("instanceId") or ms.get("provider")
     model = tgt.get("model") or inp.get("model") or ms.get("model") or ""
-    return env, prov, model, tgt.get("driverKind")
+    driver = tgt.get("driverKind") or inp.get("driverKind") or ms.get("driverKind")
+    return env, prov, model, driver
 
 
-def provider_for(cfg, env, prov, model):
+def _driver_from_instance(cfg, prov):
+    if not isinstance(prov, str) or not prov:
+        return None
+    if prov == "claudeAgent" or prov.startswith("claude"):
+        return "claudeAgent"
+    if prov == "antigravity" or prov.startswith("antigravity_"):
+        return "antigravity"
+    if prov == "codex" or prov.startswith("codex_") or prov in (cfg.get("codexInstances") or []):
+        return "codex"
+    for drv in KNOWN_DRIVERS:
+        if drv in ("claudeAgent", "claude", "antigravity", "codex"):
+            continue
+        if prov == drv or prov.startswith(drv + "_"):
+            return drv
+    return None
+
+
+def _normalize_driver(driver):
+    if not isinstance(driver, str) or not driver:
+        return None
+    if driver in ("claudeAgent", "claude"):
+        return "claudeAgent"
+    if driver in KNOWN_DRIVERS:
+        return driver
+    return None
+
+
+def _driver_from_model(model):
+    if not isinstance(model, str):
+        return None
+    m = model.lower().strip()
+    if not m:
+        return None
+    if "gemini" in m or re.search(r"(?:^|[^a-z0-9])neon(?:$|[^a-z0-9])", m):
+        return "antigravity"
+    if any(tok in m for tok in ("claude", "opus", "sonnet", "haiku", "fable")):
+        return "claudeAgent"
+    if m.startswith(("gpt-", "gpt5", "gpt6", "o1", "o3", "o4")) or "codex" in m:
+        return "codex"
+    return None
+
+
+def _accounts_for_driver(cfg, lines, drv):
+    if drv == "claudeAgent":
+        return [a for a in lines if a == "claudeAgent" or a.startswith("claude")]
+    if drv == "codex":
+        codex_extra = set(cfg.get("codexInstances") or [])
+        return [a for a in lines if a == "codex" or a.startswith("codex_") or a in codex_extra]
+    return [a for a in lines if a == drv or a.startswith(drv + "_")]
+
+
+def parent_accounts(cfg, r):
+    """The account(s) the parent Claude session runs on."""
+    cdir = os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude")).rstrip("/")
+    inherit = cfg.get("inheritByConfigDir")
+    acct = inherit.get(cdir) if isinstance(inherit, dict) else None
+    if isinstance(acct, str) and acct:
+        return [acct]
+    lines = (r or {}).get("usedPercentByAccount") or {}
+    if "claudeAgent" in lines:
+        return ["claudeAgent"]
+    claude_accts = _accounts_for_driver(cfg, lines, "claudeAgent")
+    if claude_accts:
+        return claude_accts
+    return ["claudeAgent"]
+
+
+def _mapped_account(cfg, env, key):
     if env and env != cfg.get("localEnvironmentId"):
-        remote = cfg.get("remoteAccounts", {}).get(env)
+        remote = (cfg.get("remoteAccounts") or {}).get(env)
+        if isinstance(remote, dict) and isinstance(remote.get(key), str) and remote[key]:
+            return remote[key]
+    return key
+
+
+def reserve_accounts_for(cfg, r, inp, native):
+    """Accounts in reserve.usedPercentByAccount that gate this start. Empty list means the target provider is known
+    and has no reserve configured; unknown target providers fail closed to the parent's account."""
+    if native:
+        return parent_accounts(cfg, r)
+    env, prov, model, driver = target_of(inp)
+    lines = (r or {}).get("usedPercentByAccount") or {}
+    if prov is not None:
+        if not isinstance(prov, str) or not prov.strip():
+            return parent_accounts(cfg, r)
+        prov = prov.strip()
+        acct = _mapped_account(cfg, env, prov)
+        drv = _driver_from_instance(cfg, acct) or _driver_from_instance(cfg, prov) or _normalize_driver(driver)
+        if drv is not None or acct in lines:
+            return [acct]
+        return parent_accounts(cfg, r)
+    if driver is not None:
+        drv = _normalize_driver(driver)
+        if drv is None:
+            return parent_accounts(cfg, r)
+        if drv == "claudeAgent":
+            if env and env != cfg.get("localEnvironmentId"):
+                return [_mapped_account(cfg, env, "claudeAgent")]
+            return parent_accounts(cfg, r)
+        if env and env != cfg.get("localEnvironmentId"):
+            mapped = _mapped_account(cfg, env, drv)
+            if mapped != drv:
+                return [mapped]
+        return _accounts_for_driver(cfg, lines, drv)
+    if isinstance(model, str) and model.strip():
+        drv = _driver_from_model(model)
+        if drv is None:
+            return parent_accounts(cfg, r)
+        if drv == "claudeAgent":
+            if env and env != cfg.get("localEnvironmentId"):
+                return [_mapped_account(cfg, env, "claudeAgent")]
+            return parent_accounts(cfg, r)
+        if env and env != cfg.get("localEnvironmentId"):
+            mapped = _mapped_account(cfg, env, drv)
+            if mapped != drv:
+                return [mapped]
+        return _accounts_for_driver(cfg, lines, drv)
+    if env and env != cfg.get("localEnvironmentId"):
+        return [_mapped_account(cfg, env, "claudeAgent")]
+    return parent_accounts(cfg, r)
+
+
+def provider_for(cfg, env, prov, model, driver=None):
+    inferred = _normalize_driver(driver) or (None if driver else _driver_from_model(model))
+    if not prov and inferred and inferred != "claudeAgent":
+        return None, model
+    if env and env != cfg.get("localEnvironmentId"):
+        remote = (cfg.get("remoteAccounts") or {}).get(env)
         if remote is None:
+            prov_drv = _driver_from_instance(cfg, prov)
+            if prov_drv and prov_drv != "claudeAgent":
+                return None, model
             refuse(f"environment {env} has no entry in remoteAccounts of {CFG}: add which account it runs on first")
         key = prov or "claudeAgent"
         if key not in remote:
             if not key.startswith("claude"):
                 return None, model
             refuse(f"provider {key} on environment {env} is not mapped in {CFG}")
-        return remote[key], model
+        mapped = remote[key]
+        if not isinstance(mapped, str) or not mapped.startswith("claude"):
+            return None, model
+        return mapped, model
     if not prov:
         prov = cfg.get("inheritByConfigDir", {}).get(os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude")).rstrip("/"))
         if not prov:
@@ -152,7 +313,8 @@ def provider_for(cfg, env, prov, model):
 def check(cfg, inp):
     env, prov, model, driver = target_of(inp)
     now = datetime.datetime.now(datetime.timezone.utc)
-    if driver == "codex" and not prov:
+    inferred_driver = _normalize_driver(driver) or (None if driver else _driver_from_model(model))
+    if not prov and inferred_driver == "codex":
         refuse("name target.providerInstanceId so the Codex usage guard can check its instance")
     if driver == "codex" or (prov and (
             prov == "codex" or prov.startswith("codex_") or prov in (cfg.get("codexInstances") or []))):
@@ -160,7 +322,7 @@ def check(cfg, inp):
         if problem:
             refuse(problem)
         return
-    acct, model = provider_for(cfg, env, prov, model)
+    acct, model = provider_for(cfg, env, prov, model, driver)
     if acct is None:
         return
     cache_dir = cfg.get("cacheDir")

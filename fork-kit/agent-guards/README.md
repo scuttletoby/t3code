@@ -18,9 +18,9 @@ named by `USAGE_GUARD_CONFIG`.
 
 ### Usage reserve mode
 
-When a configured account's weekly window is at or above its reserve line, only important work starts. Work that
-already runs goes on; nothing is stopped. Every new child start (the MCP tools above and the native `Agent` tool) that
-is not important is refused with: `reserve mode: <account> at X% left; only important work starts; queue it for after
+When a configured account's weekly window is at or above its reserve line, only important work starts on it. Work that
+already runs goes on; nothing is stopped. A new child start (the MCP tools above and the native `Agent` tool) that
+targets an account at reserve and is not important is refused with: `reserve mode: <account> at X% left; only important work starts; queue it for after
 the weekly reset.` The [slot filler](../slot-filler/README.md#usage-reserve-mode) holds its queue the same way. The
 usage is read at the moment of the start ([`common/usage_reserve.py`](../common/usage_reserve.py)); there is no timer.
 
@@ -29,6 +29,7 @@ usage is read at the moment of the start ([`common/usage_reserve.py`](../common/
   "reserve": {
     "usedPercentByAccount": { "<account>": 60 },
     "windows": ["seven_day"],
+    "windowsByAccount": { "antigravity": ["gemini-weekly"] },
     "importantKinds": { "hotfix": { "about": "a hotfix release", "evidence": "#\\d+" } },
     "readOnlyAgentTypes": ["Explore", "Plan", "claude-code-guide", "web-fetch"],
     "minReasonChars": 10,
@@ -49,8 +50,11 @@ usage is read at the moment of the start ([`common/usage_reserve.py`](../common/
 
 Only `usedPercentByAccount` is needed; the rest show the defaults, except `importantKinds`, which adds to the built-in
 kinds (`red-main` and `deploy` must name a run, commit or issue; `security`; `data-loss`; `open-pr` must name the PR
-as `PR #n`); a kind set to `null` is removed. Other keys are refused. Reserve mode is global: any listed account in
-reserve slows every start on the machine, so list only accounts whose usage the machine reads.
+as `PR #n`); a kind set to `null` is removed. Other keys are refused. When `windows` and `windowsByAccount` are
+omitted, each account uses its provider's weekly window (`seven_day` for Claude/other accounts, `gemini-weekly` for
+`antigravity*`, the `weekly` window for `codex*`).
+
+Reserve mode applies per target provider/account in `usage-guard`: a start's target is resolved from `target.providerInstanceId` / `driverKind` / `model` (`modelSelection` for `t3_thread_launch`, each thread's `target` for `create_threads`; the native `Agent` tool runs on the parent's Claude account). Only the target account's reserve line is checked: a start on another provider whose account is below its reserve line (or has no entry in `usedPercentByAccount`) is not refused because another provider is at reserve. An omitted or unrecognized target provider fails closed to the parent's account (`inheritByConfigDir`, else `claudeAgent`).
 
 `exemptProjects` (default none) names projects the reserve does not hold back; their starts pass as if reserve mode
 were off. Which project a start runs in: a T3 child (native `Agent`, `delegate_task`) and `create_threads` run in the
