@@ -691,7 +691,7 @@ describe("a thread the assistant started, on the owner's pick of all (#980)", ()
     threadRoles: { assistant: "thread:assistant", orchestrators: {} },
   };
 
-  it.effect("a narrower pick from the assistant's thread is still carried as the assistant's", () =>
+  it.effect("a narrower pick from the assistant's thread carries as assistant-work", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const baseDir = yield* markedBase();
@@ -705,63 +705,95 @@ describe("a thread the assistant started, on the owner's pick of all (#980)", ()
           { pick: "review" },
         );
         yield* harness.delegate;
-        // The pick's set is sent under the name the machine there reads as the owner rule's.
+        // Preserves the picked set on the receiver while still signalling the owner rule.
         assert.deepStrictEqual(harness.carried(), [
-          { name: "assistant", servers: ["docs"], t3Tools: ["threads"] },
+          { name: "assistant-work", servers: ["docs"], t3Tools: ["threads"] },
         ]);
       }),
     ),
   );
 
-  it.effect("asks the machine first, and carries the task as the assistant's", () =>
+  it.effect("a full-access task carries assistant-work and runs on any provider or machine", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const baseDir = yield* markedBase();
+        for (const [peer, instance] of [
+          ["carries", "claude"],
+          ["carries", "codex"],
+          ["older", "claude"],
+          ["set to refuse", "claude"],
+        ] as ReadonlyArray<readonly [Box, string]>) {
+          const harness = yield* makeHarness(
+            PICKED_ALL,
+            peer,
+            CLAUDE_THERE,
+            instance,
+            undefined,
+            baseDir,
+          );
+          yield* harness.delegate;
+          assert.deepStrictEqual(harness.carried(), [
+            { name: "assistant-work", servers: "all", t3Tools: "all" },
+          ]);
+          assert.deepStrictEqual(harness.asks, []);
+        }
+      }),
+    ),
+  );
+
+  it.effect("a narrower pick from the assistant's thread still checks the peer and driver", () =>
     Effect.scoped(
       Effect.gen(function* () {
         const baseDir = yield* markedBase();
         const harness = yield* makeHarness(
-          PICKED_ALL,
+          { ...PICKED_ALL, mcpProfiles: { review: { servers: ["docs"], t3Tools: ["threads"] } } },
           "carries",
           CLAUDE_THERE,
-          "claude",
+          "codex",
           undefined,
           baseDir,
-        );
-        yield* harness.delegate;
-        assert.deepStrictEqual(harness.carried(), [
-          { name: "assistant", servers: "all", t3Tools: "all" },
-        ]);
-        assert.deepStrictEqual(harness.asks, ASKED);
-        assert.strictEqual(harness.capabilityAsks(), 1);
-      }),
-    ),
-  );
-
-  it.effect.each<readonly [string, Box, string]>([
-    ["an older machine", "older", 'does not apply this thread\'s MCP profile (\\"assistant\\")'],
-    ["a machine set to refuse", "set to refuse", 'this thread\'s profile is \\"assistant\\"'],
-    ["a Codex instance there", "carries", "which does not apply"],
-  ])("refuses, before any launch, %s (the rule would be lost there)", ([, peer, says]) =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const baseDir = yield* markedBase();
-        const instance = says === "which does not apply" ? "codex" : "claude";
-        const harness = yield* makeHarness(
-          PICKED_ALL,
-          peer,
-          CLAUDE_THERE,
-          instance,
-          undefined,
-          baseDir,
+          { pick: "review" },
         );
         const exit = yield* Effect.exit(harness.delegate);
         assert.isTrue(Exit.isFailure(exit));
-        assert.include(JSON.stringify(exit), says);
+        assert.include(JSON.stringify(exit), "which does not apply");
         assert.deepStrictEqual(harness.launched, []);
-        // Unmarked, the same thread on all is sent without asking (as before).
-        const plain = yield* makeHarness(PICKED_ALL, peer, CLAUDE_THERE, instance);
-        yield* plain.delegate;
-        assert.deepStrictEqual(plain.asks, []);
       }),
     ),
+  );
+
+  it.effect(
+    "the active assistant itself delegates full work to linked machines on any provider",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const activeAssistant = {
+            assistant: { enabled: true },
+            mcpThreadProfiles: { [parentThreadId]: "assistant" },
+            threadRoles: { assistant: parentThreadId, orchestrators: {} },
+            mcpProfiles: { review: { servers: ["docs"], t3Tools: ["threads"] } },
+          };
+          const codex = yield* makeHarness(activeAssistant, "carries", CLAUDE_THERE, "codex");
+          yield* codex.delegate;
+          assert.deepStrictEqual(codex.carried(), [
+            { name: "assistant-work", servers: "all", t3Tools: "all" },
+          ]);
+          // Explicit narrowMcpProfile from the active assistant is checked against `all` and peer-checked.
+          const narrowed = yield* makeHarness(
+            activeAssistant,
+            "carries",
+            CLAUDE_THERE,
+            "claude",
+            undefined,
+            undefined,
+            { pick: "review" },
+          );
+          yield* narrowed.delegate;
+          assert.deepStrictEqual(narrowed.carried(), [
+            { name: "assistant-work", servers: ["docs"], t3Tools: ["threads"] },
+          ]);
+        }),
+      ),
   );
 });
 

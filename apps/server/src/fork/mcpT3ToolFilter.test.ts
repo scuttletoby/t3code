@@ -605,8 +605,24 @@ const ASSISTANT_TOOLS = [
   "t3_submit_output",
   "t3_project_list",
   "t3_project_read",
-  // read (fork, issue 879): the role pointers, so it finds each project's orchestrator
+  // read: environment (provider usage & machine facts), waits, PRs, issues, worktrees, widgets
+  "t3_environment_read",
+  "t3_mcp_servers_read",
   "t3_thread_roles",
+  "task_list",
+  "wait_list",
+  "lane_board",
+  "list_thread_pull_requests",
+  "pull_request_list",
+  "pull_request_read",
+  "read_pull_request_guide",
+  "ci_logs",
+  "list_issues",
+  "read_issue",
+  "list_thread_issues",
+  "t3_worktree_status",
+  "t3_worktree_list",
+  "t3_widget_list",
   // start
   "delegate_task",
   "create_threads",
@@ -622,10 +638,25 @@ const ASSISTANT_TOOLS = [
 ];
 
 /**
- * The assistant's tools that `tools/list` shows: all but `tool_search`, which the server lists
- * only to a provider session that defers tools (the tool-exposure header), and answers when called.
+ * The assistant's tools that `tools/list` shows on the test server: all assistant tools that this
+ * test server registers, minus `tool_search` (listed only when tool deferral is requested) and
+ * `lane_board` (hidden while lanes are off).
  */
-const LISTED_ASSISTANT_TOOLS = ASSISTANT_TOOLS.filter((name) => name !== "tool_search");
+const LISTED_ASSISTANT_TOOLS = ASSISTANT_TOOLS.filter(
+  (name) =>
+    ![
+      "tool_search",
+      "lane_board",
+      "t3_environment_read",
+      "t3_mcp_servers_read",
+      "list_issues",
+      "read_issue",
+      "list_thread_issues",
+      "t3_worktree_status",
+      "t3_worktree_list",
+      "t3_widget_list",
+    ].includes(name),
+);
 
 /** Tools of the assistant's old whole groups that change or remove things: never the assistant's. */
 const DESTRUCTIVE_TOOLS = [
@@ -678,8 +709,9 @@ describe("the assistant's tools: read, start and message only (#980)", () => {
           expect((yield* call("assistant", "t3_project_delete", {})).error?.message).toBe(
             'T3 refused "t3_project_delete": it is in the "projects" T3 tool group, and this thread\'s MCP profile "assistant" keeps only the read, start and message tools of T3, never this one. Tell the user what you would do, so they can do it themselves or in another thread.',
           );
-          // Outside the old whole groups too.
-          expect((yield* call("assistant", "wait_list")).error?.code).toBe(-32001);
+          // Outside the narrow groups too (blocking/mutating waits and PR writes stay refused).
+          expect((yield* call("assistant", "wait_for")).error?.code).toBe(-32001);
+          expect((yield* call("assistant", "pull_request_merge")).error?.code).toBe(-32001);
         }),
       LINKS_ON,
     ),
@@ -715,7 +747,10 @@ describe("the assistant's tools: read, start and message only (#980)", () => {
             whole.includes(McpT3ToolRule.T3_TOOL_GROUPS.get(name) ?? ""),
           );
           expect(yield* list("whole")).toEqual(expected);
-          for (const name of [...DESTRUCTIVE_TOOLS, ...LISTED_ASSISTANT_TOOLS]) {
+          const wholeAssistant = LISTED_ASSISTANT_TOOLS.filter((name) =>
+            whole.includes(McpT3ToolRule.T3_TOOL_GROUPS.get(name) ?? ""),
+          );
+          for (const name of [...DESTRUCTIVE_TOOLS, ...wholeAssistant]) {
             expect(expected, name).toContain(name);
           }
         }),
@@ -1065,7 +1100,18 @@ describe("the assistant's tools, without a socket (#980)", () => {
           )
           .toSorted();
       expect(allowed(["read", "start", "message"])).toEqual(ASSISTANT_TOOLS.toSorted());
-      const whole = allowed(["orchestration", "threads", "projects"]);
+      const whole = allowed([
+        "orchestration",
+        "threads",
+        "projects",
+        "environment",
+        "waits",
+        "lanes",
+        "pull-requests",
+        "issues",
+        "worktree",
+        "widgets",
+      ]);
       for (const name of [...DESTRUCTIVE_TOOLS, ...ASSISTANT_TOOLS]) {
         expect(whole, name).toContain(name);
       }

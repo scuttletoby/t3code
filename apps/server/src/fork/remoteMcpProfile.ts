@@ -6,6 +6,7 @@
  */
 import {
   type EnvironmentId,
+  MCP_CARRIED_ASSISTANT_WORK,
   MCP_PROFILE_ASSISTANT,
   OrchestratorMcpCapabilitiesInput,
   OrchestratorMcpCapabilitiesResult,
@@ -24,7 +25,7 @@ import * as PeerLinks from "../peer/PeerLinks.ts";
 import {
   type LineageThread,
   makeStarterPickCheck,
-  makeThreadMcpProfiles,
+  makeThreadMcpProfileRoleReads,
 } from "./claudeMcpProfile.ts";
 import { remoteStarterPick } from "./delegateMcpProfile.ts";
 import { makeOutsideInputCarry } from "./outsideInputMarks.ts";
@@ -54,7 +55,7 @@ const RemoteCapabilitiesTool = Tool.make("orchestrator_capabilities", {
 export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
   links: Pick<PeerLinks.PeerLinks["Service"], "resolve">,
 ) {
-  const profileFor = yield* makeThreadMcpProfiles;
+  const reads = yield* makeThreadMcpProfileRoleReads;
   const { check: checkPick } = yield* makeStarterPickCheck();
   const store = yield* makeStarterPickStore;
   const http = yield* HttpClient.HttpClient;
@@ -112,12 +113,18 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
           ),
     );
     let mcpProfile: McpProfileCarried;
-    /** The parent is the assistant's or a thread it started: carried as `assistant` either way. */
-    let assistantLineage: boolean;
     if (pick === "") {
+      const { profileFor, assistantThreadId } = yield* reads.pipe(Effect.mapError(unknown));
       const resolved = yield* profileFor(parent).pipe(Effect.mapError(unknown));
-      mcpProfile = carryMcpProfile(resolved);
-      assistantLineage = resolved.assistantLineage;
+      // The active assistant starts work on linked machines with that machine's own profile (just
+      // like local delegation), carrying `assistant-work` so updated peers apply the owner rule
+      // without cutting built-in or T3 tools down to `assistant`.
+      mcpProfile =
+        resolved.assistantLineage &&
+        parent.id === assistantThreadId &&
+        resolved.name === MCP_PROFILE_ASSISTANT
+          ? { name: MCP_CARRIED_ASSISTANT_WORK, servers: "all", t3Tools: "all" }
+          : carryMcpProfile(resolved);
     } else {
       // The pick, within the parent's profile, is what is sent: the machine there cuts the task to
       // it, never to the parent's wider one. Checked before anything is asked or sent.
@@ -136,19 +143,22 @@ export const makeCarry = Effect.fn("RemoteMcpProfile.makeCarry")(function* (
               },
         );
       }
-      // The assistant's lineage is carried by the name `assistant` (carryMcpProfile), so the machine
-      // there still gives the task the owner's rule; the pick's set is what is sent.
-      assistantLineage = checked.base.assistantLineage;
+      // Keep the picked profile intact on the receiver: carry as `assistant` only when the pick is
+      // `assistant`, else `assistant-work` so the receiver keeps the picked set and still applies
+      // the owner rule.
       mcpProfile = {
-        name: assistantLineage ? MCP_PROFILE_ASSISTANT : picked.name,
+        name: !checked.base.assistantLineage
+          ? picked.name
+          : picked.name === MCP_PROFILE_ASSISTANT
+            ? MCP_PROFILE_ASSISTANT
+            : MCP_CARRIED_ASSISTANT_WORK,
         ...picked.profile,
       };
     }
-    // `all` takes nothing away there, so an older machine, which gives the task its own profile
-    // for its role as before, widens nothing; it is not asked. Unless the thread is the assistant's
-    // (carried as `assistant`): there it must still get the owner's rule, which only a machine that
-    // applies a carried profile, and only on Claude, gives it.
-    if (isEveryMcpTool(mcpProfile) && !assistantLineage) {
+    // `all` takes nothing away there, so it runs on any provider (Claude, Codex, Antigravity) and
+    // on machines that refuse narrower carried profiles; updated peers still recognize
+    // `assistant-work` and apply the owner rule.
+    if (isEveryMcpTool(mcpProfile)) {
       yield* recorded;
       return { mcpProfile };
     }
