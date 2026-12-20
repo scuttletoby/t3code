@@ -275,6 +275,14 @@
     "apps/server/src/orchestration-v2/Orchestrator.ts": {
       "lines": 2,
       "gone": 1
+    },
+    "apps/web/src/components/settings/ConnectionsSettings.tsx": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/web/src/components/settings/EnvironmentsMapDetails.tsx": {
+      "lines": 9,
+      "gone": 9
     }
   }
 }

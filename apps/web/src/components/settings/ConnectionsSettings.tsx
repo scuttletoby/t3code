@@ -52,14 +52,11 @@ import { ConnectDeviceApprovalSettings } from "./ConnectDeviceApprovalSettings";
 import { EnvironmentIconMenu } from "./EnvironmentIconPicker";
 import { RenameEnvironmentDialog } from "./RenameEnvironmentDialog";
 import { FoldedSettingsSection } from "./FoldedSettingsSection";
+import { useAddThroughLink } from "./fork/AddLinkedEnvironment"; // Fork: one-step add through a link
 import { EnvironmentsMap } from "./EnvironmentsMap";
 import { LinkedEnvironmentsSettings } from "./LinkedEnvironmentsSettings";
 import { textDirection } from "~/textDirection";
-import {
-  type AddEnvironmentPrefill,
-  addEnvironmentPrefillAtom,
-  useAddLinkedEnvironment,
-} from "~/state/linkedThreadView";
+import { type AddEnvironmentPrefill, addEnvironmentPrefillAtom } from "~/state/linkedThreadView";
 import { Toggle, ToggleGroup } from "../ui/toggle-group";
 import { useMediaQuery } from "~/hooks/useMediaQuery";
 import { usePeerLinkHosts } from "~/state/peerLinks";
@@ -400,19 +397,13 @@ function ConnectionsSettingsContent({
     setSavedBackendError(null);
     setAddBackendDialogOpen(true);
   };
-  // A machine the map knows only through a link is paired as that machine, at its address: in one
-  // step through a full-access link where one can, else with a code, saying why the step failed.
-  const addLinkedEnvironment = useAddLinkedEnvironment((target: AddEnvironmentPrefill, failure) => {
+  // A machine the map knows only through a link is paired as that machine, at its address.
+  const openAddEnvironment = (target: AddEnvironmentPrefill) => {
     setRouteTarget(null);
-    setSavedBackendError(
-      failure === null
-        ? null
-        : failure.type === "unreachable"
-          ? gt`${{ label: failure.label }} is not reachable from this device`
-          : gt`${{ label: failure.label }} needs a pairing code`,
-    );
+    setSavedBackendError(null);
     setAddPrefill(target);
-  });
+  };
+  const addThroughLink = useAddThroughLink(openAddEnvironment, setSavedBackendError); // Fork
   // The map is the page's main view where there is room; the list is its equivalent everywhere.
   const roomForMap = useMediaQuery("md");
   const [pickedEnvironmentsView, setPickedEnvironmentsView] = useState<"map" | "list" | null>(null);
@@ -1914,7 +1905,7 @@ This forgets its pairing, credentials, and cached threads here. Switch it off in
         {environmentsView === "map" ? (
           <EnvironmentsMap
             footerId={searchableSetting("linked-environments").id}
-            onAddEnvironment={addLinkedEnvironment}
+            onAddEnvironment={addThroughLink}
             renderSavedEnvironment={(environment) =>
               listedEnvironments.some(
                 (listed) => listed.environmentId === environment.environmentId,

@@ -16,16 +16,16 @@ import { environmentCatalog } from "~/connection/catalog";
 import { cn } from "~/lib/utils";
 import { textDirection } from "~/textDirection";
 import type { EnvironmentPresentation } from "~/state/environments";
-import type { LinkedEnvironmentTarget } from "~/state/linkedThreadView";
+import type { AddEnvironmentPrefill } from "~/state/linkedThreadView";
 import { peerLinkEnvironment } from "~/state/peerLinks";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useClientSettings } from "../../hooks/useSettings";
 import { accessConfig } from "../auth/ConnectAgentSurface";
 import { Button } from "../ui/button";
 import { Input } from "../ui/input";
-import { Spinner } from "../ui/spinner";
 import { formatAccessTimestamp } from "./ConnectionsSettings.logic";
 import { EnvironmentRow, EnvironmentTransportLabel } from "./EnvironmentRow";
+import * as LinkedAdd from "./fork/AddLinkedEnvironment"; // Fork: one-step add through a link
 import {
   type FleetEnvironmentNode,
   type FleetFocus,
@@ -138,11 +138,8 @@ export interface FleetDetailsProps {
   /** The list's own row for a saved environment, or null where the list has none. */
   readonly renderSavedEnvironment: (environment: EnvironmentPresentation) => ReactNode;
   readonly renderConnectMachine: (environmentId: EnvironmentId) => ReactNode;
-  /**
-   * Pairs with a machine seen only through a link, as that machine and at its address: in one
-   * step through `via` where it can, else with a pairing code.
-   */
-  readonly onAddEnvironment: (target: LinkedEnvironmentTarget) => void | Promise<unknown>;
+  /** Pairs with a machine seen only through a link, as that machine and at its address. */
+  readonly onAddEnvironment: (target: AddEnvironmentPrefill & LinkedAdd.Via) => LinkedAdd.Added;
 }
 
 const SECTION = "px-3 py-3 sm:px-4";
@@ -757,13 +754,13 @@ function NodeDetails({
           <Heading detail={gt`Known only through a link`}>
             <span dir={textDirection(node.label)}>{node.label}</span>
           </Heading>
-          <AddLinkedEnvironmentButton
+          <LinkedAdd.AddLinkedEnvironmentButton
             onAdd={() =>
               onAddEnvironment({
                 environmentId: node.environmentId,
                 label: node.label,
                 host: node.address,
-                via: pairingLinks(graph, incoming),
+                ...LinkedAdd.pairingVia(graph, incoming),
               })
             }
           />
@@ -833,46 +830,6 @@ function NodeDetails({
         {linkedFrom}
       </div>
     </>
-  );
-}
-
-/**
- * The connected environments whose live link to a machine has full access: only those may pair
- * this client there. Expired links and environments this client is not connected to cannot ask.
- */
-function pairingLinks(
-  graph: FleetGraph,
-  incoming: ReadonlyArray<FleetLinkEdge>,
-): ReadonlyArray<EnvironmentId> {
-  return incoming
-    .filter(
-      (edge) =>
-        edge.link.access === "full-access" &&
-        edge.link.status !== "expired" &&
-        graph.nodes.some(
-          (node) =>
-            node.id === edge.from && node.kind === "environment" && node.phase === "connected",
-        ),
-    )
-    .map((edge) => edge.sourceEnvironmentId);
-}
-
-function AddLinkedEnvironmentButton({ onAdd }: { readonly onAdd: () => void | Promise<unknown> }) {
-  const gt = useGT();
-  const [adding, setAdding] = useState(false);
-  return (
-    <Button
-      size="xs"
-      variant="outline"
-      disabled={adding}
-      onClick={() => {
-        setAdding(true);
-        void Promise.resolve(onAdd()).finally(() => setAdding(false));
-      }}
-    >
-      {adding ? <Spinner size="sm" /> : <PlusIcon className="size-3" />}
-      {gt`Add environment`}
-    </Button>
   );
 }
 
