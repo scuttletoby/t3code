@@ -126,6 +126,7 @@ import {
   handoffBehindWrite,
   handoffThreadFacts,
   newestTokenUsage,
+  handoffRunRemoved,
   handoffWriteChain,
   handoffWriteIds,
   handoffWriteItems,
@@ -1443,9 +1444,29 @@ export const make = Effect.gen(function* () {
       return key === undefined ? Effect.void : leaveLine(gate, [key]);
     });
 
-  /** Whether the handoff was taken back; unread, the send's own look decides. */
-  const takenBackNow = (threadId: ThreadId, messageId: string) =>
-    withStores(handoffTakenBack(threadId, messageId)).pipe(Effect.orElseSucceed(() => false));
+  /** Whether the handoff's run was taken out of the queue before it started (`handoffRunRemoved`). */
+  const runRemovedNow = (threadId: ThreadId, messageId: string) => {
+    const source = parseHandoffMessageId(threadId, messageId)?.runId;
+    return source === undefined
+      ? Effect.succeed(false)
+      : projections
+          .getThreadRecords(threadId, ["runs"], {})
+          .pipe(Effect.map(({ runs }) => handoffRunRemoved(threadId, source, runs)));
+  };
+
+  /**
+   * Whether the handoff was taken back, or its run taken out before it started; unread, the send's
+   * own look decides.
+   */
+  const takenBackNow = Effect.fn("HandoffService.takenBackNow")(
+    function* (threadId: ThreadId, messageId: string) {
+      return (
+        (yield* runRemovedNow(threadId, messageId)) ||
+        (yield* withStores(handoffTakenBack(threadId, messageId)))
+      );
+    },
+    Effect.orElseSucceed(() => false),
+  );
 
   /**
    * The pause between two tries after a write turn. It ends when the handoff is taken back: a handoff
@@ -1478,6 +1499,15 @@ export const make = Effect.gen(function* () {
     waiting: Waiting,
   ) {
     const pause = pauseUnlessTakenBack(threadId, ids.messageId);
+    // Before any wait for background work or a slot: a handoff whose run was taken out of the
+    // queue before it started is over, and the queue it held goes on.
+    if (yield* runRemovedNow(threadId, ids.messageId).pipe(Effect.orElseSucceed(() => false))) {
+      yield* Effect.logInfo("handoff run taken out before it started; not sent again", {
+        threadId,
+        messageId: ids.messageId,
+      });
+      return "dropped" as const;
+    }
     let outcome = yield* send(threadId, run, ids, first, reason, undefined, agent);
     if (waitsForSlot(outcome)) yield* logSlotWait(threadId, outcome);
     while (typeof outcome === "object") {
@@ -2006,6 +2036,9 @@ export const make = Effect.gen(function* () {
     const chain = handoffWriteChain(threadId, latest, read.records.runs);
     if (chain !== null) {
       const sourceRunId = chain.write.runId as RunId;
+      // Its handoff run was taken out before it started: no send starts it again, so a hold for
+      // it would never end. What queued goes on in this session.
+      if (handoffRunRemoved(threadId, sourceRunId, thread.records.runs)) return undefined;
       yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, sourceRunId), {
         onlyIfMissing: true,
       });

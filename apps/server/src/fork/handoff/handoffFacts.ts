@@ -438,6 +438,25 @@ export function handoffDispatchDropped(
 }
 
 /**
+ * Whether the handoff of `sourceRunId` was taken out of the queue before its run started, with no
+ * send of it waiting or running now. A send again with its ids makes no new run (upstream keeps
+ * the first command's receipt), so nothing starts it any more: nothing may wait for it.
+ */
+export const handoffRunRemoved = (
+  threadId: ThreadId,
+  sourceRunId: string,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+) => {
+  const own = runs.filter(
+    (run) => parseHandoffMessageId(threadId, run.userMessageId)?.runId === sourceRunId,
+  );
+  return (
+    own.some((run) => run.status === "cancelled" && run.startedAt === null) &&
+    !own.some((run) => run.status === "queued" || isActiveRun(run))
+  );
+};
+
+/**
  * A handoff's own send (its write turn, a restart's continuation of it, or its run): a held queue
  * starts it (threadQueueGate.ts).
  */
