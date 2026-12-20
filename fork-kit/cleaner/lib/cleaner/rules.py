@@ -9,7 +9,7 @@ import bisect, calendar, errno, fnmatch, hashlib, json, os, re, shutil, stat, sy
 
 import branch_work  # fork-kit/common, on the path beside machine_file
 
-from . import compress, dedupe, guard, idle, pack
+from . import checkpoints, compress, dedupe, guard, idle, pack
 from .config import matches, must_keep_match
 from .facts import (DELETED, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches, local_tags,
                     lonely, merged_seconds, origin_url, orphaned_worktree, present, reflog, remote_refs, remote_urls,
@@ -1928,17 +1928,17 @@ def recheck_clone(cfg, facts, item):
 # a class for each (config.CLASSES), and report.test.py fails for a rule here that has none.
 RULES = {'worktrees': plan_worktrees, CLONES: plan_clones, 'docker': plan_docker, 'tmp': plan_tmp, SCRATCH: plan_scratch,
          compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe, idle.RULE: idle.plan_idle,
-         pack.RULE: pack.plan_pack}
+         checkpoints.RULE: checkpoints.plan_checkpoints, pack.RULE: pack.plan_pack}
 # Kinds whose step never leaves a path half gone (compress.py: the original or its checked copy is always there;
 # dedupe.py: every name holds a whole file, one rename replaces a duplicate by its link, and a part is one more name
-# of a file; a branch: one git step on a ref, and its clone stays), so the journal of deletes in progress does not
-# name them. WORDS: what the engine says of them (plan, run, done) and NOUNS what it counts them as. KEEPS_CONTENT:
-# kinds that delete no content (they are not counted as deletes).
-UNJOURNALED = ('compress', 'part', 'branch', 'dedupe', 'link-part', 'pack')
+# of a file; a branch or checkpoint-refs: one atomic git update-ref step, and its repo stays), so the journal of
+# deletes in progress does not name them. WORDS: what the engine says of them (plan, run, done) and NOUNS what it
+# counts them as. KEEPS_CONTENT: kinds that delete no content (they are not counted as deletes).
+UNJOURNALED = ('compress', 'part', 'branch', 'dedupe', 'link-part', 'pack', 'checkpoint-refs')
 WORDS = {'compress': ('would compress', 'compressing', 'compressed'), 'dedupe': ('would link', 'linking', 'linked'),
          'pack': ('would pack', 'packing', 'packed')}
 NOUNS = {'compress': 'file', 'part': 'part file', 'branch': 'branch', 'dedupe': 'file', 'link-part': 'link part',
-         'pack': 'folder'}
+         'pack': 'folder', 'checkpoint-refs': 'checkpoint repo'}
 KEEPS_CONTENT = ('compress', 'dedupe', 'pack')
 
 
@@ -1958,6 +1958,8 @@ def recheck(cfg, facts, item):
         return recheck_volume(cfg, facts, item)
     if item.rule == pack.RULE:
         return pack.recheck(cfg, facts, item)
+    if item.rule == checkpoints.RULE:
+        return checkpoints.recheck(cfg, facts, item)
     if item.rule == CLONES:
         return recheck_clone(cfg, facts, item)
     if item.kind in ('worktree', 'clone'):
@@ -1990,4 +1992,5 @@ def recheck(cfg, facts, item):
 def delete(item):
     {'path': delete_path, 'session': delete_path, 'worktree': delete_worktree, 'clone': delete_clone, 'branch': delete_branch,
      'volume': lambda i: remove_volume(i.path), 'compress': compress.compress, 'part': compress.remove_part,
-     'dedupe': dedupe.link, 'link-part': dedupe.remove_part, 'pack': pack.pack}[item.kind](item)
+     'dedupe': dedupe.link, 'link-part': dedupe.remove_part, 'pack': pack.pack,
+     'checkpoint-refs': checkpoints.delete}[item.kind](item)

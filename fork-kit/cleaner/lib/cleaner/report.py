@@ -213,6 +213,11 @@ def measure(cfg, sizer, name, source, docker):
     elif source == 'rule:pack-backups':
         if cfg.backup_folder and os.path.lexists(cfg.backup_folder):    # its folders and the archives beside them
             sized.add(sizer.size(cfg.backup_folder))
+    elif source == 'rule:checkpoints':
+        for repo in cfg.checkpoint_repos:
+            dotgit = os.path.join(repo, '.git')
+            if os.path.lexists(dotgit):
+                sized.add(sizer.size(dotgit))
     elif source == 'rule:tmp':
         if cfg.tmp_patterns or cfg.tmp_tests:   # without a pattern the rule looks at nothing
             taken = [entry for entry in _names(cfg.tmp_root, sized) if rules.tmp_match(cfg, entry) is not None]

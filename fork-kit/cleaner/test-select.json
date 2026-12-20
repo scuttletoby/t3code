@@ -1,5 +1,6 @@
 {
   "tests": [
+    "fork-kit/cleaner/tests/checkpoints.test.py",
     "fork-kit/cleaner/tests/clones.test.py",
     "fork-kit/cleaner/tests/compress.test.py",
     "fork-kit/cleaner/tests/daily.test.py",

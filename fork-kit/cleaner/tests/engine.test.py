@@ -1042,7 +1042,7 @@ class Config(Case):
             | {f'dedupe.{k}' for k in cf.DEDUPE_SPEC} | {f'report.{k}' for k in cf.REPORT_SPEC} \
             | {f'idle.{k}' for k in cf.IDLE_SPEC} | {f'idleFolder.{k}' for k in cf.IDLE_FOLDER_SPEC} \
             | {f'clones.{k}' for k in cf.CLONES_SPEC} | {f'roots.{k}' for k in cf.CLONE_ROOT_SPEC} \
-            | {f'backups.{k}' for k in cf.BACKUPS_SPEC}
+            | {f'backups.{k}' for k in cf.BACKUPS_SPEC} | {f'checkpoints.{k}' for k in cf.CHECKPOINTS_SPEC}
         self.assertEqual(set(cf.KEY_KINDS), keys)
         self.assertLessEqual(set(cf.KEY_KINDS.values()), {'own file', 'floor', 'keeps more', 'picks', 'loosens', 'compare only',
                                                           'report only'})
