@@ -1927,13 +1927,39 @@ function main(argv) {
   return withReads(() => check(argv));
 }
 
+/**
+ * FORK_SEAM_FROM_UPSTREAM=true (fork-checks.yml, when main was rewritten since the night's last pass) stands for
+ * --from-upstream on the night run's one-line call, `--config-ref <tip> <upstream commit> <tip>`: main whole from
+ * the upstream commit it sits on, judged by the tip's list, as fork-follow runs it. Only with a list from the head
+ * itself (never a pull request's call, whose list is main's); "false" or unset: the call as it reads.
+ */
+function fromUpstreamEnv(parsed, env = process.env) {
+  const value = env.FORK_SEAM_FROM_UPSTREAM;
+  if (value === undefined || value === "" || value === "false" || !parsed) return parsed;
+  if (value !== "true") return undefined;
+  if (parsed.fromUpstream || parsed.noUpstream || parsed.upstreamUrl !== undefined)
+    return undefined;
+  if (parsed.configRef === undefined) return undefined;
+  let revs;
+  try {
+    revs = [parsed.configRef, parsed.head].map((rev) =>
+      git(["rev-parse", "--verify", "--quiet", `${rev}^{commit}`], { stdio: "pipe" }).trim(),
+    );
+  } catch {
+    return undefined;
+  }
+  if (revs[0] !== revs[1]) return undefined;
+  return { ...parsed, fromUpstream: true, configRef: undefined };
+}
+
 function check(argv) {
-  const parsed = parseArgs(argv);
+  const parsed = fromUpstreamEnv(parseArgs(argv));
   if (!parsed) {
     console.error(
       "Usage: fork-seam-check.cjs [--config-ref <rev>] [--upstream <https url> | --no-upstream] <base> <head>\n" +
         "       fork-seam-check.cjs --from-upstream [--after-rebase [--lowered-list <path>]] <upstream> <head>\n" +
-        "       fork-seam-check.cjs --write-list <path>",
+        "       fork-seam-check.cjs --write-list <path>\n" +
+        "FORK_SEAM_FROM_UPSTREAM=true stands for --from-upstream on a --config-ref <head> <upstream> <head> call (fork-checks.yml).",
     );
     return 2;
   }
@@ -2348,6 +2374,7 @@ function check(argv) {
 
 module.exports = {
   CONFIG,
+  fromUpstreamEnv,
   combineList,
   ENTRIES,
   GENERATED,
