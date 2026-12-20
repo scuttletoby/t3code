@@ -25,8 +25,9 @@ Settings shows which thread it is, with **Open**.
 
 **It is always there.** While the switch is on:
 
-- The thread sits at the top of the sidebar under the heading Assistant, with the assistant's round
-  face (a white ball with two black oval eyes, drawn in the app), also with the calm view off; with
+- The thread sits at the top of the sidebar under the heading Assistant, with the assistant's
+  animated mascot (a white circle with rosy cheeks and dark pill eyes that blinks, bobs, and looks
+  up while thinking; still under reduced motion), also with the calm view off; with
   calm on it is the first role row, as before. Its row names no project and shows no provider logo:
   with both, it read as a "No project" folder holding a working thread
   ([#1597](https://github.com/scuttletoby/t3code/issues/1597)). While it is snoozed, it is drawn as

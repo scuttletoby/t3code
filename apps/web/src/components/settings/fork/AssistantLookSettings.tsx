@@ -1,9 +1,8 @@
 /**
  * Fork (assistant texting look): the switch `assistantChatView` (this device only, on
- * by default) that draws the assistant's thread as texting. Only the thread holding the assistant
- * role changes. Docs: docs/fork/README.md.
+ * by default). The thread keeps upstream's DOM when off.
  */
-/* oxlint-disable t3code/no-untranslated-copy -- Fork: this panel is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts";
 
 import { updateClientSettings, useClientSettings } from "../../../hooks/useSettings";
@@ -18,7 +17,7 @@ export function AssistantLookRow() {
     <SettingsRow
       {...searchableSetting("assistant-look")}
       devicePreference
-      description="On (default): the assistant's thread looks like texting, with bubbles on the left and a small face. Off: as usual. This device only."
+      description="On (default): the assistant's thread feels like texting, with neutral chat bubbles, an animated mascot, and compact folded tool activity. Off: as usual. This device only."
       resetAction={
         enabled !== DEFAULT_CLIENT_SETTINGS.assistantChatView ? (
           <SettingResetButton
