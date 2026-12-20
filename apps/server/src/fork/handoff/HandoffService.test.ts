@@ -3405,9 +3405,14 @@ describe("HandoffService, agent source", () => {
     SHORT_TIMEOUT_MS,
   );
 
-  it.effect(
-    "a child result queued before the handoff: the handoff stays queued for the queue gate",
-    () =>
+  it.effect.each([
+    { held: true, outcome: "stays queued for the queue gate" },
+    // Not held (an idle handoff, or a restart's empty gate): the child result runs first, in the
+    // old session.
+    { held: false, outcome: "gives way" },
+  ] as const)(
+    "a child result queued before the handoff: the handoff $outcome",
+    ({ held }) =>
       Effect.gen(function* () {
         // Seen live: upstream refuses to reorder a run ahead of a child result. The handoff was
         // cancelled for it at every turn end, so the thread never handed off.
@@ -3418,9 +3423,10 @@ describe("HandoffService, agent source", () => {
           write: { status: "running" },
           queueGate,
           onDispatch: (command) =>
-            Effect.sync(() => {
+            Effect.gen(function* () {
               if (command.type !== "message.dispatch") return;
               if (!command.messageId.startsWith("handoff-write:")) return;
+              if (!held) yield* queueGate.release(threadId);
               // The child result lands while the notes turn runs, before the handoff queues.
               const ordinal = Math.max(...state.data.runs.map((one) => one.ordinal)) + 1;
               state.data = {
@@ -3444,11 +3450,11 @@ describe("HandoffService, agent source", () => {
         yield* settle;
         yield* emit(null, "HandoffDispatch.dispatch", 1);
         yield* TestClock.adjust(MINUTE_MS);
-        expect(sent.filter((one) => one.type === "queued-run.cancel")).toEqual([]);
         const handoff = state.data.runs.find((one) =>
           one.userMessageId.startsWith(handoffMessageId),
         );
-        expect(handoff?.status).toBe("queued");
+        expect(sent.filter((one) => one.type === "queued-run.cancel").length).toBe(held ? 0 : 1);
+        expect(handoff?.status).toBe(held ? "queued" : "cancelled");
       }),
     SHORT_TIMEOUT_MS,
   );
