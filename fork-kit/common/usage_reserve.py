@@ -20,12 +20,14 @@ Config (the `reserve` object of the usage-guard config, ~/.config/usage-guard/co
   staleMaxMinutes       the oldest reading the margin is trusted for (default 240); older is usage unknown
   log                   JSON-lines log of each decision in reserve mode (default
                         ~/.local/state/usage-guard/reserve.jsonl)
-  exemptProjects        projects the reserve does not hold back: [{"name", "paths", "projectIds", "repos"}]. A start
-                        is in a project when the session it starts from began in one of `paths` (or below it; a T3
-                        child always runs in its parent's project: its parent's checkout, worktree or project root),
-                        when it names one of `projectIds` as the T3 project of a new thread, or (slot filler) when
-                        its parent thread's repository is one of `repos`. Missing or empty: no project is exempt.
-                        The usage guard's hard stop (maxUsedPercent) still holds for every project.
+  exemptProjects        projects the reserve does not hold back: [{"name", "paths", "projectIds", "repos",
+                        "maxUsedPercent"}]. A start is in a project when the session it starts from began in one of
+                        `paths` (or below it; a T3 child always runs in its parent's project: its parent's checkout,
+                        worktree or project root), when it names one of `projectIds` as the T3 project of a new
+                        thread, or (slot filler) when its parent thread's repository is one of `repos`. Missing or
+                        empty: no project is exempt. Optional `maxUsedPercent` (a percent (0-100] or {account: percent}
+                        map) overrides the usage guard's global hard stop for starts matched to that project; omitted,
+                        the global hard stop still holds.
 Top-level `cacheDir` and `maxAgeMinutes` are the usage guard's own.
 
 A start declares itself important with one line in its text: `[important:<kind>] <reason>`. Read-only work is never
@@ -67,7 +69,8 @@ READ_ONLY = 'read-only'
 DEFAULT_READ_ONLY_AGENT_TYPES = ('Explore', 'Plan', 'claude-code-guide', 'web-fetch')
 RESERVE_KEYS = ('usedPercentByAccount', 'windows', 'windowsByAccount', 'importantKinds', 'readOnlyAgentTypes',
                 'minReasonChars', 'staleMarginPoints', 'staleMaxMinutes', 'log', 'exemptProjects')
-EXEMPT_KEYS = ('name', 'paths', 'projectIds', 'repos')
+EXEMPT_MATCH_KEYS = ('paths', 'projectIds', 'repos')
+EXEMPT_KEYS = ('name', *EXEMPT_MATCH_KEYS, 'maxUsedPercent')
 EXEMPT = 'exempt-project'
 REPO_NAME = re.compile(r'^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$')
 KIND_NAME = re.compile(r'^[a-z0-9_-]+$')
@@ -77,6 +80,10 @@ FUTURE_SKEW_S = 60
 
 def _number(v):
     return type(v) is int or (isinstance(v, float) and math.isfinite(v))
+
+
+def valid_percent(v):
+    return _number(v) and 0 < v <= 100
 
 
 def _time(v):
@@ -163,7 +170,7 @@ def _exempt_problem(projects):
             return f'{where} has unknown key {", ".join(odd)[:80]} (it takes {", ".join(EXEMPT_KEYS)})'
         if not isinstance(p.get('name'), str) or not p['name'].strip():
             return f'{where} needs a "name"'
-        lists = {k: p.get(k, []) for k in EXEMPT_KEYS[1:]}
+        lists = {k: p.get(k, []) for k in EXEMPT_MATCH_KEYS}
         if not all(isinstance(v, list) and all(isinstance(x, str) and x and '\0' not in x for x in v)
                    for v in lists.values()):
             return f'{where}: paths, projectIds and repos must be lists of names'
@@ -175,6 +182,13 @@ def _exempt_problem(projects):
         for repo in lists['repos']:
             if not REPO_NAME.match(repo):
                 return f'{where}.repos: {repo[:80]} is not owner/name'
+        if 'maxUsedPercent' in p:
+            mp = p['maxUsedPercent']
+            if isinstance(mp, dict):
+                if not all(isinstance(k, str) and k and valid_percent(v) for k, v in mp.items()):
+                    return f'{where}.maxUsedPercent must be a percent (0-100] or map account names to a percent (0-100]'
+            elif not valid_percent(mp):
+                return f'{where}.maxUsedPercent must be a percent (0-100] or map account names to a percent (0-100]'
     return None
 
 
@@ -182,8 +196,8 @@ def _under(directory, root):
     return directory == root or directory.startswith(root.rstrip('/') + '/')
 
 
-def exempt(r, directory=None, project_id=None, repo=None):
-    """The name of the exempt project a start runs in, else None: `directory` (the folder its session began in) at
+def exempt_entry(r, directory=None, project_id=None, repo=None):
+    """The matched exemptProjects entry a start runs in, else None: `directory` (the folder its session began in) at
     or below one of a project's paths (as written or with links resolved), `project_id` one of its projectIds, or
     `repo` (owner/name, any case) one of its repos. A config that did not validate (None) exempts nothing."""
     dirs = []
@@ -192,12 +206,29 @@ def exempt(r, directory=None, project_id=None, repo=None):
     for p in (r or {}).get('exemptProjects') or []:
         roots = {f(x) for x in p.get('paths', []) for f in (os.path.normpath, os.path.realpath)}
         if any(_under(d, root) for d in dirs for root in roots):
-            return p['name']
+            return p
         if isinstance(project_id, str) and project_id in p.get('projectIds', []):
-            return p['name']
+            return p
         if isinstance(repo, str) and repo.lower() in {x.lower() for x in p.get('repos', [])}:
-            return p['name']
+            return p
     return None
+
+
+def exempt(r, directory=None, project_id=None, repo=None):
+    """The name of the exempt project a start runs in, else None."""
+    p = exempt_entry(r, directory=directory, project_id=project_id, repo=repo)
+    return p['name'] if p else None
+
+
+def entry_max_used_percent(entry, account):
+    """The project-scoped hard-stop override for `account` from a validated exemptProjects entry, else None."""
+    if not isinstance(entry, dict) or 'maxUsedPercent' not in entry:
+        return None
+    mp = entry['maxUsedPercent']
+    if isinstance(mp, dict):
+        v = mp.get(account)
+        return v if valid_percent(v) else None
+    return mp if valid_percent(mp) else None
 
 
 def kinds_of(r):
