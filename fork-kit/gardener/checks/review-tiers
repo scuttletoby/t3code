@@ -43,6 +43,16 @@ Options (the repository is always the project's own "repo": the report masks and
                 reviews, a lens and its reviewer (the header's `reviewer:` field, case, punctuation and brackets
                 dropped): two reviewers of one lens are two reviews, one reviewer's second round is one. A tiers
                 option's own "lenses" entries still apply: the project wrote them
+  nightlyAuditConfig  path in the repository of the nightly audit config (default .github/nightly-audit.json), or
+                false / "" to ignore the nightly audit. When that file is present at `base` (and its branch matches
+                `branch`), pull requests covered by the nightly audit (already audited up to markers.lastAudited or
+                reported in its ledger, queued/deferred/kept in an open night, or merged after its watermark while the
+                audit is active) are settled as one `review-tiers.nightly-audit` note instead of daytime warnings;
+                missing/unreadable state warns (`review-tiers.audit-state-missing`) and falls back to pull-request
+                lenses; a stale audit warns (`review-tiers.audit-stale`) and stops counting pending pull requests
+  nightlyAuditState   path to the project's nightly-audit state.json or stateDir (default: stateDir from
+                ~/.config/nightly-audit/config.json, else ~/.local/state/nightly-audit; matched by repo)
+  nightlyAuditMaxAgeDays  2 (1 to 14): days old `lastNight` may be before the nightly audit counts as stale
 
   "tiers": {
     "rules": [{"paths": ["**/*.md"], "tier": 0}],         first rule whose glob (the gate's dialect) matches a path
@@ -119,6 +129,14 @@ MAX_REVIEWS = 50
 DEFAULT_ASSOCIATIONS = ('OWNER', 'MEMBER', 'COLLABORATOR')
 NEVER = '\x00'      # an override prefix no comment can start with: the project has no override
 SHOW = 5            # lens names shown in a finding
+SHA_RE = re.compile(r'[0-9a-f]{40}')
+PR_SUBJECT = (re.compile(r'\(#(\d+)\)\s*$'), re.compile(r'^Merge pull request #(\d+) '))
+PR_UNIT_KEY = re.compile(r'pr(\d+)')
+DEFAULT_AUDIT_CONFIG = '.github/nightly-audit.json'
+DEFAULT_AUDIT_HOST_CONFIG = '~/.config/nightly-audit/config.json'
+DEFAULT_AUDIT_STATE_DIR = '~/.local/state/nightly-audit'
+DEFAULT_AUDIT_MAX_AGE = 2
+GIT_LOG_LIMIT = 5000
 
 QUERY = '''query($q: String!, $first: Int!, $after: String) {
   rateLimit { cost remaining }
@@ -126,6 +144,7 @@ QUERY = '''query($q: String!, $first: Int!, $after: String) {
     pageInfo { hasNextPage endCursor }
     nodes { ... on PullRequest {
       number mergedAt updatedAt
+      mergeCommit { oid }
       author { login __typename }
       labels(first: 50) { nodes { name } }
       files(first: %d) { totalCount nodes { path } }
@@ -412,6 +431,8 @@ def good_fact(f):
     """A cached pull request entry this version wrote: every key, of its type."""
     if not isinstance(f, dict) or not all(isinstance(f.get(k), t) for k, t in FACT_KEYS.items()):
         return False
+    if 'mergeCommit' in f and not isinstance(f['mergeCommit'], str):
+        return False
     if 'unread' in f:
         return isinstance(f['unread'], str)
     return all(isinstance(f.get(k), t) for k, t in READ_KEYS.items()) and \
@@ -596,6 +617,9 @@ def facts(pr, review, override, waivers):
                             <= len((pr.get('files') or {}).get('nodes') or []),
            'commentsComplete': ((pr.get('comments') or {}).get('totalCount') or 0) <= len(comments)
                                and ((pr.get('reviews') or {}).get('totalCount') or 0) <= len(reviews)}
+    mc = (pr.get('mergeCommit') or {}).get('oid')
+    if isinstance(mc, str) and mc:
+        out['mergeCommit'] = mc
     try:
         before, after = view(True), view(False)
         out['lenses'] = sorted(k for k in review.lens_scan(before)[0] if not k.startswith(lens.NO_HEADER))
@@ -709,13 +733,234 @@ def verdict_rules(f, lenses, rules, config_path, reviews=None):
     return (weight, out, weight == 'critical') if out else None
 
 
+# --- nightly audit coverage ----------------------------------------------------------------------------------------
+
+def load_audit_config(root, ref, path, explicit):
+    """Project nightly-audit config at ref: dict with branch & ignorePaths, {'_error': why}, or None when absent."""
+    raw = read_file(root, ref, path)
+    if raw is None:
+        if explicit:
+            fail(f'nightlyAuditConfig {path!r} is not in the project root at {ref or "(no git ref)"}')
+        return None
+    try:
+        obj = json.loads(raw)
+    except ValueError as e:
+        return {'_error': f'not JSON ({type(e).__name__})'}
+    if not isinstance(obj, dict) or obj.get('version') != 1:
+        return {'_error': 'not a version 1 nightly-audit config'}
+    ignore = tuple(g for g in (obj.get('ignorePaths') or [])
+                   if isinstance(g, str) and g and not review_config.glob_problem(g))
+    br = obj.get('branch') or 'main'
+    return {'branch': br if isinstance(br, str) and br else 'main', 'ignorePaths': ignore}
+
+
+def default_audit_state_dir():
+    host = os.path.expanduser(DEFAULT_AUDIT_HOST_CONFIG)
+    try:
+        with open(host, encoding='utf-8') as f:
+            cfg = json.load(f)
+        sd = cfg.get('stateDir') if isinstance(cfg, dict) else None
+        if isinstance(sd, str) and sd.strip():
+            return os.path.expanduser(sd)
+    except (OSError, ValueError):
+        pass
+    return os.path.expanduser(DEFAULT_AUDIT_STATE_DIR)
+
+
+def find_audit_state(spec, repo):
+    """(state dict, None) or (None, why). Never names local paths in why (safe for public reports)."""
+    target = repo.lower()
+    path = os.path.expanduser(spec) if spec else default_audit_state_dir()
+    if os.path.isdir(path):
+        candidates = []
+        direct = os.path.join(path, 'state.json')
+        if os.path.isfile(direct):
+            candidates.append(direct)
+        try:
+            for name in sorted(os.listdir(path)):
+                sub = os.path.join(path, name, 'state.json')
+                if os.path.isfile(sub):
+                    candidates.append(sub)
+        except OSError as e:
+            return None, f'state folder cannot be read ({e.strerror or type(e).__name__})'
+        errors = 0
+        for cand in candidates:
+            try:
+                with open(cand, encoding='utf-8') as f:
+                    st = json.load(f)
+            except (OSError, ValueError):
+                errors += 1
+                continue
+            if isinstance(st, dict) and isinstance(st.get('repo'), str) and st['repo'].lower() == target:
+                return st, None
+        return None, (f'no state file for {repo} in the nightly-audit state folder'
+                      + (f' ({errors} unreadable)' if errors else ''))
+    try:
+        with open(path, encoding='utf-8') as f:
+            st = json.load(f)
+    except FileNotFoundError:
+        return None, 'no nightly-audit state file found'
+    except (OSError, ValueError) as e:
+        return None, f'state file cannot be read ({type(e).__name__})'
+    if not isinstance(st, dict):
+        return None, 'state file is not a JSON object'
+    if not isinstance(st.get('repo'), str) or st['repo'].lower() != target:
+        return None, f'state file is for {st.get("repo")!r}, not {repo}'
+    return st, None
+
+
+def git_pr_numbers(root, rev_range):
+    """Pull request numbers from first-parent commit subjects in rev_range (same patterns as nightly-audit)."""
+    if not root or not rev_range:
+        return set()
+    out = git(root, 'log', '--first-parent', f'-n{GIT_LOG_LIMIT}', '--format=%s', rev_range, '--')
+    if out is None:
+        return set()
+    found = set()
+    for line in out.decode('utf-8', 'replace').splitlines():
+        for pat in PR_SUBJECT:
+            m = pat.search(line)
+            if m:
+                found.add(int(m.group(1)))
+                break
+    return found
+
+
+def git_is_ancestor(root, a, b):
+    return bool(root and a and b and SHA_RE.fullmatch(a)) \
+        and git(root, 'merge-base', '--is-ancestor', a, b) is not None
+
+
+def unit_pr_number(key, unit=None):
+    if isinstance(unit, dict) and isinstance(unit.get('pr'), int) and not isinstance(unit.get('pr'), bool):
+        return unit['pr']
+    if isinstance(key, str):
+        m = PR_UNIT_KEY.fullmatch(key)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def audit_coverage(root, ref, st, audit_cfg, today, max_age):
+    """Work out which merged pull requests the nightly audit has reviewed, queued, or will cover on its next run."""
+    last_night = st.get('lastNight') if isinstance(st.get('lastNight'), str) else None
+    stale = True
+    if last_night:
+        try:
+            d = datetime.date.fromisoformat(last_night)
+            if d.isoformat() == last_night and -1 <= (today - d).days <= max_age:
+                stale = False
+        except ValueError:
+            pass
+
+    audited, queued, pending = set(), set(), set()
+    for k, v in (st.get('units') or {}).items() if isinstance(st.get('units'), dict) else ():
+        if isinstance(v, dict) and v.get('reported') is True:
+            n = unit_pr_number(k)
+            if n is not None:
+                audited.add(n)
+
+    markers = st.get('markers') if isinstance(st.get('markers'), dict) else {}
+    last_audited = markers.get('lastAudited') if isinstance(markers.get('lastAudited'), str) else None
+    last_audited_on_ref = git_is_ancestor(root, last_audited, ref)
+    if last_audited_on_ref:
+        audited |= git_pr_numbers(root, last_audited)
+
+    cur = st.get('current') if isinstance(st.get('current'), dict) else None
+    cur_open = bool(cur and cur.get('state') == 'open')
+    if cur_open:
+        cur_units = cur.get('units') if isinstance(cur.get('units'), dict) else {}
+        keys = set()
+        for g in cur.get('groups') or []:
+            if isinstance(g, dict) and isinstance(g.get('units'), list):
+                keys.update(k for k in g['units'] if isinstance(k, str))
+        for k in cur.get('deferred') or []:
+            if isinstance(k, str):
+                keys.add(k)
+        for k in keys:
+            n = unit_pr_number(k, cur_units.get(k))
+            if n is not None and n not in audited:
+                queued.add(n)
+
+    kept = st.get('kept') if isinstance(st.get('kept'), dict) else None
+    if kept and isinstance(kept.get('units'), dict):
+        for k, u in kept['units'].items():
+            n = unit_pr_number(k, u)
+            if n is not None and n not in audited:
+                queued.add(n)
+
+    watermark, pending_since = None, None
+    if not stale:
+        cur_target = cur.get('target') if cur_open and isinstance(cur.get('target'), str) else None
+        if git_is_ancestor(root, cur_target, ref):
+            watermark = cur_target
+        elif last_audited_on_ref:
+            watermark = last_audited
+        if watermark:
+            pending = git_pr_numbers(root, f'{watermark}..{ref}') - audited - queued
+        elif last_night:
+            pending_since = last_night
+
+    return {'audited': audited, 'queued': queued, 'pending': pending, 'pendingSince': pending_since,
+            'lastAudited': last_audited, 'lastAuditedOnRef': last_audited_on_ref, 'watermark': watermark,
+            'lastNight': last_night, 'stale': stale, 'ignorePaths': audit_cfg['ignorePaths']}
+
+
+def audit_covered_how(num, f, cov, root, ref):
+    """'audited', 'queued', 'pending', or None when the nightly audit does not cover this pull request."""
+    ignore = cov['ignorePaths']
+    if ignore and f['paths'] and f.get('pathsComplete', True) \
+            and all(review_glob.matches_any(ignore, p) for p in f['paths']):
+        return None
+    if num in cov['audited']:
+        return 'audited'
+    if num in cov['queued']:
+        return 'queued'
+    if num in cov['pending']:
+        return 'pending'
+    mc = f.get('mergeCommit') or ''
+    if mc:
+        if cov['lastAuditedOnRef'] and git_is_ancestor(root, mc, cov['lastAudited']):
+            return 'audited'
+        if not cov['stale'] and cov['watermark'] and git_is_ancestor(root, mc, ref) \
+                and not git_is_ancestor(root, mc, cov['watermark']):
+            return 'pending'
+    if cov['pendingSince'] and (f.get('mergedAt') or '')[:10] >= cov['pendingSince']:
+        return 'pending'
+    return None
+
+
+def parse_queue_config(qtext, qpath):
+    """Parse queueConfig with the gate's parser; unknown top-level keys from a newer fork-ci release are ignored
+    (with an info note) instead of crashing the check. Any problem in known keys or review rules is still refused."""
+    try:
+        return gate_config.parse(qtext, qpath), []
+    except gate_config.ConfigError as err:
+        try:
+            text = qtext.decode('utf-8') if isinstance(qtext, bytes) else qtext
+            raw = json.loads(text, object_pairs_hook=gate_config._no_duplicates)
+        except (UnicodeDecodeError, ValueError, gate_config.ConfigError):
+            fail(f'the gate refuses the queue config: {err}'[:500])
+        if not isinstance(raw, dict):
+            fail(f'the gate refuses the queue config: {err}'[:500])
+        extra = sorted(k for k in raw if k not in gate_config.KEYS)
+        if not extra:
+            fail(f'the gate refuses the queue config: {err}'[:500])
+        trimmed = {k: v for k, v in raw.items() if k in gate_config.KEYS}
+        try:
+            return gate_config.parse(json.dumps(trimmed), qpath), extra
+        except gate_config.ConfigError as err2:
+            fail(f'the gate refuses the queue config: {err2}'[:500])
+
+
 def main():
     ctx = read_context()
     opt = ctx['options']
     if 'repo' in opt:   # the report masks and links `#N` against the project's repo: another one would leak
         fail('there is no "repo" option: the check reads the project\'s own repository (its "repo")')
     _known(opt, ('branch', 'days', 'base', 'queueConfig', 'tiersFile', 'tiers', 'exemptLabels', 'exemptAuthors',
-                 'waivers', 'maxPages', 'minRemaining', 'lensNames', 'fetch', 'fetchTimeoutSeconds'), 'options')
+                 'waivers', 'maxPages', 'minRemaining', 'lensNames', 'fetch', 'fetchTimeoutSeconds',
+                 'nightlyAuditConfig', 'nightlyAuditState', 'nightlyAuditMaxAgeDays'), 'options')
     repo = ctx['project']['repo']
     if not repo:
         emit('review-tiers.no-repo', 'info', 'no repository to read: the project has no "repo"')
@@ -739,6 +984,17 @@ def main():
     if tiers_file is not None and (not isinstance(tiers_file, str) or not TIERS_FILE.fullmatch(tiers_file)
                                    or '..' in tiers_file.split('/')):
         fail('tiersFile must be a path in the repository (relative, no "..")')
+    audit_opt = opt.get('nightlyAuditConfig', DEFAULT_AUDIT_CONFIG)
+    if audit_opt is False or audit_opt == '':
+        audit_cfg_path = None
+    elif isinstance(audit_opt, str) and TIERS_FILE.fullmatch(audit_opt) and '..' not in audit_opt.split('/'):
+        audit_cfg_path = audit_opt
+    else:
+        fail('nightlyAuditConfig must be a path in the repository (relative, no ".."), or false')
+    audit_state_opt = opt.get('nightlyAuditState')
+    if audit_state_opt is not None and (not isinstance(audit_state_opt, str) or not audit_state_opt.strip()):
+        fail('nightlyAuditState must be a file or folder path')
+    audit_max_age = _int(opt.get('nightlyAuditMaxAgeDays', DEFAULT_AUDIT_MAX_AGE), 1, 14, 'nightlyAuditMaxAgeDays')
     if not isinstance(opt.get('fetch', True), bool):
         fail('fetch must be true or false')
     fetch_timeout = _int(opt.get('fetchTimeoutSeconds', 60), 1, 600, 'fetchTimeoutSeconds')
@@ -767,12 +1023,13 @@ def main():
     qtext = read_file(root, ref, qpath)
     if qtext is None and opt.get('queueConfig'):
         fail(f'queueConfig {qpath!r} is not in the project root at {ref or "(no git ref)"}')
-    cfg = None
+    cfg, ignored_keys = None, []
     if qtext is not None:
-        try:
-            cfg = gate_config.parse(qtext, qpath)
-        except gate_config.ConfigError as e:
-            fail(f'the gate refuses the queue config: {e}'[:500])
+        cfg, ignored_keys = parse_queue_config(qtext, qpath)
+    if ignored_keys:
+        emit('review-tiers.queue-config-keys', 'info',
+             f'ignored newer queue config key(s) not in this gardener release: {", ".join(ignored_keys)}',
+             qpath, 'upgrade the gardener kit to match the project\'s fork-ci release', key='queue-config-keys')
     tiers = None
     if tiers_file is not None:   # the project's own file is the one source; an inline copy never judges beside it
         raw, tiers, why = project_tiers(ctx['gh'], repo, tiers_file)
@@ -807,6 +1064,31 @@ def main():
 
     today = datetime.date.fromisoformat(ctx['today'])
     start = (today - datetime.timedelta(days=days - 1)).isoformat()
+
+    cov = None
+    if audit_cfg_path is not None:
+        acfg = load_audit_config(root, ref, audit_cfg_path, 'nightlyAuditConfig' in opt)
+        if acfg is not None:
+            if '_error' in acfg:
+                emit('review-tiers.audit-state-missing', 'warn',
+                     f'nightly audit config {audit_cfg_path} could not be read ({acfg["_error"]}): falling back to '
+                     'pull request lens comments', audit_cfg_path,
+                     'fix the nightly audit config on the default branch', key='audit-state-missing')
+            elif acfg['branch'] == branch:
+                ast, why = find_audit_state(audit_state_opt, repo)
+                if ast is None:
+                    emit('review-tiers.audit-state-missing', 'warn',
+                         f'nightly audit is configured ({audit_cfg_path}) but its state could not be read ({why}): '
+                         'falling back to pull request lens comments', audit_cfg_path,
+                         'check that fork-nightly-audit.timer runs on this host for this repository, or set '
+                         'nightlyAuditState', key='audit-state-missing')
+                else:
+                    cov = audit_coverage(root, ref, ast, acfg, today, audit_max_age)
+                    if cov['stale']:
+                        emit('review-tiers.audit-stale', 'warn',
+                             f'nightly audit is stale (last night: {cov["lastNight"] or "never"}): only already-'
+                             'audited or queued pull requests are counted as covered', audit_cfg_path,
+                             'check fork-nightly-audit.timer and nightly-audit.log', key='audit-stale')
     # what decides the cached facts: whose comments count, the waivers (the verdicts are worked out again each run)
     # and the gate's code that read them (a kit upgrade that reads lens comments otherwise starts afresh)
     key = hashlib.sha256(json.dumps([repo.lower(), branch, list(review.bots), list(review.lens_associations),
@@ -875,6 +1157,9 @@ def main():
         write_cache(path, data)
 
     judged = False
+    shadow = tiers is None and cfg is not None and cfg.review is not None and cfg.review.mode == 'shadow'
+    shadow_count = 0
+    audit_counts = {'audited': 0, 'queued': 0, 'pending': 0}
     for number in sorted(prs, key=int):
         f = prs[number]
         if exempt_labels & set(f.get('labels') or []) or (f.get('author') or '').lower() in exempt_authors:
@@ -893,14 +1178,23 @@ def main():
         got = verdict(f['lenses'], f['reviews'])
         if not got:
             continue
-        judged = True
         level, missing, top = got
         if f['lensesAfter'] and not verdict(sorted(set(f['lenses']) | set(f['lensesAfter'])),
                                             sorted(set(f['reviews']) | set(f['reviewsAfter']))):
+            judged = True
             emit('review-tiers.late', 'info', f'reviewed only after the merge: {level} asked for {"; ".join(missing)} '
                  f'before it (lenses after the merge: {some(f["lensesAfter"])})', f'#{number}',
                  'nothing to do for it: the review is done')
             continue
+        if cov is not None:
+            how = audit_covered_how(int(number), f, cov, root, ref)
+            if how is not None:
+                audit_counts[how] += 1
+                continue
+        if shadow:
+            shadow_count += 1
+            continue
+        judged = True
         extra = []
         if not f.get('pathsComplete', True):
             extra.append(f'it changed more than {MAX_FILES} files')
@@ -909,13 +1203,29 @@ def main():
         if f.get('lensesAfter'):
             extra.append(f'lens after the merge: {some(f["lensesAfter"])}')
         none = not f['lenses'] and not (tiers and tiers['approvals'] and f['approvals'])
-        hint = 'review it now: lens comments on the pull request settle this, even after the merge'
+        hint = ('not covered by the nightly audit: review it in the next audit or post lens comments on the pull '
+                'request') if cov is not None else \
+               'review it now: lens comments on the pull request settle this, even after the merge'
         if waivers:
             hint += f'; if it needed no (more) review, a comment starting "{opt["waivers"][0].strip()}: why"'
         emit('review-tiers.skipped' if none else 'review-tiers.short', 'warn' if none or top else 'info',
              f'merged with {"no review" if none else "less review than " + level + " asks"}: needs '
              f'{"; ".join(missing)}' + ('' if none else f' (lenses before the merge: {some(f["lenses"])})')
              + (f' ({level})' if none else '') + (f'; {"; ".join(extra)}' if extra else ''), f'#{number}', hint)
+
+    if cov is not None and sum(audit_counts.values()) > 0:
+        total = sum(audit_counts.values())
+        emit('review-tiers.nightly-audit', 'info',
+             f'nightly audit covers {total} merged pull request(s) without pull-request lenses '
+             f'(audited: {audit_counts["audited"]}, queued: {audit_counts["queued"]}, '
+             f'pending next night: {audit_counts["pending"]}; last night: {cov["lastNight"] or "none"})',
+             '', 'nothing to do: reviewed by the nightly audit', key='nightly-audit')
+
+    if shadow and shadow_count > 0:
+        emit('review-tiers.shadow', 'info',
+             f'review rules are in shadow mode: {shadow_count} merged pull request(s) had fewer pull-request lenses '
+             'than enforce would ask (not enforced)',
+             qpath, 'nothing to do while review.mode is shadow', key='shadow')
 
     if judged:
         at = ' '.join(x for x in (ref or '(no git ref)', commit_of(root, ref)) if x)
