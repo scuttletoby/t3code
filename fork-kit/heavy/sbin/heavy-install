@@ -8,8 +8,9 @@
   heavy-install uninstall
   heavy-install self-check
 
-install copies bin/heavy, sbin/heavy-install, lib/, systemd/, README.md and fork-kit/common/machine_file.py (and alert.py) of one
-release into /usr/local/libexec/heavy/versions/<sha>/ (with MANIFEST.sha256), checks the copy, switches the link `current` to it,
+install copies bin/heavy, sbin/heavy-install, sbin/t3-capacity-pack, lib/, systemd/, README.md and
+fork-kit/common/machine_file.py (and alert.py) of one release into /usr/local/libexec/heavy/versions/<sha>/ (with
+MANIFEST.sha256), checks the copy, switches the link `current` to it,
 writes /etc/heavy/config.json and links /usr/local/bin/heavy, /usr/local/bin/t3-capacity and
 /usr/local/sbin/heavy-install to it. An old /usr/local/bin/heavy that is a plain file (a copy from before this kit) is
 kept in /usr/local/libexec/heavy/replaced/ and put back by uninstall. A plain /usr/local/bin/t3-capacity (a host's
@@ -52,7 +53,8 @@ LINKS = {WRAPPER: CURRENT + '/bin/heavy', INSTALLER: CURRENT + '/sbin/heavy-inst
          CAPACITY: CURRENT + '/bin/t3-capacity'}
 KEPT = {WRAPPER: (REPLACED, 'heavy'), CAPACITY: (KEPT_CAPACITY, 't3-capacity')}   # where a plain old file goes
 
-SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'README.md', 'lib/heavy_sweep.py', 'lib/heavy_queue.py',
+SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'sbin/t3-capacity-pack', 'README.md', 'lib/heavy_sweep.py',
+                'lib/heavy_queue.py',
                 'lib/heavy_measure.py', 'lib/kit_load.py', 'lib/heavy_signals.py', 'common/machine_file.py',
                 'common/alert.py',
                 'systemd/heavy-sweep.service',
@@ -63,7 +65,7 @@ SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'README.md', 'lib/heavy_sweep
                 'capacity/agent-units.json')
 SWEEP_UNITS = ('heavy-sweep.service', 'heavy-sweep.timer')
 UNIT_HEADER = '# heavy kit: written by heavy-install.'
-EXECUTABLE = {'bin/heavy', 'sbin/heavy-install', 'bin/t3-capacity', 'bin/agent-slots'}
+EXECUTABLE = {'bin/heavy', 'sbin/heavy-install', 'sbin/t3-capacity-pack', 'bin/t3-capacity', 'bin/agent-slots'}
 DEFAULTS = {'slice': 'heavy.slice', 'grace_seconds': 30}
 SHA_RE = re.compile(r'^[0-9a-f]{40}\Z')
 SLICE_RE = re.compile(r'^[A-Za-z0-9_.:-]{1,200}\.slice\Z')

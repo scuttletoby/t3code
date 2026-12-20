@@ -1190,7 +1190,9 @@ anything that names the wrapper's path (a slot filler's `command`, a script) at 
 
 `t3-capacity` needs the kit's other files next to it (`bin/heavy`, `lib/`, `common/`, the capacity rule). For a
 place without them, a fork-ci sandbox that binds one file at a fixed path or a runner machine where the kit is not
-installed, `fork-kit/heavy/sbin/t3-capacity-pack OUT` writes one Python file (0755) holding the files heavy-install
+installed, `fork-kit/heavy/sbin/t3-capacity-pack OUT` (also installed by heavy-install as
+`/usr/local/libexec/heavy/current/sbin/t3-capacity-pack`, which packs that host's installed kit) writes one Python
+file (0755) holding the files heavy-install
 copies (its `SOURCE_FILES` below `bin/`, `lib/`, `common/` and `capacity/`). It answers exactly as this source's
 installed `t3-capacity` (same arguments, output and exit codes; `--help` is t3-capacity's). Its first run unpacks the
 files into `$XDG_CACHE_HOME/t3-capacity-kit/<hash>` (an absolute path, else `~/.cache/...`; 0700, used only when it is
