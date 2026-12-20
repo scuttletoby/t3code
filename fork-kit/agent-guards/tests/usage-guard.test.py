@@ -416,6 +416,27 @@ class UsageGuard(unittest.TestCase):
                     if reason:
                         self.assertIn(reason, result.stderr)
 
+    def test_missing_default_config_is_inactive_but_explicit_missing_refuses_mcp(self):
+        """When wired in managed settings, users without ~/.config/usage-guard/config.json pass silently; an
+        explicitly set USAGE_GUARD_CONFIG pointing to a missing file still refuses MCP starts."""
+        with tempfile.TemporaryDirectory() as folder:
+            base_env = {k: v for k, v in os.environ.items() if k != 'USAGE_GUARD_CONFIG'}
+            base_env['HOME'] = folder
+            for tool, inp in (('Agent', {'description': 'w', 'prompt': 'Work.'}),
+                              ('mcp__t3-code__delegate_task', {'task': 'Work.'})):
+                r = subprocess.run(
+                    [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
+                    input=json.dumps({'tool_name': tool, 'tool_input': inp}), capture_output=True, text=True,
+                    env=base_env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+            explicit_env = dict(base_env, USAGE_GUARD_CONFIG=str(Path(folder) / 'missing.json'))
+            r = subprocess.run(
+                [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
+                input=json.dumps({'tool_name': 'mcp__t3-code__delegate_task', 'tool_input': {'task': 'Work.'}}),
+                capture_output=True, text=True, env=explicit_env)
+            self.assertEqual(r.returncode, 2, r.stderr)
+            self.assertIn('unreadable (missing)', r.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()

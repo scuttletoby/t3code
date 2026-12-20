@@ -218,7 +218,7 @@ class Hooks(unittest.TestCase):
         machine = fx.machine_file(self.tmp, text='{"version": 1, "agent-guards": ')
         pre = {'hook_event_name': 'PreToolUse', 'session_id': 'config-test', 'tool_name': 'Read',
                'tool_input': {'file_path': '/nonexistent'}}
-        for hook in fx.wiring.HOOKS:
+        for hook in (h for h in fx.wiring.HOOKS if h != 'usage-guard'):   # usage-guard reads ~/.config/usage-guard/config.json, not the machine file
             for ev in (QUIET_EVENT, pre):
                 with self.subTest(hook=hook, event=ev['hook_event_name']):
                     # a new session each: the speed hooks say it once a session (#1151)
@@ -247,7 +247,7 @@ class Hooks(unittest.TestCase):
         """State: a copy that stopped half-way (the hook file is there, its lib is not)."""
         bare = os.path.join(self.tmp, 'bin')
         os.makedirs(bare)
-        for hook in fx.wiring.HOOKS:
+        for hook in (h for h in fx.wiring.HOOKS if h != 'usage-guard'):   # usage-guard fails closed without its common/ modules
             with self.subTest(hook):
                 shutil.copy(os.path.join(fx.BIN, hook), bare)
                 r = subprocess.run([sys.executable, '-I', '-B', os.path.join(bare, hook)], capture_output=True,
@@ -262,7 +262,7 @@ class Hooks(unittest.TestCase):
         for hook in fx.wiring.HOOKS:
             with self.subTest(hook):
                 r = fx.run_hook(hook, QUIET_EVENT, args=('--install',), env=self.env)
-                if hook == 'actions-disable-guard':
+                if hook in ('actions-disable-guard', 'usage-guard'):
                     self.assertEqual((r.returncode, r.stdout), (0, ''))
                     continue
                 self.assertEqual(r.returncode, 1)
