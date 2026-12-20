@@ -930,6 +930,29 @@ def audit_covered_how(num, f, cov, root, ref):
     return None
 
 
+def parse_queue_config(qtext, qpath):
+    """Parse queueConfig with the gate's parser; unknown top-level keys from a newer fork-ci release are ignored
+    (with an info note) instead of crashing the check. Any problem in known keys or review rules is still refused."""
+    try:
+        return gate_config.parse(qtext, qpath), []
+    except gate_config.ConfigError as err:
+        try:
+            text = qtext.decode('utf-8') if isinstance(qtext, bytes) else qtext
+            raw = json.loads(text, object_pairs_hook=gate_config._no_duplicates)
+        except (UnicodeDecodeError, ValueError, gate_config.ConfigError):
+            fail(f'the gate refuses the queue config: {err}'[:500])
+        if not isinstance(raw, dict):
+            fail(f'the gate refuses the queue config: {err}'[:500])
+        extra = sorted(k for k in raw if k not in gate_config.KEYS)
+        if not extra:
+            fail(f'the gate refuses the queue config: {err}'[:500])
+        trimmed = {k: v for k, v in raw.items() if k in gate_config.KEYS}
+        try:
+            return gate_config.parse(json.dumps(trimmed), qpath), extra
+        except gate_config.ConfigError as err2:
+            fail(f'the gate refuses the queue config: {err2}'[:500])
+
+
 def main():
     ctx = read_context()
     opt = ctx['options']
@@ -1000,12 +1023,13 @@ def main():
     qtext = read_file(root, ref, qpath)
     if qtext is None and opt.get('queueConfig'):
         fail(f'queueConfig {qpath!r} is not in the project root at {ref or "(no git ref)"}')
-    cfg = None
+    cfg, ignored_keys = None, []
     if qtext is not None:
-        try:
-            cfg = gate_config.parse(qtext, qpath)
-        except gate_config.ConfigError as e:
-            fail(f'the gate refuses the queue config: {e}'[:500])
+        cfg, ignored_keys = parse_queue_config(qtext, qpath)
+    if ignored_keys:
+        emit('review-tiers.queue-config-keys', 'info',
+             f'ignored newer queue config key(s) not in this gardener release: {", ".join(ignored_keys)}',
+             qpath, 'upgrade the gardener kit to match the project\'s fork-ci release', key='queue-config-keys')
     tiers = None
     if tiers_file is not None:   # the project's own file is the one source; an inline copy never judges beside it
         raw, tiers, why = project_tiers(ctx['gh'], repo, tiers_file)
@@ -1133,6 +1157,8 @@ def main():
         write_cache(path, data)
 
     judged = False
+    shadow = tiers is None and cfg is not None and cfg.review is not None and cfg.review.mode == 'shadow'
+    shadow_count = 0
     audit_counts = {'audited': 0, 'queued': 0, 'pending': 0}
     for number in sorted(prs, key=int):
         f = prs[number]
@@ -1165,6 +1191,9 @@ def main():
             if how is not None:
                 audit_counts[how] += 1
                 continue
+        if shadow:
+            shadow_count += 1
+            continue
         judged = True
         extra = []
         if not f.get('pathsComplete', True):
@@ -1191,6 +1220,12 @@ def main():
              f'(audited: {audit_counts["audited"]}, queued: {audit_counts["queued"]}, '
              f'pending next night: {audit_counts["pending"]}; last night: {cov["lastNight"] or "none"})',
              '', 'nothing to do: reviewed by the nightly audit', key='nightly-audit')
+
+    if shadow and shadow_count > 0:
+        emit('review-tiers.shadow', 'info',
+             f'review rules are in shadow mode: {shadow_count} merged pull request(s) had fewer pull-request lenses '
+             'than enforce would ask (not enforced)',
+             qpath, 'nothing to do while review.mode is shadow', key='shadow')
 
     if judged:
         at = ' '.join(x for x in (ref or '(no git ref)', commit_of(root, ref)) if x)

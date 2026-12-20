@@ -1621,6 +1621,47 @@ class ReviewTiers(Check):
                 self.check(self.fake_gh([[]]), opts, code=1)
                 self.assertIn(why, self.last_stderr)
 
+    def test_unknown_top_level_queue_config_keys_do_not_crash(self):
+        """A project may adopt a newer fork-ci queueConfig key (like `fast`) before the host upgrades gardener:
+        unknown top-level keys are noted and ignored instead of crashing, while bad known keys are still refused."""
+        self.repo(queue=dict(QUEUE, review=REVIEW, future_lane={'ready': 'auto-merge'}))
+        found = self.check(self.fake_gh([[pr(1, ['src/a.ts'])]]), {})
+        self.assertEqual(sorted(self.by_pr(found)), ['#1'])
+        notes = [f for f in found if f['id'] == 'review-tiers.queue-config-keys']
+        self.assertEqual(len(notes), 1)
+        self.assertEqual((notes[0]['severity'], notes[0]['where']), ('info', '.github/pr-queue.json'))
+        self.assertIn('future_lane', notes[0]['text'])
+        # A broken known key alongside an unknown key is still refused.
+        self.repo(queue=dict(QUEUE, merge_method='invalid', review=REVIEW, future_lane={'ready': 'auto-merge'}))
+        self.check(self.fake_gh([[]]), {}, code=1)
+        self.assertIn('merge_method', self.last_stderr)
+
+    def test_shadow_mode_reports_info_and_counts_nightly_audit(self):
+        """queueConfig review.mode == 'shadow' never emits skipped/short warnings; nightly audit still counts first."""
+        self.repo(queue=dict(QUEUE, review=dict(REVIEW, mode='shadow')))
+        nodes = [[pr(1, ['src/a.ts']), pr(2, ['ci/run.sh'])]]
+        found = self.check(self.fake_gh(nodes), {})
+        self.assertEqual(self.by_pr(found), {})
+        sh = [f for f in found if f['id'] == 'review-tiers.shadow']
+        self.assertEqual(len(sh), 1)
+        self.assertEqual((sh[0]['severity'], sh[0]['where']), ('info', '.github/pr-queue.json'))
+        self.assertIn('2 merged pull request(s)', sh[0]['text'])
+        # With nightly-audit active covering #1, #1 is counted in nightly-audit and #2 stays shadow info (no warn).
+        self.write('.github/nightly-audit.json', json.dumps({'version': 1, 'branch': 'main'}))
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-q', '-m', 'add nightly audit')
+        last_audited = self.commit_msg('feat: one (#1)')
+        state_dir = self.write_audit_state({
+            'repo': 'example-owner/app', 'lastNight': '2026-11-23',
+            'markers': {'lastAudited': last_audited}, 'units': {}, 'current': None,
+        }, subdir='shadow')
+        found2 = self.check(self.fake_gh([[]]), {'nightlyAuditState': state_dir})
+        self.assertEqual(self.by_pr(found2), {})
+        self.assertEqual([f['severity'] for f in found2 if f['id'] == 'review-tiers.nightly-audit'], ['info'])
+        sh2 = [f for f in found2 if f['id'] == 'review-tiers.shadow']
+        self.assertEqual(len(sh2), 1)
+        self.assertIn('1 merged pull request(s)', sh2[0]['text'])
+
 
 class CleanerDaily(Check):
     """A failed or missing daily run of the cleaner reaches the orchestrator as a finding of the gardener's issue."""
@@ -2775,6 +2816,13 @@ MUTATIONS = {
     'review-tiers: stale nightly audit does not count pending pull requests': (
         'checks/review-tiers', '    if not stale:\n        cur_target =', '    if True:\n        cur_target =',
         'ReviewTiers.test_nightly_audit_missing_or_stale_state_never_silently_skips'),
+    'review-tiers: unknown top-level queueConfig keys do not crash': (
+        'checks/review-tiers', '        if not extra:\n            fail(', '        if True:\n            fail(',
+        'ReviewTiers.test_unknown_top_level_queue_config_keys_do_not_crash'),
+    'review-tiers: shadow mode does not emit skipped/short warnings': (
+        'checks/review-tiers', '        if shadow:\n            shadow_count += 1',
+        '        if False:\n            shadow_count += 1',
+        'ReviewTiers.test_shadow_mode_reports_info_and_counts_nightly_audit'),
     'a finding id is a dotted name': (
         'contract', "    if not ID.fullmatch(obj['id']):", "    if False:", 'Contract.test_parse_finding'),
     'a branch with no work of its own is not merged': (

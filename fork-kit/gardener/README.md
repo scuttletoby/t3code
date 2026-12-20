@@ -415,6 +415,11 @@ All report only, and none needs root. Options as in each script's header.
   unreadable state emits `review-tiers.audit-state-missing` (warn) and falls back to pull-request lenses; an audit
   whose `lastNight` is older than `nightlyAuditMaxAgeDays` (default 2) emits `review-tiers.audit-stale` (warn) and
   stops counting pending pull requests; paths matched by `ignorePaths` are not counted as audited.
+  **Shadow mode and newer queue keys**: when judging by the queue config's `review` block with `"mode": "shadow"`,
+  pull requests not covered by lenses or the nightly audit produce one `review-tiers.shadow` note instead of
+  `review-tiers.skipped` / `review-tiers.short` warnings. Unknown top-level keys in `queueConfig` added by a newer
+  `fork-ci` release are ignored with one `review-tiers.queue-config-keys` note instead of failing the check (known keys
+  and the `review` block are still validated strictly by the gate's parser).
   GitHub: `gh api rate_limit` (free) and one paged GraphQL search per run (`maxPages`, 8; give the check about 10
   seconds a page in its `timeoutSeconds`); below `minRemaining` (1000) points left this hour it does not search and
   judges from its cache. The cache (in `cacheDir`) keeps per pull request only what the verdict needs (paths, lens
