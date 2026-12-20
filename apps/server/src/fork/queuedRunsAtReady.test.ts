@@ -158,12 +158,16 @@ const queuedThread = Effect.fn(function* (name: string) {
   for (const type of ["start_immediately", "queue_after_active"] as const) {
     yield* orchestrator.dispatch({
       type: "message.dispatch",
-      ...(name === SERVER_START_CUT && type === "start_immediately"
+      ...((name === SERVER_START_CUT || name === HANDOFF_START_CUT) && type === "start_immediately"
         ? { createdBy: "agent", creationSource: "server" }
         : { createdBy: "user", creationSource: "web" }),
       commandId: CommandId.make(`${threadId}:${type}`),
       threadId,
-      messageId: MessageId.make(`${threadId}:${type}`),
+      messageId: MessageId.make(
+        name === HANDOFF_START_CUT && type === "start_immediately"
+          ? `handoff:${threadId}:source-run`
+          : `${threadId}:${type}`,
+      ),
       text: type,
       attachments: [],
       modelSelection,
@@ -192,6 +196,8 @@ const completedRun = (first: OrchestrationV2Run, at: DateTime.Utc, instance = IN
 });
 
 const SERVER_START_CUT = "a server message still starting, which recovery cancels";
+/** A handoff's send no send starts again once cut: the queue behind it must not stay held. */
+const HANDOFF_START_CUT = "a handoff still starting, which recovery cancels";
 
 /** What each thread's last events said when the server stopped, before anything reacted to them. */
 const savedAtStop: Record<
@@ -200,6 +206,7 @@ const savedAtStop: Record<
 > = {
   "a person's message still starting": ({ first }, now) => [completedRun(first, now)],
   [SERVER_START_CUT]: ({ first }, now) => [completedRun(first, now)],
+  [HANDOFF_START_CUT]: ({ first }, now) => [completedRun(first, now)],
   "its provider failed": ({ first }, now) => [{ ...first, status: "failed", completedAt: now }],
   "held by something else": ({ first, queued }, now) => [
     { ...queued, queueHeld: true },
@@ -220,7 +227,7 @@ const savedAtStop: Record<
 
 describe("QueuedRunsAtReady", () => {
   it.effect.each(["crash", "clean stop"] as const)(
-    "after a %s, starts the queue that only the restart held and leaves the others held",
+    "after a %s, starts the queue that only the restart held (or a cut handoff) and leaves the others held",
     (stop) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -278,7 +285,7 @@ describe("QueuedRunsAtReady", () => {
         }
         expect(held.toSorted()).toEqual(
           Object.keys(savedAtStop)
-            .filter((name) => name !== "z idle")
+            .filter((name) => name !== "z idle" && name !== HANDOFF_START_CUT)
             .toSorted(),
         );
       }).pipe(Effect.scoped, Effect.provide(layerRuntime)),

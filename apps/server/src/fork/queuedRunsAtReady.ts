@@ -34,11 +34,13 @@ interface RunEvent {
 /**
  * The sequence of the newest hold, when recovery alone holds these held runs and cut no work on their
  * thread; undefined otherwise. A Stop, a provider failure or an edit since is a newer event, and a
- * message recovery took back from a start was not queued before it.
+ * message recovery took back from a start was not queued before it. A `spared` run's cut counts as
+ * none.
  */
 const restartHold = (
   events: ReadonlyArray<RunEvent>,
   queued: ReadonlyArray<OrchestrationV2Run>,
+  spared: ReadonlySet<string> = new Set(),
 ): number | undefined => {
   const commands = new Set<string>();
   let newest = 0;
@@ -55,7 +57,10 @@ const restartHold = (
   }
   const cutWork = events.some(
     (event) =>
-      event.commandId !== null && commands.has(event.commandId) && event.status !== "queued",
+      event.commandId !== null &&
+      commands.has(event.commandId) &&
+      event.status !== "queued" &&
+      !spared.has(event.runId),
   );
   return cutWork ? undefined : newest;
 };
@@ -116,7 +121,16 @@ const resumeHeldQueues = Effect.gen(function* () {
         AND stream_id = ${threadId} AND event_type IN ('run.created', 'run.updated')
       ORDER BY sequence ASC
     `;
-    const hold = restartHold(events, queued);
+    // A handoff's send that recovery took out before it started is no work cut: no send starts
+    // it again (handoffRunRemoved), so the queue goes on here and the next turn end decides again.
+    const handoffsCut = new Set<string>(
+      runs.flatMap((run) =>
+        run.userMessageId.startsWith(HANDOFF_MESSAGE_PREFIX) && run.startedAt === null
+          ? [run.id]
+          : [],
+      ),
+    );
+    const hold = restartHold(events, queued, handoffsCut);
     if (hold === undefined) return false;
     // Upstream's Resume: it checks again under the thread's lock, and one hold is resumed once.
     yield* orchestrator.dispatch({
