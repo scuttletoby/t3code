@@ -155,7 +155,7 @@ jobs:
               echo "::warning::The repository variable FORK_CHECKS_BASE ($HAND_BASE) is not a commit on main's first-parent line up to $HEAD_SHA (main was rewritten since it was set, it names another branch's commit, or this run checks an older commit): it is not used. Clear the variable if main has moved past it."
             fi
           fi
-          why='' prev='' base=''
+          why='' prev='' base='' rewritten=''
           if ! runs=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/$caller/runs?branch=$BRANCH&status=completed&per_page=100" \
               --jq '.workflow_runs[] | "\(.id) \(.head_sha)"'); then
             why="Could not list the runs of $caller"
@@ -195,6 +195,7 @@ jobs:
               $1 in on { print $1, $1; exit }
               ($2 FS $3 FS $4 FS $5) in copy { print copy[$2 FS $3 FS $4 FS $5], $1; exit }' "$log" "$log.prev")
             base=${found%% *}
+            rewritten=${base:+yes}
             if [[ -z "$base" ]]; then
               why="The last run of $caller whose fork checks passed checked $prev; neither it nor a commit before it is on main or has a rebased copy there"
             elif [[ "${found#* }" == "$prev" ]]; then
@@ -211,8 +212,33 @@ jobs:
             echo "::error::$why: nothing to start the range at. Check the main commits since the last check by hand with every check of this job over base..tip (the steps below: fork-schema-check.cjs, fork-upstream-files-check.cjs, fork-seam-check.cjs), then set the repository variable FORK_CHECKS_BASE to the newest main commit checked."
             exit 1
           fi
+          # main rewritten since the last pass: the range also holds the rebase's own commits (its fixes where upstream's
+          # changes broke fork lines, its seam list updates), which fork-follow judged from upstream and a check from
+          # main cannot (a dropped upstream line, a seam line upstream also has), so every night would fail on them.
+          # The schema and seam checks then judge main whole from the upstream commit it sits on (its merge-base with
+          # upstream's default branch, as fork-follow finds it), as fork-follow does; the upstream-files check, which
+          # fork-follow does not run, still judges the range. Fail closed when upstream cannot be read.
+          upstream=''
+          if [[ -n "$rewritten" ]]; then
+            name=$(jq -r '.upstream // empty' .github/fork-follow.json 2> /dev/null) || name=''
+            if ! [[ "$name" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+              echo "::error::main was rewritten since the last check, but .github/fork-follow.json names no upstream (\"upstream\": \"owner/name\"): the commit main sits on cannot be found."
+              exit 1
+            fi
+            # Commits only, into a ref this step alone uses; the upstream commit's files are main's own (origin has them).
+            git remote add fork-checks-upstream "$GITHUB_SERVER_URL/$name"
+            if ! git_retry fetch -q --no-tags --no-recurse-submodules --filter=tree:0 fork-checks-upstream "+HEAD:refs/fork-checks/upstream"; then
+              echo "::error::main was rewritten since the last check, but the default branch of $name could not be fetched: the commit main sits on cannot be found."
+              exit 1
+            fi
+            if ! upstream=$(git merge-base HEAD refs/fork-checks/upstream) || [[ "$upstream" == "$HEAD_SHA" ]]; then
+              echo "::error::main was rewritten since the last check, but it shares no commit with the default branch of $name (or that branch holds main itself): the commit main sits on cannot be found."
+              exit 1
+            fi
+            echo "::notice::main was rewritten since the last check: the schema and seam checks judge main whole from upstream's $upstream (as fork-follow does), the upstream-files check the range."
+          fi
           echo "Checking $(git rev-list --count "$base..HEAD") main commit(s): $base..$HEAD_SHA"
-          { echo "base=$base"; echo "head=$HEAD_SHA"; } >> "$GITHUB_OUTPUT"
+          { echo "base=$base"; echo "head=$HEAD_SHA"; echo "upstream=$upstream"; } >> "$GITHUB_OUTPUT"
 
       # The owner's light lane on a pull request event (see the top): the base branch's script and its bot list
       # (HEAD, which the range step checked out) say whether the owner or an owner's App bot wrote the pull request and
@@ -244,11 +270,13 @@ jobs:
         env:
           BASE_SHA: ${{ steps.range.outputs.base }}
           HEAD_SHA: ${{ steps.range.outputs.head }}
+          UPSTREAM_SHA: ${{ steps.range.outputs.upstream }}
         run: |
           set -euo pipefail
           . .github/scripts/fork-git-retry.sh
           merge_base=$(git merge-base "$BASE_SHA" "$HEAD_SHA")
-          { git diff --raw --no-renames --no-abbrev "$merge_base" "$HEAD_SHA"; git diff --raw --no-renames --no-abbrev HEAD "$HEAD_SHA"; } \
+          { git diff --raw --no-renames --no-abbrev "$merge_base" "$HEAD_SHA"; git diff --raw --no-renames --no-abbrev HEAD "$HEAD_SHA"
+            [[ -z "$UPSTREAM_SHA" ]] || git diff --raw --no-renames --no-abbrev "$UPSTREAM_SHA" "$HEAD_SHA"; } \
             | git_raw_blobs > "$RUNNER_TEMP/check-blobs"
           git_fetch_blobs "$RUNNER_TEMP/check-blobs"
 
@@ -262,7 +290,8 @@ jobs:
         if: steps.light.outputs.light != 'true'
         timeout-minutes: 5
         env:
-          BASE_SHA: ${{ steps.range.outputs.base }}
+          # main rewritten since the last pass (the range step): from the upstream commit main sits on, as fork-follow.
+          BASE_SHA: ${{ steps.range.outputs.upstream || steps.range.outputs.base }}
           HEAD_SHA: ${{ steps.range.outputs.head }}
         run: node .github/scripts/fork-schema-check.cjs "$BASE_SHA" "$HEAD_SHA"
 
@@ -288,8 +317,11 @@ jobs:
         timeout-minutes: 5
         env:
           DEFAULT_SHA: ${{ github.sha }}
-          BASE_SHA: ${{ steps.range.outputs.base }}
+          # main rewritten since the last pass (the range step): main whole from the upstream commit it sits on, as
+          # fork-follow runs it (FORK_SEAM_FROM_UPSTREAM stands for --from-upstream; the run line stays one for kitcmds).
+          BASE_SHA: ${{ steps.range.outputs.upstream || steps.range.outputs.base }}
           HEAD_SHA: ${{ steps.range.outputs.head }}
+          FORK_SEAM_FROM_UPSTREAM: ${{ steps.range.outputs.upstream != '' }}
         run: node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA"
 
   outside_pr:

@@ -1207,6 +1207,39 @@ test("every upstream file counts on the command line, from upstream and from mai
   });
 });
 
+// fork-checks' night run after fork-follow rewrote main keeps its one-line call (kitcmds reads it) and
+// sets FORK_SEAM_FROM_UPSTREAM: main whole from the upstream commit it sits on, as fork-follow judges it.
+test("FORK_SEAM_FROM_UPSTREAM=true runs the night's call from upstream, and only with the head's own list", () => {
+  withRepo(({ commit, dir }) => {
+    // Upstream itself has a line the seam lists (a generic one); the fork adds one more copy.
+    const generic = { "a.ts": BASE["a.ts"].replace("  a: 1,", "  ...fork,\n  a: 1,") };
+    const upstream = commit(generic, "upstream");
+    const tip = commit(
+      {
+        ...seams({ files: { "a.ts": { why: "test", added: ["...fork,"] } } }),
+        "a.ts": generic["a.ts"].replace("  a: 1,", "  ...fork,\n  a: 1,"),
+      },
+      "fork series",
+    );
+    const night = (value, ref = tip) =>
+      spawnSync("node", [SCRIPT, "--config-ref", ref, upstream, tip], {
+        cwd: dir,
+        encoding: "utf8",
+        env: { ...process.env, FORK_SEAM_FROM_UPSTREAM: value },
+      });
+    // Read as a call from main, an upstream base has no list: refused.
+    const fromMain = night("false");
+    assert.equal(fromMain.status, 1, fromMain.stdout);
+    assert.match(fromMain.stderr, /has no \.github\/fork-seams\.json/);
+    const fromUp = night("true");
+    assert.equal(fromUp.status, 0, fromUp.stderr);
+    assert.match(fromUp.stdout, /every upstream file; list from the head/);
+    // A list that is not the head's (a pull request's call) or a value it does not know: usage.
+    assert.equal(night("true", upstream).status, 2);
+    assert.equal(night("yes").status, 2);
+  });
+});
+
 // Pins the hidden-file call in main(); turning it off used to pass every test.
 test("from upstream, an upstream file named like a fork file fails on the command line until excluded", () => {
   withRepo(({ commit, fromUpstream }) => {
