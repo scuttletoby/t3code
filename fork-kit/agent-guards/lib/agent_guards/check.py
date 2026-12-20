@@ -10,7 +10,7 @@ A hook that is not wired is reported as MISSING (a problem); agent-slots with no
 case (it does nothing for any session then); facts-hook wants context when the machine has a state table with a row
 or a record repo for the check's folder, else nothing.
 """
-import json, os, shutil, signal, subprocess, tempfile
+import datetime, json, os, shutil, signal, subprocess, tempfile
 
 from . import config, facts, wiring
 
@@ -129,6 +129,7 @@ def cases(tmp, sid):
         out.append(('rule-guard', 'PreToolUse', 'git stash', bash('git stash'), 'refused', None))
     out += speed_cases(tmp, sid, bash)
     out += leak_cases(bash)
+    out += usage_guard_cases(tmp, sid)
     fc = config.load('facts')[0]       # read only: the machine's own tables and record repos, if any; the hook
     projects = facts.projects_for(fc, tmp)   # runs with this process's HOME (READ_ONLY), so "~/" means the same
     text = facts.session_text(facts.places(fc, tmp, projects=projects), projects, fc['indexLines'],
@@ -241,6 +242,37 @@ def leak_cases(bash):
     return out
 
 
+def usage_guard_cases(tmp, sid):
+    """usage-guard: with a temporary config and cache under tmp/home (62% Claude used, 60% reserve line), a plain
+    Agent is refused, an Explore Agent passes, and a delegate_task targeting another provider passes."""
+    home = os.path.join(tmp, 'home')
+    cfg_dir = os.path.join(home, '.config', 'usage-guard')
+    caches = os.path.join(home, '.t3', 'caches')
+    os.makedirs(cfg_dir, exist_ok=True)
+    os.makedirs(caches, exist_ok=True)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    resets = (now + datetime.timedelta(hours=2)).isoformat()
+    with open(os.path.join(cfg_dir, 'config.json'), 'w') as f:
+        json.dump({'maxUsedPercent': 95, 'maxAgeMinutes': 90, 'cacheDir': caches,
+                   'inheritByConfigDir': {os.path.join(home, '.claude'): 'claudeAgent'},
+                   'reserve': {'usedPercentByAccount': {'claudeAgent': 60},
+                               'log': os.path.join(home, '.local', 'state', 'usage-guard', 'reserve.jsonl')}}, f)
+    with open(os.path.join(caches, 'claudeAgent.json'), 'w') as f:
+        json.dump({'usageLimits': {'checkedAt': now.isoformat(), 'windows': [
+            {'id': 'seven_day', 'kind': 'weekly', 'usedPercent': 62, 'resetsAt': resets}]}}, f)
+    agent = {'hook_event_name': 'PreToolUse', 'tool_name': 'Agent', 'session_id': sid, 'cwd': tmp,
+             'tool_input': {'description': 'tidy docs', 'prompt': 'Tidy the docs.'}}
+    explore = {'hook_event_name': 'PreToolUse', 'tool_name': 'Agent', 'session_id': sid, 'cwd': tmp,
+               'tool_input': {'description': 'look', 'prompt': 'Look.', 'subagent_type': 'Explore'}}
+    neon = {'hook_event_name': 'PreToolUse', 'tool_name': 'mcp__t3-code__delegate_task', 'session_id': sid, 'cwd': tmp,
+            'tool_input': {'task': 'Work.', 'target': {'providerInstanceId': 'antigravity', 'model': 'gemini-4-neon'}}}
+    return [
+        ('usage-guard', 'PreToolUse', 'plain Agent at reserve', agent, 'refused', None),
+        ('usage-guard', 'PreToolUse', 'Explore Agent at reserve', explore, 'passed', None),
+        ('usage-guard', 'PreToolUse', 'other provider delegate at reserve', neon, 'passed', None),
+    ]
+
+
 def run(settings, source, say=print):
     """Run every case against the hooks in `settings` (a settings object read from `source`). 0: all as wanted."""
     tmp = tempfile.mkdtemp(prefix='agent-guards-check-')
@@ -268,6 +300,9 @@ def run(settings, source, say=print):
                 env['T3CODE_THREAD_ROLE'] = 'overseer'
             if hook == 'poll-loop-guard':   # its own-job case waits on a task file under tmp (speed_cases)
                 env['CLAUDE_CODE_TMPDIR'] = tmp
+            if hook == 'usage-guard':       # read the temp config + cache under tmp/home, never the caller's
+                for name in ('USAGE_GUARD_CONFIG', 'CLAUDE_CONFIG_DIR', 'CLAUDE_PROJECT_DIR'):
+                    env.pop(name, None)
             if how:
                 env.update(AG_EVENT=json.dumps(ev), AG_HOOK=cmd)
                 r = _run(cmd, ev, tmp, env=env, argv=[fake, '-c', scripts[how]])

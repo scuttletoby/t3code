@@ -10,6 +10,9 @@ first checks that the hook file is there, so a missing hook fails the way its ki
                          "onFailure": "block" refuses the call (without it a timed-out hook lets the call run).
   leak-guard             fails CLOSED the same way: a personal detail posted to a public repo cannot be taken
                          back (an edit keeps its history).
+  usage-guard            fails CLOSED the same way: child agent starts (native Agent/Task and T3 MCP start tools) are
+                         refused if the hook is missing or crashes. Users without ~/.config/usage-guard/config.json
+                         pass silently (the hook is inactive until configured).
   overseer-guard         runs only in a session T3 marked an overseer (GATES: every other session exits at once);
                          there it fails OPEN like the hooks below: it limits an overseer's turn, it is not a
                          security guard, and refusing every call (replies and delegate_task too) because python3 is
@@ -44,14 +47,16 @@ from agent_guards.leak import POST_TOOLS_MATCHER
 BIN = '/usr/local/bin'
 # the tools that start a child agent or a review (review-guard)
 REVIEW_START_MATCHER = r'^(Agent|Task|Skill|mcp__.+__(delegate_task|lens_start|t3_thread_launch|create_threads))$'
+# the tools that start a child agent (usage-guard: native Agent/Task + T3 MCP start tools)
+USAGE_GUARD_MATCHER = r'^(Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads))$'
 DROP_IN_NAME = 'agent-guards.json'
 MANAGED_DIR = '/etc/claude-code'                  # Claude Code's managed settings folder on Linux
 DROP_IN = f'{MANAGED_DIR}/managed-settings.d/{DROP_IN_NAME}'
 
 HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', 'bg-guard', 'agent-slots',
          'facts-hook', 'poll-loop-guard', 'read-size-guard', 'batch-nudge',
-         'leak-guard', 'rule-guard', 'overseer-guard', 'budgeted-files-guard', 'review-guard')
-CLOSED = {'actions-disable-guard', 'leak-guard'}   # a missing or failed hook refuses
+         'leak-guard', 'rule-guard', 'overseer-guard', 'budgeted-files-guard', 'review-guard', 'usage-guard')
+CLOSED = {'actions-disable-guard', 'leak-guard', 'usage-guard'}   # a missing or failed hook refuses
 # a gated hook runs only in a session whose environment carries its marker (overseer-guard: T3's server sets it)
 GATES = {'overseer-guard': ('T3CODE_THREAD_ROLE', 'overseer')}
 FAST = 'agent-guards-fast'                       # the fast path (bin/agent-guards-fast), linked beside the hooks
@@ -72,6 +77,7 @@ WHAT_IS_LOST = {
     'overseer-guard': 'hook skipped, an overseer\'s turn is NOT limited',
     'budgeted-files-guard': 'hook skipped, the budgeted files are NOT checked',
     'review-guard': 'hook skipped, daytime review starts are NOT refused',
+    'usage-guard': 'every child agent start is refused until it is back',
 }
 # No hook's work is cut off because a machine is slow (#1891). Claude Code needs a number, so it is one that no working
 # hook reaches: CLOSED_SECONDS for the hooks that refuse when they are cut off, OPEN_SECONDS for the ones that are
@@ -93,6 +99,7 @@ ENTRIES = (
     ('PreToolUse', 'Bash|Monitor|Read|Grep', ['rule-guard']),   # Read, Grep: secretRead (#870)
     ('PreToolUse', CREATE_ISSUE_MATCHER, ['rule-guard']),   # issueDuplicates (#1769)
     ('PreToolUse', REVIEW_START_MATCHER, ['review-guard']),   # daytime review starts (owner 12-19)
+    ('PreToolUse', USAGE_GUARD_MATCHER, ['usage-guard']),     # usage limits + reserve mode (Agent|Task + T3 MCP)
     ('PreToolUse', None, ['overseer-guard']),
     ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['memory-index-guard']),
     ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', ['batch-nudge']),
