@@ -437,6 +437,97 @@ class UsageGuard(unittest.TestCase):
             self.assertEqual(r.returncode, 2, r.stderr)
             self.assertIn('unreadable (missing)', r.stderr)
 
+    def test_project_max_used_percent(self):
+        """An optional maxUsedPercent (number or per-account map) on a reserve.exemptProjects entry replaces the
+        global hard stop for starts matched to that project; unmatched starts and omitted/empty overrides keep the
+        global limit; invalid values fail closed."""
+        with tempfile.TemporaryDirectory() as folder:
+            caches = Path(folder) / 'caches'
+            caches.mkdir()
+            cfg, log = Path(folder) / 'guard.json', Path(folder) / 'state' / 'reserve.jsonl'
+            game, other = str(Path(folder) / 'game'), str(Path(folder) / 'tools')
+            at = lambda m: (NOW + datetime.timedelta(minutes=m)).isoformat()  # noqa: E731
+
+            def reading(used):
+                return json.dumps({'usageLimits': {'checkedAt': at(-5), 'windows': [
+                    {'id': 'seven_day', 'usedPercent': used, 'resetsAt': at(60)}]}})
+
+            base = {
+                'maxUsedPercent': 95, 'maxAgeMinutes': 90, 'cacheDir': str(caches),
+                'inheritByConfigDir': {str(Path(folder) / 'claude'): 'claudeAgent'},
+            }
+
+            def with_entry(entry, extra=None):
+                c = {**base, **(extra or {}), 'reserve': {
+                    'usedPercentByAccount': {'claudeAgent': 60}, 'log': str(log),
+                    'exemptProjects': [entry],
+                }}
+                return c
+
+            entry_100 = {'name': 'game', 'paths': [game], 'projectIds': ['p-game'], 'maxUsedPercent': 100}
+            entry_map = {'name': 'game', 'paths': [game], 'projectIds': ['p-game'],
+                         'maxUsedPercent': {'claudeAgent': 100}}
+            entry_plain = {'name': 'game', 'paths': [game], 'projectIds': ['p-game']}
+            delegate = 'mcp__t3-code__delegate_task'
+            launch = 'mcp__t3-code__t3_thread_launch'
+
+            for label, tool, inp, used, conf, project, cwd, reason in (
+                ('matched project path at 96% with override 100 -> allowed', delegate, {'task': 'Work.'},
+                 96, with_entry(entry_100), game, None, None),
+                ('matched project subpath at 96% with override 100 -> allowed', delegate, {'task': 'Work.'},
+                 96, with_entry(entry_100), game + '/wt/a', other, None),
+                ('matched projectId launch at 96% with override 100 -> allowed', launch,
+                 {'title': 't', 'message': 'Go.', 'projectId': 'p-game'},
+                 96, with_entry(entry_100), other, None, None),
+                ('matched project replaces global maxUsedPercentByAccount', delegate, {'task': 'Work.'},
+                 96, with_entry(entry_100, {'maxUsedPercentByAccount': {'claudeAgent': 90}}), game, None, None),
+                ('matched project at 100% with override 100 -> refused', delegate, {'task': 'Work.'},
+                 100, with_entry(entry_100), game, None, 'is full'),
+                ('unmatched project at 96% -> refused', delegate, {'task': 'Work.'},
+                 96, with_entry(entry_100), other, None, 'is full'),
+                ('scratch launch from matched project at 96% -> refused', launch,
+                 {'title': 't', 'message': 'Go.', 'scratch': True},
+                 96, with_entry(entry_100), game, None, 'is full'),
+                ('per-account override allows named account at 96%', delegate, {'task': 'Work.'},
+                 96, with_entry(entry_map), game, None, None),
+                ('per-account override keeps global limit for other account', delegate,
+                 {'task': 'Work.', 'target': {'providerInstanceId': 'claudeAgent_alt'}},
+                 96, with_entry(entry_map), game, None, 'is full'),
+                ('empty per-account override keeps global limit', delegate, {'task': 'Work.'},
+                 96, with_entry({**entry_plain, 'maxUsedPercent': {}}), game, None, 'is full'),
+                ('entry without override keeps global limit', delegate, {'task': 'Work.'},
+                 96, with_entry(entry_plain), game, None, 'is full'),
+                ('config without reserve keeps global limit', delegate, {'task': 'Work.'},
+                 96, base, game, None, 'is full'),
+                ('bad maxUsedPercent string fails closed even at low usage', delegate, {'task': 'Work.'},
+                 10, with_entry({**entry_plain, 'maxUsedPercent': '100'}), game, None, 'maxUsedPercent'),
+                ('bad maxUsedPercent > 100 fails closed', delegate, {'task': 'Work.'},
+                 10, with_entry({**entry_plain, 'maxUsedPercent': 101}), game, None, 'maxUsedPercent'),
+                ('bad maxUsedPercent bool fails closed', delegate, {'task': 'Work.'},
+                 10, with_entry({**entry_plain, 'maxUsedPercent': True}), game, None, 'maxUsedPercent'),
+                ('bad maxUsedPercent null fails closed', delegate, {'task': 'Work.'},
+                 10, with_entry({**entry_plain, 'maxUsedPercent': None}), game, None, 'maxUsedPercent'),
+                ('bad per-account maxUsedPercent value fails closed', delegate, {'task': 'Work.'},
+                 10, with_entry({**entry_plain, 'maxUsedPercent': {'claudeAgent': 0}}), game, None, 'maxUsedPercent'),
+            ):
+                with self.subTest(case=label):
+                    for acct in ('claudeAgent', 'claudeAgent_alt'):
+                        (caches / f'{acct}.json').write_text(reading(used))
+                    cfg.write_text(json.dumps(conf))
+                    env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'),
+                               USAGE_GUARD_CONFIG=str(cfg))
+                    env.pop('CLAUDE_PROJECT_DIR', None)
+                    if project:
+                        env['CLAUDE_PROJECT_DIR'] = project
+                    ev = {'tool_name': tool, 'tool_input': inp, 'session_id': 's3',
+                          **({'cwd': cwd} if cwd else {})}
+                    result = subprocess.run(
+                        [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
+                        input=json.dumps(ev), capture_output=True, text=True, env=env)
+                    self.assertEqual(result.returncode, 2 if reason else 0, result.stderr)
+                    if reason:
+                        self.assertIn(reason, result.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
