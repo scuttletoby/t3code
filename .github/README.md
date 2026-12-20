@@ -14,6 +14,7 @@ We got tired of being the glue, so we built this fork on top of [T3 Code](https:
 - **Orchestrators and lanes that wake on real events.** Every project gets an orchestrator and dedicated sub-orchestrator lanes (like a pull request queue) that fan work out in the background. Agents wait on pull requests, checks, files, services, or free slots without polling loops, and wake the instant something actually changes.
 - **Handoffs instead of mushy compacted threads.** Long threads lose the plot when they get compacted over and over. At natural task boundaries, or before a prompt cache goes cold, a thread hands off to a fresh session with the same ID, keeping its running sub-agents, watched pull requests, and waits intact.
 - **Every machine acts like one pool.** Link your desktop, laptop, and Linux or Windows servers. Placement rules send jobs to a box that has what the task needs and memory to spare, while live agent slots, learned memory costs, and capped build slices keep every machine responsive.
+- **Shared threads, any number of people.** Work together in one thread with as many people as you like. Everyone sees the agents work live and can steer them, and each person's own subscription runs the turns they send.
 
 ### Every subscription, picked for the job and paced for the week
 
@@ -61,7 +62,6 @@ Compared as of December 2026; tell us if something changed. Claude Code covers t
 
 None of these are planned or promised. They are just the ideas we keep daydreaming about when we imagine where a personal fleet of machines and agents could go next.
 
-- **Shared threads.** Any number of people join one thread. Everyone sees the agents work live and can steer them, and each person's own subscription runs the turns they send.
 - **A whole team on one project.** A team shares one project: its threads, orchestrator, queue, and history are in common, so people hand work to each other and to agents and pick up right where someone else left off. The team pools its machines for agents, builds, and test servers, while each person's AI subscriptions stay their own and are never shared. Everyone works under the same quality setup the fork gives one person today: the same model rules, usage pacing, memory caps on every machine, review rules, and merge queue. Fair use is built in: everyone sees who is using what, anyone can cap what others run on their machines, and nobody's code or secrets leave their machine without their consent.
 - **A morning briefing that feels like a good standup.** You wake up to a sixty-second digest on your phone: what landed overnight, what the nightly audit caught and fixed, how much weekly headroom is left across your plans, and the two decisions actually waiting on you, with interactive previews you tap through over coffee.
 - **Lid-close live migration.** You shut your laptop mid-refactor, and the running agent pauses cleanly between tool calls, hands its worktree and session state over to a home server, and keeps going ten seconds later without dropping a step or losing a test run.
