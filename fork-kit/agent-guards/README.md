@@ -1,6 +1,6 @@
 # agent-guards: Claude Code hooks that guard every agent on a machine
 
-Fourteen Claude Code hooks, a lookup command, the budgeted-files command ([Budgeted files](#budgeted-files)), a scan and ready-made commands for agents ([below](#ready-made-commands)). Each hook stops one mistake that agents made on a shared machine, at
+Fifteen Claude Code hooks, a lookup command, the budgeted-files command ([Budgeted files](#budgeted-files)), a scan and ready-made commands for agents ([below](#ready-made-commands)). Each hook stops one mistake that agents made on a shared machine, at
 the moment they make it. A line in the agents' instructions did not stop any of them. The hooks are general: a project gives only its facts
 (file paths, a command name, a budget) in the machine file's `"agent-guards"` section.
 
@@ -9,12 +9,13 @@ Linux (the three speed hooks also on [macOS and Windows](#install-on-macos-and-w
 
 ## Usage guard
 
-The kit ships `/usr/local/bin/usage-guard`. Set the command on the Claude Code `PreToolUse` hook for
-`delegate_task`, `t3_thread_launch`, and `create_threads` MCP tools, and for the native `Agent` tool (`Task`, its
-older name) so [reserve mode](#usage-reserve-mode) covers it: matcher
-`mcp__t3-code__delegate_task|mcp__t3-code__t3_thread_launch|mcp__t3-code__create_threads|Agent|Task`. Existing setups
-can point their usage-guard entry at the kit command. The hook reads `~/.config/usage-guard/config.json` or the file
-named by `USAGE_GUARD_CONFIG`.
+The kit ships `/usr/local/bin/usage-guard` and wires it in managed settings (`agent-guards-install ... --settings`) on
+`PreToolUse` with matcher `^(Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads))$`, covering the
+native `Agent` tool (`Task`, its older name) and the three T3 child-start MCP tools. The hook reads
+`~/.config/usage-guard/config.json` or the file named by `USAGE_GUARD_CONFIG`. When `USAGE_GUARD_CONFIG` is unset and
+`~/.config/usage-guard/config.json` does not exist, the hook passes silently so unconfigured users and machines are
+unaffected; once the config exists, unreadable or invalid config fails closed. Existing setups with a hand-wired
+`usage-guard` entry in `~/.claude/settings.json` can remove it once `--settings` is installed.
 
 ### Usage reserve mode
 
