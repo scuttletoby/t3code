@@ -1566,7 +1566,7 @@ class Facts:
     request lists and Docker's list anew. A reader that failed keeps failing until then."""
 
     def __init__(self, cfg, processes=None, units=None, prs=None, dangling=None, now=None, mounts=None, transcripts=None,
-                 workspaces=None):
+                 workspaces=None, checkpoints=None):
         self.cfg = cfg
         self.now = time.time() if now is None else now
         self._read_processes = processes or read_processes
@@ -1575,12 +1575,13 @@ class Facts:
         self._read_transcripts = transcripts or (lambda: read_transcripts(cfg.transcript_globs))
         self._read_prs = prs or github_prs
         self._read_workspaces = workspaces or (lambda: read_workspaces(cfg.clone_workspaces))
+        self._read_checkpoints = checkpoints
         self.dangling = dangling or docker_dangling
         self.admins = AdminIndex()      # checks itself before each answer, so `forget` keeps it
         self.forget()
 
     def forget(self):
-        self._processes = self._mounts = self._units = self._transcripts = self._workspaces = None
+        self._processes = self._mounts = self._units = self._transcripts = self._workspaces = self._checkpoints = None
         self._prs = {}
         self.admins.stale()
 
@@ -1621,6 +1622,15 @@ class Facts:
         if self._workspaces is None:
             self._workspaces = (self._answer(self._read_workspaces),)
         return self._give(self._workspaces[0])
+
+    def checkpoints(self):
+        if self._checkpoints is None:
+            reader = self._read_checkpoints
+            if reader is None:
+                from . import checkpoints as _checkpoints
+                reader = lambda: _checkpoints.read_checkpoint_state(self.cfg.checkpoint_workspaces)
+            self._checkpoints = (self._answer(reader),)
+        return self._give(self._checkpoints[0])
 
     def prs(self, repo):
         if repo not in self._prs:
