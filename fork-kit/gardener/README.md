@@ -192,9 +192,11 @@ All report only, and none needs root. Options as in each script's header.
   tracking the base itself) is not "merged"; a non-worktree local branch with no upstream whose tip is an ancestor of
   the default remote branch is "merged". Fix hints quote every name, keep a leading `~/` expandable, use `git branch -D`
   only after GitHub confirms a merged PR covering the branch's tip, and never suggest removing a dirty worktree or a
-  worktree/branch used by a live T3 thread or process. With `fix`, it runs `git worktree prune` (records of worktrees
-  whose folder is gone) and nothing else; removing worktrees and branches is the [cleaner](../cleaner/README.md) kit's
-  job, or a person's.
+  worktree/branch used by a live T3 thread or process. With `fix` (and not `--dry-run`), it runs `git worktree prune`
+  (records of worktrees whose folder is gone) and safely removes an unlocked merged worktree (without `--force`,
+  keeping the local branch) only when GitHub confirms a merged PR covering the branch tip, the worktree is clean with
+  no git operation in progress, no live process uses it, and no live T3 thread is bound to it; everything else stays
+  report only.
 - **tool-turns**: whether this machine's Claude Code sessions batch their tool calls. One row (`tool-turns.week`,
   info) for each of the last two complete ISO weeks and the running one: tool turns, calls per tool turn, and the runs
   of single-read turns (2 or more turns in a row that each made one read-only call). When the turns in such runs, per
