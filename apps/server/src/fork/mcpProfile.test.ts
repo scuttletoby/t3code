@@ -666,15 +666,15 @@ describe('builtinTools "none" (assistant)', () => {
     );
   });
 
-  it("the built-in assistant: no servers or built-in tools, read, start and message; a child keeps it", () => {
+  it("the built-in assistant: no outside servers, built-in tools kept, read, start and message", () => {
     const picked = fromFile({ mcpThreadProfiles: { a1: "assistant" } });
     const own = resolved(resolveMcpProfile(picked, [top("a1")]));
     expect([own.name, own.source]).toEqual(["assistant", "thread-pick"]);
     expect(own.profile).toEqual({
       servers: [],
       t3Tools: ["read", "start", "message"],
-      builtinTools: "none",
     });
+    // Without the assistant role, an explicit pick still cuts its delegated children down to it.
     const sub = resolved(resolveMcpProfile(picked, [child("c1"), top("a1")]));
     expect(sub.profile).toEqual(own.profile);
   });
@@ -696,7 +696,6 @@ describe("the assistant thread is never wider than the assistant profile (#953)"
   const ASSISTANT_SET = {
     servers: [],
     t3Tools: ["read", "start", "message"],
-    builtinTools: "none",
   };
   const roles = { assistant: "a1", orchestrators: {} };
   const assistantOn = { enabled: true };
@@ -712,7 +711,7 @@ describe("the assistant thread is never wider than the assistant profile (#953)"
     const own = resolved(resolveMcpProfile(dropped, [top("a1")]));
     expect([own.name, own.source]).toEqual(["assistant", "assistant-role"]);
     expect(own.profile).toEqual(ASSISTANT_SET);
-    // A project default and a wider pick are cut too; a child gets no more than its parent.
+    // A project default and a wider pick are cut too; a fork stays cut to assistant.
     const project = resolved(resolveMcpProfile(dropped, [top("a1", { mcpProfile: "docs" })]));
     expect(project.profile).toEqual(ASSISTANT_SET);
     const wide = fromFile({
@@ -721,9 +720,39 @@ describe("the assistant thread is never wider than the assistant profile (#953)"
       mcpThreadProfiles: { a1: "all" },
     });
     expect(resolved(resolveMcpProfile(wide, [top("a1")])).profile).toEqual(ASSISTANT_SET);
-    expect(resolved(resolveMcpProfile(dropped, [child("c1"), top("a1")])).profile).toEqual(
-      ASSISTANT_SET,
+    const forked = resolved(resolveMcpProfile(dropped, [top("f1"), top("a1")]));
+    expect(forked.profile).toEqual(ASSISTANT_SET);
+    // Direct delegated children of the active assistant run with the target project's profile
+    // (like `t3_thread_launch`) while keeping the assistant's owner rule.
+    const delegated = resolved(resolveMcpProfile(dropped, [child("c1"), top("a1")]));
+    expect(isEveryMcpTool(delegated.profile)).toBe(true);
+    expect(delegated.assistantLineage).toBe(true);
+    const projectChild = resolved(
+      resolveMcpProfile(dropped, [child("c2", { mcpProfile: "docs" }), top("a1")]),
     );
+    expect(projectChild.profile).toEqual(PROFILES.docs);
+    expect(projectChild.assistantLineage).toBe(true);
+  });
+
+  it("a broken assistant profile still refuses delegated children (fail closed)", () => {
+    const shadowed = fromFile({
+      assistant: assistantOn,
+      mcpProfiles: { assistant: { servers: "all", t3Tools: "all" } },
+      threadRoles: roles,
+    });
+    expect(refused(resolveMcpProfile(shadowed, [child("c1"), top("a1")])).problem).toBe("parent");
+  });
+
+  it("a narrower owner pick on the assistant still cuts its delegated children", () => {
+    const narrowed = fromFile({
+      assistant: assistantOn,
+      mcpProfiles: { tiny: { servers: [], t3Tools: ["read"], builtinTools: "none" } },
+      threadRoles: roles,
+      mcpThreadProfiles: { a1: "tiny" },
+    });
+    const sub = resolved(resolveMcpProfile(narrowed, [child("c1"), top("a1")]));
+    expect(sub.profile).toEqual({ servers: [], t3Tools: ["read"], builtinTools: "none" });
+    expect(sub.assistantLineage).toBe(true);
   });
 
   it("its own pick stands when it is within assistant; other threads are not touched", () => {
@@ -925,27 +954,47 @@ describe("the assistant's lineage, whatever its profiles are called", () => {
     expect(resolved(resolveMcpProfile(fromFile({}), [top("a1")])).assistantLineage).toBe(false);
   });
 
-  it("carries it to another machine as assistant, which marks the task there", () => {
+  it("carries it to another machine as assistant-work, preserving its profile and owner rule", () => {
     const own = resolved(resolveMcpProfile(settings, [top("a1")]));
     const carried = carryMcpProfile(own);
-    expect(carried.name).toBe("assistant");
-    // Within assistant already, so the cut there takes nothing away.
+    expect(carried.name).toBe("assistant-work");
     const there = resolved(resolveMcpProfile(fromFile({}), [top("task")], carried));
     expect([there.profile.t3Tools, there.assistantLineage]).toEqual([["read"], true]);
+    // A full-access task carried as assistant-work keeps `all` and still gets the owner rule.
+    const work = resolved(
+      resolveMcpProfile(fromFile({}), [child("work")], {
+        name: "assistant-work",
+        servers: "all",
+        t3Tools: "all",
+      }),
+    );
+    expect([isEveryMcpTool(work.profile), work.assistantLineage]).toEqual([true, true]);
     expect(carryMcpProfile(resolved(resolveMcpProfile(settings, [top("t2")]))).name).toBe("tiny");
   });
 });
 
 describe("the narrow groups read, start and message (#980)", () => {
-  const WHOLE = ["orchestration", "threads", "projects"] as const;
+  const WHOLE = [
+    "orchestration",
+    "threads",
+    "projects",
+    "environment",
+    "waits",
+    "lanes",
+    "pull-requests",
+    "issues",
+    "worktree",
+    "widgets",
+  ] as const;
+  const OLD_WHOLE = ["orchestration", "threads", "projects"] as const;
   const set = (t3Tools: "all" | ReadonlyArray<string>) =>
     ({ servers: [], t3Tools }) as Parameters<typeof isWithinMcpProfile>[0];
 
   it("a narrow group is within the whole groups its tools are in, never the other way", () => {
     expect(isWithinMcpProfile(set(["read", "start", "message"]), set(WHOLE))).toBe(true);
     expect(isWithinMcpProfile(set(["message"]), set(["orchestration"]))).toBe(true);
-    // `read` has tools in all three: two of them do not cover it.
-    expect(isWithinMcpProfile(set(["read"]), set(["orchestration", "threads"]))).toBe(false);
+    // `read` includes environment, waits, PRs, issues, etc.: the old three groups alone do not cover it.
+    expect(isWithinMcpProfile(set(["read"]), set(OLD_WHOLE))).toBe(false);
     expect(isWithinMcpProfile(set(WHOLE), set(["read", "start", "message"]))).toBe(false);
     expect(isWithinMcpProfile(set(["threads"]), set(["read"]))).toBe(false);
   });
@@ -1006,22 +1055,33 @@ describe("the narrow groups read, start and message (#980)", () => {
     const old = {
       name: "assistant",
       servers: [],
-      t3Tools: [...WHOLE],
+      t3Tools: [...OLD_WHOLE],
       builtinTools: "none",
     };
+    // The old three whole groups do not cover the expanded `read`, so re-narrowing never widens it.
     expect(readCarried(old)).toEqual({
       ok: true,
       name: "assistant",
-      profile: { servers: [], t3Tools: ["read", "start", "message"], builtinTools: "none" },
+      profile: { servers: [], t3Tools: ["start", "message"], builtinTools: "none" },
+    });
+    const fullWhole = {
+      name: "assistant",
+      servers: [],
+      t3Tools: [...WHOLE],
+    };
+    expect(readCarried(fullWhole)).toEqual({
+      ok: true,
+      name: "assistant",
+      profile: { servers: [], t3Tools: ["read", "start", "message"] },
     });
     // A delegated task that carries it gets no more than today's assistant.
-    const there = resolved(resolveMcpProfile(fromFile({}), [child("task")], old));
+    const there = resolved(resolveMcpProfile(fromFile({}), [child("task")], fullWhole));
     expect(there.profile.t3Tools).toEqual(["read", "start", "message"]);
     // An older build's own profile named assistant is cut the same way, never widened.
     expect(readCarried({ name: "assistant", servers: "all", t3Tools: ["issues"] })).toEqual({
       ok: true,
       name: "assistant",
-      profile: { servers: [], t3Tools: [], builtinTools: "none" },
+      profile: { servers: [], t3Tools: [] },
     });
     // Another name is read as it was carried.
     const docs = { name: "docs", servers: [], t3Tools: [...WHOLE] };
