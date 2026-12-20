@@ -48,8 +48,9 @@ import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
+import * as ThreadQueueGate from "../threadQueueGate.ts";
 import { dispatchHandoff, type HandoffDispatchCommand } from "./handoffDispatch.ts";
-import { HANDOFF_LOUD_SUFFIX, handoffWriteIds } from "./handoffFacts.ts";
+import { HANDOFF_LOUD_SUFFIX, handoffWriteIds, parseHandoffMessageId } from "./handoffFacts.ts";
 import { makeEndBackgroundWork } from "./handoffEndWork.ts";
 
 const instanceId = ProviderInstanceId.make("codex");
@@ -1072,6 +1073,8 @@ const layerClaudeThread = Layer.unwrap(
         Layer.provide(NodeCrypto.layerDigest),
         Layer.provide(layerDatabase),
       ),
+      // The orchestrator's own gate (one layer by reference): unowned, it holds nothing.
+      ThreadQueueGate.layer,
       ProviderReplayHarness.layerWithRegistry(
         { name: "handoff-background-work" },
         ProviderAdapterRegistry.layerFromAdapters([claude]),
@@ -1105,6 +1108,32 @@ it.effect.each(["the work ends by itself", "its wait is over"] as const)(
       const after = yield* orchestrator.getThreadProjection(threadId);
       assert.equal(handoffRuns(after.runs).length, 1);
       assert.notEqual(after.runs.at(-1)?.providerThreadId, first.providerThreadId);
+    }).pipe(Effect.provide(layerClaudeThread)),
+);
+
+it.effect(
+  "a handoff that holds the queue ends the old work; the message held behind it follows",
+  () =>
+    Effect.gen(function* () {
+      const { orchestrator, sessions, threadId, old, handoff } = yield* refusedBesideWork;
+      // As the handoff service owns the gate: a due handoff holds the queue, its own send passes.
+      yield* (yield* ThreadQueueGate.ThreadQueueGate).setOwner({
+        decide: (_, runId) => Effect.succeed(runId),
+        passes: (id, { userMessageId }) => parseHandoffMessageId(id, userMessageId) !== null,
+      });
+      yield* send(threadId, "second");
+      const second = (all: ReadonlyArray<OrchestrationV2Run>) =>
+        all.find((run) => run.userMessageId === `message:${threadId}:second`)!;
+      assert.equal(second(yield* runs(threadId)).status, "queued");
+      // The held message is no move on: the wait is over, so the old work ends and the handoff goes.
+      assert.equal(
+        yield* dispatchHandoff(handoff, undefined, yield* makeEndBackgroundWork),
+        "sent",
+      );
+      assert.isFalse(yield* sessions.isLive(old));
+      const after = yield* orchestrator.getThreadProjection(threadId);
+      assert.equal(handoffRuns(after.runs).length, 1);
+      assert.equal(second(after.runs).status, "queued");
     }).pipe(Effect.provide(layerClaudeThread)),
 );
 

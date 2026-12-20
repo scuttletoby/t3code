@@ -791,14 +791,18 @@ export const make = Effect.gen(function* () {
 
   // When a due size handoff first waited for each background task of a thread. Kept
   // over later turns, so a monitor that wakes the agent again and again does not restart its wait.
-  // In memory: the work itself ends with the server.
+  // In memory; a task it has not seen yet waits from the thread's last turn end, a stored time, so a
+  // restart gives the work no more time.
   const waitedSince = new Map<ThreadId, ReadonlyMap<string, number>>();
 
   /** Until when a due size handoff waits for the thread's background work. */
   const backgroundWait = (records: HandoffRecords, nowMs: number) => {
     const known = waitedSince.get(records.thread.id);
     const tasks = backgroundWaits(records);
-    const since = new Map(tasks.map(({ taskId }) => [taskId, known?.get(taskId) ?? nowMs]));
+    const lastEnd = latestStartedRun(withoutQueued(records).runs)?.completedAt ?? null;
+    const quietSinceMs =
+      lastEnd === null ? nowMs : Math.min(nowMs, DateTime.toEpochMillis(lastEnd));
+    const since = new Map(tasks.map(({ taskId }) => [taskId, known?.get(taskId) ?? quietSinceMs]));
     return {
       since,
       untilMs:
@@ -864,7 +868,13 @@ export const make = Effect.gen(function* () {
     pause: Effect.Effect<void> = Effect.sleep(HANDOFF_REFUSED_RETRY),
   ) {
     const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (refusedTooLong(threadId, run.id, nowMs)) {
+    // While it holds the queue, also counted from the run's stored end, so a restart gives it no
+    // more time: its longest background wait, then the refusal time.
+    const refusedPastEnd =
+      queueGate?.isHeld(threadId) === true &&
+      run.completedAt !== null &&
+      nowMs - DateTime.toEpochMillis(run.completedAt) >= 2 * HANDOFF_AGENT_WAIT_MS;
+    if (refusedPastEnd || refusedTooLong(threadId, run.id, nowMs)) {
       refusedSince.delete(threadId);
       endedWork.delete(threadId);
       waitedSince.delete(threadId);
