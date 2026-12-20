@@ -50,16 +50,16 @@ turn). A new thing gets a row when it is made; a thing that is gone loses its ro
 The machine file's `"agent-guards"` section, part `"facts"` ([README.md](README.md), Settings). Every key is optional;
 with none, the hook and the command show only the kit's own table (below).
 
-| Key          | Default | What it is                                                                                       |
-| ------------ | ------- | ------------------------------------------------------------------------------------------------ |
-| `dirs`       | `[]`    | Tables for every session on the machine: a table file, or a folder whose `STATE.md` is the table |
-| `projects`   | `[]`    | `{"match", "dirs", "text", "name"}`: more tables, and a line of text, for one project's sessions |
-| `staleDays`       | `30`    | The gardener's check reports a row whose `Updated` is older                                             |
+| Key               | Default | What it is                                                                                                |
+| ----------------- | ------- | --------------------------------------------------------------------------------------------------------- |
+| `dirs`            | `[]`    | Tables for every session on the machine: a table file, or a folder whose `STATE.md` is the table          |
+| `projects`        | `[]`    | `{"match", "dirs", "text", "name"}`: more tables, and a line of text, for one project's sessions          |
+| `staleDays`       | `30`    | The gardener's check reports a row whose `Updated` is older                                               |
 | `parkedStaleDays` | `180`   | Stale cadence in days for `parked`/`planned` rows (`0` = no stale warning); `retired`/`static` never warn |
-| `maxRows`    | `60`    | The gardener's check reports a table with more rows                                              |
-| `indexLines` | `40`    | Things the session-start hook shows at most                                                      |
-| `indexChars` | `4000`  | Characters of the whole session-start context at most (project text and record line included)    |
-| `records`    | `[]`    | `{"path", "projectsDir", "shared"}`: record repos that `facts <words>` searches after the tables |
+| `maxRows`         | `60`    | The gardener's check reports a table with more rows                                                       |
+| `indexLines`      | `40`    | Things the session-start hook shows at most                                                               |
+| `indexChars`      | `4000`  | Characters of the whole session-start context at most (project text and record line included)             |
+| `records`         | `[]`    | `{"path", "projectsDir", "shared"}`: record repos that `facts <words>` searches after the tables          |
 
 A project's `match` is its remote as `host/owner/repo` (compared with the checkout's `origin` remote, any spelling:
 https, ssh, `.git`), or a folder (the session's folder is that one or below it). Never a glob over a shared worktrees
