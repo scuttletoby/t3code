@@ -6815,21 +6815,25 @@ class FastGh:
     ruleset rules of main ('fail': the read fails); protection: its classic rules (None: not protected); recheck:
     {n: fields} a later read of PR n shows; runs: the workflow runs on every head; app_runs: an App's runs (the gate
     App's, or the one a rule pins a check to; 'app' in fail: that read fails); can_bypass: what a ruleset says of the
-    token. A base run has its workflow's event and branch ('event', 'branch'; default a push to main)."""
+    token. A base run has its workflow's event and branch ('event', 'branch'; default a push to main). merge_fails:
+    {n: (stderr, merged)} the REST merge of PR n fails with (merged: GitHub merged it, the answer was lost); 'view' in
+    fail: reading a PR back fails."""
     def __init__(self, prs, files=None, base=None, issues=(), refuse_admin=False, fail=(), rules=(REQUIRED_RULE,),
-                 protection=None, recheck=None, runs=None, app_runs=(), can_bypass='always'):
+                 protection=None, recheck=None, runs=None, app_runs=(), can_bypass='always', merge_fails=None):
         self.prs = {p['number']: p for p in prs}
         self.files, self.base, self.issues = files or {}, base or {}, list(issues)
         self.refuse_admin, self.fail, self.writes, self.comments = refuse_admin, set(fail), [], {}
         self.rules, self.protection, self.recheck, self.can_bypass = rules, protection, recheck or {}, can_bypass
         self.runs = [{'status': 'in_progress', 'workflowName': 'CI'}] if runs is None else runs
-        self.app_runs, self.suites = list(app_runs), []
+        self.app_runs, self.suites, self.merge_fails = list(app_runs), [], merge_fails or {}
 
     def __call__(self, *a):
         a = list(a)
         if a[:2] == ['pr', 'list']:
             return ok(json.dumps(list(self.prs.values())))
         if a[:2] == ['pr', 'view']:
+            if 'view' in self.fail:
+                return failed()
             n = int(a[2])
             p = self.prs.get(n)
             return ok(json.dumps({**(p or {}), 'number': n, 'state': 'OPEN' if p else 'MERGED',
@@ -6901,10 +6905,21 @@ class FastGh:
                 return failed('Head branch was modified')
             del self.prs[n]
             return ok()
+        if a[:3] == ['api', '-X', 'PUT'] and url.endswith('/merge'):   # the REST merge: GitHub judges its rules now
+            n, f = int(url.split('/')[-2]), dict(x.split('=', 1) for x in a[a.index('-f'):] if '=' in x)
+            if n not in self.prs:
+                return failed('gh: Pull Request is not mergeable (HTTP 405)')
+            if f['sha'] != self.prs[n]['headRefOid']:
+                return failed('gh: Head branch was modified. Review and try the merge again. (HTTP 409)')
+            err, merged = self.merge_fails.get(n, (None, True))
+            if merged:
+                del self.prs[n]
+            return failed(err) if err else ok()
         return failed(f'FastGh: unexpected {a[:3]}')
 
     def kinds(self):
-        return [(w[0], w[1], w[2] if w[0] == 'pr' else '', '--admin' in w) for w in self.writes]
+        return [('pr', 'merge', w[3].split('/')[-2], False) if w[:3] == ['api', '-X', 'PUT'] else
+                (w[0], w[1], w[2] if w[0] == 'pr' else '', '--admin' in w) for w in self.writes]
 
 
 class FastLane(unittest.TestCase):
@@ -6934,8 +6949,38 @@ class FastLane(unittest.TestCase):
         out = self.sweep(gh)
         self.assertEqual(gh.kinds(), [('pr', 'merge', '1', False), ('pr', 'merge', '2', False),
                                       ('pr', 'merge', '8', False)], out)
-        self.assertTrue(all(w[w.index('--match-head-commit') + 1] == f'{w[2]:0>2}' * 20 for w in gh.writes))
+        self.assertTrue(all('sha=' + f'{int(w[3].split("/")[-2]):02}' * 20 in w for w in gh.writes), gh.writes)
         self.assertNotIn('update-branch', out + repr(gh.writes))
+
+    def test_a_green_blocked_pr_merges_by_rest_at_its_head_counting_only_the_pinned_apps_run(self):
+        # GitHub can leave a green PR BLOCKED (#2829 in the project): the REST merge asks GitHub now, pinned to the
+        # head. The owner's token may pass the rules, so a run of a pinned check's name from another App never counts.
+        pin = (dict(REQUIRED_RULE, parameters={'required_status_checks': [
+            {'context': 'build', 'integration_id': 9}, {'context': 'test'}, {'context': 'review-check'}]}),)
+        done = {'status': 'completed', 'conclusion': 'success'}
+        moved = 'gh: Head branch was modified. Review and try the merge again. (HTTP 409)'
+        for name, kw, merges, told in (
+                ('pinned App green', {'app_runs': [done]}, ['1'], None),
+                ('only another App green', {'app_runs': []}, [], None),
+                ('head moved', {'app_runs': [done], 'merge_fails': {1: (moved, False)}}, ['1'], None),
+                ('merged, answer lost', {'app_runs': [done], 'merge_fails': {1: ('stuck', True)}}, ['1'], None),
+                ('read-back fails', {'app_runs': [done], 'merge_fails': {1: ('gh: Not allowed (HTTP 405)', False)},
+                                     'fail': ['view']},
+                 ['1'], None),
+                ('refused', {'app_runs': [done], 'merge_fails': {1: ('gh: Not allowed (HTTP 405)', False)}}, ['1'],
+                 'merge refused by GitHub')):
+            with self.subTest(name):
+                gh = FastGh([self.pr(1, mergeStateStatus='BLOCKED')], rules=pin, **kw)
+                out = self.sweep(gh)
+                self.sweep(gh)   # runs again: merged = gone; otherwise judged anew, told at most once per head
+                self.assertEqual([w[2] for w in gh.kinds() if w[1] == 'merge'][:1], merges, out)
+                self.assertTrue(all(w[0] == 'api' and f'sha={"01" * 20}' in w and 'merge_method=squash' in w
+                                    for w in gh.writes if any('merge' in x for x in w[:4])), gh.writes)
+                self.assertEqual(len(gh.comments.get(1, [])), 0 if told is None else 1, out)
+                if told:
+                    self.assertIn(told, gh.comments[1][0])
+                else:
+                    self.assertNotIn('was refused', out)
 
     def test_a_conflict_is_told_once_per_head_and_never_merged(self):
         gh = FastGh([self.pr(1, mergeStateStatus='DIRTY')])
