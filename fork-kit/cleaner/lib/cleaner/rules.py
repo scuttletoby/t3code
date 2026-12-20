@@ -1928,7 +1928,7 @@ def recheck_clone(cfg, facts, item):
 # a class for each (config.CLASSES), and report.test.py fails for a rule here that has none.
 RULES = {'worktrees': plan_worktrees, CLONES: plan_clones, 'docker': plan_docker, 'tmp': plan_tmp, SCRATCH: plan_scratch,
          compress.RULE: compress.plan_compress, dedupe.RULE: dedupe.plan_dedupe, idle.RULE: idle.plan_idle,
-         pack.RULE: pack.plan_pack, checkpoints.RULE: checkpoints.plan_checkpoints}
+         checkpoints.RULE: checkpoints.plan_checkpoints, pack.RULE: pack.plan_pack}
 # Kinds whose step never leaves a path half gone (compress.py: the original or its checked copy is always there;
 # dedupe.py: every name holds a whole file, one rename replaces a duplicate by its link, and a part is one more name
 # of a file; a branch or checkpoint-refs: one atomic git update-ref step, and its repo stays), so the journal of
