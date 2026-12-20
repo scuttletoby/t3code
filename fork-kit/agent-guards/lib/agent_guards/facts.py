@@ -384,10 +384,42 @@ def updated(text, today):
     return None
 
 
-def check(found, stale_days, max_rows, today):
-    """The gardener's findings (report only; nothing is changed): rows whose Updated is older than stale_days,
-    in the future or cannot be read, tables without an Updated column or over max_rows, broken rows, entries that
-    are missing, empty or hold no table."""
+_CADENCE_EVERY = re.compile(r'\(\s*every\s+(\d+)\s*d(?:ays?)?\s*\)', re.I)
+_CADENCE_STATIC_TAG = re.compile(r'\(\s*(?:retired|static)\s*\)', re.I)
+_CADENCE_PARKED_TAG = re.compile(r'\(\s*(?:parked|planned)\s*\)', re.I)
+_STATE_STATIC = re.compile(r'^\s*(?:retired|static)\b', re.I)
+_STATE_PARKED = re.compile(r'^\s*(?:parked|planned)\b', re.I)
+
+
+def cadence(row, stale_days, parked_stale_days=180):
+    """(limit_days_or_None, label) for a row's stale check. Explicit tags in Updated win: `(every Nd)` (N >= 1),
+    `(retired)`/`(static)` (no stale warning), `(parked)`/`(planned)` (parked_stale_days; 0 = no stale warning).
+    Otherwise a leading `Retired`/`Static` in State now (or State) suppresses stale warnings, and a leading
+    `Parked`/`Planned` uses parked_stale_days. All other rows use stale_days."""
+    up = row.cell('updated') or ''
+    m = _CADENCE_EVERY.search(up)
+    if m and int(m.group(1)) > 0:
+        days = int(m.group(1))
+        return days, f'every {days}d'
+    if _CADENCE_STATIC_TAG.search(up):
+        return None, ''
+    if _CADENCE_PARKED_TAG.search(up):
+        return (parked_stale_days, f'parkedStaleDays {parked_stale_days}') if parked_stale_days > 0 else (None, '')
+    state = row.cell('state now')
+    if state is None:
+        state = row.cell('state') or ''
+    if _STATE_STATIC.match(state):
+        return None, ''
+    if _STATE_PARKED.match(state):
+        return (parked_stale_days, f'parkedStaleDays {parked_stale_days}') if parked_stale_days > 0 else (None, '')
+    return stale_days, f'staleDays {stale_days}'
+
+
+def check(found, stale_days, max_rows, today, parked_stale_days=180):
+    """The gardener's findings (report only; nothing is changed): rows whose Updated is older than their cadence
+    (stale_days by default; parked_stale_days for parked/planned rows; none for retired/static rows), in the future
+    or cannot be read, tables without an Updated column or over max_rows, broken rows, entries that are missing,
+    empty or hold no table."""
     found = [p for p in found if p.source != KIT_SOURCE]   # the kit's table is the kit's, kept by its tests
     out = list(notes(found))
     for p in found:
@@ -405,10 +437,12 @@ def check(found, stale_days, max_rows, today):
                     out.append(f'{t.file}:{r.lineno}: "{r.thing[:60]}": no date in Updated ({(cell or "")[:20]!r})')
                 elif d > today + datetime.timedelta(days=1):
                     out.append(f'{t.file}:{r.lineno}: "{r.thing[:60]}": Updated {cell.strip()} is in the future')
-                elif (today - d).days > stale_days:
-                    out.append(f'{t.file}:{r.lineno}: "{r.thing[:60]}": Updated {cell.strip()} is '
-                               f'{(today - d).days} days old (staleDays {stale_days}): check the state, then edit '
-                               'the row')
+                else:
+                    limit, label = cadence(r, stale_days, parked_stale_days)
+                    if limit is not None and (today - d).days > limit:
+                        out.append(f'{t.file}:{r.lineno}: "{r.thing[:60]}": Updated {cell.strip()} is '
+                                   f'{(today - d).days} days old ({label}): check the state, then edit '
+                                   'the row')
     return out
 
 
