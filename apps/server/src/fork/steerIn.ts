@@ -25,6 +25,7 @@ import { isNativeMaintenanceCommand } from "../orchestration-v2/CommandPolicy.ts
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
+import { isHandoffSend } from "./handoff/handoffFacts.ts";
 
 /**
  * The `next` of a wait a person's steer ended, when upstream's own read promised the completion
@@ -123,15 +124,20 @@ type MessageFields = Pick<
  * Upstream delivers the ones parked for `target` itself.
  */
 function steersToPromote(input: {
+  readonly threadId: ThreadId;
   readonly runs: ReadonlyArray<QueuedRunFields>;
+  readonly allRuns: ReadonlyArray<OrchestrationV2Run>;
   readonly messages: ReadonlyArray<MessageFields>;
-  readonly target: Pick<OrchestrationV2Run, "id" | "userMessageId">;
+  readonly target: Pick<OrchestrationV2Run, "id" | "userMessageId" | "restartContinuationOfRunId">;
   readonly turns: OrchestrationV2ProviderCapabilities["turns"] | undefined;
 }): ReadonlyArray<RunId> {
   const { turns } = input;
   if (turns?.supportsActiveSteering !== true || turns.activeSteeringInterruptsTools === true) {
     return [];
   }
+  // Never promote parked steers into a handoff write turn (or its restart continuation) or a
+  // handoff run: they wait cleanly behind the fresh-context handoff turn.
+  if (isHandoffSend(input.threadId, input.target, input.allRuns)) return [];
   const messageOf = (id: OrchestrationV2Run["userMessageId"]) =>
     input.messages.find((message) => message.id === id);
   // A compaction or sign-out takes no steer: promoting into it would skip the compaction.
@@ -377,6 +383,13 @@ export const make = Effect.fn("SteerIn.make")(function* () {
     });
     const target = runs.find(isTarget);
     if (target === undefined) return undefined;
+    // A restart continuation of a write turn references a cancelled/interrupted prior run; load
+    // all runs only then so `isHandoffSend` can trace the chain.
+    const allRuns =
+      target.restartContinuationOfRunId === undefined
+        ? runs
+        : (yield* threads.getThreadRecords(threadId, ["runs"])).runs;
+    if (isHandoffSend(threadId, target, allRuns)) return undefined;
     const active = new Set(runs.filter((run) => run.status !== "queued").map((run) => run.id));
     const parked = runs.filter(
       (run) =>
@@ -396,7 +409,7 @@ export const make = Effect.fn("SteerIn.make")(function* () {
       Effect.map((capabilities) => capabilities.turns),
       Effect.orElseSucceed(() => undefined),
     );
-    const promoted = steersToPromote({ runs: parked, messages, target, turns });
+    const promoted = steersToPromote({ threadId, runs: parked, allRuns, messages, target, turns });
     return promoted.length === 0 ? undefined : { target, runs, promoted };
   });
 

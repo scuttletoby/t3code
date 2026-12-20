@@ -158,7 +158,20 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
   if (run === undefined) return skip("no-runs");
   // A newer run replaces this trigger: its own turn end decides.
   if (run.id !== facts.runId) return skip("newer-run");
-  if (run.kind === "handoff" || run.kind === "handoff-write") return skip("last-run-handoff");
+  if (run.kind === "handoff-write") return skip("last-run-handoff");
+  // A reading that is not a number (NaN, Infinity) counts as missing: comparisons with it lie.
+  const finite = (value: number | undefined) =>
+    value !== undefined && Number.isFinite(value) ? value : undefined;
+  const size = finite(facts.usedTokens);
+  const start = finite(facts.startTokens);
+  // A handoff run may do real work (its open items): once it grew past its own start by the
+  // minimum growth, decisions apply again; before that (or with no start size) it never re-hands off.
+  if (
+    run.kind === "handoff" &&
+    (size === undefined || start === undefined || size < start + HANDOFF_MIN_GROWTH_TOKENS)
+  ) {
+    return skip("last-run-handoff");
+  }
   // Its size may still be the one before the compaction.
   if (run.kind === "compact") return skip("last-run-compact");
   const asked = facts.trigger === "asked";
@@ -170,10 +183,6 @@ export function handoffDecision(facts: HandoffFacts): HandoffDecision {
     facts.lastRunLimitHit === true &&
     facts.accountDue === true;
   if (!asked && run.state !== "completed" && !limitMove) return skip("last-run-not-completed");
-  // A reading that is not a number (NaN, Infinity) counts as missing: comparisons with it lie.
-  const finite = (value: number | undefined) =>
-    value !== undefined && Number.isFinite(value) ? value : undefined;
-  const size = finite(facts.usedTokens);
   const cacheExpiresAtMs = finite(facts.cacheExpiresAtMs);
   if (size === undefined && !asked) return skip("no-size");
   if (size !== undefined && size < HANDOFF_MIN_TOKENS) return skip("too-small");
