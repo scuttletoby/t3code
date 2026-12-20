@@ -1430,8 +1430,12 @@ the re-arm still needs exactly the change the lenses read.
 With the `fast` block the queue is a fast lane, not a train. One run, on every event that can make a pull request
 ready, goes through every open ready pull request (oldest first) and:
 
-- merges each one whose required checks' newest runs all passed, now, at the head they ran on
-  (`gh pr merge --match-head-commit`). Nothing is brought up to date and nothing is re-run: the pull request's own
+- merges each one whose required checks' newest runs all passed, now, at the head they ran on, with GitHub's REST
+  merge pinned to that head (`PUT /pulls/{n}/merge` with `sha`; `gh pr merge` stops on its own read of the merge
+  state, which GitHub can leave `BLOCKED` after the last check passed). The queue's token may pass the branch rules,
+  so first it counts what they count (a check pinned to an App: only that App's runs), waits while any run of a
+  required check goes, and merges nothing past a rule it does not judge. A failed merge is read back: merged, a moved
+  head or base, no answer or a failed read is no refusal and is judged again next run; only a refusal is told. Nothing is brought up to date and nothing is re-run: the pull request's own
   checks are the proof, and the project's nightly suites on the base branch check how the merges go together (a red
   base is fixed first);
 - leaves one with a required check running or never reported for the next event;
