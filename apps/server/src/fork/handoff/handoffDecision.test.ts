@@ -50,6 +50,55 @@ describe("handoffDecision: when", () => {
     expect(handoffDecision(facts({ usedTokens: 150_000, startTokens: Number.NaN }))).toMatchObject({
       reason: "size",
     });
+    // A handoff run that did real work (grew at least 30K past its own start) can hand off again.
+    expect(
+      handoffDecision(
+        facts({
+          lastRun: { ...run, kind: "handoff" },
+          startTokens: 54_000,
+          usedTokens: 160_000,
+        }),
+      ),
+    ).toEqual({ kind: "handoff", reason: "size", ...IDS });
+    expect(
+      handoffDecision(
+        facts({
+          lastRun: { ...run, kind: "handoff" },
+          startTokens: 130_000,
+          usedTokens: 160_000,
+        }),
+      ),
+    ).toEqual({ kind: "handoff", reason: "size", ...IDS });
+    // Before 30K growth past its own start, a handoff run still skips as last-run-handoff.
+    expect(
+      handoffDecision(
+        facts({
+          lastRun: { ...run, kind: "handoff" },
+          startTokens: 130_000,
+          usedTokens: 159_999,
+        }),
+      ),
+    ).toEqual({ kind: "skip", reason: "last-run-handoff" });
+    expect(
+      handoffDecision(
+        idle({
+          lastRun: { ...run, kind: "handoff" },
+          startTokens: 54_000,
+          usedTokens: 84_000,
+          accountDue: true,
+        }),
+      ),
+    ).toEqual({ kind: "handoff", reason: "account", ...IDS });
+    // A write turn still always skips in handoffDecision even when grown.
+    expect(
+      handoffDecision(
+        facts({
+          lastRun: { ...run, kind: "handoff-write" },
+          startTokens: 54_000,
+          usedTokens: 160_000,
+        }),
+      ),
+    ).toEqual({ kind: "skip", reason: "last-run-handoff" });
     const timer = idle({ trigger: "idle-timer", cacheExpiresAtMs: NOW + 3 * MINUTE });
     expect(handoffDecision({ ...timer, startTokens: 50_000 })).toMatchObject({ reason: "idle" });
     expect(handoffDecision({ ...timer, startTokens: Number.NaN })).toMatchObject({

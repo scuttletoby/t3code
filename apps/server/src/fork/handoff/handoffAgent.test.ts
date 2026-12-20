@@ -1,6 +1,6 @@
 /** Fork: the `agent` source's write turn text and the checks on its reply. */
 import { describe, expect, it } from "@effect/vitest";
-import { MessageId, RunId } from "@t3tools/contracts";
+import { MessageId, RunId, ScheduledTaskId } from "@t3tools/contracts";
 
 import { runId, threadId, turnItem } from "./handoff.testkit.ts";
 import {
@@ -8,6 +8,7 @@ import {
   HANDOFF_AGENT_MARKER,
   HANDOFF_WRITE_STOP_REASON,
   handoffAgentReply,
+  handoffWriteJoined,
   handoffWriteText,
 } from "./handoffAgent.ts";
 import { HANDOFF_COMMAND_MAX_BYTES } from "./handoffCommand.ts";
@@ -99,6 +100,32 @@ describe("handoffAgentReply", () => {
     });
     // Joined decides first: a person's message in a failed turn is theirs, not a fallback's.
     expect(handoffAgentReply(ended("failed"), joined)).toMatchObject({ noHandoff: true });
+    // Automated deliveries (agent wakes, scheduled tasks) never count as a person taking back the write turn.
+    const agentSteer = {
+      ...turnItem(writeRun, 5, {
+        type: "user_message",
+        messageId: "message-wake",
+        text: "Child done.",
+      }),
+      createdBy: "agent" as const,
+      creationSource: "server" as const,
+    };
+    const scheduledSteer = {
+      ...turnItem(writeRun, 6, {
+        type: "user_message",
+        messageId: "message-cron",
+        text: "Daily check.",
+      }),
+      scheduledTaskId: ScheduledTaskId.make("scheduled:daily"),
+    };
+    expect(handoffWriteJoined(ended(), [...items(`${M}\nGoal: X.`), agentSteer])).toBe(false);
+    expect(handoffWriteJoined(ended(), [...items(`${M}\nGoal: X.`), scheduledSteer])).toBe(false);
+    expect(
+      handoffAgentReply(ended(), [...items(`${M}\nGoal: X.`), agentSteer, scheduledSteer]),
+    ).toEqual({
+      ok: true,
+      text: "Goal: X.",
+    });
   });
 
   it("a failed write turn, or one T3 stopped at its timeout, does not count (the fallback)", () => {
