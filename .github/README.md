@@ -1,10 +1,10 @@
-# Fleet Fork
+# T3 Fleet
 
-Fleet Fork builds on [T3 Code](https://github.com/pingdotgg/t3code) to coordinate coding agents across the computers you own and the AI subscriptions you already pay for.
+T3 Fleet is a fork of [T3 Code](https://github.com/pingdotgg/t3code) that coordinates coding agents across the computers you own and the AI subscriptions you already pay for.
 
 We built it because we kept running into the same problem. With five agents working across two computers, we'd wait twenty minutes for a change before spotting a question in another tab. The agent had been waiting for us the whole time.
 
-T3 Code already brings your agents together on desktop, web, and phone. In Fleet Fork, you talk to one assistant across all your projects. It passes your request to the right project and brings questions back to you in one place. While you're away, the fork assigns work to machines with room to spare, paces your subscriptions through the week, and merges pull requests as their checks pass.
+T3 Code already brings your agents together on desktop, web, and phone. In T3 Fleet, you talk to one assistant across all your projects. It passes your request to the right project and brings questions back to you in one place. While you're away, the fork assigns work to machines with room to spare, paces your subscriptions through the week, and merges pull requests as their checks pass.
 
 ## What makes it different
 
@@ -82,4 +82,4 @@ This page describes the full system we're building toward.
 - [Installation and all fork settings](../docs/fork/README.md)
 - [Every change from upstream](../FORK_CHANGES.md)
 
-_Fleet Fork is an unofficial fork of T3 Code, not affiliated with or endorsed by T3 Tools, Inc._
+_T3 Fleet is an unofficial fork of T3 Code, not affiliated with or endorsed by T3 Tools, Inc._
