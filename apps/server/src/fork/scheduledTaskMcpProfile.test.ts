@@ -582,17 +582,18 @@ const OLD_ASSISTANT = {
   t3Tools: ["orchestration", "threads", "projects"],
   builtinTools: "none",
 };
-/** NARROW_PROJECT's threads get the whole groups (the old assistant's), or the built-in assistant. */
+/** NARROW_PROJECT's threads get the whole groups (the old assistant's), or a narrower profile. */
 const whole = (projectProfile: string) => ({
   ...NARROWED,
   mcpProfiles: {
     ...NARROWED.mcpProfiles,
     whole: { servers: [], t3Tools: ["orchestration", "threads", "projects"], builtinTools: "none" },
+    narrow: { servers: [], t3Tools: ["start", "message"], builtinTools: "none" },
   },
   projectSettingsOverrides: { [NARROW_PROJECT]: { mcpProfile: projectProfile } },
 });
 
-it.effect("a task the assistant saved before the split reads as today's assistant (#980)", () =>
+it.effect("a task the assistant saved before the split reads as re-narrowed (#980)", () =>
   held(
     Effect.gen(function* () {
       const world = newWorld();
@@ -608,7 +609,7 @@ it.effect("a task the assistant saved before the split reads as today's assistan
           tasks: { ...record!.tasks, "task:old-assistant": { ...entry, profile: OLD_ASSISTANT } },
         }),
       );
-      // Its runs would start threads with the whole groups: wider than the assistant now.
+      // Its runs would start threads with the whole groups: wider than the re-narrowed record.
       yield* withService(whole("whole"), world, () =>
         Effect.gen(function* () {
           yield* scheduledPass(world);
@@ -620,8 +621,8 @@ it.effect("a task the assistant saved before the split reads as today's assistan
           expect(world.launched).toHaveLength(0);
         }),
       );
-      // Threads there within today's assistant: the same record runs.
-      yield* withService(whole("assistant"), world, () =>
+      // Threads within the re-narrowed old record: the same record runs.
+      yield* withService(whole("narrow"), world, () =>
         Effect.gen(function* () {
           yield* scheduledPass(world);
           expect(world.launched).toHaveLength(1);

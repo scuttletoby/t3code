@@ -14,10 +14,17 @@ export const MCP_PROFILE_ALL = "all";
 /** No outside servers, every T3 tool. */
 export const MCP_PROFILE_T3_ONLY = "t3-only";
 /**
- * The assistant's: no outside servers, no built-in tools, and only the T3 groups `read`, `start`
+ * The assistant's: no outside servers, built-in tools kept, and only the T3 groups `read`, `start`
  * and `message` (docs/fork/assistant.md lists their tools).
  */
 export const MCP_PROFILE_ASSISTANT = "assistant";
+/**
+ * Carried profile name for work delegated by the assistant (or a thread in its lineage) when its
+ * profile is not the built-in `assistant` profile: preserves the task's profile on the receiving
+ * machine without re-cutting it to `assistant`, while keeping `assistantLineage` so the receiver
+ * applies the assistant's owner rule.
+ */
+export const MCP_CARRIED_ASSISTANT_WORK = "assistant-work";
 /** The profiles every build knows; `mcpProfiles` cannot redefine them. */
 const MCP_BUILT_IN_PROFILE_NAMES: ReadonlyArray<string> = [
   MCP_PROFILE_ALL,
@@ -96,7 +103,18 @@ export type McpT3ToolGroup = (typeof MCP_T3_TOOL_GROUPS)[number];
 export const MCP_T3_NARROW_GROUPS: Readonly<
   Partial<Record<McpT3ToolGroup, ReadonlyArray<McpT3ToolGroup>>>
 > = {
-  read: ["orchestration", "threads", "projects"],
+  read: [
+    "orchestration",
+    "threads",
+    "projects",
+    "environment",
+    "waits",
+    "lanes",
+    "pull-requests",
+    "issues",
+    "worktree",
+    "widgets",
+  ],
   start: ["orchestration", "projects"],
   message: ["orchestration"],
 };
