@@ -26,6 +26,12 @@ export interface ThreadQueueOwner<E> {
     send: ThreadQueueSend,
     runs: ReadonlyArray<OrchestrationV2Run>,
   ) => boolean;
+  /**
+   * Called when an owner send queued behind the gate cannot start (usage limit, runtime mode
+   * ceiling, missing worktree, disabled instance, provider failure, or `queueHeld`). Lets the
+   * owner release the gate if no live loop still owns the thread.
+   */
+  readonly onBlocked?: (threadId: ThreadId, settles: RunId | undefined) => Effect.Effect<void, E>;
 }
 
 export interface ThreadQueueGateShape {
@@ -42,6 +48,8 @@ export interface ThreadQueueGateShape {
     send: ThreadQueueSend,
     runs: ReadonlyArray<OrchestrationV2Run>,
   ) => boolean;
+  /** Called by the orchestrator when a held gate's queued owner send cannot start. */
+  readonly onBlocked: (threadId: ThreadId, settles?: RunId | undefined) => Effect.Effect<void>;
   /** The orchestrator's start of the thread's next queued run, set once at its make. */
   readonly setStartQueue: <E>(
     start: (threadId: ThreadId) => Effect.Effect<void, E>,
@@ -66,8 +74,16 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
   const held = new Map<ThreadId, RunId>();
   /** The run each thread's last decision was for: one decision per ended run. */
   const decided = new Map<ThreadId, RunId>();
+  /** Monotonic per-thread counter bumped on every hold or release so async `decide()` never resurrects a released hold. */
+  const generation = new Map<ThreadId, number>();
+  /** In-flight `decide()` calls, so a concurrent `release()` before `decide()` returns is never lost. */
+  const pending = new Map<ThreadId, { readonly runId: RunId; readonly released: Set<RunId> }>();
   let owner: ThreadQueueOwner<never> | undefined;
   let startQueue: ((threadId: ThreadId) => Effect.Effect<void>) | undefined;
+
+  const bump = (threadId: ThreadId) => {
+    generation.set(threadId, (generation.get(threadId) ?? 0) + 1);
+  };
 
   const passes: ThreadQueueGateShape["passes"] = (threadId, send, runs) =>
     owner?.passes(threadId, send, runs) === true;
@@ -86,9 +102,26 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     }
     if (decided.get(threadId) === latest.id) return false;
     decided.set(threadId, latest.id);
-    const heldFor = yield* current.decide(threadId, latest.id);
-    if (heldFor !== undefined) held.set(threadId, heldFor);
-    return heldFor !== undefined;
+    const before = generation.get(threadId) ?? 0;
+    const entry = { runId: latest.id, released: new Set<RunId>() };
+    pending.set(threadId, entry);
+    const heldFor = yield* current.decide(threadId, latest.id).pipe(
+      Effect.ensuring(
+        Effect.sync(() => {
+          if (pending.get(threadId) === entry) pending.delete(threadId);
+        }),
+      ),
+    );
+    // If `hold()` or `release()` ran during `decide()`, `held` already reflects the authoritative state.
+    if (
+      heldFor !== undefined &&
+      (generation.get(threadId) ?? 0) === before &&
+      !entry.released.has(heldFor)
+    ) {
+      held.set(threadId, heldFor);
+      bump(threadId);
+    }
+    return held.has(threadId);
   });
 
   const release = Effect.fn("ThreadQueueGate.release")(function* (
@@ -96,18 +129,41 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     options?: { readonly heldFor?: RunId | undefined; readonly settles?: RunId | undefined },
   ) {
     const heldFor = held.get(threadId);
-    if (heldFor === undefined) return;
+    if (heldFor === undefined) {
+      const active = pending.get(threadId);
+      if (active !== undefined) {
+        if (options?.heldFor === undefined) bump(threadId);
+        else active.released.add(options.heldFor);
+      }
+      if (options?.settles !== undefined) decided.set(threadId, options.settles);
+      return;
+    }
     if (options?.heldFor !== undefined && heldFor !== options.heldFor) return;
     held.delete(threadId);
+    bump(threadId);
     if (options?.settles !== undefined) decided.set(threadId, options.settles);
     const start = startQueue;
     // Off the caller: the start takes the thread's lock, and the caller may be an event handler.
     if (start !== undefined) yield* Effect.forkDetach(start(threadId));
   });
 
+  const onBlocked = Effect.fn("ThreadQueueGate.onBlocked")(function* (
+    threadId: ThreadId,
+    settles?: RunId | undefined,
+  ) {
+    if (!held.has(threadId)) return;
+    const current = owner;
+    if (current?.onBlocked !== undefined) {
+      yield* current.onBlocked(threadId, settles);
+      return;
+    }
+    yield* release(threadId, { settles });
+  });
+
   return {
     holds,
     passes,
+    onBlocked,
     setStartQueue: (start) =>
       Effect.sync(() => {
         startQueue = (threadId) =>
@@ -134,12 +190,27 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
                 }).pipe(Effect.as(undefined)),
               ),
             ),
+          ...(next.onBlocked === undefined
+            ? {}
+            : {
+                onBlocked: (threadId, settles) =>
+                  next.onBlocked!(threadId, settles).pipe(
+                    Effect.catchCause((cause) =>
+                      Effect.logWarning("thread queue blocked check failed; releasing hold", {
+                        threadId,
+                        cause,
+                      }).pipe(Effect.andThen(release(threadId, { settles }))),
+                    ),
+                  ),
+              }),
         };
       }),
     hold: (threadId, runId) =>
       Effect.sync(() => {
         held.set(threadId, runId);
-        decided.set(threadId, runId);
+        // Inside an in-flight `holds()` (e.g. a write turn's end), keep `decided` on that ended run.
+        if (!pending.has(threadId)) decided.set(threadId, runId);
+        bump(threadId);
       }),
     release,
     isHeld: (threadId) => held.has(threadId),
