@@ -6,14 +6,15 @@ target is not installed, migrates the database and prunes the other runtimes, as
 BaseException raised right after a journal line, with the run's end line then cut off, as a SIGKILL leaves it.
 Nothing here stops, starts or reads a real T3.
 python3 -I -B fork-kit/golive/tests/switch.test.py"""
-import datetime, hashlib, io, json, os, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
+import datetime, hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, \
+    unittest, urllib.error, urllib.request
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import back_fixture as bx  # noqa: E402
 import golive_fixture as fx  # noqa: E402
-from golive import back, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, strays, \
-    switch  # noqa: E402
+from golive import back, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, rehearse, stage, \
+    strays, switch  # noqa: E402
 
 HOOK = '''#!{python} -I
 import json, sys
@@ -113,7 +114,7 @@ class SwitchBase(unittest.TestCase):
 
     def rehearsed(self, result='ok', **over):
         """A rehearsal's journal record, as rehearse writes it and switch.passed_rehearsal reads it."""
-        target_sha = live.staged_build(self.m.stage, fx.TARGET)[1]
+        target_sha = over['targetSha256'] if 'targetSha256' in over else live.staged_build(self.m.stage, fx.TARGET)[1]
         data = {'fromVersion': fx.LIVE, 'targetVersion': fx.TARGET, 'targetSha256': target_sha, 'migrations': [82, 83],
                 'migrateSeconds': 0.0, 'readySeconds': 0, **over}
         data = {k: v for k, v in data.items() if v is not None}
@@ -866,6 +867,202 @@ class UpdateRequest(SwitchBase):
         self.assertEqual((code, out.splitlines()[0]), (1, 'golive: no rehearsal in the journal: run `t3-golive '
                                                           'rehearse` first'))
         self.assertEqual(self.detached(), [])
+
+    def test_with_release_base_url_follows_newer_release_via_rollout_or_fast_path_switch(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        newer = '0.2.0-nightly.20261221.9999.fork.1'
+        # Newer release not yet staged or rehearsed: starts detached rollout (manual vs automatic flags preserved).
+        code, out = self.request(target=newer, origin='automatic')
+        self.assertEqual(code, 0, out)
+        code, out = self.request(target=newer, origin='manual')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.detached(), [
+            [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer],
+            [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--owner-says-go', '--ssh-clients-ok'],
+        ])
+        # Already live or downgrade or malformed: refused without launching anything.
+        before = len(self.detached())
+        code, out = self.request(target=fx.LIVE, origin='automatic')
+        self.assertEqual(code, 1)
+        self.assertIn(f't3 {fx.LIVE} already runs here', out.splitlines()[0])
+        code, out = self.request(target='0.0.1', origin='automatic')
+        self.assertEqual(code, 1)
+        self.assertIn('older than the live', out.splitlines()[0])
+        code, out = self.request(target='../evil', origin='automatic')
+        self.assertEqual(code, 1)
+        self.assertIn('not an exact version', out.splitlines()[0])
+        # Concurrent rollout lock held: refuses immediately.
+        with switch.rollout_lock(self.m.state, owner_label=f'rollout {newer}'):
+            code, out = self.request(target=newer, origin='automatic')
+        self.assertEqual(code, 1)
+        self.assertIn('another golive rollout is active', out.splitlines()[0])
+        self.assertEqual(len(self.detached()), before)
+        # Fast path: once staged and rehearsed for `newer`, update_request launches `switch` directly with --target.
+        self.m.stage_release(newer)
+        self.m.set_report({**self.before, 'version': newer})
+        sha_newer = live.staged_build(self.m.stage, newer)[1]
+        self.rehearsed(targetVersion=newer, targetSha256=sha_newer)
+        code, out = self.request(target=newer, origin='automatic')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.detached()[-1], [coldcopy.KIT_BIN, 'switch', '--here', '--target', newer])
+
+
+class StageAndRollout(SwitchBase):
+    """`stage.ensure_staged` and `switch.run_rollout`: safe checksum staging + copy/rehearse/switch pipeline."""
+
+    def _make_archive_bytes(self, version, files=None, extra_members=()):
+        key = live.platform_key()
+        name = f't3-{version}-{key}.tar.gz'
+        buf = io.BytesIO()
+        if files is None:
+            with open(self.m.path(f'stage/{fx.TARGET}/t3'), 'rb') as f:
+                files = {'t3': f.read(), 'lib/runtime.txt': f'{version}\n'.encode()}
+        with tarfile.open(fileobj=buf, mode='w:gz') as tar:
+            for rel, raw in files.items():
+                data = raw.encode() if isinstance(raw, str) else raw
+                info = tarfile.TarInfo(f't3-{version}-{key}/{rel}')
+                info.size = len(data)
+                info.mode = 0o755 if rel == 't3' else 0o644
+                tar.addfile(info, io.BytesIO(data))
+            for info, data in extra_members:
+                tar.addfile(info, io.BytesIO(data) if data is not None else None)
+        raw_archive = buf.getvalue()
+        return name, raw_archive, hashlib.sha256(raw_archive).hexdigest()
+
+    def test_stage_downloads_verifies_merges_sums_and_is_idempotent(self):
+        self.m.config(releaseBaseUrl='https://releases.example.test/download')
+        cfg = config.load()
+        newer = '0.2.0-nightly.20261221.9999.fork.2'
+        name, raw_archive, digest = self._make_archive_bytes(newer)
+        calls = []
+
+        def fake_bytes(url, max_bytes):
+            calls.append(('bytes', url))
+            return f'{digest}  {name}\n'.encode()
+
+        def fake_file(url, dest, max_bytes):
+            calls.append(('file', url))
+            with open(dest, 'wb') as f:
+                f.write(raw_archive)
+            return len(raw_archive), digest
+
+        # Leave a stale `.staging-` dir from a killed run to verify cleanup.
+        stale = os.path.join(cfg.stage_dir, '.staging-killed-123')
+        os.makedirs(stale, exist_ok=True)
+        with open(os.path.join(cfg.stage_dir, 'SHA256SUMS'), encoding='utf-8') as f:
+            existing_sums = f.read()
+
+        binary, sha_got, downloaded = stage.ensure_staged(cfg, newer, say=lambda *_: None,
+                                                          fetch_bytes=fake_bytes, fetch_file=fake_file)
+        self.assertTrue(downloaded)
+        self.assertEqual(sha_got, digest)
+        self.assertTrue(os.path.isfile(binary))
+        self.assertFalse(os.path.exists(stale))
+        # Merged SHA256SUMS preserves earlier entries alongside the new archive.
+        with open(os.path.join(cfg.stage_dir, 'SHA256SUMS'), encoding='utf-8') as f:
+            merged = f.read()
+        self.assertIn(existing_sums.strip().splitlines()[0], merged)
+        self.assertIn(f'{digest}  {name}', merged)
+        # Running again is idempotent: no network calls.
+        calls.clear()
+        _, sha_again, downloaded_again = stage.ensure_staged(cfg, newer, say=lambda *_: None,
+                                                             fetch_bytes=fake_bytes, fetch_file=fake_file)
+        self.assertFalse(downloaded_again)
+        self.assertEqual(sha_again, digest)
+        self.assertEqual(calls, [])
+
+    def test_stage_refuses_bad_checksum_symlink_traversal_and_http_redirect(self):
+        self.m.config(releaseBaseUrl='https://releases.example.test/download')
+        cfg = config.load()
+        newer = '0.2.0-nightly.20261221.9999.fork.3'
+        name, raw_archive, digest = self._make_archive_bytes(newer)
+        def write_raw(raw, sha_val):
+            def _fetch(_u, dest, _m):
+                with open(dest, 'wb') as f:
+                    f.write(raw)
+                return len(raw), sha_val
+            return _fetch
+
+        # Bad checksum: refuses before extracting, leaves stageDir untouched.
+        with self.assertRaises(journal.Refused) as cm:
+            stage.ensure_staged(
+                cfg, newer, say=lambda *_: None,
+                fetch_bytes=lambda *_: f'{"0" * 64}  {name}\n'.encode(),
+                fetch_file=write_raw(raw_archive, digest))
+        self.assertIn('checksum mismatch', str(cm.exception))
+        self.assertFalse(os.path.exists(os.path.join(cfg.stage_dir, newer)))
+        # Symlink in archive: refused, nothing installed.
+        link = tarfile.TarInfo(f't3-{newer}-{live.platform_key()}/evil')
+        link.type = tarfile.SYMTYPE
+        link.linkname = '/etc/passwd'
+        bad_name, bad_raw, bad_sha = self._make_archive_bytes(newer, extra_members=[(link, None)])
+        with self.assertRaises(journal.Refused) as cm:
+            stage.ensure_staged(
+                cfg, newer, say=lambda *_: None,
+                fetch_bytes=lambda *_: f'{bad_sha}  {bad_name}\n'.encode(),
+                fetch_file=write_raw(bad_raw, bad_sha))
+        self.assertIn('non-file entry', str(cm.exception))
+        self.assertFalse(os.path.exists(os.path.join(cfg.stage_dir, newer)))
+        # Non-HTTPS redirect refused.
+        handler = stage._HttpsOnlyRedirect()
+        req = urllib.request.Request('https://releases.example.test/download/v1.0.0/SHA256SUMS')
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, 'Found', {}, 'http://insecure.example.test/x')
+
+    def test_rollout_stages_copies_rehearses_and_switches_end_to_end(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        newer = '0.2.0-nightly.20261221.9999.fork.4'
+        cfg = config.load().with_target(newer)
+        self.m.stage_release(newer)  # staged (already present)
+        self.m.set_report({**self.before, 'version': newer})
+        # Empty backupDir (no copy of live yet): rollout runs copy -> rehearse -> switch.
+        self.assertEqual(os.listdir(self.m.backups), [])
+        calls = []
+
+        def fake_copy(c, ad, owner_says_go=False, say=print, ssh_clients_ok=False):
+            calls.append(('copy', c.target_version, owner_says_go, ssh_clients_ok))
+            copy_dir = self.m.path(f'backups/t3-copy-20261221T000000Z-{fx.LIVE}')
+            os.makedirs(os.path.join(copy_dir, 'userdata'), exist_ok=True)
+            with open(os.path.join(copy_dir, 'manifest.json'), 'w', encoding='utf-8') as f:
+                json.dump({'manifestVersion': coldcopy.MANIFEST_VERSION, 'complete': True,
+                           'createdAt': '20261221T000000Z', 'runId': 'r1', 'home': c.home,
+                           'liveVersion': fx.LIVE, 'bytes': 0, 'files': []}, f)
+            return {'copy': copy_dir}
+
+        def fake_rehearse(c, copy_dir, port, say=print):
+            calls.append(('rehearse', c.target_version, copy_dir))
+            sha_newer = live.staged_build(c.stage_dir, c.target_version)[1]
+            self.rehearsed(targetVersion=c.target_version, targetSha256=sha_newer)
+            return {'fromVersion': fx.LIVE, 'targetVersion': c.target_version}
+
+        def fake_switch(c, ad, owner_says_go=False, say=print, ssh_clients_ok=False):
+            calls.append(('switch', c.target_version, owner_says_go, ssh_clients_ok))
+            return {'verified': c.target_version}
+
+        with mock.patch.object(coldcopy, 'run_copy', side_effect=fake_copy), \
+             mock.patch.object(rehearse, 'run_rehearse', side_effect=fake_rehearse), \
+             mock.patch.object(switch, 'run_switch', side_effect=fake_switch):
+            out = switch.run_rollout(cfg, self.adapter, owner_says_go=False, say=lambda *_: None,
+                                     ssh_clients_ok=False)
+        self.assertEqual(out, {'verified': newer})
+        self.assertEqual([c[0] for c in calls], ['copy', 'rehearse', 'switch'])
+        # Run again when rehearsal already passed: skips copy and rehearse, calls switch directly.
+        calls.clear()
+        with mock.patch.object(coldcopy, 'run_copy', side_effect=fake_copy), \
+             mock.patch.object(rehearse, 'run_rehearse', side_effect=fake_rehearse), \
+             mock.patch.object(switch, 'run_switch', side_effect=fake_switch):
+            out = switch.run_rollout(cfg, self.adapter, owner_says_go=True, say=lambda *_: None,
+                                     ssh_clients_ok=True)
+        self.assertEqual(out, {'verified': newer})
+        self.assertEqual(calls, [('switch', newer, True, True)])
+
+    def test_rollout_here_refuses_outside_rollout_unit(self):
+        cfg = config.load()
+        err = io.StringIO()
+        self.adapter.own = 'user.slice'
+        code = switch.main_rollout(cfg, self.adapter, True, False, err, err)
+        self.assertEqual(code, 1)
+        self.assertIn('rollout --here', err.getvalue())
 
 
 class WayBack(SwitchBase):
