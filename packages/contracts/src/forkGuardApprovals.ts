@@ -10,17 +10,30 @@ import * as Schema from "effect/Schema";
 export const GUARD_APPROVALS_PATH = "/api/fork/guard-approvals";
 /** `POST { id, decision, commandSha256, cwd }`: a person's Approve or Decline of what the page showed. */
 export const GUARD_APPROVAL_DECIDE_PATH = "/api/fork/guard-approvals/decide";
+/** `POST { guard, threadId, inputSha256, toolUseId? }`: loopback-only consume of a UI-approved one-time override. */
+export const GUARD_APPROVAL_CONSUME_PATH = "/api/fork/guard-approvals/consume";
+
+export const GuardApprovalKind = Schema.Literals(["command", "override"]);
+export type GuardApprovalKind = typeof GuardApprovalKind.Type;
 
 /** One pending request, as the page shows it. Every text is the guard's, shown as it is. */
 export const GuardApproval = Schema.Struct({
   id: Schema.String,
-  /** The guard that refused, e.g. `actions-disable-guard`. */
+  /** The guard that refused, e.g. `actions-disable-guard`, `usage-guard`, `model-guard`. */
   guard: Schema.String,
-  /** The exact command an approval lets run once. */
+  /** `"command"` (default): shell command approval; `"override"`: one-time guard override for a start. */
+  kind: Schema.optionalKey(GuardApprovalKind),
+  /** Task title for `"override"` requests, shown in the compact composer banner. */
+  title: Schema.optionalKey(Schema.String),
+  /** Tool name for `"override"` requests (e.g. `delegate_task`, `Agent`). */
+  toolName: Schema.optionalKey(Schema.String),
+  /** When a pending `"override"` request expires (ms since the epoch). */
+  expiresAt: Schema.optionalKey(Schema.Number),
+  /** The exact command (or canonical tool payload for `"override"`) an approval lets run once. */
   command: Schema.String,
   /** The script files it runs, as the guard read them: an approval is for these texts too. */
   scripts: Schema.Array(Schema.Struct({ path: Schema.String, sha256: Schema.String })),
-  /** The guard's hash of the command and scripts (checked by the server); sent back with the tap. */
+  /** The guard's hash of the command and scripts (or canonical payload); sent back with the tap. */
   commandSha256: Schema.String,
   /** The folder it runs in. */
   cwd: Schema.String,
@@ -100,3 +113,29 @@ export const GuardApprovalDecideAnswer = Schema.Union([
   Schema.Struct({ state: Schema.Literal("unreadable"), issue: Schema.String }),
 ]);
 export type GuardApprovalDecideAnswer = typeof GuardApprovalDecideAnswer.Type;
+
+/** Loopback-only guard hook request to check and consume a UI-approved one-time override (issue 2382). */
+export const GuardApprovalConsumeInput = Schema.Struct({
+  guard: Schema.String,
+  threadId: Schema.String,
+  inputSha256: Schema.String,
+  toolUseId: Schema.optionalKey(Schema.String),
+});
+export type GuardApprovalConsumeInput = typeof GuardApprovalConsumeInput.Type;
+
+export const GuardApprovalConsumeAnswer = Schema.Union([
+  Schema.Struct({
+    approved: Schema.Literal(true),
+    id: Schema.String,
+    guard: Schema.String,
+    title: Schema.String,
+    approvedAt: Schema.Number,
+    expiresAt: Schema.Number,
+  }),
+  Schema.Struct({
+    approved: Schema.Literal(false),
+    reason: Schema.Literals(["none", "declined", "expired", "used"]),
+    id: Schema.optionalKey(Schema.String),
+  }),
+]);
+export type GuardApprovalConsumeAnswer = typeof GuardApprovalConsumeAnswer.Type;

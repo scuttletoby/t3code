@@ -33,7 +33,7 @@ HOOK = '/usr/local/bin/model-guard'
 INSTALLER = '/usr/local/sbin/model-guard-install'
 LINKS = {HOOK: CURRENT + '/bin/model-guard', INSTALLER: CURRENT + '/sbin/model-guard-install'}
 SOURCE_FILES = ('bin/model-guard', 'sbin/model-guard-install', 'lib/model_guard.py', 'README.md',
-                'model-policy.example.json', 'common/machine_file.py')
+                'model-policy.example.json', 'common/machine_file.py', 'common/guard_override.py')
 EXECUTABLE = {'bin/model-guard', 'sbin/model-guard-install'}
 SHA_RE = re.compile(r'^[0-9a-f]{40}\Z')
 STEPS = ('check', 'folders', 'copy', 'self-test', 'switch', 'links', 'settings', 'record', 'prune')

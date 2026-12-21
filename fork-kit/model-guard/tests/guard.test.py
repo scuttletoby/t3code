@@ -3077,6 +3077,53 @@ SETTINGS_MUTATIONS = {
 }
 
 
+class OwnerOverride(unittest.TestCase):
+    """Issue #2382: model-guard honours a server-verified one-time owner override, fails closed otherwise."""
+
+    def setUp(self):
+        self.m = load()
+        self.cfg = {'policyFile': '/etc/fork-kit/model-policy.json'}
+        self.policy = self.m.parse_policy(json.dumps({
+            'version': 1,
+            'mode': 'enforce',
+            'allow': [{'driver': 'claudeAgent', 'model': 'claude-opus-4-6', 'efforts': ['high']}],
+        }), self.cfg['policyFile'])
+
+    def test_enforce_passes_once_with_verified_override_and_logs(self):
+        logged = []
+        ev = {'tool_name': 'Agent', 'tool_input': {'model': 'sonnet', 'effort': 'low', 'description': 'Quick check'}}
+        out = self.m.decide(
+            ev,
+            lambda: (self.cfg, self.policy),
+            record=logged.append,
+            override=lambda tool, inp, why, payload: ('pass', None, {'id': 'abcdef0123456789', 'title': 'Quick check'}),
+        )
+        self.assertNotIn('permissionDecision', out['hookSpecificOutput'])
+        self.assertIn('owner override abcdef0123456789', out['hookSpecificOutput']['additionalContext'])
+        self.assertTrue(any('allowed once by owner override abcdef0123456789' in line for line in logged))
+
+    def test_enforce_denies_without_override_and_broken_policy_never_calls_override(self):
+        ev = {'tool_name': 'Agent', 'tool_input': {'model': 'sonnet', 'effort': 'low'}}
+        out = self.m.decide(
+            ev,
+            lambda: (self.cfg, self.policy),
+            override=lambda tool, inp, why, payload: ('pending', ' Waiting for owner confirmation.', '1111222233334444'),
+        )
+        self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny')
+        self.assertIn('Waiting for owner confirmation.', out['hookSpecificOutput']['permissionDecisionReason'])
+
+        called = []
+        def fail_load():
+            raise self.m.PolicyError('broken policy')
+        out_broken = self.m.decide(
+            ev,
+            fail_load,
+            override=lambda *a: (called.append(a), ('pass', None, {'id': '0000000000000000', 'title': 'x'}))[1],
+        )
+        self.assertEqual(out_broken['hookSpecificOutput']['permissionDecision'], 'deny')
+        self.assertEqual(called, [])
+
+
 class RedCheck(unittest.TestCase):
     def test_each_rule_has_a_test_that_fails_without_it(self):
         with open(LIB, encoding='utf-8') as f:

@@ -6,8 +6,10 @@
 import {
   AuthOrchestrationOperateScope,
   AuthOrchestrationReadScope,
+  GUARD_APPROVAL_CONSUME_PATH,
   GUARD_APPROVAL_DECIDE_PATH,
   GUARD_APPROVALS_PATH,
+  GuardApprovalConsumeInput,
   GuardApprovalDecideInput,
   ThreadId,
 } from "@t3tools/contracts";
@@ -21,18 +23,26 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import { forkParked } from "../../serverActivation.ts";
 import type * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import { isLocalProbeRequest } from "../activityProbe.ts";
 import {
+  consumeGuardOverride,
   decideGuardApproval,
   type GuardApprovalsWorld,
   type GuardThread,
   listGuardApprovals,
   sweepGuardApprovals,
 } from "./guardApprovals.ts";
-import { type GuardApprovalsStore, makeGuardApprovalsStore } from "./guardApprovalsStore.ts";
+import {
+  type GuardApprovalsStore,
+  makeGuardApprovalsStore,
+  makeOverrideMemoryStore,
+  type OverrideMemoryStore,
+} from "./guardApprovalsStore.ts";
 import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";
 
 const noStore = { headers: { "cache-control": "no-store" } };
 const decodeDecideBody = Schema.decodeUnknownOption(GuardApprovalDecideInput);
+const decodeConsumeBody = Schema.decodeUnknownOption(GuardApprovalConsumeInput);
 
 type Auth = Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateHttpRequest">;
 type Threads = Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadShell">;
@@ -83,9 +93,16 @@ const handleList = Effect.fn("fork.guardApprovals.list.route")(function* (
 const decide = Effect.fn("fork.guardApprovals.decide")(function* (
   store: GuardApprovalsStore,
   world: GuardApprovalsWorld,
+  overrides: OverrideMemoryStore,
   input: GuardApprovalDecideInput,
 ) {
-  const answer = yield* decideGuardApproval(store, world, input, yield* Clock.currentTimeMillis);
+  const answer = yield* decideGuardApproval(
+    store,
+    world,
+    input,
+    yield* Clock.currentTimeMillis,
+    overrides,
+  );
   if (answer.state === "decided" || answer.state === "already") {
     yield* Effect.logInfo("guard approval decided", {
       id: input.id,
@@ -101,13 +118,44 @@ const handleDecide = Effect.fn("fork.guardApprovals.decide.route")(function* (
   auth: Auth,
   store: GuardApprovalsStore,
   world: GuardApprovalsWorld,
+  overrides: OverrideMemoryStore,
 ) {
   const refused = yield* authorize(auth, AuthOrchestrationOperateScope);
   if (refused !== null) return refused;
   const request = yield* HttpServerRequest.HttpServerRequest;
   const body = decodeDecideBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
   if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
-  return HttpServerResponse.jsonUnsafe(yield* decide(store, world, body.value), noStore);
+  return HttpServerResponse.jsonUnsafe(yield* decide(store, world, overrides, body.value), noStore);
+});
+
+/**
+ * Loopback-only guard hook check-and-consume (`POST /api/fork/guard-approvals/consume`).
+ * Only consumes an existing in-memory UI approval; never creates one. Non-local, proxy or browser
+ * callers get plain 404.
+ */
+const handleConsume = Effect.fn("fork.guardApprovals.consume.route")(function* (
+  overrides: OverrideMemoryStore,
+) {
+  const request = yield* HttpServerRequest.HttpServerRequest;
+  if (!isLocalProbeRequest(request.peerAddress, request.headers)) {
+    return HttpServerResponse.text("Not Found", { status: 404 });
+  }
+  const body = decodeConsumeBody(yield* request.json.pipe(Effect.orElseSucceed(() => null)));
+  if (Option.isNone(body)) return HttpServerResponse.text("Bad Request", { status: 400 });
+  const now = yield* Clock.currentTimeMillis;
+  const answer = consumeGuardOverride(overrides, body.value, now);
+  if (answer.approved) {
+    yield* Effect.logInfo("guard override used", {
+      id: answer.id,
+      guard: answer.guard,
+      threadId: body.value.threadId,
+      title: answer.title,
+      approvedAt: answer.approvedAt,
+      usedAt: now,
+      expiresAt: answer.expiresAt,
+    });
+  }
+  return HttpServerResponse.jsonUnsafe(answer, noStore);
 });
 
 /**
@@ -122,6 +170,7 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
   readonly sweep: boolean;
 }) {
   const store = yield* makeGuardApprovalsStore;
+  const overrides = makeOverrideMemoryStore();
   const world: GuardApprovalsWorld = {
     shell: shellOf(input.threads),
     notify: input.notify,
@@ -138,7 +187,7 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
   if (input.sweep) {
     yield* forkParked(
       Clock.currentTimeMillis.pipe(
-        Effect.flatMap((now) => sweepGuardApprovals(store, world, now)),
+        Effect.flatMap((now) => sweepGuardApprovals(store, world, now, overrides)),
         Effect.catchCause((cause) =>
           Effect.logWarning("guard approvals: the start's sweep failed", { cause }),
         ),
@@ -151,10 +200,15 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
     guardApprovals: Effect.flatMap(Clock.currentTimeMillis, (now) =>
       listGuardApprovals(store, world, now),
     ),
-    guardDecide: (decided) => decide(store, world, decided),
+    guardDecide: (decided) => decide(store, world, overrides, decided),
   });
   return Layer.mergeAll(
     HttpRouter.add("GET", GUARD_APPROVALS_PATH, handleList(input.auth, store, world)),
-    HttpRouter.add("POST", GUARD_APPROVAL_DECIDE_PATH, handleDecide(input.auth, store, world)),
+    HttpRouter.add(
+      "POST",
+      GUARD_APPROVAL_DECIDE_PATH,
+      handleDecide(input.auth, store, world, overrides),
+    ),
+    HttpRouter.add("POST", GUARD_APPROVAL_CONSUME_PATH, handleConsume(overrides)),
   );
 });
