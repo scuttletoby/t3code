@@ -152,8 +152,8 @@ a row whose model is an alias in its driver's model lists on a selected machine 
 machine is read on its own lists, as its server reads only its own, so a model's id on one machine
 does not hide an alias on another), or a name Claude Code resolves by itself (`opus`, `sonnet`,
 `haiku`, `fable`) that no list there holds as a model's id: the driver resolves an alias, so the row would follow it when a provider moves it to a new model (#127). With no
-rows saved, **Edit allowed models** starts from the fork's start rows (#126: `claude-opus-5-5` and
-`claude-fable-5-2`, each `medium`, `high` or `xhigh`, default `high`, plus `gemini-4-neon` on
+rows saved, **Edit allowed models** starts from the fork's start rows (#126: `claude-opus-5-5`,
+`claude-opus-5-6` and `claude-fable-5-2`, each `medium`, `high` or `xhigh`, default `high`, plus `gemini-4-neon` on
 `antigravity`, `high`, default `high`), saved only when the person
 saves them; they are not the setting's default, so a file without rows keeps meaning none.
 
