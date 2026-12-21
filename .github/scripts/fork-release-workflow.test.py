@@ -303,6 +303,51 @@ check("preflight's schema step: the whole fork since its upstream release, no if
               for name, j in jobs.items() if name in ("build_bundle", "publish")),
       f"schema steps {schema}, meta {meta}: {step}")
 
+# Releases follow main on push (event-driven, no schedule), cancel superseded push runs, serialize
+# publishes across all triggers, run light checks on push (full tests stay on workflow_call and
+# workflow_dispatch), and skip build/publish when preflight sees the commit is already released.
+on_block = wf.get(True, wf.get("on")) or {}
+check("triggers on push to main, with no schedule",
+      on_block.get("push") == {"branches": ["main"]} and "schedule" not in on_block,
+      f"on={on_block}")
+wf_conc = wf.get("concurrency") or {}
+pub_conc = jobs["publish"].get("concurrency") or {}
+check("workflow concurrency cancels superseded push runs; publish serializes in its own group",
+      wf_conc.get("cancel-in-progress") == "${{ github.event_name == 'push' }}"
+      and bool(wf_conc.get("group"))
+      and pub_conc.get("group") == "fork-release-publish"
+      and pub_conc.get("cancel-in-progress") is False
+      and pub_conc.get("group") != wf_conc.get("group"),
+      f"workflow={wf_conc}, publish={pub_conc}")
+check("preflight checks out inputs.ref or github.sha on push",
+      (pre[0].get("env") or {}).get("REF") == "${{ inputs.ref || github.sha }}",
+      str((pre[0].get("env") or {}).get("REF")))
+check("full tests job skips on push only (runs on workflow_call and workflow_dispatch)",
+      jobs["tests"].get("if") == "github.event_name != 'push'",
+      str(jobs["tests"].get("if")))
+assemble_if = " ".join(str(jobs["assemble"].get("if") or "").split())
+check("assemble requires preflight, all desktop/signature jobs, and tests (except skipped on push)",
+      "github.repository_id == '1455037189'" in assemble_if
+      and "!cancelled()" in assemble_if
+      and "needs.preflight.result == 'success'" in assemble_if
+      and "(needs.tests.result == 'success' || (github.event_name == 'push' && needs.tests.result == 'skipped'))" in assemble_if
+      and "needs.desktop_linux_x64.result == 'success'" in assemble_if
+      and "needs.desktop_win_x64.result == 'success'" in assemble_if
+      and "needs.desktop_mac_arm64.result == 'success'" in assemble_if
+      and "needs.verify_mac_signature.result == 'success'" in assemble_if,
+      assemble_if)
+check("route and build_bundle skip on push when preflight reports already_released",
+      jobs["route"].get("if") == "github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'"
+      and jobs["build_bundle"].get("if") == "github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'",
+      f"route={jobs['route'].get('if')}, build_bundle={jobs['build_bundle'].get('if')}")
+check("publish runs on inputs.publish or push to main when not already_released",
+      jobs["publish"].get("if") == "${{ inputs.publish || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.already_released != 'true') }}",
+      str(jobs["publish"].get("if")))
+follow = yaml.safe_load((root / ".github/workflows/fork-follow.yml").read_text())
+check("fork-follow calls fork-release only on rebase (upstream catch-up, never same-base push race)",
+      follow["jobs"]["release"].get("if") == "needs.plan.outputs.action == 'rebase'",
+      str(follow["jobs"]["release"].get("if")))
+
 if failures:
     print(f"{len(failures)} failed")
     sys.exit(1)

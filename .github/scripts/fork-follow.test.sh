@@ -199,7 +199,8 @@ new_upstream
 reset_api
 new_fork v0.1.10
 plan
-check "plan: same base, no fork release yet -> release" action_is release
+check "plan: same base, no fork release yet -> none (same-base releases follow main in fork-release.yml)" \
+  eval 'action_is none && [[ -z "$(out released_tag)" ]]'
 fork_tag v0.1.10-fork.1
 plan
 check "plan: the series head is the newest release -> none, naming it" \
@@ -386,7 +387,7 @@ check "plan: a rebase names the upstream workflow files new on the target releas
 new_fork v0.1.11
 plan
 check "plan: same base -> no new upstream workflow files" \
-  eval 'action_is release && grep -qx "new_workflows=" "$root/plan.out"'
+  eval 'action_is none && grep -qx "new_workflows=" "$root/plan.out"'
 
 # Round 4: the sweep never disables a fork-*.yml, so an upstream release that has one is refused,
 # on the rebase path and on the same base, unless a fork patch deletes it.
@@ -404,7 +405,7 @@ check "plan: same base with an upstream fork-*.yml is refused too, with the work
 (cd "$root/work" && git rm -q .github/workflows/fork-sneaky.yml && git commit -q -m "fork: drop upstream fork-sneaky" \
   && git push -q origin main) > /dev/null 2>&1
 plan
-check "plan: a fork patch that deletes the upstream fork-*.yml lets the plan go on" action_is release
+check "plan: a fork patch that deletes the upstream fork-*.yml lets the plan go on" action_is none
 
 # Round 4: a changed upstream workflow counts like a new one (an unlisted file that now runs on push
 # must hold the move too), and a non-ASCII name comes out as GitHub lists it, not quoted by git.
@@ -460,13 +461,11 @@ check "plan: the stage report's steps tag the candidate fork-follow/synced/<sha>
   eval '[[ "$(git -C "$root/gh/me/t3code.git" rev-parse -q --verify "refs/tags/fork-follow/synced/$stage_cand")" == "$stage_cand" ]] && (( $(grep -n "refs/tags/fork-follow/synced/" "$root/report.md" | cut -d: -f1) < $(grep -n "origin .*:refs/heads/main" "$root/report.md" | cut -d: -f1) ))'
 (cd "$root/work" && RUN_SHA="$old_run" REPORT="$root/report.md" GITHUB_OUTPUT="$root/plan.out" \
   bash "$dir/fork-follow.sh") > "$root/out" 2>&1
-check "plan: release path, the run's commit has other release workflows -> stage, not release" \
-  eval 'action_is stage && [[ "$(out base_tag)" == v0.1.11 && "$(out candidate)" == "$(work_head)" ]] && has "release-desktop.yml" "$root/report.md"'
-check "plan: release path stage, the series at the candidate -> start a new run, nothing to move" \
-  eval 'has "start a new run" "$root/report.md" && hasnt "git push" "$root/report.md" && hasnt "gh workflow run fork-release.yml" "$root/report.md"'
+check "plan: same base after main moved to candidate -> none (no catch-up; push to main releases)" \
+  eval 'action_is none && [[ "$(out base_tag)" == v0.1.11 && "$(out candidate)" == "$(work_head)" ]]'
 (cd "$root/work" && RUN_SHA="$(git rev-parse HEAD)" REPORT="$root/report.md" GITHUB_OUTPUT="$root/plan.out" \
   bash "$dir/fork-follow.sh") > "$root/out" 2>&1
-check "plan: release path, the run's own commit -> release" action_is release
+check "plan: same base on the run's own commit -> none" action_is none
 rm -f "$root/plan.out"
 (cd "$root/work" && RUN_SHA=1234567890123456789012345678901234567890 REPORT="$root/report.md" GITHUB_OUTPUT="$root/plan.out" \
   bash "$dir/fork-follow.sh") > "$root/out" 2>&1
@@ -509,7 +508,7 @@ new_upstream
 new_fork v0.1.10
 seams "fork seam" "fork seam"
 plan
-check "plan: a fork line listed as a seam passes" action_is release
+check "plan: a fork line listed as a seam passes" action_is none
 new_fork v0.1.10
 seams "fork seam" "inline fork line"
 plan
@@ -709,7 +708,7 @@ work git reset -q --hard "$(out candidate)"
 work git push -q --force origin HEAD:main
 plan
 check "plan: the next run from the new base passes the lowered list" \
-  eval 'action_is release && [[ ! -e "$root/report.md" ]] && hasnt "Note: " "$root/out"'
+  eval 'action_is none && [[ ! -e "$root/report.md" ]] && hasnt "Note: " "$root/out"'
 
 # #510: the same rebase again. An earlier run published the candidate with its lowering commit,
 # then could not move the series: the next run lowers again (a new commit, the same files) and
@@ -749,7 +748,7 @@ work git reset -q --hard "$(out candidate)"
 work git push -q --force origin HEAD:main
 plan
 check "plan: the next run from the new base passes the list with the exclusion" \
-  eval 'action_is release && [[ ! -e "$root/report.md" ]] && hasnt "lowered the seam list" "$root/out"'
+  eval 'action_is none && [[ ! -e "$root/report.md" ]] && hasnt "lowered the seam list" "$root/out"'
 
 # The lowered list is checked again and must lower nothing more. A seam check that always lowers
 # (in the fork's series, which the plan runs) stops the plan: the report says what was lowered, and
@@ -824,7 +823,7 @@ work git reset -q --hard "$(out candidate)"
 work git push -q --force origin HEAD:main
 plan
 check "plan: the next run passes the list with the file moved to files" \
-  eval 'action_is release && [[ ! -e "$root/report.md" ]] && hasnt "Note: " "$root/out"'
+  eval 'action_is none && [[ ! -e "$root/report.md" ]] && hasnt "Note: " "$root/out"'
 
 in_candidate() { git -C "$root/work" cat-file -e "$(out candidate):.github/workflows/$1" 2> /dev/null; }
 
@@ -1187,8 +1186,8 @@ check "nightly: newest by version (run 1000 above run 999) -> rebase onto it" \
   eval 'action_is rebase && [[ "$(out base_tag)" == v0.1.10-nightly.20261112.1000 && "$(out previous_tag)" == v0.1.10-nightly.20261112.999 ]]'
 new_fork v0.1.9
 nplan stable
-check "nightly: the stable channel ignores nightly tags -> same base v0.1.9, release" \
-  eval 'action_is release && [[ "$(out base_tag)" == v0.1.9 ]]'
+check "nightly: the stable channel ignores nightly tags -> same base v0.1.9, none" \
+  eval 'action_is none && [[ "$(out base_tag)" == v0.1.9 ]]'
 new_fork v0.1.10-nightly.20261112.999
 nplan beta
 check "nightly: an unknown channel is refused, nothing planned" \
@@ -1211,10 +1210,10 @@ check "config: no file and no variable -> the default channel, nightly (rebase o
 new_fork v0.1.9
 follow_config '{"version": 1, "channel": "stable"}'
 cplan -u FORK_FOLLOW_CHANNEL
-check "config: the file's channel applies where no variable sets one -> stable, release on v0.1.9" \
-  eval 'action_is release && [[ "$(out base_tag)" == v0.1.9 ]]'
+check "config: the file's channel applies where no variable sets one -> stable, none on v0.1.9" \
+  eval 'action_is none && [[ "$(out base_tag)" == v0.1.9 ]]'
 cplan FORK_FOLLOW_CHANNEL=
-check "config: an empty variable counts as unset -> the file's channel" eval 'action_is release && [[ "$(out base_tag)" == v0.1.9 ]]'
+check "config: an empty variable counts as unset -> the file's channel" eval 'action_is none && [[ "$(out base_tag)" == v0.1.9 ]]'
 cplan FORK_FOLLOW_CHANNEL=nightly
 check "config: a set variable wins over the file -> nightly, rebase" \
   eval 'action_is rebase && [[ "$(out base_tag)" == v0.1.10-nightly.20261112.1000 ]]'
@@ -1227,7 +1226,7 @@ check "config: no UPSTREAM and no file -> refused, naming both ways, nothing pla
 follow_config '{"version": 1, "upstream": "up/t3code", "channel": "stable"}'
 cplan -u UPSTREAM -u FORK_FOLLOW_CHANNEL
 check "config: the file's upstream applies where UPSTREAM is unset -> follows it" \
-  eval 'action_is release && [[ "$(out base_tag)" == v0.1.9 ]]'
+  eval 'action_is none && [[ "$(out base_tag)" == v0.1.9 ]]'
 new_fork v0.1.9
 follow_config '{"version": 1, "upstream": "up/t3code", "chanel": "stable"}'
 cplan -u UPSTREAM
@@ -1250,16 +1249,18 @@ check "nightly: the default channel; the jump from the untagged base onto the fi
 check "nightly: the rebased candidate holds the fork's patch on the nightly" \
   eval 'git -C "$root/work" cat-file -e "$(out candidate):feature.txt" && git -C "$root/work" merge-base --is-ancestor "$(upc "$n4")" "$(out candidate)"'
 
-# Same nightly: release, then none once <tag>.fork.1 is the head.
+# Same nightly: none (same-base releases follow main in fork-release.yml); released_tag is set only
+# when HEAD itself is the newest release.
 new_fork "$n4"
 nplan nightly
-check "nightly: same nightly, no fork release yet -> release" eval 'action_is release && [[ "$(out base_tag)" == "$n4" ]]'
+check "nightly: same nightly, no fork release yet -> none" eval 'action_is none && [[ "$(out base_tag)" == "$n4" && -z "$(out released_tag)" ]]'
 fork_tag "$n4.fork.1"
 nplan nightly
 check "nightly: the head is <nightly>.fork.1 -> none, naming it" eval 'action_is none && [[ "$(out released_tag)" == "$n4.fork.1" ]]'
 fork_commit "fork: more" 'echo more > more.txt'
 nplan nightly
-check "nightly: a new fork commit on the same nightly -> release" action_is release
+check "nightly: a new fork commit on the same nightly -> none (handled by fork-release on push)" \
+  eval 'action_is none && [[ -z "$(out released_tag)" ]]'
 
 # Upstream deletes or moves the nightly the released series sits on.
 git -C "$root/gh/up/t3code.git" tag -d "$n4" > /dev/null
@@ -2092,8 +2093,8 @@ check "workflow: the move step runs only when the checks before it passed (no if
   eval 'awk "/- name: Move the series branch/ { s = 1; next } s && /^      - / { exit } s && /^        if:/ { bad = 1 } END { exit bad }" <<< "$advance_job"'
 check "workflow: series_ref and series_sha reach the plan as environment values only, never as text in a command" \
   eval '[[ "$(grep -F "inputs." "$workflow")" == "          SERIES_REF: \${{ inputs.series_ref }}"$'"'"'\n'"'"'"          SERIES_SHA: \${{ inputs.series_sha }}" ]] && grep -qF "SERIES_REF: \${{ inputs.series_ref }}" <<< "$(sed -n "/^  plan:/,/^  release:/p" "$workflow")" && grep -qF "SERIES_SHA: \${{ inputs.series_sha }}" <<< "$(sed -n "/^  plan:/,/^  release:/p" "$workflow")"'
-check "workflow: action none or release deletes a leftover candidate branch" \
-  eval 'grep -q "fork-follow-push.sh cleanup" <<< "$(grep -B2 -A3 "action == .none. || steps.plan.outputs.action == .release." "$workflow")"'
+check "workflow: action none deletes a leftover candidate branch" \
+  eval 'grep -q "fork-follow-push.sh cleanup" <<< "$(grep -B2 -A3 "steps.plan.outputs.action == .none." "$workflow")"'
 check "workflow: the last sweep reports runs since the run began" \
   eval 'grep -q "SINCE: \${{ needs.guard.outputs.started }}" <<< "$(sed -n "/^  report:/,\$p" "$workflow")"'
 # Each job that reads FORK_PUSH_TOKEN runs in the Environment that holds it, named as in env.
