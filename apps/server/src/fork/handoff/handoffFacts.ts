@@ -169,12 +169,14 @@ export function handoffWriteItems(
 /** A write turn that ended this way may be followed by its handoff (the service judged it). */
 const WRITE_ENDS_BEFORE_HANDOFF = new Set(["completed", "failed", "interrupted"]);
 
-/** The newest run that is part of the thread (a removed queued message leaves a cancelled one). */
+/** The newest started run that is part of the thread (queued runs and removed queued messages are excluded). */
 export function latestStartedRun(
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): OrchestrationV2Run | undefined {
   return runs
-    .filter((run) => run.status !== "cancelled" || run.startedAt !== null)
+    .filter(
+      (run) => run.status !== "queued" && (run.status !== "cancelled" || run.startedAt !== null),
+    )
     .reduce<OrchestrationV2Run | undefined>(
       (latest, run) => (latest === undefined || run.ordinal > latest.ordinal ? run : latest),
       undefined,
@@ -235,7 +237,7 @@ export function runUnderWay(
 
 /**
  * The records as they read once `runId` ends, completed: the turn end's facts for a run still under
- * way. Only that run's own activity goes; a queued follow-up still counts.
+ * way. Only that run's own activity goes; a queued follow-up still counts as a blocker.
  */
 export function recordsAtRunEnd<
   Records extends { readonly runs: ReadonlyArray<OrchestrationV2Run> },
@@ -343,7 +345,9 @@ export function compactAtTokens(usage: ReturnType<typeof newestTokenUsage>): num
 }
 
 export const threadAvailable = (thread: HandoffRecords["thread"]) =>
-  thread.deletedAt === null && thread.archivedAt === null;
+  thread.deletedAt === null &&
+  thread.archivedAt === null &&
+  (thread.handoff === undefined || thread.handoff.state === "failed");
 
 /** The decision's facts, less the settings and the trigger, which the service adds. */
 export function handoffThreadFacts(
