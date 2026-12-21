@@ -8,6 +8,7 @@ to the parent's account.
 Config: ~/.config/usage-guard/config.json (account map, threshold, reserve). Exit 2 = refuse."""
 import datetime
 import json
+import math
 import os
 import re
 import sys
@@ -15,10 +16,12 @@ import sys
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
+import machine_file  # noqa: E402
 import t3_codex_usage  # noqa: E402
 import usage_reserve  # noqa: E402
 
 CFG = os.path.expanduser(os.environ.get("USAGE_GUARD_CONFIG", "~/.config/usage-guard/config.json"))
+DEFAULT_MODEL_POLICY = "/etc/fork-kit/model-policy.json"
 
 def refuse(msg):
     print("usage-guard: " + msg, file=sys.stderr)
@@ -119,9 +122,11 @@ def reserve_gate(cfg, ev, tool, targets, now, unreadable=None):
         usage_reserve.log(r, {"tool": tool, "account": st["account"], "left": st["left"], "unknown": st["why"],
                               "started": started, "kind": kind, "reason": str(reason)[:300],
                               "title": str(title)[:120], "session": ev.get("session_id"), "cwd": ev.get("cwd")}, now)
-    for _, st, kind, reason in decided:
+    for inp, st, kind, reason in decided:
         if not kind:
-            refuse(usage_reserve.refusal(st, r, reason))
+            route = (routing_advice(cfg, ev, tool, inp, now, refused_account=st["account"])
+                     if isinstance(cfg, dict) and st["account"] != "usage-guard config" else None)
+            refuse(usage_reserve.refusal(st, r, reason, next_step=route))
 
 
 def exempt_entry(r, ev, tool, inp):
@@ -326,6 +331,317 @@ def provider_for(cfg, env, prov, model, driver=None):
         return None, model
     return prov, model
 
+def _policy_path(cfg):
+    """Where to read model-policy.json from, or None when explicitly disabled."""
+    if isinstance(cfg, dict) and "modelPolicyFile" in cfg:
+        p = cfg["modelPolicyFile"]
+        return os.path.expanduser(p) if isinstance(p, str) and p.strip() else None
+    if "USAGE_GUARD_MODEL_POLICY" in os.environ:
+        p = os.environ["USAGE_GUARD_MODEL_POLICY"]
+        return os.path.expanduser(p) if p.strip() else None
+    try:
+        with open(machine_file.default_path(), encoding="utf-8") as f:
+            mf = json.load(f)
+        p = (mf.get("model-guard") or {}).get("policyFile") if isinstance(mf, dict) else None
+        if isinstance(p, str) and p.strip():
+            return os.path.expanduser(p)
+    except Exception:
+        pass
+    return DEFAULT_MODEL_POLICY
+
+
+def _load_policy_rows(cfg):
+    """Allowed (driver, model, effort) rows in policy order, or None when unavailable/off."""
+    path = _policy_path(cfg)
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f)
+    except Exception:
+        return None
+    if not isinstance(data, dict) or data.get("mode") == "off":
+        return None
+    allow = data.get("allow")
+    if not isinstance(allow, list) or not allow:
+        return None
+    rows = []
+    for row in allow:
+        if not isinstance(row, dict):
+            continue
+        raw_drv = row.get("driver")
+        drv = _normalize_driver(raw_drv) or (raw_drv.strip() if isinstance(raw_drv, str) and raw_drv.strip() else None)
+        model = row.get("model")
+        if not drv or not isinstance(model, str) or not model.strip():
+            continue
+        effort = row.get("defaultEffort")
+        if not isinstance(effort, str) or not effort.strip():
+            efforts = row.get("efforts")
+            effort = efforts[0] if isinstance(efforts, list) and efforts and isinstance(efforts[0], str) else ""
+        rows.append((drv, model.strip(), effort.strip()))
+    return rows or None
+
+
+def _instance_skipped(raw):
+    if not isinstance(raw, dict):
+        return False
+    if raw.get("enabled") is False or raw.get("installed") is False:
+        return True
+    if raw.get("status") in ("disabled", "error", "unavailable"):
+        return True
+    auth = raw.get("auth")
+    if isinstance(auth, dict) and auth.get("status") == "unauthenticated":
+        return True
+    return False
+
+
+def _driver_instances(cfg, cache_dir, driver):
+    """Return (active_instances, saw_any_for_driver) from cache_dir."""
+    try:
+        files = sorted(os.listdir(cache_dir))
+    except OSError:
+        return [], False
+    active = []
+    saw_any = False
+    for f in files:
+        if not f.endswith(".json"):
+            continue
+        inst = f[:-5]
+        inst_drv = _driver_from_instance(cfg, inst)
+        if inst_drv is None and (inst == driver or inst.startswith(driver + "_")):
+            inst_drv = driver
+        if inst_drv != driver:
+            continue
+        saw_any = True
+        try:
+            with open(os.path.join(cache_dir, f), encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except Exception:
+            active.append((inst, None))
+            continue
+        if _instance_skipped(raw):
+            continue
+        active.append((inst, raw))
+    return active, saw_any
+
+
+def _applicable_windows(driver, model, windows):
+    m = model.lower()
+    if driver == "claudeAgent":
+        fam = next((f for f in ("fable", "opus", "sonnet", "haiku") if f in m), "")
+        out = []
+        for w in windows:
+            if not isinstance(w, dict):
+                continue
+            wid = w.get("id") if isinstance(w.get("id"), str) else ""
+            scoped = next((f for f in ("fable", "opus", "sonnet", "haiku") if f in wid.lower()), None)
+            if scoped and scoped != fam:
+                continue
+            out.append(w)
+        return out
+    if driver == "antigravity":
+        is_gemini = "gemini" in m or bool(re.search(r"(?:^|[^a-z0-9])neon(?:$|[^a-z0-9])", m))
+        out = []
+        for w in windows:
+            if not isinstance(w, dict):
+                continue
+            wid = (w.get("id") if isinstance(w.get("id"), str) else "").lower()
+            if is_gemini and (wid == "3p" or wid.startswith("3p-") or wid.startswith("3p_")):
+                continue
+            if not is_gemini and (wid == "gemini" or wid.startswith("gemini-") or wid.startswith("gemini_")):
+                continue
+            out.append(w)
+        return out
+    return [w for w in windows if isinstance(w, dict)]
+
+
+def _parse_time(v):
+    if not isinstance(v, str) or not v:
+        return None
+    try:
+        t = datetime.datetime.fromisoformat(v.replace("Z", "+00:00"))
+        return t if t.tzinfo is not None else None
+    except ValueError:
+        return None
+
+
+def _fmt_reset(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _finite_number(v):
+    return type(v) is int or (isinstance(v, float) and math.isfinite(v))
+
+
+def _max_used_percent_for(cfg, exempt_ent, inst):
+    mp = usage_reserve.entry_max_used_percent(exempt_ent, inst)
+    if mp is not None:
+        return mp
+    by_acct = cfg.get("maxUsedPercentByAccount")
+    if isinstance(by_acct, dict) and inst in by_acct and usage_reserve.valid_percent(by_acct[inst]):
+        return by_acct[inst]
+    default = cfg.get("maxUsedPercent", 95)
+    return default if usage_reserve.valid_percent(default) else 95
+
+
+def _eval_candidate(cfg, r, exempt_ent, inst, driver, model, raw, now):
+    """Evaluate one (instance, driver, model) against live usage: (status, left, unblock_dt).
+    status is 'available', 'unknown' (missing/stale/corrupt), or 'blocked' (full/reserve/cooldown/pace)."""
+    if not isinstance(raw, dict):
+        return "unknown", None, None
+    lim = raw.get("usageLimits")
+    if not isinstance(lim, dict):
+        return "unknown", None, None
+    windows_raw = lim.get("windows")
+    unavail = lim.get("unavailable")
+    unavail_reason = (unavail.get("reason") if isinstance(unavail, dict)
+                      else (unavail if isinstance(unavail, str) else None))
+    if driver == "codex" and (not windows_raw) and unavail_reason == "unsupported":
+        hours = cfg.get("unsupportedCooldownHours")
+        hours = t3_codex_usage.DEFAULT_COOLDOWN_HOURS if hours is None else hours
+        if type(hours) is int and hours >= 1:
+            try:
+                cooldown = datetime.timedelta(hours=hours)
+                db = cfg.get("stateDatabase") or os.path.expanduser("~/.t3/userdata/statev2.sqlite")
+                row = t3_codex_usage.last_limit_stop(db, inst, now - cooldown, now)
+                if row:
+                    return "blocked", None, t3_codex_usage.read_time(row[0]) + cooldown
+            except Exception:
+                pass
+        return "unknown", None, None
+    if not isinstance(windows_raw, list) or not windows_raw:
+        return "unknown", None, None
+    windows = _applicable_windows(driver, model, windows_raw)
+    if not windows:
+        return "unknown", None, None
+
+    maxp = _max_used_percent_for(cfg, exempt_ent, inst)
+    reserve_lines = (r or {}).get("usedPercentByAccount") or {}
+    res_line = None if exempt_ent else reserve_lines.get(inst)
+    res_ids = set()
+    if res_line is not None:
+        matched_res, _ = usage_reserve.match_windows(r or {}, inst, windows_raw)
+        res_ids = {id(w) for w in matched_res}
+
+    worst = 0.0
+    blocked = False
+    blocking_resets = []
+    active_resets = []
+    active_count = 0
+    for w in windows:
+        used = w.get("usedPercent")
+        if not _finite_number(used) or used < 0:
+            return "unknown", None, None
+        resets_raw = w.get("resetsAt")
+        reset_dt = None
+        if resets_raw is not None:
+            reset_dt = _parse_time(resets_raw)
+            if reset_dt is None:
+                return "unknown", None, None
+            if reset_dt <= now:
+                continue  # window already reset since the reading
+        active_count += 1
+        if reset_dt is not None:
+            active_resets.append(reset_dt)
+        if used >= maxp or (res_line is not None and id(w) in res_ids and used >= res_line):
+            blocked = True
+            if reset_dt is not None:
+                blocking_resets.append(reset_dt)
+        if used > worst:
+            worst = float(used)
+
+    if blocked:
+        return "blocked", None, (max(blocking_resets) if blocking_resets else None)
+
+    if driver == "codex":
+        if active_count == 0:
+            return "unknown", None, None
+        pace_why = t3_codex_usage.pace_windows_problem(cfg, inst, windows_raw, now)
+        if pace_why:
+            if any(tok in pace_why for tok in ("unknown", "expired", "corrupt")):
+                return "unknown", None, None
+            return "blocked", None, (min(active_resets) if active_resets else None)
+
+    if res_line is not None and not res_ids:
+        return "unknown", None, None
+
+    checked = _parse_time(lim.get("checkedAt"))
+    if checked is None:
+        return "unknown", None, None
+    age = (now - checked).total_seconds() / 60
+    if age < -usage_reserve.FUTURE_SKEW_S / 60:
+        return "unknown", None, None
+    max_age = cfg.get("maxAgeMinutes", usage_reserve.DEFAULT_MAX_AGE_MINUTES)
+    if not _finite_number(max_age) or max_age < 0:
+        max_age = usage_reserve.DEFAULT_MAX_AGE_MINUTES
+    if age > max_age:
+        return "unknown", None, None
+    return "available", max(0.0, 100.0 - worst), None
+
+
+def routing_advice(cfg, ev, tool, inp, now, refused_account=None):
+    """Best-first policy alternatives with room (or 'try, unknown' for stale/missing), else queue for earliest reset."""
+    if not isinstance(cfg, dict):
+        return None
+    rows = _load_policy_rows(cfg)
+    if not rows:
+        return None
+    cache_dir = cfg.get("cacheDir")
+    if cache_dir is not None and not isinstance(cache_dir, str):
+        return None
+    cache_dir = os.path.expanduser(cache_dir or "~/.t3/caches")
+    r, bad = usage_reserve.config(cfg)
+    if bad:
+        r = {}
+    exempt_ent = exempt_entry(r, ev, tool, inp) if r else None
+
+    inst_cache = {}
+    available = []
+    unknown = []
+    reset_times = []
+    seen = set()
+
+    for idx, (drv, model, effort) in enumerate(rows):
+        if drv not in inst_cache:
+            active, saw_any = _driver_instances(cfg, cache_dir, drv)
+            inst_cache[drv] = active if saw_any else [(drv, None)]
+        for inst, raw in inst_cache[drv]:
+            key = (inst, model)
+            if key in seen:
+                continue
+            seen.add(key)
+            status, left, reset_dt = _eval_candidate(cfg, r, exempt_ent, inst, drv, model, raw, now)
+            if status == "blocked" and reset_dt is not None and reset_dt > now:
+                reset_times.append(reset_dt)
+            if inst == refused_account:
+                continue
+            label = f"{inst} {model} {effort}" if effort else f"{inst} {model}"
+            if status == "available":
+                available.append((-left, idx, inst, f"use {label}: {round(left)}% left"))
+            elif status == "unknown":
+                unknown.append((idx, inst, f"use {label}: try, unknown"))
+
+    available.sort(key=lambda x: (x[0], x[1], x[2]))
+    unknown.sort(key=lambda x: (x[0], x[1]))
+    earliest = min(reset_times) if reset_times else None
+    choices = [x[3] for x in available] + [x[2] for x in unknown]
+    if choices:
+        msg = "re-route to a child (never inline): " + "; ".join(choices)
+        if not available and earliest is not None:
+            msg += f" (or if refused, queue for earliest reset {_fmt_reset(earliest)})"
+        return msg
+    if earliest is not None:
+        return f"no policy provider has usage left; queue it for the earliest reset ({_fmt_reset(earliest)}), never inline"
+    return "no policy provider has usage left; queue it for the earliest reset, never inline"
+
+
+def _append_route(msg, route):
+    if not route:
+        return msg
+    sep = "" if msg.endswith((".", "!", "?")) else "."
+    return f"{msg}{sep} {route[0].upper()}{route[1:]}."
+
+
 def check(cfg, ev, tool, inp):
     env, prov, model, driver = target_of(inp)
     now = datetime.datetime.now(datetime.timezone.utc)
@@ -340,7 +656,9 @@ def check(cfg, ev, tool, inp):
             codex_cfg = dict(cfg, maxUsedPercent=override, maxUsedPercentByAccount={})
         problem = t3_codex_usage.usage_problem(codex_cfg, env, prov, now)
         if problem:
-            refuse(problem)
+            is_config_err = problem.startswith(("invalid ", "unsupportedCooldownHours"))
+            route = None if is_config_err else routing_advice(cfg, ev, tool, inp, now, refused_account=prov)
+            refuse(_append_route(problem, route))
         return
     acct, model = provider_for(cfg, env, prov, model, driver)
     if acct is None:
@@ -353,12 +671,14 @@ def check(cfg, ev, tool, inp):
     try:
         lim = json.load(open(path)).get("usageLimits") or {}
     except Exception as e:
-        refuse(f"no usage data for account {acct} ({path}: {e}): start refused")
+        route = routing_advice(cfg, ev, tool, inp, now, refused_account=acct)
+        refuse(_append_route(f"no usage data for account {acct} ({path}: {e}): start refused", route))
     checked = lim.get("checkedAt")
     try:
         age = (now - datetime.datetime.fromisoformat(checked.replace("Z", "+00:00"))).total_seconds() / 60
     except Exception:
-        refuse(f"usage data for {acct} has no checkedAt: start refused")
+        route = routing_advice(cfg, ev, tool, inp, now, refused_account=acct)
+        refuse(_append_route(f"usage data for {acct} has no checkedAt: start refused", route))
     maxp = project_max_used_percent(cfg, ev, tool, inp, acct)
     if maxp is None:
         by_acct = cfg.get("maxUsedPercentByAccount")
@@ -399,10 +719,15 @@ def check(cfg, ev, tool, inp):
                     others.append(f"{f[:-5]} {worst}%")
                 except Exception:
                     pass
-        refuse(f"account {acct} is full: {'; '.join(full)}. Start refused. Other accounts (highest non-Fable window): {', '.join(others) or 'none'}. "
-               "Start on an account with usage left (providerInstanceId), or wait for the reset.")
+        route = routing_advice(cfg, ev, tool, inp, now, refused_account=acct)
+        tail = (f" {route[0].upper()}{route[1:]}." if route
+                else " Start on an account with usage left (providerInstanceId), or wait for the reset.")
+        refuse(f"account {acct} is full: {'; '.join(full)}. Start refused. Other accounts (highest non-Fable window): {', '.join(others) or 'none'}.{tail}")
     if age > cfg.get("maxAgeMinutes", 45):
-        refuse(f"usage data for {acct} is {age:.0f} min old (limit {cfg.get('maxAgeMinutes', 45)}): refresh it in T3 (provider status) before starting")
+        route = routing_advice(cfg, ev, tool, inp, now, refused_account=acct)
+        refuse(_append_route(
+            f"usage data for {acct} is {age:.0f} min old (limit {cfg.get('maxAgeMinutes', 45)}): refresh it in T3 (provider status) before starting",
+            route))
 
 if __name__ == "__main__":
     try:

@@ -21,8 +21,7 @@ unaffected; once the config exists, unreadable or invalid config fails closed. E
 
 When a configured account's weekly window is at or above its reserve line, only important work starts on it. Work that
 already runs goes on; nothing is stopped. A new child start (the MCP tools above and the native `Agent` tool) that
-targets an account at reserve and is not important is refused with: `reserve mode: <account> at X% left; only important work starts; queue it for after
-the weekly reset.` The [slot filler](../slot-filler/README.md#usage-reserve-mode) holds its queue the same way. The
+targets an account at reserve and is not important is refused with: `reserve mode: <account> at X% left; only important work starts; ...`. When a model policy is present (`modelPolicyFile` in the guard config, `USAGE_GUARD_MODEL_POLICY`, `model-guard.policyFile` in `/etc/fork-kit/machine.json`, or `/etc/fork-kit/model-policy.json`), any usage refusal (reserve or full) names the policy providers/models that still have usage left (best first; stale or missing readings count as `try, unknown`, not as free), or, when every policy provider is out, tells the caller to queue the work for the earliest reset time rather than doing it inline. The [slot filler](../slot-filler/README.md#usage-reserve-mode) holds its queue the same way. The
 usage is read at the moment of the start ([`common/usage_reserve.py`](../common/usage_reserve.py)); there is no timer.
 
 ```json
