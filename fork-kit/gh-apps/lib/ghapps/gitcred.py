@@ -12,7 +12,7 @@ The rest of this file is the git setting: gh-apps-install --git-credential puts,
   useHttpPath = true
 and self-check reports when git would ask another helper first (gh auth setup-git, run again, resets the list).
 """
-import os, subprocess, sys
+import json, os, subprocess, sys
 
 from . import common as c
 from .common import Refused
@@ -22,6 +22,7 @@ USERNAME = 'x-access-token'
 URL = 'https://github.com'
 HELPER_KEY = f'credential.{URL}.helper'
 PATH_KEY = f'credential.{URL}.useHttpPath'
+SAVED_KEY = 'gh-apps.savedHelpers'   # the user's own list while setup rewrites it (one value: written at once)
 TRUE = ('true', 'yes', 'on', '1')
 
 
@@ -120,23 +121,45 @@ def must(result, what):
         raise Refused(f'git config {what} failed: {c.redact(err).strip()}')
 
 
+def read_saved(git):
+    """The user's own helper list saved by a run that had not finished rewriting it, or None."""
+    code, out, _err = git(['config', '--global', '--get', SAVED_KEY])
+    if code != 0:
+        return None
+    try:
+        saved = json.loads(out)
+    except ValueError:
+        return None
+    if not isinstance(saved, list):
+        return None
+    return [h for h in saved if isinstance(h, str) and h and h != c.GIT_HELPER]
+
+
 def setup(git):
     """Make the agent's global helper list for github.com: reset, this helper, then the user's own. git(args) runs
     the fixed git as the agent and returns (code, stdout, stderr). Returns what changed (nothing on a second run)."""
     code, out, _err = git(['config', '--global', '--null', '--get-all', HELPER_KEY])
     current = out.split('\0')[:-1] if code == 0 else []   # --get-all --null: each value ends with a NUL
-    own = [h for h in current if h and h != c.GIT_HELPER]
-    if not own:   # no github.com helper of the user's: keep the general ones git asked before the reset
-        code, out, _err = git(['config', '--null', '--get-all', 'credential.helper'])
-        values = out.split('\0')[:-1] if code == 0 else []
-        own = [h for h in effective_helpers(('credential.helper', v) for v in values) if h != c.GIT_HELPER]
+    saved = read_saved(git)
+    if saved is not None:   # a run that stopped while it rewrote the list: the user's own list as it was before
+        own = saved
+    else:
+        own = [h for h in current if h and h != c.GIT_HELPER]
+        if not own:   # no github.com helper of the user's: keep the general ones git asked before the reset
+            code, out, _err = git(['config', '--null', '--get-all', 'credential.helper'])
+            values = out.split('\0')[:-1] if code == 0 else []
+            own = [h for h in effective_helpers(('credential.helper', v) for v in values) if h != c.GIT_HELPER]
     want = ['', c.GIT_HELPER] + own
     changed = []
     if current != want:
+        if saved is None:   # one git config write: the list is kept even if this run stops before the last --add
+            must(git(['config', '--global', SAVED_KEY, json.dumps(own)]), SAVED_KEY)
         git(['config', '--global', '--unset-all', HELPER_KEY])
         for value in want:
             must(git(['config', '--global', '--add', HELPER_KEY, value]), f'--add {HELPER_KEY}')
         changed.append(f'{HELPER_KEY}: {", ".join(repr(v) for v in want)}')
+    if saved is not None or current != want:
+        must(git(['config', '--global', '--unset-all', SAVED_KEY]), f'--unset-all {SAVED_KEY}')
     code, out, _err = git(['config', '--global', '--bool', '--get', PATH_KEY])
     if out.strip() != 'true':
         must(git(['config', '--global', PATH_KEY, 'true']), PATH_KEY)
