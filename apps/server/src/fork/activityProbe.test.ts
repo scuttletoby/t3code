@@ -132,6 +132,56 @@ describe("isLocalProbeRequest", () => {
       expect(isLocalProbeRequest(Option.some("127.0.0.1"), { host })).toBe(true);
     },
   );
+
+  it("answers a local caller on one of this machine's own non-loopback addresses, while refusing other machines and proxies", () => {
+    const own = ["100.64.0.7", "fd7a:115c:a1e0::1"];
+    expect(
+      isLocalProbeRequest(
+        Option.some("100.64.0.7"),
+        { host: "100.64.0.7:3774", "sec-fetch-mode": "cors" },
+        own,
+      ),
+    ).toBe(true);
+    expect(
+      isLocalProbeRequest(
+        Option.some("::ffff:100.64.0.7"),
+        { host: "100.64.0.7:3774", "sec-fetch-mode": "cors" },
+        own,
+      ),
+    ).toBe(true);
+    expect(
+      isLocalProbeRequest(
+        Option.some("fd7a:115c:a1e0::1"),
+        { host: "[fd7a:115c:a1e0::1]:3774", "sec-fetch-mode": "cors" },
+        own,
+      ),
+    ).toBe(true);
+    // Another machine on the same tailnet, a proxy, a browser, or DNS rebinding are still refused.
+    expect(isLocalProbeRequest(Option.some("100.64.0.8"), { host: "100.64.0.7:3774" }, own)).toBe(
+      false,
+    );
+    expect(
+      isLocalProbeRequest(
+        Option.some("100.64.0.7"),
+        { host: "100.64.0.7:3774", "x-forwarded-for": "100.64.0.8" },
+        own,
+      ),
+    ).toBe(false);
+    expect(
+      isLocalProbeRequest(
+        Option.some("100.64.0.7"),
+        { host: "100.64.0.7:3774", "sec-fetch-site": "cross-site" },
+        own,
+      ),
+    ).toBe(false);
+    expect(
+      isLocalProbeRequest(Option.some("100.64.0.7"), { host: "rebound.example.test:3774" }, own),
+    ).toBe(false);
+    // Unspecified addresses are never treated as local even if listed.
+    expect(
+      isLocalProbeRequest(Option.some("0.0.0.0"), { host: "0.0.0.0:3774" }, ["0.0.0.0", "::"]),
+    ).toBe(false);
+  });
 });
 
 // Upstream's global readiness middleware holds every HTTP request until the server accepts

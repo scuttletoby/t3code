@@ -166,7 +166,7 @@ export const layerRoutes = Layer.mergeAll(
   ),
   // Off unless automaticUpdates is on; shares the Update button's ServerSelfUpdate in server.ts.
   ServerAutoUpdate.layer,
-  // GET /api/fork/activity: 404 unless activityProbe is on; loopback programs only.
+  // GET /api/fork/activity: 404 unless activityProbe is on; local programs on this machine only.
   ActivityProbe.layer,
   // GET /api/fork/features: what this version does for a linked machine; its token only.
   ForkFeatures.layer,
