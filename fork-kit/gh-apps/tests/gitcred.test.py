@@ -2,7 +2,7 @@
 an App, nothing for any other request, nothing while the host has it off, store and erase do nothing, and the
 git-setting check finds a helper list that a later "helper =" resets.
 python3 -I -B fork-kit/gh-apps/tests/gitcred.test.py"""
-import os, sys, unittest
+import os, shutil, subprocess, sys, tempfile, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit_fixture as kf  # noqa: E402
@@ -83,6 +83,29 @@ class Setting(unittest.TestCase):
         found = gitcred.problems(lambda a: (0, ''.join(f'{k}\n{v}\0' for k, v in reset), ''))
         self.assertEqual(len(found), 1, found)
         self.assertIn("git asks '!gh auth git-credential' first", found[0])
+
+    def test_a_setup_that_stops_half_way_keeps_the_users_own_helpers(self):
+        home = tempfile.mkdtemp(prefix='gitcred-test-')
+        self.addCleanup(shutil.rmtree, home, ignore_errors=True)
+        env = {'HOME': home, 'PATH': os.environ.get('PATH', '/usr/bin:/bin'), 'GIT_CONFIG_NOSYSTEM': '1'}
+
+        def git(args):
+            r = subprocess.run(['git', *args], env=env, capture_output=True, text=True)
+            return r.returncode, r.stdout, r.stderr
+
+        def stops_after_unset(args):
+            if '--add' in args:
+                raise KeyboardInterrupt
+            return git(args)
+
+        git(['config', '--global', '--add', KEY, '!gh auth git-credential'])   # gh auth setup-git
+        with self.assertRaises(KeyboardInterrupt):
+            gitcred.setup(stops_after_unset)
+        gitcred.setup(git)
+        code, out, _ = git(['config', '--global', '--null', '--get-all', KEY])
+        self.assertEqual(out.split('\0')[:-1], ['', c.GIT_HELPER, '!gh auth git-credential'])
+        self.assertEqual(gitcred.setup(git), [])                                  # runs again: nothing changes
+        self.assertNotEqual(git(['config', '--global', '--get', gitcred.SAVED_KEY])[0], 0)
 
 
 if __name__ == '__main__':

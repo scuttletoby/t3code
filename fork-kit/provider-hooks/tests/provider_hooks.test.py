@@ -3,6 +3,7 @@ Antigravity adapter's answers, and install + uninstall. Run: python3 -I -B fork-
 import json
 import os
 import pwd
+import shutil
 import stat
 import subprocess
 import sys
@@ -168,6 +169,24 @@ class ProviderHooks(unittest.TestCase):
         self.assertEqual(r.read('/etc/codex/requirements.toml'), 'allowed_sandbox_modes = ["read-only"]\n')
         with open(link) as fh:
             self.assertEqual(fh.read(), '{"mine": {}}')
+
+    def test_a_link_in_the_users_home_is_never_followed(self):
+        r = self.r
+        elsewhere = os.path.join(r.root, 'elsewhere')
+        os.makedirs(elsewhere)
+        for name, to in (('.gemini', elsewhere), ('.gemini/config', elsewhere)):
+            gemini = os.path.join(r.home, '.gemini')
+            if os.path.islink(gemini):
+                os.unlink(gemini)
+            elif os.path.lexists(gemini):
+                shutil.rmtree(gemini)
+            if name == '.gemini/config':
+                os.makedirs(os.path.join(r.home, '.gemini'))
+            os.symlink(to, os.path.join(r.home, name))
+            res = r.run('apply')
+            self.assertEqual(res.returncode, 1, name)
+            self.assertIn('is a link or not a folder', res.stderr)
+            self.assertEqual(os.listdir(elsewhere), [], name)
 
     def test_antigravity_answers(self):
         r = self.r

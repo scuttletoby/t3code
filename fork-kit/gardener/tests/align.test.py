@@ -41,6 +41,7 @@ class FakeEnv:
         self.boot = {}                  # (kit, sha) -> returncode
         self.selfcheck = {}             # self-check command -> the kit sha it fails at
         self.libexec = None             # folder of kit folders: a good bootstrap switches current
+        self.on_branch = {}             # sha -> compare status against ci-release (else diverged)
 
     def ls_remote(self, repo, *refs):
         self.calls.append(('ls-remote', repo))
@@ -59,6 +60,8 @@ class FakeEnv:
         if path.endswith('/releases/latest'):
             return {'tag_name': 'v1.0.0'}
         repo = '/'.join(path.split('/')[1:3])
+        if '/compare/' in path:
+            return {'status': self.on_branch.get(path.split('/compare/')[1].split('...')[0], 'diverged')}
         if '/contents/fork-kit/adopt?' in path:      # the release's adopt folder
             return [{'name': n, 'type': 'file'} for n in ('adopt.py', 'project.py', 'README.md')] + \
                 [{'name': 'tests', 'type': 'dir'}]
@@ -177,6 +180,22 @@ class Pins(Base):
         self.env.tip = SHA[self.env.latest]
         self.tick(NOW + datetime.timedelta(minutes=30))
         self.assertEqual(len(self.pin_runs()), 1)
+
+    def test_a_tag_off_the_release_branch_runs_nothing(self):
+        # a pushed ci/v8 that is not on ci-release: its adopt code is never fetched or run, a note and a finding
+        self.app()
+        self.opens()
+        self.env.tip = SHA[7]
+        r = self.tick()
+        self.assertEqual(self.pin_runs(), [])
+        self.assertFalse([c for c in self.env.calls if c[0] == 'raw'])
+        self.assertIn('not on the ci-release branch', r['note'])
+        self.assertIn('align.release-off-branch', [f['id'] for f in self.findings()])
+        # the same commit behind the tip (ci-release moved on) is a real release: the pull request opens
+        self.env.on_branch[SHA[8]] = 'ahead'
+        r = self.tick(NOW + datetime.timedelta(minutes=15))
+        self.assertEqual(len(self.pin_runs()), 1)
+        self.assertNotIn('note', r)
 
     def test_current_source_and_not_adopted_are_left_alone(self):
         self.app(tag='ci/v8')
