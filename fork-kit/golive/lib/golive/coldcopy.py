@@ -15,7 +15,8 @@ Every change is made inside a journalled step (journal.py); the checks and the w
 A guard (a second detached unit, started before T3 stops) waits for the run to end however it ends and starts T3
 again if the run left it stopped, so a killed copy cannot leave T3 down.
 """
-import contextlib, ctypes, datetime, errno, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, time
+import contextlib, ctypes, datetime, errno, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, \
+    tempfile, time
 
 from golive import check as check_mod, handoff, journal, live, osadapter, strays
 
@@ -49,7 +50,14 @@ GUARD_WAIT = 30  # seconds for the guard to say it waits, before T3 may stop
 GUARD_LOG = 'guard.log'
 HOOK_TIMEOUT, QUIET_TIMEOUT, CHUNK = 120, 30, 8 << 20
 DEFAULT_RESTORE = (live.DATABASE, 'settings.json')
+# Exact top-level files a rollback restores and a rehearsal reads: statev2.sqlite (with -wal/-journal) and
+# settings.json. Providers, attachments, render tests, legacy state.sqlite and caches are neither restored by a
+# rollback nor needed by startup/migrations.
+ROLLBACK_FILES = frozenset(n for name in DEFAULT_RESTORE
+                           for n in ([name, f'{name}-wal', f'{name}-journal'] if name.endswith('.sqlite') else [name]))
 MB = 1024 * 1024
+_FICLONE = 0x40049409  # Linux ioctl(dst_fd, FICLONE, src_fd): copy-on-write extent sharing (btrfs, XFS, etc.)
+_CLONE_NOFOLLOW = 0x0001  # macOS APFS clonefile(2): do not follow symlinks
 _clock = time.monotonic  # the stop limit's clock; tests change it
 
 
@@ -90,25 +98,140 @@ def _in_time(deadline):
         raise TimeoutError('stopLimitSeconds passed; T3 is started again and this copy stays incomplete')
 
 
+def _try_reflink_fd(src_fd, dst_fd):
+    """Attempt a Linux FICLONE copy-on-write clone between open fds. Returns True on success, False if unsupported."""
+    if not sys.platform.startswith('linux'):
+        return False
+    try:
+        fcntl.ioctl(dst_fd, _FICLONE, src_fd)
+        return True
+    except OSError:
+        return False
+
+
+def _try_clonefile(src, dst):
+    """Attempt a macOS APFS clonefile(2) without following symlinks. Returns True on success, False if unsupported."""
+    if sys.platform != 'darwin':
+        return False
+    try:
+        libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+        rc = libc.clonefile(os.fsencode(src), os.fsencode(dst), _CLONE_NOFOLLOW)
+        return rc == 0
+    except OSError:
+        return False
+
+
+def supports_reflink(src_dir, dst_dir):
+    """Runtime detection of copy-on-write reflink support between `src_dir` and `dst_dir` (never hard-coded by
+    machine, never writes into `src_dir`). Returns True when a tiny file can be reflinked into `dst_dir`."""
+    try:
+        src_ex, dst_ex = _existing(src_dir), _existing(dst_dir)
+        if _device(src_ex) != _device(dst_ex):
+            return False
+    except OSError:
+        return False
+    if not (sys.platform.startswith('linux') or sys.platform == 'darwin'):
+        return False
+    # Prefer probing from an existing small regular file in src_ex (proves cross-subvolume compatibility on btrfs
+    # with zero writes to src_ex and takes < 1 ms).
+    probe_src = None
+    try:
+        for name in ('settings.json', *sorted(os.listdir(src_ex))[:16]):
+            cand = os.path.join(src_ex, name)
+            try:
+                st = os.lstat(cand)
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 65536:
+                probe_src = cand
+                break
+    except OSError:
+        pass
+    tmp_src, tmp_dst = None, None
+    try:
+        if probe_src is None:
+            fd, tmp_src = tempfile.mkstemp(prefix='.golive-reflink-src-', dir=dst_ex)
+            try:
+                os.write(fd, b'0' * 4096)
+            finally:
+                os.close(fd)
+            probe_src = tmp_src
+        if sys.platform == 'darwin':
+            tmp_dst = os.path.join(dst_ex, f'.golive-reflink-dst-{os.getpid()}-{os.urandom(4).hex()}')
+            return _try_clonefile(probe_src, tmp_dst)
+        fd_out, tmp_dst = tempfile.mkstemp(prefix='.golive-reflink-dst-', dir=dst_ex)
+        try:
+            fd_in = os.open(probe_src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+            try:
+                return _try_reflink_fd(fd_in, fd_out)
+            finally:
+                os.close(fd_in)
+        finally:
+            os.close(fd_out)
+    except OSError:
+        return False
+    finally:
+        for p in (tmp_dst, tmp_src):
+            if p is not None:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+
+def reflink_overhead(total_bytes):
+    """Conservative metadata/extent overhead for a reflinked copy (proportional to size, capped at 64 MB)."""
+    return min(64 * MB, max(0, total_bytes // 100))
+
+
+def _hash_stream(f, deadline=None):
+    """SHA256 and byte count of an open binary file from offset 0 (no page-cache drop; read_back uses _hash)."""
+    f.seek(0)
+    h, size = hashlib.sha256(), 0
+    for chunk in iter(lambda: f.read(CHUNK), b''):
+        _in_time(deadline)
+        h.update(chunk)
+        size += len(chunk)
+    return size, h.hexdigest()
+
+
 def _copy_file(src, dst, deadline, mode):
-    """Copy src to a new file dst (never over one) and return (bytes, sha256 of what was read); fsynced. The stop
-    window's copy: few files (the final pass), so one sync each is cheap and names the file that failed."""
+    """Copy src to a new file dst (never over one) and return (bytes, sha256 of what was read); fsynced. Uses a
+    copy-on-write reflink (FICLONE on Linux, clonefile on macOS) where the filesystem supports it, falling back to a
+    plain chunked copy."""
+    if _try_clonefile(src, dst):
+        os.chmod(dst, mode)
+        fd = os.open(dst, os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        with open(dst, 'rb') as f:
+            return _hash_stream(f, deadline)
     h, size = hashlib.sha256(), 0
     fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
+    reflinked = False
     try:
         with open(src, 'rb') as f:
-            for chunk in iter(lambda: f.read(CHUNK), b''):
-                _in_time(deadline)
-                h.update(chunk)
-                size += len(chunk)
-                view = memoryview(chunk)
-                while view:
-                    view = view[os.write(fd, view):]
-        os.fchmod(fd, mode)
-        os.fsync(fd)
+            if _try_reflink_fd(f.fileno(), fd):
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+                reflinked = True
+                size, digest = _hash_stream(f, deadline)
+            else:
+                for chunk in iter(lambda: f.read(CHUNK), b''):
+                    _in_time(deadline)
+                    h.update(chunk)
+                    size += len(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(fd, view):]
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+                digest = h.hexdigest()
     finally:
         os.close(fd)
-    return size, h.hexdigest()
+    return size, digest
 
 
 def _raise(error):
@@ -120,10 +243,12 @@ def _sig(st):
     return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, st.st_mode)
 
 
-def plan(userdata, skip=frozenset(), live=False, sigs=None):
+def plan(userdata, skip=frozenset(), live=False, sigs=None, only=ROLLBACK_FILES):
     """What a copy takes from userdata/: [{'path', 'kind', 'bytes', 'mode'[, 'target']}] top-down, and the total
-    bytes. Plain files, folders and links; anything else (a socket, a fifo) is left out and named. A folder that
-    cannot be read raises OSError (a copy that says complete must hold everything). T3's write temp folders
+    bytes. By default (`only=ROLLBACK_FILES`) takes only the files a rollback restores and a rehearsal reads
+    (`statev2.sqlite`, its `-wal`/`-journal`, and `settings.json`), never descending into providers/, attachments/,
+    render tests or caches. Plain files, folders and links; anything else (a socket, a fifo) is left out and named. A
+    folder that cannot be read raises OSError (a copy that says complete must hold everything). T3's write temp folders
     (T3_WRITE_TEMP) are never taken. live=True: T3 runs and may change the home while it is walked, so an entry or
     folder below userdata/ that is gone or changed kind when it is looked at (ENOENT; ENOTDIR, a folder now a file;
     EINVAL, a link now something else) is left out: the final pass takes it as it is then; every other error still
@@ -133,14 +258,15 @@ def plan(userdata, skip=frozenset(), live=False, sigs=None):
             return  # a folder T3 removed or replaced between its parent's listing and its own
         raise error
     entries, total, left_out = [], 0, []
+    only_lower = frozenset(k.casefold() for k in only) if only is not None else None
     # fwalk, not walk: it lists each folder through a handle it opened and checked to be the folder lstat saw, so a
     # folder T3 swaps for a link at any moment is never listed through the link (walk lists by path, later)
     for d, dirs, names, dir_fd in os.fwalk(userdata, onerror=onerror, follow_symlinks=False):
         rel_d = os.path.relpath(d, userdata)
         for n in sorted(dirs + names):
             rel = n if rel_d == '.' else f'{rel_d}/{n}'
-            if rel_d == '.' and (n in SKIP or n in skip or n.endswith('-shm') or ASIDE in n
-                                 or (n.startswith('.') and RESTORE_TEMP in n)):
+            if rel_d == '.' and ((only_lower is not None and n.casefold() not in only_lower) or n in SKIP or n in skip
+                                 or n.endswith('-shm') or ASIDE in n or (n.startswith('.') and RESTORE_TEMP in n)):
                 if n in dirs:
                     dirs.remove(n)
                 continue
@@ -263,8 +389,9 @@ def _syncfs(path):
 
 def _precopy_file(src, dst):
     """The pre-copy of one file, while T3 runs: (bytes, sha256 of what was read, _sig before the read, _sig after),
-    or None when src is gone or is no longer a plain file (T3 changed it: the final pass decides). Not synced here
-    (precopy syncs the folder once)."""
+    or None when src is gone or is no longer a plain file (T3 changed it: the final pass decides). Uses a
+    copy-on-write reflink where supported, falling back to a plain chunked copy. Not synced here (precopy syncs the
+    folder once)."""
     try:
         fd_in = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
     except OSError as e:
@@ -275,24 +402,40 @@ def _precopy_file(src, dst):
         before = os.fstat(fd_in)
         if not stat.S_ISREG(before.st_mode):
             return None
+        if _try_clonefile(src, dst):
+            os.chmod(dst, stat.S_IMODE(before.st_mode))
+            after = os.fstat(fd_in)
+            with open(dst, 'rb') as f:
+                size, digest = _hash_stream(f)
+            return size, digest, _sig(before), _sig(after)
         h, size = hashlib.sha256(), 0
+        reflinked = False
         fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC, 0o600)
         try:
-            while chunk := os.read(fd_in, CHUNK):
-                h.update(chunk)
-                size += len(chunk)
-                view = memoryview(chunk)
-                while view:
-                    view = view[os.write(fd, view):]
-            os.fchmod(fd, stat.S_IMODE(before.st_mode))  # the mode of the file read, not the walk's look at the name
+            if _try_reflink_fd(fd_in, fd):
+                os.fchmod(fd, stat.S_IMODE(before.st_mode))
+                reflinked = True
+            else:
+                while chunk := os.read(fd_in, CHUNK):
+                    h.update(chunk)
+                    size += len(chunk)
+                    view = memoryview(chunk)
+                    while view:
+                        view = view[os.write(fd, view):]
+                os.fchmod(fd, stat.S_IMODE(before.st_mode))  # the mode of the file read, not the walk's look at the name
         finally:
             os.close(fd)
-        return size, h.hexdigest(), _sig(before), _sig(os.fstat(fd_in))
+        after = os.fstat(fd_in)
+        if reflinked:
+            with open(dst, 'rb') as f:
+                size, digest = _hash_stream(f)
+            return size, digest, _sig(before), _sig(after)
+        return size, h.hexdigest(), _sig(before), _sig(after)
     finally:
         os.close(fd_in)
 
 
-def precopy(run, home, dest, made):
+def precopy(run, home, dest, made, rollout_copy=False):
     """The pre-copy (in a step, while T3 runs): every planned entry of the live home into the new folder
     dest/userdata, one sync of the folder at the end, then every copied file read back from disk. Returns what it
     holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled, copy _sig)}: settled when the file
@@ -310,6 +453,9 @@ def precopy(run, home, dest, made):
     made.append(dest)
     with open(os.path.join(dest, PRE_COPY_MARK), 'x') as f:  # whose pre-copy this is (drop_left_pre_copies)
         f.write(run.id)
+    if rollout_copy:
+        with open(os.path.join(dest, ROLLOUT_COPY_MARK), 'x') as f:  # scratch rehearsal copy owned by a rollout
+            f.write(run.id)
     os.mkdir(out, 0o700)
     held = {}
     for e in entries:
@@ -429,6 +575,8 @@ def drop(run, backup_dir, dest):
 
 # in a pre-copy folder: the id of the run that made it, so only that run's own pre-copy is ever removed
 PRE_COPY_MARK = '.golive-pre-copy'
+# in a copy folder taken by a rollout solely as rehearsal input: removed if the rollout fails or stops before switch
+ROLLOUT_COPY_MARK = '.golive-rollout-copy'
 
 
 @contextlib.contextmanager
@@ -1353,20 +1501,99 @@ def _free_bytes(path):
     return st.f_bavail * st.f_frsize
 
 
-def _free_check(cfg, total, incomplete=(), kept=()):
-    """Refused unless the backup disk holds the copy plus the floor and the stateDir disk (the journal, the guard
-    log) keeps the floor free; a disk holding both needs the copy plus one floor. A refusal names the incomplete
-    copy folders (never used) and the files restores kept that the owner may remove to make room."""
+def _total_bytes(path):
+    st = os.statvfs(path)
+    return st.f_blocks * st.f_frsize
+
+
+def _reserve_from_config(cfg_path, total, dev):
+    """Read an external job's JSON config (e.g. a database backup config holding min_free_pct/min_free_gb or
+    minFreePct/minFreeGb) and return (reserve_bytes, label) for the filesystem `dev`. Fails closed (journal.Refused)
+    when a configured file cannot be read or parsed."""
+    try:
+        with open(cfg_path, encoding='utf-8') as f:
+            data = json.load(f)
+    except (OSError, ValueError) as e:
+        raise journal.Refused(f'cannot read disk reserve config {cfg_path}: {e}; nothing was changed') from None
+    if not isinstance(data, dict):
+        raise journal.Refused(f'disk reserve config {cfg_path} must be a JSON object; nothing was changed')
+    other_path = data.get('backup_dir') or data.get('backupDir') or data.get('path')
+    if isinstance(other_path, str) and os.path.isabs(other_path):
+        try:
+            if _device(_existing(other_path)) != dev:
+                return 0, None
+        except OSError:
+            pass
+    pct = data.get('min_free_pct') if 'min_free_pct' in data else data.get('minFreePct')
+    gb = data.get('min_free_gb') if 'min_free_gb' in data else data.get('minFreeGb')
+    pct_bytes, gb_bytes = 0, 0
+    if pct is not None:
+        if isinstance(pct, bool) or not isinstance(pct, (int, float)) or not (0 <= pct < 100):
+            raise journal.Refused(f'{cfg_path}: invalid min_free_pct ({pct!r}); nothing was changed')
+        pct_bytes = int(total * pct / 100)
+    if gb is not None:
+        if isinstance(gb, bool) or not isinstance(gb, (int, float)) or gb < 0 or gb == float('inf'):
+            raise journal.Refused(f'{cfg_path}: invalid min_free_gb ({gb!r}); nothing was changed')
+        gb_bytes = int(gb * 1024 * MB)
+    best = max(pct_bytes, gb_bytes)
+    if best == 0:
+        return 0, None
+    parts = ([f'{pct:g}%'] if pct else []) + ([f'{gb:g} GB'] if gb else [])
+    return best, f'reserve {"/".join(parts)} from {cfg_path}'
+
+
+def floor_bytes(cfg, path):
+    """(bytes, why) that must remain free on the filesystem holding `path`: the strictest of golive.freeFloorMb,
+    golive.freeFloorPct, the shared machine "disk" section (minFreePct/minFreeGb), and any configured
+    golive.diskReserveConfigs on the same disk."""
+    ex = _existing(path)
+    total, dev = _total_bytes(ex), _device(ex)
+    best, why = cfg.free_floor_mb * MB, f'floor {cfg.free_floor_mb} MB'
+    if getattr(cfg, 'free_floor_pct', 0):
+        pct_b = int(total * cfg.free_floor_pct / 100)
+        if pct_b > best:
+            best, why = pct_b, f'floor {cfg.free_floor_pct:g}% ({best_mb(pct_b)} MB)'
+    spct = getattr(cfg, 'shared_min_free_pct', 0)
+    sgb = getattr(cfg, 'shared_min_free_gb', 0)
+    if spct or sgb:
+        shared_b = max(int(total * spct / 100), int(sgb * 1024 * MB))
+        if shared_b > best:
+            parts = ([f'{spct:g}%'] if spct else []) + ([f'{sgb:g} GB'] if sgb else [])
+            best, why = shared_b, f'machine disk reserve {"/".join(parts)} ({shared_b // MB} MB)'
+    for reserve_path in getattr(cfg, 'disk_reserve_configs', ()):
+        ext_b, ext_why = _reserve_from_config(reserve_path, total, dev)
+        if ext_b > best:
+            best, why = ext_b, f'{ext_why} ({ext_b // MB} MB)'
+    return best, why
+
+
+def best_mb(value):
+    return value // MB
+
+
+def _free_check(cfg, total, incomplete=(), kept=(), reflink=None):
+    """Refused unless the backup disk holds the copy (or reflink overhead) plus the effective floor/reserve and the
+    stateDir disk (the journal, the guard log) keeps its floor/reserve free; a disk holding both needs the copy plus
+    one floor. A refusal names the incomplete copy folders (never used) and the files restores kept that the owner
+    may remove to make room."""
+    if reflink is None:
+        reflink = supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
+    copy_need = reflink_overhead(total) if reflink else total
     need = {}
-    for folder, size in ((cfg.backup_dir, total), (cfg.state_dir, 0)):
+    for folder, size in ((cfg.backup_dir, copy_need), (cfg.state_dir, 0)):
         path = _existing(folder)
-        need.setdefault(_device(path), [path, cfg.free_floor_mb * MB])[1] += size
-    for path, want in need.values():
+        dev = _device(path)
+        if dev not in need:
+            fl, fl_why = floor_bytes(cfg, path)
+            need[dev] = [path, fl, fl_why]
+        need[dev][1] += size
+    for path, want, fl_why in need.values():
         free = _free_bytes(path)
         if free < want:
-            raise journal.Refused(f'{path}: {free // MB} MB free, needs {want // MB} MB (the copy {total // MB} MB '
-                                  f'on the backup disk, floor {cfg.free_floor_mb} MB); nothing was changed'
-                                  f'{_room_note(incomplete, kept)}')
+            copy_note = (f'reflink overhead {copy_need // MB} MB for {total // MB} MB copy'
+                         if reflink else f'the copy {total // MB} MB on the backup disk')
+            raise journal.Refused(f'{path}: {free // MB} MB free, needs {want // MB} MB ({copy_note}, {fl_why}); '
+                                  f'nothing was changed{_room_note(incomplete, kept)}')
 
 
 def _room_note(incomplete, kept):
@@ -1525,18 +1752,20 @@ def _live_target_problem(cfg, adapter, run):
                                   f'checks do not hold: {"; ".join(wrong[:8])}; nothing was changed')
 
 
-def run_copy(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False):
+def run_copy(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False, rollout_copy=False):
     """The practice stop, in this process. Returns the result dict; raises journal.Refused (nothing changed or
     all undone), journal.Busy / Unfinished, or the error that ended a run (it then needs settling). When more
     than one thing failed, the first error is raised with the others as notes. From just before the stop until T3
     is verified again, upstream's update marker is kept and the home stays owned (handoff.py)."""
     with handoff.run_scope(cfg.home):  # a run that did not verify T3 leaves the marker to run out (60 s)
-        return _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok)
+        return _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok, rollout_copy=rollout_copy)
 
 
-def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
+def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_copy=False):
+    from golive import prune  # it uses this module
     with journal.run(cfg.state_dir, 'copy') as run:
         drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
+        prune.before_copy(run, cfg, say)  # prune old copies beyond keepCopies before space check and pre-copy
         code, result = check_mod.run_check(cfg, adapter, own_run=run, ssh_clients_ok=ssh_clients_ok)
         failed = [f'{c["name"]}: {c["detail"]}' for c in result['checks'] if not c['ok']]
         if code != 0:
@@ -1568,11 +1797,14 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
         say(f'pre-copy of the home into {dest}, while T3 runs')
         # the folder is the run's copy, kept (dropped_if_unused), once the copy at the stop began, and from the stop
         # until T3 is verified running again: never a home-sized delete while T3 may be down
-        keep = {'stopped': False, 'copying': False, 'runsAgain': False}
-        with dropped_if_unused(run, cfg.backup_dir, dest,
-                               lambda: keep['copying'] or (keep['stopped'] and not keep['runsAgain'])) as made:
+        keep = {'stopped': False, 'copying': False, 'runsAgain': False, 'manifest': False}
+        with dropped_if_unused(
+            run, cfg.backup_dir, dest,
+            lambda: ((keep['copying'] and (not rollout_copy or keep['manifest']))
+                     or (keep['stopped'] and not keep['runsAgain'])),
+        ) as made:
             with run.step('pre-copy', dest=dest, throwaway=True) as facts:
-                held = precopy(run, cfg.home, dest, made)
+                held = precopy(run, cfg.home, dest, made, rollout_copy=rollout_copy)
                 facts['files'] = sum(h[0] == 'file' for h in held.values())
             with run.step('guard') as facts:
                 unit = facts['unit'] = f't3-golive-guard-{os.getpid()}-{os.urandom(3).hex()}'
@@ -1634,6 +1866,7 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
                         'manifestVersion': MANIFEST_VERSION, 'complete': True, 'createdAt': _stamp(), 'runId': run.id,
                         'home': cfg.home, 'liveVersion': server['version'], 'bytes': total, 'files': entries,
                         'leftOut': left_out})
+                    keep['manifest'] = True
                     facts['manifest'] = os.path.join(dest, MANIFEST)
                     facts['reportCounts'] = result.get('counts')  # read by check before the wait; `back` compares
             except BaseException as e:

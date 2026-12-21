@@ -249,6 +249,7 @@ class Ways(BackBase):
         self.assertEqual(self.order(), [first, second])
 
     def test_an_unknown_run_counts_as_before_the_journals_first_run(self):
+        self.m.config(keepCopies=3)
         first, second = self.two_copies()
         runs = journal.read(self.m.state)[0]
         self.manifest(first, runId=runs[0]['id'])  # the journal's first run, place 0
@@ -1547,7 +1548,7 @@ class Status(BackBase):
         self.assertEqual(back.ways(cfg, self.adapter)['w1']['copy'], self.copy)
         code, out = self.status()
         self.assertIn(f'removal stopped half-way (never used; the next verified switch finishes it) {half}', out)
-        self.assertIn('a verified switch keeps the newest 2 known-good copies (keepCopies)', out)
+        self.assertIn('a verified switch keeps the newest 1 known-good copies (keepCopies)', out)
 
     def test_a_failed_back_is_named_by_status_never_up(self):
         self.live_report()
