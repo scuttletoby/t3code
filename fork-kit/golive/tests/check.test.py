@@ -641,13 +641,60 @@ class Refusals(CheckBase):
         return mock.patch.multiple(check.os, statvfs=statvfs, stat=stat)
 
     def test_free_disk_is_twice_the_database_plus_floor(self):
+        from golive import coldcopy
         self.m.standard()
         self.m.config(freeFloorMb=0)
         db = 4096 + 16 + 1024  # the fixture's database with its WAL
-        with self.free_disk(lambda path: 2 * db - 1):
-            self.refused('free disk', 'need')
-        with self.free_disk(lambda path: 2 * db):
-            self.assertEqual(self.check()[0], 0)
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=False):
+            with self.free_disk(lambda path: 2 * db - 1):
+                self.refused('free disk', 'need')
+            with self.free_disk(lambda path: 2 * db):
+                self.assertEqual(self.check()[0], 0)
+        # With CoW reflink, copying shares extents so only database growth + tiny overhead + floor is needed.
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=True):
+            need = db + coldcopy.reflink_overhead(db)
+            with self.free_disk(lambda path: need - 1):
+                self.refused('free disk', 'need')
+            with self.free_disk(lambda path: need):
+                self.assertEqual(self.check()[0], 0)
+
+    def test_free_disk_respects_shared_disk_section_and_reserve_configs(self):
+        from golive import coldcopy
+        self.m.standard()
+        # Shared top-level "disk" section in machine.json (e.g. 15% reserve) applies even when freeFloorMb=0.
+        with open(self.m.path('etc/machine.json')) as f:
+            doc = json.load(f)
+        doc['golive']['freeFloorMb'] = 0
+        doc['disk'] = {'minFreePct': 15, 'minFreeGb': 0}
+        self.m.write('etc/machine.json', json.dumps(doc))
+        total = 1000 * check.MB
+        real_statvfs = os.statvfs
+
+        def fake_vfs(avail):
+            def statvfs(path):
+                st = real_statvfs(path)
+                return os.statvfs_result((1, 1, total, avail, avail) + tuple(st)[5:])
+            return mock.patch.object(check.os, 'statvfs', statvfs)
+
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=True):
+            with fake_vfs(140 * check.MB):  # below 15% (150 MB)
+                self.refused('free disk', 'machine disk reserve')
+            with fake_vfs(160 * check.MB):  # above 15% + tiny test DB
+                self.assertEqual(self.check()[0], 0)
+
+        # External job reserve config (e.g. backup tool with min_free_pct / min_free_gb) also raises the floor.
+        ext = self.m.write('etc/backup-reserve.json', json.dumps({'min_free_pct': 20, 'min_free_gb': 0}))
+        doc['golive']['diskReserveConfigs'] = [ext]
+        self.m.write('etc/machine.json', json.dumps(doc))
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=True):
+            with fake_vfs(180 * check.MB):  # above 15% shared, below 20% external
+                self.refused('free disk', 'reserve')
+            with fake_vfs(210 * check.MB):
+                self.assertEqual(self.check()[0], 0)
+
+        # Unreadable reserve config fails closed (never silently ignored).
+        os.unlink(ext)
+        self.refused('free disk', 'cannot read disk reserve config')
 
     def test_backups_on_another_disk_need_the_database_on_each(self):
         self.m.standard()
