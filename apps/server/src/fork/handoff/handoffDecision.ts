@@ -46,7 +46,8 @@ export type HandoffBlocker =
   | { readonly kind: "child-result-waiting" }
   | { readonly kind: "fork-or-merge" }
   | { readonly kind: "background-work"; readonly detail: string }
-  | { readonly kind: "goal-active" };
+  | { readonly kind: "goal-active" }
+  | { readonly kind: "slot-waiting"; readonly detail: string };
 
 export interface HandoffFacts {
   readonly trigger: HandoffTrigger;

@@ -109,6 +109,12 @@ describe("the handoff waiting chip (HO5)", () => {
       id: "fork-handoff-waiting",
       title: "Handoff waiting on a child's result not read yet, an active goal",
     });
+    expect(
+      handoffWaitingItem([{ kind: "slot-waiting", detail: "3 of 3 slots in use" }]),
+    ).toMatchObject({
+      id: "fork-handoff-waiting",
+      title: "Handoff waiting on an agent slot (3 of 3 slots in use)",
+    });
   });
 });
 
