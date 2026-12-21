@@ -31,17 +31,22 @@ export function useGuardApprovalItems(
   );
   const shown = rows.filter((row) => ids.has(row.approval.id));
   if (shown.length === 0) return NONE;
-  return shown.map((row) => ({
-    id: `fork-guard-approval:${guardApprovalRowKey(row)}`,
-    variant: "warning",
-    icon: createElement(ShieldAlertIcon),
-    title: "A guard refused a command in this thread's work",
-    description:
-      "Approve once and the thread that hit the guard is woken to run exactly this command; nothing waits meanwhile.",
-    children: createElement(GuardApprovalCard, {
-      row,
-      pressing: pressing.has(guardApprovalRowKey(row)),
-      decide,
-    }),
-  }));
+  return shown.map((row) => {
+    const isOverride = row.approval.kind === "override";
+    const taskLabel = row.approval.title ?? row.approval.toolName ?? "this start";
+    return {
+      id: `fork-guard-approval:${guardApprovalRowKey(row)}`,
+      variant: "warning",
+      icon: createElement(ShieldAlertIcon),
+      title: isOverride ? "Allow this once?" : "A guard refused a command in this thread's work",
+      description: isOverride
+        ? `${row.approval.guard} blocked "${taskLabel}". Allow once lets this thread retry that exact call once.`
+        : "Approve once and the thread that hit the guard is woken to run exactly this command; nothing waits meanwhile.",
+      children: createElement(GuardApprovalCard, {
+        row,
+        pressing: pressing.has(guardApprovalRowKey(row)),
+        decide,
+      }),
+    };
+  });
 }

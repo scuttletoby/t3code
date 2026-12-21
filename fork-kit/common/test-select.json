@@ -3,6 +3,7 @@
     "fork-kit/common/tests/alert.test.py",
     "fork-kit/common/tests/branch_work.test.py",
     "fork-kit/common/tests/free_contract.test.py",
+    "fork-kit/common/tests/guard_override.test.py",
     "fork-kit/common/tests/kit_install.test.py",
     "fork-kit/common/tests/machine_file.test.py",
     "fork-kit/common/tests/t3_api.test.py"

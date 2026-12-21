@@ -138,6 +138,10 @@
     "t3ModelManifests": ["/srv/example/t3-home/userdata/model-manifest.json"],
     "t3ServerStates": ["/srv/example/t3-home/userdata/server-runtime.json"]
   },
+  "guard-override": {
+    "serverUrl": "http://127.0.0.1:3773",
+    "log": "~/.local/state/guard-overrides/uses.jsonl"
+  },
   "agent-guards": {
     "actionsDisable": {
       "stateDir": "~/.local/state/actions-disable-guard",

@@ -294,7 +294,7 @@ class Install(unittest.TestCase):
         self.addCleanup(shutil.rmtree, top, ignore_errors=True)
         src = os.path.join(top, 'fork-kit', 'model-guard')
         shutil.copytree(KIT, src)
-        self.assertEqual(self.m.missing_sources(src), ['common/machine_file.py'])
+        self.assertEqual(self.m.missing_sources(src), ['common/machine_file.py', 'common/guard_override.py'])
         before = self.snapshot()
         code, _, err = self.install(source=src)
         self.assertEqual(code, 1, err)

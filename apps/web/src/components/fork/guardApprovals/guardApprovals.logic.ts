@@ -5,12 +5,19 @@
  */
 import type { GuardApproval, GuardApprovalDecideAnswer, GuardApprovals } from "@t3tools/contracts";
 
-/** The banner's requests in this thread: those whose top orchestrator thread it is. */
+/**
+ * The banner's requests in this thread: for commands, those whose top orchestrator thread it is;
+ * for one-time guard overrides, both the requesting thread itself and its top thread.
+ */
 export function approvalsForThread(
   approvals: ReadonlyArray<GuardApproval>,
   threadId: string,
 ): ReadonlyArray<GuardApproval> {
-  return approvals.filter((approval) => approval.topThreadId === threadId);
+  return approvals.filter(
+    (approval) =>
+      approval.topThreadId === threadId ||
+      (approval.kind === "override" && approval.threadId === threadId),
+  );
 }
 
 /** What a read shows besides the rows; `null` when nothing is wrong. */

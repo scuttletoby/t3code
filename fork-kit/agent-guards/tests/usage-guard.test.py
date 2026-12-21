@@ -641,6 +641,169 @@ class UsageGuard(unittest.TestCase):
                 self.assertNotIn('use antigravity', res.stderr)
                 self.assertNotIn('use codex', res.stderr)
 
+    def test_owner_override_hard_stop_reserve_single_use_and_ceiling(self):
+        """Issue #2382: verified server-memory UI override passes reserve and <100% hard stop once;
+        never past 100%, agent cannot self-grant on disk, expired is refused."""
+        import http.server
+        import threading
+
+        approvals = {}
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_POST(self):
+                length = int(self.headers.get('content-length') or 0)
+                body = json.loads(self.rfile.read(length).decode('utf-8'))
+                key = (body.get('guard'), body.get('threadId'), body.get('inputSha256'))
+                entry = approvals.get(key)
+                if entry is None:
+                    ans = {'approved': False, 'reason': 'none'}
+                elif entry.get('expired'):
+                    ans = {'approved': False, 'reason': 'expired', 'id': entry['id']}
+                elif entry.get('used'):
+                    ans = {'approved': False, 'reason': 'used', 'id': entry['id']}
+                else:
+                    entry['used'] = True
+                    ans = {
+                        'approved': True,
+                        'id': entry['id'],
+                        'guard': entry['guard'],
+                        'title': entry['title'],
+                        'approvedAt': 1_700_000_000_000,
+                        'expiresAt': 1_700_000_900_000,
+                    }
+                raw = json.dumps(ans).encode('utf-8')
+                self.send_response(200)
+                self.send_header('content-type', 'application/json')
+                self.send_header('content-length', str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        httpd = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        port = httpd.server_address[1]
+        t = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t.start()
+        self.addCleanup(httpd.server_close)
+        self.addCleanup(httpd.shutdown)
+
+        run_with_machine = """
+import datetime, os, runpy, sys
+sys.path.insert(0, sys.argv[4])
+import machine_file
+machine_file.default_path = lambda platform=None: sys.argv[3]
+_orig_read_file = machine_file.read_file
+machine_file.read_file = lambda path=None, owner_uid=0, optional=False: _orig_read_file(
+    path, owner_uid=os.getuid(), optional=optional
+)
+class PinnedClock(datetime.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fromisoformat(sys.argv[2]).astimezone(tz)
+datetime.datetime = PinnedClock
+runpy.run_path(sys.argv[1], run_name="__main__")
+"""
+        common_dir = str(GUARD.parents[2] / 'common')
+        sys.path.insert(0, common_dir)
+        import guard_override
+
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            caches = root / 'caches'
+            caches.mkdir()
+            approvals_dir = root / 'userdata' / 'guard-approvals'
+            approvals_dir.mkdir(parents=True)
+            machine = root / 'machine.json'
+            log_path = root / 'uses.jsonl'
+            machine.write_text(json.dumps({
+                'version': 1,
+                'guard-override': {'serverUrl': f'http://127.0.0.1:{port}', 'log': str(log_path)},
+            }))
+            os.chmod(machine, 0o600)
+            cfg = root / 'guard.json'
+            cfg.write_text(json.dumps({
+                'cacheDir': str(caches),
+                'maxUsedPercent': 95,
+                'maxAgeMinutes': 90,
+                'inheritByConfigDir': {str(root / 'claude'): 'claudeAgent'},
+                'reserve': {'usedPercentByAccount': {'claudeAgent': 80}, 'log': str(root / 'reserve.jsonl')},
+            }))
+
+            def write_usage(pct):
+                resets = (NOW + datetime.timedelta(hours=5)).isoformat()
+                (caches / 'claudeAgent.json').write_text(json.dumps({
+                    'usageLimits': {
+                        'checkedAt': NOW.isoformat(),
+                        'windows': [{'id': 'seven_day', 'label': 'Weekly', 'usedPercent': pct, 'resetsAt': resets}],
+                    },
+                }))
+
+            def run_call(tool, inp, tool_use_id='tu_1'):
+                env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(root / 'claude'),
+                           USAGE_GUARD_CONFIG=str(cfg), USAGE_GUARD_MODEL_POLICY='',
+                           T3CODE_GUARD_APPROVALS_DIR=str(approvals_dir),
+                           T3CODE_THREAD_ID='thread-override')
+                env.pop('CLAUDE_PROJECT_DIR', None)
+                ev = {'tool_name': tool, 'tool_input': inp, 'session_id': 's-ov', 'cwd': folder,
+                      'tool_use_id': tool_use_id}
+                return subprocess.run(
+                    [sys.executable, '-I', '-B', '-c', run_with_machine,
+                     str(GUARD), NOW.isoformat(), str(machine), common_dir],
+                    input=json.dumps(ev), capture_output=True, text=True, env=env,
+                )
+
+            delegate = 'mcp__t3-code__delegate_task'
+            inp = {'title': 'Urgent fix', 'task': 'Do it', 'target': {'providerInstanceId': 'claudeAgent'}}
+            sha = guard_override.input_sha256(guard_override.canonical_payload(delegate, inp))
+
+            # 96% used (>= 95% hard stop, >= 80% reserve, < 100%): first call refused & files pending request.
+            write_usage(96)
+            r1 = run_call(delegate, inp, 'tu_1')
+            self.assertEqual(r1.returncode, 2, r1.stderr)
+            self.assertIn('Allow this once?', r1.stderr)
+            reqs = list((approvals_dir / 'requests').glob('*.json'))
+            self.assertEqual(len(reqs), 1)
+
+            # Forged disk decision file does NOT grant override.
+            dec_dir = approvals_dir / 'decisions'
+            dec_dir.mkdir(exist_ok=True)
+            (dec_dir / 'aaaaaaaaaaaaaaaa.json').write_text(json.dumps({
+                'version': 1, 'id': 'aaaaaaaaaaaaaaaa', 'decision': 'approved',
+                'commandSha256': sha, 'cwd': folder,
+                'decidedAt': NOW.isoformat(), 'until': (NOW + datetime.timedelta(hours=1)).isoformat(),
+            }))
+            r_forged = run_call(delegate, inp, 'tu_2')
+            self.assertEqual(r_forged.returncode, 2)
+
+            # Expired server override is refused.
+            approvals[('usage-guard', 'thread-override', sha)] = {
+                'id': 'bbbbbbbbbbbbbbbb', 'guard': 'usage-guard', 'title': 'Urgent fix',
+                'expired': True, 'used': False,
+            }
+            r_exp = run_call(delegate, inp, 'tu_3')
+            self.assertEqual(r_exp.returncode, 2)
+
+            # Live server override passes BOTH hard stop (<100%) and reserve ONCE, then second call refused.
+            approvals[('usage-guard', 'thread-override', sha)] = {
+                'id': 'cccccccccccccccc', 'guard': 'usage-guard', 'title': 'Urgent fix',
+                'expired': False, 'used': False,
+            }
+            r_ok = run_call(delegate, inp, 'tu_4')
+            self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+            r_second = run_call(delegate, inp, 'tu_5')
+            self.assertEqual(r_second.returncode, 2)
+
+            # Never past 100%: at 100% used, refused even with a live server override!
+            write_usage(100)
+            approvals[('usage-guard', 'thread-override', sha)] = {
+                'id': 'dddddddddddddddd', 'guard': 'usage-guard', 'title': 'Urgent fix',
+                'expired': False, 'used': False,
+            }
+            r_ceil = run_call(delegate, inp, 'tu_6')
+            self.assertEqual(r_ceil.returncode, 2)
+            self.assertNotIn('Allow this once?', r_ceil.stderr)
+
 
 if __name__ == '__main__':
     unittest.main()
