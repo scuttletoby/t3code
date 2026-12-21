@@ -116,7 +116,7 @@ class UsageGuard(unittest.TestCase):
                         [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
                         input=json.dumps(event), capture_output=True, text=True,
                         env=dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(home / 'claude'),
-                                 USAGE_GUARD_CONFIG=str(cfg)),
+                                 USAGE_GUARD_CONFIG=str(cfg), USAGE_GUARD_MODEL_POLICY=''),
                     )
                     self.assertEqual(result.returncode, 2 if reason else 0, result.stderr)
                     if reason:
@@ -150,7 +150,7 @@ class UsageGuard(unittest.TestCase):
                 else:
                     cfg.write_text(conf if isinstance(conf, str) else json.dumps(conf))
                 env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'),
-                           USAGE_GUARD_CONFIG=str(cfg))
+                           USAGE_GUARD_CONFIG=str(cfg), USAGE_GUARD_MODEL_POLICY='')
                 env.pop('CLAUDE_PROJECT_DIR', None)
                 if project:
                     env['CLAUDE_PROJECT_DIR'] = project
@@ -332,7 +332,7 @@ class UsageGuard(unittest.TestCase):
                         p.write_text(content)
                 cfg.write_text(json.dumps(conf))
                 env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'),
-                           USAGE_GUARD_CONFIG=str(cfg))
+                           USAGE_GUARD_CONFIG=str(cfg), USAGE_GUARD_MODEL_POLICY='')
                 env.pop('CLAUDE_PROJECT_DIR', None)
                 ev = {'tool_name': tool, 'tool_input': inp, 'session_id': 's2'}
                 return subprocess.run(
@@ -515,7 +515,7 @@ class UsageGuard(unittest.TestCase):
                         (caches / f'{acct}.json').write_text(reading(used))
                     cfg.write_text(json.dumps(conf))
                     env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'),
-                               USAGE_GUARD_CONFIG=str(cfg))
+                               USAGE_GUARD_CONFIG=str(cfg), USAGE_GUARD_MODEL_POLICY='')
                     env.pop('CLAUDE_PROJECT_DIR', None)
                     if project:
                         env['CLAUDE_PROJECT_DIR'] = project
@@ -527,6 +527,119 @@ class UsageGuard(unittest.TestCase):
                     self.assertEqual(result.returncode, 2 if reason else 0, result.stderr)
                     if reason:
                         self.assertIn(reason, result.stderr)
+
+    def test_refusal_routes_to_policy_providers_or_queues(self):
+        """A usage refusal (reserve or full) names available policy providers best-first (with stale/missing as
+        'try, unknown', never free), or queues for the earliest reset when every policy provider is out."""
+        with tempfile.TemporaryDirectory() as folder:
+            caches = Path(folder) / 'caches'
+            caches.mkdir()
+            cfg = Path(folder) / 'guard.json'
+            policy = Path(folder) / 'model-policy.json'
+            log = Path(folder) / 'state' / 'reserve.jsonl'
+            at = lambda m: (NOW + datetime.timedelta(minutes=m)).isoformat()  # noqa: E731
+            policy.write_text(json.dumps({
+                'mode': 'enforce',
+                'allow': [
+                    {'driver': 'claudeAgent', 'model': 'claude-opus-5-5', 'defaultEffort': 'high'},
+                    {'driver': 'antigravity', 'model': 'gemini-4-neon', 'defaultEffort': 'high'},
+                    {'driver': 'codex', 'model': 'gpt-6.3-astra', 'defaultEffort': 'high'},
+                ],
+            }))
+            config = {
+                'cacheDir': str(caches), 'maxUsedPercent': 95, 'maxAgeMinutes': 90,
+                'modelPolicyFile': str(policy),
+                'inheritByConfigDir': {str(Path(folder) / 'claude'): 'claudeAgent'},
+                'reserve': {'usedPercentByAccount': {'claudeAgent': 60}, 'log': str(log)},
+            }
+            cfg.write_text(json.dumps(config))
+
+            def write_caches(files):
+                for p in caches.glob('*.json'):
+                    p.unlink()
+                for name, body in files.items():
+                    (caches / f'{name}.json').write_text(json.dumps(body))
+
+            def run(tool, inp):
+                env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_PROJECT_DIR', 'USAGE_GUARD_MODEL_POLICY')}
+                env.update(HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'), USAGE_GUARD_CONFIG=str(cfg))
+                return subprocess.run(
+                    [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
+                    input=json.dumps({'tool_name': tool, 'tool_input': inp, 'session_id': 's4'}),
+                    capture_output=True, text=True, env=env)
+
+            claude_reserve = {'enabled': True, 'status': 'ready', 'usageLimits': {
+                'checkedAt': at(-5), 'windows': [{'id': 'seven_day', 'label': 'Weekly', 'usedPercent': 62, 'resetsAt': at(180)}]}}
+            claude_full = {'enabled': True, 'status': 'ready', 'usageLimits': {
+                'checkedAt': at(-5), 'windows': [{'id': 'seven_day', 'label': 'Weekly', 'usedPercent': 99, 'resetsAt': at(180)}]}}
+            neon_23 = {'enabled': True, 'status': 'ready', 'usageLimits': {'checkedAt': at(-5), 'windows': [
+                {'id': 'gemini-5h', 'kind': 'session', 'usedPercent': 14, 'resetsAt': at(60)},
+                {'id': '3p-weekly', 'kind': 'weekly', 'usedPercent': 100, 'resetsAt': at(240)},
+                {'id': 'gemini-weekly', 'kind': 'weekly', 'usedPercent': 76.6, 'resetsAt': at(300)},
+            ]}}
+            neon_40 = {'enabled': True, 'status': 'ready', 'usageLimits': {'checkedAt': at(-5), 'windows': [
+                {'id': 'gemini-weekly', 'kind': 'weekly', 'usedPercent': 60.4, 'resetsAt': at(300)},
+            ]}}
+            neon_full = {'enabled': True, 'status': 'ready', 'usageLimits': {'checkedAt': at(-5), 'windows': [
+                {'id': 'gemini-weekly', 'kind': 'weekly', 'usedPercent': 100, 'resetsAt': at(300)},
+            ]}}
+            codex_disabled = {'enabled': False, 'status': 'disabled', 'usageLimits': None}
+            codex_full = {'enabled': True, 'status': 'ready', 'usageLimits': {'checkedAt': at(-5), 'windows': [
+                {'id': 'primary', 'kind': 'session', 'label': 'Session', 'usedPercent': 100, 'resetsAt': at(60)},
+                {'id': 'secondary', 'kind': 'weekly', 'label': 'Weekly', 'usedPercent': 100, 'resetsAt': at(240)},
+            ]}}
+            codex_stale = {'enabled': True, 'status': 'ready', 'usageLimits': {'checkedAt': at(-200), 'windows': [
+                {'id': 'secondary', 'kind': 'weekly', 'label': 'Weekly', 'usedPercent': 10, 'resetsAt': at(240)},
+            ]}}
+
+            delegate = 'mcp__t3-code__delegate_task'
+            # 1. Reserve on Claude + room on Antigravity (3p-weekly 100% ignored, best-first order, full/disabled omitted)
+            write_caches({'claudeAgent': claude_reserve, 'antigravity': neon_23, 'antigravity_alt': neon_40,
+                          'codex': codex_disabled, 'codex_2': codex_full})
+            res = run('Agent', {'description': 'work', 'prompt': 'Do the work.'})
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn('use antigravity_alt gemini-4-neon high: 40% left; use antigravity gemini-4-neon high: 23% left',
+                          res.stderr)
+            self.assertNotIn('use codex', res.stderr)
+            self.assertNotIn('use claudeAgent', res.stderr)
+
+            # 2. Full on Codex and full on Claude both name the available provider
+            res = run(delegate, {'task': 'Work.', 'target': {'providerInstanceId': 'codex_2', 'model': 'gpt-6.3-astra'}})
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn('codex_2 is full', res.stderr)
+            self.assertIn('use antigravity_alt gemini-4-neon high: 40% left; use antigravity gemini-4-neon high: 23% left',
+                          res.stderr)
+
+            write_caches({'claudeAgent': claude_full, 'antigravity': neon_23, 'codex_2': codex_full})
+            res = run(delegate, {'task': 'Work.', 'target': {'providerInstanceId': 'claudeAgent'}})
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn('account claudeAgent is full', res.stderr)
+            self.assertIn('use antigravity gemini-4-neon high: 23% left', res.stderr)
+
+            # 3. Stale or missing usage counts as 'try, unknown', never as free, ranked after confirmed room
+            write_caches({'claudeAgent': claude_reserve, 'antigravity': neon_23, 'codex_2': codex_stale})
+            res = run('Agent', {'description': 'work', 'prompt': 'Do the work.'})
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn('use antigravity gemini-4-neon high: 23% left; use codex_2 gpt-6.3-astra high: try, unknown',
+                          res.stderr)
+            self.assertNotIn('90% left', res.stderr)
+
+            write_caches({'claudeAgent': claude_reserve, 'codex_2': codex_full})
+            res = run('Agent', {'description': 'work', 'prompt': 'Do the work.'})
+            self.assertEqual(res.returncode, 2, res.stderr)
+            self.assertIn('use antigravity gemini-4-neon high: try, unknown', res.stderr)
+
+            # 4. All providers out -> queue message with earliest unblock reset (claudeAgent +180m = 15:00Z, not codex session +60m)
+            write_caches({'claudeAgent': claude_reserve, 'antigravity': neon_full, 'codex_2': codex_full})
+            for tool, inp in (
+                ('Agent', {'description': 'work', 'prompt': 'Do the work.'}),
+                (delegate, {'task': 'Work.', 'target': {'providerInstanceId': 'codex_2', 'model': 'gpt-6.3-astra'}}),
+            ):
+                res = run(tool, inp)
+                self.assertEqual(res.returncode, 2, res.stderr)
+                self.assertIn('queue it for the earliest reset (2026-11-21T15:00:00Z)', res.stderr)
+                self.assertNotIn('use antigravity', res.stderr)
+                self.assertNotIn('use codex', res.stderr)
 
 
 if __name__ == '__main__':
