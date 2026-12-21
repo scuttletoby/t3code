@@ -52,6 +52,7 @@ import {
   latestStartedRun,
   neverStarted,
 } from "./RestartBackgroundNote.ts";
+import { parseHandoffMessageId, parseHandoffWriteMessageId } from "../fork/handoff/handoffFacts.ts";
 
 export class ProviderRuntimeRecoveryError extends Schema.TaggedError<ProviderRuntimeRecoveryError>()(
   "ProviderRuntimeRecoveryError",
@@ -483,7 +484,12 @@ export const make = Effect.gen(function* () {
                 message.id === run.userMessageId &&
                 message.notification === undefined &&
                 message.delegatedCompletion === undefined &&
-                (message.scheduledTaskId !== undefined || message.creationSource === "mcp"),
+                (message.scheduledTaskId !== undefined ||
+                  message.creationSource === "mcp" ||
+                  // Fork: handoff and write-turn runs are server-owned and safe to resend on restart.
+                  (message.creationSource === "server" &&
+                    (parseHandoffMessageId(projection.thread.id, message.id) !== null ||
+                      parseHandoffWriteMessageId(projection.thread.id, message.id) !== null))),
             );
           })
         : [];

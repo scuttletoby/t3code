@@ -104,6 +104,7 @@ import {
   HANDOFF_COMMAND_WAIT_MS,
   HANDOFF_FALLBACK_SUFFIX,
   HANDOFF_LOUD_SUFFIX,
+  HANDOFF_RETRY_SUFFIX,
   handoffWriteIds,
 } from "./handoffFacts.ts";
 
@@ -5530,6 +5531,7 @@ describe("HandoffService: the idle timer after a restart (#877)", () => {
     { name: "40 minutes (a wait for work)", endedAgoMs: 40 * MINUTE_MS, status: "completed" },
     { name: "20 hours (a server that was down)", endedAgoMs: 20 * HOUR_MS, status: "completed" },
     { name: "a minute, failed,", endedAgoMs: MINUTE_MS, status: "failed" },
+    { name: "a minute, restart-cancelled,", endedAgoMs: MINUTE_MS, status: "cancelled" },
   ] as const)(
     "a restart $name after the notes turn sends its handoff, once",
     ({ endedAgoMs, status }) =>
@@ -6179,6 +6181,241 @@ describe("HandoffService: a due handoff runs first and alone", () => {
         expect(queueGate.isHeld(threadId)).toBe(false);
         expect(starts).toEqual([threadId]);
         expect(sent).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "after a restart, dueAtTurnEnd carries on completed notes older than 4 min even before rearm runs",
+    () =>
+      Effect.gen(function* () {
+        const write = run({
+          id: RunId.make("write-2"),
+          ordinal: 2,
+          userMessageId: MessageId.make(
+            handoffWriteIds(threadId, runId, { fallback: true }).messageId,
+          ),
+          status: "completed",
+          requestedAt: at(-11 * MINUTE_MS),
+          startedAt: at(-11 * MINUTE_MS),
+          completedAt: at(-10 * MINUTE_MS),
+        });
+        const data: OrchestrationV2ThreadProjection = {
+          ...sized(160_000),
+          runs: [run(), write],
+          turnItems: [
+            turnItem(write.id, 1, {
+              type: "user_message",
+              messageId: write.userMessageId,
+              text: "Write it.",
+            }),
+            turnItem(write.id, 2, { type: "assistant_message", text: WRITTEN }),
+          ],
+        };
+        // No `restart` activeThreads: simulates `dueAtTurnEnd` winning the race before `rearm()`.
+        const { queueGate, sent, handoffRunStarts, starts } = yield* gated({
+          data,
+          settings: on,
+        });
+        expect(yield* ask(queueGate, childResult, write, data.runs)).toBe(true);
+        yield* pass(MINUTE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+        expect(messages(sent)[0]?.text).toContain("Goal: ship X.");
+        yield* handoffRunStarts;
+        expect(starts).toEqual([threadId]);
+      }),
+  );
+
+  it.effect(
+    "after a restart mid-write turn, handOffLoop re-holds queueGate and ThreadQueueGate decides on an interrupted write turn",
+    () =>
+      Effect.gen(function* () {
+        const write = run({
+          id: RunId.make("write-2"),
+          ordinal: 2,
+          userMessageId: MessageId.make(
+            handoffWriteIds(threadId, runId, { fallback: true }).messageId,
+          ),
+          status: "running",
+          requestedAt: at(-MINUTE_MS),
+          startedAt: at(-MINUTE_MS),
+          completedAt: null,
+        });
+        const queuedWake = run({
+          id: RunId.make("wake-3"),
+          ordinal: 3,
+          userMessageId: MessageId.make(childResult),
+          status: "queued",
+          startedAt: null,
+          completedAt: null,
+        });
+        const data: OrchestrationV2ThreadProjection = {
+          ...sized(160_000),
+          runs: [run(), write, queuedWake],
+          turnItems: [
+            turnItem(write.id, 1, {
+              type: "user_message",
+              messageId: write.userMessageId,
+              text: "Write it.",
+            }),
+          ],
+        };
+        const { queueGate, events, emit } = yield* gated({ data, settings: on });
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        // Write turn updates after restart: handOffLoop must re-hold queueGate before finishWrite.
+        yield* emit(runUpdated(write), "readThread", 1);
+        yield* turns;
+        expect(queueGate.isHeld(threadId)).toBe(true);
+
+        // Separately, when queueGate is empty and a write turn ends `interrupted` (timeout),
+        // ThreadQueueGate.holds still consults `decide` instead of letting queued wakes bypass it.
+        const timedOut: OrchestrationV2Run = {
+          ...write,
+          status: "interrupted",
+          completedAt: at(),
+        };
+        const data2: OrchestrationV2ThreadProjection = {
+          ...sized(160_000),
+          runs: [run(), timedOut],
+          turnItems: [
+            turnItem(write.id, 1, {
+              type: "user_message",
+              messageId: write.userMessageId,
+              text: "Write it.",
+            }),
+            turnItem(write.id, 2, {
+              type: "run_interrupt_request",
+              message: HANDOFF_WRITE_STOP_REASON,
+            }),
+          ],
+        };
+        const second = yield* gated({ data: data2, settings: on });
+        expect(yield* ask(second.queueGate, childResult, timedOut, data2.runs)).toBe(true);
+        yield* pass(MINUTE_MS);
+        expect(messages(second.sent).map((message) => message.messageId)).toEqual([
+          handoffMessageId,
+        ]);
+        yield* second.handoffRunStarts;
+        expect(second.starts).toEqual([threadId]);
+        // Keep `events` referenced so first harness scope closes cleanly.
+        yield* Queue.offer(
+          events,
+          runUpdated({ ...write, status: "completed", completedAt: at() }),
+        );
+      }),
+  );
+
+  it.effect(
+    "after a restart cancels a running handoff with no continuation, rearm retries once and resumes a recovery-held queue",
+    () =>
+      Effect.gen(function* () {
+        const handoffText = "Handoff body from before restart.";
+        const cancelledHandoff = run({
+          id: RunId.make("handoff-2"),
+          ordinal: 2,
+          userMessageId: handoffMessageId,
+          status: "cancelled",
+          requestedAt: at(-2 * MINUTE_MS),
+          startedAt: at(-2 * MINUTE_MS),
+          completedAt: at(-MINUTE_MS),
+        });
+        const heldQueued = run({
+          id: RunId.make("queued-3"),
+          ordinal: 3,
+          userMessageId: MessageId.make("user-follow-up"),
+          status: "queued",
+          queueHeld: true,
+          startedAt: null,
+          completedAt: null,
+        });
+        const baseData = sized(160_000);
+        const firstTryData: OrchestrationV2ThreadProjection = {
+          ...baseData,
+          runs: [run(), cancelledHandoff, heldQueued],
+          messages: [
+            ...baseData.messages,
+            {
+              ...baseData.messages[0]!,
+              id: handoffMessageId,
+              runId: cancelledHandoff.id,
+              text: handoffText,
+            },
+          ],
+        };
+        const first = yield* harness({
+          data: firstTryData,
+          settings: on,
+          restart: { touchedAgoMs: MINUTE_MS },
+        });
+        yield* first.emit(null, "rearm", 1);
+        yield* pass(MINUTE_MS);
+        expect(messages(first.sent).map((message) => message.messageId)).toEqual([
+          `${handoffMessageId}${HANDOFF_RETRY_SUFFIX}`,
+        ]);
+        expect(messages(first.sent)[0]?.text).toBe(handoffText);
+        expect(first.sent.some((cmd) => cmd.type === "queue.resume")).toBe(true);
+
+        // If the retry itself was cancelled by a second restart, rearm does not retry forever
+        // and resumes the recovery-held queue so the thread is not stranded.
+        const retryMsgId = MessageId.make(`${handoffMessageId}${HANDOFF_RETRY_SUFFIX}`);
+        const cancelledRetry = {
+          ...cancelledHandoff,
+          id: RunId.make("handoff-3"),
+          ordinal: 3,
+          userMessageId: retryMsgId,
+        };
+        const secondTryData: OrchestrationV2ThreadProjection = {
+          ...baseData,
+          runs: [run(), cancelledRetry, { ...heldQueued, ordinal: 4 }],
+          messages: [
+            ...baseData.messages,
+            {
+              ...baseData.messages[0]!,
+              id: retryMsgId,
+              runId: cancelledRetry.id,
+              text: handoffText,
+            },
+          ],
+        };
+        const second = yield* harness({
+          data: secondTryData,
+          settings: on,
+          restart: { touchedAgoMs: MINUTE_MS },
+        });
+        yield* second.emit(null, "rearm", 1);
+        yield* pass(MINUTE_MS);
+        expect(messages(second.sent)).toEqual([]);
+        expect(second.sent.some((cmd) => cmd.type === "queue.resume")).toBe(true);
+      }),
+  );
+
+  it.effect(
+    "when a handoff run completes cleanly with recovery-held user messages behind it, handoffRunEnded resumes the queue",
+    () =>
+      Effect.gen(function* () {
+        const doneHandoff = run({
+          id: RunId.make("handoff-2"),
+          ordinal: 2,
+          userMessageId: handoffMessageId,
+          status: "completed",
+          startedAt: at(-MINUTE_MS),
+          completedAt: at(),
+        });
+        const heldQueued = run({
+          id: RunId.make("queued-3"),
+          ordinal: 3,
+          userMessageId: MessageId.make("user-follow-up"),
+          status: "queued",
+          queueHeld: true,
+          startedAt: null,
+          completedAt: null,
+        });
+        const data: OrchestrationV2ThreadProjection = {
+          ...sized(160_000),
+          runs: [run(), doneHandoff, heldQueued],
+        };
+        const { sent, emit } = yield* harness({ data, settings: on });
+        yield* emit(runUpdated(doneHandoff), "handoffRunEnded", 1);
+        expect(sent.some((cmd) => cmd.type === "queue.resume")).toBe(true);
       }),
   );
 
