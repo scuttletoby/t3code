@@ -1,17 +1,24 @@
 // oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch, effecttsgo/global-timers -- a plain read-only CLI
 // probe like forkReport.ts: it must not start the server runtime (migrations, lock, writes).
 /**
- * Fork: asks the T3 server running in a home whether it is busy, on loopback via its activity probe.
+ * Fork: asks the T3 server running in a home whether it is busy via its activity probe, on the
+ * server's recorded local address (loopback or one of this machine's own interface addresses).
  * Only the server's own "quiet" is quiet; every state it cannot be sure of is not.
  */
+import * as NodeDns from "node:dns";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
+import { formatHostForUrl, isWildcardHost } from "@t3tools/shared/hostClassification";
 import { type AutoUpdateActivity, activityReason } from "../cloud/autoUpdate.ts";
 import {
   ACTIVITY_PROBE_PATH,
   ACTIVITY_PROBE_VERSION,
   type ActivityProbeAnswer,
+  canonicalIp,
+  collectOwnIps,
+  isLoopbackIp,
 } from "../fork/activityProbe.ts";
 import { isProcessAlive } from "../serverRuntimeState.ts";
 
@@ -38,12 +45,35 @@ export interface ActivityProbeReadDeps {
   readonly fetch: (url: string, init: { readonly signal: AbortSignal }) => Promise<Response>;
   readonly isAlive: (pid: number) => boolean;
   readonly timeoutMs: number;
+  readonly ownAddresses?: () => Iterable<string>;
+  readonly lookup?: (host: string) => Promise<ReadonlyArray<string>>;
 }
+
+const defaultOwnAddresses = (): ReadonlyArray<string> => {
+  try {
+    return Object.values(NodeOS.networkInterfaces())
+      .flat()
+      .flatMap((entry) => (entry ? [entry.address] : []));
+  } catch {
+    return [];
+  }
+};
+
+const defaultLookup = async (host: string): Promise<ReadonlyArray<string>> => {
+  try {
+    const entries = await NodeDns.promises.lookup(host, { all: true });
+    return entries.map((entry) => entry.address);
+  } catch {
+    return [];
+  }
+};
 
 const defaultActivityProbeReadDeps: ActivityProbeReadDeps = {
   fetch: (url, init) => globalThis.fetch(url, { signal: init.signal, redirect: "manual" }),
   isAlive: isProcessAlive,
   timeoutMs: 5_000,
+  ownAddresses: defaultOwnAddresses,
+  lookup: defaultLookup,
 };
 
 const notQuiet = (
@@ -115,19 +145,82 @@ function decodeAnswer(body: unknown): ActivityProbeAnswer | null {
   return body as unknown as ActivityProbeAnswer;
 }
 
-/** Where to ask: the recorded origin when it is loopback, else loopback at the recorded port. */
-function probeUrl(origin: string, port: number): string {
-  let hostname = "127.0.0.1";
+type RuntimeRecord = {
+  readonly pid: number;
+  readonly port: number;
+  readonly origin: string;
+  readonly host?: string;
+};
+
+/**
+ * Recorded host from `server-runtime.json`: `host` when set and not a wildcard, else the
+ * hostname of `origin` when it is not a wildcard.
+ */
+function recordedHost(record: RuntimeRecord): string | null {
+  if (record.host !== undefined && !isWildcardHost(record.host)) return record.host;
   try {
-    const recorded = new URL(origin).hostname;
-    if (/^(127\.\d+\.\d+\.\d+|\[::1\]|localhost)$/i.test(recorded)) hostname = recorded;
+    const hostname = new URL(record.origin).hostname;
+    if (hostname.length > 0 && !isWildcardHost(hostname)) return hostname;
   } catch {
     // An origin that is no URL: loopback at the port.
   }
-  return `http://${hostname}:${port}${ACTIVITY_PROBE_PATH}`;
+  return null;
 }
 
-type RuntimeRecord = { readonly pid: number; readonly port: number; readonly origin: string };
+const stripBrackets = (host: string): string =>
+  host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host;
+
+async function lookupWithin(
+  deps: ActivityProbeReadDeps,
+  host: string,
+): Promise<ReadonlyArray<string>> {
+  const lookup = deps.lookup ?? defaultLookup;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<ReadonlyArray<string>>((resolve) => {
+    timer = setTimeout(() => resolve([]), deps.timeoutMs);
+  });
+  try {
+    return await Promise.race([lookup(host).catch(() => []), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Where to ask: the server's recorded local address (loopback, or an address on one of this
+ * machine's own network interfaces, including a hostname that resolves to one), else 127.0.0.1 at
+ * the recorded port. Never probes an address off this machine.
+ */
+async function probeUrl(record: RuntimeRecord, deps: ActivityProbeReadDeps): Promise<string> {
+  const candidate = recordedHost(record);
+  if (candidate !== null) {
+    const bare = stripBrackets(candidate);
+    if (bare.toLowerCase() === "localhost") {
+      return `http://localhost:${record.port}${ACTIVITY_PROBE_PATH}`;
+    }
+    const ip = canonicalIp(bare);
+    if (ip !== null) {
+      if (isLoopbackIp(ip)) {
+        return `http://${formatHostForUrl(bare)}:${record.port}${ACTIVITY_PROBE_PATH}`;
+      }
+      const ownIps = collectOwnIps((deps.ownAddresses ?? defaultOwnAddresses)());
+      if (ownIps.has(ip)) {
+        return `http://${formatHostForUrl(bare)}:${record.port}${ACTIVITY_PROBE_PATH}`;
+      }
+    } else {
+      const resolved = await lookupWithin(deps, bare);
+      const ownIps = collectOwnIps((deps.ownAddresses ?? defaultOwnAddresses)());
+      const local = resolved.find((address) => {
+        const resolvedIp = canonicalIp(address);
+        return resolvedIp !== null && (isLoopbackIp(resolvedIp) || ownIps.has(resolvedIp));
+      });
+      if (local !== undefined) {
+        return `http://${formatHostForUrl(local)}:${record.port}${ACTIVITY_PROBE_PATH}`;
+      }
+    }
+  }
+  return `http://127.0.0.1:${record.port}${ACTIVITY_PROBE_PATH}`;
+}
 
 function readRuntimeRecord(
   home: string,
@@ -158,7 +251,16 @@ function readRuntimeRecord(
   ) {
     return { bad: `${path} is not a runtime record this T3 knows` };
   }
-  return { record: { pid: value.pid as number, port: value.port as number, origin: value.origin } };
+  const host =
+    typeof value.host === "string" && value.host.trim().length > 0 ? value.host.trim() : undefined;
+  return {
+    record: {
+      pid: value.pid as number,
+      port: value.port as number,
+      origin: value.origin,
+      ...(host !== undefined ? { host } : {}),
+    },
+  };
 }
 
 /** Asks with a deadline of its own, so a fetch that ignores the signal still ends. */
@@ -265,12 +367,12 @@ export async function readActivityProbe(
   const read = readRuntimeRecord(home);
   if ("missing" in read) return notQuiet("stopped", `no T3 server is running in ${home}`, null);
   if ("bad" in read) return notQuiet("unknown", read.bad, null);
-  const { pid, port, origin } = read.record;
+  const { pid, port } = read.record;
   if (!deps.isAlive(pid)) {
     return notQuiet("stopped", `the T3 server ${pid} recorded in ${home} is not running`, null);
   }
 
-  const url = probeUrl(origin, port);
+  const url = await probeUrl(read.record, deps);
   const asked = await fetchWithin(deps, url);
   if ("failed" in asked) {
     return notQuiet("unreachable", `T3 (process ${pid}) at ${url}: ${asked.failed}`, pid);

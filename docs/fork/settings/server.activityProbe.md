@@ -6,20 +6,23 @@ Lets a program on the same machine ask the running server "is T3 busy?" without 
 `GET /api/fork/activity` answers with the running, queued and waiting turns, pending approvals and
 questions, background tasks and running terminal commands, counted as the automatic updater counts
 them, and `quiet: true` only when all are zero. It writes nothing and needs no sign-in, so it answers
-only a program on this machine: a loopback peer whose request carries no proxy headers (a Tailscale
-Serve or tunnel request) and no browser markers (`Origin`, `sec-fetch-site`, `sec-fetch-dest`, a
-`sec-fetch-mode` other than Node's `cors`, or a `Host` that is not loopback). The caller is checked
-first: every other caller gets a plain `404 Not Found` that names neither the setting nor the fork,
-whether the probe is on or off. Off, a local caller gets a 404 that says so, which the reader reports
-as `off`.
+only a program on this machine: a peer whose address is loopback or one of this machine's own
+interface addresses, whose request carries no proxy headers (a Tailscale Serve or tunnel request) and
+no browser markers (`Origin`, `sec-fetch-site`, `sec-fetch-dest`, a `sec-fetch-mode` other than Node's
+`cors`, or a `Host` that is neither loopback nor one of this machine's own IP addresses). The caller
+is checked first: every other caller gets a plain `404 Not Found` that names neither the setting nor
+the fork, whether the probe is on or off. Off, a local caller gets a 404 that says so, which the
+reader reports as `off`.
 
 Limits:
 
-- A TCP-level forward to loopback adds no headers and lets its client choose the `Host`, so it looks
-  local: `ssh -L`/`-R`, `tailscale serve --tcp`, socat, editor port forwarding. Whoever can open one
-  can already reach this machine's loopback.
-- The probe is asked on loopback, so the server must listen on loopback or on all addresses. A server
-  bound to one LAN or tailnet address only can never be probed: the reader reports `unreachable`.
+- A TCP-level forward to a local address adds no headers and lets its client choose the `Host`, so it
+  looks local: `ssh -L`/`-R`, `tailscale serve --tcp`, socat, editor port forwarding. Whoever can open
+  one can already reach this machine's local addresses.
+- The reader asks the server on the bound address recorded in `server-runtime.json` only when that
+  address is loopback or belongs to one of this machine's own network interfaces (never an external
+  address), falling back to `127.0.0.1` otherwise. If a server's recorded interface address disappears
+  from this machine and nothing listens on loopback, the reader reports `unreachable`.
 - **Advisory, not a gate an agent cannot pass.** The reader takes the port and the pid from
   `server-runtime.json`, which anything running as the T3 user can rewrite, agents included, and the
   `pid` in the answer is the server's own claim. An agent can point the reader at a port of its own
