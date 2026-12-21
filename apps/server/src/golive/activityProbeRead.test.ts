@@ -102,6 +102,10 @@ const busyFrom = (busyThreads: ReadonlyArray<ReturnType<typeof busyThread>>) =>
 const deps = (
   reply: (url: string) => Promise<Response>,
   alive: ReadonlyArray<number> = [4242],
+  options: {
+    readonly ownAddresses?: ReadonlyArray<string>;
+    readonly lookup?: (host: string) => Promise<ReadonlyArray<string>>;
+  } = {},
 ): ActivityProbeReadDeps & { readonly urls: Array<string> } => {
   const urls: Array<string> = [];
   return {
@@ -112,6 +116,8 @@ const deps = (
       return reply(url);
     },
     timeoutMs: 50,
+    ownAddresses: () => options.ownAddresses ?? [],
+    lookup: options.lookup ?? (() => Promise.resolve([])),
   };
 };
 
@@ -129,15 +135,51 @@ describe("readActivityProbe", () => {
     expect(ask.urls).toEqual([`http://127.0.0.1:3773${ACTIVITY_PROBE_PATH}`]);
   });
 
-  it("asks loopback even when the server listens on every address or a private one", async () => {
-    for (const origin of ["http://127.0.0.1:4000", "http://100.64.0.7:4000"]) {
-      const ask = deps(() => json(answer()));
-      await readActivityProbe(makeHome(record({ port: 4000, origin })), ask);
+  it("asks the recorded local address when bound to one of this machine's addresses, and never probes off-machine", async () => {
+    // Bound to one of this machine's own non-loopback IPv4/IPv6 addresses: asks that address.
+    for (const [host, origin, expected] of [
+      ["100.64.0.7", "http://100.64.0.7:4000", `http://100.64.0.7:4000${ACTIVITY_PROBE_PATH}`],
+      [
+        "fd7a:115c:a1e0::1",
+        "http://[fd7a:115c:a1e0::1]:4000",
+        `http://[fd7a:115c:a1e0::1]:4000${ACTIVITY_PROBE_PATH}`,
+      ],
+    ] as const) {
+      const ask = deps(() => json(answer()), [4242], {
+        ownAddresses: ["100.64.0.7", "fd7a:115c:a1e0::1"],
+      });
+      await readActivityProbe(makeHome(record({ port: 4000, host, origin })), ask);
+      expect(ask.urls).toEqual([expected]);
+    }
+    // Bound by hostname that resolves to an address of this machine: probes that resolved local IP.
+    const byName = deps(() => json(answer()), [4242], {
+      ownAddresses: ["100.64.0.7"],
+      lookup: async () => ["203.0.113.9", "100.64.0.7"],
+    });
+    await readActivityProbe(
+      makeHome(
+        record({ port: 4000, host: "box.example.test", origin: "http://box.example.test:4000" }),
+      ),
+      byName,
+    );
+    expect(byName.urls).toEqual([`http://100.64.0.7:4000${ACTIVITY_PROBE_PATH}`]);
+
+    // Wildcard, remote, or stale address not on this machine: never asked; falls back to loopback.
+    for (const overrides of [
+      { port: 4000, host: "0.0.0.0", origin: "http://127.0.0.1:4000" },
+      { port: 4000, host: "100.64.0.8", origin: "http://100.64.0.8:4000" },
+      { port: 4000, origin: "http://100.64.0.8:4000" },
+    ]) {
+      const ask = deps(() => json(answer()), [4242], { ownAddresses: ["100.64.0.7"] });
+      await readActivityProbe(makeHome(record(overrides)), ask);
       expect(ask.urls).toEqual([`http://127.0.0.1:4000${ACTIVITY_PROBE_PATH}`]);
     }
-    const ask = deps(() => json(answer()));
-    await readActivityProbe(makeHome(record({ port: 4000, origin: "http://[::1]:4000" })), ask);
-    expect(ask.urls).toEqual([`http://[::1]:4000${ACTIVITY_PROBE_PATH}`]);
+    const ipv6Loopback = deps(() => json(answer()));
+    await readActivityProbe(
+      makeHome(record({ port: 4000, origin: "http://[::1]:4000" })),
+      ipv6Loopback,
+    );
+    expect(ipv6Loopback.urls).toEqual([`http://[::1]:4000${ACTIVITY_PROBE_PATH}`]);
   });
 
   it("is busy, with the server's reason, when work is running", async () => {
