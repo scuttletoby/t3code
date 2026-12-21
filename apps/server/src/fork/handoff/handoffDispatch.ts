@@ -5,6 +5,7 @@
  */
 import {
   CommandId,
+  type MessageId,
   type OrchestrationV2Command,
   type OrchestrationV2Run,
   type RunId,
@@ -50,6 +51,31 @@ export type HandoffDispatchCommand = Extract<
   { readonly type: "message.dispatch" }
 >;
 
+/**
+ * The message ids handoff facts and queue ordering inspect: latest started/active runs (for
+ * `/compact`), queued runs (for delivery order), and open delegated completions waiting for their
+ * message to land. Historical completed runs' messages are never needed.
+ */
+export function handoffRecordMessageIds(
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): ReadonlyArray<MessageId> {
+  const messageIdSet = new Set<MessageId>();
+  const latest = latestStartedRun(runs);
+  if (latest !== undefined) messageIdSet.add(latest.userMessageId);
+  for (const run of runs) {
+    if (run.status === "queued" || isActiveRun(run)) {
+      messageIdSet.add(run.userMessageId);
+    }
+    if (
+      run.delegatedCompletion?.disposition === "open" &&
+      run.delegatedCompletion.delivery != null
+    ) {
+      messageIdSet.add(run.delegatedCompletion.delivery.messageId);
+    }
+  }
+  return [...messageIdSet];
+}
+
 /** What the check reads: every run, and only the pending work and the active session. */
 export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(function* (
   threadId: ThreadId,
@@ -90,13 +116,11 @@ export const readHandoffRecords = Effect.fn("HandoffDispatch.readRecords")(funct
           providerTurnAttemptIds: [startAttempt],
           providerTurnThreadIds: active,
         })).providerTurns;
-  // The messages the facts look at: each run's own (for `/compact`) and child results due.
-  const { messages } = yield* projections.getThreadRecords(threadId, ["messages"], {
-    messageIds: records.runs.flatMap((run) => [
-      run.userMessageId,
-      ...(run.delegatedCompletion?.delivery ? [run.delegatedCompletion.delivery.messageId] : []),
-    ]),
-  });
+  const messageIds = handoffRecordMessageIds(records.runs);
+  const { messages } =
+    messageIds.length === 0
+      ? { messages: [] }
+      : yield* projections.getThreadRecords(threadId, ["messages"], { messageIds });
   return {
     ...records,
     providerTurns: [...records.providerTurns, ...startTurns],
