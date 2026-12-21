@@ -153,11 +153,12 @@ describe("model policy saves", () => {
 });
 
 describe("the fork's start rows (#126)", () => {
-  it("are Opus 5.5, Fable 5.2 and Gemini 4 Neon, and save as they are", () => {
+  it("are Opus 5.5, Opus 5.6, Fable 5.2 and Gemini 4 Neon, and save as they are", () => {
     expect(
       MODEL_POLICY_START_ROWS.map((row) => [row.driver, row.model, row.efforts, row.defaultEffort]),
     ).toEqual([
       ["claudeAgent", "claude-opus-5-5", ["medium", "high", "xhigh"], "high"],
+      ["claudeAgent", "claude-opus-5-6", ["medium", "high", "xhigh"], "high"],
       ["claudeAgent", "claude-fable-5-2", ["medium", "high", "xhigh"], "high"],
       ["antigravity", "gemini-4-neon", ["high"], "high"],
     ]);

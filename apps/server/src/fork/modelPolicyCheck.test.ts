@@ -135,7 +135,7 @@ describe("the answer for a pick, per policy state", () => {
       // a call that names no model.
       [claude(undefined, "high"), "the call names no model"],
       // a model in no row, also a new or renamed one.
-      [claude("claude-opus-5-6", "high"), "claude-opus-5-6 (claudeAgent) is in no row"],
+      [claude("claude-opus-5-4", "high"), "claude-opus-5-4 (claudeAgent) is in no row"],
       [claude("claude-haiku-5-5", "high"), "claude-haiku-5-5 (claudeAgent) is in no row"],
       // The right model on another driver is in no row of that driver.
       [{ ...claude(OPUS, "high"), driver: "codex" }, `${OPUS} (codex) is in no row`],
@@ -151,7 +151,7 @@ describe("the answer for a pick, per policy state", () => {
       assert.include(text, `Model policy refused this pick: ${why}.`);
       assert.include(
         text,
-        `Allowed: claudeAgent ${OPUS} (efforts medium, high, xhigh; default high); claudeAgent ${FABLE} (efforts medium, high, xhigh; default high); antigravity ${NEON} (efforts high; default high).`,
+        `Allowed: claudeAgent ${OPUS} (efforts medium, high, xhigh; default high); claudeAgent claude-opus-5-6 (efforts medium, high, xhigh; default high); claudeAgent ${FABLE} (efforts medium, high, xhigh; default high); antigravity ${NEON} (efforts high; default high).`,
       );
       assert.include(text, "Name one of these models in target.model");
     }
