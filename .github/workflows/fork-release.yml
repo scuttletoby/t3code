@@ -1047,7 +1047,14 @@ jobs:
   publish:
     name: Publish release
     needs: [preflight, assemble]
-    if: ${{ inputs.publish || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.already_released != 'true') }}
+    # Implicit success() is false whenever any transitive ancestor (here `tests` on push) was
+    # skipped, so check repository_id, !cancelled() and direct needs explicitly (matching `assemble`).
+    if: >-
+      github.repository_id == '1455037189' &&
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      needs.assemble.result == 'success' &&
+      (inputs.publish || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.already_released != 'true'))
     concurrency:
       group: fork-release-publish
       cancel-in-progress: false
