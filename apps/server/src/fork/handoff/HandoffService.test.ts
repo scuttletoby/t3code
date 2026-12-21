@@ -6015,6 +6015,172 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       expect(starts).toEqual([threadId]);
     }),
   );
+  it.effect("ThreadQueueGate.holds does not resurrect a hold released during async decide", () =>
+    Effect.gen(function* () {
+      const gate = yield* ThreadQueueGate.make;
+      const run1 = run({ id: RunId.make("run-1"), ordinal: 1 });
+      const run2 = run({ id: RunId.make("run-2"), ordinal: 2 });
+      const run3 = run({ id: RunId.make("run-3"), ordinal: 3 });
+      const run4 = run({ id: RunId.make("run-4"), ordinal: 4 });
+      let mode: "hold-and-release" | "unheld-release" | "other-heldFor" | "same-heldFor" =
+        "hold-and-release";
+      yield* gate.setOwner({
+        passes: () => false,
+        decide: (id, endedRunId) =>
+          Effect.gen(function* () {
+            if (mode === "hold-and-release") {
+              yield* gate.hold(id, endedRunId);
+              yield* gate.release(id);
+            } else if (mode === "unheld-release") {
+              yield* gate.release(id);
+            } else if (mode === "other-heldFor") {
+              yield* gate.release(id, { heldFor: run1.id });
+            } else {
+              yield* gate.release(id, { heldFor: endedRunId });
+            }
+            return endedRunId;
+          }),
+      });
+      // Owner held and released before decide() returned: gate must stay unheld.
+      expect(yield* ask(gate, childResult, run1)).toBe(false);
+      expect(gate.isHeld(threadId)).toBe(false);
+      // Unconditional release arrived while decide() was pending: gate must stay unheld.
+      mode = "unheld-release";
+      expect(yield* ask(gate, childResult, run2)).toBe(false);
+      expect(gate.isHeld(threadId)).toBe(false);
+      // Targeted release for an older run does not cancel a newer run's hold.
+      mode = "other-heldFor";
+      expect(yield* ask(gate, childResult, run3)).toBe(true);
+      expect(gate.isHeld(threadId)).toBe(true);
+      yield* gate.release(threadId);
+      // Targeted release for the same run cancels the pending hold.
+      mode = "same-heldFor";
+      expect(yield* ask(gate, childResult, run4)).toBe(false);
+      expect(gate.isHeld(threadId)).toBe(false);
+    }),
+  );
+
+  it.effect("a queueHeld handoff run does not keep the queue gate held", () =>
+    Effect.gen(function* () {
+      const { state, queueGate, starts, events } = yield* gated({
+        data: working(sized(160_000), null),
+      });
+      // Hold the gate for `ended`, then have a queued handoff marked `queueHeld: true` with no live timer.
+      yield* queueGate.hold(threadId, ended.id);
+      const heldHandoff = run({
+        id: RunId.make("handoff-held"),
+        ordinal: 2,
+        userMessageId: MessageId.make(handoffMessageId),
+        status: "queued",
+        queueHeld: true,
+        startedAt: null,
+        completedAt: null,
+      });
+      state.data = { ...state.data, runs: [ended, heldHandoff] };
+      yield* Queue.offer(events, runUpdated(heldHandoff));
+      yield* turns;
+      expect(queueGate.isHeld(threadId)).toBe(false);
+      expect(starts).toEqual([threadId]);
+    }),
+  );
+
+  it.effect(
+    "a cancelled-before-start handoff releases only its own hold, never a newer run's",
+    () =>
+      Effect.gen(function* () {
+        const run2 = run({ id: RunId.make("run-2"), ordinal: 2 });
+        const { queueGate, starts, events } = yield* gated();
+        yield* queueGate.hold(threadId, run2.id);
+        // Stale cancelled-before-start handoff for run-1 must not release run-2's hold.
+        const cancelledOld = run({
+          id: RunId.make("handoff-old"),
+          ordinal: 3,
+          userMessageId: MessageId.make(handoffMessageId),
+          status: "cancelled",
+          startedAt: null,
+        });
+        yield* Queue.offer(events, runUpdated(cancelledOld));
+        yield* turns;
+        expect(queueGate.isHeld(threadId)).toBe(true);
+        expect(starts).toEqual([]);
+        // Cancelled-before-start handoff for run-2 itself releases run-2's hold when no timer owns it.
+        const cancelledOwn = run({
+          id: RunId.make("handoff-own"),
+          ordinal: 4,
+          userMessageId: MessageId.make(`handoff:${threadId}:${run2.id}`),
+          status: "cancelled",
+          startedAt: null,
+        });
+        yield* Queue.offer(events, runUpdated(cancelledOwn));
+        yield* turns;
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+      }),
+  );
+
+  it.effect(
+    "a person's Stop on the source run during settle drops the handoff and releases the queue gate",
+    () =>
+      Effect.gen(function* () {
+        const {
+          state,
+          queueGate,
+          starts,
+          sent,
+          events,
+          ask: manualAsk,
+        } = yield* gated({
+          settings: on,
+        });
+        expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+        yield* Queue.offer(events, runUpdated(ended));
+        yield* pass(HANDOFF_SETTLE_MS / 2);
+        expect(queueGate.isHeld(threadId)).toBe(true);
+        // User presses Stop during settle: upstream writes `run_interrupt_request` on `ended`.
+        const stoppedAt = DateTime.makeUnsafe(NOW_MS + HANDOFF_SETTLE_MS / 2);
+        state.data = {
+          ...state.data,
+          turnItems: [
+            ...state.data.turnItems,
+            {
+              ...turnItem(ended.id, 9, {
+                type: "run_interrupt_request",
+                message: "Stopped by user",
+              }),
+              startedAt: stoppedAt,
+              completedAt: stoppedAt,
+              updatedAt: stoppedAt,
+            },
+          ],
+        };
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* turns;
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+        yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+        expect(sent).toEqual([]);
+        // A later explicit "Hand off now" click still works despite the earlier Stop.
+        expect(yield* manualAsk()).toEqual({ kind: "started" });
+        yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      }),
+  );
+
+  it.effect(
+    "a transient read error releases the queue gate instead of holding it across retries",
+    () =>
+      Effect.gen(function* () {
+        const { state, queueGate, starts, sent } = yield* gated();
+        expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+        expect(queueGate.isHeld(threadId)).toBe(true);
+        // Fail the loop's first read: the gate must release immediately, not stay held for 30 min.
+        state.runsUnread = true;
+        yield* turns;
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+        expect(sent).toEqual([]);
+      }),
+  );
 
   it.effect(
     "a handoff run that fails at usage_limit fails over :retry1 to an open account and holds the queue across the retry",
