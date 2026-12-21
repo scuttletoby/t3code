@@ -22,11 +22,12 @@ which gives a stop time to put T3 back; the `t3` children die with the run (live
 
 Every change is made inside a journalled step (journal.py); the refusals all come first.
 """
-import datetime, hashlib, json, math, os, re, shutil, signal, sys, time
+import contextlib, datetime, fcntl, hashlib, json, math, os, re, shutil, signal, sys, time
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
-    prune
+    prune, rehearse as rehearse_mod, stage as stage_mod
 from golive import launchers, strays
+from golive.config import EXACT_VERSION
 
 MIN_LIMIT = 600     # verify's time limit: 3 x the rehearsal's time, at least this (seconds)
 GUARD_MARGIN = 600  # the guard timer fires this long after the latest the run should have ended
@@ -37,6 +38,8 @@ UPDATE_ENV = live.T3_ENV  # the update runs with this environment only (live.run
 BOOT_ID = '/proc/sys/kernel/random/boot_id'
 STOP_SIGNALS = ('SIGINT', 'SIGTERM', 'SIGHUP')
 SWITCH_UNIT = re.compile(r'^t3-golive-switch-[0-9a-z]+\.service$')  # main_switch's unit name, not the guard's
+ROLLOUT_UNIT = re.compile(r'^t3-golive-rollout-[0-9a-z]+\.service$')
+ROLLOUT_LOCK = 'rollout.lock'
 W1_HOLDS = ('T3 stays stopped and is not started at boot, and background jobs stay paused (on purpose: the home may '
             'be half-restored), until `t3-golive back --way w1` ends ok; `t3-golive status` says where it stopped')
 
@@ -944,15 +947,220 @@ def _said_to(out):
 UPDATE_ORIGINS = ('manual', 'automatic')
 
 
+@contextlib.contextmanager
+def rollout_lock(state_dir, owner_label='rollout'):
+    """Exclusive non-blocking flock on `<stateDir>/rollout.lock` so at most one rollout (stage -> copy -> rehearse ->
+    switch) runs at a time, even across phases where `journal.lock` is released between sub-runs."""
+    os.makedirs(state_dir, mode=0o700, exist_ok=True)
+    path = os.path.join(state_dir, ROLLOUT_LOCK)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            try:
+                with open(path, encoding='utf-8', errors='replace') as f:
+                    holder = f.read(200).strip()
+            except OSError:
+                holder = ''
+            detail = f': {holder}' if holder else ''
+            raise journal.Busy(f'another golive rollout is active{detail}') from None
+        os.ftruncate(fd, 0)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f'{owner_label} (pid {os.getpid()})\n'.encode('utf-8'))
+        yield
+    finally:
+        os.close(fd)
+
+
+def _rollout_busy(state_dir):
+    """If a rollout holds `<stateDir>/rollout.lock`, return a short description; else None. Never creates files."""
+    path = os.path.join(state_dir, ROLLOUT_LOCK)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        return f'cannot check {path}: {e}'
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None
+        except BlockingIOError:
+            try:
+                holder = os.read(fd, 200).decode('utf-8', errors='replace').strip()
+            except OSError:
+                holder = ''
+            return f'another golive rollout is active{": " + holder if holder else ""}'
+    finally:
+        os.close(fd)
+
+
+def _find_live_copy(cfg, live_version):
+    """Newest complete, verified copy in `cfg.backup_dir` of `cfg.home` taken under `live_version`, or None."""
+    if not os.path.isdir(cfg.backup_dir):
+        return None
+    names = sorted((n for n in os.listdir(cfg.backup_dir) if n.startswith(('t3-copy-', 't3-switch-'))), reverse=True)
+    for name in names:
+        path = os.path.join(cfg.backup_dir, name)
+        if os.path.islink(path) or not os.path.isdir(path):
+            continue
+        try:
+            m = coldcopy.read_manifest(path, cfg.home)
+            if m.get('liveVersion') != live_version:
+                continue
+            coldcopy.verify_copy(path)
+            return path
+        except (coldcopy.Incomplete, coldcopy.WrongCopy, OSError):
+            continue
+    return None
+
+
+def _rollout_precheck(cfg, adapter, asked, manual):
+    """Fast read-only prechecks for `update_request` before spawning a detached rollout: returns (live_version, None)
+    when ready to roll out `asked`, or (None, refusal_reason)."""
+    try:
+        with journal.lock(cfg.state_dir, 'update-request', exclusive=False):
+            try:
+                runs, _ = journal.read(cfg.state_dir)
+            except journal.Damaged as e:
+                return None, str(e)
+            if runs and journal.needs_settling(runs[-1]):
+                return None, f'{journal.describe(runs[-1])}; {journal.SETTLE_HINT}'
+            if not os.path.isdir(cfg.home):
+                return None, f'{cfg.home} does not exist'
+            try:
+                svc = adapter.service()
+            except osadapter.AdapterError as e:
+                return None, f'the service manager did not answer: {e}'
+            if not svc['loaded']:
+                return None, f'T3 is not run as a boot service here ({osadapter.UNIT} is not installed)'
+            if not check_mod._same_dir(svc['home'], cfg.home):
+                return None, f'{osadapter.UNIT} serves {svc["home"]!r}, not {cfg.home}'
+            if not (svc['active'] and svc['enabled']):
+                return None, (f'{osadapter.UNIT} must be enabled and running '
+                              f'(active: {svc["active"]}, enabled: {svc["enabled"]})')
+            holder = handoff.holder_seen(cfg.home, adapter.unit_active)
+            if holder is not None:
+                return None, holder
+            try:
+                server = live.live_server(cfg.home, svc['mainPid'])
+            except live.NotLive as e:
+                return None, str(e)
+            client_why = check_mod.clients_problem(cfg, server, manual, lambda *_: True)
+            if client_why is not None:
+                return None, client_why
+            try:
+                active, pending = live.service_state(cfg.home)
+            except live.NotLive as e:
+                return None, str(e)
+            if pending:
+                return None, f'an update to {pending.get("targetVersion")} is pending'
+            if active != server['version']:
+                return None, f'the service state says {active}, the server runs {server["version"]}'
+            marks = live.markers(cfg.home)
+            if marks:
+                return None, f'markers present: {", ".join(marks)}'
+            order = live.compare_versions(asked, server['version'])
+            if order == 0:
+                return None, f't3 {asked} already runs here'
+            if order < 0:
+                return None, (f't3 {asked} is older than the live t3 {server["version"]}: '
+                              'use `t3-golive back` for a downgrade')
+            return server['version'], None
+    except journal.Busy as e:
+        return None, str(e)
+
+
+def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False):
+    """Full safe rollout for `cfg.target_version`: stage (if not staged) -> check -> copy (if no complete copy of the
+    live build exists) -> rehearse (if no fresh passed rehearsal exists) -> switch (with verify and automatic W1
+    rollback). Holds `<stateDir>/rollout.lock` across all phases so duplicate requests refuse cleanly."""
+    with rollout_lock(cfg.state_dir, owner_label=f'rollout {cfg.target_version}'):
+        _, sha, _ = stage_mod.ensure_staged(cfg, cfg.target_version, say=say)
+        code, result = check_mod.run_check(cfg, adapter, ssh_clients_ok=ssh_clients_ok)
+        if code == 0 and result.get('nothing') == 'already-on-target':
+            return run_switch(cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok)
+        if code != 0 or result.get('nothing'):
+            failed = [f'{c["name"]}: {c["detail"]}' for c in result['checks'] if not c['ok']]
+            raise journal.Refused('; '.join(failed + result['info']) or 'check refused')
+        live_version = result['live']['version']
+        try:
+            passed_rehearsal(cfg, live_version, sha)
+            need_rehearsal = False
+        except journal.Refused:
+            need_rehearsal = True
+        if need_rehearsal:
+            copy_dir = _find_live_copy(cfg, live_version)
+            if copy_dir is None:
+                say(f'no copy of t3 {live_version} yet: taking a cold copy first')
+                copied = coldcopy.run_copy(cfg, adapter, owner_says_go=owner_says_go, say=say,
+                                           ssh_clients_ok=ssh_clients_ok)
+                copy_dir = copied['copy']
+            else:
+                say(f'reusing existing copy of t3 {live_version}: {copy_dir}')
+            say(f'rehearsing t3 {live_version} -> {cfg.target_version} on {copy_dir}')
+            rehearse_mod.run_rehearse(cfg, copy_dir, None, say=say)
+        say(f'switching t3 {live_version} -> {cfg.target_version}')
+        return run_switch(cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok)
+
+
+def main_rollout(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None):
+    if target is not None:
+        try:
+            cfg = cfg.with_target(target)
+        except ValueError as e:
+            print(f't3-golive: --target: {e}', file=err)
+            return 1
+    if not here:
+        unit = f't3-golive-rollout-{coldcopy._stamp().lower()}'
+        try:
+            adapter.run_detached(unit, [coldcopy.KIT_BIN, 'rollout', '--here', '--target', cfg.target_version]
+                                 + (['--owner-says-go'] if owner_says_go else [])
+                                 + (['--ssh-clients-ok'] if ssh_clients_ok else []),
+                                 properties=(f'TimeoutStopSec={stop_grace(cfg)}', 'KillMode=mixed'))
+        except osadapter.AdapterError as e:
+            print(f't3-golive: {e}', file=err)
+            return 1
+        print(f'started detached as {unit}. Follow it with: journalctl --user -u {unit} -f', file=out)
+        return 0
+    if adapter.inside_service():
+        print(f't3-golive: this runs inside {osadapter.UNIT}; stopping it would kill the rollout half-way. Run '
+              '`t3-golive rollout` without --here (it runs detached).', file=err)
+        return 1
+    own = adapter.own_unit()
+    if own is None or not ROLLOUT_UNIT.match(own):
+        print(f't3-golive: `rollout --here` runs only inside its own unit (t3-golive-rollout-<time>.service, which '
+              f'`t3-golive rollout` starts; this runs in {own or "an unknown unit"}): there a stop gives the run time '
+              'to put T3 back. Run `t3-golive rollout` without --here.', file=err)
+        return 1
+    try:
+        result = run_rollout(cfg, adapter, owner_says_go, say=_said_to(out), ssh_clients_ok=ssh_clients_ok)
+    except (journal.Refused, journal.Busy, journal.Unfinished, journal.Damaged, rehearse_mod.Failed) as e:
+        print(f't3-golive: {e}', file=err)
+        return 1
+    except Exception as e:
+        notes = ''.join(f'\n{n}' for n in getattr(e, '__notes__', ()))
+        print(f't3-golive: the rollout failed: {type(e).__name__}: {e}{notes}\n`t3-golive status` says where T3 is; '
+              f'{journal.SETTLE_HINT}', file=err)
+        return 1
+    return 0 if result else 1
+
+
 def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     """`t3-golive update-request`, which bin/t3-golive-update runs for the fork setting updateCommand (#1656): T3
     hands every in-app update to it (the button, a client's request, automatic updates), so a golive-managed home has
     one install path, the switch. env (what T3 sets): T3CODE_UPDATE_TARGET_VERSION, the build asked for, and
-    T3CODE_UPDATE_ORIGIN, 'manual' (a person: the switch goes now, SSH clients included, as --owner-says-go
-    --ssh-clients-ok) or 'automatic' (it waits for golive.quietCommand's quiet point). Read only until it starts the
-    switch detached (main_switch), which runs the pre hooks, the copy, the rehearsed build's update, the verify and
-    the post hooks, and restarts T3 itself. Exit 0: the switch started. Else the first line on stdout says why (T3
-    shows it), e.g. while another golive run holds the lock ("another golive run is active: switch ...")."""
+    T3CODE_UPDATE_ORIGIN, 'manual' (a person: goes now, SSH clients included, as --owner-says-go --ssh-clients-ok)
+    or 'automatic' (waits for golive.quietCommand's quiet point).
+
+    When golive.releaseBaseUrl is set, any newer exact version T3 asks for is accepted: if already staged and
+    rehearsed, it starts `t3-golive switch` detached; otherwise it starts `t3-golive rollout` detached (which stages
+    with checksum verification, takes a cold copy if none of the live build exists, rehearses on a clone, and then
+    runs the switch with verify and automatic W1 rollback). Without golive.releaseBaseUrl, only a staged and
+    rehearsed golive.targetVersion is accepted.
+
+    Exit 0: the switch or rollout started. Else the first line on stdout says why (T3 shows it)."""
     def refuse(why):
         print(f'golive: {why}', file=out)
         return 1
@@ -960,31 +1168,63 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     asked, origin = env.get('T3CODE_UPDATE_TARGET_VERSION', '').strip(), env.get('T3CODE_UPDATE_ORIGIN', '')
     if origin not in UPDATE_ORIGINS:
         return refuse(f'T3CODE_UPDATE_ORIGIN is {origin!r}, not one of {", ".join(UPDATE_ORIGINS)}: T3 runs this')
-    if asked != cfg.target_version:
+    if asked != cfg.target_version and not cfg.release_base_url:
         return refuse(f'this machine moves to t3 {cfg.target_version} (golive.targetVersion), not t3 {asked or "?"}: '
-                      'set it as the target, stage, copy and rehearse it first')
+                      'set golive.releaseBaseUrl to follow newer releases, or set targetVersion, stage, copy and '
+                      'rehearse it first')
+    if not EXACT_VERSION.match(asked):
+        return refuse(f'T3CODE_UPDATE_TARGET_VERSION is {asked!r}, not an exact version')
+    target_cfg = cfg.with_target(asked)
     manual = origin == 'manual'
-    if not manual and cfg.quiet_command is None:
+    if not manual and target_cfg.quiet_command is None:
         return refuse('automatic updates wait for a quiet point, and the machine file has no golive.quietCommand')
-    code, result = check_mod.run_check(cfg, adapter, ssh_clients_ok=manual)
-    if result.get('nothing') == 'already-on-target':
-        return refuse(f't3 {cfg.target_version} already runs here')
-    if code != 0:
+    busy = _rollout_busy(target_cfg.state_dir)
+    if busy is not None:
+        return refuse(busy)
+    # Fast path: if already staged and rehearsed, launch switch directly.
+    try:
+        sha = live.staged_build(target_cfg.stage_dir, asked)[1]
+    except live.NotLive:
+        sha = None
+    if sha is not None:
+        code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
+        if result.get('nothing') == 'already-on-target':
+            return refuse(f't3 {asked} already runs here')
+        if code != 0:
+            failed = [f'{c["name"]}: {c["detail"]}' for c in result['checks'] if not c['ok']]
+            return refuse('; '.join(failed + result['info']) or 'the check refused')
+        try:
+            passed_rehearsal(target_cfg, result['live']['version'], sha)
+        except journal.Refused as e:
+            if not target_cfg.release_base_url:
+                return refuse(str(e))
+        else:
+            return main_switch(target_cfg, adapter, False, manual, out, err, ssh_clients_ok=manual,
+                               target=(asked if asked != cfg.target_version else None))
+    elif not target_cfg.release_base_url:
+        code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
+        if result.get('nothing') == 'already-on-target':
+            return refuse(f't3 {asked} already runs here')
         failed = [f'{c["name"]}: {c["detail"]}' for c in result['checks'] if not c['ok']]
         return refuse('; '.join(failed + result['info']) or 'the check refused')
-    try:
-        sha = live.staged_build(cfg.stage_dir, cfg.target_version)[1]
-        passed_rehearsal(cfg, result['live']['version'], sha)
-    except (live.NotLive, journal.Refused) as e:
-        return refuse(str(e))
-    return main_switch(cfg, adapter, False, manual, out, err, ssh_clients_ok=manual)
+    _, why = _rollout_precheck(target_cfg, adapter, asked, manual)
+    if why is not None:
+        return refuse(why)
+    return main_rollout(target_cfg, adapter, False, manual, out, err, ssh_clients_ok=manual, target=asked)
 
 
-def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False):
+def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None):
+    if target is not None:
+        try:
+            cfg = cfg.with_target(target)
+        except ValueError as e:
+            print(f't3-golive: --target: {e}', file=err)
+            return 1
     if not here:
         unit = f't3-golive-switch-{coldcopy._stamp().lower()}'
         try:  # a stop of the unit: SIGTERM to the run only, and time to put T3 back before the unit is killed
             adapter.run_detached(unit, [coldcopy.KIT_BIN, 'switch', '--here']
+                                 + (['--target', target] if target is not None else [])
                                  + (['--owner-says-go'] if owner_says_go else [])
                                  + (['--ssh-clients-ok'] if ssh_clients_ok else []),
                                  properties=(f'TimeoutStopSec={stop_grace(cfg)}', 'KillMode=mixed'))

@@ -3,7 +3,7 @@
 Every folder comes from the machine file, never from the environment: a detached `switch` (a transient user unit)
 and a `check` from a shell must find the same lock and journal whatever their environments hold.
 """
-import os, re
+import copy, os, re, urllib.parse
 
 import machine_file
 
@@ -22,6 +22,7 @@ TEMPLATE = '''{
   "golive": {
     "home": "/path/to/the/t3/home",
     "targetVersion": "0.0.0-example.fork.1",
+    "releaseBaseUrl": "https://github.com/OWNER/FORK/releases/download",
     "stageDir": "/path/to/the/downloaded/release",
     "backupDir": "/path/to/the/backups",
     "stateDir": "/path/to/the/kit/state",
@@ -40,6 +41,15 @@ def _absolute(value):
 
 def _exact_version(value):
     return None if EXACT_VERSION.match(value) else 'is not an exact version'
+
+
+def _https_url(value):
+    if not value or any(ch.isspace() or ord(ch) < 32 for ch in value):
+        return 'must be an https:// URL without spaces or control characters'
+    parsed = urllib.parse.urlsplit(value)
+    if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password or parsed.fragment:
+        return 'must be an https:// URL with a host and no credentials or fragment'
+    return None
 
 
 def _not_negative(value):
@@ -74,6 +84,10 @@ def _absolute_list(value):
 SPEC = {
     'home': (str, machine_file.REQUIRED, _absolute),
     'targetVersion': (str, machine_file.REQUIRED, _exact_version),
+    # Optional https:// release download base URL (<url>/v<version>/SHA256SUMS and t3-<version>-<platform>.tar.gz).
+    # When set, `t3-golive update-request` (updateCommand) follows newer releases T3 asks for (stage -> copy ->
+    # rehearse -> switch) instead of refusing everything but targetVersion.
+    'releaseBaseUrl': (str, None, _https_url),
     'stageDir': (str, machine_file.REQUIRED, _absolute),
     'backupDir': (str, machine_file.REQUIRED, _absolute),
     'stateDir': (str, machine_file.REQUIRED, _absolute),
@@ -104,6 +118,7 @@ class Config:
         values = machine_file.fields(section, SPEC, where)
         self.home = os.path.normpath(values['home'])
         self.target_version = values['targetVersion']
+        self.release_base_url = values['releaseBaseUrl']
         self.stage_dir = os.path.normpath(values['stageDir'])
         self.backup_dir = os.path.normpath(values['backupDir'])
         self.state_dir = os.path.normpath(values['stateDir'])
@@ -120,6 +135,14 @@ class Config:
                 raise machine_file.MachineFileError(
                     f'{where}.{key}: {values[key]} is the T3 home or inside it; the kit keeps its own files '
                     f'outside {self.home}')
+
+    def with_target(self, version):
+        """A copy of this config targeting `version` (exact semver), keeping every other setting."""
+        if not isinstance(version, str) or not EXACT_VERSION.match(version):
+            raise ValueError(f'{version!r} is not an exact version')
+        cloned = copy.copy(self)
+        cloned.target_version = version
+        return cloned
 
 
 def load():
