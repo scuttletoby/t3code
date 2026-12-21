@@ -613,7 +613,7 @@ class Bootstrap(unittest.TestCase):
         with open(self.script, 'w') as f:
             f.write(text)
         self.write_bin('id', 'echo 0')
-        self.write_bin('gh', '[ "$*" = "auth token" ] && [ -n "${FAKE_GH_TOKEN:-}" ] && echo "$FAKE_GH_TOKEN"')
+        self.write_bin('gh', '[ "$*" = "auth token --hostname github.com" ] && [ -n "${FAKE_GH_TOKEN:-}" ] && echo "$FAKE_GH_TOKEN"')
         self.write_bin('runuser', '[ "$1 $3" = "-u --" ] || exit 2; u="$2"; shift 3; FAKE_GH_TOKEN="gho_user_$u" exec "$@"')
         # fix/limit: the API's answer is a used-up limit resetting at that time; fix/bad-token: that token gets a 401
         self.write_bin('curl', f'''echo "$@" >> {self.log}
@@ -698,6 +698,7 @@ esac''')
                                 ({'FAKE_GH_TOKEN': 'gho_root', 'SUDO_USER': 'alice'}, None, 'gho_root'),
                                 ({'SUDO_USER': 'alice'}, None, 'gho_user_alice'),          # else the sudo user's
                                 ({}, None, None),                                          # no login: anonymous
+                                ({'FAKE_GH_TOKEN': 'gho_ok\nurl = "https://x"'}, None, None),  # not one token
                                 ({'FAKE_GH_TOKEN': 'gho_old'}, 'gho_old', None)):          # a refused login: anonymous
             with self.subTest(env=env, bad=bad):
                 for f in (self.log, self.log + '.auth', os.path.join(self.fix, 'bad-token')):
@@ -708,7 +709,7 @@ esac''')
                 self.assertEqual('GitHub refused the gh login (401)' in proc.stderr, bool(bad))
                 calls = kf.read(self.log + '.auth').splitlines()
                 want = [f'{u} {bearer(token) if token else "anonymous"}' for u in api] + [f'{tar} anonymous']
-                self.assertEqual(calls[-3:], want)                  # a refused login asks each call once more
+                self.assertEqual(calls[-3:], want)                  # a refused login asks its first call again
                 self.assertNotIn(token or bad or 'gho_', kf.read(self.log), 'a token on curl\'s command line')
         os.unlink(os.path.join(self.fix, 'bad-token'))
         reset = int(time.time()) + 600

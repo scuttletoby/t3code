@@ -34,9 +34,9 @@ trap 'exit 1' INT TERM HUP
 fetch() { : > "$work/headers"; curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 0 -H 'Accept: application/vnd.github+json' -D "$work/headers" ${3:+-K "$3"} -o "$2" "$1"; }
 # GitHub's API allows 60 anonymous calls an hour per address, shared by every install and agent on it: ask with the
 # gh login of root or of the sudo user when there is one (its account's limit, 5000 an hour), else anonymously
-token="$(gh auth token </dev/null 2>/dev/null)" || token=''
-[ -n "$token" ] || [ -z "${SUDO_USER:-}" ] || token="$(runuser -u "$SUDO_USER" -- gh auth token </dev/null 2>/dev/null)" || token=''
-printf '%s\n' "$token" | grep -Eqx '[A-Za-z0-9_]{1,255}' || token=''
+token="$(gh auth token --hostname github.com </dev/null 2>/dev/null)" || token=''
+[ -n "$token" ] || [ -z "${SUDO_USER:-}" ] || token="$(runuser -u "$SUDO_USER" -- gh auth token --hostname github.com </dev/null 2>/dev/null)" || token=''
+case "$token" in *[!A-Za-z0-9_]*) token='' ;; esac  # one line of token characters: it goes into curl's config
 limited() {  # the X-RateLimit-* headers of the answer (as gh-cache reads them): a used-up limit is a wait
   reset="$(tr -d '\r' < "$work/headers" | awk -F': *' 'tolower($1) == "x-ratelimit-remaining" { r = $2 }
     tolower($1) == "x-ratelimit-reset" { t = $2 } END { if (r == "0" && t ~ /^[0-9]+$/) print t }')"
@@ -52,7 +52,7 @@ limited() {  # the X-RateLimit-* headers of the answer (as gh-cache reads them):
 api() {  # GET $1 into $2; the token goes to curl on stdin, never on a command line or disk
   if [ -n "$token" ]; then
     printf 'header = "Authorization: Bearer %s"\n' "$token" | fetch "$1" "$2" - && return
-    head -n 1 "$work/headers" | grep -q ' 401' || { limited; return 1; }
+    grep '^HTTP/' "$work/headers" | tail -n 1 | grep -q ' 401' || { limited; return 1; }
     token=''
     echo "model-guard-bootstrap: GitHub refused the gh login (401): asking anonymously" >&2
   fi
