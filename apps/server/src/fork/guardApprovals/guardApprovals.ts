@@ -200,7 +200,7 @@ function overrideApprovedText(entry: GuardLedgerEntry, note = ""): string {
   return `[guard override ${entry.id}] ${note}The owner allowed this ${guard} start once (${JSON.stringify(title)}). Retry that exact ${tool} call once now (expires in ${minutes} min).`;
 }
 
-export function overrideDeclinedText(
+function overrideDeclinedText(
   entry: Pick<GuardLedgerEntry, "id" | "guard" | "title" | "toolName">,
   note = "",
 ): string {

@@ -40,7 +40,7 @@ export const FILE_MAX_BYTES = 256 * 1024;
 /** The guard files no request for a longer command: the owner could not read all of it. */
 const COMMAND_MAX = 20_000;
 /** Longer canonical payload for an override request (tool_name + tool_input JSON). */
-export const OVERRIDE_COMMAND_MAX = 64_000;
+const OVERRIDE_COMMAND_MAX = 64_000;
 const TITLE_MAX = 200;
 const TOOL_NAME_MAX = 128;
 const MEMORY_OVERRIDES_MAX = 2000;

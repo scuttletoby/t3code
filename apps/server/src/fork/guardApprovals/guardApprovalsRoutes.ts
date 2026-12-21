@@ -133,7 +133,7 @@ const handleDecide = Effect.fn("fork.guardApprovals.decide.route")(function* (
  * Only consumes an existing in-memory UI approval; never creates one. Non-local, proxy or browser
  * callers get plain 404.
  */
-export const handleConsume = Effect.fn("fork.guardApprovals.consume.route")(function* (
+const handleConsume = Effect.fn("fork.guardApprovals.consume.route")(function* (
   overrides: OverrideMemoryStore,
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
