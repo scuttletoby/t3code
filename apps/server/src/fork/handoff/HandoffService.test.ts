@@ -1693,7 +1693,7 @@ describe("HandoffService", () => {
           const { sizeGuard } = yield* harness({ data: sized(151_000), settings: on });
           expect(yield* sizeGuard(bash)).toEqual({
             kind: "note",
-            note: "Context 151K: finish this step, write your state and end the turn; the handoff runs at the turn end. From 155K tool calls are refused except Write and Edit of your own notes.",
+            note: "Context 151K: finish this step, save your work state to your state file and end the turn with a normal short reply; T3 starts the handoff at the turn end and asks for the handoff notes itself. From 155K tool calls are refused except Write and Edit of your state file.",
           });
         }),
       );

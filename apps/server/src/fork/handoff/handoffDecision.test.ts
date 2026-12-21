@@ -271,7 +271,7 @@ describe("handoffSizeGuard: a tool call in a turn past the size backstop", () =>
   it("notes every call below the hard line, saying where refusal starts", () => {
     expect(handoffSizeGuard({ usedTokens: 151_400, hardLine, tool: { name: "Bash" } })).toEqual({
       kind: "note",
-      text: "Context 151K: finish this step, write your state and end the turn; the handoff runs at the turn end. From 155K tool calls are refused except Write and Edit of your own notes.",
+      text: "Context 151K: finish this step, save your work state to your state file and end the turn with a normal short reply; T3 starts the handoff at the turn end and asks for the handoff notes itself. From 155K tool calls are refused except Write and Edit of your state file.",
     });
     // No hard line: the note only, never a refusal.
     expect(
