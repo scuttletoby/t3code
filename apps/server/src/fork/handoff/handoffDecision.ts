@@ -337,10 +337,10 @@ export function handoffSizeGuard(input: {
     return {
       kind: "note",
       text:
-        `Context ${size}: finish this step, write your state and end the turn; the handoff runs at the turn end.` +
+        `Context ${size}: finish this step, save your work state to your state file and end the turn with a normal short reply; T3 starts the handoff at the turn end and asks for the handoff notes itself.` +
         (hardLine === undefined
           ? ""
-          : ` From ${kilo(hardLine)} tool calls are refused except Write and Edit of your own notes.`),
+          : ` From ${kilo(hardLine)} tool calls are refused except Write and Edit of your state file.`),
     };
   }
   const wrapUp =
@@ -351,10 +351,10 @@ export function handoffSizeGuard(input: {
   return wrapUp
     ? {
         kind: "note",
-        text: `Context ${size}, past the handoff line: write your state and end the turn now.`,
+        text: `Context ${size}, past the handoff line: save your state to your state file and end the turn now with a normal short reply.`,
       }
     : {
         kind: "refuse",
-        text: `Refused: context ${size} is past the handoff line (${kilo(hardLine)}), just under Claude's compaction. Write your state with Write or Edit if it is not written, then end the turn with a short reply; the handoff runs at the turn end and the new session carries on.`,
+        text: `Refused: context ${size} is past the handoff line (${kilo(hardLine)}), just under Claude's compaction. Save your state to your state file with Write or Edit if it is not saved, then end the turn with a normal short reply (no handoff notes: T3 asks for those itself); the handoff runs at the turn end and the new session carries on.`,
       };
 }

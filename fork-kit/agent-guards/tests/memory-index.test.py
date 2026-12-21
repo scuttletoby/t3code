@@ -116,6 +116,31 @@ class Pre(Base):
         self.assertLess(time.monotonic() - start, 5)
 
 
+class RuleNotes(Base):
+    """#2381: memory holds facts, never rules; a rule-type note is refused with the pointer to fix it or file an
+    issue, also through a linked shared folder and an Edit that turns a fact into a rule."""
+    RULE = '---\nname: x\ndescription: y\ntype: feedback\n---\nAlways do Z.\n'
+    FACT = '---\nname: x\ndescription: y\ntype: project\n---\nThe server runs on port 1.\n'
+
+    def test_a_rule_note_is_refused_facts_pass(self):
+        shared = os.path.join(self.tmp, 'shared', 'team-memory')
+        os.makedirs(shared)
+        os.symlink(shared, os.path.join(self.proj, 'linked'))
+        for path in (os.path.join(self.proj, 'memory', 'feedback_x.md'), os.path.join(self.proj, 'linked', 'r.md')):
+            with self.subTest(path):
+                r = self.pre('Write', file_path=path, content=self.RULE)
+                self.assertEqual(fx.answer(r), 'refused', r.stdout)
+                reason = json.loads(r.stdout)['hookSpecificOutput']['permissionDecisionReason']
+                self.assertIn('Fix it or file an issue', reason)
+                self.assert_passed(self.pre('Write', file_path=path, content=self.FACT))
+        note = os.path.join(self.proj, 'memory', 'fact.md')
+        with open(note, 'w') as f:
+            f.write(self.FACT)
+        r = self.pre('Edit', file_path=note, old_string='type: project', new_string='type: feedback')
+        self.assertEqual(fx.answer(r), 'refused', r.stdout)
+        self.assert_passed(self.pre('Write', file_path=os.path.join(self.tmp, 'docs', 'n.md'), content=self.RULE))
+
+
 class Post(Base):
     def test_a_change_over_budget_blocks_once(self):
         self.set_index('x' * 7000)                     # changed after the session started
