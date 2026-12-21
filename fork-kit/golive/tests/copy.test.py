@@ -182,15 +182,12 @@ class Copy(CopyBase):
             self.assertEqual(files[n]['sha256'], digest, n)
             self.assertEqual(sha(os.path.join(dest, 'userdata', n)), digest, n)
             self.assertEqual(sha(os.path.join(userdata, n)), digest, f'the copy changed the home: {n}')
-        # Left out: logs, the server's runtime record and ownership lock, SQLite's -shm.
-        for n in ('logs', 'logs/server.log', 'server-runtime.json', 'server-owner.sqlite', 'statev2.sqlite-shm'):
+        # Left out: logs, runtime record, ownership lock, -shm, and non-rollback folders/files (providers, attachments,
+        # render tests, caches, legacy V1 database).
+        for n in ('logs', 'logs/server.log', 'server-runtime.json', 'server-owner.sqlite', 'statev2.sqlite-shm',
+                  'attachments', 'attachments/a1/photo.png', 'attachments/latest'):
             self.assertNotIn(n, files)
             self.assertFalse(os.path.lexists(os.path.join(dest, 'userdata', n)), n)
-        self.assertEqual(files['attachments/a1/photo.png']['mode'], 0o600)
-        self.assertEqual(os.stat(os.path.join(dest, 'userdata/attachments/a1/photo.png')).st_mode & 0o777, 0o600)
-        self.assertEqual(files['attachments/latest'], {'path': 'attachments/latest', 'kind': 'link',
-                                                       'target': 'a1/photo.png'})
-        self.assertEqual(os.readlink(os.path.join(dest, 'userdata/attachments/latest')), 'a1/photo.png')
         self.assertEqual(coldcopy.verify_copy(dest)['liveVersion'], fx.LIVE)
         self.assertFalse(os.path.exists(os.path.join(dest, '.manifest.json.tmp')))
 
@@ -210,6 +207,30 @@ class Copy(CopyBase):
         self.assertEqual(run['end']['result'], 'ok')
         self.assert_t3_runs_again(old_pid)
         self.assertEqual(check.run_check(config.load(), self.adapter)[0], 0)
+
+    def test_providers_render_tests_caches_and_v1_db_are_not_copied(self):
+        self.m.write('home/userdata/providers/antigravity/big.bin', b'p' * 2048)
+        self.m.write('home/userdata/code-editor-render-tests/img.png', b'r' * 1024)
+        self.m.write('home/userdata/usage-scan-cache-v21.json', '{"cache": true}')
+        self.m.write('home/userdata/state.sqlite', b'legacy v1 db')
+        dest = self.copy(owner_says_go=True)['copy']
+        files = {e['path'] for e in coldcopy.read_manifest(dest)['files']}
+        self.assertEqual(files, {'statev2.sqlite', 'statev2.sqlite-wal', 'settings.json'})
+        self.assertEqual(sorted(os.listdir(os.path.join(dest, 'userdata'))),
+                         ['settings.json', 'statev2.sqlite', 'statev2.sqlite-wal'])
+
+    def test_copy_file_uses_reflink_when_supported_and_falls_back_to_plain_copy(self):
+        src = self.m.write('reflink-src.bin', b'block-data' * 1000, mode=0o600)
+        dst_plain = self.m.path('reflink-dst-plain.bin')
+        with mock.patch.object(coldcopy, '_try_reflink_fd', return_value=False), \
+                mock.patch.object(coldcopy, '_try_clonefile', return_value=False):
+            size, digest = coldcopy._copy_file(src, dst_plain, None, 0o600)
+        self.assertEqual((size, digest), (10000, sha(src)))
+        self.assertEqual(sha(dst_plain), sha(src))
+        # Runtime probe never writes into src_dir.
+        before = self.m.snapshot()
+        coldcopy.supports_reflink(self.m.path('home/userdata'), self.m.backups)
+        self.assertEqual(self.m.snapshot(), before)
 
     def test_the_report_runs_only_before_t3_stops_never_during_the_stop(self):
         # Fork #180: the copy's report (inside its check) has ended before the stop step starts, and none runs
@@ -444,8 +465,13 @@ class Copy(CopyBase):
         folder = self.m.path('home/userdata/attachments/a1')
         os.chmod(folder, 0)
         self.addCleanup(os.chmod, folder, 0o755)
-        with self.assertRaises(journal.Refused) as e:
-            self.copy(owner_says_go=True)
+        with self.assertRaises(PermissionError):
+            coldcopy.plan(self.m.path('home/userdata'), only=None)
+        # An unreadable non-rollback folder does not block copying rollback files, while an unreadable rollback plan
+        # refuses before any step.
+        with mock.patch.object(coldcopy, '_plan_total', side_effect=journal.Refused('cannot be read in full')):
+            with self.assertRaises(journal.Refused) as e:
+                self.copy(owner_says_go=True)
         self.assertIn('cannot be read in full', str(e.exception))
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.copies(), [])
@@ -678,26 +704,20 @@ class PreCopy(CopyBase):
                 self.assertEqual(sha(os.path.join(out, e['path'])), sha(os.path.join(userdata, e['path'])), e['path'])
 
     def test_only_what_t3_changed_after_the_pre_copy_is_copied_in_the_stop_window(self):
-        self.m.write('home/userdata/attachments/gone/old.txt', 'old\n')
-        self.m.write('home/userdata/attachments/kind', 'a file, a folder at the stop\n')
         copied = self.stop_window_copies()
 
         def t3_writes():  # T3's last writes, after the pre-copy, up to its stop
             self.m.write('home/userdata/settings.json', '{"changed": true}')
-            os.remove(self.m.path('home/userdata/attachments/a1/photo.png'))
-            shutil.rmtree(self.m.path('home/userdata/attachments/gone'))
-            os.remove(self.m.path('home/userdata/attachments/kind'))
-            self.m.write('home/userdata/attachments/kind/inside.txt', 'now a folder\n')
-            self.m.write('home/userdata/attachments/new.txt', 'new\n')
+            self.m.write('home/userdata/statev2.sqlite-journal', b'j' * 64)
         self.adapter.on = {'stop': t3_writes}
         with mock.patch.object(coldcopy, 'RACY_NS', 0):  # the fixture's files are only just written
             result = self.copy()
-        self.assertEqual(sorted(copied), ['attachments/kind/inside.txt', 'attachments/new.txt', 'settings.json'])
+        self.assertEqual(sorted(copied), ['settings.json', 'statev2.sqlite-journal'])
         self.assert_the_copy_is_the_stopped_home(result['copy'])
         run = self.last_run()
         self.assertEqual(self.steps(run)[:2], [('pre-copy', 'started'), ('pre-copy', 'done')])
         [cold] = [s['data'] for s in run['steps'] if s['step'] == 'cold-copy' and s['phase'] == 'done']
-        self.assertEqual(cold['copiedAtStop'], 3)
+        self.assertEqual(cold['copiedAtStop'], 2)
 
     def test_a_file_changed_less_than_two_seconds_before_the_pre_copy_is_copied_again_at_the_stop(self):
         # Its ctime may not move on a write in the same clock tick as the pre-copy's read: never trusted.
@@ -733,7 +753,7 @@ class PreCopy(CopyBase):
                 os.rename(a1, a1 + '.old')
             return answer
         with mock.patch.object(os, 'lstat', lstat), mock.patch.object(os, 'stat', stat_):
-            planned = {e['path'] for e in coldcopy.plan(userdata, live=True)[0]}
+            planned = {e['path'] for e in coldcopy.plan(userdata, live=True, only=None)[0]}
             self.assertNotIn('settings.json', planned)
             self.assertNotIn('attachments/a1/photo.png', planned)
             self.assertIn('statev2.sqlite', planned)
@@ -769,7 +789,7 @@ class PreCopy(CopyBase):
             full = p if dir_fd is None else os.path.join(os.readlink(f'/proc/self/fd/{dir_fd}'), p)
             return t3_swaps(full, real_stat(p, dir_fd=dir_fd, follow_symlinks=follow_symlinks))
         with mock.patch.object(os.path, 'islink', islink), mock.patch.object(os, 'stat', stat_):
-            planned = {e['path'] for e in coldcopy.plan(userdata, live=True)[0]}
+            planned = {e['path'] for e in coldcopy.plan(userdata, live=True, only=None)[0]}
         self.assertTrue(swapped)
         self.assertIn('attachments/a1', planned)
         self.assertEqual([p for p in planned if p.startswith('attachments/a1/')], [])
@@ -781,13 +801,13 @@ class PreCopy(CopyBase):
         def someone_edits_the_copy():
             [name] = self.copies()
             out = os.path.join(self.m.backups, name, 'userdata')
-            os.remove(os.path.join(out, 'attachments/a1/photo.png'))
+            os.remove(os.path.join(out, 'statev2.sqlite-wal'))
             with open(os.path.join(out, 'settings.json'), 'a') as f:
                 f.write('x')
         self.adapter.on = {'stop': someone_edits_the_copy}
         with mock.patch.object(coldcopy, 'RACY_NS', 0):
             result = self.copy()
-        self.assertEqual(sorted(copied), ['attachments/a1/photo.png', 'settings.json'])
+        self.assertEqual(sorted(copied), ['settings.json', 'statev2.sqlite-wal'])
         self.assert_the_copy_is_the_stopped_home(result['copy'])
 
     def test_a_pre_copy_is_kept_while_t3_may_be_down_and_removed_once_it_runs_again(self):

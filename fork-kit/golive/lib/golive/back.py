@@ -340,8 +340,9 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
                                   'nothing was changed')
         say(_since_copy(cfg, adapter, copy_dir, at))
     try:
-        coldcopy.plan_restore(copy_dir, cfg.home, from_home=cfg.home, version=old, floor_bytes=cfg.free_floor_mb * MB)
-    except (coldcopy.Incomplete, coldcopy.WrongCopy, RuntimeError, OSError, ValueError) as e:
+        floor = coldcopy.floor_bytes(cfg, cfg.home)[0]
+        coldcopy.plan_restore(copy_dir, cfg.home, from_home=cfg.home, version=old, floor_bytes=floor)
+    except (coldcopy.Incomplete, coldcopy.WrongCopy, journal.Refused, RuntimeError, OSError, ValueError) as e:
         raise journal.Refused(f'the copy cannot be restored: {e}; nothing was changed') from None
     # the backstop: W1 would restore under a server it cannot stop
     refuse_foreign(cfg, adapter, f'`t3-golive back --way w1 --lose-work-since {at}`')
@@ -376,7 +377,7 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
             facts.update(held)
         with run.step('restore', copy=copy_dir) as facts:
             facts.update(coldcopy.restore(run, copy_dir, cfg.home, from_home=cfg.home, version=old,
-                                          floor_bytes=cfg.free_floor_mb * MB))
+                                          floor_bytes=coldcopy.floor_bytes(cfg, cfg.home)[0]))
         verified.append(_update(run, cfg, adapter, t3, old, say))
         return verified[0]
     try:

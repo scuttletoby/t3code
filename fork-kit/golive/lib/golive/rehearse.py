@@ -408,10 +408,26 @@ def _prechecks(cfg, copy_dir, port, held):
     if _overlap(root, copy_dir):  # the clone step would remove the copy (or write into it)
         raise journal.Refused(f'the copy {copy_dir} is inside the rehearsal folder {root} (or around it, or a link '
                               'into it): the clone step would remove it; move the copy out; nothing was changed')
-    files = [e for e in m['files'] if isinstance(e, dict) and e.get('kind') == 'file']
-    need = 3 * sum(e.get('bytes', 0) for e in files) + cfg.free_floor_mb * MB  # clone, growth, restore's kept files
-    if coldcopy._free_bytes(coldcopy._existing(cfg.backup_dir)) < need:
-        raise journal.Refused(f'{cfg.backup_dir} needs {need // MB} MB free for the rehearsal; nothing was changed')
+    rollback_lower = frozenset(k.casefold() for k in coldcopy.ROLLBACK_FILES)
+    files = [e for e in m['files'] if isinstance(e, dict) and e.get('kind') == 'file'
+             and isinstance(e.get('path'), str) and e.get('path').casefold() in rollback_lower
+             and str(e.get('path')).split('/')[0] not in (coldcopy.SKIP | NOT_CLONED)]
+    clone_bytes = sum(e.get('bytes', 0) for e in files)
+    db_bytes = sum(e.get('bytes', 0) for e in files if e.get('path') in coldcopy._family(live.DATABASE))
+    backup_parent = coldcopy._existing(cfg.backup_dir)
+    floor, floor_why = coldcopy.floor_bytes(cfg, backup_parent)
+    reflink = coldcopy.supports_reflink(os.path.join(copy_dir, 'userdata'), backup_parent)
+    if reflink:
+        overhead = coldcopy.reflink_overhead(clone_bytes)
+        need = db_bytes + overhead + floor  # reflink shares clone/restore blocks; only migration/serve writes allocate
+        why_need = f'migration/serve writes {db_bytes // MB} MB + reflink overhead {overhead // MB} MB + {floor_why}'
+    else:
+        need = clone_bytes + 2 * db_bytes + floor  # clone + migration growth + restore's temp/kept database
+        why_need = f'clone {clone_bytes // MB} MB + migration/restore {2 * db_bytes // MB} MB + {floor_why}'
+    have = coldcopy._free_bytes(backup_parent)
+    if have < need:
+        raise journal.Refused(f'{cfg.backup_dir}: {have // MB} MB free, needs {need // MB} MB for the rehearsal '
+                              f'({why_need}); nothing was changed')
     hold = held.enter_context(_choose_port(cfg, port))
     return {'copy': copy_dir, 'manifest': m, 'from': old_version, 'protocol': protocol, 'old': old, 'fork': fork,
             'targetSha256': target_sha, 'root': root, 'home': os.path.join(root, 'home'),
@@ -526,8 +542,11 @@ def _clone(run, cfg, p):
         json.dump({'run': run.id, 'copy': p['copy']}, f)
     entries, _, left_out = coldcopy.copy_userdata(run, p['copy'], p['home'], None, NOT_CLONED, inside=True)
     left = coldcopy.SKIP | NOT_CLONED
+    rollback_lower = frozenset(k.casefold() for k in coldcopy.ROLLBACK_FILES)
     want = {e['path']: e.get('sha256') for e in p['manifest']['files']
-            if isinstance(e, dict) and e.get('kind') == 'file' and str(e.get('path')).split('/')[0] not in left}
+            if isinstance(e, dict) and e.get('kind') == 'file'
+            and isinstance(e.get('path'), str) and e.get('path').casefold() in rollback_lower
+            and str(e.get('path')).split('/')[0] not in left}
     if {e['path']: e['sha256'] for e in entries if e['kind'] == 'file'} != want:
         raise Failed(f'the clone in {p["home"]} does not read back as the copy\'s manifest')
     return left_out

@@ -712,10 +712,12 @@ class Refusals(SwitchBase):
     def test_disk_adds_up_what_lands_on_one_device(self):
         cfg = config.load()
         free = coldcopy._free_bytes(self.m.root)
-        switch._disk(cfg, 0, 0, 0)
+        switch._disk(cfg, 0, 0, 0, reflink=False)
         with self.assertRaises(journal.Refused) as cm:
-            switch._disk(cfg, free // 2, free // 2, 2 * coldcopy.MB)  # each part fits alone, not all three
+            switch._disk(cfg, free // 2, free // 2, 2 * coldcopy.MB, reflink=False)  # each fits alone, not all three
         self.assertIn('nothing was changed', str(cm.exception))
+        # With reflink and no migrations, copy shares blocks so only overhead + runtimes + floor counts.
+        switch._disk(cfg, free // 2, 0, 0, has_migrations=False, reflink=True)
 
     def test_no_whole_old_runtime_to_keep_refuses_before_any_step(self):
         self.rehearsed()
@@ -1019,10 +1021,13 @@ class StageAndRollout(SwitchBase):
         self.assertEqual(os.listdir(self.m.backups), [])
         calls = []
 
-        def fake_copy(c, ad, owner_says_go=False, say=print, ssh_clients_ok=False):
-            calls.append(('copy', c.target_version, owner_says_go, ssh_clients_ok))
+        def fake_copy(c, ad, owner_says_go=False, say=print, ssh_clients_ok=False, rollout_copy=False):
+            calls.append(('copy', c.target_version, owner_says_go, ssh_clients_ok, rollout_copy))
             copy_dir = self.m.path(f'backups/t3-copy-20261221T000000Z-{fx.LIVE}')
             os.makedirs(os.path.join(copy_dir, 'userdata'), exist_ok=True)
+            if rollout_copy:
+                with open(os.path.join(copy_dir, coldcopy.ROLLOUT_COPY_MARK), 'w') as f:
+                    f.write('r1')
             with open(os.path.join(copy_dir, 'manifest.json'), 'w', encoding='utf-8') as f:
                 json.dump({'manifestVersion': coldcopy.MANIFEST_VERSION, 'complete': True,
                            'createdAt': '20261221T000000Z', 'runId': 'r1', 'home': c.home,
@@ -1055,6 +1060,80 @@ class StageAndRollout(SwitchBase):
                                      ssh_clients_ok=True)
         self.assertEqual(out, {'verified': newer})
         self.assertEqual(calls, [('switch', newer, True, True)])
+
+    def test_rollout_skips_rehearsal_when_built_in_migrations_are_identical(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        newer = '0.2.0-nightly.20261221.9999.fork.4'
+        cfg = config.load().with_target(newer)
+        self.m.stage_release(newer)
+        report_no_pending = {**self.before, 'version': newer,
+                             'database': {**self.before['database'], 'pendingMigrations': []}}
+        self.m.set_report(report_no_pending)
+        said, calls = [], []
+        same_migs = {'head': 167, 'ids': list(range(1, 168))}
+        with mock.patch.object(live, 'build_migrations', return_value=same_migs), \
+             mock.patch.object(coldcopy, 'run_copy', side_effect=lambda *a, **k: calls.append('copy')), \
+             mock.patch.object(rehearse, 'run_rehearse', side_effect=lambda *a, **k: calls.append('rehearse')), \
+             mock.patch.object(switch, 'run_switch', side_effect=lambda *a, **k: (calls.append('switch'), {'verified': newer})[1]):
+            out = switch.run_rollout(cfg, self.adapter, owner_says_go=True, say=said.append)
+        self.assertEqual(out, {'verified': newer})
+        self.assertEqual(calls, ['switch'], 'identical built-in migrations skip both copy and rehearse')
+        self.assertTrue(any('skipping rehearsal' in line and 'identical built-in migrations' in line for line in said),
+                        said)
+        # Switch itself also accepts skipping rehearsal when built-in migrations match, and refuses when they differ.
+        self.m.set_report(report_no_pending)
+        diff_side = [{'head': 167, 'ids': list(range(1, 168))}, {'head': 168, 'ids': list(range(1, 169))}]
+        with mock.patch.object(live, 'build_migrations', side_effect=diff_side):
+            with self.assertRaises(journal.Refused):
+                switch.run_switch(cfg, self.adapter, owner_says_go=True, say=lambda *_: None)
+
+    def test_rollout_checks_space_before_copy_and_removes_own_copy_on_failure(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        newer = '0.2.0-nightly.20261221.9999.fork.4'
+        cfg = config.load().with_target(newer)
+        self.m.stage_release(newer)
+        self.m.set_report({**self.before, 'version': newer})
+        # Upfront space check refuses BEFORE any copy or T3 stop.
+        calls = []
+        with mock.patch.object(switch, '_rollout_space_check',
+                               side_effect=journal.Refused('needs 99999 MB for rollout; nothing was changed')), \
+             mock.patch.object(coldcopy, 'run_copy', side_effect=lambda *a, **k: calls.append('copy')):
+            with self.assertRaises(journal.Refused) as cm:
+                switch.run_rollout(cfg, self.adapter, owner_says_go=True, say=lambda *_: None)
+        self.assertIn('needs 99999 MB', str(cm.exception))
+        self.assertEqual(calls, [], 'copy must not start when upfront space check refuses')
+
+        # When rehearsal fails after rollout took its own copy, both the copy and t3-rehearsal are removed.
+        created = []
+
+        def make_rollout_copy(c, ad, owner_says_go=False, say=print, ssh_clients_ok=False, rollout_copy=False):
+            copy_dir = self.m.path(f'backups/t3-copy-20261221T141042Z-{fx.LIVE}')
+            os.makedirs(os.path.join(copy_dir, 'userdata'), exist_ok=True)
+            with open(os.path.join(copy_dir, 'userdata', 'statev2.sqlite'), 'wb') as f:
+                f.write(b'db')
+            if rollout_copy:
+                with open(os.path.join(copy_dir, coldcopy.ROLLOUT_COPY_MARK), 'w') as f:
+                    f.write('r-fail')
+            with open(os.path.join(copy_dir, 'manifest.json'), 'w') as f:
+                json.dump({'manifestVersion': coldcopy.MANIFEST_VERSION, 'complete': True,
+                           'createdAt': '20261221T141042Z', 'runId': 'r-fail', 'home': c.home,
+                           'liveVersion': fx.LIVE, 'bytes': 2, 'files': []}, f)
+            created.append(copy_dir)
+            return {'copy': copy_dir}
+
+        def failing_rehearse(c, copy_dir, port, say=print):
+            self.m.write(f'backups/{rehearse.REHEARSAL}/{rehearse.MARK}', '{}')
+            self.m.write(f'backups/{rehearse.REHEARSAL}/home/userdata/statev2.sqlite', b'clone')
+            raise rehearse.Failed('boom')
+
+        with mock.patch.object(coldcopy, 'run_copy', side_effect=make_rollout_copy), \
+             mock.patch.object(rehearse, 'run_rehearse', side_effect=failing_rehearse):
+            with self.assertRaises(rehearse.Failed):
+                switch.run_rollout(cfg, self.adapter, owner_says_go=True, say=lambda *_: None)
+        self.assertEqual(len(created), 1)
+        self.assertFalse(os.path.lexists(created[0]), 'failed rollout removes its own rehearsal copy')
+        self.assertFalse(os.path.lexists(self.m.path(f'backups/{rehearse.REHEARSAL}')),
+                         'failed rollout removes rehearsal scratch')
 
     def test_rollout_here_refuses_outside_rollout_unit(self):
         cfg = config.load()
@@ -2195,6 +2274,7 @@ class Prune(SwitchBase):
                 if (s['step'], s['phase']) == ('prune', 'started')]
 
     def test_a_verified_switch_prunes_to_keep_copies_last(self):
+        self.configure(keepCopies=2)
         a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
         old_zst, new_zst = (self.m.write(f'backups/hand-{n}.tar.zst', b'z' * 50) for n in (0, 1))
         os.utime(old_zst, (1, 1))  # older than every kept copy; hand-1 is newer than the oldest kept one
@@ -2205,10 +2285,11 @@ class Prune(SwitchBase):
         self.rehearsed()
         result = self.switch()
         copy = result['copy']
-        self.assertEqual(self.names()[-1 - len(result['pruned']):], ['post-hooks'] + ['prune'] * 4)
+        # a, old_zst and t3-rehearsal are pruned before the pre-copy; b is pruned after the verified switch.
+        self.assertEqual(self.names()[-1 - len(result['pruned']):], ['post-hooks', 'prune'])
         self.assertEqual(sorted(self.pruned()), sorted([(a, 'copy'), (b, 'copy'), (old_zst, 'archive'),
                                                         (self.m.path('backups/t3-rehearsal'), 'rehearsal')]))
-        self.assertEqual(sorted(result['pruned']), sorted(p for p, _ in self.pruned()))
+        self.assertEqual(result['pruned'], [b])
         self.assertEqual(sorted(os.listdir(self.m.backups)), sorted(os.path.basename(p) for p in (c, copy, new_zst)))
         before = [s['data'] for s in self.last_run()['steps'] if (s['step'], s['phase']) == ('prune', 'started')]
         self.assertEqual([d['bytes'] for d in before if d['path'] == a], [size])
@@ -2222,9 +2303,11 @@ class Prune(SwitchBase):
         self.mode = 'never'
         with self.assertRaises(RuntimeError):
             self.switch()
-        self.assertEqual(self.pruned(), [])
-        for folder in (a, b, c):
-            self.assertTrue(os.path.isdir(folder))
+        # Old copies (a, b) beyond keepCopies=1 were pruned before the copy (c stayed as the rollback point);
+        # nothing was pruned AFTER the failed verify (c and the switch's own copy stay).
+        steps = self.names()
+        self.assertNotIn('prune', steps[steps.index('stopping'):])
+        self.assertTrue(os.path.isdir(c))
 
     def test_a_stop_asked_during_the_switch_prunes_nothing(self):
         a, b, c = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2, 3))
@@ -2233,12 +2316,12 @@ class Prune(SwitchBase):
         self.rehearsed()
         result = self.switch()
         self.assertEqual(result['pruned'], [])
-        self.assertEqual(self.pruned(), [])
         self.assertIn('old copies: not pruned, as a stop was asked', self.said)
-        for folder in (a, b, c):
-            self.assertTrue(os.path.isdir(folder))
+        # c stayed protected before the switch, and was not pruned after the switch because a stop was asked.
+        self.assertTrue(os.path.isdir(c))
 
     def test_an_unfinished_folder_or_a_copy_not_known_good_is_never_counted_nor_is_an_unfinished_one_removed(self):
+        self.configure(keepCopies=2)
         unfinished = self.old_copy('20260100T000000Z', manifest=False)
         a = self.old_copy('20260101T000000Z')
         b = self.old_copy('20260102T000000Z', good=False)  # its copy run never verified
@@ -2253,19 +2336,31 @@ class Prune(SwitchBase):
         self.assertEqual(p['good'], 1)
         self.assertEqual(sorted(p['remove']), sorted([(a, 'copy'), (b, 'copy'), (c, 'copy')]))  # never unfinished
 
-    def test_never_the_copy_the_live_server_came_from_nor_the_one_back_names(self):
-        self.old_copy('20260101T000000Z')
+    def test_never_the_copy_the_live_server_came_from_and_prunes_old_and_failed_rollout_copies(self):
+        old_pre = self.old_copy('20260101T000000Z')
         self.rehearsed()
         switched = self.switch()['copy']
-        newer = self.old_copy('20990101T000000Z')  # a practice copy after the switch: W1's newest
-        self.configure(keepCopies=1)
+        # A later t3-copy-* (e.g. from a failed rollout on the live version) is NOT live_from(runs): with default
+        # keepCopies=1, prune keeps ONLY switched (the rollback copy for the live server) and removes the extra copy!
+        failed_rollout = self.old_copy('20990101T000000Z')
         cfg = config.load()
-        self.assertEqual(back.ways(cfg, self.adapter)['w1']['copy'], newer)
         p = switch.prune.plan(cfg, keep=())
-        self.assertEqual(p['keep'], [newer, switched])
-        self.assertEqual(p['remove'], [(self.m.path(f'backups/t3-copy-20260101T000000Z-{fx.LIVE}'), 'copy')])
+        self.assertEqual(p['keep'], [switched])
+        self.assertEqual(p['remove'], [(failed_rollout, 'copy')])
+        # An abandoned rollout copy (marked ROLLOUT_COPY_MARK, even incomplete) is also pruned, never switched.
+        abandoned = os.path.join(self.m.backups, f't3-copy-20990102T000000Z-{fx.LIVE}')
+        os.makedirs(os.path.join(abandoned, 'userdata'), exist_ok=True)
+        with open(os.path.join(abandoned, coldcopy.ROLLOUT_COPY_MARK), 'w') as f:
+            f.write('killed-rollout')
+        removed = switch.prune.run_prune(cfg, say=lambda *_: None)
+        self.assertEqual(sorted(removed), sorted([failed_rollout, abandoned]))
+        self.assertTrue(os.path.isdir(switched), 'rollback copy of live server is never deleted')
+        self.assertFalse(os.path.lexists(old_pre))
+        # Idempotent rerun: nothing left to remove.
+        self.assertEqual(switch.prune.run_prune(cfg, say=lambda *_: None), [])
 
     def test_a_half_removed_folder_is_never_counted_and_the_next_prune_finishes_it(self):
+        self.configure(keepCopies=2)
         a = self.old_copy('20260101T000000Z')
         b = self.old_copy('20260102T000000Z')
         self.rehearsed()
@@ -2339,14 +2434,14 @@ class Prune(SwitchBase):
         self.assertIn('journal cannot be read', p['why'])
         self.assertEqual(p['remove'], [])
 
-    def test_keep_copies_defaults_to_2_and_an_out_of_range_value_is_refused_not_clamped(self):
-        self.assertEqual(config.load().keep_copies, 2)
+    def test_keep_copies_defaults_to_1_and_an_out_of_range_value_is_refused_not_clamped(self):
+        self.assertEqual(config.load().keep_copies, 1)
         for bad in (0, -1, '2', True, 1.5):
             self.configure(keepCopies=bad)
             with self.subTest(bad), self.assertRaisesRegex(config.machine_file.MachineFileError, 'keepCopies'):
                 config.load()
-        self.configure(keepCopies=1)
-        self.assertEqual(config.load().keep_copies, 1)
+        self.configure(keepCopies=2)
+        self.assertEqual(config.load().keep_copies, 2)
 
 
 if __name__ == '__main__':

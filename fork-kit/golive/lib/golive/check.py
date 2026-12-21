@@ -268,7 +268,7 @@ def server_changed(cfg, adapter, server):
 
 
 def _disk(cfg, db_bytes, add):
-    floor = cfg.free_floor_mb * MB
+    from golive import coldcopy  # it uses this module
     backup_parent = cfg.backup_dir
     while not os.path.isdir(backup_parent) and os.path.dirname(backup_parent) != backup_parent:
         backup_parent = os.path.dirname(backup_parent)
@@ -279,13 +279,29 @@ def _disk(cfg, db_bytes, add):
         return st.f_bavail * st.f_frsize
 
     if home_fs == backup_fs:
-        need, have = 2 * db_bytes + floor, free(cfg.home)
-        add('free disk', have >= need, f'{have // MB} MB free, need {need // MB} MB (2 x database + floor)')
+        try:
+            floor, floor_why = coldcopy.floor_bytes(cfg, cfg.home)
+        except journal.Refused as e:
+            add('free disk', False, str(e))
+            return
+        reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), backup_parent)
+        if reflink:
+            overhead = coldcopy.reflink_overhead(db_bytes)
+            need, have = db_bytes + overhead + floor, free(cfg.home)
+            add('free disk', have >= need,
+                f'{have // MB} MB free, need {need // MB} MB (reflink copy + database growth + {floor_why})')
+        else:
+            need, have = 2 * db_bytes + floor, free(cfg.home)
+            add('free disk', have >= need, f'{have // MB} MB free, need {need // MB} MB (2 x database + {floor_why})')
     else:
-        need = db_bytes + floor
         for label, path in (('free disk (home)', cfg.home), ('free disk (backups)', backup_parent)):
-            have = free(path)
-            add(label, have >= need, f'{have // MB} MB free, need {need // MB} MB (database + floor)')
+            try:
+                floor, floor_why = coldcopy.floor_bytes(cfg, path)
+            except journal.Refused as e:
+                add(label, False, str(e))
+                continue
+            need, have = db_bytes + floor, free(path)
+            add(label, have >= need, f'{have // MB} MB free, need {need // MB} MB (database + {floor_why})')
 
 
 def _report(cfg, report, result, add):

@@ -250,10 +250,12 @@ def ensure_staged(cfg, version=None, say=print, fetch_bytes=None, fetch_file=Non
     if os.path.islink(cfg.stage_dir):
         raise journal.Refused(f'{cfg.stage_dir} is a link: stageDir must be a real folder')
     os.makedirs(cfg.stage_dir, mode=0o700, exist_ok=True)
-    need = cfg.free_floor_mb * MB + STAGE_MIN_BYTES
+    floor, floor_why = coldcopy.floor_bytes(cfg, cfg.stage_dir)
+    need = floor + STAGE_MIN_BYTES
     have = coldcopy._free_bytes(cfg.stage_dir)
     if have < need:
-        raise journal.Refused(f'{cfg.stage_dir}: {have // MB} MB free, needs {need // MB} MB to stage t3 {target}')
+        raise journal.Refused(f'{cfg.stage_dir}: {have // MB} MB free, needs {need // MB} MB to stage t3 {target} '
+                              f'(stage {STAGE_MIN_BYTES // MB} MB + {floor_why})')
     archive_name = f't3-{target}-{key}.tar.gz'
     get_bytes = _download_bytes if fetch_bytes is None else fetch_bytes
     get_file = _download_file if fetch_file is None else fetch_file
