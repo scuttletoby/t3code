@@ -13,9 +13,10 @@ Per project, once a night, inside the project's window (UTC, from its config):
    A run that already tests the target (the project's own scheduled nightly, a push run) is used instead of a new
    one. A stopped (cancelled) run is started again, up to `maxAttempts`; it never counts as a pass. A suite without
    `{sha}` in its inputs tests the branch head its run gets, which may be newer than the target: that head is the
-   one that passed, or the one the red brief names. A red suite queues one fix writer (`na-red-<project>-<sha12>` of
-   the commit it tested); when the suite's own alert opened an issue (`alertIssue`), the writer fixes through that
-   issue.
+   one that passed, or the one the red brief names, and the log says when it differs from the target. To test the
+   target exactly, give the workflow a commit input it checks out and set it to `{sha}`. A red suite queues one fix
+   writer (`na-red-<project>-<sha12>` of the commit it tested); when the suite's own alert opened an issue
+   (`alertIssue`), the writer fixes through that issue.
 3. **Review lenses**: over every first-parent commit since the last audited commit, one unit per merged pull request
    (`(#N)` or `Merge pull request #N`). Units whose files are all in `ignorePaths` are skipped. One lens group per
    unit while that stays within `maxGroups` (default 10). Past that, the units of one area (`areas`, else the folder
