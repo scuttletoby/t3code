@@ -244,7 +244,7 @@ def _is_codex(acct):
     return acct == 'codex' or acct.startswith('codex_')
 
 
-def _match_windows(r, acct, windows):
+def match_windows(r, acct, windows):
     """(matching window dicts, description of expected windows) for one account."""
     by_acct = r.get('windowsByAccount')
     if isinstance(by_acct, dict) and acct in by_acct:
@@ -263,6 +263,9 @@ def _match_windows(r, acct, windows):
         wanted = set(DEFAULT_WINDOWS)
     matched = [w for w in windows if isinstance(w, dict) and isinstance(w.get('id'), str) and w['id'] in wanted]
     return matched, '/'.join(sorted(wanted))
+
+
+_match_windows = match_windows
 
 
 def _account_state(cfg, r, acct, line, now):
@@ -419,9 +422,10 @@ def headline(st):
     return f'reserve mode: {st["account"]} at {_fmt(st["left"])}% left'
 
 
-def refusal(st, r, why_not=None):
+def refusal(st, r, why_not=None, next_step=None):
     kinds = kinds_of(r)
-    return (f'{headline(st)}; only important work starts; queue it for after the weekly reset. '
+    action = next_step or 'queue it for after the weekly reset'
+    return (f'{headline(st)}; only important work starts; {action}. '
             'Important work names itself with one line "[important:<kind>] <reason>" in its prompt; kinds: '
             + '; '.join(f'{k} ({v.get("about", "")})' for k, v in kinds.items())
             + '; read-only work counts by its shape (a read-only agent type or plan mode)'

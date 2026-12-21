@@ -73,7 +73,7 @@ const ROLE_NAMES: Record<RoleQuestionRole, string> = {
 
 /** The context a session that opens holding `role` gets with its first prompt. */
 export const overseerSessionNote = (role: RoleQuestionRole) =>
-  `T3 role for this session: this thread is ${ROLE_NAMES[role]}, an overseer (set by T3 from its thread roles when this session started). Read results, decide, delegate or queue work, and reply. Never run long work yourself (builds, test runs, installs, long waits, history digging, big edits): delegate it to a child or a sub-orchestrator. T3's blocking waits return at once here.`;
+  `T3 role for this session: this thread is ${ROLE_NAMES[role]}, an overseer (set by T3 from its thread roles when this session started). Read results, decide, delegate or queue work, and reply. Never run long work yourself (builds, test runs, installs, long waits, history digging, big edits): delegate it to a child or a sub-orchestrator. When a child start is refused for usage or reserve, re-route it to a listed available provider or queue it for the reset; never do that work inline (only a one-line edit without tests is allowed). T3's blocking waits return at once here.`;
 
 /**
  * The refusal of a T3 tool call (`tool`: its name without the server prefix) from a thread holding
