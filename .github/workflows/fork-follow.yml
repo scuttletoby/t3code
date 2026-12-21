@@ -10,9 +10,9 @@ name: Fork follow upstream
 # rebased onto the newest nightly that contains that commit. Switching nightly -> stable is by
 # hand (rebase onto a stable tag that contains the series' nightly), and the first stable release
 # must be on a newer X.Y.Z than the last nightly one, or the release refuses it as a downgrade.
-# The plan (.github/scripts/fork-follow.sh) picks one action:
-# - none: the series head is already the newest fork release of its base.
-# - release: same base, but the series has commits no fork release has: test, build and publish.
+# The plan (.github/scripts/fork-follow.sh) picks one action (upstream catch-up only; same-base
+# releases follow main in fork-release.yml on push so the two never race on tags):
+# - none: the series already sits on upstream's newest tag (nothing to catch up).
 # - rebase: upstream has a newer tag: rebase the series onto it, test, build, publish, then
 #   move the series branch to the released commit (the old series is kept as a tag).
 # - advance: a published fork release already has the rebased files (an earlier run published it,
@@ -20,8 +20,8 @@ name: Fork follow upstream
 # - stage: the release workflows of this run's commit differ from the candidate's (upstream changed
 #   them, or this is a re-run or queued run of an older commit). A run uses the reusable workflows
 #   of its own commit, so the candidate is pushed and the run stops. A release publishes only
-#   commits on main, so the report says how to move main to the candidate (as advance does); a new
-#   run then has the candidate's release workflows and releases it from main.
+#   commits on main, so the report says how to move main to the candidate (as advance does); the
+#   push to main then releases it from main with its own release workflows.
 # Upstream workflow files listed in .github/fork-removed-workflows.txt stay deleted: the plan
 # resolves a rebase conflict on them by deleting them and deletes any that upstream brings back.
 # A missing or malformed list, and a new upstream workflow that someone outside the fork can start
@@ -417,7 +417,7 @@ jobs:
       # now (a staged candidate that main was moved to); nor for a kept upstream commit the series
       # contains.
       - name: Delete a leftover candidate branch
-        if: steps.plan.outputs.action == 'none' || steps.plan.outputs.action == 'release'
+        if: steps.plan.outputs.action == 'none'
         env:
           FORK_PUSH_TOKEN: ${{ secrets.FORK_PUSH_TOKEN }}
         run: bash .github/scripts/fork-follow-push.sh cleanup
@@ -442,7 +442,7 @@ jobs:
   release:
     name: Release
     needs: [plan]
-    if: needs.plan.outputs.action == 'release' || needs.plan.outputs.action == 'rebase'
+    if: needs.plan.outputs.action == 'rebase'
     # A called workflow's job may not ask for more than this grants, even a skipped one, or GitHub
     # refuses the whole run at start-up: fork-release.yml's tests job asks for actions: write
     # (fork-tests.yml's fleet_watch) and pull-requests: read (fork-tests.yml's head-run pull

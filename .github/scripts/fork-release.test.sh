@@ -200,6 +200,84 @@ expect_refused "resolve: refuses a build below a published release (older ref af
 echo '[{"id":5,"draft":true,"prerelease":false,"tag_name":"v0.1.10-fork.3"}]' > "$root/api/releases.json"
 expect_resolved "resolve: a higher draft does not block (updaters skip drafts)" 0.1.9-fork.1
 
+# already_released: empty state, same commit (lightweight + annotated), stray tag, draft only,
+# new commit on top of a released commit, and older commit superseded by a newer published release.
+new_upstream
+reset_api v0.1.9
+new_fork v0.1.9
+if run "$root/work" resolve && grep -qx "version=0.1.9-fork.1" "$root/out" \
+  && grep -qx "already_released=false" "$root/out" && grep -qx "existing_tag=" "$root/out"; then
+  pass "resolve: empty state (no tags, no releases) -> already_released=false, fork.1"
+else
+  fail "resolve: empty state (no tags, no releases) -> already_released=false, fork.1"
+fi
+fork_tag v0.1.9-fork.1
+if run "$root/work" resolve && grep -qx "version=0.1.9-fork.2" "$root/out" \
+  && grep -qx "already_released=false" "$root/out"; then
+  pass "resolve: stray tag on HEAD without a published release -> already_released=false, fork.2"
+else
+  fail "resolve: stray tag on HEAD without a published release -> already_released=false, fork.2"
+fi
+echo '[{"id":5,"draft":true,"prerelease":false,"tag_name":"v0.1.9-fork.1"}]' > "$root/api/releases.json"
+if run "$root/work" resolve && grep -qx "already_released=false" "$root/out"; then
+  pass "resolve: draft release on HEAD does not count as already_released"
+else
+  fail "resolve: draft release on HEAD does not count as already_released"
+fi
+echo '[{"id":5,"draft":false,"prerelease":false,"tag_name":"v0.1.9-fork.1"}]' > "$root/api/releases.json"
+if run "$root/work" resolve && grep -qx "version=0.1.9-fork.2" "$root/out" \
+  && grep -qx "already_released=true" "$root/out" && grep -qx "existing_tag=v0.1.9-fork.1" "$root/out"; then
+  pass "resolve: published release on HEAD (lightweight tag) -> already_released=true"
+else
+  fail "resolve: published release on HEAD (lightweight tag) -> already_released=true"
+fi
+first_commit="$(git -C "$root/work" rev-parse HEAD)"
+(cd "$root/work" && git commit -q --allow-empty -m "fork: second change" && git push -q origin main)
+if run "$root/work" resolve && grep -qx "version=0.1.9-fork.2" "$root/out" \
+  && grep -qx "already_released=false" "$root/out" && grep -qx "existing_tag=" "$root/out"; then
+  pass "resolve: new commit on top of a published release -> already_released=false, fork.2"
+else
+  fail "resolve: new commit on top of a published release -> already_released=false, fork.2"
+fi
+(cd "$root/work" && git tag -a -m "annotated release" v0.1.9-fork.2 && git push -q origin refs/tags/v0.1.9-fork.2)
+echo '[{"id":5,"draft":false,"prerelease":false,"tag_name":"v0.1.9-fork.1"},
+       {"id":6,"draft":false,"prerelease":false,"tag_name":"v0.1.9-fork.2"}]' > "$root/api/releases.json"
+if run "$root/work" resolve && grep -qx "already_released=true" "$root/out" \
+  && grep -qx "existing_tag=v0.1.9-fork.2" "$root/out"; then
+  pass "resolve: published release on HEAD (annotated tag) -> already_released=true"
+else
+  fail "resolve: published release on HEAD (annotated tag) -> already_released=true"
+fi
+# Re-running an older commit whose own tag was never published, after a newer descendant published fork.2:
+# checkout a fresh clone at an unreleased middle commit so the newer tag's commit is not local yet.
+(
+  cd "$root/work"
+  git checkout -q "$first_commit"
+  git commit -q --allow-empty -m "fork: middle unreleased"
+  mid="$(git rev-parse HEAD)"
+  git commit -q --allow-empty -m "fork: latest published"
+  git tag v0.1.9-fork.3
+  git push -q --force origin HEAD:main refs/tags/v0.1.9-fork.3
+  git checkout -q --detach "$mid"
+)
+rm -rf "$root/oldwork"
+git clone -q --no-tags "https://github.com/me/t3code.git" "$root/oldwork"
+(
+  cd "$root/oldwork"
+  mid="$(git rev-parse HEAD~1)"
+  git checkout -q --detach "$mid"
+  git branch -D main > /dev/null
+  git gc -q --prune=now
+)
+echo '[{"id":5,"draft":false,"prerelease":false,"tag_name":"v0.1.9-fork.1"},
+       {"id":7,"draft":false,"prerelease":false,"tag_name":"v0.1.9-fork.3"}]' > "$root/api/releases.json"
+if run "$root/oldwork" resolve && grep -qx "already_released=true" "$root/out" \
+  && grep -qx "existing_tag=v0.1.9-fork.3" "$root/out"; then
+  pass "resolve: older unreleased commit covered by a newer published descendant -> already_released=true"
+else
+  fail "resolve: older unreleased commit covered by a newer published descendant -> already_released=true"
+fi
+
 # --- the nightly channel (fork-channel.sh) ----------------------------------------------------
 # Upstream: u1 (v0.1.9) - n1 (v0.1.10-nightly.20261113.4630) - u3 (untagged, upstream main).
 nt=v0.1.10-nightly.20261113.4630
@@ -227,6 +305,14 @@ expect_resolved "nightly: a published nightly plus a fork commit is <nightly>.fo
 grep -qx "tag=$nt.fork.1" "$root/out" && pass "nightly: its tag is v<nightly>.fork.1" || fail "nightly: its tag is v<nightly>.fork.1"
 fork_tag "$nt.fork.1"
 expect_resolved "nightly: the next build counts the <nightly>.fork.N tags" "${nt#v}.fork.2"
+echo "[{\"id\":5,\"draft\":false,\"prerelease\":false,\"tag_name\":\"$nt.fork.1\"}]" > "$root/api/releases.json"
+if run "$root/work" resolve && grep -qx "already_released=true" "$root/out" \
+  && grep -qx "existing_tag=$nt.fork.1" "$root/out"; then
+  pass "nightly: published <nightly>.fork.1 on HEAD -> already_released=true"
+else
+  fail "nightly: published <nightly>.fork.1 on HEAD -> already_released=true"
+fi
+echo '[]' > "$root/api/releases.json"
 unset FORK_FOLLOW_CHANNEL
 expect_resolved "nightly: the default channel is nightly" "${nt#v}.fork.2"
 export FORK_FOLLOW_CHANNEL=nightly

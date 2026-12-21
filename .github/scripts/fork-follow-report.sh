@@ -111,7 +111,11 @@ if refs="$(git ls-remote "$ORIGIN" "refs/heads/$SERIES_BRANCH" refs/heads/fork-f
   if [[ -z "${CANDIDATE:-}" ]]; then
     row "Release" "none: the plan did not pick a commit"
   elif [[ -z "$tags" ]]; then
-    row "Release" "**none published** for $(short "$CANDIDATE")"
+    if [[ "$ACTION" == none ]]; then
+      row "Release" "none yet for $(short "$CANDIDATE") (same-base releases follow \`$SERIES_BRANCH\` in Fork release)"
+    else
+      row "Release" "**none published** for $(short "$CANDIDATE")"
+    fi
   else
     for tag in $tags; do
       if draft="$(gh api "repos/$REPOSITORY/releases/tags/$tag" --jq .draft 2>&1)"; then
@@ -160,7 +164,7 @@ conflicts="$(grep -oE '<!-- fork-follow-conflicts: [0-9a-f]+ -->' <<< "$reasons"
 
 series_sha="${SERIES_SHA:-?}"
 case "$ACTION" in
-  none) what="Nothing to do: the series is released${RELEASED_TAG:+ as $RELEASED_TAG}." ;;
+  none) what="Nothing to do: already on ${BASE_TAG:-?}${RELEASED_TAG:+ (released as $RELEASED_TAG)}; same-base releases follow \`$SERIES_BRANCH\` in Fork release." ;;
   release) what="Release the series on ${BASE_TAG:-?} as it is." ;;
   rebase) if [[ -n "${SERIES_REF:-}" ]]; then
             what="Bring the prepared series \`$SERIES_REF\` up to date (approved head ${series_sha:0:12}), release it on ${BASE_TAG:-?}, then move \`$SERIES_BRANCH\` (on ${PREVIOUS_TAG:-?}) to it."

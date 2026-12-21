@@ -292,7 +292,7 @@ plan() { # plan NAME WANT [ENV...]: the plan in $root/work; its output in $root/
   clean "$name" "$want" "$root/work" env REPORT="$root/report.md" GITHUB_OUTPUT="$root/plan.out" "$@" bash "$here/fork-follow.sh"
 }
 plan "plan: one that passes leaves nothing in TMPDIR" 0
-check "plan: and it did plan (release)" has "^action=release$" "$root/plan.out"
+check "plan: and it did plan (none on same base)" has "^action=none$" "$root/plan.out"
 plan "plan: run again, it leaves nothing either" 0
 plan "plan: a refused one (upstream cannot be fetched) leaves nothing" refused UPSTREAM_URL="$root/gh/none.git"
 check "plan: and it said why" has "Could not fetch the tags and default branch" "$root/report.md"

@@ -1,13 +1,24 @@
 name: Fork release
 
 # Builds this fork's release `v<upstream>.fork.<n>` (nightly) or `v<upstream>-fork.<n>` (stable):
-# upstream's tests, the Linux x64 server archive, and the desktop apps (Linux x64, Windows x64,
-# macOS arm64), with SHA256SUMS over all of them, on GitHub-hosted runners (a manual run on main:
-# the macOS jobs on the owner's Mac when it is free, see the `route` job) and unsigned
-# (macOS: ad hoc) unless signing secrets exist. <upstream> is the newest upstream tag of the
-# channel (variable FORK_FOLLOW_CHANNEL, default nightly) the commit contains; <n> counts the
-# fork's earlier builds of it. Both names read as the app's stable track, so the builds use the
-# stable feed and branding.
+# the Linux x64 server archive, and the desktop apps (Linux x64, Windows x64, macOS arm64), with
+# SHA256SUMS over all of them, on GitHub-hosted runners (a manual run on main: the macOS jobs on
+# the owner's Mac when it is free, see the `route` job) and unsigned (macOS: ad hoc) unless signing
+# secrets exist. <upstream> is the newest upstream tag of the channel (variable FORK_FOLLOW_CHANNEL,
+# default nightly) the commit contains; <n> counts the fork's earlier builds of it. Both names read
+# as the app's stable track, so the builds use the stable feed and branding.
+#
+# Triggers:
+# - push to main: automatic daytime release on every push (no timers). Runs light checks only
+#   (preflight guards + schema check + bundle build + desktop/CLI smoke tests + macOS signature
+#   verification + checksums/manifests; skips the full fork-tests.yml suite, which runs on PRs and
+#   nightly in fork-tests-full.yml). Newer pushes cancel superseded push runs. If preflight finds
+#   the commit (or a descendant) is already published (e.g. right after fork-follow advances main,
+#   or a re-run), build and publish skip cleanly.
+# - workflow_call (from fork-follow.yml on upstream catch-up rebases) and workflow_dispatch: runs
+#   the full app test suite (tests job) alongside the build.
+# - publish has its own non-cancelling concurrency group (`fork-release-publish`), serializing all
+#   publishes across push, workflow_dispatch and workflow_call so they never race on drafts or tags.
 #
 # Builds name this repository as their release repository (scripts/lib/release-repository.ts reads
 # T3CODE_DESKTOP_UPDATE_REPOSITORY, else GITHUB_REPOSITORY in Actions), so the server's update and
@@ -21,6 +32,8 @@ name: Fork release
 # pinned by commit. Only the publish job holds a write token; it runs no package code, and its guard
 # script comes from this workflow's own commit, not from the commit being built.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       ref:
@@ -83,8 +96,8 @@ on:
         value: ${{ jobs.publish.outputs.published == 'true' }}
 
 concurrency:
-  group: fork-release
-  cancel-in-progress: false
+  group: fork-release-${{ github.event_name == 'push' && 'push' || 'manual' }}
+  cancel-in-progress: ${{ github.event_name == 'push' }}
 
 permissions:
   # The Windows desktop job reads this run's artifact list to wait for the Linux CLI archive.
@@ -103,6 +116,8 @@ jobs:
       tag: ${{ steps.meta.outputs.tag }}
       base_tag: ${{ steps.meta.outputs.base_tag }}
       upstream: ${{ steps.meta.outputs.upstream }}
+      already_released: ${{ steps.meta.outputs.already_released }}
+      existing_tag: ${{ steps.meta.outputs.existing_tag }}
     steps:
       # Plain git, not actions/checkout: upstream's tree has gitlinks under .repos/ and no
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
@@ -112,7 +127,7 @@ jobs:
       - name: Checkout
         shell: bash
         env:
-          REF: ${{ inputs.ref }}
+          REF: ${{ inputs.ref || github.sha }}
           HISTORY: full
           SPARSE: ""
         run: |
@@ -218,6 +233,11 @@ jobs:
   tests:
     name: Tests
     needs: [preflight]
+    # Pushes to main run light checks only (preflight guards + schema check + bundle/desktop builds
+    # + launch and CLI smoke tests + macOS signature verification); PR CI checked changed code
+    # before merge and fork-tests-full.yml runs the full suite nightly. Upstream catch-ups
+    # (workflow_call from fork-follow.yml) and manual runs still run the full app test suite.
+    if: github.event_name != 'push'
     # A called workflow's job may not ask for more than its caller grants, even a job that is
     # skipped: fork-tests.yml's fleet_watch asks for actions: write (it cancels a run stuck waiting
     # for the fleet; never in a release run, which is GitHub-hosted). Its changes and
@@ -250,6 +270,7 @@ jobs:
   route:
     name: Route macOS jobs
     needs: [preflight]
+    if: github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
@@ -437,6 +458,7 @@ jobs:
   build_bundle:
     name: Build JS bundle
     needs: [preflight]
+    if: github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -801,6 +823,15 @@ jobs:
         desktop_mac_arm64,
         verify_mac_signature,
       ]
+    if: >-
+      github.repository_id == '1455037189' &&
+      !cancelled() &&
+      needs.preflight.result == 'success' &&
+      (needs.tests.result == 'success' || (github.event_name == 'push' && needs.tests.result == 'skipped')) &&
+      needs.desktop_linux_x64.result == 'success' &&
+      needs.desktop_win_x64.result == 'success' &&
+      needs.desktop_mac_arm64.result == 'success' &&
+      needs.verify_mac_signature.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -1016,7 +1047,10 @@ jobs:
   publish:
     name: Publish release
     needs: [preflight, assemble]
-    if: ${{ inputs.publish }}
+    if: ${{ inputs.publish || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.already_released != 'true') }}
+    concurrency:
+      group: fork-release-publish
+      cancel-in-progress: false
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # id-token and attestations: the build provenance below (a Sigstore certificate for this
