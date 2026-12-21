@@ -8,7 +8,7 @@ import { createRef, type ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 
 import "~/index.css";
-import { render } from "../../../../test/render";
+import { act, render } from "../../../../test/render";
 import { MessagesTimeline } from "../../chat/MessagesTimeline";
 
 type TimelineProps = ComponentProps<typeof MessagesTimeline>;
@@ -98,15 +98,16 @@ it("keeps the end when the question shrinks during a smooth follow", async () =>
     expect(screen.container.textContent).toContain("Still working.");
     expect(viewport.scrollTop).toBeGreaterThan(0);
     expect(distance()).toBeLessThanOrEqual(1);
+    expect(listRef.current?.getState().isFollowingEnd).toBe(true);
   });
+  // Flush the React commit for settlingListIdentity -> null (queued on the same frame that
+  // finished initial scroll) so maintainScrollAtEnd is smooth before the next reply lands.
+  await act(() => {});
 
   // What each frame showed: scroll events come early in a frame, before Legend's pins in its
   // resize observer, so a task queued from one reads the frame after its layout and paint.
   const shown: number[] = [];
-  let followed = false;
-  const followStart = viewport.scrollTop;
   viewport.addEventListener("scroll", () => {
-    if (viewport.scrollTop > followStart && distance() > 1) followed = true;
     const channel = new MessageChannel();
     channel.port1.onmessage = () => {
       if (viewport.textContent?.includes("Previous result.")) shown.push(distance());
@@ -114,10 +115,31 @@ it("keeps the end when the question shrinks during a smooth follow", async () =>
     channel.port2.postMessage(null);
   });
 
+  // Catch Legend List's non-zero smooth follow right when it calls scrollTo, instead of waiting
+  // for a mid-animation scroll event that a busy runner can miss on a ~35 px smooth scroll.
+  let markSmoothFollowStarted!: () => void;
+  const smoothFollowStarted = new Promise<void>((resolve) => {
+    markSmoothFollowStarted = resolve;
+  });
+  const nativeScrollTo = viewport.scrollTo.bind(viewport);
+  using _scrollTo = vi.spyOn(viewport, "scrollTo").mockImplementation((...args) => {
+    const options = args[0] as ScrollToOptions | number | undefined;
+    if (
+      typeof options === "object" &&
+      options !== null &&
+      options.behavior === "smooth" &&
+      typeof options.top === "number" &&
+      options.top > viewport.scrollTop + 1
+    ) {
+      markSmoothFollowStarted();
+    }
+    return Reflect.apply(nativeScrollTo, viewport, args);
+  });
+
   const withReply = [...ENTRIES, message("more", "assistant", "More.", RUN_ID)];
   await screen.rerender(timeline(withReply, 500));
   // The case needs the smooth follow to the new reply still running when the question shrinks.
-  await vi.waitFor(() => expect(followed).toBe(true), { interval: 1 });
+  await smoothFollowStarted;
   await screen.rerender(timeline(withReply, 275));
   await vi.waitFor(() => {
     expect(shown.length).toBeGreaterThan(0);
