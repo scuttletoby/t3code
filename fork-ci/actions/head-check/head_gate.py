@@ -659,6 +659,10 @@ def finish(repo, sha, run, verdict_path, gh, out, env, sleep=time.sleep):
                         'next event on the pull request, or a dispatch with its number, judges it again.'}
     body = {'status': 'completed', 'conclusion': v['conclusion'],
             'output': {'title': v['title'][:TITLE_MAX], 'summary': v['summary'][:SUMMARY_MAX]}}
+    if not why and isinstance(v.get('config'), str) and pr_queue.SHA.fullmatch(v['config']):
+        # the config blob the verdict was judged under: the queue judges the head again once that config is not the
+        # default branch's any more (pr_queue.rejudge). Only the App writes its check runs, so a pull request cannot.
+        body['external_id'] = v['config']
     done, error = write(gh, ('-X', 'PATCH', f'repos/{repo}/check-runs/{run}'), body, sleep)
     if done is None:
         return refuse(out, env, f'GitHub did not complete the check run {run} on {sha[:12]}: {error}',
@@ -836,7 +840,7 @@ def verdict_text(ok, reason, results, head, base):
 def judge(a, gh, out, env, decide=head_check.decide, sleep=time.sleep):
     """See the module's doc. Always writes a verdict on the head and returns 0; what is not proved is a failure. The
     checks of preflight run again here: they may have changed since target."""
-    results, base = [], None
+    results, base, blob = [], None, None
     try:
         state, why, _, base, numbers = preflight(a, gh)
         if state != 'go':
@@ -853,6 +857,7 @@ def judge(a, gh, out, env, decide=head_check.decide, sleep=time.sleep):
                     and (problem := empty_lenses_problem(checkout, a.config)):
                 ok, reason = False, f'not judged: {problem}'
             else:
+                blob = head_check.config_blob(checkout, a.config, base)   # what decide reads (tip_config at base)
                 shared = list(filter(None, [checkout.problem()]))
                 required, _ = head_check.required_names(a.required_lenses)
                 for n in numbers:   # every one: the strictest verdict is the head's
@@ -873,7 +878,7 @@ def judge(a, gh, out, env, decide=head_check.decide, sleep=time.sleep):
     title, text = verdict_text(ok, reason, results, a.sha, base or '(unknown)')
     with open(a.verdict, 'w', encoding='utf-8') as f:
         json.dump({'sha': a.sha, 'prs': [r[0] for r in results], 'conclusion': 'success' if ok else 'failure',
-                   'title': title, 'summary': text}, f)
+                   'title': title, 'summary': text, **({'config': blob} if blob else {})}, f)
     return 0
 
 
