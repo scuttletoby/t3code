@@ -1057,6 +1057,32 @@ class MachineTools(Check):
         self.link('/usr/local/bin/gh-app', '/opt/gh-apps/versions/' + 'c' * 40 + '/bin/gh-app')
         self.assertEqual(self.found(scan=['/etc/systemd/system', '/usr/local/bin']), [])
 
+    def test_user_kit_units_and_links_need_the_installed_command(self):
+        kit = self.HOME + '/.local/share/fork-kit/job'
+        units = self.HOME + '/.config/systemd/user/'
+        command = kit + '/bin/job'
+        self.file(command)
+        self.file(kit + '/job')
+        self.link(self.HOME + '/.local/bin/alias', kit + '/job')
+        self.write(units + 'fork-job.service', f'[Service]\nExecStart="/usr/bin/python3" "-I" "-B" "{command}" "run"\n')
+        self.write(units + 'fork-job.timer', '[Timer]\nOnBootSec=1min\n')
+        self.write(units + 'job.service',
+                   '[Service]\nExecStart=/usr/bin/python3 -I -B %h/.local/share/fork-kit/job/bin/job run\n')
+        self.write(units + 'job.timer', '[Timer]\nUnit=other.service\n')
+        self.assertEqual(self.found(), [('machine-tools.no-source', units + 'job.timer')])
+        shutil.rmtree(self.prefix + kit)
+        self.assertEqual(self.found(), [('machine-tools.broken-link', self.HOME + '/.local/bin/alias')] +
+                         [('machine-tools.no-source', units + name)
+                          for name in ('fork-job.service', 'fork-job.timer', 'job.service', 'job.timer')])
+
+    def test_user_package_links_must_agree_with_the_bin_manifest(self):
+        package = self.HOME + '/.local/lib/node_modules/@scope/tool'
+        self.write(package + '/package.json', '{"bin":{"cli":"./bin/main"}}')
+        self.file(package + '/bin/main')
+        for name in ('cli', 'extra'):
+            self.link(self.HOME + '/.local/bin/' + name, package + '/bin/main')
+        self.assertEqual(self.found(), [('machine-tools.no-source', self.HOME + '/.local/bin/extra')])
+
     def test_unit_folders_masks_subfolders_and_aliases(self):
         """A mask needs no source; only .wants/.requires/.upholds/.d folders are skipped; an alias is a link to a
         unit in the same folder, not anywhere below it."""
