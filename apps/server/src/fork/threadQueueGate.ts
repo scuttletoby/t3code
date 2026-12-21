@@ -97,9 +97,13 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     const current = owner;
     if (current === undefined || current.passes(threadId, send, runs)) return false;
     if (held.has(threadId)) return true;
-    if (latest === undefined || (latest.status !== "completed" && latest.status !== "failed")) {
-      return false;
-    }
+    const ended =
+      latest !== undefined &&
+      (latest.status === "completed" ||
+        latest.status === "failed" ||
+        ((latest.status === "interrupted" || latest.status === "cancelled") &&
+          current.passes(threadId, latest, runs)));
+    if (!ended) return false;
     if (decided.get(threadId) === latest.id) return false;
     decided.set(threadId, latest.id);
     const before = generation.get(threadId) ?? 0;

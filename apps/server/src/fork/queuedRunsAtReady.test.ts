@@ -53,6 +53,7 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as WorkAdmission from "../workAdmission.ts";
+import { HANDOFF_MESSAGE_PREFIX, handoffWriteIds } from "./handoff/handoffFacts.ts";
 import * as QueuedRunsAtReady from "./queuedRunsAtReady.ts";
 import * as ThreadQueueGate from "./threadQueueGate.ts";
 
@@ -87,48 +88,52 @@ const layerPlatform = Layer.mergeAll(
 const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
   prefix: "t3-fork-queued-at-ready-",
 });
-const layerRuntime = Layer.mergeAll(
-  RuntimeLayer.layer,
-  // The orchestrator's own gate (one layer by reference): unowned, it holds nothing.
-  ThreadQueueGate.layer,
-  RuntimeLayer.layerEventSink,
-  ProjectionStore.layer,
-  ThreadCommandExecutor.layer,
-).pipe(
-  Layer.provide(Layer.mock(HostResources.HostResources)({})),
-  Layer.provide(FetchHttpClient.layer),
-  Layer.provide(McpSessionRegistryTestkit.layer),
-  Layer.provide(McpProviderSessions.layer),
-  Layer.provideMerge(SqlitePersistence.layerMemory),
-  Layer.provide(
-    CheckpointStore.layer.pipe(
-      Layer.provide(
-        VcsDriverRegistry.layer.pipe(
-          Layer.provide(VcsProcess.layer),
-          Layer.provide(layerServerConfig),
-          Layer.provide(layerPlatform),
+const makeLayerRuntime = (settings?: Parameters<typeof ServerSettings.layerTest>[0]) =>
+  Layer.mergeAll(
+    RuntimeLayer.layer,
+    // The orchestrator's own gate (one layer by reference): unowned, it holds nothing.
+    ThreadQueueGate.layer,
+    RuntimeLayer.layerEventSink,
+    ProjectionStore.layer,
+    ThreadCommandExecutor.layer,
+  ).pipe(
+    Layer.provide(Layer.mock(HostResources.HostResources)({})),
+    Layer.provide(FetchHttpClient.layer),
+    Layer.provide(McpSessionRegistryTestkit.layer),
+    Layer.provide(McpProviderSessions.layer),
+    Layer.provideMerge(SqlitePersistence.layerMemory),
+    Layer.provide(
+      CheckpointStore.layer.pipe(
+        Layer.provide(
+          VcsDriverRegistry.layer.pipe(
+            Layer.provide(VcsProcess.layer),
+            Layer.provide(layerServerConfig),
+            Layer.provide(layerPlatform),
+          ),
         ),
       ),
     ),
-  ),
-  Layer.provide(layerServerConfig),
-  Layer.provide(ServerSettings.layerTest()),
-  Layer.provide(
-    Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
-      getInstance: (instanceId) =>
-        Effect.succeed(instanceId === INSTANCE ? providerInstance : undefined),
-      listInstances: Effect.succeed([providerInstance]),
-      listUnavailable: Effect.succeed([]),
-      streamChanges: Stream.empty,
-      subscribeChanges: Effect.never,
-    }),
-  ),
-  Layer.provide(Layer.mock(GitWorkflow.GitWorkflowService)({ pruneWorktrees: () => Effect.void })),
-  Layer.provide(Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone })),
-  Layer.provide(Layer.merge(layerNoTaskFolders, ModelManifest.layerTest)),
-  Layer.provide(Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({})),
-  Layer.provide(layerPlatform),
-);
+    Layer.provide(layerServerConfig),
+    Layer.provide(ServerSettings.layerTest(settings)),
+    Layer.provide(
+      Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+        getInstance: (instanceId) =>
+          Effect.succeed(instanceId === INSTANCE ? providerInstance : undefined),
+        listInstances: Effect.succeed([providerInstance]),
+        listUnavailable: Effect.succeed([]),
+        streamChanges: Stream.empty,
+        subscribeChanges: Effect.never,
+      }),
+    ),
+    Layer.provide(
+      Layer.mock(GitWorkflow.GitWorkflowService)({ pruneWorktrees: () => Effect.void }),
+    ),
+    Layer.provide(Layer.mock(ProjectService.ProjectService)({ getById: () => Effect.succeedNone })),
+    Layer.provide(Layer.merge(layerNoTaskFolders, ModelManifest.layerTest)),
+    Layer.provide(Layer.mock(ProjectSetupScriptRunner.ProjectSetupScriptRunner)({})),
+    Layer.provide(layerPlatform),
+  );
+const layerRuntime = makeLayerRuntime();
 
 /** The server's `ready` and its gate, as the layer under test reads them. */
 const server = (awaitReady: Effect.Effect<void>, heldFromBoot = false) =>
@@ -158,16 +163,12 @@ const queuedThread = Effect.fn(function* (name: string) {
   for (const type of ["start_immediately", "queue_after_active"] as const) {
     yield* orchestrator.dispatch({
       type: "message.dispatch",
-      ...((name === SERVER_START_CUT || name === HANDOFF_START_CUT) && type === "start_immediately"
+      ...(name === SERVER_START_CUT && type === "start_immediately"
         ? { createdBy: "agent", creationSource: "server" }
         : { createdBy: "user", creationSource: "web" }),
       commandId: CommandId.make(`${threadId}:${type}`),
       threadId,
-      messageId: MessageId.make(
-        name === HANDOFF_START_CUT && type === "start_immediately"
-          ? `handoff:${threadId}:source-run`
-          : `${threadId}:${type}`,
-      ),
+      messageId: MessageId.make(`${threadId}:${type}`),
       text: type,
       attachments: [],
       modelSelection,
@@ -196,8 +197,6 @@ const completedRun = (first: OrchestrationV2Run, at: DateTime.Utc, instance = IN
 });
 
 const SERVER_START_CUT = "a server message still starting, which recovery cancels";
-/** A handoff's send no send starts again once cut: the queue behind it must not stay held. */
-const HANDOFF_START_CUT = "a handoff still starting, which recovery cancels";
 
 /** What each thread's last events said when the server stopped, before anything reacted to them. */
 const savedAtStop: Record<
@@ -206,7 +205,6 @@ const savedAtStop: Record<
 > = {
   "a person's message still starting": ({ first }, now) => [completedRun(first, now)],
   [SERVER_START_CUT]: ({ first }, now) => [completedRun(first, now)],
-  [HANDOFF_START_CUT]: ({ first }, now) => [completedRun(first, now)],
   "its provider failed": ({ first }, now) => [{ ...first, status: "failed", completedAt: now }],
   "held by something else": ({ first, queued }, now) => [
     { ...queued, queueHeld: true },
@@ -227,7 +225,7 @@ const savedAtStop: Record<
 
 describe("QueuedRunsAtReady", () => {
   it.effect.each(["crash", "clean stop"] as const)(
-    "after a %s, starts the queue that only the restart held (or a cut handoff) and leaves the others held",
+    "after a %s, starts the queue that only the restart held and leaves the others held",
     (stop) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -285,7 +283,7 @@ describe("QueuedRunsAtReady", () => {
         }
         expect(held.toSorted()).toEqual(
           Object.keys(savedAtStop)
-            .filter((name) => name !== "z idle" && name !== HANDOFF_START_CUT)
+            .filter((name) => name !== "z idle")
             .toSorted(),
         );
       }).pipe(Effect.scoped, Effect.provide(layerRuntime)),
@@ -321,6 +319,94 @@ describe("QueuedRunsAtReady", () => {
       expect(yield* looksOf(false)).toEqual(["after ready"]);
       expect(yield* looksOf(true)).toEqual([]);
     }),
+  );
+
+  it.effect.each(["handoff", "handoff-write"] as const)(
+    "resumes the queue when recovery cancels an unstarted %s run (e.g. continuation off)",
+    (kind) =>
+      Effect.gen(function* () {
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
+        const eventSink = yield* EventSink.EventSinkV2;
+        const locks = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+        const threadId = ThreadId.make(`queued-at-ready:cut-${kind}`);
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:create`),
+          threadId,
+          projectId: ProjectId.make(`${threadId}:project`),
+          title: `Cut ${kind}`,
+          modelSelection,
+          runtimeMode: "full-access",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: process.cwd(),
+        });
+        const firstMsgId =
+          kind === "handoff"
+            ? MessageId.make(`${HANDOFF_MESSAGE_PREFIX}${threadId}:source-run`)
+            : MessageId.make(handoffWriteIds(threadId, "source-run", { fallback: true }).messageId);
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "agent",
+          creationSource: "server",
+          commandId: CommandId.make(`${threadId}:first`),
+          threadId,
+          messageId: firstMsgId,
+          text: "handoff payload",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "start_immediately" },
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make(`${threadId}:queued`),
+          threadId,
+          messageId: MessageId.make(`${threadId}:queued`),
+          text: "follow-up",
+          attachments: [],
+          modelSelection,
+          dispatchMode: { type: "queue_after_active" },
+        });
+        const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+        const first = runs.find((run) => run.status === "starting")!;
+        const queued = runs.find((run) => run.status === "queued")!;
+        const now = yield* DateTime.now;
+        yield* locks.withLock(
+          threadId,
+          Effect.gen(function* () {
+            // An earlier completed run so the thread's last executed run completed.
+            yield* eventSink.write({
+              events: [
+                {
+                  id: EventId.make(`${threadId}:prior`),
+                  type: "run.created",
+                  threadId,
+                  runId: RunId.make(`${first.id}:other`),
+                  providerInstanceId: first.providerInstanceId,
+                  occurredAt: now,
+                  payload: completedRun(first, now),
+                },
+              ],
+            });
+            // Recovery cancels the unstarted handoff/write run (continueAfterRestart=false) and holds the queue.
+            yield* recovery.recover;
+          }),
+        );
+
+        yield* Layer.build(QueuedRunsAtReady.layerOver.pipe(Layer.provide(server(Effect.void))));
+        yield* Effect.yieldNow;
+        yield* TestClock.adjust("1 second");
+        const after = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+        expect(after.runs.find((run) => run.id === queued.id)?.status).toBe("starting");
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(makeLayerRuntime({ continueThreadsAfterServerUpdate: false })),
+      ),
   );
 });
 

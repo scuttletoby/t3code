@@ -167,7 +167,7 @@ export function handoffWriteItems(
 }
 
 /** A write turn that ended this way may be followed by its handoff (the service judged it). */
-const WRITE_ENDS_BEFORE_HANDOFF = new Set(["completed", "failed", "interrupted"]);
+const WRITE_ENDS_BEFORE_HANDOFF = new Set(["completed", "failed", "interrupted", "cancelled"]);
 
 /** The newest started run that is part of the thread (queued runs and removed queued messages are excluded). */
 export function latestStartedRun(
@@ -423,12 +423,12 @@ export function handoffDispatchDropped(
   const latest = latestStartedRun(projection.runs);
   // A write turn starts only at its source run.
   if (handoff === null) return latest?.id !== write;
-  // The retry follows only its own failed first send: never a stopped one, and never a retry.
+  // The retry follows only its own failed or recovery-cancelled first send: never a stopped one, and never a retry.
   if (handoff.retry) {
     return (
       handoff.runId.endsWith(HANDOFF_RETRY_SUFFIX) ||
       latest?.userMessageId !== command.messageId.slice(0, -HANDOFF_RETRY_SUFFIX.length) ||
-      latest.status !== "failed"
+      (latest.status !== "failed" && latest.status !== "cancelled")
     );
   }
   // After its source run, only that run's own write turn (or its restart continuation), once it

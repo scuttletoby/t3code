@@ -128,9 +128,12 @@ describe("handoffAgentReply", () => {
     });
   });
 
-  it("a failed write turn, or one T3 stopped at its timeout, does not count (the fallback)", () => {
+  it("a failed, restart-cancelled, or timed-out write turn does not count (the fallback)", () => {
     expect(handoffAgentReply(ended("failed"), items(`${M}\nGoal: X.`))).toEqual(
       failed("the write turn failed"),
+    );
+    expect(handoffAgentReply(ended("cancelled"), items(`${M}\nGoal: X.`))).toEqual(
+      failed("the write turn was cancelled"),
     );
     const timedOut = [
       ...items(),
