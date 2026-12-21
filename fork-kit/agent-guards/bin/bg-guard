@@ -22,6 +22,12 @@ General (any project, any Claude config dir). Settings, all optional (machine fi
   maxBlocks          blocks per session at most (default 3)
   stateDir           the per-session block counts (default ~/.local/state/bg-guard); a count is read and raised
                      under a lock, so two Stop hooks at once count two blocks
+Second check, the handoff marker (#2381): T3's handoff asks the session for its notes in one turn of its own, whose
+reply starts with HANDOFF_MARKER; T3 hides that reply. A reply that starts with the marker in any other turn reaches
+the person as internal notes. So a stop whose last reply starts with it is blocked when the turn's prompt (the last
+user text in the transcript, past hook feedback and T3's own notices) does not name the marker, and the agent is told
+to answer normally. Blocked once per stop (`stop_hook_active` passes), so it never loops.
+
 Never fails a stop because of its own error (exit 0 on anything unexpected). A broken machine file section: the
 defaults, and one line on stderr. Tests: fork-kit/agent-guards/tests/bg-guard.test.py
 """
@@ -30,6 +36,8 @@ import fcntl, json, os, sys
 CLAUDE = 'claude'                                  # Claude Code's process name
 SNAPSHOT = 'shell-snapshots/snapshot-'             # in the command line of each of its Bash tool commands
 NAME = 'bg-guard'
+HANDOFF_MARKER = '[T3 handoff notes]'            # apps/server/src/fork/handoff/handoffAgent.ts HANDOFF_AGENT_MARKER
+TAIL_BYTES = 4 * 1024 * 1024                       # the transcript's end that is read for the marker check
 
 
 def _settings():
@@ -184,6 +192,65 @@ def decide(data, c, start_pid):
               'and stop again.'}
 
 
+def _texts(entry):
+    """The text blocks of one transcript entry's message (a plain string counts as one)."""
+    msg = entry.get('message') if isinstance(entry, dict) else None
+    content = msg.get('content') if isinstance(msg, dict) else None
+    if isinstance(content, str):
+        return [content]
+    if not isinstance(content, list):
+        return []
+    return [b.get('text') or '' for b in content if isinstance(b, dict) and b.get('type') == 'text']
+
+
+def _tail(path):
+    with open(path, 'rb') as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - TAIL_BYTES))
+        lines = f.read().decode('utf-8', 'replace').split('\n')
+    return lines[1:] if size > TAIL_BYTES else lines
+
+
+def marker_reply(data):
+    """A block when this turn's last reply starts with HANDOFF_MARKER and its prompt does not ask for one."""
+    if data.get('stop_hook_active'):
+        return None
+    reply = data.get('last_assistant_message')
+    prompt = None
+    entries = []
+    for line in reversed(_tail(data.get('transcript_path') or '')):
+        try:
+            entries.append(json.loads(line))
+        except ValueError:
+            continue
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        if e.get('type') == 'assistant' and not isinstance(reply, str):
+            texts = [t for t in _texts(e) if t.strip()]
+            if texts:
+                reply = texts[-1]
+        elif e.get('type') == 'user' and not e.get('isMeta'):
+            texts = [t for t in _texts(e) if t.strip()]
+            if not texts:
+                continue                              # a tool result
+            text = '\n'.join(texts)
+            if HANDOFF_MARKER in text:
+                return None                           # T3's handoff request (or a person asking for the marker)
+            if text.lstrip().startswith(('Stop hook feedback', '<')):
+                continue                              # hook feedback, T3's notices and task notifications
+            prompt = text
+            break
+    if prompt is None or not isinstance(reply, str) or not reply.lstrip().startswith(HANDOFF_MARKER):
+        return None
+    return {'decision': 'block', 'reason':
+            f'Your reply starts with {HANDOFF_MARKER}, but this turn is not T3\'s handoff request: only that turn\'s '
+            'reply uses the marker (T3 hides it there). Here the person reads it as internal notes. Answer the '
+            'person now with a normal short reply, without the marker. Your state belongs in your state file, not '
+            'in a reply; T3 asks for handoff notes itself when it hands off.'}
+
+
 def _notice(problem, event, out):
     """`out` with a config problem added where the agent and the owner see it (and one line on stderr)."""
     if not problem:
@@ -209,7 +276,12 @@ def main():
     try:
         c, problem = _settings()
         event = json.load(sys.stdin)
-        out = decide(event, c, os.getppid())
+        out = None
+        try:
+            out = marker_reply(event)
+        except Exception:  # noqa: BLE001 - the background check still runs
+            out = None
+        out = out or decide(event, c, os.getppid())
     except Exception:  # never break a stop because of this guard
         out = None
     try:

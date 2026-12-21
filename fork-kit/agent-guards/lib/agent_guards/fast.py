@@ -49,7 +49,7 @@ def capacity_pipe(data, env):
 
 
 def memory_index(data, env):
-    """PreToolUse: no Write/Edit/MultiEdit of a file named MEMORY.md. PostToolUse: the session's index is not there,
+    """PreToolUse: no Write/Edit/MultiEdit of a file named MEMORY.md or in a memory folder. PostToolUse: the session's index is not there,
     or it is unchanged since the state file of this session (the guard's own first look, without writing)."""
     from agent_guards import config
     settings, problem = config.load('memoryIndex')
@@ -61,7 +61,12 @@ def memory_index(data, env):
     name = ev.get('hook_event_name')
     if name == 'PreToolUse':
         path = (ev.get('tool_input') or {}).get('file_path') or ''
-        return ev.get('tool_name') not in ('Write', 'Edit', 'MultiEdit') or os.path.basename(path) != 'MEMORY.md'
+        if ev.get('tool_name') not in ('Write', 'Edit', 'MultiEdit'):
+            return True
+        # the index (budget) and any memory note (rule notes, #2381) go to the hook
+        return os.path.basename(path) != 'MEMORY.md' and not any(
+            d == 'memory' or d.endswith('-memory')
+            for d in (os.path.basename(os.path.dirname(p)) for p in (path, os.path.realpath(path))))
     if name != 'PostToolUse':
         return True
     t = ev.get('transcript_path') or ''
