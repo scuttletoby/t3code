@@ -50,6 +50,8 @@ function blockerText(blocker: HandoffRouteBlocker): string {
       return blocker.detail ? `background work (${blocker.detail})` : "background work";
     case "goal-active":
       return "an active goal";
+    case "slot-waiting":
+      return blocker.detail ? `an agent slot (${blocker.detail})` : "an agent slot";
   }
 }
 

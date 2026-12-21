@@ -19187,7 +19187,16 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
             });
           }
         }
-        const nextRun = selectedRun ?? queuedRunsInDeliveryOrder(projection)[0];
+        const orderedQueued = queuedRunsInDeliveryOrder(projection);
+        // Fork: while the queue gate is held, `startNextQueuedRun` will start the gate-passing run
+        // rather than `orderedQueued[0]`, so judge usage limits against the run that will start.
+        const gatePassingRun =
+          selectedRun === undefined && forkQueueGate?.isHeld(command.threadId) === true
+            ? orderedQueued.find((run) =>
+                forkQueueGate.passes(command.threadId, run, projection.runs),
+              )
+            : undefined;
+        const nextRun = selectedRun ?? gatePassingRun ?? orderedQueued[0];
         const nextInstanceId =
           nextRun === undefined
             ? projection.thread.providerInstanceId

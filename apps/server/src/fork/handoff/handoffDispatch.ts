@@ -860,8 +860,10 @@ const checkQueued = Effect.fn("HandoffDispatch.checkQueued")(function* (
   );
   if (queued === undefined) return { type: "notQueued" } satisfies QueuedCheck;
   // The projection keeps a source run awaiting its capture `completed`: it is not counted. While the
-  // handoff holds the queue, what queued waits behind it: only a run under way counts.
-  const held = yield* queueHeld(command.threadId);
+  // handoff holds the queue (or retries a failed first send), what queued waits behind it: only a
+  // run under way counts.
+  const retry = parseHandoffMessageId(command.threadId, command.messageId)?.retry === true;
+  const held = retry || (yield* queueHeld(command.threadId));
   const others = runs.filter(
     (run) => run.id !== queued.id && ((!held && run.status === "queued") || isActiveRun(run)),
   );
