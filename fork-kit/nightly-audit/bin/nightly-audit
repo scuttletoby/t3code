@@ -647,8 +647,11 @@ class Audit:
                 if run is None:
                     if rec['attempts'] >= cur['config']['maxAttempts']:
                         return 'stopped', wf, None
+                    # an unpinned dispatch runs on the branch head at that moment, not on the target
+                    on = target[:7] if self.pins_sha(s) else \
+                        f'the head of {cur["config"]["branch"]} (target {target[:7]})'
                     if self.dry:
-                        self.log(p['name'], f'would start {wf} on {target[:7]}')
+                        self.log(p['name'], f'would start {wf} on {on}')
                         return 'running', wf, None
                     rec['dispatchedAt'] = stamp(self.now)
                     rec['attempts'] += 1
@@ -657,13 +660,17 @@ class Audit:
                     if got:
                         rec['runId'] = got
                     self.save(p, st)
-                    self.log(p['name'], f'night {cur["night"]}: started {wf} on {target[:7]} (try {rec["attempts"]})')
+                    self.log(p['name'], f'night {cur["night"]}: started {wf} on {on} (try {rec["attempts"]})')
                     return 'running', wf, None
                 rec['runId'] = run['id']
                 self.save(p, st)
             run = self.gh.api(f'repos/{p["repo"]}/actions/runs/{rec["runId"]}')
             rec['url'] = run.get('html_url')
             tested = target if self.pins_sha(s) else run.get('head_sha')
+            if tested and tested != target and rec.get('tested') != tested:
+                self.log(p['name'], f'night {cur["night"]}: {wf} run {rec["runId"]} tests {tested[:12]}, not the '
+                                    f'target {target[:12]} ({cur["config"]["branch"]} moved before it started); '
+                                    'its result counts for the commit it tested')
             rec['tested'] = tested
             if run.get('status') != 'completed':
                 return 'running', wf, None
@@ -944,7 +951,6 @@ class Audit:
         self.log(p['name'], f'decision issue #{got["number"]} from {iid}')
 
     def queue_red(self, p, st, cur, failing):
-        # an unpinned suite tests the branch head its run started on, which can be later than the target
         bad = cur['suites'][failing[0]].get('tested') or cur['target']
         wid = f'na-red-{p["name"]}-{bad[:12]}'
         last = st['markers']['lastPassed']

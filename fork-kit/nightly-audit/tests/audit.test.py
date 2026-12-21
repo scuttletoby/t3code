@@ -162,6 +162,10 @@ class Night(unittest.TestCase):
         with open(self.state_file) as f:
             return json.load(f)
 
+    def log(self):
+        with open(os.path.join(self.tmp, 'state', 'nightly-audit.log')) as f:
+            return f.read()
+
     def queued(self):
         return sorted(x[:-5] for x in os.listdir(self.queue))
 
@@ -191,6 +195,7 @@ class Night(unittest.TestCase):
         self.assertEqual(len(self.gh.issues), 1)
         dispatched = [r for r in self.gh.runs if r['wf'] == 'ci.yml']
         self.assertEqual([r['inputs'] for r in dispatched], [{'ref': head}])
+        dispatched[0]['head_sha'] = 'f' * 40        # main moved before it started: a pinned run still tests the target
         self.gh.finish_runs('success')
         self.report(lens[0], major='app/a.py:1 wrong -> right')
         self.report(lens[1], minor='db/s.sql:1 name', decision='keep the old column?')
@@ -202,6 +207,9 @@ class Night(unittest.TestCase):
             self.tick('2026-12-19T06:30:00Z')       # after the window: still collects and finishes
         st = self.state()
         self.assertEqual(st['markers'], {'lastAudited': head, 'lastPassed': head, 'lastDeployed': head})
+        log = self.log()
+        self.assertIn(f'started ci.yml on {head[:7]} (try 1)', log)
+        self.assertNotIn('not the target', log)
         self.assertIsNone(st['current'])
         self.assertEqual(self.queued(), sorted(lens + [lens[0] + '-fix', 'na-demo-20261219-minors']))
         with open(os.path.join(self.queue, lens[0] + '-fix.json')) as f:
@@ -348,6 +356,10 @@ class Night(unittest.TestCase):
         self.gh.runs[-1]['head_sha'] = newer
         self.gh.finish_runs('failure')
         self.tick('2026-12-20T01:15:00Z')
+        self.tick('2026-12-20T01:25:00Z')                   # run again: the difference is logged once
+        log = self.log()
+        self.assertIn(f'started ci.yml on the head of main (target {target[:7]})', log)
+        self.assertEqual(log.count(f'tests {newer[:12]}, not the target {target[:12]}'), 1)
         brief = self.brief(f'na-red-demo-{newer[:12]}')     # keyed on the commit the run tested
         self.assertIn(f'{old[:12]}..{newer[:12]}', brief)
         self.assertNotIn(f'..{target[:12]}', brief)
