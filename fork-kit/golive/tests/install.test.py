@@ -1186,6 +1186,283 @@ class Install(fx.FakeHost):
                 self.assertEqual(self.run_main('self-check')[0], 0)
                 self.assertTrue(os.path.isfile(self.version(hand, 'HAND-INSTALLED.txt')))
 
+    # -- dedicated btrfs subvolume for golive.backupDir ------------------------------------------------------------
+
+    @contextlib.contextmanager
+    def fake_btrfs(self, fs_type='btrfs', btrfs_bin='/usr/bin/btrfs', subvol_inos=None, reflink=True):
+        """Simulate a btrfs (or non-btrfs) filesystem on FakeHost using real directory inodes so rename/exchange
+        moves subvolume identity atomically with the directory, just like Linux btrfs."""
+        inos = set() if subvol_inos is None else subvol_inos
+
+        def create_subvol(real_path):
+            os.mkdir(real_path, 0o755)
+            inos.add(os.lstat(real_path).st_ino)
+
+        def delete_subvol(real_path):
+            st = os.lstat(real_path)
+            self.assertIn(st.st_ino, inos, f'{real_path} is not a simulated subvolume')
+            inos.discard(st.st_ino)
+            self.m._rmtree_writable(real_path)
+
+        def is_subvol(real_path):
+            st = os.lstat(real_path)
+            return stat.S_ISDIR(st.st_mode) and st.st_ino in inos
+
+        with mock.patch.object(self.m, 'is_linux', return_value=True), \
+                mock.patch.object(self.m, 'mount_type', return_value=fs_type), \
+                mock.patch.object(self.m, 'find_btrfs', return_value=btrfs_bin), \
+                mock.patch.object(self.m, 'create_subvol', side_effect=create_subvol), \
+                mock.patch.object(self.m, 'delete_subvol', side_effect=delete_subvol), \
+                mock.patch.object(self.m, 'is_btrfs_subvol', side_effect=is_subvol), \
+                mock.patch.object(self.m, '_try_reflink_fd', return_value=reflink):
+            yield inos
+
+    def _populate_old_backups(self, bdir):
+        """An existing backupDir with old-layout contents: nested dirs, hidden files, symlinks, read-only files/dirs."""
+        self.addCleanup(self._make_root_writable)
+        real = self.path(bdir)
+        os.makedirs(os.path.join(real, 't3-switch-20261221-old', 'userdata'), exist_ok=True)
+        os.makedirs(os.path.join(real, 't3-rehearsal', 'readonly-dir'), exist_ok=True)
+        with open(os.path.join(real, 't3-switch-20261221-old', 'manifest.json'), 'w') as f:
+            f.write('{"version":"0.1.18"}\n')
+        with open(os.path.join(real, 't3-switch-20261221-old', '.golive-pre-copy'), 'w') as f:
+            f.write('pre-copy\n')
+        db = os.path.join(real, 't3-switch-20261221-old', 'userdata', 'statev2.sqlite')
+        with open(db, 'wb') as f:
+            f.write(b'SQLite format 3\x00' + b'x' * 4096)
+        os.chmod(db, 0o444)
+        ro_file = os.path.join(real, 't3-rehearsal', 'readonly-dir', 'note.txt')
+        with open(ro_file, 'w') as f:
+            f.write('rehearsal scratch\n')
+        os.chmod(ro_file, 0o444)
+        os.chmod(os.path.join(real, 't3-rehearsal', 'readonly-dir'), 0o500)
+        os.symlink('manifest.json', os.path.join(real, 't3-switch-20261221-old', 'latest-manifest'))
+        os.symlink('userdata', os.path.join(real, 't3-switch-20261221-old', 'userdata-link'))
+        os.chmod(real, 0o700)
+
+    def _assert_old_backups_intact(self, bdir):
+        real = self.path(bdir)
+        self.assertEqual(stat.S_IMODE(os.lstat(real).st_mode), 0o700)
+        with open(os.path.join(real, 't3-switch-20261221-old', 'manifest.json')) as f:
+            self.assertEqual(f.read(), '{"version":"0.1.18"}\n')
+        with open(os.path.join(real, 't3-switch-20261221-old', '.golive-pre-copy')) as f:
+            self.assertEqual(f.read(), 'pre-copy\n')
+        db = os.path.join(real, 't3-switch-20261221-old', 'userdata', 'statev2.sqlite')
+        with open(db, 'rb') as f:
+            self.assertEqual(f.read(), b'SQLite format 3\x00' + b'x' * 4096)
+        self.assertEqual(stat.S_IMODE(os.lstat(db).st_mode), 0o444)
+        ro_dir = os.path.join(real, 't3-rehearsal', 'readonly-dir')
+        self.assertEqual(stat.S_IMODE(os.lstat(ro_dir).st_mode), 0o500)
+        self.assertEqual(os.readlink(os.path.join(real, 't3-switch-20261221-old', 'latest-manifest')), 'manifest.json')
+        self.assertEqual(os.readlink(os.path.join(real, 't3-switch-20261221-old', 'userdata-link')), 'userdata')
+
+    def _make_root_writable(self):
+        if not os.path.isdir(self.root):
+            return
+        for dp, dns, fns in os.walk(self.root, followlinks=False):
+            with contextlib.suppress(OSError):
+                os.chmod(dp, 0o700)
+            for fn in fns:
+                p = os.path.join(dp, fn)
+                if not os.path.islink(p):
+                    with contextlib.suppress(OSError):
+                        os.chmod(p, 0o600)
+
+    def _reset_root(self):
+        self._make_root_writable()
+        shutil.rmtree(self.root)
+        os.makedirs(self.root)
+
+    def test_backup_dir_migrated_to_btrfs_subvolume_and_idempotent(self):
+        bdir = '/var/lib/golive/backups'
+        for reflink in (False, True):
+            with self.subTest(reflink=reflink):
+                self._reset_root()
+                self.machine_file({'backupDir': bdir, 'stateDir': STATE, 'home': '/var/lib/t3'})
+                os.makedirs(self.path(STATE), exist_ok=True)
+                self._populate_old_backups(bdir)
+                orig_ino = os.lstat(self.path(bdir)).st_ino
+                with self.fake_btrfs(reflink=reflink) as inos:
+                    # On FakeHost (non-btrfs tmpfs) _try_reflink_fd mocked True leaves dst empty unless we test
+                    # plain-copy fallback for byte equality; verify both paths cleanly.
+                    if reflink:
+                        real_copy = self.m._copy_file_safe
+
+                        def copy_with_fake_reflink(src, dst, st):
+                            with mock.patch.object(self.m, '_try_reflink_fd', side_effect=lambda fi, fo: (
+                                os.write(fo, os.pread(fi, os.fstat(fi).st_size, 0)) >= 0
+                            )):
+                                return real_copy(src, dst, st)
+                        patch_copy = mock.patch.object(self.m, '_copy_file_safe', side_effect=copy_with_fake_reflink)
+                    else:
+                        patch_copy = contextlib.nullcontext()
+                    with patch_copy:
+                        code, out, err = self.install()
+                    self.assertEqual(code, 0, err)
+                    self.assertIn(f'migrated {bdir} to a dedicated btrfs subvolume', out)
+                    new_ino = os.lstat(self.path(bdir)).st_ino
+                    self.assertNotEqual(new_ino, orig_ino)
+                    self.assertIn(new_ino, inos)
+                    self._assert_old_backups_intact(bdir)
+                    self.assertEqual(os.listdir(self.path('/var/lib/golive')), ['backups'])
+                    # Re-run: idempotent no-op, subvolume inode and contents unchanged.
+                    code, out, err = self.install()
+                    self.assertEqual(code, 0, err)
+                    self.assertNotIn('migrated', out)
+                    self.assertEqual(os.lstat(self.path(bdir)).st_ino, new_ino)
+                    # Uninstall never removes backupDir or its subvolume.
+                    code, _, err = self.run_main('uninstall')
+                    self.assertEqual(code, 0, err)
+                    self.assertIn(os.lstat(self.path(bdir)).st_ino, inos)
+                    self._assert_old_backups_intact(bdir)
+
+    def test_backup_dir_empty_state_creates_btrfs_subvolume(self):
+        bdir = '/var/lib/golive/nested/backups'
+        self.machine_file({'backupDir': bdir, 'stateDir': STATE, 'home': '/var/lib/t3'})
+        os.makedirs(self.path(STATE), exist_ok=True)
+        with self.fake_btrfs(reflink=False) as inos:
+            code, out, err = self.install()
+            self.assertEqual(code, 0, err)
+            self.assertIn(f'created dedicated btrfs subvolume at {bdir}', out)
+            st = os.lstat(self.path(bdir))
+            self.assertIn(st.st_ino, inos)
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+            self.assertEqual(os.listdir(self.path('/var/lib/golive/nested')), ['backups'])
+            # Re-run is a no-op.
+            code, out, err = self.install()
+            self.assertEqual(code, 0, err)
+            self.assertNotIn('created dedicated btrfs subvolume', out)
+            self.assertEqual(os.lstat(self.path(bdir)).st_ino, st.st_ino)
+
+    def test_backup_dir_non_btrfs_and_non_linux_are_noops(self):
+        bdir = '/var/lib/golive/backups'
+        for mode in ('ext4', 'apfs', 'non-linux', 'missing-btrfs-cli'):
+            with self.subTest(mode=mode):
+                self._reset_root()
+                self.machine_file({'backupDir': bdir, 'stateDir': STATE, 'home': '/var/lib/t3'})
+                self._populate_old_backups(bdir)
+                orig_ino = os.lstat(self.path(bdir)).st_ino
+                if mode == 'non-linux':
+                    ctx = mock.patch.object(self.m, 'is_linux', return_value=False)
+                elif mode == 'missing-btrfs-cli':
+                    ctx = self.fake_btrfs(fs_type='btrfs', btrfs_bin=None, reflink=False)
+                else:
+                    ctx = self.fake_btrfs(fs_type=mode, reflink=False)
+                with ctx, mock.patch.object(self.m, 'uninstall_guard', side_effect=AssertionError('should not lock')):
+                    code, out, err = self.install()
+                self.assertEqual(code, 0, err)
+                self.assertEqual(os.lstat(self.path(bdir)).st_ino, orig_ino)
+                self._assert_old_backups_intact(bdir)
+                if mode == 'missing-btrfs-cli':
+                    self.assertIn('is not installed', out)
+
+    def test_backup_dir_recovers_from_every_stop_half_way(self):
+        bdir = '/var/lib/golive/backups'
+        new_sib = '/var/lib/golive/.backups.btrfs-subvol-new'
+        old_sib = '/var/lib/golive/.backups.btrfs-subvol-old'
+
+        # 1. Stopped after creating staging subvolume and copying only half the files: original untouched, retry works.
+        self.machine_file({'backupDir': bdir, 'stateDir': STATE, 'home': '/var/lib/t3'})
+        os.makedirs(self.path(STATE), exist_ok=True)
+        self._populate_old_backups(bdir)
+        orig_ino = os.lstat(self.path(bdir)).st_ino
+        with self.fake_btrfs(reflink=False) as inos:
+            real_copy = self.m._copy_file_safe
+            calls = []
+
+            def fail_second(src, dst, st):
+                calls.append(src)
+                if len(calls) == 2:
+                    raise RuntimeError('simulated crash mid-copy')
+                return real_copy(src, dst, st)
+
+            # Simulate SIGKILL: bypass cleanup by creating partial staging directly.
+            self.m.create_subvol(self.path(new_sib))
+            with open(self.path(f'{new_sib}/partial.tmp'), 'w') as f:
+                f.write('half copied\n')
+            # First verify a runtime error cleans up staging and leaves original untouched.
+            with mock.patch.object(self.m, '_copy_file_safe', side_effect=fail_second):
+                with self.assertRaisesRegex(RuntimeError, 'simulated crash mid-copy'):
+                    self.install()
+            self.assertEqual(os.lstat(self.path(bdir)).st_ino, orig_ino)
+            self.assertFalse(os.path.lexists(self.path(new_sib)))
+            self._assert_old_backups_intact(bdir)
+            # Now simulate SIGKILL leaving partial staging subvolume behind; next install removes it and succeeds.
+            self.m.create_subvol(self.path(new_sib))
+            with open(self.path(f'{new_sib}/partial.tmp'), 'w') as f:
+                f.write('half copied\n')
+            code, out, err = self.install()
+            self.assertEqual(code, 0, err)
+            self.assertIn('removed incomplete staging subvolume', out)
+            self.assertIn(os.lstat(self.path(bdir)).st_ino, inos)
+            self.assertFalse(os.path.lexists(self.path(new_sib)))
+            self._assert_old_backups_intact(bdir)
+
+            # 2. Stopped after atomic RENAME_EXCHANGE, before removing old plain dir at .btrfs-subvol-new.
+            os.mkdir(self.path(new_sib))
+            with open(self.path(f'{new_sib}/stale.txt'), 'w') as f:
+                f.write('old plain dir\n')
+            code, out, err = self.install()
+            self.assertEqual(code, 0, err)
+            self.assertIn('cleaned up leftover migration folder', out)
+            self.assertFalse(os.path.lexists(self.path(new_sib)))
+            self._assert_old_backups_intact(bdir)
+
+        # 3. Fallback two-step rename (no renameat2) + stop between rename(target->old) and rename(new->target).
+        self._reset_root()
+        self.machine_file({'backupDir': bdir, 'stateDir': STATE, 'home': '/var/lib/t3'})
+        os.makedirs(self.path(STATE), exist_ok=True)
+        self._populate_old_backups(bdir)
+        with self.fake_btrfs(reflink=False) as inos, mock.patch.object(self.m, '_renameat2', return_value=None):
+            # Simulate crash right after rename(bdir -> old_sib) with partial new_sib present.
+            os.rename(self.path(bdir), self.path(old_sib))
+            self.m.create_subvol(self.path(new_sib))
+            with open(self.path(f'{new_sib}/incomplete'), 'w') as f:
+                f.write('x')
+            code, out, err = self.install()
+            self.assertEqual(code, 0, err)
+            self.assertIn(f'restored {bdir} from interrupted migration', out)
+            self.assertIn(os.lstat(self.path(bdir)).st_ino, inos)
+            self.assertFalse(os.path.lexists(self.path(old_sib)))
+            self.assertFalse(os.path.lexists(self.path(new_sib)))
+            self._assert_old_backups_intact(bdir)
+
+    def test_backup_dir_refuses_under_active_lock_or_unsettled_run_or_bad_state(self):
+        bdir = '/var/lib/golive/backups'
+        self.machine_file({'backupDir': bdir, 'stateDir': STATE, 'home': '/var/lib/t3'})
+        os.makedirs(self.path(STATE), exist_ok=True)
+        self._populate_old_backups(bdir)
+        orig_ino = os.lstat(self.path(bdir)).st_ino
+        fd = os.open(self.path(f'{STATE}/lock'), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        with self.fake_btrfs(reflink=False) as inos:
+            code, _, err = self.install()
+            self.assertEqual(code, 1)
+            self.assertIn(f'a golive run holds {STATE}/lock', err)
+            self.assertEqual(os.lstat(self.path(bdir)).st_ino, orig_ino)
+            self.assertEqual(inos, set())
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        # Verification mismatch aborts cleanly and leaves original backupDir untouched.
+        with self.fake_btrfs(reflink=False) as inos, \
+                mock.patch.object(self.m, '_verify_tree_equal', side_effect=self.m.Refused('mismatch')):
+            code, _, err = self.install()
+            self.assertEqual(code, 1)
+            self.assertIn('mismatch', err)
+            self.assertEqual(os.lstat(self.path(bdir)).st_ino, orig_ino)
+            self.assertEqual(inos, set())
+            self.assertEqual(os.listdir(self.path('/var/lib/golive')), ['backups'])
+        # Plain file at backupDir refuses cleanly.
+        self._reset_root()
+        os.makedirs(self.path('/var/lib/golive'), exist_ok=True)
+        self.machine_file({'backupDir': bdir, 'stateDir': STATE, 'home': '/var/lib/t3'})
+        with open(self.path(bdir), 'w') as f:
+            f.write('not a folder\n')
+        with self.fake_btrfs(reflink=False):
+            code, _, err = self.install()
+            self.assertEqual(code, 1)
+            self.assertIn('exists and is not a folder', err)
+
 
 MUTATIONS = {
     'hand copy: kept before the link replaces it': (
@@ -1415,6 +1692,18 @@ MUTATIONS = {
         'installer', '        except machine_file.MachineFileError as e:\n            raise',
         '        except machine_file.MachineFileError as e:\n            return None\n            raise',
         'test_uninstall_reads_the_machine_file_or_refuses'),
+    'backup-subvol: skips non-btrfs filesystems': (
+        'installer', "            if kind != 'btrfs':\n                return",
+        "            if False and kind != 'btrfs':\n                return",
+        'test_backup_dir_non_btrfs_and_non_linux_are_noops'),
+    'backup-subvol: holds golive lock before mutating backupDir': (
+        'installer', '        with self.uninstall_guard():\n            self._ensure_backup_subvol_locked(bdir)',
+        '        self._ensure_backup_subvol_locked(bdir)',
+        'test_backup_dir_refuses_under_active_lock_or_unsettled_run_or_bad_state'),
+    'backup-subvol: verifies copied tree before swapping': (
+        'installer', '                self._verify_tree_equal(real_target, real_new)\n',
+        '                pass\n',
+        'test_backup_dir_refuses_under_active_lock_or_unsettled_run_or_bad_state'),
 }
 
 

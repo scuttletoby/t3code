@@ -54,6 +54,14 @@ at any step; one installer at a time. The steps are the cleaner's (`fork-kit/com
   it over: it switches `current` to the new release and leaves the hand version folder where it was (not in the
   install record). There is no plain copy to keep, so `uninstall` then removes `t3-golive` entirely, with the hand
   folder, like any install of the kit.
+- **Dedicated btrfs subvolume for `backupDir`.** On Linux when `golive.backupDir` is set in the machine file and
+  sits on a `btrfs` filesystem (with `btrfs` installed), `t3-golive-install install` makes `backupDir` its own
+  nested btrfs subvolume (excluded from parent snapshots such as `btrbk` on `@home`, so pruned copies and
+  rehearsal scratch free space right away). An existing folder is copied into a staging subvolume with CoW
+  reflinks (`FICLONE`, plain-copy + SHA256 fallback), verified, atomically exchanged (`renameat2`
+  `RENAME_EXCHANGE`, with two-step rename fallback), and only then is the old folder removed. Holds
+  `<stateDir>/lock` and refuses an unsettled run; safe to run again, to stop at any step, on empty state, and a
+  no-op on non-btrfs disks (ext4, XFS, macOS APFS). `uninstall` leaves `backupDir` untouched.
 - **No uninstall under a run, or while one needs settling.** A golive run, the holder that keeps T3 stopped and the
   switch guard (and its timer) run the code of the version they started with (its real path), so an install keeps
   old version folders (installing the same release over a changed copy swaps in the same code). `uninstall` takes
