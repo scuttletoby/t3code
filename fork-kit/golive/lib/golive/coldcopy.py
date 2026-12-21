@@ -57,6 +57,7 @@ ROLLBACK_FILES = frozenset(n for name in DEFAULT_RESTORE
                            for n in ([name, f'{name}-wal', f'{name}-journal'] if name.endswith('.sqlite') else [name]))
 MB = 1024 * 1024
 _FICLONE = 0x40049409  # Linux ioctl(dst_fd, FICLONE, src_fd): copy-on-write extent sharing (btrfs, XFS, etc.)
+_BTRFS_IOC_FS_INFO = 0x8400941f  # Linux ioctl(fd, BTRFS_IOC_FS_INFO, buf): 1024-byte struct, fsid UUID at [16:32]
 _CLONE_NOFOLLOW = 0x0001  # macOS APFS clonefile(2): do not follow symlinks
 _clock = time.monotonic  # the stop limit's clock; tests change it
 
@@ -1492,7 +1493,31 @@ def _existing(path):
     return path
 
 
+def _btrfs_fsid(path):
+    """16-byte btrfs filesystem UUID for `path` on Linux, or None when not on btrfs (or non-Linux)."""
+    if not sys.platform.startswith('linux'):
+        return None
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        buf = bytearray(1024)
+        fcntl.ioctl(fd, _BTRFS_IOC_FS_INFO, buf)
+        return bytes(buf[16:32])
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
 def _device(path):
+    """Filesystem identity for `path`. On Linux btrfs every subvolume gets its own anonymous st_dev even though
+    nested and sibling subvolumes share one filesystem (one free-space pool and cross-subvolume FICLONE support),
+    so identify btrfs filesystems by their UUID."""
+    fsid = _btrfs_fsid(path)
+    if fsid is not None:
+        return ('btrfs', fsid)
     return os.stat(path).st_dev
 
 
