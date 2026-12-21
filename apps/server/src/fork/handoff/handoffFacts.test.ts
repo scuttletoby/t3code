@@ -20,6 +20,7 @@ import {
   runId,
   threadId,
 } from "./handoff.testkit.ts";
+import { handoffRecordMessageIds } from "./handoffDispatch.ts";
 import {
   HANDOFF_ACCOUNT_SUFFIX,
   HANDOFF_FALLBACK_SUFFIX,
@@ -28,11 +29,13 @@ import {
   handoffDispatchDropped,
   handoffThreadFacts,
   handoffWriteIds,
+  latestStartedRun,
   parseHandoffMessageId,
   parseHandoffWrite,
   parseHandoffWriteMessageId,
   recordsAtRunEnd,
   runUnderWay,
+  threadAvailable,
 } from "./handoffFacts.ts";
 import { HANDOFF_RULES, handoffMessageText, threadScheduledTasks } from "./handoffMessage.ts";
 
@@ -342,6 +345,28 @@ describe("handoffThreadFacts", () => {
     ).toBeUndefined();
     const deleted = { ...base, thread: { ...base.thread, deletedAt: at() } };
     expect(handoffThreadFacts(deleted).threadAvailable).toBe(false);
+    // Cross-machine move (`thread.handoff`): unavailable while pending/departing/departed, available once failed.
+    for (const state of ["pending", "departing", "departed"] as const) {
+      const moving = {
+        ...base,
+        thread: { ...base.thread, handoff: { state } as unknown as Records["thread"]["handoff"] },
+      };
+      expect(threadAvailable(moving.thread)).toBe(false);
+      expect(handoffThreadFacts(moving).threadAvailable).toBe(false);
+      expect(handoffDispatchDropped({ threadId, messageId: handoffMessageId }, moving)).toBe(true);
+    }
+    const moveFailed = {
+      ...base,
+      thread: {
+        ...base.thread,
+        handoff: { state: "failed" } as unknown as Records["thread"]["handoff"],
+      },
+    };
+    expect(threadAvailable(moveFailed.thread)).toBe(true);
+    expect(handoffThreadFacts(moveFailed).threadAvailable).toBe(true);
+    expect(handoffDispatchDropped({ threadId, messageId: handoffMessageId }, moveFailed)).toBe(
+      false,
+    );
   });
 });
 
@@ -349,19 +374,66 @@ describe("runUnderWay and recordsAtRunEnd (the clean pause's turn)", () => {
   const running = run({ status: "running", completedAt: null });
   const queued = run({ id: RunId.make("run-2"), ordinal: 2, status: "queued", startedAt: null });
 
-  it("a queued follow-up: the turn under way is the running one, not the newest", () => {
+  it("a queued follow-up: latestStartedRun and runUnderWay exclude queued runs", () => {
+    expect(latestStartedRun([running, queued])?.id).toBe(runId);
+    expect(latestStartedRun([run(), queued])?.id).toBe(runId);
+    expect(latestStartedRun([queued])).toBeUndefined();
     expect(runUnderWay([running, queued])?.id).toBe(runId);
-    expect(runUnderWay([run(), queued])?.id).toBe("run-2");
+    expect(runUnderWay([run(), queued])?.id).toBe(runId);
   });
 
-  it("drops only that run's activity: a queued follow-up still blocks and is the newer run", () => {
+  it("drops only that run's activity: a queued follow-up still blocks, but is not lastRun", () => {
     expect(kinds(recordsAtRunEnd({ ...base, runs: [running] }, runId))).toEqual([]);
     const withQueued = recordsAtRunEnd({ ...base, runs: [running, queued] }, runId);
     expect(kinds(withQueued)).toEqual(["run-active"]);
-    expect(handoffThreadFacts(withQueued).lastRun?.id).toBe("run-2");
+    expect(handoffThreadFacts(withQueued).lastRun?.id).toBe(runId);
     expect(
       handoffThreadFacts(recordsAtRunEnd({ ...base, runs: [running] }, runId)).lastRun,
     ).toMatchObject({ id: runId, state: "completed" });
+  });
+});
+
+describe("handoffRecordMessageIds", () => {
+  it("selects only messages needed by latest started/active runs, queued runs, and open child deliveries", () => {
+    const oldRun = run({
+      id: RunId.make("run-old"),
+      ordinal: 1,
+      userMessageId: MessageId.make("msg-old"),
+      delegatedCompletion: {
+        disposition: "disposed",
+        nextGeneration: 2,
+        delivery: { generation: 1, messageId: MessageId.make("msg-closed-child"), taskIds: [] },
+      },
+    });
+    const openChildRun = run({
+      id: RunId.make("run-open-child"),
+      ordinal: 2,
+      userMessageId: MessageId.make("msg-open-child-owner"),
+      delegatedCompletion: {
+        disposition: "open",
+        nextGeneration: 2,
+        delivery: { generation: 1, messageId: MessageId.make("msg-open-child"), taskIds: [] },
+      },
+    });
+    const latestRun = run({
+      id: RunId.make("run-latest"),
+      ordinal: 3,
+      userMessageId: MessageId.make("msg-latest"),
+    });
+    const queuedRun = run({
+      id: RunId.make("run-queued"),
+      ordinal: 4,
+      status: "queued",
+      startedAt: null,
+      completedAt: null,
+      userMessageId: MessageId.make("msg-queued"),
+    });
+    expect(handoffRecordMessageIds([oldRun, openChildRun, latestRun, queuedRun])).toEqual([
+      "msg-latest",
+      "msg-open-child",
+      "msg-queued",
+    ]);
+    expect(handoffRecordMessageIds([])).toEqual([]);
   });
 });
 
