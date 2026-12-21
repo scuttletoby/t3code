@@ -301,6 +301,10 @@ All report only, and none needs root. Options as in each script's header.
   `scan` folders (default `~/.local/bin`, `~/.config/systemd/user`, `/usr/local/bin`, `/usr/local/sbin`,
   `/usr/local/libexec`, `/etc/systemd/system`; `[]` scans none) needs a source:
   - a kit's install record (the 3- and 6-column rows install-drift reads, and pc-agents' `sha256<TAB>path` rows);
+  - a user bin link to an installed command in `~/.local/share/fork-kit/NAME/{NAME,bin/NAME}`, or to the
+    command declared by a package under `~/.local/lib/node_modules` in its `package.json` bin field;
+  - a user service named for the kit (optionally with `fork-` prefix) that runs its installed Python job, and
+    its same-name timer with no target override. Removing the command leaves both units without that source;
   - a link to a file committed in a git checkout (one `git ls-files` per checkout);
   - a link into the distribution's own folders (`/usr`, `/lib`, but not `/usr/local`);
   - a `tools` entry;

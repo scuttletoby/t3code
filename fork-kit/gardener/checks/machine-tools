@@ -3,11 +3,11 @@
 
 A tool listed in "tools" that is not there is an error naming where it comes from, so a machine set up again (or
 moved) is told what it still lacks. Every entry of the "scan" folders (programs, and systemd units) needs a source:
-a fork kit's install record (/etc/<kit>/installed.tsv: the 3- and 6-column rows install-drift reads, and the
-pc-agents kit's "sha256<TAB>path" rows), a link to a file committed in a git checkout, a link into the system's own
-folders (/usr, /lib, but not /usr/local), or a "tools" entry. Anything else was put there by hand and has no review,
-tests or history: one warning per entry, so it can be moved into a kit or a project's repository, declared, or
-removed. A checkout git cannot read (a worktree whose main checkout is gone, an empty .git folder, another user's
+a user kit command or unit, a user npm bin link, a fork kit's install record (/etc/<kit>/installed.tsv: the
+3- and 6-column rows install-drift reads, and the pc-agents kit's "sha256<TAB>path" rows), a link to a file
+committed in a git checkout, a link into the system's own folders (/usr, /lib, but not /usr/local), or a "tools"
+entry. Anything else gets one warning per entry so it can be moved into a kit or a project's repository, declared,
+or removed. A checkout git cannot read (a worktree whose main checkout is gone, an empty .git folder, another user's
 checkout) is no source: each entry in it is a warning, never passed. A systemd mask (a unit linked to /dev/null) is
 the system's own and needs no source.
 
@@ -25,7 +25,7 @@ Options:
            file of that name deeper in the folder is another file. A folder git cannot read is a note and gives
            no source (fails closed)
 """
-import fnmatch, glob, hashlib, os, subprocess, sys
+import fnmatch, glob, hashlib, json, os, re, shlex, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
 from gardener.contract import emit, read_context  # noqa: E402
 
@@ -113,6 +113,72 @@ for t in tools:
 
 def from_a_kit(path, target):
     return any(inside(r, path) or inside(path, r) or inside(target, r) for r in recorded)
+
+
+def small_file(path):
+    return os.path.isfile(prefix + path) and real(path) == path and os.path.getsize(prefix + path) <= MAX_COPY
+
+
+def user_kit_program(target):
+    """The two layouts used by the user installers, which have no system install record."""
+    base = logical('~/.local/share/fork-kit')
+    name = os.path.basename(target)
+    return (target in (f'{base}/{name}/{name}', f'{base}/{name}/bin/{name}')
+            and real(target) == target and os.path.isfile(prefix + target))
+
+
+def user_npm_bin(path, target):
+    """npm links prefix/bin/COMMAND to the package's declared bin, including scoped packages."""
+    modules = logical('~/.local/lib/node_modules')
+    if not inside(target, modules) or not os.path.isfile(prefix + target):
+        return False
+    parts = os.path.relpath(target, modules).split('/')
+    folder = os.path.join(modules, *parts[:2 if parts[0].startswith('@') else 1])
+    manifest = folder + '/package.json'
+    try:
+        if not small_file(manifest):
+            return False
+        with open(prefix + manifest, encoding='utf-8') as f:
+            package = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return False
+    bins = package.get('bin') if isinstance(package, dict) else None
+    if isinstance(bins, str):
+        bins = {os.path.basename(folder): bins}
+    entry = bins.get(os.path.basename(path)) if isinstance(bins, dict) else None
+    return isinstance(entry, str) and inside(target, folder) and os.path.normpath(folder + '/' + entry) == target
+
+
+def user_kit_unit(path):
+    """Match a user installer's Python job and its same-name timer. Never infer a kit from a unit name alone."""
+    job, ext = os.path.splitext(path)
+    if ext not in ('.service', '.timer'):
+        return False
+
+    def lines(unit):
+        if not small_file(unit):
+            return []
+        with open(prefix + unit, encoding='utf-8') as f:
+            return [line.strip() for line in f]
+
+    try:
+        if ext == '.timer':
+            timer = lines(path)
+            if '[Timer]' not in timer or any(line.partition('=')[0].strip() == 'Unit' for line in timer):
+                return False
+        service = lines(job + '.service')
+        commands = [line for line in service if line.startswith('Exec')]
+        if '[Service]' not in service or len(commands) != 1 or not commands[0].startswith('ExecStart='):
+            return False
+        argv = shlex.split(commands[0].partition('=')[2])
+    except (OSError, ValueError):
+        return False
+    if len(argv) < 5 or argv[1:3] != ['-I', '-B'] or argv[4] != 'run':
+        return False
+    program = logical('~/' + argv[3][3:]) if argv[3].startswith('%h/') else argv[3]
+    name = os.path.basename(program)
+    return (os.path.isabs(argv[0]) and re.fullmatch(r'python3(?:[.]\d+)?', os.path.basename(argv[0]))
+            and os.path.basename(job) in (name, 'fork-' + name) and user_kit_program(program))
 
 
 checkouts = {}     # checkout folder -> (committed files and their folders, None) or (None, why git cannot read it)
@@ -241,6 +307,10 @@ for folder in dict.fromkeys(logical(x) for x in scan):
         if not os.path.exists(prefix + target):
             emit('machine-tools.broken-link', 'warn', f'{path} is a link to {target}, which is not there', path,
                  'remove the link, or install what it points to')
+            continue
+        if folder == logical('~/.local/bin') and is_link and (user_kit_program(target) or user_npm_bin(path, target)):
+            continue
+        if folder == logical('~/.config/systemd/user') and not is_link and user_kit_unit(path):
             continue
         checkout, git = in_git(target)
         if git == 'tracked':
