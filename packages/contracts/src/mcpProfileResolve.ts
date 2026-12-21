@@ -6,6 +6,7 @@
  */
 import {
   MCP_BUILTIN_TOOLS_NONE,
+  MCP_CARRIED_ASSISTANT_WORK,
   MCP_CARRIED_PROFILES_REFUSE,
   MCP_PROFILE_ALL,
   MCP_PROFILE_ASSISTANT,
@@ -153,8 +154,9 @@ export const MCP_BUILT_IN_PROFILES: Readonly<Record<string, McpProfileSet>> = {
   [MCP_PROFILE_ASSISTANT]: {
     servers: [],
     // Only these: never `orchestration`, `threads` or `projects` whole (the owner's decision).
+    // Built-in tools stay on so the assistant can read files/transcripts, save notes and write
+    // drafts when asked, while outside MCP servers stay off and destructive T3 tools stay hidden.
     t3Tools: ["read", "start", "message"],
-    builtinTools: MCP_BUILTIN_TOOLS_NONE,
   },
 };
 
@@ -295,9 +297,14 @@ export type McpProfileCarried = {
 
 /** A resolved profile as it is carried to another machine with a delegated task. */
 export const carryMcpProfile = (resolved: McpProfileResolved): McpProfileCarried => ({
-  // The assistant's lineage is carried by this name, the one signal an older build reads too:
-  // the other machine cuts the task to `assistant` and gives it the owner rule.
-  name: resolved.assistantLineage ? MCP_PROFILE_ASSISTANT : resolved.name,
+  // The assistant's own built-in profile carries as `assistant` (re-narrowed by readCarried); any
+  // other profile in the assistant's lineage carries as `assistant-work` so the receiving machine
+  // preserves its profile while still applying the assistant's owner rule.
+  name: !resolved.assistantLineage
+    ? resolved.name
+    : resolved.name === MCP_PROFILE_ASSISTANT
+      ? MCP_PROFILE_ASSISTANT
+      : MCP_CARRIED_ASSISTANT_WORK,
   ...resolved.profile,
 });
 
@@ -538,7 +545,7 @@ function resolveAt(
 /**
  * True when `lineage` (a thread, then its parents) has the active `threadRoles.assistant` thread
  * (while `assistant.enabled` is on) or a thread marked as started by it, or its top came from
- * another machine's assistant (carried as `assistant`).
+ * another machine's assistant (carried as `assistant` or `assistant-work`).
  */
 function inAssistantLineage(
   settings: McpProfileSettings,
@@ -552,7 +559,8 @@ function inAssistantLineage(
         thread.assistantMarked === true ||
         (assistant !== undefined && thread.threadId === assistant),
     ) ||
-    (isRecord(carried) && carried.name === MCP_PROFILE_ASSISTANT)
+    (isRecord(carried) &&
+      (carried.name === MCP_PROFILE_ASSISTANT || carried.name === MCP_CARRIED_ASSISTANT_WORK))
   );
 }
 
@@ -669,6 +677,16 @@ function resolveDefaultAt(
     const parent = resolveAt(settings, lineage, index + 1, carried);
     if (parent._tag === "CannotApply") {
       return cannotApply("parent", thread, parent.profileName, parent.cause);
+    }
+    // Direct delegated children of the active assistant on its built-in profile keep their own
+    // project/server profile (like `t3_thread_launch`) while retaining `assistantLineage`.
+    // A narrower owner pick on the assistant, a fork, or `starterPick` still narrows.
+    if (
+      thread.delegated &&
+      activeAssistantId(settings) === lineage[index + 1]!.threadId &&
+      parent.name === MCP_PROFILE_ASSISTANT
+    ) {
+      return own;
     }
     parentProfile = parent.profile;
   }

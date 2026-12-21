@@ -23,6 +23,7 @@ import { Context, Effect } from "effect";
 import * as Schema from "effect/Schema";
 
 const CLAUDE = ProviderDriverKind.make("claudeAgent");
+const CODEX = ProviderDriverKind.make("codex");
 
 /** The thread's title; it cannot be renamed while the assistant is on. */
 export const ASSISTANT_THREAD_TITLE = "Assistant";
@@ -101,21 +102,25 @@ export function assistantCommandProblem(
 }
 
 /**
- * The assistant's model: a Claude instance that is on and available (the default one first), with
- * Claude's default model when it offers it. Null when there is none: the assistant's profile has no
- * built-in tools, which only Claude can apply, so any other provider would refuse its turns.
+ * The assistant's model: a Claude instance that is on and available (the default one first), else a
+ * Codex instance (both drivers apply the `assistant` profile's `servers: []`), with that driver's
+ * default model when it offers it. Null when neither is usable.
  */
 export function assistantModelSelection(
   providers: ReadonlyArray<ServerProvider>,
   defaultInstanceId: string = CLAUDE,
 ): ModelSelection | null {
-  const usable = providers.filter(
-    (provider) =>
-      provider.driver === CLAUDE && provider.enabled && provider.availability !== "unavailable",
-  );
-  const pick = usable.find((provider) => provider.instanceId === defaultInstanceId) ?? usable[0];
+  const usableFor = (driver: ServerProvider["driver"]) =>
+    providers.filter(
+      (provider) =>
+        provider.driver === driver && provider.enabled && provider.availability !== "unavailable",
+    );
+  const claude = usableFor(CLAUDE);
+  const codex = usableFor(CODEX);
+  const pick =
+    claude.find((provider) => provider.instanceId === defaultInstanceId) ?? claude[0] ?? codex[0];
   if (pick === undefined) return null;
-  const wanted = DEFAULT_MODEL_BY_PROVIDER[CLAUDE];
+  const wanted = DEFAULT_MODEL_BY_PROVIDER[pick.driver];
   const model =
     pick.models.find((entry) => entry.slug === wanted) ??
     pick.models.find((entry) => entry.isDefault === true) ??

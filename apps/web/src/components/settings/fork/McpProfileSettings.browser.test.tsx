@@ -195,7 +195,11 @@ describe("McpProfileSettings", () => {
     await userEvent.click(screen.getByRole("button", { name: "Add profile" }));
     await userEvent.click(screen.getByRole("checkbox", { name: "All T3 tools" }));
     await expect
-      .element(screen.getByText("(part of orchestration, threads and projects: reading only)"))
+      .element(
+        screen.getByText(
+          "(part of orchestration, threads, projects, environment, waits, lanes, pull-requests, issues, worktree and widgets: reading only)",
+        ),
+      )
       .toBeVisible();
     await expect
       .element(screen.getByText("(part of orchestration: writing to threads)"))
