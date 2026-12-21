@@ -77,6 +77,7 @@ import {
   HANDOFF_IDLE_LEAD_MS,
   type HandoffBlocker,
   type HandoffDecision,
+  type HandoffFacts,
   type HandoffReason,
   type HandoffSkipReason,
   type HandoffTrigger,
@@ -591,9 +592,12 @@ export const make = Effect.gen(function* () {
     // A `pause` hold needs no handoff: its turn's end waits on the account (`resumeWhenRoom`).
     if (decided.decision.hold.next === "wait") return decided;
     // Only a turn whose end hands off is held: the turn end's own rule, as if it ended now.
+    // With a queue gate, queued follow-ups wait behind a due handoff, so strip them here too.
     const records = yield* withStores(readHandoffRecords(threadId));
     const atEnd = handoffAtTurnEnd({
-      ...(yield* factsFor(recordsAtRunEnd(records, run.id))),
+      ...(yield* factsFor(
+        recordsAtRunEnd(queueGate === undefined ? records : withoutQueued(records), run.id),
+      )),
       runId: run.id,
       threadId,
       mode: resolved.mode,
@@ -1041,7 +1045,12 @@ export const make = Effect.gen(function* () {
     const records = yield* withStores(readHandoffRecords(threadId));
     const run = runUnderWay(records.runs);
     if (run === undefined) return null;
-    const atEndRecords = recordsAtRunEnd(records, run.id);
+    // With a queue gate, queued follow-ups wait behind a due size handoff, so they never shut off
+    // the size guard for the running turn.
+    const atEndRecords = recordsAtRunEnd(
+      queueGate === undefined ? records : withoutQueued(records),
+      run.id,
+    );
     const facts = yield* factsFor(atEndRecords);
     const writeChain = handoffWriteChain(threadId, run, records.runs);
     let handsOff: boolean;
@@ -2099,9 +2108,50 @@ export const make = Effect.gen(function* () {
     };
   });
 
-  /** A handoff that holds the queue: any but the idle one, which never waits for a busy thread. */
-  const holdsQueue = (decision: HandoffDecision) =>
-    decision.kind === "handoff" && decision.reason !== "idle";
+  /**
+   * Decides for `trigger`, promoting an agent's `handoff_now` (`waits`) to a size handoff when the
+   * turn is also due for size so it keeps the bounded background-work wait and teardown.
+   */
+  const decideWithSizeFallback = (
+    facts: Omit<HandoffFacts, "trigger">,
+    trigger: HandoffTrigger,
+    waits: boolean,
+  ): HandoffDecision => {
+    let decision = handoffDecision({ ...facts, trigger });
+    if (decision.kind !== "skip" && trigger === "asked" && waits) {
+      // An agent's request waits for a quiet thread; due for its size too, it is a size handoff:
+      // it waits no longer than one, and ends the work that one ends.
+      const atEnd = handoffAtTurnEnd(facts);
+      if (
+        (atEnd.kind === "handoff" && atEnd.reason === "size") ||
+        (atEnd.kind === "wait" && atEnd.untilMs !== undefined)
+      ) {
+        decision = atEnd;
+      }
+    }
+    return decision;
+  };
+
+  /**
+   * A handoff that holds the queue: any immediate handoff except `idle` (which never waits for a
+   * busy thread), and a due size handoff past the hard line while it waits out bounded session
+   * background work (starting a queued turn past the hard line only compacts the session).
+   */
+  const holdsQueue = (
+    decision: HandoffDecision,
+    facts?: Pick<HandoffFacts, "usedTokens" | "compactAtTokens" | "refuseMarginTokens">,
+  ) => {
+    if (decision.kind === "handoff") return decision.reason !== "idle";
+    if (
+      decision.kind !== "wait" ||
+      decision.untilMs === undefined ||
+      facts?.usedTokens === undefined
+    ) {
+      return false;
+    }
+    const hardLine = handoffHardLine(facts.compactAtTokens, facts.refuseMarginTokens);
+    return hardLine !== undefined && facts.usedTokens >= hardLine;
+  };
 
   /**
    * The queue gate's question at the first start after `runId` ended, asked under the thread's lock
@@ -2138,11 +2188,31 @@ export const make = Effect.gen(function* () {
       });
       return sourceRunId;
     }
-    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
-    if (!holdsQueue(handoffAtTurnEnd(yield* decisionFacts(read, threadId, runId, nowMs)))) {
+    const isPressed = pressed.get(threadId)?.runId === runId;
+    const isRequested = latest.status === "completed" && requested.get(threadId) === runId;
+    const trigger: HandoffTrigger = isPressed || isRequested ? "asked" : "turn-end";
+    // A `pause`-held turn waits for its account to have room instead of handing off on the spent
+    // account (unless explicitly asked or moving to another account).
+    const heldPause = cleanPauseHolds.get(threadId);
+    if (
+      trigger !== "asked" &&
+      heldPause?.next === "wait" &&
+      heldPause.turnId === TurnId.make(runId) &&
+      read.account?.due !== true
+    ) {
       return undefined;
     }
-    if (pressed.get(threadId)?.runId !== runId) {
+    const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
+    const facts = yield* decisionFacts(read, threadId, runId, nowMs);
+    const waits = isRequested || (isPressed && pressed.get(threadId)?.waits === true);
+    const decision = decideWithSizeFallback(facts, trigger, waits);
+    if (!holdsQueue(decision, facts)) {
+      return undefined;
+    }
+    if (isRequested) {
+      requested.delete(threadId);
+      yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, runId, "requested"));
+    } else if (!isPressed) {
       yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, runId));
     }
     return runId;
@@ -2232,7 +2302,19 @@ export const make = Effect.gen(function* () {
         wakes.set(threadId, wake);
         const read = yield* readThread(threadId);
         // Off or blocked: a handoff queued before that must not start later, on old notes.
-        if (read === null) return yield* withStores(dropBehindWrite(threadId));
+        // A `pause` hold from this turn still arms its wait so turning handoff off mid-turn does
+        // not strand the paused thread.
+        if (read === null) {
+          yield* withStores(dropBehindWrite(threadId));
+          const held = cleanPauseHolds.get(threadId);
+          if (held?.next === "wait" && held.turnId === TurnId.make(runId)) {
+            if (queueGate !== undefined) yield* queueGate.release(threadId);
+            yield* armWait(held);
+          } else {
+            yield* dropUnusedHold(threadId, runId);
+          }
+          return;
+        }
         // A write turn is the latest run: the loop that started it was replaced (a late update of
         // its source run) or lost (a restart). Carry it on to its handoff, never skip it.
         const latestRun = latestStartedRun(read.records.runs);
@@ -2268,32 +2350,46 @@ export const make = Effect.gen(function* () {
         }
         const nowMs = DateTime.toEpochMillis(yield* DateTime.now);
         const work = backgroundWait(read.records, nowMs);
-        const facts = yield* decisionFacts(read, threadId, runId, nowMs);
-        let decision = handoffDecision({ ...facts, trigger });
-        // A turn end that hands off for size, account or limit goes before what queued meanwhile
+        let facts = yield* decisionFacts(read, threadId, runId, nowMs);
+        const waits = waitsWhenBusy();
+        let decision = decideWithSizeFallback(facts, trigger, waits);
+        // A turn end (or agent `handoff_now`) that hands off goes before what queued meanwhile
         // (the decider's view): it then holds the queue, and what queued reaches the fresh session.
-        if (queueGate !== undefined && trigger === "turn-end" && !holdsQueue(decision)) {
-          const alone = handoffDecision({
-            ...(yield* decisionFacts(
-              { ...read, records: withoutQueued(read.records) },
-              threadId,
-              runId,
-              nowMs,
-            )),
-            trigger,
-          });
-          if (holdsQueue(alone)) decision = alone;
-        }
-        if (decision.kind !== "skip" && trigger === "asked" && waitsWhenBusy()) {
-          // An agent's request waits for a quiet thread; due for its size too, it is a size handoff:
-          // it waits no longer than one, and ends the work that one ends.
-          const atEnd = handoffAtTurnEnd(facts);
-          if (
-            (atEnd.kind === "handoff" && atEnd.reason === "size") ||
-            (atEnd.kind === "wait" && atEnd.untilMs !== undefined)
-          ) {
-            decision = atEnd;
+        if (
+          queueGate !== undefined &&
+          (trigger === "turn-end" || (trigger === "asked" && waits)) &&
+          !holdsQueue(decision, facts)
+        ) {
+          const aloneFacts = yield* decisionFacts(
+            { ...read, records: withoutQueued(read.records) },
+            threadId,
+            runId,
+            nowMs,
+          );
+          const alone = decideWithSizeFallback(aloneFacts, trigger, waits);
+          if (holdsQueue(alone, aloneFacts)) {
+            facts = aloneFacts;
+            decision = alone;
           }
+        }
+        const heldPause = cleanPauseHolds.get(threadId);
+        // A `pause`-held turn waits for its account to have room instead of handing off on the
+        // spent account (even past `sizeTokens` or while waiting on background work), unless
+        // explicitly asked or moving to another account.
+        if (
+          heldPause?.next === "wait" &&
+          heldPause.turnId === TurnId.make(runId) &&
+          !(decision.kind === "skip" && decision.reason === "newer-run") &&
+          !(trigger === "asked" && (decision.kind === "handoff" || decision.kind === "wait")) &&
+          !(read.account?.due === true && decision.kind === "handoff")
+        ) {
+          yield* endSettle;
+          yield* leavePlace(waiting);
+          clearMarks(threadId, waiting);
+          if (queueGate !== undefined) {
+            yield* queueGate.release(threadId, { settles: settledBy(read.records.runs) });
+          }
+          return yield* armWait(heldPause);
         }
         const workUntilMs = decision.kind === "wait" ? decision.untilMs : undefined;
         if (workUntilMs !== undefined) waitedSince.set(threadId, work.since);
@@ -2304,17 +2400,12 @@ export const make = Effect.gen(function* () {
         if (decision.kind === "handoff") handingOff.set(threadId, { loop: waiting, runId });
         // Due, it holds the thread's queue until its run starts; anything else lets the queue go.
         if (queueGate !== undefined) {
-          yield* holdsQueue(decision)
+          yield* holdsQueue(decision, facts)
             ? queueGate.hold(threadId, runId)
             : queueGate.release(threadId, { settles: settledBy(read.records.runs) });
         }
-        // The turn's end does not hand off now: a hold of it would go unused. A `pause` hold's
-        // thread waits instead, and that wait's resume is its next turn (no idle handoff first).
+        // The turn's end does not hand off now: a hold of it would go unused.
         if (decision.kind === "skip" || decision.kind === "sleep") {
-          const held = cleanPauseHolds.get(threadId);
-          if (held?.next === "wait" && held.turnId === TurnId.make(runId)) {
-            return yield* armWait(held);
-          }
           yield* dropUnusedHold(threadId, runId);
         }
         if (decision.kind === "skip") return;
