@@ -232,6 +232,40 @@ class Copy(CopyBase):
         coldcopy.supports_reflink(self.m.path('home/userdata'), self.m.backups)
         self.assertEqual(self.m.snapshot(), before)
 
+    def test_device_groups_btrfs_subvolumes_by_fsid_and_reflink_works_across_subvolumes(self):
+        src_dir = self.m.path('home/userdata')
+        dst_dir = self.m.backups
+        os.makedirs(dst_dir, exist_ok=True)
+        real_stat = os.stat
+
+        def diff_dev_stat(path, *a, **kw):
+            st = real_stat(path, *a, **kw)
+            dev = 101 if os.path.realpath(path).startswith(os.path.realpath(dst_dir)) else 100
+            return os.stat_result((st.st_mode, st.st_ino, dev, st.st_nlink, st.st_uid, st.st_gid,
+                                   st.st_size, int(st.st_atime), int(st.st_mtime), int(st.st_ctime)))
+
+        same_uuid = b'\x11' * 16
+        other_uuid = b'\x22' * 16
+        with mock.patch.object(os, 'stat', diff_dev_stat):
+            # Same btrfs fsid across different subvolume st_dev -> same filesystem & reflink allowed.
+            with mock.patch.object(coldcopy, '_btrfs_fsid', return_value=same_uuid):
+                self.assertEqual(coldcopy._device(src_dir), coldcopy._device(dst_dir))
+                with mock.patch.object(coldcopy, '_try_reflink_fd', return_value=True), \
+                        mock.patch.object(coldcopy, '_try_clonefile', return_value=True):
+                    self.assertTrue(coldcopy.supports_reflink(src_dir, dst_dir))
+            # Different btrfs fsids -> distinct filesystems & reflink refused.
+            with mock.patch.object(
+                coldcopy,
+                '_btrfs_fsid',
+                side_effect=lambda p: other_uuid if os.path.realpath(p).startswith(os.path.realpath(dst_dir)) else same_uuid,
+            ):
+                self.assertNotEqual(coldcopy._device(src_dir), coldcopy._device(dst_dir))
+                self.assertFalse(coldcopy.supports_reflink(src_dir, dst_dir))
+            # Non-btrfs falls back to st_dev.
+            with mock.patch.object(coldcopy, '_btrfs_fsid', return_value=None):
+                self.assertNotEqual(coldcopy._device(src_dir), coldcopy._device(dst_dir))
+                self.assertFalse(coldcopy.supports_reflink(src_dir, dst_dir))
+
     def test_the_report_runs_only_before_t3_stops_never_during_the_stop(self):
         # Fork #180: the copy's report (inside its check) has ended before the stop step starts, and none runs
         # while T3 is stopped or starting again.

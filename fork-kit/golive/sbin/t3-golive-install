@@ -19,7 +19,7 @@ from / through no link but root's own, no folder another user could have put the
 no golive run has made the lock yet, uninstall makes it first (as the state folder's owner, never as root) and
 holds it, so no first run starts under it. Safe to run again, and to stop at any step; one installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
 """
-import contextlib, fcntl, os, pwd, select, signal, stat, sys, tempfile, time
+import contextlib, ctypes, errno, fcntl, hashlib, os, pwd, select, shutil, signal, stat, subprocess, sys, tempfile, time
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'),
@@ -51,6 +51,11 @@ class GoliveInstaller(kit_install.Installer):
     MODULES = ('__init__', 'back', 'check', 'coldcopy', 'config', 'handoff', 'journal', 'keptruntime', 'launchers',
                'live', 'osadapter', 'prune', 'quiet', 'rehearse', 'stage', 'strays', 'switch')
     HELP = ('bin/t3-golive', 'switch-guard')
+    KIT_STEPS = ('backup-subvol',)
+    BTRFS_SUBVOL_INO = 256  # BTRFS_FIRST_FREE_OBJECTID: kernel-guaranteed inode of every btrfs subvolume root
+    BTRFS_BIN = 'btrfs'     # tests may override
+    _FICLONE = 0x40049409   # Linux ioctl(dst_fd, FICLONE, src_fd): CoW reflink across subvolumes on one btrfs fs
+    _COPY_CHUNK = 8 << 20
     SYSTEM_UID = 0          # tests only: root, as the owner of a link make_lock goes along, and of a folder it makes
                             # no lock in
     FDINFO, MOUNTINFO = '/proc/self/fdinfo', '/proc/self/mountinfo'     # tests only
@@ -402,6 +407,416 @@ class GoliveInstaller(kit_install.Installer):
             raise self.Refused(f'a golive run needs settling: {journal.describe(run)}. T3 may be stopped and its '
                                'home held by the kit; this kit\'s code is what puts it right: run `t3-golive status`,'
                                ' then `t3-golive back` or `t3-golive settle`, and run uninstall again')
+
+    # -- dedicated btrfs subvolume for golive.backupDir ------------------------------------------------------------
+
+    def kit_step(self, step, a, plan, dest):
+        if step == 'backup-subvol':
+            self.ensure_backup_subvol()
+
+    def is_linux(self):
+        return sys.platform.startswith('linux')
+
+    def find_btrfs(self):
+        return shutil.which(self.BTRFS_BIN)
+
+    def _golive_section_for_install(self):
+        try:
+            return machine_file.read_section('golive', self.p(machine_file.default_path()), self.ROOT_UID,
+                                             optional=True)
+        except machine_file.MachineFileError as err:
+            self.say(f'warning: skipping btrfs backupDir setup ({err})')
+            return None
+
+    def backup_dir(self):
+        section = self._golive_section_for_install()
+        val = (section or {}).get('backupDir')
+        return os.path.normpath(val) if isinstance(val, str) and os.path.isabs(val) else None
+
+    def home_dir(self):
+        section = self._golive_section_for_install()
+        val = (section or {}).get('home')
+        return os.path.normpath(val) if isinstance(val, str) and os.path.isabs(val) else None
+
+    def is_btrfs_subvol(self, real_path):
+        st = os.lstat(real_path)
+        return stat.S_ISDIR(st.st_mode) and st.st_ino == self.BTRFS_SUBVOL_INO
+
+    def run_btrfs(self, *args):
+        cmd = self.find_btrfs()
+        if not cmd:
+            raise self.Refused('btrfs command not found')
+        r = subprocess.run([cmd, *args], stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        if r.returncode != 0:
+            detail = (r.stderr or r.stdout).strip() or f'exit {r.returncode}'
+            raise self.Refused(f'btrfs {" ".join(args[:2])} failed: {detail}')
+
+    def create_subvol(self, real_path):
+        self.run_btrfs('subvolume', 'create', real_path)
+
+    def delete_subvol(self, real_path):
+        self.run_btrfs('subvolume', 'delete', real_path)
+
+    def _try_reflink_fd(self, src_fd, dst_fd):
+        if not self.is_linux():
+            return False
+        try:
+            fcntl.ioctl(dst_fd, self._FICLONE, src_fd)
+            return True
+        except OSError:
+            return False
+
+    @staticmethod
+    def _fsync_dir(real_path):
+        fd = os.open(real_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _rmtree_writable(real_path):
+        def _fix(func, path, _exc):
+            with contextlib.suppress(OSError):
+                os.chmod(os.path.dirname(path), 0o700)
+            with contextlib.suppress(OSError):
+                os.chmod(path, 0o700)
+            func(path)
+        shutil.rmtree(real_path, onerror=_fix)
+
+    @staticmethod
+    def _sha256_fd(fd):
+        os.lseek(fd, 0, os.SEEK_SET)
+        h = hashlib.sha256()
+        while chunk := os.read(fd, 1 << 20):
+            h.update(chunk)
+        return h.hexdigest()
+
+    def _copy_file_safe(self, src, dst, st):
+        fd_in = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        try:
+            in_st = os.fstat(fd_in)
+            if not stat.S_ISREG(in_st.st_mode):
+                raise self.Refused(f'cannot migrate {src}: changed from a regular file during migration')
+            fd_out = os.open(dst, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                if self._try_reflink_fd(fd_in, fd_out):
+                    os.fsync(fd_out)
+                else:
+                    h = hashlib.sha256()
+                    while chunk := os.read(fd_in, self._COPY_CHUNK):
+                        h.update(chunk)
+                        view = memoryview(chunk)
+                        while view:
+                            view = view[os.write(fd_out, view):]
+                    os.fsync(fd_out)
+                    if self._sha256_fd(fd_out) != h.hexdigest():
+                        raise self.Refused(f'migrated file {dst} did not read back as {src}; original left untouched')
+                os.fchown(fd_out, st.st_uid, st.st_gid)
+                os.fchmod(fd_out, stat.S_IMODE(st.st_mode))
+            finally:
+                os.close(fd_out)
+            os.utime(dst, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+        finally:
+            os.close(fd_in)
+
+    def _copy_tree_reflink(self, src_root, dst_root):
+        """Copy all entries of `src_root` into `dst_root` using CoW reflinks where supported (plain copy + SHA256
+        fallback), never following symlinks, preserving uid/gid/mode/mtime and handling read-only dirs/files."""
+        def _raise(err):
+            raise err
+        dir_meta = []
+        for dirpath, dirnames, filenames in os.walk(src_root, topdown=True, followlinks=False, onerror=_raise):
+            rel_dir = os.path.relpath(dirpath, src_root)
+            dst_dir = dst_root if rel_dir == '.' else os.path.join(dst_root, rel_dir)
+            keep_dirs = []
+            for dname in sorted(dirnames):
+                s = os.path.join(dirpath, dname)
+                d = os.path.join(dst_dir, dname)
+                st = os.lstat(s)
+                if stat.S_ISLNK(st.st_mode):
+                    os.symlink(os.readlink(s), d)
+                    os.lchown(d, st.st_uid, st.st_gid)
+                    with contextlib.suppress(OSError):
+                        os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+                elif stat.S_ISDIR(st.st_mode):
+                    os.mkdir(d, 0o700)
+                    dir_meta.append((d, st))
+                    keep_dirs.append(dname)
+                else:
+                    raise self.Refused(f'cannot migrate {s}: unsupported entry in backupDir')
+            dirnames[:] = keep_dirs
+            for fname in sorted(filenames):
+                s = os.path.join(dirpath, fname)
+                d = os.path.join(dst_dir, fname)
+                st = os.lstat(s)
+                if stat.S_ISLNK(st.st_mode):
+                    os.symlink(os.readlink(s), d)
+                    os.lchown(d, st.st_uid, st.st_gid)
+                    with contextlib.suppress(OSError):
+                        os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+                elif stat.S_ISREG(st.st_mode):
+                    self._copy_file_safe(s, d, st)
+                else:
+                    raise self.Refused(f'cannot migrate {s}: unsupported special file in backupDir')
+        for d, st in reversed(dir_meta):
+            os.chown(d, st.st_uid, st.st_gid)
+            os.chmod(d, stat.S_IMODE(st.st_mode))
+            os.utime(d, ns=(st.st_atime_ns, st.st_mtime_ns), follow_symlinks=False)
+            self._fsync_dir(d)
+        self._fsync_dir(dst_root)
+
+    @staticmethod
+    def _tree_inventory(root):
+        def _raise(err):
+            raise err
+        inv = {}
+        for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False, onerror=_raise):
+            rel_dir = os.path.relpath(dirpath, root)
+            keep_dirs = []
+            for name in sorted(dirnames):
+                p = os.path.join(dirpath, name)
+                rel = name if rel_dir == '.' else os.path.join(rel_dir, name)
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode):
+                    inv[rel] = ('link', os.readlink(p), st.st_uid, st.st_gid)
+                elif stat.S_ISDIR(st.st_mode):
+                    inv[rel] = ('dir', st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+                    keep_dirs.append(name)
+                else:
+                    inv[rel] = ('other', stat.S_IFMT(st.st_mode))
+            dirnames[:] = keep_dirs
+            for name in sorted(filenames):
+                p = os.path.join(dirpath, name)
+                rel = name if rel_dir == '.' else os.path.join(rel_dir, name)
+                st = os.lstat(p)
+                if stat.S_ISLNK(st.st_mode):
+                    inv[rel] = ('link', os.readlink(p), st.st_uid, st.st_gid)
+                elif stat.S_ISREG(st.st_mode):
+                    inv[rel] = ('file', st.st_size, st.st_uid, st.st_gid, stat.S_IMODE(st.st_mode))
+                else:
+                    inv[rel] = ('other', stat.S_IFMT(st.st_mode))
+        return inv
+
+    def _verify_tree_equal(self, src_root, dst_root):
+        if self._tree_inventory(src_root) != self._tree_inventory(dst_root):
+            raise self.Refused(f'migrated btrfs subvolume {dst_root} does not match {src_root}; original left '
+                               'untouched')
+
+    def _owner_for_new_backup_dir(self, anc_fd):
+        st = os.fstat(anc_fd)
+        uid, gid = st.st_uid, st.st_gid
+        if uid == self.SYSTEM_UID:
+            hdir = self.home_dir()
+            if hdir:
+                with contextlib.suppress(self.Refused, OSError):
+                    hfd, _, hrest = self.real_folder(hdir)
+                    try:
+                        if not hrest:
+                            hst = os.fstat(hfd)
+                            if hst.st_uid != self.SYSTEM_UID:
+                                uid, gid = hst.st_uid, hst.st_gid
+                    finally:
+                        os.close(hfd)
+        if uid != self.SYSTEM_UID:
+            with contextlib.suppress(KeyError):
+                entry = pwd.getpwuid(uid)
+                gid = entry.pw_gid
+        return uid, gid
+
+    def _ensure_parent_dirs(self, fd, parts, uid, gid):
+        if not parts:
+            return
+        if uid == self.SYSTEM_UID:
+            cur = fd
+            try:
+                for part in parts:
+                    with contextlib.suppress(FileExistsError):
+                        os.mkdir(part, 0o755, dir_fd=cur)
+                    nxt = os.open(part, kit_install.DIR_FLAGS | os.O_NONBLOCK, dir_fd=cur)
+                    if cur != fd:
+                        os.close(cur)
+                    cur = nxt
+            finally:
+                if cur != fd:
+                    os.close(cur)
+            return
+
+        def make():
+            cur = fd
+            for part in parts:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(part, 0o777, dir_fd=cur)
+                cur = os.open(part, kit_install.DIR_FLAGS | os.O_NONBLOCK, dir_fd=cur)
+        self.run_as(uid, gid, make, 'create backupDir parent folders', keep=(fd,))
+
+    def _remove_staging(self, real_path, expect_subvol=None):
+        st = os.lstat(real_path)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+            raise self.Refused(f'{real_path} exists and is not a folder: inspect and remove by hand')
+        sub = self.is_btrfs_subvol(real_path)
+        if expect_subvol is False and sub:
+            raise self.Refused(f'{real_path} is a btrfs subvolume: inspect and remove by hand')
+        if sub:
+            self.delete_subvol(real_path)
+        else:
+            self._rmtree_writable(real_path)
+
+    def ensure_backup_subvol(self):
+        """On Linux btrfs, ensure golive.backupDir is its own nested btrfs subvolume so parent snapshots (e.g.
+        btrbk on @home) do not pin pruned golive backups or rehearsal scratch. Safe on non-btrfs/macOS (no-op),
+        empty state, existing folders, re-runs, and recovery after a stop at any step."""
+        if not self.is_linux():
+            return
+        bdir = self.backup_dir()
+        if bdir is None or bdir == '/':
+            return
+        try:
+            fd, where, rest = self.real_folder(bdir)
+        except self.Refused as err:
+            # Refuse a plain file at backupDir itself (broken config/path); skip safely on FUSE or untrusted links
+            # so root never follows a user link while non-btrfs/symlinked setups still upgrade cleanly.
+            real_bdir = self.p(bdir)
+            if os.path.lexists(real_bdir) and not os.path.islink(real_bdir) and not os.path.isdir(real_bdir):
+                raise self.Refused(f'{bdir} exists and is not a folder: fix golive.backupDir and run again') from None
+            self.say(f'warning: skipping btrfs backupDir setup for {bdir} ({err})')
+            return
+        try:
+            kind = self.mount_type(fd)
+            if kind != 'btrfs':
+                return
+            target = where if not rest else os.path.normpath(os.path.join(where, *rest))
+            parent, name = os.path.split(target)
+            if not name:
+                return
+            real_target = self.p(target)
+            real_new = self.p(os.path.join(parent, f'.{name}.btrfs-subvol-new'))
+            real_old = self.p(os.path.join(parent, f'.{name}.btrfs-subvol-old'))
+            if (not rest and self.is_btrfs_subvol(real_target)
+                    and not os.path.lexists(real_new) and not os.path.lexists(real_old)):
+                return
+        finally:
+            os.close(fd)
+        if not self.find_btrfs():
+            self.say(f'warning: {target} is on btrfs but `{self.BTRFS_BIN}` is not installed; leaving it as a folder')
+            return
+        with self.uninstall_guard():
+            self._ensure_backup_subvol_locked(bdir)
+
+    def _swap_dirs(self, real_target, real_new, real_old):
+        """Atomically exchange `real_target` (old plain dir) with `real_new` (verified new subvol) via renameat2
+        RENAME_EXCHANGE where supported; otherwise two-step rename through `real_old` with rollback on error.
+        Returns the path holding the old plain directory to clean up."""
+        fn = self._renameat2()
+        if fn is not None:
+            if fn(kit_install.AT_FDCWD, os.fsencode(real_target), kit_install.AT_FDCWD,
+                  os.fsencode(real_new), kit_install.RENAME_EXCHANGE) == 0:
+                return real_new
+            err = ctypes.get_errno()
+            if err not in (errno.ENOSYS, errno.EINVAL, errno.ENOTSUP, errno.EXDEV):
+                raise OSError(err, os.strerror(err), real_target)
+        os.rename(real_target, real_old)
+        try:
+            os.rename(real_new, real_target)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.rename(real_old, real_target)
+            raise
+        return real_old
+
+    def _ensure_backup_subvol_locked(self, bdir):
+        fd, where, rest = self.real_folder(bdir)
+        try:
+            if self.mount_type(fd) != 'btrfs':
+                return
+            target = where if not rest else os.path.normpath(os.path.join(where, *rest))
+            parent, name = os.path.split(target)
+            real_parent = self.p(parent)
+            real_target = self.p(target)
+            real_new = self.p(os.path.join(parent, f'.{name}.btrfs-subvol-new'))
+            real_old = self.p(os.path.join(parent, f'.{name}.btrfs-subvol-old'))
+
+            # Case 1: target missing (empty state, or interrupted fallback rename(target -> old) before rename(new -> target)).
+            if rest:
+                if len(rest) == 1 and os.path.lexists(real_old):
+                    st_old = os.lstat(real_old)
+                    if stat.S_ISLNK(st_old.st_mode) or not stat.S_ISDIR(st_old.st_mode) or self.is_btrfs_subvol(real_old):
+                        raise self.Refused(f'{real_old} exists beside missing {target}: inspect by hand')
+                    os.rename(real_old, real_target)
+                    self._fsync_dir(real_parent)
+                    if os.path.lexists(real_new):
+                        self._remove_staging(real_new)
+                    self.say(f'restored {target} from interrupted migration; retrying btrfs subvolume migration')
+                    rest = []
+                else:
+                    uid, gid = self._owner_for_new_backup_dir(fd)
+                    self._ensure_parent_dirs(fd, rest[:-1], uid, gid)
+                    # Re-verify parent safely after creating missing directories.
+                    pfd, pwhere, prest = self.real_folder(parent)
+                    try:
+                        if prest or pwhere != parent or self.mount_type(pfd) != 'btrfs':
+                            raise self.Refused(f'{parent} changed while creating parent folders for {target}')
+                    finally:
+                        os.close(pfd)
+                    if os.path.lexists(real_new):
+                        self._remove_staging(real_new)
+                    self.create_subvol(real_new)
+                    try:
+                        os.chown(real_new, uid, gid)
+                        os.chmod(real_new, 0o700)
+                        os.rename(real_new, real_target)
+                    except BaseException:
+                        with contextlib.suppress(OSError, self.Refused):
+                            if os.path.lexists(real_new):
+                                self._remove_staging(real_new)
+                        raise
+                    self._fsync_dir(real_parent)
+                    self.say(f'created dedicated btrfs subvolume at {target} (excluded from parent snapshots)')
+                    return
+
+            # Case 2: target exists and is already a btrfs subvolume (clean no-op, or post-swap leftover cleanup).
+            if self.is_btrfs_subvol(real_target):
+                cleaned = False
+                for leftover in (real_old, real_new):
+                    if os.path.lexists(leftover):
+                        self._remove_staging(leftover, expect_subvol=False)
+                        cleaned = True
+                if cleaned:
+                    self._fsync_dir(real_parent)
+                    self.say(f'cleaned up leftover migration folder beside btrfs subvolume {target}')
+                return
+
+            # Case 3: target is an existing plain folder -> copy into staging subvol, verify, atomic swap, remove old.
+            if os.path.lexists(real_old):
+                raise self.Refused(f'{real_old} exists beside plain folder {target}: inspect and remove by hand')
+            if os.path.lexists(real_new):
+                self._remove_staging(real_new)
+                self.say(f'removed incomplete staging subvolume beside {target} from an earlier interrupted run')
+            st_target = os.lstat(real_target)
+            uid, gid, mode = st_target.st_uid, st_target.st_gid, stat.S_IMODE(st_target.st_mode)
+            self.create_subvol(real_new)
+            try:
+                # Keep staging root-owned 0700 while copying and verifying so no non-root process can tamper with it.
+                os.chmod(real_new, 0o700)
+                self._copy_tree_reflink(real_target, real_new)
+                self._verify_tree_equal(real_target, real_new)
+                os.chown(real_new, uid, gid)
+                os.chmod(real_new, mode)
+                os.utime(real_new, ns=(st_target.st_atime_ns, st_target.st_mtime_ns), follow_symlinks=False)
+                self._fsync_dir(real_new)
+                cleanup = self._swap_dirs(real_target, real_new, real_old)
+            except BaseException:
+                if (os.path.lexists(real_new) and os.path.lexists(real_target)
+                        and not self.is_btrfs_subvol(real_target)):
+                    with contextlib.suppress(OSError, self.Refused):
+                        self._remove_staging(real_new)
+                raise
+            self._fsync_dir(real_parent)
+            self._rmtree_writable(cleanup)
+            self._fsync_dir(real_parent)
+            self.say(f'migrated {target} to a dedicated btrfs subvolume (excluded from parent snapshots)')
+        finally:
+            os.close(fd)
 
 
 INSTALLER = GoliveInstaller()
