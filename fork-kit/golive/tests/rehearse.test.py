@@ -1283,13 +1283,18 @@ class Guards(Base):
         self.m.write('home/userdata/device/agent-device/daemon.json', '{"pid": 1}')
         self.m.write('home/userdata/relay-clients/1.json', '{"pid": 1}')
         self.m.write('home/userdata/storage-cleanup-leftovers.json', '[]')
-        copy = self.make_copy(name=f't3-copy-20990103T000000Z-{fx.LIVE}', extra=[
-            {'path': 'server-runtime.json', 'kind': 'file', 'bytes': 39, 'mode': 0o644},
-            {'path': coldcopy.OWNER_LOCK, 'kind': 'file', 'bytes': 0, 'mode': 0o644}])
         with mock.patch.object(rehearse, 'NOT_CLONED', frozenset()), \
-                mock.patch.object(coldcopy, 'SKIP', frozenset({'logs'})):
-            with self.assertRaises(rehearse.Failed) as e:
-                self.rehearse(copy_dir=copy)
+                mock.patch.object(coldcopy, 'SKIP', frozenset({'logs'})), \
+                mock.patch.object(coldcopy, 'plan',
+                                  lambda ud, skip=frozenset(), live=False, sigs=None, _orig=coldcopy.plan:
+                                  _orig(ud, skip, live, sigs, only=None)):
+            copy = self.make_copy(name=f't3-copy-20990103T000000Z-{fx.LIVE}', extra=[
+                {'path': 'server-runtime.json', 'kind': 'file', 'bytes': 39, 'mode': 0o644},
+                {'path': coldcopy.OWNER_LOCK, 'kind': 'file', 'bytes': 0, 'mode': 0o644}])
+            all_paths = {e['path'] for e in read_json(os.path.join(copy, coldcopy.MANIFEST))['files']}
+            with mock.patch.object(coldcopy, 'ROLLBACK_FILES', coldcopy.ROLLBACK_FILES | all_paths):
+                with self.assertRaises(rehearse.Failed) as e:
+                    self.rehearse(copy_dir=copy)
         for name in rehearse.NEVER_IN_CLONE:
             self.assertIn(name, str(e.exception))
         self.assertFalse([c for c in self.stub_calls() if c['argv'][0] == '__service-preflight'])
@@ -1392,19 +1397,53 @@ class Links(Base):
         self.assertEqual(coldcopy.links_out([]), [], 'empty userdata: nothing to leave out')
 
     def test_links_out_of_the_copy_are_left_out_of_the_clone_and_named(self):
-        live = self.m.snapshot()
+        # Non-rollback files/links (including providers, attachments, caches) are never cloned at all.
+        live_snap = self.m.snapshot()
         copy = self.linked_copy(self.cases())
         result = self.rehearse()
-        kept = {p: t for p, t, stays in self.CASES if stays}
-        self.assertEqual(self.clone_links(), kept, 'the clone holds only the links that stay inside it')
-        for p, _, stays in self.CASES:
-            self.assertEqual(any(x.startswith(p + ' ') for x in result['leftOut']), not stays, p)
-        clone = [s['data'] for s in self.runs()[-1]['steps'] if s['step'] == 'clone' and s['phase'] == 'done'][0]
-        self.assertEqual(clone['leftOut'], result['leftOut'], 'journalled with the clone step')
-        self.assertTrue(any('left out of the clone' in line for line in self.said), self.said)
-        self.assertEqual(self.m.snapshot(), live)
+        self.assertEqual(self.clone_links(), {}, 'non-rollback links are never cloned')
+        self.assertEqual(self.m.snapshot(), live_snap)
         self.assertEqual(os.readlink(os.path.join(copy, 'userdata', 'abs-out')), self.m.path('elsewhere'),
                          'the copy is never changed')
+        # Even when copy_userdata runs with only=None, inside=True leaves out every link leaving the tree.
+        with journal.run(self.m.state, 'rehearse', scratch=True) as run:
+            with run.step('cold-copy'):
+                dest = self.m.path('clone-inside-test')
+                with mock.patch.object(coldcopy, 'plan',
+                                       lambda ud, skip=frozenset(), live=False, sigs=None, _orig=coldcopy.plan:
+                                       _orig(ud, skip, live, sigs, only=None)):
+                    _, _, left_out = coldcopy.copy_userdata(run, copy, dest, None, rehearse.NOT_CLONED, inside=True)
+        for p, _, stays in self.CASES:
+            self.assertEqual(any(x.startswith(p + ' ') for x in left_out), not stays, p)
+
+    def test_old_full_home_copy_clones_only_rollback_files_and_sizes_space_without_providers(self):
+        # An older full-home copy containing huge providers/ and attachments/ entries in its manifest must still clone
+        # only the database + settings.json and size space without counting providers/attachments.
+        dest = self.make_copy(name=f't3-copy-20990106T000000Z-{fx.LIVE}')
+        p1 = self.m.write(os.path.join(dest, 'userdata/providers/antigravity/huge.bin'), b'p' * 1024)
+        p2 = self.m.write(os.path.join(dest, 'userdata/attachments/a.png'), b'a' * 512)
+        mpath = os.path.join(dest, coldcopy.MANIFEST)
+        m = read_json(mpath)
+        m['files'].append({'path': 'providers/antigravity/huge.bin', 'kind': 'file',
+                           'bytes': 500 * 1024 * 1024 * 1024, 'mode': 0o600, 'sha256': sha(p1)})
+        m['files'].append({'path': 'attachments/a.png', 'kind': 'file',
+                           'bytes': 100 * 1024 * 1024 * 1024, 'mode': 0o600, 'sha256': sha(p2)})
+        with open(mpath, 'w') as f:
+            json.dump(m, f)
+        self.rehearse(copy_dir=dest)
+        cloned = sorted(os.listdir(os.path.join(self.root(), 'home', 'userdata')))
+        self.assertNotIn('providers', cloned)
+        self.assertNotIn('attachments', cloned)
+        self.assertIn('statev2.sqlite', cloned)
+        self.assertIn('settings.json', cloned)
+        # Rehearsal space check respects reflink vs plain copy and floor/reserve.
+        db_bytes = sum(e['bytes'] for e in m['files'] if e.get('path') in coldcopy._family(live.DATABASE))
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=True), \
+                mock.patch.object(coldcopy, '_free_bytes', return_value=db_bytes):  # below db + floor (1 MB)
+            self.refused('needs', copy_dir=dest)
+        with mock.patch.object(coldcopy, 'supports_reflink', return_value=False), \
+                mock.patch.object(coldcopy, '_free_bytes', return_value=2 * db_bytes):  # below clone + 2*db + floor
+            self.refused('needs', copy_dir=dest)
 
     def test_a_copy_whose_settings_or_database_is_a_link_out_is_refused_before_any_step(self):
         # a left-out WAL or journal would quietly rehearse an older database; a copy folder that ignores case reads
@@ -1424,12 +1463,12 @@ class Links(Base):
 
         def link_at_clone(run, event, **fields):
             if fields.get('step') == 'clone' and fields.get('phase') == 'started':
-                os.symlink(self.m.home + '/userdata', os.path.join(copy, 'userdata', 'late'))
+                os.symlink(self.m.home + '/userdata', os.path.join(copy, 'userdata', 'statev2.sqlite-journal'))
             append(run, event, **fields)
         with mock.patch.object(journal.Run, '_append', link_at_clone):
             result = self.rehearse()
         self.assertEqual(self.clone_links(), {})
-        self.assertTrue(any(x.startswith('late ') for x in result['leftOut']), result['leftOut'])
+        self.assertTrue(any(x.startswith('statev2.sqlite-journal ') for x in result['leftOut']), result['leftOut'])
 
     def test_r0_on_the_clone_finds_a_link_out_the_copy_let_through(self):
         """With the copy's leaving-out broken, R0 on the clone still finds a link out (any depth) before anything
@@ -1439,7 +1478,10 @@ class Links(Base):
                 target = target or self.m.home + '/userdata'
                 copy = self.linked_copy({rel: target}, name=f't3-copy-2099010{8 if target[0] == "/" else 9}'
                                                             f'T000000Z-{fx.LIVE}')
-                with mock.patch.object(coldcopy, 'links_out', return_value=[]):
+                with mock.patch.object(coldcopy, 'links_out', return_value=[]), \
+                        mock.patch.object(coldcopy, 'plan',
+                                          lambda ud, skip=frozenset(), live=False, sigs=None, _orig=coldcopy.plan:
+                                          _orig(ud, skip, live, sigs, only=None)):
                     text = self.failed(needle, copy_dir=copy)
                 self.assertIn(rel, text)
                 self.assertIn('nothing ran on it', text)
@@ -1478,7 +1520,7 @@ class Links(Base):
         self.assertLessEqual(set(self.clone_links()), set(inside), 'no link out, even half-way')
         self.assertFalse(journal.needs_settling(self.runs()[-1]))
         self.rehearse()
-        self.assertEqual(self.clone_links(), inside)
+        self.assertEqual(self.clone_links(), {})
 
     def live_link(self, rel, target):
         full = os.path.join(self.m.home, 'userdata', rel)
@@ -1707,11 +1749,10 @@ class Links(Base):
     def test_a_copy_that_cannot_be_read_is_refused_before_any_step(self):
         if os.geteuid() == 0:
             self.skipTest('root reads any folder')
-        shut = os.path.join(self.copy_dir, 'userdata', 'shut')
-        os.makedirs(shut)
-        os.chmod(shut, 0)
-        self.addCleanup(os.chmod, shut, 0o700)
-        self.refused(f'{os.path.normpath(self.copy_dir)} cannot be read')
+        ud = os.path.join(self.copy_dir, 'userdata')
+        os.chmod(ud, 0)
+        self.addCleanup(os.chmod, ud, 0o700)
+        self.refused('cannot be read')
         self.assertFalse(os.path.lexists(self.root()))
 
     def test_a_clone_whose_links_cannot_be_read_fails_r0_before_anything_runs_on_it(self):
@@ -2062,8 +2103,7 @@ class FeaturesOff(Base):
         _, served = self.served_with()
         self.assertEqual(json.loads(served), SETTINGS_OFF)
         left = os.path.join(self.root(), 'home', 'userdata', 'settings.json.golive-features-off')
-        with open(left) as f:
-            self.assertEqual(f.read(), 'left by a killed run')
+        self.assertFalse(os.path.lexists(left), 'non-rollback leftover temp file is never cloned')
 
     def test_a_feature_the_policy_locks_on_fails_before_any_server(self):
         self.with_settings(json.dumps(SETTINGS_ON))

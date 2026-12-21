@@ -4,8 +4,8 @@ File names and shapes are upstream's (tests/contract.test.py checks they still e
 <home>/runtime/service-state.json, .restart-pending, .service-stopping, db-backup/<id>/.restore-pending,
 versions/<v>/t3; <home>/userdata/server-runtime.json and statev2.sqlite.
 """
-import ctypes, glob, hashlib, http.client, ipaddress, json, os, platform, re, signal, socket, struct, subprocess, sys, \
-    tarfile, tempfile
+import ctypes, glob, hashlib, http.client, ipaddress, json, os, platform, re, signal, socket, sqlite3, struct, \
+    subprocess, sys, tarfile, tempfile
 
 from golive.config import EXACT_VERSION
 
@@ -545,3 +545,57 @@ def fork_report(binary, home):
     if report.get('reportVersion') != REPORT_VERSION:
         raise NotLive(f'the report has version {report.get("reportVersion")}; this kit reads {REPORT_VERSION}')
     return report
+
+
+def build_migrations(binary):
+    """The migration list built into `binary`, read via `__fork-report` on a tiny empty probe SQLite file (never
+    touching any live home). Returns {'head': int, 'ids': [int, ...]} (or 'migrations' if the build emits named
+    entries); raises NotLive when the build does not report a valid non-empty migration list."""
+    with tempfile.TemporaryDirectory(prefix='golive-mig-probe-') as probe:
+        ud = os.path.join(probe, 'userdata')
+        os.makedirs(ud, mode=0o700)
+        conn = sqlite3.connect(os.path.join(ud, DATABASE))
+        try:
+            conn.execute('CREATE TABLE _golive_probe (x INTEGER)')
+            conn.commit()
+        finally:
+            conn.close()
+        report = fork_report(binary, probe)
+    db = report.get('database')
+    if not isinstance(db, dict):
+        raise NotLive('the report gave no database section')
+    head = db.get('buildMigrationHead')
+    if type(head) is not int or head < 1:
+        raise NotLive(f'the report gave no valid buildMigrationHead ({head!r})')
+    built = db.get('buildMigrations')
+    if isinstance(built, list) and built:
+        return {'head': head, 'migrations': built}
+    pending = db.get('pendingMigrations')
+    if not (isinstance(pending, list) and pending and all(type(i) is int for i in pending)):
+        raise NotLive('the report gave no built-in migration id list')
+    if max(pending) != head:
+        raise NotLive(f'built-in migration list max {max(pending)} disagrees with buildMigrationHead {head}')
+    return {'head': head, 'ids': pending}
+
+
+def rehearsal_needed(live_binary, target_binary, target_pending):
+    """(need_bool, reason): False ONLY when the target has no pending migrations on the live home AND both builds
+    report identical non-empty built-in migration lists (never guessing from version strings). Fails closed (True)
+    whenever either build cannot be probed or anything differs."""
+    if target_pending != []:
+        return True, f'target has pending migrations {target_pending}'
+    try:
+        live_migs = build_migrations(live_binary)
+    except NotLive as e:
+        return True, f'cannot read built-in migrations of the live build ({e})'
+    try:
+        target_migs = build_migrations(target_binary)
+    except NotLive as e:
+        return True, f'cannot read built-in migrations of the target build ({e})'
+    live_list = live_migs.get('migrations') or live_migs.get('ids') or []
+    target_list = target_migs.get('migrations') or target_migs.get('ids') or []
+    if live_migs != target_migs:
+        return True, (f'built-in migrations differ (live: head {live_migs["head"]}, {len(live_list)} entries; '
+                      f'target: head {target_migs["head"]}, {len(target_list)} entries)')
+    return False, (f'live and target builds have identical built-in migrations '
+                   f'({len(target_list)} migrations, head {target_migs["head"]}, 0 pending)')

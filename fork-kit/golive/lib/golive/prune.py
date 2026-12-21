@@ -28,6 +28,7 @@ import os, shutil, stat, sys
 from golive import back as back_mod, coldcopy, journal, osadapter, rehearse
 
 REMOVING = coldcopy.REMOVING
+ROLLOUT_COPY_MARK = coldcopy.ROLLOUT_COPY_MARK
 ARCHIVE = '.tar.zst'
 MB = coldcopy.MB
 
@@ -131,19 +132,61 @@ def plan(cfg, keep=()):
     out['points'] = points
     out['remove'] += [(f, 'unfinished removal') for f in coldcopy.leftovers(cfg.backup_dir)]  # always finished
     found = back_mod.copies(cfg)
-    protect = {os.path.normpath(p) for p in (live_from(runs), found[0][0] if found else None, *keep) if p}
+    live_copy = live_from(runs)
+    live_norm = os.path.normpath(live_copy) if live_copy else None
+    found_norms = {os.path.normpath(f) for f, _ in found}
+    keep_norms = {os.path.normpath(p) for p in keep if p}
+    # Always protect the rollback copy of the current live version (live_from(runs)) and any caller-named copies.
+    # Only fall back to protecting found[0] when no live switch backup is present on disk yet.
+    if live_norm and live_norm in found_norms:
+        protect = {live_norm} | keep_norms
+    else:
+        protect = ({os.path.normpath(found[0][0])} if found else set()) | keep_norms
+
+    # Also find any incomplete/abandoned rollout scratch copies (marked with ROLLOUT_COPY_MARK) not in `found`.
+    for n in names:
+        if not n.startswith(('t3-copy-', 't3-switch-')):
+            continue
+        folder = os.path.join(cfg.backup_dir, n)
+        norm = os.path.normpath(folder)
+        if norm in found_norms or norm in protect:
+            continue
+        if not os.path.islink(folder) and os.path.isdir(folder) and os.path.lexists(
+                os.path.join(folder, ROLLOUT_COPY_MARK)):
+            out['remove'].append((folder, 'rollout copy'))
+
+    # Count protected copies first so the live rollback copy satisfies keepCopies before older/scratch copies.
+    kept_set = set()
     oldest = None
     for folder, m in found:
-        if out['good'] >= cfg.keep_copies and folder not in protect:
+        if os.path.normpath(folder) in protect:
+            kept_set.add(folder)
+            if known_good(folder, m, runs):
+                out['good'] += 1
+                try:
+                    mt = os.lstat(os.path.join(folder, coldcopy.MANIFEST)).st_mtime
+                    oldest = mt if oldest is None else min(oldest, mt)
+                except OSError:
+                    pass
+    for folder, m in found:
+        if folder in kept_set:
+            continue
+        is_rollout_scratch = os.path.lexists(os.path.join(folder, ROLLOUT_COPY_MARK))
+        if is_rollout_scratch:
+            out['remove'].append((folder, 'rollout copy'))
+            continue
+        if out['good'] >= cfg.keep_copies:
             out['remove'].append((folder, 'copy'))
             continue
-        out['keep'].append(folder)
+        kept_set.add(folder)
         if known_good(folder, m, runs):
             out['good'] += 1
             try:
-                oldest = os.lstat(os.path.join(folder, coldcopy.MANIFEST)).st_mtime
+                mt = os.lstat(os.path.join(folder, coldcopy.MANIFEST)).st_mtime
+                oldest = mt if oldest is None else min(oldest, mt)
             except OSError:
                 pass
+    out['keep'] = [folder for folder, _ in found if folder in kept_set]
     if out['good'] >= cfg.keep_copies and oldest is not None:
         for n in names:
             path = os.path.join(cfg.backup_dir, n)
@@ -180,7 +223,7 @@ def _remove_folder(cfg, path, kind, points):
     why, ident = _unsafe(cfg, path, points)
     if why:
         raise RuntimeError(f'{path}: {why}; not removed')
-    if kind == 'copy':
+    if kind in ('copy', 'rollout copy'):
         aside = os.path.join(cfg.backup_dir, REMOVING + os.path.basename(path))
         if os.path.lexists(aside):
             raise RuntimeError(f'{aside} is there already; {path} not removed')
@@ -195,24 +238,15 @@ def _remove_folder(cfg, path, kind, points):
     return path
 
 
-def after_switch(run, cfg, dest, say, stopped=lambda: False):
-    """The last steps of a verified switch (dest: its copy): prune as planned; stopped() true (a stop signal noted)
-    ends it before the next removal. Returns [removed paths]; never raises an Exception."""
-    try:
-        p = plan(cfg, keep=(dest,))
-    except Exception as e:
-        say(f'old copies: not pruned ({type(e).__name__}: {e}); nothing was removed')
-        return []
-    if p['why']:
-        say(f'old copies: not pruned: {p["why"]}; nothing was removed')
-        return []
+def _execute(run, cfg, p, say, stopped=lambda: False, throwaway=False, quiet_empty=False):
     removed = []
     for path, kind in p['remove']:
         if stopped():
-            say('old copies: a stop was asked: the rest is left for the next verified switch')
+            say('old copies: a stop was asked: the rest is left for the next prune')
             break
         size = _bytes(path)
-        with run.step('prune', path=path, bytes=size, kind=kind) as facts:
+        extra = {'throwaway': True} if throwaway else {}
+        with run.step('prune', path=path, bytes=size, kind=kind, **extra) as facts:
             try:
                 if kind == 'archive':
                     os.unlink(path)
@@ -229,6 +263,116 @@ def after_switch(run, cfg, dest, say, stopped=lambda: False):
                 say(f'could not remove {kind} {path}: {facts["error"]}')
     for path, why in p['skip']:
         say(f'left {path}: {why}')
-    say(f'old copies: {p["good"]} known-good of {len(p["keep"])} kept (keepCopies {cfg.keep_copies}): '
-        + (', '.join(p['keep']) or 'none'))
+    if not quiet_empty or removed or p['skip']:
+        say(f'old copies: {p["good"]} known-good of {len(p["keep"])} kept (keepCopies {cfg.keep_copies}): '
+            + (', '.join(p['keep']) or 'none'))
     return removed
+
+
+def after_switch(run, cfg, dest, say, stopped=lambda: False):
+    """The last steps of a verified switch (dest: its copy): prune as planned; stopped() true (a stop signal noted)
+    ends it before the next removal. Returns [removed paths]; never raises an Exception."""
+    try:
+        p = plan(cfg, keep=(dest,))
+    except Exception as e:
+        say(f'old copies: not pruned ({type(e).__name__}: {e}); nothing was removed')
+        return []
+    if p['why']:
+        say(f'old copies: not pruned: {p["why"]}; nothing was removed')
+        return []
+    return _execute(run, cfg, p, say, stopped=stopped, throwaway=False, quiet_empty=False)
+
+
+def before_copy(run, cfg, say=print, keep=()):
+    """Prune old copies beyond keepCopies (plus leftover .removing-* and abandoned rollout copies) inside an open
+    copy or switch run BEFORE the space check and pre-copy. Never deletes the rollback copy of the live version
+    (live_from(runs)) and skips when an earlier run needs settling or a restore stopped half-way. Every step is
+    throwaway=True so a subsequent refusal needs no settling."""
+    try:
+        runs = [r for r in journal.read(cfg.state_dir)[0] if r['id'] != run.id]
+    except (journal.Damaged, OSError):
+        return []
+    if runs and journal.needs_settling(runs[-1]):
+        return []
+    try:
+        p = plan(cfg, keep=keep)
+    except Exception as e:
+        say(f'old copies: not pruned before copy ({type(e).__name__}: {e})')
+        return []
+    if p['why'] or not p['remove']:
+        return []
+    return _execute(run, cfg, p, say, throwaway=True, quiet_empty=True)
+
+
+def run_prune(cfg, say=print, keep=()):
+    """Standalone/pre-rollout prune in a scratch journal run (needs no settling if interrupted): drops abandoned
+    pre-copies, finishes half-removed folders, removes stale rehearsal and old copies beyond keepCopies while
+    always keeping the rollback copy of the current live version. Returns [removed paths]; never raises."""
+    try:
+        with journal.run(cfg.state_dir, 'prune', scratch=True) as run:
+            runs = [r for r in journal.read(cfg.state_dir)[0] if r['id'] != run.id]
+            if runs and journal.needs_settling(runs[-1]):
+                return []
+            coldcopy.drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)
+            p = plan(cfg, keep=keep)
+            if p['why']:
+                return []
+            return _execute(run, cfg, p, say, throwaway=True, quiet_empty=True)
+    except (journal.Busy, journal.Unfinished, journal.Damaged, OSError) as e:
+        say(f'old copies: not pruned ({e})')
+        return []
+    except Exception as e:
+        say(f'old copies: not pruned ({type(e).__name__}: {e})')
+        return []
+
+
+def remove_rehearsal(cfg, say=print):
+    """Safely remove `<backupDir>/t3-rehearsal` under rehearse's own guard if present. Never raises."""
+    root = os.path.join(cfg.backup_dir, rehearse.REHEARSAL)
+    if not os.path.lexists(root):
+        return False
+    if sys.version_info < rehearse.MIN_PYTHON:
+        return False
+    try:
+        checked = rehearse._guard_old(cfg, root)
+        if checked is not None:
+            size = _bytes(root)
+            rehearse._remove(root, checked)
+            say(f'removed rehearsal {root} ({size / MB:.1f} MB)')
+            return True
+    except Exception as e:
+        say(f'could not remove rehearsal {root}: {e}')
+    return False
+
+
+def drop_rollout_copy(cfg, copy_dir, say=print):
+    """Remove a copy created by a rollout that failed or stopped before the switch verified: never removes the live
+    rollback copy (live_from(runs)) or anything while a restore stopped half-way. Uses rename-to-.removing-* then
+    rmtree inside a scratch journal step. Never raises."""
+    if not copy_dir or not os.path.lexists(copy_dir):
+        return False
+    if os.path.lexists(os.path.join(cfg.home, 'userdata', coldcopy.RESTORE_MARK)):
+        say(f'left rollout copy {copy_dir}: a restore stopped half-way')
+        return False
+    try:
+        with journal.run(cfg.state_dir, 'prune', scratch=True) as run:
+            runs = journal.read(cfg.state_dir)[0]
+            live_copy = live_from(runs)
+            if live_copy and os.path.normpath(live_copy) == os.path.normpath(copy_dir):
+                say(f'left {copy_dir}: it is the rollback copy of the live server')
+                return False
+            points = osadapter.mount_points()
+            size = _bytes(copy_dir)
+            with run.step('prune', path=copy_dir, bytes=size, kind='rollout copy', throwaway=True) as facts:
+                try:
+                    facts['aside'] = _remove_folder(cfg, copy_dir, 'rollout copy', points)
+                    facts['removed'] = True
+                    say(f'removed rollout copy {copy_dir} ({size / MB:.1f} MB)')
+                    return True
+                except Exception as e:
+                    facts['error'] = f'{type(e).__name__}: {e}'[:500]
+                    say(f'could not remove rollout copy {copy_dir}: {facts["error"]}')
+                    return False
+    except Exception as e:
+        say(f'could not remove rollout copy {copy_dir}: {e}')
+        return False
