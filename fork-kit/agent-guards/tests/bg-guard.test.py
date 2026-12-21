@@ -141,6 +141,43 @@ class Stop(Base):
                 self.assert_passed(r)
 
 
+class Marker(Base):
+    """#2381: a reply that starts with T3's handoff marker outside T3's handoff request turn is blocked once."""
+    M = '[T3 handoff notes]'
+
+    def turn(self, prompt, reply, *between):
+        path = os.path.join(self.tmp, 'session.jsonl')
+        rows = [{'type': 'user', 'message': {'role': 'user', 'content': 'earlier'}},
+                {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': 'ok'}]}},
+                {'type': 'user', 'message': {'role': 'user', 'content': prompt}},
+                *between,
+                {'type': 'assistant', 'message': {'content': [{'type': 'text', 'text': reply}]}}]
+        with open(path, 'w') as f:
+            f.write(''.join(json.dumps(r) + '\n' for r in rows))
+        return {'hook_event_name': 'Stop', 'session_id': 's1', 'transcript_path': path}
+
+    def test_marker_outside_a_handoff_turn_blocks_once(self):
+        tool = {'type': 'user', 'message': {'content': [{'type': 'tool_result', 'content': 'x'}]}}
+        meta = {'type': 'user', 'isMeta': True, 'message': {'content': 'reminder'}}
+        ev = self.turn('How is the build going?', f'{self.M}\nGoal: ship X.', tool, meta)
+        r = self.stop(busy=False, event=ev)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        self.assertEqual(out['decision'], 'block')
+        self.assertIn('not T3\'s handoff request', out['reason'])
+        self.assert_passed(self.stop(busy=False, event=dict(ev, stop_hook_active=True)))
+
+    def test_the_handoff_turn_and_normal_replies_pass(self):
+        ask = f'T3 is about to move this thread.\n\nStart your reply with this line, alone: {self.M}'
+        feedback = {'type': 'user', 'message': {'content': 'Stop hook feedback: a background command runs'}}
+        for ev in (self.turn(ask, f'{self.M}\nGoal: ship X.'),
+                   self.turn(ask, f'{self.M}\nGoal: ship X.', feedback),
+                   self.turn('How is it going?', 'Fine, the build is green.'),
+                   {'hook_event_name': 'Stop', 'session_id': 's1', 'transcript_path': '/nonexistent'}):
+            with self.subTest(ev.get('transcript_path')):
+                self.assert_passed(self.stop(busy=False, event=ev))
+
+
 class UnderAnAgent(Base):
     """config.test.py failed 4 of 15 when an agent ran the suites with another command of its own in the background:
     the shared fixture ran each hook as a child of the test, so bg-guard walked up to that agent's Claude Code, found
