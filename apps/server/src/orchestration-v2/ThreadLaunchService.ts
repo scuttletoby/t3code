@@ -27,7 +27,8 @@ import {
   type RunId,
   type RuntimeMode,
   type ScheduledTaskId,
-  type GitCommandError,
+  GitCommandError,
+  GitManagerError,
   TaskFolderError,
   ThreadId,
 } from "@t3tools/contracts";
@@ -75,6 +76,7 @@ import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import { randomUuidV4 } from "@t3tools/provider-core/server/randomUuid";
 import { DispatchModeLimit } from "./DispatchModeLimit.ts";
 import * as ThreadManagement from "./ThreadManagementService.ts";
+import { userFacingDatabaseErrorMessage } from "./UserFacingErrors.ts";
 import { isWithinRoot } from "../workspace/KnownWorkspaces.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
@@ -315,7 +317,10 @@ export class ThreadLaunchService extends Context.Service<
     readonly childWorktreeRepositories: (input: {
       readonly projectId: ProjectId;
       readonly parentWorktreePath: string | null;
-    }) => Effect.Effect<ReadonlyArray<{ readonly path: string }> | undefined, TaskFolderError>;
+    }) => Effect.Effect<
+      ReadonlyArray<{ readonly path: string }> | undefined,
+      TaskFolderError | ThreadLaunchNotRepositoryError
+    >;
     /**
      * A person's worktree request runs in the folder when the project is a plain folder with no
      * repository to check out; agents keep the not-a-repository error from `checkWorktreeBase`.
@@ -337,15 +342,90 @@ export class ThreadLaunchService extends Context.Service<
   }
 >()("t3/orchestration-v2/ThreadLaunchService") {}
 
-const isThreadLaunchError = Schema.is(ThreadLaunchError);
+const WORKSPACE_PREPARATION_STEP: Record<ThreadLaunchError["operation"], string> = {
+  "resolve-project": "loading the project",
+  "read-receipt": "checking the request",
+  "generate-metadata": "preparing thread details",
+  "provision-worktree": "creating the worktree",
+  "run-setup-script": "running the setup script",
+  "create-thread": "creating the thread",
+  "update-thread": "updating the thread",
+  "dispatch-message": "starting the message",
+  "release-run": "starting the run",
+  "fail-run": "recording the failure",
+};
 
-function failureDetail(error: unknown): string {
-  if (isThreadLaunchError(error)) {
-    const cause = error.cause;
-    const detail = cause instanceof Error ? cause.message : String(cause);
-    return `Workspace preparation failed during ${error.operation.replaceAll("-", " ")}: ${detail}`;
+const isThreadLaunchError = Schema.is(ThreadLaunchError);
+const isGitCommandError = Schema.is(GitCommandError);
+const isGitManagerError = Schema.is(GitManagerError);
+
+function isMissingRepositoryCause(error: {
+  readonly detail: string;
+  readonly cause?: unknown;
+}): boolean {
+  const inner = error.cause;
+  if (
+    typeof inner === "object" &&
+    inner !== null &&
+    "_tag" in inner &&
+    inner._tag === "VcsUnsupportedOperationError" &&
+    "operation" in inner &&
+    inner.operation === "VcsDriverRegistry.resolve"
+  ) {
+    return true;
   }
-  return `Workspace preparation failed: ${error instanceof Error ? error.message : String(error)}`;
+  return /Failed to resolve the VCS driver|No (?:supported VCS|git) repository was detected/i.test(
+    error.detail,
+  );
+}
+
+function plainCauseDetail(cause: unknown, seen = new Set<unknown>()): string {
+  if (cause !== null && typeof cause === "object") {
+    if (seen.has(cause)) return "Unexpected error.";
+    seen.add(cause);
+  }
+  const databaseMessage = userFacingDatabaseErrorMessage(cause);
+  if (databaseMessage !== undefined) return databaseMessage;
+  if (isThreadLaunchError(cause)) {
+    return plainCauseDetail(cause.cause, seen);
+  }
+  if (isGitCommandError(cause) || isGitManagerError(cause)) {
+    return isMissingRepositoryCause(cause)
+      ? "This project folder is not a Git repository."
+      : cause.detail;
+  }
+  if (typeof cause === "object" && cause !== null) {
+    const tag = "_tag" in cause && typeof cause._tag === "string" ? cause._tag : null;
+    if (tag === "VcsUnsupportedOperationError") {
+      if ("operation" in cause && cause.operation === "VcsDriverRegistry.resolve") {
+        return "This project folder is not a Git repository.";
+      }
+      if ("detail" in cause && typeof cause.detail === "string" && cause.detail.trim().length > 0) {
+        return cause.detail;
+      }
+    }
+    if (
+      (tag === "OrchestratorDispatchError" ||
+        tag === "OrchestratorCommandRejectedError" ||
+        tag === "OrchestratorProjectionError" ||
+        tag === "ProjectSetupScriptOperationError") &&
+      "cause" in cause &&
+      cause.cause !== undefined
+    ) {
+      return plainCauseDetail(cause.cause, seen);
+    }
+    if ("detail" in cause && typeof cause.detail === "string" && cause.detail.trim().length > 0) {
+      return cause.detail;
+    }
+  }
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+export function failureDetail(error: unknown): string {
+  if (isThreadLaunchError(error)) {
+    return `Workspace preparation failed while ${WORKSPACE_PREPARATION_STEP[error.operation]}: ${plainCauseDetail(error.cause)}`;
+  }
+  return `Workspace preparation failed: ${plainCauseDetail(error)}`;
 }
 
 const make = Effect.gen(function* () {
@@ -2088,6 +2168,27 @@ const make = Effect.gen(function* () {
       return yield* new ThreadLaunchBaseRefRequiredError();
     });
 
+  const requireWorktreeRepository = Effect.fnUntraced(function* (
+    projectId: ProjectId,
+    plan: TaskFolders.TaskFolderPlan | null,
+  ) {
+    yield* TaskFolders.requireSomeRepository(plan);
+    if (
+      (plan === null ||
+        (!plan.projectIsRepository && !plan.laysOutFolder && plan.repositories.length === 0)) &&
+      (yield* isNonGitProject(projectId))
+    ) {
+      const project = Option.getOrUndefined(
+        yield* projects.getById(projectId).pipe(Effect.orElseSucceed(() => Option.none())),
+      );
+      return yield* new ThreadLaunchNotRepositoryError({
+        projectId,
+        projectTitle: project?.title ?? projectId,
+        workspaceRoot: project?.workspaceRoot ?? "",
+      });
+    }
+  });
+
   const childWorktreeRepositories: ThreadLaunchService["Service"]["childWorktreeRepositories"] =
     Effect.fn("ThreadLaunchService.childWorktreeRepositories")(function* (input) {
       const parentFolder =
@@ -2098,14 +2199,13 @@ const make = Effect.gen(function* () {
         const repositories = parentFolder.repositories.map((repository) => ({
           path: repository.repositoryPath,
         }));
-        yield* TaskFolders.requireSomeRepository(
-          yield* taskFolders.plan({ projectId: input.projectId, repositories }),
-        );
+        const plan = yield* taskFolders.plan({ projectId: input.projectId, repositories });
+        yield* requireWorktreeRepository(input.projectId, plan);
         return repositories;
       }
       // delegate_task cannot name repositories, so the agent cannot choose them for its child.
       const plan = yield* taskFolders.plan({ projectId: input.projectId, uncapped: true });
-      yield* TaskFolders.requireSomeRepository(plan);
+      yield* requireWorktreeRepository(input.projectId, plan);
       // Past the cap, the launch's own default selection would take none of them. A layout
       // command picks its own checkouts from an empty selection, so it keeps that.
       return plan !== null &&

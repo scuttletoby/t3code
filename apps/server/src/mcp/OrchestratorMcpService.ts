@@ -3409,10 +3409,15 @@ const make = Effect.gen(function* () {
           })
           .pipe(
             Effect.mapError((error) =>
-              failure(
-                "invalid_request",
-                `${error.detail} Use isolation "shared" to work in the parent's folder.`,
-              ),
+              error._tag === "ThreadLaunchNotRepositoryError"
+                ? failure(
+                    "invalid_request",
+                    `This project folder is not a Git repository, so isolation "worktree" cannot create a worktree. Use isolation "shared", or delegate from a project that has a Git repository.`,
+                  )
+                : failure(
+                    "invalid_request",
+                    `${error.detail} Use isolation "shared" to work in the parent's folder.`,
+                  ),
             ),
           );
         if (repositories === undefined) return {};

@@ -2,11 +2,13 @@ import { assert, it } from "@effect/vitest";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import {
   CommandId,
+  GitCommandError,
   MessageId,
   ProjectId,
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  VcsUnsupportedOperationError,
 } from "@t3tools/contracts";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
@@ -1154,3 +1156,50 @@ it.live("keeps a preparation held when the server stops, and the next server pre
     }).pipe(Effect.provide(fixture.layer));
   }),
 );
+
+it("formats workspace preparation failures in plain language without internal service names", () => {
+  const missingRepo = ThreadLaunch.failureDetail(
+    new ThreadLaunch.ThreadLaunchError({
+      operation: "provision-worktree",
+      commandId: CommandId.make("command:launch:plain-error"),
+      projectId,
+      cause: new GitCommandError({
+        operation: "GitWorkflowService.hasCommit",
+        command: "vcs-route",
+        cwd: "/tmp/notes",
+        detail: "Failed to resolve the VCS driver for this Git command.",
+        cause: new VcsUnsupportedOperationError({
+          operation: "VcsDriverRegistry.resolve",
+          kind: "unknown",
+          detail: "No supported VCS repository was detected at /tmp/notes.",
+        }),
+      }),
+    }),
+  );
+  assert.equal(
+    missingRepo,
+    "Workspace preparation failed while creating the worktree: This project folder is not a Git repository.",
+  );
+  assert.notInclude(missingRepo, "GitWorkflowService");
+  assert.notInclude(missingRepo, "VCS driver");
+  assert.notInclude(missingRepo, "provision worktree");
+
+  const gitDetail = ThreadLaunch.failureDetail(
+    new ThreadLaunch.ThreadLaunchError({
+      operation: "provision-worktree",
+      commandId: CommandId.make("command:launch:plain-git-detail"),
+      projectId,
+      cause: new GitCommandError({
+        operation: "GitVcsDriver.createWorktree",
+        command: "git worktree add",
+        cwd: "/tmp/repo",
+        detail: "Branch 'main' is already checked out in another worktree.",
+      }),
+    }),
+  );
+  assert.equal(
+    gitDetail,
+    "Workspace preparation failed while creating the worktree: Branch 'main' is already checked out in another worktree.",
+  );
+  assert.notInclude(gitDetail, "GitVcsDriver");
+});

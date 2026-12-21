@@ -2748,6 +2748,99 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
       }),
   );
 
+  it.effect(
+    "rejects worktree isolation from a non-git project before any child task or thread is created",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fileSystem = yield* FileSystem.FileSystem;
+          const workspaceRoot = yield* fileSystem.realPath(
+            yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-mcp-delegate-nongit-" }),
+          );
+          const driver = ProviderDriverKind.make("codex");
+          const nonGitProjectId = ProjectId.make("project:mcp-nongit");
+          const nonGitParentThreadId = ThreadId.make("thread:mcp-nongit-parent");
+          const nonGitScope: McpInvocationScope = {
+            ...scope,
+            thread: {
+              ...scope.thread!,
+              threadId: nonGitParentThreadId,
+            },
+          };
+          const layerTest = layerIsolatedMcpEnvironment({
+            name: "mcp-delegate-nongit",
+            runtimePolicyOverride: { cwd: workspaceRoot },
+            adapters: [makeStubAdapter(codexInstanceId, driver)],
+            settings: {
+              providerInstances: { [codexInstanceId]: { driver: "codex", enabled: true } },
+            },
+            providers: [
+              providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" }),
+            ],
+          });
+          yield* Effect.gen(function* () {
+            const projects = yield* ProjectService.ProjectService;
+            const orchestrator = yield* Orchestrator.OrchestratorV2;
+            const threads = yield* ThreadManagementService.ThreadManagementService;
+            const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+            yield* projects.create({
+              commandId: CommandId.make("project:nongit:create"),
+              projectId: nonGitProjectId,
+              title: "Notes",
+              workspaceRoot,
+            });
+            yield* orchestrator.dispatch({
+              type: "thread.create",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make("nongit-parent:create"),
+              threadId: nonGitParentThreadId,
+              projectId: nonGitProjectId,
+              title: "Notes parent",
+              modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+              runtimeMode: "approval-required",
+              interactionMode: "default",
+              branch: null,
+              worktreePath: null,
+            });
+            yield* orchestrator.dispatch({
+              type: "message.dispatch",
+              createdBy: "user",
+              creationSource: "web",
+              commandId: CommandId.make("nongit-parent:start"),
+              threadId: nonGitParentThreadId,
+              messageId: MessageId.make("nongit-parent:message"),
+              text: "Delegate work.",
+              attachments: [],
+              dispatchMode: { type: "start_immediately" },
+            });
+            const result = yield* service
+              .delegateTask(nonGitScope, {
+                task: "Try a worktree.",
+                isolation: "worktree",
+                mode: "async",
+                clientRequestId: "delegate-nongit-worktree-1",
+              })
+              .pipe(Effect.result);
+            assert.isTrue(Result.isFailure(result));
+            if (Result.isFailure(result)) {
+              assert.equal(result.failure.code, "invalid_request");
+              assert.include(result.failure.message.toLowerCase(), "not a git repository");
+              assert.include(result.failure.message, '"shared"');
+              assert.include(result.failure.message.toLowerCase(), "delegate from a project");
+            }
+            const parentAfter = yield* orchestrator.getThreadProjection(nonGitParentThreadId);
+            assert.isEmpty(parentAfter.subagents);
+            const snapshot = yield* threads.getShellSnapshot();
+            assert.deepEqual(
+              snapshot.threads.map((thread) => thread.id),
+              [nonGitParentThreadId],
+            );
+          }).pipe(Effect.provide(layerTest));
+        }),
+      ),
+  );
+
   // docs/user/multi-repo-projects.md: each repository starts from the thread's base branch
   // where it has one, so the child's launch has to carry the parent's branch, not only its commit.
   it.effect(
