@@ -33,8 +33,8 @@
 # advice in reports), SERIES_REF and SERIES_SHA (above; empty for none), REPORT (file that receives the reason when the run cannot go on).
 #
 # Output, key=value lines to $GITHUB_OUTPUT (stdout without it):
-#   action         none     the series head is the newest fork release of its base already
-#                  release  same base, but the series has commits no fork release has
+#   action         none     the series already sits on upstream's newest tag (same-base releases
+#                           follow main in fork-release.yml on push; fork-follow is upstream catch-up only)
 #                  rebase   rebased onto a newer tag: release the candidate, then move the series
 #                  advance  rebased onto a newer tag, and a published fork release already has the
 #                           candidate's exact files: move the series to that release, build nothing
@@ -863,17 +863,12 @@ if [[ -z "$untagged" && "$target_tag" == "$base_tag" ]]; then
     exit 0
   fi
   read -r released_tag released_commit <<< "$(latest_release "$base_tag")" || true
-  if [[ "${released_commit:-}" == "$head" ]]; then
-    action=none
-  else
-    action=release
+  if [[ "${released_commit:-}" != "$head" ]]; then
     released_tag=""
-    changed="$(changed_release_workflows "$head")"
-    if [[ -n "$changed" ]]; then
-      action=stage
-      stage_report "$head" "$base_tag" "$changed"
-    fi
   fi
+  # Same-base releases follow main directly in fork-release.yml on push; fork-follow handles
+  # upstream catch-up only so the two never race on <base_tag>.fork.N tags.
+  action=none
   own_workflows "$base" HEAD
   {
     echo "action=$action"

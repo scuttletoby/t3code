@@ -122,10 +122,14 @@ require_released() { # require_released UPSTREAM TAG
 # Its fork build would install older upstream code over the stable one, which may lack migrations
 # that build already ran. So a nightly build of the same X.Y.Z as a published stable fork release
 # must contain that release's upstream tag (GitHub's compare of the two upstream tags).
-refuse_older() { # refuse_older VERSION UPSTREAM
+refuse_older() { # refuse_older VERSION UPSTREAM [PUBLISHED_TAGS]
   local version="$1" upstream="$2" other published mine status
   mine="v${version#v}"
-  published="$(releases '.[] | select(.draft | not) | .tag_name')"
+  if (( $# >= 3 )); then
+    published="$3"
+  else
+    published="$(releases '.[] | select(.draft | not) | .tag_name')"
+  fi
   for other in $published; do
     [[ "$other" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-.*)?$ ]] || continue
     [[ ! "$other" =~ $other_track_re ]] || continue
@@ -201,22 +205,83 @@ cmd_resolve() {
     die "$head holds $((total - own)) unreleased $upstream commits after $base_tag. Build a branch of $base_tag plus the fork's own commits."
   fi
 
-  local version="${base_tag#v}" sep sep_re=- last
+  local base_version="${base_tag#v}" version sep tag_refs tag_map last published
   sep="$(fork_sep "$base_tag")"
-  [[ "$sep" != . ]] || sep_re='\.'
-  last="$(git ls-remote --tags --refs "$ORIGIN" "v${version}${sep}fork.*" \
-    | sed -n "s|.*refs/tags/v${version//./\\.}${sep_re}fork\.\([0-9]\+\)$|\1|p" | sort -n | tail -n1)"
-  version="${version}${sep}fork.$(( ${last:-0} + 1 ))"
-  refuse_older "$version" "$upstream"
+  tag_refs="$(git_retry ls-remote --tags "$ORIGIN" "v${base_version}${sep}fork.*")" \
+    || die "Could not list the tags of $ORIGIN."
+  # Map each numbered fork tag on this base to its peeled commit SHA (annotated ^{} overrides plain).
+  # Output lines: "<n> <tag> <commit_sha>", sorted newest <n> first.
+  tag_map="$(awk -v prefix="v${base_version}${sep}fork." '
+    {
+      ref = $2
+      sub(/^refs\/tags\//, "", ref)
+      is_peeled = (sub(/\^\{\}$/, "", ref) > 0)
+      if (substr(ref, 1, length(prefix)) != prefix) next
+      num = substr(ref, length(prefix) + 1)
+      if (num !~ /^[0-9]+$/) next
+      if (is_peeled) peeled[ref] = $1
+      else plain[ref] = $1
+      nums[ref] = num
+    }
+    END {
+      for (ref in nums) {
+        sha = (ref in peeled) ? peeled[ref] : plain[ref]
+        print nums[ref] " " ref " " sha
+      }
+    }
+  ' <<< "$tag_refs" | sort -rn -k1,1)"
+  last="$(awk 'NR == 1 { print $1 }' <<< "$tag_map")"
+  version="${base_version}${sep}fork.$(( ${last:-0} + 1 ))"
+  published="$(releases '.[] | select(.draft | not) | .tag_name')"
+  refuse_older "$version" "$upstream" "$published"
+
+  # Whether HEAD is already covered by a published (non-draft) fork release on this base: either
+  # a published tag points directly at HEAD, or the newest published tag on this base is a
+  # descendant of HEAD (e.g. an older failed push run re-run after a newer push already released).
+  # Stray tags without a published release and drafts never count as already released.
+  local already_released=false existing_tag="" top_pub_tag="" top_pub_sha="" tag tag_sha
+  if [[ -n "$tag_map" && -n "$published" ]]; then
+    while read -r _ tag tag_sha; do
+      [[ -n "$tag" ]] || continue
+      grep -qxF -- "$tag" <<< "$published" || continue
+      if [[ -z "$top_pub_tag" ]]; then
+        top_pub_tag="$tag"
+        top_pub_sha="$tag_sha"
+      fi
+      if [[ "$tag_sha" == "$head" ]]; then
+        already_released=true
+        existing_tag="$tag"
+        break
+      fi
+    done <<< "$tag_map"
+    if [[ "$already_released" != true && -n "$top_pub_tag" ]]; then
+      if ! git cat-file -e "$top_pub_sha^{commit}" 2> /dev/null; then
+        git_retry fetch --quiet --no-tags --filter=blob:none "$ORIGIN" "refs/tags/$top_pub_tag" \
+          || die "Could not fetch published release tag $top_pub_tag from $ORIGIN."
+      fi
+      if git merge-base --is-ancestor "$head" "$top_pub_sha"; then
+        already_released=true
+        existing_tag="$top_pub_tag"
+      fi
+    fi
+  fi
+
   {
     echo "ref=$head"
     echo "upstream=$upstream"
     echo "base_tag=$base_tag"
     echo "version=$version"
     echo "tag=v$version"
+    echo "already_released=$already_released"
+    echo "existing_tag=$existing_tag"
   } >> "$OUTPUT"
-  echo "Building $version from $(git rev-parse --short HEAD) on $upstream $base_tag." \
-    | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" >&2
+  if [[ "$already_released" == true ]]; then
+    echo "Commit $(git rev-parse --short HEAD) is already covered by published release $existing_tag (next version if rebuilt: $version)." \
+      | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" >&2
+  else
+    echo "Building $version from $(git rev-parse --short HEAD) on $upstream $base_tag." \
+      | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}" >&2
+  fi
 }
 
 cmd_remove_drafts() {
