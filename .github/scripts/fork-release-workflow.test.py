@@ -343,8 +343,9 @@ check("route and build_bundle skip on push when preflight reports already_releas
       and jobs["build_bundle"].get("if") == "github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'",
       f"route={jobs['route'].get('if')}, build_bundle={jobs['build_bundle'].get('if')}")
 publish_if = " ".join(str(jobs["publish"].get("if") or "").split())
-check("publish checks !cancelled(), preflight, assemble, and inputs.publish or push to main when not already_released",
-      "!cancelled()" in publish_if
+check("publish checks repository_id, !cancelled(), preflight, assemble, and inputs.publish or push to main when not already_released",
+      "github.repository_id == '1455037189'" in publish_if
+      and "!cancelled()" in publish_if
       and "needs.preflight.result == 'success'" in publish_if
       and "needs.assemble.result == 'success'" in publish_if
       and "(inputs.publish || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.already_released != 'true'))" in publish_if,
