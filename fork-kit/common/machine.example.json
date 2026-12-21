@@ -82,6 +82,7 @@
   "golive": {
     "home": "/srv/example/t3-home",
     "targetVersion": "0.0.0-example.fork.1",
+    "releaseBaseUrl": "https://github.com/example-owner/example-fork/releases/download",
     "stageDir": "/srv/example/golive/stage",
     "backupDir": "/srv/example/golive/backups",
     "stateDir": "/srv/example/golive/state",
