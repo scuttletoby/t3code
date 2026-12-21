@@ -6016,6 +6016,249 @@ describe("HandoffService: a due handoff runs first and alone", () => {
     }),
   );
 
+  it.effect(
+    "a handoff run that fails at usage_limit fails over :retry1 to an open account and holds the queue across the retry",
+    () =>
+      Effect.gen(function* () {
+        const failedHandoff = run({
+          id: RunId.make("run-2"),
+          ordinal: 2,
+          userMessageId: handoffMessageId,
+          status: "failed",
+        });
+        const base = projection({ usedTokens: 160_000 });
+        const withLimitError: OrchestrationV2ThreadProjection = {
+          ...base,
+          runs: [...base.runs, failedHandoff],
+          messages: [{ ...base.messages[0]!, id: handoffMessageId, text: "[T3 handoff 1] notes" }],
+          turnItems: [
+            ...base.turnItems,
+            {
+              ...turnItem(failedHandoff.id, 9, { type: "assistant_message", text: "unused" }),
+              nodeId: failedHandoff.rootNodeId,
+              status: "failed",
+              title: "Usage limit reached",
+              type: "error",
+              failure: {
+                class: "usage_limit",
+                message: "Plan limit reached.",
+                resetAt: LIMIT_RESET_AT,
+                code: null,
+                retryable: null,
+              },
+            } as unknown as OrchestrationV2ThreadProjection["turnItems"][number],
+          ],
+        };
+        const { queueGate, starts, sent, moves, handoffRunStarts } = yield* gated({
+          data: withLimitError,
+          accountOrder: [modelSelection.instanceId, otherInstanceId],
+          accounts: { [modelSelection.instanceId]: 40, [otherInstanceId]: 20 },
+          providerInstances: otherInstanceConfig(true),
+        });
+        // A queued run asks right as the failed handoff ends: the gate holds across `:retry1`.
+        expect(yield* ask(queueGate, childResult, failedHandoff, withLimitError.runs)).toBe(true);
+        yield* turns;
+        expect(messages(sent)).toMatchObject([
+          {
+            messageId: `${handoffMessageId}:retry1`,
+            modelSelection: { ...modelSelection, instanceId: otherInstanceId },
+          },
+        ]);
+        expect(moves.get(threadId)).toMatchObject({
+          from: modelSelection.instanceId,
+          to: otherInstanceId,
+          until: LIMIT_RESET_AT,
+        });
+        expect(queueGate.isHeld(threadId)).toBe(true);
+        yield* handoffRunStarts;
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+      }),
+  );
+
+  it.effect(
+    "a handoff run that fails at usage_limit with no open account skips :retry1 and releases the queue",
+    () =>
+      Effect.gen(function* () {
+        const failedHandoff = run({
+          id: RunId.make("run-2"),
+          ordinal: 2,
+          userMessageId: handoffMessageId,
+          status: "failed",
+        });
+        const base = projection({ usedTokens: 160_000 });
+        const withLimitError: OrchestrationV2ThreadProjection = {
+          ...base,
+          runs: [...base.runs, failedHandoff],
+          messages: [{ ...base.messages[0]!, id: handoffMessageId, text: "[T3 handoff 1] notes" }],
+          turnItems: [
+            ...base.turnItems,
+            {
+              ...turnItem(failedHandoff.id, 9, { type: "assistant_message", text: "unused" }),
+              nodeId: failedHandoff.rootNodeId,
+              status: "failed",
+              title: "Usage limit reached",
+              type: "error",
+              failure: {
+                class: "usage_limit",
+                message: "Plan limit reached.",
+                resetAt: LIMIT_RESET_AT,
+                code: null,
+                retryable: null,
+              },
+            } as unknown as OrchestrationV2ThreadProjection["turnItems"][number],
+          ],
+        };
+        const { queueGate, starts, sent } = yield* gated({
+          data: withLimitError,
+          accountOrder: [modelSelection.instanceId, otherInstanceId],
+          accounts: { [modelSelection.instanceId]: 100, [otherInstanceId]: 100 },
+          providerInstances: otherInstanceConfig(true),
+        });
+        expect(yield* ask(queueGate, childResult, failedHandoff, withLimitError.runs)).toBe(true);
+        yield* turns;
+        expect(messages(sent)).toEqual([]);
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+      }),
+  );
+
+  it.effect(
+    "a non-size handoff refused for unnamed background work releases the queue gate right away",
+    () =>
+      Effect.gen(function* () {
+        const { queueGate, starts, sent, refused } = yield* gated({
+          data: working(sized(60_000), null),
+          accountOrder: [modelSelection.instanceId, otherInstanceId],
+          accounts: { [modelSelection.instanceId]: 100, [otherInstanceId]: 20 },
+          providerInstances: otherInstanceConfig(true),
+          session: { busy: true, ended: 0 },
+        });
+        expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+        yield* pass(HANDOFF_SETTLE_MS + 1_000);
+        expect(refused.count).toBe(1);
+        expect(messages(sent)).toEqual([]);
+        // Does not freeze the queue for 30 minutes when a non-size handoff cannot end work.
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+      }),
+  );
+
+  it.effect(
+    "after a restart past the refusal window, unnamed background work is still ended before giving up",
+    () =>
+      Effect.gen(function* () {
+        const last = run({ completedAt: at(-2 * HANDOFF_AGENT_WAIT_MS) });
+        const { state, queueGate, sent } = yield* gated({
+          data: { ...working(sized(160_000), null), runs: [last] },
+          session: { busy: true, ended: 0, stuck: false },
+        });
+        expect(yield* ask(queueGate, childResult, last)).toBe(true);
+        yield* pass(HANDOFF_SETTLE_MS + 1_000);
+        expect(state.session?.ended).toBe(1);
+        expect(messages(sent)).toHaveLength(1);
+        expect(messages(sent)[0]?.text).toContain("background work T3 has no name for");
+      }),
+  );
+
+  it.effect(
+    "waiting for an agent slot surfaces slot-waiting in threadState and yields at once to an interactive user send",
+    () =>
+      Effect.gen(function* () {
+        const gate = countingGate(0);
+        const { state, queueGate, starts, sent, events, threadState } = yield* gated({
+          gate: gate.layer,
+        });
+        expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+        yield* pass(HANDOFF_SETTLE_MS + 1_000);
+        expect(messages(sent)).toEqual([]);
+        expect((yield* threadState()).waitingOn).toMatchObject([{ kind: "slot-waiting" }]);
+        // Stays visible across 5 s retries (no flicker back to empty).
+        yield* TestClock.adjust(HandoffService.HANDOFF_SLOT_RETRY);
+        yield* turns;
+        expect((yield* threadState()).waitingOn).toMatchObject([{ kind: "slot-waiting" }]);
+        expect(queueGate.isHeld(threadId)).toBe(true);
+        // An interactive user message queues from web: releases the queue gate immediately.
+        const userMessageId = MessageId.make("msg-user-interactive");
+        const userRun = run({
+          id: RunId.make("run-user"),
+          ordinal: 2,
+          userMessageId,
+          status: "queued",
+          startedAt: null,
+          completedAt: null,
+        });
+        state.data = {
+          ...state.data,
+          runs: [...state.data.runs, userRun],
+          messages: [
+            ...state.data.messages,
+            {
+              ...state.data.messages[0]!,
+              id: userMessageId,
+              createdBy: "user",
+              creationSource: "web",
+              text: "Are you there?",
+            },
+          ],
+        };
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* turns;
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+        expect((yield* threadState()).waitingOn).toEqual([{ kind: "run-active" }]);
+        expect(gate.slots.left).toContain(`handoff:server:${handoffMessageId}`);
+        // Once the interactive user run starts, the old turn's handoff loop exits and clears waitingOn.
+        const runningUser = { ...userRun, status: "running" as const, startedAt: at() };
+        state.data = { ...state.data, runs: [ended, runningUser] };
+        yield* Queue.offer(events, runUpdated(runningUser));
+        yield* turns;
+        expect((yield* threadState()).waitingOn).toEqual([]);
+      }),
+  );
+
+  it.effect(
+    "waiting for an agent slot bounds how long the queue gate stays held for automated wakes",
+    () =>
+      Effect.gen(function* () {
+        const gate = countingGate(0);
+        const queuedWake = run({
+          id: RunId.make("run-wake"),
+          ordinal: 2,
+          userMessageId: MessageId.make(childResult),
+          status: "queued",
+          startedAt: null,
+          completedAt: null,
+        });
+        const base = working(sized(160_000), null);
+        const { queueGate, starts, sent, threadState } = yield* gated({
+          data: {
+            ...base,
+            runs: [...base.runs, queuedWake],
+            messages: [
+              ...base.messages,
+              {
+                ...base.messages[0]!,
+                id: MessageId.make(childResult),
+                createdBy: "agent",
+                creationSource: "server",
+                text: "Child result",
+              },
+            ],
+          },
+          gate: gate.layer,
+        });
+        expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+        yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+        expect(queueGate.isHeld(threadId)).toBe(true);
+        expect((yield* threadState()).waitingOn).toMatchObject([{ kind: "slot-waiting" }]);
+        yield* pass(HANDOFF_AGENT_WAIT_MS);
+        expect(messages(sent)).toEqual([]);
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+      }),
+  );
+
   it.effect.each([{ order: "gate-first" }, { order: "event-first" }] as const)(
     "an agent's handoff_now holds a queued wake until the handoff runs ($order)",
     ({ order }) =>

@@ -943,8 +943,12 @@ it.effect("a failed handoff run is sent again before the message that waits behi
 );
 
 /** A Claude session (one process per thread) that runs background work while `work.running`. */
-const claudeAdapter = (cwd: string, work: { running: boolean }) => {
-  const claude = ProviderInstanceId.make("claudeAgent");
+const claudeAdapter = (
+  cwd: string,
+  work: { running: boolean },
+  instanceId: ProviderInstanceId = ProviderInstanceId.make("claudeAgent"),
+) => {
+  const claude = instanceId;
   const driver = ProviderDriverKind.make("claudeAgent");
   return {
     instanceId: claude,
@@ -1370,4 +1374,274 @@ it.effect(
         assert.isTrue(promoted._tag === "Failure");
       }
     }).pipe(Effect.provide(layerClaudeThread)),
+);
+
+it.effect("a handoff retry queued behind capture is not cancelled by a queued run behind it", () =>
+  Effect.gen(function* () {
+    const threadId = ThreadId.make("thread:handoff-retry-capture");
+    const first = yield* quietThread(threadId);
+    yield* sendHandoff(threadId, first.id);
+    yield* send(threadId, "second");
+    const second = (all: ReadonlyArray<OrchestrationV2Run>) =>
+      all.find((run) => run.userMessageId === `message:${threadId}:second`)!;
+    const firstHandoff = handoffRuns(yield* runs(threadId))[0]!;
+    yield* endRun(firstHandoff, "failed");
+    yield* until(threadId, (all) => second(all).queueHeld === true);
+    // Simulate `:retry1` landing as `queued` (e.g. behind capture/deferral) while `second` is also
+    // `queued` (`queueHeld: true`) and no queue gate is held: `checkQueued` must treat `:retry1`
+    // like a held queue and keep it instead of cancelling it for `second`.
+    const orchestrator = yield* Orchestrator.OrchestratorV2;
+    const sink = yield* EventSink.EventSinkV2;
+    const queuedRetryOrchestrator = Orchestrator.OrchestratorV2.of({
+      ...orchestrator,
+      dispatch: (command) =>
+        orchestrator.dispatch(command).pipe(
+          Effect.tap(() =>
+            command.type === "message.dispatch" && command.messageId.endsWith(":retry1")
+              ? Effect.gen(function* () {
+                  const created = (yield* orchestrator.getThreadProjection(threadId)).runs.find(
+                    (run) => run.userMessageId === command.messageId,
+                  )!;
+                  const now = yield* DateTime.now;
+                  yield* sink.write({
+                    events: [
+                      {
+                        id: EventId.make(`event:${created.id}:queued-behind-capture`),
+                        type: "run.updated",
+                        threadId,
+                        runId: created.id,
+                        occurredAt: now,
+                        payload: { ...created, status: "queued", startedAt: null },
+                      },
+                    ],
+                  });
+                }).pipe(Effect.orDie)
+              : Effect.void,
+          ),
+        ),
+    });
+    const outcome = yield* dispatchHandoff(handoffCommand(threadId, first.id, "", ":retry1")).pipe(
+      Effect.provideService(Orchestrator.OrchestratorV2, queuedRetryOrchestrator),
+    );
+    assert.equal(outcome, "sent");
+    const after = yield* runs(threadId);
+    const retry = handoffRuns(after).at(-1)!;
+    assert.isTrue(retry.userMessageId.endsWith(":retry1"));
+    assert.equal(retry.status, "queued");
+  }).pipe(Effect.provide(layerTest)),
+);
+
+const layerTwoClaudeAccounts = Layer.unwrap(
+  Effect.gen(function* () {
+    const cwd = yield* checkpointWorkspace("handoff-queue-resume-gate");
+    const work = { running: false };
+    const spent = claudeAdapter(cwd, work, ProviderInstanceId.make("claudeAgent"));
+    const open = claudeAdapter(cwd, work, ProviderInstanceId.make("claudeAgent_open"));
+    return Layer.mergeAll(
+      Layer.succeed(ClaudeThread, {
+        cwd,
+        work,
+        selection: { instanceId: spent.instanceId, model: "claude-opus-5-5" },
+      }),
+      ProjectionStore.layer.pipe(
+        Layer.provide(NodeCrypto.layerDigest),
+        Layer.provide(layerDatabase),
+      ),
+      ThreadQueueGate.layer,
+      ProviderReplayHarness.layerWithRegistry(
+        { name: "handoff-queue-resume-gate" },
+        ProviderAdapterRegistry.layerFromAdapters([spent, open]),
+        { databaseLayer: layerDatabase, runEffectWorker: false },
+      ),
+      IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+    );
+  }),
+);
+
+it.effect(
+  "queue.resume while the queue gate is held judges usage limits on the gate-passing handoff run, not a child result ahead of it",
+  () =>
+    Effect.gen(function* () {
+      const { work, selection, cwd } = yield* ClaudeThread;
+      work.running = false;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const gate = yield* ThreadQueueGate.ThreadQueueGate;
+      yield* gate.setOwner({
+        decide: () => Effect.undefined,
+        passes: isHandoffSend,
+      });
+
+      const threadId = ThreadId.make("thread:queue-resume-gate-passing");
+      const openSelection = {
+        instanceId: ProviderInstanceId.make("claudeAgent_open"),
+        model: selection.model,
+      };
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId: ProjectId.make("project:handoff"),
+        title: threadId,
+        modelSelection: selection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send(threadId, "first");
+      yield* worker.drain();
+      const first = (yield* runs(threadId))[0]!;
+      const now = yield* DateTime.now;
+      // Start a write turn while a delegated completion (automatic wake, sorted first in delivery
+      // order and following thread selection = spent `claudeAgent`) and a handoff run wait queued.
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:${first.id}:done`),
+            type: "run.updated",
+            threadId,
+            runId: first.id,
+            occurredAt: now,
+            payload: { ...first, status: "completed", completedAt: now },
+          },
+        ],
+      });
+      const writeIds = handoffWriteIds(threadId, first.id, { fallback: true });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(writeIds.commandId),
+        threadId,
+        messageId: MessageId.make(writeIds.messageId),
+        text: "Write handoff notes.",
+        attachments: [],
+        dispatchMode: { type: "start_immediately" },
+        createdBy: "agent",
+        creationSource: "server",
+        modelSelection: selection,
+      });
+      yield* worker.drain();
+      const write = (yield* runs(threadId)).find((r) => r.userMessageId === writeIds.messageId)!;
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:${write.id}:running`),
+            type: "run.updated",
+            threadId,
+            runId: write.id,
+            occurredAt: now,
+            payload: { ...write, status: "running", startedAt: now },
+          },
+        ],
+      });
+      // Queue an automatic child-result notification (no explicit model -> follows spent thread
+      // selection) and the handoff run (later edited to the open account).
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`wake:${threadId}`),
+        threadId,
+        messageId: MessageId.make(`message:wake:${threadId}`),
+        text: "Child finished.",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+        notification: {
+          source: { kind: "delegated_task", taskIds: [NodeId.make("task:1")] },
+          outcome: "completed",
+          summary: "Child finished",
+        },
+      });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(`server:handoff:${threadId}:${first.id}`),
+        threadId,
+        messageId: MessageId.make(`handoff:${threadId}:${first.id}`),
+        text: "Handoff notes",
+        attachments: [],
+        dispatchMode: { type: "queue_after_active" },
+        createdBy: "agent",
+        creationSource: "server",
+        freshContext: true,
+        modelSelection: openSelection,
+      });
+      // Write turn fails at usage_limit on spent `selection`; both queued runs are held.
+      const queuedBefore = (yield* runs(threadId)).filter((r) => r.status === "queued");
+      yield* sink.write({
+        events: [
+          {
+            id: EventId.make(`event:${write.id}:limit-error`),
+            type: "turn-item.updated",
+            threadId,
+            runId: write.id,
+            nodeId: write.rootNodeId!,
+            occurredAt: now,
+            payload: {
+              id: TurnItemId.make(`error:${write.id}`),
+              threadId,
+              runId: write.id,
+              nodeId: write.rootNodeId!,
+              providerThreadId: write.providerThreadId!,
+              providerTurnId: null,
+              nativeItemRef: null,
+              parentItemId: null,
+              ordinal: 1,
+              type: "error",
+              status: "failed",
+              title: "Usage limit reached",
+              failure: {
+                class: "usage_limit",
+                message: "Plan limit reached.",
+                resetAt: null,
+                code: null,
+                retryable: null,
+              },
+              startedAt: now,
+              completedAt: now,
+              updatedAt: now,
+            },
+          },
+          {
+            id: EventId.make(`event:${write.id}:failed`),
+            type: "run.updated",
+            threadId,
+            runId: write.id,
+            occurredAt: now,
+            payload: { ...write, status: "failed", completedAt: now },
+          },
+          ...queuedBefore.map((q) => ({
+            id: EventId.make(`event:${q.id}:held`),
+            type: "run.updated" as const,
+            threadId,
+            runId: q.id,
+            occurredAt: now,
+            payload: { ...q, queueHeld: true },
+          })),
+        ],
+      });
+      yield* gate.hold(threadId, first.id);
+      // `queue.resume` must check usage limits on the gate-passing handoff (`openSelection`),
+      // not on the child-result wake at `queuedRunsInDeliveryOrder[0]` (`selection`).
+      const resumed = yield* orchestrator
+        .dispatch({
+          type: "queue.resume",
+          commandId: CommandId.make(`resume:${threadId}`),
+          threadId,
+        })
+        .pipe(Effect.exit);
+      assert.equal(resumed._tag, "Success");
+      const after = yield* runs(threadId);
+      const handoffRun = after.find(
+        (r) => r.userMessageId === MessageId.make(`handoff:${threadId}:${first.id}`),
+      )!;
+      const wakeRun = after.find(
+        (r) => r.userMessageId === MessageId.make(`message:wake:${threadId}`),
+      )!;
+      assert.notEqual(handoffRun.status, "queued");
+      assert.equal(handoffRun.providerInstanceId, openSelection.instanceId);
+      assert.equal(wakeRun.status, "queued");
+    }).pipe(Effect.provide(layerTwoClaudeAccounts)),
 );
