@@ -3021,6 +3021,19 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         storedQueuedRun = projection.runs.find((run) => run.id === runId);
       }
       if (storedQueuedRun === undefined) {
+        // Fork: a held gate whose queued owner send is itself `queueHeld` cannot start.
+        if (
+          forkQueueGate !== undefined &&
+          forkQueueGate.isHeld(threadId) &&
+          projection.runs.some(
+            (run) =>
+              run.status === "queued" &&
+              run.queueHeld === true &&
+              forkQueueGate.passes(threadId, run, projection.runs),
+          )
+        ) {
+          yield* forkQueueGate.onBlocked(threadId, latestStartedRun(projection.runs)?.id);
+        }
         return;
       }
       const queuedMessage = projection.messages.find(
@@ -3032,6 +3045,13 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         modelSelection,
         providerInstanceId: modelSelection.instanceId,
       };
+      // Fork: notify the gate when a held gate's queued owner send cannot start.
+      const releaseBlockedGate = () =>
+        forkQueueGate !== undefined &&
+        forkQueueGate.isHeld(threadId) &&
+        forkQueueGate.passes(threadId, queuedRun, projection.runs)
+          ? forkQueueGate.onBlocked(threadId, latestStartedRun(projection.runs)?.id)
+          : Effect.void;
       // A limited provider would fail and consume every waiting message.
       if (
         usageLimitHoldsQueue(
@@ -3040,10 +3060,12 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           options?.userStarted === true ? undefined : yield* DateTime.now,
         )
       ) {
+        yield* releaseBlockedGate();
         return;
       }
       // Waits without a hold: lowering the thread's mode starts the queue again.
       if (isRuntimeModeAbove(projection.thread.runtimeMode, runtimeModeCeiling?.maxRuntimeMode)) {
+        yield* releaseBlockedGate();
         return;
       }
       // Failed worktree creation would run queued work in the project checkout; wait for the user.
@@ -3109,6 +3131,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
               payload: { ...run, queueHeld: true },
             })),
         );
+        yield* releaseBlockedGate();
         return unheld.length > 0;
       }
       // Move queued ordinals after runs that started while they waited to preserve transcript and checkpoint order.
@@ -9770,6 +9793,15 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (heldRunsToRelease.length === 0 &&
           queueIsHeld &&
           !skipsInheritedHold &&
+          // Fork: an owner send that passes the queue gate must not inherit `queueHeld` from unrelated held runs.
+          forkQueueGate?.passes(
+            command.threadId,
+            {
+              userMessageId: command.messageId,
+              restartContinuationOfRunId: command.restartContinuationOfRunId,
+            },
+            projection.runs,
+          ) !== true &&
           queuedRunStop?.skipsHeldQueue !== true)
           ? { queueHeld: true }
           : {}),
@@ -19763,9 +19795,22 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         }
       }
     }
+    // Fork: a client message queued behind the gate that released `queueHeld` runs must start the queue.
+    const unheldQueuedByMessage =
+      command.type === "message.dispatch" &&
+      committed.storedEvents.some(
+        ({ event }) =>
+          event.type === "run.updated" &&
+          event.payload.status === "queued" &&
+          event.payload.queueHeld === false,
+      ) &&
+      committed.storedEvents.some(
+        ({ event }) => event.type === "run.created" && event.payload.status === "queued",
+      );
     if (
       command.type === "queue.resume" ||
       command.type === "queued-run.start" ||
+      unheldQueuedByMessage ||
       (command.type === "thread.runtime-mode.set" && runtimeModeCeiling !== undefined)
     ) {
       yield* mapDispatchError(command)(

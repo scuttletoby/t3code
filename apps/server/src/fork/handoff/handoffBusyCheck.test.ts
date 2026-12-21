@@ -1375,6 +1375,277 @@ it.effect(
       }
     }).pipe(Effect.provide(layerClaudeThread)),
 );
+it.effect(
+  "a passing handoff send never inherits queueHeld, non-retry sends keep user-stopped runs held, and Stop on the source run drops write/handoff sends",
+  () =>
+    Effect.gen(function* () {
+      const { cwd, selection, work } = yield* ClaudeThread;
+      work.running = false;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const gate = yield* ThreadQueueGate.ThreadQueueGate;
+      yield* gate.setOwner({
+        decide: () => Effect.undefined,
+        passes: isHandoffSend,
+      });
+
+      const threadId = ThreadId.make("thread:queue-held-and-stop");
+      const now = yield* DateTime.now;
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${threadId}`),
+        threadId,
+        projectId: ProjectId.make("project:handoff-test"),
+        title: "Queue held and stop test",
+        modelSelection: selection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send(threadId, "first");
+      const first = (yield* runs(threadId))[0]!;
+      // Queue a user message behind the running first turn, then mark it `queueHeld: true` (as an earlier Stop does).
+      yield* send(threadId, "held-user");
+      const heldUser = (yield* runs(threadId)).find(
+        (r) => r.userMessageId === `message:${threadId}:held-user`,
+      )!;
+      yield* projections.apply({
+        id: EventId.make(`event:${heldUser.id}:hold`),
+        type: "run.updated",
+        threadId,
+        runId: heldUser.id,
+        occurredAt: now,
+        payload: { ...heldUser, queueHeld: true },
+      });
+
+      // 1. A passing gate send queued while `heldUser` has `queueHeld: true` must NOT inherit `queueHeld: true`.
+      const writeIds = handoffWriteIds(threadId, first.id, { fallback: true });
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        commandId: CommandId.make(writeIds.commandId),
+        threadId,
+        messageId: MessageId.make(writeIds.messageId),
+        text: "Write handoff notes.",
+        attachments: [],
+        createdBy: "agent",
+        creationSource: "server",
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const queuedWrite = (yield* runs(threadId)).find(
+        (r) => r.userMessageId === writeIds.messageId,
+      )!;
+      assert.equal(queuedWrite.status, "queued");
+      assert.notEqual(queuedWrite.queueHeld, true);
+      // Cancel the queued write so we can test non-retry handoff dispatch on the completed first run.
+      yield* orchestrator.dispatch({
+        type: "queued-run.cancel",
+        commandId: CommandId.make(`cancel:${queuedWrite.id}`),
+        threadId,
+        runId: queuedWrite.id,
+      });
+
+      // 2. Non-retry handoff dispatched while `gate` is held and `heldUser` is `queueHeld: true` must NOT resume `heldUser`.
+      yield* complete(first);
+      yield* gate.hold(threadId, first.id);
+      const handoff = { ...handoffCommand(threadId, first.id), modelSelection: selection };
+      assert.equal(yield* dispatchHandoff(handoff), "sent");
+      const afterHandoff = yield* runs(threadId);
+      const userAfter = afterHandoff.find((r) => r.id === heldUser.id)!;
+      assert.equal(userAfter.status, "queued");
+      assert.equal(userAfter.queueHeld, true);
+
+      // 3. User Stop (`thread.stop`) on a completed source run drops BOTH `handoff-write:` and `handoff:` sends.
+      const stopThread = ThreadId.make("thread:source-stopped");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${stopThread}`),
+        threadId: stopThread,
+        projectId: ProjectId.make("project:handoff-test"),
+        title: "Source stopped test",
+        modelSelection: selection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send(stopThread, "first");
+      const stopFirst = (yield* runs(stopThread))[0]!;
+      yield* complete(stopFirst);
+      yield* orchestrator.dispatch({
+        type: "thread.stop",
+        commandId: CommandId.make(`stop:${stopThread}`),
+        threadId: stopThread,
+      });
+      const stopWriteIds = handoffWriteIds(stopThread, stopFirst.id, { fallback: true });
+      assert.equal(
+        yield* dispatchHandoff({
+          type: "message.dispatch",
+          commandId: CommandId.make(stopWriteIds.commandId),
+          threadId: stopThread,
+          messageId: MessageId.make(stopWriteIds.messageId),
+          text: "Write notes",
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+          dispatchMode: { type: "start_immediately" },
+        }),
+        "dropped",
+      );
+      assert.equal(
+        yield* dispatchHandoff({
+          ...handoffCommand(stopThread, stopFirst.id),
+          modelSelection: selection,
+        }),
+        "dropped",
+      );
+    }).pipe(Effect.provide(layerClaudeThread)),
+);
+
+it.effect(
+  "a queued handoff blocked in startNextQueuedRunOnce releases the queue gate, and a client message unholding a held queue restarts it",
+  () =>
+    Effect.gen(function* () {
+      const { cwd, selection, work } = yield* ClaudeThread;
+      work.running = false;
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const projections = yield* ProjectionStore.ProjectionStoreV2;
+      const gate = yield* ThreadQueueGate.ThreadQueueGate;
+      const projectId = ProjectId.make("project:handoff-blocked");
+      const now = yield* DateTime.now;
+
+      // 1. Blocked handoff (`providerFailed`): `startNextQueuedRunOnce` marks it `queueHeld: true`
+      // and calls `onBlocked`, releasing the gate so subsequent sends do not deadlock behind it.
+      yield* gate.setOwner({
+        decide: () => Effect.undefined,
+        passes: isHandoffSend,
+      });
+      const blockedThread = ThreadId.make("thread:gate-blocked");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${blockedThread}`),
+        threadId: blockedThread,
+        projectId,
+        title: "Blocked handoff test",
+        modelSelection: selection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send(blockedThread, "first");
+      const first = (yield* runs(blockedThread))[0]!;
+      yield* orchestrator.dispatch({
+        ...handoffCommand(blockedThread, first.id),
+        modelSelection: selection,
+        dispatchMode: { type: "queue_after_active" },
+      });
+      // End `first` as a failed provider run (with a root provider error item so `providerFailed` fires).
+      yield* projections.apply({
+        id: EventId.make(`event:${first.id}:error`),
+        type: "turn-item.updated",
+        threadId: blockedThread,
+        runId: first.id,
+        nodeId: first.rootNodeId!,
+        providerInstanceId: first.providerInstanceId,
+        occurredAt: now,
+        payload: {
+          id: TurnItemId.make(`error:${first.id}`),
+          threadId: blockedThread,
+          runId: first.id,
+          nodeId: first.rootNodeId!,
+          providerThreadId: first.providerThreadId!,
+          providerTurnId: null,
+          nativeItemRef: null,
+          parentItemId: null,
+          ordinal: 9,
+          type: "error",
+          status: "failed",
+          title: "Provider error",
+          startedAt: now,
+          completedAt: now,
+          updatedAt: now,
+          failure: {
+            code: "provider_error",
+            class: "provider_error",
+            message: "Transient provider error",
+            retryable: true,
+            resetAt: null,
+          },
+        },
+      });
+      yield* complete(first, { status: "failed" });
+      yield* gate.hold(blockedThread, first.id);
+      assert.isTrue(gate.isHeld(blockedThread));
+      // Trigger `startNextQueuedRun(blockedThread, { latestRunEnded: true })` via a new send:
+      // `startNextQueuedRunOnce` hits `providerFailed`, holds the queued handoff, and releases the gate.
+      yield* send(blockedThread, "unblock");
+      assert.isFalse(gate.isHeld(blockedThread));
+      const afterBlocked = yield* runs(blockedThread);
+      const unblockRun = afterBlocked.find(
+        (r) => r.userMessageId === `message:${blockedThread}:unblock`,
+      )!;
+      assert.notEqual(unblockRun.status, "queued");
+
+      // 2. Client message unholding a `queueHeld` handoff behind an owned held gate restarts the queue.
+      yield* gate.setOwner({
+        decide: () => Effect.undefined,
+        passes: isHandoffSend,
+        onBlocked: () => Effect.void,
+      });
+      const unholdThread = ThreadId.make("thread:client-unhold");
+      yield* orchestrator.dispatch({
+        type: "thread.create",
+        commandId: CommandId.make(`create:${unholdThread}`),
+        threadId: unholdThread,
+        projectId,
+        title: "Client unhold test",
+        modelSelection: selection,
+        runtimeMode: "full-access",
+        interactionMode: "default",
+        branch: null,
+        worktreePath: cwd,
+        createdBy: "user",
+        creationSource: "web",
+      });
+      yield* send(unholdThread, "first");
+      const first2 = (yield* runs(unholdThread))[0]!;
+      yield* orchestrator.dispatch({
+        ...handoffCommand(unholdThread, first2.id),
+        modelSelection: selection,
+        dispatchMode: { type: "queue_after_active" },
+      });
+      const queuedHandoff = (yield* runs(unholdThread)).find((r) =>
+        r.userMessageId.startsWith("handoff:"),
+      )!;
+      yield* complete(first2);
+      yield* projections.apply({
+        id: EventId.make(`event:${queuedHandoff.id}:hold`),
+        type: "run.updated",
+        threadId: unholdThread,
+        runId: queuedHandoff.id,
+        occurredAt: now,
+        payload: { ...queuedHandoff, queueHeld: true },
+      });
+      yield* gate.hold(unholdThread, first2.id);
+      // User sends a web message: unholds `queuedHandoff`, queues the user message behind the gate,
+      // and restarts the queue so `queuedHandoff` starts immediately instead of stranding idle.
+      yield* send(unholdThread, "second");
+      const afterSend = yield* runs(unholdThread);
+      const handoffAfter = afterSend.find((r) => r.id === queuedHandoff.id)!;
+      const secondAfter = afterSend.find(
+        (r) => r.userMessageId === `message:${unholdThread}:second`,
+      )!;
+      assert.notEqual(handoffAfter.status, "queued");
+      assert.equal(secondAfter.status, "queued");
+    }).pipe(Effect.provide(layerClaudeThread)),
+);
 
 it.effect("a handoff retry queued behind capture is not cancelled by a queued run behind it", () =>
   Effect.gen(function* () {
