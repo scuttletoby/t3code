@@ -11,6 +11,8 @@ import sys
 
 import yaml
 
+from fork_workflow_expr import gh_eval
+
 root = pathlib.Path(__file__).resolve().parents[2]
 path = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else root / ".github/workflows/fork-release.yml"
 text = path.read_text()
@@ -340,9 +342,84 @@ check("route and build_bundle skip on push when preflight reports already_releas
       jobs["route"].get("if") == "github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'"
       and jobs["build_bundle"].get("if") == "github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'",
       f"route={jobs['route'].get('if')}, build_bundle={jobs['build_bundle'].get('if')}")
-check("publish runs on inputs.publish or push to main when not already_released",
-      jobs["publish"].get("if") == "${{ inputs.publish || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.already_released != 'true') }}",
-      str(jobs["publish"].get("if")))
+publish_if = " ".join(str(jobs["publish"].get("if") or "").split())
+check("publish checks repository_id, !cancelled(), preflight, assemble, and inputs.publish or push to main when not already_released",
+      "github.repository_id == '1455037189'" in publish_if
+      and "!cancelled()" in publish_if
+      and "needs.preflight.result == 'success'" in publish_if
+      and "needs.assemble.result == 'success'" in publish_if
+      and "(inputs.publish || (github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.preflight.outputs.already_released != 'true'))" in publish_if,
+      publish_if)
+
+# GitHub's implicit success() on a job with no status function is false whenever ANY transitive
+# ancestor was skipped (e.g. `tests` skipped on push -> `assemble` -> `publish`). Simulate the
+# full job graph under GitHub's rule so a skipped-ancestor publish cannot regress.
+STATUS_FN = re.compile(r"\b(?:success|failure|cancelled|always)\(\s*\)")
+
+
+def eval_release_dag(event_name, *, ref="refs/heads/main", inputs=None, preflight_outputs=None,
+                     outcomes=None, cancelled=False):
+    inputs = inputs or {}
+    preflight_outputs = {"already_released": "false", **(preflight_outputs or {})}
+    outcomes = outcomes or {}
+    results, ancestors = {}, {}
+
+    def direct_needs(job):
+        raw = job.get("needs") or []
+        return [raw] if isinstance(raw, str) else list(raw)
+
+    while len(results) < len(jobs):
+        ready = [j for j, job in jobs.items() if j not in results and all(n in results for n in direct_needs(job))]
+        if not ready:
+            raise ValueError("cycle in jobs.*.needs")
+        for j in ready:
+            dn = direct_needs(jobs[j])
+            anc = set(dn)
+            for n in dn:
+                anc |= ancestors[n]
+            ancestors[j] = anc
+            all_anc_ok = all(results[a] == "success" for a in anc)
+            status = ("cancelled" if cancelled else
+                      "failure" if any(results[a] == "failure" for a in anc) else
+                      "skipped" if not all_anc_ok else "success")
+            raw_if = jobs[j].get("if")
+            expr = re.sub(r"^\$\{\{\s*|\s*\}\}$", "", str(raw_if).strip()) if raw_if is not None else "success()"
+            if not STATUS_FN.search(expr) and (cancelled or not all_anc_ok):
+                results[j] = "skipped"
+                continue
+            ctx = {
+                "status": status,
+                "github": {"event_name": event_name, "ref": ref, "repository_id": "1455037189"},
+                "inputs": inputs,
+                "needs": {n: {"result": results[n], "outputs": preflight_outputs if n == "preflight" else {}}
+                          for n in dn},
+            }
+            results[j] = outcomes.get(j, "success") if gh_eval(expr, ctx) else "skipped"
+    return results
+
+
+push_run = eval_release_dag("push")
+push_done = eval_release_dag("push", preflight_outputs={"already_released": "true"})
+push_fail = eval_release_dag("push", outcomes={"desktop_linux_x64": "failure"})
+push_cancel = eval_release_dag("push", cancelled=True)
+disp_pub = eval_release_dag("workflow_dispatch", inputs={"publish": True})
+disp_nopub = eval_release_dag("workflow_dispatch", inputs={"publish": False})
+disp_test_fail = eval_release_dag("workflow_dispatch", inputs={"publish": True}, outcomes={"tests": "failure"})
+call_pub = eval_release_dag("workflow_call", inputs={"publish": True})
+call_nopub = eval_release_dag("workflow_call", inputs={"publish": False})
+check("job graph: push to main publishes despite skipped tests; already_released, failures, cancel, and dispatch/call publish rules hold",
+      push_run["tests"] == "skipped" and push_run["assemble"] == "success" and push_run["publish"] == "success"
+      and push_done["build_bundle"] == "skipped" and push_done["assemble"] == "skipped" and push_done["publish"] == "skipped"
+      and push_fail["assemble"] == "skipped" and push_fail["publish"] == "skipped"
+      and push_cancel["publish"] == "skipped"
+      and disp_pub["tests"] == "success" and disp_pub["assemble"] == "success" and disp_pub["publish"] == "success"
+      and disp_nopub["assemble"] == "success" and disp_nopub["publish"] == "skipped"
+      and disp_test_fail["assemble"] == "skipped" and disp_test_fail["publish"] == "skipped"
+      and call_pub["tests"] == "success" and call_pub["publish"] == "success"
+      and call_nopub["assemble"] == "success" and call_nopub["publish"] == "skipped",
+      f"push={push_run['publish']} done={push_done['publish']} fail={push_fail['publish']} "
+      f"cancel={push_cancel['publish']} disp={disp_pub['publish']}/{disp_nopub['publish']}/{disp_test_fail['publish']} "
+      f"call={call_pub['publish']}/{call_nopub['publish']}")
 follow = yaml.safe_load((root / ".github/workflows/fork-follow.yml").read_text())
 check("fork-follow calls fork-release only on rebase (upstream catch-up, never same-base push race)",
       follow["jobs"]["release"].get("if") == "needs.plan.outputs.action == 'rebase'",
