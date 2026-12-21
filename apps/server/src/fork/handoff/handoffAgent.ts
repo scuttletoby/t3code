@@ -94,6 +94,7 @@ export function handoffAgentReply(
     return { ok: false, reason: "the write turn was stopped", noHandoff: true };
   }
   if (run.status === "failed") return { ok: false, reason: "the write turn failed" };
+  if (run.status === "cancelled") return { ok: false, reason: "the write turn was cancelled" };
   if (run.status === "interrupted" && handoffWriteTimedOut(items)) {
     return { ok: false, reason: "the write turn did not end in time" };
   }

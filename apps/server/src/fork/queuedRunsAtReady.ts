@@ -15,7 +15,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { forkParked } from "../serverActivation.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as WorkAdmission from "../workAdmission.ts";
-import { HANDOFF_MESSAGE_PREFIX } from "./handoff/handoffFacts.ts";
+import { HANDOFF_MESSAGE_PREFIX, HANDOFF_WRITE_PREFIX } from "./handoff/handoffFacts.ts";
 
 /** `ProviderRuntimeRecoveryService` commits each thread's changes under such a command id. */
 const RECOVERY_COMMAND_PREFIX = "command:runtime-reconcile:";
@@ -121,11 +121,15 @@ const resumeHeldQueues = Effect.gen(function* () {
         AND stream_id = ${threadId} AND event_type IN ('run.created', 'run.updated')
       ORDER BY sequence ASC
     `;
-    // A handoff's send that recovery took out before it started is no work cut: no send starts
-    // it again (handoffRunRemoved), so the queue goes on here and the next turn end decides again.
+    // A handoff or write-turn send that recovery cancelled before it started (e.g. continuation
+    // off or resend limit hit) is no work cut: no send starts it again (handoffRunRemoved), so
+    // the queue goes on here and the next turn end decides again.
     const handoffsCut = new Set<string>(
       runs.flatMap((run) =>
-        run.userMessageId.startsWith(HANDOFF_MESSAGE_PREFIX) && run.startedAt === null
+        run.status === "cancelled" &&
+        run.startedAt === null &&
+        (run.userMessageId.startsWith(HANDOFF_MESSAGE_PREFIX) ||
+          run.userMessageId.startsWith(HANDOFF_WRITE_PREFIX))
           ? [run.id]
           : [],
       ),

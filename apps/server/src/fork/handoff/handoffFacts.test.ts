@@ -25,6 +25,7 @@ import {
   HANDOFF_ACCOUNT_SUFFIX,
   HANDOFF_FALLBACK_SUFFIX,
   HANDOFF_LOUD_SUFFIX,
+  HANDOFF_RETRY_SUFFIX,
   handoffBlockers,
   handoffDispatchDropped,
   handoffThreadFacts,
@@ -267,6 +268,48 @@ describe("handoffDispatchDropped: the send's own check", () => {
         command,
         landing,
         (blocker) => blocker.kind !== "child-result-waiting",
+      ),
+    ).toBe(false);
+  });
+
+  it("allows fallback after a restart-cancelled write turn and retry after a recovery-cancelled handoff", () => {
+    const cancelledWrite = {
+      ...base,
+      runs: [
+        run(),
+        run({
+          id: RunId.make("write-2"),
+          ordinal: 2,
+          userMessageId: MessageId.make(
+            handoffWriteIds(threadId, runId, { fallback: true }).messageId,
+          ),
+          status: "cancelled",
+          startedAt: at(),
+          completedAt: at(),
+        }),
+      ],
+    } as Records;
+    expect(handoffDispatchDropped({ threadId, messageId: handoffMessageId }, cancelledWrite)).toBe(
+      false,
+    );
+    const cancelledHandoff = {
+      ...base,
+      runs: [
+        run(),
+        run({
+          id: RunId.make("handoff-2"),
+          ordinal: 2,
+          userMessageId: handoffMessageId,
+          status: "cancelled",
+          startedAt: at(),
+          completedAt: at(),
+        }),
+      ],
+    } as Records;
+    expect(
+      handoffDispatchDropped(
+        { threadId, messageId: `${handoffMessageId}${HANDOFF_RETRY_SUFFIX}` },
+        cancelledHandoff,
       ),
     ).toBe(false);
   });
