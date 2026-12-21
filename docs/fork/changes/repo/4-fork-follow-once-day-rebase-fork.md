@@ -1,4 +1,4 @@
-- Change: fork-follow: once a day, rebase the fork onto upstream's newest tag, test, and release only when green; on trouble, open one issue.
+- Change: fork-follow: once a day, rebase the fork onto upstream's newest tag, test, and release only when green (upstream catch-up only; same-base releases follow `main` in `fork-release.yml`); on trouble, open one issue.
 - Why: Stay close to upstream without manual work.
 - Setting: repository variable `FORK_FOLLOW_CHANNEL`
 - Default: `nightly`

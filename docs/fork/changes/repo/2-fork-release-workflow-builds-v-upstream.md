@@ -1,5 +1,5 @@
 - Change: Fork release workflow: builds `v<upstream>.fork.<n>` with the Linux and Windows CLI archives and unsigned desktop apps.
 - Why: The fork needs its own releases to install and update from.
 - Setting: none
-- Default: run by hand or by fork-follow
+- Default: runs on every push to `main` (light checks only, cancelling superseded push runs), by hand, or via `fork-follow` on upstream catch-up rebases
 - PR: [#2](https://github.com/scuttletoby/t3code/pull/2)
