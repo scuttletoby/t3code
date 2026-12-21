@@ -13,6 +13,7 @@ fork build), with a cold copy of the data first and a way back. It is built in s
 | OS adapter        | `lib/golive/osadapter.py`   | systemd user units only; other systems refuse until written  |
 | `copy`, restore   | `lib/golive/coldcopy.py`    | the practice stop: a cold copy; the restore primitive        |
 | `rehearse`        | `lib/golive/rehearse.py`    | the target build tried on a clone of a copy (R0-R5)          |
+| `stage`           | `lib/golive/stage.py`       | download, verify and extract a release into `stageDir`       |
 | `back`, `status`  | `lib/golive/back.py`        | the way back (W1-W3); read only: is T3 up and right?         |
 | kept runtime      | `lib/golive/keptruntime.py` | the old build's runtime, kept for W1 (upstream prunes it)    |
 | strays            | `lib/golive/strays.py`      | servers the boot service did not start; their SSH clients    |
@@ -462,17 +463,28 @@ Automatic updates, Advanced; person-only) names the program T3 hands its updates
 button, a client's request and automatic updates alike. Set it to
 `/usr/local/libexec/t3-golive/current/bin/t3-golive-update` (`t3-golive update-request` with no arguments). T3 runs
 it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `T3CODE_UPDATE_CURRENT_VERSION` and
-`T3CODE_UPDATE_ORIGIN` (`manual`: a person, or `automatic`) set, and waits up to two minutes. It refuses unless the
-asked build is `targetVersion`, `check` passes and the last rehearsal passed for the staged build from the live
-one; then it starts `t3-golive switch` detached (manual: now, SSH clients included, as `--owner-says-go
---ssh-clients-ok`; automatic: at the quiet point, which needs `quietCommand`) and exits 0. The switch runs the
-pre hooks, the copy, the rehearsed build's update, the verify and the post hooks, and restarts T3 itself. A refusal
-exits 1 and its first line is what T3 shows, e.g. `golive: another golive run is active: switch (pid ..., since
-...)` while a switch runs (one run at a time: the request never races it). `check` refuses while automatic updates
-are on and `updateCommand` is not this kit's `bin/t3-golive-update`; `status` fails then, and also when the live
-build knows `updateCommand` (its report has `fork.settings.updateCommandSet`) and it is not the kit's. A build older
-than the setting cannot store it: `check` and `status` say so in a note, and the first switch to a build that has
-it is a `t3-golive switch`.
+`T3CODE_UPDATE_ORIGIN` (`manual`: a person, or `automatic`) set, and waits up to two minutes.
+
+- **Following newer releases (`golive.releaseBaseUrl` set):** any newer exact version T3 asks for is accepted
+  (not only the pin in `golive.targetVersion`). If that version is already staged and freshly rehearsed from the
+  live build, `update-request` starts `t3-golive switch` detached (manual: now, SSH clients included, as
+  `--owner-says-go --ssh-clients-ok`; automatic: at the quiet point, which needs `quietCommand`). Otherwise it
+  starts `t3-golive rollout --here --target <version>` detached (exiting 0 to T3 at once), which holds
+  `<stateDir>/rollout.lock` across the whole pipeline: downloads and checksum-verifies the release into `stageDir`
+  (`t3-golive stage`), takes a cold copy if no complete copy of the live build exists yet, rehearses on a clone
+  (`t3-golive rehearse`), and then runs the switch with verify and automatic W1 rollback. A concurrent request
+  while a rollout or switch is active is refused immediately.
+- **Pinned mode (`golive.releaseBaseUrl` unset):** refuses unless the asked build is `targetVersion`, `check`
+  passes and the last rehearsal passed for the staged build from the live one; then starts `t3-golive switch`
+  detached.
+
+The switch runs the pre hooks, the copy, the rehearsed build's update, the verify and the post hooks, and restarts
+T3 itself. A refusal exits 1 and its first line is what T3 shows, e.g. `golive: another golive run is active:
+switch (pid ..., since ...)` while a switch runs (one run at a time: the request never races it). `check` refuses
+while automatic updates are on and `updateCommand` is not this kit's `bin/t3-golive-update` (preferring the stable
+`current` link); `status` fails then, and also when the live build knows `updateCommand` (its report has
+`fork.settings.updateCommandSet`) and it is not the kit's. A build older than the setting cannot store it: `check`
+and `status` say so in a note, and the first switch to a build that has it is a `t3-golive switch`.
 
 ## Backups and disk (`keepCopies`, `lib/golive/prune.py`)
 
@@ -1028,6 +1040,7 @@ There is no flag or environment variable to point elsewhere. Placeholder values:
   "golive": {
     "home": "/path/to/the/t3/home",
     "targetVersion": "0.0.0-example.fork.1",
+    "releaseBaseUrl": "https://github.com/OWNER/FORK/releases/download",
     "stageDir": "/path/to/the/downloaded/release",
     "backupDir": "/path/to/the/backups",
     "stateDir": "/path/to/the/kit/state",
@@ -1041,7 +1054,11 @@ There is no flag or environment variable to point elsewhere. Placeholder values:
 ```
 
 `stageDir` holds `SHA256SUMS`, the archive `t3-<version>-<platform>.tar.gz`, and the archive extracted into
-`<stageDir>/<version>/` (`tar -xzf <archive> -C <stageDir>/<version> --strip-components=1`). `stateDir` holds
+`<stageDir>/<version>/` (`tar -xzf <archive> -C <stageDir>/<version> --strip-components=1`). `releaseBaseUrl` is
+optional (`https://`, laid out as `<url>/v<version>/SHA256SUMS` and `t3-<version>-<platform>.tar.gz`); when set,
+`t3-golive stage` and `t3-golive rollout` can stage releases automatically and `t3-golive-update` follows newer
+releases T3 asks for (install the updated kit before adding `releaseBaseUrl` to the machine file, as an older kit
+refuses unknown keys). `stateDir` holds
 the lock and the journal; it is required, and no environment variable moves it, so a detached `switch` and a
 `check` from a shell always find the same lock and journal. `stateDir`, `backupDir` and `stageDir` must be
 outside the T3 home (check writes nothing there). `freeFloorMb` is optional (default 2048). For `copy`:
