@@ -213,6 +213,81 @@ export function GuardApprovalCard({
 }) {
   const { approval, result } = row;
   const [opened, setOpened] = useState(false);
+  if (approval.kind === "override") {
+    const taskTitle = approval.title ?? approval.toolName ?? "Start";
+    return (
+      <div className="flex min-w-0 flex-col gap-1.5">
+        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
+          <span className="font-mono font-medium text-foreground">{approval.guard}</span>
+          <span className="font-medium text-foreground break-words">
+            <Shown text={taskTitle} />
+          </span>
+        </div>
+        {approval.reason === "" ? null : (
+          <p className="text-xs break-words text-muted-foreground">
+            <Shown text={approval.reason} />
+          </p>
+        )}
+        <div className="flex flex-wrap items-center gap-2">
+          {result === null ? (
+            <>
+              <Button size="sm" disabled={pressing} onClick={() => void decide(row, "approve")}>
+                Allow once
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={pressing}
+                onClick={() => void decide(row, "decline")}
+              >
+                Decline
+              </Button>
+            </>
+          ) : (
+            <>
+              <p className="text-xs" role="status">
+                {result.text}
+              </p>
+              {result.retry ? (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={pressing}
+                  onClick={() => void decide(row, result.decision)}
+                >
+                  Try again
+                </Button>
+              ) : null}
+            </>
+          )}
+          <Button size="xs" variant="ghost" onClick={() => setOpened((prev) => !prev)}>
+            {opened ? "Hide details" : "Details"}
+          </Button>
+        </div>
+        {opened ? (
+          <div className="flex flex-col gap-1">
+            <p className="text-xs break-all text-muted-foreground">
+              Thread{" "}
+              <ThreadLink
+                environmentId={row.environmentId}
+                threadId={approval.threadId}
+                title={approval.threadTitle}
+              />
+              {approval.toolName ? (
+                <>
+                  {" "}
+                  · tool <span className="font-mono">{approval.toolName}</span>
+                </>
+              ) : null}
+            </p>
+            <pre className="max-h-48 overflow-auto rounded-md bg-muted px-2 py-1.5 font-mono text-xs break-all whitespace-pre-wrap">
+              <Shown text={approval.command} />
+            </pre>
+          </div>
+        ) : null}
+      </div>
+    );
+  }
   const size = commandSize(approval.command);
   const whole = !size.long || opened;
   return (

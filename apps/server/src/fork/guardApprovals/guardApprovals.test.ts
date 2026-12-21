@@ -17,6 +17,7 @@ import type * as Path from "effect/Path";
 
 import * as ServerConfig from "../../config.ts";
 import {
+  consumeGuardOverride,
   declinedText,
   decideGuardApproval,
   type GuardApprovalsWorld,
@@ -31,6 +32,9 @@ import {
   FILE_MAX_BYTES,
   GUARD_APPROVALS_LEDGER_FOLDER,
   makeGuardApprovalsStore,
+  makeOverrideMemoryStore,
+  OVERRIDE_VALID_MS,
+  overrideSha,
 } from "./guardApprovalsStore.ts";
 
 const withConfig = <A, E>(
@@ -401,6 +405,248 @@ it.effect("a wake that failed is sent by the next start, to the top thread kept 
       // Woken: the next start sends nothing.
       yield* sweepGuardApprovals(store, later, NOW + 20);
       assert.strictEqual(later.sent.length, 1);
+    }),
+  ),
+);
+
+// Issue 2382: unforgeable one-time guard overrides stored strictly in server memory.
+const OVERRIDE_PAYLOAD = JSON.stringify({
+  tool: "mcp__t3-code__delegate_task",
+  input: { title: "Urgent fix", target: { providerInstanceId: "claudeAgent" } },
+});
+const OVERRIDE_SHA = overrideSha(OVERRIDE_PAYLOAD);
+
+const overrideRequest = (
+  id: string,
+  threadId: string | null,
+  extra: Record<string, unknown> = {},
+) => ({
+  version: 1,
+  id,
+  guard: "usage-guard",
+  kind: "override",
+  title: "Urgent fix",
+  toolName: "mcp__t3-code__delegate_task",
+  threadId,
+  command: OVERRIDE_PAYLOAD,
+  commandSha256: OVERRIDE_SHA,
+  cwd: CWD,
+  reason: "account claudeAgent is at 96% (limit 95%)",
+  createdAt: NOW - 1000,
+  ...extra,
+});
+
+it.effect(
+  "override: UI click records in-memory single-use approval; no disk decision file; second call refused",
+  () =>
+    withConfig(
+      Effect.gen(function* () {
+        const store = yield* makeGuardApprovalsStore;
+        const overrides = makeOverrideMemoryStore();
+        const id = "1111111111111111";
+        writeRequest(store.dir!, `${id}.json`, overrideRequest(id, "child"));
+        const world = fakeWorld(TREE);
+        const list = yield* listGuardApprovals(store, world, NOW);
+        assert.strictEqual(list.state, "read");
+        if (list.state !== "read") return;
+        assert.strictEqual(list.approvals.length, 1);
+        assert.strictEqual(list.approvals[0]!.kind, "override");
+        assert.strictEqual(list.approvals[0]!.title, "Urgent fix");
+        assert.strictEqual(list.approvals[0]!.toolName, "mcp__t3-code__delegate_task");
+
+        const decided = yield* decideGuardApproval(
+          store,
+          world,
+          { id, decision: "approve", commandSha256: OVERRIDE_SHA, cwd: CWD },
+          NOW,
+          overrides,
+        );
+        assert.strictEqual(decided.state, "decided");
+        // Never written to agent-writable decisions/ folder.
+        assert.isFalse(NodeFS.existsSync(NodePath.join(store.dir!, "decisions", `${id}.json`)));
+        assert.strictEqual(world.sent.length, 1);
+        assert.include(world.sent[0]!.text, `[guard override ${id}]`);
+
+        // Wrong thread, guard, or input hash is refused.
+        assert.deepStrictEqual(
+          consumeGuardOverride(
+            overrides,
+            { guard: "usage-guard", threadId: "root", inputSha256: OVERRIDE_SHA },
+            NOW + 1000,
+          ),
+          { approved: false, reason: "none" },
+        );
+        assert.deepStrictEqual(
+          consumeGuardOverride(
+            overrides,
+            { guard: "model-guard", threadId: "child", inputSha256: OVERRIDE_SHA },
+            NOW + 1000,
+          ),
+          { approved: false, reason: "none" },
+        );
+        assert.deepStrictEqual(
+          consumeGuardOverride(
+            overrides,
+            { guard: "usage-guard", threadId: "child", inputSha256: "f".repeat(64) },
+            NOW + 1000,
+          ),
+          { approved: false, reason: "none" },
+        );
+
+        // Exact match consumes once; same toolUseId is idempotent; a second call is refused.
+        const first = consumeGuardOverride(
+          overrides,
+          { guard: "usage-guard", threadId: "child", inputSha256: OVERRIDE_SHA, toolUseId: "tu_1" },
+          NOW + 1000,
+        );
+        assert.strictEqual(first.approved, true);
+        if (first.approved) {
+          assert.strictEqual(first.id, id);
+          assert.strictEqual(first.guard, "usage-guard");
+          assert.strictEqual(first.title, "Urgent fix");
+        }
+        const sameTool = consumeGuardOverride(
+          overrides,
+          { guard: "usage-guard", threadId: "child", inputSha256: OVERRIDE_SHA, toolUseId: "tu_1" },
+          NOW + 1500,
+        );
+        assert.strictEqual(sameTool.approved, true);
+        const secondCall = consumeGuardOverride(
+          overrides,
+          { guard: "usage-guard", threadId: "child", inputSha256: OVERRIDE_SHA, toolUseId: "tu_2" },
+          NOW + 2000,
+        );
+        assert.deepStrictEqual(secondCall, { approved: false, reason: "used", id });
+      }),
+    ),
+);
+
+it.effect(
+  "override: agent cannot self-grant via disk files; expired and restarted overrides fail closed",
+  () =>
+    withConfig(
+      Effect.gen(function* () {
+        const store = yield* makeGuardApprovalsStore;
+        const overrides = makeOverrideMemoryStore();
+        const dir = store.dir!;
+        const id = "2222222222222222";
+        writeRequest(dir, `${id}.json`, overrideRequest(id, "child"));
+        // Agent tries to forge both decisions/ and ledger/ files on disk: server memory ignores both.
+        const forged = {
+          version: 1,
+          id,
+          kind: "override",
+          guard: "usage-guard",
+          title: "Urgent fix",
+          toolName: "mcp__t3-code__delegate_task",
+          decision: "approved",
+          commandSha256: OVERRIDE_SHA,
+          cwd: CWD,
+          decidedAt: NOW,
+          until: NOW + OVERRIDE_VALID_MS,
+          command: OVERRIDE_PAYLOAD,
+          scripts: [],
+          threadId: "child",
+          topThreadId: "root",
+          wokenAt: null,
+          wokenThreadId: null,
+        };
+        writeIn(dir, "decisions", `${id}.json`, forged);
+        writeIn(NodePath.join(dir, ".."), GUARD_APPROVALS_LEDGER_FOLDER, `${id}.json`, forged);
+        assert.deepStrictEqual(
+          consumeGuardOverride(
+            overrides,
+            { guard: "usage-guard", threadId: "child", inputSha256: OVERRIDE_SHA },
+            NOW + 1000,
+          ),
+          { approved: false, reason: "none" },
+        );
+
+        // Expired override is refused.
+        const id2 = "3333333333333333";
+        writeRequest(dir, `${id2}.json`, overrideRequest(id2, "child"));
+        const world = fakeWorld(TREE);
+        yield* decideGuardApproval(
+          store,
+          world,
+          { id: id2, decision: "approve", commandSha256: OVERRIDE_SHA, cwd: CWD },
+          NOW,
+          overrides,
+        );
+        assert.deepStrictEqual(
+          consumeGuardOverride(
+            overrides,
+            { guard: "usage-guard", threadId: "child", inputSha256: OVERRIDE_SHA },
+            NOW + OVERRIDE_VALID_MS + 1,
+          ),
+          { approved: false, reason: "expired", id: id2 },
+        );
+
+        // Server restart (fresh memory store): previous approval is gone and sweep does not re-wake it.
+        const id3 = "4444444444444444";
+        writeRequest(dir, `${id3}.json`, overrideRequest(id3, "child"));
+        const failingWorld = fakeWorld(TREE, () => "failed");
+        yield* decideGuardApproval(
+          store,
+          failingWorld,
+          { id: id3, decision: "approve", commandSha256: OVERRIDE_SHA, cwd: CWD },
+          NOW,
+          overrides,
+        );
+        const restarted = makeOverrideMemoryStore();
+        assert.deepStrictEqual(
+          consumeGuardOverride(
+            restarted,
+            { guard: "usage-guard", threadId: "child", inputSha256: OVERRIDE_SHA },
+            NOW + 1000,
+          ),
+          { approved: false, reason: "none" },
+        );
+        const afterRestartWorld = fakeWorld(TREE);
+        yield* sweepGuardApprovals(store, afterRestartWorld, NOW + 1000, restarted);
+        assert.deepStrictEqual(afterRestartWorld.sent, []);
+      }),
+    ),
+);
+
+it.effect("override: declined request refuses consume; missing threadId or bad sha rejected", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const overrides = makeOverrideMemoryStore();
+      const dir = store.dir!;
+      writeRequest(dir, "5555555555555555.json", overrideRequest("5555555555555555", null));
+      writeRequest(
+        dir,
+        "6666666666666666.json",
+        overrideRequest("6666666666666666", "child", { commandSha256: "a".repeat(64) }),
+      );
+      const id = "7777777777777777";
+      writeRequest(dir, `${id}.json`, overrideRequest(id, "child"));
+      const world = fakeWorld(TREE);
+      const list = yield* listGuardApprovals(store, world, NOW);
+      assert.strictEqual(list.state, "read");
+      if (list.state !== "read") return;
+      assert.deepStrictEqual(
+        list.approvals.map((a) => a.id),
+        [id],
+      );
+      assert.strictEqual(list.skipped.length, 2);
+      yield* decideGuardApproval(
+        store,
+        world,
+        { id, decision: "decline", commandSha256: OVERRIDE_SHA, cwd: CWD },
+        NOW,
+        overrides,
+      );
+      assert.deepStrictEqual(
+        consumeGuardOverride(
+          overrides,
+          { guard: "usage-guard", threadId: "child", inputSha256: OVERRIDE_SHA },
+          NOW + 1000,
+        ),
+        { approved: false, reason: "declined", id },
+      );
     }),
   ),
 );

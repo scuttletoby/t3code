@@ -27,6 +27,8 @@ export const GUARD_APPROVALS_ENV = "T3CODE_GUARD_APPROVALS_DIR";
 export const PENDING_MS = 24 * 60 * 60 * 1000;
 /** How long an approval lets the guard run the command (`until` in the decision). */
 export const DECISION_VALID_MS = 24 * 60 * 60 * 1000;
+/** Short life for a one-time guard override (issue 2382): both pending request and approved TTL. */
+export const OVERRIDE_VALID_MS = 15 * 60 * 1000;
 /** A request dated further ahead than this is skipped (the guard's clock skew). */
 export const FUTURE_MS = 5 * 60 * 1000;
 /** Files older than this (by mtime) are removed at the start. */
@@ -37,6 +39,11 @@ const TEMP_PRUNE_MS = 60 * 60 * 1000;
 export const FILE_MAX_BYTES = 256 * 1024;
 /** The guard files no request for a longer command: the owner could not read all of it. */
 const COMMAND_MAX = 20_000;
+/** Longer canonical payload for an override request (tool_name + tool_input JSON). */
+const OVERRIDE_COMMAND_MAX = 64_000;
+const TITLE_MAX = 200;
+const TOOL_NAME_MAX = 128;
+const MEMORY_OVERRIDES_MAX = 2000;
 /** Folder entries looked at per listing, and the newest files read of them, at most. */
 const ENTRIES_MAX = 20_000;
 const SCAN_MAX = 2000;
@@ -75,10 +82,22 @@ export function approvalSha(command: string, scripts: ReadonlyArray<GuardScript>
   return NodeCrypto.createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+/** Exact SHA-256 of the canonical JSON payload for a guard override request (issue 2382). */
+export function overrideSha(payload: string): string {
+  return NodeCrypto.createHash("sha256").update(payload, "utf8").digest("hex");
+}
+
+export type GuardRequestKind = "command" | "override";
+
 /** The guard's file, as read: every field checked for shape, and its sha recomputed. */
 export interface GuardRequest {
   readonly id: string;
   readonly guard: string;
+  readonly kind: GuardRequestKind;
+  /** Task title for `"override"` requests; `null` for `"command"` requests. */
+  readonly title: string | null;
+  /** Tool name for `"override"` requests; `null` for `"command"` requests. */
+  readonly toolName: string | null;
   /** The guard's T3CODE_THREAD_ID; `null` when the session had none (not a T3 thread). */
   readonly threadId: string | null;
   readonly command: string;
@@ -106,6 +125,10 @@ export interface GuardDecision {
 
 /** The server's record of a decision it wrote, with what its wake needs; the only thing relayed. */
 export interface GuardLedgerEntry extends GuardDecision {
+  readonly kind?: GuardRequestKind;
+  readonly guard?: string;
+  readonly title?: string | null;
+  readonly toolName?: string | null;
   readonly command: string;
   readonly scripts: ReadonlyArray<GuardScript>;
   readonly threadId: string | null;
@@ -113,6 +136,154 @@ export interface GuardLedgerEntry extends GuardDecision {
   readonly topThreadId: string | null;
   readonly wokenAt: number | null;
   readonly wokenThreadId: string | null;
+}
+
+/**
+ * One UI-decided guard override, kept strictly in this server process's memory (never loaded from
+ * disk, so no file an agent can write ever grants an override; issue 2382).
+ */
+export interface OverrideMemoryEntry {
+  readonly id: string;
+  readonly guard: string;
+  readonly threadId: string;
+  readonly title: string;
+  readonly inputSha256: string;
+  readonly decision: "approved" | "declined";
+  readonly approvedAt: number;
+  readonly expiresAt: number;
+  usedAt: number | null;
+  usedByToolUseId: string | null;
+}
+
+export type OverrideConsumeResult =
+  | {
+      readonly approved: true;
+      readonly id: string;
+      readonly guard: string;
+      readonly title: string;
+      readonly approvedAt: number;
+      readonly expiresAt: number;
+    }
+  | {
+      readonly approved: false;
+      readonly reason: "none" | "declined" | "expired" | "used";
+      readonly id?: string;
+    };
+
+export interface OverrideMemoryStore {
+  readonly record: (entry: Omit<OverrideMemoryEntry, "usedAt" | "usedByToolUseId">) => void;
+  readonly hasLive: (id: string, now: number) => boolean;
+  readonly consume: (
+    input: {
+      readonly guard: string;
+      readonly threadId: string;
+      readonly inputSha256: string;
+      readonly toolUseId?: string | undefined;
+    },
+    now: number,
+  ) => OverrideConsumeResult;
+}
+
+/** Process-local memory store for one-time UI-approved guard overrides. Cleared on restart. */
+export function makeOverrideMemoryStore(): OverrideMemoryStore {
+  const entries = new Map<string, OverrideMemoryEntry>();
+
+  const prune = (now: number) => {
+    const cutoff = now - OVERRIDE_VALID_MS;
+    for (const [id, entry] of entries) {
+      if (entry.expiresAt <= cutoff) entries.delete(id);
+    }
+    while (entries.size > MEMORY_OVERRIDES_MAX) {
+      const oldest = entries.keys().next().value;
+      if (oldest === undefined) break;
+      entries.delete(oldest);
+    }
+  };
+
+  return {
+    record: (entry) => {
+      prune(entry.approvedAt);
+      if (entries.has(entry.id)) return;
+      entries.set(entry.id, { ...entry, usedAt: null, usedByToolUseId: null });
+    },
+    hasLive: (id, now) => {
+      const entry = entries.get(id);
+      return (
+        entry !== undefined &&
+        entry.decision === "approved" &&
+        entry.usedAt === null &&
+        entry.expiresAt > now
+      );
+    },
+    consume: (input, now) => {
+      const toolUseId =
+        typeof input.toolUseId === "string" && input.toolUseId.trim() !== ""
+          ? input.toolUseId.trim()
+          : null;
+      const matching: Array<OverrideMemoryEntry> = [];
+      for (const entry of entries.values()) {
+        if (
+          entry.guard === input.guard &&
+          entry.threadId === input.threadId &&
+          entry.inputSha256 === input.inputSha256
+        ) {
+          matching.push(entry);
+        }
+      }
+      // Prefer newest first: a fresh owner approval wins over an earlier consumed/expired one.
+      matching.sort((a, b) => b.approvedAt - a.approvedAt);
+      // 1. Live unused approval, or idempotent retry of the exact same toolUseId.
+      for (const entry of matching) {
+        if (entry.decision !== "approved" || entry.expiresAt <= now) continue;
+        if (entry.usedAt === null) {
+          entry.usedAt = now;
+          entry.usedByToolUseId = toolUseId ?? "<consumed>";
+          prune(now);
+          return {
+            approved: true,
+            id: entry.id,
+            guard: entry.guard,
+            title: entry.title,
+            approvedAt: entry.approvedAt,
+            expiresAt: entry.expiresAt,
+          };
+        }
+        if (toolUseId !== null && entry.usedByToolUseId === toolUseId) {
+          prune(now);
+          return {
+            approved: true,
+            id: entry.id,
+            guard: entry.guard,
+            title: entry.title,
+            approvedAt: entry.approvedAt,
+            expiresAt: entry.expiresAt,
+          };
+        }
+      }
+      // 2. Live decline (owner explicitly declined this start).
+      const declined = matching.find((e) => e.decision === "declined" && e.expiresAt > now);
+      if (declined !== undefined) {
+        prune(now);
+        return { approved: false, reason: "declined", id: declined.id };
+      }
+      // 3. Already consumed by another tool call.
+      const used = matching.find(
+        (e) => e.decision === "approved" && e.usedAt !== null && e.expiresAt > now,
+      );
+      if (used !== undefined) {
+        prune(now);
+        return { approved: false, reason: "used", id: used.id };
+      }
+      // 4. Expired approval.
+      const expired = matching.find((e) => e.decision === "approved" && e.expiresAt <= now);
+      prune(now);
+      if (expired !== undefined) {
+        entries.delete(expired.id);
+        return { approved: false, reason: "expired", id: expired.id };
+      }
+      return { approved: false, reason: "none" };
+    },
+  };
 }
 
 export interface GuardSkipped {
@@ -163,25 +334,65 @@ function decodeGuardRequest(file: string, text: string): Decoded {
   if (file !== `${r.id}.json`) return bad("its name is not <its id>.json");
   if (typeof r.guard !== "string" || !GUARD.test(r.guard))
     return bad("its guard is not a plain name");
+  const rawKind = r.kind;
+  if (rawKind !== undefined && rawKind !== "command" && rawKind !== "override") {
+    return bad("its kind is not command or override");
+  }
+  const kind: GuardRequestKind = rawKind ?? "command";
   if (r.threadId !== null && (typeof r.threadId !== "string" || !THREAD_ID.test(r.threadId))) {
     return bad("its threadId is not a thread id or null");
   }
+  if (kind === "override" && r.threadId === null) {
+    return bad("an override request must name its threadId");
+  }
+  const maxCommand = kind === "override" ? OVERRIDE_COMMAND_MAX : COMMAND_MAX;
   if (
     typeof r.command !== "string" ||
     r.command.trim() === "" ||
-    r.command.length > COMMAND_MAX ||
+    r.command.length > maxCommand ||
     r.command.includes("\u0000")
   ) {
-    return bad(`its command is empty, not text or longer than ${COMMAND_MAX} characters`);
+    return bad(`its command is empty, not text or longer than ${maxCommand} characters`);
   }
   const scripts = decodeScripts(r.scripts);
   if (scripts === null) return bad("its scripts are not a list of [absolute path, sha256]");
+  if (kind === "override" && scripts.length > 0) {
+    return bad("an override request takes no scripts");
+  }
   if (typeof r.commandSha256 !== "string" || !SHA256.test(r.commandSha256)) {
     return bad("its commandSha256 is not 64 lowercase hex digits");
   }
   // What the owner reads is what the guard lets run: a file whose text differs is never shown.
-  if (approvalSha(r.command, scripts) !== r.commandSha256) {
-    return bad("its commandSha256 does not match its command and scripts");
+  const expectedSha =
+    kind === "override" ? overrideSha(r.command) : approvalSha(r.command, scripts);
+  if (expectedSha !== r.commandSha256) {
+    return bad(
+      kind === "override"
+        ? "its commandSha256 does not match its tool payload"
+        : "its commandSha256 does not match its command and scripts",
+    );
+  }
+  let title: string | null = null;
+  let toolName: string | null = null;
+  if (kind === "override") {
+    if (
+      typeof r.title !== "string" ||
+      r.title.trim() === "" ||
+      r.title.length > TITLE_MAX ||
+      /[\u0000-\u001f]/.test(r.title)
+    ) {
+      return bad(`its title must be a single line of at most ${TITLE_MAX} characters`);
+    }
+    if (
+      typeof r.toolName !== "string" ||
+      r.toolName.trim() === "" ||
+      r.toolName.length > TOOL_NAME_MAX ||
+      /[\u0000-\u001f]/.test(r.toolName)
+    ) {
+      return bad(`its toolName must be a single line of at most ${TOOL_NAME_MAX} characters`);
+    }
+    title = r.title.trim();
+    toolName = r.toolName.trim();
   }
   if (
     typeof r.cwd !== "string" ||
@@ -199,6 +410,9 @@ function decodeGuardRequest(file: string, text: string): Decoded {
     request: {
       id: r.id,
       guard: r.guard,
+      kind,
+      title,
+      toolName,
       threadId: r.threadId,
       command: r.command,
       scripts,
@@ -274,6 +488,10 @@ const decodeLedger = (id: string, text: string): GuardLedgerEntry | null => {
   }
   return {
     ...decision,
+    ...(e.kind === "command" || e.kind === "override" ? { kind: e.kind } : {}),
+    ...(typeof e.guard === "string" ? { guard: e.guard } : {}),
+    ...(e.title === null || typeof e.title === "string" ? { title: e.title } : {}),
+    ...(e.toolName === null || typeof e.toolName === "string" ? { toolName: e.toolName } : {}),
     command: e.command,
     scripts,
     threadId,
