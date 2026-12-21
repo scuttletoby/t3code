@@ -5,6 +5,8 @@
  */
 import type {
   GuardApproval,
+  GuardApprovalConsumeAnswer,
+  GuardApprovalConsumeInput,
   GuardApprovalDecideAnswer,
   GuardApprovalDecideInput,
   GuardApprovals,
@@ -21,6 +23,8 @@ import {
   type GuardRequest,
   type GuardSkipped,
   isGuardApprovalId,
+  OVERRIDE_VALID_MS,
+  type OverrideMemoryStore,
   PENDING_MS,
   sameDecision,
 } from "./guardApprovalsStore.ts";
@@ -98,8 +102,11 @@ const cachedShells = (world: Pick<GuardApprovalsWorld, "shell">) => {
 };
 
 /** Young enough for the guard to still honour a decision, and not dated ahead. */
+const lifeMsOf = (request: Pick<GuardRequest, "kind">) =>
+  request.kind === "override" ? OVERRIDE_VALID_MS : PENDING_MS;
+
 const inLife = (request: GuardRequest, now: number) =>
-  request.createdAt > now - PENDING_MS && request.createdAt <= now + FUTURE_MS;
+  request.createdAt > now - lifeMsOf(request) && request.createdAt <= now + FUTURE_MS;
 
 export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function* (
   store: Pick<GuardApprovalsStore, "read">,
@@ -134,6 +141,14 @@ export const listGuardApprovals = Effect.fn("fork.guardApprovals.list")(function
       Effect.map(({ title, top }): GuardApproval => ({
         id: request.id,
         guard: request.guard,
+        ...(request.kind === "override"
+          ? {
+              kind: "override" as const,
+              ...(request.title !== null ? { title: request.title } : {}),
+              ...(request.toolName !== null ? { toolName: request.toolName } : {}),
+              expiresAt: request.createdAt + OVERRIDE_VALID_MS,
+            }
+          : {}),
         command: request.command,
         scripts: request.scripts.map(([path, sha256]) => ({ path, sha256 })),
         commandSha256: request.commandSha256,
@@ -177,6 +192,23 @@ function approvedText(request: Approved, dir: string | null, textMax: number, no
 export const declinedText = (id: string, note = "") =>
   `[guard approval ${id}] ${note}The owner declined: do not run it.`;
 
+function overrideApprovedText(entry: GuardLedgerEntry, note = ""): string {
+  const guard = entry.guard ?? "guard";
+  const title = entry.title ?? entry.toolName ?? "this start";
+  const tool = entry.toolName ?? "tool";
+  const minutes = Math.round(OVERRIDE_VALID_MS / 60_000);
+  return `[guard override ${entry.id}] ${note}The owner allowed this ${guard} start once (${JSON.stringify(title)}). Retry that exact ${tool} call once now (expires in ${minutes} min).`;
+}
+
+function overrideDeclinedText(
+  entry: Pick<GuardLedgerEntry, "id" | "guard" | "title" | "toolName">,
+  note = "",
+): string {
+  const guard = entry.guard ?? "guard";
+  const title = entry.title ?? entry.toolName ?? "this start";
+  return `[guard override ${entry.id}] ${note}The owner declined this ${guard} start (${JSON.stringify(title)}): do not retry it.`;
+}
+
 /**
  * The decision's wake: the requester, else its top thread now, else the top thread recorded at the
  * decision (a requester purged since); marked in the ledger once it went out or nobody is left.
@@ -189,9 +221,13 @@ const wakeFor = Effect.fn("fork.guardApprovals.wake")(function* (
 ) {
   const requestId = `guard-approval:${entry.id}`;
   const textOf = (note: string) =>
-    entry.decision === "approved"
-      ? approvedText(entry, store.dir, world.textMax, note)
-      : declinedText(entry.id, note);
+    entry.kind === "override"
+      ? entry.decision === "approved"
+        ? overrideApprovedText(entry, note)
+        : overrideDeclinedText(entry, note)
+      : entry.decision === "approved"
+        ? approvedText(entry, store.dir, world.textMax, note)
+        : declinedText(entry.id, note);
   const sent = (threadId: string, top: boolean, outcome: "sent" | "held") =>
     store
       .markWoken(entry.id, threadId, now)
@@ -251,6 +287,7 @@ const relayable = Effect.fn("fork.guardApprovals.relayable")(function* (
   store: GuardApprovalsStore,
   entry: GuardLedgerEntry,
   now: number,
+  overrides?: OverrideMemoryStore,
 ) {
   if (entry.wokenAt !== null || entry.until <= now || waking.has(entry.id)) return false;
   const request = yield* store.request(entry.id);
@@ -260,6 +297,11 @@ const relayable = Effect.fn("fork.guardApprovals.relayable")(function* (
     request.request.cwd !== entry.cwd
   ) {
     return false;
+  }
+  // Overrides live strictly in server memory: after a restart the approval is gone, so never wake
+  // a thread to retry an approved override that is no longer in memory.
+  if (entry.kind === "override") {
+    return entry.decision === "declined" || (overrides?.hasLive(entry.id, now) ?? false);
   }
   if ((yield* store.decision(entry.id)).type === "none") {
     yield* store.writeDecision(entry).pipe(Effect.ignore);
@@ -277,13 +319,14 @@ const earlier = Effect.fn("fork.guardApprovals.earlier")(function* (
   store: GuardApprovalsStore,
   entry: GuardLedgerEntry,
   now: number,
+  overrides?: OverrideMemoryStore,
 ) {
   const answer: GuardApprovalDecideAnswer = {
     state: "already",
     decision: entry.decision,
     wake: { type: "earlier" },
   };
-  if (!(yield* relayable(store, entry, now))) return answered(answer);
+  if (!(yield* relayable(store, entry, now, overrides))) return answered(answer);
   waking.add(entry.id);
   return { answer, wake: entry } satisfies Step;
 });
@@ -293,6 +336,7 @@ const decideLocked = Effect.fn("fork.guardApprovals.decideLocked")(function* (
   world: GuardApprovalsWorld,
   input: GuardApprovalDecideInput,
   now: number,
+  overrides?: OverrideMemoryStore,
 ) {
   const { id } = input;
   const recorded = yield* store.ledger(id);
@@ -302,7 +346,7 @@ const decideLocked = Effect.fn("fork.guardApprovals.decideLocked")(function* (
       issue: `the decision recorded for ${id} cannot be read (${recorded.issue}); it stands as it is`,
     });
   }
-  if (recorded.type === "read") return yield* earlier(store, recorded.entry, now);
+  if (recorded.type === "read") return yield* earlier(store, recorded.entry, now, overrides);
   if ((yield* store.decision(id)).type !== "none") {
     return answered({
       state: "unreadable",
@@ -319,14 +363,23 @@ const decideLocked = Effect.fn("fork.guardApprovals.decideLocked")(function* (
   }
   const { top } = yield* topThreadOf(cachedShells(world), request.threadId);
   const decision = input.decision === "approve" ? "approved" : "declined";
+  const validMs = request.kind === "override" ? OVERRIDE_VALID_MS : DECISION_VALID_MS;
   const entry: GuardLedgerEntry = {
     version: 1,
     id,
+    ...(request.kind === "override"
+      ? {
+          kind: "override" as const,
+          guard: request.guard,
+          title: request.title,
+          toolName: request.toolName,
+        }
+      : {}),
     decision,
     commandSha256: request.commandSha256,
     cwd: request.cwd,
     decidedAt: now,
-    until: now + DECISION_VALID_MS,
+    until: now + validMs,
     command: request.command,
     scripts: request.scripts,
     threadId: request.threadId,
@@ -341,8 +394,28 @@ const decideLocked = Effect.fn("fork.guardApprovals.decideLocked")(function* (
   if (ledgered.success === "already") {
     const now2 = yield* store.ledger(id);
     return now2.type === "read"
-      ? yield* earlier(store, now2.entry, now)
+      ? yield* earlier(store, now2.entry, now, overrides)
       : answered({ state: "unreadable", issue: `the decision recorded for ${id} cannot be read` });
+  }
+  if (request.kind === "override") {
+    // Unforgeable: record strictly in server memory, never in an agent-writable decisions/ file.
+    if (request.threadId !== null && overrides !== undefined) {
+      overrides.record({
+        id,
+        guard: request.guard,
+        threadId: request.threadId,
+        title: request.title ?? request.toolName ?? request.guard,
+        inputSha256: request.commandSha256,
+        decision,
+        approvedAt: now,
+        expiresAt: now + OVERRIDE_VALID_MS,
+      });
+    }
+    waking.add(id);
+    return {
+      answer: { state: "decided", decision, wake: { type: "earlier" } },
+      wake: entry,
+    } satisfies Step;
   }
   const written = yield* store.writeDecision(entry).pipe(Effect.result);
   if (written._tag === "Failure") {
@@ -372,9 +445,10 @@ export const decideGuardApproval = Effect.fn("fork.guardApprovals.decide")(funct
   world: GuardApprovalsWorld,
   input: GuardApprovalDecideInput,
   now: number,
+  overrides?: OverrideMemoryStore,
 ) {
   if (!isGuardApprovalId(input.id)) return { state: "unknown" } satisfies GuardApprovalDecideAnswer;
-  const step = yield* deciding.withPermits(1)(decideLocked(store, world, input, now));
+  const step = yield* deciding.withPermits(1)(decideLocked(store, world, input, now, overrides));
   if (step.wake === null || (step.answer.state !== "decided" && step.answer.state !== "already")) {
     return step.answer;
   }
@@ -382,6 +456,13 @@ export const decideGuardApproval = Effect.fn("fork.guardApprovals.decide")(funct
   const wake = yield* wakeOnce(store, world, step.wake, now);
   return { ...step.answer, wake } satisfies GuardApprovalDecideAnswer;
 });
+
+/** Loopback guard hook check-and-consume of a single-use UI-approved override (issue 2382). */
+export const consumeGuardOverride = (
+  overrides: OverrideMemoryStore,
+  input: GuardApprovalConsumeInput,
+  now: number,
+): GuardApprovalConsumeAnswer => overrides.consume(input, now);
 
 /**
  * At the server's start: makes the folders, prunes files older than 7 days, and sends each wake
@@ -391,6 +472,7 @@ export const sweepGuardApprovals = Effect.fn("fork.guardApprovals.sweep")(functi
   store: GuardApprovalsStore,
   world: GuardApprovalsWorld,
   now: number,
+  overrides?: OverrideMemoryStore,
 ) {
   yield* store.tidy(now);
   const due = yield* deciding.withPermits(1)(
@@ -398,7 +480,8 @@ export const sweepGuardApprovals = Effect.fn("fork.guardApprovals.sweep")(functi
       const out: Array<GuardLedgerEntry> = [];
       for (const id of yield* store.ledgerIds) {
         const recorded = yield* store.ledger(id);
-        if (recorded.type !== "read" || !(yield* relayable(store, recorded.entry, now))) continue;
+        if (recorded.type !== "read" || !(yield* relayable(store, recorded.entry, now, overrides)))
+          continue;
         waking.add(id);
         out.push(recorded.entry);
       }

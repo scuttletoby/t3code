@@ -28,6 +28,23 @@ describe("approvalsForThread", () => {
     expect(approvalsForThread(approvals, "child")).toEqual([]);
     expect(approvalsForThread(approvals, "grandchild")).toEqual([]);
   });
+
+  it("shows a one-time override request in both its requesting thread and its top thread", () => {
+    const override: GuardApproval = {
+      ...approval("bbbbbbbbbbbbbbbb", "child", "root"),
+      guard: "usage-guard",
+      kind: "override",
+      title: "Fix #2382",
+      toolName: "mcp__t3-code__delegate_task",
+    };
+    expect(approvalsForThread([override], "child").map((each) => each.id)).toEqual([
+      "bbbbbbbbbbbbbbbb",
+    ]);
+    expect(approvalsForThread([override], "root").map((each) => each.id)).toEqual([
+      "bbbbbbbbbbbbbbbb",
+    ]);
+    expect(approvalsForThread([override], "other")).toEqual([]);
+  });
 });
 
 describe("shownParts", () => {

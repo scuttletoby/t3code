@@ -37,6 +37,10 @@ for _common in (os.path.join(HERE, 'common'), os.path.join(os.path.dirname(HERE)
         sys.path.insert(0, _common)
         break
 import machine_file  # noqa: E402
+try:
+    import guard_override  # noqa: E402
+except ImportError:
+    guard_override = None
 
 KIT = 'model-guard'
 MODES = ('off', 'advise', 'enforce')
@@ -1137,11 +1141,12 @@ def _left_to_t3(tool, kind, cfg, policy, lock):
         return False
 
 
-def decide(payload, load, record=None, lock=None):
+def decide(payload, load, record=None, lock=None, override=None):
     """The hook's answer (a dict to print) or None (no output: the call goes on as without the hook).
     `load()` returns (machine section, policy) or raises PolicyError. Never returns 'allow': a passing call still
     goes through the session's own permission rules. `record(line)` gets every refusal and every advise note.
-    `lock(cfg, policy)` is server_lock: None leaves a tool the T3 server checks to the server (_left_to_t3)."""
+    `lock(cfg, policy)` is server_lock: None leaves a tool the T3 server checks to the server (_left_to_t3).
+    `override(tool, tool_input, why, payload)` checks T3's server-memory one-time owner override (issue #2382)."""
     tool = payload.get('tool_name') if isinstance(payload, dict) else None
     kind = tool_kind(tool)
     if kind is None:
@@ -1157,7 +1162,8 @@ def decide(payload, load, record=None, lock=None):
         return None
     if _left_to_t3(tool, kind, cfg, policy, lock):
         return None
-    tool_input = copy.deepcopy(payload.get('tool_input'))
+    raw_input = payload.get('tool_input')
+    tool_input = copy.deepcopy(raw_input)
     problems, matched, filled = check_call(kind, tool_input, policy['allow'])
     notes = '; '.join(f'{r["model"]} is for {r["useFor"]}' for r in matched if r['useFor'])
     updated, fill = None, ''
@@ -1175,6 +1181,19 @@ def decide(payload, load, record=None, lock=None):
     why = (f'{"; ".join(problems)}. Name an allowed model and its effort on every such call. '
            f'Allowed rows: {rows}. The policy ({cfg["policyFile"]}) is the machine owner\'s; do not edit it.')
     if policy['mode'] == 'enforce':
+        if override is not None:
+            try:
+                ov_state, ov_note, ov_info = override(tool, raw_input, '; '.join(problems), payload)
+            except Exception:  # noqa: BLE001 - fail closed
+                ov_state, ov_note, ov_info = 'unavailable', None, None
+            if ov_state == 'pass' and isinstance(ov_info, dict):
+                oid = ov_info.get('id', '')
+                title = ov_info.get('title', tool)
+                _record(record, payload,
+                        f'enforce: allowed once by owner override {oid} ({title}) for {tool}: {"; ".join(problems)}')
+                return _out(context=f'model-guard: allowed once by owner override {oid} ({title}).', updated=updated)
+            if ov_note:
+                why += ov_note
         _record(record, payload, f'enforce: refused {tool}: {"; ".join(problems)}')
         return _out('deny', f'model-guard refused {tool}: {why}')
     _record(record, payload, f'advise: enforce would refuse {tool}: {"; ".join(problems)}')
@@ -1197,8 +1216,12 @@ def run_hook(stdin, stdout, machine_path=None, owner_uid=0, record=syslog_record
         _record(record, None, reason)
         out = _out('deny', reason)
     else:
+        ov = (None if guard_override is None else
+              lambda tool, inp, why, ev: guard_override.check_or_request(
+                  KIT, tool, inp, why, ev, machine_path=machine_path, owner_uid=owner_uid))
         out = decide(payload, lambda: load_policy(machine_path, owner_uid), record,
-                     lambda cfg, policy: server_lock(policy, t3_policy, owner_uid, cfg.get('t3ServerStates')))
+                     lambda cfg, policy: server_lock(policy, t3_policy, owner_uid, cfg.get('t3ServerStates')),
+                     override=ov)
     if out:
         stdout.write(json.dumps(out) + '\n')
     return 0
