@@ -17,7 +17,10 @@ or not there, is refused (its steps cannot be read). An action from another repo
 or `docker://`) runs steps this cannot read: it needs a reviewed "actions" entry with the exact `uses:` (a new pin is
 read again) and why it leaves nothing behind. GitHub's own actions (`actions/...`) are trusted apart from their inputs;
 actions/checkout's are checked as above.
-A job that calls a reusable workflow on a shared runner runs steps this cannot read: it needs a reviewed "reusable"
+A job that calls a reusable workflow of this repository at the same commit (`uses: ./.github/workflows/x.yml`) needs
+nothing more: that file is scanned job by job like any other workflow (one that is not there is refused). A job that
+calls one from another repository, or this repository's at a ref (`owner/repo/...@ref` runs that ref's copy, not the
+file read here), runs steps this cannot read: on a shared runner it needs a reviewed "reusable"
 entry with the exact `uses:` and why it leaves nothing behind. Such a job counts as shared whatever it hands the called
 workflow (an input named runs-on is only a value the callee may ignore), unless its entry names the input the reviewed
 workflow really runs its jobs on ("runner-input"): then that input's value decides, as a job's runs-on would.
@@ -239,6 +242,21 @@ def problems(job, root=None, _read=None, actions=(), used=None):
     return out
 
 
+def reusable_problems(uses, rel, name, scanned):
+    """Problems of a job on a shared runner that calls the reusable workflow `uses` with no reviewed entry: none when
+    it is a file of this checkout this lint scans (`./...`, same commit); else what to add, so a refusal says how."""
+    uses = uses.strip()
+    if uses.startswith('./'):
+        called = os.path.normpath(uses[2:]).replace(os.sep, '/')
+        if called in scanned:
+            return []   # its jobs are checked where it is scanned, on the runner each of them really names
+        return [f'reusable workflow {uses}: no such workflow file here to scan (a wrong path, or a file outside '
+                f'.github/workflows/, where GitHub calls none from)']
+    entry = json.dumps({'workflow': rel, 'job': name, 'uses': uses, 'why': '<review: what it leaves behind>'})
+    return [f'reusable workflow {uses} (its steps are not read here: call this repository\'s own file as ./... at '
+            f'the same commit, or add a reviewed entry to "reusable" in the config: {entry})']
+
+
 def workflows(root, config):
     seen = set()
     for pattern in ALWAYS + tuple(config['workflows']):
@@ -256,7 +274,9 @@ def scan(root, config):
     listed = {(e['workflow'], e['job'], e['uses']): e for e in config['reusable']}
     actions = {e['uses'] for e in config['actions']}
     used, used_actions = set(), set()
-    for rel, path in workflows(root, config):
+    files = list(workflows(root, config))
+    scanned = {rel for rel, _ in files}
+    for rel, path in files:
         dirs.add(os.path.dirname(rel))
         try:
             wf = load_yaml(path)
@@ -280,8 +300,7 @@ def scan(root, config):
             if 'uses' in job:
                 bad += [f'{rel}/{name}: {p}' for p in input_state(job.get('with'))]
                 if key not in listed:
-                    bad.append(f'{rel}/{name}: reusable workflow {job["uses"]} (its steps are not checked: add a '
-                               f'reviewed "reusable" entry to the config)')
+                    bad += [f'{rel}/{name}: {p}' for p in reusable_problems(str(job['uses']), rel, name, scanned)]
     bad += [f'config: reusable entry {w}/{j} {u}: nothing uses it (remove it)'
             for w, j, u in sorted(set(listed) - used)]
     bad += [f'config: actions entry {u}: no job on a shared runner uses it (remove it)'
@@ -314,6 +333,8 @@ def main(argv=None):
         return 2
     for p in bad:
         print(p)
+        if os.environ.get('GITHUB_ACTIONS') == 'true':   # also on the run's page and the pull request, not only the log
+            print('::error title=checkout-state::' + p.replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A'))
     print(f'checkout_state: {seen} jobs on shared runners, {len(bad)} problems'
           + (' (each leaves checkout state for the next job on that runner)' if bad else ''))
     return 1 if bad else 0

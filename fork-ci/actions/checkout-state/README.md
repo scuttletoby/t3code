@@ -22,9 +22,12 @@ runner group or an expression all count as shared):
   `.partialCloneFilter`, `git ... --filter`): an action may run an input as a command;
 - a local action (`uses: ./x`) that is not a composite action it can read. A composite one is read and checked the
   same way, nested ones too;
-- an action from another repository (`owner/repo[/path]@ref`, `docker://`) or a reusable workflow without a reviewed
-  entry in the config for its exact `uses:` (a new pin needs a new review). GitHub's own `actions/...` are trusted
-  apart from their inputs;
+- an action from another repository (`owner/repo[/path]@ref`, `docker://`) or a reusable workflow from another
+  repository without a reviewed entry in the config for its exact `uses:` (a new pin needs a new review; the refusal
+  prints the entry to review). GitHub's own `actions/...` are trusted apart from their inputs. A reusable workflow of
+  this repository called as `./.github/workflows/x.yml` needs no entry: it runs at the same commit and that file is
+  scanned job by job like any other (a path with no such file is refused). This repository's own workflow called as
+  `owner/repo/...@ref` runs that ref's copy, not the file read here, so it needs an entry like any other;
 - a `runs-on` that is not a label, a list of labels or a runner group, and a workflow file it cannot read;
 - a config entry that nothing uses (remove it).
 
@@ -82,7 +85,8 @@ shared runners, and the reviewed reusable workflows and actions from other repos
 }
 ```
 
-- `reusable`: one entry per calling job (`workflow` and `job` say which), for the exact `uses:`. Such a job counts as
+- `reusable`: one entry per calling job (`workflow` and `job` say which), for the exact `uses:` (not needed for a
+  `./` call: that file is scanned; an entry for one is still read, `runner-input` too). Such a job counts as
   shared whatever it hands the called workflow, unless `runner-input` names the input the reviewed workflow really
   runs its jobs on: then that input's value decides, as a job's `runs-on` would.
 - `actions`: the exact `uses:` of an action from another repository and why it leaves nothing behind.
