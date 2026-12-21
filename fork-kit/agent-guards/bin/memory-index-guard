@@ -12,10 +12,15 @@ Budget (machine file, memoryIndex): maxChars (default 6000) characters in total,
   after a change. State: <memoryIndex.stateDir>/<session> (default ~/.cache/memory-index-guard), written whole
   (temp file, then rename), so two hooks at once leave one of their two answers, never half of one.
 
+Rule notes (#2381), PreToolUse (Write/Edit/MultiEdit): a memory note (a .md file other than MEMORY.md in a folder
+named `memory` or `*-memory`, also through a link) whose new text says `type: feedback` (or `type: rule`) in its front
+matter is refused. Memory holds facts, never rules: a correction becomes an enforced fix (guard, code change,
+setting) or an issue on the roadmap. Facts (user, project, reference) pass.
+
 Never fails a tool call because of its own error (exit 0 on anything unexpected). A broken machine file section:
 the default budget, and one line on stderr. Tests: fork-kit/agent-guards/tests/memory-index.test.py
 """
-import json, os, sys, tempfile, time
+import json, os, re, sys, tempfile, time
 
 
 def _settings():
@@ -81,22 +86,68 @@ def read(path):
         return None
 
 
+RULE_TYPES = ('feedback', 'rule')
+TYPE_LINE = re.compile(r'^\s*type\s*:\s*["\']?([A-Za-z_-]+)', re.M)
+
+
+def is_note(path):
+    """A memory note: a .md file other than the index in a folder named memory or *-memory (as written or real)."""
+    if not path.endswith('.md') or os.path.basename(path) == 'MEMORY.md':
+        return False
+    return any(d == 'memory' or d.endswith('-memory')
+               for d in (os.path.basename(os.path.dirname(p)) for p in (path, os.path.realpath(path))))
+
+
+def note_type(text):
+    """The `type:` of a note's front matter (lower case), or None."""
+    if not text.startswith('---'):
+        return None
+    end = text.find('\n---', 3)
+    m = TYPE_LINE.search(text[3:end] if end > 0 else '')
+    return m.group(1).lower() if m else None
+
+
+def rule_message(path, kind):
+    return (f'Refused: {path} would be a rule note (type: {kind}). Memory holds facts, never rules: notes pile up and '
+            'nothing enforces them. Turn the correction into an enforced fix now (a guard, code change or setting '
+            'that makes the slip impossible or caught), or, if that cannot be done now, file an issue on the '
+            "project's roadmap with the root cause and the enforcement plan. Fix it or file an issue. Facts that are "
+            'not rules (type user, project or reference) can still be saved.')
+
+
+def new_text(name, ti, path):
+    """(old, new) text of a Write/Edit/MultiEdit, or None when the tool itself will refuse it."""
+    old = read(path) or ''
+    if name == 'Write':
+        return old, ti.get('content') or ''
+    new = old
+    for e in (ti.get('edits') or [ti]):
+        o, n = e.get('old_string') or '', e.get('new_string') or ''
+        if not o or o not in new:
+            return None
+        new = new.replace(o, n) if e.get('replace_all') else new.replace(o, n, 1)
+    return old, new
+
+
 def pre(data):
     name = data.get('tool_name')
     ti = data.get('tool_input') or {}
     path = ti.get('file_path') or ''
-    if name not in ('Write', 'Edit', 'MultiEdit') or not is_index(path, index_of(data)):
+    if name not in ('Write', 'Edit', 'MultiEdit'):
         return None
-    old = read(path) or ''
-    if name == 'Write':
-        new = ti.get('content') or ''
-    else:
-        new = old
-        for e in (ti.get('edits') or [ti]):
-            o, n = e.get('old_string') or '', e.get('new_string') or ''
-            if not o or o not in new:
-                return None  # the tool itself will refuse it
-            new = new.replace(o, n) if e.get('replace_all') else new.replace(o, n, 1)
+    if is_note(path):
+        texts = new_text(name, ti, path)
+        kind = note_type(texts[1]) if texts else None
+        if kind not in RULE_TYPES:
+            return None
+        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                       'permissionDecisionReason': rule_message(path, kind)}}
+    if not is_index(path, index_of(data)):
+        return None
+    texts = new_text(name, ti, path)
+    if texts is None:
+        return None  # the tool itself will refuse it
+    old, new = texts
     probs = problems(new)
     if not probs or badness(new) < badness(old):
         return None
