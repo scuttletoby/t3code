@@ -1360,6 +1360,14 @@ describe("HandoffService", () => {
           { name: "archived", patch: { archivedAt: at() } },
           { name: "deleted", patch: { deletedAt: at() } },
           { name: "settled", patch: { settledOverride: "settled" as const, settledAt: at() } },
+          {
+            name: "moving to another machine",
+            patch: {
+              handoff: {
+                state: "departing",
+              } as unknown as OrchestrationV2ThreadProjection["thread"]["handoff"],
+            },
+          },
         ])("$name while it waits: the wait ends with no resume", ({ patch }) =>
           Effect.gen(function* () {
             const { state, sent, emit, pauseWaits } = yield* waiting();
@@ -1370,6 +1378,81 @@ describe("HandoffService", () => {
             expect(messages(sent)).toEqual([]);
             expect(pauseWaits.size).toBe(0);
           }),
+        );
+
+        it.effect(
+          "a queued run behind a pause-held turn does not delete the wait before the account has room",
+          () =>
+            Effect.gen(function* () {
+              const { state, sent, emit, pauseWaits } = yield* waiting();
+              state.data = {
+                ...state.data,
+                runs: [
+                  ...state.data.runs,
+                  run({
+                    id: RunId.make("run-queued"),
+                    ordinal: 2,
+                    status: "queued",
+                    startedAt: null,
+                    completedAt: null,
+                    queueHeld: true,
+                  }),
+                ],
+              };
+              yield* look;
+              yield* emit(null, "resumeIfDue", 2);
+              expect(messages(sent)).toEqual([]);
+              expect(pauseWaits.size).toBe(1);
+              state.accounts![thread] = 10;
+              yield* look;
+              yield* emit(null, "resumeIfDue", 3);
+              expect(messages(sent).map((message) => message.messageId)).toEqual([resumeId]);
+              expect(pauseWaits.size).toBe(0);
+            }),
+        );
+
+        it.effect(
+          "a pause-held turn ending past sizeTokens waits on the account instead of handing off on the spent account",
+          () =>
+            Effect.gen(function* () {
+              const state = {
+                ...paused,
+                data: sized(160_000),
+                accounts: { ...paused.accounts },
+              };
+              const { sent, emit, cleanPause, pauseWaits } = yield* harness(state);
+              expect((yield* cleanPause(bash)).kind).toBe("hold");
+              yield* emit(runUpdated(run()), "resumeIfDue", 1);
+              expect(pauseWaits.size).toBe(1);
+              expect(messages(sent)).toEqual([]);
+              state.accounts[thread] = 10;
+              yield* look;
+              yield* emit(null, "resumeIfDue", 2);
+              expect(messages(sent).map((message) => message.messageId)).toEqual([resumeId]);
+              expect(pauseWaits.size).toBe(0);
+            }),
+        );
+
+        it.effect(
+          "a pause-held turn whose handoff mode is turned off mid-turn still arms its wait",
+          () =>
+            Effect.gen(function* () {
+              const state: Parameters<typeof harness>[0] = {
+                ...paused,
+                accounts: { ...paused.accounts },
+              };
+              const { sent, emit, cleanPause, pauseWaits } = yield* harness(state);
+              expect((yield* cleanPause(bash)).kind).toBe("hold");
+              state.settings = { mode: "off" };
+              yield* emit(runUpdated(run()), "resumeIfDue", 1);
+              expect(pauseWaits.size).toBe(1);
+              expect(messages(sent)).toEqual([]);
+              state.accounts![thread] = 10;
+              yield* look;
+              yield* emit(null, "resumeIfDue", 2);
+              expect(messages(sent).map((message) => message.messageId)).toEqual([resumeId]);
+              expect(pauseWaits.size).toBe(0);
+            }),
         );
 
         it.effect("snoozed while it waits: it resumes only once the snooze is over", () =>
@@ -1623,6 +1706,33 @@ describe("HandoffService", () => {
           );
           expect((yield* sizeGuard(write)).kind).toBe("note");
         }),
+      );
+
+      it.effect(
+        "a queued follow-up during the running turn does not disable sizeGuard or cleanPause when the queue gate is active",
+        () =>
+          Effect.gen(function* () {
+            const running = run({ status: "running", completedAt: null });
+            const queued = run({
+              id: RunId.make("run-queued"),
+              ordinal: 2,
+              status: "queued",
+              startedAt: null,
+              completedAt: null,
+            });
+            const { sizeGuard } = yield* harness({
+              data: { ...sized(160_000), runs: [running, queued] },
+              settings: on,
+              queueGate: yield* ThreadQueueGate.make,
+            });
+            expect((yield* sizeGuard(bash)).kind).toBe("hold");
+            const { cleanPause } = yield* harness({
+              ...spentThread,
+              data: { ...spentThread.data, runs: [running, queued] },
+              queueGate: yield* ThreadQueueGate.make,
+            });
+            expect((yield* cleanPause(bash)).kind).toBe("hold");
+          }),
       );
 
       it.effect("past the hard line with background work: refused, though the handoff waits", () =>
@@ -5901,6 +6011,108 @@ describe("HandoffService: a due handoff runs first and alone", () => {
       expect(yield* ask(queueGate, childResult, ended)).toBe(true);
       yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
       expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+      yield* handoffRunStarts;
+      expect(starts).toEqual([threadId]);
+    }),
+  );
+
+  it.effect.each([{ order: "gate-first" }, { order: "event-first" }] as const)(
+    "an agent's handoff_now holds a queued wake until the handoff runs ($order)",
+    ({ order }) =>
+      Effect.gen(function* () {
+        const running = run({ status: "running", completedAt: null });
+        const queuedWake = run({
+          id: RunId.make("wake-run"),
+          ordinal: 2,
+          userMessageId: MessageId.make(childResult),
+          status: "queued",
+          startedAt: null,
+          completedAt: null,
+        });
+        const { state, queueGate, starts, sent, events, request, handoffRunStarts } = yield* gated({
+          data: { ...projection({ usedTokens: 50_000 }), runs: [running] },
+          settings: { mode: "handoff", source: "none" },
+        });
+        expect(yield* request()).toEqual({ kind: "queued" });
+        state.data = { ...projection({ usedTokens: 50_000 }), runs: [ended, queuedWake] };
+        if (order === "gate-first") {
+          expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+          yield* Queue.offer(events, runUpdated(ended));
+        } else {
+          yield* Queue.offer(events, runUpdated(ended));
+          yield* turns;
+          expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+        }
+        yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([
+          `${handoffMessageId}${HANDOFF_LOUD_SUFFIX}`,
+        ]);
+        expect(starts).toEqual([]);
+        yield* handoffRunStarts;
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+      }),
+  );
+
+  it.effect(
+    "a due size handoff past the hard line holds the queue while waiting on bounded background work",
+    () =>
+      Effect.gen(function* () {
+        const { state, queueGate, starts, sent, events, handoffRunStarts } = yield* gated({
+          data: working(sized(160_000), "command"),
+        });
+        expect(yield* ask(queueGate, childResult, ended)).toBe(true);
+        yield* Queue.offer(events, runUpdated(ended));
+        yield* pass(MINUTE_MS);
+        // Still waiting on the background command: the gate stays held past the hard line.
+        expect(queueGate.isHeld(threadId)).toBe(true);
+        expect(sent).toEqual([]);
+        // Background command ends -> settles -> hands off -> releases queue.
+        state.data = working(sized(160_000), null);
+        yield* Queue.offer(events, threadChanged(state.data));
+        yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+        expect(messages(sent).map((message) => message.messageId)).toEqual([handoffMessageId]);
+        yield* handoffRunStarts;
+        expect(queueGate.isHeld(threadId)).toBe(false);
+        expect(starts).toEqual([threadId]);
+      }),
+  );
+
+  it.effect(
+    "below the hard line, a size handoff waiting on background work does not hold the queue",
+    () =>
+      Effect.gen(function* () {
+        const { queueGate } = yield* gated({
+          data: working(sized(151_000), "command"),
+        });
+        expect(yield* ask(queueGate, childResult, ended)).toBe(false);
+        expect(queueGate.isHeld(threadId)).toBe(false);
+      }),
+  );
+
+  it.effect("a usage_limit failed run with a queued wake still moves to an open account", () =>
+    Effect.gen(function* () {
+      const queuedWake = run({
+        id: RunId.make("wake-run"),
+        ordinal: 2,
+        userMessageId: MessageId.make(childResult),
+        status: "queued",
+        startedAt: null,
+        completedAt: null,
+      });
+      const failedData = failedAt(projection({ usedTokens: 60_000 }));
+      const failedRun = failedData.runs[0]!;
+      const { queueGate, starts, sent, handoffRunStarts } = yield* gated({
+        data: { ...failedData, runs: [failedRun, queuedWake] },
+        providerInstances: otherInstanceConfig(true),
+        accountOrder: [modelSelection.instanceId, otherInstanceId],
+        accounts: { [modelSelection.instanceId]: 100, [otherInstanceId]: 10 },
+      });
+      expect(yield* ask(queueGate, childResult, failedRun)).toBe(true);
+      yield* pass(HANDOFF_SETTLE_MS + MINUTE_MS);
+      const [message] = messages(sent);
+      expect(message?.messageId).toBe(`${handoffMessageId}${HANDOFF_LOUD_SUFFIX}`);
+      expect(message?.modelSelection).toMatchObject({ instanceId: otherInstanceId });
       yield* handoffRunStarts;
       expect(starts).toEqual([threadId]);
     }),
