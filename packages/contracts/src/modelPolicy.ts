@@ -128,6 +128,13 @@ export const MODEL_POLICY_START_ROWS: ReadonlyArray<ModelPolicyRow> = [
   },
   {
     driver: ProviderDriverKind.make("claudeAgent"),
+    model: "claude-opus-5-6",
+    efforts: ["medium", "high", "xhigh"],
+    defaultEffort: "high",
+    useFor: "most work: building, routine work, review lenses",
+  },
+  {
+    driver: ProviderDriverKind.make("claudeAgent"),
     model: "claude-fable-5-2",
     efforts: ["medium", "high", "xhigh"],
     defaultEffort: "high",
