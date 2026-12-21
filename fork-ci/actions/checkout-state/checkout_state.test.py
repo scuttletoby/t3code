@@ -156,6 +156,31 @@ class Rule(unittest.TestCase):
         # a runs-on input is only a value; with no review saying the callee runs on it, it is shared
         self.assertTrue([p for p in bad('q2', 'o/r/.github/workflows/y.yml@v1', 'ubuntu-latest') if 'y.yml' in p])
 
+    def test_a_reusable_workflow_of_this_checkout_is_read_not_reviewed(self):
+        """`uses: ./.github/workflows/y.yml` runs the file scanned here, same commit: no entry, its jobs checked."""
+        caller = 'on: push\njobs:\n  q:\n    uses: ./.github/workflows/y.yml\n    with:\n      runs-on: x\n'
+        self.write('.github/workflows/x.yml', caller)
+        self.write('.github/workflows/y.yml', 'on: workflow_call\njobs:\n  t:\n    runs-on: ${{ inputs.runs-on }}\n'
+                                              f'    steps:\n      - uses: {CO}\n')
+        self.assertEqual(self.scan(), [])
+        self.write('.github/workflows/y.yml', 'on: workflow_call\njobs:\n  t:\n    runs-on: ${{ inputs.runs-on }}\n'
+                                              f'    steps:\n      - uses: {CO}\n'
+                                              '        with:\n          filter: blob:none\n')
+        (called,) = self.scan()
+        self.assertTrue(called.startswith('.github/workflows/y.yml/t: step 0: filter'), called)
+        self.write('.github/workflows/x.yml', caller.replace('y.yml', 'gone.yml'))
+        self.write('.github/workflows/y.yml', 'on: workflow_call\njobs: {}\n')
+        (miss,) = self.scan()
+        self.assertIn('x.yml/q: reusable workflow ./.github/workflows/gone.yml: no such workflow file', miss)
+
+    def test_a_reusable_workflow_from_another_repository_is_refused_with_the_entry_to_add(self):
+        """a refusal names the job and the exact entry to review, so it is never silent."""
+        uses = 'o/r/.github/workflows/q.yml@' + 'a' * 40
+        self.write('.github/workflows/x.yml', f'on: push\njobs:\n  q:\n    uses: {uses}\n')
+        (bad,) = self.scan()
+        self.assertTrue(bad.startswith(f'.github/workflows/x.yml/q: reusable workflow {uses} '), bad)
+        self.assertIn(json.dumps({'workflow': '.github/workflows/x.yml', 'job': 'q', 'uses': uses}).rstrip('}'), bad)
+
     def test_a_reusable_workflow_runs_on_its_input_only_when_its_review_says_so(self):
         """only a reviewed entry's runner-input makes the caller's value decide where the job runs."""
         uses = 'o/r/.github/workflows/q.yml@' + 'b' * 40
