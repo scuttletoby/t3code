@@ -787,6 +787,16 @@ class CannotRun(CheckBase):
                                                         'backupDir': '/b'}}, 'absolute'),
             'bad version': ({'version': 1, 'golive': {'home': '/h', 'targetVersion': 'latest', 'stageDir': '/s',
                                                       'backupDir': '/b'}}, 'exact version'),
+            'non-https releaseBaseUrl': ({'version': 1, 'golive': {'home': '/h', 'targetVersion': '1.0.0',
+                                                                   'stageDir': '/s', 'backupDir': '/b',
+                                                                   'stateDir': '/st',
+                                                                   'releaseBaseUrl': 'http://example.test/dl'}},
+                                         'https://'),
+            'credentials in releaseBaseUrl': ({'version': 1, 'golive': {'home': '/h', 'targetVersion': '1.0.0',
+                                                                        'stageDir': '/s', 'backupDir': '/b',
+                                                                        'stateDir': '/st',
+                                                                        'releaseBaseUrl': 'https://u:p@example.test'}},
+                                              'https://'),
         }
         for label, (data, words) in cases.items():
             with self.subTest(label):
@@ -811,6 +821,20 @@ class CannotRun(CheckBase):
                            text=True, timeout=60, stdin=subprocess.DEVNULL, env={'PATH': '/usr/bin:/bin'})
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn('Read only: may the live T3 move to the target build now?', p.stdout)
+
+    def test_stable_update_command_prefers_current_link(self):
+        root = self.m.path('libexec/t3-golive')
+        ver = os.path.join(root, 'versions', 'abc123')
+        real_cmd = os.path.join(ver, 'bin', 't3-golive-update')
+        os.makedirs(os.path.dirname(real_cmd), exist_ok=True)
+        with open(real_cmd, 'w', encoding='utf-8') as f:
+            f.write('#!/bin/sh\n')
+        os.symlink(ver, os.path.join(root, 'current'))
+        self.assertEqual(check.stable_update_command(real_cmd),
+                         os.path.join(root, 'current', 'bin', 't3-golive-update'))
+        # Falls back to the given path when not under a `versions/<sha>` tree or `current` points elsewhere.
+        self.assertEqual(check.stable_update_command(self.m.path('other/bin/t3-golive-update')),
+                         self.m.path('other/bin/t3-golive-update'))
 
     def test_no_service_manager(self):
         self.m.standard()

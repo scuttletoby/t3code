@@ -315,6 +315,22 @@ UPDATE_COMMAND = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os
                               't3-golive-update')
 
 
+def stable_update_command(real=None):
+    """Prefer `<libexec>/current/bin/t3-golive-update` when it resolves to this kit's `UPDATE_COMMAND`, so
+    `settings.json` stays valid across kit updates; fall back to `UPDATE_COMMAND` (e.g. a repo checkout)."""
+    target = UPDATE_COMMAND if real is None else real
+    kit_dir = os.path.dirname(os.path.dirname(target))
+    versions_dir = os.path.dirname(kit_dir)
+    if os.path.basename(versions_dir) == 'versions':
+        candidate = os.path.join(os.path.dirname(versions_dir), 'current', 'bin', 't3-golive-update')
+        try:
+            if os.path.realpath(candidate) == os.path.realpath(target):
+                return candidate
+        except OSError:
+            pass
+    return target
+
+
 def update_path(cfg, report):
     """Who installs this home's updates (#1656), from a fork build's report on the home and the home's settings.json:
     (automatic, button, note), each None or a sentence. T3 hands an in-app update (the button, a client's request,
@@ -334,7 +350,7 @@ def update_path(cfg, report):
     if isinstance(named, str) and named.strip() and os.path.realpath(named.strip()) == UPDATE_COMMAND:
         return None, None, None
     now = f'updateCommand is {json.dumps(named.strip()) if isinstance(named, str) and named.strip() else "not set"}'
-    set_it = f'set updateCommand (Settings, Updates, Advanced) to {UPDATE_COMMAND}'
+    set_it = f'set updateCommand (Settings, Updates, Advanced) to {stable_update_command()}'
     if automatic:
         return (f'automatic updates are on and {now}: T3 would install updates past the kit (no copy, rehearsal or '
                 f'way back); {set_it}, or switch automatic updates off'), None, None
@@ -470,6 +486,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                                    'nothing to do. 1: refused, with every reason. 2: the kit cannot run here.')
     p.add_argument('--json', action='store_true', help='print the result as JSON')
     p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
+    p.add_argument('--target', help='check moving to this exact version instead of golive.targetVersion')
     p = sub.add_parser('settle', help='after a run stopped half-way or failed: say the home is right again',
                        description='Record that you put the T3 home right after a run that stopped half-way or '
                                    'ended with an error (or move a damaged journal aside), so runs may start '
@@ -509,6 +526,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--copy', help='the copy folder to rehearse on (default: the newest in backupDir)')
     p.add_argument('--port', type=int, help='the rehearsal server port (default: a free one)')
     p.add_argument('--json', action='store_true', help='print the result as JSON')
+    p.add_argument('--target', help='rehearse this exact version instead of golive.targetVersion')
     p = sub.add_parser('guard', help=argparse.SUPPRESS)
     p.add_argument('--run', required=True)
     p = sub.add_parser('hold', help=argparse.SUPPRESS)  # the holder's unit (handoff.serve_holder)
@@ -524,8 +542,23 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--owner-says-go', action='store_true',
                    help='do not wait for a quiet point (the owner says now is fine)')
     p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
+    p.add_argument('--target', help='switch to this exact version instead of golive.targetVersion')
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
+    p = sub.add_parser('stage', help='download, verify and extract a release into stageDir',
+                       description='Download SHA256SUMS and the release archive from golive.releaseBaseUrl, verify '
+                                   'checksums, extract safely and verify byte-for-byte into stageDir.')
+    p.add_argument('version', nargs='?', help='exact version to stage (default: golive.targetVersion)')
+    p = sub.add_parser('rollout', help='stage, copy if needed, rehearse and switch to a target build',
+                       description='Run the full safe rollout (stage -> copy if no copy of the live build exists -> '
+                                   'rehearse -> switch with verify and automatic W1 rollback). Runs detached unless '
+                                   '--here.')
+    p.add_argument('--target', help='exact version to roll out (default: golive.targetVersion)')
+    p.add_argument('--owner-says-go', action='store_true',
+                   help='do not wait for a quiet point (the owner says now is fine)')
+    p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
+    p.add_argument('--here', action='store_true',
+                   help='what the detached unit runs: refused anywhere but inside its own t3-golive-rollout unit')
     sub.add_parser('update-request', help='what T3 runs for an in-app update (bin/t3-golive-update, the fork setting '
                    'updateCommand): start the switch', description='Run by T3 (bin/t3-golive-update) for the button, '
                    'a client\'s request or automatic updates, with T3CODE_UPDATE_TARGET_VERSION and '
@@ -556,6 +589,20 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         return 2
     if args.command == 'settle':
         return _settle(cfg, args.reason, out, err)
+    if getattr(args, 'target', None):
+        try:
+            cfg = cfg.with_target(args.target)
+        except ValueError as e:
+            print(f't3-golive: --target: {e}', file=err)
+            return 1
+    if args.command == 'stage':
+        from golive import stage
+        try:
+            stage.ensure_staged(cfg, args.version, say=lambda line: print(line, file=out, flush=True))
+        except (journal.Refused, journal.Busy) as e:
+            print(f't3-golive: stage: {e}', file=err)
+            return 1
+        return 0
     if args.command == 'rehearse':  # it never stops or starts the boot service: no adapter needed
         from golive import rehearse
         return rehearse.main(cfg, args.copy, args.port, args.json, out, err)
@@ -570,16 +617,19 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     if args.command in ('back', 'status'):
         from golive import back  # it uses this module
         return back.main(args, cfg, adapter, out, err)
-    if args.command in ('switch', 'switch-guard', 'update-request'):
+    if args.command in ('switch', 'switch-guard', 'update-request', 'rollout'):
         from golive import switch
         if args.command == 'update-request':
             return switch.update_request(cfg, adapter, os.environ, out, err)
+        if args.command == 'rollout':
+            return switch.main_rollout(cfg, adapter, args.here, args.owner_says_go, out, err,
+                                       ssh_clients_ok=args.ssh_clients_ok, target=args.target)
         if args.command == 'switch-guard':
             switch.guard(cfg, adapter, args.run, args.wait, say=lambda line: print(line, file=out, flush=True),
                          lose_work_since=args.lose_work_since)
             return 0
         return switch.main_switch(cfg, adapter, args.here, args.owner_says_go, out, err,
-                                  ssh_clients_ok=args.ssh_clients_ok)
+                                  ssh_clients_ok=args.ssh_clients_ok, target=args.target)
     if args.command in ('copy', 'guard'):
         from golive import coldcopy  # it uses run_check from this module
         if args.command == 'guard':

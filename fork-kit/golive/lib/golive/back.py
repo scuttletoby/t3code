@@ -858,7 +858,7 @@ def _report(cfg, adapter, add, notes, runs):
         notes.append(note)
     else:
         add('updates through the kit', not (automatic or button),
-            automatic or button or f'updateCommand runs {check_mod.UPDATE_COMMAND}')
+            automatic or button or f'updateCommand runs {check_mod.stable_update_command()}')
     on = fork.get('featuresOn')
     notes.append(f'fork features on: {live.features_on(fork)}' if on else 'fork features: all off')
     notes.append(f'fork switches: {json.dumps(_d(fork.get("features")), sort_keys=True)}')
