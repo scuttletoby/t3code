@@ -229,48 +229,85 @@ def ours(path):
         return False
 
 
+class _LinkInHome(Exception):
+    """A folder on the way to the hooks link is a link or not a folder."""
+
+
+def _home_dirs(home, pw, create):
+    """Open ~/.gemini/config without following any link in the user's home (this runs as root, and the user owns
+    those names: a link there would point root's writes anywhere). Returns the open folder, or None if it is not
+    there and create is false. Folders it makes belong to the user."""
+    fds = [os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)]
+    try:
+        for part in ('.gemini', 'config'):
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+            try:
+                fd = os.open(part, flags, dir_fd=fds[-1])
+            except FileNotFoundError:
+                if not create:
+                    return None
+                try:
+                    os.mkdir(part, 0o755, dir_fd=fds[-1])
+                except FileExistsError:
+                    pass
+                fd = os.open(part, flags, dir_fd=fds[-1])
+                if os.geteuid() == 0:
+                    os.fchown(fd, pw.pw_uid, pw.pw_gid)
+            except OSError as e:   # ELOOP: a link; ENOTDIR: a file
+                raise _LinkInHome(os.path.join(home, '.gemini', 'config' if part == 'config' else '')
+                                  .rstrip('/')) from e
+            fds.append(fd)
+        return os.dup(fds[-1])
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
 def user_link(user, target, p, dry, remove=False):
     """~user/.gemini/config/hooks.json -> target. Returns (changed, problem). Never touches a file or a
-    link to somewhere else: that is the user's own hooks file (reported)."""
+    link to somewhere else: that is the user's own hooks file (reported). Never follows a link in the user's
+    home: ~/.gemini or ~/.gemini/config as a link is refused (reported)."""
     try:
         pw = pwd.getpwnam(user)
     except KeyError:
         return False, f'antigravity user {user!r} does not exist'
     home = p(pw.pw_dir)
     link = os.path.join(home, '.gemini', 'config', 'hooks.json')
-    try:
-        current = os.readlink(link)
-    except FileNotFoundError:
-        current = None
-    except OSError:
-        return False, f'{link} is a real file, not this tool\'s link: left alone (merge it by hand)'
-    if remove:
-        if current == target:
-            if not dry:
-                os.unlink(link)
-            return True, None
-        return False, None
-    if current == target:
-        return False, None
-    if current is not None:
-        return False, f'{link} links to {current}, not {target}: left alone'
     if not os.path.isdir(home):
-        return False, f'{home} missing'
-    if dry:
+        return False, None if remove else f'{home} missing'
+    cfg = None
+    try:
+        cfg = _home_dirs(home, pw, create=False)
+        try:
+            current = os.readlink('hooks.json', dir_fd=cfg) if cfg is not None else None
+        except FileNotFoundError:
+            current = None
+        except OSError:
+            return False, f'{link} is a real file, not this tool\'s link: left alone (merge it by hand)'
+        if remove:
+            if current == target:
+                if not dry:
+                    os.unlink('hooks.json', dir_fd=cfg)
+                return True, None
+            return False, None
+        if current == target:
+            return False, None
+        if current is not None:
+            return False, f'{link} links to {current}, not {target}: left alone'
+        if dry:
+            return True, None
+        if cfg is None:
+            cfg = _home_dirs(home, pw, create=True)
+        os.symlink(target, 'hooks.json', dir_fd=cfg)
+        if os.geteuid() == 0:
+            os.chown('hooks.json', pw.pw_uid, pw.pw_gid, dir_fd=cfg, follow_symlinks=False)
         return True, None
-    made = []
-    d = home
-    for part in ('.gemini', 'config'):
-        d = os.path.join(d, part)
-        if not os.path.isdir(d):
-            os.mkdir(d, 0o755)
-            made.append(d)
-    os.symlink(target, link)
-    if os.geteuid() == 0:
-        for x in made:
-            os.lchown(x, pw.pw_uid, pw.pw_gid)
-        os.lchown(link, pw.pw_uid, pw.pw_gid)
-    return True, None
+    except _LinkInHome as e:
+        return False, f'{e} is a link or not a folder: left alone (this tool runs as root and follows no link ' \
+            'in a user\'s home; make it a real folder)'
+    finally:
+        if cfg is not None:
+            os.close(cfg)
 
 
 def run_apply(p, dry=False, quiet=False):

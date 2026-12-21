@@ -268,6 +268,15 @@ def latest_release(env, source):
     return {'n': best[0], 'tag': best[1], 'sha': best[2], 'releaseTip': refs.get('refs/heads/ci-release', '')}
 
 
+def on_release_branch(env, source, latest):
+    """True when the release commit is the ci-release tip or behind it (the check project.py makes). Anyone who can
+    push a tag can push a ci/vN tag; only what is on the protected ci-release branch is run on this machine."""
+    if latest['sha'] and latest['sha'] == latest['releaseTip']:
+        return True
+    rel = env.api(f'repos/{source}/compare/{latest["sha"]}...ci-release?per_page=1') or {}
+    return rel.get('status') in ('ahead', 'identical')
+
+
 def _tree(env, repo, sha):
     t = env.api(f'repos/{repo}/git/trees/{sha}')
     return {e['path']: e for e in (t or {}).get('tree', [])}
@@ -516,6 +525,14 @@ def run(cfg, env=None, open_prs=False, now=None, prefix=''):
             latest = None
         result['latest'] = latest
         repos = []
+        if latest and open_prs:
+            try:
+                if not on_release_branch(env, cfg['source'], latest):
+                    result['note'] = f'{latest["tag"]} is not on the ci-release branch: no pin pull request opened'
+                    open_prs = False
+            except Unreadable as e:
+                result['errors'].append(f'{latest["tag"]} on ci-release: {e}')
+                open_prs = False
         if latest:
             for r in cfg['repos']:
                 rec = check_repo(env, cfg, r['repo'], latest, repos_cache, today)
@@ -544,6 +561,8 @@ def report(r):
     latest = r.get('latest')
     lines.append(f'Checked {r["at"][:16]}Z. Latest fork CI release: '
                  + (f'{latest["tag"]} ({latest["sha"][:12]})' if latest else 'unreadable'))
+    if r.get('note'):
+        lines.append(f'- note: {r["note"]}')
     for e in r.get('errors', []):
         lines.append(f'- error: {e}')
     lines += ['', '| Repository | Pin | State | Pull request |', '| --- | --- | --- | --- |']
