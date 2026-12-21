@@ -34,6 +34,25 @@ describe("child asks", () => {
     ).toBeNull();
   });
 
+  it("ignores feature names, quoted/code/parenthesised spans, table rows, and descriptive prose while keeping real asks", () => {
+    expect(
+      ownerAskLine(
+        [
+          '- Shows a compact "Allow this once?" banner ... plus "Waiting on you") ...',
+          "| **One assistant across projects** (... Waiting on you) | Live ...",
+          "Updated the `Waiting on you` list.",
+          "Added a banner (shown under Waiting on you) for approvals.",
+          "Updated the Waiting on you page to sort oldest first.",
+          "Shows a banner when a task is waiting on you.",
+        ].join("\n"),
+      ),
+    ).toBeNull();
+    expect(ownerAskLine("The owner must sign in to X")).toBe("The owner must sign in to X");
+    expect(ownerAskLine('The owner must sign in to "Example App" (on the laptop).')).toBe(
+      'The owner must sign in to "Example App" (on the laptop).',
+    );
+  });
+
   it("records the ask once on the parent, also after the owner marked it done", () => {
     const first = childAskChange([], task("PR is green. Needs your review."), 1_000);
     expect(first.answer).toBe("recorded");
