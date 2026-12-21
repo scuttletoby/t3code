@@ -27,6 +27,8 @@ TEMPLATE = '''{
     "backupDir": "/path/to/the/backups",
     "stateDir": "/path/to/the/kit/state",
     "freeFloorMb": 2048,
+    "freeFloorPct": 0,
+    "diskReserveConfigs": [],
     "quietCommand": "/usr/local/libexec/t3-golive/current/bin/t3-golive-quiet",
     "alwaysOnThreads": ["the-orchestrator-thread-id"],
     "preHooks": ["/path/to/pause/background/jobs"],
@@ -54,6 +56,14 @@ def _https_url(value):
 
 def _not_negative(value):
     return None if value >= 0 else 'must be a whole number >= 0'
+
+
+def _not_negative_number(value):
+    return None if value >= 0 and value == value and value != float('inf') else 'must be a number >= 0'
+
+
+def _pct(value):
+    return None if 0 <= value < 100 and value == value else 'must be a percentage >= 0 and < 100'
 
 
 MIN_QUIET_WAIT = 60  # a quiet point is two samples 60 s apart (coldcopy.QUIET_GAP); a shorter wait always refuses
@@ -92,6 +102,12 @@ SPEC = {
     'backupDir': (str, machine_file.REQUIRED, _absolute),
     'stateDir': (str, machine_file.REQUIRED, _absolute),
     'freeFloorMb': (int, DEFAULT_FREE_FLOOR_MB, _not_negative),
+    # Optional percentage of the filesystem that must stay free (0 = disabled; max with freeFloorMb and shared disk
+    # reserves applies).
+    'freeFloorPct': ((int, float), 0, _pct),
+    # Optional list of absolute JSON config paths from other jobs on this machine (e.g. a database backup config
+    # holding min_free_pct/min_free_gb or minFreePct/minFreeGb): golive never takes a disk below their reserve.
+    'diskReserveConfigs': (list, (), _absolute_list),
     # Same contract as the fork setting automaticUpdatesQuietCommand: absolute path, no arguments, exit 0 = quiet.
     'quietCommand': (str, None, _absolute),
     # The kit's own quiet command (bin/t3-golive-quiet): threads whose turns do not hold the window (orchestrators).
@@ -102,7 +118,12 @@ SPEC = {
     'quietWaitSeconds': (int, 7200, _quiet_wait),    # how long to wait for a quiet point, then give up
     'stopLimitSeconds': (int, 1800, _positive),      # longest T3 stays stopped for a copy; then it starts again
     'rehearsalMaxAgeHours': (int, 72, _positive),    # switch refuses a rehearsal older than this
-    'keepCopies': (int, 2, _at_least_one),           # known-good copies a verified switch keeps (prune.py)
+    'keepCopies': (int, 1, _at_least_one),           # known-good copies kept for rollback (prune.py)
+}
+# Optional shared top-level "disk" section of the machine file: one reserve shared across kits on the host.
+DISK_SPEC = {
+    'minFreePct': ((int, float), 0, _pct),
+    'minFreeGb': ((int, float), 0, _not_negative_number),
 }
 # The kit's own folders; none may be the T3 home or inside it (check promises to write nothing there).
 OWN_FOLDERS = ('stateDir', 'backupDir', 'stageDir')
@@ -114,8 +135,10 @@ def _inside(path, folder):
 
 
 class Config:
-    def __init__(self, section, where=KIT):
+    def __init__(self, section, where=KIT, disk=None, disk_where='disk'):
         values = machine_file.fields(section, SPEC, where)
+        disk_values = machine_file.fields(disk, DISK_SPEC, disk_where) if disk is not None else {
+            'minFreePct': 0, 'minFreeGb': 0}
         self.home = os.path.normpath(values['home'])
         self.target_version = values['targetVersion']
         self.release_base_url = values['releaseBaseUrl']
@@ -123,6 +146,10 @@ class Config:
         self.backup_dir = os.path.normpath(values['backupDir'])
         self.state_dir = os.path.normpath(values['stateDir'])
         self.free_floor_mb = values['freeFloorMb']
+        self.free_floor_pct = values['freeFloorPct']
+        self.disk_reserve_configs = tuple(values['diskReserveConfigs'])
+        self.shared_min_free_pct = disk_values['minFreePct']
+        self.shared_min_free_gb = disk_values['minFreeGb']
         self.quiet_command = values['quietCommand']
         self.always_on_threads = tuple(values['alwaysOnThreads'])
         self.pre_hooks, self.post_hooks = tuple(values['preHooks']), tuple(values['postHooks'])
@@ -148,4 +175,5 @@ class Config:
 def load():
     """The config, or MachineFileError naming the file and what is wrong."""
     path = MACHINE_FILE or machine_file.default_path()
-    return Config(machine_file.read_section(KIT, path, MACHINE_OWNER), f'{path}: {KIT}')
+    mf = machine_file.read_file(path, MACHINE_OWNER)
+    return Config(mf.section(KIT), f'{path}: {KIT}', disk=mf.section('disk', optional=True), disk_where=f'{path}: disk')

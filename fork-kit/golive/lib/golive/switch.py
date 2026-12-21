@@ -291,20 +291,35 @@ def _tree_bytes(path):
     return sum(os.lstat(os.path.join(d, n)).st_size for d, _, names in os.walk(path) for n in names)
 
 
-def _disk(cfg, copy_bytes, keep_bytes, install_bytes):
-    """Refused unless each disk keeps the floor free after what lands on it: the copy (backupDir), the kept old
-    runtime (stateDir) and the installed target (the home)."""
+def _disk(cfg, copy_bytes, keep_bytes, install_bytes, *, has_migrations=True, reflink=None):
+    """Refused unless each disk keeps the effective floor/reserve free after what lands on it: the copy (or its
+    reflink overhead), the kept old runtime (stateDir), the installed target (the home), and migration writes on
+    the home when migrations will run."""
+    if reflink is None:
+        reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
+    backup_need = coldcopy.reflink_overhead(copy_bytes) if reflink else copy_bytes
+    backup_label = (f'reflink overhead {backup_need // MB} MB for {copy_bytes // MB} MB copy'
+                    if reflink else f'{os.path.basename(cfg.backup_dir)} {backup_need // MB} MB')
+    items = [(cfg.backup_dir, backup_need, backup_label),
+             (cfg.state_dir, keep_bytes, f'{os.path.basename(cfg.state_dir)} {keep_bytes // MB} MB'),
+             (cfg.home, install_bytes, f'{os.path.basename(cfg.home)} {install_bytes // MB} MB')]
+    if reflink and has_migrations:
+        db_bytes = live.database_bytes(cfg.home) or 0
+        items.append((cfg.home, db_bytes, f'migration writes {db_bytes // MB} MB'))
     need = {}
-    for folder, size in ((cfg.backup_dir, copy_bytes), (cfg.state_dir, keep_bytes), (cfg.home, install_bytes)):
+    for folder, size, label in items:
         path = coldcopy._existing(folder)
-        entry = need.setdefault(coldcopy._device(path), [path, cfg.free_floor_mb * MB, []])
-        entry[1] += size
-        entry[2].append(f'{os.path.basename(folder)} {size // MB} MB')
-    for path, want, what in need.values():
+        dev = coldcopy._device(path)
+        if dev not in need:
+            fl, fl_why = coldcopy.floor_bytes(cfg, path)
+            need[dev] = [path, fl, fl_why, []]
+        need[dev][1] += size
+        need[dev][3].append(label)
+    for path, want, fl_why, what in need.values():
         free = coldcopy._free_bytes(path)
         if free < want:
-            raise journal.Refused(f'{path}: {free // MB} MB free, needs {want // MB} MB ({", ".join(what)}, floor '
-                                  f'{cfg.free_floor_mb} MB); nothing was changed')
+            raise journal.Refused(f'{path}: {free // MB} MB free, needs {want // MB} MB ({", ".join(what)}, '
+                                  f'{fl_why}); nothing was changed')
 
 
 def _install_target(run, cfg, archive, sha):
@@ -489,7 +504,14 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     if not isinstance(result.get('features'), dict):
         raise journal.Refused('the check gave no list of the fork features: the switch cannot tell what it must '
                               'keep; nothing was changed')
-    rehearsal = passed_rehearsal(cfg, server['version'], sha)
+    try:
+        rehearsal = passed_rehearsal(cfg, server['version'], sha)
+    except journal.Refused:
+        need_reh, mig_reason = live.rehearsal_needed(server['binary'], binary, result.get('pendingMigrations'))
+        if need_reh:
+            raise
+        say(f'rehearsal skipped: {mig_reason}')
+        rehearsal = {'migrations': [], 'seconds': 0, 'skipped': True, 'reason': mig_reason}
     if result.get('pendingMigrations') != rehearsal['migrations']:
         raise journal.Refused(f'the target would run migrations {result.get("pendingMigrations")}, the '
                               f'rehearsal ran {rehearsal["migrations"]}: rehearse again')
@@ -499,16 +521,17 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     if why is not None:
         raise journal.Refused(f'{why}; nothing was changed')
     try:
-        keep_bytes = keptruntime.plan_keep(cfg, server['version'], cfg.free_floor_mb * MB)
+        keep_bytes = keptruntime.plan_keep(cfg, server['version'], coldcopy.floor_bytes(cfg, cfg.state_dir)[0])
     except ValueError as e:
         raise journal.Refused(f'{e}; nothing was changed') from None
     install_bytes = _tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
-    _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes)
+    has_migs = bool(rehearsal['migrations'])
+    _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs)
     if cfg.quiet_command is None and not owner_says_go:
         raise journal.Refused('the machine file has no golive.quietCommand: set one, or pass --owner-says-go')
     if not owner_says_go:
         coldcopy.wait_quiet(cfg, server['version'], say)
-        _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes)
+        _disk(cfg, coldcopy._plan_total(cfg), keep_bytes, install_bytes, has_migrations=has_migs)
     # the wait may have taken hours: again
     why = check_mod.server_changed(cfg, adapter, server) or _blind(cfg, adapter, server)
     if why is not None:
@@ -624,6 +647,7 @@ def adopt_problems(cfg, adapter, runs, main_process=True):
 def _run_switch(cfg, adapter, owner_says_go, say, ssh_clients_ok=False):
     with journal.run(cfg.state_dir, 'switch') as run:
         coldcopy.drop_left_pre_copies(run, cfg.backup_dir, cfg.state_dir)  # first: a killed run's folder takes no room
+        prune.before_copy(run, cfg, say)  # prune old copies beyond keepCopies before space check and pre-copy
         p = _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok)
         if p is None:
             return _adopt(run, cfg, adapter, say)
@@ -1072,37 +1096,111 @@ def _rollout_precheck(cfg, adapter, asked, manual):
         return None, str(e)
 
 
+def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, has_migrations=False, reflink=None):
+    """Upfront free-space check for the whole rollout BEFORE any pre-copy or T3 stop. Accounts for copy, rehearsal
+    (if needed, peak during rehearsal, since rehearsal scratch is removed before switch), and switch (copy + runtimes
+    + live migration writes if any), respecting the effective floor/disk reserve on each filesystem."""
+    copy_bytes = coldcopy._plan_total(cfg)
+    db_bytes = live.database_bytes(cfg.home) or copy_bytes
+    if reflink is None:
+        reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), cfg.backup_dir)
+    try:
+        keep_bytes = keptruntime.plan_keep(cfg, live_version, coldcopy.floor_bytes(cfg, cfg.state_dir)[0])
+    except ValueError as e:
+        raise journal.Refused(f'{e}; nothing was changed') from None
+    install_bytes = _tree_bytes(os.path.join(cfg.stage_dir, cfg.target_version))
+    overhead = coldcopy.reflink_overhead(copy_bytes)
+
+    # Peak 1: during rehearsal (if needed) — optional new rehearsal copy + rehearsal clone/migration/restore.
+    # Peak 2: during switch (after rehearsal scratch is removed) — optional rehearsal copy still on disk + switch copy
+    #         + kept runtime + installed target + live migration writes (if pending migrations).
+    copy_cost = overhead if reflink else copy_bytes
+    reh_copy_cost = copy_cost if (need_rehearsal and existing_copy is None) else 0
+    if need_rehearsal:
+        reh_work = (db_bytes + overhead) if reflink else (copy_bytes + 2 * db_bytes)
+        backup_peak = max(reh_copy_cost + reh_work, reh_copy_cost + copy_cost)
+        backup_why = (
+            f'rehearsal {"reflink + migration writes" if reflink else "copy + clone + restore"} {backup_peak // MB} MB'
+        )
+    else:
+        backup_peak = copy_cost
+        backup_why = (f'switch reflink overhead {backup_peak // MB} MB for {copy_bytes // MB} MB rollback copy'
+                      if reflink else f'switch rollback copy {backup_peak // MB} MB')
+
+    items = [
+        (cfg.backup_dir, backup_peak, backup_why),
+        (cfg.state_dir, keep_bytes, f'kept old runtime {keep_bytes // MB} MB'),
+        (cfg.home, install_bytes, f'target runtime {install_bytes // MB} MB'),
+    ]
+    if reflink and has_migrations:
+        items.append((cfg.home, db_bytes, f'live migration writes {db_bytes // MB} MB'))
+    need = {}
+    for folder, size, label in items:
+        path = coldcopy._existing(folder)
+        dev = coldcopy._device(path)
+        if dev not in need:
+            fl, fl_why = coldcopy.floor_bytes(cfg, path)
+            need[dev] = [path, fl, fl_why, []]
+        need[dev][1] += size
+        need[dev][3].append(label)
+    for path, want, fl_why, what in need.values():
+        free = coldcopy._free_bytes(path)
+        if free < want:
+            raise journal.Refused(
+                f'{path}: {free // MB} MB free, needs {want // MB} MB for rollout '
+                f'({", ".join(what)}, {fl_why}); nothing was changed')
+
+
 def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=False):
-    """Full safe rollout for `cfg.target_version`: stage (if not staged) -> check -> copy (if no complete copy of the
-    live build exists) -> rehearse (if no fresh passed rehearsal exists) -> switch (with verify and automatic W1
-    rollback). Holds `<stateDir>/rollout.lock` across all phases so duplicate requests refuse cleanly."""
+    """Full safe rollout for `cfg.target_version`: prune old copies -> stage (if not staged) -> check -> upfront
+    space check -> copy + rehearse (only when built-in migrations differ or migrations are pending) -> switch (with
+    verify and automatic W1 rollback). Removes its own rehearsal copy and scratch folder if the rollout fails or
+    stops before the switch verifies. Holds `<stateDir>/rollout.lock` across all phases."""
     with rollout_lock(cfg.state_dir, owner_label=f'rollout {cfg.target_version}'):
-        _, sha, _ = stage_mod.ensure_staged(cfg, cfg.target_version, say=say)
+        prune.run_prune(cfg, say=say)
+        binary, sha, _ = stage_mod.ensure_staged(cfg, cfg.target_version, say=say)
         code, result = check_mod.run_check(cfg, adapter, ssh_clients_ok=ssh_clients_ok)
         if code == 0 and result.get('nothing') == 'already-on-target':
             return run_switch(cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok)
         if code != 0 or result.get('nothing'):
             failed = [f'{c["name"]}: {c["detail"]}' for c in result['checks'] if not c['ok']]
             raise journal.Refused('; '.join(failed + result['info']) or 'check refused')
-        live_version = result['live']['version']
+        server = result['live']
+        live_version = server['version']
+        pending = result.get('pendingMigrations')
+        need_rehearsal = False
         try:
             passed_rehearsal(cfg, live_version, sha)
-            need_rehearsal = False
         except journal.Refused:
-            need_rehearsal = True
-        if need_rehearsal:
-            copy_dir = _find_live_copy(cfg, live_version)
-            if copy_dir is None:
-                say(f'no copy of t3 {live_version} yet: taking a cold copy first')
-                copied = coldcopy.run_copy(cfg, adapter, owner_says_go=owner_says_go, say=say,
-                                           ssh_clients_ok=ssh_clients_ok)
-                copy_dir = copied['copy']
-            else:
-                say(f'reusing existing copy of t3 {live_version}: {copy_dir}')
-            say(f'rehearsing t3 {live_version} -> {cfg.target_version} on {copy_dir}')
-            rehearse_mod.run_rehearse(cfg, copy_dir, None, say=say)
-        say(f'switching t3 {live_version} -> {cfg.target_version}')
-        return run_switch(cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok)
+            need_rehearsal, mig_reason = live.rehearsal_needed(server['binary'], binary, pending)
+            if not need_rehearsal:
+                say(f'skipping rehearsal: {mig_reason}')
+        copy_dir = _find_live_copy(cfg, live_version) if need_rehearsal else None
+        _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=copy_dir,
+                             has_migrations=bool(pending))
+        created_copy = None
+        switched = False
+        try:
+            if need_rehearsal:
+                if copy_dir is None:
+                    say(f'no copy of t3 {live_version} yet: taking a cold copy first')
+                    copied = coldcopy.run_copy(cfg, adapter, owner_says_go=owner_says_go, say=say,
+                                               ssh_clients_ok=ssh_clients_ok, rollout_copy=True)
+                    copy_dir = created_copy = copied['copy']
+                else:
+                    say(f'reusing existing copy of t3 {live_version}: {copy_dir}')
+                say(f'rehearsing t3 {live_version} -> {cfg.target_version} on {copy_dir}')
+                rehearse_mod.run_rehearse(cfg, copy_dir, None, say=say)
+                prune.remove_rehearsal(cfg, say=say)
+            say(f'switching t3 {live_version} -> {cfg.target_version}')
+            res = run_switch(cfg, adapter, owner_says_go=owner_says_go, say=say, ssh_clients_ok=ssh_clients_ok)
+            switched = bool(res)
+            return res
+        finally:
+            if not switched:
+                prune.remove_rehearsal(cfg, say=say)
+                if created_copy is not None:
+                    prune.drop_rollout_copy(cfg, created_copy, say=say)
 
 
 def main_rollout(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None):
@@ -1181,11 +1279,11 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     busy = _rollout_busy(target_cfg.state_dir)
     if busy is not None:
         return refuse(busy)
-    # Fast path: if already staged and rehearsed, launch switch directly.
+    # Fast path: if already staged and either rehearsed or migrations are identical, launch switch directly.
     try:
-        sha = live.staged_build(target_cfg.stage_dir, asked)[1]
+        binary, sha = live.staged_build(target_cfg.stage_dir, asked)
     except live.NotLive:
-        sha = None
+        binary, sha = None, None
     if sha is not None:
         code, result = check_mod.run_check(target_cfg, adapter, ssh_clients_ok=manual)
         if result.get('nothing') == 'already-on-target':
@@ -1195,10 +1293,13 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
             return refuse('; '.join(failed + result['info']) or 'the check refused')
         try:
             passed_rehearsal(target_cfg, result['live']['version'], sha)
+            can_switch = True
         except journal.Refused as e:
-            if not target_cfg.release_base_url:
+            need_reh, _ = live.rehearsal_needed(result['live']['binary'], binary, result.get('pendingMigrations'))
+            can_switch = not need_reh
+            if not can_switch and not target_cfg.release_base_url:
                 return refuse(str(e))
-        else:
+        if can_switch:
             return main_switch(target_cfg, adapter, False, manual, out, err, ssh_clients_ok=manual,
                                target=(asked if asked != cfg.target_version else None))
     elif not target_cfg.release_base_url:
