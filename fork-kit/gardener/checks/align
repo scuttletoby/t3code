@@ -30,6 +30,9 @@ except (OSError, ValueError, KeyError, TypeError):
 age = (datetime.datetime.now(datetime.timezone.utc) - at).total_seconds() / 60
 if age > stale:
     emit('align.stale', 'warn', f'fork-align last ran {int(age)} minutes ago', where=path, fix=FIX_RUN)
+if r.get('note'):
+    emit('align.release-off-branch', 'error', r['note'], where=r.get('source', ''),
+         fix='delete the stray ci/vN tag; releases come only from the ci-release branch')
 for e in r.get('errors') or []:
     emit('align.unreadable', 'warn', e, where=r.get('source', ''), key=e[:80])
 latest = (r.get('latest') or {}).get('tag', '?')
