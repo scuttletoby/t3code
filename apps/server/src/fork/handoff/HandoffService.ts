@@ -384,7 +384,7 @@ export const make = Effect.gen(function* () {
   // `waits`: a busy thread is waited for, not dropped (an agent asked, first or while a press ran).
   const pressed = new Map<
     ThreadId,
-    { readonly loop: object; readonly runId: string; waits: boolean }
+    { readonly loop: object; readonly runId: string; waits: boolean; readonly atMs: number }
   >();
   // The running turn whose agent asked to hand its thread off (`handoff_now`), until that run ends.
   // In memory: a restart drops it.
@@ -1596,6 +1596,9 @@ export const make = Effect.gen(function* () {
         sized?.holds,
         endsWork ? endWork : undefined,
         agent === "writing" ? "behindWrite" : "now",
+        reason === "asked" && pressed.get(threadId)?.waits === false
+          ? pressed.get(threadId)?.atMs
+          : undefined,
       ),
     );
     // Decided when the write turn ends.
@@ -1639,10 +1642,10 @@ export const make = Effect.gen(function* () {
    * own look decides.
    */
   const takenBackNow = Effect.fn("HandoffService.takenBackNow")(
-    function* (threadId: ThreadId, messageId: string) {
+    function* (threadId: ThreadId, messageId: string, sourceStoppedAfterMs?: number) {
       return (
         (yield* runRemovedNow(threadId, messageId)) ||
-        (yield* withStores(handoffTakenBack(threadId, messageId)))
+        (yield* withStores(handoffTakenBack(threadId, messageId, sourceStoppedAfterMs)))
       );
     },
     Effect.orElseSucceed(() => false),
@@ -2285,6 +2288,14 @@ export const make = Effect.gen(function* () {
       : undefined;
   };
 
+  const wakeExisting = (threadId: ThreadId) =>
+    Effect.suspend(() => {
+      const wake = wakes.get(threadId);
+      if (wake === undefined) return Effect.void;
+      wakes.delete(threadId);
+      return Deferred.succeed(wake, undefined);
+    });
+
   const dueAtTurnEnd = Effect.fn("HandoffService.dueAtTurnEnd")(function* (
     threadId: ThreadId,
     runId: RunId,
@@ -2302,9 +2313,13 @@ export const make = Effect.gen(function* () {
       // Its handoff run was taken out before it started: no send starts it again, so a hold for
       // it would never end. What queued goes on in this session.
       if (handoffRunRemoved(threadId, sourceRunId, thread.records.runs)) return undefined;
+      // Hold before arming so an exiting or fast-finishing fiber always sees the hold and releases it.
+      if (queueGate !== undefined) yield* queueGate.hold(threadId, sourceRunId);
+      const had = yield* FiberMap.has(timers, threadId);
       yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, sourceRunId), {
         onlyIfMissing: true,
       });
+      if (had) yield* wakeExisting(threadId);
       return sourceRunId;
     }
     // A failed first-send handoff is retried once (`handoffRunEnded`): keep the queue held until
@@ -2343,11 +2358,26 @@ export const make = Effect.gen(function* () {
     if (!holdsQueue(decision, facts)) {
       return undefined;
     }
+    const sourceStoppedAfterMs =
+      trigger === "asked" && !waits ? pressed.get(threadId)?.atMs : undefined;
+    const checkMessageId =
+      decision.kind === "handoff" ? decision.messageId : `handoff:${threadId}:${runId}`;
+    if (
+      (decision.kind === "handoff" || decision.kind === "wait") &&
+      (yield* withStores(handoffTakenBack(threadId, checkMessageId, sourceStoppedAfterMs)).pipe(
+        Effect.orElseSucceed(() => false),
+      ))
+    ) {
+      return undefined;
+    }
+    if (queueGate !== undefined) yield* queueGate.hold(threadId, runId);
     if (isRequested) {
       requested.delete(threadId);
       yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, runId, "requested"));
     } else if (!isPressed) {
       yield* FiberMap.run(timers, threadId, handOffWhenDue(threadId, runId));
+    } else {
+      yield* wakeExisting(threadId);
     }
     return runId;
   });
@@ -2365,9 +2395,11 @@ export const make = Effect.gen(function* () {
       }
       const { runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
       // Its start lets go (the event handler); a write turn's end arms a loop that ends this again.
+      // A `queueHeld` handoff run cannot start on its own, so it does not keep the gate held.
       const underWay = runs.some(
         (run) =>
-          (run.status === "queued" || isActiveRun(run)) && isHandoffSend(threadId, run, runs),
+          ((run.status === "queued" && run.queueHeld !== true) || isActiveRun(run)) &&
+          isHandoffSend(threadId, run, runs),
       );
       if (!underWay) yield* queueGate.release(threadId, { settles: settledBy(runs) });
     },
@@ -2514,11 +2546,23 @@ export const make = Effect.gen(function* () {
             decision = alone;
           }
         }
+        const sourceStoppedAfterMs =
+          trigger === "asked" && !waitsWhenBusy() ? pressed.get(threadId)?.atMs : undefined;
+        // A person's Stop on the source run (during settle or wait) cancels the handoff and releases the gate.
+        const takenBack =
+          (decision.kind === "handoff" || decision.kind === "wait") &&
+          (yield* withStores(
+            handoffTakenBack(threadId, `handoff:${threadId}:${runId}`, sourceStoppedAfterMs),
+          ).pipe(Effect.orElseSucceed(() => false)));
+        if (takenBack) {
+          decision = { kind: "skip", reason: "last-run-not-completed" };
+        }
         const heldPause = cleanPauseHolds.get(threadId);
         // A `pause`-held turn waits for its account to have room instead of handing off on the
         // spent account (even past `sizeTokens` or while waiting on background work), unless
         // explicitly asked or moving to another account.
         if (
+          !takenBack &&
           heldPause?.next === "wait" &&
           heldPause.turnId === TurnId.make(runId) &&
           !(decision.kind === "skip" && decision.reason === "newer-run") &&
@@ -2697,6 +2741,9 @@ export const make = Effect.gen(function* () {
                 decision.reason === "size"
                   ? sizeHolds(read.records, read.settings.refuseMarginTokens, nowMs).holds
                   : undefined,
+                undefined,
+                "now",
+                sourceStoppedAfterMs,
               ),
             );
             if (written === "sent") {
@@ -2794,7 +2841,10 @@ export const make = Effect.gen(function* () {
         Effect.tapError((cause) =>
           Effect.andThen(
             leavePlace(waiting),
-            Effect.logWarning("handoff: a read failed", { threadId, cause }),
+            Effect.andThen(
+              queueGate === undefined ? Effect.void : queueGate.release(threadId),
+              Effect.logWarning("handoff: a read failed", { threadId, cause }),
+            ),
           ),
         ),
         Effect.retry({
@@ -2813,15 +2863,18 @@ export const make = Effect.gen(function* () {
     trigger: "turn-end" | "idle-timer" | "asked" | "requested" = "turn-end",
   ) => {
     const waiting: Waiting = { key: undefined };
-    const marked = Effect.sync(() => {
-      if (trigger === "asked" || trigger === "requested") {
-        pressed.set(threadId, {
-          loop: waiting,
-          runId: sourceRunId,
-          waits: trigger === "requested",
-        });
-      }
-    });
+    const marked = Effect.flatMap(DateTime.now, (now) =>
+      Effect.sync(() => {
+        if (trigger === "asked" || trigger === "requested") {
+          pressed.set(threadId, {
+            loop: waiting,
+            runId: sourceRunId,
+            waits: trigger === "requested",
+            atMs: DateTime.toEpochMillis(now),
+          });
+        }
+      }),
+    );
     // `FiberMap.run` puts a fiber in the map only at its first pause. Pause before the first read
     // (which can resume a press's fiber): else that press finds no timer, and this late install
     // interrupts it. The press's mark comes first: a late update of the pressed run must find it.
@@ -3391,7 +3444,14 @@ export const make = Effect.gen(function* () {
     );
     // The queue gate asks at each turn end whether a handoff is due (threadQueueGate.ts).
     if (queueGate !== undefined) {
-      yield* queueGate.setOwner({ decide: dueAtTurnEnd, passes: isHandoffSend });
+      yield* queueGate.setOwner({
+        decide: dueAtTurnEnd,
+        passes: isHandoffSend,
+        onBlocked: Effect.fn("HandoffService.onBlocked")(function* (threadId, settles) {
+          if (yield* FiberMap.has(timers, threadId)) return;
+          yield* queueGate.release(threadId, { settles });
+        }),
+      });
     }
     // The `pause` waits a restart left: each waits on as before, its hold kept for its turn.
     if (Option.isSome(pauseWaits)) {
@@ -3435,15 +3495,23 @@ export const make = Effect.gen(function* () {
             // A failed first-send handoff is retried once (`handoffRunEnded`): keep the queue held
             // across `:retry1` so queued runs cannot overtake and cancel it.
             const retryingFailed = run.status === "failed" && !handoff.retry;
-            // The handoff run started (or went before it started): the queue's hold ends, what
-            // waited follows it. A late end of an earlier, started handoff run lets go only of its own.
-            if (run.status !== "queued" && !retryingFailed && queueGate !== undefined) {
-              yield* queueGate.release(run.threadId, {
-                heldFor:
-                  RUN_ENDED.has(run.status) && run.startedAt !== null
-                    ? (handoff.runId as RunId)
-                    : undefined,
-              });
+            // The handoff run started, ended, or became unavailable in the queue: let go only of its
+            // own hold (`handoff.runId`), never a newer run's. A cancelled-before-start or `queueHeld`
+            // handoff keeps the hold while a live loop (e.g. a write turn) still owns the thread.
+            if (!retryingFailed && queueGate !== undefined) {
+              const startedOrEnded =
+                run.status !== "queued" && !(run.status === "cancelled" && run.startedAt === null);
+              const queuedUnavailable =
+                (run.status === "cancelled" && run.startedAt === null) ||
+                (run.status === "queued" && run.queueHeld === true);
+              if (
+                startedOrEnded ||
+                (queuedUnavailable && !(yield* FiberMap.has(timers, run.threadId)))
+              ) {
+                yield* queueGate.release(run.threadId, {
+                  heldFor: handoff.runId as RunId,
+                });
+              }
             }
             if (retryingFailed && queueGate !== undefined && !queueGate.isHeld(run.threadId)) {
               yield* queueGate.hold(run.threadId, handoff.runId as RunId);
