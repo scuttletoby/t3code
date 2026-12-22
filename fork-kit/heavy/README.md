@@ -783,7 +783,10 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   x 1.15, rounded up to 128 MB; so one huge run never sets a cost, and an old spike stops pricing agents after a
   day; the start cost until 10 runs in that window and when there is none, then never below half of it, never above
   4x it; one shared case file, `agent-learning.json`, checks both). Each run keeps when it ended; the runs of an
-  older `agent-runs.json` have no time, so they count as old (its live scopes are kept). Two
+  older `agent-runs.json` have no time, so they count as old (its live scopes are kept). Each run also keeps
+  `peakS`, the seconds from its first reading to the reading that saw its peak (#1816: the data to tune the rule's
+  `growthRoom.agentSettledSeconds` from; learning never reads it). It is as fine as the readings are frequent; a
+  scope a kit before it followed keeps none unless its peak rises again. Two
   readers at once record a run once: under the file lock a scope that is no longer followed is followed again
   only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
   scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents cost

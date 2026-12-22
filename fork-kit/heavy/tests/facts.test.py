@@ -2288,8 +2288,8 @@ class AgentCosts(Case):
         shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
 
     @staticmethod
-    def live(mb, kind=WRITER, first=NOW_S, last=NOW_S):
-        return {'kind': kind, 'mb': mb, 'first': first, 'last': last}
+    def live(mb, kind=WRITER, first=NOW_S, last=NOW_S, peak=NOW_S):
+        return {'kind': kind, 'mb': mb, 'first': first, 'last': last, 'peak': peak}
 
     def test_a_fresh_machine_costs_the_start_value_until_enough_runs_ended(self):
         self.m.agent('live', 250)
@@ -2393,6 +2393,30 @@ class AgentCosts(Case):
             d = self.facts('--kind', WRITER, '--fresh')[1]
             self.assertEqual(self.runs(), {WRITER: [224] * RUNS_TO_LOWER + [1504] * n})
             self.assertEqual(d['memory']['costMb'], cost)
+
+    def test_a_run_keeps_how_long_it_took_to_reach_its_peak(self):
+        # #1816 item 6: tuning agentSettledSeconds needs how long agents take to reach their peak. A run keeps the
+        # seconds from its first reading to the one that saw its peak (peakS); an entry from a kit before it, whose
+        # peak never rose again, keeps none (unknown, never a guess), and runs without it still teach the cost.
+        unit = self.unit(1)
+        for demand, at in ((100, NOW), (300, LATER), (250, NOW + datetime.timedelta(seconds=90))):
+            self.m.agent(None, demand, unit=unit)
+            self.facts('--kind', WRITER, '--fresh', now=at)
+        shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
+        self.facts('--kind', WRITER, '--fresh', now=NOW + datetime.timedelta(seconds=120))
+        self.assertEqual(self.file()['runs'][WRITER], [{'mb': 320, 'atMs': (NOW_S + 120) * 1000, 'peakS': 30}])
+        old = self.unit(2)
+        self.m.agent(None, 200, unit=old)
+        data = self.file()
+        data['live'] = {f'{AGENTS}/{old}': {'kind': WRITER, 'mb': 224, 'first': NOW_S, 'last': LATER_S}}
+        data['runs'][WRITER] += timed([200] * (RUNS_TO_LOWER - 1))
+        with open(self.state(), 'w') as f:
+            json.dump(data, f)
+        self.facts('--kind', WRITER, '--fresh', now=LATER)
+        shutil.rmtree(self.m.root + f'{AGENTS}/{old}')
+        d = self.facts('--kind', WRITER, '--fresh', now=LATER)[1]
+        self.assertEqual(self.file()['runs'][WRITER][-1], {'mb': 224, 'atMs': LATER_S * 1000})
+        self.assertEqual(d['memory']['costMb'], learned_mb([320] + [200] * (RUNS_TO_LOWER - 1) + [224], WRITER))
 
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
         # memory.stat gone: the scope is not counted at all; unreadable (EACCES) or broken: it owes its full cost.
