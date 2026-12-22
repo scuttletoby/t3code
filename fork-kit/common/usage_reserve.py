@@ -47,6 +47,8 @@ import math
 import os
 import re
 
+import daytime_review
+
 DEFAULT_WINDOWS = ('seven_day',)
 ANTIGRAVITY_WINDOWS = ('gemini-weekly',)
 CODEX_FALLBACK_WINDOWS = ('secondary',)
@@ -62,7 +64,7 @@ DEFAULT_KINDS = {
     'deploy': {'about': 'fixes a broken deploy or live service; name the run, commit or issue', 'evidence': REFERENCE},
     'security': {'about': 'a security incident'},
     'data-loss': {'about': 'a data-loss incident'},
-    'open-pr': {'about': 'finishes or reviews an already-open PR (fix round, merge, review); name it as PR #n',
+    'open-pr': {'about': daytime_review.OPEN_PR_WORK,
                 'evidence': r'(?i)\bPR\s*#?\d+|/pull/\d+'},
 }
 READ_ONLY = 'read-only'
