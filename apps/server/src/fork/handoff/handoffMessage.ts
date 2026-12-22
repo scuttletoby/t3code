@@ -123,6 +123,8 @@ export function handoffMessageText(input: {
   readonly waits?: StateWaits | undefined;
   /** The thread's scheduled tasks (`threadScheduledTasks`); absent reads as unread. */
   readonly scheduledTasks?: StateScheduledTasks | undefined;
+  /** The `orchestratorState` sources' lines, after the lists (`OrchestratorStateSources`). */
+  readonly stateSources?: ReadonlyArray<string> | undefined;
   /** Draws part 2's fence token (default: `randomFenceToken`). */
   readonly fenceToken?: () => string;
 }): string {
@@ -152,6 +154,7 @@ export function handoffMessageText(input: {
       waits: input.waits ?? "unread",
       scheduledTasks: input.scheduledTasks ?? "unread",
     }),
+    ...(input.stateSources ?? []),
   ].join("\n");
 
   const items = visibleConversationItems(input.records, input.records.turnItems);

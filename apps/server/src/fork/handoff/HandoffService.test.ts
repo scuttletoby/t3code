@@ -97,6 +97,7 @@ import {
   handoffNewerRules,
 } from "./handoffMessage.ts";
 import { STATE_LISTS_READ_LIMIT } from "../orchestratorState.ts";
+import { OrchestratorStateSources } from "../orchestratorStateSources.ts";
 import * as RecoveryCancels from "./recoveryCancels.ts";
 import { HANDOFF_NOT_SENT_TITLE } from "./handoffDispatch.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
@@ -248,6 +249,8 @@ const harness = (state: {
     readonly waits: () => Effect.Effect<WaitListResult>;
     readonly scheduledTasks: () => Effect.Effect<ScheduledTaskListResult>;
   };
+  /** What the `orchestratorState` sources answer for part 1 (none: a server without them). */
+  stateSources?: ReadonlyArray<string>;
   /** What the `command` source answers (none: a failure); every run is recorded. */
   command?: HandoffCommand.HandoffCommandResult;
   /**
@@ -684,6 +687,11 @@ const harness = (state: {
         : Layer.mock(RecoveryCancels.RecoveryCancels)({
             lastChangedByRecovery: (_threadId, cutRunId) =>
               Effect.succeed(state.recoveryCut?.includes(cutRunId) === true),
+          }),
+      state.stateSources === undefined
+        ? Layer.empty
+        : Layer.mock(OrchestratorStateSources)({
+            lines: () => Effect.succeed(state.stateSources ?? []),
           }),
       state.lists === undefined
         ? Layer.empty
@@ -4112,6 +4120,21 @@ describe("HandoffService, agent source", () => {
         expect(text).toContain("Open waits: unread; check wait_list before setting one.");
         expect(text).toContain("- task-a Nightly check: every 60 min, next run none set");
       }),
+  );
+
+  it.effect("part 1 ends with each orchestratorState source's lines", () =>
+    Effect.gen(function* () {
+      const { sent, emit } = yield* harness({
+        data: projection(usage.size),
+        settings: { mode: "handoff", source: "none" },
+        stateSources: ["Slot filler:\nqueued w1: waits: CI on #7", "broken: failed (exit code 3)."],
+      });
+      yield* turnEnds(emit);
+      const text = messages(sent)[0]?.text ?? "";
+      expect(text).toContain(
+        "Watched PRs: none.\nSlot filler:\nqueued w1: waits: CI on #7\nbroken: failed (exit code 3).\n",
+      );
+    }),
   );
 
   it.effect("the `none` source: no write turn; parts 1, 3 and 4 as before", () =>

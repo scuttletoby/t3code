@@ -4,11 +4,13 @@
  * tests show the tool asks for the calling thread only, says each answer plainly, and answers off on
  * a server without the service. Also `state_now` (issue 851), which reads the handoff's part 1 now.
  */
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import {
   EnvironmentId,
   type OrchestrationV2ThreadShell,
   ProviderInstanceId,
+  type ServerSettingsError,
   ThreadId,
 } from "@t3tools/contracts";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
@@ -18,10 +20,16 @@ import { McpSchema, McpServer } from "effect/ai";
 
 import { HandoffService, type HandoffRequestAnswer } from "../../../fork/handoff/HandoffService.ts";
 import { LaneStore } from "../../../fork/lanes/LaneStore.ts";
+import {
+  make as makeStateSources,
+  OrchestratorStateSources,
+} from "../../../fork/orchestratorStateSources.ts";
+import * as ProjectStore from "../../../orchestration-v2/ProjectStore.ts";
 import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as RemoteDelegation from "../../../peer/RemoteDelegation.ts";
 import { Playtest } from "../../../playtest/PlaytestLayer.ts";
+import * as ProcessRunner from "../../../processRunner.ts";
 import { ProjectService } from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
@@ -70,6 +78,8 @@ interface ThreadState {
   readonly subagents?: ReadonlyArray<unknown>;
   readonly waits?: WaitListResult;
   readonly scheduled?: Layer.Layer<ScheduledTaskService>;
+  /** Its settings come from a test settings layer, which may fail as the real one does. */
+  readonly sources?: Layer.Layer<OrchestratorStateSources, ServerSettingsError>;
 }
 
 /** The fork's tools as the server registers them; `handoff` is the service behind them, if any. */
@@ -106,6 +116,7 @@ const toolsLayer = (
             }),
         }),
         state.scheduled ?? Layer.empty,
+        state.sources ?? Layer.empty,
         // The other fork tools' services; these tests never call them.
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(PeerForwarding.PeerForwarding)({}),
@@ -253,6 +264,74 @@ describe("state_now tool", () => {
           "- #7 https://example.test/pull/7: checks pending",
           "Linked PRs not watched (no wake comes here for them):",
           "- #9 https://example.test/pull/9",
+        ].join("\n"),
+      );
+    }),
+  );
+
+  /** `orchestratorState.sources` run for real in the system's temporary folder, 1 s each. */
+  const sources = (list: ReadonlyArray<{ readonly name: string; readonly script: string }>) =>
+    Layer.effect(OrchestratorStateSources, makeStateSources({ timeoutSeconds: 1 })).pipe(
+      Layer.provide(
+        Layer.mergeAll(
+          ServerSettingsService.layerTest({
+            orchestratorState: {
+              sources: list.map(({ name, script }) => ({
+                name,
+                command: [process.execPath, "-e", script],
+              })),
+            },
+          }),
+          Layer.mock(ProjectStore.ProjectStoreV2)({
+            get: () =>
+              Effect.succeedSome({
+                workspaceRoot: process.cwd(),
+              } as unknown as ProjectStore.ProjectRow),
+          }),
+          ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)),
+        ),
+      ),
+    );
+  const NOTHING = [
+    "Open child tasks: none.",
+    "Open waits: none.",
+    "Scheduled tasks: unread; check list_scheduled_tasks before setting one.",
+    "Watched PRs: none.",
+    "Linked PRs not watched: none.",
+  ];
+
+  it.live("adds each state source's output under its name, with the thread's id", () =>
+    Effect.gen(function* () {
+      const state = yield* stateOf({
+        sources: sources([
+          {
+            name: "Slot filler",
+            script: `console.log("queued w1: waits: CI on #7\\nfor " + process.env.T3CODE_THREAD_ID)`,
+          },
+        ]),
+      });
+      expect(state).toBe(
+        [...NOTHING, "Slot filler:", "queued w1: waits: CI on #7", `for ${THREAD}`].join("\n"),
+      );
+    }),
+  );
+
+  it.live("a failing or slow source is a failed line, and the others still show", () =>
+    Effect.gen(function* () {
+      const state = yield* stateOf({
+        sources: sources([
+          { name: "broken", script: "process.exit(3)" },
+          { name: "slow", script: "setTimeout(() => console.log('late'), 30000)" },
+          { name: "fine", script: "console.log('ok')" },
+        ]),
+      });
+      expect(state).toBe(
+        [
+          ...NOTHING,
+          "broken: failed (exit code 3).",
+          "slow: failed (timed out after 1s).",
+          "fine:",
+          "ok",
         ].join("\n"),
       );
     }),

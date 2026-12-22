@@ -7490,6 +7490,53 @@ def status(cfg, world=None, out=None):
     return rc
 
 
+WAITING_RE = re.compile(r'^waiting \S+: ')
+
+
+def parent_status(cfg, parent, world=None, out=None):
+    """Read-only, for one parent thread (T3's `orchestratorState` source runs `status --parent`): its queued and
+    backlog items with why each waits at the last run (notes.json), its held items, its starts in flight or stopped,
+    and its started items T3 lists live. Takes no lock and writes nothing; a T3 that does not answer is a line. 0."""
+    out = out or sys.stdout
+    f = Filler(cfg, world or World(cfg))
+    lines = []
+    pinned = {}
+    for path in f.markers():
+        try:
+            intent = read_json(path)
+            machine = intent['machine']
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if f.parent_of(intent) != parent:
+            continue
+        iid = os.path.basename(path)[:-5]
+        pinned[iid] = path
+        st = intent.get('stopped')
+        if isinstance(st, dict):
+            lines.append(f'stopped {iid} on {machine}: {f.stop_words(st)[0]}; only a person clears it (delete {path})')
+        else:
+            lines.append(f'starting {iid} on {machine}: the start is sent, with no clear answer yet')
+    for label, d, key in (('queued', f.q, 'item'), ('backlog', f.backlog_dir, 'backlog')):
+        for iid, it, path in f.raw_items(d):
+            if f.parent_of(it) != parent or (d == f.q and iid in pinned):
+                continue
+            note = f.notes.get(f'{key}/{os.path.basename(path)}')
+            why = WAITING_RE.sub('waits: ', note) if isinstance(note, str) else 'nothing noted at the last run'
+            lines.append(f'{label} {iid}: {why}')
+    lines += [f'held {iid}: outside the focus' for iid, it, _ in f.raw_items(f.held_dir) if f.parent_of(it) == parent]
+    started = [r for r in f.started_records().values() if f.parent_of(r) == parent]
+    if started:
+        try:
+            live = {c.get('taskId'): c for c in f.w.api.children(parent).get('children') or []
+                    if c.get('live', c.get('status') not in SETTLED)}
+            lines += [f'started {r.get("id")}: task {r.get("taskId")} on {r.get("machine")} '
+                      f'({live[r.get("taskId")].get("status")})' for r in started if r.get('taskId') in live]
+        except ApiError as e:
+            lines.append(f'started: unread (T3: {e})')
+    print('\n'.join(lines) or 'nothing queued, held or started for this thread', file=out)
+    return 0
+
+
 def append_ledger(path, entry):
     """Append one compact JSONL line to the tier ledger (`stateDir/tier-runs.jsonl`).
     Guards against a torn final line without a trailing newline so it cannot swallow the next append."""
@@ -8175,6 +8222,8 @@ def main(argv=None):
     ap.add_argument('--job-kind')
     ap.add_argument('--machine', help='probe-workflows: the machine name its record is kept under')
     ap.add_argument('--label', action='store_true', help='probe-workflows: print placement labels, measure nothing')
+    ap.add_argument('--parent', nargs='?', const='', help='status: only this parent thread\'s items (no value: '
+                                                         '$T3CODE_THREAD_ID, which T3 gives its state sources)')
     a = ap.parse_args(argv)
     if a.command == 'restore':
         if not (a.file and ID_RE.match(a.file)):
@@ -8187,6 +8236,11 @@ def main(argv=None):
         ap.error('--if-due is for run')
     if (a.machine or a.label) and a.command != 'probe-workflows':
         ap.error('--machine and --label are for probe-workflows')
+    if a.parent is not None and a.command != 'status':
+        ap.error('--parent is for status')
+    parent = (a.parent or os.environ.get('T3CODE_THREAD_ID', '')) if a.parent is not None else None
+    if parent is not None and not thread_id_ok(parent):
+        ap.error('--parent takes a thread id (or none, with T3CODE_THREAD_ID set)')
     if a.command == 'probe-workflows':
         return probe_workflows(expand(a.config), machine=a.machine, label=a.label)
     try:
@@ -8211,6 +8265,8 @@ def main(argv=None):
                 receipt(sys.stdout, sys.stderr, True, 'refused', None, '', why=f'cannot read {a.file}')
             return 2
         return add(cfg, text, backlog=a.backlog, check=a.check, as_json=a.json)
+    if parent is not None:
+        return parent_status(cfg, parent)
     return status(cfg) if a.command == 'status' else run_once(cfg, if_due=a.if_due)
 
 

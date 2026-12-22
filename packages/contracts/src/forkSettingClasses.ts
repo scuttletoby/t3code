@@ -104,6 +104,7 @@ export const SERVER_SETTING_CLASSES = {
   assistant: fleet(),
   stopFinishedChildren: fleet(),
   childPullRequestWatch: fleet(),
+  orchestratorState: machineMeaning("risky"),
   limitReportOnce: fleet(),
   lanes: fleet(),
   armedSweep: fleet(),
