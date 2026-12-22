@@ -1,0 +1,63 @@
+name: Fork issue labels
+
+# Fork only. Keeps the issues' labels in step on each issue event, never on a timer (#1255): the owner-questions action
+# in label mode puts status:needs-owner-decision on each waiting owner question and takes it off an answered one
+# (fork-ci/actions/owner-questions/README.md), then the label tool's `status` puts size:big on an issue with
+# sub-issues, status:blocked on one an open issue blocks, and status:needs-labels on one that lacks a required group
+# of .t3code/issues.json, and takes them off again (fork-kit/labels/README.md). Claims (status:in-progress) are not
+# touched here. Both read every open issue as it is now and write only what differs, so a second run changes nothing,
+# a run stopped half-way is finished by the next one, and any issue event catches up on links that start no run
+# here (a new sub-issue or "blocked by" link). An issue event always runs the default branch's workflow and code
+# (pr-guard's issue-event rule in fork-contracts.test.py: the main-branch guard, no other ref checked out), and issue
+# text is only data to the tools. Writes with this run's token start no further workflow run.
+on:
+  issues:
+    types: [opened, edited, closed, reopened, labeled, unlabeled, transferred]
+  issue_comment:
+    types: [created, edited, deleted]
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Only print what it would write
+        type: boolean
+        default: true
+
+permissions: {}
+
+# One at a time and never cut off. GitHub keeps one waiting run and drops older waiting ones; the one it keeps reads
+# every open issue, so it does their work too.
+concurrency:
+  group: fork-issue-labels
+  cancel-in-progress: false
+
+jobs:
+  labels:
+    name: Issue labels
+    # A comment on a pull request is no issue event for these labels.
+    if: ${{ (github.repository_id == '1455037189' && github.ref == 'refs/heads/main') && (!github.event.issue.pull_request) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      issues: write
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: |
+            /.t3code/issues.json
+            /fork-ci/actions/owner-questions/
+            /fork-ci/actions/issue-labels/
+            /fork-kit/labels/
+          sparse-checkout-cone-mode: false
+
+      - name: Owner questions
+        uses: ./fork-ci/actions/owner-questions
+        with:
+          mode: ${{ inputs.dry_run && 'list' || 'label' }}
+
+      - name: Labels from links and required groups
+        uses: ./fork-ci/actions/issue-labels
+        with:
+          command: status
+          apply: ${{ !inputs.dry_run }}

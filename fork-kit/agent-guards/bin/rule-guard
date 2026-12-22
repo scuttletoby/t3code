@@ -95,7 +95,8 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             (output_mode content, by its path or glob) too: decide_tool.
   issueLabels (#1255) only for the repos in ruleGuard.issueLabels ({"owner/name": ["type:", "size:"]}; none by
             default): `gh issue create|new` naming such a repo (`-R`, `--repo`, GH_REPO) whose `--label`/`-l` values
-            hold no label with one of its prefixes. Before it refuses, it asks gh for the repo's labels (`gh label
+            hold no label with one of its prefixes, and T3's own `create_issue` tool for such a repo (`scope`, else
+            the one gh picks from the clone) whose `labels` hold none. Before it refuses, it asks gh for the repo's labels (`gh label
             list`, at most 4 s), so the reason lists the ones to pick from. It is about tidiness, so everything it
             cannot tell passes: no repo named, a label or an argument in a variable, arguments from xargs, `--web`,
             `--template` and `--recover` (they bring labels of their own), help, a label list it cannot read, and a
@@ -2123,13 +2124,20 @@ def issue_labels_reason(args, env_repo):
     if any(f in ISSUE_PASS or HID in (f or v or '') for f, v in flags):
         return None
     named = [v for f, v in flags if f in ('-R', '--repo')]
-    repo = named[-1] if named else env_repo
+    given = ','.join(v or '' for f, v in flags if f in ('-l', '--label'))
+    if HID in given:
+        return None
+    return labels_reason(named[-1] if named else env_repo, given.split(','), 'Run the same command again', '--label')
+
+
+def labels_reason(repo, given, again, item):
+    """The issueLabels refusal for a new issue in `repo` with the labels `given`, or None: `again` and `item` say how
+    to give them (gh's `--label`, a tool's `labels`)."""
     repo = repo_of(repo) if isinstance(repo, str) else None
     need = next((p for r, p in SETTINGS['issueLabels'].items() if repo and r.lower() == repo.lower()), ())
-    given = ','.join(v or '' for f, v in flags if f in ('-l', '--label'))
-    if not need or HID in given:
+    if not need:
         return None
-    given = [name.strip(' "').lower() for name in given.split(',')]
+    given = [name.strip(' "').lower() for name in given]
     missing = [p for p in need if not any(name.startswith(p.lower()) for name in given)]
     have = (repo_labels(repo) or []) if missing else []
     pick = {p: [name for name in have if name.lower().startswith(p.lower())] for p in missing}
@@ -2137,9 +2145,9 @@ def issue_labels_reason(args, env_repo):
     if not pick:
         return None
     return (f'Refused by {NAME}: every new issue in {repo} gets its labels when it is made '
-            f'(ruleGuard.issueLabels), and this one has no {" and no ".join(f"`{p}`" for p in pick)} label. Run the '
-            'same command again with one of each:\n'
-            + ''.join(f'  --label, one of: {", ".join(sorted(names))}\n' for names in pick.values())
+            f'(ruleGuard.issueLabels), and this one has no {" and no ".join(f"`{p}`" for p in pick)} label. '
+            f'{again} with one of each:\n'
+            + ''.join(f'  {item}, one of: {", ".join(sorted(names))}\n' for names in pick.values())
             + 'A small leftover of a review is no issue of its own: add it as a comment or a checklist item to an open '
               'issue of the same kit.')
 
@@ -2779,24 +2787,30 @@ def unit_freeze_reason(cmd, ws, k):
 
 
 def decide_create(tool, tool_input, cwd=None):
-    """The refusal reason for a call of an MCP `create_issue` tool (issueFiling) or T3's own (#1769), or None. T3's
-    files into `scope`, else into the thread's project: the repo gh would pick too. A `projectId` alone names a project
-    only T3 knows."""
+    """The refusal reason for a call of an MCP `create_issue` tool (issueFiling) or T3's own (issueLabels #1255,
+    issueDuplicates #1769), or None. T3's files into `scope`, else into the thread's project: the repo gh would pick
+    too. A `projectId` alone names a project only T3 knows."""
     if (isinstance(tool_input, dict) and 'issueFiling' not in OFF and SETTINGS.get('issueCheckedRepos')
             and CREATE_TOOL.match(tool)):
         _CONFIG.clear()
         why = create_filing_reason(tool_input, cwd)
         if why:
             return why
-    if 'issueDuplicates' in OFF or not SETTINGS['issueDuplicates'] or not isinstance(tool_input, dict):
-        return None
     from agent_guards import issuedup
-    if not re.match(issuedup.TOOL_MATCHER, tool) or set(tool_input) - issuedup.TOOL_KEYS:
+    if not isinstance(tool_input, dict) or not re.match(issuedup.TOOL_MATCHER, tool) or set(tool_input) - issuedup.TOOL_KEYS:
         return None
     _CONFIG.clear()
     repo, title, body = tool_input.get('scope'), tool_input.get('title'), tool_input.get('body') or ''
     if repo is None and tool_input.get('projectId') is None:
         repo = gh_default(cwd)
+    labels = tool_input.get('labels', [])
+    if ('issueLabels' not in OFF and SETTINGS['issueLabels'] and isinstance(labels, list)
+            and all(isinstance(name, str) for name in labels)):
+        why = labels_reason(repo, labels, 'Call create_issue again', '`labels`')
+        if why:
+            return why
+    if 'issueDuplicates' in OFF or not SETTINGS['issueDuplicates']:
+        return None
     return duplicate_reason(repo, title, body) if isinstance(title, str) and isinstance(body, str) else None
 
 

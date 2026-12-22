@@ -7,7 +7,8 @@ line with them.
   relabel  apply a reviewed TSV (issue, labels to add, labels to remove, new title) to open issues, checking each
            result against the rules. A dry run unless --apply.
   status   `size:big` on an issue with sub-issues, `status:blocked` while an issue that blocks it ("blocked by") is
-           open, off once all are closed. A dry run unless --apply.
+           open, off once all are closed; `status:needs-labels` while a required group has no label, off once each
+           has one. A dry run unless --apply.
   claim    claim an open issue for an agent run: one claim comment, then `status:in-progress`; refused (exit 3) when
            another run holds it or a person put the label on.
   release  take a claim off (with --run, only that run's).
@@ -382,7 +383,7 @@ def _check(r, repo, number):
 
 # status: labels from GitHub's own links (D3).
 
-BLOCKED, BIG, CLAIMED = 'status:blocked', 'size:big', 'status:in-progress'
+BLOCKED, BIG, CLAIMED, NEEDS = 'status:blocked', 'size:big', 'status:in-progress', 'status:needs-labels'
 
 
 def _summary_count(summary, *keys):
@@ -405,7 +406,8 @@ def plan_status(issue, blocking, config):
     """The label changes GitHub's links ask for on one open issue: `size:big` (in place of another size) while it has
     sub-issues, and `status:blocked` while an issue that blocks it is open, off once every one is closed. A
     `status:blocked` with no links is a person's (an outside fix): left alone. `size:big` is never taken off here:
-    an issue with no sub-issues may still be big."""
+    an issue with no sub-issues may still be big. `status:needs-labels` while a required group has no label (after
+    these changes), off once each has one; a config with no required groups leaves it to whatever else sets it."""
     have = {n.lower(): n for n in issue['labels']}
     add, remove = [], []
     if issue['subIssues'] > 0:
@@ -421,6 +423,14 @@ def plan_status(issue, blocking, config):
             add.append(BLOCKED)
         elif blocking and not still and BLOCKED in have:
             remove.append(have[BLOCKED])
+    if config['required']:
+        gone = {n.lower() for n in remove}
+        after = [n for n in issue['labels'] if n.lower() not in gone] + add
+        lacking = any(not any(in_group(n, config['groups'][g]) for n in after) for g in config['required'])
+        if lacking and NEEDS not in have:
+            add.append(NEEDS)
+        elif not lacking and NEEDS in have:
+            remove.append(have[NEEDS])
     return add, remove
 
 
@@ -690,7 +700,8 @@ def cli(argv=None, gh=None, out=print, now=None):
     r.add_argument('--repo', required=True, help='owner/name')
     r.add_argument('--tsv', required=True, help='number<TAB>add<TAB>remove<TAB>title rows')
     r.add_argument('--apply', action='store_true', help='write (default: a dry run)')
-    st = sub.add_parser('status', help='size:big for issues with sub-issues, status:blocked from "blocked by" links')
+    st = sub.add_parser('status', help='size:big for issues with sub-issues, status:blocked from "blocked by" links, '
+                                       'status:needs-labels while a required group has no label')
     st.add_argument('--repo', required=True, help='owner/name')
     st.add_argument('--apply', action='store_true', help='write (default: a dry run)')
     for name, text in (('claim', 'claim an open issue for an agent run (status:in-progress and a claim comment)'),
