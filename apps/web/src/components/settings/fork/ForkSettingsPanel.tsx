@@ -41,6 +41,7 @@ import { McpProfileSettings } from "./McpProfileSettings";
 import { ModelPolicySettings } from "./ModelPolicySettings";
 import { unreadableModelPolicyText } from "./modelPolicySettings.logic";
 import { OwnerQuestionsRow } from "./OwnerQuestionsSettings";
+import { MachineDrainRow } from "./MachineDrainSettings";
 import { PlacementSettings } from "./PlacementSettings";
 import { unreadablePlacementText } from "./placementSettings.logic";
 import { PlaytestSettings } from "./PlaytestSettings";
@@ -153,6 +154,7 @@ export function ForkSettingsPanel() {
         <UsagePacingPrimaryRows />
         <AgentSlotsPrimaryRow />
         <WaitForPrimaryRow />
+        <MachineDrainRow />
       </SettingsSection>
       <SettingsSection id="fork-workflow-section" title="Threads, reviews & updates">
         <HandoffPrimaryRows isProjectScope={false} />

@@ -234,8 +234,13 @@ machine's guard hooks), so their turns pause only once they end.
 
 Drain this machine before it goes away ([#884](https://github.com/scuttletoby/t3code/issues/884) S3).
 Callers and answers follow the update barrier's rules above, with its own token,
-`secrets/machine-drain-token.bin`. Nothing in T3 or the kits calls it yet: the desktop's sleep and
-wake, a drain button, moving the drained threads (S4) and CI runners (S5) come later.
+`secrets/machine-drain-token.bin`. The app's **Settings → Fork → Drain this machine** row drains and
+undrains the selected machine over `fork.ownerAct` (an owner's drain; its Undrain ends a sleep's
+too). The desktop sends its own machine's sleep (`start {trigger: "sleep"}`) and wake
+(`end {onlyTrigger: "sleep"}`) in order, and its start counts as a wake, so a sleep's drain whose
+wake never came (the app quit or crashed asleep) ends then. A desktop with a WSL backend sends
+nothing (the token is not in its state folder). Moving the drained threads (S4) and CI runners
+(S5) come later.
 
 - `POST /api/fork/machine-drain/start` `{by, trigger?}` drains it. `trigger` is `owner` (the
   default) or `sleep`. The work gate closes as under the barrier, and the drain is kept in
