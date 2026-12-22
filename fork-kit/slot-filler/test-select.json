@@ -9,6 +9,7 @@
       "reads": [
         ".github/fork-ci-tests.txt",
         ".github/fork-pr-queue.json",
+        ".t3code/briefs/**",
         "apps/server/src/auth/EnvironmentAuth.ts",
         "apps/server/src/claudeModelOptions.ts",
         "apps/server/src/cli/auth.ts",

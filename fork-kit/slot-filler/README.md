@@ -75,6 +75,13 @@ without printing it).
 ```
 
 - `id` equals the file name; letters, digits, `.`, `_`, `-`. `kind`: `writer`, `lens` or `other`.
+- `brief`: the file with the task's whole text. In its place an item may name a template and its vars:
+  `"template": "writer", "vars": {"task": "Retry the login", "issues": "#42 S2"}`. The template is
+  `<briefTemplates>/<template>.md` (config: the folder, e.g. the repository checkout's `.t3code/briefs`), and each
+  `{name}` in it is replaced by that var (text or a whole number; `${name}` is left for the shell). Each var must be
+  used and each field given, else the item is refused (by `add` at once). The rendered text goes in the task text on
+  every machine, after that machine's `inlinePreamble` (the server's own machine too), so the same item gets each
+  machine's facts and the same body; it is kept as `<queueDir>/briefs/<id>.<hash>.md`, which a started record names.
 - To cancel a queued item, move its file from the queue folder to the cancelled folder (`fixRed.cancelledDir`, default
   `cancelled/` next to the queue folder). An id in there never starts: a queue file with the same id is moved there too
   and logged. To queue it again, delete the cancelled file first or use a new id.
@@ -762,6 +769,7 @@ comes after about three minutes instead of 45 seconds.
   "repo": "owner/repo",
   "ciCheck": "fork-ci-result",
   "lensRules": "/abs/path/lens-rules.md",
+  "briefTemplates": "/abs/path/to/the/project/checkout/.t3code/briefs",
   "lensPostFormat": { "owner/repo": "/abs/path/to/the/project/lens-post-format.md" },
   "defaults": {
     "account": "claudeAgent",
@@ -1207,6 +1215,13 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **A stale reading:** "usage reading for X is N min old" is logged once; the minutes growing is not a new
   reason.
 - **Brief deleted:** the item is refused and kept until the brief is back.
+- **Brief templates (`template` + `vars`):** each run renders the item again; the rendered file's name holds a hash
+  of its text and is written whole (a temporary file, then a rename) only when missing, so a run again writes nothing
+  and a stop half-way leaves no part file under that name. A template edited before the start changes the text the
+  start sends; a start asked again from a left-over marker sends the marker's text unchanged, so an edited template
+  never changes a task that may have started. Old items with `brief` work as before. No `briefTemplates` in the
+  config, a missing folder or template, or a var missing or unused: the item is refused with the path or name
+  (logged once and kept; `add` refuses it). `add` writes no rendered file; a run does.
 - **System need (`os:`):** nothing is stored: each pass reads this machine's system and linked machines' facts
   anew, so a run again, a stop half-way or an old queue item without `needs` changes nothing. A linked T3 too old to
   give facts labels counts as "does not say", never as a match. When gh settles a guessed workflow need, the queue
