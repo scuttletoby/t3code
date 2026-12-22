@@ -8,6 +8,8 @@ from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HOOK = os.path.join(KIT, 'bin', 'turn-end-guard')
+sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
+import guard_env  # noqa: E402,F401
 sys.path[:0] = [os.path.join(KIT, 'lib'), os.path.join(os.path.dirname(KIT), 'common')]
 from turn_end_guard import guard, watchdog  # noqa: E402
 import t3_api  # noqa: E402

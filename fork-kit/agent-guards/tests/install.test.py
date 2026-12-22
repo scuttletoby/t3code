@@ -13,6 +13,7 @@ sys.dont_write_bytecode = True   # the CI runner has no -B: a __pycache__ in an 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
 sys.path.insert(0, os.path.join(KIT, 'lib'))
+import guard_env  # noqa: E402,F401
 import install_fixture as fx  # noqa: E402
 from agent_guards import config, wiring  # noqa: E402
 
