@@ -288,15 +288,19 @@ const decodeRaiseBody = Schema.decodeUnknownOption(RaiseBody);
  * (no proxy, browser or remote caller learns the route is here), a local one without it a 401.
  */
 const handleUpdateBarrier = Effect.fn("fork.updateBarrier.handle")(function* <R>(
-  token: string,
+  readToken: Effect.Effect<string, ServerSecretStore.SecretStoreError>,
   answer: Effect.Effect<HttpServerResponse.HttpServerResponse, never, R>,
 ) {
   const request = yield* HttpServerRequest.HttpServerRequest;
   if (!isLocalProbeRequest(request.peerAddress, request.headers)) {
     return HttpServerResponse.text("Not Found", { status: 404 });
   }
+  const token = yield* readToken.pipe(Effect.option);
+  if (token._tag === "None") {
+    return json({ error: "the update barrier token could not be read" }, 503);
+  }
   const sent = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1];
-  if (sent === undefined || !timingSafeEqualBase64Url(sent, token)) {
+  if (sent === undefined || !timingSafeEqualBase64Url(sent, token.value)) {
     return json({ error: "update barrier token missing or wrong" }, 401);
   }
   return yield* answer;
@@ -307,8 +311,14 @@ export const layerRoute = Layer.unwrap(
   Effect.gen(function* () {
     const barrier = yield* UpdateBarrierService;
     const secrets = yield* ServerSecretStore.ServerSecretStore;
-    const token = Base64Url.encode(
-      yield* secrets.getOrCreateRandom(UPDATE_BARRIER_TOKEN_SECRET, 32),
+    // Made at start so a caller finds it; read again per request, so a failure refuses only that.
+    const readToken = secrets
+      .getOrCreateRandom(UPDATE_BARRIER_TOKEN_SECRET, 32)
+      .pipe(Effect.map(Base64Url.encode));
+    yield* readToken.pipe(
+      Effect.catchCause((cause) =>
+        Effect.logWarning("the update barrier token could not be made", { cause }),
+      ),
     );
     const status = barrier.status.pipe(
       Effect.map((current) => json(current, 200)),
@@ -331,9 +341,9 @@ export const layerRoute = Layer.unwrap(
       Effect.map((answer) => json(answer, answer.state === "refused" ? 409 : 200)),
     );
     return Layer.mergeAll(
-      HttpRouter.add("GET", UPDATE_BARRIER_PATH, handleUpdateBarrier(token, status)),
-      HttpRouter.add("POST", UPDATE_BARRIER_RAISE_PATH, handleUpdateBarrier(token, raise)),
-      HttpRouter.add("POST", UPDATE_BARRIER_LIFT_PATH, handleUpdateBarrier(token, lift)),
+      HttpRouter.add("GET", UPDATE_BARRIER_PATH, handleUpdateBarrier(readToken, status)),
+      HttpRouter.add("POST", UPDATE_BARRIER_RAISE_PATH, handleUpdateBarrier(readToken, raise)),
+      HttpRouter.add("POST", UPDATE_BARRIER_LIFT_PATH, handleUpdateBarrier(readToken, lift)),
     );
   }),
 );
