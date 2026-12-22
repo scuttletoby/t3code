@@ -13,14 +13,19 @@ const PROJECT = ProjectId.make("project-1");
 const ME = ThreadId.make("thread-me");
 const OTHER = ThreadId.make("thread-other");
 
-const row = (number: number, threadId: ThreadId | null, projectId: ProjectId | null): ArmedRow => ({
+const row = (
+  number: number,
+  threadId: ThreadId | null,
+  projectId: ProjectId | null,
+  notGreenSince: number | null = 0,
+): ArmedRow => ({
   pullRequest: `acme/app#${number}`,
   url: `https://github.com/acme/app/pull/${number}`,
   title: `Change ${number}`,
   head: "abcdef1",
   state: "red",
   detail: "failing: test",
-  notGreenSince: 0,
+  notGreenSince,
   threadId,
   projectId,
   wake: "sent",
@@ -48,6 +53,24 @@ describe("armedRowsFor", () => {
     expect(project?.pullRequests.map((entry) => entry.pullRequest)).toEqual([
       "acme/app#1",
       "acme/app#2",
+    ]);
+  });
+
+  it("lists the longest not green first, each with its age at the sweep", () => {
+    publishArmedReport({
+      mode: "on",
+      sweptAt: 90 * 60_000,
+      pullRequests: [
+        row(1, ME, PROJECT, 80 * 60_000),
+        row(2, ME, PROJECT, null),
+        row(3, ME, PROJECT, 0),
+      ],
+    });
+    const rows = armedRowsFor({ threadId: ME, projectId: PROJECT })?.pullRequests;
+    expect(rows?.map((entry) => [entry.pullRequest, entry.notGreenMinutes])).toEqual([
+      ["acme/app#3", 90],
+      ["acme/app#1", 10],
+      ["acme/app#2", null],
     ]);
   });
 

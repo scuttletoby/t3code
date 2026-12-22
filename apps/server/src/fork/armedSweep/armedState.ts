@@ -62,6 +62,8 @@ function trackedOf(raw: unknown): Tracked | null {
   const failedAt = raw.failedAt ?? null;
   const rerunSince = raw.rerunSince ?? null;
   const missingSince = raw.missingSince ?? null;
+  // Every entry was armed before the blocked label was followed too.
+  const armedSeen = raw.armedSeen ?? true;
   if (
     !isText(id) ||
     !isText(repository) ||
@@ -74,7 +76,8 @@ function trackedOf(raw: unknown): Tracked | null {
     !isTimeOrNull(offSince) ||
     !isTimeOrNull(failedAt) ||
     !isTimeOrNull(rerunSince) ||
-    !isTimeOrNull(missingSince)
+    !isTimeOrNull(missingSince) ||
+    typeof armedSeen !== "boolean"
   ) {
     return null;
   }
@@ -90,6 +93,7 @@ function trackedOf(raw: unknown): Tracked | null {
     failedAt,
     rerunSince,
     missingSince,
+    armedSeen,
     pushes: pushesOf(raw.pushes),
   };
 }

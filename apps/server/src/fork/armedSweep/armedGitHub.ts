@@ -9,11 +9,14 @@ export const SEARCH_PAGE = 50;
 /** GitHub's own cap on `nodes(ids:)`. */
 export const NODES_MAX = 100;
 const CHECKS_MAX = 100;
+/** One page; the steps skip a pull request with more (prStepsGitHub `cutOf`). */
+export const LABELS_MAX = 100;
 
 export const PULL_FIELDS = `
   id number url title state merged headRefOid mergeable
   repository { nameWithOwner }
   autoMergeRequest { enabledAt }
+  labels(first: ${LABELS_MAX}) { totalCount nodes { name } }
   commits(last: 1) { nodes { commit { statusCheckRollup { contexts(first: ${CHECKS_MAX}) { nodes {
     __typename
     ... on CheckRun { name status conclusion completedAt }
@@ -150,7 +153,15 @@ export function pullOf(raw: unknown): ArmedPull | null {
           ? "mergeable"
           : "unknown",
     checks,
+    labels: labelsOf(raw.labels),
   };
+}
+
+function labelsOf(raw: unknown): ReadonlyArray<string> {
+  const nodes = isRecord(raw) && Array.isArray(raw.nodes) ? raw.nodes : [];
+  return nodes.flatMap((node) =>
+    isRecord(node) && typeof node.name === "string" ? [node.name] : [],
+  );
 }
 
 const messageOf = (error: unknown) =>

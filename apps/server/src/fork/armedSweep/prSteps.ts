@@ -14,7 +14,13 @@ import {
 import { readFindings, type FindingKind } from "../reviewRules/findings.ts";
 import { ReviewPlanError, planReview, type ReviewWeight } from "../reviewRules/plan.ts";
 import { judgeRounds, requiredLenses } from "../reviewRules/rounds.ts";
-import { judgePull, latestChecks, type ArmedCheck, type ArmedPull } from "./armedJudge.ts";
+import {
+  BLOCKED_LABEL,
+  judgePull,
+  latestChecks,
+  type ArmedCheck,
+  type ArmedPull,
+} from "./armedJudge.ts";
 import * as Schema from "effect/Schema";
 
 const isPlanError = Schema.is(ReviewPlanError);
@@ -68,7 +74,7 @@ export interface StepLabels {
 
 export const DEFAULT_LABELS: StepLabels = {
   ready: "fork:merge-ready",
-  blocked: "fork:merge-blocked",
+  blocked: BLOCKED_LABEL,
   skip: ["do-not-touch"],
 };
 
@@ -230,7 +236,8 @@ export function judgeState(input: Listed, rules: StepRules, nowMs: number): Step
   // No check required but the gate's own: no CI to wait for, so the lenses decide (as lens_start).
   if (ciChecksOf(rules.config).length === 0) return null;
   const judged = judgePull({
-    pull: { ...pull, armed: true, checks: ciChecks(pull, ciChecksOf(rules.config)) },
+    // CI alone: the labels were judged above.
+    pull: { ...pull, armed: true, labels: [], checks: ciChecks(pull, ciChecksOf(rules.config)) },
     previous: undefined,
     nowMs,
     // No previous sweep: a head is never stalled here, only waiting, red or green.
