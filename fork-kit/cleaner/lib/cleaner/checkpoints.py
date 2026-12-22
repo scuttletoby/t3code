@@ -7,8 +7,9 @@ indefinitely. This rule reads T3's SQLite databases read-only (`mode=ro`, matchi
 - deleted threads (not in a live thread's run-fork ancestry, and with no pending/running outbox work);
 - archived or settled threads older than `days` (both thread timestamp and ref committer timestamp);
 - superseded provider-thread checkpoints of live threads older than `supersededDays`, always keeping `ordinal/0`,
-  every checkpoint of the active provider thread, its parent baseline, any unrecorded/newer baseline, and every ref
-  when the thread has pending/running outbox work or is a run-fork ancestor of another live thread.
+  every checkpoint of the active provider thread, its parent baseline, every checkpoint with no recorded provider
+  thread, any unrecorded ordinal, and every ref when the thread has pending/running outbox work or is a run-fork
+  ancestor of another live thread.
 
 Ownership comes strictly from the database records, never from absence: a ref whose scope or thread is not in any local
 T3 database is always kept (another T3 home may own it). Unreadable or unrecognized databases fail closed (nothing
@@ -258,14 +259,15 @@ def _read_v2(db, path, tables, state):
             if not active_ords:
                 state.keep_all_scopes.add(sk)
                 continue
-            min_active_ord = min(active_ords)
             keep_ids = set()
             for _, cid, pid, ordn, _, pt in srows:
                 if ordn == 0 or pt == apt:
                     keep_ids.add(cid)
                     if pid:
                         keep_ids.add(pid)
-                elif pt is None and isinstance(ordn, int) and ordn >= min_active_ord - 1:
+                elif pt is None:
+                    # No recorded provider thread (a baseline, or a run row that is missing): nothing says it
+                    # is superseded.
                     keep_ids.add(cid)
             for _, cid, _, ordn, captured_at, _ in srows:
                 if not isinstance(ordn, int):
