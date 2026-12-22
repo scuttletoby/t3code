@@ -413,9 +413,10 @@ def _no_silent_revert(git, b0, start, read, until):
     any path in `b0..start` that `start..read` deletes, recreates, replaces after creation, touches as a
     symlink/submodule/binary (unless its blob is unchanged from `b0` or unchanged in `start..read`), or removes from
     a pure insertion or expanded hunk of `b0..start`. Diffs blob oids directly (no pathspec glob/magic expansion).
-    Fail-closed limit: a stacked deletion of repeated lines where `b0..start` modified one of those lines (e.g.
-    `a\\nb` -> `b\\nb` -> `b`) is held rather than guessed by content. Fails closed to False on any git error or time
-    limit."""
+    Fail-closed limits: a stacked deletion of repeated lines where `b0..start` modified one of those lines (e.g.
+    `a\\nb` -> `b\\nb` -> `b`) is held rather than guessed by content; a stacked change that merged a newer base into
+    `read` is held once its parent squash-merged and it was rebased (a path that merge changed is in start..read but
+    not in b0..read). Fails closed to False on any git error or time limit."""
     sr = _diff_tree(git, start, read)
     br = _diff_tree(git, b0, read)
     bs = _diff_tree(git, b0, start)
