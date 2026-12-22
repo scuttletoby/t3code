@@ -1,6 +1,6 @@
 /**
  * Fork (issue 880): the armed PR sweep against a fake world: once per head and reason, joined,
- * handed over; run twice, stopped half-way, old/newer/bad/empty state; dry sends nothing; one
+ * handed over, or left to the slot filler; run twice, stopped half-way, old/newer/bad/empty state; dry sends nothing; one
  * GitHub request per sweep.
  */
 import { describe, expect, it } from "@effect/vitest";
@@ -21,6 +21,7 @@ import {
   type ArmedWorld,
   makeSweep,
 } from "./armedSweep.ts";
+import { noteStepsAsked } from "./armedRows.ts";
 import { readState, STATE_VERSION } from "./armedState.ts";
 
 const MIN = 60_000;
@@ -335,6 +336,30 @@ describe("ArmedSweep", () => {
       yield* sweepAt(w, T0 + 5 * MIN);
       expect(w.sent).toHaveLength(1);
     }),
+  );
+
+  it.effect(
+    "a blocked head whose writer is archived is the slot filler's: no orchestrator wake",
+    () =>
+      Effect.gen(function* () {
+        const w = makeWorld();
+        const repository = "acme/filler";
+        w.threads = {
+          ...w.threads,
+          [CHILD]: { ...w.threads[OWNER]!, threadId: CHILD, gone: true },
+        };
+        w.links = [{ repository, number: 1, threadId: CHILD, projectId: PROJECT }];
+        w.open = [{ number: 1, repository, armed: false, labels: ["fork:merge-blocked"] }];
+        noteStepsAsked(repository, T0 - MIN);
+        const report = yield* sweepAt(w, T0);
+        expect(w.sent).toHaveLength(0);
+        expect(report?.pullRequests).toMatchObject([
+          { state: "blocked", wake: "none", writer: false },
+        ]);
+        expect(report?.pullRequests[0]!.detail).toContain(
+          "the slot filler's rebase writer answers it",
+        );
+      }),
   );
 
   it.effect("an archived owner hands over to the project's orchestrator", () =>

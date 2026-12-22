@@ -25,8 +25,14 @@ Fixes #15
 | `Part of #12: what is done`     | for an issue without a state block: one short comment (the pull request's title, if bare) |
 | `No issue: why`                 | nothing                                                                                   |
 
-A line counts only when it is one of these forms from start to end. A list mark, bold and a full stop are fine; a second
-issue or more words are not. `new:` stands directly below its issue's line or after a `;` in it.
+An issue without a state block is one single step: `done S1` there is words like `what is done`, and only `Fixes`
+closes it.
+
+A line counts only when it is one of these forms from start to end. A list mark, bold and a full stop are fine, and so
+are more words after the form in brackets, after a full stop or `;`, or after a dash between spaces: they are a comment
+(`Part of #12: done S1 (the parser). S3 is next` ticks S1 only). Words straight after it (`done S1 in code`) and a
+second issue on the line are not. `new:` stands directly below its issue's line or after a `;` in it, never in a
+comment.
 
 - **Unclear:** a line that starts like a form and goes on differently, a `new:` in another place or in backticks, or two
   lines that contradict each other. The check fails with the line and the form to write. Merged anyway, nothing is

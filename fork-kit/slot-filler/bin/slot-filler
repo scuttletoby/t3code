@@ -668,6 +668,16 @@ def small_int(v, top):
     return isinstance(v, int) and not isinstance(v, bool) and 1 <= v <= top
 
 
+def steps_body(a):
+    """The pr-steps request of an autostep config (Filler.autostep_cfg's), one for autostep and catch-up-rebase, so
+    both share the route's two-minute answer."""
+    body = {'repository': a['repository'], 'configPath': a['configPath'], 'labels': a['labels'],
+            'reviewers': {w: [r['tag'] for r in a['reviewers'][w]] for w in WEIGHTS}}
+    if 'rerunGraceMinutes' in a:
+        body['rerunGraceMinutes'] = a['rerunGraceMinutes']
+    return body
+
+
 def row_problem(row):
     """None when a steps row is one the filler can act on, else what is wrong with it. Every value that goes into an
     item id, a file name or a brief is checked here first."""
@@ -3843,12 +3853,8 @@ class Filler:
         st['settled'] = {k: t for k, t in settled.items() if (parse_time(t) or cutoff) > cutoff}
         st['lastSweepAt'] = iso(now)   # before the call: a sweep that fails waits its turn too
         write_json(self.autostep_path, st)
-        body = {'repository': a['repository'], 'configPath': a['configPath'], 'labels': a['labels'],
-                'reviewers': {w: [r['tag'] for r in a['reviewers'][w]] for w in WEIGHTS}}
-        if 'rerunGraceMinutes' in a:
-            body['rerunGraceMinutes'] = a['rerunGraceMinutes']
         try:
-            ans = self.w.api.pr_steps(body)
+            ans = self.w.api.pr_steps(steps_body(a))
         except ApiError as e:
             self.note('autostep', f'autostep: no sweep this time ({e})')
             return
