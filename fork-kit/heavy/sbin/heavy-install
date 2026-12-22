@@ -5,6 +5,7 @@
                         [--memory-high SIZE] [--memory-max SIZE] [--memory-auto] [--swap-max SIZE]
                         [--cpu-weight N]
                         [--sweep-timer | --no-sweep-timer] [--replace-t3-capacity]
+                        [--core-limit SIZE | --no-core-limit]
   heavy-install uninstall
   heavy-install self-check
 
@@ -22,8 +23,9 @@ it after `systemctl --user daemon-reload`; a user's own ~/.config/systemd/user/<
 --memory-auto works out MemoryMax and MemoryHigh from this machine's memory (auto_caps) instead, and every later run
 works them out again (the unit says it is automatic), so the caps follow the machine; --memory-high or --memory-max
 turn it off again. With --sweep-timer it also writes the user units heavy-sweep.service and heavy-sweep.timer to
-/etc/systemd/user/ (each user enables the timer); --no-sweep-timer removes them. Safe to run again, and to stop at any
-step.
+/etc/systemd/user/ (each user enables the timer); --no-sweep-timer removes them. With --core-limit SIZE it writes
+/etc/systemd/user.conf.d/heavy-core-limit.conf: every program a user's manager starts may write a core dump of at
+most SIZE (soft limit 0, hard limit SIZE); --no-core-limit removes it. Safe to run again, and to stop at any step.
 """
 import argparse, contextlib, hashlib, json, os, re, shutil, stat, subprocess, sys
 import tempfile
@@ -46,6 +48,10 @@ CAPACITY = '/usr/local/bin/t3-capacity'
 # and its uninstall deletes LIBEXEC and ETC whole (so a copy kept anywhere in them would be lost)
 KEPT_CAPACITY = '/usr/local/libexec/heavy-kept'
 UNIT_DIR = '/etc/systemd/user'
+# the core dump cap (README, Core dump cap): a drop-in every user's systemd manager reads
+CORE_DROPIN = '/etc/systemd/user.conf.d/heavy-core-limit.conf'
+CORE_RE = re.compile(r'^(?:0|[1-9][0-9]{0,5}[KMG]?)\Z')
+CORE_LINE_RE = re.compile(r'^DefaultLimitCORE=0:(\S+)$', re.M)
 # Every link names `current`, the form every installer from ci/v23 on knows as its own, so a rollback to any of them
 # switches t3-capacity together with heavy (#1095). ci/v20 and older have no bin/t3-capacity: before going back to one,
 # run this release's uninstall (README, Rollback past the `t3-capacity` link).
@@ -79,7 +85,8 @@ AUTO_ROUND_MB = 64       # --memory-auto: both caps are rounded down to this, so
 AUTO_MARK = '# memory caps: auto (heavy-install works them out from this machine on every run)'
 CGROUP2 = '/sys/fs/cgroup/cgroup.controllers'   # there: cgroup v2, so heavy's users' pieces have their own caps
 EXTRA_KEYS = ('swap_max', 'cpu_weight')
-STEPS = ('check', 'folders', 'copy', 'self-test', 'slice-unit', 'config', 'switch', 'links', 'sweep-units', 'record')
+STEPS = ('check', 'folders', 'copy', 'self-test', 'slice-unit', 'config', 'switch', 'links', 'sweep-units',
+         'core-limit', 'record')
 
 
 class Refused(Exception):
@@ -294,6 +301,8 @@ def check_options(a):
             g = -1
         if not 0 < g <= 600:
             raise Refused(f'bad --grace {a.grace!r} (seconds, more than 0, at most 600)')
+    if a.core_limit is not None and not CORE_RE.match(a.core_limit):
+        raise Refused(f'bad --core-limit {a.core_limit!r} (bytes, or a number with K, M or G: 0, 512M, 1G)')
     limits = {}
     for key in LIMITS:
         v = getattr(a, key)
@@ -457,7 +466,24 @@ def ours_unit(path):
         return False
 
 
-def record_rows(sha, unit_path, sweep_timer=False):
+def core_limit_text(size):
+    return '\n'.join([
+        UNIT_HEADER + ' Do not edit: run the installer again.',
+        '# Core dump cap (fork-kit/heavy README): a program started by a user\'s manager writes no core dump unless it',
+        f'# asks (soft limit 0), and then at most {size} (hard limit): one crash cannot fill the disk.',
+        '[Manager]', f'DefaultLimitCORE=0:{size}']) + '\n'
+
+
+def core_limit_written():
+    """The SIZE in the drop-in this kit wrote; None when there is none (or it is not the kit's)."""
+    if not ours_unit(CORE_DROPIN):
+        return None
+    with open(p(CORE_DROPIN), encoding='utf-8') as f:
+        m = CORE_LINE_RE.search(f.read())
+    return m.group(1) if m and CORE_RE.match(m.group(1)) else None
+
+
+def record_rows(sha, unit_path, sweep_timer=False, core_limit=None):
     rows = [(path, 'link', target) for path, target in sorted(LINKS.items())
             if path != CAPACITY or kit_link(path)]     # a host's own t3-capacity left in place is not recorded
     rows.append((CURRENT, 'link', f'{VERSIONS}/{sha}'))
@@ -469,6 +495,8 @@ def record_rows(sha, unit_path, sweep_timer=False):
         rows.append((unit_path, 'file', sha256_file(p(unit_path))))
     if sweep_timer:
         rows += [(path, 'file', sha256_file(p(path))) for path in sweep_unit_paths()]
+    if core_limit is not None:
+        rows.append((CORE_DROPIN, 'file', sha256_file(p(CORE_DROPIN))))
     return rows
 
 
@@ -504,6 +532,20 @@ def install(a, stop_after=None):
     if sweep_timer and foreign:
         raise Refused(f'{foreign[0]} exists and was not written by this kit: remove it and run again, or run with '
                       f'--no-sweep-timer to leave it alone')
+    core_left = core_limit_written()
+    if a.no_core_limit:
+        core_limit = None
+    elif a.core_limit is not None:
+        core_limit = a.core_limit
+    elif 'core_limit' in old:
+        # null: --no-core-limit was given (a run that stopped before the removal still removes it)
+        core_limit = old['core_limit'] if isinstance(old['core_limit'], str) and CORE_RE.match(old['core_limit']) \
+            else None
+    else:
+        core_limit = core_left   # an installer from before the cap (a rollback) kept the drop-in it does not know
+    if core_limit is not None and os.path.lexists(p(CORE_DROPIN)) and not ours_unit(CORE_DROPIN):
+        raise Refused(f'{CORE_DROPIN} exists and was not written by this kit: remove it and run again, or run '
+                      f'without --core-limit to leave it alone')
     done('check')
     for path in (ETC, LIBEXEC, VERSIONS):
         ensure_dir(path)
@@ -531,6 +573,8 @@ def install(a, stop_after=None):
         cfg['slice_unit'] = unit_path
     if sweep_timer or units_left:
         cfg['sweep_timer'] = sweep_timer
+    if core_limit is not None or core_left is not None or 'core_limit' in old:
+        cfg['core_limit'] = core_limit
     write_file(CONFIG, json.dumps(cfg, indent=2, sort_keys=True) + '\n')
     done('config')
     switch_link(CURRENT, f'{VERSIONS}/{a.sha}')
@@ -563,12 +607,22 @@ def install(a, stop_after=None):
             os.unlink(p(path))
             say(f'removed {path} (users run `systemctl --user disable --now heavy-sweep.timer`)')
     done('sweep-units')
-    rows = record_rows(a.sha, unit_path, sweep_timer)
+    if core_limit is not None:
+        os.makedirs(p(os.path.dirname(CORE_DROPIN)), mode=0o755, exist_ok=True)
+        if write_file(CORE_DROPIN, core_limit_text(core_limit)):
+            say(f'wrote {CORE_DROPIN}: each user runs `systemctl --user daemon-reload`; what the manager starts '
+                f'after that gets the cap, a running service at its next start')
+    elif ours_unit(CORE_DROPIN):
+        os.unlink(p(CORE_DROPIN))
+        say(f'removed {CORE_DROPIN} (each user runs `systemctl --user daemon-reload`)')
+    done('core-limit')
+    rows = record_rows(a.sha, unit_path, sweep_timer, core_limit)
     write_file(INSTALLED, '# path\tkind\twant (written by heavy-install; read by heavy --self-check)\n'
                + ''.join('\t'.join(r) + '\n' for r in rows))
     done('record')
     say(f'installed release {a.sha}: slice {cfg["slice"]}, grace {cfg["grace_seconds"]:g}s'
         + (', sweep timer units written' if sweep_timer else '')
+        + (f', core dumps at most {core_limit}' if core_limit is not None else '')
         + ('' if kit_link(CAPACITY) else
            f'; WARNING: {CAPACITY} is still the host\'s own, not the kit\'s (--replace-t3-capacity switches it)'))
     for path, kind, want in rows:
@@ -617,6 +671,9 @@ def uninstall():
         if ours_unit(path):
             os.unlink(p(path))
             say(f'removed {path} (users run `systemctl --user disable --now heavy-sweep.timer`)')
+    if ours_unit(CORE_DROPIN):
+        os.unlink(p(CORE_DROPIN))
+        say(f'removed {CORE_DROPIN} (each user runs `systemctl --user daemon-reload`)')
     unit = cfg.get('slice_unit')
     if unit and unit.startswith(UNIT_DIR + '/') and os.path.isfile(p(unit)):
         with open(p(unit), encoding='utf-8') as f:
@@ -670,6 +727,9 @@ def main(argv, stop_after=None):
     i.add_argument('--sweep-timer', dest='sweep_timer', action='store_true', default=None)
     i.add_argument('--no-sweep-timer', dest='sweep_timer', action='store_false')
     i.add_argument('--replace-t3-capacity', action='store_true')
+    core = i.add_mutually_exclusive_group()
+    core.add_argument('--core-limit')
+    core.add_argument('--no-core-limit', action='store_true')
     sub.add_parser('uninstall')
     sub.add_parser('self-check')
     a = ap.parse_args(argv)
