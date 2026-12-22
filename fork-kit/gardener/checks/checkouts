@@ -13,7 +13,8 @@ entry's "fix" are true; then the one fix below.
   checkouts.fetch-failed   warn   the fetch did not work (network down, a login): compared with the last fetch
   checkouts.no-default     warn   no remote default branch known (no <remote>/HEAD and no "branch" option)
   checkouts.missing        warn   the path is not a folder
-  checkouts.not-a-repo     warn   the folder is not a git checkout git can read
+  checkouts.not-a-repo     warn   the folder is not the top folder of a git checkout git can read (a plain
+                                  folder, or one inside another checkout: that one is never read)
   checkouts.unreadable     warn   a git command on it failed (no commit yet, a broken ref, a lock): the others go on
   checkouts.stale-lock     warn   a git lock file (a ref's .lock, index.lock) older than LOCK_STALE_SECONDS: every
                                   git command that needs it fails until it is removed
@@ -36,9 +37,10 @@ edited skip-worktree file), are used, unless the fast-forward adds, changes or d
 configured filter counts). Any other failure to read them: no fast-forward. An ignored .gitattributes in the working
 tree (in .git/info/exclude, say: `status` does not show it) in the top folder or above a file the fast-forward
 writes is read by the checkout where the new index has none, and by neither way of reading the attributes: then any
-configured filter counts too. A configured attr.tree (git 2.46+) is not read, by the merge either. The fast-forward
-goes to the commit <remote>/<default> named when it was read, the one the filters were checked for, even if the ref
-moves meanwhile.
+configured filter counts too, as it does for a committed one whose name differs only in case from the one git looks
+up there (.GitAttributes, or build/.gitattributes for Build/x.bin), which a case-insensitive disk opens instead. A
+configured attr.tree (git 2.46+) is not read, by the merge either. The fast-forward goes to the commit
+<remote>/<default> named when it was read, the one the filters were checked for, even if the ref moves meanwhile.
 The merge gets the rest of the run's time, and is not started with less than MERGE_MIN_SECONDS left (out-of-time
 instead); if it is cut all the same, fix-stopped names the checkout.
 
@@ -52,7 +54,9 @@ Each finding's `where` is the checkout's folder, a machine path, so the report i
 `git status` takes no index lock (GIT_OPTIONAL_LOCKS=0), so a commit in the checkout at that moment is not refused.
 A checkout's own ssh command (core.sshCommand, a deploy key) is used; only when neither it, GIT_SSH nor
 GIT_SSH_COMMAND is set is ssh run with BatchMode, so it never prompts. The caller's other GIT_* variables (GIT_DIR
-from a hook, GIT_CONFIG_PARAMETERS, GIT_INDEX_FILE) are dropped, so git reads the listed folder and nothing else.
+from a hook, GIT_CONFIG_PARAMETERS, GIT_INDEX_FILE) are dropped, and every git command has a ceiling
+(GIT_CEILING_DIRECTORIES) at the checkout's parent, so git reads the listed folder and never a repository around it,
+not even when the checkout's .git goes away mid-run.
 
 Time: all git commands of one run share timeoutSeconds, capped at the check's own checks[].timeoutSeconds (300 by
 default; the context's timeoutSeconds) less STOP_MARGIN, so the findings so far show instead of a failed check; each
@@ -172,7 +176,9 @@ class OutOfTime(Exception):
 def git(repo, *args, ok=(0,), timeout=60, env=ENV, login=False, input=None):
     """A git command in repo, in the check's own process group: the runner's stop reaches it and what it started.
     It stops at its timeout or at the run's deadline (OutOfTime), whichever comes first: TERM, then KILL.
-    login: the user's credential helper may run (the fetch); input: text for its stdin."""
+    login: the user's credential helper may run (the fetch); input: text for its stdin. Git never looks above repo
+    for a repository (a ceiling at its parent): a repo whose .git is gone is no repository, never the one around it.
+    Paths are bytes to git: one that is not UTF-8 is read, and handed back, as it was (surrogateescape)."""
     left = DEADLINE - time.monotonic()
     if left <= 0:
         raise OutOfTime()
@@ -183,7 +189,8 @@ def git(repo, *args, ok=(0,), timeout=60, env=ENV, login=False, input=None):
     helper = [] if login else ['-c', 'credential.helper=']
     try:
         p = subprocess.Popen([*GIT, *helper, '-C', repo, *args], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE, text=True, env=env)
+                             stdin=subprocess.DEVNULL if input is None else subprocess.PIPE, encoding='utf-8',
+                             errors='surrogateescape', env=dict(env, GIT_CEILING_DIRECTORIES=os.path.dirname(repo)))
     except OSError as e:
         raise GitError(f'git could not start ({e.strerror or e})')
     try:
@@ -206,15 +213,16 @@ def git(repo, *args, ok=(0,), timeout=60, env=ENV, login=False, input=None):
     if p.returncode not in ok:
         said = [ln.strip() for ln in (err or out).splitlines() if ln.strip()]
         first = next((ln for ln in said if ln.startswith(('fatal:', 'error:'))), said[-1] if said else '')
+        first = first.encode('utf-8', 'surrogateescape').decode('utf-8', 'backslashreplace')   # printable
         raise GitError(f'git {args[0]}: {(first or f"exit {p.returncode}")[:200]}', p.returncode)
     return p.returncode, out
 
 
-def fetch_env(folder):
+def fetch_env(top):
     """The fetch's environment: ssh in BatchMode, unless the checkout or the caller names its own ssh command."""
     if os.environ.get('GIT_SSH_COMMAND') or os.environ.get('GIT_SSH'):
         return ENV
-    code, out = git(folder, 'config', '--get', 'core.sshCommand', ok=(0, 1))
+    code, out = git(top, 'config', '--get', 'core.sshCommand', ok=(0, 1))
     return ENV if code == 0 and out.strip() else dict(ENV, GIT_SSH_COMMAND='ssh -o BatchMode=yes')
 
 
@@ -242,28 +250,39 @@ def stale_locks(gitdir):
     return [os.path.relpath(p, common) for p, _ in old], [p for p, _ in old], max((a for _, a in old), default=0)
 
 
-def ignored_attributes(top, written):
-    """The ignored .gitattributes files in the working tree (`status` does not show them) that bear on a path the
-    fast-forward writes: one in the top folder or in a folder above such a path. Where the new index has no
-    .gitattributes, the checkout reads the working tree's, which neither check-attr --source nor --cached sees.
-    Names are matched without case (a case-insensitive file system: core.ignorecase, /mnt/c, CIFS, ext4 casefold,
-    where build/.gitattributes bears on Build/x.bin and .GitAttributes is read): matching too much only holds more
-    back. Run from the top folder: from a folder inside it the paths come back as ../.gitattributes."""
+def unread_attributes(top, written, target):
+    """The .gitattributes files the merge's checkout may read for a path it writes that check-attr --source does
+    not: an ignored one in the working tree (`status` does not show it) in the top folder or above such a path, and
+    one of target's whose name differs in case from the D/.gitattributes check-attr reads for a folder D above such
+    a path. Where the new index has no D/.gitattributes the checkout opens the working tree's, which a
+    case-insensitive file system (core.ignorecase, /mnt/c, CIFS, ext4 casefold) resolves to build/.gitattributes
+    for Build/, or to .GitAttributes. Names are matched without case on every file system: matching too much only
+    holds more back."""
+    above = {}          # D/.gitattributes for each folder D above a written path, as written, by its name casefolded
+    for p in written:
+        d = os.path.dirname(p)
+        while True:
+            name = os.path.join(d, '.gitattributes')
+            if name in above.get(name.casefold(), ()):
+                break
+            above.setdefault(name.casefold(), set()).add(name)
+            if not d:
+                break
+            d = os.path.dirname(d)
     _, out = git(top, 'ls-files', '-z', '-o', '-i', '--exclude-standard', '--',
                  ':(glob,icase,top).gitattributes', ':(glob,icase,top)**/.gitattributes')
-    folders = {''}
-    for p in written:
-        d = os.path.dirname(p).casefold()
-        while d and d not in folders:
-            folders.add(d)
-            d = os.path.dirname(d)
-    return sorted({p for p in out.split('\0') if p and os.path.dirname(p).casefold() in folders})
+    found = {p for p in out.split('\0') if p and os.path.join(os.path.dirname(p), '.gitattributes').casefold() in above}
+    _, out = git(top, 'ls-tree', '-r', '-z', '--name-only', '--full-tree', target)
+    found |= {p for p in out.split('\0') if os.path.basename(p).casefold() == '.gitattributes'
+              and above.get(p.casefold(), set()) - {p}}
+    return sorted(found)
 
 
-def filtered(folder, target):
+def filtered(top, target):
     """The filter drivers (git-lfs, a decrypting filter) that would write files the fast-forward to target (a
-    commit id) brings: their names, or [] when none would run."""
-    _, out = git(folder, 'config', '-z', '--get-regexp', r'^filter\..+\.(smudge|process)$', ok=(0, 1))
+    commit id) brings: their names, or [] when none would run. top: the checkout's top folder, where check-attr and
+    ls-files take their paths from."""
+    _, out = git(top, 'config', '-z', '--get-regexp', r'^filter\..+\.(smudge|process)$', ok=(0, 1))
     drivers = set()
     for item in out.split('\0'):
         key, _, value = item.partition('\n')
@@ -271,10 +290,6 @@ def filtered(folder, target):
             drivers.add(key[len('filter.'):].rpartition('.')[0])
     if not drivers:
         return []
-    # paths and attributes are read from the top folder: the listed path may be a folder inside the checkout, and
-    # check-attr and ls-files take paths (and list files) from where they run
-    _, out = git(folder, 'rev-parse', '--show-toplevel')
-    top = out.rstrip('\n')
     # every path the fast-forward touches, a deleted one too (a deleted .gitattributes changes the attributes)
     _, out = git(top, 'diff', '--name-status', '-z', '--no-renames', '--no-ext-diff', '--no-textconv', 'HEAD',
                  target)
@@ -283,7 +298,7 @@ def filtered(folder, target):
     written = [p for st, p in touched if st != 'D']
     if not written:
         return []
-    if ignored_attributes(top, written):
+    if unread_attributes(top, written, target):
         return sorted(drivers)
     paths = ''.join(p + '\0' for p in written)
     try:        # the attributes as they will be after the fast-forward (git 2.40+)
@@ -318,10 +333,17 @@ def judge(c):
     if not os.path.isdir(folder):
         return say('missing', 'warn', 'the checkout folder is missing', 'clone it again, or take it out of the '
                    'checkouts option')
-    code, top = git(folder, 'rev-parse', '--absolute-git-dir', ok=(0, 128))
-    if code != 0 or not top.strip():
-        return say('not-a-repo', 'warn', 'not a git checkout git can read', 'fix the checkouts option')
-    gitdir = top.strip()
+    # git's own top folder of the checkout, never the listed path: the ceiling of every later command is its parent
+    # as git spells it (a listed path in other capitals, on a case-insensitive disk, is not under its own ceiling)
+    code, out = git(folder, 'rev-parse', '--absolute-git-dir', '--show-toplevel', ok=(0, 128))
+    gitdir, _, top = out.rstrip('\n').partition('\n')
+    try:
+        own = code == 0 and bool(gitdir) and os.path.samefile(top, folder)
+    except OSError:
+        own = False
+    if not own:
+        return say('not-a-repo', 'warn', 'not the top folder of a git checkout git can read (a plain folder, or one '
+                   'inside another checkout)', 'fix the checkouts option')
     for name, what in IN_PROGRESS:
         if os.path.exists(os.path.join(gitdir, name)):
             return say('in-progress', 'warn', f'{what} is under way: nothing else was checked or changed',
@@ -335,8 +357,8 @@ def judge(c):
             'once no git command runs in it: rm ' + ' '.join(q(p) for p in locks[:3]))
     if FETCH:
         try:
-            git(folder, 'fetch', '--quiet', '--prune', '--no-recurse-submodules', '--', remote, timeout=FETCH_TIMEOUT,
-                env=fetch_env(folder), login=True)
+            git(top, 'fetch', '--quiet', '--prune', '--no-recurse-submodules', '--', remote, timeout=FETCH_TIMEOUT,
+                env=fetch_env(top), login=True)
         except GitError as e:
             try:
                 age = (today - datetime.datetime.fromtimestamp(
@@ -350,10 +372,10 @@ def judge(c):
     if c['branch']:
         default = c['branch']
     else:
-        code, out = git(folder, 'symbolic-ref', '-q', '--short', f'refs/remotes/{remote}/HEAD', ok=(0, 1, 128))
+        code, out = git(top, 'symbolic-ref', '-q', '--short', f'refs/remotes/{remote}/HEAD', ok=(0, 1, 128))
         default = out.strip()[len(remote) + 1:] if code == 0 and out.strip().startswith(remote + '/') else ''
     ref = f'refs/remotes/{remote}/{default}'
-    code, out = git(folder, 'rev-parse', '-q', '--verify', ref + '^{commit}', ok=(0, 1)) if default else (1, '')
+    code, out = git(top, 'rev-parse', '-q', '--verify', ref + '^{commit}', ok=(0, 1)) if default else (1, '')
     if code != 0 or not out.strip():
         return say('no-default', 'warn', f'no default branch of {remote} is known' +
                    (f' ({remote}/{default} does not exist)' if default else ''),
@@ -361,22 +383,22 @@ def judge(c):
     # the commit, read once: everything below (the filter check and the merge too) is about this one, whatever moves
     # the ref meanwhile (a fetch of another process)
     target = out.strip()
-    _, status = git(folder, 'status', '--porcelain', '--untracked-files=normal')
+    _, status = git(top, 'status', '--porcelain', '--untracked-files=normal')
     changed = len([ln for ln in status.splitlines() if ln.strip()])
     if changed:
         say('dirty', 'warn', f'{plural(changed, "uncommitted or untracked file")}',
             'commit, push or drop them: a dirty checkout is never fast-forwarded')
-    code, out = git(folder, 'symbolic-ref', '-q', '--short', 'HEAD', ok=(0, 1))
+    code, out = git(top, 'symbolic-ref', '-q', '--short', 'HEAD', ok=(0, 1))
     branch = out.strip() if code == 0 else ''
     upstream, track = '', ''
     if branch:
-        _, out = git(folder, 'for-each-ref', '--format=%(upstream)%09%(upstream:track)', f'refs/heads/{branch}')
+        _, out = git(top, 'for-each-ref', '--format=%(upstream)%09%(upstream:track)', f'refs/heads/{branch}')
         upstream, _, track = out.strip().partition('\t')
         if track.strip() == '[gone]':
             say('upstream-gone', 'warn', f'on branch {branch}, whose upstream {upstream} is gone (merged or deleted)',
                 f'{g} switch {q(default)} once nothing on {q(branch)} is still needed')
     on_default = bool(branch) and upstream == ref
-    _, out = git(folder, 'rev-list', '--left-right', '--count', f'HEAD...{target}')
+    _, out = git(top, 'rev-list', '--left-right', '--count', f'HEAD...{target}')
     ahead, behind = (int(x) for x in out.split())
     where_on = f'on {branch}' if branch else 'on a detached HEAD'
     if on_default and ahead and behind:
@@ -386,13 +408,13 @@ def judge(c):
                    'reset by hand')
     if not behind:
         return None
-    _, out = git(folder, 'log', '--format=%ct', f'HEAD..{target}')
+    _, out = git(top, 'log', '--format=%ct', f'HEAD..{target}')
     oldest = min(int(t) for t in out.split())
     days = (today - datetime.datetime.fromtimestamp(oldest, datetime.timezone.utc).date()).days
     why_not = ('it is dirty' if changed else 'it is not on its default branch' if not on_default
                else 'it has commits of its own' if ahead else '')
     if c['fix'] and FIX and not why_not:
-        drivers = filtered(folder, target)
+        drivers = filtered(top, target)
         if drivers:
             why_not = (f'the filter {", ".join(drivers)} (a program: git-lfs, a decrypting filter) would write '
                        'files it brings')
@@ -400,7 +422,7 @@ def judge(c):
         if DEADLINE - time.monotonic() < MERGE_MIN_SECONDS:
             raise OutOfTime()
         try:
-            git(folder, 'merge', '--ff-only', '--no-overwrite-ignore', '--quiet', target, timeout=RUN_TIMEOUT)
+            git(top, 'merge', '--ff-only', '--no-overwrite-ignore', '--quiet', target, timeout=RUN_TIMEOUT)
         except OutOfTime:
             return say('fix-stopped', 'warn', f'{where_on}: the fast-forward to {remote}/{default} was stopped '
                        f'half-way when the run\'s {RUN_TIMEOUT} s ran out: files may be half-updated',

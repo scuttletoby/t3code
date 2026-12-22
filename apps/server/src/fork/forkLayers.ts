@@ -14,6 +14,7 @@ import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type * as ThreadHandoff from "../peer/handoff/ThreadHandoff.ts";
 import * as PlaytestRoutes from "../playtest/playtestRoutes.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as HeadlessUsageRefresher from "../usage/HeadlessUsageRefresher.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
@@ -25,6 +26,7 @@ import * as PrSteps from "./armedSweep/prStepsRoute.ts";
 import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
+import * as ForkCodexHome from "./codexInstanceHome.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
 import * as FactsCommands from "./factsCommand.ts";
@@ -62,6 +64,7 @@ import * as Supervisor from "./supervise/Supervisor.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
+import * as UpdateBarrier from "./updateBarrier.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
 /**
@@ -137,6 +140,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   OrchestratorEffortNotice.layer,
   // Which thread started a launched, created, forked or scheduled thread (fork issue 808).
   ThreadStarters.layer,
+  // A removed Codex provider's sign-in folder is deleted, and old ones no provider owns (issue 2256).
+  ForkCodexHome.removedProviderHomesLayer,
 );
 
 /**
@@ -174,6 +179,12 @@ export const layerRoutes = Layer.mergeAll(
   ServerAutoUpdate.layer,
   // GET /api/fork/activity: 404 unless activityProbe is on; local programs on this machine only.
   ActivityProbe.layer,
+  // GET /api/fork/update-barrier and POST .../raise, .../lift: the update pause barrier (issue 886);
+  // local programs with the home's token only. Nothing raises it yet.
+  UpdateBarrier.layerRoute.pipe(
+    Layer.provide(UpdateBarrier.layer),
+    Layer.provide(ProjectionStore.layer),
+  ),
   // GET /api/fork/features: what this version does for a linked machine; its token only.
   ForkFeatures.layer,
   // GET /api/fork/playtest/state and POST /api/fork/playtest/end: the thread's playtest chip and
