@@ -14,7 +14,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as HandoffCommand from "./handoff/handoffCommand.ts";
 
-export const STATE_SOURCE_TIMEOUT_SECONDS = 10;
+const STATE_SOURCE_TIMEOUT_SECONDS = 10;
 
 export class OrchestratorStateSources extends Context.Service<
   OrchestratorStateSources,

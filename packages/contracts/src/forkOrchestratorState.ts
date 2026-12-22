@@ -10,7 +10,7 @@ import * as SchemaTransformation from "effect/SchemaTransformation";
 import { TrimmedNonEmptyString } from "./baseSchemas.ts";
 
 /** At most this many sources: each read of the state runs every one. */
-export const ORCHESTRATOR_STATE_SOURCES_MAX = 8;
+const ORCHESTRATOR_STATE_SOURCES_MAX = 8;
 
 export const OrchestratorStateSource = Schema.Struct({
   /** The heading its output goes under; one line. */
