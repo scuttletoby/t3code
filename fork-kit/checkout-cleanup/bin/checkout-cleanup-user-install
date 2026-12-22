@@ -87,11 +87,14 @@ class Undo:
         self.files, self.folders = {}, []
 
     def write(self, path, data):
-        if path not in self.files:
-            self.files[path] = None
-            if os.path.lexists(path):
+        if path not in self.files:      # read first: one it cannot read fails the install before anything is written
+            if os.path.islink(path):
+                self.files[path] = ('link', os.readlink(path))
+            elif os.path.lexists(path):
                 with open(path, 'rb') as f:
                     self.files[path] = f.read()
+            else:
+                self.files[path] = None
         made, folder = [], os.path.dirname(path)
         while not os.path.isdir(folder):
             made.append(folder)
@@ -100,15 +103,23 @@ class Undo:
         write(path, data)
 
     def back(self):
-        for path, data in self.files.items():
-            if data is None:
-                if os.path.lexists(path):
+        """Every file and folder put back that can be; the first that cannot is raised after the rest."""
+        failed = None
+        for path, old in self.files.items():
+            try:
+                if os.path.lexists(path) and (old is None or isinstance(old, tuple)):
                     os.unlink(path)
-            else:
-                write(path, data)
+                if isinstance(old, tuple):
+                    os.symlink(old[1], path)
+                elif old is not None:
+                    write(path, old)
+            except OSError as ex:
+                failed = failed or ex
         for folder in reversed(self.folders):
             if os.path.isdir(folder) and not os.listdir(folder):
                 os.rmdir(folder)
+        if failed:
+            raise failed
 
 
 def call(argv, must=True, run=subprocess.run):
@@ -130,7 +141,8 @@ def install(config, home, platform=sys.platform, run=subprocess.run, path=None):
         raise Refused(f'the dry run refused, nothing installed: {dry.stderr.strip()[:500]}')
     files, start, stop = job(platform, home, [python, '-I', '-B', os.path.join(dest, 'bin', 'checkout-cleanup'), *tail],
                              path or os.environ.get('PATH', os.defpath))
-    existed = any(os.path.lexists(name) for name in files)   # a job of an earlier install
+    # a job of an earlier install: its timer or plist, the file that gets enabled (Windows: none, never stopped)
+    existed = bool(files) and os.path.lexists(list(files)[-1])
     undo = Undo()
     try:
         for name, source in FILES:
@@ -153,11 +165,17 @@ def install(config, home, platform=sys.platform, run=subprocess.run, path=None):
         if platform != 'win32' and not existed:
             for argv in stop:
                 again(argv)
-        undo.back()
+        try:
+            undo.back()
+            lost = None
+        except OSError as back:
+            lost = back
         if platform == 'darwin' and existed:
             again(start[0])
         elif platform not in ('darwin', 'win32'):
             again(['systemctl', '--user', 'daemon-reload'])
+        if lost:
+            raise Refused(f'{ex}; this run\'s files could not all be taken back ({lost}): run --uninstall') from None
         if isinstance(ex, Refused):
             raise Refused(f'{ex}; nothing changed (this run\'s files were taken back)') from None
         raise

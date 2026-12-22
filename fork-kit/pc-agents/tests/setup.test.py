@@ -1322,7 +1322,8 @@ class Cleanup(Case):
         code, out = self.setup_run()
         self.assertEqual(code, 0, out)
         unit = self.read(service)
-        for line in ('User=agent', 'Group=agent', 'Requisite=t3code-agents.service', 'PartOf=t3code-agents.service',
+        for line in ('User=agent', 'Group=agent', 'Requisite=t3code-agents.service', 
+                     'StopPropagatedFrom=t3code-agents.service',
                      'ExecStart=/usr/bin/python3 -I -B /opt/pc-agents/current/checkout-cleanup/bin/checkout-cleanup '
                      'run --config /home/agent/.config/fork-kit/checkout-cleanup.json', *k.sandbox(k.config())):
             self.assertIn(line + '\n', unit)
