@@ -27,6 +27,10 @@ name: Fork fleet sweep
 # not succeed) has its failed jobs re-run. The re-run does not re-run the release's route,
 # so those jobs are GitHub-hosted; it is triggered by github-actions, not a trusted actor, so
 # its own end is left alone: one rescue per run. fork-fleet.py rescue-release.
+# It also re-runs, once, the failed jobs of a trusted first attempt (a push run too) whose
+# GitHub-hosted job no runner took (no runner, no step ran, GitHub's "not acquired by Runner"
+# annotation: none of our code ran), unless another job failed or a newer push run carries its
+# commits; otherwise it says so with an error (#2573). checks: read reads that annotation.
 on:
   workflow_dispatch:
   workflow_run:
@@ -76,6 +80,7 @@ jobs:
     timeout-minutes: 10
     permissions:
       actions: write
+      checks: read
       contents: read
     steps:
       - name: Checkout

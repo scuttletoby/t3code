@@ -1301,6 +1301,88 @@ def release_rescue_reason(cfg, run, jobs):
     return None
 
 
+# GitHub's own annotation on a hosted job it ended because no runner ever took it (run 51011622960, #2573).
+NOT_ACQUIRED = 'not acquired by Runner'
+
+
+def unacquired(cfg, gh, every):
+    """The jobs of a completed run that GitHub ended because none of its hosted runners took them: a GitHub-hosted
+    job (no fleet label) that did not succeed, with no runner name, no step that ran, and GitHub's failure
+    annotation "The job was not acquired by Runner of type hosted ...". None of our code ran in such a job."""
+    out = []
+    for j in every:
+        if (is_fleet(cfg, j) or j.get('runner_name') or j.get('steps')
+                or j.get('conclusion') in ('success', 'skipped', 'neutral', None)):
+            continue
+        notes = gh.call(f'check-runs/{int(j["id"])}/annotations')
+        if any(a.get('annotation_level') == 'failure' and NOT_ACQUIRED in (a.get('message') or '') for a in notes):
+            out.append(j)
+    return out
+
+
+def hosted_refused(cfg, run):
+    """Why a release run that lost a hosted job to GitHub gets no re-run, or None. Only the first attempt of a run
+    of this repository's release workflow, started by a trusted actor: a push to a trusted branch or a manual run.
+    The rescue's own re-run is triggered by github-actions and is attempt 2: one rescue per run."""
+    trusted = cfg['trusted']
+    if (run.get('repository') or {}).get('full_name') != cfg['repository']:
+        return 'a run of another repository'
+    for who in ('actor', 'triggering_actor'):
+        login = (run.get(who) or {}).get('login')
+        if login not in trusted['actors']:
+            return f'its {who} is {login!r}, not a trusted actor'
+    if run.get('run_attempt') != 1:
+        return f'it is attempt {run.get("run_attempt")}: a run is re-run once at most'
+    if run.get('event') not in ('push', 'workflow_dispatch'):
+        return f'a {run.get("event")!r} run'
+    if run.get('head_branch') not in trusted['push_branches']:
+        return f'a run of {run.get("head_branch")!r}, not of a trusted branch'
+    return None
+
+
+def newer_push_run(cfg, gh, run):
+    """A push run of the release workflow newer than this push run, or None. It carries this run's commits: the
+    newest push run is the one to release, and an old run re-run behind it would only hold the next one up."""
+    if run.get('event') != 'push':
+        return None
+    workflow = os.path.basename(cfg['release']['workflow'])
+    branch = urllib.parse.quote(run.get('head_branch') or '', safe='')
+    got = gh.call(f'actions/workflows/{workflow}/runs?event=push&branch={branch}&per_page=1')
+    newest = (got.get('workflow_runs') or [None])[0]
+    return newest if newest and int(newest['id']) > int(run['id']) else None
+
+
+def rescue_hosted(cfg, env, gh, run, every, lost):
+    """A release run that GitHub ended because no hosted runner took a job (#2573): its failed jobs are re-run once,
+    unless it is not the first trusted attempt, another job failed on its own (our code ran there: never re-run past
+    a red), or a newer push run carries its commits. Whatever is decided, the log says GitHub had no runner."""
+    names = ', '.join(str(j.get('name')) for j in lost)
+    head = f'run {run["id"]}: GitHub had no hosted runner for {names} (it ended the job, no step ran)'
+    why = hosted_refused(cfg, run)
+    if why:
+        say(f'::error::fork-fleet: {head}; not re-run: {why}. This release is lost; the next push to '
+            f'{run.get("head_branch")} releases its commits, or a person re-runs it (#2573)')
+        summary(env, [f'{head}; not re-run: {why}'])
+        return 0
+    ids = {j['id'] for j in lost}
+    reds = [j for j in every if j['id'] not in ids and j.get('conclusion') in FAILED + ('cancelled',)]
+    if reds:
+        left = ', '.join(sorted(str(j.get('name')) for j in reds))
+        say(f'::error::fork-fleet: {head}; not re-run: {left} also failed on its own and is left to a person')
+        summary(env, [f'{head}; not re-run: {left} failed on its own'])
+        return 0
+    newer = newer_push_run(cfg, gh, run)
+    if newer:
+        say(f'::notice::fork-fleet: {head}; not re-run: the newer push run {newer["id"]} '
+            f'({newer.get("status")}) carries its commits')
+        summary(env, [f'{head}; not re-run: newer push run {newer["id"]} carries its commits'])
+        return 0
+    gh.call(f'actions/runs/{run["id"]}/rerun-failed-jobs', method='POST')
+    say(f'::notice::fork-fleet: {head}: its failed jobs re-run once, GitHub-hosted')
+    summary(env, [f'{head}: failed jobs re-run once'])
+    return 0
+
+
 def rescue_release(cfg, env, gh):
     """fork-fleet.yml's rescue job, on each completed release run (workflow_run): a trusted run whose jobs on the
     release pool did not finish has them re-run, GitHub-hosted: the re-run does not re-run route, so its jobs' runs-on
@@ -1311,7 +1393,10 @@ def rescue_release(cfg, env, gh):
     run's failed jobs, so the release can finish. When another job failed or timed out on its own (a Tests shard went
     red), only the release pool's first unfinished job and the jobs after it (POST actions/jobs/<id>/rerun takes its
     dependents; the pool's jobs are a chain, the check needs the build): a red of the release's own is left to a
-    person, never retried here only because the Mac's job also failed."""
+    person, never retried here only because the Mac's job also failed.
+
+    A run with nothing of the pool to rescue (every push run: it never uses the pool) whose GitHub-hosted job no
+    runner took goes to rescue_hosted (#2573)."""
     rel = cfg.get('release')
     if not rel:
         say('no release pool in the config: nothing to rescue')
@@ -1321,15 +1406,16 @@ def rescue_release(cfg, env, gh):
     if path != rel['workflow'] or run.get('status') != 'completed' or run.get('conclusion') == 'success':
         say(f'run {run.get("id")}: {path} {run.get("status")} {run.get("conclusion")}: nothing to rescue')
         return 0
-    why = run_refused(cfg, gh, run)
-    if why:
-        say(f'run {run["id"]}: left alone, not a trusted run: {why}')
-        return 0
     every = gh.pages(f'actions/runs/{run["id"]}/jobs?filter=latest', 'jobs')
     jobs = [j for j in every if is_fleet(cfg, j)]
-    why = release_rescue_reason(cfg, run, jobs)
+    refusal = run_refused(cfg, gh, run)
+    why = None if refusal else release_rescue_reason(cfg, run, jobs)
     if not why:
-        say(f'run {run["id"]}: no job of the release pool to rescue')
+        lost = unacquired(cfg, gh, every) if run.get('conclusion') != 'cancelled' else []
+        if lost:
+            return rescue_hosted(cfg, env, gh, run, every, lost)
+        say(f'run {run["id"]}: left alone, not a trusted run: {refusal}' if refusal
+            else f'run {run["id"]}: no job of the release pool to rescue')
         return 0
     reds = [j for j in every if not is_fleet(cfg, j) and j.get('conclusion') in FAILED]
     if not reds:
@@ -1833,7 +1919,8 @@ def main(argv=None, env=None):
     sub.add_parser('sweep')
     sub.add_parser('route-release', help="the release's route job: which release jobs go to the release pool")
     sub.add_parser('rescue-release', help='re-run the failed jobs of release run $RELEASE_RUN_ID GitHub-hosted, when '
-                                          'its release-pool jobs did not finish')
+                                          'its release-pool jobs did not finish or GitHub had no '
+                                          'hosted runner for a job')
     sub.add_parser('biggest', help="print the biggest memory_mb of a job POOL holds (a host's per-job cap must cover "
                                    "it)").add_argument('--pool', required=True)
     dis = sub.add_parser('dispatch', allow_abbrev=False)   # --lock (one lock for all pools) is gone: no prefix match
