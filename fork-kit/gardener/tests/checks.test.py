@@ -2205,6 +2205,8 @@ class Disk(Check):
 
     def heavy(self, section):
         """The heavy kit of this repository reads a machine file of the test's own (HEAVY_FACTS_ROOT), as the gate."""
+        # The gate refuses a group-writable config path; a umask of 0002 would make one
+        self.addCleanup(os.umask, os.umask(0o022))
         etc = os.path.join(self.tmp, 'etc', 'fork-kit')
         os.makedirs(etc, exist_ok=True)
         with open(os.path.join(etc, 'machine.json'), 'w') as f:
