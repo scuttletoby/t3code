@@ -1,17 +1,19 @@
 /**
- * Fork (fleet usage, fork issues 1146, 1553 & 2099): fold linked-machine usage readings into the
+ * Fork (fleet usage, fork issues 1146, 1553, 2099 & 2315): fold linked-machine usage readings into the
  * original Usage tab's per-provider pooled bars (one deduped list, no separate card), one bar per
  * window for a provider's accounts. The fold is inert while the server has no linked machine.
  */
 import { useAtomValue } from "@effect/atom-react";
 import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { LimitPool, LimitPresentations } from "@t3tools/shared/usageLimits";
+import { formatResetsIn } from "@t3tools/shared/usageLimitsCopy";
+import { useMessages } from "gt-react";
 
 import { environmentPresentations } from "../../../state/presentation";
 import { readUsagePagePreferences } from "../../usage/usagePagePreferences";
 import { ResetCredits } from "../../usage/UsageLimits";
 import { PROVIDER_PRESENTATION } from "../../usage/usageProviders";
-import { accountLabel } from "./combinedUsage.logic";
+import { accountLabel, combinedResetCountdowns } from "./combinedUsage.logic";
 import { mergeFleetPresentations, type MergedFleetUsage } from "./fleetUsage.logic";
 import { useForkFleetUsage } from "./fleetUsageAtom";
 import { useFleetUsageNow } from "./fleetUsageClock";
@@ -45,7 +47,8 @@ export function useFleetUsage(presentations: LimitPresentations, now: number): M
 }
 
 /**
- * Reset credits of the real accounts behind a combined bar (`combinePoolAccounts`), whose own
+ * Under a combined bar (`combinePoolAccounts`): each account's reset where the accounts reset at
+ * different times (fork issue 2315), and the real accounts' reset credits, which the combined
  * segment cannot redeem for one account.
  */
 export function CombinedResetCredits({
@@ -55,26 +58,53 @@ export function CombinedResetCredits({
   readonly pool: LimitPool;
   readonly now: number;
 }) {
+  const m = useMessages();
   if (pool.accounts.length < 2) return null;
+  const countdowns = combinedResetCountdowns(pool, now, (window) =>
+    formatResetsIn(window, now, m, "refill"),
+  );
   const items = pool.accounts.flatMap((account) =>
     account.redeem && account.limits.resetCredits?.availableCount
       ? [{ account, redeem: account.redeem, credits: account.limits.resetCredits }]
       : [],
   );
-  if (items.length === 0) return null;
+  if (items.length === 0 && countdowns.length === 0) return null;
   return (
-    <ul className="-mt-5 flex flex-col gap-2" data-testid="fork-combined-reset-credits">
-      {items.map(({ account, redeem, credits }) => (
-        <li key={account.key} className="flex flex-col gap-1">
-          <span className="text-xs font-medium text-foreground/80">{accountLabel(account)}</span>
-          <ResetCredits
-            environmentId={redeem.environmentId}
-            input={redeem.input}
-            credits={credits}
-            now={now}
-          />
-        </li>
-      ))}
-    </ul>
+    <div className="-mt-5 flex flex-col gap-2">
+      {countdowns.length > 0 ? (
+        <ul
+          className="flex flex-col gap-1 text-xs text-muted-foreground tabular-nums"
+          data-testid="fork-combined-reset-countdowns"
+        >
+          {countdowns.map((window) => (
+            <li key={window.id} className="flex flex-wrap items-baseline gap-x-3 gap-y-0.5">
+              <span className="font-medium text-foreground/80">{window.label}</span>
+              {window.countdowns.map((countdown) => (
+                <span key={countdown.key}>
+                  {countdown.name} <span className="text-foreground">{countdown.text}</span>
+                </span>
+              ))}
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      {items.length > 0 ? (
+        <ul className="flex flex-col gap-2" data-testid="fork-combined-reset-credits">
+          {items.map(({ account, redeem, credits }) => (
+            <li key={account.key} className="flex flex-col gap-1">
+              <span className="text-xs font-medium text-foreground/80">
+                {accountLabel(account)}
+              </span>
+              <ResetCredits
+                environmentId={redeem.environmentId}
+                input={redeem.input}
+                credits={credits}
+                now={now}
+              />
+            </li>
+          ))}
+        </ul>
+      ) : null}
+    </div>
   );
 }

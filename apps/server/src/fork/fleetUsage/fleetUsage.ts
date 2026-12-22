@@ -32,7 +32,6 @@ export const MACHINE_TIMEOUT = Duration.seconds(10);
 const READ_LIMITS = { runtimeMode: "approval-required", interactionMode: "default" } as const;
 
 export const REASON_TIMED_OUT = "It did not answer within 10 seconds.";
-const REASON_NO_CLIENT = "This server cannot call its linked machines now.";
 
 type Answer =
   | Extract<MachineRound["now"], { _tag: "answered" }>
@@ -114,8 +113,17 @@ const decodeSnapshot = Schema.decodeUnknownOption(ForkUsageSnapshot);
 
 const oneLine = (text: string) => text.replaceAll(/\s+/gu, " ").trim().slice(0, 300);
 
-/** The real parts, each read from the caller's context only if it is there. */
-const liveDeps: FleetDeps = {
+/**
+ * The real parts. The links and the peer client come from the layer: the round runs in its first
+ * reader's context, and ws.ts's handlers hold PeerLinks but not PeerMcpClient (fork issue 2375).
+ */
+export const liveDeps = ({
+  links,
+  client,
+}: {
+  readonly links: Pick<PeerLinks.PeerLinks["Service"], "disabled" | "names">;
+  readonly client: PeerMcpClient.PeerMcpClient["Service"];
+}): FleetDeps => ({
   here: Effect.serviceOption(Environment.ServerEnvironment).pipe(
     Effect.flatMap(
       Option.match({
@@ -130,51 +138,37 @@ const liveDeps: FleetDeps = {
     Effect.orElseSucceed(() => null),
   ),
   snapshotHere: readSnapshot(),
-  links: Effect.serviceOption(PeerLinks.PeerLinks).pipe(
-    Effect.flatMap(
-      Option.match({
-        onNone: () => Effect.succeed([]),
-        onSome: (links) => (links.disabled === undefined ? links.names : Effect.succeed([])),
-      }),
-    ),
+  links: (links.disabled === undefined ? links.names : Effect.succeed([])).pipe(
     Effect.orElseSucceed(() => []),
   ),
   ask: (environmentId) =>
-    Effect.serviceOption(PeerMcpClient.PeerMcpClient).pipe(
-      Effect.flatMap(
-        Option.match({
-          onNone: () => Effect.succeed<Answer>({ _tag: "failed", reason: REASON_NO_CLIENT }),
-          onSome: (client) =>
-            client
-              .call({
-                environmentId,
-                tool: "t3_environment_read",
-                arguments: {},
-                limits: READ_LIMITS,
-                success: UsageAnswer,
-              })
-              .pipe(
-                Effect.map((answer): Answer => {
-                  if (answer.usage === undefined) return { _tag: "answered", snapshot: null };
-                  const snapshot = decodeSnapshot(answer.usage);
-                  return Option.isSome(snapshot)
-                    ? { _tag: "answered", snapshot: snapshot.value }
-                    : { _tag: "failed", reason: "Its usage answer could not be read." };
-                }),
-                Effect.catch((error) =>
-                  Effect.succeed<Answer>({
-                    _tag: "failed",
-                    reason: oneLine(error.message) || "It refused the read.",
-                  }),
-                ),
-              ),
+    client
+      .call({
+        environmentId,
+        tool: "t3_environment_read",
+        arguments: {},
+        limits: READ_LIMITS,
+        success: UsageAnswer,
+      })
+      .pipe(
+        Effect.map((answer): Answer => {
+          if (answer.usage === undefined) return { _tag: "answered", snapshot: null };
+          const snapshot = decodeSnapshot(answer.usage);
+          return Option.isSome(snapshot)
+            ? { _tag: "answered", snapshot: snapshot.value }
+            : { _tag: "failed", reason: "Its usage answer could not be read." };
         }),
+        Effect.catch((error) =>
+          Effect.succeed<Answer>({
+            _tag: "failed",
+            reason: oneLine(error.message) || "It refused the read.",
+          }),
+        ),
+        Effect.catchCause(() =>
+          Effect.succeed<Answer>({ _tag: "failed", reason: "The read failed on this server." }),
+        ),
       ),
-      Effect.catchCause(() =>
-        Effect.succeed<Answer>({ _tag: "failed", reason: "The read failed on this server." }),
-      ),
-    ),
-};
+});
 
 class ForkFleetUsage extends Context.Service<
   ForkFleetUsage,
@@ -183,7 +177,11 @@ class ForkFleetUsage extends Context.Service<
 
 export const layer = Layer.effect(
   ForkFleetUsage,
-  Effect.map(makeCollector(liveDeps), ForkFleetUsage.of),
+  Effect.gen(function* () {
+    const links = yield* PeerLinks.PeerLinks;
+    const client = yield* PeerMcpClient.PeerMcpClient;
+    return ForkFleetUsage.of(yield* makeCollector(liveDeps({ links, client })));
+  }),
 );
 
 /** The handler upstream's ws.ts calls. A server without the service answers as unlinked. */
