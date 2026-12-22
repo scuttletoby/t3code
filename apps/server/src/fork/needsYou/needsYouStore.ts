@@ -27,6 +27,12 @@ export type StepsRead =
 
 const NO_STEPS: StepsRead = { ok: true, records: [] };
 
+/**
+ * Steps a removed guess made from a child's result text (#2434): never read, so they show nowhere
+ * and the next change writes the file without them.
+ */
+const GUESSED_ASK = "step_child_";
+
 const isRecord = (value: unknown): value is StepRecord => {
   if (typeof value !== "object" || value === null) return false;
   const record = value as Record<string, unknown>;
@@ -61,7 +67,7 @@ const decodeSteps = (text: string): StepsRead => {
   if (!Array.isArray(steps) || !steps.every(isRecord)) {
     return { ok: false, issue: "its steps are not a list of steps" };
   }
-  return { ok: true, records: steps };
+  return { ok: true, records: steps.filter((record) => !record.id.startsWith(GUESSED_ASK)) };
 };
 
 const encode = (records: ReadonlyArray<StepRecord>) =>
