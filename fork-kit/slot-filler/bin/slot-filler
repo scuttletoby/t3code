@@ -26,8 +26,9 @@ Each run (one at a time: a flock; a second run exits at once):
     older than maxAgeMinutes, as usage-guard does). An item (or the defaults) may name an ordered list of accounts:
     the first one with usage left on that machine is used, and kept in the marker; a machine's `accounts` map runs
     an account as the one that machine has (or never, null), and its `kinds` say what it takes. A brief for another
-    machine goes inline (with the machine's `inlinePreamble`), and a new start is refused there when it names a file
-    in this machine's own folders (`serverOnlyPaths`). An item's PRs live in its `repo` (default: the config's);
+    machine goes inline (with the machine's `inlinePreamble`; a brief rendered from an item's `template` + `vars`
+    goes inline on every machine), and a new start is refused there when it names a file in this machine's own
+    folders (`serverOnlyPaths`). An item's PRs live in its `repo` (default: the config's);
     a machine runs it only in its project for that repo (`projects`), never in another. Each start writes the intent
     marker first, then asks
     POST /api/fork/delegate (the server's own delegate_task as the parent thread), then moves the item to started/
@@ -106,6 +107,12 @@ DEFAULT_TASK = ('Act as the {kind} sub-agent for this task.\n\n'
                 'Read {brief} fully and do what it says. It is your whole brief.' + RESULT_RULE)
 INLINE_TASK = ('Act as the {kind} sub-agent for this task. Your whole brief follows (from {brief}, a file on the '
                'machine that queued this task).\n\n{preamble}{text}' + RESULT_RULE)
+# An item with `template` + `vars` (in place of `brief`): its brief is <briefTemplates>/<template>.md with each `{name}`
+# replaced by its var; `${name}` is left for the shell. It always goes inline, after the machine's preamble.
+TEMPLATE_TASK = 'Act as the {kind} sub-agent for this task. Your whole brief follows.\n\n{preamble}{text}' + RESULT_RULE
+TEMPLATE_NAME_RE = re.compile(r'^[A-Za-z0-9_-]{1,64}$')
+TEMPLATE_VAR_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
+TEMPLATE_FIELD_RE = re.compile(r'(?<!\$)\{([A-Za-z_][A-Za-z0-9_]{0,63})\}')
 # A path in an inlined brief: absolute (two parts or more), or under the home folder (~/, $HOME/, ${HOME}/, one part
 # or more). When it is a file on this machine, the other machine cannot read it. A shell-quoted "$HOME"/x is read as
 # $HOME/x, and a path is also tried with each next word after a space (`$HOME/my notes.md`), up to PATH_SPACES words.
@@ -589,6 +596,24 @@ def thread_id_ok(v):
     """Whether v can be a thread id T3 takes: a non-empty string with no spaces around it (T3 answers any other
     with a 400 that would stop the whole run)."""
     return isinstance(v, str) and bool(v) and v == v.strip() and not re.search(r'[\x00\ud800-\udfff]', v)
+
+
+def brief_file(path):
+    """(the absolute path, None) of an item's `brief` file, or (None, why it is refused)."""
+    brief = expand(path)
+    if not isinstance(brief, str) or not os.path.isabs(brief) or '\x00' in brief:
+        return None, '"brief" must be a valid absolute path'
+    try:
+        info = os.stat(brief)
+    except UnicodeError:
+        return None, '"brief" must be a valid absolute path'
+    except OSError:
+        return None, f'brief {brief} is missing'
+    if not stat.S_ISREG(info.st_mode):
+        return None, f'brief {brief} is not a regular file'
+    if info.st_size == 0:
+        return None, f'brief {brief} is empty'
+    return brief, None
 
 
 def expand(p):
@@ -1136,9 +1161,11 @@ def load_config(path):
     to = (c.get('idleAlarm') or {}).get('to') if isinstance(c.get('idleAlarm'), dict) else None
     if to is not None and not (isinstance(to, list) and all(isinstance(x, str) and x for x in to)):
         raise ConfigError(f'config {path}: "idleAlarm.to" must list the parent threads the idle alarm goes to')
-    for k in ('queueDir', 'stateDir', 'log', 'lensRules', 'backlogDir'):
+    for k in ('queueDir', 'stateDir', 'log', 'lensRules', 'backlogDir', 'briefTemplates'):
         if k in c:
             c[k] = expand(c[k])
+    if 'briefTemplates' in c and not (isinstance(c['briefTemplates'], str) and os.path.isabs(c['briefTemplates'])):
+        raise ConfigError(f'config {path}: "briefTemplates" must be the absolute path of the brief template folder')
     lpf = c.get('lensPostFormat')
     if isinstance(lpf, str) and lpf:
         c['lensPostFormat'] = expand(lpf)
@@ -1787,6 +1814,7 @@ class Filler:
     def __init__(self, cfg, world):
         self.cfg, self.w = cfg, world
         self.q = cfg['queueDir']
+        self.write_briefs = True    # a template item's rendered brief; `add` writes none (a run renders it)
         self.state = cfg['stateDir']
         self.started_dir = os.path.join(self.q, 'started')
         self.held_dir = os.path.join(self.q, 'held')    # queue items outside the focus (hold_unfocused)
@@ -1955,19 +1983,12 @@ class Filler:
             return None, '"title" is required'
         if it.get('kind') not in KINDS:
             return None, f'"kind" must be one of {", ".join(KINDS)}'
-        brief = expand(it.get('brief'))
-        if not isinstance(brief, str) or not os.path.isabs(brief) or '\x00' in brief:
-            return None, '"brief" must be a valid absolute path'
-        try:
-            info = os.stat(brief)
-            if not stat.S_ISREG(info.st_mode):
-                return None, f'brief {brief} is not a regular file'
-            if info.st_size == 0:
-                return None, f'brief {brief} is empty'
-        except UnicodeError:
-            return None, '"brief" must be a valid absolute path'
-        except OSError:
-            return None, f'brief {brief} is missing'
+        templated = 'template' in it or 'vars' in it
+        if templated and 'brief' in it:
+            return None, 'give "brief" or "template", not both'
+        brief, why = self.render_template(it) if templated else brief_file(it.get('brief'))
+        if why:
+            return None, why
         it['brief'] = brief
         rw = it.get('readyWhen', {'type': 'none'})
         ready_help = '"readyWhen" must be {"type":"none"} or {"type":"pr-green"|"pr-merged"|"pr-red","pr":<n>}'
@@ -2073,6 +2094,47 @@ class Filler:
             if 'expires' in it and parse_time(it['expires']) is None:
                 return None, '"expires" must be a UTC time like 2026-12-01T00:00:00Z'
         return it, None
+
+    def render_template(self, it):
+        """(the rendered brief's path, None) or (None, why refused) for an item with `template` + `vars` (#870 S5).
+        The text is written once to <queueDir>/briefs/<id>.<hash>.md: an edited template or var makes a new file, so
+        a started record keeps the text its task got (the in-flight marker keeps the task text itself)."""
+        name, given = it.get('template'), it.get('vars', {})
+        if not (isinstance(name, str) and TEMPLATE_NAME_RE.fullmatch(name)):
+            return None, '"template" must name a template (letters, digits, _ -), a file <name>.md of "briefTemplates"'
+        if not (isinstance(given, dict) and all(
+                TEMPLATE_VAR_RE.fullmatch(k) and (isinstance(v, str) or type(v) is int) for k, v in given.items())):
+            return None, '"vars" must map names to text or whole numbers'
+        folder = self.cfg.get('briefTemplates')
+        if not folder:
+            return None, 'the config names no "briefTemplates" folder: give a "brief" file'
+        path = os.path.join(expand(folder), name + '.md')
+        try:
+            with open(path, encoding='utf-8') as f:
+                text = f.read(MAX_INLINE + 1)
+        except FileNotFoundError:
+            return None, f'no template {name} ({path} is missing)'
+        except (OSError, UnicodeError) as e:
+            return None, f'template {path} cannot be read ({getattr(e, "strerror", None) or e})'
+        fields = set(TEMPLATE_FIELD_RE.findall(text))
+        missing, unused = sorted(fields - set(given)), sorted(set(given) - fields)
+        if not text.strip():
+            return None, f'template {path} is empty'
+        if missing:
+            return None, f'template {name} needs vars: {", ".join(missing)}'
+        if unused:
+            return None, f'template {name} does not use vars: {", ".join(unused)}'
+        text = TEMPLATE_FIELD_RE.sub(lambda m: str(given[m.group(1)]), text)
+        brief = os.path.join(self.q, 'briefs', f'{it["id"]}.{hashlib.sha256(text.encode()).hexdigest()[:12]}.md')
+        if self.write_briefs and not os.path.isfile(brief):
+            try:
+                os.makedirs(os.path.dirname(brief), exist_ok=True)
+                with open(f'{brief}.tmp-{os.getpid()}', 'w', encoding='utf-8') as f:
+                    f.write(text)
+                os.replace(f'{brief}.tmp-{os.getpid()}', brief)
+            except OSError as e:
+                return None, f'its rendered brief {brief} cannot be written ({e.strerror})'
+        return brief, None
 
     # --- parent threads --------------------------------------------------------------------------------------
     def parent_of(self, it):
@@ -5673,10 +5735,11 @@ class Filler:
         fmt = self.lens_post_format(it) if prompt is None else ''
         # A new lens task says, before its format, that CI runs the tests (a kept prompt already says it).
         no_tests = f'\n\n{LENS_NO_TESTS}\n' if it['kind'] == 'lens' and prompt is None else ''
+        inline = m.get('inlineBrief', bool(m.get('environmentId')))
         if prompt is not None:
             pass
-        elif m.get('inlineBrief', bool(m.get('environmentId'))):
-            # another machine cannot read this machine's files: the brief goes in the task text
+        elif inline or it.get('template'):
+            # another machine cannot read this machine's files: the brief goes in the task text (a template's always)
             with open(it['brief'], encoding='utf-8') as f:
                 text = f.read(MAX_INLINE + 1)
             fmt = lens_format_tail(fmt, text)
@@ -5688,14 +5751,14 @@ class Filler:
                     preamble = f.read(MAX_INLINE + 1).rstrip('\n') + '\n\n'
             if len(preamble) + len(text) + len(fmt) > MAX_INLINE:
                 raise BriefTooLong(f'brief {it["brief"]} is over {MAX_INLINE} characters for {name}')
-            local = self.local_files(preamble + text + fmt)
+            local = self.local_files(preamble + text + fmt) if inline else []
             if local:
                 raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
-            prompt = (INLINE_TASK.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text)
-                      + no_tests + fmt)
-            if it['kind'] == 'writer':
+            head = TEMPLATE_TASK if it.get('template') else INLINE_TASK
+            prompt = head.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text) + no_tests + fmt
+            if it['kind'] == 'writer' and inline:
                 prompt += writer_safety(it['id'])
         else:
             prompt = (self.cfg.get('taskTemplate') or DEFAULT_TASK).format(
@@ -7734,7 +7797,7 @@ ADD_MAX_BYTES = 1_000_000
 ADD_SAY_EVERY_S = 60     # `add` waits as long as a filler run holds the lock, and says so this often
 # The fields `add` takes: the ones README.md documents for an item. The timer itself ignores any other field; `add`
 # refuses one, since a misspelt field (`machine`, `readywhen`) would be ignored without a word.
-ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'priority', 'readyWhen', 'waitsFor', 'machines', 'account', 'model', 'effort', 'role',
+ADD_FIELDS = ('id', 'title', 'kind', 'brief', 'template', 'vars', 'priority', 'readyWhen', 'waitsFor', 'machines', 'account', 'model', 'effort', 'role',
               'isolation', 'capacityMb', 'pr', 'prs', 'issue', 'area', 'lens', 'repo', 'needs', 'provider', 'jobKind', 'tier', 'excludeFamilies',
               'otherReviewerFamily', 'soleReviewer', 'round', 'important') + PARENT_KEYS
 # What a start may record from T3's answer (or its own pick) in place of the item's value: a retry after a start
@@ -7936,6 +7999,7 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, s
 
 def add_locked(cfg, text, backlog, check, world, out, err, as_json=False):
     f = Filler(cfg, world or World(cfg))
+    f.write_briefs = False
     where = 'backlog' if backlog else 'queue'
 
     iid = None
