@@ -78,7 +78,7 @@
               "waivers": ["no review needed:"]
             }
           },
-          { "path": "/srv/example/bin/doc-check", "id": "docs", "timeoutSeconds": 120 }
+          { "path": "/srv/example/bin/doc-check", "id": "docs" }
         ]
       }
     ]

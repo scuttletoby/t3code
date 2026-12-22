@@ -211,6 +211,12 @@ def run_project(cfg, project, args, t, gh_factory):
             return 0
         notes = [state.note] if state.note else []
         findings, complete = [], {'gardener'}
+        if project['checksFile']:
+            got, unread = project_checks(cfg, project, gh_factory)
+            project = dict(project, checks=got)
+            if unread:
+                findings.append(unread)
+                say(f'{name}: {unread["text"]} ({unread["detail"]})')
         if project['pull'] and args.dry_run:
             say(f'{name}: dry run: the root is not pulled; the checks read it as it is')
         elif project['pull']:
@@ -272,6 +278,24 @@ def run_project(cfg, project, args, t, gh_factory):
     finally:
         if held is not None:
             os.close(held)
+
+
+CHECKS_FILE_UNREAD = 'gardener.checks-file-unreadable'
+
+
+def project_checks(cfg, project, gh_factory):
+    """(checks, None) from the project's checksFile, read from GitHub at its repository's default branch each run (what
+    the project merged, never a copy here), or (what the machine adds alone, the finding why) when it cannot be read
+    or is refused: then the project's own checks do not run, and no stale list runs in their place."""
+    extra = project['checks']               # only what parse() added (the units backstop): "checks" is not allowed
+    try:
+        text = gh_factory(cfg['gh']).file(project['repo'], project['checksFile'])
+        return config.file_checks(project, text, extra), None
+    except (report.GitHubError, config.MachineFileError) as e:
+        return extra, {'id': CHECKS_FILE_UNREAD, 'severity': 'error', 'where': project['checksFile'], 'own': True,
+                       'text': 'the checks file could not be read or is refused: its checks did not run',
+                       'detail': str(e)[-300:], 'check': 'gardener',
+                       'fix': 'fix the file on the default branch, or "checksFile" in the machine file'}
 
 
 def compare(project, store, findings, today, checks, complete, dry_run):
@@ -588,9 +612,11 @@ def main(argv, gh_factory=report.GitHub):
                 + (f' in {p["quietHours"]}' if p['quietHours'] else '')
                 + (f', model {p["model"]["model"]}' if p['model'] else '')
                 + (', pulls its root first' if p['pull'] else ''))
+            if p['checksFile']:
+                say(f'  checks: {p["repo"]}:{p["checksFile"]}, read from its default branch on each run')
             for c in p['checks']:
                 say(f'  {c["id"]}: {c["name"] or c["path"]}' + (' (fix)' if c['fix'] else '')
-                    + f', timeout {c["timeoutSeconds"]} s')
+                    + (f', timeout {c["timeoutSeconds"]} s' if c['timeoutSeconds'] else ''))
         return 0
     if args.project is not None:
         projects = [p for p in projects if p['name'] == args.project]

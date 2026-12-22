@@ -9,7 +9,7 @@
       "schedule": "04:00", "quietHours": "02:00-07:00", "timeZone": "Europe/London",
       "model": {"endpoint": "http://127.0.0.1:8080/v1", "model": "example-model"},
       "checks": [{"name": "context-budget", "options": {...}},
-                 {"path": "/srv/example/bin/doc-check", "id": "docs", "timeoutSeconds": 120}]
+                 {"path": "/srv/example/bin/doc-check", "id": "docs"}]
     }]
   }
 
@@ -17,7 +17,7 @@ A check is a general one shipped with the kit ("name") or a project's own script
 project's checks. Anything it does not fully understand is refused whole (machine_file's rules): a typo is never
 ignored. Paths are absolute or start with "~/" (the home of the user the gardener runs as). Plain Python 3.
 """
-import os, re, sys
+import json, os, re, sys
 
 _kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 _common = os.path.join(_kit, 'common')
@@ -39,6 +39,7 @@ NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
 TIME_RE = re.compile(r'^([01][0-9]|2[0-3]):([0-5][0-9])$')
 COMMAND_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$')
+REPO_PATH_RE = re.compile(r'^[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*$')
 
 
 def _path(value):
@@ -59,6 +60,11 @@ def _name(value):
 def _repo(value):
     return None if not value or (REPO_RE.match(value) and value.split('/')[1] not in ('.', '..')) else \
         'must be OWNER/REPO'
+
+
+def _repo_path_or_empty(value):
+    return None if not value or (REPO_PATH_RE.match(value) and '..' not in value.split('/')) else \
+        'must be a path in the repository (relative, no "..")'
 
 
 def _thread_or_empty(value):
@@ -124,7 +130,7 @@ def check(obj, where):
         'id': (str, '', lambda v: _name(v) if v else None),
         'options': (dict, None, None),
         'fix': (bool, False, None),
-        'timeoutSeconds': (int, 300, _seconds(1, 3600)),
+        'timeoutSeconds': (int, None, _seconds(1, 3600)),     # a hard cap only where a check needs one
         'publicText': (bool, False, None),
     }, where)
     if bool(c['name']) == bool(c['path']):
@@ -176,7 +182,8 @@ def project(obj, where):
         'quietHours': (str, '', _quiet),
         'timeZone': (str, '', _zone),
         'model': (dict, None, None),
-        'checks': (list, REQ, None),
+        'checks': (list, None, None),
+        'checksFile': (str, '', _repo_path_or_empty),
         'thread': (str, '', _thread_or_empty),  # unused since fork #2167; kept so old files load
         'repair': (dict, None, None),
         'brief': (dict, None, None),
@@ -195,12 +202,43 @@ def project(obj, where):
         raise MachineFileError(f'{where}.reportLabels: must be a list of different label names (1-50 characters, '
                                'no comma, no blanks around)')
     p['reportLabels'] = labels
-    p['checks'] = [check(c, f'{where}.checks[{i}]') for i, c in enumerate(p['checks'])]
-    ids = [c['id'] for c in p['checks']]
+    if p['checksFile'] and not p['repo']:
+        raise MachineFileError(f'{where}.checksFile: needs "repo" (the repository it is read from)')
+    if p['checksFile'] and p['checks'] is not None:
+        raise MachineFileError(f'{where}: give "checks" or "checksFile", not both (the file in the repository is '
+                               'the one list; a copy here would go stale)')
+    if not p['checksFile'] and p['checks'] is None:
+        raise MachineFileError(f'{where}: "checks" is missing (or name the project\'s file with "checksFile")')
+    p['checks'] = checks(p['checks'] or [], f'{where}.checks')
+    return p
+
+
+def checks(items, where):
+    """A checked list of checks (the machine file's, or a project's checksFile). Raises MachineFileError."""
+    if not isinstance(items, list):
+        raise MachineFileError(f'{where}: must be a list')
+    out = [check(c, f'{where}[{i}]') for i, c in enumerate(items)]
+    ids = [c['id'] for c in out]
     twice = sorted({i for i in ids if ids.count(i) > 1})
     if twice:
-        raise MachineFileError(f'{where}.checks: the id {twice[0]!r} is given twice (set "id" on one of them)')
-    return p
+        raise MachineFileError(f'{where}: the id {twice[0]!r} is given twice (set "id" on one of them)')
+    return out
+
+
+def file_checks(project, text, extra):
+    """The checks of a project's checksFile (its text): a JSON object with "checks" (a gardener project entry kept
+    in the repository, as review-tiers' tiersFile may be), checked like the machine file's; then extra (what the
+    machine adds: the units backstop) unless the file has a check of that name. Raises MachineFileError."""
+    where = f'{project["repo"]}:{project["checksFile"]}'
+    try:
+        obj = json.loads(text)
+    except ValueError as e:
+        raise MachineFileError(f'{where}: not JSON ({type(e).__name__})') from None
+    if not isinstance(obj, dict) or 'checks' not in obj:
+        raise MachineFileError(f'{where}: no "checks" in it')
+    got = checks(obj['checks'], f'{where}: checks')
+    names = {c['name'] for c in got} | {c['id'] for c in got}
+    return got + [c for c in extra if c['name'] not in names and c['id'] not in names]
 
 
 def parse(section, where):
