@@ -1348,7 +1348,21 @@ class Sampler:
 
 # ---------- the verbs ----------
 
-def status(queue):
+def capacity_answer(queue, rule):
+    """#2335: the capacity rule's answer for a new job beside the queue's own room, which is not admission: a job that
+    fits the budget still waits for the rule (its job ceiling, the room owed to agents). rule: () -> ask()'s (verdict,
+    why, object); asked outside the queue lock, as `heavy facts` reads the queue. Not asked with capacityCheck off."""
+    if rule is None or not queue.cfg.get('capacityCheck', True):
+        return {'asked': False, 'free': None, 'kind': None, 'freeMb': None,
+                'reason': 'heavy.queue.capacityCheck is false' if rule else 'not asked'}
+    verdict, why, d = rule()
+    d = d if isinstance(d, dict) else {}
+    mem = d.get('memory') if isinstance(d.get('memory'), dict) else {}
+    return {'asked': True, 'free': {'free': True, 'busy': False}.get(verdict), 'kind': d.get('kind'),
+            'reason': why or 'fits', 'freeMb': mem.get('freeMb')}
+
+
+def status(queue, rule=None):
     queue.box.refresh()
     with queue:
         live = queue.tickets()
@@ -1379,21 +1393,29 @@ def status(queue):
             'settings': dict(queue.cfg), 'classes': classes,
             'queue': {'running': sum(r['state'] != 'waiting' for r in rows),
                       'waiting': sum(r['state'] == 'waiting' for r in rows)},
-            'jobs': rows}
+            'capacity': capacity_answer(queue, rule), 'jobs': rows}
 
 
-def queue_main(queue, argv):
+def queue_main(queue, argv, rule=None):
     if argv not in ([], ['--json']):
         print('usage: heavy queue [--json]', file=sys.stderr)
         return 2
-    st = status(queue)
+    st = status(queue, rule)
     if argv:
         print(json.dumps(st, sort_keys=True))
         return 0
     m, now = st['memory'], queue.now()
     print(f'{st["slice"]}: budget {m["budgetMb"]} MB, used {m["usedMb"]}, reserved not yet used {m["reservedMb"]}, '
-          f'free for new jobs {max(0, m["freeMb"])}; available {m["availableMb"]} MB; pressure full10 '
+          f'free in its budget {max(0, m["freeMb"])}; available {m["availableMb"]} MB; pressure full10 '
           f'{m["pressureFull10"]:.1f}% some60 {m["pressureSome60"]:.1f}%; swap free {m["swapFreeMb"]} MB')
+    c = st['capacity']
+    if not c['asked']:
+        print(f'  capacity rule: not asked ({c["reason"]})')
+    else:
+        answer = {True: f'free, {c["freeMb"]} MB', False: f'not now: {c["reason"]}'}.get(c['free'],
+                                                                                         f'no answer: {c["reason"]}')
+        kind = f' ({c["kind"]})' if c['kind'] else ''
+        print(f'  capacity rule for a new job{kind}: {answer}')
     if st['settings']['admitCommand']:
         argv = st['settings']['admitCommand']
         bad = '' if runnable(argv[0]) else '  (NOT a program this user can run: queued jobs that fit stop with exit 1)'

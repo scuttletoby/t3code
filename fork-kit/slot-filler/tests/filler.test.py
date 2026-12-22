@@ -6672,6 +6672,12 @@ MUTATIONS = {
     'memory: this machine\'s pressure is the capacity rule\'s level': (
         "'swapTotalMb': vals.get('SwapTotal'), 'pressure': heavy_level(heavy, timeout)}", "'swapTotalMb': vals.get('SwapTotal'), 'pressure': 'none'}",
         'Memory.test_this_machine_is_read_from_meminfo_and_the_capacity_rules_level'),
+    'memory: the level is the agent group\'s': (
+        "[path, 'facts', '--kind', HEAVY_KINDS['writer']]", "[path, 'facts']",
+        'Memory.test_this_machines_level_is_the_agent_groups_not_a_jobs'),
+    'memory: a kit that could not answer gives no level': (
+        "    if r.returncode not in (0, 75):\n        return None\n", "",
+        'Memory.test_this_machine_is_read_from_meminfo_and_the_capacity_rules_level'),
     'memory: no level from the kit reads this machine\'s PSI': (
         "        r['pressure'] = psi_level(psi)\n", "        pass\n",
         'Memory.test_a_kit_without_a_level_and_machine_pressure_starts_nothing_here'),
@@ -7914,7 +7920,7 @@ class Memory(Base):
     def test_this_machine_is_read_from_meminfo_and_the_capacity_rules_level(self):
         mi = self.write('proc/meminfo', 'MemTotal:       16384000 kB\nMemFree:  100 kB\nMemAvailable:    8192000 kB\n'
                         'SwapTotal:       4194304 kB\nSwapFree:        2097152 kB\n')
-        heavy = self.heavy('[ "$*" = facts ] || exit 2\necho \'{"level": "ok"}\'\n')
+        heavy = self.heavy('[ "$*" = "facts --kind agent-writer" ] || exit 2\necho \'{"level": "ok"}\'\n')
         self.assertEqual(sf.read_local_memory(mi, heavy), {'availableMb': 8000, 'totalMb': 16000, 'swapFreeMb': 2048,
                                                            'swapTotalMb': 4096, 'pressure': 'none'})
         for level in ('elevated', 'severe'):                  # heavy exits 75 when busy: its level still holds
@@ -7925,7 +7931,8 @@ class Memory(Base):
         gone = os.path.join(self.tmp, 'kit', 'gone')
         psi = self.write('proc/pressure/memory', 'some avg10=12.00 avg60=1.00 avg300=0.00 total=9\n'
                          'full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
-        for body in ("echo '{}'", 'echo \'{"level": "calm"}\'', 'echo []', 'echo not json', 'exit 1'):
+        for body in ("echo '{}'", 'echo \'{"level": "calm"}\'', 'echo []', 'echo not json', 'exit 1',
+                     'echo \'{"level": "ok"}\'; exit 1'):     # 1: it could not answer, whatever it printed
             with self.subTest(body):
                 self.assertIsNone(sf.read_local_memory(mi, self.heavy(body + '\n'), gone)['pressure'])
                 self.assertEqual(sf.read_local_memory(mi, self.heavy(body + '\n'), psi)['pressure'], 'elevated')
@@ -7938,6 +7945,14 @@ class Memory(Base):
         self.write('proc/meminfo', 'MemTotal: 16384000 kB\n')
         with self.assertRaises(KeyError):
             sf.read_local_memory(mi, heavy)                   # no MemAvailable: this machine is skipped
+
+    def test_this_machines_level_is_the_agent_groups_not_a_jobs(self):
+        # #2335: the level is per group; a job's (heavy.slice) can be calm while agent slices thrash, and the filler
+        # starts agents
+        mi = self.write('proc/meminfo', 'MemTotal: 16384000 kB\nMemAvailable: 8192000 kB\n')
+        heavy = self.heavy('[ "$*" = "facts --kind agent-writer" ] && { echo \'{"level": "elevated"}\'; exit 75; }\n'
+                           'echo \'{"level": "ok"}\'\n')
+        self.assertEqual(sf.read_local_memory(mi, heavy)['pressure'], 'elevated')
 
     def test_this_machines_psi_is_read_by_the_capacity_rules_own_psi_limits(self):
         path = os.path.join(self.tmp, 'psi')
