@@ -118,6 +118,7 @@ class MergedPRs:
         self.repo = repo
         self.gh_repo = gh_repo
         self.failed = not gh_repo
+        self.error = False              # GitHub was asked and did not answer: this run cannot tell all merges
         self.bulk = None                # dict[headRefName -> list[row]] once fetched
         self.bulk_full = False          # True when bulk hit PR_BULK_LIMIT (older PRs may need --head)
         self.by_head = {}               # cache for fallback --head lookups
@@ -129,18 +130,18 @@ class MergedPRs:
                                 '--json', PR_FIELDS, *extra], capture_output=True, text=True, timeout=60,
                                stdin=subprocess.DEVNULL, env=dict(os.environ, GIT_TERMINAL_PROMPT='0', LC_ALL='C'))
         except (OSError, subprocess.SubprocessError):
-            self.failed = True
+            self.failed = self.error = True
             return None
         if p.returncode != 0:
-            self.failed = True
+            self.failed = self.error = True
             return None
         try:
             rows = json.loads(p.stdout)
         except ValueError:
-            self.failed = True
+            self.failed = self.error = True
             return None
         if not isinstance(rows, list):
-            self.failed = True
+            self.failed = self.error = True
             return None
         return [r for r in rows if isinstance(r, dict) and type(r.get('number')) is int
                 and isinstance(r.get('headRefName'), str) and isinstance(r.get('headRefOid'), str)
@@ -471,6 +472,13 @@ def status(repo, branch, base, base_branch, gone, prs):
     return None, None, False
 
 
+def key_of(place, branch, repo):
+    """The repair record's key (gardener.repairs): one record per ref and tip, so a finding never shares a record
+    with another branch's in the same repository, and a branch deleted and made again is news, not a regression."""
+    tip = git(repo, 'rev-parse', '-q', '--verify', f'refs/heads/{branch}^{{commit}}', ok=(0, 1)).stdout.strip()
+    return f'{place}@{branch}@{tip[:12]}'
+
+
 def no_commits(why):
     return why[0] is None or why[0] > stale_days
 
@@ -527,16 +535,17 @@ for r in opt.get('repos') or [root]:
             continue
         kind, why, force_delete = status(repo, branch, base, base_branch, gone, prs)
         lock = ' (locked)' if t.get('locked') else ''
+        key = key_of(t['worktree'], branch, repo)
         if kind == 'merged':
             in_use = live.worktree_in_use(t['worktree'], repo, branch)
             if in_use:
-                emit('worktrees.merged', 'info', f'worktree of branch {branch}: {why}, but {in_use}{lock}',
-                     t['worktree'], 'wait until the thread or process finishes before removing it')
+                emit('worktrees.merged-in-use', 'info', f'worktree of branch {branch}: {why}, but {in_use}{lock}',
+                     t['worktree'], 'wait until the thread or process finishes before removing it', key=key)
                 continue
             if dirty(t['worktree']):
                 emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}, but it has uncommitted or '
                      f'untracked files{lock}', t['worktree'], 'commit them (a new pull request) or drop them; then '
-                     'remove the worktree')
+                     'remove the worktree', key=key)
             else:
                 wt = t['worktree']
                 removed = False
@@ -546,8 +555,9 @@ for r in opt.get('repos') or [root]:
                         live.refresh_processes()
                         in_use_now = live.worktree_in_use(wt, repo, branch)
                         if in_use_now:
-                            emit('worktrees.merged', 'info', f'worktree of branch {branch}: {why}, but {in_use_now}',
-                                 wt, 'wait until the thread or process finishes before removing it')
+                            emit('worktrees.merged-in-use', 'info',
+                                 f'worktree of branch {branch}: {why}, but {in_use_now}', wt,
+                                 'wait until the thread or process finishes before removing it', key=key)
                             continue
                         if not dirty(wt):
                             rm = git(repo, 'worktree', 'remove', wt, ok=(0, 128))
@@ -558,25 +568,25 @@ for r in opt.get('repos') or [root]:
                 if not removed:
                     flag = delete_flag(force_delete)
                     emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}{lock}', wt,
-                         f'git -C {qp(r)} worktree remove {q(wt)} && git -C {qp(r)} branch {flag} {q(branch)}')
+                         f'git -C {qp(r)} worktree remove {q(wt)} && git -C {qp(r)} branch {flag} {q(branch)}',
+                         key=key)
             continue
         if kind == 'gone':
             emit('worktrees.upstream-gone', 'info', f'worktree of branch {branch}: {why}{lock}', t['worktree'],
-                 'inspect it and push a new pull request, or remove it by hand if the work is dropped')
+                 'inspect it and push a new pull request, or remove it by hand if the work is dropped', key=key)
             continue
         if kind == 'empty':
             if no_commits(why) and not dirty(t['worktree']):
                 if not live.worktree_in_use(t['worktree'], repo, branch):
                     emit('worktrees.unused', 'info', f'worktree of branch {branch}: unused, {no_commits_text(why)}{lock}',
-                         t['worktree'],
-                         'use it, or remove it if the work is dropped')
+                         t['worktree'], 'use it, or remove it if the work is dropped', key=key)
             continue
         p = git(repo, 'log', '-1', '--format=%ct', f'refs/heads/{branch}', ok=(0, 128))
         if p.returncode == 0 and p.stdout.strip():
             age = (today - datetime.datetime.fromtimestamp(int(p.stdout.strip()), datetime.timezone.utc).date()).days
             if age > stale_days:
                 emit('worktrees.stale', 'info', f'worktree of branch {branch}: last commit {age} days ago, not '
-                     f'merged{lock}', t['worktree'], 'finish it, or remove it if the work is dropped')
+                     f'merged{lock}', t['worktree'], 'finish it, or remove it if the work is dropped', key=key)
     if prunable:
         if ctx['fix'] and not ctx.get('dryRun'):
             git(repo, 'worktree', 'prune')
@@ -597,20 +607,25 @@ for r in opt.get('repos') or [root]:
             kind, why, force_delete = 'merged', f'merged into {base}', False
         else:
             kind, why, force_delete = status(repo, branch, base, base_branch, gone, prs)
+        key = key_of(r, branch, repo)
         if kind == 'merged':
             in_use = live.branch_in_use(repo, branch)
             if in_use:
                 emit('branches.merged', 'info', f'branch {branch}: {why}, but {in_use}', r,
-                     'wait until the thread finishes before removing it')
+                     'wait until the thread finishes before removing it', key=key)
             else:
                 flag = delete_flag(force_delete)
                 emit('branches.merged', 'info', f'branch {branch}: {why}', r,
-                     f'git -C {qp(r)} branch {flag} {q(branch)}')
+                     f'git -C {qp(r)} branch {flag} {q(branch)}', key=key)
         elif kind == 'gone':
             emit('branches.upstream-gone', 'info', f'branch {branch}: {why}', r,
-                 'inspect it and push a new pull request, or drop it by hand if the work is dropped')
+                 'inspect it and push a new pull request, or drop it by hand if the work is dropped', key=key)
         elif kind == 'empty' and no_commits(why):
             in_use = live.branch_in_use(repo, branch)
             fix = ('wait until the thread finishes before removing it' if in_use else
                    f'git -C {qp(r)} branch -d {q(branch)} (if it is not needed)')
-            emit('branches.no-commits', 'info', f'branch {branch}: {no_commits_text(why)}', r, fix)
+            emit('branches.no-commits', 'info', f'branch {branch}: {no_commits_text(why)}', r, fix, key=key)
+    if prs.error:
+        emit('worktrees.partial', 'warn', 'GitHub did not answer which pull requests merged: branches merged by squash '
+             'or rebase are not listed this run, and nothing is counted as fixed', r,
+             f'check that `gh` is logged in on this machine and can read {prs.gh_repo}')

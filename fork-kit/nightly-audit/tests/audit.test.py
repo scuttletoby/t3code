@@ -187,8 +187,10 @@ class Night(unittest.TestCase):
         self.commit('db/notes/n.md', 'Schema notes (#5)')
         head = self.commit('docs/x.md', 'Docs (#3)')
         self.gh.run_for('deploy.yml', head, 'success', event='push')
+        self.gh.config['labels'] = ['type:ops', 'prio:medium', 'nightly-audit']     # the project's required labels
         for _ in range(2):          # run again: the same night, the same issue, items and dispatch
             self.tick()
+        self.assertEqual(self.gh.issues[0]['labels'], ['nightly-audit', 'type:ops', 'prio:medium'])
         lens = ['na-demo-20261219-pr1-a', 'na-demo-20261219-pr2-a', 'na-demo-20261219-pr2-b', 'na-demo-20261219-pr5-a']
         self.assertEqual(self.queued(), lens)
         with open(os.path.join(self.queue, lens[2] + '.json')) as f:
@@ -221,7 +223,8 @@ class Night(unittest.TestCase):
         self.assertIn(f'`## Issues` part: `Part of #{self.gh.issues[0]["number"]}: nothing finished`', brief)
         self.assertIn('Your own git worktree', brief)
         decisions = [i for i in self.gh.issues if 'status:needs-owner-decision' in i['labels']]
-        self.assertEqual(len(decisions), 1)
+        self.assertEqual([d['labels'] for d in decisions],
+                         [['nightly-audit', 'status:needs-owner-decision', 'type:ops', 'prio:medium']])
         self.assertEqual(self.gh.issues[0]['state'], 'open', 'work was queued: the report stays open')
         # the next night with nothing new: nothing starts, nothing is dispatched
         self.tick('2026-12-20T01:05:00Z')
@@ -380,6 +383,9 @@ class Night(unittest.TestCase):
         root = os.path.dirname(os.path.dirname(KIT))
         with open(os.path.join(root, '.github', 'nightly-audit.json')) as f:
             cfg = na.check_project(json.load(f), '.github/nightly-audit.json')
+        for bad in ('type:ops', ['type:ops', ' ']):     # a label list, never one string
+            with self.assertRaises(na.Problem):
+                na.check_project(dict(cfg, labels=bad), 'x')
         flows = [s['workflow'] for s in cfg['suites']] + [cfg['deployed']['workflow']]
         for wf in flows:
             with open(os.path.join(root, '.github', 'workflows', wf)) as f:
