@@ -1,11 +1,14 @@
 /**
  * Fork (issue 880): the armed PR sweep's judge. Pure: one pull request now and what the last sweep
- * remembered in; a verdict (wake: conflict, red, stalled, disarmed, closed; waiting; green; drop)
- * and what to remember out. The rules: docs/fork/README.md, `server.armedSweep`.
+ * remembered in; a verdict (wake: blocked, conflict, red, stalled, disarmed, closed; waiting; green;
+ * drop) and what to remember out. The rules: docs/fork/README.md, `server.armedSweep`.
  */
 import type { ArmedSweepSettings } from "@t3tools/contracts";
 
 import { detectLoop } from "../budgets/loopDetector.ts";
+
+/** The merge conveyor's label for a pull request it could not merge (fork-kit/labels). */
+export const BLOCKED_LABEL = "fork:merge-blocked";
 
 /** How long auto-merge must stay off before it is a reason (the queue's own off-and-on is shorter). */
 export const DISARM_GRACE_MS = 15 * 60_000;
@@ -31,6 +34,7 @@ export interface ArmedPull {
   readonly head: string;
   readonly mergeable: "mergeable" | "conflicting" | "unknown";
   readonly checks: ReadonlyArray<ArmedCheck>;
+  readonly labels: ReadonlyArray<string>;
 }
 
 /** One head of a followed pull request whose checks all ended (issue 860's loop detector). */
@@ -62,11 +66,13 @@ export interface Tracked {
   readonly rerunSince: number | null;
   /** First sweep GitHub did not resolve this followed id (a deleted repository); null else. */
   readonly missingSince: number | null;
+  /** Auto-merge was on at some sweep; false: followed only for the blocked label. */
+  readonly armedSeen: boolean;
   /** Its heads whose checks all ended, in push order, newest last (at most `PUSHES_KEPT`). */
   readonly pushes: ReadonlyArray<JudgedPush>;
 }
 
-export type WakeReason = "conflict" | "red" | "stalled" | "disarmed" | "closed";
+export type WakeReason = "blocked" | "conflict" | "red" | "stalled" | "disarmed" | "closed";
 
 export type Verdict =
   | { readonly type: "green" }
@@ -108,6 +114,7 @@ const trackedOf = (pull: ArmedPull, previous: Tracked | undefined): Tracked => {
     failedAt: sameHead ? previous.failedAt : null,
     rerunSince: sameHead ? previous.rerunSince : null,
     missingSince: null,
+    armedSeen: pull.armed || (previous?.armedSeen ?? false),
     pushes: previous?.pushes ?? [],
   };
 };
@@ -190,9 +197,28 @@ export function judgePull(input: {
           final: true,
         };
   }
+  if (pull.labels.includes(BLOCKED_LABEL)) {
+    const next = trackedOf(pull, previous);
+    const failed = latestChecks(pull.checks).filter((check) => check.state === "failure");
+    const why = [
+      ...(pull.mergeable === "conflicting" ? ["conflict with its base"] : []),
+      ...(failed.length > 0 ? [`failing: ${failed.map((check) => check.name).join(", ")}`] : []),
+    ];
+    return {
+      verdict: {
+        type: "wake",
+        reason: "blocked",
+        detail: `labelled ${BLOCKED_LABEL}${why.length > 0 ? `: ${why.join("; ")}` : ""}`,
+      },
+      // The disarm clock starts once the label is off: the blocked wake already says it all.
+      next: { ...next, offSince: null, notGreenSince: next.notGreenSince ?? nowMs },
+    };
+  }
   if (!pull.armed) {
-    // Never followed: someone else's pull request, nothing to say.
-    if (previous === undefined) return { verdict: { type: "drop" }, next: null };
+    // Never followed, or followed for the blocked label alone that is now off: nothing to say.
+    if (previous === undefined || !previous.armedSeen) {
+      return { verdict: { type: "drop" }, next: null };
+    }
     const offSince = previous.offSince ?? nowMs;
     if (nowMs - offSince >= DISARM_GRACE_MS) {
       return {

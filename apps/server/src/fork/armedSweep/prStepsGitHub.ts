@@ -4,13 +4,12 @@
  * the queue config at the default branch), then comments, reviews and files of the green heads
  * only (by id). Pure: build the requests, read the answers.
  */
-import { NODES_MAX, PULL_FIELDS, pullOf, type SearchCursor } from "./armedGitHub.ts";
+import { LABELS_MAX, NODES_MAX, PULL_FIELDS, pullOf, type SearchCursor } from "./armedGitHub.ts";
 import type { RawPost } from "../reviewRules/lensStartRun.ts";
 import type { FailedRun, StepPull } from "./prSteps.ts";
 
 const SEARCH_PAGE = 50;
 /** One page each: a pull request with more is not read whole, and is a skip (never judged on part). */
-const LABELS_MAX = 100;
 const CHECKS_MAX = 100;
 /** Label events read per pull request (the newest): when the ready and blocked labels were added. */
 const LABEL_EVENTS_MAX = 50;
@@ -27,7 +26,6 @@ const POST_FIELDS =
 
 const LIST_FIELDS = `${PULL_FIELDS}
   isDraft isCrossRepository baseRefName
-  labels(first: ${LABELS_MAX}) { totalCount nodes { name } }
   timelineItems(last: ${LABEL_EVENTS_MAX}, itemTypes: [LABELED_EVENT]) { nodes {
     ... on LabeledEvent { createdAt label { name } }
   } }
