@@ -6,12 +6,12 @@
   delegate-prepare-install uninstall
   delegate-prepare-install self-check
 
-install copies bin/t3-prepare, lib/{delegatePrepare,prepareCli}.ts, sbin/delegate-prepare-install, README.md and
+install copies bin/t3-prepare, lib/{delegatePrepare,prepareCli}.mjs, sbin/delegate-prepare-install, README.md and
 fork-kit/common/{kit_install,machine_file}.py of one release into /usr/local/libexec/delegate-prepare/versions/<sha>/
 (with MANIFEST.sha256), checks the copy (its installer's --help, and `t3-prepare --help` under the node on PATH or in
-/usr/local/bin, which must run TypeScript as it is: 22.18+ or 23.6+), switches the link `current` to it and links
-/usr/local/bin/t3-prepare and /usr/local/sbin/delegate-prepare-install to it. It writes no config: each project's
-.t3code/prepare.json says what a prepare runs. uninstall is refused while a prepare runs. Safe to run again, and to
+/usr/local/bin, 22.7 or newer), switches the link `current` to it and links /usr/local/bin/t3-prepare and
+/usr/local/sbin/delegate-prepare-install to it. It writes no config: each project's .t3code/prepare.json says what a
+prepare runs. uninstall is refused while a prepare runs. Safe to run again, and to
 stop at any step; one installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
 """
 import os, shutil, subprocess, sys
@@ -35,7 +35,7 @@ class DelegatePrepareInstaller(kit_install.Installer):
     LIBEXEC = '/usr/local/libexec/delegate-prepare'
     LINKS = {'/usr/local/bin/t3-prepare': COMMAND,
              '/usr/local/sbin/delegate-prepare-install': 'sbin/delegate-prepare-install'}
-    SOURCE_FILES = (COMMAND, 'lib/delegatePrepare.ts', 'lib/prepareCli.ts', 'sbin/delegate-prepare-install',
+    SOURCE_FILES = (COMMAND, 'lib/delegatePrepare.mjs', 'lib/prepareCli.mjs', 'sbin/delegate-prepare-install',
                     'README.md', 'common/kit_install.py', 'common/machine_file.py')
     EXECUTABLE = frozenset({COMMAND, 'sbin/delegate-prepare-install'})
     # The shared self-test runs HELP with Python: here only the installer is Python; the command is checked below.
@@ -49,7 +49,7 @@ class DelegatePrepareInstaller(kit_install.Installer):
         r = subprocess.run([node, os.path.join(dest, COMMAND), '--help'], capture_output=True, text=True,
                            timeout=60, stdin=subprocess.DEVNULL, cwd=dest)
         if r.returncode != 0 or 't3-prepare [--dir' not in r.stdout:
-            problems.append(f'{COMMAND} --help failed under {node} (it needs node 22.18+ or 23.6+): '
+            problems.append(f'{COMMAND} --help failed under {node} (it needs node 22.7 or newer): '
                             f'{(r.stderr or r.stdout).strip()[:200]}')
         return problems
 

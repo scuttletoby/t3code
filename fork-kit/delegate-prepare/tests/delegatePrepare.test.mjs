@@ -4,7 +4,7 @@ import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-import { after as afterAll, before as beforeAll, describe, it } from "node:test";
+import * as NodeTest from "node:test";
 
 import {
   parsePrepareConfig,
@@ -12,9 +12,10 @@ import {
   RESULT_TEXT_FILE,
   runPrepare,
   shellQuote,
-} from "../lib/delegatePrepare.ts";
-import { parsePrepareArgs } from "../lib/prepareCli.ts";
+} from "../lib/delegatePrepare.mjs";
+import { parsePrepareArgs } from "../lib/prepareCli.mjs";
 
+const { after: afterAll, before: beforeAll, describe, it } = NodeTest;
 const KIT = NodePath.join(import.meta.dirname, "..");
 const CLI = NodePath.join(KIT, "bin", "t3-prepare");
 const has = (whole, part) => whole.includes(part);
@@ -37,6 +38,7 @@ const assert = {
     ),
 };
 /** Runs `check` until it stops throwing, at most `timeout` ms: a killed process can be listed a moment longer. */
+// oxlint-disable t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests, t3code/no-polling-loop-in-tests -- a killed grandchild process: nothing to await but its /proc entry.
 const waitFor = async (check, timeout) => {
   const end = Date.now() + timeout;
   for (;;) {
@@ -48,6 +50,7 @@ const waitFor = async (check, timeout) => {
     }
   }
 };
+// oxlint-enable t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests, t3code/no-polling-loop-in-tests
 
 const IDENTITY = {
   GIT_AUTHOR_NAME: "Test Writer",
@@ -98,7 +101,8 @@ console.log("ok " + files.length);
 `;
 const INSTALL_OK = `node -e "require('node:fs').writeFileSync('installed.txt', 'yes')"`;
 
-const WINDOWS = process.platform === "win32";
+// oxlint-disable-next-line t3code/no-global-process-runtime -- A plain node script, no Effect runtime.
+const WINDOWS = NodeOS.platform() === "win32";
 
 let counter = 0;
 /** An origin with main (its config, if any) and a work clone on a feature branch. */

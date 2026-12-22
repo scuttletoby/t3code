@@ -2,7 +2,7 @@
 
 `t3-prepare` merges the project's base into a checkout, runs its install commands and the baseline tests of the
 touched files, by the project's `.t3code/prepare.json`, and writes what it found into the checkout's git folder. It is
-plain node (22.18+ or 23.6+: it runs the TypeScript in `lib/` as it is) and needs no T3 server and no fork checkout.
+plain node (22.7 or newer, standard library only) and needs no T3 server and no fork checkout.
 What it does, its config, its exit codes and how a project runs it from its worktree setup script:
 [docs/fork/delegate-prepare.md](../../docs/fork/delegate-prepare.md).
 
