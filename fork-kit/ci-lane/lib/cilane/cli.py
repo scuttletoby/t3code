@@ -15,7 +15,6 @@ from .github import GhAs
 REPO = re.compile(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+')
 CHECK_NAME = re.compile(r'[A-Za-z0-9 _().-]{1,60}')
 MODES = ('shadow', 'off')
-RESERVED = {'fork-ci-result', 'head_check'}      # the required checks: never the lane's (fork-ci-own is not)
 JOURNAL = 2                                     # 2: runs per check generation; jobs keep their args
 GH_APPS = '/etc/gh-apps'
 CONFIG_KEYS = {'version', 'repo', 'mode', 'checkName', 'appId', 'auth', 'launch', 'maxJobs', 'leaseMinutes',
@@ -57,9 +56,6 @@ def read_config(path):
     cfg.setdefault('checkName', 'fork-ci-own')
     if not isinstance(cfg['checkName'], str) or not CHECK_NAME.fullmatch(cfg['checkName']):
         raise ConfigError(f'{path}: checkName must be a short plain name')
-    if cfg['checkName'] in RESERVED:
-        raise ConfigError(f'{path}: checkName {cfg["checkName"]!r} is a required check of this repository; the '
-                          'lane posts only its own (fork-ci-own)')
     if type(cfg.get('appId')) is not int or cfg['appId'] <= 0:
         raise ConfigError(f'{path}: appId (the CI App\'s id, whose check runs are this lane\'s) is required')
     gh_as = (cfg.get('auth') or {}).get('ghAs') if isinstance(cfg.get('auth'), dict) else None

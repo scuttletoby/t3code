@@ -1172,6 +1172,13 @@ class Config(unittest.TestCase):
         self.assertEqual(self.parse(head_check='build').head_check, 'build')
         self.refused("head_check 'lint' is not one of required_checks", head_check='lint')
 
+    def test_ci_check_is_optional_and_must_be_a_required_check_other_than_head_check(self):   # #1157
+        self.assertEqual(self.parse(ci_check='build').ci_check, 'build')
+        self.assertIsNone(self.parse().ci_check)   # a config from before the key: review_kit.py merge keeps its default
+        self.refused("ci_check 'lint' is not one of required_checks", ci_check='lint')
+        self.refused("ci_check 'build' is not one of required_checks, or is head_check", head_check='build',
+                     ci_check='build')
+
     def test_head_check_is_optional_and_without_it_there_is_no_head_gate(self):
         self.assertIsNone(self.parse(head_check=...).head_check)   # a push to an armed, up-to-date PR merges unread
         self.refused('head_check is null', head_check=None)

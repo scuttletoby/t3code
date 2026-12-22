@@ -56,6 +56,7 @@ class FakeGitHub:
         self.prs = [pr(1, PR1, 'one')]
         self.total = None
         self.plans = {}             # sha -> text (default PLAN)
+        self.queue = {}             # sha -> .github/fork-pr-queue.json text (default: none at the commit)
         self.trust = TRUST          # .github/fork-fleet.json at the tip
         self.runs = {}              # sha -> Actions runs (default: one trusted run of the head)
         self.tags = set()
@@ -81,6 +82,9 @@ class FakeGitHub:
         if path == lane.TRUST_PATH:
             self._maybe('trust')
             return self.trust
+        if path == lane.QUEUE_PATH:
+            self._maybe('queue')
+            return self.queue.get(sha)
         self._maybe('file_at')
         return self.plans.get(sha, PLAN)
 
@@ -279,6 +283,18 @@ class Runs(Case):
                 self.tick()
                 self.assertEqual(self.conclusion(sha), 'neutral')
                 self.assertEqual(self.units_of(sha), [])
+
+    def test_a_check_name_that_is_a_required_check_of_the_commit_posts_nothing(self):   # #1157
+        renamed = json.dumps({'required_checks': ['ci-verdict', 'gate'], 'head_check': 'gate'})
+        for name, queue, refused in (('fork-ci-result', None, True), ('head_check', '{}', True),
+                                     ('ci-verdict', renamed, True), ('gate', renamed, True),
+                                     ('fork-ci-result', renamed, False), ('fork-ci-own', '{', True)):
+            with self.subTest(name=name, queue=queue):
+                self.setUp()
+                self.cfg['checkName'], self.gh.queue[PR1] = name, queue
+                self.tick()
+                self.assertEqual((self.gh.check_of(PR1) is None, PR1 in self.state['refused']),
+                                 (refused, refused))
 
     def test_a_check_name_that_is_an_actions_check_of_the_plan_runs_nothing(self):
         self.cfg['checkName'] = 'Kit 2'
@@ -988,7 +1004,7 @@ class Command(unittest.TestCase):
     def test_bad_configs_are_refused(self):
         for bad in ({'repo': 'nope'}, {'mode': 'own'}, {'appId': 0}, {'auth': {'ghAs': 'gh-as'}},
                     {'launch': ['sudo']}, {'maxJobs': 0}, {'leaseMinutes': 999}, {'extra': 1},
-                    {'checkName': 'a\nb'}, {'checkName': 'fork-ci-result'}, {'checkName': 'head_check'},
+                    {'checkName': 'a\nb'},
                     {'version': True}):
             with self.subTest(bad=bad):
                 self.write({**CFG, **bad})
