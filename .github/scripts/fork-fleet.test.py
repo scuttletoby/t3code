@@ -221,6 +221,7 @@ class FakeGitHub:
         self.runs, self.jobs, self.pulls, self.branches, self.variables = {}, {}, {}, {}, {}
         self.runners, self.calls, self.trouble = [], [], []
         self.on_cancel = None
+        self.annotations = {}
         self.newest = NEWEST_RUNNER
         self.ids = iter(range(900, 10_000))
 
@@ -249,6 +250,12 @@ class FakeGitHub:
             return {'workflow_runs': [r for r in self.runs.values() if r['status'] == m[1]]}
         if re.fullmatch(r'GET actions/workflows/[\w.-]+/runs\?created=%3E%3D[\dT:Z-]+', route):
             return {'workflow_runs': sorted(self.runs.values(), key=lambda r: -r['id'])}
+        if m := re.fullmatch(r'GET actions/workflows/([\w.-]+)/runs\?event=push&branch=(\w+)&per_page=1', route):
+            mine = [r for r in self.runs.values() if r['event'] == 'push' and r['head_branch'] == m[2]
+                    and os.path.basename(r['path']) == m[1]]
+            return {'workflow_runs': sorted(mine, key=lambda r: -r['id'])[:1]}
+        if m := re.fullmatch(r'GET check-runs/(\d+)/annotations', route):
+            return copy.deepcopy(self.annotations.get(int(m[1]), []))
         if m := re.fullmatch(r'GET actions/runs/(\d+)/(?:jobs\?filter=latest|attempts/\d+/jobs)', route):
             return {'jobs': copy.deepcopy(self.jobs[int(m[1])])}
         if m := re.fullmatch(r'GET actions/runs/(\d+)', route):
@@ -1439,6 +1446,83 @@ class ReleasePool(unittest.TestCase):
         for name, (run, job) in cases.items():
             with self.subTest(name):
                 self.assertEqual(self.rescue(run, job)[:2], (0, []))
+
+    def lost_release(self):
+        """Run 51011622960 (2026-12-22, a push of main) as GitHub recorded it: no runner took the hosted macOS build,
+        GitHub ended it as cancelled after 15 minutes, and every job after it was skipped (#2573)."""
+        gh = FakeGitHub()
+        done = dict(status='completed', completed=T0 + 120)
+        ok = dict(done, conclusion='success')
+        skip = dict(done, conclusion='skipped')
+        ran = [{'name': 'Run', 'conclusion': 'success'}]
+        run = gh.add(
+            a_run(51011622960, path=RELEASE, status='completed', conclusion='failure'),
+            a_job(157489271491, ['ubuntu-24.04'], runner='GitHub Actions 1000130627', steps=ran, **ok,
+                  name='Preflight'),
+            a_job(157490979561, ['ubuntu-24.04'], runner='GitHub Actions 1000130651', steps=ran, **ok,
+                  name='Route macOS jobs'),
+            a_job(157490979596, ['ubuntu-24.04'], runner='GitHub Actions 1000130650', steps=ran, **ok,
+                  name='Build JS bundle'),
+            a_job(157490983449, [], **skip, name='Tests'),
+            a_job(157491066153, ['ubuntu-24.04'], **skip, name='Release pool watch'),
+            a_job(157492291221, ['ubuntu-24.04'], runner='GitHub Actions 1000130663', steps=ran, **ok,
+                  name='Desktop Windows x64 / Build Windows x64'),
+            a_job(157492291293, ['ubuntu-24.04'], runner='GitHub Actions 1000130664', steps=ran, **ok,
+                  name='Desktop Linux x64 / Build Linux x64'),
+            a_job(157492291344, ['macos-26'], runner='', status='completed', conclusion='cancelled',
+                  completed=T0 + 900, name='Desktop macOS arm64 / Build macOS arm64'),
+            a_job(157495257509, ['windows-2025'], runner='GitHub Actions 1000130685', steps=ran, **ok,
+                  name='Desktop Windows x64 / Verify'),
+            a_job(157495354008, [], **skip, name='Desktop Linux x64 / Verify'),
+            a_job(157501747971, [], **skip, name='Desktop macOS arm64 / Verify'),
+            a_job(157501748650, ['ubuntu-24.04'], **skip, name='Assemble release files'),
+            a_job(157501748812, ['macos-26'], **skip, name='Verify macOS signatures'),
+            a_job(157501750065, ['ubuntu-24.04'], **skip, name='Publish release'))
+        gh.annotations[157492291344] = [
+            {'annotation_level': 'failure', 'path': '.github',
+             'message': 'The job was not acquired by Runner of type hosted even after multiple attempts'},
+            {'annotation_level': 'notice', 'path': '.github',
+             'message': 'Due to capacity constraints, jobs targeting macOS arm64 runners may experience longer '
+                        'queue times.'}]
+        return gh, run
+
+    def hosted_rescue(self, gh, run):
+        got, log = quiet(ff.rescue_release, CFG, {'RELEASE_RUN_ID': str(run['id'])}, gh)
+        return got, gh.writes(), log
+
+    def test_the_rescue_re_runs_once_a_release_whose_hosted_job_github_never_took(self):
+        gh, run = self.lost_release()
+        got, writes, log = self.hosted_rescue(gh, run)
+        self.assertEqual((got, writes), (0, [('POST', 'actions/runs/51011622960/rerun-failed-jobs')]))
+        self.assertIn('GitHub had no hosted runner for Desktop macOS arm64 / Build macOS arm64', log)
+
+    def test_the_rescue_re_runs_no_hosted_job_where_our_code_ran_or_that_is_moot(self):
+        mac = 157492291344
+        cases = {
+            'its own re-run, not taken either (github-actions, attempt 2)': (
+                lambda gh, run: run.update(run_attempt=2, triggering_actor={'login': 'github-actions[bot]'}),
+                'GitHub had no hosted runner'),
+            'a newer push run carries its commits': (
+                lambda gh, run: gh.add(a_run(51011622961, path=RELEASE, status='in_progress')),
+                'newer push run 51011622961'),
+            'another job failed on its own (run 51133344468)': (
+                lambda gh, run: gh.jobs[run['id']][8].update(conclusion='failure', steps=[{'conclusion': 'failure'}]),
+                'failed on its own'),
+            'no "not acquired" annotation': (lambda gh, run: gh.annotations.pop(mac), 'left alone'),
+            'a step ran': (lambda gh, run: gh.jobs[run['id']][7].update(steps=[{'conclusion': 'success'}]),
+                           'left alone'),
+            'a runner took it': (lambda gh, run: gh.jobs[run['id']][7].update(runner_name='GitHub Actions 9'),
+                                 'left alone'),
+            'a run that was cancelled': (lambda gh, run: run.update(conclusion='cancelled'), 'left alone'),
+            'a push by someone else': (lambda gh, run: run.update(actor={'login': 'someone'}), 'not a trusted actor'),
+        }
+        for name, (change, said) in cases.items():
+            with self.subTest(name):
+                gh, run = self.lost_release()
+                change(gh, gh.runs[run['id']])
+                got, writes, log = self.hosted_rescue(gh, gh.runs[run['id']])
+                self.assertEqual((got, writes), (0, []))
+                self.assertIn(said, log)
 
     def test_the_mac_dispatcher_starts_a_runner_for_a_manual_release_only(self):
         fake = FakeLauncher(MAC['name'])
