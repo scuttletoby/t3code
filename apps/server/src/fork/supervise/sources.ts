@@ -6,6 +6,7 @@
  */
 import { parseTaskLabels } from "../runRecords/runRecord.ts";
 import type { PushedHead } from "../budgets/loopDetector.ts";
+import { checkReport, mismatchText, type ReportRecords } from "./reportCheck.ts";
 import {
   LOOP_GO_ON,
   taskWindow,
@@ -14,6 +15,7 @@ import {
   type ProgressSample,
   type PullRequestRecord,
   type ReceiptRecord,
+  type ReportCheckRecord,
   type RunRecord,
   type SupervisorSnapshot,
   type TaskRecord,
@@ -99,6 +101,19 @@ export interface SourcePullRequest {
   readonly continuedAfter?: string;
 }
 
+/**
+ * A task's newest ended run with its report (fork issue 810): the run's final message, or a linked
+ * child's stored result text, and what the records say about what it names.
+ */
+export interface SourceReport {
+  readonly task: string;
+  readonly run: string;
+  readonly report: string;
+  /** The task's whole prompt. */
+  readonly brief: string | null;
+  readonly records: ReportRecords;
+}
+
 export interface SourceLink {
   readonly machine: string;
   readonly status: "reachable" | "unreachable" | "expired";
@@ -121,6 +136,7 @@ export interface SourceInput {
   readonly silenceTicks: Readonly<Record<string, number>>;
   /** Threads that exist but could not be read on this tick. */
   readonly unreadThreads?: ReadonlySet<string>;
+  readonly reports?: ReadonlyArray<SourceReport>;
 }
 
 const ACTIVE_RUN = new Set(["preparing", "queued", "starting", "running", "waiting"]);
@@ -404,6 +420,11 @@ export function buildSnapshot(input: SourceInput): {
     return { id: wait.id, waiter: wait.threadId, target: { kind, id: wait.id } };
   });
 
+  const reports: ReportCheckRecord[] = (input.reports ?? []).flatMap((entry) => {
+    const mismatches = checkReport(entry).map(mismatchText);
+    return mismatches.length === 0 ? [] : [{ task: entry.task, run: entry.run, mismatches }];
+  });
+
   return {
     snapshot: {
       threads,
@@ -419,6 +440,7 @@ export function buildSnapshot(input: SourceInput): {
       silenceTicks: input.silenceTicks,
       waitsUnread: input.waits === null || input.pullRequests === null,
       ...(input.unreadThreads === undefined ? {} : { unreadThreads: input.unreadThreads }),
+      ...(reports.length === 0 ? {} : { reports }),
     },
     projectOf,
   };

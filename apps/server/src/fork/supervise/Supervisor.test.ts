@@ -7,12 +7,14 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import { type ForkSupervisorDryRun, ThreadId } from "@t3tools/contracts";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 
 import { ServerConfig } from "../../config.ts";
+import * as IssueService from "../../issue/IssueService.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
@@ -49,12 +51,17 @@ interface Threads {
   delivered: boolean;
   /** Runs after each thread's first, `<thread>-r1`. */
   readonly runs: Map<string, ReadonlyArray<string>>;
+  /** The child's report, and the head of PR o/r#7 each forge read gives. */
+  report: string;
+  readonly heads: Array<string>;
 }
 const threadsState = (): Threads => ({
   sent: [],
   archived: new Set(),
   delivered: false,
   runs: new Map(),
+  report: "Done.",
+  heads: [],
 });
 
 /**
@@ -82,6 +89,13 @@ const world = (
             prompt: null,
           },
         ]),
+      taskReport: () =>
+        Effect.succeed({
+          prompt: "Fix it.",
+          result: null,
+          startedAt: "2026-12-22T00:00:00.000Z",
+          completedAt: null,
+        }),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
       listActiveShellIndex: () => Effect.succeed([]),
@@ -113,11 +127,12 @@ const world = (
       getThreadRecords: ((threadId: ThreadId, fields: ReadonlyArray<string>) =>
         Effect.succeed(
           fields.includes("messages")
-            ? { messages: [{ text: "Done." }] }
+            ? { messages: [{ text: state.report }] }
             : {
                 runs: [`${threadId}-r1`, ...(state.runs.get(threadId) ?? [])].map((id) => ({
                   id,
                   status: "completed",
+                  completedAt: DateTime.makeUnsafe("2026-12-22T01:00:00.000Z"),
                   delegatedTaskId: threadId === C ? "t" : null,
                 })),
               },
@@ -146,7 +161,10 @@ const world = (
       pollsChecks: () => false,
       activity: () =>
         Effect.succeed({ author: { login: "writer" }, comments: [...(comments ?? [])] } as never),
+      summary: () =>
+        Effect.sync(() => ({ headSha: state.heads.shift(), checksState: "pending" }) as never),
     }),
+    Layer.mock(IssueService.IssueService)({}),
     HeadLedger.layerMemory,
     Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
     Layer.mock(PeerLinks.PeerLinks)({}),
@@ -170,6 +188,7 @@ const files = Effect.gen(function* () {
     ledger: path.join(stateDir, Supervisor.LEDGER_FILE),
     alerts: path.join(stateDir, Supervisor.ALERTS_FILE),
     steps: path.join(stateDir, NEEDS_YOU_STEPS_FILE),
+    reportCheck: path.join(stateDir, Supervisor.REPORT_CHECK_FILE),
     read: readDryRun(dryRun).pipe(Effect.map((run) => run!)),
   };
 });
@@ -262,6 +281,43 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
       }).pipe(Effect.provide(world(new Set(), comments)));
     },
   );
+
+  it.effect(
+    "a report naming a PR head the forge does not show: one held row, from one read per run",
+    () => {
+      const state = threadsState();
+      state.report = `Done.\nPR https://github.com/o/r/pull/7, head ${sha("a")}, checks and reviews pending`;
+      state.heads.push(sha("b"), sha("a"));
+      return Effect.gen(function* () {
+        const { read } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        yield* supervisor.tick();
+        yield* supervisor.tick();
+        const mismatch = (yield* read).rows.find((row) => row.kind === "report_mismatch");
+        assert.deepStrictEqual(
+          mismatch && { key: mismatch.key, wouldSend: mismatch.wouldSend, notify: mismatch.notify },
+          { key: "report_mismatch:thread:c:c-r1", wouldSend: false, notify: P },
+        );
+        assert.include(mismatch!.evidence, `PR o/r#7 head is ${sha("b")}`);
+        assert.deepStrictEqual(state.heads, [sha("a")]);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
+    },
+  );
+
+  it.effect("checks no report of a run that ended before reports were checked", () => {
+    const state = threadsState();
+    state.report = `PR https://github.com/o/r/pull/7, head ${sha("a")}, checks and reviews pending`;
+    state.heads.push(sha("b"));
+    return Effect.gen(function* () {
+      const { fs, read, reportCheck } = yield* files;
+      const since = Date.parse("2026-12-22T02:00:00.000Z");
+      yield* fs.writeFileString(reportCheck, JSON.stringify({ version: 1, since }));
+      const supervisor = yield* Supervisor.make();
+      yield* supervisor.tick();
+      assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 1, wouldSend: false }]);
+      assert.deepStrictEqual(state.heads, [sha("b")]);
+    }).pipe(Effect.provide(world(new Set(), undefined, state)));
+  });
 
   it.effect(
     "tells the parent once: a restart, also one stopped mid-delivery, sends nothing again",
