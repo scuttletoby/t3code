@@ -571,6 +571,35 @@ describe("withCodexMcpProfiles", () => {
       }),
   );
 
+  // Does a role thread's turn carry its role note (issue 1510), beside the adapter's own context,
+  // while another thread's turn on the same app-server is sent as the adapter sent it?
+  it.effect("a role thread's turn carries its role note; another thread's is unchanged", () =>
+    Effect.gen(function* () {
+      const fake = makeFakeCodex({ servers: [] });
+      const client = yield* withCodexMcpProfiles(
+        fake.client,
+        makeProfiles().profileFor,
+        null,
+        (id) => Effect.succeed(id === "overseer" ? "the note" : undefined),
+      );
+      const overseer = (yield* start(client, "overseer")).thread.id;
+      const other = (yield* start(client, "other")).thread.id;
+      const own = { t3_code: { kind: "application", value: "T3" } };
+      yield* client.request("turn/start", {
+        threadId: overseer,
+        input: [],
+        additionalContext: own,
+      } as never);
+      yield* turn(client, other);
+      const [first, second] = fake.sent("turn/start").map((call) => call.params);
+      assert.deepStrictEqual(first!.additionalContext, {
+        ...own,
+        t3_code_role: { kind: "application", value: "the note" },
+      });
+      assert.deepStrictEqual(second, { threadId: other, input: [] });
+    }),
+  );
+
   it.effect.each([
     { order: "narrow first", first: "a", second: "b" },
     { order: "narrow second", first: "b", second: "a" },
