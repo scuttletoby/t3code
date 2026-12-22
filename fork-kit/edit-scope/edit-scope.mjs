@@ -236,7 +236,7 @@ function evaluate({ before, after, constraints: c, views, coverage }) {
     violations.push({
       rule: "locked-param",
       param: lockName(l),
-      message: `locked value ${lockName(l)} changed: ${show(a.value)} -> ${show(b.has ? b.value : undefined)}`,
+      message: `locked value ${lockName(l)} changed: ${show(a.value)} → ${show(b.has ? b.value : undefined)}`,
     });
   }
   if (c.protectedViews.length && !views) unchecked.push("protected views (no captures given)");
@@ -483,7 +483,7 @@ function renderPreview(report, diff, constraints, planAxes) {
     : `<p class="none">No part changed.</p>`;
   const svg = planSvg(diff, constraints.emptyRegions, axes, violating);
   const legend = svg
-    ? `<p class="legend"><span class="k before"></span>before <span class="k after"></span>after <span class="k bad"></span>in a violation <span class="k region"></span>must stay empty · axes ${axes.join(" and ")}, top-down</p>`
+    ? `<p class="legend"><span class="k still"></span>unchanged <span class="k before"></span>before <span class="k after"></span>after <span class="k bad"></span>in a violation <span class="k region"></span>must stay empty · axes ${axes.join(" and ")}, top-down</p>`
     : "";
   const sheet = report.views
     ? `<p><a href="views/sheet.html">Before and after captures (${report.views.views.length} views)</a></p>`
@@ -503,7 +503,7 @@ tr.bad th{color:var(--bad)}.tag{font-size:11px;color:var(--muted)}code{font-size
 .plan rect{fill:none;vector-effect:non-scaling-stroke;stroke-width:1.5}.plan .still{stroke:var(--line)}.plan .before{stroke:var(--before);stroke-dasharray:4 3;vector-effect:non-scaling-stroke}
 .plan .after{stroke:var(--after);vector-effect:non-scaling-stroke}.plan .bad{stroke:var(--bad)}
 .plan .region{fill:var(--region);fill-opacity:.18;stroke:var(--region);vector-effect:non-scaling-stroke}
-.k{display:inline-block;width:12px;height:8px;border:2px solid;margin:0 3px 0 10px}.k.before{border-color:var(--before);border-style:dashed}
+.k{display:inline-block;width:18px;height:10px;border:2px solid;margin:0 4px 0 10px;vertical-align:-1px}.k.still{border-color:var(--line)}.k.before{border-color:var(--before);border-style:dashed}
 .k.after{border-color:var(--after)}.k.bad{border-color:var(--bad)}.k.region{border-color:var(--region);background:color-mix(in srgb,var(--region) 25%,transparent)}
 </style></head><body>
 <h1>Edit scope</h1><p class="sum">${sum}</p>${verdict}${unchecked}${vlist}${table}
