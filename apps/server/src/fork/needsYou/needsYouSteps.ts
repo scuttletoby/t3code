@@ -18,7 +18,7 @@ export interface StepRecord {
 }
 
 export const STEP_MAX = 300;
-const WHY_MAX = 300;
+export const WHY_MAX = 300;
 /** More open steps than this on one machine is not a person's to-do list: a new one is refused. */
 export const MAX_OPEN = 20;
 /** One thread's open steps at most: a loop that records a step each turn stops here. */

@@ -7,6 +7,8 @@ import type { NeedsYouStep, NeedsYouStepDoneAnswer, NeedsYouSteps } from "@t3too
 
 export interface NeedsYouStepRow {
   readonly id: string;
+  /** The thread that recorded it, on the page's machine. */
+  readonly threadId: NeedsYouStep["threadId"];
   /** "Needs you at <machine>". */
   readonly title: string;
   readonly step: string;
@@ -34,6 +36,7 @@ const rowOf = (step: NeedsYouStep, machine: string): NeedsYouStepRow => {
   ].filter((part): part is string => part !== null);
   return {
     id: step.id,
+    threadId: step.threadId,
     title: `Needs you at ${machine}`,
     step: step.step,
     detail: parts.map((part) => (/[.!?…]$/.test(part) ? part : `${part}.`)).join(" "),

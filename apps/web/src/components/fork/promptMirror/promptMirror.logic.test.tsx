@@ -239,36 +239,64 @@ describe("prompt mirror cards", () => {
     expect(promptMirrorAnswerCard(REF, connected)(entry())).toBeNull();
   });
 
-  it("a child's needs-you step names the step; marked done here only for this machine's", () => {
-    const step = (machine: unknown) =>
+  it("needs-you steps share one block, each whole with its reason, and never count as prompts", () => {
+    const step = (machine: unknown, patch: Partial<Record<keyof MirrorEntry, unknown>> = {}) =>
       entry({
         taskId: null,
         task: "back up photos",
         kind: "step",
         promptId: "step-1",
         label: "Allow the disk access prompt",
+        why: "the backup reads the photos folder",
         machine,
+        ...patch,
       });
+    const long = "Open System Settings and allow screen recording for the helper. "
+      .repeat(4)
+      .trim();
     const linked = step({ environmentId: "env-b", label: "Build box" });
-    const [there] = cards([linked], ["env-b"]);
-    expect(there!.title).toBe(
-      "Thread “back up photos” on Build box waits on a step by you: Allow the disk access prompt",
+    const prompts = Array.from({ length: PROMPT_MIRROR_CARDS_SHOWN + 1 }, (_, index) =>
+      entry({ promptId: `req-${index}` }),
     );
-    expect(text(there!.description)).toBe(
-      "Only a person at Build box can do it. Mark it done on that machine's Waiting on you page.",
-    );
-    // This machine's step: the card holds its Done, sent to this app's own server.
-    const here = promptMirrorAnswerCard(REF, ["env-a"] as never)(step(null)) as unknown as Record<
-      "card",
-      { props: unknown }
-    >;
-    expect(here.card.props).toEqual({
+    const items = cards([...prompts, linked, step(null, { promptId: "step-2", label: long })]);
+    expect(items.map((item) => item.id).slice(-2)).toEqual([
+      "fork-prompt-mirror:more",
+      "fork-prompt-mirror:steps",
+    ]);
+    expect(items.at(-2)!.title).toBe("1 more prompt waits in delegated tasks");
+    const block = items.at(-1)!;
+    expect(block.title).toBe("2 steps only you can take");
+    // No line that cuts the step off, so no hover to read it.
+    expect(block.description).toBeUndefined();
+    const shown = text(block.children);
+    for (const part of [
+      "Allow the disk access prompt",
+      "the backup reads the photos folder",
+      long,
+      "Recorded by “back up photos” on Build box. Only a person there can do it; mark it done on that machine's Waiting on you page.",
+    ]) {
+      expect(shown).toContain(part);
+    }
+    // This machine's step: its Done goes to this app's own server, and it opens the thread that
+    // recorded it, unless that is the thread shown.
+    const props = (parent: ScopedThreadRef) =>
+      (
+        promptMirrorAnswerCard(parent, ["env-a"] as never)(step(null)) as unknown as Record<
+          "card",
+          { props: unknown }
+        >
+      ).card.props;
+    expect(props(REF)).toEqual({
       answer: {
         threadRef: { environmentId: "env-a", threadId: "thread-child" },
         kind: "step",
         promptId: "step-1",
       },
+      opensThread: true,
     });
+    expect(props({ ...REF, threadId: "thread-child" as ThreadId })).not.toHaveProperty(
+      "opensThread",
+    );
   });
 
   it("a task whose prompts are not known shows a card with the reason, never nothing", () => {

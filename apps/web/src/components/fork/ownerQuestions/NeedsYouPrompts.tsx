@@ -75,6 +75,7 @@ export function NeedsYouPrompts({ rows }: { readonly rows: ReadonlyArray<Row> })
             <Icon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
             <div className="flex min-w-0 flex-1 flex-col gap-1">
               <p className="text-sm">{promptMirrorEntryTitle(entry)}</p>
+              {entry.why ? <p className="text-xs text-muted-foreground">{entry.why}</p> : null}
               <p className="text-xs text-muted-foreground">{promptIndexShownWhere(row)}</p>
               {answer === null ? null : <PromptMirrorAnswer answer={answer} />}
             </div>
