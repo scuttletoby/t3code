@@ -223,7 +223,12 @@ it.each([
   else expect(why).toContain(says);
 });
 
-const failedMessage = { id: "message:failed", text: "run the tests", attachments: [] };
+const failedMessage = {
+  id: "message:failed",
+  createdBy: "user",
+  text: "run the tests",
+  attachments: [],
+};
 const failedStart = { ...ran("failed", { startedAt: null }), userMessageId: "message:failed" };
 it.each([
   [
@@ -251,6 +256,15 @@ it.each([
       runs: [failedStart, ran("completed", laterTurn)],
       turnItems: [startFailure],
       messages: [failedMessage],
+    },
+    null,
+  ],
+  [
+    "an agent's message, which is not the person's to send again",
+    {
+      runs: [failedStart],
+      turnItems: [startFailure],
+      messages: [{ ...failedMessage, createdBy: "agent" }],
     },
     null,
   ],

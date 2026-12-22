@@ -56,8 +56,9 @@ export interface QueuedStartFailure {
 }
 
 /**
- * The queued message the server could not start, while nothing has run since; `null` otherwise.
- * Its run is failed for good and the rest of the queue is held, so only a new send retries it.
+ * A person's queued message the server could not start, while nothing has run since; `null`
+ * otherwise. Its run is failed for good and the rest of the queue is held, so only a new send
+ * retries it; an agent's or automation's message is theirs to send again, not the person's.
  */
 export function queuedStartFailure(
   projection: Pick<ThreadStructure, "runs" | "turnItems" | "messages">,
@@ -66,7 +67,16 @@ export function queuedStartFailure(
   const failure = latestRootProviderFailure(run, projection.turnItems);
   if (run === null || failure?.code !== QUEUED_START_FAILED) return null;
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
-  return message === undefined ? null : { run, message, reason: failure.message };
+  if (
+    message === undefined ||
+    message.createdBy !== "user" ||
+    message.scheduledTaskId !== undefined ||
+    message.notification !== undefined ||
+    message.delegatedCompletion !== undefined
+  ) {
+    return null;
+  }
+  return { run, message, reason: failure.message };
 }
 
 /**
@@ -135,7 +145,7 @@ export function queuePauseReason(
       : "Its provider hit a usage limit on an earlier turn. Send now starts it without waiting for the reset.";
   }
   if (latestRootProviderFailure(last, turnItems)?.code === QUEUED_START_FAILED) {
-    return "The queued message before this could not start, so the queue stopped. Retry that message, or Resume thread or Send now starts this.";
+    return `The queued message before this could not start, so the queue stopped. ${STARTS_HELD}`;
   }
   if (last?.status === "failed" && last.providerInstanceId === run.providerInstanceId) {
     const failure = latestRootProviderFailure(last, turnItems);
