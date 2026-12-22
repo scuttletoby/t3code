@@ -1,0 +1,5 @@
+- Change: Kit `fork-kit/search-runner`: a seeded search over a parameter space. It makes N variants (same seed, same variants), runs a project generator command and project evaluator commands on each (optionally through `heavy`), records seeds, parameters and versions per variant, resumes after a stop, keeps genuinely different finalists (grouped by a feature vector the project reports, best per group), shows each finalist's best and worst approach in matched-views view naming, and keeps real-product checks beside simulator scores so a simulator-only win is flagged. Writes `search.json` and one HTML page.
+- Why: a search rewards one trick and its "top N" is copies of that trick; a stopped search starts over; old scores stay trusted after an evaluator changes; a simulator win is shipped without the product check being seen. CPU only, no model or GPU calls; the fork holds no project logic.
+- Setting: none
+- Default: only when run
+- PR: (this pull request)
