@@ -13,14 +13,16 @@ in it are skipped. Current state only: history stays in git and the issues. A co
 folder whose STATE.md is the table. Only regular files are read (a FIFO or a device is a note, never opened to wait).
 
 Where the tables are comes from the machine file's "agent-guards" section, part "facts" (config.py): "dirs" for
-every session on the machine, and "projects" ([{"match", "dirs", "text", "name"}]) for the sessions working in one
-project, matched by the checkout's origin remote (host/owner/repo) or by a folder (that folder or below it), never by
-a glob. FACTS_DIRS (paths joined by ":") replaces both lists, for a test or a one-off look. "records"
-([{"path", "projectsDir", "shared"}]) names record repo checkouts: `facts WORDS` searches their text files after the
-tables (this project's projects/<name>/ and the shared folders). Read only: nothing here writes.
+every session on the machine, and "projects" ([{"match", "dirs", "text", "name", "start", "compact"}]) for the
+sessions working in one project, matched by the checkout's origin remote (host/owner/repo) or by a folder (that folder
+or below it), never by a glob; "start" is a command whose output the hook adds at session start, "compact" a file
+whose text it adds to the compaction instructions. FACTS_DIRS (paths joined by ":") replaces both lists, for a test
+or a one-off look. "records" ([{"path", "projectsDir", "shared"}]) names record repo checkouts: `facts WORDS`
+searches their text files after the tables (this project's projects/<name>/ and the shared folders). Read only: nothing here writes (a "start" command
+is the project's own).
 Plain Python 3 standard library.
 """
-import datetime, hashlib, json, os, re, stat, subprocess, time
+import datetime, hashlib, json, os, re, signal, stat, subprocess, tempfile, time
 
 from .config import _NAME_RE as NAME_RE   # one rule for a project's folder name
 
@@ -597,6 +599,65 @@ def compact_text(found, projects, chars=4000):
                       'them, not their rows; `facts <words>` reads the rows again after compaction. A thing whose '
                       'state changed in this conversation and whose row was not edited yet: say "row NOT YET '
                       'UPDATED" with the new state.'] + extra)[:chars]
+
+
+START_SECONDS, START_LINES, START_LINE_CHARS = 2, 15, 300   # a project's start command: its output's caps
+
+
+def _start_output(argv, cwd):
+    """(stdout bytes, exit code or None when stopped at START_SECONDS). Its process group is killed at the cap, and
+    the output goes to a file, not a pipe, so a child left running never holds the hook open."""
+    with tempfile.TemporaryFile() as f:
+        proc = subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+        try:
+            code = proc.wait(timeout=START_SECONDS)
+        except subprocess.TimeoutExpired:
+            code = None
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+        f.seek(0)
+        return f.read(1 << 20), code
+
+
+def start_text(projects, cwd):
+    """The session-start part of the projects' "start" commands, each run in `cwd`: its first START_LINES lines,
+    then one line when it printed more, failed or was stopped at START_SECONDS. '' outside a folder that is there
+    (a worktree removed while the hook runs too)."""
+    out = []
+    for p in projects:
+        if not p.get('start') or not cwd or not os.path.isdir(cwd):
+            continue
+        try:
+            data, code = _start_output(p['start'], cwd)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            if os.path.isdir(cwd):
+                out.append(f'(the start command {p["start"][0]} could not run: {getattr(e, "strerror", None) or e})')
+            continue
+        lines = data.decode('utf-8', 'replace').rstrip().split('\n') if data.strip() else []
+        tail = [f'+{len(lines) - START_LINES} more lines'] if len(lines) > START_LINES else []
+        if code is None:
+            tail.append(f'the start command was stopped after {START_SECONDS} s')
+        elif code:
+            tail.append(f'the start command exited {code}')
+        text = '\n'.join(ln[:START_LINE_CHARS] for ln in lines[:START_LINES])
+        out.append('\n'.join(filter(None, [text, f'({"; ".join(tail)})' if tail else ''])))
+    return '\n\n'.join(filter(None, out))
+
+
+def compact_files(projects, chars=4000):
+    """The text of the projects' "compact" files for the compaction instructions, each at most `chars` characters;
+    a file that is missing or not a regular file adds nothing."""
+    out = []
+    for p in projects:
+        if p.get('compact'):
+            data, _cut, problem = read_regular(_expand(p['compact']), chars)
+            if not problem and data.strip():
+                out.append(data.decode('utf-8', 'replace').strip())
+    return '\n\n'.join(out)
 
 
 PREPARE_JSON, PREPARE_TEXT = 't3-prepare.json', 't3-prepare.md'   # t3-prepare's result (fork-kit/delegate-prepare)

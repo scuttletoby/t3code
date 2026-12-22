@@ -53,7 +53,7 @@ with none, the hook and the command show only the kit's own table (below).
 | Key               | Default | What it is                                                                                                |
 | ----------------- | ------- | --------------------------------------------------------------------------------------------------------- |
 | `dirs`            | `[]`    | Tables for every session on the machine: a table file, or a folder whose `STATE.md` is the table          |
-| `projects`        | `[]`    | `{"match", "dirs", "text", "name"}`: more tables, and a line of text, for one project's sessions          |
+| `projects`        | `[]`    | `{"match", "dirs", "text", "name", "start", "compact"}`: more tables and text for one project's sessions  |
 | `staleDays`       | `30`    | The gardener's check reports a row whose `Updated` is older                                               |
 | `parkedStaleDays` | `180`   | Stale cadence in days for `parked`/`planned` rows (`0` = no stale warning); `retired`/`static` never warn |
 | `maxRows`         | `60`    | The gardener's check reports a table with more rows                                                       |
@@ -68,12 +68,18 @@ is not a checkout, a git that does not answer within 2 s, or a worktree removed 
 matches, the machine's tables are still shown. The same place named twice (a link to it, a `~/` spelling, a trailing
 `/`) is read once.
 
+A project's own session text, with or without tables: `start` is a command (`["<program>", "<arg>", ...]`, no
+shell) run in the session's folder at session start, whose first 15 lines are added (stopped after 2 s; a line says
+when it printed more, failed or was stopped); `compact` is a text file added to the compaction instructions (a missing
+file adds nothing). They replace a project's own SessionStart and PreCompact hook entries, which match every session.
+
 ```json
 "agent-guards": {
   "facts": {
     "dirs": ["/etc/fork-kit/facts"],
     "projects": [
-      { "match": "github.com/example/project", "dirs": ["/srv/example/project-facts"], "text": "" },
+      { "match": "github.com/example/project", "dirs": ["/srv/example/project-facts"], "text": "",
+        "start": ["/srv/example/project/bin/session-summary"], "compact": "/srv/example/project/compact.md" },
       { "match": "/srv/example/notes-project", "dirs": ["/srv/example/notes-project/facts"], "name": "notes" }
     ],
     "records": [
@@ -142,14 +148,16 @@ from the header's is a `note:` line: the rest is still shown, and a broken row i
   something: `facts <words>` prints the matching rows". Then the project's `text`, and one line naming each record
   repo that is there (`Records: <path> (facts <words> searches it)`; never its content). All of it in at most
   `indexChars` characters: when the things are cut, the last one is followed by `+N more: run facts --index`.
+  Then the output of the project's `start` command.
   Then, in a checkout [`t3-prepare`](../../docs/fork/delegate-prepare.md) prepared (its `t3-prepare.json` in the
   checkout's git folder): the summary (`t3-prepare.md`) when the result is for the checkout's HEAD; one line when it
   is for another commit (`The prepare result is for <sha>, not HEAD`), still running, or stopped half-way (its pid
   gone: `The prepare was stopped: run t3-prepare again`).
 - **PreCompact**: adds to the compaction instructions: keep only the names of the things looked up or changed, not
-  their rows (they are read again after compaction), and mark a thing whose row was not edited yet.
+  their rows (they are read again after compaction), and mark a thing whose row was not edited yet. Then the text of
+  the project's `compact` file.
 
-No table with a row for the session, no record repo and no prepare result, or any other event: nothing. A broken `"facts"` part: the
+No table with a row for the session, no record repo, no project session text and no prepare result, or any other event: nothing. A broken `"facts"` part: the
 defaults (nothing shown) and a note, as for every hook of the kit. It never fails a session: every error is caught,
 git is asked at most once with a 2 s timeout (once more for HEAD where a prepare result is), and the record repo is
 only checked to be there.

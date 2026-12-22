@@ -451,14 +451,17 @@ class Command(unittest.TestCase):
     def test_a_bad_project_or_record_row_is_left_out_the_others_kept(self):
         fx.use_machine(fx.machine_file(self.tmp, {'facts': {
             'projects': [{'match': 'github.com/a/b', 'dirs': ['/x']}, {'match': 'not a remote'},
-                         {'match': '/d', 'extra': 1}, {'match': '/e', 'name': '../up'}],
+                         {'match': '/d', 'extra': 1}, {'match': '/e', 'name': '../up'}, {'match': '/f', 'start': 'x'},
+                         {'match': '/g', 'start': []}, {'match': '/h', 'compact': 'relative.md'},
+                         {'match': '/i', 'start': ['/bin/x', '--a'], 'compact': '~/c.md'}],
             'records': [{'path': '/r'}, {'path': 'relative'}, {'path': '/r2', 'shared': ['../etc']},
                         {'path': '/r3', 'projectsDir': 'a/b'}, {'path': '/r4', 'extra': 1}]}}))
         self.addCleanup(fx.use_machine, fx.NO_MACHINE)
         got, problem = config.load('facts')
-        self.assertEqual(got['projects'], [{'match': 'github.com/a/b', 'dirs': ['/x']}])
+        self.assertEqual(got['projects'], [{'match': 'github.com/a/b', 'dirs': ['/x']},
+                                           {'match': '/i', 'start': ['/bin/x', '--a'], 'compact': '~/c.md'}])
         self.assertEqual(got['records'], [{'path': '/r'}])
-        for k in (1, 2, 3):
+        for k in (1, 2, 3, 4, 5, 6):
             self.assertIn(f'facts.projects: entry {k}', problem)
         for k in (1, 2, 3, 4):
             self.assertIn(f'facts.records: entry {k}', problem)
@@ -496,6 +499,76 @@ class Command(unittest.TestCase):
         self.assertTrue(text.endswith('Project rule.'), text)
         self.assertIn('Project rule.', self.hook('PreCompact', cwd=proj).stdout)
         self.assertEqual(self.hook('SessionStart').stdout, '')           # another folder: no table, nothing
+
+    def checkout(self, name, remote):
+        path = os.path.join(self.tmp, name)
+        os.makedirs(path)
+        git('init', '-q', '-b', 'main', cwd=path)
+        git('remote', 'add', 'origin', remote, cwd=path)
+        git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', 'x',
+            cwd=path)
+        return path
+
+    def session_project(self, name, remote, start_body='echo "{name} start in $(pwd)"'):
+        """A project matched by `remote` whose start command and compaction file name it; no state table."""
+        start = script(os.path.join(self.tmp, 'bin', f'{name}-start'), start_body.format(name=name))
+        compact = write(os.path.join(self.tmp, 'text', f'{name}-compact.md'), f'{name} compaction rule.\n')
+        return {'match': remote, 'start': [start], 'compact': compact}
+
+    def session_hook(self, event, cwd):
+        r = fx.run_hook(HOOK, {'hook_event_name': event, 'cwd': cwd}, self.machine, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        if event == 'SessionStart':
+            return json.loads(r.stdout)['hookSpecificOutput']['additionalContext'] if r.stdout else ''
+        return r.stdout
+
+    def test_a_worktree_of_another_project_gets_none_of_this_projects_session_text(self):
+        self.configure(dirs=[], projects=[self.session_project('alpha', 'github.com/example/alpha'),
+                                          self.session_project('beta', 'github.com/example/beta')])
+        beta = self.checkout('beta', 'git@github.com:example/beta.git')
+        text = self.session_hook('SessionStart', beta)
+        self.assertIn('beta start in', text)
+        self.assertNotIn('alpha', text)
+        compact = self.session_hook('PreCompact', beta)
+        self.assertIn('beta compaction rule.', compact)
+        self.assertNotIn('alpha', compact)
+
+    def test_a_linked_worktree_with_the_right_remote_gets_the_start_output_and_compact_text(self):
+        self.configure(dirs=[], projects=[self.session_project('alpha', 'github.com/example/alpha')])
+        main = self.checkout('alpha', 'https://github.com/example/alpha.git')
+        wt = os.path.join(self.tmp, 'worktrees', 'alpha-wt')
+        git('worktree', 'add', '-q', '-b', 'work', wt, cwd=main)
+        os.makedirs(os.path.join(wt, 'sub'))
+        sub = os.path.realpath(os.path.join(wt, 'sub'))
+        self.assertEqual(self.session_hook('SessionStart', sub), f'alpha start in {sub}')
+        self.assertEqual(self.session_hook('PreCompact', sub).strip(), 'alpha compaction rule.')
+
+    def test_a_folder_with_no_git_repository_or_one_removed_gets_nothing(self):
+        self.configure(dirs=[], projects=[self.session_project('alpha', 'github.com/example/alpha')])
+        main = self.checkout('alpha', 'https://github.com/example/alpha')
+        self.assertIn('alpha start in', self.session_hook('SessionStart', main))
+        plain = os.path.join(self.tmp, 'plain')
+        os.makedirs(plain)
+        wt = os.path.join(self.tmp, 'worktrees', 'alpha-wt')
+        git('worktree', 'add', '-q', '-b', 'work', wt, cwd=main)
+        git('worktree', 'remove', wt, cwd=main)
+        for cwd in (plain, wt):
+            for event in ('SessionStart', 'PreCompact'):
+                self.assertEqual(self.session_hook(event, cwd), '', (cwd, event))
+
+    def test_a_start_command_that_hangs_is_cut_at_the_cap(self):
+        self.configure(dirs=[self.place], projects=[self.session_project(
+            'alpha', 'github.com/example/alpha',
+            'i=1; while [ $i -le 20 ]; do echo "line $i"; i=$((i+1)); done; sleep 30 & exec sleep 30')])
+        main = self.checkout('alpha', 'git@github.com:example/alpha.git')
+        start = time.monotonic()
+        text = self.session_hook('SessionStart', main)
+        self.assertLess(time.monotonic() - start, 10)
+        self.assertIn('  - Example GPU', text)
+        self.assertIn('line 1\n', text)
+        self.assertIn('line 15\n', text)
+        self.assertNotIn('line 16', text)
+        self.assertIn(f'+5 more lines; the start command was stopped after {facts.START_SECONDS} s', text)
 
     def test_the_hook_with_a_git_that_hangs_still_answers_with_the_machine_tables(self):
         fake = os.path.join(self.tmp, 'fake-bin')
