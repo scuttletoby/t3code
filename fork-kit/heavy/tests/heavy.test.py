@@ -1253,24 +1253,51 @@ class Parts(unittest.TestCase):
         self.addCleanup(lambda: (c.kill(), c.wait(timeout=60)))
         return c
 
-    def test_the_queues_level_is_the_capacity_rules_answer_and_none_without_one(self):
-        # bin/heavy machine_level, the queue's only reader of the rule's level while swap is low: a busy answer (exit
-        # 75) still carries its level; a failing check gives none (unknown waits: never ok)
-        from unittest import mock
+    def level_fake(self, name, level, code, sleep=0):
+        """A fake `heavy facts` (HEAVY_CHECK_HEAVY): one free/v1 object, free on exit 0, at `level` (None: no level
+        in it), after `sleep` seconds."""
+        body = ('import datetime, json, sys, time; at = datetime.datetime.now(datetime.timezone.utc).isoformat(); '
+                f'time.sleep({sleep}); '
+                f'print(json.dumps(dict({{"v": 1, "free": {code == 0}, "at": at, "notes": [], "reason": "test"}}, '
+                f'**({{"level": {level!r}}} if {level!r} else {{}})))); sys.exit({code})')
+        path = os.path.join(self.dir, name)
+        with open(path, 'w') as f:
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" -I -c {shlex.quote(body)}\n')
+        os.chmod(path, 0o755)
+        return path
 
-        def fake(name, level, code):
-            body = ('import datetime, json, sys; at = datetime.datetime.now(datetime.timezone.utc).isoformat(); '
-                    f'print(json.dumps({{"v": 1, "free": False, "at": at, "level": "{level}", "notes": [], '
-                    f'"reason": "test busy"}})); sys.exit({code})')
-            path = os.path.join(self.dir, name)
-            with open(path, 'w') as f:
-                f.write(f'#!/bin/sh\nexec "{sys.executable}" -I -c {shlex.quote(body)}\n')
-            os.chmod(path, 0o755)
-            return path
-        for name, level, code, want in (('busy', 'elevated', 75, 'elevated'), ('broken', 'ok', 1, None)):
+    def test_the_queues_level_is_the_capacity_rules_answer_and_none_without_one(self):
+        # bin/heavy machine_level, the queue's reader of the rule's level while swap is low and capacityCheck is off
+        # (through rule_answer, as `heavy queue`): a free or busy (exit 75) answer carries its level; one without a
+        # level, a failing check or no answer in time gives none (unknown waits: never ok)
+        from unittest import mock
+        hf = self.mod.facts_module()
+        for name, level, code, want in (('free', 'ok', 0, 'ok'), ('busy', 'elevated', 75, 'elevated'),
+                                        ('busy without a level', None, 75, None), ('broken', 'ok', 1, None),
+                                        ('no answer in time', 'ok', 0, None)):
+            slow = name == 'no answer in time'
+            with self.subTest(name), mock.patch.dict(os.environ, HEAVY_TESTING='1', HEAVY_CHECK_HEAVY=self.level_fake(
+                    name.replace(' ', '-'), level, code, sleep=5 if slow else 0)), \
+                    mock.patch.object(hf.ask, '__defaults__', (None, None, 0.5 if slow else hf.ANSWER_SECONDS, False)):
+                got, why = self.mod.machine_level()
+                self.assertEqual(got, want, why)
+                if slow:
+                    self.assertIn('no answer within 0.5 s', why)
+
+    def test_the_capacity_checks_answer_carries_its_level(self):
+        # #2335: the queue takes the level for low swap from the capacity check's own answer (one `heavy facts` run
+        # under the queue lock, not two); a free answer may be at level elevated (the rule's job floor)
+        from unittest import mock
+        for name, level, code, want in (('free', 'elevated', 0, (True, 'elevated')), ('busy', 'ok', 75, (False, 'ok')),
+                                        ('free without a level', None, 0, (True, None))):
+            hold = os.path.join(self.dir, name.replace(' ', '-') + '.d')    # its own NOT OK hold (#861) per case
+            os.mkdir(hold, 0o700)
             with self.subTest(name), mock.patch.dict(os.environ, HEAVY_TESTING='1',
-                                                     HEAVY_CHECK_HEAVY=fake(name, level, code)):
-                self.assertEqual(self.mod.machine_level()[0], want)
+                                                     HEAVY_FACTS_CACHE=os.path.join(hold, 'facts.json'),
+                                                     HEAVY_CHECK_HEAVY=self.level_fake(name.replace(' ', '-'), level,
+                                                                                       code)):
+                ok, why, got = self.mod.capacity_check()('build', 100)
+                self.assertEqual((ok, got), want, why)
 
     def test_a_stop_by_hand_never_signals_a_pid_that_is_no_longer_in_the_scope(self):
         # cgroup.procs named the pid, then the process ended and the pid went to another process (here: a child of
@@ -1708,6 +1735,43 @@ def untimed(source, name):
               and not (len(n.args) > 1 and names_wnohang(n.args[1]))):
             found.append(f'{name}:{n.lineno} os.{a} without WNOHANG (use wait_pid)')
     return found
+
+
+# The red check of the Parts tests that lock in bin/heavy's level reading (#2335; they pass with it as it is): each
+# rule, broken in a copy of bin/heavy, fails its test. rule: (text, broken text, test)
+MUTATIONS = {
+    'a busy answer without a level is no level': (
+        "    return d.get('level') if isinstance(d, dict) else None\n",
+        "    return d.get('level', 'ok') if isinstance(d, dict) else None\n",
+        'test_the_queues_level_is_the_capacity_rules_answer_and_none_without_one'),
+    'no answer is no level': (
+        "    return d.get('level') if isinstance(d, dict) else None\n",
+        "    return d.get('level') if isinstance(d, dict) else 'ok'\n",
+        'test_the_queues_level_is_the_capacity_rules_answer_and_none_without_one'),
+    'a free answer carries its level too': (
+        "    return d.get('level') if isinstance(d, dict) else None\n",
+        "    return d.get('level') if isinstance(d, dict) and d.get('free') is False else None\n",
+        'test_the_queues_level_is_the_capacity_rules_answer_and_none_without_one'),
+}
+
+
+class RedCheck(unittest.TestCase):
+    def test_each_level_rule_has_a_test_that_fails_without_it(self):
+        import importlib.util
+        if load_wrapper() is None:
+            self.skipTest(f'{HEAVY} is not the Python wrapper')
+        with open(HEAVY) as f:
+            source = f.read()
+        for rule, (text, broken, test) in MUTATIONS.items():
+            with self.subTest(rule=rule):
+                self.assertEqual(source.count(text), 1, f'the red check for {rule!r} no longer matches the code')
+                mod = importlib.util.module_from_spec(importlib.util.spec_from_loader('heavy_broken', loader=None))
+                mod.__file__ = HEAVY
+                exec(compile(source.replace(text, broken), HEAVY, 'exec'), mod.__dict__)
+                cls = type('Broken', (Parts,), {'setUp': lambda t, m=mod: (Parts.setUp(t), setattr(t, 'mod', m))})
+                result = unittest.TestResult()
+                cls(test).run(result)
+                self.assertTrue(result.failures or result.errors, f'{test} passes with {rule!r} broken')
 
 
 class Hygiene(unittest.TestCase):

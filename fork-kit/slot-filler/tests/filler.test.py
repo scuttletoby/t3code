@@ -3503,8 +3503,11 @@ class ItemCapacity(Base):
         self.item('l2', kind='lens')
         self.run_filler()                                         # level= decides over the reading
         self.assertEqual(self.started_ids(), ['l1'])
+        self.w.local_memory.update(pressure=None, swapTotalMb=False, swapFreeMb=0)  # a garbled SwapTotal is no
+        self.w.capacity[('cap',)] = (1, 'available=2100MB swapfree=0MB\nNOT OK\n')        # machine without swap
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
         self.w.local_memory.update(pressure=None, swapTotalMb=0, swapFreeMb=0)   # a machine without swap
-        self.w.capacity[('cap',)] = (1, 'available=2100MB swapfree=0MB\nNOT OK\n')
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1', 'l2'])
 
@@ -6687,11 +6690,17 @@ MUTATIONS = {
     'memory: a linked machine\'s none is not calm': (
         "        if self.cfg['machines'][name].get('environmentId'):\n            return True\n", "",
         'Memory.test_a_linked_machines_pressure_none_never_passes_low_swap_as_calm'),
+    'memory: level= decides on a linked machine too': (
+        "        if level is not None:\n            return level != 'ok'\n"
+        "        if self.cfg['machines'][name].get('environmentId'):\n            return True\n",
+        "        if self.cfg['machines'][name].get('environmentId'):\n            return True\n"
+        "        if level is not None:\n            return level != 'ok'\n",
+        'Memory.test_a_linked_machines_pressure_none_never_passes_low_swap_as_calm'),
     'memory: level= decides a free rule\'s swap': (
         "            return level != 'ok'\n", "            return True\n",
         'ItemCapacity.test_a_free_rule_counts_low_swap_by_the_capacity_rules_level'),
     'memory: a machine without swap never holds on swap': (
-        "if isinstance(r, dict) and r.get('swapTotalMb') == 0:", "if False:",
+        "if isinstance(r, dict) and whole_mb(r.get('swapTotalMb')) == 0:", "if False:",
         'ItemCapacity.test_a_free_rule_counts_low_swap_by_the_capacity_rules_level'),
     'memory: pressure brakes': (
         "if r.get('pressure') in ('elevated', 'severe'):", "if False:",
@@ -7676,6 +7685,10 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])
         self.assertTrue(any('north low on memory (available=6000MB swapfree=0MB' in l for l in self.log_lines()))
+        # t3-capacity's own level= there decides, on a linked machine too: ok is calm
+        self.w.capacity[('cap-north',)] = (1, 'available=6000MB swapfree=0MB level=ok tier=full\nNOT OK\n')
+        self.run_filler()
+        self.assertEqual(self.machine_of('w1'), 'north')
 
     def test_a_workflow_writer_goes_only_where_the_token_can_push_workflows(self):
         self.w.local_memory['availableMb'] = 60000          # local has the most room
