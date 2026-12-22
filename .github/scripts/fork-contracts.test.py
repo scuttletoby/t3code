@@ -4897,11 +4897,15 @@ check("records: the entry files a part job's checkout must hold are where the ru
       _ENTRIES == PART_FILES[0] and (root / "docs/fork/ci-tests/README.md").is_file(), json.dumps(_ENTRIES))
 check("records: every real runner job's checkout holds what it reads",
       not [p for p in quiet_problems(fork_tests) if "checkout leaves out" in p])
-_KIT_SPARSE = "            /.github/\n            /.gitleaks.toml\n            /.gitleaksignore\n            /.t3code/issues.json\n            /docs/fork/\n"
 _kit_job = fork_tests_text[fork_tests_text.index("\n  tooling_tests:\n"):fork_tests_text.index("\n  secrets:\n")]
-check("records: the kit job's checkout is as the mutant expects", _kit_job.count(_KIT_SPARSE) == 1)
+# The kit job's sparse list, read from the job; the mutant drops only the lines that hold docs/fork/ci-tests/.
+_KIT_SPARSE = re.findall(r"sparse-checkout: \|\n((?: {12}\S.*\n)+)", _kit_job)
+_kit_lines = _KIT_SPARSE[0].splitlines(keepends=True) if len(_KIT_SPARSE) == 1 else []
+_kit_kept = [l for l in _kit_lines if not "docs/fork/ci-tests/".startswith(l.strip().lstrip("/"))]
+check("records: the kit job's checkout is as the mutant expects", bool(_kit_lines) and _kit_kept != _kit_lines,
+      json.dumps(_KIT_SPARSE))
 _found = quiet_problems(yaml.safe_load(fork_tests_text.replace(
-    _kit_job, _kit_job.replace(_KIT_SPARSE, "            /.github/\n            /.t3code/issues.json\n"))))
+    _kit_job, _kit_job.replace("".join(_kit_lines) or "\0", "".join(_kit_kept)))))
 check("records: a part job whose checkout leaves out docs/fork/ci-tests/ fails",
       any(p.startswith("fork-tests.yml/tooling_tests: calls the runner, but its checkout leaves out "
                        "['docs/fork/ci-tests/x.txt']") for p in _found), "; ".join(_found))
