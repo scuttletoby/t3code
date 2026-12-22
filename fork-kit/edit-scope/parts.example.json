@@ -1,0 +1,22 @@
+{
+  "format": "edit-scope/parts@1",
+  "params": { "height": 9 },
+  "parts": [
+    {
+      "id": "trunk",
+      "kind": "stem",
+      "bounds": { "min": [0, 0, 0], "max": [1, 8, 1] },
+      "transform": [0, 0, 0],
+      "hash": "sha256:5f1c...",
+      "seed": 100
+    },
+    {
+      "id": "limb-0/tip",
+      "kind": "tip",
+      "bounds": { "min": [-4, 7, 0], "max": [-3, 9, 1] },
+      "hash": "sha256:9ab2...",
+      "seed": 102,
+      "params": { "thickness": 1 }
+    }
+  ]
+}

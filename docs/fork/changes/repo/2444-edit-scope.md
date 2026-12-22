@@ -1,0 +1,5 @@
+- Change: Kit `fork-kit/edit-scope`: compares a neutral part list a project exports before and after an edit against the edit's constraints (protected parts, regions that must stay empty, locked values, the allowed change set) and reports every change outside them; writes a reversible preview (diff list with what to restore, a top-down plan, the matched-views before/after sheet) and checks protected views and view-coverage targets where given. A part list with a missing or repeated ID is refused.
+- Why: An agent told to change one part can move others (a new seed shifts a kept branch, a regrown shape fills an opening); the guard catches it before anyone trusts the result. CPU only, no model or GPU calls; the fork never reads a project's native format.
+- Setting: none
+- Default: only when run
+- PR: (this pull request)
