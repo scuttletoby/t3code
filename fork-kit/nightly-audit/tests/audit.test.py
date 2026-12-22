@@ -131,25 +131,26 @@ class Night(unittest.TestCase):
             json.dump({'version': 1, 'stateDir': os.path.join(self.tmp, 'state'), 'cacheDir': os.path.join(self.tmp, 'cache'),
                        'slotFiller': [sys.executable, '-I', filler],
                        'projects': [{'name': 'demo', 'repo': REPO, 'remote': self.git_dir, 'item': {'repo': REPO}}]}, f)
-        self.gh = FakeGitHub({'version': 1, 'window': {'start': '01:00', 'hours': 4}, 'baselineSince': '2000-01-01',
+        self.gh = FakeGitHub({'version': 1, 'window': {'start': '01:00', 'hours': 4},
                               'suites': [{'workflow': 'ci.yml', 'inputs': {'ref': '{sha}'}}],
                               'deployed': {'workflow': 'deploy.yml'}, 'criticalFrom': '.github/gate.json',
                               'ignorePaths': ['docs/**']})
         self.state_file = os.path.join(self.tmp, 'state', 'demo', 'state.json')
+        self.gh.config['auditFrom'] = self.start = self.commit('README', 'Start')    # audits begin after it
 
-    def git(self, *args, cwd=None):
+    def git(self, *args, cwd=None, date=None):
         env = dict(os.environ, GIT_AUTHOR_NAME='t', GIT_AUTHOR_EMAIL='t@example.invalid', GIT_COMMITTER_NAME='t',
-                   GIT_COMMITTER_EMAIL='t@example.invalid')
+                   GIT_COMMITTER_EMAIL='t@example.invalid', **({'GIT_COMMITTER_DATE': date} if date else {}))
         return subprocess.run(['git', *args], cwd=cwd or self.git_dir, check=True, capture_output=True, text=True,
                               env=env).stdout.strip()
 
-    def commit(self, path, subject):
+    def commit(self, path, subject, date=None):
         full = os.path.join(self.git_dir, path)
         os.makedirs(os.path.dirname(full), exist_ok=True)
         with open(full, 'a') as f:
             f.write(subject + '\n')
         self.git('add', path)
-        self.git('commit', '-q', '-m', subject)
+        self.git('commit', '-q', '-m', subject, date=date)
         self.gh.head = self.git('rev-parse', 'HEAD')
         return self.gh.head
 
@@ -196,6 +197,13 @@ class Night(unittest.TestCase):
         with open(os.path.join(self.queue, lens[2] + '.json')) as f:
             second = json.load(f)
         self.assertEqual((second['jobKind'], second.get('model'), second['repo']), ('audit-second', None, REPO))
+        with open(os.path.join(self.queue, lens[0] + '.json')) as f:
+            first = json.load(f)
+        self.assertEqual((first['model'], first['effort']), ('claude-opus-5-5', 'high'))
+        with open(first['brief']) as f, open(second['brief']) as g:
+            briefs = f.read(), g.read()     # the header names the launch; a reviewer cannot see its effort
+        self.assertIn('reviewer: claude-opus-5-5 high (launch setting)', briefs[0])
+        self.assertIn('reviewer: <your model id>, effort set by the audit-second job kind', briefs[1])
         self.assertEqual(len(self.gh.issues), 1)
         dispatched = [r for r in self.gh.runs if r['wf'] == 'ci.yml']
         self.assertEqual([r['inputs'] for r in dispatched], [{'ref': head}])
@@ -493,7 +501,7 @@ class Night(unittest.TestCase):
         st = self.state()
         self.assertEqual(st['markers']['lastAudited'], None, 'pr2 is not reviewed yet')
         self.assertEqual(st['units'], {'pr1': {'reported': True, 'night': '2026-12-19'}})
-        self.assertEqual(st['baselineFrom'], '2000-01-01')
+        self.assertNotIn('coveredFrom', st)
         self.assertTrue(self.gh.issues[0]['state'] == 'open' and 'deferred' in self.gh.issues[0]['body'])
         self.tick('2026-12-20T01:05:00Z')
         cur = self.state()['current']
@@ -501,7 +509,7 @@ class Night(unittest.TestCase):
         self.report(cur['groups'][0]['items'][0])
         self.tick('2026-12-20T01:15:00Z')
         st = self.state()
-        self.assertEqual((st['markers']['lastAudited'], st['units'], 'baselineFrom' in st), (self.gh.head, {}, False))
+        self.assertEqual((st['markers']['lastAudited'], st['units'], st['coveredFrom']), (self.gh.head, {}, self.start))
         self.assertNotEqual(first, self.gh.head)
 
     def test_old_or_empty_state_means_a_full_baseline(self):
@@ -519,6 +527,44 @@ class Night(unittest.TestCase):
         st['markers']['lastAudited'] = 'f' * 40
         na.write_json(self.state_file, st)
         self.assertIn('is not on main', self.tick())
+
+    def test_the_window_is_what_no_night_covered_not_a_time(self):
+        self.commit('db/a.sql', 'Old critical (#1)', date='2026-12-10T12:00:00Z')    # 9 days before the night
+        self.commit('app/b.py', 'Reviewed by an earlier night (#2)')
+        marker = self.commit('app/c.py', 'Also before the marker (#3)')
+        # state from before coveredFrom: a 2-day baseline night reviewed only pr2 and pr3, then moved the marker
+        os.makedirs(os.path.join(os.path.dirname(self.state_file), 'nights'))
+        na.write_json(os.path.join(os.path.dirname(self.state_file), 'nights', '2026-12-18.json'),
+                      {'night': '2026-12-18', 'groups': [{'units': ['pr2'], 'done': True},
+                                                          {'units': ['pr3'], 'done': False}]})
+        na.write_json(self.state_file, {'repo': REPO, 'markers': {'lastAudited': marker, 'lastPassed': None,
+                      'lastDeployed': None}, 'units': {}, 'current': None, 'lastNight': '2026-12-18',
+                      'baselineFrom': '2026-12-16T01:05:00Z'})
+        self.commit('app/d.py', 'New (#4)')
+        self.assertIn(f'also {self.start[:7]}..{marker[:7]}', self.tick())
+        self.assertEqual(sorted(self.state()['current']['units']), ['pr1', 'pr3', 'pr4'])
+        self.assertNotIn('baselineFrom', self.state())
+        self.assertIn('na-demo-20261219-pr1-b', self.queued(), 'the old critical change gets both lenses')
+        for item in self.queued():
+            self.report(item)
+        self.gh.finish_runs('success')
+        self.tick('2026-12-19T01:15:00Z')
+        st = self.state()
+        self.assertEqual((st['coveredFrom'], st['current']), (self.start, None))
+        # covered now: the next night reviews only what is new, and runs again change nothing
+        self.commit('app/e.py', 'Newer (#5)')
+        for _ in range(2):
+            self.tick('2026-12-20T01:05:00Z')
+        self.assertEqual(sorted(self.state()['current']['units']), ['pr5'])
+        self.assertIsNone(self.state()['current']['gap'])
+
+    def test_no_marker_and_no_audit_start_stops_loudly(self):
+        del self.gh.config['auditFrom']
+        self.commit('app/a.py', 'Add app (#1)')
+        self.assertIn('names no "auditFrom"', self.tick(want=1))
+        self.assertEqual((self.queued(), self.gh.issues), ([], []))
+        self.gh.config['baselineDays'] = 2          # the old time window is refused, not read as a start
+        self.assertIn('"baselineDays" is gone', self.tick('2026-12-19T01:15:00Z', want=1))
 
     def test_outside_the_window_nothing_starts_and_the_api_rests(self):
         self.commit('app/a.py', 'Add app (#1)')
