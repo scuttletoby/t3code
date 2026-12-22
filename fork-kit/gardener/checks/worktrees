@@ -16,7 +16,8 @@ Fix hints quote every name (a branch name may hold `;`, `$`, ...).
 With "fix": true (and not a dry run) it runs `git worktree prune` (records of worktrees whose folder is gone) and
 safely removes unlocked merged worktrees (without `--force`, keeping the local branch) only when ALL hold: GitHub
 confirms a merged pull request covering the branch tip (squash merges included), the worktree is clean (no modified
-or untracked files and no git operation in progress), no live process uses it, and no live T3 thread is bound to it.
+or untracked files and no git operation in progress), it holds no ignored file other than build output (the removal
+deletes ignored files: a .env keeps it), no live process uses it, and no live T3 thread is bound to it.
 Everything else is report only.
 
 Options:
@@ -437,6 +438,33 @@ def dirty(path):
     return p.returncode != 0 or bool(p.stdout.strip())
 
 
+# Ignored entries a build or a tool makes again (checkout-cleanup's REGENERABLE). `git worktree remove` deletes ignored
+# files even without --force, so any other ignored file (.env, a local database) keeps its worktree.
+REGENERABLE = ('node_modules', '__pycache__', '.venv', 'venv', 'dist', 'build', 'out', 'target', 'coverage', '.turbo',
+               '.next', '.vite', '.cache', '.gradle', '.pytest_cache', '.mypy_cache', '.ruff_cache', '*.pyc',
+               '*.tsbuildinfo', '.husky/_', '.vite-hooks/_', '.DS_Store', 'Thumbs.db')
+
+
+def made_again(name):
+    parts = [p for p in name.strip('/').split('/') if p]
+    for pattern in REGENERABLE:
+        pat = pattern.split('/')
+        if len(parts) >= len(pat) and all(fnmatch.fnmatchcase(a, b) for a, b in zip(parts[-len(pat):], pat)):
+            return True
+    return False
+
+
+def only_here(path):
+    """Ignored files a removal would delete that no build makes again (['?'] when git cannot tell)."""
+    try:
+        p = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', '--ignored=matching', ok=(0, 128))
+    except (OSError, subprocess.SubprocessError):
+        return ['?']
+    if p.returncode != 0:
+        return ['?']
+    return [f[3:] for f in p.stdout.split('\0') if f[:3] == '!! ' and not made_again(f[3:])]
+
+
 IN_PROGRESS = ('rebase-merge', 'rebase-apply', 'MERGE_HEAD', 'CHERRY_PICK_HEAD', 'REVERT_HEAD', 'BISECT_LOG')
 
 
@@ -548,7 +576,7 @@ for r in opt.get('repos') or [root]:
                      'remove the worktree', key=key)
             else:
                 wt = t['worktree']
-                removed = False
+                removed, kept = False, []
                 if ctx['fix'] and not ctx.get('dryRun') and not t.get('locked') and not os.path.islink(wt):
                     pr_num = prs.find(branch, allow_head_fallback=True)
                     if pr_num is not None and not in_progress(wt):
@@ -560,15 +588,19 @@ for r in opt.get('repos') or [root]:
                                  'wait until the thread or process finishes before removing it', key=key)
                             continue
                         if not dirty(wt):
-                            rm = git(repo, 'worktree', 'remove', wt, ok=(0, 128))
-                            if rm.returncode == 0:
+                            kept = only_here(wt)
+                            rm = None if kept else git(repo, 'worktree', 'remove', wt, ok=(0, 128))
+                            if rm is not None and rm.returncode == 0:
                                 emit('worktrees.removed', 'info',
                                      f'removed clean merged worktree of branch {branch} (PR #{pr_num})', wt)
                                 removed = True
                 if not removed:
                     flag = delete_flag(force_delete)
-                    emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}{lock}', wt,
-                         f'git -C {qp(r)} worktree remove {q(wt)} && git -C {qp(r)} branch {flag} {q(branch)}',
+                    note = (f', and it holds ignored files that are only here ({len(kept)}: '
+                            f'{", ".join(kept[:3])}{", ..." if len(kept) > 3 else ""})' if kept else '')
+                    emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}{note}{lock}', wt,
+                         ('move out the ignored files you need (the removal deletes them), then: ' if kept else '')
+                         + f'git -C {qp(r)} worktree remove {q(wt)} && git -C {qp(r)} branch {flag} {q(branch)}',
                          key=key)
             continue
         if kind == 'gone':

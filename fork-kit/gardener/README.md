@@ -195,7 +195,8 @@ All report only, and none needs root. Options as in each script's header.
   worktree/branch used by a live T3 thread or process. With `fix` (and not `--dry-run`), it runs `git worktree prune`
   (records of worktrees whose folder is gone) and safely removes an unlocked merged worktree (without `--force`,
   keeping the local branch) only when GitHub confirms a merged PR covering the branch tip, the worktree is clean with
-  no git operation in progress, no live process uses it, and no live T3 thread is bound to it; everything else stays
+  no git operation in progress, it holds no ignored file other than build output such as `node_modules` (the removal
+  deletes ignored files, so an ignored `.env` keeps it), no live process uses it, and no live T3 thread is bound to it; everything else stays
   report only. Each ref and tip is its own repair record, so a branch merged after the last cleanup is new, never
   "regressed"; a merged worktree in use is `worktrees.merged-in-use`, so its warning once the use ends is new too. When
   GitHub does not answer, `worktrees.partial` (warn) says so and the run closes no record.

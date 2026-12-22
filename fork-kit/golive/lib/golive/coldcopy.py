@@ -1890,6 +1890,8 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
             raise journal.Refused('; '.join(failed + result['info']) or 'check refused')
         if result.get('nothing') == 'already-on-target':  # "nothing to do" is the switch's answer, not a copy's
             _live_target_problem(cfg, adapter, run)
+        elif result.get('nothing'):  # e.g. no database: no live server, nothing to protect
+            raise journal.Refused('; '.join(result['info']) or f'nothing to copy ({result["nothing"]})')
         server = result['live']
         # and whether the kit can tell the new launcher after the stop: before the wait, the guard and the pre hooks,
         # so a refusal touches nothing and waits for nothing (#580)
