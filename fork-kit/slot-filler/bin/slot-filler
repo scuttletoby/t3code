@@ -70,7 +70,7 @@ new writes nothing. A broken, empty or incomplete queue file is refused (logged)
 The state question (what happens when it runs again, stops half-way, or meets old, empty or missing state) is
 answered in README.md. Config: README.md. Tests: tests/filler.test.py.
 """
-import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shlex, shutil, stat, subprocess, sys, tempfile, time, urllib.parse, urllib.request
+import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shutil, stat, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
@@ -223,6 +223,7 @@ RUN_CAP_MOST = {'maxHostedJobsPer10Minutes': hosted_jobs.MOST_JOBS, 'maxHostedJo
 RUN_CAP_GONE = ('maxRunsPer10Minutes', 'maxRunsPerHour')
 CAPS_TTL_S = 6 * 3600   # how long a machine's measured GitHub token scopes are kept
 CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not say
+CAPS_REFRESH_S = 5 * 3600   # probe-workflows measures a kept answer again past this, before CAPS_TTL_S drops it
 PARENT_KEYS = ('parentThreadId', 'parentEnvironmentId')   # whom an item's child reports to (else the config's)
 NEEDS = ('workflowPush',)   # what an item can need of a machine beyond memory: a token that can push workflows
 LABEL_OS = 'os:'   # + a machine's system: what a linked machine's facts give, and the `needs` entry asking for one
@@ -1604,12 +1605,29 @@ def token_fingerprint(cfg):
     return 'sha256:' + hashlib.sha256(token.encode()).hexdigest()[:12] if token else None
 
 
+def git_token_fingerprint(cfg):
+    """The fingerprint (as token_fingerprint) of the credential `git push` uses for the config's repo over https:
+    git's own credential helpers (`git credential fill`, never a prompt), as a writer's push asks them, or None when
+    they give none. The token itself is never printed, logged or stored."""
+    repo = cfg.get('repo') if isinstance(cfg.get('repo'), str) else ''
+    env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_ASKPASS='', SSH_ASKPASS='')
+    ask = 'protocol=https\nhost=github.com\n' + (f'path={repo}.git\n' if repo else '') + '\n'
+    try:
+        r = subprocess.run(['git', 'credential', 'fill'], input=ask, capture_output=True, text=True, env=env,
+                           timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    token = next((x[len('password='):] for x in (r.stdout or '').splitlines() if x.startswith('password=')), '')
+    return 'sha256:' + hashlib.sha256(token.encode()).hexdigest()[:12] if r.returncode == 0 and token else None
+
+
 def probe_ref(machine):
     return 'refs/heads/probe/workflows-' + (re.sub(r'[^A-Za-z0-9._-]+', '-', machine).strip('.-') or 'machine')
 
 
 def probe_workflow_push(url, ref, helper=None):
-    """Whether this machine's git credentials can push a workflow change to `url`: one root commit that adds only a
+    """Whether this machine's git credentials (its own helpers, as a writer's push; `helper`: only that one) can push
+    a workflow change to `url`: one root commit that adds only a
     workflow file goes to the throwaway `ref`, which is then deleted (a ref an earlier probe left behind goes too).
     True: pushed; False: refused for the workflow permission; None: anything else (no network, no access)."""
     env = dict(os.environ, GIT_TERMINAL_PROMPT='0', GIT_AUTHOR_NAME='slot-filler', GIT_COMMITTER_NAME='slot-filler',
@@ -1634,8 +1652,7 @@ def probe_workflow_push(url, ref, helper=None):
             return None
     if pushed.returncode == 0:
         return True
-    err = (pushed.stderr or '').lower()
-    return False if 'workflow' in err and ('refusing' in err or 'without' in err) else None
+    return False if workflow_refusal(pushed.stderr) else None
 
 
 RECOVERY_PREFIX = 'recovery/'
@@ -1678,13 +1695,20 @@ def writer_safety(iid):
 RECOVERY_SUBJECT = re.compile(r'slot-filler recovery of (\S+) \((\S+)\)$')   # RECOVERY_SH's commit message
 
 
-def restore(repo_dir, iid, out=None):
+def workflow_refusal(text):
+    """Whether git's output says GitHub refused the push for the workflow permission."""
+    err = (text or '').lower()
+    return 'workflow' in err and ('refusing' in err or 'without' in err)
+
+
+def restore(repo_dir, iid, out=None, on_refused=None):
     """`slot-filler restore ID`: puts back the work a writer saved in recovery/ID after its push was refused. In a
     checkout of the repo on a machine that can push it: fetches the branch, checks each bundle in it, and pushes the
     item's own branch only (the one RECOVERY_SH named in the recovery commit), never forced: a branch that moved on
     meanwhile is left to a person. Any other branch in a bundle, and the repo's default branch even when named, is
     refused and not pushed. Then deletes the recovery branch. 0 the item's branch pushed (the recovery branch kept
-    when a bundle held another branch too), 1 not (the reason printed; the recovery branch is kept)."""
+    when a bundle held another branch too), 1 not (the reason printed; the recovery branch is kept). A push refused
+    for the workflow permission calls `on_refused()` (main: mark_push_refused), so this machine is measured again."""
     out = out or sys.stdout
     git = ['git', '-C', repo_dir]
 
@@ -1741,8 +1765,10 @@ def restore(repo_dir, iid, out=None):
                 if r.returncode:
                     print(f'restore {iid}: {n}: git fetch failed: {why(r)}', file=out)
                     return 1
-                r = run('push', '-q', 'origin', f'{sha}:{head}')
+                r = run('push', 'origin', f'{sha}:{head}')     # not -q: git keeps the remote's refusal text
                 if r.returncode:
+                    if on_refused and workflow_refusal(r.stderr):
+                        on_refused()
                     print(f'restore {iid}: push of {branch} refused: {why(r)}', file=out)
                     return 1
                 print(f'restore {iid}: pushed {branch} at {sha[:12]}', file=out)
@@ -1762,12 +1788,14 @@ def restore(repo_dir, iid, out=None):
     return 0
 
 
-def workflow_record(path, name, w, ask=True):
+def workflow_record(path, name, w, ask=True, refresh=None):
     """(record, fresh): this machine's workflow-push record in capabilities.json, `{canPushWorkflows: true, false or
     null (unknown), how, token: the token's fingerprint, at}`. It is measured again (when `ask`) when it is missing,
     older than CAPS_TTL_S (CAPS_RETRY_S while unknown), made for another token, or not newer than a refused push
-    (`refusedAt`). A classic token: its X-OAuth-Scopes list `workflow`; a token without them (fine-grained): the
-    push probe. An old record (scopes only) is measured again."""
+    (`refusedAt`), or (`refresh`, probe-workflows) a yes or no older than that. The token is the one git push uses
+    (w.fingerprint). When it is gh's token too, a classic token's X-OAuth-Scopes say (`workflow`); else (a
+    fine-grained token, or git pushes with another credential than gh's, such as a GitHub App's) the push probe,
+    with git's own credentials. An old record (scopes only) is measured again."""
     try:
         caps = read_json(path)
     except (OSError, ValueError):
@@ -1775,17 +1803,18 @@ def workflow_record(path, name, w, ask=True):
     caps = caps if isinstance(caps, dict) else {}
     c = caps.get(name) if isinstance(caps.get(name), dict) else {}
     now = w.now().timestamp()
-    fp = w.fingerprint()
+    fp = w.fingerprint()      # the credential git push uses: what a writer's push is refused or let through with
     at = c.get('at')
     ttl = CAPS_TTL_S if c.get('canPushWorkflows') in (True, False) else CAPS_RETRY_S
     refused = c.get('refusedAt')
     fresh = ('canPushWorkflows' in c and c.get('token') == fp and isinstance(at, (int, float)) and 0 <= now - at < ttl
              and not (isinstance(refused, (int, float)) and refused >= at))
-    if fresh or not ask:
+    due = fresh and refresh is not None and c.get('canPushWorkflows') in (True, False) and now - at >= refresh
+    if (fresh and not due) or not ask:
         return c, fresh
-    scopes = w.scopes() if fp else None
+    scopes = w.scopes() if fp and fp == w.gh_fingerprint() else None    # gh's scopes say only for gh's token
     if fp is None:
-        can, how = None, 'gh has no token'
+        can, how = None, 'git has no GitHub credential'
     elif isinstance(scopes, list):
         can, how = 'workflow' in scopes, 'token scopes'
     else:
@@ -1831,10 +1860,10 @@ class World:
         self.system = local_system
         self._learned = None
         self.scopes = lambda: token_scopes(cfg)
-        self.fingerprint = lambda: token_fingerprint(cfg)
-        gh = shlex.join(cfg.get('gh') or ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN', 'gh'])
+        self.fingerprint = lambda: git_token_fingerprint(cfg)
+        self.gh_fingerprint = lambda: token_fingerprint(cfg)
         self.push_probe = lambda machine: probe_workflow_push(
-            f'https://github.com/{cfg.get("repo")}.git', probe_ref(machine), f'!{gh} auth git-credential')
+            f'https://github.com/{cfg.get("repo")}.git', probe_ref(machine))
 
     def learned_costs(self):
         """read_learned_costs, once per run (one World serves every pass of a run): a slow kit costs its timeout
@@ -2313,10 +2342,25 @@ class Filler:
         return self.run_cache[key]
 
     def check_runs(self, repo, head, name):
-        """The latest runs of check `name` on commit `head` of repo, as [{id, status, conclusion}]."""
+        """The latest runs of check `name` on commit `head` of repo, as [{id, status, conclusion, suite}] (`suite`:
+        the check suite, so the workflow run it belongs to)."""
         q = urllib.request.quote(name, safe='')
         return self.w.gh(['api', f'repos/{repo}/commits/{head}/check-runs?check_name={q}&filter=latest&per_page=20',
-                          '--jq', '[.check_runs[]|{id,status,conclusion}]']) or []
+                          '--jq', '[.check_runs[]|{id,status,conclusion,suite:.check_suite.id}]']) or []
+
+    def replaced_cancelled(self, repo, head, check):
+        """Whether the workflow run that made `check` (a check run of `head`) was cancelled and a newer run of the
+        same workflow on the same head exists (queued, running or done): a run another one replaced (#2061, e.g.
+        fork:merge-ready starts the full run and cancels the cheap one), so its failure is not the head's red."""
+        suite = check.get('suite')
+        if not suite:
+            return False
+        runs = self.w.gh(['api', f'repos/{repo}/actions/runs?head_sha={head}&per_page=100',
+                          '--jq', '[.workflow_runs[]|{id,conclusion,suite:.check_suite_id,workflow:.workflow_id}]'])
+        runs = [r for r in runs or [] if isinstance(r, dict)]
+        own = next((r for r in runs if r.get('suite') == suite), None)
+        return bool(own and own.get('conclusion') == 'cancelled' and any(
+            r.get('workflow') == own.get('workflow') and (r.get('id') or 0) > (own.get('id') or 0) for r in runs))
 
     def pr_label(self, n, repo=None):
         """`#41` for a PR of the config's repo (the log's words as before), `owner/name#41` for another's."""
@@ -2438,11 +2482,18 @@ class Filler:
 
     def ci_failed(self, n, repo=None):
         """The conclusion of the newest run of the CI check on the PR's head when it failed (one of
-        fixRed.conclusions, default failure), else None: green, pending (a rerun) or no run yet."""
+        fixRed.conclusions, default failure), else None: green, pending (a rerun), no run yet, or a failure of a
+        cancelled workflow run a newer one on the head replaced (replaced_cancelled; asked once per run)."""
         self.ci_green(n, repo)
-        newest = self.pr(n, repo).get('newest') or {}
+        p = self.pr(n, repo)
+        newest = p.get('newest') or {}
         bad = (self.cfg.get('fixRed') or {}).get('conclusions') or ['failure']
         c = newest.get('conclusion')
+        if newest.get('status') == 'completed' and c in bad:
+            if 'replaced' not in p:
+                p['replaced'] = self.replaced_cancelled(p['repo'], p['head'], newest)
+            if p['replaced']:
+                return None
         return c if newest.get('status') == 'completed' and c in bad else None
 
     def ready(self, it):
@@ -5680,9 +5731,7 @@ class Filler:
         provider = entry['provider']
         opts = [dict(o) for o in (entry.get('options') or [])]
         if entry.get('effort'):
-            eids = d.get('effortOptionIds') or {}
-            opt_id = (entry.get('effortOptionId') or eids.get(instance) or eids.get(provider)
-                      or DEFAULT_EFFORT_OPTION_IDS[provider])
+            opt_id = entry.get('effortOptionId') or self.effort_option_id(instance, provider)
             if not any(o.get('id') == opt_id for o in opts):
                 opts.append({'id': opt_id, 'value': entry['effort']})
         target = {
@@ -5692,6 +5741,22 @@ class Filler:
             'options': opts,
         }
         return self.place_target(target, name, it)
+
+    def instance_provider(self, name, instance):
+        """The provider of a provider instance on machine `name`: the machine's `providers` list that names it,
+        else the provider its id names (codex, codex_*, antigravity*, claude*), else None."""
+        for prov, raw in ((self.cfg['machines'].get(name) or {}).get('providers') or {}).items():
+            if instance in (provider_instances(raw) or []):
+                return prov
+        prov = infer_provider(instance)
+        return prov if prov in DEFAULT_EFFORT_OPTION_IDS else None
+
+    def effort_option_id(self, instance, provider):
+        """The effort option id an item started as `instance` of `provider` sends: defaults.effortOptionIds for the
+        instance, then for the provider, then the provider's own id (Codex reads reasoningEffort, antigravity
+        thought_level: another id is dropped, #2062), else `effort`."""
+        eids = self.cfg['defaults'].get('effortOptionIds') or {}
+        return eids.get(instance) or eids.get(provider) or DEFAULT_EFFORT_OPTION_IDS.get(provider, 'effort')
 
     def place_target(self, target, name, it):
         """The target with the machine's environment and its project for the item's repo (project_on)."""
@@ -5751,21 +5816,23 @@ class Filler:
             if it.get('model'):
                 target['model'] = it['model']
             if it.get('effort'):
-                target['options'] = [{'id': 'reasoningEffort', 'value': it['effort']}]
+                target['options'] = [{'id': self.effort_option_id(inst, prov), 'value': it['effort']}]
         elif prov in ('antigravity', 'claude'):
             inst = account or self.accounts_on(name, it)[0]
-            eids = d.get('effortOptionIds') or {}
-            opt_id = eids.get(inst) or eids.get(prov) or DEFAULT_EFFORT_OPTION_IDS[prov]
+            opt_id = self.effort_option_id(inst, prov)
             default_model = 'gemini-4-neon' if prov == 'antigravity' else d.get('model', 'claude-opus-5-5')
             target = {'providerInstanceId': inst,
                       'model': it.get('model') or default_model,
                       'options': [{'id': opt_id, 'value': it.get('effort') or d.get('effort', 'high')}]}
         else:
+            # An item named by account only (no `provider`): the effort option is its instance's provider's own.
             acct = account or self.accounts(it)[0]
+            inst_prov = self.instance_provider(name, acct)
             target = {'providerInstanceId': acct,
-                      'model': it.get('model') or d.get('model', 'claude-opus-5-5'),
-                      'options': [{'id': d.get('effortOptionIds', {}).get(acct, 'effort'),
+                      'options': [{'id': self.effort_option_id(acct, inst_prov),
                                    'value': it.get('effort') or d.get('effort', 'high')}]}
+            if it.get('model') or inst_prov != 'codex':   # a Codex instance's own default, never a Claude model
+                target['model'] = it.get('model') or d.get('model', 'claude-opus-5-5')
         return self.place_target(target, name, it)
 
     def body(self, it, name, request_id, parent, lookup=False, prompt=None, target=None):
@@ -8014,7 +8081,8 @@ def add_problem(f, it, backlog):
 
 def lacks_workflow_known(f, name):
     """Whether the machine is known, without asking anything, to lack workflowPush: this machine's token scopes as
-    last measured (capabilities.json, while kept, for the token gh gives now) have no workflow scope. A linked
+    last measured (capabilities.json, while kept, for the token git pushes with now; never an old record without
+    a token) have no workflow scope. A linked
     machine's facts are read only by
     a run (from its T3), so add counts it as one that may have it."""
     if f.cfg['machines'][name].get('environmentId'):
@@ -8025,7 +8093,7 @@ def lacks_workflow_known(f, name):
         return False
     if not (isinstance(c, dict) and isinstance(c.get('at'), (int, float))):
         return False
-    if c.get('token') is not None and c.get('token') != f.w.fingerprint():   # measured for another token
+    if c.get('token') is None or c.get('token') != f.w.fingerprint():   # old (scopes only), or another token
         return False
     can = c.get('canPushWorkflows', ('workflow' in c['scopes']) if isinstance(c.get('scopes'), list) else None)
     return 0 <= f.w.now().timestamp() - c['at'] < CAPS_TTL_S and can is False
@@ -8222,9 +8290,34 @@ def read_text(arg):
     return text
 
 
+def local_machine(machines):
+    """The name this machine's records are kept under: the config's first machine without environmentId, or this."""
+    return next((n for n, m in machines.items() if not (m or {}).get('environmentId')), 'this')
+
+
+def mark_push_refused(path, now=None):
+    """A workflow push GitHub refused here (`restore`): this machine's record in capabilities.json gets `refusedAt`,
+    so its yes is measured again at once (workflow_record). A config without stateDir: nothing to mark."""
+    try:
+        cfg = read_json(path)
+        state = expand(cfg['stateDir'])
+        machines = cfg.get('machines') if isinstance(cfg.get('machines'), dict) else {}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return
+    caps = os.path.join(state, 'capabilities.json')
+    try:
+        all_caps = read_json(caps)
+    except (OSError, ValueError):
+        all_caps = {}
+    all_caps = all_caps if isinstance(all_caps, dict) else {}
+    name = local_machine(machines)
+    old = all_caps.get(name) if isinstance(all_caps.get(name), dict) else {}
+    write_json(caps, dict(all_caps, **{name: dict(old, refusedAt=time.time() if now is None else now)}))
+
+
 def probe_workflows(path, machine=None, label=False, world=None, out=None):
     """`slot-filler probe-workflows`: this machine's workflow-push record (workflow_record), measured again when
-    stale, as one line; 0 when it can push workflow files, 1 when not or unknown. `--label` never measures (a
+    stale or past CAPS_REFRESH_S (so a timer tick before CAPS_TTL_S keeps the label up), as one line; 0 when it can push workflow files, 1 when not or unknown. `--label` never measures (a
     factsCommand must answer within 5 seconds): it prints the placement labels for a facts script, LABEL_TOKEN with
     the token's fingerprint, and LABEL_WORKFLOW while the record says yes for that same token and is kept (younger
     than CAPS_TTL_S, no newer refused push), so a yes is never advertised past its age. Needs only `stateDir`
@@ -8241,7 +8334,7 @@ def probe_workflows(path, machine=None, label=False, world=None, out=None):
         return 2
     w = world or World(cfg)
     machines = cfg.get('machines') if isinstance(cfg.get('machines'), dict) else {}
-    name = machine or next((n for n, m in machines.items() if not (m or {}).get('environmentId')), 'this')
+    name = machine or local_machine(machines)
     state = expand(cfg['stateDir'])
     caps = os.path.join(state, 'capabilities.json')
     if label:
@@ -8253,7 +8346,7 @@ def probe_workflows(path, machine=None, label=False, world=None, out=None):
             print(LABEL_WORKFLOW, file=out)
         return 0
     os.makedirs(state, exist_ok=True)
-    c, fresh = workflow_record(caps, name, w)
+    c, fresh = workflow_record(caps, name, w, refresh=CAPS_REFRESH_S)    # before the age drops the label
     print(f'{name}: {workflow_line(c, fresh)}', file=out)
     return 0 if c.get('canPushWorkflows') is True else 1
 
@@ -8290,7 +8383,7 @@ def main(argv=None):
     if a.command == 'restore':
         if not (a.file and ID_RE.match(a.file)):
             ap.error('restore takes one item id')
-        return restore(a.repo_dir, a.file)
+        return restore(a.repo_dir, a.file, on_refused=lambda: mark_push_refused(expand(a.config)))
     if (a.command == 'add') != (a.file is not None) or (a.command != 'add' and (a.backlog or a.check or a.json)):
         ap.error('add takes one FILE (or -); run, status and record-finding take none, and no --backlog, --check or '
                  '--json')
