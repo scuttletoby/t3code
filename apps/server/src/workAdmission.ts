@@ -11,6 +11,7 @@ import * as Latch from "effect/Latch";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 
 /** The parts of the server that must use one shared gate before an update may hold it, or before
  * `serve --hold-work` may serve. The scheduler runs every timed source (scheduled tasks, waits,
@@ -30,6 +31,14 @@ export const HOLD_WORK_BOOT_MESSAGE =
 /** An older marker is left over from a hold that ended without clearing it, not this restart. */
 export const UPDATE_HOLD_MAX_AGE_MS = 2 * 60 * 60_000;
 
+const UpdateBarrier = Schema.Struct({
+  /** Who raised it (a program's name), for the status and the log. */
+  by: Schema.String,
+  targetVersion: Schema.String,
+  raisedAt: Schema.String,
+});
+export type UpdateBarrier = typeof UpdateBarrier.Type;
+
 const UpdateHold = Schema.Struct({
   heldAt: Schema.String,
   targetVersion: Schema.String,
@@ -37,6 +46,9 @@ const UpdateHold = Schema.Struct({
   runs: Schema.optional(Schema.Array(Schema.String)),
   /** Runs a startup started (or was about to): they are never started again. */
   started: Schema.optional(Schema.Array(Schema.String)),
+  /** The update barrier was up when the process wrote this. A build without the barrier reads the
+   * marker as a plain update hold. */
+  barrier: Schema.optional(UpdateBarrier),
 });
 export type UpdateHold = typeof UpdateHold.Type;
 
@@ -243,11 +255,26 @@ export interface WorkAdmissionGate {
     resume: (preparation: HeldPreparation) => Effect.Effect<void>,
   ) => Effect.Effect<void>;
   readonly resumePreparation: (preparation: HeldPreparation) => Effect.Effect<void>;
+  /** The update barrier, while it is up. */
+  readonly barrier: Effect.Effect<UpdateBarrier | undefined>;
+  /** Closes the gate for the barrier and records it in the marker. A barrier already up stays as it
+   * was (`raised: false`). `inFlight`: admitted units still running. */
+  readonly raiseBarrier: (input: {
+    readonly by: string;
+    readonly targetVersion: string;
+  }) => Effect.Effect<
+    { readonly raised: boolean; readonly barrier: UpdateBarrier; readonly inFlight: number },
+    UpdateHoldMarkerError
+  >;
+  /** Takes the barrier away; the gate opens unless an update hold (or `--hold-work`) still holds
+   * it. `lifted: false` when none was up. */
+  readonly liftBarrier: Effect.Effect<{ readonly lifted: boolean }, UpdateHoldMarkerError>;
 }
 
 interface GateState {
   readonly held: boolean;
   readonly inFlight: number;
+  readonly barrier: UpdateBarrier | undefined;
 }
 
 const noMarker: UpdateHoldStore = {
@@ -268,7 +295,14 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
 ) {
   const marker = options.marker ?? noMarker;
   const heldFromBoot = options.heldFromBoot === true;
-  const state = yield* Ref.make<GateState>({ held: heldFromBoot, inFlight: 0 });
+  const state = yield* Ref.make<GateState>({
+    held: heldFromBoot,
+    inFlight: 0,
+    barrier: undefined,
+  });
+  // Hold, release and the barrier change the state, the latch and the marker together.
+  const transitions = yield* Semaphore.make(1);
+  const serially = transitions.withPermits(1);
   const registered = yield* Ref.make(new Set<WorkAdmissionConsumer>());
   // The fresh marker as this process last read or wrote it.
   const freshMarker = yield* Ref.make<UpdateHold | undefined>(undefined);
@@ -298,7 +332,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
         while (true) {
           yield* restore(open.await);
           const admitted = yield* Ref.modify(state, (current): [boolean, GateState] =>
-            current.held
+            current.held || current.barrier !== undefined
               ? [false, current]
               : [true, { ...current, inFlight: current.inFlight + 1 }],
           );
@@ -315,31 +349,47 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     enforced: true,
     heldFromBoot,
     admit,
-    hold: Effect.gen(function* () {
-      const inFlight = yield* Ref.modify(state, (current): [number, GateState] => [
-        current.inFlight,
-        { ...current, held: true },
-      ]);
-      yield* open.close;
-      return inFlight;
-    }),
-    // The marker goes first: work released here must not be restarted by a later startup.
+    hold: serially(
+      Effect.gen(function* () {
+        const inFlight = yield* Ref.modify(state, (current): [number, GateState] => [
+          current.inFlight,
+          { ...current, held: true },
+        ]);
+        yield* open.close;
+        return inFlight;
+      }),
+    ),
+    // The marker goes first: work released here must not be restarted by a later startup. Under
+    // the barrier nothing is released, so the marker stays.
     release: heldFromBoot
       ? Effect.logWarning("Work stays held: this server was started with --hold-work.")
-      : marker.clear.pipe(
-          Effect.andThen(Ref.update(state, (current) => ({ ...current, held: false }))),
-          Effect.andThen(open.open),
-          Effect.asVoid,
+      : serially(
+          Effect.gen(function* () {
+            if ((yield* Ref.get(state)).barrier !== undefined) {
+              yield* Ref.update(state, (current) => ({ ...current, held: false }));
+              return yield* Effect.logInfo("Work stays held: the update barrier is up.");
+            }
+            yield* marker.clear;
+            yield* Ref.update(state, (current) => ({ ...current, held: false }));
+            yield* open.open;
+          }),
         ),
     inFlight: Ref.get(state).pipe(Effect.map((current) => current.inFlight)),
-    isHeld: Ref.get(state).pipe(Effect.map((current) => current.held)),
+    isHeld: Ref.get(state).pipe(
+      Effect.map((current) => current.held || current.barrier !== undefined),
+    ),
     register: (consumer) => Ref.update(registered, (current) => new Set([...current, consumer])),
     missingConsumers: Ref.get(registered).pipe(
       Effect.map((current) =>
         WORK_ADMISSION_CONSUMERS.filter((consumer) => !current.has(consumer)),
       ),
     ),
-    markHeldForUpdate: marker.write,
+    markHeldForUpdate: (hold) =>
+      Ref.get(state).pipe(
+        Effect.flatMap(({ barrier }) =>
+          marker.write(barrier === undefined ? hold : { ...hold, barrier }),
+        ),
+      ),
     heldForUpdate: Effect.gen(function* () {
       const hold = yield* marker.read;
       yield* Ref.set(freshMarker, undefined);
@@ -392,6 +442,71 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
             : resume(preparation),
         ),
       ),
+    barrier: Ref.get(state).pipe(Effect.map((current) => current.barrier)),
+    raiseBarrier: (input) =>
+      serially(
+        Effect.gen(function* () {
+          const before = yield* Ref.get(state);
+          if (before.barrier !== undefined) {
+            return { raised: false, barrier: before.barrier, inFlight: before.inFlight };
+          }
+          // Until startup has started what the last update held, the marker's `runs` and `started`
+          // are its own; under `--hold-work` that is never.
+          if (!(yield* Ref.get(settled))) {
+            return yield* new UpdateHoldMarkerError({
+              reason: heldFromBoot
+                ? "this server holds all work (--hold-work)"
+                : "work held by the last update has not all started yet",
+            });
+          }
+          const barrier: UpdateBarrier = {
+            by: input.by,
+            targetVersion: input.targetVersion,
+            raisedAt: DateTime.formatIso(yield* DateTime.now),
+          };
+          const inFlight = yield* Ref.modify(state, (current): [number, GateState] => [
+            current.inFlight,
+            { ...current, barrier },
+          ]);
+          yield* open.close;
+          // An update hold's marker (gate closed since its `heldAt`) keeps its fields. On an open
+          // gate a marker is one a failed clear left, and is replaced.
+          const existing = before.held ? yield* marker.read : undefined;
+          const next =
+            existing === undefined || existing === "invalid"
+              ? { heldAt: barrier.raisedAt, targetVersion: barrier.targetVersion, barrier }
+              : { ...existing, barrier };
+          yield* marker.write(next).pipe(
+            Effect.tapError(() =>
+              Effect.gen(function* () {
+                yield* Ref.update(state, (current) => ({ ...current, barrier: undefined }));
+                if (!before.held) yield* open.open;
+              }),
+            ),
+          );
+          return { raised: true, barrier, inFlight };
+        }),
+      ),
+    liftBarrier: serially(
+      Effect.gen(function* () {
+        const current = yield* Ref.get(state);
+        if (current.barrier === undefined) return { lifted: false };
+        if (current.held) {
+          // An update hold still holds: its marker stays true, without the barrier.
+          const existing = yield* marker.read;
+          if (existing !== undefined && existing !== "invalid") {
+            const { barrier: _barrier, ...hold } = existing;
+            yield* marker.write(hold);
+          }
+          yield* Ref.update(state, (next) => ({ ...next, barrier: undefined }));
+          return { lifted: true };
+        }
+        yield* marker.clear;
+        yield* Ref.update(state, (next) => ({ ...next, barrier: undefined }));
+        yield* open.open;
+        return { lifted: true };
+      }),
+    ),
   };
   return gate;
 });
@@ -416,6 +531,9 @@ const passThrough: WorkAdmissionGate = {
   startHeldWork: Effect.void,
   setPreparationResumer: () => Effect.void,
   resumePreparation: () => Effect.void,
+  barrier: Effect.undefined,
+  raiseBarrier: () => Effect.fail(new UpdateHoldMarkerError({ reason: "this gate holds nothing" })),
+  liftBarrier: Effect.succeed({ lifted: false }),
 };
 
 /** The server provides one shared gate. Tests and tools that do not see the pass-through, which

@@ -176,6 +176,32 @@ once-per-head record.
   sweep may wake a writer for a head the filler took just before it; the push leases keep the two
   from overwriting each other.
 
+## Update barrier route (`/api/fork/update-barrier`)
+
+The update pause barrier ([#886](https://github.com/scuttletoby/t3code/issues/886)): a program on this
+machine raises it before an update stops T3, waits until every thread is at a safe point, and lifts it
+after. Nothing in T3 or the kits raises it yet. There is no setting: only a loopback caller with no
+proxy or browser headers that sends the home's token gets an answer (anyone else a plain `404`, a
+local caller without the token `401`). The token is `secrets/update-barrier-token.bin` in the state
+folder (mode 0600, made at the first start), sent base64url-encoded as `Authorization: Bearer <token>`.
+
+- `POST /api/fork/update-barrier/raise` `{by, targetVersion}` closes the work gate: no new turn,
+  launch, scheduled run or delegation starts, they wait. The barrier is recorded in
+  `runtime/work-held-for-update.json`. Raising again keeps the first barrier (`alreadyRaised: true`).
+  `409` `{state: "refused", reason}` when some work does not go through the gate, the last update's
+  held work has not all started, or under `--hold-work`.
+- `GET /api/fork/update-barrier` answers `{raised, barrier, paused, startingWork, notPaused: [{threadId,
+  title, why, since}]}`. `paused` is true only while raised, with nothing still starting through the
+  gate and every thread at a safe point: no tool call or background work of its own session running,
+  no approval or question open, no turn starting. A turn between model outputs, a delegated child (it
+  is judged on its own thread) and a thread wait are safe points. `503` when thread state cannot be read.
+- `POST /api/fork/update-barrier/lift` opens the gate again (`{state: "lifted"}`, or `"none"` with no
+  barrier up). An automatic update's own hold, if one is on, stays.
+
+A restart with the barrier up reads its marker as an automatic update's hold: work saved while it was
+up starts once after the new build is committed, and the barrier is gone. Keeping it up over the
+restart is the next step.
+
 ## Machine facts on `t3_environment_read`
 
 Placement design row P3 ("facts out"). `t3_environment_read` returns two optional fields beside
