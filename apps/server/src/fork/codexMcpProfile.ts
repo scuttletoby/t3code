@@ -9,10 +9,12 @@ import * as CodexError from "effect-codex-app-server/errors";
 import type * as CodexSchema from "effect-codex-app-server/schema";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
+import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
 import type { CodexAppServerClientFactoryShape } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import { AGENT_THREAD_ENV } from "../preview/PortScanner.ts";
+import * as ServerSettingsService from "../serverSettings.ts";
 import {
   ClaudeMcpProfileError,
   isNotInStore,
@@ -33,8 +35,12 @@ import {
 import { GUARD_APPROVALS_ENV, guardApprovalsDir } from "./guardApprovals/guardApprovalsStore.ts";
 import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
 import { noteCodexSession } from "./overseerCodexSessions.ts";
+import { overseerSessionNote, roleByPointer } from "./overseerThreads.ts";
 
 type Client = CodexClient.CodexAppServerClient["Service"];
+type RoleNote = (threadId: ThreadId) => Effect.Effect<string | undefined>;
+/** The turn context entry a role thread's note goes in. */
+const ROLE_CONTEXT_KEY = "t3_code_role";
 type Send = (
   method: string,
   params: unknown,
@@ -188,6 +194,8 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
   profileFor: ProfileById,
   /** Set beside the thread id in each thread T3 loads; `null`: not set. */
   guardApprovalsDir: string | null = null,
+  /** The role note of a T3 thread holding a role now (issue 1510); none: no note. */
+  roleNote: RoleNote = () => Effect.undefined,
 ) {
   const scope = yield* Effect.scope;
   /**
@@ -468,13 +476,29 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     yield* serverStep(method, nativeId, resolved);
   });
 
-  /** T3's own turn: checked, then remembered so its `turn/started` is not checked again. */
+  /**
+   * T3's own turn: checked, then remembered so its `turn/started` is not checked again. A role
+   * thread's turn carries its role note, as Claude's first prompt does; Codex sends a context entry
+   * again only when it changes.
+   */
   const turnStart = Effect.fn("CodexMcpProfile.turnStart")(function* (send: Send, params: unknown) {
     const nativeId = stringField(params, "threadId");
     yield* check("turn/start", nativeId, true);
     if (nativeId === undefined) return yield* send("turn/start", params);
+    const threadId = children.has(nativeId) ? undefined : known.get(nativeId);
+    const note = threadId === undefined ? undefined : yield* roleNote(threadId);
+    const sent =
+      note === undefined || !isRecord(params)
+        ? params
+        : {
+            ...params,
+            additionalContext: {
+              ...(isRecord(params.additionalContext) ? params.additionalContext : {}),
+              [ROLE_CONTEXT_KEY]: { kind: "application", value: note },
+            },
+          };
     starting.add(nativeId);
-    const response = yield* send("turn/start", params).pipe(
+    const response = yield* send("turn/start", sent).pipe(
       Effect.ensuring(Effect.sync(() => starting.delete(nativeId))),
     );
     const turnId = stringField(isRecord(response) ? response.turn : undefined, "id");
@@ -736,11 +760,25 @@ export const profiledClientFactory = Effect.fn("CodexMcpProfile.clientFactory")(
 ) {
   const profileFor = afterStoreLag(yield* makeThreadMcpProfilesById);
   const guardDir = yield* guardApprovalsDir;
+  const settings = yield* Effect.serviceOption(ServerSettingsService.ServerSettingsService);
+  // A failed read gives no note this turn; Codex keeps the one it was given.
+  const roleNote: RoleNote = (threadId) =>
+    Option.isNone(settings)
+      ? Effect.undefined
+      : settings.value.getSettings.pipe(
+          Effect.map((now) => {
+            const role = roleByPointer(now.threadRoles, threadId, now.assistant.enabled);
+            return role === null ? undefined : overseerSessionNote(role);
+          }),
+          Effect.orElseSucceed(() => undefined),
+        );
   const clientFactory: CodexAppServerClientFactoryShape = {
     open: (input) =>
       factory
         .open(input)
-        .pipe(Effect.flatMap((client) => withCodexMcpProfiles(client, profileFor, guardDir))),
+        .pipe(
+          Effect.flatMap((client) => withCodexMcpProfiles(client, profileFor, guardDir, roleNote)),
+        ),
   };
   const options: { readonly clientFactory?: CodexAppServerClientFactoryShape } = { clientFactory };
   return options;

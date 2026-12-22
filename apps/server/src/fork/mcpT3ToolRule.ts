@@ -13,6 +13,7 @@ import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
+import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import * as SqlClient from "effect/sql/SqlClient";
 // oxlint-disable-next-line t3code/no-raw-mcp-registration -- A visibility rule registers no tool: it only narrows what McpHttpServer registered.
@@ -55,6 +56,7 @@ import {
   ciRerunRequestOf,
 } from "./reviewRules/ciRerunKnownFailing.ts";
 import { Waits } from "../waits/WaitWorker.ts";
+import { makeOverseerWaitCheck } from "./overseerProviders.ts";
 import {
   LANE_TOOLS,
   LANE_TOOLS_OFF,
@@ -191,6 +193,15 @@ class T3ToolOutsideProfile extends Schema.Error<T3ToolOutsideProfile>("T3ToolOut
   code: Schema.tag(-32001),
 }) {}
 
+/** The JSON-RPC error of a wait an overseer thread may not hold; its message says what instead. */
+class OverseerWaitRefused extends Schema.Error<OverseerWaitRefused>("OverseerWaitRefused")({
+  ...McpSchema.McpErrorBase.fields,
+  _tag: Schema.tag("OverseerWaitRefused"),
+  code: Schema.tag(-32001),
+}) {}
+
+const WATCH_PULL_REQUEST_TOOL = "watch_pull_request";
+
 const callerThread = (scope: Option.Option<McpInvocationContext.McpInvocationScope>) =>
   Option.getOrUndefined(scope)?.thread;
 
@@ -236,6 +247,7 @@ const makeVisible = Effect.gen(function* () {
   const hostToolsOn = yield* makeHostToolsOn;
   // Fork (ci_rerun): its known-failing check runs on the lens server the waits carry.
   const lensStart = Option.getOrUndefined(yield* Effect.serviceOption(Waits))?.lensStart;
+  const overseerWait = yield* makeOverseerWaitCheck;
   /** Worked out now from the settings: kept when it applies, reused briefly when refused. */
   const workedOut = Effect.fnUntraced(function* (threadId: ThreadId) {
     const now = yield* Clock.currentTimeMillis;
@@ -308,6 +320,15 @@ const makeVisible = Effect.gen(function* () {
       const request = ciRerunRequestOf(payload);
       const why = request === null ? null : yield* lensStart.ciRerun(thread.threadId, request);
       if (why !== null) return yield* new CiRerunRefused({ message: why });
+    }
+    // Fork (overseer threads, issue 1510): a role thread on Codex or Antigravity never watches a
+    // pull request until its merge (Claude's session hook refuses it there).
+    if (method === "tools/call" && target === WATCH_PULL_REQUEST_TOOL) {
+      const arguments_ = Predicate.hasProperty(payload, "arguments")
+        ? payload.arguments
+        : undefined;
+      const why = yield* overseerWait(thread, target, arguments_);
+      if (why !== null) return yield* new OverseerWaitRefused({ message: why });
     }
     // Fork (lanes): a search reads the setting as it is now, so lanes turned off since the last
     // list are not found.
