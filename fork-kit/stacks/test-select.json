@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/stacks/tests/stacks.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/stacks/**",
+      "reads": ["fork-kit/stacks/**", "fork-kit/common/machine_file.py"],
+      "why": "its own folder, and the machine file loader its CLI reads host facts with"
+    }
+  ]
+}
