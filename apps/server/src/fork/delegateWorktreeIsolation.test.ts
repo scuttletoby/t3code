@@ -1,6 +1,6 @@
 /**
- * Fork: `delegate_task` with isolation "worktree" through the real orchestrator and launch service
- * (#2395, #2479). Seat 1 (`delegateChecks.beforeWorkspace`) refuses a parent whose project folder
+ * Fork: `delegate_task` with isolation "worktree" through the real orchestrator and launch service.
+ * Seat 1 (`delegateChecks.beforeWorkspace`) refuses a parent whose project folder
  * is not a Git repository before any child task or thread exists; a Scratch parent still delegates,
  * because upstream's `checkWorktreeBase` passes Scratch. The seat's own rules are in
  * `delegateChecks.test.ts`; these tests keep the whole path honest without fork lines in
