@@ -84,6 +84,14 @@ caretaker also tells that thread at once, in write mode only, through T3's notif
 cancelled and skipped runs and runs of pull requests say nothing. `fixLabel` names the label that makes the fix PR
 merge before anything else (the message asks for it).
 
+**A published release (`onRelease`, opt-in per repository).** The repository's newest published release is read
+every run (ETag: unchanged is a free 304). In write mode the caretaker runs `onRelease.command` with the release tag
+added last (at most `timeoutSeconds`, 300), again on every run, until it exits 0 for that tag; a newer tag replaces
+one that never got there. Exit 75 ("going, ask again") is listed as in hand; any other exit is a report line with the
+command's last line. It is how a machine installs releases as they land: the command is golive's
+`t3-golive follow --target` on a machine whose T3 is a golive boot service (that kit's page, `t3-golive follow`), run
+by the caretaker of the user T3 runs as. Shadow mode only lists what it would run.
+
 The daily gardener report stays the safety net. Daytime fast lane (every kind `"queue"`): an open PR that does not
 wait on the owner and that no live writer has is caretaker work, so the only open work left is the owner's. The
 nightly audit keeps its own to-do list; the caretaker never holds a PR open for it.
@@ -132,6 +140,9 @@ nightly audit keeps its own to-do list; the caretaker never holds a PR open for 
   the message and before the state is saved sends the same message, which T3 sends once; T3 down or refusing: in
   the report, and asked again (down) or not (refused) on the next run. Empty state: the streak is found again from
   the runs; only a streak longer than the 20 runs read keeps its id from the state.
+- _A published release:_ only an exit 0 records the tag as done, so a run that stopped before that asks again, and
+  lost state asks once more (the command says the build is live and exits 0). The command, not the caretaker, keeps
+  a second install from starting while one runs (golive's lock).
 
 ## Branch and tag pruning (`prune` in the config)
 
@@ -367,6 +378,10 @@ details stay in the local `prune-plan.json`.
         "remindMinutes": 120,
         "fixLabel": "<label that merges a PR first>"
       },
+      "onRelease": {
+        "command": ["/usr/local/bin/t3-golive", "follow", "--target"],
+        "timeoutSeconds": 300
+      },
       "writer": {
         "parentThreadId": "<thread>",
         "model": "<model>",
@@ -418,6 +433,6 @@ use, bulk guard, old state, bad config) against a fake GitHub, and the archive a
 
 General (this kit): the rules, the safety, the report and the installer, for any repositories, boards and files.
 Project (private config only): which repositories, boards, report issues, handoff files, parent threads, model,
-the red-main workflows, thread and fix label,
+the red-main workflows, thread and fix label, which machine runs which `onRelease` command,
 writer brief headers and machine names; for pruning, the worktree folders and commands, pinned files, keep lists
 and tag families.
