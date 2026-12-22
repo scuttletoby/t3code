@@ -5,6 +5,7 @@
  * it back would crash at load. index.ts re-exports this file.
  */
 export * from "./forkOwnerViews.ts"; // its role-question views read forkRoleQuestions.ts
+export * from "./forkMachineDrain.ts";
 export * from "./forkRoleQuestions.ts";
 export * from "./threadRolesRule.ts";
 export * from "./forkSettingClasses.ts";
