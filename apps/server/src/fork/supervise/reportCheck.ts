@@ -114,7 +114,7 @@ export function parseReport(report: string): ReportClaims {
 }
 
 /** The brief's top-level numbered items (a line that starts with `N.` or `N)`), outside code. */
-export function briefItems(brief: string): ReadonlyArray<number> {
+function briefItems(brief: string): ReadonlyArray<number> {
   const items = new Set<number>();
   let code = false;
   for (const line of brief.split(/\r?\n/u)) {
