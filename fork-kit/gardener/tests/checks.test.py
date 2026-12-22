@@ -173,6 +173,23 @@ class Worktrees(Check):
                                ('worktrees.stale', 'worktree of branch old-work')])
         self.assertTrue(os.path.isdir(os.path.join(trees, 'merged-branch')))      # report only
 
+    def test_each_ref_is_its_own_record_so_a_new_merged_branch_is_news_not_a_regression(self):
+        """Every merged branch of a repository has the same `where`: with one repair record for them all, the first
+        merged branch after a cleanup was listed as regressed, though nothing came back."""
+        from gardener import repairs
+        records = {}
+
+        def day(d):
+            found = [dict(f, check='worktrees') for f in self.run_check('worktrees')]
+            return [why for _, why in repairs.merge(records, found, d, {'worktrees'}, {'worktrees'}, 7)]
+        self.merged('pr-a')
+        self.merged('pr-b')
+        self.assertEqual(day('2026-11-21'), ['new', 'new'])
+        self.git(self.root, 'branch', '-D', 'pr-a', 'pr-b')
+        self.assertEqual(day('2026-11-22'), [])
+        self.merged('pr-c')
+        self.assertEqual(day('2026-11-23'), ['new'])
+
     def test_a_branch_named_like_another_ref_is_read_by_its_full_name(self):
         """refname:short writes `heads/x` when a tag or remote has the short name x too; git then reads
         refs/heads/heads/x, and the whole check failed on a real repository."""
@@ -400,6 +417,7 @@ class Worktrees(Check):
         ]
         gh = self.script('gh', f'import json, sys; print(json.dumps({prs!r}))')
         found = self.run_check('worktrees', gh=gh)
+        self.assertNotIn('worktrees.partial', self.ids(found))
         by_name = {f['text'].split(':')[0]: f for f in found}
         self.assertEqual({k: v['id'] for k, v in by_name.items()}, {
             'branch regular-gone': 'branches.merged',
@@ -420,8 +438,11 @@ class Worktrees(Check):
             self.assertNotIn('git ', by_name[k]['fix'], by_name[k])
         # When gh fails, squash-merged branches fail safe (never marked merged or given -D).
         bad_gh = self.script('gh', 'import sys; sys.exit(1)')
-        failed = {f['text'].split(':')[0]: f for f in self.run_check('worktrees', gh=bad_gh)}
+        failed_run = self.run_check('worktrees', gh=bad_gh)
+        failed = {f['text'].split(':')[0]: f for f in failed_run}
         self.assertEqual(failed['branch squash-merged']['id'], 'branches.upstream-gone')
+        # ... and the run says it could not tell, so the report closes none of yesterday's merged findings
+        self.assertIn('worktrees.partial', self.ids(failed_run))
         self.assertNotIn('git ', failed['branch squash-merged']['fix'])
         self.assertNotIn('worktree of branch squash-wt', failed)
 
@@ -467,6 +488,8 @@ class Worktrees(Check):
         self.env = dict(self.env, HOME=home)
         found = {f['text'].split(':')[0]: f for f in self.run_check('worktrees')}
         self.assertIn('live T3 thread', found['worktree of branch wt-t3']['text'])
+        # its own id: when the thread ends, the warning is news, not a "regressed" info finding
+        self.assertEqual(found['worktree of branch wt-t3']['id'], 'worktrees.merged-in-use')
         self.assertNotIn('git ', found['worktree of branch wt-t3']['fix'])
         self.assertIn('live T3 thread', found['branch br-t3']['text'])
         self.assertNotIn('git ', found['branch br-t3']['fix'])
@@ -3154,6 +3177,16 @@ MUTATIONS = {
     'worktrees: no removal hint while a live T3 thread uses a branch': (
         'checks/worktrees', '            in_use = live.branch_in_use(repo, branch)\n            if in_use:',
         '            in_use = None\n            if in_use:',
+        'Worktrees.test_no_removal_hint_while_a_live_t3_thread_or_process_uses_it'),
+    'worktrees: each ref and tip is its own repair record': (
+        'checks/worktrees', "    return f'{place}@{branch}@{tip[:12]}'", "    return ''",
+        'Worktrees.test_each_ref_is_its_own_record_so_a_new_merged_branch_is_news_not_a_regression'),
+    'worktrees: a GitHub failure makes the run partial': (
+        'checks/worktrees', '    if prs.error:\n', '    if False:\n',
+        'Worktrees.test_upstream_gone_is_not_merged_unless_in_base_or_github_merged_pr'),
+    'worktrees: a merged worktree in use has an id of its own': (
+        'checks/worktrees', "emit('worktrees.merged-in-use', 'info', f'worktree of branch {branch}: {why}, but {in_",
+        "emit('worktrees.merged', 'info', f'worktree of branch {branch}: {why}, but {in_",
         'Worktrees.test_no_removal_hint_while_a_live_t3_thread_or_process_uses_it'),
     'worktrees: names in hints are quoted': (
         'checks/worktrees', 'q = shlex.quote\n', 'q = str\n', 'Worktrees.test_fix_hints_quote_names'),
