@@ -31,9 +31,6 @@ export const HOLD_WORK_BOOT_MESSAGE =
   "Work is held (--hold-work): no agent turn, launch, scheduled task, wait, usage-limit resume, project pull, linked-environment follow-up or T3 Connect tunnel starts until this server restarts without the flag. Provider status checks still run. The server is not broken.";
 /** An older marker is left over from a hold that ended without clearing it, not this restart. */
 export const UPDATE_HOLD_MAX_AGE_MS = 2 * 60 * 60_000;
-/** A barrier nobody lifts lifts itself this long after it was raised, in this process and at boot,
- * so it never holds work for good. The marker's own age limit is the same. */
-export const UPDATE_BARRIER_MAX_AGE_MS = UPDATE_HOLD_MAX_AGE_MS;
 
 const BarrierRun = Schema.Struct({ threadId: Schema.String, runId: Schema.String });
 export type BarrierRun = typeof BarrierRun.Type;
@@ -315,12 +312,13 @@ const markerSince = (hold: UpdateHold, nowMs: number) => {
   return ageMs >= 0 && ageMs <= UPDATE_HOLD_MAX_AGE_MS ? heldAt.value : undefined;
 };
 
-/** How long the barrier may stay up; 0 or less when it has expired or its time cannot be read. */
+/** How long the barrier may stay up; 0 or less when expired or unreadable. A barrier nobody lifts
+ * lifts itself at the marker's own age limit, so it never holds work for good. */
 const barrierLeftMs = (barrier: UpdateBarrier, nowMs: number) => {
   const raisedAt = DateTime.make(barrier.raisedAt);
   if (raisedAt._tag === "None") return 0;
   const ageMs = nowMs - DateTime.toEpochMillis(raisedAt.value);
-  return ageMs < 0 ? 0 : UPDATE_BARRIER_MAX_AGE_MS - ageMs;
+  return ageMs < 0 ? 0 : UPDATE_HOLD_MAX_AGE_MS - ageMs;
 };
 
 const withoutBarrier = (hold: UpdateHold): UpdateHold => {

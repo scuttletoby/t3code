@@ -202,7 +202,7 @@ export type LiftAnswer =
 const LIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
 
 /** The resume check for one run, from its restart continuation (if one was saved) and its status. */
-export function resumedRun(
+function resumedRun(
   run: BarrierRun,
   continuation: EffectOutbox.OrchestrationEffectStatusV2 | undefined,
   status: string | undefined,

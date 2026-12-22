@@ -14,7 +14,6 @@ import {
   makeFileUpdateHoldStore,
   makeWorkAdmissionGate,
   memoryUpdateHoldStore,
-  UPDATE_BARRIER_MAX_AGE_MS,
   UPDATE_HOLD_MARKER_FILE,
   UpdateHoldMarkerError,
   UPDATE_HOLD_MAX_AGE_MS,
@@ -532,7 +531,7 @@ describe("WorkAdmission", () => {
 
       it.effect("a missing, old-build, invalid or expired marker boots open", () =>
         Effect.gen(function* () {
-          yield* TestClock.setTime(UPDATE_BARRIER_MAX_AGE_MS + 60_000);
+          yield* TestClock.setTime(UPDATE_HOLD_MAX_AGE_MS + 60_000);
           const now = DateTime.formatIso(yield* DateTime.now);
           const old = DateTime.formatIso(
             DateTime.makeUnsafe(60_000 - 1), // just over the age limit
@@ -562,7 +561,7 @@ describe("WorkAdmission", () => {
           yield* TestClock.adjust(60_000);
           const behind = yield* boot(marker, ["run-held"]);
           yield* behind.gate.startHeldWork;
-          yield* TestClock.adjust(UPDATE_BARRIER_MAX_AGE_MS - 120_000);
+          yield* TestClock.adjust(UPDATE_HOLD_MAX_AGE_MS - 120_000);
           yield* settle;
           expect(yield* behind.gate.isHeld).toBe(true);
           yield* TestClock.adjust(60_000);
