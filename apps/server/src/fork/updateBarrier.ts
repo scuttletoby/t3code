@@ -1,24 +1,30 @@
 /**
- * Fork (issue 886, step 2): the update pause barrier. `raise` closes the work gate for an update and
- * records the barrier in the update marker (workAdmission.ts), `status` says whether every thread is
- * at a safe point, `lift` opens the gate again. Local programs reach it on loopback with the home's
- * token, as it changes state. Nothing raises it yet: booting behind it is step 3.
+ * Fork: the update pause barrier, kept in the work gate and its marker (workAdmission.ts)
+ * so a restart boots behind it. `status` records the live runs; `lift` reports what became of each.
+ * Only local programs with the home's token reach it, as it changes state.
  */
-import { isOrchestrationV2WorkActive } from "@t3tools/contracts";
+import { isOrchestrationV2WorkActive, ThreadId } from "@t3tools/contracts";
 import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import * as Base64Url from "effect/encoding/Base64Url";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Predicate from "effect/Predicate";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
 import { timingSafeEqualBase64Url } from "../auth/utils.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import * as EffectOutbox from "../orchestration-v2/EffectOutbox.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
-import { type UpdateBarrier, WorkAdmission, type WorkAdmissionGate } from "../workAdmission.ts";
+import {
+  type BarrierRun,
+  type UpdateBarrier,
+  WorkAdmission,
+  type WorkAdmissionGate,
+} from "../workAdmission.ts";
 import { isLocalProbeRequest } from "./activityProbe.ts";
 
 export const UPDATE_BARRIER_PATH = "/api/fork/update-barrier";
@@ -175,9 +181,47 @@ function barrierStatus(input: {
 export type RaiseAnswer =
   | { readonly state: "raised"; readonly alreadyRaised: boolean; readonly barrier: UpdateBarrier }
   | { readonly state: "refused"; readonly reason: string };
+/** What became of a run the status saw live while the barrier was up. */
+export interface ResumedRun extends BarrierRun {
+  /** `continues`: its restart continuation starts now (or already ran). `running`: no stop cut it.
+   * `ended`: it ended by itself. `not-continued`: the stop cut it and nothing continues it. */
+  readonly outcome: "continues" | "running" | "ended" | "not-continued";
+  readonly why?: string;
+}
+
 export type LiftAnswer =
-  | { readonly state: "lifted" | "none" }
+  | {
+      readonly state: "lifted";
+      /** Runs saved while work was held: they start now (or once the update commits). */
+      readonly heldRuns: ReadonlyArray<string>;
+      readonly runs: ReadonlyArray<ResumedRun>;
+    }
+  | { readonly state: "none" }
   | { readonly state: "refused"; readonly reason: string };
+
+const LIVE_RUN_STATUSES = new Set(["preparing", "starting", "running", "waiting"]);
+
+/** The resume check for one run, from its restart continuation (if one was saved) and its status. */
+function resumedRun(
+  run: BarrierRun,
+  continuation: EffectOutbox.OrchestrationEffectStatusV2 | undefined,
+  status: string | undefined,
+): ResumedRun {
+  if (continuation === "pending" || continuation === "running" || continuation === "succeeded") {
+    return { ...run, outcome: "continues" };
+  }
+  if (continuation !== undefined) {
+    return { ...run, outcome: "not-continued", why: `its restart continuation ${continuation}` };
+  }
+  if (status === undefined) return { ...run, outcome: "not-continued", why: "run not found" };
+  if (LIVE_RUN_STATUSES.has(status)) return { ...run, outcome: "running" };
+  if (status === "completed") return { ...run, outcome: "ended" };
+  return {
+    ...run,
+    outcome: "not-continued",
+    why: `${status} and no continuation was saved (continuing after an update is off for its project, or its turn could not resume in the same session)`,
+  };
+}
 
 export class UpdateBarrierService extends Context.Service<
   UpdateBarrierService,
@@ -198,8 +242,9 @@ export const makeUpdateBarrier = (deps: {
     ProjectionStore.ProjectionStoreV2["Service"],
     "getRecoveryThreadIds" | "getRuntimeRecoveryProjection"
   >;
+  readonly outbox: Pick<EffectOutbox.EffectOutboxV2["Service"], "get">;
 }) => {
-  const { gate, projections } = deps;
+  const { gate, projections, outbox } = deps;
   const raise = Effect.fn("fork.updateBarrier.raise")(function* (input: {
     readonly by: string;
     readonly targetVersion: string;
@@ -236,26 +281,80 @@ export const makeUpdateBarrier = (deps: {
     const barrier = yield* gate.barrier;
     const startingWork = yield* gate.inFlight;
     const threadIds = yield* projections.getRecoveryThreadIds("runtime");
-    const notPaused = yield* Effect.forEach(
+    const threads = yield* Effect.forEach(
       threadIds,
       (threadId) =>
         projections.getRuntimeRecoveryProjection(threadId).pipe(
           Effect.map((projection) => {
             const why = whyNotPaused(projection);
-            return why === null
-              ? []
-              : [{ threadId: String(threadId), title: projection.thread.title, ...why }];
+            return {
+              notPaused:
+                why === null
+                  ? []
+                  : [{ threadId: String(threadId), title: projection.thread.title, ...why }],
+              live: projection.runs
+                .filter((run) => LIVE_RUN_STATUSES.has(run.status))
+                .map((run) => ({ threadId: String(threadId), runId: String(run.id) })),
+            };
           }),
         ),
       { concurrency: 2 },
     );
-    return barrierStatus({ barrier, startingWork, notPaused: notPaused.flat() });
+    // The runs a stop now would cut: the lift's resume check reports on each.
+    if (barrier !== undefined) {
+      yield* gate.noteBarrierRuns(threads.flatMap((thread) => thread.live)).pipe(
+        Effect.catchTags({
+          UpdateHoldMarkerError: (error) =>
+            Effect.logWarning("The update barrier could not record its live runs.", {
+              reason: error.reason,
+            }),
+        }),
+      );
+    }
+    return barrierStatus({
+      barrier: (yield* gate.barrier) ?? barrier,
+      startingWork,
+      notPaused: threads.flatMap((thread) => thread.notPaused),
+    });
   }).pipe(Effect.withSpan("fork.updateBarrier.status"));
-  const lift = gate.liftBarrier.pipe(
-    Effect.tap(({ lifted }) =>
-      lifted ? Effect.logInfo("Update barrier lifted: held work starts.") : Effect.void,
-    ),
-    Effect.map(({ lifted }): LiftAnswer => ({ state: lifted ? "lifted" : "none" })),
+  /** Read before the gate opens, so a continuation still reads as saved, not as started. */
+  const resumeCheck = (runs: ReadonlyArray<BarrierRun>) =>
+    Effect.forEach(
+      runs,
+      (run) =>
+        Effect.gen(function* () {
+          const continuation = yield* outbox.get(`effect:restart-continuation:${run.runId}`);
+          const projection = yield* projections.getRuntimeRecoveryProjection(
+            ThreadId.make(run.threadId),
+          );
+          return resumedRun(
+            run,
+            Option.getOrUndefined(continuation)?.status,
+            projection.runs.find((candidate) => String(candidate.id) === run.runId)?.status,
+          );
+        }).pipe(
+          Effect.catchCause(() =>
+            Effect.succeed<ResumedRun>({
+              ...run,
+              outcome: "not-continued",
+              why: "its state could not be read",
+            }),
+          ),
+        ),
+      { concurrency: 2 },
+    );
+  const lift = Effect.gen(function* () {
+    const runs = yield* resumeCheck((yield* gate.barrier)?.runs ?? []);
+    const lifted = yield* gate.liftBarrier;
+    if (!lifted.lifted) return { state: "none" } satisfies LiftAnswer;
+    const answer: LiftAnswer = { state: "lifted", heldRuns: lifted.heldRuns, runs };
+    yield* Effect.logInfo("Update barrier lifted: held work and continuations start.", {
+      ...lifted.barrier,
+      heldRuns: lifted.heldRuns.length,
+      runs,
+    });
+    return answer;
+  }).pipe(
     Effect.catchTags({
       UpdateHoldMarkerError: (error) =>
         Effect.succeed<LiftAnswer>({ state: "refused", reason: error.reason }),
@@ -271,6 +370,7 @@ export const layer = Layer.effect(
     return makeUpdateBarrier({
       gate: yield* WorkAdmission,
       projections: yield* ProjectionStore.ProjectionStoreV2,
+      outbox: yield* EffectOutbox.EffectOutboxV2,
     });
   }),
 );

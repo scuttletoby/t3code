@@ -17,8 +17,10 @@ import {
   UPDATE_HOLD_MARKER_FILE,
   UpdateHoldMarkerError,
   UPDATE_HOLD_MAX_AGE_MS,
+  type UpdateHoldStore,
   WORK_ADMISSION_CONSUMERS,
   WorkAdmission,
+  type WorkAdmissionGate,
 } from "./workAdmission.ts";
 
 // Two slots in each of the daemon's effect lanes; a held gate keeps one waiting claim per slot.
@@ -349,7 +351,7 @@ describe("WorkAdmission", () => {
           // A stop now: the next startup reads it as a fresh update hold (step 3 keeps it up then).
           const next = yield* makeWorkAdmissionGate({ marker });
           expect(yield* next.heldForUpdate).toMatchObject({ runs: undefined });
-          expect(yield* gate.liftBarrier).toEqual({ lifted: true });
+          expect(yield* gate.liftBarrier).toMatchObject({ lifted: true, heldRuns: [] });
           expect(yield* marker.current).toBeUndefined();
           expect(yield* gate.isHeld).toBe(false);
           expect(yield* gate.barrier).toBeUndefined();
@@ -422,6 +424,156 @@ describe("WorkAdmission", () => {
           );
         }),
     );
+
+    describe("boot behind it", () => {
+      /** The outbox daemon on `gate`, with `saved` effects to claim (continuations, new turns). */
+      const outboxOn = Effect.fn(function* (gate: WorkAdmissionGate, saved: number) {
+        const left = yield* Ref.make(saved);
+        const starts = yield* Ref.make(0);
+        const worker = EffectWorker.OrchestrationEffectWorkerV2.of({
+          awaitWork: () => Effect.never,
+          runOnce: () =>
+            Ref.modify(left, (count): [boolean, number] =>
+              count > 0 ? [true, count - 1] : [false, 0],
+            ).pipe(
+              Effect.tap((worked) =>
+                worked ? Ref.update(starts, (count) => count + 1) : Effect.void,
+              ),
+            ),
+          runRecoveryOnce: Effect.succeed(false),
+          nextClaimableAt: () => Effect.succeedNone,
+          drain: () => Effect.succeed(0),
+        });
+        const daemon = yield* Effect.forkChild(
+          EffectWorker.runDaemonWithOptions({ lanes }).pipe(
+            Effect.provideService(EffectWorker.OrchestrationEffectWorkerV2, worker),
+            Effect.provideService(WorkAdmission, gate),
+          ),
+        );
+        return { starts, daemon };
+      });
+      /** A startup on `marker`: recovery keeps `runs` and sets a starter that counts its starts. */
+      const boot = Effect.fn(function* (marker: UpdateHoldStore, runs: ReadonlyArray<string>) {
+        const gate = yield* makeWorkAdmissionGate({ marker });
+        const heldStarts = yield* Ref.make(0);
+        yield* gate.setHeldWorkStarter(
+          gate
+            .recordHeldRunsStarted(runs)
+            .pipe(
+              Effect.andThen(Ref.update(heldStarts, (count) => count + 1)),
+              Effect.andThen(gate.finishHeldWork),
+              Effect.orDie,
+            ),
+        );
+        yield* gate.heldForUpdate;
+        yield* gate.recordHeldRuns(runs);
+        return { gate, heldStarts };
+      });
+
+      it.effect(
+        "continuations and held work wait for lift through two restarts, then start once",
+        () =>
+          Effect.gen(function* () {
+            const { marker, gate } = yield* startedGate;
+            const { barrier } = yield* gate.raiseBarrier(raise);
+            // First restart: the stop saved one continuation; a message was held while it was up.
+            const first = yield* boot(marker, ["run-held"]);
+            expect(yield* first.gate.barrier).toEqual(barrier);
+            const firstOutbox = yield* outboxOn(first.gate, 1);
+            yield* first.gate.startHeldWork; // the update committed
+            yield* settle;
+            expect(yield* Ref.get(firstOutbox.starts)).toBe(0);
+            expect(yield* Ref.get(first.heldStarts)).toBe(0);
+            expect(yield* marker.current).toMatchObject({ runs: ["run-held"], barrier });
+            yield* Fiber.interrupt(firstOutbox.daemon);
+            // Second restart (or a rollback boot): still behind it, the same runs held.
+            const second = yield* boot(marker, ["run-held"]);
+            const secondOutbox = yield* outboxOn(second.gate, 1);
+            yield* second.gate.startHeldWork;
+            yield* settle;
+            expect(yield* Ref.get(secondOutbox.starts)).toBe(0);
+            expect(yield* second.gate.liftBarrier).toEqual({
+              lifted: true,
+              barrier,
+              heldRuns: ["run-held"],
+            });
+            yield* settle;
+            expect(yield* Ref.get(secondOutbox.starts)).toBe(1);
+            expect(yield* Ref.get(second.heldStarts)).toBe(1);
+            expect(yield* marker.current).toBeUndefined();
+            expect(yield* second.gate.liftBarrier).toEqual({ lifted: false });
+            expect(yield* Ref.get(second.heldStarts)).toBe(1);
+            // Lifted: the next restart boots open.
+            expect(yield* (yield* makeWorkAdmissionGate({ marker })).isHeld).toBe(false);
+            yield* Fiber.interrupt(secondOutbox.daemon);
+          }),
+      );
+
+      it.effect("a crash half-way through the lift leaves a plain hold, started once", () =>
+        Effect.gen(function* () {
+          const { marker, gate } = yield* startedGate;
+          yield* gate.raiseBarrier(raise);
+          const behind = yield* makeWorkAdmissionGate({ marker });
+          yield* behind.heldForUpdate;
+          yield* behind.recordHeldRuns(["run-held"]);
+          yield* behind.startHeldWork;
+          // The process dies after the lift wrote its marker, before the held work started.
+          yield* behind.liftBarrier;
+          expect(yield* marker.current).toMatchObject({ runs: ["run-held"] });
+          expect(yield* marker.current).not.toHaveProperty("barrier");
+          const next = yield* boot(marker, ["run-held"]);
+          expect(yield* next.gate.isHeld).toBe(false);
+          yield* next.gate.startHeldWork;
+          expect(yield* Ref.get(next.heldStarts)).toBe(1);
+          expect(yield* marker.current).toBeUndefined();
+        }),
+      );
+
+      it.effect("a missing, old-build, invalid or expired marker boots open", () =>
+        Effect.gen(function* () {
+          yield* TestClock.setTime(UPDATE_HOLD_MAX_AGE_MS + 60_000);
+          const now = DateTime.formatIso(yield* DateTime.now);
+          const old = DateTime.formatIso(
+            DateTime.makeUnsafe(60_000 - 1), // just over the age limit
+          );
+          const marker = yield* memoryUpdateHoldStore;
+          const barrier = { by: "golive", targetVersion: "2" };
+          for (const hold of [
+            undefined, // also an unreadable file: the store reads it as none
+            "invalid" as const,
+            { heldAt: now, targetVersion: "2" }, // a plain update hold
+            { heldAt: old, targetVersion: "2", barrier: { ...barrier, raisedAt: old } },
+            { heldAt: now, targetVersion: "2", barrier: { ...barrier, raisedAt: old } },
+            { heldAt: now, targetVersion: "2", barrier: { ...barrier, raisedAt: "not a time" } },
+          ]) {
+            yield* marker.set(hold);
+            const gate = yield* makeWorkAdmissionGate({ marker });
+            expect(yield* gate.barrier).toBeUndefined();
+            expect(yield* gate.admit(Effect.succeed(1))).toBe(1);
+          }
+        }),
+      );
+
+      it.effect("a barrier nobody lifts lifts itself, and the held work starts", () =>
+        Effect.gen(function* () {
+          const { marker, gate } = yield* startedGate;
+          yield* gate.raiseBarrier(raise);
+          yield* TestClock.adjust(60_000);
+          const behind = yield* boot(marker, ["run-held"]);
+          yield* behind.gate.startHeldWork;
+          yield* TestClock.adjust(UPDATE_HOLD_MAX_AGE_MS - 120_000);
+          yield* settle;
+          expect(yield* behind.gate.isHeld).toBe(true);
+          yield* TestClock.adjust(60_000);
+          yield* settle;
+          expect(yield* behind.gate.isHeld).toBe(false);
+          expect(yield* Ref.get(behind.heldStarts)).toBe(1);
+          expect(yield* marker.current).toBeUndefined();
+          // The process that raised it lifts it too, at the same time.
+          expect(yield* gate.isHeld).toBe(false);
+        }),
+      );
+    });
 
     it.effect("a raise that cannot write its marker leaves the gate open", () =>
       Effect.gen(function* () {
