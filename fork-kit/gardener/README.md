@@ -221,6 +221,11 @@ All report only, and none needs root. Options as in each script's header.
   good run clears the finding. A service manager that cannot answer, or hangs, fails the check, never "nothing
   failed". Fix hints quote unit names. Findings have no `where`, so the issue only counts them; the local report
   names each unit and how to read its log. Never fixes (no start, stop or reset).
+- **label-hygiene**: open issues of `repos` (default the project's `repo`) that still carry `status:needs-labels`
+  (the [label check](../labels/README.md#status) flagged a missing required group and nobody fixed it:
+  `label-hygiene.needs-labels`, warn) or no label at all (the issue-labels workflow did not run for them:
+  `label-hygiene.unlabelled`, warn), one finding of each per repository with the issue numbers (no titles). One bulk
+  read of the open issues per repository. Never fixes: which labels fit needs judgement.
 - **workflows-off**: GitHub Actions workflows of `repos` (default the project's `repo`) that are switched off, by
   hand or for inactivity; `ignore` lists workflow files meant to be off. One API call per repository. Never fixes:
   a workflow someone switched off is never switched on by a tool.

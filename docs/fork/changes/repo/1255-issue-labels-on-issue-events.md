@@ -1,0 +1,5 @@
+- Change: workflow **Fork issue labels**: on each issue event (and comment) the fork runs the owner-questions action in label mode and the label tool's `status`, which puts `size:big`, `status:blocked` and now `status:needs-labels` (a required group missing) on its issues and takes them off again; the contract test allows issue events only with the default-branch guard and no other checkout; the gardener gets a `label-hygiene` check.
+- Why: owner questions asked by title were missed, and an issue filed without its labels stayed that way: the action and the tool existed but ran nowhere.
+- Setting: none (the gardener check: a project's `checks` list names `label-hygiene`)
+- Default: on in this repository; another project adds the actions to its own workflow
+- PR: [#1255](https://github.com/scuttletoby/t3code/issues/1255)

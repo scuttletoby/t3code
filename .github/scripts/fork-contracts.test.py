@@ -1,6 +1,9 @@
 """Rules every fork workflow and fork script keeps, each checked on the real files and on broken
 copies that must fail (so a check that stops seeing its problem goes red too):
 
+  issue-guard  a workflow an issue event starts (issues, issue_comment) runs each job only in this
+               repository on its default branch (ISSUE_GUARD), checks out no other ref or repository,
+               takes no pull request event, and no workflow_run follows it.
   pr-guard     every job of a workflow a pull request can start runs only for a branch in this
                repository, except `outside_pr`, which runs only for another fork's pull request,
                checks nothing out and fails, and fork-tests.yml's fork_ci_result, which needs it and
@@ -228,6 +231,12 @@ PR_EVENTS = {"pull_request", "pull_request_target"}
 # Events whose payload has no pull_request for the guard to read, although a pull request from
 # another fork can cause them (issue_comment, workflow_run, pull_request_review ...), are refused.
 ALLOWED_EVENTS = PR_EVENTS | {"push", "schedule", "workflow_dispatch", "workflow_call"}
+# Issue events (#1255: labels follow issues as they change, no timer). GitHub runs them with the default branch's
+# workflow and code; anyone who may open or comment on an issue starts one (a comment on a pull request too), so each
+# job runs only here on the default branch (a workflow_dispatch may pick another branch) and checks out nothing else.
+ISSUE_EVENTS = {"issues", "issue_comment"}
+ISSUE_GUARD = f"({HOME} && github.ref == 'refs/heads/main')"
+CHECKOUT_USES = ("actions/checkout@", "scuttletoby/t3code/fork-ci/actions/checkout@")
 
 
 def one_group(text):
@@ -340,16 +349,34 @@ def workflow_run_problems(name, wf, workflows):
     for wanted in spec["workflows"]:
         if wanted not in by_name:
             out.append(f"{name}: workflow_run names {wanted!r}, not a fork workflow")
-        elif triggers(by_name[wanted][1]) & (PR_EVENTS | {"workflow_run"}):
-            out.append(f"{name}: workflow_run follows {wanted!r}, which a pull request (or another workflow_run) starts")
+        elif triggers(by_name[wanted][1]) & (PR_EVENTS | ISSUE_EVENTS | {"workflow_run"}):
+            out.append(f"{name}: workflow_run follows {wanted!r}, which a pull request, an issue event (or another "
+                       "workflow_run) starts")
     return out
+
+
+def issue_event_problems(name, wf):
+    events = triggers(wf)
+    if events & PR_EVENTS:
+        return [f"{name}: an issue event and a pull request event in one workflow (their guards differ)"]
+    problems = []
+    for j, job in (wf.get("jobs") or {}).items():
+        if not guarded(job.get("if"), (ISSUE_GUARD,)):
+            problems.append(f"{name}: job {j} does not start with the issue-event guard `{ISSUE_GUARD}`")
+        for step in job.get("steps") or []:
+            given = step.get("with") or {}
+            if str(step.get("uses", "")).startswith(CHECKOUT_USES) and {"ref", "repository"} & set(given):
+                problems.append(f"{name}: job {j} checks out a ref or repository an issue event may choose")
+    return problems
 
 
 def pr_guard_problems(name, wf, workflows=None):
     events = triggers(wf)
-    problems = [f"{name}: trigger {e} is not allowed (only {', '.join(sorted(ALLOWED_EVENTS))}, and workflow_run "
-                "on the end of a fork workflow no pull request starts)"
-                for e in sorted(events - ALLOWED_EVENTS - {"workflow_run"})]
+    problems = [f"{name}: trigger {e} is not allowed (only {', '.join(sorted(ALLOWED_EVENTS | ISSUE_EVENTS))}, and "
+                "workflow_run on the end of a fork workflow no pull request or issue event starts)"
+                for e in sorted(events - ALLOWED_EVENTS - ISSUE_EVENTS - {"workflow_run"})]
+    if events & ISSUE_EVENTS:
+        problems += issue_event_problems(name, wf)
     if "workflow_run" in events:
         problems += workflow_run_problems(name, wf, real if workflows is None else workflows)
     if events & PR_EVENTS:
@@ -387,6 +414,16 @@ def _on(wf):
     return wf[True] if True in wf else wf["on"]
 
 
+check("issue-guard: a fork workflow starts on issue events", any(triggers(wf) & ISSUE_EVENTS for wf in real.values()))
+check("issue-guard: a job without the default-branch guard is flagged",
+      mutant_flagged("fork-issue-labels.yml", lambda wf: wf["jobs"]["labels"].__setitem__("if", f"${{{{ {HOME} }}}}")))
+check("issue-guard: a checkout of a ref the event may choose is flagged",
+      mutant_flagged("fork-issue-labels.yml", lambda wf: wf["jobs"]["labels"]["steps"][0]["with"].__setitem__(
+          "ref", "${{ github.event.issue.title }}")))
+check("issue-guard: an issue event next to a pull request event is flagged",
+      mutant_flagged("fork-issue-labels.yml", lambda wf: _on(wf).__setitem__("pull_request", None)))
+check("issue-guard: workflow_run after a workflow an issue event starts is flagged",
+      mutant_flagged("fork-fleet.yml", lambda wf: _on(wf)["workflow_run"].__setitem__("workflows", ["Fork issue labels"])))
 check("pr-guard: workflow_run after a workflow a pull request starts is flagged",
       mutant_flagged("fork-fleet.yml", lambda wf: _on(wf)["workflow_run"].__setitem__("workflows", ["Fork tests"])))
 check("pr-guard: workflow_run on more than a completed run is flagged",

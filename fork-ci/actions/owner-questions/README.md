@@ -106,8 +106,10 @@ another one, pass a token that may write its issues.
 ```yaml
 name: Owner questions
 on:
-  schedule:
-    - cron: "23 * * * *"
+  issues:
+    types: [opened, edited, closed, reopened, labeled, unlabeled]
+  issue_comment:
+    types: [created, edited, deleted]
   workflow_dispatch:
 permissions: {}
 concurrency:
@@ -115,9 +117,9 @@ concurrency:
   cancel-in-progress: false
 jobs:
   label:
-    # The default branch only: a workflow_dispatch may pick any branch, whose config could rename the label. A
-    # schedule's payload may have no repository, and a schedule runs on the default branch.
-    if: github.event_name == 'schedule' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    # The default branch only: a workflow_dispatch may pick any branch, whose config could rename the label. Issue
+    # events run on the default branch.
+    if: github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
@@ -133,8 +135,9 @@ jobs:
           mode: label
 ```
 
-A project may also run it on `issues` and `issue_comment` events, so a new question is labelled at once; the
-workflow then runs the default branch's code, and issue text is only data to the action.
+On issue and comment events a new question is labelled at once, and no timer is needed: each run reads every open
+question. The workflow runs the default branch's code, and issue text is only data to the action. The fork runs it
+from [fork-issue-labels.yml](../../../.github/workflows/fork-issue-labels.yml).
 
 Tests: `owner_questions.test.py` (the shared rule cases, the template cases, the config, both modes and every failure
 against a fake `gh api`).

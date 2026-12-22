@@ -6,6 +6,8 @@ summary; the step fails when the tool refuses (a label the repository lacks, a b
 
 - **`status`** puts `size:big` on an open issue with sub-issues (in place of another size), and `status:blocked` on
   one while an issue that blocks it ("blocked by") is open; it takes `status:blocked` off once all of them are closed.
+  With required groups in the config it also puts `status:needs-labels` on an issue that lacks one of them and takes
+  it off once each has a label.
 - **`stale`** takes off each agent claim (`status:in-progress` with its claim comment) older than `hours` that no open
   pull request mentions.
 - **`sync`** creates the config's labels the repository lacks and fixes their colour and description; it never
@@ -27,12 +29,15 @@ or claim comment behind it is left alone.
 No outputs. Run `sync` once (by hand, from a reviewed dry run) before `status`: `status` refuses to put on a label the
 repository does not have.
 
+On issue events, not a timer: each run reads every open issue, so any event also catches up on the links that
+start no run (a new sub-issue or "blocked by" link). The fork's own workflow is
+[fork-issue-labels.yml](../../../.github/workflows/fork-issue-labels.yml) (with the owner-questions action). `stale`
+releases agent claims, which only tools that claim need.
+
 ```yaml
 on:
-  schedule:
-    - cron: "17 * * * *"
   issues:
-    types: [closed, reopened]
+    types: [opened, edited, closed, reopened, labeled, unlabeled, transferred]
 permissions:
   issues: write
 concurrency:
@@ -48,10 +53,6 @@ jobs:
       - uses: scuttletoby/t3code/fork-ci/actions/issue-labels@<release sha> # ci/vN
         with:
           command: status
-          apply: true
-      - uses: scuttletoby/t3code/fork-ci/actions/issue-labels@<release sha> # ci/vN
-        with:
-          command: stale
           apply: true
 ```
 

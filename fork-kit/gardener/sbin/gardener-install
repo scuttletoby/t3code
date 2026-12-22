@@ -51,7 +51,8 @@ class GardenerInstaller(kit_install.Installer):
              '/usr/local/bin/fork-align': 'bin/fork-align',
              '/usr/local/sbin/gardener-install': 'sbin/gardener-install'}
     CHECKS = ('checks/align', 'checks/checkouts', 'checks/ci-cost', 'checks/cleaner-daily', 'checks/context-budget', 'checks/disk',
-              'checks/efficiency-done', 'checks/facts', 'checks/flakes', 'checks/install-drift', 'checks/machine-tools',
+              'checks/efficiency-done', 'checks/facts', 'checks/flakes', 'checks/install-drift', 'checks/label-hygiene',
+              'checks/machine-tools',
               'checks/queue-wait', 'checks/reservations', 'checks/review-tiers', 'checks/tool-turns', 'checks/units',
               'checks/usage-pace', 'checks/workflows-off', 'checks/worktrees')
     # the gate's own code, imported by review-tiers, never copied into the kit's source (GATE_SOURCE)
