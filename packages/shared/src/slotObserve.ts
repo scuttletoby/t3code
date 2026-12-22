@@ -228,8 +228,15 @@ export const UNTOLD_MAX_RAISES = 2;
 /** The highest derived agent ceiling (design section 4: min(3 x cores, 64)). */
 export const MAX_AGENT_CEILING = 64;
 /**
+ * Agents counted without a trusted reading (the fallback, the basic tier, cores unread, readings
+ * that fail for a while, settings that cannot be read): the old fixed ten, which an 8 GB machine
+ * carries. With readings the rule's `ceilings.agent` is a safety stop only, too high to
+ * count against blind.
+ */
+export const UNREAD_AGENT_CEILING = 10;
+/**
  * Readings that fail for this long (no whole reading since): the gate decides by count alone, up to
- * the rule's fixed ceilings (10 agents), until a whole reading comes back. Never a wait without end.
+ * `UNREAD_AGENT_CEILING`, until a whole reading comes back. Never a wait without end.
  */
 export const UNREADABLE_FIXED_MS = 2 * 60 * 1000;
 
@@ -594,15 +601,15 @@ export function enforceCosts(
 /**
  * Where the gate can see what it needs to lift the ceilings: `full` is Linux with cgroup v2, agents
  * in their own scopes and the kernel's OOM kill counter. Anywhere else (`basic`: macOS, Windows,
- * Linux without systemd or cgroup v2) the rule's fixed ceilings always apply (design: "ceilings stay
- * at today's numbers").
+ * Linux without systemd or cgroup v2) the fixed `UNREAD_AGENT_CEILING` always applies (design:
+ * "ceilings stay at today's numbers").
  */
 export type EnforceTier = "full" | "basic";
 
 /**
  * Derived: agents min(3 x cores, 64) on the full tier out of the fallback. In the fallback, on the
- * basic tier and when the cores cannot be read: the rule's fixed ceilings (10 agents, 4 jobs), never
- * above the derived one.
+ * basic tier and when the cores cannot be read: `UNREAD_AGENT_CEILING`, never above the derived one.
+ * Jobs: the rule's safety stop.
  */
 export function enforceCeilings(
   rule: CapacityRule,
@@ -613,9 +620,9 @@ export function enforceCeilings(
   const derived =
     typeof cpuCores === "number" && cpuCores >= 1
       ? Math.min(Math.floor(3 * cpuCores), MAX_AGENT_CEILING)
-      : rule.ceilings.agent;
+      : UNREAD_AGENT_CEILING;
   return {
-    agent: fallback || tier === "basic" ? Math.min(rule.ceilings.agent, derived) : derived,
+    agent: fallback || tier === "basic" ? Math.min(UNREAD_AGENT_CEILING, derived) : derived,
     job: rule.ceilings.job,
   };
 }
@@ -806,14 +813,10 @@ export interface EnforceInput {
   readonly facts: CapacityFacts | null;
   readonly tier: EnforceTier;
   /**
-   * Agents that show a run: their kind, memory demand now (`null`: unread) and seconds since their
-   * demand was first read (absent: not known).
+   * Agents that show a run: their kind and memory demand now (`null`: unread). Their age does not
+   * count.
    */
-  readonly running: ReadonlyArray<{
-    readonly kind: string;
-    readonly demandMb: number | null;
-    readonly runSeconds?: number;
-  }>;
+  readonly running: ReadonlyArray<{ readonly kind: string; readonly demandMb: number | null }>;
   /**
    * Kinds of the agents allowed but not running yet (starts, held slots, wake-ups, waiters ahead):
    * each owes its full cost from the second it was allowed (the owed term).
@@ -844,10 +847,8 @@ export function enforceDecision(rule: CapacityRule, input: EnforceInput): Capaci
   const pieces: Array<CapacityPiece> = [
     ...input.running.map((piece): CapacityPiece => {
       const kind = runningKind(rule, piece.kind, piece.demandMb, learned);
-      // Unread: in use at a light start, but never settled, so it keeps its whole debt.
-      if (piece.demandMb === null || piece.runSeconds === undefined)
-        return { kind, demandMb: piece.demandMb ?? inUseMb };
-      return { kind, demandMb: piece.demandMb, runSeconds: piece.runSeconds };
+      // Unread: in use at a light start (what it owes: the rule).
+      return { kind, demandMb: piece.demandMb ?? inUseMb };
     }),
     ...input.starting.map((kind) => ({ kind, demandMb: null })),
   ];
@@ -871,7 +872,7 @@ export function enforceDecision(rule: CapacityRule, input: EnforceInput): Capaci
   const counted = pieces.length;
   if (counted < rule.floors.agent) return { ...decision, admit: true, reason: "floor" };
   if (!unreadFixed(input.state, input.nowMs)) return decision;
-  return counted < rule.ceilings.agent
+  return counted < UNREAD_AGENT_CEILING
     ? { ...decision, admit: true }
     : { ...decision, reason: "ceiling" };
 }

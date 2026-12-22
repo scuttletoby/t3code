@@ -12,11 +12,12 @@
     "maxCpuCores": 1024
   },
   "kinds": {
-    "agent-light": { "group": "agent", "startMb": 384, "startCentiCores": 10 },
-    "agent-writer": { "group": "agent", "startMb": 768, "startCentiCores": 30 },
+    "//usualMb": "An agent's usual use: what it owes beside its demand (the rest of its cost only for a few, growthRoom). Measured 12-19..12-22 on a 32 GB host (334 finished agent scopes, tool children included): the p75 peak, light 352 MB, writer 384 MB (median 288 and 320).",
+    "agent-light": { "group": "agent", "startMb": 384, "startCentiCores": 10, "usualMb": 352 },
+    "agent-writer": { "group": "agent", "startMb": 768, "startCentiCores": 30, "usualMb": 384 },
     "job-build": { "group": "job", "startMb": 2048, "startCentiCores": 250 },
     "job-test": { "group": "job", "startMb": 768, "startCentiCores": 170 },
-    "job-typecheck": { "group": "job", "startMb": 3072, "startCentiCores": 30, "maxAtOnce": 1 },
+    "job-typecheck": { "group": "job", "startMb": 3072, "startCentiCores": 30 },
     "job-server": {
       "group": "job",
       "startMb": 512,
@@ -29,9 +30,12 @@
   "unknownKinds": { "jobPrefix": "job-", "job": "job-default", "other": "agent-writer" },
   "learnedBounds": { "minPercent": 50, "maxPercent": 400 },
   "jobCoresPercent": 90,
-  "writers": { "kind": "agent-writer", "buildKind": "job-build", "perBuildThatFits": 2, "min": 2 },
   "floors": { "agent": 2, "job": 1 },
-  "ceilings": { "agent": 10, "job": 4 },
+  "ceilings": {
+    "//": "A safety stop for a broken reading, not a limit: memory and pressure decide (README.md beside this file, \"Ceilings\"). A machine may set its own (heavy.capacity.ceilings; T3: agentSlots.maxPerMachine).",
+    "agent": 24,
+    "job": 8
+  },
   "pressure": {
     "elevated": {
       "psiSomeAvg10Pct": 10,
@@ -51,14 +55,14 @@
     "severeClearSeconds": 120
   },
   "growthRoom": {
-    "//": "What an ask refused only by the budget leaves for live pieces that grow (README.md beside this file, \"The rule\", step 4).",
+    "//": "What live agents are still likely to grow, counted in owed: the largest rests of max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) of them (README.md beside this file, \"The rule\").",
     "keptGrowths": 2,
-    "agentsPerKeptGrowth": 3,
-    "agentSettledSeconds": 600
+    "agentsPerKeptGrowth": 3
   },
   "cpu": {
-    "//": "The CPU brake for one more job (README.md beside this file, \"CPU brake\"). Read only by the host kit's evaluator for now, not by the TypeScript one; optional, absent = no brake.",
+    "//": "The CPU brake for one more start of any kind (README.md beside this file, \"CPU brake\"). Read only by the host kit's evaluator for now, not by the TypeScript one; optional, absent = no brake.",
     "pressureSomeAvg10Pct": 80,
+    "pressureSomeAvg60Pct": 60,
     "loadPerCorePercent": 150
   }
 }

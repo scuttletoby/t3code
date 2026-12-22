@@ -161,8 +161,7 @@ its scope as a job).
   refused). It keeps its own peak history in `peaks.json` (and `measured.jsonl` / `waits.log`) under its full name
   `A.B` (never inheriting `A`'s or a sibling `A.C`'s peak), while `heavy facts` resolves its capacity-rule kind by
   exact match first and then the longest matching dotted job-kind prefix (`test.unit` and `test.unit.fast` resolve to
-  `job-test`; an unknown base `nosuch.sub` or a malformed name fails closed to `unknownKinds.job`, and shared rule
-  limits such as `maxAtOnce` on `job-typecheck` still apply across sub-kinds of that rule kind). Existing flat keys
+  `job-test`; an unknown base `nosuch.sub` or a malformed name fails closed to `unknownKinds.job`). Existing flat keys
   in `peaks.json` continue working unchanged.
 - **One kind, many steps:** a kind that many small commands share (every light CI step under one `ci-light`
   kind with `--mb 1536`) would make each of them wait for room for its largest one. So each job also has a
@@ -727,8 +726,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   that memory above the margin and the reservations' holds (#1683): heavy admitted the job with that room and its
   command could use it without asking, so when other pieces overdraw the free budget (agents a floor let in, say),
   the job is never told to wait for its own room while its unused debt refuses everyone else (`freeMb` is then that
-  room). Only those debts: the job ceiling, a kind's `maxAtOnce` and the job cores still refuse it (#1694), so a
-  second `job-typecheck` from inside a build job waits for the running one. One past it needs only the difference from the room the rule
+  room). Only those debts: the job ceiling and the job cores still refuse it (#1694). One past it needs only the
+  difference from the room the rule
   gives a job. A `job-*` kind asks the rule, its
   job floor too, which counts the other jobs only: from inside the only running job such an ask may start above the
   free budget, as one from outside may while no job runs (by the two largest debts too, so not always above the severe
@@ -785,8 +784,8 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   day; the start cost until 10 runs in that window and when there is none, then never below half of it, never above
   4x it; one shared case file, `agent-learning.json`, checks both). Each run keeps when it ended; the runs of an
   older `agent-runs.json` have no time, so they count as old (its live scopes are kept). Each run also keeps
-  `peakS`, the seconds from its first reading to the reading that saw its peak (#1816: the data to tune the rule's
-  `growthRoom.agentSettledSeconds` from; learning never reads it). It is as fine as the readings are frequent; a
+  `peakS`, the seconds from its first reading to the reading that saw its peak (#1816: how long agents take to reach
+  their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. Two
   readers at once record a run once: under the file lock a scope that is no longer followed is followed again
   only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
@@ -882,10 +881,9 @@ Two thin callers come with it:
 - `bin/t3-capacity [--kind KIND] [--long] [MB]`: **one line** by default (#1150), the answer first, so nobody pipes
   it to see the answer: `OK: free=..MB need=..MB available=..MB swapfree=..MB disk=..GB` or `NOT OK: <why> (free=..MB
   need=..MB available=..MB swapfree=..MB disk=..GB)`, ` held=..MB` after available= when reservations hold memory back (#1151; the kit reads reserve.d itself, so
-  no wrapper is needed, and a wrapper that prints its own line makes it two), ` room=..MB` after disk= on a budget
-  refusal (the room the rule checked the ask against: available less the margin, unused reservations, the usual use
-  of running agents (jobs: all they owe) and the growth it keeps; `<why>` names each term and the largest; free=
-  counts every agent's whole debt, so it can be far below room=), ` notes=<n>` at the end when there
+  no wrapper is needed, and a wrapper that prints its own line makes it two), free= is the one budget every asker
+  gets (#882 S7: available less the margin, what jobs owe, the agents' usual use and the growths kept, and the
+  reservations; on the first job's room a budget refusal names its terms in `<why>`), ` notes=<n>` at the end when there
   are notes, and last ` reservations=<name>:<MB>MB/until-<end>` (`<name>:own/until-<end>` for the caller's own),
   comma-separated, at most 6 and then `+<n>`, naming each reservation that holds now with its end (a reminder that
   it is there); the numbers are the long output's. Each expired reservation is one more line on stderr (above).
@@ -956,9 +954,11 @@ CPU pressure (`some avg10`) is at least `pressureSomeAvg10Pct` (80). The pressur
 (`/proc/pressure/cpu`), or in a container with a CPU limit (the cgroup root's `cpu.max`) the container's own
 (`cpu.pressure` there): the host can be busy while the container's share is free. Only where no pressure is read
 does the 1-minute load decide, at `loadPerCorePercent` (150) of the host's online CPUs (the load is the host's; it
-counts tasks waiting for I/O too, so it never overrides a pressure reading). It brakes
-jobs and MB alone (which asks for a job), never agents, which mostly wait on their model; the job kinds' `fits` are
-then 0, and the reason names the reading (`NOT OK: cpu pressure 93% (some avg10; the brake is 80%)`). A missing or
+counts tasks waiting for I/O too, so it never overrides a pressure reading). A hold-down keeps it on while the
+slower `some avg60` stands at `pressureSomeAvg60Pct` (60) or more, so one calm moment in a busy minute does not
+release it (stateless: both averages come from the same read). It brakes every start (#882 S7: CPU is its own
+signal, and the busy part of this machine was its CPU, not memory): jobs, MB alone and agents; every `fits` is then 0,
+and the reason names the reading (`NOT OK: cpu pressure 93% (some avg10; the brake is 80%)`). A missing or
 broken CPU PSI or load brakes nothing (the memory rule still decides). The shared TypeScript evaluator does not read
 `cpu`: it brakes the kit's callers (`heavy`, `t3-capacity`) only. A cache from an older
 kit is not read (cache version 5), so the first call after an update starts "elevated", as after any update.
@@ -1064,10 +1064,15 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
       { "label": "ci-slice", "cgroup": "ci.slice/ci-runners.slice", "users": ["ci-*"] },
       { "label": "ci-light", "cgroup": "user.slice/user-1000.slice/user@1000.service/ci.slice/ci-light.slice" }
     ],
-    "reserveDirs": [{ "user": "owner", "dir": "/var/lib/t3-capacity/owner/reserve.d" }]
+    "reserveDirs": [{ "user": "owner", "dir": "/var/lib/t3-capacity/owner/reserve.d" }],
+    "ceilings": { "agent": 24, "job": 8 }
   }
 }
 ```
+
+**`ceilings` (#882 S7):** this machine's safety stop for a broken reading, in place of the rule's `ceilings` (each
+key optional, a whole number 1 to 256). Not a limit: memory, pressure and CPU decide. Set it where the machine has
+room for more than the rule's numbers, or less on a small one; a bad value is a note and the rule's number holds.
 
 | Key in a hold | Default  | What                                                                             |
 | ------------- | -------- | -------------------------------------------------------------------------------- |

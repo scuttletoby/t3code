@@ -906,7 +906,9 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
 - `kinds` (default: every kind): the item kinds this machine takes. An item of another kind skips it ("`<machine>`
   takes no `<kind>` items"), and it is not counted as idle for that item.
 - `capacity.<kind>` (or `default`): a command that must exit 0, or, with `free`, whose
-  `available=NNNMB swapfree=NNNMB` line must show at least those numbers (its exit status is then not used;
+  `available=NNNMB swapfree=NNNMB` line must show at least those numbers (its exit status is then not used, except
+  for a command that takes the MB number, a `t3-capacity` one or `"mbArg": true`: that one answers for the MB it is
+  asked, so it must exit 0 too and `free` can only refuse more (#882 S7: one answer with t3-capacity);
   a short `swapfree` does not count while the capacity rule's level there is ok: the line's `level=` (`t3-capacity
   --long`) when it has one, else this machine's own reading, as for `floor`; a machine whose reading shows no swap
   never holds on swap). End the
