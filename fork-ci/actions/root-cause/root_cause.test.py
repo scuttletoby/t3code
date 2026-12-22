@@ -2,7 +2,7 @@
 case runs the script's cli against a fake `gh` that serves a pull request, its linked issues and its changed files.
 Run: python3 fork-ci/actions/root-cause/root_cause.test.py
 """
-import json, os, re, sys, tempfile, unittest
+import json, os, re, subprocess, sys, tempfile, unittest
 from urllib.parse import unquote
 
 import yaml
@@ -43,8 +43,9 @@ class FakeGh:
 
     def __init__(self, body, issues=None, files=('apps/server/src/cache.ts', 'apps/server/src/cache.test.ts'),
                  pr_labels=(), fail=(), tree=None, base=None, hidden=None, open_pulls=(), runs=None,
-                 refused=None):
+                 refused=None, commits=('h1', 'b0', None)):
         self.body, self.issues, self.files, self.pr_labels, self.fail = body, issues or {}, files, pr_labels, fail
+        self.head, self.base_sha, self.merge_base = commits
         self.tree, self.base = dict(TREE if tree is None else tree), dict(TREE if base is None else base)
         self.hidden, self.open_pulls, self.runs, self.refused = hidden or {}, open_pulls, runs or {}, refused or {}
         self.calls = []
@@ -56,7 +57,9 @@ class FakeGh:
             return Result(1, stderr='gh: Server Error (HTTP 502)')
         if path == f'repos/{REPO}/pulls/7':
             return Result(stdout=json.dumps({'body': self.body, 'labels': [{'name': n} for n in self.pr_labels],
-                                             'head': {'sha': 'h1'}, 'base': {'sha': 'b0'}}))
+                                             'head': {'sha': self.head}, 'base': {'sha': self.base_sha}}))
+        if path == f'repos/{REPO}/compare/{self.base_sha}...{self.head}?per_page=1' and self.merge_base:
+            return Result(stdout=json.dumps({'merge_base_commit': {'sha': self.merge_base}}))
         if path.startswith(f'repos/{REPO}/pulls/7/files'):
             assert '--paginate' in args
             files = [f if isinstance(f, dict) else {'filename': f, 'status': 'modified'} for f in self.files]
@@ -416,14 +419,145 @@ class ModesAndOutputs(unittest.TestCase):
         with open(os.path.join(HERE, 'action.yml'), encoding='utf-8') as f:
             action = yaml.safe_load(f)
         step = action['runs']['steps'][0]
-        for name in ('mode', 'labels', 'title', 'pr', 'issue', 'repo'):
+        for name in ('mode', 'labels', 'title', 'pr', 'issue', 'repo', 'prove', 'command', 'path'):
             env = next(k for k, v in step['env'].items() if v == f'${{{{ inputs.{name} }}}}')
             self.assertIn(f'"${env}"', step['run'], name)
         self.assertEqual(step['env']['GH_TOKEN'], '${{ inputs.token }}')
         self.assertEqual(action['inputs']['title']['default'], rc.DEFAULT_TITLE)
         self.assertEqual(action['inputs']['labels']['default'], rc.DEFAULT_LABELS)
         self.assertIn("github.event_name == 'issues'", action['inputs']['issue']['default'])
-        self.assertEqual(set(action['outputs']), {'status', 'missing', 'issues', 'rerun', 'failed'})
+        self.assertEqual(set(action['outputs']),
+                         {'status', 'missing', 'issues', 'tests', 'proof', 'load-error', 'rerun', 'failed'})
+        self.assertEqual(action['inputs']['prove']['default'], 'false')
+        self.assertIn('args+=(--refused)', step['run'], 'a refused checkout reaches the script as --refused')
+
+
+GIT_ENV = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 't',
+           'GIT_AUTHOR_EMAIL': 't@example.invalid', 'GIT_COMMITTER_NAME': 't', 'GIT_COMMITTER_EMAIL': 't@example.invalid'}
+
+
+def git(cwd, *args):
+    return subprocess.run(['git', *args], cwd=cwd, env=GIT_ENV, check=True, capture_output=True, text=True).stdout.strip()
+
+
+class ProveTheTestFailsOnBase(unittest.TestCase):
+    """--prove against a real repository: a bare origin holding main (one commit past the merge base) and the pull
+    request's head, and a depth-1 checkout of the head, as a CI checkout is."""
+
+    def pull_request(self, base, head, body):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        work, self.checkout = os.path.join(d.name, 'work'), os.path.join(d.name, 'checkout')
+        os.makedirs(work)
+        git(work, 'init', '-q', '-b', 'main')
+
+        def commit(files):
+            for name in os.listdir(work):
+                if name != '.git':
+                    os.remove(os.path.join(work, name))
+            for name, text in files.items():
+                with open(os.path.join(work, name), 'w', encoding='utf-8') as f:
+                    f.write(text)
+            git(work, 'add', '-A')
+            git(work, 'commit', '-q', '--allow-empty', '-m', 'x')
+            return git(work, 'rev-parse', 'HEAD')
+
+        merge_base = commit(base)
+        main = commit({**base, 'later.txt': 'main moved on\n'})
+        git(work, 'checkout', '-q', '-b', 'fix', merge_base)
+        head_sha = commit(head)
+        git(d.name, 'clone', '-q', '--bare', work, 'origin.git')
+        os.makedirs(self.checkout)
+        git(self.checkout, 'init', '-q')
+        git(self.checkout, 'remote', 'add', 'origin', 'file://' + os.path.join(d.name, 'origin.git'))
+        git(self.checkout, 'fetch', '-q', '--depth=1', 'origin', head_sha)
+        git(self.checkout, 'checkout', '-q', '--detach', 'FETCH_HEAD')
+        files = [{'filename': n, 'status': 'added' if n not in base else 'modified'} for n in head
+                 if base.get(n) != head[n]]
+        files += [{'filename': n, 'status': 'removed'} for n in base if n not in head]
+        return FakeGh(body, {5: bug()}, files=files, commits=(head_sha, main, merge_base))
+
+    def prove(self, gh, command='python3 {files}', env=None):
+        return run(gh, '--prove', 'true', '--command', command, '--path', self.checkout, env=env)
+
+    BODY = 'Fixes #5\n\n**Regression test:** `test_lib.py`, red on the old code.\n'
+    TEST = 'import sys, lib\nsys.exit(0 if lib.VALUE == 2 else 1)\n'
+
+    def test_a_test_that_needs_the_fix_fails_on_base_and_the_checkout_is_left_at_the_head(self):
+        gh = self.pull_request({'lib.py': 'VALUE = 1\n'}, {'lib.py': 'VALUE = 2\n', 'test_lib.py': self.TEST}, self.BODY)
+        code, out, lines, summary = self.prove(gh)
+        self.assertEqual((code, out['tests'], out['proof'], out['load-error']),
+                         (0, '["test_lib.py"]', 'fails-on-base', 'false'))
+        self.assertIn('it proves the fix', summary)
+        self.assertEqual(git(self.checkout, 'status', '--porcelain'), '')
+        self.assertEqual(read(os.path.join(self.checkout, 'lib.py')), 'VALUE = 2\n')
+
+    def test_a_fix_that_changes_nothing_the_test_reads_passes_on_base(self):
+        test = 'import sys, lib\nsys.exit(0 if lib.VALUE == 1 else 1)\n'
+        gh = self.pull_request({'lib.py': 'VALUE = 1\n', 'other.py': 'X = 1\n'},
+                               {'lib.py': 'VALUE = 1\n', 'other.py': 'X = 2\n', 'test_lib.py': test}, self.BODY)
+        code, out, lines, summary = self.prove(gh)
+        self.assertEqual((code, out['proof']), (0, 'passes-on-base'))
+        self.assertTrue(any(line.startswith('::warning::root-cause: #7 regression test passes') for line in lines))
+        self.assertIn('does not prove the fix', summary)
+
+    def test_a_test_that_cannot_load_on_base_fails_and_is_marked_load_error(self):
+        test = 'import sys, newlib\nsys.exit(0 if newlib.VALUE == 2 else 1)\n'
+        gh = self.pull_request({'lib.py': 'VALUE = 1\n'}, {'lib.py': 'VALUE = 1\n', 'newlib.py': 'VALUE = 2\n',
+                                                            'test_lib.py': test}, self.BODY)
+        _, out, lines, summary = self.prove(gh)
+        self.assertEqual((out['proof'], out['load-error']), ('fails-on-base', 'true'))
+        self.assertIn('load error', summary)
+        self.assertIn('ModuleNotFoundError', summary, 'the output tail is in the summary')
+
+    def test_a_renamed_source_comes_back_under_its_base_name(self):
+        test = ('import sys\ntry:\n    import new as m\nexcept ImportError:\n    import old as m\n'
+                'sys.exit(0 if m.VALUE == 2 else 1)\n')
+        gh = self.pull_request({'old.py': 'VALUE = 1\n'}, {'new.py': 'VALUE = 2\n', 'test_lib.py': test}, self.BODY)
+        _, out, _, _ = self.prove(gh)
+        self.assertEqual((out['proof'], out['load-error']), ('fails-on-base', 'false'))
+        self.assertFalse(os.path.exists(os.path.join(self.checkout, 'old.py')))
+
+    def test_a_test_that_fails_on_the_head_too_could_not_run(self):
+        gh = self.pull_request({'lib.py': 'VALUE = 1\n'}, {'lib.py': 'VALUE = 3\n', 'test_lib.py': self.TEST}, self.BODY)
+        code, out, lines, _ = self.prove(gh)
+        self.assertEqual((code, out['proof']), (0, 'could-not-run'))
+        self.assertTrue(any('fail on the head too' in line for line in lines))
+
+    def test_the_tests_run_without_the_token_or_the_runners_files(self):
+        gh = self.pull_request({'lib.py': 'VALUE = 1\n'}, {'lib.py': 'VALUE = 2\n', 'test_lib.py': self.TEST}, self.BODY)
+        command = 'test -z "$GH_TOKEN$GITHUB_OUTPUT$GITHUB_STEP_SUMMARY$GITHUB_ENV" && python3 {files}'
+        _, out, _, _ = self.prove(gh, command, env={'GH_TOKEN': 'secret', 'GITHUB_ENV': '/x', 'PATH': os.environ['PATH']})
+        self.assertEqual(out['proof'], 'fails-on-base')
+
+    def test_a_checkout_git_clean_refused_runs_no_git_and_could_not_run(self):
+        gh = self.pull_request({'lib.py': 'VALUE = 1\n'}, {'lib.py': 'VALUE = 2\n', 'test_lib.py': self.TEST}, self.BODY)
+        os.remove(os.path.join(self.checkout, '.git', 'HEAD'))   # any git call in the checkout fails
+        code, out, lines, summary = run(gh, '--prove', 'true', '--command', 'touch ran; python3 {files}',
+                                        '--path', self.checkout, '--refused')
+        self.assertEqual((code, out['status'], out['proof']), (0, 'lacking', 'could-not-run'))
+        self.assertTrue(any('git-clean refused' in line for line in lines if line.startswith('::warning::')))
+        self.assertIn('git-clean refused', summary)
+        self.assertFalse(os.path.exists(os.path.join(self.checkout, 'ran')))
+
+    def test_nothing_to_prove_is_skipped_and_runs_nothing(self):
+        cases = {'no regression test': ({'lib.py': 'VALUE = 2\n'}, 'Fixes #5\n'),
+                 'only test files changed': ({'lib.py': 'VALUE = 1\n', 'test_lib.py': 'import sys\n'}, self.BODY)}
+        for name, (head, body) in cases.items():
+            with self.subTest(name):
+                gh = self.pull_request({'lib.py': 'VALUE = 1\n'}, head, body)
+                code, out, lines, _ = self.prove(gh, 'touch ran; python3 {files}')
+                self.assertEqual((code, out['proof']), (0, 'skipped'))
+                self.assertFalse(os.path.exists(os.path.join(self.checkout, 'ran')))
+        _, out, _, _ = run(FakeGh('Fixes #5', {5: bug()}))
+        self.assertNotIn('proof', out, 'no proof without --prove')
+
+    def test_prove_needs_a_command_with_files(self):
+        gh = FakeGh('Fixes #5', {5: bug()})
+        self.assertEqual(run(gh, '--mode', 'require', '--prove', 'true', '--command', 'python3 x.py')[0], 1)
+        self.assertEqual(gh.calls, [])
+        _, out, _, _ = run(FakeGh('Fixes #5', {5: bug()}), '--prove', 'true', '--command', 'python3 {files}')
+        self.assertEqual((out['status'], out['proof']), ('lacking', 'skipped'))
 
 
 if __name__ == '__main__':

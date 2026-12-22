@@ -3,7 +3,8 @@ description: >-
   Checks that a bug-fix pull request (a bug label on it, or a linked bug or flaky-test issue) says what really went
   wrong: a Cause part with a real file:line, and a Regression test part naming the test file it adds or changes. Reads
   the pull request, its linked issues, its changed files and the file a Cause names through the API (no checkout).
-  report mode never fails; require mode fails the step. Usage: README.md next to this file.
+  report mode never fails; require mode fails the step. With prove, the named test files run in a checkout of the
+  head, then with the fix taken out, to show they fail without it (it only warns). Usage: README.md next to this file.
 inputs:
   mode:
     description: report (warns, never fails), require (fails when a part is missing or a read failed) or off.
@@ -31,6 +32,22 @@ inputs:
     description: The repository, owner/name. Only its own issues count as linked.
     required: false
     default: ${{ github.repository }}
+  prove:
+    description: >-
+      "true": run the regression test files the body names (and the pull request adds or changes) in the checkout at
+      path, then again with every changed file that is no test file put back as it was at the merge base. Only warns.
+    required: false
+    default: "false"
+  command:
+    description: >-
+      With prove, the shell command that runs the test files; {files} is replaced by their paths, shell-quoted. It runs
+      the pull request's code, without the token.
+    required: false
+    default: ""
+  path:
+    description: With prove, a git checkout of the pull request's head commit (depth 1 is enough), in the workspace.
+    required: false
+    default: "."
   token:
     description: >-
       A token that can read the pull request, the repository's issues and contents (for the Cause file:line), and, for
@@ -47,6 +64,15 @@ outputs:
   issues:
     description: The numbers that made it a bug fix (the pull request's own for its own label), a JSON array.
     value: ${{ steps.check.outputs.issues }}
+  tests:
+    description: The test files the body's Regression test part names that the pull request adds or changes, a JSON array.
+    value: ${{ steps.check.outputs.tests }}
+  proof:
+    description: With prove, fails-on-base, passes-on-base, could-not-run or skipped (nothing to prove); empty without.
+    value: ${{ steps.check.outputs.proof }}
+  load-error:
+    description: With prove, "true" when the test failed on the merge base only as far as loading (a name the fix adds).
+    value: ${{ steps.check.outputs.load-error }}
   rerun:
     description: With issue, the pull requests whose run was re-run, a JSON array.
     value: ${{ steps.check.outputs.rerun }}
@@ -56,7 +82,11 @@ outputs:
 runs:
   using: composite
   steps:
-    # Only code from this action's folder (the caller's pinned SHA) runs; the pull request's files are never read.
+    # Only code from this action's folder (the caller's pinned SHA) runs, and with prove the caller's command on the
+    # test files in path: the pull request's code, so give that job no write permission. With prove, before any git
+    # call, the checkout's .git config must be one actions/checkout writes (fork-ci git-clean): when it is not (one an
+    # earlier job left), no git runs and the proof is could-not-run with a warning; report only, so the step passes.
+    # Without prove there is no checkout and no git.
     - id: check
       shell: bash
       env:
@@ -67,4 +97,14 @@ runs:
         PR: ${{ inputs.pr }}
         ISSUE: ${{ inputs.issue }}
         REPO: ${{ inputs.repo }}
-      run: exec python3 -I "$GITHUB_ACTION_PATH/root_cause.py" --repo "$REPO" --pr "$PR" --issue "$ISSUE" --mode "$MODE" --labels "$LABELS" --title "$TITLE"
+        PROVE: ${{ inputs.prove }}
+        COMMAND: ${{ inputs.command }}
+        CHECKOUT: ${{ inputs.path }}
+      run: |
+        args=(--repo "$REPO" --pr "$PR" --issue "$ISSUE" --mode "$MODE" --labels "$LABELS" --title "$TITLE"
+              --prove "$PROVE" --command "$COMMAND" --path "$CHECKOUT")
+        if [ "$PROVE" = true ] && ! python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path "$CHECKOUT" --require; then
+          echo "::warning::root-cause: no proof, git-clean refused the checkout's git config (above)"
+          args+=(--refused)
+        fi
+        exec python3 -I "$GITHUB_ACTION_PATH/root_cause.py" "${args[@]}"

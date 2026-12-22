@@ -2000,7 +2000,8 @@ class FixedGitConfig(Base):
         self.assertEqual(set(pr_queue.UNTRUSTED_FILES), {*G.UNTRUSTED_FILES, 'shallow'})   # git_clean: shallow apart
         for folder, name in (('job-changed', 'job_changed'), ('docs-scope', 'docs_scope'),
                              ('test-select', 'test_select'), ('pr-queue/tested-base', 'tested_base'),
-                             ('weakened-tests', 'weakened_tests'), ('handoff-put', 'handoff')):
+                             ('weakened-tests', 'weakened_tests'), ('handoff-put', 'handoff'),
+                             ('root-cause', 'prove')):
             with self.subTest(module=name):
                 mod = load(name, os.path.join(ACTIONS, folder, f'{name}.py'))
                 self.assertEqual(mod.GIT_ENV, G.GIT_ENV)
@@ -2046,7 +2047,7 @@ class Actions(unittest.TestCase):
             self.assertIn('--require', first, path)
         self.assertEqual(sorted(seen), ['check-record', 'doc-check', 'docs-scope', 'handoff-get', 'handoff-put',
                                         'head-check', 'job-changed', 'pr-queue/tested-base', 'resumable-batch',
-                                        'test-select', 'weakened-tests'])
+                                        'root-cause', 'test-select', 'weakened-tests'])
 
     def test_git_clean_action_runs_prepare(self):
         with open(os.path.join(HERE, 'action.yml'), encoding='utf-8') as fh:
