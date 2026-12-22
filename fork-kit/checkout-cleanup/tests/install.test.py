@@ -71,6 +71,35 @@ class Install(unittest.TestCase):
             self.install('linux')
         self.assertFalse(os.path.exists(self.home))
 
+    def test_a_job_that_cannot_start_leaves_what_was_there(self):
+        """A masked user manager (pc-agents: "Failed to connect to bus"): the start fails. A fresh home keeps nothing
+        of this run; over an earlier install every file is as it was and its job is not stopped."""
+        def files():
+            return {os.path.relpath(os.path.join(d, n), self.home): self.read(os.path.relpath(d, self.home), n)
+                    for d, _, names in os.walk(self.home) for n in names}
+
+        def no_start(argv, **kw):
+            self.calls.append(argv)
+            fails = 'enable' in argv or 'bootstrap' in argv
+            return subprocess.CompletedProcess(argv, 1 if fails else 0, '', 'Failed to connect to bus')
+
+        for platform in ('linux', 'darwin'):
+            with self.subTest(platform), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(tool.Refused, 'bus; nothing changed'):
+                    tool.install(None, self.home, platform, no_start, '/bin')
+                self.assertFalse(os.path.exists(self.home))
+                self.install(platform)
+                before, self.calls[:] = files(), []
+                with self.assertRaisesRegex(tool.Refused, 'nothing changed'):
+                    tool.install(None, self.home, platform, no_start, '/bin')
+                self.assertEqual(files(), before)
+                if platform == 'linux':
+                    self.assertFalse([a for a in self.calls if 'disable' in a])
+                    self.assertEqual(self.calls[-1], ['systemctl', '--user', 'daemon-reload'])
+                else:
+                    self.assertEqual(self.calls[-1][1], 'bootstrap')   # the earlier job, loaded again
+                shutil.rmtree(self.home)
+
     def test_tilde_config_and_darwin_job_without_getuid(self):
         with mock.patch.dict(os.environ, {'HOME': self.home}), contextlib.redirect_stdout(io.StringIO()):
             tool.install('~/m.json', self.home, 'linux', self.run_command, '/opt/x:/bin')

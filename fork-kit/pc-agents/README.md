@@ -103,6 +103,7 @@ The kit reads the `pc-agents` section of the machine file `/etc/fork-kit/machine
 | `sudoRules`              | optional: up to 16 more sudoers lines that may name the agent, each word for word as the file has it (see "Adopting an existing user"); none by default                                                                                                                                                   |
 | `keepUserManager`        | optional, `linux` only: `true` leaves the agent's systemd user manager unmasked, so its linger and rootless Docker keep working; the agent can then run code outside the unit, and no sudo rule may name it (see "Adopting an existing user"); off by default                                             |
 | `caretakerReport`        | optional: the caretaker reporter, a kit unit that sends the agent's worktree list and pins to the caretaker's machine every minute (see "Caretaker reporter"); none by default                                                                                                                            |
+| `checkoutCleanup`        | optional: `true` runs [checkout-cleanup](../checkout-cleanup/README.md) once a day as the agent, under T3's walls, with the agent's own settings (see "Checkout cleanup"); off by default                                                                                                                 |
 
 `t3Version` must be 0.1.7 or newer: older releases have no managed policy, so they would run with none of the kit's
 locks and with updates on. A 0.1.7 pre-release counts as older (some 0.1.7 nightlies were built before the policy),
@@ -457,6 +458,29 @@ The `report` wall checks the group and the key; the `units` wall the two units. 
 does not restart T3 (its files are not T3's). Remove `caretakerReport` and run setup: the units and known_hosts go
 (the key and the group stay, so turning it on again needs no new pin).
 
+## Checkout cleanup (opt-in)
+
+[checkout-cleanup](../checkout-cleanup/README.md) deletes the agent's finished checkouts. Its own installer sets up a
+user timer, which cannot run here: the kit masks the agent's user manager. So the kit runs it: `"checkoutCleanup":
+true` in the machine file's `pc-agents` section, then `pc-agents setup`. Setup copies the tool into the release folder
+and writes `pc-agents-checkout-cleanup.service` and `.timer` (daily at 04:30, a missed day at the next start): the
+release's copy, run as the agent under T3's own walls (only its home writable, its network namespace and firewall),
+only while T3 runs and stopped with it. Like the reporter, it is set up after a kit release that knows the key (an
+older kit refuses it), and its files do not restart T3; the file, `drop-ins` and `units` walls check them.
+
+Its settings are the agent's own, `~/.config/fork-kit/checkout-cleanup.json` in the agent's home, in the machine
+file's shape (a `checkout-cleanup` section, and an `alert` section for its alert channel; the
+[example](../checkout-cleanup/checkout-cleanup.example.json)), owned by the agent: an agent in T3 can write them.
+See what a run would delete (`<home>`: `agentHome`, `/home/agent` by default):
+
+```sh
+pc-agents as-agent -- /usr/bin/python3 -I -B /opt/pc-agents/current/checkout-cleanup/bin/checkout-cleanup run --dry-run --config <home>/.config/fork-kit/checkout-cleanup.json
+```
+
+Until they are there, every daily run refuses (exit 2), deletes nothing, and the unit fails (`systemctl --failed`, and
+unit-watch's alert where it runs). Its log is the tool's own, under the agent's home. Remove the key and run setup:
+the units go, the settings and the log stay.
+
 ## Plain Linux box (`"platform": "linux"`)
 
 A machine of its own (a spare PC or laptop, a VM) with systemd and Debian 12 or Ubuntu 22.04 or newer. Here no
@@ -605,6 +629,11 @@ the fleet's other kits: remove its `pc-agents` section, or the file if nothing e
   stop while the key is made leaves `key.new` (made again) or a new `key.pub` without `key` (both made again); the key's
   owner and mode are set on every run. Turned off, an earlier run's units are stopped and removed when they are the
   kit's (the record says so); a hand-written unit of the same name is left alone.
+- **Checkout cleanup:** run again, nothing changes; each unit is written whole, so a stop half-way leaves the old or
+  the new one, never a mix, and the next run finishes. Turned off, the units are stopped and removed when they are the
+  kit's (the record says so). No settings yet: the job refuses with exit 2 and deletes nothing. A user timer an
+  earlier `checkout-cleanup-user-install` left in the agent's home fails the `user-units` wall: remove it with that
+  tool's `--uninstall` (run as the agent).
 - **Managed settings (#1771):** a kit from before the `/mnt` change gets the new unit at its next setup, and T3 restarts
   once. While that restart is pending, the `managed-settings` wall does not judge the Windows folder in the T3 still
   running under the old unit (the `restart` wall judges that T3), so setup restarts it instead of taking it down. An
@@ -760,4 +789,6 @@ empty release list or an API error do nothing and say so; old versions are prune
 A fake plain Linux box (`linux.test.py`): one run serves, a run again changes nothing, a run stopped half-way is
 finished, the WSL steps are skipped and every other wall holds, a hand-made agent, a sudo rule (allow-listed or
 wider), a Docker socket and sshd's config are checked, and an old machine file still reads as `wsl2`.
+`checkoutCleanup`: its units run the release's copy as the agent under T3's walls, the walls check them, a run again
+changes nothing, the copy refuses without settings, and off removes them.
 `apps/server/src/policy/managedSettings.forkKeys.test.ts` proves the managed policy locks the fork's settings.
