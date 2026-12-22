@@ -2,7 +2,8 @@
 (`/bin/sh -c COMMAND`, the event on stdin). A missing or failing actions-disable-guard refuses (exit 2) and says so;
 the other hooks then let the call run (exit 1) and say so. `agent-guards check` passes on the kit's own entries and
 names a hook that is missing, broken or not wired. The hooks run from a folder of stand-ins that read no machine
-file (their defaults), with HOME in a temporary folder, so nothing of the machine is read or changed.
+file (their defaults), with HOME in a temporary folder and without the runner's FACTS_DIRS, so nothing of the machine
+is read or changed.
 
   python3 -I -B fork-kit/agent-guards/tests/wiring.test.py
 """
@@ -252,16 +253,19 @@ class Check(unittest.TestCase):
 
     def setUp(self):
         Entries.setUp(self)
-        self.old_home = os.environ.get('HOME')
+        self.old_env = {k: os.environ.get(k) for k in ('HOME', 'FACTS_DIRS')}
+        self.addCleanup(self.restore_env)
         os.environ['HOME'] = self.home     # check.run's clean-up of its made-up session, in this process
-        self.addCleanup(self.restore_home)
+        # the runner's FACTS_DIRS would replace the machine file's places (in the wanted answer and in the hook)
+        os.environ.pop('FACTS_DIRS', None)
         fx.use_machine(self.machine)
 
-    def restore_home(self):
-        if self.old_home is None:
-            os.environ.pop('HOME', None)
-        else:
-            os.environ['HOME'] = self.old_home
+    def restore_env(self):
+        for k, v in self.old_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     stand_in = Entries.stand_in
 
@@ -309,6 +313,16 @@ class Check(unittest.TestCase):
         self.assertEqual([ln.split(':')[0] for ln in lines if 'facts-hook' in ln],
                          ['PASS facts-hook (SessionStart) a new session'])
         self.assertIn('context', [ln for ln in lines if 'facts-hook' in ln][0])
+
+    def test_a_facts_dirs_of_the_runner_does_not_count(self):
+        # #1729: FACTS_DIRS in the environment of the one who runs the tests replaced the test's "~/facts" (in the
+        # wanted answer and in the hook), so the check above failed on that machine and passed in CI
+        old = os.environ.get('FACTS_DIRS')
+        self.addCleanup(lambda: os.environ.pop('FACTS_DIRS', None) if old is None else
+                        os.environ.__setitem__('FACTS_DIRS', old))
+        os.environ['FACTS_DIRS'] = os.path.join(self.tmp, 'no-tables')
+        self.setUp()      # the test starts again, as it does under a runner with FACTS_DIRS set
+        self.test_facts_hook_with_a_home_folder_table_wants_and_gets_context()
 
     def test_a_hook_not_wired_is_missing(self):
         s = json.loads(json.dumps(self.settings))
