@@ -223,7 +223,8 @@ class Wiring(unittest.TestCase):
         red, issue = self.jobs['main_red'], self.jobs['main_red_issue']
         self.assertIn("needs.fork_ci_result.result == 'failure'", red['if'])
         for job in (red, issue):
-            self.assertIn("github.repository_id == '1455037189' && always()", job['if'])
+            self.assertIn("github.repository_id == '1455037189'", job['if'])
+            self.assertIn('(always() && ', job['if'])
             self.assertIn("needs.changes.outputs.main_verify != ''", job['if'])   # a push to main, never a release
         self.assertEqual(red['permissions'], {'actions': 'read', 'checks': 'read', 'contents': 'read'})
         self.assertEqual(issue['permissions'], {'issues': 'write'})

@@ -3209,7 +3209,7 @@ jobs:
   main_red:
     name: Main red
     needs: [changes, fork_ci_result]
-    if: ${{ github.repository_id == '1455037189' && always() && needs.fork_ci_result.result == 'failure' && needs.changes.outputs.main_verify != '' }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && needs.fork_ci_result.result == 'failure' && needs.changes.outputs.main_verify != '') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     # actions: read for the run and job lists and this run's records; checks: read for the failed jobs' annotations.
@@ -3279,7 +3279,7 @@ jobs:
   main_red_issue:
     name: Main red issue
     needs: [changes, fork_ci_result, main_red]
-    if: ${{ github.repository_id == '1455037189' && always() && needs.changes.outputs.main_verify != '' && (needs.fork_ci_result.result == 'success' || needs.main_red.result == 'success') }}
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && needs.changes.outputs.main_verify != '' && (needs.fork_ci_result.result == 'success' || needs.main_red.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
