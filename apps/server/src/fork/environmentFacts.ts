@@ -24,6 +24,7 @@ import * as Schema from "effect/Schema";
 
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as Settings from "../serverSettings.ts";
+import type { KitReading } from "../slots/KitFacts.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { type FactsCommandResult, FactsCommands } from "./factsCommand.ts";
 import { readPlacementForThisOs } from "./placementRead.ts";
@@ -75,6 +76,12 @@ export const ResultFields = {
    * machine. Left out with no kit, or before the kit's first answer.
    */
   agentCostMb: Schema.optionalKey(Schema.Record(Schema.String, PositiveInt)),
+  /**
+   * The tier of this machine's capacity gate, from the same answers: `full` or `machine` can say
+   * OK, `basic` never does, `none`: no kit read here, `unknown`: not read yet or not said. A slot
+   * filler on another machine sends no writer where its gate cannot pass.
+   */
+  capacityTier: Schema.optionalKey(Schema.String),
 };
 
 /**
@@ -166,10 +173,11 @@ const selfFacts = Effect.fn("EnvironmentFacts.selfFacts")(
 );
 
 /** The slot gate's last read of the kit's learned agent costs; never waits on the kit, never fails. */
-const agentCosts = Effect.gen(function* () {
+const unreadKit: KitReading = { costs: {}, tier: "unknown" };
+const kitReading = Effect.gen(function* () {
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
-  return Option.isNone(gate) ? {} : yield* gate.value.kitCosts;
-}).pipe(Effect.catchCause(() => Effect.succeed({} as Readonly<Record<string, number>>)));
+  return Option.isNone(gate) ? unreadKit : yield* gate.value.kitReading;
+}).pipe(Effect.catchCause(() => Effect.succeed(unreadKit)));
 
 /**
  * A hash of the host name: WSL takes the Windows computer name by default, so a Windows server and
@@ -200,13 +208,13 @@ export const read = Effect.gen(function* () {
         Effect.option,
         Effect.catchCause(() => Effect.succeedNone),
       );
-  const [hostResources, slots, self, usage, costs] = yield* Effect.all(
+  const [hostResources, slots, self, usage, kit] = yield* Effect.all(
     [
       hostRead,
       slotFacts(settings),
       selfFacts(settings),
       FleetUsageSnapshot.readSnapshot(),
-      agentCosts,
+      kitReading,
     ],
     { concurrency: 5 },
   );
@@ -226,13 +234,19 @@ export const read = Effect.gen(function* () {
     placement,
     fileLinks: ENVIRONMENT_FILE_LINK_AGENT_HINT,
     ...(usage === null ? {} : { usage }),
-    ...(Object.keys(costs).length === 0 ? {} : { agentCostMb: costs }),
+    ...(Object.keys(kit.costs).length === 0 ? {} : { agentCostMb: kit.costs }),
+    capacityTier: kit.tier,
   };
 }).pipe(Effect.withSpan("EnvironmentFacts.read"));
 
-// Placement's decode leaves `usage` and `agentCostMb` out: an answer it cannot read there never
-// refuses a machine (the slot filler reads the costs on its own).
-const { usage: _usage, agentCostMb: _agentCostMb, ...PlacementResultFields } = ResultFields;
+// Placement's decode leaves `usage`, `agentCostMb` and `capacityTier` out: an answer it cannot read
+// there never refuses a machine (the slot filler reads them on its own).
+const {
+  usage: _usage,
+  agentCostMb: _agentCostMb,
+  capacityTier: _capacityTier,
+  ...PlacementResultFields
+} = ResultFields;
 const AnswerFacts = Schema.Struct(PlacementResultFields);
 const decodeAnswerFacts = Schema.decodeUnknownSync(AnswerFacts);
 
