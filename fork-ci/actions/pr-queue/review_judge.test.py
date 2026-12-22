@@ -1093,23 +1093,37 @@ class SharedVectors(unittest.TestCase):
             for v in VECTORS[section]:
                 self.assertLessEqual(set(v), fields, f'{section}: {v["name"]}')
 
+    def linear_read(self, v):
+        """A linear vector's read, and the CPU time this thread spent on it in seconds. Not elapsed time: a runner busy
+        with other work keeps this thread off the CPU for a while, which says nothing of the read (#2323). Not a step
+        count either: the paths these vectors guard (a regex's backtracking, NFKC) run in C, where no Python step is."""
+        body = ''.join(text * times for text, times in v['parts'])
+        start = time.thread_time()
+        if v['fn'] in ('read_findings', 'read_findings_unmarked'):
+            said, section = rj.read_findings(body, v['fn'] == 'read_findings_unmarked')
+            got = [[list(f) for f in said], section]
+        elif v['fn'] == 'lens_key':
+            got = lens.lens_key(body)
+        elif v['fn'] == 'names_a_lens':
+            got = lens.names_a_lens(body)
+        else:
+            self.assertEqual(v['fn'], 'lens_problem')
+            got = SCAN.lens_problem({'body': body})
+        return got, time.thread_time() - start
+
     def test_every_linear_vector_in_its_time(self):   # #740 round 2: 81-91 s for one 65,000-character line before
         for v in VECTORS['linear']:   # each its own bound: a slow but not hanging path would pass a test timeout
             with self.subTest(v['name']):
-                body = ''.join(text * times for text, times in v['parts'])
-                start = time.monotonic()
-                if v['fn'] in ('read_findings', 'read_findings_unmarked'):
-                    said, section = rj.read_findings(body, v['fn'] == 'read_findings_unmarked')
-                    got = [[list(f) for f in said], section]
-                elif v['fn'] == 'lens_key':
-                    got = lens.lens_key(body)
-                elif v['fn'] == 'names_a_lens':
-                    got = lens.names_a_lens(body)
-                else:
-                    self.assertEqual(v['fn'], 'lens_problem')
-                    got = SCAN.lens_problem({'body': body})
-                self.assertLess(time.monotonic() - start, v['ms'] / 1000)
+                got, seconds = self.linear_read(v)
+                self.assertLess(seconds, v['ms'] / 1000)
                 self.assertEqual(got, v['expect'])
+
+    def test_a_linear_bound_counts_no_time_off_the_cpu(self):   # #2323: 0.5015 s on a busy runner failed a 0.5 s bound
+        v = next(v for v in VECTORS['linear'] if v['fn'] == 'read_findings')
+        with unittest.mock.patch.object(rj, 'read_findings', lambda *_: (time.sleep(0.2), ([], False))[1]):
+            got, seconds = self.linear_read(v)
+        self.assertEqual(got, [[], False])
+        self.assertLess(seconds, 0.1)
 
     def test_the_unicode_table_is_this_pythons(self):   # T3 refuses text whose code points its Unicode assigns otherwise
         """Is py_unicode the table of the Unicode the gate pins (lens.PY_UNICODE), as far as this Python can tell? On a

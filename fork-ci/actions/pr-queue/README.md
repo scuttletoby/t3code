@@ -269,7 +269,8 @@ findings read in them; lens comment scans; review rounds; what the head check
 reads of a pull request's lens posts and overrides at a head (`lens_reads`,
 `review_rounds`' lenses that must post again, the verdict), which T3's
 `lens_start` reads the same way; bodies each rule must read in linear time,
-with a time bound; the gate's Unicode version and the code points it assigns,
+with a bound on the reading thread's CPU time (`ms`; never elapsed time, which a
+busy runner stretches); the gate's Unicode version and the code points it assigns,
 and text whose code points T3's newer Unicode assigns otherwise, which T3
 refuses rather than reads another way when a rule reads them). The Python tests
 and T3's pure copy of these rules (`apps/server/src/fork/reviewRules/`) both replay
