@@ -3196,3 +3196,109 @@ jobs:
             exit 1
           fi
           echo "fork-full-result: the full run of this head is green" >> "$GITHUB_STEP_SUMMARY"
+
+  # Red main (#862 S6): a push run of main whose post-merge check (`changes`' `verify` step, `main_verify`) left
+  # fork-ci-result red. Which merge since L, the newest main commit that passed `Main verified`, made it red, and is it
+  # a flake or a clash (.github/scripts/fork-main-red.py)? `find` reads the failing test files (the fork test records
+  # and the failed jobs' failure annotations) and the merges since L; `bisect` runs only those files, on the merges
+  # in between when there are several, then once more on the first red one: red again is a clash, green a flake. No
+  # failing test file (a build or setup failure) or no L: no merge is named. The tests run the merged code, so this
+  # job's token only reads and the bisect step gets none; main_red_issue files the issue. Not needed by
+  # fork_ci_result (it comes after it, on main only; fork-contracts.test.py RESULT_OPTIONAL). Never on a release
+  # run (`main_verify` is empty there). Test: fork-main-red.test.py.
+  main_red:
+    name: Main red
+    needs: [changes, fork_ci_result]
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && needs.fork_ci_result.result == 'failure' && needs.changes.outputs.main_verify != '') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # actions: read for the run and job lists and this run's records; checks: read for the failed jobs' annotations.
+    permissions:
+      actions: read
+      checks: read
+      contents: read
+    outputs:
+      verdict: ${{ steps.bisect.outputs.verdict }}
+    steps:
+      # L lies within MAX_RANGE_COMMITS of the push (fork-tested-tree.py), so 101 commits hold every merge since it.
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          fetch-depth: 101
+          filter: blob:none
+
+      - name: Download the fork test records
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          pattern: fork-test-records-*
+          path: ${{ runner.temp }}/fork-test-records
+
+      - name: Failing test files and the merges since L
+        id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          RECORDS: ${{ runner.temp }}/fork-test-records
+          PLAN: ${{ runner.temp }}/main-red-plan.json
+        run: python3 -I .github/scripts/fork-main-red.py find
+
+      - name: Install PyYAML
+        if: steps.find.outputs.bisect == 'true' && steps.find.outputs.python == 'true'
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y -qq python3-yaml
+          fi
+
+      - name: Setup CI dependencies
+        if: steps.find.outputs.bisect == 'true' && steps.find.outputs.node == 'true'
+        uses: ./.github/actions/fork-setup-ci-deps
+
+      - name: Install Chromium for the browser tests
+        if: steps.find.outputs.bisect == 'true' && steps.find.outputs.browser == 'true'
+        run: node apps/web/node_modules/playwright/cli.js install --with-deps --only-shell chromium
+
+      # No token here: the failing files run on other commits of main (INSTALL again when their dependencies differ).
+      - name: Bisect, then run the failing files once more on the first red merge
+        id: bisect
+        if: steps.find.outcome == 'success'
+        env:
+          PLAN: ${{ runner.temp }}/main-red-plan.json
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          INSTALL: ${{ steps.find.outputs.node == 'true' && 'vp install' || '' }}
+        run: python3 -I .github/scripts/fork-main-red.py bisect
+
+  # The issues of red main (#862 S6), from main_red's verdict, which it treats as data: a clash files one
+  # `Main red: <test file> since #<PR>` issue per failing file (found again by that exact title), from which the host
+  # conveyor queues one fix writer (`main-red-<sha12>`); a flake not on .github/fork-known-flakes.json files one
+  # `Main flake: <test file>`. A green push run that passed `Main verified` closes every open Main red issue, with a
+  # comment linking it. The only job of this workflow that writes an issue: it checks out this script and the
+  # known-flakes list only, and runs no test. Test: fork-main-red.test.py.
+  main_red_issue:
+    name: Main red issue
+    needs: [changes, fork_ci_result, main_red]
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (always() && needs.changes.outputs.main_verify != '' && (needs.fork_ci_result.result == 'success' || needs.main_red.result == 'success')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - name: Checkout the script
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: |
+            /.github/scripts/fork-main-red.py
+            /.github/fork-known-flakes.json
+          sparse-checkout-cone-mode: false
+
+      - name: File or close the Main red issues
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RESULT: ${{ needs.fork_ci_result.result }}
+          VERIFIED: ${{ needs.changes.outputs.main_verify }}
+          VERDICT: ${{ needs.main_red.outputs.verdict }}
+        run: python3 -I .github/scripts/fork-main-red.py issues

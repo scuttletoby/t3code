@@ -446,12 +446,15 @@ jobs:
     # A called workflow's job may not ask for more than this grants, even a skipped one, or GitHub
     # refuses the whole run at start-up: fork-release.yml's tests job asks for actions: write
     # (fork-tests.yml's fleet_watch) and pull-requests: read (fork-tests.yml's head-run pull
-    # request lookup). fork-release.yml's top level keeps its other jobs at read.
+    # request lookup), checks: read and issues: write (fork-tests.yml's main_red jobs, a push to
+    # main only). fork-release.yml's top level keeps its other jobs at read.
     # Test: fork-reusable-permissions.test.py. id-token and attestations: its publish job attests
     # the build provenance.
     permissions:
       actions: write
+      checks: read
       contents: write
+      issues: write
       id-token: write
       attestations: write
       pull-requests: read
