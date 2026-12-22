@@ -750,6 +750,17 @@ class Scan(unittest.TestCase):
         self.assertIn('user unit sync.timer recovered: no longer stuck', '\n'.join(self.out))
         self.assertEqual(self.state()['units'], {})
 
+    def test_a_note_from_another_kit_is_sent_once_redacted_and_kept_for_the_next_scan_while_t3_is_down(self):
+        self.w.api.mode = 'down'
+        self.assertEqual(cli.note(self.cfg, self.w, f'[services] box-a: web crashed {FAKE_TOKEN}', self.out.append), 1)
+        self.assertEqual(self.w.api.sent, [])
+        self.w.api.mode = 'up'
+        self.assertEqual(self.scan(), 0)
+        self.assertEqual(self.texts(), ['[services] box-a: web crashed ***'])
+        self.assertEqual(self.scan(), 0)
+        self.assertEqual(len(self.texts()), 1)
+        self.assertEqual(cli.main(['note']), 2)                         # no text: the usage, nothing queued
+
     def test_the_example_machine_file_section_parses(self):
         with open(os.path.join(os.path.dirname(KIT), 'common', 'machine.example.json'), encoding='utf-8') as f:
             section = json.load(f)[cli.KIT]
