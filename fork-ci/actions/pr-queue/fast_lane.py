@@ -5,7 +5,8 @@ base branch.
 
 One sweep (FastLane.sweep), oldest pull request first:
   - left alone: a draft, one that is not ready (`ready`: auto-merge armed, a label, or every open one), one with a
-    `hold_labels` label, one by an author not in `authors` (when set: a public repository's owner-only lane).
+    `hold_labels` label, one by an author not in `authors` (when set: a public repository's owner-only lane). A label
+    readies only a pull request of the same repository, and only when its newest putting-on was by a writer.
   - a merge conflict (DIRTY, CONFLICTING): told once per head (notify_command too); its author resolves it. GitHub
     cannot update a branch that conflicts, so nothing else can move it.
   - every required check's newest run passed, counted as the base's rules count them (as_ruled: a check they pin to
@@ -84,6 +85,7 @@ class FastLane:
     def __init__(self, q):
         self.q, self.cfg, self.fast, self.repo = q, q.cfg, q.cfg.fast, q.repo
         self.base_cache, self.rules_cache, self.wf_cache, self.label_ready = {}, {}, {}, False
+        self.labellers, self.writers = {}, {}
 
     # --- which pull requests ----------------------------------------------------------------------------------------
     def ready(self, p):
@@ -95,8 +97,41 @@ class FastLane:
         mode = self.fast.ready
         if mode == 'auto-merge' and not p.get('autoMergeRequest'):
             return False, 'auto-merge is off'
-        if mode.startswith('label:') and mode[6:].casefold() not in labels:
-            return False, f'no {mode[6:]} label'
+        if mode.startswith('label:'):
+            if mode[6:].casefold() not in labels:
+                return False, f'no {mode[6:]} label'
+            # Anyone with triage can label, and a push to a fork's branch can follow the label unseen (GitHub turns
+            # auto-merge off then, never a label); a branch of this repository only a writer can push.
+            if p.get('isCrossRepository'):
+                return False, 'a label never readies a pull request from another repository'
+            n = p.get('number')
+            if n not in self.labellers:
+                self.labellers[n] = self.labelled_by_writer(n, mode[6:])
+                if not self.labellers[n][0]:
+                    print(f'skip #{n}: {self.labellers[n][1]}')
+            return self.labellers[n]
+        return True, ''
+
+    def labelled_by_writer(self, n, label):
+        """(True, '') when the newest time `label` was put on PR n, someone with write access did it; else (False, why).
+        A failed read is a no."""
+        r = self.q.gh('api', '--paginate', f'repos/{self.repo}/issues/{n}/events?per_page=100', '--jq',
+                      '.[]|select(.event=="labeled")|{a: .actor.login, l: .label.name}|tojson')
+        try:
+            events = [json.loads(x) for x in r.stdout.splitlines() if x.strip()] if r.returncode == 0 else None
+            who = [e['a'] for e in events if (e['l'] or '').casefold() == label.casefold()][-1:] if events is not None \
+                else None
+        except (ValueError, KeyError, TypeError, AttributeError):
+            who = None
+        if not who or not isinstance(who[0], str):
+            return False, f'who put the {label} label on could not be read'
+        login = who[0]
+        if login not in self.writers:   # the write token: GitHub shows a user's permission to a writer
+            r = self.q.gh_write('api', f'repos/{self.repo}/collaborators/{urllib.parse.quote(login, safe="")}/permission',
+                                '--jq', '.permission')
+            self.writers[login] = r.returncode == 0 and r.stdout.strip() in ('admin', 'write')
+        if not self.writers[login]:
+            return False, f'the {label} label was put on by {login}, who has no write access'
         return True, ''
 
     # --- the checks -------------------------------------------------------------------------------------------------
@@ -373,16 +408,23 @@ class FastLane:
         return self.label_ready
 
     def follow_up(self, p, check, item, evidence):
-        """One issue per check and pull request (the same title is reused, open or closed); its number, or None."""
+        """One issue per check and pull request (the same title is reused, open or closed); its number, or None. Search
+        finds the title among any number of issues but lists a new one only a moment later: the newest 100 cover that."""
         n, label = p['number'], self.fast.unrelated.issue_label
         title = issue_title(check, n)
-        r = self.q.gh('issue', 'list', '--repo', self.repo, '--label', label, '--state', 'all', '--limit', '1000',
-                      '--json', 'number,title,state')
-        try:
-            have = [(i['number'], i.get('state')) for i in json.loads(r.stdout) if i.get('title') == title] \
-                if r.returncode == 0 else None
-        except (ValueError, KeyError, TypeError):
-            have = None
+        have = set()
+        for how in (('--search', f'in:title "failed on #{n} without"'), ()):
+            r = self.q.gh('issue', 'list', '--repo', self.repo, '--label', label, '--state', 'all', *how,
+                          '--limit', '100', '--json', 'number,title,state')
+            try:
+                got = json.loads(r.stdout) if r.returncode == 0 else None
+                if not isinstance(got, list) or (how and len(got) >= 100):   # a cut-off search may miss it
+                    have = None
+                    break
+                have |= {(i['number'], i.get('state')) for i in got if i.get('title') == title}
+            except (ValueError, KeyError, TypeError, AttributeError):
+                have = None
+                break
         if have is None:
             print(f'#{n}: the {label} issues could not be read: no issue filed twice, so no bypass this run')
             return None
@@ -440,6 +482,7 @@ class FastLane:
         rollup = self.q.gate_rollup(now.get('statusCheckRollup'), head, n)
         if rollup is None:
             return f'its {self.cfg.head_check} check could not be read'
+        self.labellers.pop(n, None)   # the label may have been put on again since
         now = self.as_ruled({**now, 'statusCheckRollup': rollup})
         if now is None:
             return 'its checks could not be read again'
