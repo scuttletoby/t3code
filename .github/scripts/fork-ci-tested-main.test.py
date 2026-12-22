@@ -186,10 +186,11 @@ class Wiring(unittest.TestCase):
         self.assertNotIn('if', tested, 'the tested step must run in every mode')
         self.assertGreater(names.index('Tested main'), names.index('Resolve the commit to test'))
         self.assertEqual(tested['id'], 'tested')
-        # A push to main whose caches were warm skips every test job: it tested no main commit, so it posts none
-        # (and so no fork-full-result).
+        # A push to main whose caches were warm and whose post-merge check had nothing to test skips every test
+        # job: it tested no main commit, so it posts none (and so no fork-full-result).
         self.assertEqual(changes['outputs']['tested_main'],
-                         "${{ !steps.warm.outputs.warmed_by && steps.tested.outputs.tested_main || '' }}")
+                         "${{ (steps.verify.outputs.mode != 'nothing' || !steps.warm.outputs.warmed_by) && "
+                         "steps.tested.outputs.tested_main || '' }}")
         self.assertEqual(tested['env']['RESOLVED'], '${{ steps.resolve.outputs.sha }}')
         self.assertEqual(tested['env']['PR_BASE'], '${{ steps.resolve.outputs.pr_base }}')
         self.assertNotIn('TIER', tested['env'], '#1858: every pull request run is full; no tier holds the record back')
