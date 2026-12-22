@@ -8,16 +8,16 @@
 MB alone (default 3072): does the capacity rule admit one job that costs exactly MB, at pressure level "ok" (without
 its job floor, which is for a job heavy counts). --kind: does it admit one piece of KIND (agent-writer, job-build,
 build, ...); with MB too, that piece declares MB (a floor of its cost), and the rule alone decides (its job floor too).
-An OK can show need= above free=: free= counts every agent at its peak at once, a job leaves room for their usual use
-and two that grow.
+free= is the one budget every asker uses (#882 S7): available less the margin, reservations and what live pieces
+likely still grow (each agent its usual use, one in three its whole growth; each job all it owes). An OK can show
+need= above free= only for the floor: the only job (or one of the first agents) may start while the machine stays
+above the severe line.
 
 Output: ONE line (#1150), so nobody needs to pipe it to see the answer:
   OK: free=<MB>MB need=<MB>MB available=<MB>MB swapfree=<MB>MB disk=<GB>GB
   NOT OK: <why> (free=<MB>MB need=<MB>MB available=<MB>MB swapfree=<MB>MB disk=<GB>GB)
 with ` held=<MB>MB` after available= when reservations (reserve.d) hold memory back from this caller (--long names
-them), ` room=<MB>MB` after disk= on a budget refusal (the room the rule checked the ask against: available less the
-margin, unused reservations, the usual use of running agents (jobs: all they owe) and the growth it keeps; <why>
-names each term and the largest; free= counts every agent's whole debt, so it can be far below room=), ` notes=<n>`
+them), ` notes=<n>`
 when heavy facts has notes (--long shows them), and last ` reservations=<name>:<MB>MB/until-<end>`
 (`<name>:own/until-<end>` for the caller's own; comma-separated) naming every reservation of reserve.d that holds
 now with its end, so whoever reads the answer is reminded of it. Every reservation ends (lib/heavy_facts.py
@@ -143,7 +143,6 @@ def short_line(verdict, why, d, need, disk):
     nums = (f'free={m["freeMb"]}MB need={need if need is not None else m["costMb"]}MB '
             f'available={max(0, (m["availableMb"] or 0) - (m["holdMb"] or 0))}MB'
             + (f' held={m["holdMb"]}MB' if m['holdMb'] else '') + f' swapfree={m["swapFreeMb"]}MB {disk}'
-            + (f' room={m["roomMb"]}MB' if m.get('roomMb') is not None else '')
             + (f' notes={len(d["notes"])}' if d['notes'] else '') + named(d))
     return f'OK: {nums}' if verdict == 'free' else f'NOT OK: {why} ({nums})'
 

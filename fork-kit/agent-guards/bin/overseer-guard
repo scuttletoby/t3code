@@ -46,10 +46,23 @@ tool call for IDLE_RESET_SECONDS starts a new one. Stop does not: Claude Code ru
 guard cannot see another one (agent-slots, bg-guard) block the Stop, and a blocked Stop goes on under the same prompt
 id with the time it has spent. Only a Stop without a prompt id (an old Claude Code) ends the turn's state.
 
+Stop, the reply rules (#2386 rules 3 and 4), judged on the transcript's last REPLY_TAIL_BYTES:
+  after-answer   all tool calls come before the reply text: a text of answerChars or more before a tool call of the
+                 turn, or a turn with tool calls whose final reply (the event's last_assistant_message) is empty.
+                 t3_submit_output is a reply, not a tool call
+  unposted-link  a GitHub issue, pull request or discussion link (or a comment of one) on a line of the turn's text
+                 that claims a post (CLAIM) while no tool result and no message of the thread carries it (the link,
+                 its #number, its "number", or a comment link's id). A link the agent wrote into a call is no proof
+The turn is what follows the last message, task notification or Stop hook feedback (not a reminder or a summary), so
+the work a Stop hook sends back is judged on its own; and a Stop with stop_hook_active is never judged, so this
+never loops with another Stop hook. replyLogOnly (default true) only logs; false blocks the stop with the reason.
+A missing or unreadable transcript judges nothing. The rules keep no state: a run again gives the same answer.
+
 Settings (machine file, overseerGuard): logOnly true (nothing is refused or cut; each call that would be is written
 to the log; only an explicit false refuses), callCapSeconds 30, turnBudgetSeconds 120, turnWallSeconds 600, passTools
 [] (more tool names that pass: the exact name, or a T3 tool's name after its server), editDirs [], refuseCommands []
-({"match": regex at the start of a command's own words, "why": text}), stateDir ~/.local/state/overseer-guard (log.jsonl,
+({"match": regex at the start of a command's own words, "why": text}), replyLogOnly true and answerChars 300 (the
+reply rules above), stateDir ~/.local/state/overseer-guard (log.jsonl,
 its older half log.jsonl.1, and TURNS/: one turn state per session, written under a lock held LOCK_WAIT_SECONDS at
 most; the guard's own files there idle for PRUNE_DAYS are removed, nothing else. An overseer may not name TURNS in a
 command, remove a folder above it or edit it, even in editDirs: that would undo its turn).
@@ -81,7 +94,15 @@ PERSON_TOOLS = ('AskUserQuestion', 'request_secret')   # their time is a person'
 LOCK_WAIT_SECONDS = 2        # the turn state's lock, waited for at most this long
 LATE_SECONDS = 5             # a call's end event reaches its hook at most about this long after the call ended
 DEFAULTS = {'logOnly': True, 'callCapSeconds': 30, 'turnBudgetSeconds': 120, 'turnWallSeconds': 600, 'passTools': [],
-            'editDirs': [], 'refuseCommands': [], 'stateDir': '~/.local/state/overseer-guard', 't3ServerState': ''}
+            'editDirs': [], 'refuseCommands': [], 'replyLogOnly': True, 'answerChars': 300,
+            'stateDir': '~/.local/state/overseer-guard', 't3ServerState': ''}
+REPLY_TAIL_BYTES = 8 << 20   # the transcript's end read at Stop; a link seen only before it does not count
+FEEDBACK = 'Stop hook feedback:'                  # how Claude Code hands a blocked stop's reason back
+REPLY_TOOLS = (T3_PREFIX + 't3_submit_output',)   # a child's reply to its parent, given as a tool call
+LINK = re.compile(r'https?://github\.com/([\w.-]+/[\w.-]+)/(?:issues|pull|discussions)/(\d+)[^\s#)\]>"\'`]*'
+                  r'(?:#(?:issuecomment-|discussion_r|pullrequestreview-|discussioncomment-)(\d+))?', re.I)
+CLAIM = re.compile(r'\b(?:posted|filed|opened|created|commented|replied|submitted|raised|left|added|wrote|new)\b',
+                   re.I)
 INSTEAD = 'Delegate this to a child or a sub-orchestrator (delegate_task, or a background Agent), or queue it.'
 AGENT_TOOLS = ('Agent', 'Task')
 WAIT_TOOLS = ('WaitForMcpServers', 'preview_wait_for', 'playtest')   # tools that hold the call (MCP: by name)
@@ -883,12 +904,14 @@ def state_path(settings, event):
     return os.path.join(settings['stateDir'], TURNS, re.sub(r'[^A-Za-z0-9_-]', '_', sid)[:128] + '.json')
 
 
-def log(settings, event, what_, why):
-    """One line of log.jsonl: what the guard did or, with logOnly, would have done. Never raises."""
+def log(settings, event, what_, why, log_only=None):
+    """One line of log.jsonl: what the guard did or, with logOnly (`log_only`: the setting of that rule), would have
+    done. Never raises."""
     ti = event.get('tool_input') if isinstance(event.get('tool_input'), dict) else {}
     call = next((ti[k] for k in ('command', 'file_path', 'notebook_path', 'path', 'description')
                  if isinstance(ti.get(k), str)), '')
-    line = {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'logOnly': settings['logOnly'], 'what': what_,
+    line = {'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'logOnly': settings['logOnly'] if log_only is None else log_only, 'what': what_,
             'tool': event.get('tool_name'), 'why': why, 'call': call[:200], 'session': event.get('session_id')}
     path = os.path.join(settings['stateDir'], LOG)
     try:
@@ -919,6 +942,120 @@ def after(settings, event):
     elif name == 'Stop' and event.get('prompt_id') is None and state_path(settings, event) \
             and os.path.isfile(state_path(settings, event)):
         os.unlink(state_path(settings, event))   # no prompt ids: only Stop, a message or idle time end a turn
+
+
+def _blocks(entry):
+    content = entry['message'].get('content') if isinstance(entry.get('message'), dict) else None
+    if isinstance(content, str):
+        return [{'type': 'text', 'text': content}]
+    return [b for b in content if isinstance(b, dict)] if isinstance(content, list) else []
+
+
+def _text(value):
+    """The text of a block's text or tool_result content (a string, or a list of text blocks)."""
+    if isinstance(value, str):
+        return value
+    if isinstance(value, list):
+        return '\n'.join(b['text'] for b in value if isinstance(b, dict) and isinstance(b.get('text'), str))
+    return ''
+
+
+def read_turn(path):
+    """(the assistant blocks of the turn the transcript ends with, the thread's text that is not the agent's own: tool
+    results and messages). The turn starts after the last message, task notification or Stop hook feedback; a
+    reminder (isMeta) or a summary does not start one, and a cut or garbled line is skipped. Raises OSError."""
+    with open(path, 'rb') as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - REPLY_TAIL_BYTES))
+        lines = f.read().split(b'\n')[1 if size > REPLY_TAIL_BYTES else 0:]
+    turn, given = [], []
+    for line in lines:
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(entry, dict):
+            continue
+        blocks = _blocks(entry)
+        if entry.get('type') == 'assistant' and not entry.get('isSidechain'):
+            turn += blocks
+        elif entry.get('type') == 'user':
+            results = [_text(b.get('content')) for b in blocks if b.get('type') == 'tool_result']
+            texts = [_text(b.get('text')) for b in blocks if b.get('type') == 'text']
+            given += results + texts
+            if not results and any(t.strip() for t in texts) and not any(
+                    entry.get(k) for k in ('isMeta', 'isCompactSummary', 'isSidechain')):
+                turn = []
+    return turn, '\n'.join(given)
+
+
+def _backed(m, given):
+    """True when the thread's other text carries link `m`: the link, its #number or "number", or its comment's id."""
+    repo, number, comment = m.group(1), m.group(2), m.group(3)
+    if comment:
+        return re.search(rf'(?<!\d){comment}(?!\d)', given) is not None
+    return re.search(rf'{re.escape(repo)}/(?:issues|pull|discussions)/{number}(?!\d)|#{number}(?!\d)'
+                     rf'|"?number"?\s*[:=]\s*{number}(?!\d)', given, re.I) is not None
+
+
+def reply_rules(settings, event):
+    """[(what, why)]: the reply rules this Stop's turn breaks (#2386 rules 3 and 4). Raises OSError for a transcript
+    that cannot be read."""
+    path = event.get('transcript_path')
+    if event.get('stop_hook_active') or not isinstance(path, str) or not path:
+        return []
+    blocks, given = read_turn(path)
+    final = event.get('last_assistant_message')
+    if isinstance(final, str) and final.strip():
+        blocks.append({'type': 'text', 'text': final})
+    found, text, tools, texts = [], '', False, []
+    for b in blocks:
+        ti = b.get('input') if isinstance(b.get('input'), dict) else {}
+        part = _text(b.get('text')) if b.get('type') == 'text' else '\n'.join(
+            v for v in ti.values() if isinstance(v, str)) if b.get('type') == 'tool_use' and b.get('name') in REPLY_TOOLS \
+            else None
+        if part is not None:
+            text += '\n' + part
+            texts.append(part)
+        elif b.get('type') == 'tool_use':
+            if len(text.strip()) >= settings['answerChars'] and not found:
+                found.append(('after-answer', f'you wrote a reply ({len(text.strip())} characters) before tool calls '
+                              f'({b.get("name")}), so it is not the last thing the person sees'))
+            tools, text = True, ''
+    if tools and final == '' and not text.strip() and not found:
+        found.append(('after-answer', 'this turn ends with tool calls and no reply text'))
+    unposted = []
+    for line in '\n'.join(texts).splitlines():
+        if CLAIM.search(line):
+            unposted += [m.group(0) for m in LINK.finditer(line) if not _backed(m, given)]
+    if unposted:
+        found.append(('unposted-link', f'your reply links {", ".join(dict.fromkeys(unposted))} as posted, but no '
+                      'tool result or message of this thread carries it'))
+    return found
+
+
+REPLY_FIX = {'after-answer': 'All tool calls come before the reply. Write your whole reply now as your last text, '
+                             'with no more tool calls.',
+             'unposted-link': 'Read the post\'s own result (or look the post up) and give the link it returned, or '
+                              'say the post did not go through.'}
+
+
+def stop_reply(settings, event):
+    """The Stop's block (a dict) when a reply rule is broken and replyLogOnly is false, else None; each broken rule
+    is logged. Its own error is logged and blocks nothing."""
+    try:
+        found = reply_rules(settings, event)
+    except (OSError, ValueError, TypeError, KeyError) as e:
+        log(settings, event, 'reply-unchecked', f'the transcript cannot be read ({type(e).__name__}: {e})',
+            settings['replyLogOnly'])
+        return None
+    for what_, why in found:
+        log(settings, event, what_, why, settings['replyLogOnly'])
+    if not found or settings['replyLogOnly']:
+        return None
+    return {'decision': 'block', 'reason': f'{NAME} (#2386): ' + ' '.join(
+        f'{why[0].upper()}{why[1:]}. {REPLY_FIX[what_]}' for what_, why in found)}
 
 
 def provider_overseer(settings, event):
@@ -963,15 +1100,21 @@ def main(argv=None):
         elif config.first_notice(text, event):
             notice = config.notice(NAME, problem, event)
     if not provider and (os.environ.get(ROLE_ENV) != ROLE or event.get('agent_id') or name != 'PreToolUse'):
+        block, mine = None, os.environ.get(ROLE_ENV) == ROLE and not event.get('agent_id')
         try:
-            if os.environ.get(ROLE_ENV) == ROLE and not event.get('agent_id'):
+            if mine:
                 after(settings, event)
         except BaseException:   # noqa: BLE001 - these events fail open
             pass
+        try:
+            if mine and name == 'Stop':
+                block = stop_reply(settings, event)
+        except BaseException as e:   # noqa: BLE001 - a Stop is never held by the guard's own bug
+            log(settings, event, 'error', f'{NAME}: the reply rules failed ({type(e).__name__}: {e})')
         if problem:
             sys.stderr.write(_problem_text(problem) + '\n')
-        if notice:
-            print(json.dumps(notice))
+        if notice or block:
+            print(json.dumps(dict(notice or {}, **(block or {}))))
         return 0
     def say(text):
         nonlocal notice
