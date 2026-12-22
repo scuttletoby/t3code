@@ -1,7 +1,8 @@
 /**
  * Fork: a Claude run never finishes on another model than it asked for. Claude Code's refusal
  * fallback is turned off, and a turn fails when a downgrade still happens or a refusal ends it.
- * The adapter calls `turnFallbackOff`, `make`, `observe` and `settle`, one seam line each.
+ * The adapter calls `turnFallbackOff`, `make`, `observe` and `settle`, one seam line each;
+ * text generation (`claude -p`) calls `fallbackOffEnv`.
  */
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
 import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
@@ -18,13 +19,18 @@ import {
 /** Claude Code's switch that turns the refusal fallback off. */
 const NO_REFUSAL_FALLBACK_ENV = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK";
 
+/** `environment` (the server's own when unset) with the switch on. */
+export function fallbackOffEnv(environment: NodeJS.ProcessEnv | undefined): NodeJS.ProcessEnv {
+  return { ...(environment ?? process.env), [NO_REFUSAL_FALLBACK_ENV]: "1" };
+}
+
 /**
  * Sets the env switch on the query options. It goes in the process env, not the flag settings,
  * so a `--settings <file>` launch argument keeps working and recorded `query.open` frames stay
  * as they are.
  */
 export function turnFallbackOff(options: { env?: NodeJS.ProcessEnv | undefined }): void {
-  options.env = { ...(options.env ?? process.env), [NO_REFUSAL_FALLBACK_ENV]: "1" };
+  options.env = fallbackOffEnv(options.env);
 }
 
 /**
@@ -137,9 +143,10 @@ type TurnStatus = "completed" | "interrupted" | "failed" | "cancelled";
  * One adapter's downgrade guard. `stop` is the adapter's stalled-turn stop, the last resort for
  * a turn that neither an interrupt nor a closed process settled: it closes the process whatever
  * turn runs there by then, so it runs only while the refused turn is still the active one.
+ * `catalog` is read at each check: the adapter reloads its catalog every turn and steer.
  */
 export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends TurnLike, E>(
-  catalog: ClaudeModelCatalog,
+  catalog: () => ClaudeModelCatalog,
   stop: (
     context: C,
     failure: OrchestrationV2ProviderFailure,
@@ -243,7 +250,7 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     }
     if (!known || !(superseding || refusedProcesses.has(live))) return Effect.void;
     const asked = [requested, live.selection.apiModelId];
-    const check = claudeModelDowngradeCheck(catalog, asked, reported);
+    const check = claudeModelDowngradeCheck(catalog(), asked, reported);
     if ("skipped" in check) {
       // Ids are not logged: a gateway id can name a private deployment.
       return Effect.logInfo("orchestration-v2.claude-model-downgrade-check-skipped", {
