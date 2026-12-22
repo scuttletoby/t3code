@@ -312,7 +312,7 @@ class Busy(WithMachineFile):
         d = Path(os.path.realpath(tempfile.mkdtemp(prefix='stacks-free-')))
         self.addCleanup(shutil.rmtree, d, True)
         command = d / 'stacks'
-        command.write_text(f'#!{sys.executable} -I -B\nimport sys\nsys.path.insert(0, {LIB!r})\n'
+        command.write_text(f'#!{sys.executable} -IB\nimport sys\nsys.path.insert(0, {LIB!r})\n'
                            f'from stacks import cli\ncli.MACHINE_PATH, cli.OWNER_UID = {str(self.machine)!r}, '
                            f'{os.getuid()}\nsys.exit(cli.main(sys.argv[1:]))\n')
         text = (Path(KIT).parent / 'common' / 'free' / 'stacks-busy').read_text()
