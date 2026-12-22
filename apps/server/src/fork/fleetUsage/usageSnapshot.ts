@@ -74,6 +74,18 @@ const hubIdentity = (account: {
   return { identity: account.workspaceId ? `${base}:${account.workspaceId}` : base, base };
 };
 
+/** A provider's stable account id and base, as `FleetUsageSourceAccount` holds them. */
+export const providerIdentity = (
+  provider: ServerProvider,
+): Pick<FleetUsageSourceAccount, "identity" | "base"> => {
+  const identity = providerAccountIdentity(provider);
+  if (identity === null) return { identity: null, base: null };
+  return {
+    identity: identity.workspaceId ? `${identity.base}:${identity.workspaceId}` : identity.base,
+    base: identity.base,
+  };
+};
+
 /** The providers this machine runs, as its Limits show them (`providersWithLimits`). */
 export const providerSource: FleetUsageSource = {
   id: "providers",
@@ -85,17 +97,10 @@ export const providerSource: FleetUsageSource = {
     return providersWithLimits(providers).flatMap((provider) => {
       const limits = provider.usageLimits;
       if (limits === undefined) return [];
-      const identity = providerAccountIdentity(provider);
       return [
         {
           driver: provider.driver,
-          identity:
-            identity === null
-              ? null
-              : identity.workspaceId
-                ? `${identity.base}:${identity.workspaceId}`
-                : identity.base,
-          base: identity?.base ?? null,
+          ...providerIdentity(provider),
           local: provider.instanceId,
           name: provider.displayName?.trim() || driverName(provider.driver),
           plan: provider.auth.label?.trim() || undefined,

@@ -53,7 +53,7 @@ class GardenerInstaller(kit_install.Installer):
     CHECKS = ('checks/align', 'checks/checkouts', 'checks/ci-cost', 'checks/cleaner-daily', 'checks/context-budget', 'checks/disk',
               'checks/efficiency-done', 'checks/facts', 'checks/flakes', 'checks/install-drift', 'checks/machine-tools',
               'checks/queue-wait', 'checks/reservations', 'checks/review-tiers', 'checks/tool-turns', 'checks/units',
-              'checks/workflows-off', 'checks/worktrees')
+              'checks/usage-pace', 'checks/workflows-off', 'checks/worktrees')
     # the gate's own code, imported by review-tiers, never copied into the kit's source (GATE_SOURCE)
     GATE = ('gate/config.py', 'gate/lens.py', 'gate/review_config.py', 'gate/review_glob.py', 'gate/review_judge.py',
             'gate/review.vectors.json')
