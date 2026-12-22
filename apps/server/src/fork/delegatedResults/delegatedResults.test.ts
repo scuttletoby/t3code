@@ -26,6 +26,7 @@ import {
   reminderText,
   remoteActivity,
   resultDelivery,
+  supervisorReportIds,
   toldOrphanKeys,
   toldReminderKeys,
 } from "./delegatedResults.ts";
@@ -126,6 +127,16 @@ describe("reminder ids", () => {
     const other = reminderBatchIds(ThreadId.make("other"), ids("c"));
     const orphan = orphanBatchIds(PARENT, [linked("a")]);
     expect(toldReminderKeys(PARENT, [other.messageId, orphan.messageId])).toEqual(new Set());
+  });
+
+  it("counts the supervisor's report message as told for its task, one id per run", () => {
+    const run1 = supervisorReportIds(PARENT, NodeId.make("a"), "report_undelivered:thread:c:a@r1");
+    const run2 = supervisorReportIds(PARENT, NodeId.make("a"), "report_undelivered:thread:c:a@r2");
+    expect(run1.messageId).not.toBe(run2.messageId);
+    expect(toldReminderKeys(PARENT, [run1.commandId])).toEqual(
+      new Set([reminderKey(NodeId.make("a"))]),
+    );
+    expect(named(reminderBatches(PARENT, tasks("a", "b"), [run1.messageId]))).toEqual([["b"]]);
   });
 
   it("reminds only tasks not reminded yet: a grown set names just the new one", () => {

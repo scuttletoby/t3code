@@ -192,6 +192,8 @@ export interface SupervisorEvent {
   readonly evidence: string;
   /** `<kind>:<subject>:<episode>`; one delivery per key. */
   readonly key: string;
+  /** A report event's delegated task. */
+  readonly task?: string;
 }
 
 export interface SupervisorJudgment {
@@ -485,13 +487,17 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     episode: string,
     evidence: string,
     notify?: string,
+    task?: string,
   ) => {
     const key = `${kind}:${subject}:${episode}`;
-    events.push(
-      notify === undefined
-        ? { kind, subject, evidence, key }
-        : { kind, subject, notify, evidence, key },
-    );
+    events.push({
+      kind,
+      subject,
+      ...(notify === undefined ? {} : { notify }),
+      evidence,
+      key,
+      ...(task === undefined ? {} : { task }),
+    });
   };
 
   // Targets: a waiter still waits on something that has ended, failed or is gone.
@@ -722,6 +728,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
           episode,
           `Run ${due.id} ${due.status} with a stored final message; ${task.parent} holds no receipt of it.${tail}`,
           task.parent,
+          task.id,
         );
       } else {
         // Also when a green PR waits only on a review or the merge queue: the missing report is the fact.
@@ -731,6 +738,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
           episode,
           `Run ${due.id} ended without a report (${due.status}, no final message); ${task.parent} holds no receipt of it.${tail}`,
           task.parent,
+          task.id,
         );
       }
     }

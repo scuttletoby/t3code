@@ -75,7 +75,7 @@ class Home(unittest.TestCase):
         self.pid = os.getpid()
         self.cfg = {'home': self.home, 'reads': 3, 'timeoutSeconds': 1, 'stateDir': os.path.join(self.dir, 'state'),
                     'heartbeatFile': os.path.join(self.home, 'userdata', cli.HEARTBEAT_NAME)}
-        self.clocks, self.sent, self.lines = Clocks(), [], []
+        self.clocks, self.sent, self.events, self.lines = Clocks(), [], [], []
         self.send_ok = True
         self.record()
         self.answer(200, probe_answer(self.pid))
@@ -88,8 +88,9 @@ class Home(unittest.TestCase):
     def answer(self, status, body=b''):
         FakeT3.answer = (status, body)
 
-    def send(self, text):
+    def send(self, text, event=cli.EVENT):
         self.sent.append(text)
+        self.events.append(event)
         return (True, '') if self.send_ok else (False, 'the alert command exited 1')
 
     def check(self, **kw):
@@ -256,6 +257,38 @@ class Check(Home):
             self.check()
         with open(path) as f:
             self.assertEqual(json.load(f), {'version': judge.STATE_VERSION + 1})
+
+    def test_owner_events_are_sent_once_each_and_forgotten_once_handled(self):
+        """The supervisor's owner events (its alerts file): each key once, under its own event name, also over a
+        rerun; a key it no longer lists is forgotten; a broken told file starts again (at least once)."""
+        self.cfg['alertsFile'] = os.path.join(self.home, 'userdata', cli.ALERTS_NAME)
+
+        def alerts(*keys):
+            with open(self.cfg['alertsFile'], 'w') as f:
+                json.dump({'version': 1, 'alerts': [{'key': k, 'text': f'Supervisor: {k}', 'since': 'x'}
+                                                    for k in keys]}, f)
+        self.check()
+        self.assertEqual(self.sent, [])
+        alerts('a')
+        self.check()
+        self.check()
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn('Supervisor: a', self.sent[0])
+        self.assertEqual(self.events, [cli.OWNER_EVENT])
+        alerts('a', 'b')
+        self.check()
+        self.assertEqual(len(self.sent), 2)
+        with open(os.path.join(self.cfg['stateDir'], cli.OWNER_TOLD_NAME), 'w') as f:
+            f.write('{half')
+        alerts('b')
+        self.check()
+        self.assertEqual(len(self.sent), 3)
+        self.assertIn('starting again', ' '.join(self.lines))
+        with open(self.cfg['alertsFile'], 'w') as f:
+            f.write('{half')
+        self.check()
+        self.assertEqual(len(self.sent), 3)
+        self.assertIn('owner events not read', self.lines[-1])
 
     def test_a_second_check_at_once_reads_nothing(self):
         import fcntl
