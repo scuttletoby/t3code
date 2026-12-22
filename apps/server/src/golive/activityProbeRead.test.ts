@@ -64,18 +64,20 @@ const thread = (threadId: string, counts: Record<string, number> = {}) => ({
   ...counts,
 });
 
-/** What the server lists for the overseer with a build in the background while its latest turn is `status`. */
-const overseerWithBuild = (status: "running" | "queued") =>
+/**
+ * What the server lists for the overseer with a build in the background while its latest turn is
+ * `status`; once settled, the build runs in an older provider session than the active one.
+ */
+const overseerWithBuild = (status: "running" | "queued" | "settled") =>
   busyThread("overseer", {
-    thread: { activeProviderThreadId: null } as never,
-    runs: (status === "queued" ? ["completed", "queued"] : ["running"]).map((each, ordinal) => ({
-      id: `run-${ordinal}`,
-      ordinal,
-      status: each,
-    })) as never,
+    thread: { activeProviderThreadId: status === "settled" ? "pt-2" : null } as never,
+    runs: { running: ["running"], queued: ["completed", "queued"], settled: ["completed"] }[
+      status
+    ].map((each, ordinal) => ({ id: `run-${ordinal}`, ordinal, status: each })) as never,
     runtimeRequests: [],
     providerThreads: [
       { id: "pt-1", pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command" }] },
+      { id: "pt-2", pendingBackgroundTasks: [] },
     ] as never,
     turnItems: [],
   });
@@ -228,8 +230,7 @@ describe("readActivityProbe", () => {
         state: "busy",
         reason: "1 running turn",
       },
-      // As the server counts it: while a turn runs or is queued, `backgroundTasks` is 0 for that
-      // thread (the pending list waits for the turn to settle); `openBackgroundTasks` is not.
+      // As the server counts it: the thread's open background work, whatever its turn does.
       {
         row: "the overseer's own background build while its turn runs",
         reply: () => json(busyFrom([overseerWithBuild("running")])),
@@ -241,6 +242,12 @@ describe("readActivityProbe", () => {
         reply: () => json(busyFrom([overseerWithBuild("queued")])),
         state: "busy",
         reason: "1 queued turn",
+      },
+      {
+        row: "the overseer's own background build in an older provider session after its turn settled",
+        reply: () => json(busyFrom([overseerWithBuild("settled")])),
+        state: "busy",
+        reason: "1 background task",
       },
       {
         row: "a server that lists the threads but not their open background work",
