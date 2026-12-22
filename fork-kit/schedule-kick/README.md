@@ -207,23 +207,31 @@ seen for `graceMinutes` (0 to 60, default 10) it gets **one** `workflow_dispatch
 `ref` (the head's commit) and `head` (`true`); at most `maxPerPass` (1 to 20, default 3) attempts a tick (refused
 ones count too), the heads due longest first.
 
-**Run cap** (#1858): before the first dispatch of a tick, two small runs-list calls count the runs the repository
-started in the last 10 minutes and the last hour, of every workflow and every event (GitHub blocks a whole
-repository's Actions for its compute, not one workflow's). A tick dispatches only while fewer than
-`maxRunsPer10Minutes` (1 to 100, default 20) were created in the last 10 minutes and fewer than `maxRunsPerHour` (1 to
-100, default 100) in the last hour, its own dispatches included. The other due heads are held for a later tick
-(nothing is recorded for them), so a burst of heads without a run, as after Actions is turned back on, cannot start a
-burst of runs. The count includes runs this tool did not start (pull request pushes, schedules; one push can start
-several), so set the caps above the repository's normal rate: the defaults are for one that starts 50 to 75 runs in a
-busy hour.
+**Run cap** (#1858, #2438): before the first dispatch of a tick, `common/hosted_jobs.py` (shared with the slot
+filler) counts the **GitHub-hosted jobs** the repository started in the last 10 minutes and the last hour, of every
+workflow and every event (GitHub blocks a whole repository's Actions for its hosted compute, not one workflow's). Only a
+job a GitHub-hosted runner took counts (its runner group is "GitHub Actions"): not a self-hosted one, not a skipped
+one, not one cancelled before a runner took it; a re-run counts again. A tick dispatches only while fewer than
+`maxHostedJobsPer10Minutes` (1 to 5000, default 80) started in the last 10 minutes and fewer than
+`maxHostedJobsPerHour` (1 to 5000, default 320) in the last hour, its own dispatches included at `hostedJobsPerRun`
+(1 to 500, default 10) jobs each. The other due heads are held for a later tick (nothing is recorded for them), so a
+burst of heads without a run, as after Actions is turned back on, cannot start a burst of runs. Why these defaults
+(GitHub blocked the fork at about 400 hosted jobs an hour): `common/hosted_jobs.py`. `maxRunsPer10Minutes` and
+`maxRunsPerHour`, the run counts before #2438, are no longer read; a config that has them still loads.
+
+The count reads the runs created in the last hour (pages of 30, small enough for a reply) and each run's jobs, except
+a run its cache (`hosted-jobs-<owner>--<name>.json` in the state folder) holds as finished at the same attempt; a
+count younger than 2 minutes is answered from the cache. An unfinished run is read again each count, also one
+created before the hour.
 
 A hold is never silent and never endless. The tick's line and `schedule-kick status` say how many heads are held, the
 counts and how long the oldest has waited. When room opens, the head held longest goes first. A head held for
 `maxHoldMinutes` (1 to 1440, default 30) is sent although the cap is reached, at most one a tick and only when the
 cap left the tick no room at all, and the line says so. So on a repository that never drops under the cap this adds at
 most 12 runs an hour per entry, and with several heads held each next one waits 5 minutes more. Two entries of one
-repository share one count a tick. A count that fails is an error about the whole entry: nothing is sent and the entry
-waits, as for any error.
+repository share one count a tick. A count that fails is an error about the whole entry: it waits, as for any error,
+and its heads are held as by a reached cap, so the longest-held one still goes after `maxHoldMinutes` (#2438: a count
+that keeps failing never holds a head for good, and never opens the cap for the others).
 
 Every head gets a **run**, not a **result**: a head with a run in any state counts as done, so a run cancelled by
 hand, lost with its runner or stuck queued is never dispatched again here (the fleet's watch and sweep and
@@ -274,11 +282,14 @@ a tick, only while such a head waits; it also runs while the entry waits after e
 | GitHub blocks Actions (422 "Actions has been disabled")  | the entry waits, one try every 15 minutes, one alert; no head uses a try; old state: no `blocked` mark is none, heads refused for the block are sent again |
 | Heads wait, no new run for `quietMinutes`                | one alert a stretch (marked before it is sent: never twice); a new run ends it; old state has no `quiet` mark: read as none                                |
 | Run cap reached (#1858)                                  | due heads held for a later tick, nothing recorded, the oldest first; after `maxHoldMinutes` one a tick goes anyway                                         |
-| Counted, then stopped before a dispatch                  | nothing recorded, the next tick counts again; a failed count waits like an API error, an empty run list is full room                                       |
-| A config without the run cap's keys                      | the defaults: 20 in 10 minutes, 100 an hour, held at most 30 minutes                                                                                       |
+| Counted, then stopped before a dispatch                  | nothing recorded, the next tick counts again; an empty run list is full room                                                                               |
+| A failed count (a read of the runs or of one run's jobs) | no count, never a partial one: the entry waits like an API error and its heads are held as by a reached cap; after `maxHoldMinutes` one a tick goes anyway |
+| Hosted-job cache missing, broken or ahead of the clock   | read again from GitHub (more calls, never a wrong count); a failed write only costs the cache                                                              |
+| A config without the run cap's keys                      | the defaults: 80 hosted jobs in 10 minutes, 320 an hour, 10 a dispatch, held at most 30 minutes; the old run keys are ignored                              |
 
-Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour), two small runs-list calls a repository
-in a tick with a head due, plus at most `maxPerPass` dispatches.
+Budget: one GraphQL call a tick per entry (a few points of the 5,000 an hour); in a tick with a head due, the
+hosted-job count (the hour's runs in pages of 30, plus one jobs read for each new or unfinished run; none when the
+cache answers), plus at most `maxPerPass` dispatches.
 
 ## Keep-on: turn workflows back on
 

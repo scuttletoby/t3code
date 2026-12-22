@@ -12,9 +12,14 @@ name: Fork release
 # - push to main: automatic daytime release on every push (no timers). Runs light checks only
 #   (preflight guards + schema check + bundle build + desktop/CLI smoke tests + macOS signature
 #   verification + checksums/manifests; skips the full fork-tests.yml suite, which runs on PRs and
-#   nightly in fork-tests-full.yml). Newer pushes cancel superseded push runs. If preflight finds
-#   the commit (or a descendant) is already published (e.g. right after fork-follow advances main,
-#   or a re-run), build and publish skip cleanly.
+#   nightly in fork-tests-full.yml). A push run never cancels one that is building (#2438): it
+#   waits as the one pending run of its group, and a newer push takes its place before it starts
+#   any job, so a burst of merges starts one more release, of the newest main, after the running
+#   one. Cancelling the running build on each push threw away about 6 hosted jobs a push (66 of
+#   the 352 hosted jobs of one hour on 12-22) and released nothing for 5 hours of merges every 5 to
+#   15 minutes (a run takes about 20). If preflight finds the commit (or a descendant) is already
+#   published (e.g. right after fork-follow advances main, or a re-run), build and publish skip
+#   cleanly.
 # - workflow_call (from fork-follow.yml on upstream catch-up rebases) and workflow_dispatch: runs
 #   the full app test suite (tests job) alongside the build.
 # - publish has its own non-cancelling concurrency group (`fork-release-publish`), serializing all
@@ -97,7 +102,7 @@ on:
 
 concurrency:
   group: fork-release-${{ github.event_name == 'push' && 'push' || 'manual' }}
-  cancel-in-progress: ${{ github.event_name == 'push' }}
+  cancel-in-progress: false
 
 permissions:
   # The Windows desktop job reads this run's artifact list to wait for the Linux CLI archive.

@@ -2,14 +2,19 @@
 
 RedCheck copies lib/ to a temporary folder, breaks one text in one module, and runs one named test of a test file
 against that copy (in a child Python, SCHEDULE_KICK_TEST_LIB naming the copy). The test must then fail."""
-import datetime, json, os, shutil, subprocess, sys, tempfile, zlib
+import datetime, json, os, shutil, subprocess, sys, tempfile, urllib.parse, zlib
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB_ENV = 'SCHEDULE_KICK_TEST_LIB'
 LIB = os.environ.get(LIB_ENV) or os.path.join(KIT, 'lib')
 sys.path.insert(0, LIB)
+COMMON = os.path.join(os.path.dirname(KIT), 'common')
+sys.path.insert(1, COMMON)     # common/hosted_jobs.py (heads.py's run cap)
 
 from schedulekick import cron, github, heads, keepon, kick  # noqa: E402,F401
+import hosted_jobs  # noqa: E402
+
+hosted_jobs.COUNT_TTL_S = 0     # every pass counts again here (common/tests/hosted_jobs.test.py tests the cache)
 
 UTC = datetime.timezone.utc
 
@@ -51,12 +56,26 @@ class FakeApi:
         return [{'created': c, 'event': e, 'branch': b} for c, e, b in found
                 if (self.ignore_filter or c >= github.iso(since)) and event in (None, e)][:github.LIST_LIMIT]
 
-    def runs_created(self, repo, since):
-        """heads.py's run cap: how many runs of every workflow the repository has since then."""
-        self.calls.append(('count', repo, github.iso(since)))
+    def get_json(self, repo, path):
+        """heads.py's run cap (common/hosted_jobs.py): the runs list of every workflow ('count') and a run's jobs
+        ('jobs'). Each run here has one finished job on a GitHub-hosted runner, started when the run was created."""
+        base, query = path.split('?', 1)
+        q = urllib.parse.parse_qs(query)
+        rows = sorted(((c, w, e, b, n) for (r, w), runs in self.runs.items() if r == repo
+                       for n, (c, e, b) in enumerate(runs)), reverse=True)
+        ids = {zlib.crc32(repr(row[1:] + row[:1]).encode()): row for row in rows}
+        if base.endswith('/jobs'):
+            self.calls.append(('jobs', repo, path))
+            row = ids[int(base.split('/')[-2])]
+            return {'total_count': 1, 'jobs': [{'id': 1, 'status': 'completed', 'conclusion': 'success',
+                                                'runner_group_name': 'GitHub Actions', 'started_at': row[0]}]}
+        self.calls.append(('count', repo, path))
         if 'count' in self.fail:
             raise self.fail['count']
-        return sum(c >= github.iso(since) for (r, _), runs in self.runs.items() if r == repo for c, _, _ in runs)
+        since, size, page = q['created'][0].removeprefix('>='), int(q['per_page'][0]), int(q['page'][0])
+        found = [{'id': i, 'created_at': row[0], 'status': 'completed', 'conclusion': 'success', 'run_attempt': 1}
+                 for i, row in ids.items() if row[0] >= since]
+        return {'total_count': len(found), 'workflow_runs': found[(page - 1) * size:page * size]}
 
     def dispatch(self, repo, workflow, ref, inputs):
         self.calls.append(('dispatch', repo, workflow, ref, dict(inputs)))

@@ -21,7 +21,7 @@ RedCheck breaks each rule in a copy of lib/schedulekick/ and shows its test then
 import datetime, io, json, os, shutil, sys, tempfile, unittest, urllib.parse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kick_fixture import FakeApi, at, github, heads, kick, red_check  # noqa: E402
+from kick_fixture import FakeApi, at, github, heads, hosted_jobs, kick, red_check  # noqa: E402
 
 THIS = os.path.abspath(__file__)
 NOW = at('2026-11-28T03:00:00')
@@ -160,8 +160,10 @@ class Heads(unittest.TestCase):
         self.assertEqual(len(self.sent()), 5)
 
     def capped(self, per_pass=3, per_10=5, per_hour=40, hold=30, workflows=(WF,)):
+        # one hosted job a run in the fake (kick_fixture.get_json), and a dispatch taken as one job
         self.cfg = kick.Config('cfg.json', ('tokenFile', '/x'), [],
-                               [kick.HeadsEntry(REPO, w, 10, per_pass, per_10, per_hour, hold) for w in workflows])
+                               [kick.HeadsEntry(REPO, w, 10, per_pass, per_10, per_hour, hold, jobs_per_run=1)
+                                for w in workflows])
 
     def busy(self, t, runs=5):
         """The repository started `runs` runs (a push each) in the minute before t."""
@@ -170,7 +172,7 @@ class Heads(unittest.TestCase):
         self.api.github_now = t
 
     def test_the_run_cap_holds_due_heads_while_the_repository_started_enough_runs(self):
-        # caps 5 a 10 minutes and 40 an hour, counted over every workflow of the repository
+        # caps 5 hosted jobs a 10 minutes and 40 an hour, counted over every workflow of the repository
         self.capped()
         self.api.answer = answer(prs=[pr(n, f'{n:040x}') for n in range(1, 6)])
         self.tick(NOW)
@@ -180,7 +182,7 @@ class Heads(unittest.TestCase):
         self.api.github_now = t
         code, out = self.tick(t)
         self.assertEqual((code, [s[0] for s in self.sent()]), (0, ['feature-1']), out)    # 4 runs in 10 minutes
-        self.assertIn('4 without a run held by the run cap (4 runs in the last 10 minutes, at most 5', out)
+        self.assertIn('4 without a run held by the run cap (4 hosted jobs in the last 10 minutes, at most 5', out)
         t += datetime.timedelta(minutes=15)
         self.api.github_now = t
         self.tick(t)                                                        # 5 in the hour: maxPerPass is the limit
@@ -193,20 +195,22 @@ class Heads(unittest.TestCase):
         self.tick(t + datetime.timedelta(minutes=60))
         self.assertEqual(self.sent()[-1][0], 'feature-5')
         counts = [c for c in self.api.calls if c[0] == 'count']
-        self.assertEqual(len(counts), 8)                                    # two small calls a pass with a head due
+        self.assertEqual(len([c for c in counts if c[2].endswith('&page=1')]), 4)   # one count a pass with a head due
+        self.assertTrue(all('per_page=30&' in c[2] for c in counts))      # pages within github.MAX_REPLY
 
     def test_the_default_caps_let_a_normal_busy_hour_pass_and_stop_a_burst(self):
         self.api.answer = answer(prs=[pr(7, A)])
         self.tick(NOW)
         t = NOW + datetime.timedelta(minutes=10)
-        for minute in range(60):                                            # 60 runs an hour, one a minute
-            self.api.add_run(REPO, 'fork-checks.yml', github.iso(t - datetime.timedelta(minutes=minute)), 'push')
+        for minute in range(60):                                            # 300 hosted jobs an hour, 5 a minute
+            for _ in range(5):
+                self.api.add_run(REPO, 'fork-checks.yml', github.iso(t - datetime.timedelta(minutes=minute)), 'push')
         self.tick(t)
         self.assertEqual(self.sent(), [('feature-7', A)])
         self.api.answer = answer(prs=[pr(8, B)])
         self.tick(t)
         t += datetime.timedelta(minutes=10)
-        self.busy(t, 50)                                                    # 50 runs in a minute
+        self.busy(t, 80)                                                    # 80 hosted jobs in a minute
         code, out = self.tick(t)
         self.assertEqual((code, len(self.sent())), (0, 1), out)
 
@@ -253,7 +257,7 @@ class Heads(unittest.TestCase):
         code, out = self.tick(t, api=api)
         self.assertEqual((code, [s[0] for s in self.sent()]), (0, ['feature-1']), out)
         self.assertIn('4 without a run held by the run cap', out)
-        self.assertEqual(len([c for c in self.api.calls if c[0] == 'count']), 2)
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'count']), 1)
         self.assertEqual(default.calls, [])
 
     def test_two_entries_of_one_repository_share_one_count_a_tick(self):
@@ -264,7 +268,7 @@ class Heads(unittest.TestCase):
         self.api.github_now = NOW - datetime.timedelta(days=1)              # no dispatch of this tick shows
         self.tick(NOW + datetime.timedelta(minutes=10))
         self.assertEqual([c[2] for c in self.api.dispatches()], [WF] * 3 + ['other.yml'] * 2)
-        self.assertEqual(len([c for c in self.api.calls if c[0] == 'count']), 2)
+        self.assertEqual(len([c for c in self.api.calls if c[0] == 'count']), 1)
 
     def test_token_api_counts_a_large_run_list_within_the_reply_limit(self):
         # GitHub's rows of real size (13 KB): a page of 100 is over MAX_REPLY, the count must not need one
@@ -273,28 +277,53 @@ class Heads(unittest.TestCase):
 
         class Opener:
             def open(self, req, timeout):
-                asked = urllib.parse.parse_qs(urllib.parse.urlsplit(req.full_url).query)
-                found = [c for c in created if c >= asked['created'][0].removeprefix('>=')]
-                rows = [{'created_at': c, 'pad': 'x' * 13000} for c in found[:int(asked['per_page'][0])]]
-                total = {'total_count': len(found)} if totals[0] else {}
-                body = io.BytesIO(json.dumps({**total, 'workflow_runs': rows}).encode())
+                url = urllib.parse.urlsplit(req.full_url)
+                asked = urllib.parse.parse_qs(url.query)
+                size, page = int(asked['per_page'][0]), int(asked['page'][0])
+                if url.path.endswith('/jobs'):
+                    n = int(url.path.split('/')[-2])
+                    got = {'total_count': 1, 'jobs': [{'status': 'completed', 'conclusion': 'success',
+                                                       'pad': 'x' * 3000, 'runner_group_name': 'GitHub Actions',
+                                                       'started_at': created[n]}]}
+                else:
+                    found = [n for n, c in enumerate(created) if c >= asked['created'][0].removeprefix('>=')]
+                    rows = [{'id': n, 'created_at': created[n], 'status': 'completed', 'run_attempt': 1,
+                             'pad': 'x' * 13000} for n in found[(page - 1) * size:page * size]]
+                    got = {**({'total_count': len(found)} if totals[0] else {}), 'workflow_runs': rows}
+                body = io.BytesIO(json.dumps(got).encode())
                 body.headers = {}
                 return body
         api = github.TokenApi('t')
         api.opener = Opener()
-        self.assertEqual([api.runs_created(REPO, NOW - datetime.timedelta(minutes=m)) for m in (10, 60)], [31, 181])
+        self.assertEqual(heads.run_count(self.cfg.heads[0], api, NOW, {}, self.tmp), [31, 181])
         created.clear()
-        self.assertEqual(api.runs_created(REPO, NOW), 0)
+        self.assertEqual(heads.run_count(self.cfg.heads[0], api, NOW, {}), [0, 0])
         totals[0] = False
-        with self.assertRaises(github.ApiError):                            # no total: not read as no runs
-            api.runs_created(REPO, NOW)
+        with self.assertRaises(hosted_jobs.CountError):                     # no total: not read as no runs
+            heads.run_count(self.cfg.heads[0], api, NOW, {})
 
-    def test_a_failed_run_count_sends_nothing_and_the_entry_waits(self):
+    def test_a_failed_run_count_holds_like_the_cap_and_the_longest_held_head_still_goes(self):
+        # #2438: a count that keeps failing waits as for any error, and never holds a head for good
         self.api.answer = answer(prs=[pr(7, A)])
         self.tick(NOW)
         self.api.fail['count'] = github.ApiError('GET runs: HTTP 502', status=502)
         code, out = self.tick(NOW + datetime.timedelta(minutes=10))
         self.assertEqual((code, self.sent(), self.status()['result']), (1, [], 'error'), out)
+        self.assertIn('hosted job count: runs of example-owner/app: GET runs: HTTP 502', out)
+        sent_at = None
+        for minute in range(11, 90):
+            code, out = self.tick(NOW + datetime.timedelta(minutes=minute))
+            if self.sent() and sent_at is None:
+                sent_at = minute
+                self.assertIn('tried although the run cap is reached (its hosted jobs could not be counted)', out)
+        self.assertEqual(self.sent(), [('feature-7', A)])
+        self.assertTrue(40 <= sent_at <= 50, sent_at)                       # held 30 minutes, then the error's wait
+
+    def test_a_fixed_run_count_sends_after_the_errors_wait(self):
+        self.api.answer = answer(prs=[pr(7, A)])
+        self.tick(NOW)
+        self.api.fail['count'] = github.ApiError('GET runs: HTTP 502', status=502)
+        self.tick(NOW + datetime.timedelta(minutes=10))
         del self.api.fail['count']
         self.tick(NOW + datetime.timedelta(minutes=12))
         self.assertEqual(self.sent(), [])                                   # waits 5 minutes, as for any error
@@ -706,8 +735,11 @@ class Config(unittest.TestCase):
     def test_heads_and_keep_on_alone_are_a_config(self):
         cfg = self.load(heads=[{'repo': REPO, 'workflow': WF}], keepOn=[{'repo': REPO, 'workflows': [WF]}])
         h = cfg.heads[0]
-        self.assertEqual((cfg.entries, h.per_pass, h.grace, h.runs_per_10, h.runs_per_hour, h.max_hold),
-                         ([], 3, datetime.timedelta(minutes=10), 20, 100, datetime.timedelta(minutes=30)))
+        self.assertEqual((cfg.entries, h.per_pass, h.grace, h.jobs_per_10, h.jobs_per_hour, h.jobs_per_run,
+                          h.max_hold), ([], 3, datetime.timedelta(minutes=10), 80, 320, 10, datetime.timedelta(minutes=30)))
+        # the run counts of before #2438 still load (no longer read)
+        h = self.load(heads=[{'repo': REPO, 'workflow': WF, 'maxRunsPer10Minutes': 20, 'maxRunsPerHour': 100}]).heads[0]
+        self.assertEqual((h.jobs_per_10, h.jobs_per_hour), (80, 320))
         self.assertEqual(cfg.keep_on[0].workflows, [WF])
 
     def test_bad_heads_and_keep_on_are_refused(self):
@@ -717,8 +749,10 @@ class Config(unittest.TestCase):
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'maxPerPass': 0}]}, 'maxPerPass'),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'graceMinutes': True}]}, 'graceMinutes'),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'quietMinutes': 10}]}, 'quietMinutes'),   # not above grace
-                ({'heads': [{'repo': REPO, 'workflow': WF, 'maxRunsPer10Minutes': 0}]}, 'maxRunsPer10Minutes'),
-                ({'heads': [{'repo': REPO, 'workflow': WF, 'maxRunsPerHour': 101}]}, 'maxRunsPerHour'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'maxHostedJobsPer10Minutes': 0}]},
+                 'maxHostedJobsPer10Minutes'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'maxHostedJobsPerHour': 5001}]}, 'maxHostedJobsPerHour'),
+                ({'heads': [{'repo': REPO, 'workflow': WF, 'hostedJobsPerRun': '9'}]}, 'hostedJobsPerRun'),
                 ({'heads': [{'repo': REPO, 'workflow': WF, 'maxHoldMinutes': 0}]}, 'maxHoldMinutes'),
                 ({'heads': [{'repo': REPO, 'workflow': WF}] * 2}, 'listed twice'),
                 ({'heads': [{'repo': 'nope', 'workflow': WF}]}, 'OWNER/NAME'),
@@ -753,7 +787,7 @@ class RedCheck(unittest.TestCase):
             'unknown suites': ('heads', "type(total) is int and total <= len(suites['nodes'])", 'True',
                                'Heads.test_more_check_suites_than_read_and_none_a_run_sends_nothing'),
             'a refused run count is a pause': (
-                'heads', "                    refused(e, 'run count')\n                    break\n",
+                'heads', "                    refused(e.__cause__, 'hosted job count')\n                    break\n",
                 '                    pass\n', 'Heads.test_a_refused_count_or_dispatch_keeps_the_marks'),
             'a refused dispatch is a pause': (
                 'heads', "                refused(e, f'{h.what} {h.sha[:12]}')\n                break\n",
@@ -771,7 +805,8 @@ class RedCheck(unittest.TestCase):
             'marks kept a while': ('heads', "if k in current or (parse_time(v.get('at')) or keep_after) > keep_after}",
                                    'if k in current}',
                                    'Heads.test_a_head_missing_from_one_snapshot_keeps_its_lost_mark'),
-            'the run cap': ('heads', 'if runs[0] >= entry.runs_per_10 or runs[1] >= entry.runs_per_hour:', 'if False:',
+            'the run cap': ('heads', 'if runs is False or runs[0] >= entry.jobs_per_10 or runs[1] >= entry.jobs_per_hour:',
+                            'if False:',
                             'Heads.test_the_run_cap_holds_due_heads_while_the_repository_started_enough_runs'),
             'a hold ends': ('heads', 'if tried or now - since < entry.max_hold:', 'if True:',
                             'Heads.test_a_head_held_too_long_is_sent_anyway_one_a_pass_and_the_wait_is_said'),
@@ -781,16 +816,19 @@ class RedCheck(unittest.TestCase):
                              'Heads.test_the_head_held_longest_goes_first_when_room_opens'),
             'one count a repository a tick': ('heads', '{} if counts is None else counts', '{}',
                                               'Heads.test_two_entries_of_one_repository_share_one_count_a_tick'),
-            'a small page': ('github', "'per_page': 1}", "'per_page': LIST_LIMIT}",
+            'a small page': ('heads', 'RUNS_PAGE = 30 ', 'RUNS_PAGE = 100 ',
                              'Heads.test_token_api_counts_a_large_run_list_within_the_reply_limit'),
+            'a failed count holds, the longest hold still goes': (
+                'heads', '                runs, found = False, None', '                break',
+                'Heads.test_a_failed_run_count_holds_like_the_cap_and_the_longest_held_head_still_goes'),
             'budgets apart': ('kick', "('GraphQL', 'graphql_remaining', 'graphql_reset')", "('GraphQL', 'remaining', 'reset')",
                               'Heads.test_a_rest_answer_after_the_graphql_call_does_not_hide_a_low_graphql_budget'),
             'entry wait kept across a read': ('heads', '    if not entry_error:\n', '    if True:\n',
                                               'Heads.test_dispatch_errors_back_off_doubling_across_successful_reads'),
             "one head's refusal skips only it": ('heads', 'if head_only(e):', 'if False:',
                                                  'Heads.test_one_heads_refusal_does_not_hold_up_the_others'),
-            'REST budget stops the dispatches': ('kick', 'and api.remaining < MIN_REMAINING, run_counts),',
-                                                 'and False, run_counts),',
+            'REST budget stops the dispatches': ('kick', 'and api.remaining < MIN_REMAINING, run_counts, folder),',
+                                                 'and False, run_counts, folder),',
                                                  'Heads.test_a_low_rest_budget_stops_the_dispatches_of_a_pass'),
             'GraphQL headers kept apart': ('github', "dict(variables)}, GRAPHQL_BUDGET)", "dict(variables)})",
                                            'Heads.test_token_api_keeps_the_graphql_budget_out_of_the_rest_one'),
@@ -817,7 +855,7 @@ class RedCheck(unittest.TestCase):
                                            '    if True:',
                                            'Heads.test_heads_waiting_with_no_new_run_on_the_repository_alert_once'),
             'authByOwner routes the run count': (
-                'kick', "    graphql, runs_created = _routed('graphql'), _routed('runs_created')",
+                'kick', "    graphql, get_json = _routed('graphql'), _routed('get_json')",
                 "    graphql = _routed('graphql')",
                 'Heads.test_the_pass_and_its_run_cap_go_through_the_owners_login_with_auth_by_owner'),
             'graphql errors': ('github', '    if errors:\n        text', '    if False:\n        text',
