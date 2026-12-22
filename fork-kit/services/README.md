@@ -27,7 +27,10 @@ template in its own repository, and the owner copies it here after reading it. [
       "workingDirectory": "/srv/app",
       "envFile": "/etc/fork-kit/services/app.env",
       "restartSeconds": 5,
-      "health": { "command": ["/usr/bin/curl", "-fsS", "http://127.0.0.1:8080/health"], "timeoutSeconds": 10 }
+      "health": {
+        "command": ["/usr/bin/curl", "-fsS", "http://127.0.0.1:8080/health"],
+        "timeoutSeconds": 10
+      }
     }
   }
 }
@@ -99,11 +102,11 @@ because of it.
 
 The machine file's `"services"` section ([fork-kit/common/README.md](../common/README.md)), optional:
 
-| Key                                     | Default                                 | What                                             |
-| --------------------------------------- | --------------------------------------- | ------------------------------------------------ |
-| `notifyUser`                            | none                                    | who a system service's crash report is sent as   |
-| `machineName`                           | the host name                           | the name in the report and in `list --json`      |
-| `systemctl`, `journalctl`, `unitWatch`  | `/usr/bin/...`, `/usr/local/bin/unit-watch` | absolute paths                               |
+| Key                                    | Default                                     | What                                           |
+| -------------------------------------- | ------------------------------------------- | ---------------------------------------------- |
+| `notifyUser`                           | none                                        | who a system service's crash report is sent as |
+| `machineName`                          | the host name                               | the name in the report and in `list --json`    |
+| `systemctl`, `journalctl`, `unitWatch` | `/usr/bin/...`, `/usr/local/bin/unit-watch` | absolute paths                                 |
 
 ## Runs again, stops half-way, old or empty state
 
