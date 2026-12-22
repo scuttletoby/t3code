@@ -71,6 +71,7 @@ const pull = (overrides: Partial<ArmedPull> = {}): ArmedPull => ({
   head: HEAD,
   mergeable: "mergeable",
   checks: [{ name: "ci-result", state: "success", completedAt: NOW - 5 * MIN }],
+  labels: [],
   ...overrides,
 });
 

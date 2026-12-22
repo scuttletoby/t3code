@@ -565,17 +565,26 @@ export type SlotRuleStatus = typeof SlotRuleStatus.Type;
 /**
  * Fork (issue 880): one armed pull request the armed PR sweep follows that is not green, as its
  * last sweep judged it. `state` is the judge's reason (`waiting`: not green, not yet a reason).
- * `wake`: sent, would be sent (dry mode), held by the cap per head, no thread to send to, or
- * nothing to send.
+ * `notGreenMinutes`: how long, at the sweep. `wake`: sent, would be sent (dry mode), held by the
+ * cap per head, no thread to send to, or nothing to send.
  */
 export const WaitArmedPullRequest = Schema.Struct({
   pullRequest: Schema.String,
   url: Schema.String,
   title: Schema.String,
   head: Schema.String,
-  state: Schema.Literals(["waiting", "conflict", "red", "stalled", "disarmed", "closed"]),
+  state: Schema.Literals([
+    "waiting",
+    "blocked",
+    "conflict",
+    "red",
+    "stalled",
+    "disarmed",
+    "closed",
+  ]),
   detail: Schema.String,
   notGreenSince: Schema.NullOr(IsoDateTime),
+  notGreenMinutes: Schema.NullOr(NonNegativeInt),
   threadId: Schema.NullOr(ThreadId),
   wake: Schema.Literals(["none", "sent", "would-send", "capped", "no-thread", "retry"]),
 });

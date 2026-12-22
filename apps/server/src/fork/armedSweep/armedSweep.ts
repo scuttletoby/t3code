@@ -1,7 +1,8 @@
 /**
- * Fork (issue 880): the armed PR sweep's core: one GitHub list, judge each armed pull request,
- * wake its top-level thread (else the project's orchestrator) once per head and reason, joined per
- * thread. Pending before the send, settled from the receipt after. Rules: docs/fork/README.md.
+ * Fork (issue 880): the armed PR sweep's core: one GitHub list, judge each armed or blocked pull
+ * request, wake its writer (the linking thread; else the nearest live parent, else the project's
+ * orchestrator) once per head and reason, joined per thread. Pending before the send, settled from
+ * the receipt after. Rules: docs/fork/README.md.
  */
 import type { ArmedSweepSettings, ProjectId, ThreadId } from "@t3tools/contracts";
 import type { WaitArmedPullRequest } from "@t3tools/contracts/waitFor";
@@ -20,6 +21,7 @@ import {
 } from "./armedGitHub.ts";
 import {
   type ArmedPull,
+  BLOCKED_LABEL,
   headKey,
   judgePull,
   type Tracked,
@@ -107,7 +109,7 @@ export interface SweepReport {
 }
 
 /** A row of `wait_list`, with the project and thread it is listed under. */
-export interface ArmedRow extends Omit<WaitArmedPullRequest, "notGreenSince"> {
+export interface ArmedRow extends Omit<WaitArmedPullRequest, "notGreenSince" | "notGreenMinutes"> {
   readonly notGreenSince: number | null;
   readonly projectId: ProjectId | null;
 }
@@ -129,11 +131,11 @@ const hashOf = (keys: ReadonlyArray<string>) =>
   NodeCrypto.createHash("sha256").update(keys.toSorted().join("\n")).digest("hex").slice(0, 24);
 
 export const makeSweep = (world: ArmedWorld) => {
-  /** The top-level thread above this one, or null when the chain is unreadable. */
-  const topLevel = Effect.fn("ArmedSweep.topLevel")(function* (threadId: ThreadId) {
+  /** This thread, else its nearest parent that is not archived; null when none is readable. */
+  const liveThread = Effect.fn("ArmedSweep.liveThread")(function* (threadId: ThreadId) {
     let thread = yield* world.thread(threadId);
-    for (let step = 0; thread !== null && thread.parentThreadId !== null; step++) {
-      if (step >= MAX_PARENTS) return null;
+    for (let step = 0; thread !== null && thread.gone; step++) {
+      if (step >= MAX_PARENTS || thread.parentThreadId === null) return null;
       thread = yield* world.thread(thread.parentThreadId);
     }
     return thread;
@@ -149,16 +151,24 @@ export const makeSweep = (world: ArmedWorld) => {
     );
     const repositoryProject =
       sources.repositories.find((entry) => entry.repository === pull.repository)?.projectId ?? null;
+    // The writer: a delegated thread that links it wins over its parent's link (issue 880 S4).
+    let owner: ArmedThread | null = null;
     for (const link of links) {
-      const owner = yield* topLevel(link.threadId);
-      if (owner !== null && !owner.gone) {
-        return {
-          type: "thread",
-          threadId: owner.threadId,
-          projectId: owner.projectId,
-          note: null,
-        } satisfies Owner;
+      const live = yield* liveThread(link.threadId);
+      if (live === null) continue;
+      owner ??= live;
+      if (live.parentThreadId !== null) {
+        owner = live;
+        break;
       }
+    }
+    if (owner !== null) {
+      return {
+        type: "thread",
+        threadId: owner.threadId,
+        projectId: owner.projectId,
+        note: null,
+      } satisfies Owner;
     }
     // Linked, but every owner is archived or gone: handed over. Not linked: only with scope `all`.
     const projectId = links[0]?.projectId ?? repositoryProject;
@@ -299,7 +309,8 @@ export const makeSweep = (world: ArmedWorld) => {
     }
     for (const pull of pulls.values()) {
       const previous = loaded.tracked[pull.id];
-      if (previous === undefined && !(pull.armed && pull.state === "open")) continue;
+      const blocked = pull.labels.includes(BLOCKED_LABEL);
+      if (previous === undefined && !((pull.armed || blocked) && pull.state === "open")) continue;
       const owner = yield* ownerOf(pull, sources, settings.scope);
       // Scope `linked` and no thread links it: not this sweep's.
       if (owner === null) continue;
@@ -405,10 +416,10 @@ export const makeSweep = (world: ArmedWorld) => {
           messageId: `message:armed-sweep:${id}`,
           summary: `${lines.length} armed pull request${lines.length === 1 ? "" : "s"} cannot merge by ${lines.length === 1 ? "itself" : "themselves"}`,
           text: [
-            "The armed pull request sweep found pull requests with auto-merge on that will not merge by themselves (sent once per head and reason):",
+            `The armed pull request sweep found pull requests (auto-merge on, or labelled ${BLOCKED_LABEL}) that will not merge by themselves (sent once per head and reason):`,
             ...shown,
             ...(more > 0 ? [`- and ${more} more (wait_list lists them all)`] : []),
-            "Fix and push each, or turn auto-merge off for one that should not merge.",
+            "Fix and push each (merge or rebase onto the base for a conflict), or turn auto-merge off for one that should not merge.",
           ].join("\n"),
         })
         .pipe(

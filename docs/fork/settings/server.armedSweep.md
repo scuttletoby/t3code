@@ -13,7 +13,11 @@ that owns it within 10 minutes, once per head, with nothing registered.
   more. Another request only while a search has another page or more than 100 are followed, at
   most 4. A repository with more than 200 of ours, or whose search GitHub refuses, is read in part
   or left out alone (logged, and said in `wait_list`'s `armedSweep.error`); the rest are judged.
-- It follows a pull request while auto-merge is on, and wakes for:
+- It follows a pull request while auto-merge is on or it carries the merge conveyor's
+  `fork:merge-blocked` label, and wakes for:
+  - `blocked`: labelled `fork:merge-blocked` (the conveyor could not merge it), at once, with the
+    conflict or failing checks it sees. One followed only for that label is forgotten without a
+    word once the label is off and auto-merge was never on;
   - `conflict`: GitHub says it conflicts with its base (it gets no CI runs, so it never goes green);
   - `red`: every check ended and one failed, `rerunGraceMinutes` (default 12) after the last failure
     ended, so the fork-ci re-run ([fork-ci-rerun.md](../../../.github/fork-ci-rerun.md), every 10
@@ -33,9 +37,10 @@ that owns it within 10 minutes, once per head, with nothing registered.
     running, so a flaky first run is never `stalled` while its one re-run runs;
   - `disarmed`: auto-merge off for 15 minutes (the merge queue turns it off for a moment itself);
   - `closed`: closed without merging. A merge is forgotten without a word.
-- The owner: the newest thread that links the pull request (`link_pull_request`), up the parent
-  chain to its top-level thread. When that thread is archived, the project's orchestrator
-  ([`server.threadRoles`](server.threadRoles.md)) gets it. With `scope: "all"`, a pull request no
+- The owner is its writer, not the orchestrator above it: a delegated thread that links the pull
+  request (`link_pull_request`) wins over its parent's link; otherwise the thread updated last that
+  links it. An archived one hands over to its nearest live parent, and when every one is archived,
+  the project's orchestrator ([`server.threadRoles`](server.threadRoles.md)) gets it. With `scope: "all"`, a pull request no
   thread links (armed by hand) goes to the orchestrator too
   ([#162](https://github.com/scuttletoby/t3code/issues/162)); with `linked` (default) it is left out.
 - Delivery: one message per thread per sweep, all its pull requests in it, queued after the
@@ -47,8 +52,9 @@ that owns it within 10 minutes, once per head, with nothing registered.
   sent again with a new id, at most 3 tries, then given up (logged).
 - `wait_list` shows, while the sweep is `dry` or `on`, its last sweep's armed pull requests that are
   not green (`armedSweep.pullRequests`: pull request, head, reason or the failing checks, since
-  when, the thread, and whether a wake was sent): scope `thread` those that wake the caller,
-  `project` every one of the caller's project.
+  when and for how many minutes (`notGreenMinutes`), the thread, and whether a wake was sent), the
+  longest not green first: scope `thread` those that wake the caller, `project` every one of the
+  caller's project, which is the one list of every armed pull request that has sat unmerged.
 - `dry`: the same lists and a log line for each wake it would send; it sends nothing and marks
   nothing sent, so turning it `on` sends what is due then.
 - State: `fork-armed-sweep.json` in the server's state directory, written atomically. Each
