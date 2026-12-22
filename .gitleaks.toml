@@ -209,6 +209,20 @@ targetRules = ["generic-api-key", "stripe-access-token"]
 condition = "AND"
 paths = ['''^apps/server/src/hostTools/hostNamed\.test\.ts$''']
 regexes = ['''^\x41BCDEFGHIJ1234$''', '''^sk\x5flive_abcdefghij0123$''']
+
+# A made-up keychain password in the macOS safe-storage test (#2250, PR #2489): the base64 of
+# "safe-storage-test", the fake keychain item password the test derives its fixed ciphertext from.
+# generic-api-key reads it as a key after `KEYCHAIN_PASSWORD =`. Commit 51cf622a6baf of that pull
+# request held it whole (the branch now builds it at run time); a force push replaced that head, but
+# GitHub still serves it by id, so the pull request's scan and the daily sweep read it. Made up for
+# the test, in no real use. Only that rule, only that file, only this exact value (its first
+# character as \x63 so this file does not match itself).
+[[allowlists]]
+description = "macOS safe-storage test: a made-up keychain password of PR #2489's commit 51cf622a6baf (#2250)"
+targetRules = ["generic-api-key"]
+condition = "AND"
+paths = ['''^apps/desktop/src/electron/forkMacSafeStorage\.test\.ts$''']
+regexes = ['''^\x632FmZS1zdG9yYWdlLXRlc3Q=$''']
 [[rules]]
 id = "1password-secret-key"
 description = "Uncovered a possible 1Password secret key, potentially compromising access to secrets in vaults."
