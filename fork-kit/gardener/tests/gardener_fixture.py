@@ -34,6 +34,7 @@ class FakeGitHub:
         self.fail = None          # a call name that raises GitHubError
         self.body_search_blind = False   # True: a body search finds nothing (search may skip HTML comments)
         self.visibility = {}      # repository: private True/False; a missing one fails the read
+        self.files = {}           # (repository, path): the text of a file at its default branch; else a 404
 
     def _maybe_fail(self, what):
         self.calls.append(what)
@@ -51,6 +52,12 @@ class FakeGitHub:
         if repo not in self.visibility:
             raise report.GitHubError(f'gh api GET repos/{repo}: HTTP 404: Not Found')
         return self.visibility[repo]
+
+    def file(self, repo, path):
+        self._maybe_fail('file')
+        if (repo, path) not in self.files:
+            raise report.GitHubError(f'gh api GET repos/{repo}/contents/{path}: HTTP 404: Not Found')
+        return self.files[(repo, path)]
 
     def issue(self, repo, number):
         self._maybe_fail('issue')
