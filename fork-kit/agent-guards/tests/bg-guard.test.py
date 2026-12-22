@@ -5,13 +5,16 @@ as agent_guards.check does. Each test has its own HOME and state folder.
 
   python3 -I -B fork-kit/agent-guards/tests/bg-guard.test.py
 """
-import json, os, shutil, subprocess, sys, tempfile, threading, unittest
+import itertools, json, os, shutil, subprocess, sys, tempfile, threading, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
 
 HOOK = 'bg-guard'
-BUSY = "sh -c 'sleep 30; true' shell-snapshots/snapshot-bg-test >{out} 2>&1 & B=$!; "
+# The hook starts once the command has written a line to `ready` from past its exec: before the exec, its /proc
+# cmdline is the stand-in's script, which also holds the snapshot marker (the guard then named the script, #2506).
+BUSY = ("sh -c 'echo >&3; sleep 30; true' shell-snapshots/snapshot-bg-test >{out} 2>&1 3>{ready} & B=$!; "
+        'read _ <{ready}; ')
 
 
 class Base(unittest.TestCase):
@@ -24,6 +27,7 @@ class Base(unittest.TestCase):
         shutil.copy('/bin/sh', self.claude)
         self.machine = fx.NO_MACHINE
         self.state = os.path.join(self.home, '.local', 'state', 'bg-guard')
+        self.runs = itertools.count()
 
     def stop(self, sid='s1', busy=True, parent=True, event=None, out='/dev/null'):
         """One Stop hook run; (code, stdout, stderr). `out`: where the background command writes (Claude Code: its
@@ -36,10 +40,16 @@ class Base(unittest.TestCase):
         if not parent:      # no `claude` above it, also when an agent runs this test
             return fx.run_hook(HOOK, ev, self.machine, env=env, parent=None)
         # a simple command in a pipeline: the shell forks and execs it, so the hook's parent is `claude`
-        script = (BUSY.format(out=out) if busy else '') + 'printf "%s" "$BG_EVENT" | "$BG_PY" -I -B -c "$BG_RUNNER" "$BG_LIB" ' \
+        script = (self.busy(out) if busy else '') + 'printf "%s" "$BG_EVENT" | "$BG_PY" -I -B -c "$BG_RUNNER" "$BG_LIB" ' \
             '"$BG_MACHINE" "$BG_UID" "$BG_HOOK"; r=$?; ' \
             + ('kill $B 2>/dev/null; ' if busy else '') + 'exit $r'
         return self.under_claude(script, env)
+
+    def busy(self, out='/dev/null'):
+        """The script's start that runs the background command (see BUSY)."""
+        ready = os.path.join(self.tmp, f'ready-{next(self.runs)}')
+        os.mkfifo(ready)
+        return BUSY.format(out=out, ready=ready)
 
     def under_claude(self, script, env):
         """`script` run by the stand-in `claude`, in a process group of its own, ended whole afterwards."""
@@ -196,7 +206,7 @@ print(json.dumps([[r.returncode, r.stdout, r.stderr] for r in runs]))
 '''
 
     def test_the_fixtures_hook_runs_never_see_the_agent_that_runs_the_tests(self):
-        script = BUSY.format(out='/dev/null') + '"$BG_PY" -I -B -c "$BG_CHILD" "$BG_TESTS"; r=$?; kill $B 2>/dev/null; exit $r'
+        script = self.busy() + '"$BG_PY" -I -B -c "$BG_CHILD" "$BG_TESTS"; r=$?; kill $B 2>/dev/null; exit $r'
         env = dict(os.environ, HOME=self.home, BG_PY=sys.executable, BG_CHILD=self.CHILD,
                    BG_TESTS=os.path.dirname(os.path.abspath(__file__)))
         r = self.under_claude(script, env)
