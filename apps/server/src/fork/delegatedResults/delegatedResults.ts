@@ -192,6 +192,21 @@ export const reminderBatchIds = (
   return { messageId, commandId: `${messageId}:0` };
 };
 
+/**
+ * The ids of the supervisor's own report message about one run of a task (supervise/ladder.ts): the
+ * reminder reads it as told for that task, so the parent is not told twice. `episode` is the
+ * supervisor's event key; its digest never reads as a task key.
+ */
+export const supervisorReportIds = (
+  parentThreadId: ThreadId,
+  taskId: NodeId,
+  episode: string,
+): { readonly messageId: string; readonly commandId: string } => {
+  const digest = NodeCrypto.createHash("sha256").update(episode).digest("hex").slice(0, 15);
+  const messageId = `${reminderPrefix(parentThreadId)}${reminderKey(taskId)}.s${digest}`;
+  return { messageId, commandId: `${messageId}:0` };
+};
+
 /** The task keys that earlier message or command ids of this parent named. */
 export const toldReminderKeys = (
   parentThreadId: ThreadId,
