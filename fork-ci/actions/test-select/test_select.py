@@ -4,7 +4,8 @@
 Each run derives every test file's inputs from the checkout (never a cache, so the map cannot go stale):
   - the test file itself;
   - Python: every module it imports that is a file of the repository (sys.path.insert/append and the importing
-    file's folder are searched; `importlib` loads by literal path count too), followed to their own inputs;
+    file's folder are searched; `importlib` loads by literal path count too, and a load from a known folder with a
+    computed name follows that folder's .py files), followed to their own inputs;
   - every path it names that the script can work out: string literals, `__file__`, os.path.join/abspath/dirname/
     normpath/realpath, pathlib `/`, Path(...), .parent, .parents[n], .joinpath, f-strings and `+`, through names
     by Python's scope rule (every assignment of the name counts; self.x: every self.x assignment in the file).
@@ -111,6 +112,10 @@ NAME_CALLS = {'getattr', 'setattr', 'hasattr', 'delattr'}
 FIRST_NAME_CALLS = {'attrgetter', 'methodcaller'}
 LAST_NAME_CALLS = {'__getattribute__', '__getattr__'}
 BY_NAME = NAME_CALLS | FIRST_NAME_CALLS | LAST_NAME_CALLS
+STAR_NAMES = {'runpy.run_module', 'importlib.import_module'}   # from runpy import *: these bare names are that module's
+# A module loaded from a path (the argument's index and keyword): it is followed like an import.
+PATH_LOADS = {'importlib.util.spec_from_file_location': (1, 'location'),
+              'importlib.machinery.SourceFileLoader': (1, 'path'), 'runpy.run_path': (0, 'path_name')}
 # The same in the text of a shell or JavaScript input (python3 -c '...', a here-document): any such call, a literal
 # name or not, as the text is not parsed. exec( and eval( count only bare, not as child_process.exec( or a method.
 TEXT_REFLECT = re.compile(r'(?<![\w.$])(?:globals|locals|vars|eval|exec|dir)\s*\('
@@ -456,6 +461,7 @@ class PyFile:
         self.modules = {(a.asname or a.name).split('.')[0] for node in nodes if isinstance(node, ast.Import)
                         for a in node.names}   # names that are a module here (import ast: ast.walk is not a listing)
         self.alias = {}   # import sys as _sys, from os import path as p: names that stand for a module
+        self.star = set()   # from runpy import *: a bare run_module is that module's
         for node in nodes:
             if type(node) not in (ast.Import, ast.ImportFrom):
                 continue
@@ -465,8 +471,10 @@ class PyFile:
                         self.alias[a.asname] = a.name
             elif isinstance(node, ast.ImportFrom) and not node.level and node.module:
                 for a in node.names:
+                    if a.name == '*':
+                        self.star.add(node.module)
                     self.alias[a.asname or a.name] = f'{node.module}.{a.name}'
-        self.imports, self.syspath, self.paths, self.dirs_listed = [], set(), set(), set()
+        self.imports, self.syspath, self.paths, self.dirs_listed, self.loads = [], set(), set(), set(), set()
         for node in nodes:
             if isinstance(node, ast.Import):
                 self.imports += [(0, a.name, None, node.lineno) for a in node.names]
@@ -790,9 +798,16 @@ class PyFile:
         return True
 
     def dotted(self, node):
+        """A call's name as the module it comes from: a bare name only when the file imports it (a file's own
+        run_module is just a function)."""
         d = dotted(node) or ''
         head, _, rest = d.partition('.')
-        return (self.alias[head] + ('.' + rest if rest else '')) if head in self.alias else d
+        if head in self.alias:
+            return self.alias[head] + ('.' + rest if rest else '')
+        for m in self.star:
+            if not rest and f'{m}.{d}' in STAR_NAMES:
+                return f'{m}.{d}'
+        return d
 
     def call(self, node):
         name, n = self.dotted(node.func), last_name(node.func)
@@ -803,13 +818,19 @@ class PyFile:
                 if isinstance(v, str):
                     for base in {self.dir, self.repo.root}:
                         self.syspath.add(os.path.normpath(os.path.join(base, v)))
-        elif name in ('importlib.import_module', 'import_module', '__import__') and node.args:
+        elif name in ('importlib.import_module', '__import__') and node.args:
             for v in self.ev(node.args[0]):
                 if not isinstance(v, str):
                     raise AllTests(f'{self.rel}:{node.lineno}: a module imported by a name it cannot work out')
                 self.imports.append((0, v, None, node.lineno))
-        elif name in ('runpy.run_module', 'run_module') and node.args:
+        elif name == 'runpy.run_module' and node.args:
             self.module_paths(node, node.args[0])
+        elif name in PATH_LOADS:   # its .py files when the path's last part is computed (a literal path is a path)
+            i, kw = PATH_LOADS[name]
+            arg = node.args[i] if len(node.args) > i else next((k.value for k in node.keywords if k.arg == kw), None)
+            for v in self.ev(arg) if arg is not None else ():
+                if isinstance(v, Partial) and v not in (UNKNOWN, TEMP, CAPPED):
+                    self.own('loads', v, node)
         subject = None
         if name in LISTING_CALLS:
             subject = node.args[0] if node.args else ast.Constant('.')   # os.listdir(): the working directory
@@ -1240,6 +1261,19 @@ class Graph:
                     out.append(('dir', rel))
         return out
 
+    def loaded(self, value, base_dir, owner):
+        """A module loaded from a path with a computed last part (os.path.join(TOOLS, f'{name}.py')): where that folder
+        is an input, each .py file directly in it that the known start of the name allows. A loaded module is
+        followed like an import, so what it runs or reads counts; the folder rule for reads and listings stays."""
+        start = '' if value.prefix.endswith('/') else posixpath.basename(value.prefix)
+        if 'py_dirs' not in self.memo:
+            self.memo['py_dirs'] = {}
+            for f in sorted(self.repo.tracked):
+                if f.endswith('.py'):
+                    self.memo['py_dirs'].setdefault(posixpath.dirname(f), []).append(f)
+        return [('file', f) for k, d in self.resolve(value, base_dir, owner) if k == 'dir'
+                for f in self.memo['py_dirs'].get(d, ()) if posixpath.basename(f).startswith(start)]
+
     def module(self, level, name, names, pf, search):
         """Repository files an import loads: [] for a module outside the repository, None when not found here."""
         key = ('module', level, name, tuple(names or ()), pf.rel, frozenset(search))
@@ -1303,6 +1337,9 @@ class Graph:
                 named = [(v, False) for v in pf.paths if keep('paths', v)] + \
                     [(v, True) for v in pf.dirs_listed if keep('dirs_listed', v)]
                 base, out = pf.dir, {m for m in pf.always if keep('always', m)}
+                for v in pf.loads:
+                    if keep('loads', v):
+                        out.update(self.loaded(v, base, rel))
             else:
                 named = [(w, False) for w in self.words(rel)]
                 base = os.path.join(self.repo.root, posixpath.dirname(rel))
