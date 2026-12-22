@@ -25,8 +25,8 @@ enforces a rule, the tool is the authority.
 
 ## General first
 
-- CI, review, agent and ops tooling is general by default: project facts in a project config file, project-only
-  parts in a thin adapter. _Why: the next project gets it._
+- CI, review, agent and ops tooling is general by default: project facts in project config, project-only parts in
+  a thin adapter, "General vs project" and "Layer below" sections in each PR. _Why: the next project gets it._
 - A check that refuses beats a rule in a doc; call a guard a security boundary only when it is one.
   _Why: agents forget; checks do not._
 - No guessed waits, no time gates: wait on real progress, advance when the check passes. _Why: guesses fail._
@@ -55,10 +55,6 @@ enforces a rule, the tool is the authority.
 - A body has the exact line "Fixes #N" (if proven), "Part of #N: done S1" or "No issue: why";
   [issue-state](../../fork-ci/actions/issue-state/README.md) checks; merging updates issues.
   _Why: stale issues mislead._
-- A body has a "General vs project" section (what is general, what is project config) and a "Layer below" section
-  (what upstream, the platform or the tool under it already handles, and why that is not enough); one line "none"
-  when it does not apply. The nightly audit's [fit lens](../../.github/fork-lens-fit.md) checks them. _Why: a fact
-  baked into general code, or a copy of the layer below, costs again in every project._
 - A bug-fix body names **Cause:** (`file:line`) and **Regression test:** (red on the old code);
   [root-cause](../../fork-ci/actions/root-cause/README.md) checks. _Why: a one-case patch leaves the cause._
 - Update a PR behind main once, just before merging (`gh pr update-branch`), and wait for its CI; not on each base
