@@ -36,6 +36,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "overseerGuard":  {"logOnly": true, "callCapSeconds": 30, "turnBudgetSeconds": 120, "turnWallSeconds": 600,
                        "passTools": [], "editDirs": ["~/.local/state/example-orch"],
                        "refuseCommands": [{"match": "guest-run\\b", "why": "runs a VM guest script"}],
+                       "replyLogOnly": true, "answerChars": 300,
                        "stateDir": "~/.local/state/overseer-guard", "t3ServerState": ""},
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"], "issueLabels": {"owner/name": ["type:", "size:"]},
@@ -484,6 +485,8 @@ SPEC = {
         'passTools': (list, [], _tools),
         'editDirs': (list, [], _paths),
         'refuseCommands': (list, [], _command_rows),
+        'replyLogOnly': (bool, True, None),     # #2386 rules 3 and 4 at Stop; like logOnly, only false blocks
+        'answerChars': (int, 300, _positive),
         'stateDir': (str, '~/.local/state/overseer-guard', _path),
         't3ServerState': (str, '', _path),   # Codex/Antigravity: overseer-threads.json beside it names the threads
     },
