@@ -242,11 +242,14 @@ jobs:
     # skipped: fork-tests.yml's fleet_watch asks for actions: write (it cancels a run stuck waiting
     # for the fleet; never in a release run, which is GitHub-hosted). Its changes and
     # fork_ci_result jobs ask for pull-requests: read (a head run's pull request lookup; a
-    # release run never makes it). fork-tests.yml's own top-level permissions keep its other
-    # jobs at contents: read.
+    # release run never makes it). Its main_red jobs ask for checks: read and issues: write
+    # (a push to main only, never in a release run). fork-tests.yml's own top-level
+    # permissions keep its other jobs at contents: read.
     permissions:
       actions: write
+      checks: read
       contents: read
+      issues: write
       pull-requests: read
     uses: ./.github/workflows/fork-tests.yml
     with:
