@@ -18,6 +18,7 @@ export const ForkSupervisorEventKind = Schema.Literals([
   "wait_cycle",
   "checks_cancelled",
   "task_looping",
+  "report_mismatch",
 ]);
 export type ForkSupervisorEventKind = typeof ForkSupervisorEventKind.Type;
 
