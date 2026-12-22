@@ -1,0 +1,12 @@
+[Unit]
+Description=Encrypted off-site backup (fork-kit offsite-backup)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/libexec/offsite-backup/current/bin/offsite-backup run
+Nice=10
+IOSchedulingClass=idle
+CPUWeight=20
+TimeoutStartSec=12h
