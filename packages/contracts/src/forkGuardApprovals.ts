@@ -23,9 +23,12 @@ export const GuardApproval = Schema.Struct({
   guard: Schema.String,
   /** `"command"` (default): shell command approval; `"override"`: one-time guard override for a start. */
   kind: Schema.optionalKey(GuardApprovalKind),
-  /** Task title for `"override"` requests, shown in the compact composer banner. */
+  /**
+   * For `"override"` requests: the provider, model and effort its payload picks, then its task title.
+   * The server derives it from `command`; the request file's own title is never shown.
+   */
   title: Schema.optionalKey(Schema.String),
-  /** Tool name for `"override"` requests (e.g. `delegate_task`, `Agent`). */
+  /** Tool name for `"override"` requests (e.g. `delegate_task`, `Agent`), from `command`. */
   toolName: Schema.optionalKey(Schema.String),
   /** When a pending `"override"` request expires (ms since the epoch). */
   expiresAt: Schema.optionalKey(Schema.Number),
@@ -37,7 +40,7 @@ export const GuardApproval = Schema.Struct({
   commandSha256: Schema.String,
   /** The folder it runs in. */
   cwd: Schema.String,
-  /** Why the guard refused it, one line. */
+  /** Why the guard refused it, one line. Written in the agent's session, so the agent can word it. */
   reason: Schema.String,
   /** When the guard refused it (ms since the epoch). */
   createdAt: Schema.Number,

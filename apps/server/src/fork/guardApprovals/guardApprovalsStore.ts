@@ -237,7 +237,7 @@ export function makeOverrideMemoryStore(): OverrideMemoryStore {
         if (entry.decision !== "approved" || entry.expiresAt <= now) continue;
         if (entry.usedAt === null) {
           entry.usedAt = now;
-          entry.usedByToolUseId = toolUseId ?? "<consumed>";
+          entry.usedByToolUseId = toolUseId;
           prune(now);
           return {
             approved: true,
@@ -375,24 +375,12 @@ function decodeGuardRequest(file: string, text: string): Decoded {
   let title: string | null = null;
   let toolName: string | null = null;
   if (kind === "override") {
-    if (
-      typeof r.title !== "string" ||
-      r.title.trim() === "" ||
-      r.title.length > TITLE_MAX ||
-      /[\u0000-\u001f]/.test(r.title)
-    ) {
-      return bad(`its title must be a single line of at most ${TITLE_MAX} characters`);
+    // The file's own title and toolName are ignored: only the hashed payload is what an approval lets run.
+    const shown = overrideShown(r.command);
+    if (shown === null) {
+      return bad(`its command is not a {tool, input} payload with a one-line tool name`);
     }
-    if (
-      typeof r.toolName !== "string" ||
-      r.toolName.trim() === "" ||
-      r.toolName.length > TOOL_NAME_MAX ||
-      /[\u0000-\u001f]/.test(r.toolName)
-    ) {
-      return bad(`its toolName must be a single line of at most ${TOOL_NAME_MAX} characters`);
-    }
-    title = r.title.trim();
-    toolName = r.toolName.trim();
+    ({ title, toolName } = shown);
   }
   if (
     typeof r.cwd !== "string" ||
@@ -422,6 +410,95 @@ function decodeGuardRequest(file: string, text: string): Decoded {
       reason: r.reason.replace(/\s+/g, " ").trim().slice(0, 300),
       createdAt,
     },
+  };
+}
+
+/** Keys of a start a usage or model guard refuses on, by the label the owner reads. */
+const PICK_LABELS = new Map([
+  ["providerInstanceId", "provider"],
+  ["instanceId", "provider"],
+  ["provider", "provider"],
+  ["driverKind", "driver"],
+  ["model", "model"],
+  ["effort", "effort"],
+  ["reasoningEffort", "effort"],
+  ["ultracode", "ultracode"],
+]);
+
+/** Every provider, model and effort an override's tool input picks, wherever it nests (threads, target, options). */
+function overridePicks(input: unknown): ReadonlyArray<string> {
+  const found = new Set<string>();
+  let budget = 2000;
+  const add = (key: unknown, value: unknown) => {
+    const label = typeof key === "string" ? PICK_LABELS.get(key) : undefined;
+    if (label === undefined) return;
+    if (typeof value !== "string" && typeof value !== "boolean" && typeof value !== "number")
+      return;
+    const text = oneLine(String(value));
+    if (text !== "") found.add(`${label} ${text}`);
+  };
+  const walk = (value: unknown, depth: number): void => {
+    if (--budget < 0 || depth > 8 || typeof value !== "object" || value === null) return;
+    if (Array.isArray(value)) {
+      for (const each of value) walk(each, depth + 1);
+      return;
+    }
+    const record = value as Record<string, unknown>;
+    add(record.id, record.value); // an options list: [{ id, value }]
+    for (const [key, each] of Object.entries(record)) {
+      add(key, each);
+      // usage-guard also reads a `target` given as JSON text.
+      walk(key === "target" && typeof each === "string" ? parseObject(each) : each, depth + 1);
+    }
+  };
+  walk(input, 0);
+  return [...found];
+}
+
+function oneLine(text: string): string {
+  return text.replace(/[\u0000-\u001f\u007f\s]+/g, " ").trim();
+}
+
+/** The task's own title (the agent's words, but part of the payload), as guard_override.task_title finds it. */
+function overrideTaskTitle(input: unknown): string {
+  if (typeof input !== "object" || input === null || Array.isArray(input)) return "";
+  const record = input as Record<string, unknown>;
+  const first = (from: Record<string, unknown>, keys: ReadonlyArray<string>) => {
+    for (const key of keys) {
+      const value = from[key];
+      if (typeof value === "string" && value.trim() !== "") {
+        return oneLine(value.trim().split(/\r?\n/)[0]!);
+      }
+    }
+    return "";
+  };
+  const own = first(record, ["title", "description", "task", "prompt", "name"]);
+  if (own !== "" || !Array.isArray(record.threads)) return own;
+  for (const thread of record.threads as Array<unknown>) {
+    if (typeof thread !== "object" || thread === null) continue;
+    const text = first(thread as Record<string, unknown>, ["title", "task", "prompt"]);
+    if (text !== "") return text;
+  }
+  return "";
+}
+
+/**
+ * What an override's line says, derived from its hashed payload alone: the tool, and the provider,
+ * model and effort it picks ahead of its own title, so a request file cannot dress up what it allows.
+ */
+function overrideShown(command: string): { title: string; toolName: string } | null {
+  const payload = parseObject(command);
+  if (payload === null || typeof payload.tool !== "string") return null;
+  const toolName = payload.tool.trim();
+  if (toolName === "" || toolName.length > TOOL_NAME_MAX || /[\u0000-\u001f]/.test(toolName)) {
+    return null;
+  }
+  const picks = overridePicks(payload.input).join(" · ");
+  const task = overrideTaskTitle(payload.input);
+  const title = [picks, task].filter((part) => part !== "").join(": ") || toolName;
+  return {
+    title: title.length > TITLE_MAX ? `${title.slice(0, TITLE_MAX - 1)}…` : title,
+    toolName,
   };
 }
 

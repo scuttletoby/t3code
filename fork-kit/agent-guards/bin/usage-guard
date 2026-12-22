@@ -86,14 +86,21 @@ def main():
             targets.append(t)
     else:
         targets.append(inp)
+    soft = []   # (reason, message) of refusals an owner override may pass
     for t in targets:
         if not isinstance(t, dict):
             refuse("each thread must be an object: start refused")
-        check(cfg, ev, tool, t, raw_inp=inp, override_cache=override_cache)
-    reserve_gate(cfg, ev, tool, targets, now, raw_inp=inp, override_cache=override_cache)
+        check(cfg, ev, tool, t, soft)
+    reserve_gate(cfg, ev, tool, targets, now, raw_inp=inp, override_cache=override_cache, soft=soft)
+    if soft:
+        # Asked only now, with no hard refusal left, so the owner's single-use click is never spent on a call
+        # that is refused anyway.
+        ov_state, ov_note, _ = _check_override(ev, tool, inp, soft[0][0], override_cache)
+        if ov_state != 'pass':
+            refuse(soft[0][1] + (ov_note or ""))
 
 
-def reserve_gate(cfg, ev, tool, targets, now, unreadable=None, raw_inp=None, override_cache=None):
+def reserve_gate(cfg, ev, tool, targets, now, unreadable=None, raw_inp=None, override_cache=None, soft=()):
     """Usage reserve mode: applies to the account each start will run on. A call with any start whose account is in
     reserve and that is not important is refused whole; each decision in reserve mode is logged. Stateless: the same
     reading and input give the same answer on every run."""
@@ -156,6 +163,8 @@ def reserve_gate(cfg, ev, tool, targets, now, unreadable=None, raw_inp=None, ove
                               "title": str(title)[:120], "session": ev.get("session_id"), "cwd": ev.get("cwd")}, now)
     for inp, st, kind, reason in decided:
         if not kind:
+            if soft:   # check()'s refusal is said first, as it was found first
+                refuse(soft[0][1] + (ov_note or ""))
             route = (routing_advice(cfg, ev, tool, inp, now, refused_account=st["account"])
                      if isinstance(cfg, dict) and st["account"] != "usage-guard config" else None)
             refuse(usage_reserve.refusal(st, r, reason, next_step=route) + (ov_note or ""))
@@ -739,7 +748,8 @@ def _append_route(msg, route):
     return f"{msg}{sep} {route[0].upper()}{route[1:]}."
 
 
-def check(cfg, ev, tool, inp, raw_inp=None, override_cache=None):
+def check(cfg, ev, tool, inp, soft):
+    """Refuses (exits) on a hard refusal; appends to `soft` a refusal an owner override may pass."""
     env, prov, model, driver = target_of(inp)
     now = datetime.datetime.now(datetime.timezone.utc)
     inferred_driver = _normalize_driver(driver) or (None if driver else _driver_from_model(model))
@@ -754,20 +764,13 @@ def check(cfg, ev, tool, inp, raw_inp=None, override_cache=None):
         problem = t3_codex_usage.usage_problem(codex_cfg, env, prov, now)
         if problem:
             is_config_err = problem.startswith(("invalid ", "unsupportedCooldownHours"))
-            ov_note = None
-            if not is_config_err:
-                # Never override at/past 100% or unreadable usage: only when raising cap to 100 clears it.
-                ceiling_problem = t3_codex_usage.usage_problem(
-                    dict(codex_cfg, maxUsedPercent=100, maxUsedPercentByAccount={}), env, prov, now
-                )
-                if not ceiling_problem:
-                    ov_state, ov_note, _ = _check_override(
-                        ev, tool, raw_inp if raw_inp is not None else inp, problem, override_cache
-                    )
-                    if ov_state == 'pass':
-                        return
             route = None if is_config_err else routing_advice(cfg, ev, tool, inp, now, refused_account=prov)
-            refuse(_append_route(problem, route) + (ov_note or ""))
+            # Never override at/past 100% or unreadable usage: only when raising cap to 100 clears it.
+            if not is_config_err and not t3_codex_usage.usage_problem(
+                    dict(codex_cfg, maxUsedPercent=100, maxUsedPercentByAccount={}), env, prov, now):
+                soft.append((problem, _append_route(problem, route)))
+                return
+            refuse(_append_route(problem, route))
         return
     acct, model = provider_for(cfg, env, prov, model, driver)
     if acct is None:
@@ -836,16 +839,9 @@ def check(cfg, ev, tool, inp, raw_inp=None, override_cache=None):
         tail = (f" {route[0].upper()}{route[1:]}." if route
                 else " Start on an account with usage left (providerInstanceId), or wait for the reset.")
         msg = f"account {acct} is full: {'; '.join(full)}. Start refused. Other accounts (highest non-Fable window): {', '.join(others) or 'none'}.{tail}"
-        if not at_ceiling:
-            ov_state, ov_note, _ = _check_override(
-                ev, tool, raw_inp if raw_inp is not None else inp,
-                f"account {acct} is full ({'; '.join(full)})", override_cache,
-            )
-            if ov_state == 'pass':
-                return
-            if ov_note:
-                msg = msg + ov_note
-        refuse(msg)
+        if at_ceiling:
+            refuse(msg)
+        soft.append((f"account {acct} is full ({'; '.join(full)})", msg))
     if age > cfg.get("maxAgeMinutes", 45):
         route = routing_advice(cfg, ev, tool, inp, now, refused_account=acct)
         refuse(_append_route(
