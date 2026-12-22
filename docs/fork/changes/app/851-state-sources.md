@@ -1,0 +1,5 @@
+- Change: `state_now` and part 1 of a handoff message end with the output of each `orchestratorState` source, a command run again at each read, under its name; a source that fails or runs past 10 seconds is one `failed` line.
+- Why: What waits outside T3, such as the slot filler's queue, was kept in a file by hand; a command that prints it at each read cannot go stale.
+- Setting: `server.orchestratorState`
+- Default: off (no sources)
+- PR: [#2535](https://github.com/scuttletoby/t3code/pull/2535)

@@ -324,6 +324,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "orchestratorState",
+    default: { sources: [] },
+    off: true,
+    reason:
+      "No command runs when a thread reads its state; state_now and the handoff show only what T3 itself knows.",
+    decidedIn: "#851",
+  },
+  {
+    scope: "server",
     key: "hostTools",
     default: { computers: {}, projects: [] },
     off: true,
