@@ -673,6 +673,10 @@ or the release changed.
   protected `ci-release` branch; fork-align also installs nothing when the latest tag is not that branch's tip),
   then its `selfCheck` runs. A failed bootstrap or self-check installs the release it had before again and is
   reported; that (kit, release) is not tried again until a newer release. The gardener kit (this code) goes last.
+  Each release a run needs is downloaded once (anonymously, from codeload) into `releases/` beside `kitsState`,
+  root's alone and emptied at the start and end of every run; each bootstrap installs from that copy
+  (`--archive`) after its own release check. A failed or broken download stops the run and marks no kit failed:
+  the next run downloads again.
   Without `--apply` it lists what it would do and writes nothing.
 - `fork-align check` reads and reports only; `fork-align report` prints the last report.
 

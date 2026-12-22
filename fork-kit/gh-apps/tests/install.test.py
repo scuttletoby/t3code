@@ -695,6 +695,15 @@ esac''')
             return []
         return [line.split()[-1] for line in kf.read(self.log).splitlines()]
 
+    def test_an_archive_a_user_can_change_is_refused_before_any_download(self):
+        """--archive (fork-align's one download for all kits) takes the place of the download, so root runs what is
+        in it: this user's own file (here root is faked) is refused, and nothing is asked of GitHub."""
+        archive = os.path.join(self.fix, 'kit.tar.gz')
+        proc = self.run_it('--archive', archive)
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertIn('--archive must be', proc.stderr)
+        self.assertEqual(self.curl_urls(), [])
+
     def test_a_protected_release_is_downloaded_and_installed(self):
         proc = self.run_it('--gh-path', '/usr/bin/gh')
         self.assertIn(f'release {SHA_A} of octo/t3code, download sha256 {self.tar_sha}', proc.stdout + proc.stderr)
