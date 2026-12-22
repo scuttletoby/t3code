@@ -494,6 +494,24 @@ while automatic updates are on and `updateCommand` is not this kit's `bin/t3-gol
 `fork.settings.updateCommandSet`) and it is not the kit's. A build older than the setting cannot store it: `check`
 and `status` say so in a note, and the first switch to a build that has it is a `t3-golive switch`.
 
+### Following releases as they land (`t3-golive follow --target <tag>`)
+
+The fork publishes a release on every push to main (`.github/workflows/fork-release.yml`). `follow` is what a wake
+on "release published" runs, again on every wake until it exits 0: the caretaker's `onRelease` (its page) passes
+the newest release's tag. It needs `golive.releaseBaseUrl`. **0:** that build or a newer one is live (nothing
+started). **75:** a rollout or another golive run holds the lock, or this call started the move: `update-request`
+as an automatic update (`T3CODE_UPDATE_ORIGIN=automatic`), so the rollout stages, copies, rehearses and switches at
+the quiet point (`quietCommand`: no thread mid-turn), with the verify and W1. **1:** refused, its last line says why:
+a run needs settling, or a switch to this build began here and did not end ok (it went back, or stopped). That build
+is not tried again on its own; the next release is, or the owner runs `t3-golive rollout --target <version>`.
+
+The state question. _A release lands while a golive run is going:_ the wake gets 75 and asks again; the newest tag
+then is what it asks for, so a burst of releases is one move, to the newest. _golive stops half-way:_ in its copy or
+switch, that run's guard puts T3 back as the journal says and the run needs settling, so `follow` refuses until the
+owner settles; in staging or the rehearsal, nothing T3 reads changed and the next wake starts the rollout again. _Offline for days:_ the first
+wake asks for the newest release only; the rollout rehearses the live build to that one, skipping the releases
+between. _Run again:_ the live build answers 0. _Empty state:_ nothing to read but the journal and the live build.
+
 ## Backups and disk (`keepCopies`, `lib/golive/prune.py`)
 
 Every `copy` and every `switch` writes a whole cold copy of `userdata/` into `backupDir` (a T3 home of 12-14 GB

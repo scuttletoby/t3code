@@ -134,6 +134,15 @@ the switch, W2 or W3, and `back` says so (and `status` fails `way back W1` while
 (fork-kit/golive/README.md, "Backups and disk"). The kit deletes no file it moved aside, no incomplete copy and
 no kept runtime; `status` lists them with their sizes, to remove by hand once sure.
 
+## Following main
+
+Main publishes a release on every push. Once the switch above has verified, a machine follows: set
+`golive.releaseBaseUrl` and `quietCommand` in the machine file, and give the caretaker of the user T3 runs as an
+`onRelease` entry for the fork with the command `t3-golive follow --target`. Each new release then goes through the
+same stage, copy, rehearse and switch at a quiet point, with the way back; a build that went back is not tried
+again on its own. The kit's page, section "Following releases as they land", says what happens when releases
+overlap a run, a run stops half-way, or the machine was offline.
+
 ## Then: one feature at a time
 
 Each feature is its own setting in the home's `userdata/settings.json`, read again without a restart.

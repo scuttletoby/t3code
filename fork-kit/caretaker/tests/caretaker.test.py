@@ -44,6 +44,7 @@ class World:
         self.writes, self.partial, self.calls = [], False, {'rest': 0, 'graphql': 0, 'writes': 0, 'notModified': 0}
         self.runs, self.logs, self.partial_runs = {}, {}, False                      # Actions runs {id: run + 'jobs'}; job logs {job id: text}
         self.on_main = {}                                                           # workflow file: run ids on main
+        self.release = None                                                         # the newest published release
 
     def text(self, path):
         self.calls['rest'] += 1
@@ -147,6 +148,10 @@ class World:
 
     def rest(self, method, path, body=None):
         self.calls['rest'] += 1
+        if method == 'GET' and path == 'repos/o/r/releases/latest':
+            if self.release is None:
+                raise GhError('gh api: HTTP 404', missing=True)
+            return {'tag_name': self.release}
         m = re.match(r'repos/o/r/actions/workflows/([\w.-]+)/runs\?branch=main&', path)
         if method == 'GET' and m:
             ids = sorted(self.on_main.get(m.group(1), []), reverse=True)
@@ -832,6 +837,70 @@ class Cycle(unittest.TestCase):
         with self.assertRaises(cli.ConfigError):
             cli.load_config(path)
 
+
+
+class OnRelease(unittest.TestCase):
+    """onRelease: a published release runs the machine's command until it exits 0 for that tag."""
+    cycle, run_filler = Cycle.cycle, Cycle.run_filler
+
+    def setUp(self):
+        Cycle.setUp(self)
+        self.log, self.code = os.path.join(self.tmp, 'asked'), os.path.join(self.tmp, 'code')
+        script = os.path.join(self.tmp, 'follow')
+        with open(script, 'w') as f:
+            f.write(f'#!{sys.executable}\nimport sys\nopen({self.log!r}, "a").write(sys.argv[-1] + "\\n")\n'
+                    f'print("golive: said " + sys.argv[-1])\nsys.exit(int(open({self.code!r}).read()))\n')
+        os.chmod(script, 0o755)
+        self.cfg['repos'][0]['onRelease'] = {'command': [script, '--target'], 'timeoutSeconds': 30}
+
+    def asked(self):
+        try:
+            with open(self.log) as f:
+                return f.read().split()
+        except FileNotFoundError:
+            return []
+
+    def answer(self, code):
+        with open(self.code, 'w') as f:
+            f.write(str(code))
+
+    def report(self):
+        with open(os.path.join(self.tmp, 'report-r.md')) as f:
+            return f.read()
+
+    def test_runs_until_done_newest_tag_wins_and_unchanged_is_free(self):
+        self.answer(0)
+        self.cycle()                                        # no release yet: nothing runs, nothing wrong
+        self.assertEqual(self.asked(), [])
+        self.w.release = 'v1.0.0-fork.1'
+        self.answer(cli.onrelease.LATER)                    # a run is going: asked again, a quiet line
+        self.cycle(NOW + 300)
+        self.assertIn('**In hand (2)**: #11, v1.0.0-fork.1', self.report())
+        self.answer(1)                                      # refused: a line that says why, asked again
+        s = self.cycle(NOW + 600)
+        self.assertIn('- v1.0.0-fork.1: golive: said v1.0.0-fork.1 → asked again', self.report())
+        self.assertEqual(s['repos']['r']['errors'], [])
+        self.w.release = 'v1.0.0-fork.3'                    # offline meanwhile: only the newest is asked for
+        self.answer(0)
+        self.cycle(NOW + 900)
+        before = self.w.calls['notModified']
+        self.cycle(NOW + 1200)                              # done, unchanged: a free 304, nothing runs
+        self.assertGreater(self.w.calls['notModified'], before)
+        self.assertEqual(self.asked(), ['v1.0.0-fork.1', 'v1.0.0-fork.1', 'v1.0.0-fork.3'])
+        self.assertNotIn('release.', self.report())
+        os.remove(os.path.join(self.tmp, 'state.json'))     # state lost: asked once more, which says "live" again
+        self.cycle(NOW + 1500)
+        self.assertEqual(self.asked()[-1], 'v1.0.0-fork.3')
+
+    def test_shadow_mode_runs_nothing_and_bad_config_is_refused(self):
+        self.w.release = 'v1.0.0-fork.1'
+        self.cfg['mode'] = 'shadow'
+        self.cycle()
+        self.assertEqual(self.asked(), [])
+        self.assertIn('would run', self.report())
+        for bad in ({'command': []}, {'command': ['x'], 'timeoutSeconds': 0}, {'command': 'x'}):
+            with self.assertRaises(ValueError):
+                cli.onrelease.check_config('r', dict(bad))
 
 
 class UserInstall(unittest.TestCase):
