@@ -10,7 +10,7 @@ and one area's work is one unit: one pull request for its issues, one lens run f
 areas](#focus-and-areas)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
 Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or keep
-`common/t3_codex_usage.py`, `common/usage_reserve.py` and `common/t3_api.py` (T3's route client, shared with
+`common/t3_codex_usage.py`, `common/usage_reserve.py`, `common/load_gate.py` and `common/t3_api.py` (T3's route client, shared with
 [unit-watch](../unit-watch/README.md)) inside the kit next to `bin/` when copying it out.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
@@ -266,8 +266,12 @@ slot-filler add --json ITEM.json # one JSON receipt or refusal on stdout
 ```
 
 Checks one item at once with the rules the timer applies when it reads the queue, so a bad field is refused when the
-item is added, not minutes later in the log (or never: a kind no machine takes just waits). On top of those rules it
-refuses what the timer would only find out later:
+item is added, not minutes later in the log (or never: a kind no machine takes just waits). One of those rules reads
+the brief itself: a brief, `prompt` or rendered template that gates its work on a load condition of its own ("only
+when the load average is under 2", "wait until the machine is idle", "if 8 GB is free") is refused, since work is
+gated on the capacity check only (#2387; `common/load_gate.py`, which rule-guard's `loadGate` uses for
+child starts and schedules). A phrase in a code span is a quote and passes. On top of those rules it refuses what the timer would
+only find out later:
 
 - a field the README does not list for an item (a misspelt `machine` or `readywhen` is otherwise ignored without a
   word), and the fields the filler writes itself (`fixRed`, `autostep`, `backlog`); `repeat` and `expires` only with

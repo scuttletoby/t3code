@@ -1,0 +1,5 @@
+- Change: Fork checks refuse a change that makes a fork workflow's matrix job run more parallel jobs (more shards, a wider matrix, a new matrix job) than the base's `.github/fork-matrix-budget.json` allows.
+- Why: hosted CI job volume is a budget: speed work cuts jobs, never adds parallel shards (owner 12-12); it was only a rule in the agents' notes.
+- Setting: none
+- Default: always
+- PR: [#2387](https://github.com/scuttletoby/t3code/issues/2387)
