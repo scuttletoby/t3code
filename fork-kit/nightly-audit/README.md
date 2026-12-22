@@ -88,6 +88,7 @@ Read at the target commit; no file means the project is off. See [project.exampl
 | `criticalPaths`, `ignorePaths`                                                      | globs in the gate's dialect (`**` whole segments, `*` within one)                                          |
 | `areas`, `areaDepth`                                                                | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                   |
 | `lensPrompt`                                                                        | a path in the project the lenses also apply                                                                |
+| `labels`                                                                            | labels every issue the night opens also gets (report and decision issues): the project's required ones     |
 | `lens`, `writer`                                                                    | `{"priority": n}`; writer also `capacityMb`                                                                |
 | `baselineSince`, `baselineDays`, `maxGroups`, `groupLines`, `maxAttempts`, `branch` | see above                                                                                                  |
 
