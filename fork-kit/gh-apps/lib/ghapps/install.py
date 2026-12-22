@@ -29,7 +29,7 @@ and the two users.
 """
 import contextlib, grp, hashlib, json, os, pwd, re, shutil, stat, subprocess, sys, tempfile
 
-from . import common as c, gitcred
+from . import common as c, gitcred, mint
 from .common import Refused
 
 STEPS = ('users', 'folders', 'tool', 'selftest', 'switch', 'sudoers', 'wrapper', 'cleanup', 'record')
@@ -434,6 +434,13 @@ def self_check(skipped=None):
     for path in (c.WRAPPER, c.GIT_HELPER, c.PRIV_AS, c.MINT):
         try:
             c.trusted_chain(c.p(path), 'installed program')
+        except Refused as e:
+            problems.append(str(e))
+    for name in c.app_names():   # the record leaves them out: gh-mint's own rules, so a rollback cannot hide a change
+        try:
+            mint.key_path(c.load_app(name))
+        except PermissionError:
+            skipped.append(f'{c.KEYS}/{name}.pem')
         except Refused as e:
             problems.append(str(e))
     return problems

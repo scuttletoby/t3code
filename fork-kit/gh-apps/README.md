@@ -187,7 +187,9 @@ unless a flag names a new value. The new version is copied in next to the old on
 against their hashes, and one test token per App from the new `gh-mint`) before `current` switches to it in one
 step; if the self-test fails, the old version stays live (and if the links fail their check right after the
 switch, `current` and `config.json` both go back). The old version folder stays for rollback (run the
-bootstrap with the old sha). Remove: `gh-apps-install uninstall` (from `/usr/local/libexec/gh-apps/current/sbin/`)
+bootstrap with the old sha). `fork-align kits --apply` can do both on a timer (fork-kit/gardener/README.md,
+fork-align): it judges each upgrade and rollback by `gh-apps-admin self-check`, which also checks every key and app
+file by gh-mint's own rules (owner, group, mode), not only what the install record names. Remove: `gh-apps-install uninstall` (from `/usr/local/libexec/gh-apps/current/sbin/`)
 removes the sudoers file first, then everything above, keys included, and the two users. There is no command to
 take away one agent user: uninstall, then install again for each user to keep, then add the keys again.
 
