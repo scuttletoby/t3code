@@ -1,0 +1,12 @@
+{
+  "why": "Settings -> MCP -> Needs attention shows one row per failed server from an agent's own config, with the projects it failed in listed on it (fork issue 2101): upstream keeps one failure per project a session ran in, so one global entry read as several. One namespace import; after the panel builds its own failures list (a fresh array each render), ForkMcpRows.onePerServer merges its agent-config rows in place (a server that failed in more than one project gets no project of its own, so upstream's label stays hidden), and in each row's title, after upstream's project label, ForkMcpRows.projects lists a merged row's projects (nothing for other rows). Additions only; servers T3 supplies keep one row each. Logic and test in components/fork/mcpFailureRows/.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-22",
+    "added": [
+      "import * as ForkMcpRows from \"../fork/mcpFailureRows/ForkMcpFailureRows\"; // Fork: issue 2101",
+      "ForkMcpRows.onePerServer(failures); // Fork: one row per agent-config server (issue 2101)",
+      "{ForkMcpRows.projects(failures, checkouts, name, instanceId, definedBy)}"
+    ]
+  }
+}
