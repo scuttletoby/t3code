@@ -1522,7 +1522,9 @@ either. Every check named in `never` or `paths` must be one of `required_checks`
 A red run of a required check's name counts even when a newer run of that name passed, and any run of it still going
 (an older one too) waits. A required check the branch rules pin to one App counts only that App's runs. A pull
 request from another repository is never bypassed, and `"ready": "open"` needs `authors` (with or without
-`unrelated`). `issue_label` is made if it is
+`unrelated`). A `"label:<name>"` counts only when the newest time it was put on, someone with write access did it
+(anyone with triage can label), and never on a pull request from another repository: its head can change after the
+label, and GitHub turns auto-merge off then but leaves a label on. `issue_label` is made if it is
 missing.
 
 The admin merge skips every rule of the base branch, so before it the queue reads them (rulesets and classic
