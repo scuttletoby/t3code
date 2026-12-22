@@ -80,6 +80,20 @@ read-only subagent type, or an MCP start with `interactionMode: "plan"` (leaving
 it limits only T3 host tools and the thread keeps Edit, Write and Bash. `create_threads` starts only when every thread is important. Each decision in reserve mode
 is one JSON line in `log`, so marked starts can be audited afterwards.
 
+### Usage pace mode
+
+Reserve mode's line is fixed; pace mode's moves with the week. With `pacing` in the guard config (the same key, shape
+and math as the [slot filler's](../slot-filler/README.md#model-tiers) and T3's usage pacer:
+`{"enabled": true, "bandPercent": 5, "accounts": {"<account>": {"enabled": false}}}`), a start whose account is ahead
+of its pace in the windows reserve mode reads (`windows` / `windowsByAccount`, the weekly one by default) counts as
+reserve mode for that start, with no reserve line needed: only important or read-only work, or work in an exempt
+project, starts; the refusal says `pace mode: <account> is ahead of usage pace (...)` and routes to accounts within
+their own pace. Behind pace or within the band, starts run at full speed. A window whose reset passed is a new week.
+A stale reading that is ahead stays ahead (usage only grows); a stale one that is not, or none, is usage unknown. T3's
+`usagePacingGate` paces `delegate_task` on the server (with its own exemptions and account moves); this covers every
+start the hook sees, the native `Agent` tool included. Codex starts are also held by the whole pace of each window,
+as before.
+
 Roll-out order: install the kit (so `/usr/local/bin/usage-guard` exists) before adding `Agent|Task` to the matcher;
 the hook refuses every call when its command is missing.
 

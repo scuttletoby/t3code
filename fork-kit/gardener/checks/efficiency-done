@@ -1,0 +1,213 @@
+#!/usr/bin/python3 -IB
+"""efficiency-done: an efficiency issue (one of `labels`) closed in the last days is done only when a merged pull
+request closed it, the change runs on this machine and something enforces it. Report only, even with "fix": it reads,
+never reopens or edits an issue.
+
+For each such issue closed as completed:
+  - merged: the event that closed it is a merged pull request's (or a commit's). Closed by hand, or by a pull request
+    that was not merged: `efficiency-done.not-merged` (error);
+  - enforced: the issue, one of its comments or the closing pull request's description has a line
+    `Enforced by: <path>`, naming a file on the project's origin/HEAD (else origin/main): the guard, check or test
+    that keeps it true. None, or only paths that are not there: `efficiency-done.not-enforced` (error);
+  - installed here: each kit the merge changed (`fork-kit/<kit>/`; `fork-kit/common/` is in every kit) that has an
+    install record on this machine runs a release that has the merge (its `current` link in `<etc>/<kit>/installed.tsv`,
+    as install-drift reads it). One that does not: `efficiency-done.not-installed` (warn). Gardener runs on every
+    machine, so every machine reports its own. A change to no kit (the app) is counted in the summary, not checked here.
+Closed as not planned: `efficiency-done.not-planned` (info); as a duplicate: nothing. What the clone cannot tell (the
+merge or a release is not in it; fetch): `efficiency-done.unknown` (warn). `efficiency-done.summary` (info) counts.
+
+Options (the repository is the project's own "repo"; the check reads the project's root clone):
+  labels   [label name, ...] (required): the labels that mark efficiency work
+  days     closed in the last N days, from today's date in UTC (default 30, at most 90)
+  etc      "/etc": the folder of the kits' etc folders
+  kitEtc   {fork-kit folder: its etc folder name} where they differ (e.g. {"cleaner": "fork-cleaner"})
+
+GitHub: one GraphQL search a 50 issues, each with its last 100 comments and the event that closed it. Nothing is kept
+between runs: a run stopped half-way leaves nothing behind. A GitHub error fails the check.
+"""
+import datetime, json, os, re, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+OPTIONS = ('labels', 'days', 'etc', 'kitEtc')
+SEARCH_CAP = 1000
+QUERY = '''query($q: String!, $after: String) {
+  search(query: $q, type: ISSUE, first: 50, after: $after) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes { ... on Issue { number title stateReason body
+      comments(last: 100) { nodes { body } }
+      timelineItems(itemTypes: [CLOSED_EVENT], last: 1) { nodes { ... on ClosedEvent { closer {
+        __typename ... on PullRequest { number merged body mergeCommit { oid } } ... on Commit { oid } } } } } } }
+  }
+}'''
+ENFORCED = re.compile(r'^[ \t>*-]*enforced by:[ \t]*(.+)$', re.I | re.M)
+KIT = re.compile(r'^fork-kit/([^/]+)/')
+
+
+def fail(msg):
+    sys.exit(f'efficiency-done: {msg}')
+
+
+def gh(ctx, *args):
+    try:
+        p = subprocess.run([ctx['gh'], 'api', *args], capture_output=True, text=True, timeout=120,
+                           stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        fail(f'gh api {args[0]}: {type(e).__name__}')
+    if p.returncode != 0:
+        fail(f'gh api {args[0]}: {(p.stderr or p.stdout).strip()[-200:]}')
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        fail(f'gh api {args[0]}: the answer is not JSON')
+
+
+def search(ctx, q):
+    out, after = [], None
+    while True:
+        got = gh(ctx, 'graphql', '-f', f'query={QUERY}', '-f', f'q={q}', *(['-f', f'after={after}'] if after else []))
+        s = ((got.get('data') or {}).get('search') if isinstance(got, dict) else None) or {}
+        nodes, page = s.get('nodes'), s.get('pageInfo') or {}
+        if not isinstance(nodes, list) or not isinstance(s.get('issueCount'), int):
+            fail('gh api graphql: no search in the answer')
+        out += [n for n in nodes if isinstance(n, dict) and isinstance(n.get('number'), int)]
+        if not page.get('hasNextPage') or not page.get('endCursor') or len(out) >= SEARCH_CAP:
+            return out, max(0, s['issueCount'] - len(out))
+        after = page['endCursor']
+
+
+def git(root, *args):
+    """(exit code, stdout) of git in the project's clone; code None when git cannot run."""
+    try:
+        r = subprocess.run(['git', '-C', root, *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ''
+    return r.returncode, r.stdout.strip()
+
+
+def running_releases(etc, prefix):
+    """{etc folder name: the release its `current` link points at} for every kit installed here."""
+    out = {}
+    try:
+        names = sorted(os.listdir(prefix + etc))
+    except OSError:
+        return out
+    for name in names:
+        try:
+            with open(os.path.join(prefix + etc, name, 'installed.tsv'), encoding='utf-8') as f:
+                rows = [ln.rstrip('\n').split('\t') for ln in f if ln.strip() and not ln.startswith('#')]
+        except OSError:
+            continue
+        for row in rows:
+            path, kind, want = (row[0], row[1], row[-1]) if len(row) in (3, 6) else ('', '', '')
+            if kind == 'link' and path.endswith('/current') and '/versions/' in want:
+                out[name] = os.path.basename(want)
+    return out
+
+
+def main():
+    ctx = read_context()
+    opt = ctx['options']
+    unknown = sorted(set(opt) - set(OPTIONS))
+    if unknown:
+        fail(f'unknown option "{unknown[0]}" (known: {", ".join(OPTIONS)})')
+    labels = opt.get('labels')
+    if not isinstance(labels, list) or not labels or not all(isinstance(x, str) and x and '"' not in x
+                                                             for x in labels):
+        fail('"labels" must be a list of label names')
+    days = opt.get('days', 30)
+    if not isinstance(days, int) or isinstance(days, bool) or not 1 <= days <= 90:
+        fail('"days" must be a whole number from 1 to 90')
+    etc = opt.get('etc', '/etc')
+    kit_etc = opt.get('kitEtc', {})
+    if not isinstance(etc, str) or not etc.startswith('/'):
+        fail('"etc" must be an absolute folder')
+    if not isinstance(kit_etc, dict) or not all(isinstance(v, str) and v for v in kit_etc.values()):
+        fail('"kitEtc" must map fork-kit folders to etc folder names')
+    repo, root = ctx['project']['repo'], ctx['project'].get('root') or ''
+    if not repo:
+        emit('efficiency-done.no-repo', 'info', 'no repository to read: the project has no "repo"')
+        return
+    try:
+        since = datetime.date.fromisoformat(ctx['today']) - datetime.timedelta(days=days)
+    except (TypeError, ValueError):
+        fail('the context has no "today" date')
+    label_q = ','.join(f'"{x}"' for x in labels)
+    issues, gone = search(ctx, f'repo:{repo} is:issue is:closed label:{label_q} closed:>={since.isoformat()}')
+
+    ref = next((r for r in ('origin/HEAD', 'origin/main')
+                if root and git(root, 'rev-parse', '--verify', '-q', r)[0] == 0), None)
+    releases = running_releases(etc, os.environ.get('GARDENER_TEST_PREFIX', ''))
+    done, no_kit, not_here = [], [], []
+    for issue in sorted(issues, key=lambda i: i['number']):
+        n = f'#{issue["number"]}'
+        if issue.get('stateReason') == 'DUPLICATE':
+            continue
+        if issue.get('stateReason') == 'NOT_PLANNED':
+            emit('efficiency-done.not-planned', 'info', 'closed as not planned: the efficiency work was dropped, '
+                 'not done', n, 'reopen it if the work is still wanted')
+            continue
+        events = (issue.get('timelineItems') or {}).get('nodes') or [{}]
+        closer = (events[-1] if isinstance(events[-1], dict) else {}).get('closer') or {}
+        oid = closer.get('oid') if closer.get('__typename') == 'Commit' else (
+            (closer.get('mergeCommit') or {}).get('oid') if closer.get('merged') else None)
+        if not isinstance(oid, str) or not oid:
+            by = (f'pull request #{closer["number"]}, which was not merged' if closer.get('__typename') ==
+                  'PullRequest' else 'hand')
+            emit('efficiency-done.not-merged', 'error', f'closed by {by}: efficiency work is done only when it is '
+                 'merged', n, 'reopen it; a merged pull request that says "Fixes ' + n + '" closes it again')
+            continue
+        via = f'#{closer["number"]}' if closer.get('__typename') == 'PullRequest' else oid[:12]
+        texts = [issue.get('body') or '', closer.get('body') or ''] + [
+            (c or {}).get('body') or '' for c in (issue.get('comments') or {}).get('nodes') or []]
+        named = [p.strip('`\'" ') for t in texts for m in ENFORCED.finditer(t) for p in re.split(r'[,\s]+', m[1])]
+        named = [p for p in named if p]
+        there = [p for p in named if ref and git(root, 'rev-parse', '--verify', '-q', f'{ref}:{p}')[0] == 0]
+        if not there:
+            what = (f'names {", ".join(named[:3])}, not on {ref or "origin/main"}' if named
+                    else 'names nothing that enforces it')
+            emit('efficiency-done.not-enforced', 'error', f'closed by {via}, but {what}', n,
+                 f'comment "Enforced by: <path>" on {n}: the guard, check or test that keeps it true')
+            continue
+        code, files = git(root, 'diff', '--name-only', f'{oid}^1', oid)
+        if code != 0:
+            emit('efficiency-done.unknown', 'warn', f'the merge of {via} ({oid[:12]}) is not in the project\'s '
+                 'clone: cannot tell whether it runs here', n, 'fetch the project\'s clone')
+            continue
+        kits = {m[1] for f in files.splitlines() if (m := KIT.match(f))}
+        if not kits:
+            no_kit.append(n)
+            continue
+        etcs = [e for e in (sorted(releases) if 'common' in kits else sorted(kit_etc.get(k, k) for k in kits))
+                if e in releases]
+        if not etcs:
+            not_here.append(n)
+            continue
+        lacking, unsure = [], []
+        for name in etcs:
+            code, _ = git(root, 'merge-base', '--is-ancestor', oid, releases[name])
+            (lacking if code == 1 else unsure if code != 0 else []).append(f'{name} runs release '
+                                                                            f'{releases[name][:12]}')
+        if unsure:
+            emit('efficiency-done.unknown', 'warn', f'{"; ".join(unsure)}, not in the project\'s clone: cannot tell '
+                 f'whether it has the merge of {via}', n, 'fetch the project\'s clone')
+        elif lacking:
+            emit('efficiency-done.not-installed', 'warn', f'{"; ".join(lacking)}, without the merge of {via}', n,
+                 'install the latest release on this machine (fork-align does it every 15 minutes: see why it has '
+                 'not)')
+        else:
+            done.append(n)
+    text = f'{len(done)} done of {len(issues)} closed in the last {days} days (labels {", ".join(labels)})'
+    if no_kit:
+        text += f'; {len(no_kit)} changed no kit ({", ".join(no_kit[:10])}): not checked as installed here'
+    if not_here:
+        text += f'; {len(not_here)} changed only kits not installed here ({", ".join(not_here[:10])})'
+    emit('efficiency-done.summary', 'info', text)
+    if gone:
+        emit('efficiency-done.partial', 'warn', f'GitHub gave {SEARCH_CAP} search results at most: {gone} issues not '
+             'read', '', 'use fewer "days"')
+
+
+if __name__ == '__main__':
+    main()

@@ -941,6 +941,106 @@ class InstallDrift(Check):
         self.assertEqual(self.ids(found), ['install-drift.unreadable'])
 
 
+class EfficiencyDone(Check):
+    """#2388: an efficiency issue is done only when a merged pull request closed it, the change runs on this machine
+    (each kit it changed runs a release with its merge) and it names what enforces it (`Enforced by: <path>`)."""
+
+    def setUp(self):
+        super().setUp()
+        self.git(self.root, 'init', '-q', '-b', 'main')
+        self.write('fork-kit/kit-a/tool', 'v1')
+        self.write('fork-kit/kit-a/tests/guard.test.py', 'test')
+        self.write('apps/server/x.ts', 'x')
+        self.git(self.root, 'add', '-A')
+        self.git(self.root, 'commit', '-q', '-m', 'base')
+        self.old = self.git(self.root, 'rev-parse', 'HEAD')
+        self.kit_merge = self.commit('fork-kit/kit-a/tool', 'v2')
+        self.app_merge = self.commit('apps/server/x.ts', 'y')
+        self.git(self.root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        self.prefix = os.path.join(self.tmp, 'host')
+        self.env = {'GARDENER_TEST_PREFIX': self.prefix}
+        self.install('kit-a', self.kit_merge)
+
+    def commit(self, rel, text):
+        self.write(rel, text)
+        self.git(self.root, 'commit', '-q', '-am', rel)
+        return self.git(self.root, 'rev-parse', 'HEAD')
+
+    def install(self, etc_name, release):
+        os.makedirs(os.path.join(self.prefix, 'etc', etc_name), exist_ok=True)
+        with open(os.path.join(self.prefix, 'etc', etc_name, 'installed.tsv'), 'w') as f:
+            f.write(f'/usr/local/libexec/{etc_name}/current\tlink\t/usr/local/libexec/{etc_name}/versions/{release}\n')
+
+    def issue(self, n, closer=None, reason='COMPLETED', body='', comments=()):
+        return {'number': n, 'title': f'issue {n}', 'stateReason': reason, 'closedAt': '2026-11-20T10:00:00Z',
+                'body': body, 'comments': {'nodes': [{'body': c} for c in comments]},
+                'timelineItems': {'nodes': [{'closer': closer}]}}
+
+    def pr(self, n, oid, body='', merged=True):
+        return {'__typename': 'PullRequest', 'number': n, 'merged': merged, 'body': body,
+                'mergeCommit': {'oid': oid} if merged else None}
+
+    def fake_gh(self, issues):
+        data, log = os.path.join(self.tmp, 'gh-issues.json'), os.path.join(self.tmp, 'gh-calls.jsonl')
+        with open(data, 'w') as f:
+            json.dump(issues, f)
+        self.calls = log
+        return self.script('gh', f"""
+            import json, sys
+            a = sys.argv[1:]
+            with open({log!r}, 'a') as f:
+                f.write(json.dumps(a) + '\\n')
+            assert a[:3] == ['api', 'graphql', '-f'] and a[3].startswith('query=') and 'search(' in a[3], a
+            q = dict(x.split('=', 1) for x in a[5::2])['q']
+            assert q == 'repo:example-owner/app is:issue is:closed label:"area:speed" closed:>=2026-10-24', q
+            nodes = json.load(open({data!r}))
+            print(json.dumps({{'data': {{'search': {{'issueCount': len(nodes),
+                'pageInfo': {{'hasNextPage': False, 'endCursor': None}}, 'nodes': nodes}}}}}}))
+        """)
+
+    def test_closed_efficiency_issues_must_be_merged_installed_here_and_enforced(self):
+        guard = 'Enforced by: `fork-kit/kit-a/tests/guard.test.py`'
+        later = self.commit('fork-kit/kit-a/tool', 'v3')     # merged after the release this machine runs
+        self.git(self.root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
+        gh = self.fake_gh([
+            self.issue(11, self.pr(21, self.kit_merge, body=f'Fixes #11\n\n{guard}')),          # done
+            self.issue(12, None),                                                           # closed by hand
+            self.issue(13, self.pr(23, self.kit_merge, merged=False)),                       # PR not merged
+            self.issue(14, self.pr(24, self.kit_merge, body='Fixes #14')),                   # names no guard
+            self.issue(15, self.pr(25, self.kit_merge), comments=['Enforced by: fork-kit/kit-a/gone.py']),
+            self.issue(16, self.pr(26, later), body=guard),                                  # not installed here
+            self.issue(17, None, reason='DUPLICATE'),
+            self.issue(18, None, reason='NOT_PLANNED'),
+            self.issue(19, self.pr(29, self.app_merge, body=guard)),                         # no kit changed
+            self.issue(20, self.pr(30, 'f' * 40, body=guard)),                               # not in the clone
+        ])
+        found = self.run_check('efficiency-done', {'labels': ['area:speed'], 'etc': '/etc'}, gh=gh)
+        got = sorted((f['id'], f['where'], f['severity']) for f in found)
+        self.assertEqual(got, [
+            ('efficiency-done.not-enforced', '#14', 'error'),
+            ('efficiency-done.not-enforced', '#15', 'error'),
+            ('efficiency-done.not-installed', '#16', 'warn'),
+            ('efficiency-done.not-merged', '#12', 'error'),
+            ('efficiency-done.not-merged', '#13', 'error'),
+            ('efficiency-done.not-planned', '#18', 'info'),
+            ('efficiency-done.summary', '', 'info'),
+            ('efficiency-done.unknown', '#20', 'warn'),
+        ])
+        text = {f['where']: f['text'] for f in found}
+        self.assertIn('fork-kit/kit-a/gone.py', text['#15'])
+        self.assertIn(f'kit-a runs release {self.kit_merge[:12]}', text['#16'])
+        self.assertIn('#26', text['#16'])
+        self.assertIn('1 done', text[''])
+        self.assertIn('1 changed no kit (#19', text[''])
+        with open(self.calls) as f:
+            self.assertEqual(len(f.readlines()), 1)
+        self.assertEqual(self.ids(self.run_check('efficiency-done', {'labels': ['area:speed']}, repo='')),
+                         ['efficiency-done.no-repo'])
+        for bad in ({}, {'labels': []}, {'labels': ['area:speed'], 'days': 0}, {'labels': ['x'], 'odd': 1}):
+            with self.subTest(options=bad):
+                self.run_check('efficiency-done', bad, gh=gh, code=1)
+
+
 class MachineTools(Check):
     """A made-up machine under a prefix: a kit with its record, a git checkout, hand-made files and units."""
 
