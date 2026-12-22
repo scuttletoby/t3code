@@ -10,10 +10,11 @@ Why an agent cannot self-grant:
 - Prompt tags and environment variables never grant an override.
 - Loopback POST /api/fork/guard-approvals/consume can only check and burn an existing in-memory approval; it can
   never create one.
-- When root-owned /etc/fork-kit/machine.json sets guard-override.serverUrl, only that loopback URL is contacted
-  (preventing an agent from redirecting hooks via user-writable server-runtime.json).
-- Fail closed on every error: missing threadId, unreachable server, expired/used/declined approval, or corrupt
-  machine file all refuse.
+- Only the loopback URL in root-owned machine.json (guard-override.serverUrl) is ever contacted. Without it there
+  is no override at all: server-runtime.json and any other file the agent's own user can write could point the
+  hook at a listener the agent started, which would answer "approved".
+- Fail closed on every error: missing threadId, no serverUrl pin, unreachable server, expired/used/declined
+  approval, or corrupt machine file all refuse.
 
 Guards that protect against secrets, destructive deletes or public-repo leaks (DISALLOWED_GUARDS) are refused
 here as defense in depth. Plain Python 3 standard library.
@@ -45,7 +46,6 @@ OVERRIDE_LIFE = 15 * 60.0       # 15 minutes (matches server OVERRIDE_VALID_MS)
 MAX_PENDING = 5                 # open override requests per thread at most
 MAX_SCAN = 2000                 # newest request files scanned for dedupe
 MAX_STORED = 64_000             # longest canonical payload stored in a request file
-RUNTIME_MAX_BYTES = 65_536
 HTTP_TIMEOUT = 3.0
 APPROVAL_ID = re.compile(r'^[a-z0-9]{16}\Z')
 GUARD_NAME = re.compile(r'^[A-Za-z0-9._-]{1,64}\Z')
@@ -175,47 +175,9 @@ def _read_small(path, limit=200_000):
         os.close(fd)
 
 
-def _pid_alive(pid):
-    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-        return True
-    except PermissionError:
-        return True
-    except (OSError, OverflowError):
-        return False
-
-
-def _runtime_server_url(folder):
-    """Loopback server URL from server-runtime.json beside guard-approvals/, else None."""
-    state_path = os.path.join(os.path.dirname(os.path.realpath(folder)), 'server-runtime.json')
-    raw = _read_small(state_path, RUNTIME_MAX_BYTES)
-    if not raw:
-        return None
-    try:
-        data = json.loads(raw.decode('utf-8'))
-    except (ValueError, UnicodeDecodeError, RecursionError):
-        return None
-    if not isinstance(data, dict) or not _pid_alive(data.get('pid')):
-        return None
-    host = data.get('host')
-    port = data.get('port')
-    if not isinstance(host, str) or not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
-        return None
-    h = host.strip().lower()
-    if h in ('0.0.0.0', '::', '[::]'):
-        connect_host = '127.0.0.1'
-    elif _is_loopback_host(h):
-        connect_host = f'[{h}]' if ':' in h else h
-    else:
-        return None
-    return f'http://{connect_host}:{port}'
-
-
-def resolve_server_url(folder, machine_path=None, owner_uid=0, server_url_override=None):
-    """(loopback URL or None, log path, error or None). Root-owned machine.json serverUrl wins over
-    server-runtime.json; a broken machine file fails closed."""
+def resolve_server_url(machine_path=None, owner_uid=0, server_url_override=None):
+    """(loopback URL or None, log path, error or None). Only root-owned machine.json's serverUrl is trusted: with
+    none set there is no URL (no override), and a broken machine file fails closed."""
     if server_url_override is not None:
         valid = _validate_loopback_url(server_url_override)
         return (valid, DEFAULT_LOG, None if valid else 'server_url_override must be loopback')
@@ -225,7 +187,18 @@ def resolve_server_url(folder, machine_path=None, owner_uid=0, server_url_overri
     log_path = (cfg or {}).get('log') or DEFAULT_LOG
     if cfg and cfg.get('serverUrl'):
         return _validate_loopback_url(cfg['serverUrl']), log_path, None
-    return _runtime_server_url(folder), log_path, None
+    return None, log_path, None
+
+
+def pin_problem(machine_path=None, owner_uid=0):
+    """What keeps owner overrides off on this machine (for the installers to say), or None when they can work."""
+    cfg, err = _machine_settings(machine_path=machine_path, owner_uid=owner_uid)
+    if err is not None:
+        return f'owner overrides are off: {err}'
+    if not (cfg or {}).get('serverUrl'):
+        return (f'owner overrides ("Allow this once?") are off: the machine file sets no {KIT}.serverUrl, the '
+                'loopback URL of the T3 server (machine.example.json)')
+    return None
 
 
 def _iso(ts):
@@ -407,7 +380,7 @@ def check_or_request(guard, tool_name, tool_input, reason, ev=None, env=None, *,
     if not canonical or len(canonical) > MAX_STORED or '\0' in canonical:
         return 'unavailable', None, None
     sha = input_sha256(canonical)
-    url, cfg_log, err = resolve_server_url(folder, machine_path=machine_path, owner_uid=owner_uid,
+    url, cfg_log, err = resolve_server_url(machine_path=machine_path, owner_uid=owner_uid,
                                            server_url_override=server_url_override)
     if err is not None or not url:
         return 'unavailable', None, None
