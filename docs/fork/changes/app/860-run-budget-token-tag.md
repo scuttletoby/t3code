@@ -1,0 +1,5 @@
+- Change: Per-task token budget: a delegated task whose text carries `[run-budget: tokens=N]` is stopped once its runs, continuations included, have used more than N tokens (checked when a provider turn starts or ends); its result tells the parent how many of how many tokens it used and how to go on.
+- Why: Unattended work that runs long should stop itself at a cost its parent set, and say why.
+- Setting: none
+- Default: only tasks that carry the tag
+- PR: [#2564](https://github.com/scuttletoby/t3code/pull/2564)
