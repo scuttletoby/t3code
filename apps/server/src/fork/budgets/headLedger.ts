@@ -14,7 +14,10 @@ import * as Path from "effect/Path";
 import * as Semaphore from "effect/Semaphore";
 
 import { ServerConfig } from "../../config.ts";
-import { STATE_FILE as ARMED_SWEEP_FILE, STATE_VERSION as ARMED_SWEEP_VERSION } from "../armedSweep/armedState.ts";
+import {
+  STATE_FILE as ARMED_SWEEP_FILE,
+  STATE_VERSION as ARMED_SWEEP_VERSION,
+} from "../armedSweep/armedState.ts";
 
 /** One head of a pull request whose checks all ended. */
 export interface JudgedPush {
@@ -186,7 +189,10 @@ export const make = Effect.fn("HeadLedger.make")(function* (files: LedgerFiles) 
         const key = ledgerKey(pull);
         const before = pulls.get(key) ?? [];
         const after = recordPush(before, push);
-        if (after.length === before.length && after.every((entry, i) => samePush(entry, before[i]!))) {
+        if (
+          after.length === before.length &&
+          after.every((entry, i) => samePush(entry, before[i]!))
+        ) {
           return Effect.void;
         }
         pulls.delete(key);
@@ -232,5 +238,9 @@ export const layer = Layer.effect(
 /** No file: for tests. */
 export const layerMemory = Layer.effect(
   HeadLedger,
-  make({ read: Effect.succeed(null), readArmedSweep: Effect.succeed(null), write: () => Effect.void }),
+  make({
+    read: Effect.succeed(null),
+    readArmedSweep: Effect.succeed(null),
+    write: () => Effect.void,
+  }),
 );

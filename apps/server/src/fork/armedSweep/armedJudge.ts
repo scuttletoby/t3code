@@ -289,7 +289,11 @@ export function judgePull(input: {
   const graceLeft = endedAt + settings.rerunGraceMinutes * 60_000 - nowMs;
   if (graceLeft > 0) {
     return {
-      ...notGreenOnly(ended, nowMs, `${names}; waiting ${minutes(graceLeft)} more for its one re-run`),
+      ...notGreenOnly(
+        ended,
+        nowMs,
+        `${names}; waiting ${minutes(graceLeft)} more for its one re-run`,
+      ),
       push,
     };
   }

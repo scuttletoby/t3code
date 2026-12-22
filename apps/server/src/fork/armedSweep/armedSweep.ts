@@ -99,7 +99,9 @@ export interface ArmedWorld {
   readonly readState: Effect.Effect<string | null, ArmedWorldError>;
   readonly writeState: (text: string) => Effect.Effect<void, ArmedWorldError>;
   /** The head ledger's judged heads of a github.com pull request, and a new one for it. */
-  readonly pushes: (pull: Pick<ArmedPull, "repository" | "number">) => Effect.Effect<ReadonlyArray<JudgedPush>>;
+  readonly pushes: (
+    pull: Pick<ArmedPull, "repository" | "number">,
+  ) => Effect.Effect<ReadonlyArray<JudgedPush>>;
   readonly recordPush: (
     pull: Pick<ArmedPull, "repository" | "number">,
     push: JudgedPush,
@@ -329,7 +331,13 @@ export const makeSweep = (world: ArmedWorld) => {
       const owner = yield* ownerOf(pull, sources, settings.scope);
       // Scope `linked` and no thread links it: not this sweep's.
       if (owner === null) continue;
-      const judged = judgePull({ pull, previous, pushes: yield* world.pushes(pull), nowMs, settings });
+      const judged = judgePull({
+        pull,
+        previous,
+        pushes: yield* world.pushes(pull),
+        nowMs,
+        settings,
+      });
       if (judged.push !== undefined) yield* world.recordPush(pull, judged.push);
       if (judged.next !== null) tracked[pull.id] = judged.next;
       if (judged.final === true && judged.verdict.type === "wake") {

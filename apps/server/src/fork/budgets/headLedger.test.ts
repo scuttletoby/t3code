@@ -8,7 +8,11 @@ import * as Effect from "effect/Effect";
 import { LEDGER_VERSION, make } from "./headLedger.ts";
 
 const PR = { host: "github.com", repository: "acme/app", number: 1 };
-const red = (head: string) => ({ head: head.repeat(40), result: "red" as const, failures: ["test"] });
+const red = (head: string) => ({
+  head: head.repeat(40),
+  result: "red" as const,
+  failures: ["test"],
+});
 
 const files = (ledger: string | null, armedSweep: string | null = null) => {
   const writes: string[] = [];

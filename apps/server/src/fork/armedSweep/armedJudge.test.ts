@@ -238,7 +238,13 @@ const rows: ReadonlyArray<Row> = [
 
 describe("judgePull", () => {
   it.each(rows)("$name", (row) => {
-    const judged = judgePull({ pull: row.pull, previous: row.previous, pushes: [], nowMs: NOW, settings });
+    const judged = judgePull({
+      pull: row.pull,
+      previous: row.previous,
+      pushes: [],
+      nowMs: NOW,
+      settings,
+    });
     const verdict =
       judged.verdict.type === "wake" ? `wake:${judged.verdict.reason}` : judged.verdict.type;
     expect(verdict).toBe(row.verdict);
