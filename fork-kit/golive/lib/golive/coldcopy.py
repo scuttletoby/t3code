@@ -1494,13 +1494,11 @@ def _existing(path):
 
 
 def _btrfs_fsid(path):
-    """16-byte btrfs filesystem UUID for `path` on Linux, or None when not on btrfs (or non-Linux)."""
+    """16-byte btrfs filesystem UUID for `path` on Linux, or None when not on btrfs (or non-Linux). OSError when
+    `path` cannot be opened."""
     if not sys.platform.startswith('linux'):
         return None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return None
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     try:
         buf = bytearray(1024)
         fcntl.ioctl(fd, _BTRFS_IOC_FS_INFO, buf)
@@ -1514,11 +1512,20 @@ def _btrfs_fsid(path):
 def _device(path):
     """Filesystem identity for `path`. On Linux btrfs every subvolume gets its own anonymous st_dev even though
     nested and sibling subvolumes share one filesystem (one free-space pool and cross-subvolume FICLONE support),
-    so identify btrfs filesystems by their UUID."""
-    fsid = _btrfs_fsid(path)
-    if fsid is not None:
-        return ('btrfs', fsid)
-    return os.stat(path).st_dev
+    so identify btrfs filesystems by their UUID. A folder golive cannot open (a root-only database backup folder,
+    say) is asked through the nearest folder above it with its st_dev (the same subvolume, so the same filesystem);
+    OSError when there is none, so a caller counts what it cannot place."""
+    dev = os.stat(path).st_dev
+    while True:
+        try:
+            fsid = _btrfs_fsid(path)
+            break
+        except OSError:
+            up = os.path.dirname(path)
+            if up == path or os.stat(up).st_dev != dev:
+                raise
+            path = up
+    return ('btrfs', fsid) if fsid is not None else dev
 
 
 def _free_bytes(path):
@@ -1567,10 +1574,11 @@ def _reserve_from_config(cfg_path, total, dev):
     return best, f'reserve {"/".join(parts)} from {cfg_path}'
 
 
-def floor_bytes(cfg, path):
+def floor_bytes(cfg, path, unreadable=None):
     """(bytes, why) that must remain free on the filesystem holding `path`: the strictest of golive.freeFloorMb,
     golive.freeFloorPct, the shared machine "disk" section (minFreePct/minFreeGb), and any configured
-    golive.diskReserveConfigs on the same disk."""
+    golive.diskReserveConfigs on the same disk. unreadable(why): a reserve config that cannot be read is left out
+    and said, not refused (a way back must not be stopped by another job's half-written file)."""
     ex = _existing(path)
     total, dev = _total_bytes(ex), _device(ex)
     best, why = cfg.free_floor_mb * MB, f'floor {cfg.free_floor_mb} MB'
@@ -1586,7 +1594,13 @@ def floor_bytes(cfg, path):
             parts = ([f'{spct:g}%'] if spct else []) + ([f'{sgb:g} GB'] if sgb else [])
             best, why = shared_b, f'machine disk reserve {"/".join(parts)} ({shared_b // MB} MB)'
     for reserve_path in getattr(cfg, 'disk_reserve_configs', ()):
-        ext_b, ext_why = _reserve_from_config(reserve_path, total, dev)
+        try:
+            ext_b, ext_why = _reserve_from_config(reserve_path, total, dev)
+        except journal.Refused as e:
+            if unreadable is None:
+                raise
+            unreadable(str(e).removesuffix('; nothing was changed'))
+            continue
         if ext_b > best:
             best, why = ext_b, f'{ext_why} ({ext_b // MB} MB)'
     return best, why

@@ -28,7 +28,7 @@ State: every file is written whole (temporary file, then rename), so a stop half
 version; a missing or unreadable state file is an empty one (everything is read again); one run at a time (a
 lock), and a run again with nothing changed reads only the heads.
 """
-import base64, datetime, fcntl, json, os, re, shutil, subprocess, sys, tempfile, urllib.request
+import base64, datetime, fcntl, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 _common = os.path.join(_kit, 'common')
@@ -54,6 +54,10 @@ SKILL_DIRS = ('.claude/skills', '.agents/skills', 'Skills', 'skills')
 
 class Unreadable(Exception):
     pass
+
+
+class Busy(Exception):
+    """Another fork-align run is doing what this one would: this one has nothing to add."""
 
 
 # ---- config ---------------------------------------------------------------------------------------------------
@@ -185,22 +189,91 @@ def read_state(path):
     return data
 
 
+_clock, _sleep = time.time, time.sleep   # tests replace them
+POLL_SECONDS = 5
+STEP_SLACK = 300      # the holder's own work between two outside calls
+
+
 class Lock:
-    def __init__(self, path):
-        self.path = path
+    """One run at a time, for every subcommand that writes. The holder names itself in <path>.holder: its pid, what
+    it runs, the release it works on and the time its current step must end by (each outside call moves it on by
+    that call's own timeout, Env.step). Another run then skips (Busy) when the holder does the same thing, waits while
+    the holder keeps within that time, and stops (Unreadable) for a holder past it, or for a lock held twice in a row
+    by a process with no live record (not a fork-align run). A holder that dies releases the flock with it."""
+
+    def __init__(self, path, what='', target=''):
+        self.path, self.record = path, path + '.holder'
+        self.what, self.target = what, target or ''
 
     def __enter__(self):
         os.makedirs(os.path.dirname(self.path), exist_ok=True)
         self.fd = os.open(self.path, os.O_RDWR | os.O_CREAT | os.O_CLOEXEC, 0o600)
         try:
-            fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+            self._wait()
+            self.step('start', 0)
+        except BaseException:
             os.close(self.fd)
-            raise Unreadable(f'another fork-align run holds {self.path}') from None
+            raise
         return self
 
+    def _wait(self):
+        unnamed, said = 0, None
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except BlockingIOError:
+                pass
+            h = self.holder()
+            if h is None:
+                unnamed += 1
+                if unnamed > 1:
+                    raise Unreadable(f'{self.path} is held by a process that is not a fork-align run (no live '
+                                     f'record in {self.record}): find it with fuser {self.path}')
+            else:
+                unnamed = 0
+                who = f'pid {h["pid"]} (fork-align {h["what"]} {h["target"][:12]}'.rstrip() + ')'
+                if self.target and (h['what'], h['target']) == (self.what, self.target):
+                    raise Busy(f'{who} is doing the same')
+                if _clock() > h['until']:
+                    raise Unreadable(f'{who} is stuck: its step "{h["step"]}" should have ended at '
+                                     f'{_iso(h["until"])}; it holds {self.path}')
+                if said != (h['pid'], h['step']):
+                    said = (h['pid'], h['step'])
+                    print(f'fork-align: waiting for {who}, at "{h["step"]}" until {_iso(h["until"])} at the latest',
+                          file=sys.stderr, flush=True)
+            _sleep(POLL_SECONDS)
+
+    def holder(self):
+        """The holder's record, or None when it is missing, broken or names a process that is gone."""
+        try:
+            with open(self.record, encoding='utf-8') as f:
+                h = json.load(f)
+            pid, until = h['pid'], float(h['until'])
+            if not isinstance(pid, int) or pid <= 0:
+                return None
+            os.kill(pid, 0)
+        except PermissionError:
+            pass                                  # alive, as another user
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        return {'pid': pid, 'until': until, 'what': str(h.get('what', '')), 'target': str(h.get('target', '')),
+                'step': str(h.get('step', ''))}
+
+    def step(self, name, seconds):
+        write_json(self.record, {'pid': os.getpid(), 'what': self.what, 'target': self.target, 'step': name,
+                                 'until': _clock() + seconds + STEP_SLACK}, 0o644)
+
     def __exit__(self, *exc):
+        try:
+            os.unlink(self.record)
+        except OSError:
+            pass
         os.close(self.fd)
+
+
+def _iso(t):
+    return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%SZ')
 
 
 # ---- the outside world: every network and process call goes through Env (tests replace it) ---------------------
@@ -208,8 +281,10 @@ class Lock:
 class Env:
     def __init__(self, cfg):
         self.gh, self.git = cfg['gh'], cfg['git']
+        self.step = lambda name, seconds: None   # a Lock's step while one is held
 
     def run(self, args, cwd=None, timeout=600, env=None):
+        self.step(' '.join(os.path.basename(a) for a in args[:2]), timeout)
         e = dict(os.environ, GIT_TERMINAL_PROMPT='0', GH_PROMPT_DISABLED='1', **(env or {}))
         try:
             return subprocess.run(args, cwd=cwd, capture_output=True, text=True, timeout=timeout,
@@ -241,6 +316,7 @@ class Env:
 
     def raw(self, repo, sha, rel):
         url = f'https://raw.githubusercontent.com/{repo}/{sha}/{rel}'
+        self.step(f'download {rel}', 60)
         try:
             with urllib.request.urlopen(url, timeout=60) as resp:
                 return resp.read()
@@ -513,16 +589,16 @@ def run(cfg, env=None, open_prs=False, now=None, prefix=''):
     now = now or now_utc()
     today = now.date().isoformat()
     state_dir = expand(cfg['stateDir'])
-    with Lock(os.path.join(state_dir, 'lock')):
+    try:
+        latest, errors = latest_release(env, cfg['source']), []
+    except Unreadable as e:
+        latest, errors = None, [str(e)]
+    with Lock(os.path.join(state_dir, 'lock'), 'tick' if open_prs else 'check', latest and latest['sha']) as lock:
+        env.step = lock.step
         cache = read_state(os.path.join(state_dir, 'cache.json'))
         repos_cache = cache.setdefault('repos', {})
         bumps = cache.setdefault('bumps', {})
-        result = {'version': STATE_VERSION, 'at': now.isoformat(), 'source': cfg['source'], 'errors': []}
-        try:
-            latest = latest_release(env, cfg['source'])
-        except Unreadable as e:
-            result['errors'].append(str(e))
-            latest = None
+        result = {'version': STATE_VERSION, 'at': now.isoformat(), 'source': cfg['source'], 'errors': errors}
         result['latest'] = latest
         repos = []
         if latest and open_prs:
@@ -610,10 +686,11 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
         return {'latest': latest['tag'], 'dryRun': True,
                 'kits': {k['dir']: {'result': (have.get(k['dir']) or {}).get('status', 'missing'),
                                     'sha': (have.get(k['dir']) or {}).get('sha', '')} for k in cfg['kits']}}
-    with Lock(os.path.join(os.path.dirname(path), 'kits.lock')):
+    latest = latest_release(env, cfg['source'])
+    with Lock(os.path.join(os.path.dirname(path), 'kits.lock'), 'kits --apply', latest['sha']) as lock:
+        env.step = lock.step
         state = read_state(path)
         kits = state.setdefault('kits', {})
-        latest = latest_release(env, cfg['source'])
         state.update(at=now.isoformat(), latest=latest['tag'])
         if latest['sha'] != latest['releaseTip']:
             state['note'] = f'{latest["tag"]} is not the ci-release tip: no kit installed'
@@ -661,7 +738,7 @@ def install_kit(env, cfg, kit, sha):
             return False, str(e)
         with open(script, 'wb') as f:
             f.write(data)
-        args = ['sh', script, *kit['args'], '--repo', cfg['source'], '--sha', sha]
+        args = ['sh', script, '--repo', cfg['source'], '--sha', sha, *kit['args']]   # heavy's takes them first
         r = env.run(args, cwd=tmp, timeout=1800)
         if r.returncode:
             return False, f'bootstrap: {(r.stderr or r.stdout or "failed").strip()[-300:]}'
@@ -718,6 +795,9 @@ def main(argv):
             print(json.dumps(s, indent=1, sort_keys=True))
             return 2 if any(k.get('result') in ('failed', 'rolled-back') and k.get('at') == s.get('at')
                             for k in s.get('kits', {}).values()) else 0
+    except Busy as e:
+        print(f'fork-align: skipped, run in progress: {e}')
+        return 0
     except Unreadable as e:
         print(f'fork-align: {e}', file=sys.stderr)
         return 1

@@ -9,6 +9,7 @@ import * as Schema from "effect/Schema";
 import { lensPosts, parseQueueConfig, type QueueConfig } from "../reviewRules/lensStartRun.ts";
 import { olderThan } from "../reviewRules/lensComment.ts";
 import type { SearchCursor } from "./armedGitHub.ts";
+import { BLOCKED_LABEL } from "./armedJudge.ts";
 import {
   judgeState,
   judgeStep,
@@ -71,6 +72,11 @@ export interface StepRow {
   readonly title: string;
   readonly head: string;
   readonly step: Step;
+  /**
+   * Blocked or conflicting, and not skipped: who answers it is asked per request (armedRows.ts).
+   * `followed`: the armed sweep follows it (auto-merge on, or the blocked label).
+   */
+  readonly block?: { readonly followed: boolean };
 }
 
 export interface StepsAnswer {
@@ -208,12 +214,18 @@ export const sweepSteps = Effect.fn("PrSteps.sweep")(function* (
               why: `GitHub did not answer its own change (${failed.slice(0, 200)}): asked again next sweep`,
             }
           : judgeStep(full, rules, nowMs);
+    const needsAnswer =
+      (item.labels.includes(request.labels.blocked) || item.pull.mergeable === "conflicting") &&
+      step.type !== "skip";
     return {
       number: item.pull.number,
       url: item.pull.url,
       title: item.pull.title,
       head: item.pull.head,
       step,
+      ...(needsAnswer
+        ? { block: { followed: item.pull.armed || item.labels.includes(BLOCKED_LABEL) } }
+        : {}),
     };
   });
   return {

@@ -92,6 +92,7 @@ import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProviderRegistryMock from "../provider/testUtils/providerRegistryMock.ts";
 import { buildUnavailableProviderSnapshot } from "../provider/unavailableProviderSnapshot.ts";
+import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ScheduledTaskService from "../scheduledTasks/ScheduledTaskService.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -2839,6 +2840,65 @@ it.layer(layerMcpSupportBase)("OrchestratorMcpService provider resolution", (it)
           }).pipe(Effect.provide(layerTest));
         }),
       ),
+  );
+
+  // launch() turns a Scratch worktree request into a root launch in the child's own folder.
+  it.effect("delegates with worktree isolation from a Scratch thread", () =>
+    Effect.gen(function* () {
+      const driver = ProviderDriverKind.make("codex");
+      const scratchParentThreadId = ThreadId.make("thread:mcp-scratch-parent");
+      const scratchScope: McpInvocationScope = {
+        ...scope,
+        thread: { ...scope.thread!, threadId: scratchParentThreadId },
+      };
+      const layerTest = layerIsolatedMcpEnvironment({
+        name: "mcp-delegate-scratch",
+        adapters: [makeStubAdapter(codexInstanceId, driver)],
+        settings: {
+          providerInstances: { [codexInstanceId]: { driver: "codex", enabled: true } },
+        },
+        providers: [providerSnapshot({ instanceId: codexInstanceId, driver, model: "gpt-5.4" })],
+      });
+      yield* Effect.gen(function* () {
+        const managedFolders = yield* ManagedProjectFolders.ManagedProjectFolders;
+        const orchestrator = yield* Orchestrator.OrchestratorV2;
+        const service = yield* OrchestratorMcpService.OrchestratorMcpService;
+        const { projectId } = yield* managedFolders.ensureScratchProject;
+        yield* orchestrator.dispatch({
+          type: "thread.create",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("scratch-parent:create"),
+          threadId: scratchParentThreadId,
+          projectId,
+          title: "Scratch parent",
+          modelSelection: { instanceId: codexInstanceId, model: "gpt-5.4" },
+          runtimeMode: "approval-required",
+          interactionMode: "default",
+          branch: null,
+          worktreePath: null,
+        });
+        yield* orchestrator.dispatch({
+          type: "message.dispatch",
+          createdBy: "user",
+          creationSource: "web",
+          commandId: CommandId.make("scratch-parent:start"),
+          threadId: scratchParentThreadId,
+          messageId: MessageId.make("scratch-parent:message"),
+          text: "Delegate work.",
+          attachments: [],
+          dispatchMode: { type: "start_immediately" },
+        });
+        yield* service.delegateTask(scratchScope, {
+          task: "Try a worktree.",
+          isolation: "worktree",
+          mode: "async",
+          clientRequestId: "delegate-scratch-worktree-1",
+        });
+        const parentAfter = yield* orchestrator.getThreadProjection(scratchParentThreadId);
+        assert.lengthOf(parentAfter.subagents, 1);
+      }).pipe(Effect.provide(layerTest));
+    }),
   );
 
   // docs/user/multi-repo-projects.md: each repository starts from the thread's base branch

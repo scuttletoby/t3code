@@ -339,8 +339,9 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
             raise journal.Refused(f'--lose-work-since {lose_work_since} does not match the copy\'s time {at}; '
                                   'nothing was changed')
         say(_since_copy(cfg, adapter, copy_dir, at))
-    try:
-        floor = coldcopy.floor_bytes(cfg, cfg.home)[0]
+    try:  # once, before the stop: the restore keeps to this floor, whatever another job's config does meanwhile
+        floor = coldcopy.floor_bytes(cfg, cfg.home, unreadable=lambda why: say(
+            f"W1 leaves out a disk reserve it cannot read and keeps the kit's own floor: {why}"))[0]
         coldcopy.plan_restore(copy_dir, cfg.home, from_home=cfg.home, version=old, floor_bytes=floor)
     except (coldcopy.Incomplete, coldcopy.WrongCopy, journal.Refused, RuntimeError, OSError, ValueError) as e:
         raise journal.Refused(f'the copy cannot be restored: {e}; nothing was changed') from None
@@ -377,7 +378,7 @@ def restore_and_downgrade(run, cfg, adapter, copy_dir, *, automatic, lose_work_s
             facts.update(held)
         with run.step('restore', copy=copy_dir) as facts:
             facts.update(coldcopy.restore(run, copy_dir, cfg.home, from_home=cfg.home, version=old,
-                                          floor_bytes=coldcopy.floor_bytes(cfg, cfg.home)[0]))
+                                          floor_bytes=floor))
         verified.append(_update(run, cfg, adapter, t3, old, say))
         return verified[0]
     try:

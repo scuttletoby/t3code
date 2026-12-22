@@ -14,6 +14,17 @@ import { approvalsForThread } from "./guardApprovals.logic";
 
 const NONE: ReadonlyArray<ComposerBannerStackItem> = [];
 const NO_MACHINES: ReadonlyArray<EnvironmentId> = [];
+// A request is allowed only in its card, where all it lets run shows; the banner never presents
+// text an agent could write as if it were the request.
+const REVIEW = "Review a request to see its exact call;";
+const OVERRIDE = "Allow once lets the thread retry it once.";
+const COMMAND =
+  "Allow once wakes the thread that hit the guard to run exactly that command; nothing waits meanwhile.";
+const DESCRIPTION = {
+  override: `${REVIEW} ${OVERRIDE}`,
+  command: `${REVIEW} ${COMMAND}`,
+  mixed: `${REVIEW} ${OVERRIDE} ${COMMAND}`,
+};
 
 export function useGuardApprovalItems(
   threadRef: ScopedThreadRef | null,
@@ -29,19 +40,24 @@ export function useGuardApprovalItems(
   );
   const shown = approvals.rows.filter((row) => ids.has(row.approval.id));
   if (shown.length === 0) return NONE;
-  const open = shown.filter((row) => row.unwoken === null).length;
+  const open = shown.filter((row) => row.unwoken === null);
+  const asked = open.length === 0 ? shown : open;
+  const overrides = asked.filter((row) => row.approval.kind === "override").length;
+  const kind = overrides === 0 ? "command" : overrides === asked.length ? "override" : "mixed";
   return [
     {
       id: "fork-guard-approvals",
       variant: "warning",
       icon: createElement(ShieldAlertIcon),
       title:
-        open === 0
+        open.length === 0
           ? "Decided, but the thread was not told"
-          : open === 1
-            ? "Allow this once?"
-            : `Allow these once? ${open} requests`,
-      description: "Allow once lets the thread retry that exact call once.",
+          : kind === "command"
+            ? `A guard refused ${open.length === 1 ? "a command" : `${open.length} commands`} in this thread's work`
+            : open.length === 1
+              ? "Allow this once?"
+              : `Allow these once? ${open.length} requests`,
+      description: DESCRIPTION[kind],
       children: createElement(GuardApprovalLines, { rows: shown, approvals }),
     },
   ];
