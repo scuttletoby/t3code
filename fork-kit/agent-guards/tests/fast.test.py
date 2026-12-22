@@ -180,11 +180,12 @@ class RuleContractTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             fx.use_machine(fx.machine_file(d, {'ruleGuard': {
                 't3Names': ['t3dev'], 'heavyCommands': [{'words': ['make'], 'scopedBy': [], 'why': 'all'}],
-                'testJobs': True}}))
+                'testJobs': True, 'typecheckJobs': True}}))
             try:
                 self.assertFalse(fast.rule(event('t3dev serve'), {}))
                 self.assertFalse(fast.rule(event('make'), {}))
                 self.assertFalse(fast.rule(event('cd a && pytest -q'), {}))   # testJobs on: test runs go to the hook
+                self.assertFalse(fast.rule(event('npx effect-tsgo tsc --noEmit'), {}))   # typecheckJobs on: too
                 self.assertTrue(fast.rule(event('ls'), {}))
                 fx.use_machine(fx.machine_file(d, text='{'))
                 self.assertFalse(fast.rule(event('ls'), {}))   # a machine file problem: the hook says so

@@ -1097,6 +1097,50 @@ class TestJobs(unittest.TestCase):
         fx.use_machine(fx.NO_MACHINE)
 
 
+class TypecheckJobs(unittest.TestCase):
+    """Where the machine file says so (ruleGuard.typecheckJobs), a type check runs only as a `heavy --kind typecheck`
+    job. 12-18: `heavy npx effect-tsgo tsc` (plain heavy: nothing reserved or learned) grew to 12 GB on 2.5 GB free."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix='rule-guard-tests-')
+        with open(os.path.join(cls.tmp, 'package.json'), 'w') as f:
+            json.dump({'scripts': {'check': 'vp run --filter m typecheck && effect-tsgo vp check',
+                                   'tc:job': 'heavy --kind typecheck -- tsc --noEmit', 'fmt': 'vp fmt'}}, f)
+        cls.g = fx.load_hook('rule-guard', fx.machine_file(cls.tmp, {'ruleGuard': {'typecheckJobs': True}}))
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+        fx.use_machine(fx.NO_MACHINE)
+
+    def test_a_bare_or_plain_heavy_type_check_is_refused_with_the_job_to_run(self):
+        for cmd, run in (('cd apps/server && heavy npx effect-tsgo tsc --noEmit -p tsconfig.json',
+                          'npx effect-tsgo tsc --noEmit -p tsconfig.json'),
+                         ('npx tsc --noEmit', 'npx tsc --noEmit'), ('tsgo -p .', 'tsgo -p .'),
+                         ('effect-tsgo tsc@next --build', 'effect-tsgo tsc@next --build'),
+                         ('vp lint src/a.ts', 'vp lint src/a.ts'), ('vp run check src/a.ts', 'vp run check src/a.ts'),
+                         ('vp run --filter x typecheck', 'vp run --filter x typecheck'),
+                         ('timeout 900 heavy --wait 60 -- effect-tsgo vp check a.ts', 'effect-tsgo vp check a.ts')):
+            with self.subTest(cmd=cmd):
+                why = self.g.decide(cmd, self.tmp)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('typecheck job', why)
+                self.assertIn(f'`heavy --kind typecheck -- {run}`', why)
+        self.assertIn('without --kind is not enough', self.g.decide('heavy tsc', self.tmp))
+
+    def test_a_type_check_in_a_heavy_job_or_no_type_check_passes(self):
+        for cmd in ('heavy --kind typecheck -- npx effect-tsgo tsc --noEmit', 'heavy --kind=test -- vp lint a.ts',
+                    'pnpm run tc:job', 'vp run fmt', 'vp fmt a.ts', 'tsc --help', 'echo tsc', "ssh host 'tsc'"):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
+
+    def test_off_unless_the_machine_file_says_heavy_works_here(self):
+        self.assertFalse(fx.config.defaults('ruleGuard')['typecheckJobs'])
+        self.assertIsNone(fx.load_hook('rule-guard').decide('npx effect-tsgo tsc --noEmit', self.tmp))
+        fx.use_machine(fx.NO_MACHINE)
+
+
 class IssueLabels(unittest.TestCase):
     """#1255: `gh issue create` for a repo of ruleGuard.issueLabels needs a label of each prefix. gh is a stand-in on
     PATH that lists the labels in labels.json (no file: it fails) and writes down its calls."""
