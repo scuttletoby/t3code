@@ -676,6 +676,8 @@ export interface PromptIndexReader {
     readonly index: ReadonlyArray<IndexEntry>;
     readonly world: LoadedWorld;
   }>;
+  /** The thread a person reads for one thread here, read now (the supervisor's ladder). */
+  readonly readingOf: (threadId: ThreadId) => Effect.Effect<Reading>;
 }
 
 /** Builds the reader over this server's services; a service a server lacks reads as none. */
@@ -747,29 +749,44 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
         Effect.orElseSucceed(() => Option.none()),
       );
 
+  const sourcesFor = Effect.fn("PromptIndex.sourcesFor")(function* (
+    linked: ReadonlySet<EnvironmentId> | "any",
+  ) {
+    const roles = (yield* settings.getSettings.pipe(
+      Effect.map((value) => value.threadRoles),
+      Effect.orElseSucceed(() => ({ assistant: null, orchestrators: {} }) as const),
+    )) as WalkSources["roles"];
+    return walkSources({
+      here,
+      threads,
+      starters,
+      lanes,
+      roles,
+      linked: (environmentId) => linked === "any" || linked.has(environmentId),
+    });
+  });
+
   /** `linked`: the machines a chain may leave here to; `"any"` for a link's ask (filtered after). */
   const resolve = Effect.fn("PromptIndex.resolve")(function* (
     linked: ReadonlySet<EnvironmentId> | "any",
     peers: ReadonlyArray<PeerFound>,
   ) {
     const local = yield* localPrompts(threads, candidates, steps);
-    const roles = (yield* settings.getSettings.pipe(
-      Effect.map((value) => value.threadRoles),
-      Effect.orElseSucceed(() => ({ assistant: null, orchestrators: {} }) as const),
-    )) as WalkSources["roles"];
     const world = yield* loadWorld(
-      walkSources({
-        here,
-        threads,
-        starters,
-        lanes,
-        roles,
-        linked: (environmentId) => linked === "any" || linked.has(environmentId),
-      }),
+      yield* sourcesFor(linked),
       local.map((prompt) => prompt.threadId),
       peers.flatMap((peer) => peer.prompts.map((prompt) => prompt.readingThreadId)),
     );
     return { index: buildIndex({ local, peers, world }), world };
+  });
+
+  const readingOf = Effect.fn("PromptIndex.readingOf")(function* (threadId: ThreadId) {
+    const found = yield* linksNow;
+    const linked = new Set(
+      Option.isNone(found) ? [] : found.value.map((link) => link.environmentId),
+    );
+    const world = yield* loadWorld(yield* sourcesFor(linked), [threadId], []);
+    return readingFrom(threadId, world);
   });
 
   // Every open view reads the mirror: reads within a moment share one, as the page's do.
@@ -805,7 +822,7 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     return peerPrompts(index, world, caller, sessionId, withSteps);
   });
 
-  return { reader: { here, read } satisfies PromptIndexReader, forPeer };
+  return { reader: { here, read, readingOf } satisfies PromptIndexReader, forPeer };
 });
 
 const text = (body: string, status: number) =>

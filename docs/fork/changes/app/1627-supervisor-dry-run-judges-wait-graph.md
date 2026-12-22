@@ -1,5 +1,5 @@
-- Change: Supervisor dry run: every minute the server reads its threads, runs, delegated tasks and their delivery, open waits, PR watches and links, samples each running run's progress (events, CPU time, bytes written), and judges the wait graph; `wait_list` and the fleet view show what it would send (a stalled, dead or unreported child, a wait nobody can receive, a PR that will not move). It sends nothing, wakes nobody and changes nothing.
-- Why: About eight watchers each kept their own ledger and none could say which running thing is stuck; the dry run shows the supervisor's events before any of them is delivered.
+- Change: Supervisor: every minute the server reads its threads, runs, delegated tasks and their delivery, open waits, PR watches and links, samples each running run's progress (events, CPU time, bytes written), and judges the wait graph (a stalled, dead or unreported child, a wait nobody can receive, a PR that will not move). Each event seen on two ticks in a row is told once, up a ladder: the thread to wake (the parent or the waiter), then the thread a person reads for it when that thread's next turn ends and it is still so (or it is gone, stopped or stuck), then the owner, as a step on "Waiting on you" and a line in `supervisor-alerts.json` that the heartbeat kit pushes. The told keys survive a restart (`supervisor-ledger.json`); an event that is gone is handled and its step leaves the list. `wait_list` and the fleet view show each event and how far it went; the server writes `supervisor-heartbeat.json` each minute.
+- Why: About eight watchers each kept their own ledger and none could say which running thing is stuck or tell anyone when its parent did not react.
 - Setting: `server.waitFor`
-- Default: off
-- PR: [#1999](https://github.com/scuttletoby/t3code/pull/1999)
+- Default: on (with `server.waitFor`)
+- PR: [#1999](https://github.com/scuttletoby/t3code/pull/1999), [#2550](https://github.com/scuttletoby/t3code/pull/2550)

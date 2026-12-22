@@ -27,6 +27,24 @@ asks whether a process exists), and its unit has no `Restart=` or `OnFailure=`.
   **Absent passes**: until the supervisor ships there is no file, and the check is the server's alone. Once the
   supervisor writes it, an absent file still passes (a later change can make absent a failure); a file that is
   there but unreadable or of an unknown shape is a failed read.
+- **The owner's events** (`alertsFile`, default `<home>/userdata/supervisor-alerts.json`): the events the
+  supervisor sent to the top of its ladder because nobody below acted on them, each sent once through the alert
+  channel (event `supervisor-event`):
+  ```json
+  {
+    "version": 1,
+    "alerts": [
+      {
+        "key": "child_dead:thread:...",
+        "text": "Supervisor: ...",
+        "since": "2026-12-22T10:00:00.000Z"
+      }
+    ]
+  }
+  ```
+  A key the file no longer lists was handled and is forgotten; the supervisor never lists a handled key again. An
+  absent file (a T3 from before the supervisor told anyone) says nothing; an unreadable one is a journal line,
+  never a failed read.
 
 ## The state question
 
@@ -50,6 +68,9 @@ one check at a time (`<stateDir>/lock`; a second one at the same moment reads no
   often it comes back for a moment. The episode's key is in the state file. An
   alert the channel could not take is tried again on the next reads, at most 3 times in all; then the journal is
   the only record. The end of an episode goes to the journal only.
+- **Owner events**: the keys sent and their tries are one file, `<stateDir>/owner-events.json`, saved before each
+  send and again after it (at least once, at most 3 tries per key). A broken one starts again, so an event still
+  listed may be sent once more.
 - **Machine asleep**: only awake reads count. A failed read right after a resume or a boot (the suspended time
   since the last read, `CLOCK_BOOTTIME` minus `CLOCK_MONOTONIC`, grew by more than 5 s, or the boot id changed)
   neither adds to the count nor resets it. The timer is monotonic, so it does not catch up missed reads either.
@@ -64,9 +85,11 @@ The machine file's `"heartbeat"` section ([fork-kit/common/README.md](../common/
 | `reads`          | 3                                           | Failed reads (of the last 2 × reads) that start an episode, good ones in a row that end it (2 to 60) |
 | `timeoutSeconds` | 10                                          | How long one probe waits (1 to 30)                                                                   |
 | `heartbeatFile`  | `<home>/userdata/supervisor-heartbeat.json` | The supervisor's heartbeat                                                                           |
+| `alertsFile`     | `<home>/userdata/supervisor-alerts.json`    | The supervisor's owner events                                                                        |
 | `stateDir`       | `~/.local/state/t3-heartbeat`               | The state file and the lock                                                                          |
 
-The alert goes through the machine file's `"alert"` section (event `unhealthy`), with the host name in the text.
+The alert goes through the machine file's `"alert"` section (event `unhealthy`, `supervisor-event` for an owner
+event), with the host name in the text.
 Without one, episodes are in the journal only. `t3-heartbeat status` shows the settings, the state and one read
 now, and changes nothing.
 

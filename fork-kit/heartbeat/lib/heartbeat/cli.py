@@ -20,6 +20,9 @@ BROKEN_NAME = 't3-heartbeat-broken.json'   # in the runtime folder: the cause la
 MACHINE_FILE = None     # tests only: read this file instead of the fixed path
 MACHINE_OWNER = 0       # tests only: the uid that must own it (root)
 HEARTBEAT_NAME = 'supervisor-heartbeat.json'
+ALERTS_NAME = 'supervisor-alerts.json'  # the supervisor's owner events (the top of its ladder)
+OWNER_EVENT = 'supervisor-event'        # the FORK_KIT_ALERT_EVENT of one owner event
+OWNER_TOLD_NAME = 'owner-events.json'   # in stateDir: the owner events sent, and their tries
 
 
 def _path(value):
@@ -35,6 +38,7 @@ SPEC = {
     'reads': (int, 3, _between(2, 60)),                         # failures of the last 2 x reads that start one
     'timeoutSeconds': (int, 10, _between(1, 30)),               # how long one probe waits for the server
     'heartbeatFile': ((str, type(None)), None, lambda v: None if v is None else _path(v)),   # default <home>/userdata/HEARTBEAT_NAME
+    'alertsFile': ((str, type(None)), None, lambda v: None if v is None else _path(v)),      # default <home>/userdata/ALERTS_NAME
     'stateDir': (str, '~/.local/state/t3-heartbeat', _path),
 }
 
@@ -46,6 +50,7 @@ def settings():
     cfg['stateDir'] = os.path.expanduser(cfg['stateDir'])
     cfg['heartbeatFile'] = os.path.expanduser(cfg['heartbeatFile'] or os.path.join(cfg['home'], 'userdata',
                                                                                      HEARTBEAT_NAME))
+    cfg['alertsFile'] = os.path.expanduser(cfg['alertsFile'] or os.path.join(cfg['home'], 'userdata', ALERTS_NAME))
     return cfg
 
 
@@ -163,7 +168,39 @@ def _check_locked(cfg, say, clocks, send, server, heartbeat):
             say(f't3-heartbeat: giving up on the alert for {key} after {judge.MAX_TRIES} tries: this journal is the '
                 'only record of the episode')
         save(path, state)
+    _owner_events(cfg, say, lambda text: send(text, event=OWNER_EVENT))
     return 0
+
+
+def _owner_events(cfg, say, send):
+    """Each event the supervisor sent up to the owner, through the alert channel once: saved before the send and
+    again after it, as the episode's alert (at least once). A told file that is broken starts again."""
+    alerts = read.owner_alerts(cfg.get('alertsFile') or os.path.join(cfg['home'], 'userdata', ALERTS_NAME))
+    if alerts is None:
+        return
+    if isinstance(alerts, dict):
+        say(f't3-heartbeat: owner events not read: {alerts["bad"]}')
+        return
+    path = os.path.join(cfg['stateDir'], OWNER_TOLD_NAME)
+    try:
+        with open(path, encoding='utf-8') as f:
+            kept = json.load(f)
+        told = kept['told'] if isinstance(kept, dict) and kept.get('version') == 1 and isinstance(
+            kept.get('told'), dict) else None
+    except FileNotFoundError:
+        told = {}
+    except (OSError, ValueError):
+        told = None
+    if told is None:
+        say(f't3-heartbeat: {path} is not one this kit knows: starting again (an owner event may be sent again)')
+        told = {}
+    told, to_send = judge.owner_step(told, alerts)
+    save(path, {'version': 1, 'told': told})
+    for key, text in to_send:
+        ok, why = send(f'{text} [{socket.gethostname()}]')
+        told = judge.owner_sent(told, key, ok)
+        say(f't3-heartbeat: owner event {key} ' + ('sent' if ok else f'not sent: {why}'))
+        save(path, {'version': 1, 'told': told})
 
 
 def status(cfg, say=print, clocks=Clocks, server=read.server_problem, heartbeat=read.heartbeat_file):
