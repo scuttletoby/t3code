@@ -6,13 +6,8 @@
     "import * as RoleQuestionSeat from \"../../fork/roleQuestionSeat.ts\"; // Fork: role-thread questions",
     "const roleQuestions = yield* RoleQuestionSeat.make; // Fork: role-thread questions",
     "const kept = yield* roleQuestions.codex(context, payload); // Fork: role-thread questions",
-    "if (kept !== null) return kept; // Fork: role-thread questions"
-  ],
-  "announced": {
-    "since": "2026-12-22",
-    "added": [
-      "import * as McpStartupRemoved from \"../../fork/mcpStartupRemoved.ts\"; // Fork: issue 2101",
-      "Effect.tap(McpStartupRemoved.dropUnlisted(mcpSessions, adapterOptions.instanceId)),"
-    ]
-  }
+    "if (kept !== null) return kept; // Fork: role-thread questions",
+    "import * as McpStartupRemoved from \"../../fork/mcpStartupRemoved.ts\"; // Fork: issue 2101",
+    "Effect.tap(McpStartupRemoved.dropUnlisted(mcpSessions, adapterOptions.instanceId)),"
+  ]
 }
