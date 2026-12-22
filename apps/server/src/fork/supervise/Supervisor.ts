@@ -4,7 +4,7 @@
  * changes nothing. A source that cannot be read is named in `unread`; nothing is guessed for it.
  * The one thing it takes from its own file is the measured gaps, once, at its first tick.
  */
-import { RunId, ThreadId } from "@t3tools/contracts";
+import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
@@ -20,11 +20,13 @@ import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionM
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as PullRequestService from "../../pullRequest/PullRequestService.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { WAIT_STORE_FILE } from "../../waits/WaitStore.ts";
 import * as WaitStore from "../../waits/WaitStore.ts";
 import * as WorkAdmission from "../../workAdmission.ts";
+import * as HeadLedger from "../budgets/headLedger.ts";
 import { REMINDER_MAX_AGE_MS } from "../delegatedResults/delegatedResults.ts";
 import * as DelegatedResultsStore from "../delegatedResults/DelegatedResultsStore.ts";
 import {
@@ -38,6 +40,7 @@ import { judgeSupervision } from "./judge.ts";
 import { awakeTick, makeProgressBook, type ProgressReading, readScopeCounters } from "./sampler.ts";
 import {
   buildSnapshot,
+  loopGoOnAfter,
   reportRuns,
   runStatus,
   type SourceLink,
@@ -65,6 +68,8 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
   const peerLinks = yield* PeerLinks.PeerLinks;
   const agentScope = yield* AgentScope;
+  const headLedger = yield* HeadLedger.HeadLedger;
+  const pullRequestService = yield* PullRequestService.PullRequestService;
   // Its own reader of the wait service's file: read only, never repaired or written here.
   const waitStore = yield* WaitStore.make({
     filePath: path.join(config.stateDir, WAIT_STORE_FILE),
@@ -164,7 +169,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
     const linked: ReadonlyArray<ProjectionStore.ProjectionThreadPullRequests> | undefined =
       yield* projections.getThreadsWithPullRequests().pipe(quiet(undefined));
     if (linked === undefined) unread.push("pull requests");
-    const pullRequests: SourcePullRequest[] | null =
+    const linkedPullRequests: SourcePullRequest[] | null =
       linked === undefined
         ? null
         : linked.flatMap((thread) =>
@@ -203,6 +208,32 @@ export const make = Effect.fn("Supervisor.make")(function* (
                   ],
             ),
           );
+
+    // Each PR's judged heads and go-on head from the head ledger (issue 860 S6); in memory.
+    const ledgerPulls = new Map<string, HeadLedger.LedgerPull>();
+    for (const thread of linked ?? []) {
+      for (const link of thread.pullRequests ?? []) {
+        const { host, repository, number } = link;
+        ledgerPulls.set(`${host}\n${repository}#${number}`.toLowerCase(), {
+          host,
+          repository,
+          number,
+        });
+      }
+    }
+    const withLedger = Effect.fn("Supervisor.withLedger")(function* (entry: SourcePullRequest) {
+      const pull = ledgerPulls.get(`${entry.host}\n${entry.pr}`.toLowerCase());
+      if (pull === undefined) return entry;
+      const pushes = yield* headLedger.pushes(pull);
+      const continuedAfter = yield* headLedger.continuedAfter(pull);
+      return {
+        ...entry,
+        ...(pushes.length === 0 ? {} : { pushes }),
+        ...(continuedAfter === undefined ? {} : { continuedAfter }),
+      };
+    });
+    const pullRequests =
+      linkedPullRequests === null ? null : yield* Effect.forEach(linkedPullRequests, withLedger);
 
     // The threads to read: anything that may run, task parents and children here, waiters.
     const index = yield* threads.listActiveShellIndex().pipe(quiet(undefined));
@@ -345,7 +376,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
     );
     book.record(tick, awake, readings);
 
-    const { snapshot, projectOf } = buildSnapshot({
+    const sourceInput = {
       threads: shells,
       runs: fullRuns,
       tasks,
@@ -356,8 +387,43 @@ export const make = Effect.fn("Supervisor.make")(function* (
       samples: book.samples(),
       silenceTicks: book.silenceTicks(),
       unreadThreads,
-    });
-    const judged = judgeSupervision(snapshot);
+    };
+    let { snapshot, projectOf } = buildSnapshot(sourceInput);
+    let judged = judgeSupervision(snapshot);
+
+    // A looping PR: its author's `loop: go on after <head>` comment goes into the ledger, so it is
+    // read once and holds across restarts and machines; the tick is judged again with it.
+    const goOn = new Map<string, string>();
+    for (const event of judged.events) {
+      if (event.kind !== "task_looping") continue;
+      const record = snapshot.pullRequests.find((pr) => `pr:${pr.id}` === event.subject);
+      const owner = (pullRequests ?? []).find(
+        (entry) => entry.pr === record?.id && entry.thread === record.owner,
+      );
+      const pull =
+        owner === undefined
+          ? undefined
+          : ledgerPulls.get(`${owner.host}\n${owner.pr}`.toLowerCase());
+      const projectId = owner === undefined ? undefined : projectOf.get(owner.thread);
+      if (record === undefined || pull === undefined || projectId === undefined) continue;
+      const activity = yield* pullRequestService
+        .activity({ projectId: ProjectId.make(projectId), ...pull }, "conversation")
+        .pipe(quiet(undefined));
+      const head = activity === undefined ? undefined : loopGoOnAfter(activity);
+      if (head === undefined || head === record.continuedAfter) continue;
+      yield* headLedger.recordContinue(pull, head);
+      goOn.set(record.id, head);
+    }
+    if (goOn.size > 0) {
+      ({ snapshot, projectOf } = buildSnapshot({
+        ...sourceInput,
+        pullRequests:
+          pullRequests?.map((entry) =>
+            goOn.has(entry.pr) ? { ...entry, continuedAfter: goOn.get(entry.pr)! } : entry,
+          ) ?? null,
+      }));
+      judged = judgeSupervision(snapshot);
+    }
     const waiterOf = new Map([
       ...snapshot.waits.map((wait) => [`wait:${wait.id}`, wait.waiter] as const),
       ...snapshot.prWatches.map((watch) => [`watch:${watch.id}`, watch.watcher] as const),
@@ -403,4 +469,9 @@ export const layer = Layer.effectDiscard(
     const supervisor = yield* make();
     yield* forkParked(supervisor.run());
   }),
-).pipe(Layer.provide(Layer.mergeAll(DelegatedResultsStore.layer, ProjectionStore.layer)));
+).pipe(
+  // The head ledger is shared with the armed sweep and the child PR watch: layers memoize by reference.
+  Layer.provide(
+    Layer.mergeAll(DelegatedResultsStore.layer, ProjectionStore.layer, HeadLedger.layer),
+  ),
+);

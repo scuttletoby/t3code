@@ -1,7 +1,8 @@
 /**
  * Fork (issue 860 S2): each pull request's judged heads for the loop detector, fed by the armed
- * sweep and by watched links (childPullRequestWatch.ts). A torn or unknown file reads as empty:
- * that only delays a loop verdict, never makes one up.
+ * sweep and by watched links (childPullRequestWatch.ts), and the head its parent let it go on after
+ * (S6, the supervisor). A torn or unknown file reads as empty: that only delays a loop verdict, never
+ * makes one up. A file from before the go-on heads reads as having none.
  */
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Context from "effect/Context";
@@ -88,6 +89,7 @@ const parse = (text: string): unknown => {
 
 interface ReadLedger {
   readonly pulls: Map<string, ReadonlyArray<JudgedPush>>;
+  readonly continued: Map<string, string>;
   /** Why it starts empty, for the log; null when it read. */
   readonly warning: string | null;
 }
@@ -97,6 +99,7 @@ function readLedger(text: string): ReadLedger {
   if (!isRecord(raw) || raw.version !== LEDGER_VERSION) {
     return {
       pulls: new Map(),
+      continued: new Map(),
       warning: `the head ledger is ${isRecord(raw) ? `version ${String(raw.version)}` : "not readable"}; starting empty`,
     };
   }
@@ -107,7 +110,13 @@ function readLedger(text: string): ReadLedger {
       if (pushes.length > 0) pulls.set(key, pushes);
     }
   }
-  return { pulls, warning: null };
+  const continued = new Map<string, string>();
+  if (isRecord(raw.continued)) {
+    for (const [key, head] of Object.entries(raw.continued)) {
+      if (isText(head) && pulls.has(key)) continued.set(key, head);
+    }
+  }
+  return { pulls, continued, warning: null };
 }
 
 /** The judged heads the armed sweep's state file kept before this ledger (github.com only). */
@@ -131,8 +140,16 @@ function importArmedSweep(text: string | null): Map<string, ReadonlyArray<Judged
   return pulls;
 }
 
-function writeLedger(pulls: ReadonlyMap<string, ReadonlyArray<JudgedPush>>): string {
-  return `${JSON.stringify({ version: LEDGER_VERSION, pulls: Object.fromEntries(pulls) }, null, 2)}\n`;
+function writeLedger(
+  pulls: ReadonlyMap<string, ReadonlyArray<JudgedPush>>,
+  continued: ReadonlyMap<string, string>,
+): string {
+  const ledger = {
+    version: LEDGER_VERSION,
+    pulls: Object.fromEntries(pulls),
+    continued: Object.fromEntries(continued),
+  };
+  return `${JSON.stringify(ledger, null, 2)}\n`;
 }
 
 export class HeadLedger extends Context.Service<
@@ -142,6 +159,10 @@ export class HeadLedger extends Context.Service<
     readonly pushes: (pull: LedgerPull) => Effect.Effect<ReadonlyArray<JudgedPush>>;
     /** Adds the head's judged result (see {@link recordPush}); the same result again writes nothing. */
     readonly record: (pull: LedgerPull, push: JudgedPush) => Effect.Effect<void>;
+    /** The head the parent let the pull request's task go on after; undefined: none. */
+    readonly continuedAfter: (pull: LedgerPull) => Effect.Effect<string | undefined>;
+    /** Keeps the go-on head of a pull request with judged heads; the same head again writes nothing. */
+    readonly recordContinue: (pull: LedgerPull, head: string) => Effect.Effect<void>;
   }
 >()("t3/fork/budgets/headLedger") {}
 
@@ -178,9 +199,9 @@ export const make = Effect.fn("HeadLedger.make")(function* (files: LedgerFiles) 
   );
   // A file that could not be read may hold what this run never saw: it is left as it is.
   const writable = text !== undefined;
-  const save = (pulls: ReadonlyMap<string, ReadonlyArray<JudgedPush>>) =>
+  const save = () =>
     writable
-      ? files.write(writeLedger(pulls)).pipe(
+      ? files.write(writeLedger(pulls, continued)).pipe(
           // Kept in memory: the next change writes it all again.
           Effect.catch((error) =>
             Effect.logWarning("head ledger: not written", { error: error.message }),
@@ -188,16 +209,18 @@ export const make = Effect.fn("HeadLedger.make")(function* (files: LedgerFiles) 
         )
       : Effect.void;
   let pulls: Map<string, ReadonlyArray<JudgedPush>>;
+  let continued = new Map<string, string>();
   if (text === undefined) {
     pulls = new Map();
   } else if (text === null) {
     // Only when there is no ledger at all, so the import happens once.
     pulls = importArmedSweep(yield* files.readArmedSweep.pipe(Effect.orElseSucceed(() => null)));
-    if (pulls.size > 0) yield* save(pulls);
+    if (pulls.size > 0) yield* save();
   } else {
     const read = readLedger(text);
     if (read.warning !== null) yield* Effect.logWarning(`head ledger: ${read.warning}`);
     pulls = read.pulls;
+    continued = read.continued;
   }
 
   const pushes = (pull: LedgerPull) => Effect.sync(() => pulls.get(ledgerKey(pull)) ?? []);
@@ -218,12 +241,28 @@ export const make = Effect.fn("HeadLedger.make")(function* (files: LedgerFiles) 
         for (const oldest of pulls.keys()) {
           if (pulls.size <= PULLS_KEPT) break;
           pulls.delete(oldest);
+          continued.delete(oldest);
         }
-        return save(pulls);
+        return save();
       }),
     );
   });
-  return HeadLedger.of({ pushes, record });
+  const continuedAfter = (pull: LedgerPull) => Effect.sync(() => continued.get(ledgerKey(pull)));
+  const recordContinue = Effect.fn("HeadLedger.recordContinue")(function* (
+    pull: LedgerPull,
+    head: string,
+  ) {
+    yield* lock.withPermits(1)(
+      Effect.suspend(() => {
+        const key = ledgerKey(pull);
+        const full = head.trim().toLowerCase();
+        if (!pulls.has(key) || continued.get(key) === full) return Effect.void;
+        continued.set(key, full);
+        return save();
+      }),
+    );
+  });
+  return HeadLedger.of({ pushes, record, continuedAfter, recordContinue });
 });
 
 /** The ledger file beside the server's other state; layers memoize by reference, so one per server. */
