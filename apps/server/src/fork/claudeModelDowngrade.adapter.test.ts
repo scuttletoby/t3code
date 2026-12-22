@@ -12,6 +12,8 @@ import {
 import * as IdAllocator from "@t3tools/provider-core/server/IdAllocator";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import { writeFakeCli } from "@t3tools/provider-testing/fakeCli";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -26,8 +28,17 @@ import * as Stream from "effect/Stream";
 
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
 import * as ClaudeAdapter from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
-import { BUNDLED_CLAUDE_MODEL_CATALOG } from "../provider/ClaudeModelCatalog.ts";
+import * as ServerConfig from "../config.ts";
+import {
+  BUNDLED_CLAUDE_MODEL_CATALOG,
+  type ClaudeModelCatalog,
+} from "../provider/ClaudeModelCatalog.ts";
+import {
+  SYNTHETIC_CLAUDE_MODEL_CATALOG,
+  SYNTHETIC_CLAUDE_STANDARD_MODEL,
+} from "../provider/ClaudeModelCatalog.testFixtures.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import { makeClaudeTextGeneration } from "../textGeneration/ClaudeTextGeneration.ts";
 import * as Downgrade from "./claudeModelDowngrade.ts";
 
 const INSTANCE = ProviderInstanceId.make(ClaudeAdapter.CLAUDE_PROVIDER);
@@ -125,6 +136,7 @@ const runTurns = (
   options: {
     readonly interrupt?: Effect.Effect<void>;
     readonly beforeResult?: (turn: number) => Effect.Effect<void>;
+    readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -140,6 +152,7 @@ const runTurns = (
       path: yield* Path.Path,
       random: yield* SecureRandom.SecureRandom,
       idAllocator: yield* IdAllocator.IdAllocatorV2,
+      ...(options.modelCatalog === undefined ? {} : { modelCatalog: options.modelCatalog }),
       queryRunner: {
         allocateSessionId: Effect.succeed(NATIVE_THREAD),
         open: () =>
@@ -311,7 +324,7 @@ describe("Claude model downgrade refusal", () => {
         },
       };
       const guard = yield* Downgrade.make(
-        BUNDLED_CLAUDE_MODEL_CATALOG,
+        () => BUNDLED_CLAUDE_MODEL_CATALOG,
         () => Effect.sync(() => void sent.push("stop")),
         activeTurn,
       );
@@ -341,6 +354,62 @@ describe("Claude model downgrade refusal", () => {
       assert.equal(failure?.code, "model_downgrade_refused");
       assert.include(failure?.message, "claude-opus-4-8");
     }),
+  );
+
+  it.effect("checks a reply against the catalog its turn loaded, not the session's first", () =>
+    Effect.gen(function* () {
+      // The session opens on a catalog without Opus 4.8; the turn's reload lists it.
+      let loads = 0;
+      const withoutOpus48 = {
+        models: BUNDLED_CLAUDE_MODEL_CATALOG.models.filter(
+          (entry) => entry.model.slug !== "claude-opus-4-8",
+        ),
+      };
+      const run = yield* runTurns(
+        [{ frames: [reply("claude-opus-4-8", "end_turn", { supersedes: [nextUuid()] })] }],
+        {
+          modelCatalog: Effect.sync(() =>
+            loads++ === 0 ? withoutOpus48 : BUNDLED_CLAUDE_MODEL_CATALOG,
+          ),
+        },
+      );
+      assert.equal(failureOf(run.settled[0])?.code, "model_downgrade_refused");
+    }),
+  );
+
+  it.effect("turns the refusal fallback off for Claude text generation", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const binDir = path.join(yield* fs.makeTempDirectoryScoped(), "bin");
+      // The fake `claude -p` answers with the switch it was started with.
+      writeFakeCli({
+        directory: binDir,
+        name: "claude",
+        platform: yield* HostProcess.Platform,
+        source: `process.stdout.write(JSON.stringify({ structured_output: { title: "switch " + (process.env.CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK ?? "unset") } }));`,
+      });
+      const delimiter = (yield* HostProcess.isWindows) ? ";" : ":";
+      const hostEnv = yield* HostProcess.Environment;
+      const textGeneration = yield* makeClaudeTextGeneration(
+        CLAUDE_SETTINGS,
+        { ...hostEnv, PATH: `${binDir}${delimiter}${hostEnv.PATH ?? ""}` },
+        Effect.succeed(SYNTHETIC_CLAUDE_MODEL_CATALOG),
+      );
+      const generated = yield* textGeneration.generateThreadTitle({
+        cwd: process.cwd(),
+        message: "thread title",
+        modelSelection: { instanceId: INSTANCE, model: SYNTHETIC_CLAUDE_STANDARD_MODEL },
+      });
+      assert.equal(generated.title, "switch 1");
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.ServerConfig.layerTest(process.cwd(), {
+          prefix: "t3code-claude-downgrade-text-",
+        }).pipe(Layer.provideMerge(NodeServices.layer)),
+      ),
+    ),
   );
 
   it.effect.each([
