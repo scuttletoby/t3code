@@ -35,6 +35,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { type ForkLaunch, orderLaunch } from "./launchAccountOrder.ts";
 import { checkLinkedLaunchPacing } from "./linkedLaunchPacing.ts";
+import { refuseWhileDrained } from "./machineDrain.ts";
 import { markAsked } from "./outsideInputMarks.ts";
 import { makeScheduledTaskMcpProfiles } from "./scheduledTaskMcpProfile.ts";
 import * as ThreadStarters from "./threadStarters.ts";
@@ -180,7 +181,7 @@ interface LaunchInput {
 }
 
 /**
- * `t3_thread_launch`: the launch's own outside input mark first (`outsideInput: true`, saved before
+ * `t3_thread_launch`: a drained machine's refusal first, then the launch's own outside input mark (`outsideInput: true`, saved before
  * the thread is made; host tools), the account order (`launchAccountOrder.ts`; a launch without a message
  * keeps the moved account for its first run), then a linked task's pacing, then a slot on the final
  * account (`slots_full` when refused). A replay is not counted again. The result spreads over the launch.
@@ -194,6 +195,8 @@ export const launchGate = Effect.fn("AgentSlotRoutes.launchGate")(function* (
   launch: ForkLaunch,
 ): Effect.fn.Return<{ readonly modelSelection?: ModelSelection }, OrchestratorMcpFailure> {
   if (replaying) return {};
+  // A drained machine starts no agent; checked first, so the refusal leaves nothing written.
+  if (input.message !== undefined || launch.attachments.length > 0) yield* refuseWhileDrained;
   if (input.outsideInput === true) {
     yield* markAsked(threadId, "the new thread");
   }

@@ -35,6 +35,7 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as Settings from "../serverSettings.ts";
 import type { KitReading } from "../slots/KitFacts.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import { makeWorkAdmissionGate, memoryDrainStore, WorkAdmission } from "../workAdmission.ts";
 import * as EnvironmentFacts from "./environmentFacts.ts";
 import { type FactsCommandResult, FactsCommands } from "./factsCommand.ts";
 
@@ -74,6 +75,8 @@ interface World {
   readonly facts?: ((factsCommand: string) => Effect.Effect<FactsCommandResult>) | "missing";
   /** The slot gate's last read of the host kit's learned agent costs. Default: none yet. */
   readonly kit?: KitReading;
+  /** This machine was drained (issue 884). */
+  readonly drained?: boolean;
 }
 
 const settingsGoneAfterFirstRead = () => {
@@ -131,6 +134,16 @@ const layerWorld = (world: World) =>
       : Layer.mock(FactsCommands)({
           run: world.facts ?? (() => Effect.die("factsCommand runs only when one is set")),
         }),
+    world.drained === true
+      ? Layer.effect(
+          WorkAdmission,
+          Effect.gen(function* () {
+            const gate = yield* makeWorkAdmissionGate({ drainStore: yield* memoryDrainStore });
+            yield* gate.startDrain({ by: "owner", trigger: "owner" });
+            return gate;
+          }),
+        )
+      : Layer.empty,
   );
 
 /**
@@ -511,4 +524,21 @@ it.effect("a placement setting the file could not read is not available, never f
     expect(placement).toMatchObject({ labels: [], available: false });
     expect(placement?.reason).toContain("placement setting is not valid");
   }),
+);
+
+it.effect(
+  "a drained machine is not available, the drain's reason first; undrained it is again",
+  () =>
+    Effect.gen(function* () {
+      const { placement } = yield* readFacts({
+        drained: true,
+        settings: withPlacement({ factsCommand: FACTS_COMMAND }),
+        facts: () => Effect.succeed({ available: false, reason: "factsCommand did not answer" }),
+      });
+      expect(placement).toMatchObject({ available: false, slotsFree: 2 });
+      expect(placement?.reason).toMatch(
+        /^This machine is draining \(since [^,]+, owner\): it takes no new work until it is undrained\. factsCommand did not answer$/,
+      );
+      expect((yield* readFacts({})).placement).toMatchObject({ available: true });
+    }),
 );

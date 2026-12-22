@@ -28,6 +28,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
+import { makeWorkAdmissionGate, memoryDrainStore, WorkAdmission } from "../workAdmission.ts";
 import { launchGate } from "./agentSlotRoutes.ts";
 
 const CODEX = ProviderDriverKind.make("codex");
@@ -97,6 +98,8 @@ interface World {
   readonly providers?: ReadonlyArray<ServerProvider>;
   readonly caller?: Caller;
   readonly noPacer?: boolean;
+  /** This machine was drained (issue 884). */
+  readonly drained?: boolean;
 }
 
 const delegatedFrom = {
@@ -122,7 +125,10 @@ const launch = (
       provider(MAIN, "main@example.com", 60),
       provider(SECOND, "second@example.com", 70),
     ];
+    const gate = yield* makeWorkAdmissionGate({ drainStore: yield* memoryDrainStore });
+    if (world.drained === true) yield* gate.startDrain({ by: "owner", trigger: "owner" });
     const layers = Layer.mergeAll(
+      Layer.succeed(WorkAdmission, gate),
       ServerSettings.layerTest(world.settings ?? { usagePacingGate: "enforce" }),
       Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed(providers) }),
       world.noPacer === true
@@ -362,6 +368,25 @@ describe("a delegated task a linked machine sends (placement P1)", () => {
       const { failure, asks } = yield* launch({ caller: "linked agent, no sender thread" });
       held(failure);
       assert.deepStrictEqual(asks, []);
+    }),
+  );
+
+  it.effect("a drained machine refuses with slots_full, so the sender tries the next one", () =>
+    Effect.gen(function* () {
+      for (const caller of ["linked agent", "thread here"] as const) {
+        const { failure, asks } = yield* launch({
+          drained: true,
+          caller,
+          providers: [provider(MAIN, "main@example.com", 20)],
+        });
+        assert.instanceOf(failure, OrchestratorMcpFailure);
+        assert.strictEqual(failure!.code, "slots_full");
+        assert.match(
+          failure!.message,
+          /^No agent was started: the machine asked to start it is draining/,
+        );
+        assert.deepStrictEqual(asks, []);
+      }
     }),
   );
 

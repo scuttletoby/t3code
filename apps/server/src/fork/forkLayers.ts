@@ -67,6 +67,7 @@ import * as Supervisor from "./supervise/Supervisor.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
+import * as MachineDrain from "./machineDrain.ts";
 import * as UpdateBarrier from "./updateBarrier.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
@@ -191,6 +192,12 @@ export const layerRoutes = Layer.mergeAll(
     Layer.provide(UpdateBarrier.layer),
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, EffectOutbox.layer)),
   ),
+  // GET /api/fork/machine-drain and POST .../start, .../end: drain this machine (issue 884 S3);
+  // local programs with the home's token only.
+  MachineDrain.layerRoute.pipe(
+    Layer.provide(MachineDrain.layer),
+    Layer.provide(ProjectionStore.layer),
+  ),
   // GET /api/fork/features: what this version does for a linked machine; its token only.
   ForkFeatures.layer,
   // GET /api/fork/playtest/state and POST /api/fork/playtest/end: the thread's playtest chip and
@@ -274,6 +281,7 @@ export const makeWorkAdmissionLayer = Effect.fnUntraced(function* (
     WorkAdmission.WorkAdmission,
     yield* WorkAdmission.makeWorkAdmissionGate({
       marker: yield* WorkAdmission.makeFileUpdateHoldStore(config.baseDir),
+      drainStore: yield* WorkAdmission.makeFileDrainStore(config.baseDir),
       heldFromBoot: config.holdWork === true,
     }),
   );

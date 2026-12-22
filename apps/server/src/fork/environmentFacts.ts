@@ -26,7 +26,9 @@ import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as Settings from "../serverSettings.ts";
 import type { KitReading } from "../slots/KitFacts.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
+import { WorkAdmission } from "../workAdmission.ts";
 import { type FactsCommandResult, FactsCommands } from "./factsCommand.ts";
+import { drainingReason } from "./machineDrain.ts";
 import { readPlacementForThisOs } from "./placementRead.ts";
 import * as FleetUsageSnapshot from "./fleetUsage/usageSnapshot.ts";
 
@@ -218,10 +220,13 @@ export const read = Effect.gen(function* () {
     ],
     { concurrency: 5 },
   );
-  // Not available if either says so; each "no" keeps its reason, slots first.
-  const reasons = [slots.available ? undefined : slots.reason, self.notAvailable].filter(
-    (reason) => reason !== undefined,
-  );
+  const drain = yield* (yield* WorkAdmission).drain;
+  // Not available if any says so; each "no" keeps its reason, a drain first, then slots.
+  const reasons = [
+    drain === undefined ? undefined : drainingReason(drain),
+    slots.available ? undefined : slots.reason,
+    self.notAvailable,
+  ].filter((reason) => reason !== undefined);
   const placement: Placement = {
     ...slots,
     labels: self.labels,

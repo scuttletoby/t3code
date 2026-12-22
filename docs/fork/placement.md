@@ -118,7 +118,8 @@ and the panel shows the file's text until you save new labels.
 - `placement`: the labels (the setting's, then the facts command's lines), `available` with a
   reason, running agents, free agent slots, the memory floor and free memory, and `factsAt`.
 
-A machine is not available when every agent slot is in use, when free memory is below the floor
+A machine is not available when it is drained ([machine drain](README.md#machine-drain-route-apiforkmachine-drain)),
+when every agent slot is in use, when free memory is below the floor
 (`agentSlots.minFreeMemoryMb`), when its facts command says no, or when its `placement` setting is
 not valid there. One facts command answer serves every read for 15 seconds.
 
