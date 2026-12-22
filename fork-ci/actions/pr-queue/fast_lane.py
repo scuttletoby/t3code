@@ -333,8 +333,10 @@ class FastLane:
             except (ValueError, KeyError, TypeError, LookupError):
                 print(f'{base} {sha[:12]}: the runs of {check} could not be read: a failed read decides nothing')
                 return None
-            if any(c.get('status') != 'completed' for c in found) or (not found and self.base_going(base, sha, workflow)):
-                return None   # a fix may be running there: unsure
+            going = self.base_going(base, sha, workflow) if not found else any(c.get('status') != 'completed'
+                                                                               for c in found)
+            if going:
+                return None   # a fix may be running or queued there: unsure
             if found:
                 c = max(found, key=lambda c: c.get('completed_at') or '')
                 self.base_cache[key] = ((c.get('conclusion') or '').upper(), c.get('html_url'), sha, c.get('id'))
