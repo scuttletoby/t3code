@@ -412,6 +412,18 @@ class Night(unittest.TestCase):
             with open(os.path.join(root, '.github', 'workflows', wf)) as f:
                 self.assertRegex(f.read(), r'(?m)^  workflow_dispatch:', f'{wf}: the audit dispatches it')
 
+    def test_the_repository_config_weighs_key_storage_critical(self):
+        root = os.path.dirname(os.path.dirname(KIT))
+        with open(os.path.join(root, '.github', 'nightly-audit.json')) as f:
+            cfg = na.check_project(json.load(f), '.github/nightly-audit.json')
+        with open(os.path.join(root, cfg['criticalFrom'])) as f:
+            cfg['rules'] = json.load(f)['review']['rules']
+        self.assertTrue(na.critical('apps/desktop/src/electron/forkMacSafeStorage.ts', cfg))
+        tracked = subprocess.run(['git', '-C', root, 'ls-files'], capture_output=True, text=True,
+                                 check=True).stdout.splitlines()
+        for glob in cfg['criticalPaths']:     # a moved file would leave its glob matching nothing
+            self.assertTrue(any(na.glob_matches(glob, p) for p in tracked), f'{glob}: no file in the repository')
+
     def test_a_stop_half_way_goes_on_without_doubles(self):
         self.commit('app/a.py', 'Add app (#1)')
         self.commit('db/s.sql', 'Change the schema (#2)')
