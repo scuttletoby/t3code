@@ -53,7 +53,9 @@ function command(doc, where, bad) {
     throw bad(`${where}.timeoutSeconds: a number above 0`);
   }
   if (doc.needs !== undefined && !(Array.isArray(doc.needs) && doc.needs.every((s) => isText(s))))
-    throw bad(`${where}.needs: a list of the programs the command runs (found before the run starts)`);
+    throw bad(
+      `${where}.needs: a list of the programs the command runs (found before the run starts)`,
+    );
   return {
     command: doc.command,
     version: doc.version,
@@ -211,9 +213,15 @@ function missingTools(spec, cwd) {
   const missing = [];
   for (const [where, programs] of uses)
     for (const p of programs) {
-      if (p.includes("/") ? runnable(NodePath.resolve(cwd, p)) : dirs.some((d) => runnable(NodePath.join(d, p))))
+      if (
+        p.includes("/")
+          ? runnable(NodePath.resolve(cwd, p))
+          : dirs.some((d) => runnable(NodePath.join(d, p)))
+      )
         continue;
-      missing.push(`${where} needs ${p}, which is ${p.includes("/") ? "not a runnable file" : "not on PATH"}`);
+      missing.push(
+        `${where} needs ${p}, which is ${p.includes("/") ? "not a runnable file" : "not on PATH"}`,
+      );
     }
   return missing;
 }
@@ -295,7 +303,9 @@ function adapterInput(v, dir, extra = {}) {
 function variantItem(v, ctx) {
   const home = NodePath.join(ctx.out, "variants", v.key);
   const { generator } = ctx.spec;
-  const source = generator.steps ? `${generator.version}, ${generator.steps} steps` : generator.version;
+  const source = generator.steps
+    ? `${generator.version}, ${generator.steps} steps`
+    : generator.version;
   return { ...v, home, dir: NodePath.join(home, "out"), generator, source };
 }
 

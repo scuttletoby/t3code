@@ -196,14 +196,25 @@ NodeTest.test(
     const last = (steps) =>
       JSON.parse(
         NodeFS.readFileSync(
-          NodePath.join(w.out, "variants", w.report().variants[1].key, "out", `step-${steps}`, "design.json"),
+          NodePath.join(
+            w.out,
+            "variants",
+            w.report().variants[1].key,
+            "out",
+            `step-${steps}`,
+            "design.json",
+          ),
           "utf8",
         ),
       );
     NodeAssert.deepEqual(last(3).history, [1, 2, 3]);
     w.writeSpec({ ...w.spec, generator: { ...generator, steps: 5 } });
     ok(w.run());
-    NodeAssert.deepEqual(w.calls(), { gen: 4, sim: 2, product: 0 }, "steps 4 and 5 only, scored again");
+    NodeAssert.deepEqual(
+      w.calls(),
+      { gen: 4, sim: 2, product: 0 },
+      "steps 4 and 5 only, scored again",
+    );
     NodeAssert.deepEqual(last(5).history, [1, 2, 3, 4, 5]);
     ok(w.run());
     NodeAssert.deepEqual(w.calls(), { gen: 0, sim: 0, product: 0 });
@@ -219,7 +230,11 @@ NodeTest.test("a missing tool stops the run before any command runs, naming it",
   const r = w.run();
   NodeAssert.equal(r.status, 2, r.stderr);
   NodeAssert.match(r.stderr, /generator needs no-such-scene-tool, which is not on PATH/);
-  NodeAssert.equal(NodeFS.existsSync(NodePath.join(w.out, "variants")), false, "no record is written");
+  NodeAssert.equal(
+    NodeFS.existsSync(NodePath.join(w.out, "variants")),
+    false,
+    "no record is written",
+  );
   w.writeSpec({
     ...w.spec,
     generator: { command: [process.execPath, "gen.mjs"], version: "1" },
