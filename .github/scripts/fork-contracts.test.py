@@ -106,9 +106,16 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                left, and a job timeout that holds the worst case: the checkout's timeout, the wait cap (or
                the script's git calls, if longer) and one last poll, from the script's own limits, with a
                minute to spare for the job's set-up and 5 for the job's other steps.
-  tests-concurrency  fork-tests.yml: a newer run of a pull request cancels the older one; a push to
-               main, a dispatch (merge train, release mode) and a call each have a group of their own (the
-               run id), so they never cancel, wait for or are cancelled by another run (#1090).
+  tests-concurrency  fork-tests.yml: a newer run of a pull request cancels the older one; push runs of
+               main share one group and never cancel a running one (the post-merge check, #862 S5: the newest
+               waiting run covers one it replaces); a dispatch (merge train, release mode) and a call each have
+               a group of their own (the run id), so they never cancel, wait for or are cancelled by another
+               run (#1090).
+  main-verify  fork-tests.yml wires the post-merge check of a push to main (#862 S5): the `verify` step of
+               `changes` (fork-tested-tree.py verify, never failing the step) feeds the fork-only gates, vitest
+               --changed, the tooling choice, the full-run switch and the test jobs' history; jobs skip only
+               when it found nothing to test and the caches were warm; fork_ci_result's `Main verified` mark
+               passes only after every check of such a run did.
   one-run      fork-tests.yml starts a pull request run only on opened, synchronize and reopened (no label
                starts a run, #1858, owner 12-19), and a push starts changes and fork_ci_result, named
                fork-ci-result.
@@ -5907,7 +5914,8 @@ caught = bool(windows_problems(*windows_inputs[:3], windows_inputs[3] + "\n# win
 check("windows: fork-tests.yml naming windows-tests.yml fails", caught)
 
 # --- tests-concurrency (#1090) -----------------------------------------------------------------
-# fork-tests.yml: a newer run of a pull request cancels its older one; every other run has a group of its own.
+# fork-tests.yml: a newer run of a pull request cancels its older one; push runs of main share one group that never
+# cancels a running one (#862 S5); every other run has a group of its own.
 
 
 def rendered(text, ctx):
@@ -5958,16 +5966,22 @@ def tests_concurrency_problems(wf):
         problems.append("fork-tests.yml: two pushes of one pull request are in different groups (nothing cancels)")
     if groups[pr[0]] == groups[pr[2]]:
         problems.append("fork-tests.yml: two pull requests share a group (one cancels the other)")
+    pushes = [label for label, ctx, _ in TESTS_RUNS if ctx["github"]["event_name"] == "push" and not ctx["inputs"]]
+    if groups[pushes[0]] != groups[pushes[1]]:
+        problems.append("fork-tests.yml: two push runs of main are in different groups (a burst runs side by side, and "
+                        "an older push's range is tested again)")
     for label, _, cancels in TESTS_RUNS:
-        if not cancels and any(groups[label] == g for other, g in groups.items() if other != label):
+        mates = set(pushes) if label in pushes else {label}
+        if not cancels and any(groups[label] == g for other, g in groups.items() if other not in mates):
             problems.append(f"fork-tests.yml: {label} shares a group with another run (it would wait, or a newer run "
                             "would cancel it while it waits)")
     return problems
 
 
 problems = tests_concurrency_problems(real.get("fork-tests.yml", {}))
-check("tests-concurrency: fork-tests.yml cancels a pull request's older run; push, dispatch and call runs each have "
-      "a group of their own and never cancel", not problems, "; ".join(problems))
+check("tests-concurrency: fork-tests.yml cancels a pull request's older run; push runs of main share a group, "
+      "dispatch and call runs each have a group of their own, and none of them cancels", not problems,
+      "; ".join(problems))
 for label, conc in {
     "no concurrency": None,
     "main's group before #1090 (by event name and commit or ref)": {
@@ -5980,6 +5994,9 @@ for label, conc in {
     "cancel-in-progress always": {
         "group": "fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
         "cancel-in-progress": True},
+    "a group of its own for each push run (before #862 S5)": {
+        "group": "fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
+        "cancel-in-progress": "${{ github.event_name == 'pull_request' && !inputs.ref }}"},
     "cancel-in-progress never": {
         "group": "fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}",
         "cancel-in-progress": False},
@@ -5990,6 +6007,105 @@ for label, conc in {
     else:
         wf["concurrency"] = conc
     check(f"tests-concurrency: {label} fails", bool(tests_concurrency_problems(wf)))
+
+# --- main-verify (#862 S5) -------------------------------------------------------------------------
+# A push to main runs the tests of the change since the newest verified main commit (fork-tested-tree.py verify; its
+# lookup is tested in fork-tested-tree.test.py). Here: the wiring that makes its answer reach every job, and the mark.
+MAIN_PUSH_IF = ("inputs.ref == '' && github.event_name == 'push' && "
+                "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
+# The test jobs' history on a push: back to L at most (fork-tested-tree.py's MAX_RANGE_COMMITS + 1).
+VERIFY_DEPTH = "${{ github.event_name == 'push' && 101 || 2 }}"
+
+
+def main_verify_problems(wf):
+    problems, jobs = [], wf.get("jobs") or {}
+    changes = jobs.get("changes") or {}
+    order = [s.get("id") or s.get("name") for s in changes.get("steps") or []]
+    st = {s.get("id") or s.get("name"): s for s in changes.get("steps") or []}
+    v = st.get("verify") or {}
+    if v.get("if") != MAIN_PUSH_IF:
+        problems.append(f"changes: the verify step runs on `{v.get('if')}`, not a push to main only")
+    run = " ".join(str(v.get("run", "")).split())
+    if run != 'python3 -I .github/scripts/fork-tested-tree.py verify || echo "mode=all" >> "$GITHUB_OUTPUT"':
+        problems.append("changes: the verify step does not run `fork-tested-tree.py verify`, falling back to mode=all")
+    for later in ("fork_only", "vitest", "tooling", "release"):
+        if "verify" not in order or later not in order or order.index("verify") > order.index(later):
+            problems.append(f"changes: the verify step is not before {later}")
+    if "warm" not in order or "verify" not in order or order.index("warm") > order.index("verify") \
+            or (v.get("env") or {}).get("CACHE_MISS") != "${{ steps.warm.outputs.warm }}":
+        problems.append("changes: the verify step does not take the warm step's cache miss (a miss runs every job)")
+    since = "steps.verify.outputs.mode == 'since'"
+    for sid, key in (("fork_only", "FORK_OWNED_BASE"), ("vitest", "SINCE"), ("tooling", "VERIFY_BASE")):
+        s = st.get(sid) or {}
+        if sid != "tooling" and since not in str(s.get("if", "")):
+            problems.append(f"changes: {sid} does not run for the post-merge range")
+        if "steps.verify.outputs.since" not in str((s.get("env") or {}).get(key, "")):
+            problems.append(f"changes: {sid}'s {key} is not the verified commit")
+    if "steps.verify.outputs.mode == 'all'" not in str((st.get("release") or {}).get("if", "")):
+        problems.append("changes: an unclear post-merge check does not run every job")
+    outs = changes.get("outputs") or {}
+    for mode, warm, want in (("nothing", "5", "5"), ("since", "5", ""), ("all", "5", ""), ("", "", "")):
+        ctx = {"steps": {"verify": {"outputs": {"mode": mode}}, "warm": {"outputs": {"warmed_by": warm}}}}
+        try:
+            got = rendered(outs.get("warmed_by", ""), ctx)
+        except ValueError as e:
+            got = f"(cannot be evaluated: {e})"
+        if got != want:
+            problems.append(f"changes: warmed_by is {got!r} on mode {mode!r} with warm caches, not {want!r}")
+    if outs.get("main_verify") != "${{ steps.verify.outputs.mode }}":
+        problems.append("changes: output main_verify is not the verify step's mode")
+    for job in ("test", "test_web", "test_server"):
+        co = next((s for s in (jobs.get(job) or {}).get("steps") or [] if s.get("name") == "Checkout"), {})
+        if str((co.get("with") or {}).get("fetch-depth")) != VERIFY_DEPTH:
+            problems.append(f"{job}: its checkout's fetch-depth is not {VERIFY_DEPTH}")
+    result = (jobs.get("fork_ci_result") or {}).get("steps") or []
+    names = [s.get("name") for s in result]
+    mark = next((s for s in result if s.get("name") == "Main verified"), {})
+    if str(mark.get("if")) != "needs.changes.outputs.main_verify != ''" or "continue-on-error" in mark:
+        problems.append("fork_ci_result: `Main verified` does not pass only in a green push run that answered the check")
+    checks = ("Require every job to pass", "Require a record of every listed fork test",
+              "Require fork-checks to pass on the head commit")
+    if "Main verified" not in names or any(c not in names or names.index(c) > names.index("Main verified")
+                                           for c in checks):
+        problems.append("fork_ci_result: `Main verified` is not after every check step")
+    named = "Tested main commit ${{ needs.changes.outputs.tested_main || 'none' }}"
+    step_named = next((s for s in result if s.get("name") == named), {})
+    if not step_named or "if" in step_named or "Main verified" not in names \
+            or not names.index("Main verified") < names.index(named) < names.index("Tested main"):
+        problems.append(f"fork_ci_result: no `{named}` step, with no if, between `Main verified` and `Tested main`")
+    wire = next((s for s in result if s.get("name") == "Require client wire measurements"), {})
+    if "needs.changes.outputs.vitest_changed == ''" not in str(wire.get("if", "")):
+        problems.append("fork_ci_result: the client wire benchmark is required of a run that ran changed files only")
+    return problems
+
+
+problems = main_verify_problems(real.get("fork-tests.yml", {}))
+check("main-verify: a push to main's post-merge check reaches the gates, vitest, the tooling choice, the test jobs' "
+      "history and the mark", not problems, "; ".join(problems))
+
+
+def _verify_step(wf, sid):
+    return next(s for s in wf["jobs"]["changes"]["steps"] if s.get("id") == sid)
+
+
+for label, edit in {
+    "a verify step that can fail the job": lambda w: _verify_step(w, "verify").__setitem__(
+        "run", "python3 -I .github/scripts/fork-tested-tree.py verify"),
+    "a skip on warm caches alone": lambda w: w["jobs"]["changes"]["outputs"].__setitem__(
+        "warmed_by", "${{ steps.warm.outputs.warmed_by }}"),
+    "vitest from the parent on a push": lambda w: _verify_step(w, "vitest").__setitem__(
+        "if", "inputs.ref == '' && github.event_name == 'pull_request' && steps.light.outputs.light == 'true'"),
+    "an unclear check with only some jobs": lambda w: _verify_step(w, "release").__setitem__(
+        "if", "inputs.ref != '' || steps.warm.outputs.warm == 'true'"),
+    "a test job with two commits of history": lambda w: next(
+        s for s in w["jobs"]["test_server"]["steps"] if s.get("name") == "Checkout")["with"].__setitem__("fetch-depth", 2),
+    "a mark on a red run": lambda w: next(
+        s for s in w["jobs"]["fork_ci_result"]["steps"] if s.get("name") == "Main verified").__setitem__(
+        "if", "always() && needs.changes.outputs.main_verify != ''"),
+}.items():
+    wf = copy.deepcopy(real.get("fork-tests.yml", {}))
+    edit(wf)
+    check(f"main-verify: {label} fails", bool(main_verify_problems(wf)))
 
 # --- one-run (#1858, owner 12-19) -----------------------------------------------------------------
 # Every pull request push gets one run of fork-tests.yml, and it is the full run: no label starts a run, so a ready
@@ -7099,27 +7215,33 @@ def vitest_calls(job, scripts, changed):
         return [line.split() for line in calls.read_text().splitlines()]
 
 
-def vitest_changed(test, packages):
-    """What the `vitest` step of `changes` answers on a pull request, run as Actions runs it."""
+def vitest_changed(test, packages, since="HEAD^1"):
+    """What the `vitest` step of `changes` answers on a pull request (or, with `since`, a push's post-merge check),
+    run as Actions runs it."""
     step = next(st for st in fork_tests["jobs"]["changes"]["steps"] if st.get("id") == "vitest")
     with tempfile.TemporaryDirectory(prefix="fork-contracts-vitest-") as tmp:
         out = pathlib.Path(tmp) / "out"
         subprocess.run(["bash", "--noprofile", "--norc", "-e", "-c", step["run"]], check=True, capture_output=True,
-                       env={"PATH": os.environ["PATH"], "TEST": test, "PACKAGES": packages, "GITHUB_OUTPUT": str(out)})
+                       env={"PATH": os.environ["PATH"], "TEST": test, "PACKAGES": packages, "SINCE": since,
+                            "GITHUB_OUTPUT": str(out)})
         return dict(line.split("=", 1) for line in out.read_text().splitlines())
 
 
 # A lockfile, catalog or patch change reaches no test file through imports, so vitest --changed would run none: when
 # the detector runs every package (test on, no package list), a pull request runs every file.
 vitest_step = next((st for st in fork_tests["jobs"]["changes"]["steps"] if st.get("id") == "vitest"), {})
-check("changed tests: the vitest step runs on the owner's pull requests only (light-owner), and its answer is the changes "
-      "job's vitest_changed",
-      vitest_step.get("if") == "inputs.ref == '' && github.event_name == 'pull_request' && " + OWNER_PR_LIGHT
+check("changed tests: the vitest step runs on the owner's pull requests (light-owner) and a push's post-merge range "
+      "only, and its answer is the changes job's vitest_changed",
+      vitest_step.get("if") == ("inputs.ref == '' && (github.event_name == 'pull_request' && " + OWNER_PR_LIGHT
+                                + " || steps.verify.outputs.mode == 'since')")
+      and (vitest_step.get("env") or {}).get("SINCE")
+      == "${{ steps.verify.outputs.mode == 'since' && steps.verify.outputs.since || 'HEAD^1' }}"
       and fork_tests["jobs"]["changes"]["outputs"].get("vitest_changed") == "${{ steps.vitest.outputs.changed }}",
       json.dumps(vitest_step))
 check("changed tests: a change the detector runs every package for (a lockfile, catalog or patch) runs every file",
       vitest_changed("true", "") == {"changed": ""} and vitest_changed("true", "apps/web") == {"changed": "--changed=HEAD^1"}
-      and vitest_changed("false", "") == {"changed": "--changed=HEAD^1"})
+      and vitest_changed("false", "") == {"changed": "--changed=HEAD^1"}
+      and vitest_changed("false", "", "a" * 40) == {"changed": "--changed=" + "a" * 40})
 
 
 def changed_env(job):

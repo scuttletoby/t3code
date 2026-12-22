@@ -1,0 +1,5 @@
+- Change: each push to main runs the tests of the changed code since the newest main commit whose push run passed (`Main verified`), as a pull request runs them, so two green pull requests that break main together turn main red within one run; nothing runs when the merged pull request's own green run tested exactly that commit, and every job runs when that commit is unclear.
+- Why: green pull requests merge at once on their own green runs (owner 12-19), and a clash of two of them showed only in the next release run, hours later (#2268 and #2310).
+- Setting: none
+- Default: always
+- PR: [#862](https://github.com/scuttletoby/t3code/issues/862)

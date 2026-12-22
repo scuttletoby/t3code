@@ -102,10 +102,14 @@ function main(env = process.env, log = console.error) {
   };
   try {
     const event = env.GITHUB_EVENT_NAME || "unknown";
-    if (event !== "pull_request") return no(`a ${event} run.`);
+    // A push to main's post-merge check: the change since the last verified commit. The detector
+    // ran with --full there, so this prints the gates for every path, fork-owned or not.
+    const base = event === "push" ? env.FORK_OWNED_BASE || "" : "";
+    if (event !== "pull_request" && !base) return no(`a ${event} run.`);
+    if (base && !/^[0-9a-f]{40}$/.test(base)) return no(`the base ${base} is not a full SHA.`);
     // GitHub's merge commit: its first parent is the base, so HEAD^1..HEAD is the pull request's change.
-    git(["rev-parse", "--verify", "--quiet", "HEAD^2^{commit}"]);
-    const files = git(["diff", "--name-only", "--no-renames", "-z", "HEAD^1", "HEAD"])
+    if (!base) git(["rev-parse", "--verify", "--quiet", "HEAD^2^{commit}"]);
+    const files = git(["diff", "--name-only", "--no-renames", "-z", base || "HEAD^1", "HEAD"])
       .split("\0")
       .filter(Boolean);
     const rules = parseList(fs.readFileSync(LIST, "utf8"));
@@ -113,7 +117,7 @@ function main(env = process.env, log = console.error) {
     if (files.length === 0) return no("the pull request changes no path.");
     if (!forkOnly) {
       const shown = notOwned.slice(0, 5).join(", ") + (notOwned.length > 5 ? ", ..." : "");
-      if (notOwned.length === files.length) {
+      if (notOwned.length === files.length && !base) {
         return no(`${notOwned.length} of ${files.length} paths are not fork-owned: ${shown}.`);
       }
       // Some paths are fork-owned: upstream's detector judges the rest alone. Anything that fails here

@@ -87,10 +87,11 @@ def write(repo, files):
         p.write_text(text)
 
 
-def run_script(change, event="pull_request", merge=True, base_files=None, list_text=None):
+def run_script(change, event="pull_request", merge=True, base_files=None, list_text=None, push_base=False):
     """A repository whose base has the real list (or `list_text`) and `base_files`, a branch applying `change`
     ({path: text, or None to delete}), checked out as GitHub's merge commit (or the branch tip when not `merge`).
-    Returns (the script's output lines, its stderr)."""
+    `push_base`: FORK_OWNED_BASE is the base commit (a push's post-merge check). Returns (the script's output lines,
+    its stderr)."""
     with tempfile.TemporaryDirectory(prefix="fork-owned-paths-") as tmp:
         repo = pathlib.Path(tmp)
         git(repo, "init", "-q", "-b", "main")
@@ -107,6 +108,9 @@ def run_script(change, event="pull_request", merge=True, base_files=None, list_t
             git(repo, "commit", "-q", "--allow-empty", "-m", "main moved on")
             git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr")
         env = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "HOME": tmp}
+        if push_base:
+            env["FORK_OWNED_BASE"] = subprocess.run(["git", "rev-parse", "HEAD^1"], cwd=repo, check=True,
+                                                    capture_output=True, text=True).stdout.strip()
         r = subprocess.run(["node", str(SCRIPT)], cwd=repo, env=env, capture_output=True, text=True)
         if r.returncode:
             return [f"exit {r.returncode}"], r.stderr
@@ -217,6 +221,15 @@ check("script: narrowing refuses an empty workspace and an empty path list (the 
 
 out, err = run_script({"fork-ci/x.py": "1\n"}, event="push")
 check("script: a push to main with only fork-ci/ changes runs every job", out == ["fork_only=false"], f"{out} {err}")
+# A push's post-merge check (#862 S5): the range since the last verified commit, gated as a pull request is, and
+# with no fork-owned path the detector's gates for every path (the detector itself ran --full on the push).
+out, err = run_script({"fork-ci/x.py": "1\n"}, event="push", merge=False, push_base=True)
+check("script: a push's post-merge range of fork-ci/ only is fork-only", fork_only(out), f"{out} {err}")
+out, err = run_script({"apps/web/src/a.ts": "1\n"}, event="push", merge=False, push_base=True)
+g = gates_of(out)
+check("script: ... and one with no fork-owned path prints the detector's gates for it",
+      out[0] == "fork_only=false" and list(g) == UPSTREAM_GATES and g["test_web"] == "true"
+      and g["test_server"] == "false", f"{out} {err}")
 out, err = run_script({"fork-ci/x.py": "1\n"}, merge=False)
 check("script: a checkout that is no merge commit runs every job", out == ["fork_only=false"], f"{out} {err}")
 out, err = run_script({"fork-ci/x.py": "1\n"}, list_text="fork-ci/\n../\n")

@@ -186,10 +186,11 @@ class Wiring(unittest.TestCase):
         self.assertNotIn('if', tested, 'the tested step must run in every mode')
         self.assertGreater(names.index('Tested main'), names.index('Resolve the commit to test'))
         self.assertEqual(tested['id'], 'tested')
-        # A push to main whose caches were warm skips every test job: it tested no main commit, so it posts none
-        # (and so no fork-full-result).
+        # A push to main whose caches were warm and whose post-merge check had nothing to test skips every test
+        # job: it tested no main commit, so it posts none (and so no fork-full-result).
         self.assertEqual(changes['outputs']['tested_main'],
-                         "${{ !steps.warm.outputs.warmed_by && steps.tested.outputs.tested_main || '' }}")
+                         "${{ (steps.verify.outputs.mode != 'nothing' || !steps.warm.outputs.warmed_by) && "
+                         "steps.tested.outputs.tested_main || '' }}")
         self.assertEqual(tested['env']['RESOLVED'], '${{ steps.resolve.outputs.sha }}')
         self.assertEqual(tested['env']['PR_BASE'], '${{ steps.resolve.outputs.pr_base }}')
         self.assertNotIn('TIER', tested['env'], '#1858: every pull request run is full; no tier holds the record back')
@@ -207,10 +208,13 @@ class Wiring(unittest.TestCase):
 
     def test_the_notice_comes_after_every_check_of_fork_ci_result(self):
         # A step after it that fails (a missing test record, say) would leave a red result carrying the notice. Only
-        # the tested-tree mark (#1390, fork-tested-tree.test.py) follows it: two steps that cannot fail.
+        # the tested-tree mark (#1390, fork-tested-tree.test.py) follows it: two steps that cannot fail. The
+        # post-merge mark and the tested main commit's step name (#862 S5) are just before it, two echoes.
         steps = jobs()['fork_ci_result']['steps']
-        self.assertEqual([s.get('name') for s in steps[-4:]],
-                         ['Tooling scope', 'Tested main', 'Full suite', "Tested tree ${{ steps.suite.outputs.mark || 'none' }}"])
+        self.assertEqual([s.get('name') for s in steps[-6:]],
+                         ['Tooling scope', 'Main verified',
+                          "Tested main commit ${{ needs.changes.outputs.tested_main || 'none' }}", 'Tested main', 'Full suite',
+                          "Tested tree ${{ steps.suite.outputs.mark || 'none' }}"])
         self.assertEqual([s.get('name') for s in steps].count('Tested main'), 1)
 
 
