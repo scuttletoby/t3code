@@ -179,6 +179,17 @@ class EveryTestRuns(Fixture):
         for event in ('push', 'workflow_dispatch', 'workflow_call', ''):
             self.runs_all('run runs every tooling test', changed=['fork-kit/alpha/lib/a.py'], event=event)
 
+    def test_a_push_s_post_merge_check_chooses_from_its_range(self):
+        # #862 S5: a push to main with VERIFY_BASE (the last verified commit) chooses as a pull request does, from
+        # the range in CHANGED_PATHS, with no pull request event to read; the kill switch still holds.
+        os.remove(self.event)
+        base = {'VERIFY_BASE': 'a' * 40}
+        got = self.picks(['fork-kit/alpha/lib/a.py'], ['fork-kit/alpha/tests/a.test.py'], event='push', base='',
+                         extra=base)
+        self.assertEqual(got['secret_tests'], 'false')   # the scanner's own tests only for a scanner change, too
+        self.runs_all('FORK_CI_TOOLING_SELECT is off', changed=['fork-kit/alpha/lib/a.py'], event='push',
+                      switch='off', extra=base)
+
     def test_the_kill_switch(self):
         for off in ('off', 'OFF', ' off '):
             self.runs_all('FORK_CI_TOOLING_SELECT is off', changed=['fork-kit/alpha/lib/a.py'], switch=off)
