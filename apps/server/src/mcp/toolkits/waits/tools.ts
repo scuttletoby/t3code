@@ -69,6 +69,7 @@ import {
   NeedsYouStepToolResult,
 } from "../../../fork/needsYou/needsYouTool.ts";
 import { TaskListInput, TaskListResult } from "./taskList.ts";
+import { CODEX_SAFE_POINT_TOOL, SafePointToolResult } from "../../../fork/codexSafePoint.ts";
 
 const dependencies = [
   McpInvocationContext.McpInvocationContext,
@@ -496,6 +497,22 @@ const HostListTool = Tool.make("host_list", {
   .annotate(Tool.OpenWorld, true)
   .annotate(McpSchema.EnabledWhen, hostToolsCallersOnly);
 
+// Fork (update barrier, issue 886 B6): what Codex's PreToolUse hook calls (fork/codexSafePoint.ts).
+// The T3 tool rule never lists it and lets every thread call it (mcpT3ToolRule.ts).
+const UpdateBarrierSafePointTool = Tool.make(CODEX_SAFE_POINT_TOOL, {
+  description: "T3's own hook: returns at once, or after an update while one is pausing T3.",
+  success: SafePointToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Wait at the update barrier")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
   WaitListTool,
@@ -519,4 +536,5 @@ export const WaitsToolkit = Toolkit.make(
   HostReadTool,
   HostStatTool,
   HostListTool,
+  UpdateBarrierSafePointTool,
 );

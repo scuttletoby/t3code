@@ -1,8 +1,8 @@
 /**
  * Fork: where a Claude tool call meets the account order's clean pause (issue 881) and the update
- * barrier (issue 886). The handoff service and the work gate are built above the provider adapters,
- * so they register here and the adapter's hook (claudeMcpProfile.ts) asks through them. None
- * registered (a server or test without them): every call runs.
+ * barrier (issue 886), and a Codex call meets the barrier (codexSafePoint.ts). The handoff service
+ * and the work gate are built above the provider adapters, so they register here and the adapters'
+ * hooks ask through them. None registered (a server or test without them): every call runs.
  */
 import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
 import type { ThreadId } from "@t3tools/contracts";
@@ -48,20 +48,22 @@ let registered: CleanPauseCheck | undefined;
 let compactReport: CompactReport | undefined;
 let barrierWait: UpdateBarrierWait | undefined;
 
-/** Calls waiting at the safe point, by tool use id: the barrier status and the supervisor read it. */
-const heldCalls = new Map<string, { readonly threadId: ThreadId; readonly agentId?: string }>();
+/** Calls waiting at the safe point: the barrier status and the supervisor read them. */
+const heldCalls = new Set<HeldCall>();
 
 /**
- * What waits for the barrier now: the threads, and the native ids of their held calls and of the
- * Claude sub-agents those calls belong to (a sub-agent's item carries its agent id).
+ * A call held at the safe point. `nativeIds`: the turn items it shows as (a Claude call's tool use
+ * id, and its sub-agent's agent id), which the barrier status reads as held, not running.
  */
+export interface HeldCall {
+  readonly threadId: ThreadId;
+  readonly nativeIds: ReadonlyArray<string>;
+}
+
+/** What waits for the barrier now: the threads, and the native ids of their held calls. */
 export const heldAtUpdateBarrier = () => ({
-  threadIds: new Set([...heldCalls.values()].map((call) => String(call.threadId))),
-  nativeIds: new Set(
-    [...heldCalls].flatMap(([id, call]) =>
-      call.agentId === undefined ? [id] : [id, call.agentId],
-    ),
-  ),
+  threadIds: new Set([...heldCalls].map((call) => String(call.threadId))),
+  nativeIds: new Set([...heldCalls].flatMap((call) => call.nativeIds)),
 });
 
 /** Registers the work gate's barrier wait for the scope's life, like {@link registerCleanPauseCheck}. */
@@ -81,23 +83,20 @@ export const registerUpdateBarrierWait = (
 /**
  * Holds the call at the safe point while the barrier is up, so the run stays running and a stop
  * writes its continuation. Fails open: no wait registered or a wait that errs lets the call run.
+ * `true` once a barrier it waited for lifted.
  */
-async function waitAtSafePoint(
-  call: { readonly id: string; readonly threadId: ThreadId; readonly agentId?: string },
-  signal: AbortSignal,
-) {
+export async function waitAtSafePoint(call: HeldCall, signal: AbortSignal) {
   const wait = barrierWait;
   if (wait === undefined || signal.aborted) return false;
-  heldCalls.set(call.id, {
-    threadId: call.threadId,
-    ...(call.agentId === undefined ? {} : { agentId: call.agentId }),
-  });
+  // Its own entry: two calls with one id each hold until their own wait ends.
+  const held = { threadId: call.threadId, nativeIds: [...call.nativeIds] };
+  heldCalls.add(held);
   try {
     return await wait(signal);
   } catch {
     return false;
   } finally {
-    heldCalls.delete(call.id);
+    heldCalls.delete(held);
   }
 }
 
@@ -176,8 +175,8 @@ export const cleanPauseHook = (threadId: ThreadId): HookCallbackMatcher => ({
       }
       let answer = await askCleanPause(ask);
       if (answer.kind !== "hold") {
-        const call = { id: ask.tool.id, threadId, ...(agentId === undefined ? {} : { agentId }) };
-        if (await waitAtSafePoint(call, signal)) {
+        const nativeIds = agentId === undefined ? [ask.tool.id] : [ask.tool.id, agentId];
+        if (await waitAtSafePoint({ threadId, nativeIds }, signal)) {
           // Stopped while it waited: the call never starts, whatever this answers.
           if (signal.aborted) return {};
           answer = await askCleanPause(ask);

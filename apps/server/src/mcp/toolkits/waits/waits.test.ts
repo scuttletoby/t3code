@@ -740,9 +740,10 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
               "host_read",
               "host_stat",
               "host_list",
+              "update_barrier_safe_point",
             ],
           );
-          // task_list, playtest, the lens tools, t3_thread_roles, role_pass, the lane tools, handoff_now, state_now, needs_you_step, owner_device and the host read tools share the toolkit; their budget is ForkAgentContextBudget's.
+          // task_list, playtest, the lens tools, t3_thread_roles, role_pass, the lane tools, handoff_now, state_now, needs_you_step, owner_device and the host read tools share the toolkit; their budget is ForkAgentContextBudget's. The update barrier's Codex hook is never listed (mcpT3ToolRule.ts).
           const listed = all.filter((tool) => tool.name.startsWith("wait_"));
           const total = listed.reduce((sum, tool) => sum + tool.description.length, 0);
           assert.isAtMost(total, 900);

@@ -38,12 +38,21 @@ import {
   whyNotPaused,
 } from "./updateBarrier.ts";
 import { cleanPauseHook, heldAtUpdateBarrier } from "./cleanPauseGate.ts";
+import { safePointCall } from "./codexSafePoint.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
 const run = (id: string, status: string) => ({
   id,
   status,
+  providerThreadId: "pt-1",
   requestedAt: at("2026-12-22T10:00:00Z"),
+  startedAt: null,
+});
+/** The run's provider session, on `driver`; Claude's has its safe point. */
+const session = (driver: string, nativeId = "native-1") => ({
+  id: "pt-1",
+  driver,
+  nativeThreadRef: { driver, nativeId, strength: "strong" },
 });
 const item = (fields: Record<string, unknown>) => ({
   id: "item-1",
@@ -58,10 +67,10 @@ const item = (fields: Record<string, unknown>) => ({
 });
 const projection = (fields: Record<string, ReadonlyArray<unknown>> = {}) =>
   ({
-    thread: { title: "Build thread", activeProviderThreadId: null },
+    thread: { id: "thread-a", title: "Build thread", activeProviderThreadId: null },
     runs: [run("run-1", "running")],
     runtimeRequests: [],
-    providerThreads: [],
+    providerThreads: [session("claudeAgent")],
     turnItems: [],
     ...fields,
   }) as never;
@@ -120,6 +129,36 @@ describe("whyNotPaused", () => {
       whyNotPaused(projection({ runs: [run("run-1", "completed")], providerThreads: [roster] })),
     ).toEqual({ why: "background work running: vp run build", since: null });
   });
+
+  // A provider whose next tool call nothing holds (Antigravity) is paused only once its turn ends;
+  // Codex is held only on a thread this server loaded with its hook (issue 886 B6).
+  it.effect(
+    "a turn with no safe-point hook pauses only when it ends; Codex only with its hook",
+    () =>
+      Effect.gen(function* () {
+        expect(whyNotPaused(projection({ providerThreads: [session("antigravity")] }))).toEqual({
+          why: "turn running: antigravity has no safe-point hook, so it pauses only when its turn ends",
+          since: "2026-12-22T10:00:00.000Z",
+        });
+        expect(
+          whyNotPaused(
+            projection({
+              runs: [run("run-1", "completed")],
+              providerThreads: [session("antigravity")],
+            }),
+          ),
+        ).toBeNull();
+        // A run whose provider session T3 cannot find has no known hold either.
+        expect(whyNotPaused(projection({ providerThreads: [] }))?.why).toContain(
+          "its provider has no safe-point hook",
+        );
+        // Codex: only once its hook has reached T3, the proof Codex runs it.
+        const codex = projection({ providerThreads: [session("codex")] });
+        expect(whyNotPaused(codex)?.why).toContain("codex has no safe-point hook");
+        yield* safePointCall(Effect.succeed(ThreadId.make("thread-a")));
+        expect(whyNotPaused(codex)).toBeNull();
+      }),
+  );
 });
 
 describe("update barrier service", () => {
@@ -237,6 +276,52 @@ describe("update barrier service", () => {
         expect(yield* Fiber.join(main)).toEqual({});
         expect(yield* Fiber.join(sub)).toEqual({});
         expect(heldAtUpdateBarrier().threadIds.size).toBe(0);
+      }),
+    ),
+  );
+
+  // Does a Codex call wait in its hook while the barrier is up, read as paused, its thread held for
+  // the supervisor, and go on at the lift (issue 886 B6)?
+  it.effect("a Codex call held in its hook reads paused and goes on after the lift", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const gate = yield* startedGate;
+        const threads = yield* Ref.make<Record<string, never>>({
+          "thread-c": projection({
+            thread: { id: "thread-c", title: "Codex thread" } as never,
+            providerThreads: [session("codex")],
+          } as never),
+        });
+        const barrier = makeUpdateBarrier({
+          gate,
+          projections: fakeProjections(threads),
+          outbox: fakeOutbox(),
+        });
+        let reached: (() => void) | undefined;
+        yield* Layer.build(layerSafePoint).pipe(
+          Effect.provideService(WorkAdmission, {
+            ...gate,
+            waitForBarrierLift: Effect.sync(() => reached?.()).pipe(
+              Effect.andThen(gate.waitForBarrierLift),
+            ),
+          }),
+        );
+        yield* barrier.raise({ by: "golive", targetVersion: "2" });
+        // Not proven yet: its turn could start a call nothing holds.
+        expect((yield* barrier.status).notPaused[0]?.why).toContain("codex has no safe-point hook");
+        const waiting = new Promise<void>((resolve) => (reached = resolve));
+        const hook = yield* Effect.forkChild(
+          safePointCall(Effect.succeed(ThreadId.make("thread-c"))),
+        );
+        yield* Effect.promise(() => waiting);
+        expect(hook.pollUnsafe()).toBeUndefined();
+        expect(yield* barrier.status).toMatchObject({ paused: true, notPaused: [] });
+        expect([...heldAtUpdateBarrier().threadIds]).toEqual(["thread-c"]);
+        expect((yield* barrier.lift).state).toBe("lifted");
+        expect(yield* Fiber.join(hook)).toEqual({});
+        expect(heldAtUpdateBarrier().threadIds.size).toBe(0);
+        // No barrier: the hook answers at once.
+        expect(yield* safePointCall(Effect.succeed(ThreadId.make("thread-c")))).toEqual({});
       }),
     ),
   );
