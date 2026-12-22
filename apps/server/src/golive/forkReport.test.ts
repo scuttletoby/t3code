@@ -1235,6 +1235,8 @@ describe("__fork-report settings", () => {
       "role questions: on (the default) leaves every question as upstream's; only the person turns it off (#808)",
     removedBuiltInProviderInstances:
       "which built-in provider instances the machine has, like providerInstances; it starts nothing",
+    orchestratorState:
+      "read-only commands whose output state_now and the handoff show; it changes no work",
   };
 
   it("counts every fork setting as a feature or names why it is not a switch", () => {
