@@ -57,7 +57,6 @@ import * as OwnerQuestionThreadEnd from "./ownerQuestionThreadEnd.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import * as SteerIn from "./steerIn.ts";
 import * as Supervisor from "./supervise/Supervisor.ts";
-import * as ChildAsks from "./needsYou/childAsks.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
@@ -105,7 +104,6 @@ export const layerRuntimeServices = Layer.mergeAll(
   RunRecorder.layer.pipe(Layer.provideMerge(LaneStore.layer)),
   DelegatedResultReminder.layer,
   StopFinishedChildren.layer,
-  ChildAsks.layer,
   // A person's steer parked for an earlier run joins the thread's next steerable turn (issue 1499).
   SteerIn.layer,
   // A queue that only the restart held, on a thread with nothing cut, starts once the server is ready.

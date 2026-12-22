@@ -1,0 +1,5 @@
+- Change: A thread's open needs-you steps share one low block above the composer that scrolls: each step whole, with its reason and the thread that recorded it, an "Open its thread" button (when that is another thread) and "Mark step done". They no longer count toward the three prompt cards, so a step is never only a "more prompts" count. A child's result is no longer searched for phrases that ask the owner: the parent receives that result and decides what to ask; steps that guess made earlier no longer show.
+- Why: The guessed cards were cut-off copies of a result the parent already had, and some misfired on reports that only mentioned an open decision; step cards showed one truncated line behind two hover icons and a button that did not say what it did.
+- Setting: none
+- Default: always
+- PR: [#2434](https://github.com/scuttletoby/t3code/issues/2434)

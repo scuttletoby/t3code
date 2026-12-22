@@ -247,6 +247,46 @@ describe("prompt mirror banners", () => {
 });
 
 // Issue 2404: guard requests share this stack (`useGuardApprovalItems`).
+describe("steps only the owner can take above the composer", () => {
+  const long = (n: number) =>
+    `Step ${n}: ${"open System Settings, then Privacy and Security, and allow screen recording for the helper. ".repeat(3)}`.trim();
+  const step = (n: number) =>
+    ({
+      taskId: null,
+      task: `Thread ${n}`,
+      machine: null,
+      childThreadId: `thread-${n}`,
+      promptId: `step-${n}`,
+      kind: "step",
+      label: long(n),
+      why: `The release for box ${n} waits on it.`,
+      status: "open",
+      reason: null,
+    }) as unknown as MirrorEntry;
+
+  it("three long steps are read whole in one low block, each with its thread and its Done", async () => {
+    resetStubs();
+    await page.viewport(1024, 600);
+    state.updatedAt = "2026-11-28T12:00:00.000Z";
+    state.connected = ["env-a"];
+    state.mirror = { threadId: "thread-parent", entries: [1, 2, 3].map(step) } as never;
+    await using screen = await render(<Banners threadRef={REF} />);
+    await expect.element(screen.getByText("3 steps only you can take")).toBeVisible();
+    expect(screen.getByRole("alert").elements()).toHaveLength(1);
+    const first = screen.getByText(long(1));
+    await expect.element(first).toBeVisible();
+    // Wrapped, not cut off: the whole step takes more than one line.
+    expect(first.element().getBoundingClientRect().height).toBeGreaterThan(20);
+    await expect.element(screen.getByText("The release for box 1 waits on it.")).toBeVisible();
+    await expect.element(screen.getByText(long(3))).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: /^Show/ }).elements()).toHaveLength(0);
+    expect(screen.getByRole("button", { name: "Open its thread" }).elements()).toHaveLength(3);
+    expect(screen.getByRole("button", { name: "Mark step done" }).elements()).toHaveLength(3);
+    const block = screen.getByRole("alert").element().getBoundingClientRect();
+    expect(block.height).toBeLessThan(window.innerHeight / 3);
+  });
+});
+
 describe("guard requests above the composer", () => {
   const guardRequest = (n: number): GuardApproval => ({
     id: `${n}`.repeat(16),

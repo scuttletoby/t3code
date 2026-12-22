@@ -43,7 +43,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LocalTaskPrompts from "./localTaskPrompts.ts";
 import { makeNeedsYouStore } from "./needsYou/needsYouStore.ts";
-import type { StepRecord } from "./needsYou/needsYouSteps.ts";
+import { STEP_MAX, type StepRecord, WHY_MAX } from "./needsYou/needsYouSteps.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import {
   type ChainThread,
@@ -84,8 +84,10 @@ export interface IndexedPrompt {
   readonly title: string;
   readonly kind: MirrorKind;
   readonly promptId: string;
-  /** A secret's or pairing card's label, an approval's kind; never a value. */
+  /** A secret's or pairing card's label, an approval's kind, a step's text; never a value. */
   readonly label: string | null;
+  /** A step's reason, in the agent's words. */
+  readonly why?: string;
 }
 
 /** A thread's open prompts, one per card. */
@@ -219,9 +221,12 @@ export interface IndexEntry {
   readonly reading: Reading;
 }
 
-const fold = (text: string | null) => {
-  if (text === null) return null;
-  const line = foldText(text, LABEL_MAX);
+/** A step's whole text shows on its card; other labels are short. */
+const labelMax = (kind: MirrorKind) => (kind === "step" ? STEP_MAX : LABEL_MAX);
+
+const fold = (text: string | null | undefined, max = LABEL_MAX) => {
+  if (text === null || text === undefined) return null;
+  const line = foldText(text, max);
   return line === "" ? null : line;
 };
 
@@ -236,17 +241,21 @@ const buildIndex = (input: {
     prompt: IndexedPrompt,
     machine: MirrorEntry["machine"],
     status: "open" | "offline",
-  ): MirrorEntry => ({
-    taskId: null,
-    task: fold(prompt.title),
-    machine,
-    childThreadId: prompt.threadId,
-    promptId: prompt.promptId,
-    kind: prompt.kind,
-    label: fold(prompt.label),
-    status,
-    reason: null,
-  });
+  ): MirrorEntry => {
+    const why = fold(prompt.why, WHY_MAX);
+    return {
+      taskId: null,
+      task: fold(prompt.title),
+      machine,
+      childThreadId: prompt.threadId,
+      promptId: prompt.promptId,
+      kind: prompt.kind,
+      label: fold(prompt.label, labelMax(prompt.kind)),
+      ...(why === null ? {} : { why }),
+      status,
+      reason: null,
+    };
+  };
   const local = input.local.flatMap((prompt): ReadonlyArray<IndexEntry> => {
     const asking = world.thread(prompt.threadId);
     return asking === null
@@ -398,6 +407,7 @@ const stepPrompts = (threads: Threads, steps: Effect.Effect<ReadonlyArray<StepRe
                       kind: "step",
                       promptId: record.id,
                       label: record.step,
+                      why: record.why,
                     },
                   ],
             ),
@@ -493,6 +503,7 @@ const PeerAnswer = Schema.Struct({
       kind: MirrorKind,
       promptId: Schema.String,
       label: Schema.NullOr(Schema.String),
+      why: Schema.optionalKey(Schema.String),
       readingThreadId: ThreadId,
     }),
   ),
@@ -512,7 +523,8 @@ const checkedAnswer = (answer: PeerAnswer): ReadonlyArray<PeerPrompt> | null => 
   return answer.prompts.map((prompt) => ({
     ...prompt,
     title: foldText(prompt.title, LABEL_MAX),
-    label: prompt.label === null ? null : foldText(prompt.label, LABEL_MAX),
+    label: prompt.label === null ? null : foldText(prompt.label, labelMax(prompt.kind)),
+    ...(prompt.why === undefined ? {} : { why: foldText(prompt.why, WHY_MAX) }),
   }));
 };
 
@@ -650,6 +662,7 @@ const peerPrompts = (
             kind: entry.kind,
             promptId: entry.promptId,
             label: entry.label,
+            ...(entry.why === undefined ? {} : { why: entry.why }),
             readingThreadId: reading.threadId,
           },
         ]
