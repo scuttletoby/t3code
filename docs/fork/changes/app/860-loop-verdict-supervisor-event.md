@@ -1,0 +1,5 @@
+- Change: Supervisor event `task_looping`: a delegated child's open pull request that goes round in circles (the same check red on 3 pushes in a row, or 3 pushes with no fewer failures, from the head ledger) gives one event to the task's parent per pull request and stop head, saying why and how to go on; the pull request author's comment `loop: go on after <full head>` lets it go on past that head and is kept in the head ledger.
+- Why: Only the armed sweep, off by default, asked the loop detector; a parent sending fix rounds to a looping child was never told to stop and change the approach.
+- Setting: `server.waitFor`
+- Default: on (dry run lists it; delivery comes with #1627)
+- PR: [#2519](https://github.com/scuttletoby/t3code/pull/2519)
