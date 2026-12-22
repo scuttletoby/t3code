@@ -7,16 +7,19 @@ SessionStart (startup, resume, clear and after compaction): adds context: the Th
 configured for this session (the machine's, and the project's the session's folder belongs to), at most indexLines
 things, "check the state table before diagnosing or redoing something", the project's text, and one line naming the
 record repo when one is configured and there ("Records: <path> (facts <words> searches it)"; never its content).
-All of it in at most indexChars characters ("+N more: run facts --index" when cut). Then, in a checkout t3-prepare
+All of it in at most indexChars characters ("+N more: run facts --index" when cut). Then the output of the project's
+"start" command (facts.start_text: 15 lines, 2 s, run in the session's folder). Then, in a checkout t3-prepare
 prepared (fork-kit/delegate-prepare), its result (facts.prepare_text): the summary when it is for HEAD, else one line.
-PreCompact: prints the compaction instructions' part: keep the things' names, not their rows.
-Every other event, or no table with a row and no prepare result: nothing. Read only: it writes nothing, so two
-at once need no lock.
+PreCompact: prints the compaction instructions' part: keep the things' names, not their rows; then the text of the
+project's "compact" file.
+Every other event, or nothing of the above to show: nothing. Read only: it writes nothing (a "start" command is the
+project's own), so two at once need no lock.
 
 General (any project, any Claude config dir). Project facts come from the machine file (facts):
   dirs           table files or folders holding STATE.md, for every session (default []: no table)
-  projects       [{"match": "host/owner/repo" or a folder, "dirs": [...], "text": "..."}]: more tables and text for
-                 the sessions of one project, matched by the checkout's origin remote or the folder, never a glob
+  projects       [{"match": "host/owner/repo" or a folder, "dirs": [...], "text": "...", "start": [argv],
+                 "compact": "<file>"}]: more tables and text for the sessions of one project, matched by the
+                 checkout's origin remote or the folder, never a glob
   indexLines     things shown at most (default 40)
   indexChars     characters of the tables' part at most (default 4000; a prepare result has its own 3000)
   records        [{"path": ..., "projectsDir": "projects", "shared": [...]}]: record repos (only named here)
@@ -54,10 +57,11 @@ def decide(data, c):
     if event == 'SessionStart':
         text = '\n\n'.join(filter(None, (
             facts.session_text(found, projects, c['indexLines'], c['indexChars'], facts.records(c, projects)),
-            facts.prepare_text(cwd))))
+            facts.start_text(projects, cwd), facts.prepare_text(cwd))))
         return ({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': text}} if text
                 else None), None
-    return None, facts.compact_text(found, projects, c['indexChars']) or None
+    return None, '\n\n'.join(filter(None, (facts.compact_text(found, projects, c['indexChars']),
+                                           facts.compact_files(projects, c['indexChars'])))) or None
 
 
 def _notice(problem, event, out):
