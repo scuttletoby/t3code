@@ -37,6 +37,22 @@ not count, as the prefixes name the current ones. Fail closed: anything unclear 
 missing entry, an unknown rustc, an API, git or rustup error) runs every job. It never fails its step: a skip it
 cannot prove is just a full run. Each answer is one summary line.
 
+`verify`, the post-merge check (#862 S5), also in `changes` of a push to the default branch: which tests this push
+still owes. L is the commit of the newest green push run (among the newest MAX_BASE_READS) whose fork_ci_result
+passed its `Main verified` step, a step that runs only when every check of a push run that answered `verify` passed.
+- `since`: main's caches are warm, L is on the push's first-parent line within MAX_RANGE_COMMITS (the history a
+  push's test jobs fetch) and L..push changes at most MAX_RANGE_FILES files. The jobs run as a pull request's would
+  for that change: its paths go to PATHS_FILE (`git diff -z` form, as ci-changes writes it, for the tooling choice),
+  `since` (L) to the fork-only gates and vitest --changed.
+- `nothing`: L's tree is this tree, or this push is one pull request's merge onto L whose green run of its head
+  passed a `Tested main commit <L>` step (the jobs API, actions: read): that run tested exactly this change on this
+  parent, with the same choice of tests.
+- `all`: anything else (a cache miss (CACHE_MISS, the `warm` step), no such run, L off the line or too far back, too
+  many files, an API or git error).
+State: L is read live on every push and on "Re-run all jobs", so a run again gets the same range; a run that stops
+half-way, goes red or is replaced while waiting leaves no mark, so the next push's range starts at the older L and
+covers it; the first push after this landed finds no mark and runs every job once. Never fails its step.
+
 Test: fork-tested-tree.test.py.
 """
 import json, os, re, subprocess, sys, urllib.parse, urllib.request
@@ -47,6 +63,9 @@ STEP = re.compile(r'Tested tree ([0-9a-f]{40}) full suite( \+ macOS lint)?')
 SHA = re.compile(r'[0-9a-f]{40}')
 VERSION = re.compile(r'\b\d+\.\d+\.\d+\b')
 MAX_BASE_READS = 4                                  # push runs' job lists read to find the newest full one
+VERIFIED_STEP = 'Main verified'                     # fork_ci_result's step that passes in a verified push run
+TESTED_ON = 'Tested main commit '                   # fork_ci_result's step named after the main commit a run tested
+MAX_RANGE_COMMITS, MAX_RANGE_FILES = 100, 500       # a longer post-merge range runs every job (the test jobs' history)
 CACHE_PAGE = 100                                    # the cache list's largest page
 API_TIMEOUT, CMD_TIMEOUT = 20, 30
 # What the cache keys of fork-tests.yml and fork-setup-ci-deps hash (node-modules-key.cjs: the lockfile, every
@@ -219,13 +238,129 @@ def find_main(env, api, **kw):
     return 0
 
 
+def result_job(api, run):
+    """The run's fork-ci-result job when it passed, else None."""
+    jobs = api.get(f'actions/runs/{run["id"]}/jobs?' + urllib.parse.urlencode({'filter': 'latest', 'per_page': 100}))
+    jobs = jobs.get('jobs') if isinstance(jobs, dict) else None
+    if not isinstance(jobs, list):
+        raise Unclear(f'the job list of run {run["id"]} is unreadable')
+    result = [j for j in jobs if isinstance(j, dict) and j.get('name') == RESULT_JOB]
+    return result[0] if len(result) == 1 and result[0].get('conclusion') == 'success' else None
+
+
+def is_verified(api, run):
+    job = result_job(api, run)
+    steps = [s for s in (job or {}).get('steps') or [] if isinstance(s, dict) and s.get('name') == VERIFIED_STEP]
+    return len(steps) == 1 and steps[0].get('conclusion') == 'success'
+
+
+def pr_tested(api, env, sha, parent):
+    """(True, why) when `sha` is one pull request's merge commit and a green pull request run of its head has a passed
+    `Tested main commit <parent>` step: that run tested this very change on this parent, with the same selection."""
+    pulls = api.get(f'commits/{sha}/pulls')
+    merged = [p for p in pulls if isinstance(p, dict) and p.get('merge_commit_sha') == sha and p.get('merged_at')] \
+        if isinstance(pulls, list) else []
+    if len(merged) != 1:
+        return False, f'{len(merged)} merged pull requests have {sha[:12]} as their merge commit'
+    number, head = merged[0].get('number'), (merged[0].get('head') or {}).get('sha') or ''
+    if not SHA.fullmatch(head):
+        return False, f'pull request #{number} has no head commit'
+    runs = api.get(f'actions/workflows/{os.path.basename(WORKFLOW)}/runs?' + urllib.parse.urlencode(
+        {'event': 'pull_request', 'head_sha': head, 'status': 'success', 'per_page': 100}))
+    runs = runs.get('workflow_runs') if isinstance(runs, dict) else None
+    green = sorted([r for r in runs or [] if isinstance(r, dict) and r.get('event') == 'pull_request'
+                    and r.get('head_sha') == head and r.get('conclusion') == 'success' and r.get('path') == WORKFLOW
+                    and (r.get('head_repository') or {}).get('full_name') == env.get('GITHUB_REPOSITORY')
+                    and isinstance(r.get('run_started_at'), str)],
+                   key=lambda r: r['run_started_at'], reverse=True)
+    for run in green[:MAX_BASE_READS]:
+        steps = (result_job(api, run) or {}).get('steps') or []
+        tested = [s['name'][len(TESTED_ON):] for s in steps if isinstance(s, dict) and s.get('conclusion') == 'success'
+                  and str(s.get('name', '')).startswith(TESTED_ON)]
+        if tested == [parent]:
+            return True, f'pull request #{number}\'s green run {run["id"]} tested this change on {parent[:12]}'
+    return False, f'no green run of pull request #{number}\'s head {head[:12]} tested it on {parent[:12]}'
+
+
+def verify(env, api, rev_parse=git):
+    """The post-merge check of this push: {'mode', 'since', 'paths', 'why'}. `since`: run the tests of the change
+    since L (`since`); `nothing`: L's tree, or the merged pull request's green run, already tested exactly this;
+    `all`: L is unclear, or main's caches miss an entry (CACHE_MISS: that run must run and save everything)."""
+    def answer(mode, why, since='', paths=()):
+        return {'mode': mode, 'since': since, 'paths': list(paths), 'why': why}
+
+    repo, sha, ref = env.get('GITHUB_REPOSITORY', ''), env.get('SHA', ''), env.get('GITHUB_REF', '')
+    try:
+        run_id = int(env.get('RUN_ID', ''))
+    except ValueError:
+        return answer('all', 'this run has no id')
+    if not SHA.fullmatch(sha):
+        return answer('all', f'the pushed commit is {sha!r}, not a full SHA')
+    if not ref.startswith('refs/heads/'):
+        return answer('all', f'the ref is {ref!r}, not a branch')
+    if env.get('CACHE_MISS') == 'true':
+        return answer('all', 'main\'s caches miss an entry, so this run runs every job and saves them')
+    runs = api.get(f'actions/workflows/{os.path.basename(WORKFLOW)}/runs?'
+                   + urllib.parse.urlencode({'status': 'success', 'per_page': 100, 'exclude_pull_requests': 'true'}))
+    runs = runs.get('workflow_runs') if isinstance(runs, dict) else None
+    if not isinstance(runs, list):
+        return answer('all', 'the run list is unreadable')
+    base = next((r for r in pushes(runs, repo, run_id)[:MAX_BASE_READS] if is_verified(api, r)), None)
+    if base is None:
+        return answer('all', f'no verified push run among the newest {MAX_BASE_READS} green ones, so what main last '
+                             'passed is unknown')
+    since = base['head_sha']
+    if since == sha:
+        return answer('nothing', f'run {base["id"]} verified this commit', since)
+    if rev_parse('rev-parse', '--is-shallow-repository') == 'true':
+        rev_parse('fetch', '--quiet', '--no-tags', '--filter=blob:none', f'--depth={MAX_RANGE_COMMITS + 1}', 'origin', sha)
+    line = rev_parse('rev-list', '--first-parent', f'--max-count={MAX_RANGE_COMMITS + 1}', sha).split()
+    if since not in line:
+        return answer('all', f'{since[:12]}, verified by run {base["id"]}, is not on main\'s first-parent line within '
+                             f'{MAX_RANGE_COMMITS} commits of this push (a rewrite, or a long range)')
+    after = line.index(since)
+    paths = [p for p in rev_parse('diff', '--name-only', '--no-renames', '-z', since, sha).split('\0') if p]
+    if not paths:
+        return answer('nothing', f'the tree is the one {since[:12]} (run {base["id"]}) verified', since)
+    if len(paths) > MAX_RANGE_FILES:
+        return answer('all', f'{len(paths)} files changed since {since[:12]} (run {base["id"]}), more than '
+                             f'{MAX_RANGE_FILES}')
+    if after == 1:
+        done, why = pr_tested(api, env, sha, since)
+        if done:
+            return answer('nothing', f'{why}, the commit run {base["id"]} verified', since)
+    return answer('since', f'{len(paths)} files changed in {after} commits since {since[:12]}, verified by run '
+                           f'{base["id"]}', since, sorted(paths))
+
+
+def verify_main(env, api, **kw):
+    try:
+        got = verify(env, api, **kw)
+    except Exception as e:   # fail closed on anything: every job runs
+        got = {'mode': 'all', 'since': '', 'paths': [], 'why': f'the lookup failed ({type(e).__name__}: {e})'}
+    if got['mode'] == 'since':
+        with open(env.get('PATHS_FILE') or os.devnull, 'w', encoding='utf-8') as f:
+            f.write(''.join(p + '\0' for p in got['paths']))
+        output(mode='since', since=got['since'])
+        line = f'Post-merge check: the tests of the change since `{got["since"][:12]}` run ({got["why"]}).'
+    elif got['mode'] == 'nothing':
+        output(mode='nothing', since=got['since'])
+        line = f'Post-merge check: nothing new to test ({got["why"]}).'
+    else:
+        output(mode='all')
+        line = f'Post-merge check: every job runs ({got["why"]}).'
+    print(line)
+    summary(line)
+    return 0
+
+
 def main():
     env = os.environ
-    if sys.argv[1:] == ['find']:
+    if sys.argv[1:] in (['find'], ['verify']):
         api = GitHub(env.get('GH_TOKEN', ''), env.get('GITHUB_REPOSITORY', ''),
                      env.get('GITHUB_API_URL') or 'https://api.github.com')
-        return find_main(env, api)
-    print(f'::error::usage: {sys.argv[0]} find')
+        return (find_main if sys.argv[1] == 'find' else verify_main)(env, api)
+    print(f'::error::usage: {sys.argv[0]} find|verify')
     return 1
 
 

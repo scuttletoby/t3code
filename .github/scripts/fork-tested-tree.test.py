@@ -4,7 +4,8 @@ fork-tested-tree.py's lookup against a fake GitHub API (run list, job lists, mai
 repositories (each fail-closed case, plus the state cases: an evicted entry, a new rustc, a push run that stopped
 half-way, a cache input changed by an earlier merge, empty state); fork_ci_result's `Full suite` step and
 `Tested tree` step name, run as Actions runs them; its pass rule for a skipping push (jq); and the wiring in
-fork-tests.yml, fork-tests-full.yml and the nightly audit's config.
+fork-tests.yml, fork-tests-full.yml and the nightly audit's config. The post-merge check's lookup (#862 S5, `verify`):
+the range since the newest verified main commit, nothing to run, and every fail-closed case.
 Run: python3 <this>."""
 import importlib.util, json, os, pathlib, re, shutil, subprocess, sys, tempfile, time, unittest, urllib.parse
 
@@ -372,6 +373,157 @@ class FindMain(unittest.TestCase):
         self.assertTrue(self.sum.read_text().startswith("Runs every job, so the caches are saved: main's caches have"))
 
 
+def verified_job(jid=7, conclusion='success', mark='success'):
+    """fork_ci_result of a push run of main, with its post-merge mark step (`Main verified`) as `mark` concluded."""
+    return {'id': jid, 'name': 'fork-ci-result', 'conclusion': conclusion,
+            'steps': [{'name': 'Require every job to pass', 'conclusion': 'success'},
+                      {'name': 'Main verified', 'conclusion': mark},
+                      {'name': 'Tested tree none', 'conclusion': 'success'}]}
+
+
+class VFake(Fake):
+    """Fake plus what the post-merge check reads: a merged commit's pull requests and a head's pull request runs."""
+
+    def __init__(self, runs, jobs=None, pulls=None, pr_runs=None, fail=()):
+        super().__init__(runs, jobs, fail=fail)
+        self.pulls, self.pr_runs = pulls or {}, pr_runs or []
+
+    def get(self, path):
+        if any(f in path for f in self.fail):
+            raise OSError(f'boom on {path}')
+        m = re.fullmatch(r'commits/([0-9a-f]{40})/pulls', path)
+        if m:
+            self.calls.append(path)
+            return self.pulls.get(m[1], [])
+        if path.startswith('actions/workflows/fork-tests.yml/runs?') and 'event=pull_request' in path:
+            self.calls.append(path)
+            assert 'status=success' in path, path
+            head = urllib.parse.parse_qs(path.split('?', 1)[1])['head_sha'][0]
+            return {'workflow_runs': [r for r in self.pr_runs if r['head_sha'] == head]}
+        return super().get(path)
+
+
+class Verify(unittest.TestCase):
+    """The post-merge check of a push to main (#862 S5): the tests of the change since the newest verified main
+    commit (L), nothing when the merged pull request's green run tested exactly this tree, everything when L is
+    unclear. History: O (verified) - A (adds a test of x.ts) - B (the push: changes x.ts, its pull request tested on
+    O), the #2268 case."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.dir = pathlib.Path(tmp.name)
+        (self.dir / 'repo').mkdir()
+        self.repo = Repo(self.dir / 'repo')
+        self.repo.commit('x.ts', 'export const x = 1\n')
+        self.o = self.repo.rev_parse('rev-parse', 'HEAD')
+        self.a = self.repo.commit('x.test.ts', 'import { x } from "./x"\n')
+        self.b = self.repo.commit('x.ts', 'export const x = 2\n')
+
+    def verify(self, fake, sha=None, **env):
+        full = {'GITHUB_REPOSITORY': REPO, 'GITHUB_REF': 'refs/heads/main', 'SHA': sha or self.b, 'RUN_ID': '99',
+                'RUN_ATTEMPT': '1', **env}
+        return ftt.verify(full, fake, rev_parse=self.repo.rev_parse)
+
+    def merged(self, fake, tested, sha=None, number=5, conclusion='success'):
+        """`sha` (B) is pull request #number's squash merge, and its head's green run has a `Tested main commit
+        <tested>` step that ended `conclusion`."""
+        sha = sha or self.b
+        head = 'e' * 40
+        fake.pulls[sha] = [{'number': number, 'merge_commit_sha': sha, 'merged_at': STAMP(60), 'head': {'sha': head}}]
+        fake.pr_runs.append({**run(50, event='pull_request', head=head, ago=1200)})
+        job = result_job(None)
+        job['steps'].insert(1, {'name': f'Tested main commit {tested}', 'conclusion': conclusion})
+        fake.jobs[50] = [job]
+        return fake
+
+    def test_a_merge_tested_on_an_older_main_runs_the_tests_of_every_change_since_the_verified_commit(self):
+        # #2268: A (verified, or its run never ran) added a test of x.ts; B changed x.ts and was tested on O. B's
+        # range starts at the newest verified commit, so the test A added is picked by the change to x.ts.
+        for label, runs, since, paths in [
+                ('A verified', [run(2, head=self.a, ago=300), run(1, head=self.o, ago=900)], self.a, ['x.ts']),
+                ("A's run replaced by B's (only O verified)", [run(1, head=self.o, ago=900)], self.o,
+                 ['x.test.ts', 'x.ts'])]:
+            with self.subTest(label):
+                fake = self.merged(VFake(runs, jobs={1: [verified_job()], 2: [verified_job()]}), tested=self.o)
+                got = self.verify(fake)
+                self.assertEqual((got['mode'], got['since'], got['paths']), ('since', since, paths), got['why'])
+
+    def test_a_merge_its_pull_request_tested_on_the_verified_parent_runs_nothing(self):
+        got = self.verify(self.merged(VFake([run(2, head=self.a)], jobs={2: [verified_job()]}), tested=self.a))
+        self.assertEqual((got['mode'], got['since']), ('nothing', self.a), got['why'])
+        self.assertIn('#5', got['why'])
+        # That run tested another main commit, or none, or its step did not pass: the change since A is tested.
+        for tested, conclusion in ((self.o, 'success'), ('none', 'success'), (self.a, 'skipped')):
+            with self.subTest(tested=tested, conclusion=conclusion):
+                fake = self.merged(VFake([run(2, head=self.a)], jobs={2: [verified_job()]}), tested=tested,
+                                   conclusion=conclusion)
+                self.assertEqual(self.verify(fake)['mode'], 'since')
+
+    def test_a_cache_miss_runs_everything(self):
+        # The `warm` step said main's caches miss an entry: this run must run and save everything, never only some.
+        fake = self.merged(VFake([run(2, head=self.a)], jobs={2: [verified_job()]}), tested=self.a)
+        got = self.verify(fake, CACHE_MISS='true')
+        self.assertEqual(got['mode'], 'all', got)
+        self.assertIn("main's caches miss an entry", got['why'])
+
+    def test_a_verified_commit_off_the_first_parent_line_runs_everything(self):
+        side = git(self.repo.path, 'commit-tree', '-p', self.o, '-m', 'side', f'{self.o}^{{tree}}')
+        fake = self.merged(VFake([run(2, head=side)], jobs={2: [verified_job()]}), tested=self.a)
+        got = self.verify(fake)
+        self.assertEqual(got['mode'], 'all', got)
+        self.assertIn("not on main's first-parent line", got['why'])
+
+    def test_no_verified_green_push_run_runs_everything(self):
+        # Empty state (the first push after this lands: no run has the mark), and runs whose mark did not pass.
+        for jobs in ({}, {2: [result_job(None)]}, {2: [verified_job(mark='skipped')]},
+                     {2: [verified_job(conclusion='failure')]}):
+            with self.subTest(jobs=jobs):
+                got = self.verify(VFake([run(2, head=self.a)], jobs=jobs))
+                self.assertEqual(got['mode'], 'all', got)
+                self.assertIn('no verified push run', got['why'])
+
+    def test_a_range_over_the_file_limit_runs_everything(self):
+        fake = VFake([run(1, head=self.o)], jobs={1: [verified_job()]})
+        old = ftt.MAX_RANGE_FILES
+        ftt.MAX_RANGE_FILES = 1
+        self.addCleanup(setattr, ftt, 'MAX_RANGE_FILES', old)
+        got = self.verify(fake)
+        self.assertEqual(got['mode'], 'all', got)
+        self.assertIn('2 files', got['why'])
+
+    def test_a_tree_equal_to_the_verified_one_runs_nothing(self):
+        # A re-run of a verified push run, and a revert back to the verified tree: nothing new to test.
+        fake = VFake([run(2, head=self.b)], jobs={2: [verified_job()]})
+        self.assertEqual(self.verify(fake)['mode'], 'nothing')
+        self.repo.commit('y.ts', 'y\n')
+        git(self.repo.path, 'rm', '-q', 'y.ts')
+        git(self.repo.path, 'commit', '-q', '-m', 'revert y')
+        revert = self.repo.rev_parse('rev-parse', 'HEAD')   # the same files as B
+        self.assertEqual(self.verify(fake, sha=revert)['mode'], 'nothing')
+
+    def test_the_step_writes_its_answer_and_fails_closed(self):
+        out, summ, paths = self.dir / 'out', self.dir / 'sum', self.dir / 'paths'
+        env = {'GITHUB_REPOSITORY': REPO, 'GITHUB_REF': 'refs/heads/main', 'SHA': self.b, 'RUN_ID': '99',
+               'GITHUB_OUTPUT': str(out), 'GITHUB_STEP_SUMMARY': str(summ), 'PATHS_FILE': str(paths)}
+        cases = [('since', VFake([run(2, head=self.a)], jobs={2: [verified_job()]}),
+                  f'mode=since\nsince={self.a}\n'),
+                 ('an API error', VFake([run(2, head=self.a)], fail=('actions/runs/',)), 'mode=all\n')]
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in old.items()])
+        for label, fake, want in cases:
+            with self.subTest(label):
+                out.write_text('')
+                summ.write_text('')
+                self.assertEqual(ftt.verify_main(env, fake, rev_parse=self.repo.rev_parse), 0)
+                self.assertEqual(out.read_text(), want)
+                self.assertTrue(summ.read_text().startswith('Post-merge check: '), summ.read_text())
+        self.assertIn('the lookup failed (OSError', summ.read_text())
+        self.assertEqual(paths.read_text(), 'x.ts\0')   # ci-changes' form, which the tooling step reads
+
+
 GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'true', 'test': 'true',
          'test_packages': '', 'test_web': 'true', 'test_server': 'true', 'rust': 'true', 'release_smoke': 'true',
          'mobile_native': 'false', 'fork_only': 'false', 'runners': '', 'fleet_mode': '', 'fleet_attempt': '',
@@ -518,7 +670,9 @@ class Wiring(unittest.TestCase):
                      '/native/*/Cargo.lock'):
             self.assertIn(path, sparse)
         self.assertEqual(self.jobs['changes']['permissions'].get('actions'), 'read')
-        self.assertEqual(self.jobs['changes']['outputs']['warmed_by'], '${{ steps.warm.outputs.warmed_by }}')
+        # Jobs skip only when the post-merge check has nothing to test either (#862 S5; fork-contracts main-verify).
+        self.assertEqual(self.jobs['changes']['outputs']['warmed_by'],
+                         "${{ steps.verify.outputs.mode == 'nothing' && steps.warm.outputs.warmed_by || '' }}")
         # The cache inputs are compared with the newest full push run's commit, not `before` (#1399 round 2); the
         # lookup fetches that commit itself, with the checkout's credentials.
         self.assertNotIn('BEFORE', s['env'])
@@ -528,7 +682,7 @@ class Wiring(unittest.TestCase):
         names = [x.get('name') for x in self.jobs['changes']['steps']]
         self.assertLess(names.index('Main caches warm'), names.index('Release run checks everything'))
         self.assertEqual(step('changes', 'Release run checks everything')['if'],
-                         "inputs.ref != '' || steps.warm.outputs.warm == 'true'")
+                         "inputs.ref != '' || steps.warm.outputs.warm == 'true' || steps.verify.outputs.mode == 'all'")
         # Only a GitHub-hosted job saves a cache (fork-ci-cache-keys.cjs hostedSaves): a push never routes.
         self.assertEqual(step('changes', 'Route')['if'], "inputs.ref == '' && github.event_name != 'push'")
 
@@ -632,6 +786,12 @@ class Wiring(unittest.TestCase):
         # No workflow of the fork starts on a timer any more for the tests: the old daily file is gone.
         self.assertFalse((ROOT / '.github/workflows/fork-tests-daily.yml').exists())
 
+    def test_a_push_s_test_jobs_fetch_back_to_the_oldest_verified_commit_the_lookup_accepts(self):
+        # vitest --changed=L needs L and the commits to it (its merge base); `verify` takes L only that close.
+        for k in ('test', 'test_web', 'test_server'):
+            depth = step(k, 'Checkout')['with']['fetch-depth']
+            self.assertEqual(depth, f"${{{{ github.event_name == 'push' && {ftt.MAX_RANGE_COMMITS + 1} || 2 }}}}", k)
+
     def test_the_caches_only_a_push_saves_are_saved_by_a_push_to_main(self):
         # A push to main whose caches miss runs every job (the `warm` step), so these saves name push (and, for a
         # pull request's own Vitest entries, pull_request) and no timer: a night run never stands in for a push.
@@ -643,6 +803,8 @@ class Wiring(unittest.TestCase):
             with self.subTest(job=k, step=x['name']):
                 self.assertTrue(str(x.get('uses', '')).startswith('actions/cache/save@'))
                 self.assertIn("github.event_name == 'push'", x['if'])
+                if x['name'] == 'Save Vitest module cache':   # never a post-merge run's that ran changed files only
+                    self.assertIn("github.event_name == 'push' && needs.changes.outputs.vitest_changed == ''", x['if'])
                 self.assertNotIn('schedule', x['if'])
         cargo = step('lint', 'Save Cargo cache')
         self.assertIn("steps.cargo.outputs.cache-hit != 'true'", cargo['if'])
