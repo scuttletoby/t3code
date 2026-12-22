@@ -389,7 +389,7 @@ export const DESKTOP_SETTING_CLASSES = {
 } as const satisfies Record<string, ForkSettingClass>;
 
 /** Files next to `settings.json` and setup steps that are not a settings key. */
-export const SETUP_CLASSES = {
+const SETUP_CLASSES = {
   keybindings: fleet(),
   publishedThemes: fleet("harmless", THEME),
   secretsStore: row("secret", "person", tool("request_secret")),
@@ -399,7 +399,7 @@ export const SETUP_CLASSES = {
 } as const satisfies Record<string, ForkSettingClass>;
 
 /** The sections of the kit's machine file (`/etc/fork-kit/machine.json`, root-owned). */
-export const KIT_MACHINE_FILE_CLASSES = {
+const KIT_MACHINE_FILE_CLASSES = {
   "agent-guards": fleet("guard"),
   cleaner: machineMeaning("risky"),
   clock: machineMeaning("risky"),
@@ -419,7 +419,7 @@ export const KIT_MACHINE_FILE_CLASSES = {
 } as const satisfies Record<string, ForkSettingClass>;
 
 /** Every table, by the prefix the inventory writes before a key. */
-export const FORK_SETTING_CLASS_TABLES = {
+const FORK_SETTING_CLASS_TABLES = {
   server: SERVER_SETTING_CLASSES,
   projectOverride: PROJECT_OVERRIDE_CLASSES,
   client: CLIENT_SETTING_CLASSES,
