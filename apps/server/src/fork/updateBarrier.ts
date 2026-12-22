@@ -157,7 +157,7 @@ export function whyNotPaused(
   };
 }
 
-export function barrierStatus(input: {
+function barrierStatus(input: {
   readonly barrier: UpdateBarrier | undefined;
   readonly startingWork: number;
   readonly notPaused: ReadonlyArray<NotPausedThread>;
@@ -287,7 +287,7 @@ const decodeRaiseBody = Schema.decodeUnknownOption(RaiseBody);
  * Only a local program holding the token: anyone else on or off this machine gets the plain 404
  * (no proxy, browser or remote caller learns the route is here), a local one without it a 401.
  */
-export const handleUpdateBarrier = Effect.fn("fork.updateBarrier.handle")(function* <R>(
+const handleUpdateBarrier = Effect.fn("fork.updateBarrier.handle")(function* <R>(
   token: string,
   answer: Effect.Effect<HttpServerResponse.HttpServerResponse, never, R>,
 ) {
