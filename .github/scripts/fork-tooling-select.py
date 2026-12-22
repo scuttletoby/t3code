@@ -273,10 +273,12 @@ def changed_paths(root, path):
         raise All(str(e))
 
 
-def secret_gate(root, event, changed_path, switch):
-    """'true' unless this is a pull request that changes none of the scanner's own files (the map's reads of its
-    tests), whatever else it runs: Fork tests full always runs them. Anything unclear is 'true'."""
-    if event != 'pull_request' or (switch or '').strip().lower() == SWITCH_OFF:
+def secret_gate(root, event, changed_path, switch, verify_base=''):
+    """'true' unless this is a pull request (or a push's post-merge range, `verify_base`) that changes none of the
+    scanner's own files (the map's reads of its tests), whatever else it runs: Fork tests full always runs them.
+    Anything unclear is 'true'."""
+    narrow = event == 'pull_request' or (event == 'push' and bool(verify_base))
+    if not narrow or (switch or '').strip().lower() == SWITCH_OFF:
         return 'true'
     try:
         changed = changed_paths(root, changed_path)
@@ -436,24 +438,27 @@ def star_only(root, changed):
             and any(checked_out(p, c) for p in narrow.values())]
 
 
-def choose(root, event, base_ref, default_branch, switch, event_path, changed_path):
-    """(chosen test files or None for every test, reason)."""
+def choose(root, event, base_ref, default_branch, switch, event_path, changed_path, verify_base=''):
+    """(chosen test files or None for every test, reason). `verify_base`: a push to main's post-merge check (#862
+    S5) chooses as a pull request does, from the change since that commit (`changed_path` holds it)."""
     try:
-        if event != 'pull_request':
+        push = event == 'push' and bool(verify_base)
+        if event != 'pull_request' and not push:
             raise All(f'a {event or "(no event)"} run runs every tooling test')
         if (switch or '').strip().lower() == SWITCH_OFF:
             raise All('FORK_CI_TOOLING_SELECT is off')
-        if not default_branch or base_ref != default_branch:
-            raise All(f'a pull request into {base_ref or "(none)"}, not {default_branch or "(none)"}: '
-                      'its change is not against the default branch')
-        try:
-            with open(event_path, encoding='utf-8') as f:
-                pull = json.load(f)['pull_request']
-            armed = pull.get('auto_merge') is not None
-        except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-            raise All(f'cannot read the pull request\'s labels ({type(e).__name__})')
-        if armed:
-            raise All('the pull request\'s auto-merge is on: GitHub merges it on this run\'s green')
+        if not push:
+            if not default_branch or base_ref != default_branch:
+                raise All(f'a pull request into {base_ref or "(none)"}, not {default_branch or "(none)"}: '
+                          'its change is not against the default branch')
+            try:
+                with open(event_path, encoding='utf-8') as f:
+                    pull = json.load(f)['pull_request']
+                armed = pull.get('auto_merge') is not None
+            except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+                raise All(f'cannot read the pull request\'s labels ({type(e).__name__})')
+            if armed:
+                raise All('the pull request\'s auto-merge is on: GitHub merges it on this run\'s green')
         changed = changed_paths(root, changed_path)
         known = set(universe(root))
         for c in changed:
@@ -697,8 +702,9 @@ def main(argv=None):
         return 0
     changed_path = e('CHANGED_PATHS') or os.path.join(e('RUNNER_TEMP') or '.', 'changed-paths')
     chosen, reason = choose(root, e('EVENT_NAME', ''), e('BASE_REF', ''), e('DEFAULT_BRANCH', ''),
-                            e('FORK_CI_TOOLING_SELECT', ''), e('GITHUB_EVENT_PATH', ''), changed_path)
-    secret = secret_gate(root, e('EVENT_NAME', ''), changed_path, e('FORK_CI_TOOLING_SELECT', ''))
+                            e('FORK_CI_TOOLING_SELECT', ''), e('GITHUB_EVENT_PATH', ''), changed_path,
+                            e('VERIFY_BASE', ''))
+    secret = secret_gate(root, e('EVENT_NAME', ''), changed_path, e('FORK_CI_TOOLING_SELECT', ''), e('VERIFY_BASE', ''))
     if chosen is None:
         out = {'tooling': 'all', **gates(None, {}, secret)}
         print(f'every tooling test: {reason}')

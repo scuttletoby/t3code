@@ -81,11 +81,17 @@ name: Fork tests
 #   rustc, an entry GitHub evicted, no earlier push that ran every job) every job runs, GitHub-hosted, as in a release
 #   run, and saves what is missing. The push's secret scan is Fork secret scan's own push run (fork-secret-scan.yml).
 #   Main's full suite is the nightly audit's (fork-tests-full.yml, dispatched by fork-kit/nightly-audit), not this.
+#   The post-merge check (#862 S5, the `verify` step of `changes`): with warm caches a push still runs the tests of
+#   the change since L, the newest main commit whose push run passed with the `Main verified` mark, as a pull request
+#   runs them (so two green pull requests that break main together show here); nothing when L's tree or the merged
+#   pull request's green run on L already tested exactly this tree; every job when L is unclear. Push runs of main
+#   share one group: one runs, the newest waits, and its range from L covers any it replaced.
 on:
   # GitHub's default three, written out: no label starts a run (see above).
   pull_request:
     types: [opened, synchronize, reopened]
-  # Every push to main, for its caches (see above); a push that saves nothing runs only `changes` and the results.
+  # Every push to main: its caches and the post-merge check (see above); a push with neither to do runs only
+  # `changes` and the results.
   push:
     branches: [main]
   workflow_call:
@@ -124,10 +130,11 @@ on:
 permissions:
   contents: read
 
-# A new push to a pull request cancels its older run (one group per pull request). Every other run
-# (push to main, workflow_dispatch with `ref`, workflow_call from a release) has a group of its own,
-# named by its run id, so it never cancels, queues behind or is cancelled by another run: GitHub
-# keeps one waiting run per group and a newer one would cancel it, even without cancel-in-progress.
+# A new push to a pull request cancels its older run (one group per pull request). Push runs of main share one
+# group and never cancel one in progress (the post-merge check, #862 S5): GitHub keeps one waiting run per group and
+# a newer one replaces it, which is safe there because each push's range starts at the last verified commit, not at
+# its parent. Every other run (workflow_dispatch with `ref`, workflow_call from a release) has a group of its own,
+# named by its run id, so it never cancels, queues behind or is cancelled by another run.
 # `inputs.ref` is set only by workflow_call and workflow_dispatch, so a call from a caller that runs
 # on pull_request is never put in the pull request's group. A called run's run id is its caller's.
 # The secret scan does not depend on this: the newest head's scan reads every earlier head of the branch too, and the
@@ -135,7 +142,7 @@ permissions:
 # (`!inputs.ref` last in cancel-in-progress: actionlint types the expression as a string otherwise.)
 # Test: fork-contracts.test.py (tests-concurrency).
 concurrency:
-  group: fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || format('run-{0}', github.run_id) }}
+  group: fork-tests-${{ github.event_name == 'pull_request' && !inputs.ref && format('pr-{0}', github.event.pull_request.number) || github.event_name == 'push' && !inputs.ref && format('push-{0}', github.ref) || format('run-{0}', github.run_id) }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' && !inputs.ref }}
 
 # Every job but two starts with the same condition: on a pull request, only one whose branch is in
@@ -175,8 +182,8 @@ jobs:
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 120
-    # pull-requests: read for a head run's pull request lookup (the resolve step); actions: read for the run and job
-    # lists and main's cache list of the `warm` step (a push to main whose caches hold every key it would save).
+    # pull-requests: read for a head run's pull request lookup (the resolve step) and the merged pull request of the
+    # `verify` step; actions: read for the run and job lists and main's cache list of the `warm` and `verify` steps.
     permissions:
       actions: read
       contents: read
@@ -224,14 +231,18 @@ jobs:
       secret_tests: ${{ steps.tooling.outputs.secret_tests || steps.app_only.outputs.secret_tests || 'true' }}
       # The main commit this run tested (the `tested` step; empty when it tested none, and on a push whose caches were
       # warm, which tests nothing: no `tested main` notice and no fork-full-result). fork_ci_result posts it.
-      tested_main: ${{ !steps.warm.outputs.warmed_by && steps.tested.outputs.tested_main || '' }}
+      tested_main: ${{ (steps.verify.outputs.mode != 'nothing' || !steps.warm.outputs.warmed_by) && steps.tested.outputs.tested_main || '' }}
       # The git tree of the commit every job tests (the `tree` step). fork_ci_result names its last step after it when
       # the run was a full suite (fork-tested-tree.py mark).
       tested_tree: ${{ steps.tree.outputs.tested_tree }}
-      # A push to main only: the push run that saved every cache this push would save (the `warm` step); set, every
-      # other job skips and fork_ci_result passes. Empty: every job runs.
-      warmed_by: ${{ steps.warm.outputs.warmed_by }}
-      warmed_by_url: ${{ steps.warm.outputs.warmed_by_url }}
+      # A push to main only: the push run that saved every cache this push would save (the `warm` step), when the
+      # post-merge check has nothing to test either (the `verify` step); set, every other job skips and fork_ci_result
+      # passes. Empty: the jobs run.
+      warmed_by: ${{ steps.verify.outputs.mode == 'nothing' && steps.warm.outputs.warmed_by || '' }}
+      warmed_by_url: ${{ steps.verify.outputs.mode == 'nothing' && steps.warm.outputs.warmed_by_url || '' }}
+      # A push to main only: the post-merge check's answer (`since`, `nothing` or `all`; the `verify` step), which
+      # fork_ci_result's `Main verified` mark needs.
+      main_verify: ${{ steps.verify.outputs.mode }}
       # The memory pressure probe's time limit in seconds (fork-ci-pressure.py, the first and last step of each
       # app job), here only. fork-ci-rerun.py reads no note from a job whose end step took this long
       # (.github/fork-ci-rerun.json probe_limit_seconds is the same number: fork-ci-pressure.test.py).
@@ -293,15 +304,69 @@ jobs:
           jq -r '"typecheck=\(.typecheck // .build // "")",
             "gates=\((if .build then {typecheck: .build} else {} end) + . | tojson)"' <<< "$DETECTED" >> "$GITHUB_OUTPUT"
 
+      # A push to main: do main's caches already hold every key this push would save (#1390 tier 2)? Yes: when the
+      # post-merge check (the next step) has nothing to test either, every other job skips (`warmed_by` names the push
+      # run that saved them) and fork_ci_result passes. No, or anything unclear (no green push run that ran every job,
+      # a changed cache input since it, a key with no entry on main, an unknown rustc, "Re-run all jobs" of this run,
+      # an API, git or rustup error): `warm`, and the `release` step turns every gate on, so the jobs run and save
+      # what is missing. Read live on every push (the run list, the commits,
+      # main's cache list), so a push run that stopped half-way leaves a miss the next push fills. CACHE_KEYS: the key
+      # prefixes main must hold, built with the same expressions as the save steps' keys (fork-setup-ci-deps's
+      # node_modules and pnpm store, the Vitest module caches of each test job's first shard, which a pull request
+      # restores, and the Cargo cache, whose {rustc} the script fills); the node_modules key's toolchain parts are
+      # known only to its install step, so its inputs count through the changed files. "Re-run failed jobs" keeps
+      # this step's answer. Never fails the step. Test: fork-tested-tree.test.py.
+      - name: Main caches warm
+        id: warm
+        if: inputs.ref == '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+          CACHE_KEYS: |
+            fork-node-modules-
+            pnpm-full-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
+            vitest-modules-test-1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            vitest-modules-web-1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            vitest-modules-server-1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
+            cargo-v1-${{ runner.os }}-${{ runner.arch }}-rustc{rustc}-${{ hashFiles('native/*/Cargo.lock') }}
+        run: |
+          python3 -I .github/scripts/fork-tested-tree.py find || echo "warm=true" >> "$GITHUB_OUTPUT"
+
+      # The post-merge check of a push to main (#862 S5; .github/scripts/fork-tested-tree.py verify). L: the commit of
+      # the newest green push run whose fork_ci_result passed its `Main verified` step (read live, never from the
+      # event). `since`: L is on this push's first-parent line, so the jobs of the change L..HEAD run as a pull
+      # request's do (the next steps: the fork-only gates, vitest --changed=L, the tooling map; PATHS_FILE is that
+      # range for the tooling step). `nothing`: L's tree is this tree, or this is one pull request's merge onto L and
+      # its green run passed `Tested main commit <L>`. `all`: a cache miss (the `warm` step above: that run runs and
+      # saves everything), no such run, L off the line or too far back, too many files, any error: every job runs. A
+      # run that stops half-way leaves no mark, so the next push's range starts at the older L and covers it. Never
+      # fails the step.
+      - name: Main verify
+        id: verify
+        if: inputs.ref == '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          CACHE_MISS: ${{ steps.warm.outputs.warm }}
+          PATHS_FILE: ${{ runner.temp }}/main-verify-paths
+        run: |
+          python3 -I .github/scripts/fork-tested-tree.py verify || echo "mode=all" >> "$GITHUB_OUTPUT"
+
       # A pull request that changes only fork-owned paths (.github/fork-owned-paths.txt: fork-ci/, fork-kit/, the
       # fork's own .github scripts) skips the app jobs: its gates are upstream's detector's answer for a change with
       # no path left, all false. One that changes some fork-owned paths gets the detector's answer for the other
       # paths alone (no app job reads a fork-owned path, and the detector runs every job for a path it does not
       # know). Anything unclear keeps the detector's answer (.github/scripts/fork-owned-paths.cjs).
-      # Pull requests into main only (a stacked one compares with its parent; a retarget starts no new run).
+      # Pull requests into main only (a stacked one compares with its parent; a retarget starts no new run), and a
+      # push to main whose post-merge check runs the change since L (FORK_OWNED_BASE): its gates, for every path.
       - name: Fork-only pull request
         id: fork_only
-        if: inputs.ref == '' && github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch
+        if: inputs.ref == '' && (github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch || steps.verify.outputs.mode == 'since')
+        env:
+          FORK_OWNED_BASE: ${{ steps.verify.outputs.since }}
         run: node .github/scripts/fork-owned-paths.cjs >> "$GITHUB_OUTPUT"
 
       # The macOS lint (a macOS runner, the dearest kind) runs only when the detector says native mobile source changed;
@@ -337,15 +402,17 @@ jobs:
       # vitest's --changed follows imports only, so a change to the lockfile, a catalog (pnpm-workspace.yaml) or a
       # patch reaches no test file and would run none. When the detector runs every package for a change (test on and
       # no package list: a root file no package owns), the Test and Test Web jobs run every file; otherwise a pull
-      # request runs only the files its change can reach. Release runs skip this step: every file.
+      # request runs only the files its change can reach, and so does a push to main's post-merge check, from L (the
+      # `verify` step). Release runs skip this step: every file.
       - name: Vitest runs changed files only
         id: vitest
-        if: inputs.ref == '' && github.event_name == 'pull_request' && steps.light.outputs.light == 'true'
+        if: inputs.ref == '' && (github.event_name == 'pull_request' && steps.light.outputs.light == 'true' || steps.verify.outputs.mode == 'since')
         env:
           TEST: ${{ steps.fork_only.outputs.test || steps.detect.outputs.test }}
           PACKAGES: ${{ steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages }}
+          SINCE: ${{ steps.verify.outputs.mode == 'since' && steps.verify.outputs.since || 'HEAD^1' }}
         run: |
-          if [[ "$TEST" == true && -z "$PACKAGES" ]]; then changed=""; else changed="--changed=HEAD^1"; fi
+          if [[ "$TEST" == true && -z "$PACKAGES" ]]; then changed=""; else changed="--changed=$SINCE"; fi
           echo "Vitest: ${changed:-every file}."
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
 
@@ -356,11 +423,14 @@ jobs:
       # job checks out (its sparse checkout below: why this job checks out this workflow), has auto-merge
       # on when the run starts (GitHub keeps it on after a push and merges on this run's green), or when the
       # repository variable FORK_CI_TOOLING_SELECT is `off`. A tooling test the map does not name runs on every pull
-      # request. Never fails: any error means every test. Release runs skip it (every test).
+      # request. Never fails: any error means every test. Release runs skip it (every test). A push to main whose
+      # post-merge check runs the change since L chooses from that range (VERIFY_BASE, CHANGED_PATHS).
       - name: Tooling tests to run
         id: tooling
         if: inputs.ref == ''
         env:
+          VERIFY_BASE: ${{ steps.verify.outputs.mode == 'since' && steps.verify.outputs.since || '' }}
+          CHANGED_PATHS: ${{ steps.verify.outputs.mode == 'since' && format('{0}/main-verify-paths', runner.temp) || '' }}
           EVENT_NAME: ${{ github.event_name }}
           BASE_REF: ${{ github.base_ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -482,41 +552,13 @@ jobs:
           path: fork-test-timings/
           if-no-files-found: error
 
-      # A push to main: do main's caches already hold every key this push would save (#1390 tier 2)? Yes: every
-      # other job skips (`warmed_by` names the push run that saved them) and fork_ci_result passes. No, or anything
-      # unclear (no green push run that ran every job, a changed cache input since it, a key with no entry on main, an
-      # unknown rustc, "Re-run all jobs" of this run, an API, git or rustup error): `warm`, and the next step turns
-      # every gate on, so the jobs run and save what is missing. Read live on every push (the run list, the commits,
-      # main's cache list), so a push run that stopped half-way leaves a miss the next push fills. CACHE_KEYS: the key
-      # prefixes main must hold, built with the same expressions as the save steps' keys (fork-setup-ci-deps's
-      # node_modules and pnpm store, the Vitest module caches of each test job's first shard, which a pull request
-      # restores, and the Cargo cache, whose {rustc} the script fills); the node_modules key's toolchain parts are
-      # known only to its install step, so its inputs count through the changed files. "Re-run failed jobs" keeps
-      # this step's answer. Never fails the step. Test: fork-tested-tree.test.py.
-      - name: Main caches warm
-        id: warm
-        if: inputs.ref == '' && github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-        env:
-          GH_TOKEN: ${{ github.token }}
-          SHA: ${{ github.sha }}
-          RUN_ID: ${{ github.run_id }}
-          RUN_ATTEMPT: ${{ github.run_attempt }}
-          CACHE_KEYS: |
-            fork-node-modules-
-            pnpm-full-v1-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}
-            vitest-modules-test-1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
-            vitest-modules-web-1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
-            vitest-modules-server-1-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml') }}-
-            cargo-v1-${{ runner.os }}-${{ runner.arch }}-rustc{rustc}-${{ hashFiles('native/*/Cargo.lock') }}
-        run: |
-          python3 -I .github/scripts/fork-tested-tree.py find || echo "warm=true" >> "$GITHUB_OUTPUT"
-
       # Release runs test the whole commit. upstream's release.yml has no macOS lint.
       # A head run also runs the macOS lint, as a pull request run may. A push to main whose caches miss (`warm`)
-      # runs every job too, so each saves its caches (no macOS lint: it saves none of main's).
+      # runs every job too, so each saves its caches (no macOS lint: it saves none of main's), and so does one whose
+      # post-merge check cannot tell what main last passed (`verify` says all).
       - name: Release run checks everything
         id: release
-        if: inputs.ref != '' || steps.warm.outputs.warm == 'true'
+        if: inputs.ref != '' || steps.warm.outputs.warm == 'true' || steps.verify.outputs.mode == 'all'
         env:
           HEAD_RUN: ${{ inputs.head == true }}
         run: |
@@ -1506,8 +1548,9 @@ jobs:
         uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
-          # The merge commit's first parent, for --changed on a pull request (the Test step).
-          fetch-depth: 2
+          # The merge commit's first parent, for --changed on a pull request (the Test step); a push's post-merge
+          # check needs the commits back to L, at most fork-tested-tree.py's MAX_RANGE_COMMITS + 1.
+          fetch-depth: ${{ github.event_name == 'push' && 101 || 2 }}
           sparse-checkout: |
             /*
             !/.repos/
@@ -1686,12 +1729,12 @@ jobs:
           done
           exit "$status"
 
-      # Saved by a push to main (pull requests read main's): a push whose caches already hold this lockfile's entry
-      # skips this job (the `warm` step of `changes`), so main keeps one entry per lockfile, saved by the first push
-      # that runs it.
+      # Saved by a push to main (pull requests read main's) that ran every file: a push whose caches hold this
+      # lockfile's entry runs only the post-merge check's changed files (#862 S5), or skips, and saves none, so main
+      # keeps about one entry per lockfile, saved by the push that runs every job (the `warm` step of `changes`).
       # A pull request saves its own too, for its next push: GitHub keeps it for that pull request alone.
       - name: Save Vitest module cache
-        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
+        if: steps.shard.outputs.any == 'true' && (github.event_name == 'push' && needs.changes.outputs.vitest_changed == '' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1758,8 +1801,9 @@ jobs:
         uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
-          # The merge commit's first parent, for --changed on a pull request (the Test step).
-          fetch-depth: 2
+          # The merge commit's first parent, for --changed on a pull request (the Test step); a push's post-merge
+          # check needs the commits back to L, at most fork-tested-tree.py's MAX_RANGE_COMMITS + 1.
+          fetch-depth: ${{ github.event_name == 'push' && 101 || 2 }}
           sparse-checkout: |
             /*
             !/.repos/
@@ -1867,7 +1911,7 @@ jobs:
 
       # A push to main and a pull request (its own) save, as the test job's step says.
       - name: Save Vitest module cache
-        if: (github.event_name == 'push' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
+        if: (github.event_name == 'push' && needs.changes.outputs.vitest_changed == '' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -1911,7 +1955,8 @@ jobs:
         uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
         with:
           ref: ${{ needs.changes.outputs.sha }}
-          fetch-depth: 2
+          # --changed: the merge commit's first parent, or back to L on a push's post-merge check (MAX_RANGE_COMMITS + 1).
+          fetch-depth: ${{ github.event_name == 'push' && 101 || 2 }}
           sparse-checkout: |
             /*
             !/.repos/
@@ -2025,7 +2070,7 @@ jobs:
 
       # A push to main and a pull request (its own) save, as the test job's step says.
       - name: Save Vitest module cache
-        if: (github.event_name == 'push' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
+        if: (github.event_name == 'push' && needs.changes.outputs.vitest_changed == '' || github.event_name == 'pull_request') && runner.environment == 'github-hosted'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: node_modules/.vitest-cache
@@ -2447,7 +2492,7 @@ jobs:
           # Every `changes` output: the ones above, and those that do not narrow what a job tests.
           KNOWN = {gate for _, full in PARTS.values() for gate in full} | {
               'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main', 'tested_tree',
-              'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings'}
+              'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify'}
 
           try:
               needs = json.loads(os.environ.get('RESULTS') or 'null')
@@ -2614,7 +2659,7 @@ jobs:
             by=$(echo "$RESULTS" | jq -r '.changes.outputs.warmed_by // ""')
             if [[ -n "$by" ]]; then
               echo
-              echo "Main caches warm: [run $by]($(echo "$RESULTS" | jq -r '.changes.outputs.warmed_by_url // ""')) saved every cache this push would save, so its jobs were skipped (the Changes job's summary says why; \"Re-run all jobs\" of this run runs them, \"Re-run failed jobs\" skips again)."
+              echo "Main caches warm: [run $by]($(echo "$RESULTS" | jq -r '.changes.outputs.warmed_by_url // ""')) saved every cache this push would save, and the post-merge check had nothing new to test, so its jobs were skipped (the Changes job's summary says why; \"Re-run all jobs\" of this run runs them, \"Re-run failed jobs\" skips again)."
             fi
           } >> "$GITHUB_STEP_SUMMARY"
           # An outside pull request fails here whatever the other jobs did.
@@ -2845,6 +2890,7 @@ jobs:
           needs.test.result == 'success' &&
           needs.changes.outputs.test != 'false' &&
           (github.event_name != 'pull_request' || inputs.ref != '') &&
+          needs.changes.outputs.vitest_changed == '' &&
           (needs.changes.outputs.test_packages == '' || contains(needs.changes.outputs.test_packages, '@t3tools/client-runtime'))
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -3009,6 +3055,23 @@ jobs:
           echo "::notice title=tooling tests::$scope"
           echo "Tooling tests: $scope" >> "$GITHUB_STEP_SUMMARY"
 
+      # The post-merge check's mark (#862 S5): a push run of main whose `changes` answered the check (`main_verify`)
+      # and whose every step above passed. The next push's `verify` step (.github/scripts/fork-tested-tree.py) reads
+      # this step's conclusion from the jobs API: success makes this commit its L. A red, cancelled or half-way run
+      # leaves it skipped or missing, so the next push's range starts at an older L and covers this commit too.
+      - name: Main verified
+        if: needs.changes.outputs.main_verify != ''
+        env:
+          MODE: ${{ needs.changes.outputs.main_verify }}
+        run: echo "Main verified ($MODE)" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      # The same commit in a step name, which the jobs API shows (actions: read): the post-merge check of the push that
+      # merges this head reads it (fork-tested-tree.py pr_tested; #862 S5). No `if`, like the steps after it.
+      - name: Tested main commit ${{ needs.changes.outputs.tested_main || 'none' }}
+        run: echo "Tested main commit ${TESTED_MAIN:-none}"
+        env:
+          TESTED_MAIN: ${{ needs.changes.outputs.tested_main }}
+
       # The main commit this run tested (the `changes` job's `tested` step), for the merge conveyor (#862): it
       # reads this notice from the fork-ci-result check of a green head. Like the two steps after it, with no `if`: it
       # runs only when every step before it passed (the refusal of an outside pull request, every job passed, every
@@ -3049,7 +3112,7 @@ jobs:
           # scan's own tests run for a scanner change and in Fork tests full only; `light` skips no test job).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'warmed_by', 'warmed_by_url',
-                       'secret_tests', 'shards', 'timings', 'light'}
+                       'secret_tests', 'shards', 'timings', 'light', 'main_verify'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
           # secret scan, which a release run and a push skip (Fork secret scan scans a push), the check record, the timing
           # refresh), or judged apart (the macOS lint, which runs only for some changes).
