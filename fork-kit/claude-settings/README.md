@@ -96,29 +96,13 @@ Claude Code writes everything at 1h. Its knobs:
 | `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL=5m`                         | messages only; tools and system keep the main TTL |
 | `subagentPromptCacheTtl` / `CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL` | Claude's own subagents and helper requests        |
 
-A task one T3 machine delegates to another runs as its own main conversation on that machine, so only the first
-two rows reach it. Calls in such a task come seconds apart; an orchestrator waits minutes between wakes. So:
+A task one T3 machine delegates to another runs as its own main conversation on that machine, so Claude Code reads
+only the first two rows for it; T3 turns the machine's `subagentPromptCacheTtl` into that task's
+`CLAUDE_CODE_PROMPT_CACHE_TTL` (the whole request, the shared prefix too).
 
-- **A machine that only runs delegated tasks**: messages 5m, tools and system 1h
-  ([claude-settings.delegates.example.json](claude-settings.delegates.example.json)). The 1h prefix stays warm for
-  the next agent even when none ran in the last 5 minutes.
-- **A machine with orchestrator threads**: leave the TTL alone (1h); an orchestrator's wake after 5-60 minutes
-  then reads its context instead of writing it again.
-
-`claude-settings` only adds keys. If a delegates-only machine later gets orchestrator threads, take the 5m setting
-off by hand: delete `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL` from `env` in that machine's settings file (and from the
-config you apply there, or the next run adds it back).
-
-Measured on one delegates-only machine (7 days, 123 sessions, Claude Code 2.1.326), replaying every call:
-
-| Kind   | Sessions | Median calls / minutes | Writes share of cost | All 5m | Messages 5m |
-| ------ | -------- | ---------------------- | -------------------- | ------ | ----------- |
-| lens   | 30       | 22.5 / 6               | 48.5%                | -13.2% | -14.7%      |
-| writer | 75       | 40 / 12                | 28%                  | -2.8%  | -3.5%       |
-| all    | 123      | 27 / 7.5               | 31%                  | -4.5%  | -5.3%       |
-
-96% of first calls read the shared 30K prefix; each new agent then wrote a median 13K tokens of its own. One call
-in 4,800 came after a gap over 1h and wrote its whole context again (690K tokens). Measure a machine with:
+Measure before you change a TTL: a 5m write is cheaper only while every call of an agent comes less than 5 minutes
+after the one before it. One wait of 5-60 minutes (a writer waiting for CI, a build queue or a child) writes the
+whole context again, and a long writer's context is large.
 
 ```sh
 fork-kit/claude-settings/bin/cache-report --days 7 --kind-regex 'Act as the ([\w-]+)'
@@ -126,7 +110,36 @@ fork-kit/claude-settings/bin/cache-report --days 7 --kind-regex 'Act as the ([\w
 
 It reads the transcripts under `$CLAUDE_CONFIG_DIR/projects` (default `~/.claude/projects`; `--dir` for others),
 groups sessions by the regex's first group in the first user message, and prints per group the first call's
-shared-prefix share, writes and reads, gaps and rewrites, and what all-5m and messages-5m would have cost.
+shared-prefix share, writes and reads, gaps and rewrites, and what all-5m and messages-5m would have cost (`replay`,
+as a saving: positive = cheaper than now). Run it as the user whose sessions it should read.
+
+- **Messages 5m, tools and system 1h**
+  ([claude-settings.delegates.example.json](claude-settings.delegates.example.json)) only where the replay's
+  `messages 5m` saving is positive for the machine as a whole: in practice a machine that runs short delegated tasks
+  (lenses, quick research) and no long writers. The 1h prefix stays warm for the next agent even when none ran in
+  the last 5 minutes.
+- **Anywhere else** (orchestrator threads, or writers that wait for CI): leave the TTL alone (1h); a wake after 5-60
+  minutes then reads its context instead of writing it again.
+
+Two runs of the replay on machines that only run delegated tasks (Claude Code 2.1.326-2.1.346), cost change with
+messages 5m (negative = cheaper):
+
+| Kind   | Run A: sessions, median minutes, waits of 5-60 min | Messages 5m | Run B: sessions, median minutes, waits of 5-60 min | Messages 5m |
+| ------ | -------------------------------------------------- | ----------- | -------------------------------------------------- | ----------- |
+| lens   | 30, 6, few                                         | -14.7%      | 4, 4.4, 0                                          | -13.3%      |
+| writer | 75, 12, 26 in all                                  | -3.5%       | 40, 64, 202                                        | +44.6%      |
+| all    | 123, 7.5                                           | -5.3%       | 48, 56                                             | +44.9%      |
+
+Run B's writers ran five times longer and waited 5-60 minutes 202 times: under messages 5m each wait would have
+written the context again, so the same machine would have paid 45% more. The TTL is one value for every session on
+a machine: it fits a kind of work, not a kind of machine.
+
+To set it for every session on a machine, use the agent-guards kit's managed settings: a row
+`{"name": "CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL", "value": "5m"}` in the machine file's `"agent-guards"."harnessEnv"`
+([agent-guards README](../agent-guards/README.md), "Harness speed settings"), live after the kit's next install.
+Managed `env` wins over a user's settings, so take it out there (the row, then an install) when the machine's work
+changes. Through this kit instead, `claude-settings` only adds keys: delete `CLAUDE_CODE_MESSAGES_PROMPT_CACHE_TTL`
+from `env` in the settings file and from the config you apply, or the next run adds it back.
 
 ## Tests
 
