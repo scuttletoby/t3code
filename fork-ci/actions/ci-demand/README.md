@@ -41,14 +41,15 @@ Two choices to keep in mind when comparing before and after:
 
 ## Inputs
 
-| Input               | Meaning                                                                                                |
-| ------------------- | ------------------------------------------------------------------------------------------------------ |
-| `--repo OWNER/REPO` | the repository; or                                                                                     |
-| `--config FILE`     | a UTF-8 JSON file of the project with `{"ciDemand": {"repo": "OWNER/REPO"}}` (other keys are ignored)  |
-| `--days N`          | the N full UTC days before today; or `--since DAY --until DAY` (both included)                         |
-| `--cache DIR`       | required: the caller's folder for saved pages (made 0700 where the OS has modes)                       |
-| `--max-requests N`  | stop after N requests (default 2000)                                                                   |
-| `--reserve N`       | stop once the rate limit has fewer than N left, so other tools keep working (default 20% of the limit) |
+| Input                  | Meaning                                                                                                 |
+| ---------------------- | ------------------------------------------------------------------------------------------------------- |
+| `--repo OWNER/REPO`    | the repository; or                                                                                      |
+| `--config FILE`        | a UTF-8 JSON file of the project with `{"ciDemand": {"repo": "OWNER/REPO"}}` (other keys are ignored)   |
+| `--days N`             | the N full UTC days before today; or `--since DAY --until DAY` (both included)                          |
+| `--cache DIR`          | required: the caller's folder for saved pages (made 0700 where the OS has modes)                        |
+| `--max-requests N`     | stop after N requests (default 2000)                                                                    |
+| `--reserve N`          | stop once the rate limit has fewer than N left, so other tools keep working (default 20% of the limit)  |
+| `--max-skipped-runs N` | skip at most N runs whose jobs page fails with a server error in one call; one more aborts (default 10) |
 
 ## What it guarantees
 
@@ -61,7 +62,8 @@ Two choices to keep in mind when comparing before and after:
   Server errors and network trouble are retried three times with back-off. If a single run's jobs page still returns
   HTTP 5xx after retries, that run is skipped (logged on stderr, counted in `runs_without_jobs`, marked `INCOMPLETE`,
   exit 3) so the remaining runs still finish; three consecutive live runs failing with 5xx (a cache hit does not reset
-  the streak) or every run failing aborts with exit 2.
+  the streak), one more failing run than `--max-skipped-runs` in one call (default 10) or every run failing aborts
+  with exit 2.
 - **Stops half-way, runs again.** A stop prints what it has, says `INCOMPLETE` (and whether the run list was
   finished) and exits 3. Run the same command again later: every page it saved is read from `--cache`, so no page is
   asked for twice. If the cache could not be written (a read-only folder, a full disk), the result says so (in the
@@ -92,8 +94,8 @@ Two choices to keep in mind when comparing before and after:
   `$XDG_CACHE_HOME/ci-demand` or `~/.cache/ci-demand`. `gh` output and the config file are read as UTF-8 whatever the
   locale (a BOM is fine in the config file).
 - Exit codes: 0 complete, 2 bad arguments (also a config file that is not JSON or not of the shape above) or an API
-  error (404, no access, network down after retries, an outage of repeated 5xx, an answer with a field missing or of
-  the wrong type), 3 incomplete (budget or isolated run 5xx).
+  error (404, no access, network down after retries, an outage of repeated 5xx or too many runs with 5xx, an
+  answer with a field missing or of the wrong type), 3 incomplete (budget or isolated run 5xx).
   A bad file or answer is one line on stderr, not a traceback.
 
 ## Scorecard: time and cost per delivered change
