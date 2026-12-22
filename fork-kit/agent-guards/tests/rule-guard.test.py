@@ -940,6 +940,30 @@ class Configured(unittest.TestCase):
         self.assertIn(self.t3, why)   # names the binary to use
         self.assertIn('T3 CLI', self.g.decide('npx t3 pair', self.tmp))   # a runner never runs the server's own
 
+    def test_a_t3_cli_in_a_script_file_the_command_runs_is_judged_too(self):
+        """#2499: one level into a shell script the command runs; there only t3Cli applies (a project script's
+        other commands are not this guard's business)."""
+        d = tempfile.mkdtemp(dir=self.tmp)
+        for name, text in (('other.sh', f'#!/bin/bash\nset -e\n{self.other} pair\n'), ('plain', 'npx t3 pair\n'),
+                           ('own.sh', f'#!/bin/sh\n{self.t3} pair\n'), ('stash.sh', '#!/bin/sh\ngit stash\n'),
+                           ('deeper.sh', '#!/bin/sh\nbash other.sh\n'), ('tool.py', '#!/usr/bin/python3\n# t3 pair\n'),
+                           ('bin.sh', '\0ELF t3 pair\n')):
+            with open(os.path.join(d, name), 'w') as f:
+                f.write(text)
+            os.chmod(os.path.join(d, name), 0o755)
+        for cmd in ('bash other.sh', 'sh -e ./other.sh', './other.sh', 'source other.sh', '. other.sh', './plain',
+                    f'{d}/other.sh', 'sh < other.sh', 'cat other.sh | bash', './plain 2>&1 | tail -1'):
+            with self.subTest(cmd=cmd):
+                why = self.g.decide(cmd, d)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('T3 CLI', why)
+                self.assertIn('script', why)
+        for cmd in ('bash own.sh', 'bash stash.sh', 'bash deeper.sh', './tool.py', 'bash bin.sh', 'cat other.sh',
+                    'bash -n other.sh', 'bash missing.sh', 'bash "$D/other.sh"'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, d), cmd)
+        self.assertIsNone(self.g.decide('bash other.sh', None))   # a relative path needs the folder
+
     def test_a_heavy_row_of_the_machines_own(self):
         self.assertIn('the whole suite', self.g.decide('pnpm test', self.tmp))
         self.assertIsNone(self.g.decide('pnpm test src/a.test.ts', self.tmp))

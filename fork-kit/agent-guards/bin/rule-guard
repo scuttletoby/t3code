@@ -217,6 +217,8 @@ HID = '\x00'   # text the guard cannot know ($X, ${..}, the output of $(..)), as
 MAX_DEPTH = 20
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'su', 'runuser'}
 TEXT_ARGS = {'watch'}
+SCRIPT_SHELLS = SHELLS - {'su', 'runuser'}   # the ones that run a script file named as their first operand
+SHELL_VALUES = {'-o', '+o', '-O', '+O', '--rcfile', '--init-file'}
 SSH_VALUES = 'BbcDEeFIiJLlmOoPpQRSWw'   # ssh's one-letter flags that take a value
 FIND_EXEC = {'-exec', '-execdir', '-ok', '-okdir'}
 TOOLS = {'Bash', 'Monitor'}
@@ -418,18 +420,20 @@ class Cmd:
     one that may not reach it}), as they were when it was read, whether it runs inside a heavy job (a child shell
     of `heavy --kind K bash -c '..'`), and the branches, loops, function bodies and `||` it runs in (when: a command
     whose `when` starts with another's runs only where that one ran). The op `<(` in its redirections: it reads
-    something that cannot be known (a `<(..)`, an unquoted heredoc with a variable)."""
+    something that cannot be known (a `<(..)`, an unquoted heredoc with a variable). script: the script file it was
+    read from (read_script), else None."""
     __slots__ = ('words', 'raws', 'docs', 'pipe_in', 'cwd', 'redirs', 'prev', 'remote', 'unknown', 'origin', 'env',
-                 'job', 'when')
+                 'job', 'when', 'script')
 
     def __init__(self, words, raws, pipe_in, cwd, remote=False, unknown=False, env=None):
         self.words, self.raws, self.docs, self.pipe_in, self.cwd = words, raws, [], pipe_in, cwd
         self.redirs, self.prev, self.remote, self.unknown, self.origin = [], None, remote, unknown, None
-        self.env, self.job, self.when = dict(env or {}), False, ()
+        self.env, self.job, self.when, self.script = dict(env or {}), False, (), None
 
     def copy(self, words, raws):
         c = Cmd(words, raws, self.pipe_in, self.cwd, self.remote, self.unknown, self.env)
         c.docs, c.redirs, c.prev, c.origin, c.job = self.docs, self.redirs, self.prev, self.origin or self, self.job
+        c.script = self.script
         return c
 
 
@@ -493,6 +497,33 @@ def command_at(ws):
     return ws, len(ws)
 
 
+def script_run(ws, k):
+    """How the simple command ws (its command word at k) runs a shell script: ('file', FILE) for `bash FILE`, `sh
+    -e FILE`, `source FILE`, `. FILE`; ('exec', PATH) for a command word with a `/` (a script when its first line
+    names a shell or it has none); ('stdin', None) for a shell that reads its commands on stdin; else None (`-c`
+    text is read by _handed_on, `-n` runs nothing)."""
+    if k >= len(ws):
+        return None
+    name, args = base(ws[k]), ws[k + 1:]
+    if name in ('source', '.'):
+        return ('file', args[0]) if args else None
+    if name in SCRIPT_SHELLS:
+        i = 0
+        while i < len(args) and args[i][:1] in '-+' and len(args[i]) > 1:
+            w = args[i]
+            if w == '--':
+                i += 1
+                break
+            if not w.startswith('--'):
+                if 'c' in w[1:] or 'n' in w[1:]:
+                    return None
+                if 's' in w[1:]:
+                    return ('stdin', None)
+            i += 2 if w in SHELL_VALUES else 1
+        return ('file', args[i]) if i < len(args) else ('stdin', None)
+    return ('exec', ws[k]) if '/' in ws[k] else None
+
+
 class Reader:
     """Reads shell text into self.cmds (every simple command, at any depth) and self.heredocs ((quoted, text))."""
 
@@ -501,6 +532,7 @@ class Reader:
         self.env = dict(env or {})
         self.sure = True   # whether the text being read runs for sure in the shell it is read for (eval: its place)
         self.job = False   # whether the text being read runs inside a heavy job (`heavy --kind K bash -c '..'`)
+        self.script = None   # the script file the text being read is (read_script): only t3Cli judges its commands
         self.frames = []   # the groups of this shell open around what is read (an eval's text is read inside them)
         # {variable: how many exports may set it}; the function bodies' commands ((start, stop, their own counts))
         self.touched, self.bodies = {}, []
@@ -527,6 +559,36 @@ class Reader:
             return read(*args, **kw)
         finally:
             self.cwd, self.unknown, self.env, self.sure, self.frames = saved
+
+    def read_script(self, path, depth, need_shell_line=False):
+        """Read a shell script file the command runs, one level deep (#2499): not from a script, another machine, a
+        folder it cannot know or a path in a variable; not a file over MAX_FILE, a binary, or (need_shell_line) one
+        whose first line names no shell."""
+        if self.script or self.remote or self.unknown or not path or HID in path:
+            return
+        full = _at(self.cwd, path)
+        try:
+            if full is None or not os.path.isfile(full) or os.path.getsize(full) > MAX_FILE:
+                return
+            with open(full, 'rb') as f:
+                data = f.read(MAX_FILE)
+        except (OSError, ValueError):
+            return
+        if b'\0' in data:
+            return
+        text = data.decode('utf-8', 'replace')
+        if need_shell_line and text.startswith('#!'):
+            line = text.split('\n', 1)[0][2:].split()
+            prog = base(line[0]) if line else ''
+            if prog == 'env':
+                prog = next((base(w) for w in line[1:] if not w.startswith('-')), '')
+            if prog not in SCRIPT_SHELLS:
+                return
+        self.script = path
+        try:
+            self.child(self.read, text, depth=depth + 1)
+        finally:
+            self.script = None
 
     def handed_on(self, ws, depth, sure=True):
         """Read the shell text a simple command hands on (sure: whether the command runs for sure in this shell, which
@@ -562,6 +624,9 @@ class Reader:
             elif shell and C_FLAG.match(w) and n + 1 < len(ws):
                 self.child(self.read, ws[n + 1], depth=depth + 1)
                 break
+        run = script_run(ws, k)
+        if run and run[0] != 'stdin':
+            self.read_script(run[1], depth, run[0] == 'exec')
         if k < len(ws):
             word, args = base(ws[k]), ws[k + 1:]
             if word == 'eval':   # runs in this shell: its exports count where the eval itself runs for sure
@@ -587,11 +652,24 @@ class Reader:
                         if j > i + 1:
                             self.cmds.append(Cmd(args[i + 1:j], raws[i + 1:j], '', self.cwd, self.remote,
                                                  self.unknown, self.env))
-                            self.cmds[-1].job = self.job
+                            self.cmds[-1].job, self.cmds[-1].script = self.job, self.script
                             self.handed_on(args[i + 1:j], depth + 1)
                         i = j
                     i += 1
         return bool(shell), False
+
+    def piped_script(self, c, depth):
+        """A shell that reads its commands on stdin: a `< FILE`, or the files of a `cat` piped into it, are read as
+        script files."""
+        for op, target in c.redirs:
+            if op == '<':
+                self.read_script(target, depth)
+        if c.prev is not None:
+            ws, k = command_at(c.prev.words)
+            if k < len(ws) and base(ws[k]) == 'cat':
+                for f in _cat_files(ws, k):
+                    if f != '-':
+                        self.read_script(f, depth)
 
     def arith(self, s, i, depth):
         """s[i:] is inside `((`: skip to its `))` (a `<<` there is a shift, no heredoc), reading the commands of a
@@ -866,9 +944,12 @@ class Reader:
                     pipe_in = s[state['pipe']:start] if start is not None and start > state['pipe'] else ''
                     c = Cmd(cmd, rs, pipe_in, self.cwd, self.remote, self.unknown, self.env)
                     c.redirs, c.prev, c.job, c.when = mine.get('redirs', []), state['from'], self.job, when()
+                    c.script = self.script
                     self.cmds.append(c)
                     mine['cmd'] = c
                     mine['shell'], mine['remote'] = self.handed_on(cmd, depth, place(sep) == 'sure')
+                    if not mine['remote'] and (script_run(*command_at(cmd)) or ('',))[0] == 'stdin':
+                        self.piped_script(c, depth)
                     made = c
                     if cmd[0] in ('cd', 'pushd', 'popd'):
                         if cmd[0] == 'cd' and len(cmd) == 2 and HID not in cmd[1] and cmd[1] != '-':
@@ -882,7 +963,8 @@ class Reader:
                 made = Cmd([], [], '', self.cwd, self.remote, self.unknown, self.env)
                 made.redirs = mine['redirs']
                 self.cmds.append(made)
-            if made is None and not self.remote and any('>' in op for op, _t in mine.get('redirs', ())):
+            if made is None and not self.remote and not self.script and any(
+                    '>' in op for op, _t in mine.get('redirs', ())):
                 c = Cmd([':' if empty and not state['closed'] else '}'], [], '', self.cwd, False, self.unknown)
                 c.redirs, c.when = mine['redirs'], when()
                 self.spills.append((len(self.cmds), c))
@@ -912,7 +994,8 @@ class Reader:
                 i += 1
                 for delim, tabs, quoted, owner in pending:
                     body, i = self.heredoc(s, i, delim, tabs)
-                    self.heredocs.append((quoted, body))
+                    if not self.script:
+                        self.heredocs.append((quoted, body))
                     if owner.get('cmd'):
                         owner['cmd'].docs.append(body)
                     if not literal(quoted, body):
@@ -2643,6 +2726,8 @@ def reasons(cmd, ctx, depth=0):
             return None
         return next((SECRET_REASON.format('`$(< FILE)`', t.split('/')[-1]) for op, t in cmd.redirs
                      if op == '<' and secret_file(t)), None)
+    if cmd.script:   # a script file the command runs (#2499): its T3 CLI only, the rest is the project's
+        return None if 't3Cli' in OFF else ctx.run(t3_reason, cmd, ws, k)
     raws = cmd.raws if len(cmd.raws) == len(ws) else list(ws)   # env -S split the words: no source text for them
     name = base(ws[k])
     if 'unitFreeze' not in OFF:   # also on another machine: its CI runners are shared too
@@ -2697,17 +2782,10 @@ def reasons(cmd, ctx, depth=0):
     if cmd.remote:   # runs on another machine: its T3 binary and its load are not this machine's
         return None
     p, runner = program(ws, k)
-    prog = program_name(ws[p], runner)
-    if 't3Cli' not in OFF and prog in SETTINGS['t3Names'] and HID not in ws[p]:
-        args = ws[p + 1:]
-        if not (args and all(a in T3_HARMLESS for a in args)) and not ctx.run(own_t3, ws[p], runner, cmd.cwd):
-            have = ', '.join(SETTINGS['t3Binaries'])
-            return (f'Refused by {NAME}: `{ws[p]}` is a T3 CLI that is not the running server\'s. A T3 CLI of '
-                    'another version opens the live database and can change it under the server. '
-                    + (f'Run the server\'s own binary ({have}) by that path.' if have else
-                       'No server binary is set for this machine (ruleGuard.t3Binaries), so every T3 CLI run is '
-                       'refused: use the T3 tools of the session instead, or ask the owner.')
-                    + ' `--version` and `--help` alone pass.')
+    if 't3Cli' not in OFF:
+        why = ctx.run(t3_reason, cmd, ws, k)
+        if why:
+            return why
     if 'heavy' not in OFF:
         hit = ctx.run(heavy, ws[p:] if runner else ws[k:], cmd.cwd, 0, cmd.unknown)
         if hit:
@@ -2806,6 +2884,24 @@ def gh_env_repo(ws, k, env):
     return repo
 
 
+def t3_reason(cmd, ws, k):
+    """The refusal reason when ws (its command word at k) runs a T3 CLI that is not the server's own, else None."""
+    p, runner = program(ws, k)
+    if program_name(ws[p], runner) not in SETTINGS['t3Names'] or HID in ws[p]:
+        return None
+    args = ws[p + 1:]
+    if (args and all(a in T3_HARMLESS for a in args)) or own_t3(ws[p], runner, cmd.cwd):
+        return None
+    have = ', '.join(SETTINGS['t3Binaries'])
+    where = f' (in the script {cmd.script} this command runs)' if cmd.script else ''
+    return (f'Refused by {NAME}: `{ws[p]}`{where} is a T3 CLI that is not the running server\'s. A T3 CLI of '
+            'another version opens the live database and can change it under the server. '
+            + (f'Run the server\'s own binary ({have}) by that path.' if have else
+               'No server binary is set for this machine (ruleGuard.t3Binaries), so every T3 CLI run is '
+               'refused: use the T3 tools of the session instead, or ask the owner.')
+            + ' `--version` and `--help` alone pass.')
+
+
 def own_t3(word, runner, cwd):
     """Whether `word` is one of ruleGuard.t3Binaries, by its real path (never through a package runner)."""
     if runner or not SETTINGS['t3Binaries']:
@@ -2855,7 +2951,7 @@ def decide(command, cwd=None):
         if why:
             return why
     if 'runCancel' not in OFF:
-        why = ctx.run(cancel_by_name_reason, r.cmds)
+        why = ctx.run(cancel_by_name_reason, [c for c in r.cmds if not c.script])
         if why:
             return why
     if ctx.errors:
