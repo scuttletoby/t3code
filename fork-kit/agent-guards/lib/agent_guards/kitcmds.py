@@ -557,7 +557,9 @@ PRECHECK_USAGE = """usage: fork-precheck [--base REF] [--no-tests] [--no-fork-ch
 In a checkout: the files changed against REF (default the remote's default branch, fetched first; the base's commit
 and age are printed), from its merge-base: commits, staged, unstaged and new files; deleted ones skipped) are
 formatted (vp fmt), then linted (vp lint), with the vp of the checkout's package.json `check` script, which CI runs:
-the words before its `vp check` come first (`effect-tsgo vp lint` where it is `effect-tsgo vp check`). Then the fork checks behind most "Fork checks" reds run as that workflow
+the words before its `vp check` come first (`effect-tsgo vp lint` where it is `effect-tsgo vp check`); the lint, which
+type checks where the lint config has typeAware, runs as a heavy job (heavy --kind typecheck) where the machine file's
+ruleGuard.typecheckJobs is on (never bare: without `heavy` on PATH it fails). Then the fork checks behind most "Fork checks" reds run as that workflow
 runs them (.github/workflows/fork-checks.yml at REF, with REF's scripts): the schema check, the upstream-files check
 and the seam check, on the commits from the merge-base to HEAD (uncommitted changes are not in them); only a failing
 check's lines are printed. Their lists are REF's, as on a pull request, unless that workflow skips its checks on this
@@ -1002,16 +1004,21 @@ def vp_project(top):
         os.path.join(top, 'node_modules', '.bin', 'vp'))
 
 
-def test_job():
+def test_job(part='testJobs'):
     """The words before a test command (#1538): `heavy --kind K --mb N --` where the machine file's
     ruleGuard.testJobs is on (heavy works for this machine's agents), [] where it is off, None where it is on and no
-    heavy is on PATH (the tests do not run: never bare)."""
+    heavy is on PATH (the tests do not run: never bare). part='typecheckJobs': the same for vp's lint, which type
+    checks (`heavy --kind <typecheckKind> --`, no --mb: the kind's learned need)."""
     from agent_guards import config
     settings, _problem = config.load('ruleGuard')
-    if not settings['testJobs']:
+    if not settings[part]:
         return []
     heavy = shutil.which('heavy')
-    return [heavy, '--kind', settings['testKind'], '--mb', str(settings['testMb']), '--'] if heavy else None
+    if not heavy:
+        return None
+    if part == 'typecheckJobs':
+        return [heavy, '--kind', settings['typecheckKind'], '--']
+    return [heavy, '--kind', settings['testKind'], '--mb', str(settings['testMb']), '--']
 
 
 def fetch_base(prog, top, base, push=False):
@@ -1116,11 +1123,20 @@ def precheck(argv):
     else:
         done = ['fmt check, lint' if push else 'fmt, lint']
         fmt = check_vp + (['fmt', '--check'] if push else ['fmt'])
-        for label, step in (('fmt check' if push else 'fmt', fmt), ('lint', check_vp + ['lint'])):
+        lint_job = test_job('typecheckJobs')   # vp lint type checks (typeAware): a heavy job where they must be
+        steps = [('fmt check' if push else 'fmt', fmt)]
+        if lint_job is None:
+            failed.append('lint did not run: this machine runs agents\' type checks as heavy jobs '
+                          '(ruleGuard.typecheckJobs) and no `heavy` is on PATH; it never runs bare')
+        else:
+            steps.append(('lint', lint_job + check_vp + ['lint']))
+        for label, step in steps:
             _say(prog, ' '.join(step))
             code, _, _ = _run(step + ['--no-error-on-unmatched-pattern'] + paths, cwd=top, capture=False)
             if code != 0:
-                failed.append(f'{label} (exit {code})')
+                failed.append(f'{label} (exit {code}' + (': heavy gave up waiting for memory, heavy.slice is full; '
+                                                         'run it again later' if label == 'lint' and lint_job
+                                                         and code == 76 else '') + ')')
     code, dirty, _ = _run([GIT, '-C', top, 'status', '--porcelain', '--untracked-files=no'], timeout=60)
     if push and not differ and code == 0 and dirty.strip():
         _say(prog, 'note: uncommitted changes to other files are not in the push and not checked')
