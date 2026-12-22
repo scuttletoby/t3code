@@ -51,7 +51,7 @@ class Entries(unittest.TestCase):
     def test_the_entries_are_the_ones_settings_had(self):
         self.assertEqual(sorted((e, x.get('matcher') or '', [h['timeout'] for h in x['hooks']])
                                 for e, xs in wiring.hooks().items() for x in xs),
-                         sorted([('PreToolUse', 'Write|Edit|MultiEdit', [60]),
+                         sorted([('PreToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),   # memory-index-guard
                                  ('PreToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),   # budgeted-files-guard
                                  ('PreToolUse', 'Bash|Monitor', [600]),
                                  ('PreToolUse', 'Bash|Monitor', [60]),

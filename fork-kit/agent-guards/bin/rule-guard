@@ -132,6 +132,15 @@ written with an unquoted heredoc each happened once). One pattern each, every re
   runCancel (#2387) one call that cancels a run (`gh run cancel`, a POST to `actions/runs/N/cancel` or `force-cancel`)
             and looks runs up by a workflow's name (`gh run list|view -w NAME`, not a `*.yml` file or an id): two
             workflows may share one name. A name in a variable, or a lookup in an earlier call, is not seen.
+  sedLink   (#2389) `sed -i` (any flag group holding i, `--in-place`) on a file that is a symlink, without
+            `--follow-symlinks`: sed writes a new file in the link's place, so a link into another repo becomes a
+            copy and the other repo never gets the edit.
+  sedVar    (#2389) a sed that writes (in place, or its output redirected to a file) with a script whose address is a
+            variable that may be empty (`sed -i "${n}s/a/b/"`, `-e "$n d" f > g`; not `${n:?}` and not in single
+            quotes, where `$` is the last line): empty, the address is gone and the command changes every line.
+  mvMode    (#2389) `mv TMP FILE` where TMP is written by a redirect earlier in the same call and FILE is executable:
+            the new file has TMP's mode, so FILE loses its executable bit (and git records a mode change). A
+            `chmod` of TMP before the mv passes.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before the
@@ -171,13 +180,14 @@ Fail open: on its own failure (broken input, a bug) it writes one line to stderr
 as a hook error and then runs the command. Exit 2 (refuse) is only ever the answer to a pattern it found. It writes
 nothing but issueDuplicates' cache. Tests: fork-kit/agent-guards/tests/rule-guard.test.py (and fast.test.py: the fast path).
 """
-import fnmatch, glob, json, os, re, shlex, shutil, signal, subprocess, sys
+import fnmatch, glob, json, os, re, shlex, shutil, signal, stat, subprocess, sys
 
 NAME = 'rule-guard'
 # the names ruleGuard.off takes; prMerge (#870) was removed 12-19 (agents merge by hand again): its name and
 # ruleGuard.directMergeRepos are still taken and do nothing, so a machine file that lists them stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
-         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel')
+         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
+         'sedLink', 'sedVar', 'mvMode')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -2502,6 +2512,160 @@ def rm_var_reason(args, raws, safe=(), piped=None):
     return None
 
 
+REDIRECT_OUT = ('>', '>>', '>|', '&>', '&>>')
+SED_FLAGS = set('nErsuzb')   # GNU sed's one-letter flags that take no value
+
+
+def sed_parts(args, raws):
+    """(in place, --follow-symlinks, [script source text], [file]) of GNU sed's arguments (and BSD's `-i ''`). A
+    script from `-f FILE` is not read."""
+    in_place = follow = from_file = False
+    scripts, operands, i, flags = [], [], 0, True
+    while i < len(args):
+        w, raw = args[i], raws[i]
+        if flags and w == '--':
+            flags = False
+        elif flags and w.startswith('--'):
+            name, eq, value = w.partition('=')
+            in_place = in_place or name == '--in-place'
+            follow = follow or name == '--follow-symlinks'
+            if name in ('--expression', '--file', '--line-length') and not eq:
+                i += 1
+                value, raw = (args[i], raws[i]) if i < len(args) else ('', '')
+            if name == '--expression':
+                scripts.append(raw.split('=', 1)[1] if eq else raw)
+            from_file = from_file or name == '--file'
+        elif flags and w.startswith('-') and len(w) > 1:
+            for j, ch in enumerate(w[1:], 1):
+                if ch == 'i':
+                    in_place = True
+                    if j == len(w) - 1 and i + 1 < len(args) and args[i + 1] == '':
+                        i += 1   # BSD: `-i ''`
+                    break
+                if ch in 'efl':
+                    glued = w[j + 1:]
+                    if not glued:
+                        i += 1
+                    src = raw[raw.index(ch) + 1:] if glued else (raws[i] if i < len(args) else '')
+                    if ch == 'e':
+                        scripts.append(src)
+                    from_file = from_file or ch == 'f'
+                    break
+                if ch not in SED_FLAGS:
+                    break
+        else:
+            operands.append((w, raw))
+        i += 1
+    if not scripts and not from_file and operands:
+        scripts.append(operands.pop(0)[1])
+    return in_place, follow, scripts, [w for w, _ in operands]
+
+
+def address_vars(raw):
+    """The variables that may be empty in the address at the start of a sed script's source text: `${n}`, `$n`,
+    `$1`; not `${n:?..}`, nor a `$` in single quotes or escaped (sed's last line)."""
+    out, i, n, sq, dq = [], 0, len(raw), False, False
+    while i < n:
+        c = raw[i]
+        if c == "'" and not dq:
+            sq, i = not sq, i + 1
+        elif c == '"' and not sq:
+            dq, i = not dq, i + 1
+        elif c == '\\' and not sq:
+            i += 2
+        elif c == HID:
+            out.append('$X')
+            i += 1
+        elif c == '$' and not sq and raw[i + 1:i + 2] == '{':
+            j = raw.find('}', i)
+            if j < 0:
+                break
+            inside = raw[i + 2:j]
+            if not GUARDED.match(inside) and not inside.startswith('#') and inside not in NEVER_EMPTY:
+                out.append('${' + inside + '}')
+            i = j + 1
+        elif c == '$' and not sq and re.match(r'[A-Za-z_0-9]', raw[i + 1:i + 2]):
+            m = re.match(r'[A-Za-z_]\w*|[0-9]', raw[i + 1:])
+            out.append('$' + m.group(0))
+            i += 1 + len(m.group(0))
+        elif c in '0123456789,~+! \t$':
+            i += 1
+        else:
+            break
+    return out
+
+
+def sed_var_reason(args, raws, cmd):
+    """`sed ARGS` that writes (in place, or its output redirected to a file): a refusal when a script's address is a
+    variable that may be empty (#2389). A sed that only prints passes."""
+    in_place, _, scripts, _ = sed_parts(args, raws)
+    if not in_place and not any(op in REDIRECT_OUT and t not in STDOUT_FILES | {'/dev/null'} for op, t in cmd.redirs):
+        return None
+    for raw in scripts:
+        found = address_vars(raw)
+        if found:
+            name = re.match(r'[A-Za-z_]\w*|[0-9]', found[0].strip('${}')) if found[0] != '$X' else None
+            name = name.group(0) if name else 'n'
+            return (f'Refused by {NAME}: the sed script `{raw}` starts with the address `{found[0]}`, a variable that '
+                    'may be empty. Empty, the address is gone and sed changes every line of the file (one empty '
+                    f'line number rewrote a whole file). Guard it: `"${{{name}:?}}s/a/b/"` makes the shell stop when '
+                    'it is empty; or match the line by its text (`/pattern/s/a/b/`).')
+    return None
+
+
+def sed_link_reason(args, where):
+    """`sed -i` of a symlink (without --follow-symlinks): sed puts a new file in the link's place (#2389)."""
+    in_place, follow, _, files = sed_parts(args, args)
+    if not in_place or follow:
+        return None
+    for f in files:
+        p = None if HID in f else _at(where, f)
+        if p and os.path.islink(p):
+            return (f'Refused by {NAME}: `sed -i` on `{f}`, a symlink. sed writes a new file in the link\'s place, so '
+                    'the link (into another repo or a shared folder) becomes a copy and the edit never reaches the '
+                    f'file it pointed to. Edit the target instead (`{os.path.realpath(p)}`), or add '
+                    '`--follow-symlinks`.')
+    return None
+
+
+def mv_mode_reason(args, cmd, ctx):
+    """`mv TMP FILE` with TMP written by a redirect in the same call and FILE executable (#2389): the moved file keeps
+    TMP's mode, so FILE loses its executable bit."""
+    ops, flags = [], True
+    for w in args:
+        if flags and w == '--':
+            flags = False
+        elif flags and w.startswith('-'):
+            if w == '-t' or w.startswith('--target'):
+                return None   # not covered: a target folder given by flag
+        else:
+            ops.append(w)
+    if len(ops) != 2 or HID in ops[1]:
+        return None
+    src, dest = ops
+    where = None if cmd.unknown else cmd.cwd
+    if not any(t == src for c in ctx.cmds for op, t in c.redirs if op in REDIRECT_OUT):
+        return None
+    for c in ctx.cmds:
+        ws, k = command_at(c.words)
+        if k < len(ws) and base(ws[k]) == 'chmod' and (src in ws[k + 1:]
+                                                       or any(w.startswith('--reference') for w in ws[k + 1:])):
+            return None
+    d = _at(where, dest)
+    if d and os.path.isdir(d) and not os.path.islink(d):
+        d = None if HID in src else os.path.join(d, os.path.basename(src))
+    try:
+        st = os.lstat(d) if d else None
+    except OSError:
+        return None
+    if st is None or not stat.S_ISREG(st.st_mode) or not st.st_mode & 0o111:
+        return None
+    return (f'Refused by {NAME}: `mv {src} {dest}` replaces the executable `{dest}` with a file written by a redirect, '
+            'which has no executable bit: the script stops running and git records a mode change. Give it the mode '
+            f'first (`chmod --reference={dest} {src}` before the mv), or write the file in place (`cat {src} > {dest}` '
+            'keeps its mode).')
+
+
 def braces(word):
     """The words the shell's brace expansion makes of `word` (`{.env,x}`, `*.{env,ts}`), at most MAX_BRACES; a
     word without a `{a,b}` is itself."""
@@ -2891,8 +3055,20 @@ def reasons(cmd, ctx, depth=0):
         why = ctx.run(secret_read_reason, cmd, ws, k)
         if why:
             return why
-    if cmd.remote:   # runs on another machine: its T3 binary and its load are not this machine's
+    if name == 'sed' and 'sedVar' not in OFF:
+        why = ctx.run(sed_var_reason, ws[k + 1:], raws[k + 1:], cmd)
+        if why:
+            return why
+    if cmd.remote:   # runs on another machine: its T3 binary, its load and its files are not this machine's
         return None
+    if name == 'sed' and 'sedLink' not in OFF:
+        why = ctx.run(sed_link_reason, ws[k + 1:], None if cmd.unknown else cmd.cwd)
+        if why:
+            return why
+    if name == 'mv' and 'mvMode' not in OFF:
+        why = ctx.run(mv_mode_reason, ws[k + 1:], cmd, ctx)
+        if why:
+            return why
     p, runner = program(ws, k)
     if 't3Cli' not in OFF:
         why = ctx.run(t3_reason, cmd, ws, k)
