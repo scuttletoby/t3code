@@ -4538,7 +4538,8 @@ class Filler:
     def reading(self, name):
         """The machine's memory now: a dict, None (no reading: a T3 there without the memory route), or why it
         failed (a string: the machine is skipped for this pass, never taken as free or full after it). This machine
-        is read in-process, again after each start here; linked ones in one call to T3, once per pass."""
+        is read here (read_local_memory: meminfo, and its level from `heavy facts`), again after each start here;
+        linked ones in one call to T3, once per pass."""
         if name in self.readings:
             return self.readings[name]
         if not self.cfg['machines'][name].get('environmentId'):
@@ -4812,7 +4813,7 @@ class Filler:
         not read PSI (after a few unread samples, or with the host's PSI left out), so low swap there holds. A machine
         whose reading shows no swap at all (SwapTotal 0) never holds on swap: its swapfree is 0 for good."""
         r = self.reading(name)
-        if isinstance(r, dict) and r.get('swapTotalMb') == 0:
+        if isinstance(r, dict) and whole_mb(r.get('swapTotalMb')) == 0:     # never false, which == 0
             return False
         if level is not None:
             return level != 'ok'
