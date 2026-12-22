@@ -1,5 +1,5 @@
-// Gate in front of outbox claims and worktree preparation; an automatic update or the update barrier
-// closes it. The marker makes startup start held work once, after the update commits (`runs` and
+// Gate in front of outbox claims and worktree preparation; an automatic update, the update barrier
+// or a machine drain (its own file, no time limit) closes it. The marker makes startup start held work once, after the update commits (`runs` and
 // `started`; a failed update restores the database). A marker holding the barrier makes the next
 // process boot behind it: nothing admitted starts until it lifts or expires.
 import type { CommandId, RunId, ThreadId } from "@t3tools/contracts";
@@ -57,6 +57,17 @@ const UpdateHold = Schema.Struct({
   barrier: Schema.optional(UpdateBarrier),
 });
 export type UpdateHold = typeof UpdateHold.Type;
+
+export const MACHINE_DRAIN_FILE = "machine-drain.json";
+
+const MachineDrain = Schema.Struct({
+  /** Who drained it (a program's name), for the status and the log. */
+  by: Schema.String,
+  /** `sleep`: the machine's sleep drained it and its wake ends it; `owner`: only an undrain does. */
+  trigger: Schema.Literals(["owner", "sleep"]),
+  since: Schema.String,
+});
+export type MachineDrain = typeof MachineDrain.Type;
 
 /** What a fresh marker tells startup recovery. */
 export interface HeldForUpdate {
@@ -210,6 +221,63 @@ export const memoryUpdateHoldStore: Effect.Effect<
   };
 });
 
+/** The drain file, `<baseDir>/runtime/machine-drain.json`. */
+export interface DrainStore {
+  /** `undefined` when there is none; "invalid" when it cannot be read or is not one. */
+  readonly read: Effect.Effect<MachineDrain | "invalid" | undefined>;
+  readonly write: (drain: MachineDrain) => Effect.Effect<void, UpdateHoldMarkerError>;
+  /** Fails when the file stays: the next boot would be drained. */
+  readonly clear: Effect.Effect<void, UpdateHoldMarkerError>;
+}
+
+export const makeFileDrainStore = Effect.fn("workAdmission.makeFileDrainStore")(function* (
+  baseDir: string,
+) {
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const runtimeDir = path.join(baseDir, "runtime");
+  const file = path.join(runtimeDir, MACHINE_DRAIN_FILE);
+  const json = Schema.fromJsonString(MachineDrain);
+  const decode = Schema.decodeUnknownOption(json);
+  const encode = Schema.encodeEffect(json);
+  const failed = (error: { readonly message: string }) =>
+    new UpdateHoldMarkerError({ reason: error.message });
+  return {
+    read: fs.readFileString(file).pipe(
+      Effect.map((contents) => {
+        const decoded = decode(contents);
+        return decoded._tag === "Some" ? decoded.value : ("invalid" as const);
+      }),
+      Effect.catch((error) =>
+        error.reason._tag === "NotFound" ? Effect.undefined : Effect.succeed("invalid" as const),
+      ),
+    ),
+    write: Effect.fn("workAdmission.writeDrain")(function* (drain: MachineDrain) {
+      yield* fs.makeDirectory(runtimeDir, { recursive: true });
+      const staging = `${file}.tmp`;
+      yield* fs.writeFileString(staging, yield* encode(drain));
+      yield* fs.rename(staging, file);
+    }, Effect.mapError(failed)),
+    clear: fs.remove(file, { force: true }).pipe(Effect.mapError(failed)),
+  } satisfies DrainStore;
+});
+
+export const memoryDrainStore: Effect.Effect<
+  DrainStore & {
+    readonly current: Effect.Effect<MachineDrain | "invalid" | undefined>;
+    readonly set: (drain: MachineDrain | "invalid" | undefined) => Effect.Effect<void>;
+  }
+> = Effect.gen(function* () {
+  const file = yield* Ref.make<MachineDrain | "invalid" | undefined>(undefined);
+  return {
+    read: Ref.get(file),
+    write: (drain) => Ref.set(file, drain),
+    clear: Ref.set(file, undefined),
+    current: Ref.get(file),
+    set: (drain) => Ref.set(file, drain),
+  };
+});
+
 /** A worktree preparation that waited at the gate when the last process stopped. */
 export interface HeldPreparation {
   readonly commandId: CommandId;
@@ -280,7 +348,33 @@ export interface WorkAdmissionGate {
    * it. Work an update held that startup deferred for the barrier starts before this returns.
    * `lifted: false` when none was up. */
   readonly liftBarrier: Effect.Effect<LiftedBarrier, UpdateHoldMarkerError>;
+  /** The machine drain, while it is on. */
+  readonly drain: Effect.Effect<MachineDrain | undefined>;
+  /**
+   * Closes the gate until {@link endDrain}, with no time limit, and writes the drain file first,
+   * so a restart boots drained. An owner's drain takes over a sleep's (a wake then leaves it);
+   * else one already on stays as it was (`started: false`).
+   */
+  readonly startDrain: (input: {
+    readonly by: string;
+    readonly trigger: MachineDrain["trigger"];
+  }) => Effect.Effect<
+    { readonly started: boolean; readonly drain: MachineDrain; readonly inFlight: number },
+    UpdateHoldMarkerError
+  >;
+  /**
+   * Ends the drain (`onlyTrigger: "sleep"`: only a sleep's, as a wake does). The file goes first;
+   * the gate opens unless an update hold or the barrier still holds it, and work an update held
+   * starts. A file that cannot be removed fails and leaves the machine drained.
+   */
+  readonly endDrain: (input?: {
+    readonly onlyTrigger?: MachineDrain["trigger"] | undefined;
+  }) => Effect.Effect<EndedDrain, UpdateHoldMarkerError>;
 }
+
+export type EndedDrain =
+  | { readonly ended: false; readonly drain: MachineDrain | undefined }
+  | { readonly ended: true; readonly drain: MachineDrain };
 
 export type LiftedBarrier =
   | { readonly lifted: false }
@@ -297,7 +391,17 @@ interface GateState {
   readonly held: boolean;
   readonly inFlight: number;
   readonly barrier: UpdateBarrier | undefined;
+  readonly drain: MachineDrain | undefined;
 }
+
+const holds = (current: GateState) =>
+  current.held || current.barrier !== undefined || current.drain !== undefined;
+
+const noDrainFile: DrainStore = {
+  read: Effect.undefined,
+  write: () => Effect.fail(new UpdateHoldMarkerError({ reason: "this gate keeps no drain file" })),
+  clear: Effect.void,
+};
 
 const noMarker: UpdateHoldStore = {
   read: Effect.undefined,
@@ -327,9 +431,14 @@ const withoutBarrier = (hold: UpdateHold): UpdateHold => {
 };
 
 export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionGate")(function* (
-  options: { readonly marker?: UpdateHoldStore; readonly heldFromBoot?: boolean } = {},
+  options: {
+    readonly marker?: UpdateHoldStore;
+    readonly drainStore?: DrainStore;
+    readonly heldFromBoot?: boolean;
+  } = {},
 ) {
   const marker = options.marker ?? noMarker;
+  const drainStore = options.drainStore ?? noDrainFile;
   const heldFromBoot = options.heldFromBoot === true;
   // A fresh marker that holds an unexpired barrier: this process boots behind it. An older build
   // reads the same marker as a plain update hold; a missing, unreadable or invalid one holds none.
@@ -343,10 +452,22 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     barrierLeftMs(bootMarker.barrier, bootNowMs) <= 0
       ? undefined
       : bootMarker.barrier;
+  // A drain file boots drained, however old: only an undrain ends it. One that cannot be read was
+  // a drain too, so it boots drained rather than start work on a machine meant to go away.
+  const bootDrainFile = yield* drainStore.read;
+  const bootDrain: MachineDrain | undefined =
+    bootDrainFile === "invalid"
+      ? {
+          by: "an unreadable drain file",
+          trigger: "owner",
+          since: DateTime.formatIso(yield* DateTime.now),
+        }
+      : bootDrainFile;
   const state = yield* Ref.make<GateState>({
     held: heldFromBoot,
     inFlight: 0,
     barrier: bootBarrier,
+    drain: bootDrain,
   });
   // Hold, release and the barrier change the state, the latch and the marker together.
   const transitions = yield* Semaphore.make(1);
@@ -373,7 +494,9 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
   const resumer = yield* Ref.make<
     ((preparation: HeldPreparation) => Effect.Effect<void>) | undefined
   >(undefined);
-  const open = yield* Latch.make(!heldFromBoot && bootBarrier === undefined);
+  const open = yield* Latch.make(
+    !heldFromBoot && bootBarrier === undefined && bootDrain === undefined,
+  );
   const runHeldWorkStarter = Ref.get(heldWorkStarter).pipe(
     Effect.flatMap((start) => start ?? Effect.void),
   );
@@ -404,9 +527,11 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
           yield* marker.clear;
         }
         yield* Ref.update(state, (next) => ({ ...next, barrier: undefined }));
-        if (!current.held) yield* open.open;
+        const drained = current.drain !== undefined;
+        if (!current.held && !drained) yield* open.open;
+        // A drain keeps the held work back: its end starts it.
         const startNow = yield* Ref.modify(heldStart, (asked): [boolean, HeldStart] =>
-          asked === "deferred" ? [true, "done"] : [false, asked],
+          asked === "deferred" && !drained ? [true, "done"] : [false, asked],
         );
         return { lifted: true, barrier, heldRuns, startNow } as const;
       }),
@@ -439,6 +564,12 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
     );
     yield* Effect.forkDetach(expireBarrier(bootBarrier));
   }
+  if (bootDrain !== undefined) {
+    yield* Effect.logInfo(
+      "Booting drained: continuations and held work start once the machine is undrained.",
+      bootDrain,
+    );
+  }
   const admit = <A, E, R>(effect: Effect.Effect<A, E, R>): Effect.Effect<A, E, R> =>
     Effect.uninterruptibleMask((restore) =>
       Effect.gen(function* () {
@@ -447,7 +578,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
         while (true) {
           yield* restore(open.await);
           const admitted = yield* Ref.modify(state, (current): [boolean, GateState] =>
-            current.held || current.barrier !== undefined
+            holds(current)
               ? [false, current]
               : [true, { ...current, inFlight: current.inFlight + 1 }],
           );
@@ -480,9 +611,14 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
       ? Effect.logWarning("Work stays held: this server was started with --hold-work.")
       : serially(
           Effect.gen(function* () {
-            if ((yield* Ref.get(state)).barrier !== undefined) {
+            const before = yield* Ref.get(state);
+            if (before.barrier !== undefined || before.drain !== undefined) {
               yield* Ref.update(state, (current) => ({ ...current, held: false }));
-              return yield* Effect.logInfo("Work stays held: the update barrier is up.");
+              return yield* Effect.logInfo(
+                before.barrier !== undefined
+                  ? "Work stays held: the update barrier is up."
+                  : "Work stays held: the machine is drained.",
+              );
             }
             yield* marker.clear;
             yield* Ref.update(state, (current) => ({ ...current, held: false }));
@@ -490,9 +626,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
           }),
         ),
     inFlight: Ref.get(state).pipe(Effect.map((current) => current.inFlight)),
-    isHeld: Ref.get(state).pipe(
-      Effect.map((current) => current.held || current.barrier !== undefined),
-    ),
+    isHeld: Ref.get(state).pipe(Effect.map(holds)),
     register: (consumer) => Ref.update(registered, (current) => new Set([...current, consumer])),
     missingConsumers: Ref.get(registered).pipe(
       Effect.map((current) =>
@@ -547,10 +681,17 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
       ? Effect.void
       : serially(
           Effect.gen(function* () {
-            const barrierUp = (yield* Ref.get(state)).barrier !== undefined;
-            yield* Ref.set(heldStart, barrierUp ? "deferred" : "done");
-            if (barrierUp) yield* Effect.logInfo("Held work waits for the update barrier to lift.");
-            return !barrierUp;
+            const current = yield* Ref.get(state);
+            const waits = current.barrier !== undefined || current.drain !== undefined;
+            yield* Ref.set(heldStart, waits ? "deferred" : "done");
+            if (waits) {
+              yield* Effect.logInfo(
+                current.barrier !== undefined
+                  ? "Held work waits for the update barrier to lift."
+                  : "Held work waits for the machine to be undrained.",
+              );
+            }
+            return !waits;
           }),
         ).pipe(Effect.flatMap((startNow) => (startNow ? runHeldWorkStarter : Effect.void))),
     setPreparationResumer: (resume) => Ref.set(resumer, resume),
@@ -603,7 +744,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
             Effect.tapError(() =>
               Effect.gen(function* () {
                 yield* Ref.update(state, (current) => ({ ...current, barrier: undefined }));
-                if (!before.held) yield* open.open;
+                if (!before.held && before.drain === undefined) yield* open.open;
               }),
             ),
           );
@@ -634,6 +775,55 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
         }),
       ),
     liftBarrier: liftWhere(),
+    drain: Ref.get(state).pipe(Effect.map((current) => current.drain)),
+    startDrain: (input) =>
+      serially(
+        Effect.gen(function* () {
+          const before = yield* Ref.get(state);
+          const takesOver = before.drain?.trigger === "sleep" && input.trigger === "owner";
+          if (before.drain !== undefined && !takesOver) {
+            return { started: false, drain: before.drain, inFlight: before.inFlight };
+          }
+          const drain: MachineDrain =
+            before.drain !== undefined
+              ? { ...before.drain, by: input.by, trigger: input.trigger }
+              : { ...input, since: DateTime.formatIso(yield* DateTime.now) };
+          yield* drainStore.write(drain);
+          const inFlight = yield* Ref.modify(state, (current): [number, GateState] => [
+            current.inFlight,
+            { ...current, drain },
+          ]);
+          yield* open.close;
+          return { started: true, drain, inFlight };
+        }),
+      ),
+    endDrain: Effect.fn("workAdmission.endDrain")(function* (input?: {
+      readonly onlyTrigger?: MachineDrain["trigger"] | undefined;
+    }) {
+      const ended = yield* serially(
+        Effect.gen(function* () {
+          const current = yield* Ref.get(state);
+          const drain = current.drain;
+          if (
+            drain === undefined ||
+            (input?.onlyTrigger !== undefined && drain.trigger !== input.onlyTrigger)
+          ) {
+            return { ended: false, drain, startNow: false } as const;
+          }
+          yield* drainStore.clear;
+          yield* Ref.update(state, (next) => ({ ...next, drain: undefined }));
+          if (!current.held && current.barrier === undefined) yield* open.open;
+          const startNow = yield* Ref.modify(heldStart, (asked): [boolean, HeldStart] =>
+            asked === "deferred" && current.barrier === undefined ? [true, "done"] : [false, asked],
+          );
+          return { ended: true, drain, startNow } as const;
+        }),
+      );
+      if (ended.startNow) yield* runHeldWorkStarter;
+      return ended.ended
+        ? { ended: true, drain: ended.drain }
+        : { ended: false, drain: ended.drain };
+    }),
   };
   return gate;
 });
@@ -662,6 +852,9 @@ const passThrough: WorkAdmissionGate = {
   raiseBarrier: () => Effect.fail(new UpdateHoldMarkerError({ reason: "this gate holds nothing" })),
   noteBarrierRuns: () => Effect.void,
   liftBarrier: Effect.succeed({ lifted: false }),
+  drain: Effect.undefined,
+  startDrain: () => Effect.fail(new UpdateHoldMarkerError({ reason: "this gate holds nothing" })),
+  endDrain: () => Effect.succeed({ ended: false, drain: undefined }),
 };
 
 /** The server provides one shared gate. Tests and tools that do not see the pass-through, which

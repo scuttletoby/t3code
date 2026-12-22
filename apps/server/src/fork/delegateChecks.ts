@@ -43,6 +43,7 @@ import { makeAssistantThreadMarks } from "./assistantThreadMarks.ts";
 import { makeThreadMcpProfilesById } from "./claudeMcpProfile.ts";
 import * as DelegateMcpProfile from "./delegateMcpProfile.ts";
 import * as LaunchMcpProfile from "./launchMcpProfile.ts";
+import { refuseWhileDrained } from "./machineDrain.ts";
 import { markAsked } from "./outsideInputMarks.ts";
 import * as ModelPolicyCheck from "./modelPolicyCheck.ts";
 import * as PlacedWorktree from "./placedWorktree.ts";
@@ -874,6 +875,8 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
       (input.isRetry
         ? Effect.succeed<BeforeWorkspaceResult>({ target: input.target })
         : Effect.gen(function* () {
+            // A drained machine starts no agent: `slots_full` sends a worktree child elsewhere.
+            yield* refuseWhileDrained;
             yield* refuseNonGitWorktree(input);
             const target = yield* ownTarget(input.target, input.requested);
             const policyNote = yield* policyCheck("delegate_task", target, input.requested);

@@ -11,8 +11,11 @@ import * as TestClock from "effect/testing/TestClock";
 import * as EffectOutbox from "./orchestration-v2/EffectOutbox.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import {
+  MACHINE_DRAIN_FILE,
+  makeFileDrainStore,
   makeFileUpdateHoldStore,
   makeWorkAdmissionGate,
+  memoryDrainStore,
   memoryUpdateHoldStore,
   UPDATE_HOLD_MARKER_FILE,
   UpdateHoldMarkerError,
@@ -589,6 +592,146 @@ describe("WorkAdmission", () => {
         expect(yield* gate.barrier).toBeUndefined();
         expect(yield* gate.admit(Effect.succeed(1))).toBe(1);
       }),
+    );
+  });
+
+  // Fork (issue 884 S3): draining this machine before it goes away.
+  describe("machine drain", () => {
+    const owner = { by: "owner", trigger: "owner" } as const;
+    const sleep = { by: "desktop", trigger: "sleep" } as const;
+
+    it.effect("holds new work with no time limit, through a restart, until undrained", () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped();
+        const file = path.join(baseDir, "runtime", MACHINE_DRAIN_FILE);
+        const gate = yield* makeWorkAdmissionGate({
+          drainStore: yield* makeFileDrainStore(baseDir),
+        });
+        const first = yield* gate.startDrain(owner);
+        expect(first).toMatchObject({
+          started: true,
+          drain: { ...owner, since: expect.any(String) },
+        });
+        expect(yield* gate.startDrain(owner)).toEqual({ ...first, started: false });
+        const ran = yield* Ref.make(false);
+        const waiting = yield* Effect.forkChild(gate.admit(Ref.set(ran, true)));
+        // Past the update barrier's age limit: a drain never lifts itself.
+        yield* TestClock.adjust(UPDATE_HOLD_MAX_AGE_MS * 10);
+        yield* settle;
+        expect(yield* Ref.get(ran)).toBe(false);
+        // A restart boots drained from the file.
+        const restarted = yield* makeWorkAdmissionGate({
+          drainStore: yield* makeFileDrainStore(baseDir),
+        });
+        expect(yield* restarted.drain).toEqual(first.drain);
+        expect(yield* restarted.isHeld).toBe(true);
+        expect(yield* restarted.endDrain()).toEqual({ ended: true, drain: first.drain });
+        expect(yield* fs.exists(file)).toBe(false);
+        expect(yield* restarted.endDrain()).toEqual({ ended: false, drain: undefined });
+        yield* gate.endDrain();
+        yield* Fiber.join(waiting);
+        expect(yield* Ref.get(ran)).toBe(true);
+        const next = yield* makeWorkAdmissionGate({
+          drainStore: yield* makeFileDrainStore(baseDir),
+        });
+        expect(yield* next.admit(Effect.succeed(1))).toBe(1);
+      }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+    );
+
+    it.effect(
+      "a lifted barrier or an update's release keeps it drained; undrain starts held work",
+      () =>
+        Effect.gen(function* () {
+          const marker = yield* memoryUpdateHoldStore;
+          const drainStore = yield* memoryDrainStore;
+          yield* marker.set({
+            heldAt: DateTime.formatIso(yield* DateTime.now),
+            targetVersion: "2",
+          });
+          const gate = yield* makeWorkAdmissionGate({ marker, drainStore });
+          const heldStarts = yield* Ref.make(0);
+          yield* gate.setHeldWorkStarter(
+            Ref.update(heldStarts, (count) => count + 1).pipe(Effect.andThen(gate.finishHeldWork)),
+          );
+          yield* gate.heldForUpdate;
+          yield* gate.startDrain(owner);
+          yield* gate.startHeldWork; // the update committed while drained
+          expect(yield* Ref.get(heldStarts)).toBe(0);
+          yield* gate.hold;
+          yield* gate.release;
+          expect(yield* gate.isHeld).toBe(true);
+          yield* gate.endDrain();
+          expect(yield* Ref.get(heldStarts)).toBe(1);
+          expect(yield* gate.isHeld).toBe(false);
+          // Drained under the barrier: its lift leaves the gate held, and so does the drain's end.
+          yield* gate.raiseBarrier({ by: "golive", targetVersion: "3" });
+          yield* gate.startDrain(owner);
+          yield* gate.liftBarrier;
+          expect(yield* gate.isHeld).toBe(true);
+          yield* gate.raiseBarrier({ by: "golive", targetVersion: "4" });
+          yield* gate.endDrain();
+          expect(yield* gate.isHeld).toBe(true);
+          yield* gate.liftBarrier;
+          expect(yield* gate.admit(Effect.succeed(1))).toBe(1);
+        }),
+    );
+
+    it.effect("a wake ends only a sleep's drain; an owner's drain takes over and stays", () =>
+      Effect.gen(function* () {
+        const drainStore = yield* memoryDrainStore;
+        const gate = yield* makeWorkAdmissionGate({ drainStore });
+        const slept = yield* gate.startDrain(sleep);
+        expect(yield* gate.endDrain({ onlyTrigger: "sleep" })).toMatchObject({ ended: true });
+        expect(yield* gate.isHeld).toBe(false);
+        yield* gate.startDrain(sleep);
+        const taken = yield* gate.startDrain(owner);
+        expect(taken).toMatchObject({
+          started: true,
+          drain: { ...owner, since: slept.drain.since },
+        });
+        expect(yield* drainStore.current).toEqual(taken.drain);
+        // A sleep while the owner's drain is on changes nothing; the wake after it ends nothing.
+        expect(yield* gate.startDrain(sleep)).toMatchObject({ started: false, drain: taken.drain });
+        expect(yield* gate.endDrain({ onlyTrigger: "sleep" })).toEqual({
+          ended: false,
+          drain: taken.drain,
+        });
+        expect(yield* gate.isHeld).toBe(true);
+        expect(yield* gate.endDrain()).toEqual({ ended: true, drain: taken.drain });
+        expect(yield* gate.isHeld).toBe(false);
+      }),
+    );
+
+    it.effect(
+      "an unreadable file boots drained; a file that cannot be written or removed says so",
+      () =>
+        Effect.gen(function* () {
+          const drainStore = yield* memoryDrainStore;
+          yield* drainStore.set("invalid");
+          const booted = yield* makeWorkAdmissionGate({ drainStore });
+          expect(yield* booted.drain).toMatchObject({ trigger: "owner" });
+          expect(yield* booted.isHeld).toBe(true);
+          const stuck = yield* makeWorkAdmissionGate({
+            drainStore: {
+              read: Effect.undefined,
+              write: () => Effect.fail(new UpdateHoldMarkerError({ reason: "disk full" })),
+              clear: Effect.fail(new UpdateHoldMarkerError({ reason: "read-only" })),
+            },
+          });
+          expect((yield* Effect.flip(stuck.startDrain(owner))).reason).toBe("disk full");
+          expect(yield* stuck.admit(Effect.succeed(1))).toBe(1);
+          const kept = yield* makeWorkAdmissionGate({
+            drainStore: {
+              read: Effect.succeed({ ...owner, since: "2026-12-22T10:00:00.000Z" }),
+              write: () => Effect.void,
+              clear: Effect.fail(new UpdateHoldMarkerError({ reason: "read-only" })),
+            },
+          });
+          expect((yield* Effect.flip(kept.endDrain())).reason).toBe("read-only");
+          expect(yield* kept.isHeld).toBe(true);
+        }),
     );
   });
 });
