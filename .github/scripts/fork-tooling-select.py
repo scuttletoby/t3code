@@ -702,7 +702,7 @@ def main(argv=None):
         return 0
     changed_path = e('CHANGED_PATHS') or os.path.join(e('RUNNER_TEMP') or '.', 'changed-paths')
     chosen, reason = choose(root, e('EVENT_NAME', ''), e('BASE_REF', ''), e('DEFAULT_BRANCH', ''),
-                            e('FORK_CI_TOOLING_SELECT', ''), e('GITHUB_EVENT_PATH', ''), changed_path,
+                            e('FORK_CI_TOOLING_SELECT', ''), e('PR_EVENT_PATH') or e('GITHUB_EVENT_PATH', ''), changed_path,
                             e('VERIFY_BASE', ''))
     secret = secret_gate(root, e('EVENT_NAME', ''), changed_path, e('FORK_CI_TOOLING_SELECT', ''), e('VERIFY_BASE', ''))
     if chosen is None:
