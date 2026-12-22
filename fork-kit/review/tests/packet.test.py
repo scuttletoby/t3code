@@ -332,7 +332,7 @@ class Packet(unittest.TestCase):
             ('notice', 'root-cause: #7 is a bug fix (#3 bug) and its body has every part'))
         self.answers[f'api repos/{SLUG}/check-runs/21/annotations?per_page=100'] = notes(
             ('notice', 'root-cause: #7 is a bug fix (#3 bug) and its body has every part'),
-            ('notice', 'root-cause: #7 regression test fails on the merge base with the fix taken out: it proves the fix'))
+            ('notice', 'root-cause: #7 regression test fails on the merge base with the fix taken out'))
         self.answers[f'api repos/{SLUG}/check-runs/15/annotations?per_page=100'] = notes(('warning', 'Node 20 is old'))
         r, text = self.packet()
         self.assertEqual(r.returncode, 0, r.stderr)

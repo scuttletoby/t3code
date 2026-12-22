@@ -44,8 +44,9 @@ bytes: nothing in it comes from the clock or the machine.
 
 Exit 0: packet written. Exit 1: packet written with gaps (a linked issue, the comments, the reviews or the head's
 root-cause notes gh could not read); each gap is listed under "Gaps" at the top of the packet and as a WARN line on
-stderr. Exit 2: no packet (wrong head, unknown lens, no base commit, not the base's copy, gh failed on the pull request itself). Exit 3: the packet
-could not be written to --out. On exit 2 and 3 an older packet at --out is removed (emptied when it cannot be).
+stderr. Exit 2: no packet (wrong head, unknown lens, no base commit, not the base's copy, gh failed on the pull
+request itself). Exit 3: the packet could not be written to --out. On exit 2 and 3 an older packet at --out is removed
+(emptied when it cannot be).
 """
 import argparse
 import json
