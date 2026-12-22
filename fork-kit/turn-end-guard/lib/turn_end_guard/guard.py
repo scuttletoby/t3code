@@ -50,6 +50,7 @@ PROJECT_KEYS = {'repo', 'author', 'waitListCommand', 'armPattern', 'prCacheSecon
 OPEN_LINE = re.compile(r'^\s*[-*+]\s+\[ \]\s*(.*)$')
 WAKE = re.compile(r'\|\s*wake:\s*([^|\s]*)', re.I)
 PR_REF = re.compile(r'#(\d+)(?!\d)')
+ISSUE_REF = re.compile(r'\b(?:fixes|part of)\s+#(\d+)(?!\d)', re.I)  # a pull request body's `## Issues` lines
 REPO = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')
 
 
@@ -342,29 +343,42 @@ def normal_wait(w):
     return w
 
 
+def is_int(n):
+    return isinstance(n, int) and not isinstance(n, bool)
+
+
 def read_pr_cache(cache):
-    """(time, [pr number] or None, error) from the cache file, or None when it is missing or not the guard's shape
-    (a hand-edited or foreign file is refetched, never trusted)."""
+    """(time, {pr number: (issue it names)} or None, error) from the cache file, or None when it is missing or not
+    the guard's shape (a hand-edited or foreign file is refetched, never trusted). A cache without `issues` (an
+    older guard's) names no issues."""
     try:
         with open(cache, encoding='utf-8') as f:
             c = json.load(f)
-        at, prs, err = c['at'], c['prs'], c.get('error')
+        at, prs, err, issues = c['at'], c['prs'], c.get('error'), c.get('issues', {})
     except (OSError, ValueError, KeyError, TypeError):
         return None
     ok_at = isinstance(at, (int, float)) and not isinstance(at, bool)
-    ok_prs = prs is None or isinstance(prs, list) and all(isinstance(n, int) and not isinstance(n, bool) for n in prs)
-    if not ok_at or not ok_prs or (prs is None and not isinstance(err, str)):
+    ok_prs = prs is None or isinstance(prs, list) and all(is_int(n) for n in prs)
+    ok_issues = isinstance(issues, dict) and all(isinstance(v, list) and all(is_int(i) for i in v)
+                                                 for v in issues.values())
+    if not ok_at or not ok_prs or not ok_issues or (prs is None and not isinstance(err, str)):
         return None
-    return float(at), prs, err
+    return float(at), None if prs is None else {n: tuple(issues.get(str(n), ())) for n in prs}, err
+
+
+def body_issues(body):
+    """The issues a pull request body says it fixes or is part of (`Fixes #N`, `Part of #N`), sorted."""
+    return tuple(sorted({int(n) for n in ISSUE_REF.findall(body)})) if isinstance(body, str) else ()
 
 
 def open_prs(project, paths, now, refresh=None):
-    """([pr number], None, at) or (None, why unknown, at): `at` the time of the answer. One `gh pr list` per repo and
-    author per prCacheSeconds for every thread of the user (a shared API budget); a failure is cached as long, so a
-    rate limit is not hammered. The cache lock is waited for at most LOCK_WAIT seconds; then the last answer is used
-    with a warning if it is younger than PR_CACHE_FALLBACK, and otherwise the pull requests are not checked (a merged
-    PR must not block). `refresh(at, prs)`: True when a cached answer is too old for the caller (a `watch:#<n>` written
-    after it and missing from it), so it is fetched again: at most once per ledger change."""
+    """({pr number: (issue its body fixes or is part of)}, None, at) or (None, why unknown, at): `at` the time of
+    the answer. One `gh pr list` per repo and author per prCacheSeconds for every thread of the user (a shared API
+    budget); a failure is cached as long, so a rate limit is not hammered. The cache lock is waited for at most
+    LOCK_WAIT seconds; then the last answer is used with a warning if it is younger than PR_CACHE_FALLBACK, and
+    otherwise the pull requests are not checked (a merged PR must not block). `refresh(at, prs)`: True when a cached
+    answer is too old for the caller (a `watch:#<n>` written after it and missing from it), so it is fetched again:
+    at most once per ledger change."""
     key = hashlib.sha256(f'{project["repo"]}\0{project["author"]}'.encode()).hexdigest()[:16]
     cache = os.path.join(paths.state, f'pr-cache-{key}.json')
     with Locked(cache + '.lock') as lock:
@@ -380,14 +394,15 @@ def open_prs(project, paths, now, refresh=None):
                 c[1] is not None and refresh is not None and refresh(c[0], c[1])):
             return (c[1], None, c[0]) if c[1] is not None else (None, f'gh pr list failed ({c[2]}) (cached)', c[0])
         data, err = run_json(['gh', 'pr', 'list', '--repo', project['repo'], '--author', project['author'],
-                              '--state', 'open', '--json', 'number', '--limit', '200'], GH_TIMEOUT)
+                              '--state', 'open', '--json', 'number,body', '--limit', '200'], GH_TIMEOUT)
         prs = None
         if err is None:
-            if isinstance(data, list) and all(isinstance(d, dict) and isinstance(d.get('number'), int) for d in data):
-                prs = sorted(d['number'] for d in data)
+            if isinstance(data, list) and all(isinstance(d, dict) and is_int(d.get('number')) for d in data):
+                prs = {d['number']: body_issues(d.get('body')) for d in sorted(data, key=lambda d: d['number'])}
             else:
                 err = 'gh printed no list of pull requests'
-        write_json(cache, {'at': now, 'prs': prs, 'error': err})
+        write_json(cache, {'at': now, 'prs': None if prs is None else list(prs), 'error': err,
+                           'issues': {str(n): list(i) for n, i in (prs or {}).items() if i}})
         return prs, (f'gh pr list failed ({err})' if err else None), now
 
 
@@ -735,7 +750,7 @@ def judge(thread, project, paths, event, now, check_owed=True):
             bg_new[ref] = bg_alive(paths, ref, procs)
         return bg_new[ref]
 
-    covered_by_ledger, live_lines = set(), 0
+    covered_by_ledger, child_issues, live_lines = set(), set(), 0
     for n, item, wakes in lines:
         key, shown = 'ledger\0' + item + '\0' + '\0'.join(sorted(w.lower() for w in wakes)), clip(item)
         if not wakes:
@@ -784,6 +799,8 @@ def judge(thread, project, paths, event, now, check_owed=True):
             continue
         live_lines += 1
         covered_by_ledger.update(int(x) for x in PR_REF.findall(item))
+        if any(w.lower().startswith('agent:') for w in wakes):
+            child_issues.update(int(x) for x in PR_REF.findall(item))
         covered_by_ledger.update(int(x) for w in wakes if not w.lower().startswith('watch:')
                                  for x in PR_REF.findall(w))
         covered_by_ledger.update(int(m.group(2)) for w in wakes if w.lower().startswith('watch:')
@@ -821,7 +838,8 @@ def judge(thread, project, paths, event, now, check_owed=True):
                 if w.get('kind') == 'pr' and isinstance(spec.get('number'), int):
                     covered.add(spec['number'])
                 covered.update(int(x) for x in PR_REF.findall(str(w.get('note') or '')))
-        left = [n for n in prs or [] if n not in covered]
+        # a child's pull request: it names an issue whose open line waits on that child (agent: is taken on trust)
+        left = [n for n in prs or [] if n not in covered and not child_issues.intersection(prs[n])]
         if left and project.get('armPattern'):
             lines_now = procs.cmdlines()
             left = [n for n in left if not any(arm_match(project['armPattern'], n, c) for c in lines_now)]

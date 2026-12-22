@@ -48,9 +48,9 @@ class Guard(unittest.TestCase):
         with open(os.path.join(self.home, '.config', 'turn-end-guard', 'config.json'), 'w') as f:
             json.dump({'version': 1, 'threads': {THREAD: 'proj'}, 'projects': {'proj': p}}, f)
 
-    def prs(self, numbers):
+    def prs(self, numbers, bodies=None):
         with open(self.prs_file, 'w') as f:
-            json.dump([{'number': n} for n in numbers], f)
+            json.dump([dict({'number': n}, **({'body': bodies[n]} if n in (bodies or {}) else {})) for n in numbers], f)
         if os.path.exists(self.state):                       # a new gh answer, not the cached one
             for n in os.listdir(self.state):
                 if n.startswith('pr-cache-'):
@@ -131,6 +131,29 @@ class Guard(unittest.TestCase):
         self.assertIsNone(self.stop())
         self.ledger('- [ ] merge #43 once green\n')            # no wake: the line no longer covers #43
         self.assertIn('#43', self.blocked())
+
+    CHILD_PRS = {45: 'Child work.\n\n## Issues\nFixes #2537\n', 46: '## Issues\nPart of #2538: done S2\n'}
+
+    def test_a_pull_request_of_a_running_child_is_covered_by_its_agent_line(self):
+        self.prs([45, 46], self.CHILD_PRS)
+        self.ledger('- [ ] fix #2537 | wake: agent:writer-1\n'
+                    '- [ ] S2 and S3 of #2538 | wake: owner | wake: agent:writer-2\n')
+        self.assertIsNone(self.stop())
+
+    def test_a_child_pull_request_blocks_again_once_the_childs_line_is_closed(self):
+        self.prs([45], self.CHILD_PRS)
+        self.ledger('- [ ] fix #2537 | wake: agent:writer-1\n')
+        self.assertIsNone(self.stop())
+        self.ledger('- [x] fix #2537 | wake: agent:writer-1\n')       # the child reported back and ended
+        self.assertIn('open pull request #45', self.blocked())
+
+    def test_a_pull_request_whose_owner_is_unknown_still_blocks(self):
+        self.prs([45, 47, 48, 49], {**self.CHILD_PRS, 47: 'Fixes #2539\n', 48: 'See #2537\n', 49: 'Fixes #2540\n'})
+        self.ledger('- [ ] fix #2537 | wake: agent:writer-1\n- [ ] fix #2539 | wake: thread:other-orch\n')
+        reason = self.blocked()
+        self.assertNotIn('#45', reason, 'its child runs')
+        for n in (47, 48, 49):
+            self.assertIn(f'open pull request #{n}', reason, 'no open agent: line names an issue it fixes')
 
     def test_a_t3_pull_request_watch_is_a_wake_for_that_pull_request(self):
         self.prs([42, 43])
