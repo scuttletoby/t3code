@@ -557,24 +557,34 @@ describe("WorkAdmission", () => {
         }),
       );
 
-      it.effect("a barrier nobody lifts lifts itself, and the held work starts", () =>
-        Effect.gen(function* () {
-          const { marker, gate } = yield* startedGate;
-          yield* gate.raiseBarrier(raise);
-          yield* TestClock.adjust(60_000);
-          const behind = yield* boot(marker, ["run-held"]);
-          yield* behind.gate.startHeldWork;
-          yield* TestClock.adjust(UPDATE_HOLD_MAX_AGE_MS - 120_000);
-          yield* settle;
-          expect(yield* behind.gate.isHeld).toBe(true);
-          yield* TestClock.adjust(60_000);
-          yield* settle;
-          expect(yield* behind.gate.isHeld).toBe(false);
-          expect(yield* Ref.get(behind.heldStarts)).toBe(1);
-          expect(yield* marker.current).toBeUndefined();
-          // The process that raised it lifts it too, at the same time.
-          expect(yield* gate.isHeld).toBe(false);
-        }),
+      it.effect(
+        "a barrier nobody lifts lifts itself: held work starts, waiting tool calls go on",
+        () =>
+          Effect.gen(function* () {
+            const { marker, gate } = yield* startedGate;
+            expect(yield* gate.waitForBarrierLift).toBe(false);
+            yield* gate.raiseBarrier(raise);
+            // A tool call waiting at its safe point (cleanPauseGate.ts) on each process.
+            const raisedWait = yield* Effect.forkChild(gate.waitForBarrierLift);
+            yield* TestClock.adjust(60_000);
+            const behind = yield* boot(marker, ["run-held"]);
+            const bootWait = yield* Effect.forkChild(behind.gate.waitForBarrierLift);
+            yield* behind.gate.startHeldWork;
+            yield* TestClock.adjust(UPDATE_HOLD_MAX_AGE_MS - 120_000);
+            yield* settle;
+            expect(yield* behind.gate.isHeld).toBe(true);
+            expect(bootWait.pollUnsafe()).toBeUndefined();
+            expect(raisedWait.pollUnsafe()).toBeUndefined();
+            yield* TestClock.adjust(60_000);
+            yield* settle;
+            expect(yield* behind.gate.isHeld).toBe(false);
+            expect(yield* Ref.get(behind.heldStarts)).toBe(1);
+            expect(yield* marker.current).toBeUndefined();
+            // The process that raised it lifts it too, at the same time.
+            expect(yield* gate.isHeld).toBe(false);
+            expect(yield* Fiber.join(bootWait)).toBe(true);
+            expect(yield* Fiber.join(raisedWait)).toBe(true);
+          }),
       );
     });
 
