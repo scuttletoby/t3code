@@ -368,31 +368,42 @@ exec {REAL_GIT} "$@"
 
     def test_default_bounds_fit_every_checkout(self):
         """The defaults: waits 5, 10, 20 s, 90 s a try, 150 s in all. Each git_retry call of a step (a checkout step's
-        fetch and the checkout after it both) may take its total (its own GIT_RETRY_TOTAL, else 150 s) plus the 5 s kill
-        grace. Their sum along the longest way through the step (an `if` block that ends in `exit 0` is a way of its
-        own) stays inside the step's timeout and leaves at least 2 minutes of the job's timeout to its other steps."""
+        fetch and the checkout after it both) may take its total plus the 5 s kill grace: its own GIT_RETRY_TOTAL, else
+        the largest one the step exported before it, else 150 s. Their sum along the longest way through the step (an
+        `if` block with no else whose last statement is `exit 0` is a way of its own) stays inside the step's timeout
+        and leaves at least 2 minutes of the job's timeout to its other steps."""
         self.assertIn('${GIT_RETRY_WAITS:-5 10 20}', FUNCTION)
         self.assertIn('${GIT_RETRY_TRY:-90}', FUNCTION)
         self.assertIn('${GIT_RETRY_TOTAL:-150}', FUNCTION)
         call = re.compile(r"(?:GIT_RETRY_TOTAL=(\d+)\s+(?:\w+=\S+\s+)*)?git_retry\s+(?:fetch|checkout|-c)\b")
+        exported = re.compile(r"\bexport\b[^;]*\bGIT_RETRY_TOTAL=(\d+)")
         opens, closes = re.compile(r"(?:^|[;&|]\s*|\b(?:then|else|do)\s+)if\b"), re.compile(r"(?:^|[;&|]\s*)fi\b")
         for path in sorted(WORKFLOWS.glob("fork-*.y*ml")):
             for job_id, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 for step in job.get("steps") or []:
-                    ways, done, block, depth = [], 0, None, 0
+                    ways, done, block, depth, total = [], 0, None, 0, 150
                     for line in code_lines(str(step.get("run", ""))):
-                        cost = 0 if line.startswith("echo") else sum(int(m[1] or 150) + 5 for m in call.finditer(line))
-                        if block is None and opens.match(line) and re.search(r"\bthen\b", line):
-                            block = [0, False]
+                        cost = 0 if line.startswith("echo") else sum(int(m[1] or total) + 5 for m in call.finditer(line))
+                        # The Checkout step exports its longer bounds only for a whole tree (no SPARSE).
+                        if "${#sparse[@]}" not in line or not (step.get("env") or {}).get("SPARSE"):
+                            total = max([total] + [int(n) for n in exported.findall(line)])
+                        is_if = re.search(r"\bthen\b", line) and opens.match(line)
+                        if block is None and is_if:
+                            block = {"cost": 0, "last": "", "branched": False}
                         if block is None:
                             done += cost
                             continue
-                        block[0] += cost
-                        block[1] |= line == "exit 0"
+                        if depth == 1 and re.match(r"(?:else|elif)\b", line):
+                            block["branched"] = True
+                        elif depth == 1 and not closes.match(line):
+                            block["last"] = line
+                        block["cost"] += cost
                         depth += len(opens.findall(line)) * bool(re.search(r"\bthen\b", line)) - len(closes.findall(line))
                         if depth == 0:
-                            ways += [done + block[0]] if block[1] else []
-                            done += 0 if block[1] else block[0]
+                            if block["last"] == "exit 0" and not block["branched"]:
+                                ways.append(done + block["cost"])
+                            else:
+                                done += block["cost"]
                             block = None
                     worst = max(ways + [done])
                     if not worst:
@@ -401,7 +412,6 @@ exec {REAL_GIT} "$@"
                         if "timeout-minutes" in step:
                             self.assertLess(worst, step["timeout-minutes"] * 60)
                         self.assertLessEqual(worst + 120, job["timeout-minutes"] * 60)
-
 
 # --- End to end: the real steps against a local remote ------------------------------------------------------------
 ENV_DROP = {"GH_TOKEN", "GITHUB_TOKEN", "GITHUB_ACTIONS", "http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
