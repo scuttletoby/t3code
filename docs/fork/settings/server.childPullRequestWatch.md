@@ -20,6 +20,10 @@ to watch every pull request its children open, or it does not hear when CI ends 
   turn. A child on a linked machine is not covered yet.
 - The handled list lives in memory. After a restart only links of the last 10 minutes can be acted
   on again, and the parent's own list still wins.
+- With this on or off, every watched pull request's head whose checks all ended (green, or red and
+  which checks failed) goes into the head ledger, the loop check's history
+  ([`server.armedSweep`](server.armedSweep.md)), so it exists with the sweep off. A head already
+  there with the same result keeps its place.
 
 Switch on in `settings.json`: `"childPullRequestWatch": true` (read at each list change, no
 restart).

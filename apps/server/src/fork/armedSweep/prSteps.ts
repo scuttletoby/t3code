@@ -239,6 +239,7 @@ export function judgeState(input: Listed, rules: StepRules, nowMs: number): Step
     // CI alone: the labels were judged above.
     pull: { ...pull, armed: true, labels: [], checks: ciChecks(pull, ciChecksOf(rules.config)) },
     previous: undefined,
+    pushes: [],
     nowMs,
     // No previous sweep: a head is never stalled here, only waiting, red or green.
     settings: {
