@@ -1,0 +1,32 @@
+{
+  "format": "t3-search/1",
+  "title": "Entrance staging",
+  "seed": 7,
+  "count": 40,
+  "params": {
+    "doorWidth": { "min": 1, "max": 4, "step": 1 },
+    "markerSize": { "min": 0.5, "max": 3 },
+    "reveal": { "values": ["early", "late", "none"] }
+  },
+  "generator": { "command": ["./adapter/generate.sh"], "version": "3" },
+  "evaluators": [
+    {
+      "id": "walk",
+      "kind": "simulator",
+      "command": ["./adapter/walk.sh"],
+      "version": "5",
+      "timeoutSeconds": 120
+    },
+    {
+      "id": "product",
+      "kind": "product",
+      "stage": "finalists",
+      "command": ["./adapter/check.sh"],
+      "version": "1"
+    }
+  ],
+  "rank": "walk",
+  "features": ["openness", "brightness", "routeLength"],
+  "finalists": { "max": 3, "distance": 0.15 },
+  "run": { "jobs": 2, "via": ["heavy", "--kind", "search", "--mb", "1024"] }
+}
