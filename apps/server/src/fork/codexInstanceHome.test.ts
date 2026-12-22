@@ -8,7 +8,11 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
+import * as PubSub from "effect/PubSub";
+import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 
 import * as ServerConfig from "../config.ts";
 import {
@@ -16,6 +20,7 @@ import {
   materializeCodexShadowHome,
   resolveCodexHomeLayout,
 } from "../provider/Drivers/CodexHomeLayout.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { deriveProviderInstanceConfigMap } from "../provider/ProviderInstanceRegistryHydration.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as TerminalManager from "../terminal/Manager.ts";
@@ -165,6 +170,114 @@ it.layer(layer)("fork Codex instance home", (it) => {
         }),
       ),
     ),
+  );
+
+  const writeSettings = Effect.fn(function* (text: string) {
+    const { settingsPath } = yield* ServerConfig.ServerConfig;
+    yield* (yield* FileSystem.FileSystem).writeFileString(settingsPath, text);
+  });
+  const codexInstances = (...ids: ReadonlyArray<string>) =>
+    JSON.stringify({
+      providerInstances: Object.fromEntries(ids.map((id) => [id, { driver: "codex" }])),
+    });
+  const signedIn = Effect.fn(function* (id: string) {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const shadowHome = yield* shadowOf(id);
+    yield* fs.makeDirectory(shadowHome, { recursive: true });
+    yield* fs.writeFileString(path.join(shadowHome, "auth.json"), "{}");
+    return shadowHome;
+  });
+  // The registry's instances are `owners`; each change publishes like a reconcile does.
+  const removedHomesWatcher = Effect.fn(function* (initialOwners: ReadonlyArray<string>) {
+    let owners = initialOwners;
+    const changes = yield* PubSub.unbounded<void>();
+    const sweeps = yield* Queue.unbounded<void>();
+    const registry = ProviderInstanceRegistry.ProviderInstanceRegistry.of({
+      getInstance: () => Effect.undefined,
+      listInstances: Effect.sync(() =>
+        owners.map(
+          (id) => ({ instanceId: ProviderInstanceId.make(id) }) as unknown as ProviderInstance,
+        ),
+      ).pipe(Effect.tap(() => Queue.offer(sweeps, undefined))),
+      listUnavailable: Effect.succeed([]),
+      streamChanges: Stream.empty,
+      subscribeChanges: PubSub.subscribe(changes),
+    });
+    yield* Layer.build(
+      ForkCodexHome.removedProviderHomesLayer.pipe(
+        Layer.provide(Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, registry)),
+      ),
+    );
+    yield* Queue.take(sweeps);
+    return {
+      // Changes run one at a time, so the repeat's sweep starting means the first one's is done.
+      change: (next: ReadonlyArray<string>) =>
+        Effect.gen(function* () {
+          owners = next;
+          yield* PubSub.publishAll(changes, [undefined, undefined]);
+          yield* Queue.take(sweeps);
+          yield* Queue.take(sweeps);
+        }),
+    };
+  });
+
+  it.effect.skipIf(!symlinksSupported)(
+    "deletes a removed Codex provider's sign-in folder, not another's nor the shared home it links",
+    () =>
+      Effect.gen(function* () {
+        const { fs, path, sharedHome } = yield* sharedHomeIn();
+        const sharedSessions = path.join(sharedHome, "sessions");
+        yield* fs.makeDirectory(sharedSessions, { recursive: true });
+        yield* fs.writeFileString(path.join(sharedSessions, "rollout.jsonl"), "");
+        const personal = yield* signedIn("personal");
+        const work = yield* signedIn("work");
+        for (const home of [personal, work]) {
+          yield* fs.symlink(sharedSessions, path.join(home, "sessions"));
+        }
+        yield* writeSettings(codexInstances("personal", "work"));
+        const { change } = yield* removedHomesWatcher(["personal", "work"]);
+        expect(yield* fs.exists(path.join(personal, "auth.json"))).toBe(true);
+
+        yield* writeSettings(codexInstances("work"));
+        yield* change(["work"]);
+        expect(yield* fs.exists(path.dirname(personal))).toBe(false);
+        expect(yield* fs.exists(path.join(work, "auth.json"))).toBe(true);
+        expect(yield* fs.readDirectory(sharedSessions)).toEqual(["rollout.jsonl"]);
+      }).pipe(Effect.scoped),
+  );
+
+  it.effect("deletes at start an old sign-in folder that no provider owns", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const old = yield* signedIn("old_personal");
+      const kept = yield* signedIn("kept");
+      yield* writeSettings(codexInstances("kept"));
+      yield* removedHomesWatcher(["kept"]);
+      expect(yield* fs.exists(old)).toBe(false);
+      expect(yield* fs.exists(kept)).toBe(true);
+    }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "deletes no sign-in folder the settings file names, nor any while it does not parse",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const named = yield* signedIn("named");
+        const unnamed = yield* signedIn("unnamed");
+        // The server runs on defaults then, so the registry lists none of them.
+        yield* writeSettings('{ "providerInstances": { "named": ');
+        const { change } = yield* removedHomesWatcher([]);
+        expect(yield* fs.exists(named)).toBe(true);
+        expect(yield* fs.exists(unnamed)).toBe(true);
+
+        // Valid JSON the server still could not decode: the ids it names keep their folders.
+        yield* writeSettings(codexInstances("named"));
+        yield* change([]);
+        expect(yield* fs.exists(named)).toBe(true);
+        expect(yield* fs.exists(unnamed)).toBe(false);
+      }).pipe(Effect.scoped),
   );
 });
 
