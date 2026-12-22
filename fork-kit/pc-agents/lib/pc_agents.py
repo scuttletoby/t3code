@@ -136,7 +136,7 @@ CODE = {'fork-kit/pc-agents/sbin/pc-agents': ('sbin/pc-agents', 0o755),
         'fork-kit/pc-agents/lib/attestation.py': ('lib/attestation.py', 0o644),
         'fork-kit/pc-agents/lib/sigstore-trust.json': ('lib/sigstore-trust.json', 0o644)}
 # The caretaker's own files, as caretaker-user-install copies them (its bin finds lib/ and common/ beside it)
-CARETAKER_LIB = ('apply', 'cli', 'docs', 'gh', '__init__', 'mainred', 'prune', 'report', 'rules', 'snapshot', 'work')
+CARETAKER_LIB = ('apply', 'cli', 'docs', 'gh', '__init__', 'mainred', 'onrelease', 'prune', 'report', 'rules', 'snapshot', 'work')
 CODE['fork-kit/caretaker/bin/caretaker'] = ('caretaker/bin/caretaker', 0o755)
 CODE['fork-kit/common/t3_api.py'] = ('caretaker/common/t3_api.py', 0o644)
 for _n in CARETAKER_LIB:
