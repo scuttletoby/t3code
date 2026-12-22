@@ -46,6 +46,38 @@ const HELD_UNSEEN =
   "The queue was paused before this could start. Resume thread or Send now starts it, unless its provider is turned off for this project.";
 /** The notice ProviderRuntimeRecoveryService.ts leaves on a turn the server cut off. */
 const RESTART_NOTICE_TITLES = new Set(["Server restarted", "Server shut down"]);
+/** The failure `failQueuedRunStart` in Orchestrator.ts gives a queued run it could not start. */
+const QUEUED_START_FAILED = "queued_start_failed";
+
+export interface QueuedStartFailure {
+  readonly run: ThreadStructure["runs"][number];
+  readonly message: ThreadStructure["messages"][number];
+  readonly reason: string;
+}
+
+/**
+ * A person's queued message the server could not start, while nothing has run since; `null`
+ * otherwise. Its run is failed for good and the rest of the queue is held, so only a new send
+ * retries it; an agent's or automation's message is theirs to send again, not the person's.
+ */
+export function queuedStartFailure(
+  projection: Pick<ThreadStructure, "runs" | "turnItems" | "messages">,
+): QueuedStartFailure | null {
+  const run = latestExecutedRun(projection.runs);
+  const failure = latestRootProviderFailure(run, projection.turnItems);
+  if (run === null || failure?.code !== QUEUED_START_FAILED) return null;
+  const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
+  if (
+    message === undefined ||
+    message.createdBy !== "user" ||
+    message.scheduledTaskId !== undefined ||
+    message.notification !== undefined ||
+    message.delegatedCompletion !== undefined
+  ) {
+    return null;
+  }
+  return { run, message, reason: failure.message };
+}
 
 /**
  * Why a queued row waits although no turn runs, and what starts it; `null` when it does not.
@@ -111,6 +143,9 @@ export function queuePauseReason(
     return latestRootProviderFailure(limited, turnItems)?.resetAt == null
       ? null
       : "Its provider hit a usage limit on an earlier turn. Send now starts it without waiting for the reset.";
+  }
+  if (latestRootProviderFailure(last, turnItems)?.code === QUEUED_START_FAILED) {
+    return `The queued message before this could not start, so the queue stopped. ${STARTS_HELD}`;
   }
   if (last?.status === "failed" && last.providerInstanceId === run.providerInstanceId) {
     const failure = latestRootProviderFailure(last, turnItems);
