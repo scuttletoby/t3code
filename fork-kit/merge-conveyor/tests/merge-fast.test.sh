@@ -1,24 +1,28 @@
 #!/bin/bash
 # Tests for merge-fast.sh (the conveyor's fast lane). A fake gh first on PATH reads
 # open PRs from $FAKE/prs.json, records labels and merges in files, answers the hold query with 0 runs. Nothing real is
-# merged or labelled; catch-up-rebase is a stub that logs its call.
+# merged or labelled; catch-up-rebase is a stub that logs its call. Every run reads the fork's own config
+# (.github/merge-conveyor.json) unless a test gives another (CFG); the fake answers for that config's repository,
+# base branch and workflows (REPO, BASE, MOVESWF, NIGHTWF).
 set -u
-HERE=$(cd "$(dirname "$0")/.." && pwd)
+HERE=$(cd "$(dirname "$0")/.." && pwd); FORK_CFG="$HERE/../../.github/merge-conveyor.json"
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/merge-fast-test.XXXXXX"); trap 'rm -rf "${ROOT:?}"' EXIT
 ORIG_PATH=$PATH; pass=0; fail=0
+use_config(){ CFG=$1; REPO=$(jq -r .repository "$1"); BASE=$(jq -r .baseBranch "$1")
+  MOVESWF=$(jq -r .workflows.movesBase "$1"); NIGHTWF=$(jq -r .workflows.baseNightly "$1"); export REPO BASE MOVESWF NIGHTWF; }
 ok(){ if [ "$2" = "$3" ]; then pass=$((pass+1)); echo "ok   $1"; else fail=$((fail+1)); echo "FAIL $1: got '$2' want '$3'"; fi; }
 setup(){
   T="$ROOT/$1"; mkdir -p "$T/bin" "$T/s"; export FAKE="$T/fake"; mkdir -p "$FAKE"; : >"$FAKE/calls.log"; : >"$FAKE/merged"
-  echo tip1 >"$FAKE/tip"
+  echo tip1 >"$FAKE/tip"; use_config "$FORK_CFG"
   cat >"$T/bin/gh" <<'GH'
 #!/bin/bash
 echo "$*" >>"$FAKE/calls.log"; args=("$@")
 flag(){ local i; for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" = "$1" ] && { echo "${args[i+1]}"; return 0; }; done; return 1; }
 prs(){ jq -c --rawfile m "$FAKE/merged" '[.[] | .number as $k | if (($m|split("\n")) | index($k|tostring)) then .state="MERGED" | .mergeCommit={oid:"m\(.number)"} else . end]' "$FAKE/prs.json"; }
 case "$*" in
-  "api repos/scuttletoby/t3code/actions/workflows/fork-follow.yml/runs?status="*)
+  "api repos/$REPO/actions/workflows/$MOVESWF/runs?status="*)
     jq -rn "{total_count:0,workflow_runs:[]}|$(flag --jq)";;
-  "api repos/scuttletoby/t3code/commits/main"*) cat "$FAKE/tip";;
+  "api repos/$REPO/commits/$BASE"*) cat "$FAKE/tip";;
   "pr list"*) prs | jq -c '[.[]|select(.state=="OPEN")]';;
   "pr view"*) prs | jq -c "$(cat "$FAKE/view_pre" 2>/dev/null || echo .)" | jq -r --argjson n "$3" ".[]|select(.number==\$n)|$(flag --jq || echo .)";;
   "pr edit"*) [ -e "$FAKE/edit_fail" ] && exit 1; [ -e "$FAKE/add_fail" ] && case " $* " in *" --add-label "*) exit 1;; esac; [ -e "$FAKE/remove_fail" ] && case " $* " in *" --remove-label "*) exit 1;; esac; for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" = --add-label ] && echo "$3 ${args[i+1]}" >>"$FAKE/labels"; done; true;;
@@ -33,11 +37,11 @@ case "$*" in
   "run list"*) c=$(flag --commit); cat "$FAKE/runs/$c.json" 2>/dev/null || echo '[]';;
   "workflow run"*) f="$FAKE/dispatch_fail"; [ -e "$f.$(flag --ref)" ] && f="$f.$(flag --ref)"
     [ -e "$f" ] && { cat "$f" >&2; exit 1; }; echo "$*" >>"$FAKE/dispatches";;
-  "api repos/scuttletoby/t3code/actions/jobs/"*/logs*) j=${2%/logs}; cat "$FAKE/jobs/${j##*/}.log" 2>/dev/null;;
-  "api repos/scuttletoby/t3code/actions/jobs/"*) j=${2##*/}; jq -r "$(flag --jq)" "$FAKE/jobs/$j.json";;
-  "api repos/scuttletoby/t3code/actions/workflows/fork-tests-daily.yml/runs"*) jq -rn "{workflow_runs:[{id:900}]}|$(flag --jq)";;
-  "api repos/scuttletoby/t3code/actions/runs/900/jobs"*) jq -r "$(flag --jq)" "$FAKE/mainjobs.json";;
-  "api repos/scuttletoby/t3code/issues/"*/events*) e=${2#repos/scuttletoby/t3code/issues/}; e=${e%%/*}
+  "api repos/$REPO/actions/jobs/"*/logs*) j=${2%/logs}; cat "$FAKE/jobs/${j##*/}.log" 2>/dev/null;;
+  "api repos/$REPO/actions/jobs/"*) j=${2##*/}; jq -r "$(flag --jq)" "$FAKE/jobs/$j.json";;
+  "api repos/$REPO/actions/workflows/$NIGHTWF/runs"*) jq -rn "{workflow_runs:[{id:900}]}|$(flag --jq)";;
+  "api repos/$REPO/actions/runs/900/jobs"*) jq -r "$(flag --jq)" "$FAKE/mainjobs.json";;
+  "api repos/$REPO/issues/"*/events*) e=${2#repos/$REPO/issues/}; e=${e%%/*}
     if [ -e "$FAKE/events/$e.json" ]; then jq -r "$(flag --jq)" "$FAKE/events/$e.json" 2>/dev/null; else echo '[]' | jq -r "$(flag --jq)"; fi;;
   "issue list"*) cat "$FAKE/issues.json" 2>/dev/null || echo "[]";;
   "issue create"*) n=$(( $(jq length "$FAKE/issues.json" 2>/dev/null || echo 0) + 100 ))
@@ -77,7 +81,7 @@ pr(){
           else [run("fork-full-result";6) | .conclusion=(if $fc!="" then "FAILURE" else "SUCCESS" end)] end))}'
 }
 # The kit's merge-fast.sh runs on a state folder of its own.
-fast(){ MF_DIR="$T/s" MF_CU_BIN="$T/catchup.py" MF_CU_CONFIG=/dev/null MF_SLEEP=0 bash "$HERE/merge-fast.sh" >>"$T/out" 2>&1; echo "rc=$?"; }
+fast(){ MF_CONFIG="$CFG" MF_DIR="$T/s" MF_CU_BIN="$T/catchup.py" MF_CU_CONFIG=/dev/null MF_SLEEP=0 bash "$HERE/merge-fast.sh" >>"$T/out" 2>&1; echo "rc=$?"; }
 
 # 1. Green + mergeable merge (merge-first first, then low number), each with the deferred label and audit lines;
 #    red, pending, draft, held-label and UNKNOWN PRs are left alone; nothing is relabelled.
@@ -334,7 +338,7 @@ ok "ready comment: label back = merged, no second comment" "$(sort "$FAKE/merge_
 
 # 5d. Owner-only fast lane in the public fork (owner 12-18): an outside author's PR, green, red or cheap, is never merged,
 #     labelled, re-run or bypassed (logged once per head); an owner App's PR (gh prints "app/<slug>") merges. In a
-#     private repo (MF_OWNER_ONLY empty) the lane is everyone's.
+#     private repo (ownerOnly false) the lane is everyone's.
 setup outside
 au(){ jq -c --arg a "$1" '.author.login=$a'; }
 jq -s . <(pr 3 green MERGEABLE | au someone) <(pr 4 red MERGEABLE | au someone) <(pr 5 cheap MERGEABLE | au someone) \
@@ -344,8 +348,48 @@ ok "outside: only the owner App's PR merged" "$(tr '\n' ' ' <"$FAKE/merge_calls"
 ok "outside: no label, rerun or comment on an outside PR" "$(cat "$FAKE/labels" "$FAKE/reruns" "$FAKE/comments" 2>/dev/null | grep -cE '^[345] ')" "0"
 ok "outside: logged once per head" "$(fast >/dev/null; grep -c 'is not the owner' "$T/s/conveyor.log")" "3"
 setup private
-jq -s . <(pr 3 green MERGEABLE | au someone) >"$FAKE/prs.json"
-ok "outside: a private repo merges anyone's green PR" "$(MF_OWNER_ONLY= fast >/dev/null; cat "$FAKE/merge_calls")" "3 head3"
+jq -s . <(pr 3 green MERGEABLE | au someone) >"$FAKE/prs.json"; jq '.ownerOnly=false' "$FORK_CFG" >"$T/private.json"; use_config "$T/private.json"
+ok "outside: a private repo merges anyone's green PR" "$(fast >/dev/null; cat "$FAKE/merge_calls")" "3 head3"
+
+# 7. Another project's facts, all from its config (#2229): its repository, base branch, labels, owners, workflows and
+#    check names; nothing of the fork's is read, written or named. 1 ready, 3 merge-first, 2 held by its hold label,
+#    4 by an author its owners do not match, 5 a cheap head (its ready label, then a head run of its PR workflow).
+setup other
+jq '.repository="acme/widgets" | .baseBranch="trunk" | .owners="^me$"
+  | .labels={ready:"q:go",first:"q:first",hold:["q:wait"],deferred:"q:later",bypassed:"q:bypassed",followUp:"q:flaky",followUpExtra:[]}
+  | .workflows={pullRequest:"ci.yml",baseNightly:"nightly.yml",movesBase:"sync.yml"}
+  | .checks+={result:"ci-result",fullResult:"full-result",minimum:4,aggregates:"^(ci|full)-result"}' "$FORK_CFG" >"$T/other.json"
+use_config "$T/other.json"
+acme(){ jq -c '.author.login=(if .number==4 then "scuttletoby" else "me" end) | .baseRefName="trunk"
+  | .labels|=map(.name|=(if .=="fork:merge-ready" then "q:go" elif .=="fork:merge-first" then "q:first" elif .=="fork:hold" then "q:wait" else . end))
+  | .statusCheckRollup|=map(select(.name!="c") | .name|=sub("^fork-(?<x>ci|full)-result"; "\(.x)-result"))'; }
+jq -s . <(pr 1 green MERGEABLE | acme) <(pr 2 green MERGEABLE '["fork:hold"]' | acme) <(pr 3 green MERGEABLE '["fork:merge-first"]' | acme) \
+  <(pr 4 green MERGEABLE | acme) <(pr 5 cheap MERGEABLE | acme) >"$FAKE/prs.json"
+fast >/dev/null
+ok "config: another project's labels, repository, branch, owners, workflows and checks" \
+  "$(tr '\n' ' ' <"$FAKE/merge_calls")| $(tr '\n' ' ' <"$FAKE/labels")| $(cat "$FAKE/dispatches")| $(jq -r .repo "$T/s/review-deferred.jsonl" | sort -u)| $(grep -c 'author scuttletoby is not the owner' "$T/s/conveyor.log")| $(cat "$FAKE/calls.log" "$T/s/conveyor.log" | grep -cE 'scuttletoby/t3code|fork:|fork-(tests|follow|ci|full)')" \
+  "3 head3 1 head1 | 3 q:later 1 q:later 5 q:go | workflow run ci.yml -R acme/widgets --ref b5 -f ref=head5 -f head=true| acme/widgets| 1| 0"
+setup noconfig
+jq -s . <(pr 1 green MERGEABLE) >"$FAKE/prs.json"; use_config "$FORK_CFG"; CFG="$T/missing.json"
+ok "config: missing or unreadable = nothing read or merged, exit 1" "$(fast) $(wc -l <"$FAKE/calls.log") $(grep -c 'merge-conveyor config' "$T/s/conveyor.log")" "rc=1 0 1"
+
+# 8. One pass reads each thing once (#2229 follow-up, API savings): the PR list's rows serve every PR (no `pr view` but
+#    the re-reads right before a merge call and the merge read-back), main's tip once per round, main's jobs once,
+#    each job once. 80, 81: red as on main after their rerun (bypass); 82: a night-only step (bypass at once); 83:
+#    judged related before (left red); 84, 85: conflicting; 86: a cheap head (its head run).
+setup reads; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"
+jq -nc '{jobs:[{name:"Tests / Test 1",conclusion:"failure",steps:[{name:"Run tests",conclusion:"failure"}],html_url:"https://x/main/1"}]}' >"$FAKE/mainjobs.json"
+for x in 8001 8101; do job "$x" failure "Run tests"; done; job 8201 failure "Lint fork workflows (actionlint)"
+printf '%s\n' "80 head80 180 rerun 7999 Test_1" "81 head81 181 rerun 7998 Test_1" "83 head83 183 rerun 8300 Test_2" \
+  "83 head83 183 judged related" >"$T/s/merge-fast-reruns"
+jq -s . <(pr 80 green MERGEABLE '[]' false "Test 1" 8001) <(pr 81 green MERGEABLE '[]' false "Test 1" 8101) \
+  <(pr 82 green MERGEABLE '[]' false "Lint" 8201) <(pr 83 green MERGEABLE '[]' false "Test 2" 8301) \
+  <(pr 84 green CONFLICTING) <(pr 85 green CONFLICTING) <(pr 86 cheap MERGEABLE '["fork:merge-ready"]') >"$FAKE/prs.json"
+fast >/dev/null
+calls(){ grep -cE "$1" "$FAKE/calls.log"; }
+ok "reads: one pass reads each PR, main's tip, main's jobs and each job once" \
+  "merged=$(tr '\n' ' ' <"$FAKE/merge_calls")lists=$(calls '^pr list') views=$(calls '^pr view') tips=$(calls "commits/$BASE") mainruns=$(calls "workflows/$NIGHTWF/runs") mainjobs=$(calls 'runs/900/jobs') job8201=$(calls 'actions/jobs/8201 ')" \
+  "merged=80 head80 admin 81 head81 admin 82 head82 admin lists=2 views=9 tips=2 mainruns=1 mainjobs=1 job8201=1"
 
 # 5e. Parse-whole (12-18: the conveyor failed twice on a live edit): the script is one { ...; exit; } group.
 pw=yes   # line 2 opens the group, the last line closes it (exit status only: no script text is handed on)

@@ -1,0 +1,39 @@
+{
+  "_doc": [
+    "The merge conveyor's project facts (fork-kit/merge-conveyor reads this file by this general name in every project; its README says what each key does).",
+    "The conveyor host reads an installed copy of this file from the default branch (MF_CONFIG): a change here is live once that copy is replaced.",
+    "ownerOnly: in a public repository only the owners' pull requests (author matching owners) take the fast lane.",
+    "checks.minimum: the fewest checks a head has once its run is complete (the required checks among them).",
+    "checks.night*: night-only checks, failed steps and tests (owner 12-18): they never block a fast-lane merge; the nightly audit runs them on the base branch."
+  ],
+  "repository": "scuttletoby/t3code",
+  "baseBranch": "main",
+  "ownerOnly": true,
+  "owners": "^(scuttletoby|(app/)?scuttletoby-[a-z0-9-]+-agents([[]bot[]])?)$",
+  "labels": {
+    "ready": "fork:merge-ready",
+    "first": "fork:merge-first",
+    "hold": ["fork:hold", "do-not-touch", "status:needs-owner-decision"],
+    "deferred": "review:deferred-nightly",
+    "bypassed": "ci:bypass-unrelated",
+    "followUp": "ci:unrelated-failure",
+    "followUpExtra": ["area:ci", "size:small", "type:ops"]
+  },
+  "workflows": {
+    "pullRequest": "fork-tests.yml",
+    "baseNightly": "fork-tests-daily.yml",
+    "movesBase": "fork-follow.yml"
+  },
+  "checks": {
+    "result": "fork-ci-result",
+    "fullResult": "fork-full-result",
+    "minimum": 5,
+    "aggregates": "^fork-(ci|full)-result",
+    "testJobs": "Test|Typecheck|Build|Lint",
+    "never": "^(Secret|Outside pull request|Changes$)",
+    "night": "^(No database schema changes|Issues named)$",
+    "nightSteps": "^(Fork lines in upstream files|Refuse schema and migration changes|Refuse changes to upstream files the fork leaves alone|Test the check|Lint fork workflows \\(actionlint\\)|Lint the fleet launcher \\(shellcheck\\)|Compare upstream.s test jobs with the recorded copy|Compare upstream.s setup-ci-deps with the fork.s copy|Require fork-checks to pass on the head commit|Check that app code reads no fork-owned path)$",
+    "nightTestSteps": "^Fork script tests$",
+    "nightTests": "^[.]github/scripts/fork-seam-check[.]test[.]cjs$"
+  }
+}
