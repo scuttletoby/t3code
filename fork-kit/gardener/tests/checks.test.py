@@ -297,9 +297,11 @@ class Worktrees(Check):
         self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'd'), 'done')
         with open(os.path.join(trees, 'd', 'one.txt'), 'a') as f:
             f.write('changed')
+        with open(os.path.join(trees, 'd', 'notes.txt'), 'w') as f:
+            f.write('untracked')
         found = self.run_check('worktrees', {'staleDays': 14})
-        self.assertEqual([f['id'] for f in found], ['worktrees.merged'])
-        self.assertIn('uncommitted or untracked files', found[0]['text'])
+        self.assertEqual([f['id'] for f in found], ['worktrees.dirty'])     # its own reason, not "merged"
+        self.assertIn('uncommitted or untracked files: notes.txt, one.txt', found[0]['text'])
         self.assertNotIn('git ', found[0]['fix'])
 
     def test_a_worktree_made_from_origin_main_is_not_merged_until_pushed(self):
@@ -346,7 +348,9 @@ class Worktrees(Check):
         self.assertEqual([(f['id'], f['text']) for f in found],
                          [('branches.merged', 'branch pr-34: merged into origin/main')])
         import shlex
-        self.assertEqual(shlex.split(found[0]['fix']), ['git', '-C', self.root, 'branch', '-d', 'pr-34'])
+        self.assertEqual(shlex.split(found[0]['fix']), ['git', '-C', self.root, 'merge-base', '--is-ancestor',
+                                                        'refs/heads/pr-34', 'refs/remotes/origin/main', '&&',
+                                                        'git', '-C', self.root, 'branch', '-D', 'pr-34'])
         # Same branch 1 commit ahead of origin/main -> not merged.
         self.git(self.root, 'checkout', '-q', 'pr-34')
         self.write('ahead.txt', 'ahead')
@@ -358,13 +362,13 @@ class Worktrees(Check):
     def test_upstream_gone_is_not_merged_unless_in_base_or_github_merged_pr(self):
         """Upstream `: gone` must not count as merged: closed unmerged PRs, branches with no PR, and branches with
         extra commits past a merged PR get upstream-gone with no delete fix. Squash-merged PRs confirmed by GitHub
-        get `git branch -D`; branches already in origin/main keep `git branch -d`."""
+        get `git branch -D`; branches already in origin/main get it after a check that they still are."""
         import shlex
         origin = os.path.join(self.tmp, 'origin.git')
         self.git(self.tmp, 'init', '-q', '--bare', origin)
         self.git(self.root, 'remote', 'add', 'origin', origin)
         self.git(self.root, 'push', '-q', 'origin', 'main')
-        # 1. regular-gone: merged into origin/main, upstream deleted -> branches.merged with -d
+        # 1. regular-gone: merged into origin/main, upstream deleted -> branches.merged, -D once still in it
         self.branch_with_commit('regular-gone')
         self.git(self.root, 'push', '-q', '-u', 'origin', 'regular-gone')
         self.git(self.root, 'merge', '-q', '--ff-only', 'regular-gone')
@@ -428,7 +432,8 @@ class Worktrees(Check):
             'branch extra-after-merge': 'branches.upstream-gone',
         })
         self.assertEqual(shlex.split(by_name['branch regular-gone']['fix']),
-                         ['git', '-C', self.root, 'branch', '-d', 'regular-gone'])
+                         ['git', '-C', self.root, 'merge-base', '--is-ancestor', 'refs/heads/regular-gone',
+                          'origin/main', '&&', 'git', '-C', self.root, 'branch', '-D', 'regular-gone'])
         self.assertEqual(shlex.split(by_name['branch squash-merged']['fix']),
                          ['git', '-C', self.root, 'branch', '-D', 'squash-merged'])
         self.assertEqual(shlex.split(by_name['worktree of branch squash-wt']['fix']),
@@ -496,6 +501,123 @@ class Worktrees(Check):
         self.assertIn('live process', found['worktree of branch wt-proc']['text'])
         self.assertNotIn('git ', found['worktree of branch wt-proc']['fix'])
         self.assertIn('worktree remove', found['worktree of branch wt-archived']['fix'])
+
+    def test_a_settled_thread_with_nothing_pending_is_not_live(self):
+        """#2370: a settled thread holds its worktree or branch back only while a run of it is active, a request or
+        a wait of it is pending, or a child of it is live. One with none of these is done with it; a dirty worktree
+        is its own finding, not one "in use by a thread"."""
+        import sqlite3
+        home = os.path.join(self.tmp, 't3home')
+        db_dir = os.path.join(home, '.t3', 'userdata')
+        os.makedirs(db_dir)
+        trees = os.path.join(self.tmp, 'trees')
+        names = ('wt-settled', 'wt-dirty', 'wt-running', 'wt-request', 'wt-wait', 'wt-child', 'wt-done-child')
+        for b in names + ('br-settled',):
+            self.merged(b)
+        for b in names:
+            self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, b), b)
+        with open(os.path.join(trees, 'wt-dirty', 'draft.txt'), 'w') as f:
+            f.write('kept work')
+        settled = {'settledOverride': 'settled', 'settledAt': '2026-11-20T00:00:00Z'}
+        db = sqlite3.connect(os.path.join(db_dir, 'statev2.sqlite'))
+        try:
+            db.execute('CREATE TABLE projection_projects (project_id TEXT PRIMARY KEY, workspace_root TEXT, deleted_at TEXT)')
+            db.execute('CREATE TABLE orchestration_v2_projection_threads (thread_id TEXT PRIMARY KEY, project_id TEXT, '
+                       'archived_at TEXT, deleted_at TEXT, payload_json TEXT)')
+            db.execute('CREATE TABLE orchestration_v2_projection_provider_turns (provider_turn_id TEXT, thread_id TEXT, '
+                       'status TEXT)')
+            db.execute('CREATE TABLE orchestration_v2_projection_runtime_requests (runtime_request_id TEXT, '
+                       'thread_id TEXT, status TEXT)')
+            db.execute('INSERT INTO projection_projects VALUES (?, ?, NULL)', ('p1', self.root))
+            for tid, b in zip(names, names):
+                db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?)',
+                           (tid, 'p1', json.dumps(dict(settled, worktreePath=os.path.join(trees, b), branch=b))))
+            db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?)',
+                       ('br-settled', 'p1', json.dumps(dict(settled, worktreePath=None, branch='br-settled'))))
+            for tid, parent, child in (('kid', 'wt-child', {}), ('old-kid', 'wt-done-child', settled)):
+                db.execute('INSERT INTO orchestration_v2_projection_threads VALUES (?, ?, NULL, NULL, ?)',
+                           (tid, 'p1', json.dumps(dict(child, worktreePath=None, branch=None,
+                                                       lineage={'parentThreadId': parent, 'rootThreadId': parent}))))
+            db.executemany('INSERT INTO orchestration_v2_projection_provider_turns VALUES (?, ?, ?)',
+                           [('u1', 'wt-running', 'running'), ('u2', 'wt-settled', 'completed'),
+                            ('u3', 'wt-dirty', 'interrupted')])
+            db.executemany('INSERT INTO orchestration_v2_projection_runtime_requests VALUES (?, ?, ?)',
+                           [('r1', 'wt-request', 'pending'), ('r2', 'wt-settled', 'resolved')])
+            db.commit()
+        finally:
+            db.close()
+        with open(os.path.join(db_dir, 'waits.json'), 'w') as f:
+            json.dump({'version': 1, 'waits': [{'id': 'w1', 'threadId': 'wt-wait', 'state': 'waiting'},
+                                               {'id': 'w2', 'threadId': 'wt-settled', 'state': 'delivered'}]}, f)
+        self.env = dict(self.env, HOME=home)
+        found = {f['text'].split(':')[0]: f for f in self.run_check('worktrees')}
+        got = {k: v['id'] for k, v in found.items()}
+        self.assertEqual(got, {
+            'worktree of branch wt-settled': 'worktrees.merged',
+            'worktree of branch wt-done-child': 'worktrees.merged',
+            'branch br-settled': 'branches.merged',
+            'worktree of branch wt-dirty': 'worktrees.dirty',
+            'worktree of branch wt-running': 'worktrees.merged-in-use',
+            'worktree of branch wt-request': 'worktrees.merged-in-use',
+            'worktree of branch wt-wait': 'worktrees.merged-in-use',
+            'worktree of branch wt-child': 'worktrees.merged-in-use'}, found)
+        self.assertIn('worktree remove', found['worktree of branch wt-settled']['fix'])
+        self.assertIn('branch -D', found['branch br-settled']['fix'])
+        self.assertIn('draft.txt', found['worktree of branch wt-dirty']['text'])
+        self.assertNotIn('thread', found['worktree of branch wt-dirty']['text'])
+        # a waits file this check cannot read: it cannot tell, so nothing is offered for removal
+        with open(os.path.join(db_dir, 'waits.json'), 'w') as f:
+            f.write('{broken')
+        found = {f['text'].split(':')[0]: f for f in self.run_check('worktrees')}
+        self.assertIn('T3 state could not be read', found['worktree of branch wt-settled']['text'])
+        self.assertNotIn('git ', found['worktree of branch wt-settled']['fix'])
+
+    def test_a_delete_command_works_whatever_the_main_checkout_has_checked_out(self):
+        """#2371: `git branch -d` checks a merge against HEAD or the branch's upstream, not against origin/main, so
+        from a main checkout on a feature branch the suggested command failed. The command checks the merge the
+        check checked, then deletes."""
+        origin = os.path.join(self.tmp, 'origin.git')
+        self.git(self.tmp, 'init', '-q', '--bare', origin)
+        self.git(self.root, 'remote', 'add', 'origin', origin)
+        self.git(self.root, 'push', '-q', 'origin', 'main')
+        trees = os.path.join(self.tmp, 'trees')
+
+        def landed(name):
+            """A branch with a commit of its own on top of origin/main, pushed as origin's main: merged there, not
+            in the local main."""
+            self.git(self.root, 'fetch', '-q', 'origin')
+            self.git(self.root, 'checkout', '-q', '-b', name, 'origin/main')
+            self.git(self.root, 'branch', '--unset-upstream')
+            self.write(f'{name}.txt', name)
+            self.git(self.root, 'add', '.')
+            self.git(self.root, 'commit', '-q', '-m', name)
+            self.git(self.root, 'push', '-q', 'origin', f'{name}:main')
+            self.git(self.root, 'checkout', '-q', 'main')
+            self.git(self.root, 'fetch', '-q', 'origin')
+        landed('landed')
+        landed('landed-wt')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'landed-wt'), 'landed-wt')
+        self.git(self.root, 'checkout', '-q', '-b', 'feature', 'main')
+        found = {f['text'].split(':')[0]: f for f in self.run_check('worktrees')}
+        self.assertEqual(found['branch landed']['id'], 'branches.merged')
+        self.assertEqual(found['worktree of branch landed-wt']['id'], 'worktrees.merged')
+        for k in ('branch landed', 'worktree of branch landed-wt'):
+            r = subprocess.run(['sh', '-c', found[k]['fix']], capture_output=True, text=True, env=GIT_ENV)
+            self.assertEqual(r.returncode, 0, (found[k]['fix'], r.stderr))
+        self.assertEqual(self.git(self.root, 'branch', '--list', 'landed', 'landed-wt'), '')
+        self.assertFalse(os.path.exists(os.path.join(trees, 'landed-wt')))
+        # a branch that moved on since the check: the command refuses and deletes nothing
+        self.git(self.root, 'checkout', '-q', 'main')
+        landed('moved')
+        self.git(self.root, 'checkout', '-q', 'feature')
+        fix = {f['text'].split(':')[0]: f for f in self.run_check('worktrees')}['branch moved']['fix']
+        self.git(self.root, 'checkout', '-q', 'moved')
+        self.write('later.txt', 'later')
+        self.git(self.root, 'add', '.')
+        self.git(self.root, 'commit', '-q', '-m', 'later')
+        self.git(self.root, 'checkout', '-q', 'feature')
+        self.assertNotEqual(subprocess.run(['sh', '-c', fix], capture_output=True, env=GIT_ENV).returncode, 0)
+        self.assertIn('moved', self.git(self.root, 'branch', '--list', 'moved'))
 
     def test_fix_safely_removes_only_clean_unused_github_merged_worktrees(self):
         """With fix=True (and not dryRun), clean unlocked worktrees whose PR GitHub confirms merged (including squash
@@ -616,7 +738,8 @@ class Worktrees(Check):
         self.env = dict(self.env, HOME=home)
         found = {f['id']: f for f in self.run_check('worktrees', {'repos': ['~/my repo']})}
         fix = found['branches.merged']['fix']
-        self.assertTrue(fix.startswith("git -C ~/'my repo' branch -d plain"), fix)
+        self.assertTrue(fix.startswith("git -C ~/'my repo' merge-base --is-ancestor refs/heads/plain main && "
+                                       "git -C ~/'my repo' branch -D plain"), fix)
         self.assertEqual(shlex.split(fix)[2], '~/my repo')
 
     def test_fix_hints_quote_names(self):
@@ -630,10 +753,12 @@ class Worktrees(Check):
         self.merged('plain')
         found = {f['id']: f for f in self.run_check('worktrees')}
         self.assertEqual(shlex.split(found['worktrees.merged']['fix']),
-                         ['git', '-C', self.root, 'worktree', 'remove', os.path.join(trees, 'x'), '&&', 'git', '-C',
-                          self.root, 'branch', '-d', name])
+                         ['git', '-C', self.root, 'merge-base', '--is-ancestor', f'refs/heads/{name}', 'main', '&&',
+                          'git', '-C', self.root, 'worktree', 'remove', os.path.join(trees, 'x'), '&&', 'git', '-C',
+                          self.root, 'branch', '-D', name])
         self.assertEqual(shlex.split(found['branches.merged']['fix']),
-                         ['git', '-C', self.root, 'branch', '-d', 'plain'])
+                         ['git', '-C', self.root, 'merge-base', '--is-ancestor', 'refs/heads/plain', 'main', '&&',
+                          'git', '-C', self.root, 'branch', '-D', 'plain'])
 
     def test_missing_and_not_a_repo(self):
         os.makedirs(os.path.join(self.tmp, 'plain'))
@@ -1403,18 +1528,22 @@ class ReviewTiers(Check):
         self.git(self.root, 'add', '-A')
         self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'files')
 
-    def fake_gh(self, pages, remaining=4000, fail_page=None, fail_first=(), contents=None):
+    def fake_gh(self, pages, remaining=4000, fail_page=None, fail_first=(), contents=None, pr_paths=None):
         """pages: lists of pull request nodes, one per search page. fail_page: that page fails (1 = the first).
         fail_first: pages of these sizes get a GraphQL error. A query with an "updated" range (a resumed search) gets
         only the nodes in it, paged again at the same size (the search is newest first, like GitHub's).
         contents: the repository's files on its default branch, {path: text, or an HTTP status it fails with, or
-        "offline"}; a path not in it is a 404. Default: TIERS_PATH holds TIERS."""
+        "offline"}; a path not in it is a 404. Default: TIERS_PATH holds TIERS. pr_paths: {pull request number: all its
+        paths}, served 100 a page to the files query; a pull request not in it gets a GraphQL error."""
         data = os.path.join(self.tmp, 'gh-pages.json')
         with open(data, 'w') as f:
             json.dump(pages, f)
         files = os.path.join(self.tmp, 'gh-contents.json')
         with open(files, 'w') as f:
             json.dump({TIERS_PATH: json.dumps(TIERS)} if contents is None else contents, f)
+        pr_files = os.path.join(self.tmp, 'gh-pr-files.json')
+        with open(pr_files, 'w') as f:
+            json.dump({str(k): v for k, v in (pr_paths or {}).items()}, f)
         return self.script('gh', f"""
             import json, re, sys, urllib.parse
             a = sys.argv[1:]
@@ -1436,6 +1565,18 @@ class ReviewTiers(Check):
                 sys.exit(0)
             assert a[:2] == ['api', 'graphql'], a
             opts = dict(x.split('=', 1) for x in a[2:] if '=' in x)
+            if 'number' in opts:
+                got = json.load(open({pr_files!r})).get(opts['number'])
+                if got is None:
+                    print(json.dumps({{'errors': [{{'message': 'Could not resolve to a PullRequest'}}]}}))
+                    sys.exit(0)
+                at = int(opts.get('after', 'f0')[1:])
+                print(json.dumps({{'data': {{'rateLimit': {{'cost': 1, 'remaining': {remaining}}},
+                                  'repository': {{'pullRequest': {{'files': {{
+                                      'totalCount': len(got), 'nodes': [{{'path': x}} for x in got[at:at + 100]],
+                                      'pageInfo': {{'hasNextPage': at + 100 < len(got),
+                                                   'endCursor': 'f%d' % (at + 100)}}}}}}}}}}}}))
+                sys.exit(0)
             page = int(opts.get('after', 'c0')[1:])
             if page + 1 == {fail_page!r}:
                 sys.stderr.write('HTTP 502: Bad Gateway\\n')
@@ -1556,8 +1697,26 @@ class ReviewTiers(Check):
                                comments_total=150)]])
         got = self.by_pr(self.check(gh))
         self.assertIn('tier 3 asks', got['#1']['text'])
-        self.assertIn('it changed more than 100 files', got['#1']['text'])
+        self.assertIn('it changed more than 100 files, and the rest could not be read (GitHub did not answer the '
+                      'files query): judged at the heaviest', got['#1']['text'])
         self.assertIn('only its last 100 comments and 50 reviews were read', got['#1']['text'])
+
+    def test_the_files_of_a_pull_request_over_100_are_paged_and_judged_by_their_tier(self):
+        """#2076: the gate reads every file, so the check pages them too: 250 doc files are tier 0, not the top
+        tier. Paged once: the next run reads them from the cache."""
+        docs = [f'docs/f{i}.md' for i in range(250)]
+        mixed = [f'docs/g{i}.md' for i in range(100)] + ['mods/chat/C.java']
+        gh = self.fake_gh([[pr(1, docs[:100], files_total=250), pr(2, mixed[:100], files_total=101)]],
+                          pr_paths={1: docs, 2: mixed})
+        got = self.by_pr(self.check(gh))
+        self.assertEqual(sorted(got), ['#2'])                     # 1 is tier 0; 2's 101st file is tier 2
+        self.assertIn('(tier 2)', got['#2']['text'])
+        self.assertNotIn('100 files', got['#2']['text'])
+        pages = [c for c in self.calls() if c[:2] == ['api', 'graphql'] and any(x.startswith('number=') for x in c)]
+        self.assertEqual(len(pages), 5)                           # 3 pages of #1, 2 of #2
+        os.remove(self.log)
+        self.assertEqual(sorted(self.by_pr(self.check(gh))), ['#2'])
+        self.assertFalse([c for c in self.calls() if any(x.startswith('number=') for x in c)])
 
     def test_override_waiver_and_exemptions_settle_a_pull_request(self):
         gh = self.fake_gh([[
@@ -3451,14 +3610,14 @@ MUTATIONS = {
     'a finding id is a dotted name': (
         'contract', "    if not ID.fullmatch(obj['id']):", "    if False:", 'Contract.test_parse_finding'),
     'a branch with no work of its own is not merged': (
-        'checks/worktrees', "return ('merged', f'merged into {base}', False) if has else ('empty', why, False)",
-        "return ('merged', f'merged into {base}', False)", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
+        'checks/worktrees', "return ('merged', f'merged into {base}', base) if has else ('empty', why, base)",
+        "return ('merged', f'merged into {base}', base)", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
     'a rebase is no commit of its own': (
         'common/branch_work.py', '    if any(WORK.match(s.strip()) for s in subjects):',
         "    if any(not s.startswith('branch: Created from') for s in subjects):",
         'Worktrees.test_a_worktree_only_rebased_onto_main_is_not_merged'),
     'worktrees: no removal hint while a merged worktree has files in it': (
-        'checks/worktrees', "            if dirty(t['worktree']):\n", '            if False:\n',
+        'checks/worktrees', "            if files != []:\n", '            if False:\n',
         'Worktrees.test_no_removal_hint_while_a_worktree_has_uncommitted_files'),
     'worktrees: an unused worktree with files in it is no finding': (
         'checks/worktrees', "if no_commits(why) and not dirty(t['worktree']):", 'if no_commits(why):',
@@ -3470,13 +3629,30 @@ MUTATIONS = {
         'checks/worktrees', '        if not up and remote_base and is_ancestor(repo, branch, remote_base):',
         '        if False:', 'Worktrees.test_a_local_branch_with_no_upstream_in_origin_main_is_merged'),
     'worktrees: upstream gone alone is not merged': (
-        'checks/worktrees', '    if pr_num is not None:\n        return \'merged\', f\'merged in PR #{pr_num}\', True',
-        '    if pr_num is not None or branch in gone:\n        return \'merged\', \'gone\', True',
+        'checks/worktrees', '    if pr_num is not None:\n        return \'merged\', f\'merged in PR #{pr_num}\', None',
+        '    if pr_num is not None or branch in gone:\n        return \'merged\', \'gone\', None',
         'Worktrees.test_upstream_gone_is_not_merged_unless_in_base_or_github_merged_pr'),
-    'worktrees: squash-merged PRs use git branch -D': (
-        'checks/worktrees', "    return '-D' if force_delete else '-d'",
-        "    return '-d'",
-        'Worktrees.test_upstream_gone_is_not_merged_unless_in_base_or_github_merged_pr'),
+    'worktrees: a delete hint works from a checkout on another branch': (
+        'checks/worktrees', "git -C {qp(r)} branch -D {q(branch)}'\n", "git -C {qp(r)} branch -d {q(branch)}'\n",
+        'Worktrees.test_a_delete_command_works_whatever_the_main_checkout_has_checked_out'),
+    'worktrees: a delete hint checks the merge it reports first': (
+        'checks/worktrees', "{q(checked)} && ' if checked else ''", "{q(checked)} && ' if False else ''",
+        'Worktrees.test_a_delete_command_works_whatever_the_main_checkout_has_checked_out'),
+    'worktrees: a settled thread with nothing open is not live': (
+        'checks/worktrees', 'if not settled or tid in busy}', 'if True}',
+        'Worktrees.test_a_settled_thread_with_nothing_pending_is_not_live'),
+    'worktrees: an open wait keeps a settled thread live': (
+        'checks/worktrees', "    return {w.get('threadId') for w in waits if w.get('state') in OPEN_WAITS}",
+        '    return set()', 'Worktrees.test_a_settled_thread_with_nothing_pending_is_not_live'),
+    'worktrees: a live child keeps its parent live': (
+        'checks/worktrees', '                live.add(parent)\n', '                pass\n',
+        'Worktrees.test_a_settled_thread_with_nothing_pending_is_not_live'),
+    'review-tiers: the files past the first page are paged': (
+        'checks/review-tiers', '        if paths is not None:  # read once', '        if False:  # read once',
+        'ReviewTiers.test_the_files_of_a_pull_request_over_100_are_paged_and_judged_by_their_tier'),
+    'review-tiers: paths paged before stay': (
+        'checks/review-tiers', "            new.update(paths=old['paths'], pathsComplete=True)", '            pass',
+        'ReviewTiers.test_the_files_of_a_pull_request_over_100_are_paged_and_judged_by_their_tier'),
     'worktrees: no removal hint while a live T3 thread or process uses a worktree': (
         'checks/worktrees', '            in_use = live.worktree_in_use(t[\'worktree\'], repo, branch)\n            if in_use:',
         '            in_use = None\n            if in_use:',
