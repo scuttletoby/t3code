@@ -3,6 +3,11 @@
  * Episodes come only from records, so the same snapshot always gives the same dedupe keys.
  */
 
+import { detectLoop, type PushedHead } from "../budgets/loopDetector.ts";
+
+/** The PR comment line by which a parent lets a looping task go on past a head. */
+export const LOOP_GO_ON = "loop: go on after";
+
 export interface ThreadRecord {
   readonly id: string;
   /** The thread's role, e.g. `writer`, `lens`, `orchestrator`; picks its silence threshold. */
@@ -93,6 +98,10 @@ export interface PullRequestRecord {
    * a person's approval, or the repository may have no CI), so no event.
    */
   readonly noChecks?: "missing" | "quiet";
+  /** Its judged heads from the head ledger (budgets/headLedger.ts), oldest first. */
+  readonly pushes?: ReadonlyArray<PushedHead>;
+  /** The parent let its task go on past this head (a `loop: go on after <head>` comment). */
+  readonly continuedAfter?: string;
 }
 
 /** A target the judge cannot read itself (a shell, an owner prompt, a slot, a usage reset). */
@@ -170,7 +179,8 @@ export type SupervisorEventKind =
   | "child_silent"
   | "wait_orphaned"
   | "wait_cycle"
-  | "checks_cancelled";
+  | "checks_cancelled"
+  | "task_looping";
 
 export interface SupervisorEvent {
   readonly kind: SupervisorEventKind;
@@ -578,6 +588,28 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     if (stuck === undefined) continue;
     const task = pr.owner === undefined ? undefined : taskOf.get(pr.owner);
     emit("checks_cancelled", `pr:${pr.id}`, stuck.episode, `${stuck.why}.`, task?.parent);
+  }
+
+  // An open PR of a delegated child that goes round in circles: the task's parent is told once per
+  // PR and stop head, so it stops sending fix rounds like the last ones.
+  for (const pr of snapshot.pullRequests) {
+    const owner = pr.owner === undefined ? undefined : threads.get(pr.owner);
+    if (pr.state !== "open" || owner === undefined || owner.status === "archived") continue;
+    const task = taskOf.get(owner.id);
+    if (task === undefined) continue;
+    const loop = detectLoop({
+      task: pr.id,
+      heads: pr.pushes ?? [],
+      ...(pr.continuedAfter === undefined ? {} : { continuedAfter: pr.continuedAfter }),
+    });
+    if (loop.kind !== "stop") continue;
+    emit(
+      "task_looping",
+      `pr:${pr.id}`,
+      loop.head,
+      `PR ${pr.id} of ${owner.id} is going round in circles: ${loop.why} Fix the cause by hand or change the approach; to let it go on, comment "${LOOP_GO_ON} ${loop.head}" on the PR.`,
+      task.parent,
+    );
   }
 
   // Cycles: strongly connected waiters over unsettled task and thread targets (Tarjan). A running

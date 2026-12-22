@@ -2,7 +2,7 @@
  * Fork (issue 860 S2): the head ledger's file. The armed sweep's pushes are imported once; a torn
  * or unknown file starts empty; a head judged the same again writes nothing.
  */
-import { describe, expect, it } from "@effect/vitest";
+import { assert, describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
 import { HeadLedgerFileError, LEDGER_VERSION, make } from "./headLedger.ts";
@@ -58,6 +58,23 @@ describe("HeadLedger", () => {
         expect(yield* (yield* make(files(start.writes[0]!).files)).pushes(PR)).toEqual([red("a")]);
       }
     }),
+  );
+
+  it.effect(
+    "keeps the head a task may go on after over a restart; a file without one has none",
+    () =>
+      Effect.gen(function* () {
+        const start = files(JSON.stringify({ version: LEDGER_VERSION, pulls: {} }));
+        const ledger = yield* make(start.files);
+        assert.isUndefined(yield* ledger.continuedAfter(PR));
+        yield* ledger.record(PR, red("a"));
+        yield* ledger.recordContinue(PR, "a".repeat(40));
+        yield* ledger.recordContinue(PR, "a".repeat(40));
+        expect(start.writes).toHaveLength(2);
+        const next = yield* make(files(start.writes.at(-1)!).files);
+        expect(yield* next.continuedAfter(PR)).toBe("a".repeat(40));
+        expect(yield* next.pushes(PR)).toEqual([red("a")]);
+      }),
   );
 
   it.effect("a file that cannot be read is never overwritten; the heads stay in memory", () =>

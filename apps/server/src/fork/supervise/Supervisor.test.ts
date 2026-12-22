@@ -16,8 +16,10 @@ import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as PullRequestService from "../../pullRequest/PullRequestService.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { WAIT_STORE_FILE } from "../../waits/WaitStore.ts";
+import * as HeadLedger from "../budgets/headLedger.ts";
 import * as DelegatedResultsStore from "../delegatedResults/DelegatedResultsStore.ts";
 import { DRY_RUN_FILE, encodeDryRun, readDryRun } from "./dryRun.ts";
 import * as Supervisor from "./Supervisor.ts";
@@ -25,9 +27,21 @@ import * as Supervisor from "./Supervisor.ts";
 const P = ThreadId.make("p");
 const C = ThreadId.make("c");
 const REPORT = "report_undelivered:thread:c:t@c-r1";
+const sha = (char: string) => char.repeat(40);
+const PULL = { host: "github.com", repository: "o/r", number: 7 };
+const LOOP = `task_looping:pr:o/r#7:${sha("c")}`;
 
-/** Child `c` ended with a report that its parent `p` never got. */
-const world = (unread: Set<ThreadId>) =>
+interface Comment {
+  readonly author: { readonly login: string };
+  readonly body: string;
+  readonly createdAt: string;
+}
+
+/**
+ * Child `c` ended with a report that its parent `p` never got. With `comments`, `c` also opened
+ * PR o/r#7, and those are its comments.
+ */
+const world = (unread: Set<ThreadId>, comments?: ReadonlyArray<Comment>) =>
   Layer.mergeAll(
     Layer.mock(DelegatedResultsStore.DelegatedResultsStore)({
       supervisedTasks: () =>
@@ -70,8 +84,30 @@ const world = (unread: Set<ThreadId>) =>
         )) as never,
     }),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
-      getThreadsWithPullRequests: () => Effect.succeed([]),
+      getThreadsWithPullRequests: () =>
+        Effect.succeed(
+          comments === undefined
+            ? []
+            : ([
+                {
+                  id: C,
+                  pullRequests: [
+                    {
+                      ...PULL,
+                      source: "created",
+                      snapshot: { state: "open", syncedAt: "2026-12-22T00:00:00.000Z" },
+                    },
+                  ],
+                },
+              ] as never),
+        ),
     }),
+    Layer.mock(PullRequestService.PullRequestService)({
+      pollsChecks: () => false,
+      activity: () =>
+        Effect.succeed({ author: { login: "writer" }, comments: [...(comments ?? [])] } as never),
+    }),
+    HeadLedger.layerMemory,
     Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
     Layer.mock(PeerLinks.PeerLinks)({}),
     ServerSettingsService.layerTest({ waitFor: { enabled: true } }),
@@ -150,4 +186,32 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
       assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 1, wouldSend: false }]);
     }).pipe(Effect.provide(world(unread)));
   });
+
+  it.effect(
+    "lists a looping PR until its author comments to go on, then keeps that in the ledger",
+    () => {
+      const comments: Comment[] = [];
+      return Effect.gen(function* () {
+        const { read } = yield* files;
+        const ledger = yield* HeadLedger.HeadLedger;
+        for (const char of ["a", "b", "c"]) {
+          yield* ledger.record(PULL, { head: sha(char), result: "red", failures: ["CI / test"] });
+        }
+        const supervisor = yield* Supervisor.make();
+        yield* supervisor.tick();
+        assert.deepStrictEqual(rows(yield* read), [
+          { key: REPORT, ticks: 1, wouldSend: false },
+          { key: LOOP, ticks: 1, wouldSend: false },
+        ]);
+        comments.push({
+          author: { login: "writer" },
+          body: `loop: go on after ${sha("c")}`,
+          createdAt: "2026-12-22T01:00:00.000Z",
+        });
+        yield* supervisor.tick();
+        assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 2, wouldSend: true }]);
+        assert.strictEqual(yield* ledger.continuedAfter(PULL), sha("c"));
+      }).pipe(Effect.provide(world(new Set(), comments)));
+    },
+  );
 });

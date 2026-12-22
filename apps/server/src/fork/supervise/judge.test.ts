@@ -9,6 +9,7 @@ import {
   judgeSupervision,
   type CheckRun,
   type ProgressSample,
+  type PullRequestRecord,
   type RunRecord,
   type SubjectState,
   type SupervisorSnapshot,
@@ -76,6 +77,30 @@ function delegation(children: ReadonlyArray<string>, extra: Partial<SupervisorSn
     ...extra,
   });
 }
+
+const sha = (c: string) => c.repeat(40);
+const redHead = (c: string) => ({ head: sha(c), result: "red" as const, failures: ["CI / test"] });
+
+/** A working writer whose PR has the given judged heads in the head ledger. */
+const looping = (extra: Partial<PullRequestRecord>) =>
+  delegation(["w1"], {
+    runs: [
+      run("parent-r1", "parent", { status: "completed", finalMessage: true }),
+      run("w1-r1", "w1"),
+    ],
+    pullRequests: [
+      {
+        id: "o/r#7",
+        owner: "w1",
+        state: "open",
+        head: sha("c"),
+        blocked: "no",
+        checks: [],
+        pushes: [redHead("a"), redHead("b"), redHead("c")],
+        ...extra,
+      },
+    ],
+  });
 
 interface Row {
   readonly name: string;
@@ -770,6 +795,32 @@ const rows: ReadonlyArray<Row> = [
       { kind: "target_gone", key: "target_gone:wait:wait-a:task-a@superseded", notify: "p1" },
     ],
   },
+  {
+    name: "a writer's PR red on CI / test on 3 pushes: one task_looping to the parent, once per head",
+    snapshot: looping({}),
+    states: { w1: { kind: "working" } },
+    events: [{ kind: "task_looping", key: `task_looping:pr:o/r#7:${sha("c")}`, notify: "parent" }],
+  },
+  {
+    name: "a green head after the 3 red ones: no task_looping",
+    snapshot: looping({
+      head: sha("d"),
+      pushes: [
+        redHead("a"),
+        redHead("b"),
+        redHead("c"),
+        { head: sha("d"), result: "green", failures: [] },
+      ],
+    }),
+    states: { w1: { kind: "working" } },
+    events: [],
+  },
+  {
+    name: "the parent let it go on after the stop head: no task_looping",
+    snapshot: looping({ continuedAfter: sha("c") }),
+    states: { w1: { kind: "working" } },
+    events: [],
+  },
 ];
 
 const rowNamed = (start: string) => rows.find((row) => row.name.startsWith(start))!.snapshot;
@@ -793,6 +844,12 @@ describe("judgeSupervision", () => {
     const [event] = judgeSupervision(rowNamed("writer ended silent")).events;
     assert.include(event!.evidence, "pr-7");
     assert.include(event!.evidence, "ended without a report");
+  });
+
+  it("says why a task loops and which PR comment lets it go on", () => {
+    const [event] = judgeSupervision(rowNamed("a writer's PR red on CI / test")).events;
+    assert.include(event!.evidence, "CI / test is red on 3 pushes in a row");
+    assert.include(event!.evidence, `loop: go on after ${sha("c")}`);
   });
 
   it("gives the same keys for the same snapshot, a new key for a new episode", () => {

@@ -5,7 +5,9 @@
  * it plain data. Nothing here is registered by an agent; everything is read again each tick.
  */
 import { parseTaskLabels } from "../runRecords/runRecord.ts";
+import type { PushedHead } from "../budgets/loopDetector.ts";
 import {
+  LOOP_GO_ON,
   taskWindow,
   type LinkRecord,
   type OtherTarget,
@@ -91,6 +93,10 @@ export interface SourcePullRequest {
     /** Checks of the head that wait for a person to approve their run. */
     readonly awaitingApproval?: ReadonlyArray<string>;
   };
+  /** The PR's judged heads in the head ledger, oldest first. */
+  readonly pushes?: ReadonlyArray<PushedHead>;
+  /** The ledger's go-on head for the PR. */
+  readonly continuedAfter?: string;
 }
 
 export interface SourceLink {
@@ -196,6 +202,32 @@ function groupBy<T, K>(items: ReadonlyArray<T>, key: (item: T) => K): Map<K, T[]
   const groups = new Map<K, T[]>();
   for (const item of items) groups.set(key(item), [...(groups.get(key(item)) ?? []), item]);
   return groups;
+}
+
+const GO_ON_LINE = new RegExp(`^\\s*${LOOP_GO_ON} ([0-9a-f]{40}|[0-9a-f]{64})\\s*$`, "im");
+
+/**
+ * The head named by the newest `loop: go on after <full head>` line of the PR's author. Anyone may
+ * comment on a public PR, so nobody else's line counts; the parent posts with the author's account.
+ */
+export function loopGoOnAfter(activity: {
+  readonly author?: { readonly login: string } | null | undefined;
+  readonly comments: ReadonlyArray<{
+    readonly author: { readonly login: string } | null;
+    readonly body: string;
+    readonly createdAt: string;
+  }>;
+}): string | undefined {
+  const author = activity.author?.login.toLowerCase();
+  if (author === undefined) return undefined;
+  const lines = activity.comments
+    .filter((comment) => comment.author?.login.toLowerCase() === author)
+    .flatMap((comment) => {
+      const head = GO_ON_LINE.exec(comment.body)?.[1];
+      return head === undefined ? [] : [{ head: head.toLowerCase(), at: comment.createdAt }];
+    })
+    .toSorted((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  return lines.at(-1)?.head;
 }
 
 /** The snapshot, and the project of each thread it names (for the dry run's per-project rows). */
@@ -331,9 +363,12 @@ export function buildSnapshot(input: SourceInput): {
         ]
       : [];
     const owner = read.find((entry) => entry.source === "created" || entry.source === "agent");
+    const ledger = read.find((entry) => entry.pushes !== undefined);
     pullRequests.push({
       id: pr,
       ...(owner === undefined ? {} : { owner: owner.thread }),
+      ...(ledger?.pushes === undefined ? {} : { pushes: ledger.pushes }),
+      ...(ledger?.continuedAfter === undefined ? {} : { continuedAfter: ledger.continuedAfter }),
       state: newest.state,
       head,
       // The watch keeps no check rollup or run history, so the stale-run and cancelled-run rules
