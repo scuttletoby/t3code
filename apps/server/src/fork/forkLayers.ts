@@ -53,6 +53,7 @@ import * as RemoteTaskPromptWakes from "./remoteTaskPromptWakes.ts";
 import * as RoleQuestionRoutes from "./roleQuestionRoutes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
+import * as OverseerProviders from "./overseerProviders.ts";
 import * as OwnerQuestionThreadEnd from "./ownerQuestionThreadEnd.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import * as SteerIn from "./steerIn.ts";
@@ -92,6 +93,9 @@ export const layerRuntimeServices = Layer.mergeAll(
   AgentSlotsCountFile.layer.pipe(Layer.provideMerge(SlotGate.layer)),
   // A delegated child's end rewrites agent-ended.json there, which wakes the slot filler (issue 882).
   AgentSlotsCountFile.endedLayer,
+  // overseer-threads.json there: the role threads and their Codex sessions, for overseer-guard on
+  // Codex and Antigravity (overseerProviders.ts, issue 1510 S4).
+  OverseerProviders.layer,
   // Shadow of a notice digest (one wake per decision): counts, holds nothing.
   NoticeDigestShadow.layer,
   HeadlessUsageRefresher.layer,

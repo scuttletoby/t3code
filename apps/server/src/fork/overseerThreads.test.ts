@@ -1,9 +1,13 @@
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
 import { assert, describe, it } from "@effect/vitest";
-import { ProjectId, ServerSettingsError, ThreadId } from "@t3tools/contracts";
+import { ProjectId, ProviderInstanceId, ServerSettingsError, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
 
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ServerSettingsService from "../serverSettings.ts";
 import type { ClaudeMcpProfilePlan, LineageThread } from "./claudeMcpProfile.ts";
+import { overseerThreadsContents, refuseOverseerWait } from "./overseerProviders.ts";
 import {
   keepOpenedRole,
   overseerSessionNote,
@@ -365,6 +369,68 @@ describe("withOverseerThreads", () => {
               row.input,
             );
       assert.deepStrictEqual(found, refusal === null ? [] : [`deny: ${refusal}`]);
+    }),
+  );
+});
+
+describe("overseer threads on other providers (issue 1510 S4)", () => {
+  const ME = ThreadId.make("thread:me");
+  const HELPER = ThreadId.make("thread:helper");
+  const OFF = ThreadId.make("thread:assistant-off");
+
+  // Does the file name the threads holding a role now, and only their Codex sessions?
+  it("the overseer threads file follows threadRoles and keeps only role threads' sessions", () => {
+    const sessions = new Map([
+      ["codex-me", ME],
+      ["codex-helper", HELPER],
+      ["codex-off", OFF],
+    ]);
+    const contents = overseerThreadsContents(
+      {
+        threadRoles: { assistant: OFF, orchestrators: { [PROJECT]: ME } },
+        assistant: { enabled: false },
+      } as never,
+      sessions,
+      42,
+    );
+    assert.deepStrictEqual(contents, {
+      version: 1,
+      pid: 42,
+      threads: { [ME]: "orchestrator" },
+      sessions: { "codex-me": ME },
+    });
+    assert.deepStrictEqual(overseerThreadsContents(null, sessions, 42).threads, {});
+  });
+
+  // Is a blocking T3 call of a role thread refused at the call on Codex, and left to the
+  // session hook on Claude (which tells its sub-agents apart)?
+  it.effect.each([
+    { name: "codex orchestrator: refused", driver: "codex", me: ME, refused: true },
+    {
+      name: "claude orchestrator: its hook decides",
+      driver: "claudeAgent",
+      me: ME,
+      refused: false,
+    },
+    { name: "codex thread without a role", driver: "codex", me: HELPER, refused: false },
+  ])("$name", ({ driver, me, refused }) =>
+    Effect.gen(function* () {
+      const instanceId = ProviderInstanceId.make(`instance-${driver}`);
+      const caller = { threadId: me, providerSessionId: "s", providerInstanceId: instanceId };
+      const exit = yield* refuseOverseerWait(caller, "t3_thread_wait", { threadId: HELPER }).pipe(
+        Effect.exit,
+        Effect.provide(
+          Layer.mergeAll(
+            ServerSettingsService.layerTest({
+              threadRoles: { assistant: null, orchestrators: { [PROJECT]: ME } },
+            }),
+            Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+              getInstance: () => Effect.succeed({ driverKind: driver } as never),
+            } as never),
+          ),
+        ),
+      );
+      assert.strictEqual(exit._tag === "Failure", refused);
     }),
   );
 });
