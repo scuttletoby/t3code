@@ -2,4 +2,4 @@
 - Why: The loop history lived only in the armed sweep, off by default, so on a default install nothing fed the loop detector.
 - Setting: none
 - Default: always
-- PR: [#860](https://github.com/scuttletoby/t3code/issues/860)
+- PR: [#2504](https://github.com/scuttletoby/t3code/pull/2504)
