@@ -58,6 +58,25 @@ describe("recordStep", () => {
     });
   });
 
+  it("refuses a step or why that holds a token shape, and points to request_secret", () => {
+    const before = [open("step_1", "thread:a", "Allow the dialog")];
+    const stored = JSON.stringify(before);
+    for (const [step, why] of [
+      ["Paste the key into the prompt", "it is ghp_abcdefghijklmnopqrstuvwxyz0123456789"],
+      ["Use Bearer abcdefghijklmnop0123 to sign in", ""],
+      // Folding to one line must not hide a key block that spans lines.
+      [
+        "Allow the dialog",
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nb3Blbn\n-----END OPENSSH PRIVATE KEY-----",
+      ],
+    ] as const) {
+      const result = record(before, "thread:a", step, why);
+      expect(result.type).toBe("refused");
+      expect(result.type === "refused" && result.reason).toContain("request_secret");
+    }
+    expect(JSON.stringify(before)).toBe(stored);
+  });
+
   it("answers the same thread's same open step as already there, not a second one", () => {
     const first = open("step_1", "thread:a", "Allow the dialog");
     expect(record([first], "thread:a", "Allow   the dialog")).toEqual({
