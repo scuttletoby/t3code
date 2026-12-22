@@ -39,6 +39,7 @@ class FakeHost(idle.Host):
         self.users = {}             # name -> pwd-like entry
         self.free = {}              # path -> (verdict, reason)
         self.release = '6.8.0-31-generic'
+        self.journal = []           # the lines `journalctl --follow` prints, then it ends
 
     def kernel_release(self):
         return self.release
@@ -48,6 +49,10 @@ class FakeHost(idle.Host):
         key = ' '.join(argv[:2]) if ' '.join(argv[:2]) in self.answers else argv[0]
         answer = self.answers.get(key, (None, '', f'{argv[0]}: not installed'))
         return answer(argv) if callable(answer) else answer
+
+    def follow(self, argv):
+        self.calls.append((list(argv), None, {}))
+        yield from self.journal
 
     def user(self, name):
         return self.users.get(name)

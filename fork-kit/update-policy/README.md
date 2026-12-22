@@ -7,8 +7,10 @@ and containers that do not come back by themselves are cut off. This kit takes r
 - **dev** and **personal** machines restart at their quiet hour when an update needs it, **only when idle**; busy,
   they look again every few minutes until the quiet window ends, then report "restart pending" through the alert
   command and try again the next night;
-- **live** machines never restart by themselves: a needed restart raises an alert (once per quiet window) and is
-  done by hand in a planned window;
+- **live** machines never restart by themselves: a needed restart raises an alert (at once, then once a day at the
+  quiet hour) and is done by hand in a planned window;
+- **alerts as they happen** (below): a spike of failed ssh logins, a new listening port, a full disk and a missed
+  backup reach the alert channel when they start, not at the next daily check;
 - a **daily baseline check** compares the machine with the policy and prints (and alerts) only what drifted;
 - a **daily exposure check** (off unless turned on) compares the installed packages with the distribution's
   security data, CISA's Known Exploited Vulnerabilities list and EPSS, and reports only what needs action.
@@ -28,6 +30,7 @@ later, for `zoneinfo`); nothing to install but the kit.
 | `update-policy status`     | the role, the window, a pending restart and what the last ticks saw                     |
 | `update-policy exposure`   | the daily exposure check (below): prints only what needs action; exit 0 none, 1 any     |
 | `update-policy test-alert` | one test alert (`test`) through the alert channel; says which one took it; exit 0 sent  |
+| `update-policy logins`     | follows sshd's journal and alerts a spike of failed logins (`update-policy-logins`)     |
 
 Run them as root: they read every user's cgroups, containers and sockets. Everything they say goes to stdout,
 which is the journal under the units (`journalctl -u update-policy`).
@@ -41,8 +44,9 @@ which is the journal under the units (`journalctl -u update-policy`).
    file's own time is new each time a package that needs a restart rewrites it.
 3. Outside the quiet window (`quietHour` for `windowMinutes`, in `timeZone`), or with no restart pending: nothing
    more.
-4. Role `live`: one alert `live-restart-pending` per window, with the packages from
-   `/run/reboot-required.pkgs`. Never a restart.
+4. Role `live`: one alert `live-restart-pending` at the first tick that sees a restart pending in this boot, at
+   any hour, with the packages from `/run/reboot-required.pkgs`; then one per window, from the window after that
+   one. Never a restart.
 5. Roles `dev` and `personal`: once every `retryMinutes`, it looks at the idle facts (below).
    - **Idle:** it writes why to the journal and to the state file (`restart pending since ... for linux-image-...;
      idle in the quiet window 05:00-07:00 Europe/London (role dev)`). As the very last step it reads the block
@@ -61,6 +65,8 @@ which is the journal under the units (`journalctl -u update-policy`).
    (`restart-failed`) once, never tried again in a loop. A restart asked for that did not come (the tick was killed
    after it wrote the state, or systemctl said yes and nothing happened) is seen 10 minutes later by the boot id,
    still the same: one `restart-failed` alert. One such alert per window, never two for the same restart.
+
+8. Every tick, whatever the role and the hour: the watch (see [Alerts as they happen](#alerts-as-they-happen)).
 
 After a boot, `update-policy booted` writes `back up: booted ..., N min after the restart asked at ...` to the
 journal when the last restart was the kit's, and alerts `back-up` when `alertOnBoot` is on.
@@ -146,8 +152,10 @@ restart is pending; `baseline` reports it).
       "ignoreLoopback": true,
       "diskPercent": 90,
       "diskPaths": ["/", "/srv"],
-      "pendingDays": 3
-    }
+      "pendingDays": 3,
+      "backups": [{ "path": "/var/lib/example-backup/last-ok", "maxHours": 26 }]
+    },
+    "logins": { "failures": 10, "minutes": 10 }
   }
 }
 ```
@@ -172,6 +180,9 @@ restart is pending; `baseline` reports it).
 | `baseline.diskPaths`      | `["/"]`         | the disks it looks at                                                                 |
 | `baseline.pendingDays`    | 3               | a restart pending longer than this is drift                                           |
 | `baseline.sshUsers`       | `["root"]`      | users whose ssh login from outside is checked with `sshd -T -C` (Match blocks)        |
+| `baseline.backups`        | `[]`            | `{"path", "maxHours"}`: a stamp file a backup touches when it ends well, and its age  |
+| `logins.failures`         | 10              | failed ssh connections (2 to 10000) within `logins.minutes` that make one alert       |
+| `logins.minutes`          | 10              | the window of the failed-login count (1 to 1440)                                      |
 | `exposure.*`              |                 | the exposure check: see its section                                                   |
 
 **The alert command** is the machine's [alert channel](../common/README.md#the-alert-channel) (the machine
@@ -182,7 +193,7 @@ means "use the shared channel", and there is no way to turn alerts off for this 
 through the same command and says which one took it: run it after writing the machine file.
 
 It gets the text on stdin and `UPDATE_POLICY_EVENT` (`restart-pending`, `live-restart-pending`, `restart-failed`,
-`apt-restarts`, `back-up`, `drift`, `exposure`, `test`) and `UPDATE_POLICY_HOST` in a plain environment, with the
+`apt-restarts`, `back-up`, `drift`, `exposure`, `login-failures`, `new-port`, `disk-full`, `backup-missed`, `test`) and `UPDATE_POLICY_HOST` in a plain environment, with the
 channel's names of the same (`FORK_KIT_ALERT_KIT` is `update-policy`, `FORK_KIT_ALERT_EVENT`,
 `FORK_KIT_ALERT_HOST`); it runs as root from `/`, for at most the channel's `timeoutSeconds` (60 with
 `alertCommand`), and all the alerts of one run together for at most 150 s (75 s for `exposure-alert`, which runs
@@ -221,11 +232,50 @@ nothing else; exit 1 when there is any, and the alert command gets the lines (`d
   `sshUsers` connecting from outside, so a `Match` block that turns passwords back on is seen (no sshd: nothing
   checked);
 - no disk of `diskPaths` fuller than `diskPercent`;
+- no backup of `baseline.backups` missed: its stamp file is there and not older than `maxHours`;
+- `update-policy-logins.service` runs (not only enabled), and its last alert went out;
 - the machine has an alert channel (the `"alert"` section, or `alertCommand`): without one, every alert, this
   check's own included, goes only to the journal.
 
 A fact it cannot read is drift ("cannot read ..."), never a pass; a check that breaks is one such line, and the
 others still run.
+
+## Alerts as they happen
+
+The daily baseline check is the reminder; these say it when it starts. Each goes through the alert channel with an
+event of its own, so the channel's command can route them (to a phone, say).
+
+| Event            | When                                                                                | Seen by               |
+| ---------------- | ----------------------------------------------------------------------------------- | --------------------- |
+| `login-failures` | `logins.failures` ssh connections fail within `logins.minutes`; at most one an hour | the journal, at once  |
+| `new-port`       | a listener outside `baseline.ports` (no list: no check)                             | the tick, every 5 min |
+| `disk-full`      | a disk of `diskPaths` fuller than `diskPercent` (one alert while it fills)          | the tick, every 5 min |
+| `backup-missed`  | a stamp of `baseline.backups` older than `maxHours`, or missing                     | the tick, every 5 min |
+
+**Failed logins** come as events: `update-policy-logins.service` follows sshd's journal (`journalctl --follow`,
+`sshd`, `sshd-session` and `sshd-auth`, as root). A failed connection is one sshd process that logs a failed method,
+an unknown user, a close or disconnect before it logged in, or too many tries; its several lines count once. The
+alert names the addresses (sshd's own, from the end of the line: a user name the client chose cannot forge one) and
+how many each tried; never the user names. At start it reads the last `logins.minutes` again, so a restart does not
+cut a spike in two; the time of the last alert is kept in `/var/lib/update-policy/logins.json`, so a restart does
+not send it twice either. When journalctl ends, systemd starts the follower again a minute later; a machine file it
+cannot use stops it for good (exit 78: the unit stays failed, and the baseline check says so) until it is fixed and
+the unit restarted.
+
+**Ports, disks and backups** have no event to follow (a port that opens, a disk that fills, a backup that does not
+come), so the tick, which runs every 5 minutes anyway, looks at them. Each finding is alerted the first time a tick
+sees it; while it stays, the daily baseline check repeats it. One that goes away and comes back within a day of its
+alert is not alerted again (a disk going over and under its limit, a port a program opens now and then). The program
+that holds a port is looked up only for a port not alerted yet. A check that breaks is one `cannot read` alert; the
+others and the restart policy still run.
+
+**A backup** is judged by a stamp file its job touches when a run ends well (for a systemd unit:
+`ExecStartPost=/usr/bin/touch /var/lib/example-backup/last-ok`). A run that fails is the
+[unit-watch](../unit-watch/README.md) kit's to tell at once; this sees the run that never came.
+
+Elsewhere in this kit: **a security update waiting more than 3 days** is the exposure check's `security fix waiting`
+line (`exposure.fixWaitingDays`, daily, on with `exposure.enabled`); **a restart pending on a live machine** is the
+tick's `live-restart-pending`, at once.
 
 ## The daily exposure check
 
@@ -347,10 +397,11 @@ update-policy status && update-policy idle; update-policy test-alert; update-pol
 `--timer` takes restarts over in an order that never leaves the machine with neither policy:
 
 1. it writes the system units `update-policy.service` and `.timer` (every 5 minutes),
-   `update-policy-baseline.service` and `.timer` (daily), `update-policy-exposure.service` and `.timer` (daily) and
-   `update-policy-boot.service` (once after each boot)
-   to `/etc/systemd/system/`, runs `systemctl daemon-reload`, enables and starts the three timers and enables the boot
-   unit. If that fails, it stops there: unattended-upgrades' own restarts still apply;
+   `update-policy-baseline.service` and `.timer` (daily), `update-policy-exposure.service` and `.timer` (daily),
+   `update-policy-boot.service` (once after each boot) and `update-policy-logins.service` (all the time)
+   to `/etc/systemd/system/`, runs `systemctl daemon-reload`, enables and starts the three timers, enables the boot
+   unit and the follower and restarts the follower, so it runs the release just installed. If that fails, it stops
+   there: unattended-upgrades' own restarts still apply;
 2. only then it writes `/etc/apt/apt.conf.d/zz-update-policy`: `Unattended-Upgrade::Automatic-Reboot "false";`.
    Its name sorts after the numbered files, so it wins over an `Automatic-Reboot "true"` there
    (`50unattended-upgrades`, a hand-made `99-reboot`); not over a later file (`zzz-local`) or `/etc/apt/apt.conf`,
@@ -363,10 +414,26 @@ Files: `/usr/local/libexec/update-policy/versions/<sha>/` (code, with `MANIFEST.
 `/usr/local/bin/update-policy`, `/usr/local/sbin/update-policy-install`, `/etc/update-policy/config.json` (only
 whether `--timer` is on) and `installed.tsv`; the tick's state in `/var/lib/update-policy/`.
 `update-policy-install self-check` reports drift of the installed files. Upgrade: the bootstrap with the new sha.
+`uninstall` stops the follower first (its code is in use while it runs, and uninstall refuses code in use), and
+starts it again when it refuses for another reason.
+
+**Every release, by itself:** give the machine's [fork-align](../gardener/README.md#fork-align-every-repository-and-machine-on-the-latest-release)
+section a `kits` entry, so its hourly root timer installs each new release and judges it by the self-check (and puts
+the one before back when that fails):
+
+```json
+{
+  "dir": "update-policy",
+  "args": ["--kit", "update-policy", "--timer"],
+  "selfCheck": ["update-policy-install", "self-check"]
+}
+```
 
 ## Turn it off
 
-- **For a while** (no restarts, no alerts): `systemctl disable --now update-policy.timer`. Restarts then stop
+- **Failed-login alerts only:** `systemctl disable --now update-policy-logins.service`; the daily baseline check
+  reports it.
+- **For a while** (no restarts, and no alerts but failed logins): `systemctl disable --now update-policy.timer`. Restarts then stop
   altogether (unattended-upgrades still does not restart by itself); the daily baseline check reports the timer
   `installed but disabled, not enabled`.
 - **Back to unattended-upgrades' own restarts:** the bootstrap with `--no-timer` (or `update-policy-install install
@@ -395,6 +462,10 @@ whether `--timer` is on) and `installed.tsv`; the tick's state in `/var/lib/upda
   restart is pending); `idle`, `status` and `baseline` say so and exit 1. With `--timer` on, unattended-upgrades
   does not restart either, and no alert can go out (the alert command is in that file): fix the file, or install
   with `--no-timer`.
+- **The watch and the follower:** what the watch alerted is kept in the state (`watch`: each finding and when);
+  lost state costs at most one more alert per finding. The follower's `logins.json` holds only the time of its last
+  alert; lost, a spike still in the window when it starts again can be one more alert. One follower at a time
+  (`logins.lock`): a second one started by hand finds it held and ends.
 - **Clock and time zone:** the window is computed in `timeZone` on every tick, so a daylight saving change or a
   machine clock in UTC moves nothing. A start time the clock skips moves later by the gap; one it passes twice is
   the first.

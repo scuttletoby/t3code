@@ -108,6 +108,17 @@ def _ports(value):
     return None
 
 
+def _backups(value):
+    for e in value:
+        if not isinstance(e, dict) or set(e) != {'path', 'maxHours'}:
+            return 'each entry is {"path": "/absolute/stamp-file", "maxHours": 26}'
+        if not isinstance(e['path'], str) or not os.path.isabs(e['path']) or '\0' in e['path']:
+            return f'{e["path"]!r} is not an absolute path'
+        if type(e['maxHours']) is not int or not 1 <= e['maxHours'] <= 8760:
+            return f'{e["path"]}: "maxHours" must be a whole number from 1 to 8760'
+    return None
+
+
 BASELINE = {
     'ports': ((list, type(None)), None, _ports),
     'ignoreLoopback': (bool, True, None),
@@ -115,6 +126,12 @@ BASELINE = {
     'diskPaths': (list, ['/'], _paths),
     'pendingDays': (int, 3, _between(1, 60)),
     'sshUsers': (list, ['root'], _users),
+    'backups': (list, [], _backups),
+}
+
+LOGINS = {
+    'failures': (int, 10, _between(2, 10000)),
+    'minutes': (int, 10, _between(1, 1440)),
 }
 
 def _ignore(value):
@@ -167,6 +184,7 @@ SPEC = {
     'busyScripts': (list, [], _paths),
     'baseline': (dict, {}, None),
     'exposure': (dict, {}, None),
+    'logins': (dict, {}, None),
 }
 
 
@@ -177,6 +195,7 @@ def check(section, where, channel=None):
     out = machine_file.fields(section, SPEC, where)
     out['baseline'] = machine_file.fields(out['baseline'], BASELINE, f'{where}.baseline')
     out['exposure'] = machine_file.fields(out['exposure'], EXPOSURE, f'{where}.exposure')
+    out['logins'] = machine_file.fields(out['logins'], LOGINS, f'{where}.logins')
     out['alertSource'], out['alertTimeout'] = ('update-policy' if out['alertCommand'] else None), alert.TIMEOUT
     if not out['alertCommand'] and channel:
         out['alertCommand'], out['alertTimeout'] = list(channel['command']), channel['timeoutSeconds']

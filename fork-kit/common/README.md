@@ -54,8 +54,8 @@ EOF
 ## The alert channel
 
 One command per machine that every kit with something to say runs: the machine file's `"alert"` section, read
-by [alert.py](alert.py). A kit that alerts (today [update-policy](../update-policy/README.md), for restarts, drift
-and exposure, [cleaner](../cleaner/README.md), for a failed daily run, [heartbeat](../heartbeat/README.md),
+by [alert.py](alert.py). A kit that alerts (today [update-policy](../update-policy/README.md), for restarts, drift,
+exposure, failed logins, new ports, full disks and missed backups, [cleaner](../cleaner/README.md), for a failed daily run, [heartbeat](../heartbeat/README.md),
 when T3 stops answering, and [clock](../clock/README.md), when the clock is wrong) uses it unless its own section names a
 command of its own (`alertCommand`), which wins, so a file from before the channel works as before. With neither,
 the kit's alerts go only to the journal, and the kit's daily check reports the missing channel.
