@@ -32,7 +32,8 @@ Machine config (`/etc/fork-kit/machine.json`, optional):
 
 ## What is carried
 
-Only `PreToolUse` groups, and only when the tools they guard exist in the other CLI under a faithful mapping:
+`PreToolUse` groups, only when the tools they guard exist in the other CLI under a faithful mapping, and one kind of
+`SessionStart` group:
 
 - A plain name list that includes `Bash`, carried as Bash. Codex sends shell calls as `Bash` with `tool_input.command`,
   the same input the guards read. For Antigravity, `agy-hook` maps `run_command` / `shell_exec` (`args.CommandLine`)
@@ -51,6 +52,11 @@ Only `PreToolUse` groups, and only when the tools they guard exist in the other 
   names itself, so it runs for every tool (Codex matcher `.*`; for Antigravity, `agy-hook` maps each step as above
   and passes any other step by its own name and arguments).
 
+- At `SessionStart`, a catch-all whose commands read `$PROVIDER_HOOKS` (overseer-guard's role note), to Antigravity
+  only: `agy-hook` gives the guard Claude's `SessionStart` input and turns the `additionalContext` it prints into a
+  system message step (nothing, or a failure: no step; a start is never refused). Codex runs every thread in one
+  process, so a start hook cannot tell T3's threads apart; T3 adds the note to each Codex turn itself.
+
 Every carried guard runs with `PROVIDER_HOOKS` set to `codex` or `antigravity`, so it can tell which CLI runs it.
 
 Left Claude-only, with the reason shown by `plan`:
@@ -59,7 +65,8 @@ Left Claude-only, with the reason shown by `plan`:
 - Groups naming only other Claude tools (`Read`, `Grep`): Codex and Antigravity have no counterpart with their input.
 - Regexes naming other Claude tools (model-guard's `Agent|Task|...`). Codex's `spawn_agent` input is not Claude's.
   T3's model-policy lock covers model picks on every provider's T3 launch routes.
-- Other events: Stop hooks need `T3CODE_THREAD_ID`, which Codex and Antigravity hooks do not get.
+- Other events, and other `SessionStart` groups: Stop hooks need `T3CODE_THREAD_ID`, which Codex and Antigravity hooks do
+  not get.
 
 ## How a refusal looks
 

@@ -76,6 +76,21 @@ export const overseerSessionNote = (role: RoleQuestionRole) =>
   `T3 role for this session: this thread is ${ROLE_NAMES[role]}, an overseer (set by T3 from its thread roles when this session started). Read results, decide, delegate or queue work, and reply. Never run long work yourself (builds, test runs, installs, long waits, history digging, big edits): delegate it to a child or a sub-orchestrator. When a child start is refused for usage or reserve, re-route it to a listed available provider or queue it for the reset; never do that work inline (only a one-line edit without tests is allowed). T3's blocking waits return at once here.`;
 
 /**
+ * The role `threadId` holds by the pointers in `roles`, or `null`. Read by the pointer alone: the
+ * file and the MCP check have only the thread id. A pointer to an archived or deleted thread names
+ * a thread that runs no session, so it changes nothing.
+ */
+export function roleByPointer(
+  roles: ThreadRoles | null | undefined,
+  threadId: ThreadId,
+  assistantEnabled: boolean,
+): RoleQuestionRole | null {
+  if (roles == null) return null;
+  if (assistantEnabled && roles.assistant === threadId) return "assistant";
+  return Object.values(roles.orchestrators ?? {}).includes(threadId) ? "orchestrator" : null;
+}
+
+/**
  * The refusal of a T3 tool call (`tool`: its name without the server prefix) from a thread holding
  * `role`, or `null` when the call does not hold the turn. Some providers send booleans as text.
  */

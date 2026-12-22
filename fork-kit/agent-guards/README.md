@@ -358,8 +358,10 @@ call's thread (by `T3CODE_THREAD_ID` in the hook's env, else by the Codex sessio
 The rules are the same, but only on `PreToolUse` (the other CLIs' end events are not carried): Codex's `turn_id` is
 the turn, so the wall limit holds, with no tool time; Antigravity gives no turn id, so it has no turn limits; there is
 no Bash timeout cap (that is Claude Code's input); and an edit through `apply_patch` or another CLI's own file step is
-not read (#2385). T3 refuses its blocking waits (`t3_thread_wait`, `delegate_task` with `mode: "wait"`) for such a
-thread itself, at the call.
+not read (#2385). T3 refuses its blocking waits (`t3_thread_wait`, `delegate_task` with `mode: "wait"`,
+`watch_pull_request` with `until: "merged"`) for such a thread itself, at the call. The role note a Claude overseer gets
+with its first prompt: T3 adds it to each Codex turn itself, and on Antigravity this guard gives it at `SessionStart`,
+from the note T3 wrote in `overseer-threads.json` (an older file without one: no note).
 
 **Watch it first, then let it refuse.** `logOnly` is `true` unless the machine file says `false`: nothing is refused or
 cut, and every call that would be is logged.
