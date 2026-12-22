@@ -28,6 +28,7 @@ import {
   type Verdict,
   wakeKey,
 } from "./armedJudge.ts";
+import type { JudgedPush } from "../budgets/headLedger.ts";
 import { fillerAnswers } from "./armedRows.ts";
 import { EMPTY_STATE, readState, SENT_KEEP_MS, type SweepState, writeState } from "./armedState.ts";
 
@@ -97,6 +98,14 @@ export interface ArmedWorld {
   ) => Effect.Effect<"accepted" | "rejected" | "none", ArmedWorldError>;
   readonly readState: Effect.Effect<string | null, ArmedWorldError>;
   readonly writeState: (text: string) => Effect.Effect<void, ArmedWorldError>;
+  /** The head ledger's judged heads of a github.com pull request, and a new one for it. */
+  readonly pushes: (
+    pull: Pick<ArmedPull, "repository" | "number">,
+  ) => Effect.Effect<ReadonlyArray<JudgedPush>>;
+  readonly recordPush: (
+    pull: Pick<ArmedPull, "repository" | "number">,
+    push: JudgedPush,
+  ) => Effect.Effect<void>;
   readonly log: (message: string, fields?: Record<string, unknown>) => Effect.Effect<void>;
 }
 
@@ -322,7 +331,14 @@ export const makeSweep = (world: ArmedWorld) => {
       const owner = yield* ownerOf(pull, sources, settings.scope);
       // Scope `linked` and no thread links it: not this sweep's.
       if (owner === null) continue;
-      const judged = judgePull({ pull, previous, nowMs, settings });
+      const judged = judgePull({
+        pull,
+        previous,
+        pushes: yield* world.pushes(pull),
+        nowMs,
+        settings,
+      });
+      if (judged.push !== undefined) yield* world.recordPush(pull, judged.push);
       if (judged.next !== null) tracked[pull.id] = judged.next;
       if (judged.final === true && judged.verdict.type === "wake") {
         finals.set(pull.id, wakeKey(pull, judged.verdict.reason));
@@ -353,7 +369,7 @@ export const makeSweep = (world: ArmedWorld) => {
         if ((perHead.get(head) ?? 0) >= settings.maxWakesPerHead) {
           rows.push({ ...row, wake: "capped" });
           // A last wake the cap holds is never sent: nothing more to follow. Any other is still
-          // followed as it was judged, so its pushed heads (the loop check's history) are kept.
+          // followed as it was judged.
           if (finals.delete(pull.id)) delete tracked[pull.id];
           continue;
         }

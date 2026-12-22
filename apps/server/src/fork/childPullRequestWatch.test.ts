@@ -19,6 +19,8 @@ import { TestClock } from "effect/testing";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PullRequestWatchService from "../pullRequest/PullRequestWatchService.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
+import * as HeadLedger from "./budgets/headLedger.ts";
+import { detectLoop } from "./budgets/loopDetector.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
 import { delegatedTask, PARENT } from "./delegatedResults/delegatedResults.testkit.ts";
 
@@ -67,6 +69,7 @@ const makeWorld = (childPullRequestWatch: boolean | undefined) => {
       ServerSettingsService.layerTest(
         childPullRequestWatch === undefined ? {} : { childPullRequestWatch },
       ),
+      HeadLedger.layerMemory,
       Layer.mock(ThreadManagement.ThreadManagementService)({
         streamDomainEvents: events,
         getThreadShell: (threadId) =>
@@ -278,5 +281,68 @@ describe("ChildPullRequestWatch.react", () => {
       yield* Effect.repeat(Effect.yieldNow, { times: 20 });
       expect(world.calls).toEqual([watchedFor(PARENT, 7)]);
     }).pipe(Effect.scoped),
+  );
+
+  it.effect(
+    "a watched PR red on the same check on 3 pushed heads: 3 heads in the ledger, and a loop",
+    () =>
+      Effect.gen(function* () {
+        // The parent's watch as each read leaves it; the setting is off (its default).
+        const watched = (headSha: string, overrides: object = {}) => ({
+          type: "thread.pull-request-synced",
+          threadId: PARENT,
+          payload: {
+            id: PARENT,
+            lineage: { rootThreadId: PARENT, parentThreadId: null, relationshipToParent: null },
+            pullRequests: [
+              link(7, {
+                source: "manual",
+                watch: {
+                  startedAt: T0,
+                  headSha,
+                  failedChecks: ["CI / test"],
+                  passed: false,
+                  passedChecks: [],
+                  remarksThrough: T0,
+                  remarkIds: [],
+                  conflicting: false,
+                  wakes: 0,
+                  checksPending: false,
+                  ...overrides,
+                },
+              }),
+            ],
+          },
+        });
+        const heads = ["a", "b", "c"].map((letter) => letter.repeat(40));
+        const events = Stream.fromIterable(
+          [
+            watched(heads[0]!),
+            // A head still running is not judged yet.
+            watched(heads[1]!, { failedChecks: [], checksPending: true }),
+            watched(heads[1]!),
+            // A sync of the same read adds nothing.
+            watched(heads[1]!),
+            watched(heads[2]!),
+          ].map((event) => event as unknown as OrchestrationV2DomainEvent),
+        );
+        const world = makeWorld(undefined);
+        yield* Effect.gen(function* () {
+          const watcher = yield* ChildPullRequestWatch.make();
+          yield* watcher.start();
+          yield* Effect.repeat(Effect.yieldNow, { times: 20 });
+          const ledger = yield* HeadLedger.HeadLedger;
+          const pushes = yield* ledger.pushes(link(7));
+          expect(pushes).toEqual(
+            heads.map((head) => ({ head, result: "red", failures: ["CI / test"] })),
+          );
+          expect(detectLoop({ task: "example/project#7", heads: pushes })).toMatchObject({
+            kind: "stop",
+            reason: "sameFailure",
+            failures: ["CI / test"],
+          });
+        }).pipe(Effect.provide(world.layer(events)));
+        expect(world.calls).toEqual([]);
+      }).pipe(Effect.scoped),
   );
 });

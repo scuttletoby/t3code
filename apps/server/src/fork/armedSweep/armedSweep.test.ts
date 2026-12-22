@@ -21,6 +21,7 @@ import {
   type ArmedWorld,
   makeSweep,
 } from "./armedSweep.ts";
+import { type JudgedPush, recordPush } from "../budgets/headLedger.ts";
 import { noteStepsAsked } from "./armedRows.ts";
 import { readState, STATE_VERSION } from "./armedState.ts";
 
@@ -126,6 +127,8 @@ interface World {
   repositories: ReadonlyArray<string>;
   graphqlFails: boolean;
   writes: number;
+  /** The head ledger: `repository#number` to its judged heads. */
+  readonly ledger: Map<string, ReadonlyArray<JudgedPush>>;
 }
 
 const makeWorld = (): World => {
@@ -153,6 +156,7 @@ const makeWorld = (): World => {
     repositories: ["acme/app"],
     graphqlFails: false,
     writes: 0,
+    ledger: new Map(),
     world: undefined as never,
   };
   (w as { world: ArmedWorld }).world = {
@@ -221,6 +225,12 @@ const makeWorld = (): World => {
       Effect.sync(() => {
         w.writes++;
         w.state = text;
+      }),
+    pushes: (pull) => Effect.sync(() => w.ledger.get(`${pull.repository}#${pull.number}`) ?? []),
+    recordPush: (pull, push) =>
+      Effect.sync(() => {
+        const key = `${pull.repository}#${pull.number}`;
+        w.ledger.set(key, recordPush(w.ledger.get(key) ?? [], push));
       }),
     log: (message) => Effect.sync(() => void w.logs.push(message)),
   };
@@ -416,8 +426,8 @@ describe("ArmedSweep", () => {
       const capped = yield* sweepAt(w, T0 + 60 * MIN, settings);
       expect(w.sent).toHaveLength(1);
       expect(capped?.pullRequests).toMatchObject([{ state: "red", wake: "capped" }]);
-      // Still followed: the capped head stays in its push history (the loop check's count).
-      expect(stateOf(w).tracked.PR_1?.pushes).toEqual([
+      // The capped head is in its push history (the loop check's count).
+      expect(w.ledger.get("acme/app#1")).toEqual([
         { head: HEAD, result: "red", failures: ["test"] },
       ]);
       w.open = [red(1, { head: "b".repeat(40) })];
@@ -792,49 +802,21 @@ describe("ArmedSweep", () => {
       }),
     );
 
-    it.effect(
-      "an entry written before push histories reads as none; the next head starts one",
-      () =>
-        Effect.gen(function* () {
-          const w = makeWorld();
-          w.open = [{ number: 1 }];
-          yield* sweepAt(w, T0);
-          // JSON leaves the field out, as a file from before it was.
-          const old = { ...stateOf(w).tracked.PR_1!, pushes: undefined };
-          w.state = JSON.stringify({ version: STATE_VERSION, tracked: { PR_1: old }, sent: {} });
-          expect(stateOf(w).tracked.PR_1!.pushes).toEqual([]);
-          w.open = [red(1, { head: "b".repeat(40) })];
-          yield* sweepAt(w, T0 + 5 * MIN);
-          expect(stateOf(w).tracked.PR_1!.pushes).toEqual([
-            { head: "b".repeat(40), result: "red", failures: ["test"] },
-          ]);
-        }),
-    );
-
     it.effect("a bad entry is dropped alone", () =>
       Effect.gen(function* () {
         const w = makeWorld();
         w.open = [red(1)];
         yield* sweepAt(w, T0);
         const good = stateOf(w);
-        const pushes = good.tracked.PR_1!.pushes;
-        expect(pushes).toEqual([{ head: HEAD, result: "red", failures: ["test"] }]);
-        // An earlier head's push is kept across sweeps; a bad push is dropped alone.
-        const older = { head: "b".repeat(40), result: "green", failures: [] };
         w.state = JSON.stringify({
           version: STATE_VERSION,
-          tracked: {
-            ...good.tracked,
-            PR_1: { ...good.tracked.PR_1, pushes: [{ head: 7, result: "red" }, older, ...pushes] },
-            PR_9: { id: "PR_9" },
-          },
+          tracked: { ...good.tracked, PR_9: { id: "PR_9" } },
           sent: { ...good.sent, bad: "yesterday" },
           pending: [{ commandId: 4 }],
         });
         yield* sweepAt(w, T0 + 5 * MIN);
         expect(w.sent).toHaveLength(1);
         expect(Object.keys(stateOf(w).tracked)).toEqual(["PR_1"]);
-        expect(stateOf(w).tracked.PR_1!.pushes).toEqual([older, ...pushes]);
       }),
     );
   });

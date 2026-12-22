@@ -35,6 +35,7 @@ import {
   type SweepReport,
 } from "./armedSweep.ts";
 import { STATE_FILE } from "./armedState.ts";
+import * as HeadLedger from "../budgets/headLedger.ts";
 import { sweptRepoOf } from "../reviewRules/lensRepo.ts";
 
 const GH_TIMEOUT = Duration.seconds(60);
@@ -116,6 +117,7 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
   const places = makeArmedPlaces(gate);
   const path = yield* Path.Path;
   const statePath = path.join(config.stateDir, STATE_FILE);
+  const ledger = yield* HeadLedger.HeadLedger;
 
   /** Every github.com pull request link of a thread that is not deleted, newest thread first. */
   const links = sql<{ repository: string; number: number; threadId: string; projectId: string }>`
@@ -292,6 +294,8 @@ const makeLiveWorld = Effect.fn("ArmedSweep.makeLiveWorld")(function* () {
         Effect.provideService(Path.Path, path),
         Effect.mapError(worldError("the state file could not be written")),
       ),
+    pushes: (pull) => ledger.pushes({ host: "github.com", ...pull }),
+    recordPush: (pull, push) => ledger.record({ host: "github.com", ...pull }, push),
     log: (message, fields) => Effect.logInfo(message, fields ?? {}),
   };
   return { world, settings: settingsService, places };
@@ -346,6 +350,8 @@ export const layer = Layer.effectDiscard(
       // The server's one gate: layers memoize by reference.
       SlotGate.layer,
       CommandReceiptStore.layerFromApplicationReceipts,
+      // Shared with the child pull request watch, which feeds it too.
+      HeadLedger.layer,
     ),
   ),
 );
