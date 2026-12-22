@@ -612,6 +612,7 @@ const ASSISTANT_TOOLS = [
   "task_list",
   "wait_list",
   "lane_board",
+  "state_now",
   "list_thread_pull_requests",
   "pull_request_list",
   "pull_request_read",

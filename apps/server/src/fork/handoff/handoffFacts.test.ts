@@ -38,7 +38,8 @@ import {
   runUnderWay,
   threadAvailable,
 } from "./handoffFacts.ts";
-import { HANDOFF_RULES, handoffMessageText, threadScheduledTasks } from "./handoffMessage.ts";
+import { threadScheduledTasks } from "../orchestratorState.ts";
+import { HANDOFF_RULES, handoffMessageText } from "./handoffMessage.ts";
 
 const base = projection({ usedTokens: 160_000 });
 type Records = OrchestrationV2ThreadProjection;

@@ -92,7 +92,7 @@ A built-in MCP profile, like `all` and `t3-only`:
     `t3_environment_links`, `t3_thread_search`, `t3_submit_output`, `t3_project_list`,
     `t3_project_read`, `t3_environment_read` (provider usage, machine load and slots),
     `t3_mcp_servers_read`, `t3_thread_roles`, `task_list`, `wait_list`, `lane_board`,
-    `list_thread_pull_requests`, `pull_request_list`, `pull_request_read`,
+    `state_now`, `list_thread_pull_requests`, `pull_request_list`, `pull_request_read`,
     `read_pull_request_guide`, `ci_logs`, `list_issues`, `read_issue`, `list_thread_issues`,
     `t3_worktree_status`, `t3_worktree_list`, `t3_widget_list`.
   - `start`: `delegate_task`, `create_threads`, `t3_thread_launch`.
