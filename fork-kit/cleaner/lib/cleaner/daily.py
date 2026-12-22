@@ -26,7 +26,7 @@ failed. `fork-cleaner plan` checks first that this user can use the channel (`ch
 A run stops cleanly before the unit's time limit (#1784): after RUN_SECONDS it starts no new delete, ends the one
 in progress and writes its run file, the status file, which says what it left (`stoppedEarly`), and then the report
 (and the status file again, whole): a run the unit's limit kills in the report still says so. Such a run is not the
-day's whole run: the next hourly start goes on (ran_today). Stopping early with deletes done is no failure; stopping
+finished run: the next hourly start goes on (stopped_early), whatever the disk. Stopping early with deletes done is no failure; stopping
 early with none done ends 1 and alerts, so a run that only ever runs out of time is seen.
 
 One alert per failure: the timer starts it every hour, and a lasting failure (run mode refused while an old timer is
@@ -258,23 +258,6 @@ def trim(cfg, at):
     return failed
 
 
-def ran_today(cfg, today):
-    """The plan or run file of `today` already in outDir (the day's full run happened), or None. None too when the
-    status file says the last whole run started today and stopped early: the next start goes on. A status file
-    from before `stoppedEarly`, or none, or one it cannot read: the files decide, as before."""
-    try:
-        names = sorted(os.listdir(cfg.daily_dir))
-    except FileNotFoundError:
-        return None
-    if stopped_early(cfg, today):
-        return None
-    for name in names:
-        found = DATED.match(name)
-        if found and found.group(1) == today and not name.startswith('compare-'):
-            return os.path.join(cfg.daily_dir, name)
-    return None
-
-
 def free_gb(path):
     """GB this user may still write on the filesystem of `path` (statvfs f_bavail, as t3-capacity reads it)."""
     vfs = os.statvfs(path)
@@ -324,8 +307,9 @@ def write_status(cfg, status):
 def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, report=reporting.report, now=time.time,
           free=free_gb, hourly=False, memory=None, budget=None):
     """Returns the exit code (the module's text): 0 done (or nothing to do), 1 failed, 2 refused, 3 compare found
-    "new only". `hourly` (the timer starts it every hour): the first start of a UTC day runs whole; a later one the
-    same day only in run mode and with less than lowFreeGB free (else it says so and does nothing). By hand it
+    "new only". `hourly` (the timer starts it every hour, the low-disk safety net): it runs whole only in run mode
+    and with less than lowFreeGB free, or to go on after a run of the same day that stopped early (else it says so
+    and does nothing); finished checkouts go on their events (fork-kit/checkout-cleanup), not here. By hand it
     always runs whole. A whole run writes the status file (a crash too, before it is raised again). The alert of a run
     that does not end 0 is sent by `alerting`, around this, once per failure: `memory` (alerting's) gets outDir.
     `budget`: how long it may start deletes (an engine.Budget; RUN_SECONDS from now when not given)."""
@@ -334,24 +318,23 @@ def daily(cfg, say=print, facts=Facts, run=subprocess.run, systemctl=SYSTEMCTL, 
         memory.folder = cfg.daily_dir
     at = now()
     today = time.strftime('%Y-%m-%d', time.gmtime(at))
-    done_today = ran_today(cfg, today) if hourly else None
-    if done_today is not None:
+    if hourly and not stopped_early(cfg, today):
         try:
             left = free(cfg.low_free_path)
         except OSError as ex:
-            left, why = None, f'cannot read the free space of {cfg.low_free_path} ({ex.strerror}): runs again'
+            left, why = None, f'cannot read the free space of {cfg.low_free_path} ({ex.strerror}): runs'
         else:
-            why = f'{left:.0f} GB free on {cfg.low_free_path}, under {cfg.low_free_gb} GB (lowFreeGB): runs again'
+            why = f'{left:.0f} GB free on {cfg.low_free_path}, under {cfg.low_free_gb} GB (lowFreeGB): runs'
         if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):
-            say(f'fork-cleaner daily: ran today already ({done_today}); '
-                + ('compare mode deletes nothing, so it does not run again' if cfg.daily_mode != 'run' else
+            say('fork-cleaner daily: hourly start, the low-disk safety net; '
+                + ('compare mode deletes nothing, so only a start by hand runs it' if cfg.daily_mode != 'run' else
                    f'{left:.0f} GB free on {cfg.low_free_path} is not under {cfg.low_free_gb} GB (lowFreeGB)')
                 + ': nothing to do')
             if memory is not None:
                 memory.ran = False      # no success: the last alert stays
             return 0
-        say(f'fork-cleaner daily: ran today already ({done_today}); {why}')
-    elif hourly and stopped_early(cfg, today):
+        say(f'fork-cleaner daily: hourly start, the low-disk safety net; {why}')
+    elif hourly:
         say(f'fork-cleaner daily: the last run today stopped early ({stopped_early(cfg, today).get("left")} left): '
             'goes on')
     lines = []
@@ -447,7 +430,7 @@ def _daily(cfg, say, facts, run, systemctl, report, at, today, budget):
         codes.append(1)
         done.append(f'{step} exit {code} (could not write {path}: {ex.strerror})')
     if budget.left:
-        # Work done is no failure: the next start goes on (ran_today). None done is: it only ran out of time.
+        # Work done is no failure: the next start goes on (stopped_early). None done is: it only ran out of time.
         done.append(f'stopped early ({budget.left} left for the next start, {budget.deleted} deleted)')
         if not budget.deleted:
             codes.append(1)
