@@ -50,6 +50,8 @@
         "fork-kit/common/**",
         "fork-kit/gardener/**",
         "fork-kit/golive/**",
+        "fork-kit/heavy/bootstrap.sh",
+        "fork-kit/model-guard/bootstrap.sh",
         "fork-kit/schedule-kick/**",
         "fork-kit/update-policy/**",
         "packages/shared/src/capacity/README.md",

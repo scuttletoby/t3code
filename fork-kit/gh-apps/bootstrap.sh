@@ -15,11 +15,12 @@ unset TMPDIR CURL_HOME SSL_CERT_FILE SSL_CERT_DIR || true
 
 die() { echo "gh-apps-bootstrap: $*" >&2; exit 1; }
 
-repo='' sha='' agent='' gh_path='' git_credential='' branch='ci-release' api='https://api.github.com' codeload='https://codeload.github.com'
+repo='' sha='' archive='' agent='' gh_path='' git_credential='' branch='ci-release' api='https://api.github.com' codeload='https://codeload.github.com'
 while [ $# -gt 0 ]; do
   case "$1" in
     --repo) repo="${2-}"; shift 2 ;;
     --sha) sha="${2-}"; shift 2 ;;
+    --archive) archive="${2-}"; shift 2 ;;
     --agent-user) agent="${2-}"; shift 2 ;;
     --gh-path) gh_path="${2-}"; shift 2 ;;
     --git-credential|--no-git-credential) git_credential="$1"; shift ;;
@@ -31,6 +32,24 @@ printf '%s\n' "$repo" | grep -Eqx '[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{
 printf '%s\n' "$sha" | grep -Eqx '[0-9a-f]{40}' || die "--sha must be the full 40-character release commit"
 printf '%s\n' "$agent" | grep -Eqx '[a-z_][a-z0-9_-]{0,31}' || die "--agent-user must be a user name"
 printf '%s\n' "$branch" | grep -Eqx '[A-Za-z0-9._/-]{1,100}' || die "bad --release-branch"
+# --archive FILE: the release download a caller (fork-align kits --apply) made once for all its kits, in place of
+# this script's own; the release check above still runs. Root runs what is in it, so the file and each folder above
+# it must be root's, no link, and writable by no one else (bar a sticky folder like /tmp: no one else can rename
+# root's entries in it)
+rootonly() {
+  case "$1" in /*) ;; *) return 1 ;; esac
+  case "$1/" in */./*|*/../*|*//*) return 1 ;; esac
+  [ -f "$1" ] || return 1
+  p="$1"
+  while :; do
+    set -- $(ls -ldn -- "$p")
+    [ "${3-}" = 0 ] || return 1
+    case "$1" in l*) return 1 ;; d????????[tT]*) ;; ?????w*|????????w*) return 1 ;; esac
+    [ "$p" = / ] && return 0
+    p="$(dirname -- "$p")"
+  done
+}
+[ -z "$archive" ] || rootonly "$archive" || die "--archive must be the whole path of a file only root can change: root's, no link, in root's folders no one else can write to"
 [ "$(id -u)" = 0 ] || die "run this as root"
 
 work="$(mktemp -d /tmp/gh-apps-bootstrap.XXXXXXXX)"
@@ -77,7 +96,11 @@ sys.exit(0 if ok else 1)
 PY
 
 # codeload.github.com answers a commit tarball directly (no redirect)
-fetch "$codeload/$repo/tar.gz/$sha" "$work/kit.tar.gz" || die "cannot download $repo at $sha"
+if [ -n "$archive" ]; then
+  cp -- "$archive" "$work/kit.tar.gz"
+else
+  fetch "$codeload/$repo/tar.gz/$sha" "$work/kit.tar.gz" || die "cannot download $repo at $sha"
+fi
 mkdir "$work/src"
 tar -xzf "$work/kit.tar.gz" -C "$work/src" --no-same-owner --no-same-permissions
 top="$(find "$work/src" -mindepth 1 -maxdepth 1 -type d)"
