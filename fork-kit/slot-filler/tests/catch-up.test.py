@@ -7,7 +7,7 @@ Real git repositories in a temp folder; GitHub is a fake `gh` (a PR list file an
 
   python3 -I -B fork-kit/slot-filler/tests/catch-up.test.py
 """
-import datetime, fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading
+import datetime, fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile
 import contextlib, io, types, unittest
 from unittest import mock
 
@@ -180,10 +180,6 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix='catch-up-test-')
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        # A test that holds filler.lock holds it past the wait; test_waits_for_the_filler_lock sets its own.
-        wait = mock.patch.object(cu, 'FILLER_LOCK_WAIT_S', 0, create=True)
-        wait.start()
-        self.addCleanup(wait.stop)
         for k, v in {'GIT_AUTHOR_NAME': 'test', 'GIT_AUTHOR_EMAIL': 'test@example.invalid',
                      'GIT_COMMITTER_NAME': 'test', 'GIT_COMMITTER_EMAIL': 'test@example.invalid',
                      'GIT_CONFIG_NOSYSTEM': '1', 'HOME': self.tmp}.items():
@@ -303,6 +299,23 @@ class Base(unittest.TestCase):
     def read_state(self):
         with open(os.path.join(self.state, 'catch-up.json')) as f:
             return json.load(f)
+
+    def held_lock(self, name, before_release):
+        """Holds `<stateDir>/<name>` as another process would; a run that logs that it waits for it gets it once
+        before_release() has looked at what the run did while it was held."""
+        lock = open(os.path.join(self.state, name), 'w')
+        self.addCleanup(lock.close)
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        seen = cu.Tool.log
+
+        def log(tool, msg):
+            seen(tool, msg)
+            if ' waits for ' in msg and not lock.closed:
+                before_release()
+                lock.close()
+        hook = mock.patch.object(cu.Tool, 'log', log)
+        hook.start()
+        self.addCleanup(hook.stop)
 
 
 class CatchUp(Base):
@@ -1375,13 +1388,11 @@ class CatchUp(Base):
         moved = self.repo.commit({'app.txt': lines('a1 by B later', *APP[1:])}, 'B later',
                                  parent=self.repo.pr_heads[2])
         self.repo.push_pr(2, moved, branch='pr2')
-        import fcntl
-        with open(os.path.join(self.state, 'filler.lock'), 'w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.run_tool()
-        self.assertEqual(self.ours(2), first)
+        seen = []
+        self.held_lock('filler.lock', lambda: seen.append(self.ours(2)))
         self.run_tool()
-        self.assertEqual(self.ours(2), [f'{self.item_id(2, moved)}.json'])
+        self.assertEqual(seen, [first])                    # while the filler ran, our older item stayed
+        self.assertEqual(self.ours(2), [f'{self.item_id(2, moved)}.json'])   # replaced in the same run
 
     def test_no_tag_replays_old_series(self):
         r = self.repo
@@ -1493,11 +1504,15 @@ class CatchUp(Base):
         out = self.run_tool(only_pr=2)   # already done for this head and main: nothing done now, so not 0
         self.assertEqual(self.code, cu.SKIPPED)
         self.assertTrue(any('#2: nothing done: already handled' in line for line in out), out)
-        import fcntl
         with open(os.path.join(self.state, 'catch-up.lock'), 'w') as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
+            self.assertEqual(cu.main(['--config', self.cfg_path]), 0)   # a timer run leaves it to the running one
+        # The conveyor's --pr asks once per head and main: it waits for the run that holds the lock, and answers.
+        self.held_lock('catch-up.lock', lambda: None)
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
             self.assertEqual(cu.main(['--config', self.cfg_path, '--pr', '2']), cu.SKIPPED)
-            self.assertEqual(cu.main(['--config', self.cfg_path]), 0)
+        self.assertIn('#2: nothing done: already handled', err.getvalue())
 
     def test_race_older_item_started_during_fetch(self):
         """The filler starts our older item between the first writer check and the lock: no second item."""
@@ -1540,34 +1555,18 @@ class CatchUp(Base):
         self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
         self.assertNotIn('1', self.read_state()['prs'])
 
-    def test_no_push_while_the_filler_holds_its_lock(self):
-        """The last writer check and the push happen under the filler's lock: the filler starts nobody between."""
+    def test_the_push_waits_for_the_filler_to_let_go_of_its_lock(self):
+        """The last writer check and the push happen under the filler's lock: the filler starts nobody between. A
+        --pr run (the conveyor's, asked once per head and main) waits for the release however long the filler
+        holds it, and pushes in the same run: nobody else would try it again."""
         self.repo.catch_up()
         self.mergeable = {1: 'CONFLICTING'}
-        import fcntl
-        with open(os.path.join(self.state, 'filler.lock'), 'w') as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            self.run_tool()
-        self.assertEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
-        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'pending')
-        self.run_tool()
+        seen = []
+        self.held_lock('filler.lock', lambda: seen.append(self.repo.branch('pr1')))
+        out = self.run_tool(only_pr=1)
+        self.assertEqual(seen, [self.repo.pr_heads[1]], out)   # nothing pushed while the filler held it
+        self.assertEqual((self.code, self.read_state()['prs']['1']['result']), (0, 'pushed'), out)
         self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
-
-    def test_waits_for_the_filler_lock(self):
-        """A filler run that holds its lock for a moment delays the push instead of putting it off to the next run
-        (#1700)."""
-        self.repo.catch_up()
-        self.mergeable = {1: 'CONFLICTING'}
-        with open(os.path.join(self.state, 'filler.lock'), 'w') as lock, \
-                mock.patch.object(cu, 'FILLER_LOCK_WAIT_S', 20, create=True):
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            release = threading.Timer(0.5, fcntl.flock, (lock, fcntl.LOCK_UN))
-            release.start()
-            out = self.run_tool()
-            release.join()
-        self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1], out)
-        self.assertEqual(self.read_state()['prs']['1']['result'], 'pushed')
-        self.assertEqual(self.read_state()['tags'][TAG]['state'], 'done')
 
     def test_older_item_being_started_is_left_alone(self):
         self.repo.catch_up()
