@@ -2,15 +2,21 @@
 """Tests for fork-kit/common/guard_override.py (issue #2382)."""
 import hashlib
 import http.server
+import glob
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 
-COMMON = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TESTS = os.path.dirname(os.path.abspath(__file__))
+COMMON = os.path.dirname(TESTS)
+FORK_KIT = os.path.dirname(COMMON)
+sys.path.insert(0, TESTS)
+import guard_env  # noqa: E402,F401
 sys.path.insert(0, COMMON)
 import guard_override  # noqa: E402
 
@@ -266,6 +272,76 @@ class GuardOverrideTests(unittest.TestCase):
             {'cwd': self.tmp.name}, self.env, machine_path=self.machine, owner_uid=os.getuid(),
         )
         self.assertEqual(st3, 'unavailable')
+
+
+class GuardEnvTests(unittest.TestCase):
+    """guard_env.py (issue #2407): no guard suite can reach the T3 an agent runs it in."""
+
+    # argv: the folder of guard_env.py, then the attempt. Each attempt swallows the error, as a guard under test may.
+    RUN = """import os, subprocess, sys
+live = dict(os.environ)
+sys.path[:0] = [sys.argv[1], os.path.dirname(sys.argv[1])]
+import guard_env, guard_override
+refuse = lambda env: guard_override.check_or_request('model-guard', 'Agent', {'prompt': 'x'}, 'why', {}, env)[0]
+own = dict(os.environ, T3CODE_THREAD_ID='own-thread')
+child = lambda env: subprocess.run([sys.executable, '-c', ''], env=env)
+try:
+    exec(sys.argv[2])
+except BaseException as e:
+    print(type(e).__name__)
+"""
+
+    def attempt(self, code):
+        """(exit status, stdout, requests the fake live server saw, files the live T3 and the real home got)."""
+        srv = FakeT3Server()
+        self.addCleanup(srv.close)
+        with tempfile.TemporaryDirectory() as tmp:
+            t3, home = os.path.join(tmp, 't3', 'userdata'), os.path.join(tmp, 'home')
+            os.makedirs(os.path.join(t3, 'guard-approvals'))
+            os.makedirs(home)
+            with open(os.path.join(t3, 'server-runtime.json'), 'w', encoding='utf-8') as f:
+                json.dump({'pid': os.getpid(), 'host': '127.0.0.1', 'port': srv.port}, f)
+            env = {'PATH': os.environ.get('PATH', ''), 'HOME': home, 'T3CODE_HOME': os.path.dirname(t3),
+                   'T3CODE_THREAD_ID': 'live-thread', 'T3CODE_THREAD_ROLE': 'orchestrator',
+                   guard_env.MACHINE_VAR: 'dropped by the child'}
+            r = subprocess.run([sys.executable, '-B', '-c', self.RUN, TESTS, code], env=env, capture_output=True,
+                               text=True, timeout=60)
+            left = [f for d in (home, os.path.join(t3, 'guard-approvals')) for _, _, fs in os.walk(d) for f in fs]
+        return r.returncode, r.stdout.strip(), srv.requests_seen, left
+
+    def test_a_refusal_in_a_live_thread_asks_no_one(self):
+        self.assertEqual(self.attempt('print(refuse(None), [n for n in os.environ if n.startswith("T3CODE_")])'),
+                         (0, "unavailable ['T3CODE_GUARD_APPROVALS_DIR']", [], []))
+        self.assertEqual(self.attempt('child(own | {guard_env.MACHINE_VAR: "/x"}); print("ran")'), (0, 'ran', [], []))
+
+    def test_a_way_to_the_live_t3_fails_the_run(self):
+        for what, code in (
+            ('the live environment put back', 'refuse(live)'),
+            ('a file in the live approvals folder',
+             'guard_override._file_request(live["T3CODE_HOME"] + "/userdata/guard-approvals", "g", "t", "x", "x", "x", '
+             '"x", "/", "x", 0)'),
+            ('the real override log', 'guard_override._log_use(live["HOME"] + "/.local/state/guard-overrides/'
+                                      'uses.jsonl", {})'),
+            ('a hook with the live environment', 'child(live)'),
+            ('a hook with the live thread id', 'child({"T3CODE_THREAD_ID": "live-thread"})'),
+            ('a hook that logs to the real home', 'child(own | {"HOME": live["HOME"], guard_env.MACHINE_VAR: "/x"})'),
+            ('a hook that reads the real machine file', 'child(own)'),
+        ):
+            with self.subTest(what):
+                self.assertEqual(self.attempt(code), (1, 'LiveT3', [], []))
+
+    def test_every_guard_suite_uses_it(self):
+        """Every suite of a guard kit, and any other that names the override code: a new one is held to it too."""
+        guard_kits = ('agent-guards', 'model-guard', 'turn-end-guard')
+        suites = 0
+        for path in sorted(glob.glob(os.path.join(FORK_KIT, '*', 'tests', '*.test.py'))):
+            with open(path, encoding='utf-8') as f:
+                text = f.read()
+            if path.split(os.sep)[-3] in guard_kits or 'guard_override' in text:
+                suites += 1
+                with self.subTest(os.path.relpath(path, FORK_KIT)):
+                    self.assertRegex(text, r'(?m)^import (guard_env|guards_fixture)\b')
+        self.assertGreater(suites, 20)
 
 
 if __name__ == '__main__':
