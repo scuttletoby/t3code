@@ -1,9 +1,7 @@
 /**
- * Fork (issue 860 S2): the pushed-heads ledger. Per pull request, its judged heads in push order
- * (green, or red with the checks that failed), which the loop detector reads. Fed by the armed PR
- * sweep and by the watched pull request links a thread sync carries (childPullRequestWatch.ts), so
- * the history exists with the sweep off. One file in the state folder, written atomically; a torn
- * or unknown file reads as empty, which only delays a loop verdict, never makes one up.
+ * Fork (issue 860 S2): each pull request's judged heads for the loop detector, fed by the armed
+ * sweep and by watched links (childPullRequestWatch.ts). A torn or unknown file reads as empty:
+ * that only delays a loop verdict, never makes one up.
  */
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Context from "effect/Context";
@@ -11,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import { ServerConfig } from "../../config.ts";
@@ -144,31 +143,50 @@ export class HeadLedger extends Context.Service<
     /** Adds the head's judged result (see {@link recordPush}); the same result again writes nothing. */
     readonly record: (pull: LedgerPull, push: JudgedPush) => Effect.Effect<void>;
   }
->()("t3/fork/budgets/HeadLedger") {}
+>()("t3/fork/budgets/headLedger") {}
+
+export class HeadLedgerFileError extends Schema.TaggedError<HeadLedgerFileError>()(
+  "HeadLedgerFileError",
+  {
+    reason: Schema.Literals(["unreadable", "unwritable"]),
+    file: Schema.String,
+    detail: Schema.String,
+  },
+) {
+  override get message(): string {
+    return `${this.file} is ${this.reason}: ${this.detail}`;
+  }
+}
 
 export interface LedgerFiles {
   /** The ledger's text; null: no file. */
-  readonly read: Effect.Effect<string | null, unknown>;
+  readonly read: Effect.Effect<string | null, HeadLedgerFileError>;
   /** The armed sweep's state file, imported when there is no ledger yet. */
-  readonly readArmedSweep: Effect.Effect<string | null, unknown>;
-  readonly write: (text: string) => Effect.Effect<void, unknown>;
+  readonly readArmedSweep: Effect.Effect<string | null, HeadLedgerFileError>;
+  readonly write: (text: string) => Effect.Effect<void, HeadLedgerFileError>;
 }
 
 export const make = Effect.fn("HeadLedger.make")(function* (files: LedgerFiles) {
   const lock = yield* Semaphore.make(1);
-  const save = (pulls: ReadonlyMap<string, ReadonlyArray<JudgedPush>>) =>
-    files.write(writeLedger(pulls)).pipe(
-      // Kept in memory: the next change writes it all again.
-      Effect.catchCause((cause) => Effect.logWarning("head ledger: not written", { cause })),
-    );
   // Undefined: there is a file, but it could not be read.
   const text = yield* files.read.pipe(
-    Effect.catchCause((cause) =>
-      Effect.logWarning("head ledger: not readable; starting empty", { cause }).pipe(
-        Effect.as(undefined),
-      ),
+    Effect.catch((error) =>
+      Effect.logWarning("head ledger: not readable; starting empty, never written", {
+        error: error.message,
+      }).pipe(Effect.as(undefined)),
     ),
   );
+  // A file that could not be read may hold what this run never saw: it is left as it is.
+  const writable = text !== undefined;
+  const save = (pulls: ReadonlyMap<string, ReadonlyArray<JudgedPush>>) =>
+    writable
+      ? files.write(writeLedger(pulls)).pipe(
+          // Kept in memory: the next change writes it all again.
+          Effect.catch((error) =>
+            Effect.logWarning("head ledger: not written", { error: error.message }),
+          ),
+        )
+      : Effect.void;
   let pulls: Map<string, ReadonlyArray<JudgedPush>>;
   if (text === undefined) {
     pulls = new Map();
@@ -222,6 +240,9 @@ export const layer = Layer.effect(
           (error) => error._tag === "PlatformError" && error.reason._tag === "NotFound",
           () => Effect.succeed(null),
         ),
+        Effect.mapError(
+          (error) => new HeadLedgerFileError({ reason: "unreadable", file, detail: error.message }),
+        ),
       );
     return yield* make({
       read: readText(LEDGER_FILE),
@@ -230,6 +251,14 @@ export const layer = Layer.effect(
         writeFileStringAtomically({ filePath: path.join(stateDir, LEDGER_FILE), contents }).pipe(
           Effect.provideService(FileSystem.FileSystem, fs),
           Effect.provideService(Path.Path, path),
+          Effect.mapError(
+            (error) =>
+              new HeadLedgerFileError({
+                reason: "unwritable",
+                file: LEDGER_FILE,
+                detail: error.message,
+              }),
+          ),
         ),
     });
   }),

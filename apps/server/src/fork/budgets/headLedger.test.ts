@@ -5,7 +5,7 @@
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
 
-import { LEDGER_VERSION, make } from "./headLedger.ts";
+import { HeadLedgerFileError, LEDGER_VERSION, make } from "./headLedger.ts";
 
 const PR = { host: "github.com", repository: "acme/app", number: 1 };
 const red = (head: string) => ({
@@ -57,6 +57,21 @@ describe("HeadLedger", () => {
         expect(start.writes).toHaveLength(1);
         expect(yield* (yield* make(files(start.writes[0]!).files)).pushes(PR)).toEqual([red("a")]);
       }
+    }),
+  );
+
+  it.effect("a file that cannot be read is never overwritten; the heads stay in memory", () =>
+    Effect.gen(function* () {
+      const start = files(null);
+      const ledger = yield* make({
+        ...start.files,
+        read: Effect.fail(
+          new HeadLedgerFileError({ reason: "unreadable", file: "ledger", detail: "EACCES" }),
+        ),
+      });
+      yield* ledger.record(PR, red("a"));
+      expect(yield* ledger.pushes(PR)).toEqual([red("a")]);
+      expect(start.writes).toHaveLength(0);
     }),
   );
 });
