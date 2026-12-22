@@ -234,10 +234,11 @@ export const askedEvery = (everyMs: number) => ({
  */
 export const KIT_RETRY_AFTER = Duration.seconds(30);
 /**
- * Fork: the kit's learned agent costs (`kitCosts`) are asked again at most this often. A
+ * Fork: the kit's learned agent costs and tier (`kitReading`) are asked again at most this often. A
  * filler on another machine reads them each pass; they change only when an agent run ends.
  */
 export const KIT_COSTS_FRESH = Duration.seconds(60);
+const UNREAD_KIT: KitFacts.KitReading = { costs: {}, tier: "unknown" };
 
 export interface SlotAcquireInput {
   readonly callerThreadId: ThreadId | null;
@@ -334,11 +335,11 @@ export class SlotGate extends Context.Service<
     /** For `wait_list`: the capacity rule beside the gate (`observe`) or deciding (`enforce`). */
     readonly observed: Effect.Effect<SlotRuleStatus | null>;
     /**
-     * Fork: the host kit's learned cost per start of each agent kind (`heavy facts`), as
-     * last read; `{}` with no kit or before its first answer. Never waits on the kit: a read older
-     * than `KIT_COSTS_FRESH` wakes a read in the background, which the next call gets.
+     * Fork: the host kit's learned cost per start of each agent kind and its tier (`heavy facts`),
+     * as last read; no costs and tier `unknown` before its first answer. Never waits on the kit: a
+     * read older than `KIT_COSTS_FRESH` wakes a read in the background, which the next call gets.
      */
-    readonly kitCosts: Effect.Effect<Readonly<Record<string, number>>>;
+    readonly kitReading: Effect.Effect<KitFacts.KitReading>;
   }
 >()("t3/slots/SlotGate") {}
 
@@ -810,26 +811,22 @@ const make = Effect.gen(function* () {
     );
   }
 
-  /** The kit's learned agent costs as last read, and when (`kitCosts`); null: not read yet. */
-  let kitCostsLast: {
-    readonly atMs: number;
-    readonly costs: Readonly<Record<string, number>>;
-  } | null = null;
-  const wakeKitCosts = yield* Queue.sliding<void>(1);
+  /** The kit's reading as last read, and when (`kitReading`); null: not read yet. */
+  let kitLast: { readonly atMs: number; readonly reading: KitFacts.KitReading } | null = null;
+  const wakeKitReading = yield* Queue.sliding<void>(1);
   if (kit !== undefined) {
     const agentKinds = Object.keys(CAPACITY_RULE.kinds).filter(
       (kind) => CAPACITY_RULE.kinds[kind]?.group === "agent",
     );
     // One read at a time; wakes while it runs fold into one, and a fresh answer is not read again.
-    const readKitCosts = Effect.gen(function* () {
+    const readKitReading = Effect.gen(function* () {
       const nowMs = yield* Clock.currentTimeMillis;
-      if (kitCostsLast !== null && nowMs - kitCostsLast.atMs < Duration.toMillis(KIT_COSTS_FRESH))
-        return;
-      const costs = yield* kit.costs(agentKinds);
-      kitCostsLast = { atMs: yield* Clock.currentTimeMillis, costs };
+      if (kitLast !== null && nowMs - kitLast.atMs < Duration.toMillis(KIT_COSTS_FRESH)) return;
+      const reading = yield* kit.reading(agentKinds);
+      kitLast = { atMs: yield* Clock.currentTimeMillis, reading };
     }).pipe(Effect.ignoreCause);
-    yield* Queue.take(wakeKitCosts).pipe(
-      Effect.andThen(readKitCosts),
+    yield* Queue.take(wakeKitReading).pipe(
+      Effect.andThen(readKitReading),
       Effect.forever,
       Effect.forkScoped,
     );
@@ -1866,12 +1863,12 @@ const make = Effect.gen(function* () {
             ),
       ),
     ),
-    kitCosts: Effect.gen(function* () {
-      if (kit === undefined) return {};
+    kitReading: Effect.gen(function* () {
+      if (kit === undefined) return UNREAD_KIT;
       const nowMs = yield* Clock.currentTimeMillis;
-      if (kitCostsLast === null || nowMs - kitCostsLast.atMs >= Duration.toMillis(KIT_COSTS_FRESH))
-        yield* Queue.offer(wakeKitCosts, undefined);
-      return kitCostsLast?.costs ?? {};
+      if (kitLast === null || nowMs - kitLast.atMs >= Duration.toMillis(KIT_COSTS_FRESH))
+        yield* Queue.offer(wakeKitReading, undefined);
+      return kitLast?.reading ?? UNREAD_KIT;
     }),
     attachReservations: Effect.fn("SlotGate.attachReservations")((source: StoredReservations) =>
       Effect.sync(() => {

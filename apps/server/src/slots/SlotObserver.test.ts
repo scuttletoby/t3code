@@ -2623,10 +2623,10 @@ describe("SlotGate enforce mode", () => {
               asked.push(input);
               return answers[Math.min(asked.length, answers.length) - 1]!;
             }),
-          costs: (kinds) =>
+          reading: (kinds) =>
             Effect.sync(() => {
               costsAsked.push(kinds);
-              return { [WRITER_KIND]: 2048 + costsAsked.length };
+              return { costs: { [WRITER_KIND]: 2048 + costsAsked.length }, tier: "full" };
             }),
         }),
       );
@@ -2816,26 +2816,26 @@ describe("SlotGate enforce mode", () => {
             {},
             Effect.gen(function* () {
               const gate = yield* SlotGate.SlotGate;
-              const first = yield* gate.kitCosts; // none read yet: the read starts behind it
+              const first = yield* gate.kitReading; // none read yet: the read starts behind it
               yield* settle;
-              const read = yield* gate.kitCosts;
+              const read = yield* gate.kitReading;
               yield* TestClock.adjust(Duration.seconds(30));
-              const fresh = yield* gate.kitCosts; // fresh: the kit is not asked again
+              const fresh = yield* gate.kitReading; // fresh: the kit is not asked again
               yield* settle;
               yield* TestClock.adjust(SlotGate.KIT_COSTS_FRESH);
-              const stale = yield* gate.kitCosts; // stale: the last answer, a new read behind it
+              const stale = yield* gate.kitReading; // stale: the last answer, a new read behind it
               yield* settle;
-              return [first, read, fresh, stale, yield* gate.kitCosts] as const;
+              return [first, read, fresh, stale, yield* gate.kitReading] as const;
             }),
             null,
             kit.layer,
           );
-          assert.deepStrictEqual(first, {});
+          assert.deepStrictEqual(first, { costs: {}, tier: "unknown" });
           assert.deepStrictEqual(
             [read, fresh, stale],
-            Array.from({ length: 3 }, () => ({ [WRITER_KIND]: 2049 })),
+            Array.from({ length: 3 }, () => ({ costs: { [WRITER_KIND]: 2049 }, tier: "full" })),
           );
-          assert.deepStrictEqual(again, { [WRITER_KIND]: 2050 });
+          assert.deepStrictEqual(again, { costs: { [WRITER_KIND]: 2050 }, tier: "full" });
           // Every agent kind of the rule, nothing else.
           assert.deepStrictEqual(
             kit.costsAsked.map((kinds) => [...kinds].toSorted()),
@@ -2845,9 +2845,9 @@ describe("SlotGate enforce mode", () => {
           const none = yield* run(
             enforceWorld(12_000),
             {},
-            SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.kitCosts)),
+            SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.kitReading)),
           );
-          assert.deepStrictEqual(none, {});
+          assert.deepStrictEqual(none, { costs: {}, tier: "unknown" });
         }),
     );
 

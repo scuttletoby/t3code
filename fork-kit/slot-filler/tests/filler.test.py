@@ -1567,7 +1567,7 @@ class LinkedMachines(Base):
         # other's uncommitted edits.
         self.cfg['machines']['north'].update(maxAgents=8, maxWriters=8)
         self.item('w1', machines=['north'])
-        self.item('l1', kind='lens', machines=['north'])
+        self.item('l1', kind='other', machines=['north'])
         self.item('w2', machines=['local'])
         self.item('w3', machines=['north'], isolation='shared')                # the owner's explicit choice stands
         self.run_filler()
@@ -6699,6 +6699,9 @@ MUTATIONS = {
     'memory: level= decides a free rule\'s swap': (
         "            return level != 'ok'\n", "            return True\n",
         'ItemCapacity.test_a_free_rule_counts_low_swap_by_the_capacity_rules_level'),
+    'gate: a linked machine whose capacity gate cannot pass takes no writer': (
+        "        if tier is None or tier in GATE_TIERS:\n", "        if True:\n",
+        'Memory.test_a_writer_or_capacity_item_goes_only_where_the_machines_own_capacity_gate_can_pass'),
     'memory: a machine without swap never holds on swap': (
         "if isinstance(r, dict) and whole_mb(r.get('swapTotalMb')) == 0:", "if False:",
         'ItemCapacity.test_a_free_rule_counts_low_swap_by_the_capacity_rules_level'),
@@ -7711,6 +7714,26 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(self.machine_of('w2'), 'local')
         self.assertEqual(self.w.scope_reads, 2)
+
+    def test_a_writer_or_capacity_item_goes_only_where_the_machines_own_capacity_gate_can_pass(self):
+        self.w.local_memory['availableMb'] = 1500           # no room here: north is the only machine left
+        self.w.api.mem['env-north']['capacityTier'] = 'none'     # its T3 reads no kit: its t3-capacity never says OK
+        self.item('w1')
+        self.item('o1', kind='other', capacityMb=2048)
+        self.item('l1', kind='lens', machines=['north'])
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])         # a light item runs no gate: it goes as before
+        self.assertTrue(any('waiting w1:' in l and "north's capacity gate cannot pass (its kit's tier: none)" in l
+                            for l in self.log_lines()))
+        self.assertTrue(any('waiting o1:' in l and "north's capacity gate cannot pass" in l for l in self.log_lines()))
+        for tier in ('basic', 'unknown'):                    # never OK; or not read yet: it cannot say
+            self.w.api.mem['env-north']['capacityTier'] = tier
+            self.run_filler()
+            self.assertEqual(self.started_ids(), ['l1'])
+        self.w.api.mem['env-north']['capacityTier'] = 'full'
+        self.run_filler()
+        self.assertEqual({i: self.machine_of(i) for i in self.started_ids()}, {'l1': 'north', 'w1': 'north',
+                                                                                'o1': 'north'})
 
     def test_an_os_need_goes_only_where_the_measured_system_matches(self):
         self.w.local_memory['availableMb'] = 60000          # local has the most room, but runs linux

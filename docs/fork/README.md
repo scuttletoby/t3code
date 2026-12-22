@@ -90,11 +90,11 @@ browser request (one with `Origin`) gets a plain `404`.
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 - `GET /api/fork/delegate/memory?parentThreadId=...&environmentId=...` (`orchestration:read`, one to 32
   `environmentId`s) answers `{machines: [{environmentId, availableMb, totalMb, pressure, labels, sampledAt,
-  learnedCostMb} |
+  learnedCostMb, capacityTier} |
   {environmentId, error}]}`: each linked machine's memory now, read with `t3_environment_read` over its link as
   the parent thread (concurrently, 3 s each; past that, or on a refusal, that machine is an `error`). `pressure` is
   that machine's memory pressure level, `labels` its placement labels, `learnedCostMb` its
-  `agentCostMb` (whole numbers above 0 only; left out when it gives none). A machine whose read carries no memory (an
+  `agentCostMb` (whole numbers above 0 only; left out when it gives none), `capacityTier` its own. A machine whose read carries no memory (an
   older T3 there) is an `error` with `noMemory: true`: the slot filler places it by its count cap, if it has one.
   It starts nothing and needs no parent run;
   `404` (`parent_missing`) when the parent is gone. The slot filler places by memory with it.
@@ -200,6 +200,11 @@ upstream's, for this machine and for a linked one (the read is forwarded there a
   The slot gate reads the kit in the background at most once a minute and the read takes its last
   answer, so a slow kit never slows the read. Left out with no kit, or before its first answer.
   Placement never reads it either; the slot filler gets it through the memory route above.
+- `capacityTier` (#2459): the tier of this machine's capacity gate, from the same `heavy facts`
+  answers: `full` or `machine` (t3-capacity can say OK), `basic` (it never does), `none` (no kit
+  read here: a server on macOS or Windows, or no kit installed), `unknown` (no answer yet, or none
+  names a tier). The slot filler sends a writer, or an item with `capacityMb`, only where it is
+  `full` or `machine`: elsewhere its tests would wait on a gate that never opens.
 
 When the slot gate cannot be read (its count read fails or takes longer than its own limit, the
 gate is not running, or the settings cannot be read), `placement` says `available: false` with a

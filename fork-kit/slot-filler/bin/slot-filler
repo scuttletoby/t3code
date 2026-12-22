@@ -217,6 +217,9 @@ NEEDS = ('workflowPush',)   # what an item can need of a machine beyond memory: 
 LABEL_OS = 'os:'   # + a machine's system: what a linked machine's facts give, and the `needs` entry asking for one
 SYSTEMS = ('linux', 'macos', 'windows')
 OS_NEEDS = tuple(LABEL_OS + x for x in SYSTEMS)   # ... at most one per item: the machine runs that system
+# A linked machine's capacity gate can pass in these tiers of its kit (its facts' capacityTier; heavy's Basic tier and
+# `none`, no kit read there, never say OK; `unknown`: no answer yet, so it cannot say).
+GATE_TIERS = ('full', 'machine')
 LABEL_WORKFLOW = 'github-scope:workflow'   # the placement label a linked machine's facts give when its token has it
 LABEL_TOKEN = 'github-token:'   # + that machine's token fingerprint (never the token), the other label it gives
 WORKFLOWS_PATH = '.github/workflows/'
@@ -4978,7 +4981,7 @@ class Filler:
         _, why = self.project_on(name, it)
         if why:
             return why
-        why = self.lacks_system(name, it)
+        why = self.lacks_system(name, it) or self.lacks_gate(name, it)
         if why:
             return why
         if not self.needs_workflow_push(it):
@@ -4998,6 +5001,21 @@ class Filler:
         if name not in self.workflow_caps:
             self.workflow_caps[name] = workflow_record(self.caps_path, name, self.w)[0]
         return workflow_why(name, self.workflow_caps[name])
+
+    def lacks_gate(self, name, it):
+        """Why a linked machine's capacity gate cannot pass the item, by what the gate says there (its facts'
+        capacityTier, GATE_TIERS), or None. Only for an item that waits on the gate there: a writer (before its
+        tests) or one with capacityMb. This machine's gate is its `capacity` rule, which the filler runs itself with
+        the item's MB. A T3 too old to say (no capacityTier, or no reading) is placed as before."""
+        if not self.cfg['machines'][name].get('environmentId'):
+            return None
+        if it.get('kind') != 'writer' and it.get('capacityMb') is None:
+            return None
+        r = self.reading(name)
+        tier = r.get('capacityTier') if isinstance(r, dict) else None
+        if tier is None or tier in GATE_TIERS:
+            return None
+        return f"{name}'s capacity gate cannot pass (its kit's tier: {str(tier)[:40]})"
 
     def lacks_system(self, name, it):
         """Why the machine does not run the system the item needs (`needs: ["os:linux"]`), or None. Measured, never
