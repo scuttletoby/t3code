@@ -14,9 +14,9 @@
     "apps/server/src/mcp/McpHttpServer.ts": 14,
     "apps/server/src/mcp/toolkits/project/handlers.test.ts": 38,
     "apps/server/src/orchestration-v2/EffectWorker.ts": 27,
-    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": 134,
+    "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": 127,
     "apps/server/src/orchestration-v2/ThreadLaunchService.test.ts": 142,
-    "apps/server/src/orchestration-v2/ThreadLaunchService.ts": 117,
+    "apps/server/src/orchestration-v2/ThreadLaunchService.ts": 92,
     "apps/server/src/orchestration-v2/runtimeLayer.test.ts": 261,
     "apps/server/src/processRunner.ts": 8,
     "apps/server/src/provider/ProviderRegistry.test.ts": 14,
@@ -168,8 +168,8 @@
       "gone": 3
     },
     "apps/server/src/mcp/OrchestratorMcpService.ts": {
-      "lines": 9,
-      "gone": 6
+      "lines": 5,
+      "gone": 5
     },
     "apps/server/src/orchestration-v2/Adapters/ClaudeAdapter.test.ts": {
       "lines": 1,
@@ -180,8 +180,8 @@
       "gone": 0
     },
     "apps/server/src/orchestration-v2/ProviderRuntimeRecoveryService.ts": {
-      "lines": 2,
-      "gone": 2
+      "lines": 1,
+      "gone": 1
     },
     "apps/server/src/processRunner.ts": {
       "lines": 2,
@@ -284,8 +284,8 @@
       "gone": 9
     },
     "apps/server/src/orchestration-v2/ThreadLaunchService.ts": {
-      "lines": 11,
-      "gone": 9
+      "lines": 6,
+      "gone": 6
     }
   }
 }
