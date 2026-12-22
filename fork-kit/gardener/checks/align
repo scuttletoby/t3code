@@ -61,7 +61,9 @@ for k in r.get('kits') or []:
     if k.get('status') == 'behind':
         emit('align.kit-behind', 'warn', f'kit {k["kit"]} runs {k.get("sha", "")[:12]}, not {latest}'
              + ('' if k.get('managed') else ' (no automatic upgrade configured)'), where=k['kit'], key=k['kit'],
-             fix='fork-align kits --apply (root), or the kit\'s bootstrap')
+             fix='fork-align kits --apply (root), or the kit\'s bootstrap' if k.get('managed') else
+             'set it up first: add it to "kits" in the machine file\'s "fork-align" section (dir, bootstrap, args, '
+             'selfCheck: fork-kit/gardener/README.md, fork-align); kits --apply skips a kit that is not there')
 for name, a in sorted(((r.get('kitApply') or {}).get('kits') or {}).items()):
     if a.get('result') in ('failed', 'rolled-back'):
         emit('align.kit-upgrade-failed', 'error', f'kit {name}: upgrade to {a.get("sha", "")[:12]} {a["result"]}: '
