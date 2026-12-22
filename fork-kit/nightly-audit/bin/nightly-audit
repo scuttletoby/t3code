@@ -25,6 +25,7 @@ STATE_QUESTION = ('What happens when this runs again, stops half-way, or meets e
 SKILL_URL = 'https://github.com/scuttletoby/t3code/blob/main/fork-kit/review/SKILL.md'
 LABEL = 'nightly-audit'
 DECISION_LABEL = 'status:needs-owner-decision'
+LENS_MODEL, LENS_EFFORT = 'claude-opus-5-5', 'high'     # the first lens seat's launch (model policy: never low)
 
 
 class Problem(Exception):
@@ -130,6 +131,11 @@ def check_project(raw, where):
     for key in ('criticalPaths', 'ignorePaths'):
         if not isinstance(raw.get(key, []), list):
             raise Problem(f'{where}: "{key}" must be a list of globs')
+    if raw.get('auditFrom') is not None and not SHA.match(str(raw['auditFrom'])):
+        raise Problem(f'{where}: "auditFrom" must be a full commit SHA (every change after it is audited)')
+    for key in ('baselineSince', 'baselineDays'):
+        if key in raw:
+            raise Problem(f'{where}: "{key}" is gone: "auditFrom" (a commit) says where audits start, not a time')
     if not isinstance(raw.get('areas', {}), dict):
         raise Problem(f'{where}: "areas" must map a name to a list of globs')
     labels = raw.get('labels', [])
@@ -150,7 +156,6 @@ def check_project(raw, where):
     out.setdefault('groupLines', 1500)
     out.setdefault('areaDepth', 1)
     out.setdefault('maxAttempts', 2)
-    out.setdefault('baselineDays', 2)
     out.setdefault('secondSeatJobKind', 'audit-second')
     out.setdefault('lens', {})
     out.setdefault('writer', {})
@@ -281,12 +286,8 @@ class Repo:
     def is_ancestor(self, a, b):
         return self.has(a) and self.git('merge-base', '--is-ancestor', a, b, check=False).returncode == 0
 
-    def first_parent(self, base, target, since=None):
-        args = ['rev-list', '--first-parent', '--reverse']
-        if since:
-            args.append(f'--since={since}')
-        args.append(target if base is None else f'{base}..{target}')
-        return [x for x in self.git(*args).stdout.split() if x]
+    def first_parent(self, base, target):
+        return [x for x in self.git('rev-list', '--first-parent', '--reverse', f'{base}..{target}').stdout.split() if x]
 
     def commit(self, sha):
         subject, author, when = self.git('log', '-1', '--format=%s%x00%an%x00%cI', sha).stdout.rstrip('\n').split('\0')
@@ -491,49 +492,36 @@ class Audit:
         repo = self.repo(p)
         repo.fetch(cfg['branch'])                   # a cache, not state: `plan` fetches too
         need_suites = bool(cfg['suites']) and m['lastPassed'] != head
-        need_lenses = m['lastAudited'] != head
         cur = {'night': night, 'state': 'open', 'startedAt': stamp(self.now), 'target': head, 'config': cfg,
-               'base': None, 'baseline': False, 'issue': None, 'groups': [], 'suites': {}, 'suiteResult': None,
-               'work': [], 'decisions': [], 'minors': [], 'deferred': []}
+               'base': None, 'baseline': False, 'gap': None, 'issue': None, 'groups': [], 'suites': {},
+               'suiteResult': None, 'work': [], 'decisions': [], 'minors': [], 'deferred': []}
         kept = st.pop('kept', None) or {'groups': [], 'units': {}}
-        if need_lenses:
-            base = m['lastAudited']
-            if not base or not repo.is_ancestor(base, head):
-                # empty or old history (no marker, or a marker main no longer contains): a full baseline
-                cur['baseline'] = True
-                why = 'no last audited commit' if not base else f'last audited {base[:7]} is not on {cfg["branch"]}'
-                self.log(p['name'], f'night {night}: full baseline ({why})')
-                base = None
-            cur['base'] = base
-            since = None
-            if base is None:
-                # kept until a night ends with nothing deferred: the window of a baseline never slides past a unit
-                since = st.get('baselineFrom') or cfg.get('baselineSince') or \
-                    stamp(self.now - datetime.timedelta(days=cfg['baselineDays']))
-                st['baselineFrom'] = since
-            units = []
-            for sha in repo.first_parent(base, head, since):
+        st.pop('baselineFrom', None)                # a time window of older versions: auditFrom replaces it
+        ranges, cur['coveredFrom'] = self.audit_ranges(p, st, cfg, repo, head, night, cur)
+        need_lenses = bool(ranges) or m['lastAudited'] != head or st.get('coveredFrom') != cur['coveredFrom']
+        units, earlier = [], set()
+        for lo, hi, gap in ranges:
+            if gap:
+                earlier = self.reported_in_archives(p)
+            for sha in repo.first_parent(lo, hi):
                 c = repo.commit(sha)
                 key, pr = unit_of(c)
-                if st['units'].get(key, {}).get('reported') or key in kept['units']:
-                    continue            # a missed night's catch-up: reported already, or its lens still runs
+                if st['units'].get(key, {}).get('reported') or key in kept['units'] or (gap and key in earlier):
+                    continue            # reported already (a catch-up or a gap), or its lens still runs
                 if c['files'] and all(matches(f, cfg['ignorePaths']) for f in c['files']):
                     continue
                 units.append({'key': key, 'pr': pr, 'sha': sha, 'subject': c['subject'][:200], 'files': c['files'],
                               'lines': c['lines'], 'critical': any(critical(f, cfg) for f in c['files']),
                               'area': area_of(c['files'], cfg['areas'], cfg['areaDepth'])})
-            groups, cur['deferred'] = make_groups(units, cfg)
-            cur['units'] = dict(kept['units'], **{u['key']: u for u in units})
-            cur['groups'] = kept['groups'] + groups
-        else:
-            cur['units'] = {}
+        groups, cur['deferred'] = make_groups(units, cfg)
+        cur['units'] = dict(kept['units'], **{u['key']: u for u in units})
+        cur['groups'] = kept['groups'] + groups
         cur['suitesNeeded'], cur['lensesNeeded'] = need_suites, need_lenses
         if not need_suites and not cur['groups']:
             cur['state'] = 'done'
             if need_lenses:
-                m['lastAudited'] = head
+                m['lastAudited'], st['coveredFrom'] = head, cur['coveredFrom']
                 st['units'] = {}
-                st.pop('baselineFrom', None)
             self.log(p['name'], f'night {night}: nothing to do at {head[:7]}')
             self.archive(p, st, cur)
             st['current'] = None
@@ -546,6 +534,52 @@ class Audit:
                             f'night), {len(cur["deferred"])} deferred to the next night, suites '
                             f'{"yes" if need_suites else "no (passed)"}')
         return cur
+
+    def audit_ranges(self, p, st, cfg, repo, head, night, cur):
+        """([(from, to, is_gap)] first-parent ranges this night reviews, the coverage start once it finishes). Two
+        records say what is reviewed: `lastAudited` (the end) and `coveredFrom` (the start: everything after it up to
+        `lastAudited` was reviewed). The project's `auditFrom` says where audits begin; any part of auditFrom..head
+        outside that record is reviewed now, so a night never trusts a time window."""
+        m, frm, branch = st['markers'], cfg.get('auditFrom'), cfg['branch']
+        if frm and not repo.is_ancestor(frm, head):
+            raise Problem(f'{p["repo"]}: auditFrom {frm[:7]} is not on {branch}')
+        base = m['lastAudited']
+        if base and not repo.is_ancestor(base, head):
+            self.log(p['name'], f'night {night}: last audited {base[:7]} is not on {branch}')
+            base = None
+        if base is None:
+            # empty, old or rewritten history: everything since the project's auditFrom (more review, never less)
+            if not frm:
+                raise Problem(f'{p["repo"]}: no last audited commit on {branch}, and the project config names no '
+                              '"auditFrom" (the commit after which every change is audited)')
+            cur.update(baseline=True, base=frm)
+            self.log(p['name'], f'night {night}: full baseline from auditFrom {frm[:7]}')
+            return ([(frm, head, False)] if frm != head else []), frm
+        cur['base'] = base
+        out = [(base, head, False)] if base != head else []
+        covered = st.get('coveredFrom')
+        if covered and not repo.is_ancestor(covered, base):
+            covered = None                  # history rewritten under it: coverage is known from the marker on
+        end = covered or base               # no coveredFrom (state from before it): known only from the marker on
+        if frm and frm != end and repo.is_ancestor(frm, end):
+            # audits start before what is covered: that gap too, without the units earlier nights reported
+            cur['gap'] = [frm, end]
+            out.insert(0, (frm, end, True))
+            self.log(p['name'], f'night {night}: also {frm[:7]}..{end[:7]}, which no night covered')
+            return out, frm
+        return out, end
+
+    def reported_in_archives(self, p):
+        """Units the finished or superseded nights kept in `nights/` reported: a gap night skips them."""
+        out, folder = set(), os.path.join(self.state_dir, p['name'], 'nights')
+        for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
+            try:
+                with open(os.path.join(folder, name)) as f:
+                    night = json.load(f)
+                out.update(k for g in night.get('groups') or [] if g.get('done') for k in g.get('units') or [])
+            except (OSError, ValueError, AttributeError, TypeError):
+                continue                    # an unreadable archive: its units are reviewed again, never skipped
+        return out
 
     def supersede(self, p, st, cur, night):
         """A night that did not finish before the next one starts: its markers never moved; the next night covers
@@ -598,10 +632,14 @@ class Audit:
         if self.dry:
             return 0
         self.ensure_label(p, LABEL, 'Nightly audit of what the fast lane merged')
-        rng = f'{cur["base"][:7] if cur["base"] else "baseline"}..{cur["target"][:7]}'
+        rng = f'{((cur.get("gap") or [cur["base"]])[0] or "-")[:7]}..{cur["target"][:7]}'
         lines = [token, f'Nightly audit of `{p["repo"]}` {cur["config"]["branch"]}, night {cur["night"]}: {rng}.',
-                 '', f'Target: {cur["target"]}' + (' (full baseline: no usable last audited commit)' if cur['baseline'] else ''),
-                 '', 'Changes reviewed (one lens group each; critical ones get two independent reviewers):']
+                 '', f'Target: {cur["target"]}' + (' (full baseline from auditFrom: no usable last audited commit)'
+                                                   if cur['baseline'] else '')]
+        if cur.get('gap'):
+            lines += ['', f'Also {cur["gap"][0][:12]}..{cur["gap"][1][:12]}: merged after auditFrom, never covered by '
+                          'a night (units earlier nights reported are left out).']
+        lines += ['', 'Changes reviewed (one lens group each; critical ones get two independent reviewers):']
         for g in cur['groups']:
             names = ', '.join(f'#{cur["units"][k]["pr"]}' if cur['units'][k]['pr'] else cur['units'][k]['sha'][:7]
                               for k in g['units'])
@@ -748,7 +786,7 @@ class Audit:
                 item = {'id': iid, 'title': f'Nightly audit lens {p["name"]} {g["key"]}'[:120], 'kind': 'lens',
                         'brief': path, 'priority': lens.get('priority', 3), 'role': 'review'}
                 if seat == 0:
-                    item.update(model='claude-opus-5-5', effort='high')
+                    item.update(model=LENS_MODEL, effort=LENS_EFFORT)
                 else:
                     item['jobKind'] = cur['config']['secondSeatJobKind']
                 item.update(p.get('item', {}))
@@ -809,15 +847,24 @@ class Audit:
                 '## Report (required)', '',
                 f'Post exactly one NEW comment on issue #{cur["issue"]} (`gh issue comment {cur["issue"]} -R {repo} '
                 '--body-file FILE`) and never edit it. Its lines, in this order:', '', '```',
-                f'lens: nightly-{"ab"[seat]} · reviewer: <model and effort> · read at: {cur["target"]}',
+                f'lens: nightly-{"ab"[seat]} · reviewer: {self.reviewer(cfg, seat)} · read at: {cur["target"]}',
                 f'item: {iid}', 'covered: <what you read>', 'checks: <what you ran or tried>',
                 'state: <the answer to the state question>', 'blocker: none', 'major: none', 'minor: none',
                 'decision: none', '```', '',
+                'The reviewer field is the launch setting: copy it as given' + (', with your model id in place of '
+                '`<your model id>`' if seat else '') + '. Your effort was set at launch and you cannot see it, so '
+                'never name an effort of your own (a guess reads as a launch that broke the model policy).',
                 'Each finding replaces `none`: `<file:line> <what is wrong> -> <the fix>`, findings on one line split '
                 'by "; ". `decision:` is only for what needs the owner\'s choice (direction, cost, accepting a risk); '
                 'everything else goes on blocker/major/minor and is fixed automatically.',
                 'Your final message: the comment URL and how many findings of each kind.']
         return '\n'.join(out) + '\n'
+
+    @staticmethod
+    def reviewer(cfg, seat):
+        if seat == 0:
+            return f'{LENS_MODEL} {LENS_EFFORT} (launch setting)'
+        return f'<your model id>, effort set by the {cfg["secondSeatJobKind"]} job kind (launch setting)'
 
     def collect(self, p, st, cur):
         waiting = {iid: g for g in cur['groups'] if g.get('queued') and not g.get('done') for iid in g['items']}
@@ -1007,9 +1054,9 @@ class Audit:
                               '\n'.join(out + [''] + self.writer_rules(p, cur)) + '\n')
         if cur['lensesNeeded'] and not cur.get('deferred'):
             # deferred units are not reviewed yet: the marker stays and the ledger of reported units goes on
-            m['lastAudited'] = cur['target']
+            # a night opened before coveredFrom existed records none: coverage is then known from the marker on
+            m['lastAudited'], st['coveredFrom'] = cur['target'], cur.get('coveredFrom')
             st['units'] = {}
-            st.pop('baselineFrom', None)
         if cur['suiteResult'] == 'passed':
             m['lastPassed'] = cur['passedSha']
         dep = cur['config'].get('deployed')
