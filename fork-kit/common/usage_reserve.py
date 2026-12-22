@@ -417,14 +417,18 @@ def strings(value, out=None):
 
 
 def headline(st):
+    mode = 'pace mode' if st.get('pace') else 'reserve mode'
     if st['left'] is None:
-        return f'reserve mode: {st["account"]} usage unknown ({st["why"]})'
+        return f'{mode}: {st["account"]} usage unknown ({st["why"]})'
+    if st.get('pace'):
+        return f'pace mode: {st["pace"]}'
     return f'reserve mode: {st["account"]} at {_fmt(st["left"])}% left'
 
 
 def refusal(st, r, why_not=None, next_step=None):
     kinds = kinds_of(r)
-    action = next_step or 'queue it for after the weekly reset'
+    action = next_step or ('queue it until the account is back within its pace' if st.get('pace')
+                           else 'queue it for after the weekly reset')
     return (f'{headline(st)}; only important work starts; {action}. '
             'Important work names itself with one line "[important:<kind>] <reason>" in its prompt; kinds: '
             + '; '.join(f'{k} ({v.get("about", "")})' for k, v in kinds.items())
