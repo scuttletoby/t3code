@@ -14,6 +14,7 @@ import type {
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { lazy, Suspense, useState } from "react";
 import { ForkEnvironmentFilePanel, isForkEnvironmentFile } from "./forkEnvironmentFilePanel"; // Fork
+import { workspacelessFilePanel } from "./forkEnvironmentFilePanel"; // Fork
 import { LinkedThreadPane } from "./LinkedThreadPane";
 import SideThreadPane from "./SideThreadPane";
 import { ThreadSubagentsPanel } from "./ThreadSubagentsPanel";
@@ -459,6 +460,7 @@ function SelectedSurface(props: RightPanelSurfaceContentProps) {
       );
     case "files":
     case "file":
+      if (isForkEnvironmentFile(surface)) return workspacelessFilePanel(surface, props.files); // Fork
       return null;
   }
 }

@@ -32,6 +32,19 @@ export function isForkEnvironmentFile(surface: RightPanelSurface): boolean {
   return isEnvironmentFileTab(surface);
 }
 
+/**
+ * The panel for the selected environment-file tab of a thread without a workspace, else null. Such a
+ * thread has no workspace file panel (upstream mounts it only with a project name and a workspace
+ * root), yet the right panel store keeps these tabs there.
+ */
+export function workspacelessFilePanel(
+  surface: RightPanelSurface,
+  files: { readonly projectName: string | null; readonly workspaceRoot: string | undefined },
+) {
+  if (files.projectName !== null && files.workspaceRoot) return null;
+  return <ForkEnvironmentFilePanel surface={surface} />;
+}
+
 // The server signs these inline; any other file is read from a download URL (as upstream's files
 // viewer reads a workspace file it cannot show inline).
 const INLINE_KINDS: ReadonlySet<string> = new Set(["image", "video", "audio", "pdf", "html"]);

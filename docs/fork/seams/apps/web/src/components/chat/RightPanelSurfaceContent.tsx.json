@@ -2,13 +2,8 @@
   "why": "A chat file link naming another environment (/t3-environment/<id>/<path>, #1046) opens in the files viewer: a file surface with such a path renders the fork's panel (components/chat/forkEnvironmentFilePanel.tsx), which reads the file through that environment's own connection and file-read scope, instead of upstream's FilePreviewPanel, which reads through the thread's environment. One import and one line before upstream's file branch, so no upstream line changes (owner decision #1072). A thread without a workspace mounts no workspace file panel, yet the store keeps its environment-file tabs (keepEnvironmentFileTabs): a second import line and one line in SelectedSurface's file case render the fork's panel there (forkEnvironmentFilePanel.tsx's workspacelessFilePanel, null whenever upstream's file panel is mounted).",
   "added": [
     "import { ForkEnvironmentFilePanel, isForkEnvironmentFile } from \"./forkEnvironmentFilePanel\"; // Fork",
-    "if (isForkEnvironmentFile(surface)) return <ForkEnvironmentFilePanel surface={surface} />; // Fork"
-  ],
-  "announced": {
-    "since": "2026-12-22",
-    "added": [
-      "import { workspacelessFilePanel } from \"./forkEnvironmentFilePanel\"; // Fork",
-      "if (isForkEnvironmentFile(surface)) return workspacelessFilePanel(surface, props.files); // Fork"
-    ]
-  }
+    "if (isForkEnvironmentFile(surface)) return <ForkEnvironmentFilePanel surface={surface} />; // Fork",
+    "import { workspacelessFilePanel } from \"./forkEnvironmentFilePanel\"; // Fork",
+    "if (isForkEnvironmentFile(surface)) return workspacelessFilePanel(surface, props.files); // Fork"
+  ]
 }
