@@ -13,6 +13,14 @@ nothing.
 
 ## After ci/v14
 
+### test-select: a module's own `run_module` is not runpy; a module loaded by a computed name is followed (SkyRPG #3150, #3148)
+
+A bare `run_module(...)` or `import_module(...)` now counts as `runpy`'s or `importlib`'s only when the file imports
+it from there (also under an alias or `*`), so a function of that name no longer makes its tests always run. A module
+loaded from a path whose last part is computed (`spec_from_file_location(n, os.path.join(TOOLS, f'{n}.py'))`, also
+`SourceFileLoader` and `runpy.run_path`) now follows each `.py` file directly in that folder where the folder already
+counted as an input, so what that module runs or reads picks the test. Plain reads and listings keep the folder rule.
+
 ### issue-state: `check --body-file` judges a body that is not on GitHub yet (#2484)
 
 `check --body-file FILE|-` (with `--pr N` or `--head BRANCH`) gives the same answer as `check --pr N` for a body that
