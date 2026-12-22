@@ -1,0 +1,11 @@
+{
+  "why": "Every working thread stays synced while the app is open (fork issue 2545): the root mounts components/fork/workingThreadSync/ForkWorkingThreadSync.tsx next to upstream's desktop-only RunningThreadKeepAlive. It runs upstream's own keep-alive atom (createRunningThreadKeepAliveAtom, apps/web/src/state/threads.ts) over every enabled machine instead of upstream's local-only list, on web as well as desktop. One import and one element; tested in components/fork/workingThreadSync/workingThreadSync.logic.test.ts. Drop both if upstream keeps remote threads synced again.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-22",
+    "added": [
+      "import { ForkWorkingThreadSync } from \"../components/fork/workingThreadSync/ForkWorkingThreadSync\"; // Fork: working threads stay synced",
+      "<ForkWorkingThreadSync />"
+    ]
+  }
+}
