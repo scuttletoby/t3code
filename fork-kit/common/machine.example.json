@@ -504,6 +504,9 @@
     "block": 20,
     "maxStacks": 8
   },
+  "services": {
+    "notifyUser": "user"
+  },
   "desk": {
     "pool": "pc",
     "host": "fleet-host.example",

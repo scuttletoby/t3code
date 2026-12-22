@@ -1,0 +1,22 @@
+{
+  "version": 1,
+  "services": {
+    "web": {
+      "scope": "system",
+      "user": "app",
+      "command": ["/usr/bin/node", "/srv/app/server.js", "--port", "8080"],
+      "workingDirectory": "/srv/app",
+      "envFile": "/etc/fork-kit/services/app.env",
+      "restartSeconds": 5,
+      "health": {
+        "command": ["/usr/bin/curl", "-fsS", "--max-time", "5", "http://127.0.0.1:8080/health"],
+        "timeoutSeconds": 10
+      }
+    },
+    "mail-watch": {
+      "scope": "user",
+      "user": "user",
+      "command": ["/usr/local/bin/mail-watch", "--inbox", "main"]
+    }
+  }
+}

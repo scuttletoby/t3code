@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/services/tests/install.test.py", "fork-kit/services/tests/services.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/services/tests/*.test.py",
+      "reads": ["fork-kit/services/**"],
+      "why": "its own folder"
+    }
+  ]
+}

@@ -169,6 +169,9 @@ The machine file's `"unit-watch"` section ([fork-kit/common/README.md](../common
 
 `unit-watch status` shows the settings, the kept units, the outbox and the failed units now, and changes nothing.
 `unit-watch test` queues one test message and sends it: run it once after setting `threadId`.
+`unit-watch note TEXT` queues another kit's report the same way (redacted, the same outbox and retries): the
+[services](../services/README.md) kit sends each crash-and-restart of a service through it, which never puts the
+unit in `failed`.
 
 ## Install
 
