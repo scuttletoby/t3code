@@ -192,6 +192,8 @@ export const layerRoutes = Layer.mergeAll(
     Layer.provide(UpdateBarrier.layer),
     Layer.provide(Layer.mergeAll(ProjectionStore.layer, EffectOutbox.layer)),
   ),
+  // While the barrier is up, a Claude run's next tool call waits before it starts (issue 886 B4).
+  UpdateBarrier.layerSafePoint,
   // GET /api/fork/machine-drain and POST .../start, .../end: drain this machine (issue 884 S3);
   // local programs with the home's token only.
   MachineDrain.layerRoute.pipe(

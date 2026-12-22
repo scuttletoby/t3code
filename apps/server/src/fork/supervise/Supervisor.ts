@@ -45,6 +45,7 @@ import {
   readMeasuredSilence,
   TICK_INTERVAL_MS,
 } from "./dryRun.ts";
+import { heldAtUpdateBarrier } from "../cleanPauseGate.ts";
 import { judgeSupervision } from "./judge.ts";
 import {
   afterSend,
@@ -788,12 +789,14 @@ export const make = Effect.fn("Supervisor.make")(function* (
       tasks.flatMap((task) => (task.child === null ? [] : [[task.child, taskKind(task.prompt)]])),
     );
     const readings = new Map<string, { kind: string; reading: ProgressReading }>();
+    // A run whose tool call waits for the update barrier is not silent: no reading, no sample.
+    const heldThreads = heldAtUpdateBarrier().threadIds;
     yield* Effect.forEach(
       running,
       (run) =>
         Effect.gen(function* () {
           const scope = scopeOf.get(run.thread);
-          if (scope === undefined) return;
+          if (scope === undefined || heldThreads.has(run.thread)) return;
           const counters = yield* readScopeCounters(CGROUP_ROOT, scope).pipe(
             Effect.provideService(FileSystem.FileSystem, fs),
             Effect.provideService(Path.Path, path),

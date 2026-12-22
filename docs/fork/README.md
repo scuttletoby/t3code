@@ -194,7 +194,8 @@ folder (mode 0600, made at the first start), sent base64url-encoded as `Authoriz
   title, why, since}]}`. `paused` is true only while raised, with nothing still starting through the
   gate and every thread at a safe point: no tool call or background work of its own session running,
   no approval or question open, no turn starting. A turn between model outputs, a delegated child (it
-  is judged on its own thread) and a thread wait are safe points. `503` when thread state cannot be read.
+  is judged on its own thread), a thread wait and a held Claude tool call (below) are safe points.
+  `503` when thread state cannot be read.
   While raised, each read also records the threads' live runs in the barrier (the runs a stop would cut).
 - `POST /api/fork/update-barrier/lift` opens the gate again, or answers `"none"` with no barrier up. An
   automatic update's own hold, if one is on, stays. The answer is the resume check:
@@ -210,6 +211,14 @@ dies half-way leaves a plain update hold: the next start begins the held work on
 commits. A missing, unreadable or invalid marker boots open. So does one older than 2 hours. A barrier
 nobody lifts lifts itself 2 hours after it was raised, in the running server or at the next start, and
 logs a warning.
+
+**Claude's safe point.** While the barrier is up, a Claude run's next tool call (a native sub-agent's
+too) waits in its PreToolUse hook before it starts, so the run stays running and a stop writes its
+continuation; after the restart the agent asks for the call again. A call already running finishes.
+The account order's clean pause still refuses first, and the clean pause is asked again after the
+lift. The call goes on at the lift or the self-lift; a stop of the run ends the wait, and a wait that
+cannot be read lets the call run. The supervisor takes no progress sample of a held run, so it never
+reads as silent. Codex and Antigravity have no safe point yet (#886 step B6).
 
 ## Machine drain route (`/api/fork/machine-drain`)
 
