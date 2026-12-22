@@ -146,8 +146,10 @@ Before any git call in the checkout, prove runs fork-ci [git-clean](../git-clean
 code) is refused with a warning, no git runs and the proof is `could-not-run`; the step still passes. Every git call
 then runs with git-clean's safe settings. Without `prove` there is no checkout and no git.
 
-Whether the fix reaches the cause rather than one case of it is a review lens question, a later part of the
-root-cause work.
+Whether the fix reaches the cause rather than one case of it is a review lens question: a bug fix's result is also
+an annotation on its head (a warning as above, or a notice for a complete body and for `fails-on-base`), which the
+review kit's lens packet and the nightly audit's lens brief show to the lenses
+([review skill](../../fork-kit/review/SKILL.md#root-cause)). Not a fix: no annotation.
 
 ## Test
 

@@ -30,6 +30,10 @@ Per project, once a night, inside the project's window (UTC, from its config):
      `criticalFrom`): a second, independent lens (`...-b`) on the slot filler's `audit-second` job kind: Neon high
      when it has usage, else Opus high. It never waits for Neon (see the host setup below).
 
+   A merged PR that CI's [root-cause](../../fork-ci/actions/root-cause/README.md) check annotated as a bug fix adds
+   those notes and the root-cause questions to its group's brief, and a `cause:` line to the report
+   ([review skill](../review/SKILL.md#root-cause)); they are read once, when the group is queued.
+
    Lenses are queued through the [slot filler](../slot-filler/README.md) (`slot-filler --json add`, idempotent by id)
    and report as one comment each on the night's report issue (label `nightly-audit`). A report counts only from
    the lenses' login (`reportAuthors`, else the login this machine's `gh` runs as) and with a header naming its own
