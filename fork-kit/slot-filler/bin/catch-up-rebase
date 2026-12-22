@@ -117,7 +117,7 @@ older main (main moved since), its own changes are replayed onto main as above. 
 replay that conflicts queues a writer marked `keepWhenMergeable`, which the timer does not cancel as "no longer
 conflicts" (it does once the PR's head moved: nothing else would replace it). It
 exits 0 when something was done now (pushed, queued, or a record of its head written) and 3 when nothing was
-(not open, left alone, not CONFLICTING, a writer works on it, tried again later, another run holds the lock, or
+(not open, left alone, not CONFLICTING, a writer works on it, tried again later, or
 already handled for this head and this main: logged "nothing done"; the last log line goes to stderr too).
 `catch-up-rebase --status` prints the run cap, the PRs it holds and the pending catch-ups, from the state file alone.
 `--dry-run` logs what it would do and writes, pushes and posts nothing (nor works out the content check's paths,
