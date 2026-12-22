@@ -12,10 +12,16 @@ Budget (machine file, memoryIndex): maxChars (default 6000) characters in total,
   after a change. State: <memoryIndex.stateDir>/<session> (default ~/.cache/memory-index-guard), written whole
   (temp file, then rename), so two hooks at once leave one of their two answers, never half of one.
 
-Rule notes (#2381), PreToolUse (Write/Edit/MultiEdit): a memory note (a .md file other than MEMORY.md in a folder
-named `memory` or `*-memory`, also through a link) whose new text says `type: feedback` (or `type: rule`) in its front
-matter is refused. Memory holds facts, never rules: a correction becomes an enforced fix (guard, code change,
-setting) or an issue on the roadmap. Facts (user, project, reference) pass.
+Rule notes (#2381, #2385), PreToolUse: memory holds facts, never rules: a correction becomes an enforced fix (guard,
+code change, setting) or an issue on the roadmap. Refused, on every provider fork-kit/provider-hooks carries it to:
+- Write/Edit/MultiEdit of a memory note (a .md file other than MEMORY.md in a folder named `memory` or `*-memory`,
+  also through a link) whose new text says `type: feedback` (or `rule`, `preference`) in its front matter. Codex's
+  apply_patch and Antigravity's file edits reach it mapped to these (provider-hooks).
+- Bash/Monitor: a command that writes such a note's path (a redirect, `tee`, `sed -i`) and holds such a type line.
+- Antigravity's own memory tool, memory_write: a `preference` note (its type for standing instructions), the global
+  preferences.md, or a new global topic with no type (it defaults to preference).
+Facts (user, project, reference, gotcha) pass. Not covered: a note written by a program that names its path itself
+(a script, `cp`), and memories a CLI writes on its own (Codex's, Claude Code's auto-memory prompt).
 
 Never fails a tool call because of its own error (exit 0 on anything unexpected). A broken machine file section:
 the default budget, and one line on stderr. Tests: fork-kit/agent-guards/tests/memory-index.test.py
@@ -86,7 +92,13 @@ def read(path):
         return None
 
 
-RULE_TYPES = ('feedback', 'rule')
+RULE_TYPES = ('feedback', 'rule', 'preference')
+TYPE_IN_TEXT = re.compile(r'(?:(?<![A-Za-z0-9_])|(?<=\\n))type[ \t]*:[ \t]*["\']?(' + '|'.join(RULE_TYPES) + r')\b',
+                          re.I)
+# a shell write's target: after a redirect, `tee [-a]`, or a file of `sed -i` / `sed --in-place`
+SHELL_TARGET = re.compile(r'''(?:>>?|>\||\btee(?:[ \t]+-[A-Za-z]+)*[ \t]|'''
+                          r'''\bsed(?:[ \t][^|;&\n]*?)?[ \t](?:-[A-Za-z]*i|--in-place)[^|;&\n]*?[ \t])'''
+                          r'''[ \t]*(["']?)([^\s"'|;&<>()]+\.md)\1''')
 TYPE_LINE = re.compile(r'^\s*type\s*:\s*["\']?([A-Za-z_-]+)', re.M)
 
 
@@ -112,7 +124,34 @@ def rule_message(path, kind):
             'nothing enforces them. Turn the correction into an enforced fix now (a guard, code change or setting '
             'that makes the slip impossible or caught), or, if that cannot be done now, file an issue on the '
             "project's roadmap with the root cause and the enforcement plan. Fix it or file an issue. Facts that are "
-            'not rules (type user, project or reference) can still be saved.')
+            'not rules (a user, project, reference or gotcha note) can still be saved.')
+
+
+def shell_rule_note(cmd, cwd):
+    """(note path, rule type) when a shell command writes a memory note and holds a rule type line, else None."""
+    m = TYPE_IN_TEXT.search(cmd)
+    if not m:
+        return None
+    for t in SHELL_TARGET.finditer(cmd):
+        path = re.sub(r'^\$(?:HOME\b|\{HOME\})', '~', t.group(2))   # only HOME: the guard's env is not the shell's
+        path = os.path.expanduser(path)
+        if is_note(os.path.join(cwd or '/', path)):
+            return path, m.group(1).lower()
+    return None
+
+
+def memory_tool_kind(ti):
+    """Antigravity's memory_write: the rule type it would save, or None. Its types are preference (standing
+    instructions, the global default), project, gotcha and reference."""
+    kind = str(ti.get('type') or '').lower()
+    if kind in RULE_TYPES:
+        return kind
+    path = str(ti.get('path') or '')
+    if os.path.basename(path) == 'preferences.md':
+        return 'preference'
+    if not kind and ti.get('scope') == 'global' and ti.get('mode') == 'create':
+        return 'preference'
+    return None
 
 
 def new_text(name, ti, path):
@@ -129,19 +168,27 @@ def new_text(name, ti, path):
     return old, new
 
 
+def deny(reason):
+    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
+                                   'permissionDecisionReason': reason}}
+
+
 def pre(data):
     name = data.get('tool_name')
     ti = data.get('tool_input') or {}
     path = ti.get('file_path') or ''
+    if name in ('Bash', 'Monitor'):
+        hit = shell_rule_note(ti.get('command') or '', data.get('cwd'))
+        return deny(rule_message(*hit)) if hit else None
+    if name == 'memory_write':
+        kind = memory_tool_kind(ti)
+        return deny(rule_message(f'{ti.get("scope") or "project"} memory {ti.get("path")}', kind)) if kind else None
     if name not in ('Write', 'Edit', 'MultiEdit'):
         return None
     if is_note(path):
         texts = new_text(name, ti, path)
         kind = note_type(texts[1]) if texts else None
-        if kind not in RULE_TYPES:
-            return None
-        return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
-                                       'permissionDecisionReason': rule_message(path, kind)}}
+        return deny(rule_message(path, kind)) if kind in RULE_TYPES else None
     if not is_index(path, index_of(data)):
         return None
     texts = new_text(name, ti, path)
@@ -151,8 +198,7 @@ def pre(data):
     probs = problems(new)
     if not probs or badness(new) < badness(old):
         return None
-    return {'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
-                                   'permissionDecisionReason': message(path, probs)}}
+    return deny(message(path, probs))
 
 
 def session_start(data):
