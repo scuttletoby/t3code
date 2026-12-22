@@ -38,7 +38,7 @@ const here = new URL(".", import.meta.url).pathname;
 fs.appendFileSync(here + "calls.log", "sim " + input.variant + "\\n");
 const design = JSON.parse(fs.readFileSync(input.dir + "/design.json", "utf8"));
 const offset = Number(process.argv[2] ?? 0);
-const table = { a: [0.95, 0.9, 0.1], a2: [0.94, 0.9, 0.11], b: [0.5, 0.1, 0.9] };
+const table = { a: [0.95, 0.9, 0.1], a2: [0.94, 0.9, 0.11], b: [0.5, 0.1, 0.9], h: [0.7, 0.5, 0.5] };
 const [score, x, y] = table[design.params.layout];
 const view = (name, v) => {
   const data = new Uint8Array(4 * 4 * 4).fill(v);
@@ -55,14 +55,24 @@ console.log(JSON.stringify({
 }));
 `;
 
-// The product check fails layout "a"/"a2" (a simulator-only win) and passes "b".
+// The product check fails layout "a"/"a2" (a simulator-only win) and passes "b" and the handmade "h". With the
+// argument "score" it also scores them: b above h above a.
 const PRODUCT = `
 import * as fs from "node:fs";
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const here = new URL(".", import.meta.url).pathname;
 fs.appendFileSync(here + "calls.log", "product " + input.variant + "\\n");
-const design = JSON.parse(fs.readFileSync(input.dir + "/design.json", "utf8"));
-console.log(JSON.stringify({ pass: design.params.layout === "b" }));
+const layout = JSON.parse(fs.readFileSync(input.dir + "/design.json", "utf8")).params.layout;
+const result = { pass: layout === "b" || layout === "h" };
+if (process.argv[2] === "score") result.score = { a: 0.2, a2: 0.2, b: 0.9, h: 0.6 }[layout];
+console.log(JSON.stringify(result));
+`;
+
+// A handmade entry made by a command: the same design as the handmade folder.
+const HANDMADE = `
+import * as fs from "node:fs";
+const input = JSON.parse(fs.readFileSync(0, "utf8"));
+fs.writeFileSync(input.dir + "/design.json", JSON.stringify({ params: { layout: "h" }, by: input.handmade }));
 `;
 
 let n = 0;
@@ -73,7 +83,10 @@ function workspace(overrides = {}) {
     "gen.mjs": GENERATOR,
     "sim.mjs": SIMULATOR,
     "product.mjs": PRODUCT,
+    "handmade.mjs": HANDMADE,
+    "hand/design.json": JSON.stringify({ params: { layout: "h" } }),
   })) {
+    NodeFS.mkdirSync(NodePath.dirname(NodePath.join(dir, name)), { recursive: true });
     NodeFS.writeFileSync(NodePath.join(dir, name), text);
   }
   const spec = {
@@ -242,3 +255,88 @@ NodeTest.test("an empty parameter space is an honest empty result", () => {
     /Nothing to search/,
   );
 });
+
+// The simulator, plus a product check on the finalists that scores too: what handmade entries are set against.
+const WITH_PRODUCT = {
+  evaluators: [
+    { id: "walk", command: [process.execPath, "sim.mjs", "0"], version: "1" },
+    {
+      id: "real",
+      kind: "product",
+      stage: "finalists",
+      command: [process.execPath, "product.mjs", "score"],
+      version: "1",
+    },
+  ],
+};
+const HAND = { id: "hand", dir: "hand" };
+
+NodeTest.test(
+  "handmade entries are scored beside the finalists, without changing them, and a simulator-only win shows",
+  () => {
+    const plain = workspace(WITH_PRODUCT);
+    ok(plain.run());
+    const w = workspace({
+      ...WITH_PRODUCT,
+      handmade: [HAND, { id: "drawn", command: [process.execPath, "handmade.mjs"], version: "1" }],
+    });
+    const r = ok(w.run());
+    NodeAssert.equal(w.calls().product, 4, "the finalists-only product check runs on both entries");
+    const report = w.report();
+    const before = plain.report();
+    NodeAssert.deepEqual(report.finalists, before.finalists);
+    NodeAssert.deepEqual(report.variants, before.variants);
+    const [hand, drawn] = report.handmade;
+    NodeAssert.deepEqual([hand.from, drawn.from, drawn.status], ["folder", "command", "scored"]);
+    NodeAssert.equal(hand.score, 0.7);
+    NodeAssert.deepEqual(hand.product, [{ id: "real", score: 0.6, pass: true }]);
+    NodeAssert.deepEqual(hand.compare, [
+      { finalist: "finalist-1", simulator: "better", product: "worse" },
+      { finalist: "finalist-2", simulator: "worse", product: "better" },
+    ]);
+    NodeAssert.deepEqual([hand.beatenBy, hand.simulatorOnly], [["finalist-2"], ["finalist-1"]]);
+    NodeAssert.match(hand.flags.join("\n"), /finalist 1 beats it only in the simulator/);
+    NodeAssert.equal(hand.best.name, "north");
+    NodeAssert.ok(
+      NodeFS.existsSync(NodePath.join(w.out, "finalists", "views", "handmade-hand@best.png")),
+    );
+    NodeAssert.match(
+      r.stdout,
+      /handmade hand: score 0\.7; beaten in the product check by finalist 2/,
+    );
+    NodeAssert.match(
+      NodeFS.readFileSync(NodePath.join(w.out, "search.html"), "utf8"),
+      /Handmade: hand/,
+    );
+  },
+);
+
+NodeTest.test(
+  "a handmade entry is scored again only when its folder changed; a gone one is not scored; dropping it gives the old bytes",
+  () => {
+    const w = workspace(WITH_PRODUCT);
+    ok(w.run());
+    const without = NodeFS.readFileSync(NodePath.join(w.out, "search.json"));
+    w.calls();
+    // A results folder made without handmade entries: its variants are reused, only the entry is scored.
+    w.writeSpec({ ...w.spec, handmade: [HAND] });
+    ok(w.run());
+    NodeAssert.deepEqual(w.calls(), { gen: 0, sim: 1, product: 1 });
+    ok(w.run());
+    NodeAssert.deepEqual(w.calls(), { gen: 0, sim: 0, product: 0 });
+    NodeFS.writeFileSync(NodePath.join(w.dir, "hand", "note.txt"), "moved the door");
+    ok(w.run());
+    NodeAssert.deepEqual(w.calls(), { gen: 0, sim: 1, product: 1 });
+    NodeFS.rmSync(NodePath.join(w.dir, "hand"), { recursive: true });
+    const gone = ok(w.run());
+    NodeAssert.deepEqual(w.calls(), { gen: 0, sim: 0, product: 0 });
+    const [hand] = w.report().handmade;
+    NodeAssert.equal(hand.status, "failed");
+    NodeAssert.equal(hand.score, undefined, "no old score is shown for a gone folder");
+    NodeAssert.match(hand.error, /is gone/);
+    NodeAssert.match(gone.stdout, /handmade hand: not scored/);
+    w.writeSpec(w.spec);
+    ok(w.run());
+    NodeAssert.deepEqual(NodeFS.readFileSync(NodePath.join(w.out, "search.json")), without);
+  },
+);

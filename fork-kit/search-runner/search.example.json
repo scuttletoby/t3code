@@ -4,11 +4,23 @@
   "seed": 7,
   "count": 40,
   "params": {
-    "doorWidth": { "min": 1, "max": 4, "step": 1 },
-    "markerSize": { "min": 0.5, "max": 3 },
-    "reveal": { "values": ["early", "late", "none"] }
+    "doorWidth": {
+      "min": 1,
+      "max": 4,
+      "step": 1
+    },
+    "markerSize": {
+      "min": 0.5,
+      "max": 3
+    },
+    "reveal": {
+      "values": ["early", "late", "none"]
+    }
   },
-  "generator": { "command": ["./adapter/generate.sh"], "version": "3" },
+  "generator": {
+    "command": ["./adapter/generate.sh"],
+    "version": "3"
+  },
   "evaluators": [
     {
       "id": "walk",
@@ -27,6 +39,19 @@
   ],
   "rank": "walk",
   "features": ["openness", "brightness", "routeLength"],
-  "finalists": { "max": 3, "distance": 0.15 },
-  "run": { "jobs": 2, "via": ["heavy", "--kind", "search", "--mb", "1024"] }
+  "finalists": {
+    "max": 3,
+    "distance": 0.15
+  },
+  "run": {
+    "jobs": 2,
+    "via": ["heavy", "--kind", "search", "--mb", "1024"]
+  },
+  "handmade": [
+    {
+      "id": "current",
+      "title": "Current entrance",
+      "dir": "handmade/entrance"
+    }
+  ]
 }
