@@ -13,6 +13,12 @@ nothing.
 
 ## After ci/v14
 
+### test-select: `--changed` reads `git diff -z` output too (#2493)
+
+The `--changed` file may now hold the paths as `git diff -z` writes them (a NUL after each path) as well as one per
+line: a NUL in the file says which. A list none of whose paths is a file of the repository (another format, another
+repository's list, only deletions) now runs every test instead of picking from paths that match nothing.
+
 ### pr-queue and head gate: every armed head is judged again once when the default branch's config changes (#2183 follow-up)
 
 The queue (classic and fast lane) now judges an armed pull request's `head_check` again once per head and config

@@ -198,6 +198,7 @@ class Linux(CommonRules, ScriptCase):
         self.assertEqual(self.run_facts(EXTRA_LABELS='big-disk')[:2], (0, ['big-disk', 'gpu', 'cuda']))
 
     def test_nvidia_smi_that_fails_or_lists_none_is_no_gpu(self):
+        self.only_stand_ins_on_path()      # or a machine's own nvidia-smi answers for the removed one
         self.write('gpus', 'No devices were found\n')
         self.assertEqual(self.run_facts()[:2], (0, []))
         self.write('gpus', 'GPU 0: Some GPU\n')

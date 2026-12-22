@@ -1759,6 +1759,18 @@ def tracked_files(root):
     return set(git('ls-files', '-z', cwd=root).split('\0')) - {''}
 
 
+def changed_list(path, tracked):
+    """The changed paths of the --changed file: `git diff -z` output (NUL after each path) or one path per line. A
+    path holds no NUL, so one NUL says which. None of them a file of the repository (another format, another
+    repository's list, only deletions): AllTests, never a pick that finds nothing."""
+    with open(path, encoding='utf-8', newline='') as f:
+        text = f.read()
+    changed = sorted({x for x in text.split('\0' if '\0' in text else '\n') if x})
+    if changed and not tracked.intersection(changed):
+        raise AllTests(f'none of the {len(changed)} changed paths listed is a file of the repository')
+    return changed
+
+
 def check_config(root, config_path, runs):
     """(ok, lines): do the config's tests name exactly the files the full run runs (globs or paths from the root,
     matched the way the selector matches)? A file the full run runs that the config misses is never picked on a pull
@@ -1907,7 +1919,8 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     p.add_argument('--config', default=DEFAULT_CONFIG)
     p.add_argument('--event', help='the event name (required unless --check-config)')
-    p.add_argument('--changed', help='a file with the changed paths, one per line (a caller that already has its '
+    p.add_argument('--changed', help='a file with the changed paths, one per line or as `git diff -z` writes '
+                   'them (a caller that already has its '
                    "CI's list of them; else git)")
     p.add_argument('--base', default='',
                    help="a push: pick from this commit (a full SHA on HEAD's first-parent line, e.g. the last one "
@@ -1946,8 +1959,7 @@ def main(argv=None):
         if a.event not in ('pull_request', 'push'):
             raise AllTests(f'a {a.event} run runs every test')
         if a.changed:
-            with open(a.changed, encoding='utf-8') as f:
-                changed = sorted({x for x in f.read().split('\n') if x})
+            changed = changed_list(a.changed, tracked)
         else:
             base = ''
             if a.event == 'push':

@@ -1158,7 +1158,8 @@ class Timer(unittest.TestCase):
         if got.returncode != 0 and 'Failed to' in got.stderr and 'bus' in got.stderr.lower():
             self.skipTest(f'no user manager here: {got.stderr.strip()[:200]}')
         self.assertEqual(got.returncode, 0, got.stderr)
-        self.assertNotIn('Unknown key', got.stderr)
+        # Only these units' lines: systemd also reports on the machine's own user units.
+        self.assertNotRegex(got.stderr, r't3code-fleet-refresh\.\w+:\d+: Unknown key')
 
     def test_the_service_is_sandboxed(self):
         service = unit('fork-fleet-refresh.service')['Service']

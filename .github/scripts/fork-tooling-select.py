@@ -8,7 +8,8 @@ reads, cross-folder reads included). Every other run runs every tooling test, an
   - its auto-merge is on when the run starts (GitHub keeps it on after a push and merges the new head on this run's
     green);
   - the repository variable FORK_CI_TOOLING_SELECT is `off` (the kill switch; anything else is on);
-  - the changed paths are missing or empty (ci-changes could not diff);
+  - the changed paths are missing or empty (ci-changes could not diff), are not `git diff -z` output (NUL after each
+    path: what upstream's ci-changes action writes), or name no file of the repository (changed_paths());
   - a changed path looks like a fork test (`*.test.*` under .github/scripts/fork-*, fork-ci/ or fork-kit/) but the
     map's tests do not name it (a new test the map does not know yet);
   - the selector fails, or says every test (a CI file, the map, a ledger or shared code changed; a path no read of
@@ -251,14 +252,34 @@ def in_tooling_job(t, runs):
             or t not in runs and t.startswith(ACTION_PART))
 
 
+def changed_paths(root, path):
+    """The changed paths in the ci-changes action's file. All when the file is not what that action writes today: a
+    list read in the wrong format is one long path that only `**` matches, so nearly no test would run."""
+    try:
+        with open(path, encoding='utf-8', newline='') as f:
+            text = f.read()
+    except OSError:
+        raise All('no changed paths (ci-changes could not diff)')
+    except ValueError:
+        raise All('the changed paths are not UTF-8')
+    if not text:
+        raise All('the change lists no path')
+    if not text.endswith('\0'):
+        raise All('the changed paths are not `git diff -z` output (a NUL after each path)')
+    ts = load_ts(root)
+    try:
+        return ts.changed_list(path, ts.tracked_files(root))
+    except ts.AllTests as e:
+        raise All(str(e))
+
+
 def secret_gate(root, event, changed_path, switch):
     """'true' unless this is a pull request that changes none of the scanner's own files (the map's reads of its
     tests), whatever else it runs: Fork tests full always runs them. Anything unclear is 'true'."""
     if event != 'pull_request' or (switch or '').strip().lower() == SWITCH_OFF:
         return 'true'
     try:
-        with open(changed_path, encoding='utf-8') as f:
-            changed = [x for x in f.read().split('\n') if x]
+        changed = changed_paths(root, changed_path)
         ts = load_ts(root)
         loaded = ts.load_config(root, CONFIG)
         every = ts.universe(loaded[0], ts.tracked_files(root))
@@ -433,13 +454,7 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
             raise All(f'cannot read the pull request\'s labels ({type(e).__name__})')
         if armed:
             raise All('the pull request\'s auto-merge is on: GitHub merges it on this run\'s green')
-        try:
-            with open(changed_path, encoding='utf-8') as f:
-                changed = sorted({x for x in f.read().split('\n') if x})
-        except OSError:
-            raise All('no changed paths (ci-changes could not diff)')
-        if not changed:
-            raise All('the change lists no path')
+        changed = changed_paths(root, changed_path)
         known = set(universe(root))
         for c in changed:
             if TEST_LIKE.match(c) and c not in known:
