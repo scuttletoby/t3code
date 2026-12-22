@@ -31,7 +31,7 @@ def lock_lines(p):
         st = os.stat(p)
     except FileNotFoundError:
         return []
-    key = f'{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}'
+    keys = {f'{os.major(d):02x}:{os.minor(d):02x}:{st.st_ino}' for d in (st.st_dev, mount_dev(p)) if d is not None}
     seen = {}
     for _ in range(PROC_READS):
         try:
@@ -40,9 +40,28 @@ def lock_lines(p):
         except OSError:
             return None
         for words in (line.split() for line in lines):
-            if key in words:
+            if keys.intersection(words):
                 seen[tuple(words[1:])] = None
     return list(seen)
+
+
+def mount_dev(p):
+    """The device of the mount that holds p, as /proc/self/mountinfo gives it, or None. /proc/locks names a file by
+    its filesystem's device, and stat's st_dev is another one on btrfs (each subvolume has a device of its own)."""
+    here, best = os.path.realpath(p), None
+    try:
+        with open('/proc/self/mountinfo') as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    for words in (line.split() for line in lines):
+        point = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), words[4])
+        if (here == point or here.startswith(point.rstrip('/') + '/')) and (best is None or len(point) >= len(best[0])):
+            best = point, words[2]   # the longest point that holds p; of two at one point, the later is on top
+    if best is None:
+        return None
+    major, minor = best[1].split(':')
+    return os.makedev(int(major), int(minor))
 
 
 # The command a holder runs: writes "start NAME" to the log, waits until the file NAME.go exists, writes "end NAME".
