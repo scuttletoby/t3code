@@ -3484,18 +3484,18 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
         self.assertEqual((code, f.armed, len(f.comments)), (0, None, 1), out)
         self.assertIn('is not exactly the change read', f.comments[0])
 
+    def git(self, *a, binary=False, **kw):   # as Queue.git and head_check's Checkout.git: text is universal newlines
+        return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=not binary, capture_output=True,
+                              env={**os.environ, **GIT_ENV}, **kw)
+
     def test_the_rebase_search_stops_at_the_callers_limit(self):   # head-check's --time-limit (minor 3)
-        def run(*a):
-            return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=True, capture_output=True,
-                                  env={**os.environ, **GIT_ENV})
+        run = self.git
         m2 = self.w.git(self.w.remote, 'rev-parse', 'refs/heads/main')
         self.assertTrue(Q.rebased(run, m2, self.up2, self.read))
         self.assertIsNone(Q.rebased(run, m2, self.up2, self.read, until=time.monotonic() - 1))
 
     def test_a_rebased_head_that_silently_reverts_a_base_commit_stays_off(self):   # #2088
-        def run(*a, **kw):
-            return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=True, capture_output=True,
-                                  env={**os.environ, **GIT_ENV}, **kw)
+        run = self.git
         w = self.w
         # Whole-file silent revert: B0 has auth=OLD, P fixes auth=FIXED, read reverts auth=OLD & edits docs.
         # B0..read touches only docs; main lands B1 (auth=FIXED); head on B1 reverts auth=OLD & edits docs.
@@ -3527,10 +3527,8 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
         self.assertNotEqual(b1_h, p_h)
         self.assertIsNone(Q.rebased(run, b1_h, head_h, read_h))
 
-    def test_silent_revert_edge_cases_fail_closed(self):   # #2088 lens findings 1, 2, 5, A, B
-        def run(*a, **kw):
-            return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=True, capture_output=True,
-                                  env={**os.environ, **GIT_ENV}, **kw)
+    def test_silent_revert_edge_cases_fail_closed(self):   # #2088 lens findings 1, 2, 5, A, B; #2334
+        run = self.git
 
         def make_commit(entries, parents=(), msg='c'):
             """Commit directly in remote bare repo from {name: (mode, bytes_or_commit_sha)}."""
@@ -3543,13 +3541,16 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
                                        input=payload, capture_output=True, env={**os.environ, **GIT_ENV})
                     self.assertEqual(r.returncode, 0, r.stderr)
                     kind, oid = 'blob', r.stdout.decode().strip()
-                tree_lines.append(f'{mode} {kind} {oid}\t{name}\n')
-            r = run('mktree', input=''.join(tree_lines))
+                tree_lines.append(f'{mode} {kind} {oid}\t{name}\0')
+            r = run('mktree', '-z', input=''.join(tree_lines))
             self.assertEqual(r.returncode, 0, r.stderr)
             tree = r.stdout.strip()
             r = run('commit-tree', tree, *sum((['-p', p] for p in parents), []), '-m', msg)
             self.assertEqual(r.returncode, 0, r.stderr)
             return r.stdout.strip()
+
+        q = make_queue(self.w.dir)
+        queue_git = lambda *a, **kw: q.git(*a, repo=self.w.remote, **kw)   # the queue's own git call
 
         def check_rejected(name, f_b0, f_start, f_read):
             with self.subTest(name):
@@ -3560,6 +3561,7 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
                 head = make_commit(f_read, [b1], 'rebased head')
                 self.assertNotEqual(b1, p)
                 self.assertIsNone(Q.rebased(run, b1, head, read))
+                self.assertIsNone(Q.rebased(queue_git, b1, head, read))
 
         t = lambda s: ('100644', s.encode())
         # 1a: pure deletion at edit boundary (and variant that also edits the adjacent line)
@@ -3650,6 +3652,27 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
             {'auth*': t(base_f), 'auth_other.ts': t(base_f)},
             {'auth*': t(fixed_f), 'auth_other.ts': t(base_f)},
             {'auth*': t(read_f), 'auth_other.ts': t(fixed_f)},
+        )
+        # #2334: a lone CR in a line read as text (universal newlines) became a line break: a hunk header (or a path)
+        # written into a file's content then counted as git's own. Read as bytes, a CR is part of its line.
+        check_rejected(
+            '#2334 a bare CR hunk header in a changed line',
+            {'auth.ts': t(base_f)},
+            {'auth.ts': t(fixed_f)},
+            {'auth.ts': t('checkAuth = false\n' + lines(20) + 'comment = new\r@@ -1,1 +1,1 @@\n')},
+        )
+        check_rejected(
+            '#2334 a bare CR path that reads as another path',
+            {'auth\na': t('OLD\n'), 'auth\ra': t('x\n')},
+            {'auth\na': t('FIXED\n'), 'auth\ra': t('x\n')},
+            {'auth\na': t('OLD\n'), 'auth\ra': t('y\n')},
+        )
+        # #2334: read deletes start's new line together with an edit of the line next to it (one hunk, fewer lines)
+        check_rejected(
+            '#2334 a line start added, deleted with an adjacent edit',
+            {'a.ts': t('const x = 1\n// TODO\n')},
+            {'a.ts': t('const x = 1\nif (!isAdmin()) throw;\n')},
+            {'a.ts': t('const x = 2\n')},
         )
         # 5: repeated-line deletion where start modified a line is fail-closed (documented limit)
         check_rejected(
@@ -6984,6 +7007,9 @@ def fast_check(name, conclusion, url=None, workflow='CI', started='2026-12-19T01
             'detailsUrl': url or f'https://github.com/{REPO}/actions/runs/1/job/{len(name)}'}
 
 
+JOB = (['Run tests'], ['tests/a.test.py: test_a failed'])   # a job's failed steps and failing tests (FastGh jobs)
+
+
 class FastGh:
     """`gh` for the fast lane: the open PRs, their views, their files, the base's checks and branch rules, the gate
     App's runs and the issues; every write is recorded, and a merge takes the PR off the list (GitHub's state, the only
@@ -6994,11 +7020,17 @@ class FastGh:
     token. A base run has its workflow's event and branch ('event', 'branch'; default a push to main). merge_fails:
     {n: (stderr, merged)} the REST merge of PR n fails with (merged: GitHub merged it, the answer was lost); 'view' in
     fail: reading a PR back fails. labelled: {n: [(login, label)]} the labeled events of PR n, oldest first ('events' in
-    fail: that read fails); writers: the logins with write access; unindexed: issue numbers search does not find yet."""
+    fail: that read fails); writers: the logins with write access; unindexed: issue numbers search does not find yet.
+    jobs: {job id: (failed step names, failure annotation messages)} (default JOB; a base run's job is 77, or its
+    'job'); tested: the base each PR job's tested-base note names (None: no note); going: base commits with a CI run
+    queued ('jobs' in fail: the job reads fail). An app run with a 'path' is of that workflow file. prev: the
+    conclusion of the run before this one (sweep_scope; its run is 5, number 12)."""
     def __init__(self, prs, files=None, base=None, issues=(), refuse_admin=False, fail=(), rules=(REQUIRED_RULE,),
-                 protection=None, recheck=None, runs=None, app_runs=(), can_bypass='always', merge_fails=None,
-                 labelled=None, writers=('owner',), unindexed=()):
+                 protection=None, recheck=None, runs=None, app_runs=(), can_bypass='pull_requests_only',
+                 merge_fails=None, labelled=None, writers=('owner',), unindexed=(), jobs=None, tested='e5' * 20,
+                 going=(), prev='success'):
         self.labelled, self.writers, self.unindexed = labelled or {}, set(writers), set(unindexed)
+        self.jobs, self.tested, self.going, self.prev = jobs or {}, tested, set(going), prev
         self.prs = {p['number']: p for p in prs}
         self.files, self.base, self.issues = files or {}, base or {}, list(issues)
         self.refuse_admin, self.fail, self.writes, self.comments = refuse_admin, set(fail), [], {}
@@ -7039,7 +7071,26 @@ class FastGh:
         if a[0] == 'api' and '/actions/runs?check_suite_id=' in url:
             got = self.suites[int(url.split('=')[1]) - 1]
             return ok(json.dumps([{'name': got.get('workflow', 'CI'), 'event': got.get('event', 'push'),
-                                   'head_branch': got.get('branch', 'main')}]))
+                                   'head_branch': got.get('branch', 'main'),
+                                   'path': got.get('path', '.github/workflows/ci.yml')}]))
+        if a[0] == 'api' and '/actions/runs?head_sha=' in url:
+            return ok(json.dumps([{'name': 'CI', 'event': 'push', 'head_branch': 'main', 'status': 'queued'}]
+                                 if url.split('=')[1].split('&')[0] in self.going else []))
+        if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/actions/jobs/(\d+)', url)):
+            steps = self.jobs.get(int(m[1]), JOB)[0]
+            return failed() if 'jobs' in self.fail else ok(json.dumps(steps))
+        if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/check-runs/(\d+)/annotations\?per_page=100', url)):
+            tests = self.jobs.get(int(m[1]), JOB)[1]
+            notes = [{'annotation_level': 'failure', 'path': '.github', 'title': '', 'message': x}
+                     for x in ['Process completed with exit code 1.', *tests]]
+            if self.tested and int(m[1]) != 77:
+                notes.append({'annotation_level': 'notice', 'title': Q.TESTED_BASE, 'message': self.tested})
+            return ok(json.dumps(notes))
+        if a[0] == 'api' and url == f'repos/{REPO}/actions/runs/5':
+            return ok(json.dumps([3, 12, '2026-12-19T03:00:00Z']))
+        if a[0] == 'api' and url.startswith(f'repos/{REPO}/actions/workflows/3/runs?'):
+            return ok(''.join(json.dumps(r) + '\n' for r in ([12, 'queued', None],
+                                                              [11, 'completed', self.prev], [10, 'completed', 'success'])))
         if a[0] == 'api' and '/check-runs?' in a[1]:
             sha = a[1].split('/commits/')[1].split('/')[0]
             query = urllib.parse.parse_qs(a[1].split('?', 1)[1])
@@ -7047,15 +7098,21 @@ class FastGh:
             if 'app_id' in query:
                 if 'app' in self.fail:
                     return failed()
-                return ok(json.dumps({'check_runs': [{'name': name, 'app': {'id': int(query['app_id'][0])},
-                                                      'started_at': '2026-12-19T02:00:00Z', **r}
-                                                     for r in self.app_runs]}))
+                runs = []
+                for r in self.app_runs:
+                    if 'path' in r:
+                        self.suites.append({'event': 'pull_request', 'branch': 'feature', 'path': r['path']})
+                        r = {**{k: v for k, v in r.items() if k != 'path'}, 'check_suite': {'id': len(self.suites)}}
+                    runs.append({'name': name, 'app': {'id': int(query['app_id'][0])},
+                                 'started_at': '2026-12-19T02:00:00Z', **r})
+                return ok(json.dumps({'check_runs': runs}))
             got = self.base.get((sha, name))
             got = {'conclusion': got} if isinstance(got, str) else got
             runs = []
             if got:
                 self.suites.append(got)
                 runs = [{'name': name, 'status': got.get('status', 'completed'), 'conclusion': got.get('conclusion'),
+                         'id': got.get('job', 77),
                          'completed_at': '2026-12-19T00:00:00Z', 'html_url': f'https://github.com/{REPO}/runs/9',
                          'check_suite': {'id': len(self.suites)}}]
             return ok(json.dumps({'check_runs': runs}))
@@ -7146,11 +7203,11 @@ class FastLane(unittest.TestCase):
                 'labels': [], 'author': {'login': 'owner'}, 'isCrossRepository': False, 'reviewDecision': '',
                 'statusCheckRollup': [fast_check(c, v) for c, v in checks.items() if v != 'none'], **kw}
 
-    def sweep(self, gh, cfg=None, dry=False, write=None):
+    def sweep(self, gh, cfg=None, dry=False, write=None, env=None):
         with tempfile.TemporaryDirectory() as d:
             q = make_queue(d, cfg=cfg or self.CFG)
             q.gh, q.gh_write = gh, write or gh
-            code, out = run_quiet(lambda: Q.fast_lane.FastLane(q).sweep(dry))
+            code, out = run_quiet(lambda: Q.fast_lane.FastLane(q).sweep(dry, env or {}))
         self.assertEqual(code, 0, out)
         return out
 
@@ -7308,20 +7365,100 @@ class FastLane(unittest.TestCase):
                 self.sweep(gh)
                 self.assertEqual(('pr', 'merge', '1', True) in gh.kinds(), want)
 
-    def test_base_red_evidence_is_the_newest_finished_result_on_the_base_from_the_same_workflow(self):
-        # the newest base commit has no result; the one before it decides. Only a check run of the red item's own
-        # workflow counts, and one still running there decides nothing.
-        # A run for a pull request (a merged one's head) or for another branch is not the base's result.
-        for got, fail, want in (('FAILURE', (), True), ('SUCCESS', (), False), ('FAILURE', ('base',), False),
-                                ({'conclusion': 'FAILURE', 'workflow': 'Other'}, (), False),
-                                ({'conclusion': 'FAILURE', 'event': 'pull_request'}, (), False),
-                                ({'conclusion': 'FAILURE', 'branch': 'feature'}, (), False),
-                                ({'status': 'in_progress', 'conclusion': None}, (), False)):
-            with self.subTest(got=got, fail=fail):
+    def test_base_red_evidence_is_the_newest_finished_failure_on_the_base_it_tested_or_newer(self):
+        # the newest base commit has no result; the one before it, the base the run tested, decides. Only a check run of
+        # the red item's own workflow counts, and only a failure: a time-out, a start-up failure, a cancel or an
+        # approval wait says nothing about the code (#2319). A run still going, or queued on a newer commit (no check
+        # run yet), decides nothing; neither does a result on a base older than the one the run tested, nor a run for
+        # a pull request (a merged one's head) or for another branch.
+        for got, kw, want in (('FAILURE', {}, True), ('SUCCESS', {}, False), ('FAILURE', {'fail': ('base',)}, False),
+                              ({'conclusion': 'FAILURE', 'workflow': 'Other'}, {}, False),
+                              ({'conclusion': 'FAILURE', 'event': 'pull_request'}, {}, False),
+                              ({'conclusion': 'FAILURE', 'branch': 'feature'}, {}, False),
+                              ({'status': 'in_progress', 'conclusion': None}, {}, False),
+                              ('TIMED_OUT', {}, False), ('STARTUP_FAILURE', {}, False), ('CANCELLED', {}, False),
+                              ('ACTION_REQUIRED', {}, False), ('FAILURE', {'going': ('d4' * 20,)}, False),
+                              ('FAILURE', {'tested': 'd4' * 20}, False), ('FAILURE', {'tested': 'ab' * 20}, False),
+                              ('FAILURE', {'tested': None}, False)):
+            with self.subTest(got=got, kw=kw):
                 gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: ['docs/x.md']},
-                            base={('e5' * 20, 'review-check'): got}, fail=fail)
-                self.sweep(gh)
-                self.assertEqual(('pr', 'merge', '1', True) in gh.kinds(), want)
+                            base={('e5' * 20, 'review-check'): got}, **kw)
+                out = self.sweep(gh)
+                self.assertEqual(('pr', 'merge', '1', True) in gh.kinds(), want, out)
+
+    def test_base_red_evidence_needs_the_failed_steps_and_tests_to_fail_in_the_base_run_too(self):
+        # #2319: a base red in a check says nothing about another failure in it. The PR's run must fail only in steps
+        # and tests (failure annotations, but the runner's exit code) that fail in the base's run too; a run that names
+        # no failed step or test, a list GitHub may have cut (10 a step) or a failed read is no evidence.
+        steps, tests = JOB
+        ten = (steps, [f'tests/a.test.py: test_{k} failed' for k in range(10)])
+        for name, mine, theirs, kw, want in (
+                ('the same', JOB, JOB, {}, True),
+                ('fewer than the base', JOB, ([*steps, 'Lint'], [*tests, 'lint: x']), {}, True),
+                ('a test more', (steps, [*tests, 'tests/b.test.py: test_b failed']), JOB, {}, False),
+                ('another step', (['Build'], tests), JOB, {}, False),
+                ('no failing test named', (steps, []), JOB, {}, False),
+                ('no failed step', ([], tests), JOB, {}, False),
+                ('a list GitHub may have cut', ten, ten, {}, False),
+                ('a failed read', JOB, JOB, {'fail': ('jobs',)}, False)):
+            with self.subTest(name):
+                gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: ['docs/x.md']},
+                            base={('e5' * 20, 'review-check'): 'FAILURE'}, jobs={12: mine, 77: theirs}, **kw)
+                out = self.sweep(gh)
+                self.assertEqual(('pr', 'merge', '1', True) in gh.kinds(), want, out)
+
+    def test_a_check_mapped_to_a_workflow_counts_only_that_workflow_files_runs(self):
+        # #2214: a pull request can add a workflow with a job named like a required check. With fast.workflows only the
+        # runs of that workflow file count, green or red.
+        ci, mine = '.github/workflows/ci.yml', '.github/workflows/mine.yml'
+        cfg = config.parse(json.dumps({**FAST_RAW, 'fast': {**FAST_RAW['fast'], 'workflows': {'test': ci}}}))
+        done = lambda c, path: {'status': 'completed', 'conclusion': c, 'path': path}
+        for name, runs, want in (('its workflow green', [done('success', ci)], [('pr', 'merge', '1', False)]),
+                                 ('only another workflow green', [done('success', mine)], []),
+                                 ('its workflow red, another green', [done('failure', ci), done('success', mine)], [])):
+            with self.subTest(name):
+                gh = FastGh([self.pr(1)], files={1: ['tests/x.py']}, app_runs=runs)
+                out = self.sweep(gh, cfg=cfg)
+                self.assertEqual([k for k in gh.kinds() if k[1] == 'merge'], want, out)
+
+    def test_an_event_that_names_a_pull_request_judges_only_it(self):
+        # #2227: a CI run, a check suite or a status of one head, or a pull_request_target of one PR, judges only that
+        # PR. Every one is judged on a push, for a base commit's run (another PR's base_red evidence), when the event
+        # cannot be read, and when the run before this one did not succeed: the concurrency group cancels the waiting
+        # run it replaces, whose event this run never sees.
+        two = '02' * 20
+        with tempfile.TemporaryDirectory() as d:
+            def event(kind, body):
+                path = os.path.join(d, f'{len(os.listdir(d))}.json')
+                with open(path, 'w') as f:
+                    json.dump(body, f)
+                return {'GITHUB_EVENT_NAME': kind, 'GITHUB_EVENT_PATH': path, 'GITHUB_RUN_ID': '5'}
+            run_of = event('workflow_run', {'workflow_run': {'head_sha': two}})
+            for name, env, kw, want in (
+                    ('workflow_run of #2', run_of, {}, ['2']),
+                    ('check_suite of #2', event('check_suite', {'check_suite': {'head_sha': two}}), {}, ['2']),
+                    ('status of #2', event('status', {'sha': two}), {}, ['2']),
+                    ('#2 labelled', event('pull_request_target', {'pull_request': {'number': 2}}), {}, ['2']),
+                    ('the run before was cancelled', run_of, {'prev': 'cancelled'}, ['1', '2']),
+                    ('a base commit', event('workflow_run', {'workflow_run': {'head_sha': 'd4' * 20}}), {}, ['1', '2']),
+                    ('push', {**run_of, 'GITHUB_EVENT_NAME': 'push'}, {}, ['1', '2']),
+                    ('an event file that is not there', {**run_of, 'GITHUB_EVENT_PATH': d + '/none.json'}, {},
+                     ['1', '2'])):
+                with self.subTest(name):
+                    gh = FastGh([self.pr(1), self.pr(2)], **kw)
+                    out = self.sweep(gh, env=env)
+                    self.assertEqual([k[2] for k in gh.kinds() if k[1] == 'merge'], want, out)
+
+    def test_a_fast_run_that_finds_another_going_fails_so_the_next_judges_every_pr(self):
+        # #2227: it judged nothing, so the next run must not judge only the PRs its own event names
+        with tempfile.TemporaryDirectory() as d:
+            q = make_queue(d, cfg=self.CFG)
+            q.gh = q.gh_write = FastGh([self.pr(1)])
+            os.makedirs(os.path.dirname(q.lock), exist_ok=True)
+            with open(q.lock, 'w') as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                code, out = run_quiet(q.main)
+        self.assertEqual((code, q.gh.kinds()), (1, []), out)
 
     def test_the_bypass_refuses_when_the_branch_rules_need_more_than_the_queue_judges(self):
         # an admin merge skips every rule of the base branch: each one the queue does not judge stops it
@@ -7337,6 +7474,7 @@ class FastLane(unittest.TestCase):
                                    ({'protection': {'required_pull_request_reviews': {
                                        'require_last_push_approval': True}}}, {}, False),
                                    ({'can_bypass': 'never'}, {}, False),
+                                   ({'can_bypass': 'always'}, {}, False),   # #2319: it may push to the base
                                    ({'can_bypass': 'fail'}, {}, False),
                                    ({'rules': (REQUIRED_RULE, {**review, 'parameters': {
                                        'required_review_thread_resolution': True}})}, {}, False),
@@ -7449,7 +7587,9 @@ class FastLane(unittest.TestCase):
                           ({'unrelated': {'issue_label': 'x', 'paths': {'test': ['src/**']}}}, 'shared is missing'),
                           ({'unrelated': {'issue_label': 'x', 'never': ['biuld']}}, 'not one of required_checks'),
                           ({'ready': 'open', 'unrelated': {'issue_label': 'x'}}, 'no authors'),
-                          ({'ready': 'open'}, 'no authors')):
+                          ({'ready': 'open'}, 'no authors'),
+                          ({'workflows': {'test': 'ci.yml'}}, 'fast.workflows must map'),
+                          ({'workflows': {'tset': '.github/workflows/ci.yml'}}, 'fast.workflows names a check')):
             with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, says):
                 config.parse(json.dumps({**FAST_RAW, 'fast': bad}))
         with self.assertRaisesRegex(config.ConfigError, 'maps head_check'):

@@ -327,24 +327,27 @@ def _merged(merge, p, side, merge_base=None):
     return first if SHA.fullmatch(first) else None
 
 
-HUNK_RE = re.compile(r'^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@')
+# git's output is read as bytes here: text would read a lone CR inside a file's line or a path as a line break, so a
+# hunk header or a path written into a pull request's file would count as git's own (#2334).
+HUNK_RE = re.compile(rb'@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: [^\n]*)?')
 
 
 def _diff_tree(git, a, b):
-    """{path: (old_mode, new_mode, old_oid, new_oid)} of git diff-tree between commits a and b, or None on error."""
-    r = git('diff-tree', '-r', '--raw', '--no-renames', '--no-abbrev', '-z', a, b)
-    if r.returncode != 0:
+    """{path (bytes): (old_mode, new_mode, old_oid, new_oid)} of git diff-tree between commits a and b, or None on
+    error or on output that does not parse exactly (a path twice)."""
+    r = git('diff-tree', '-r', '--raw', '--no-renames', '--no-abbrev', '-z', a, b, binary=True)
+    if r.returncode != 0 or not isinstance(r.stdout, bytes):
         return None
     if not r.stdout:
         return {}
-    parts = r.stdout.split('\0')
-    if parts[-1] != '' or (len(parts) - 1) % 2 != 0:
+    parts = r.stdout.split(b'\0')
+    if parts[-1] != b'' or (len(parts) - 1) % 2 != 0:
         return None
     out = {}
     for i in range(0, len(parts) - 1, 2):
         meta, path = parts[i], parts[i + 1]
-        fields = meta[1:].split() if meta.startswith(':') else []
-        if len(fields) != 5 or not path:
+        fields = meta[1:].decode('ascii').split() if meta.startswith(b':') else []
+        if len(fields) != 5 or not path or path in out:
             return None
         out[path] = (fields[0], fields[1], fields[2], fields[3])
     return out
@@ -352,23 +355,37 @@ def _diff_tree(git, a, b):
 
 def _diff_blobs(git, old_oid, new_oid):
     """[(old_start, old_count, new_start, new_count)] of git diff -U0 between two blob oids, 'binary' for a binary
-    diff, or None on error (including unexpected empty diff for distinct blobs)."""
+    diff, or None on error, on an unexpected empty diff for distinct blobs, or on output that is not exactly that diff:
+    each hunk header followed by its count of '-' and '+' lines, the hunks in order."""
     if not SHA.fullmatch(old_oid) or not SHA.fullmatch(new_oid):
         return None
-    r = git('diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U0', old_oid, new_oid)
-    if r.returncode != 0:
+    r = git('diff', '--no-ext-diff', '--no-textconv', '--no-color', '-U0', old_oid, new_oid, binary=True)
+    if r.returncode != 0 or not isinstance(r.stdout, bytes) or (r.stdout and not r.stdout.endswith(b'\n')):
         return None
-    hunks = []
-    for line in r.stdout.split('\n'):
-        if not hunks and line.startswith('Binary files ') and line.endswith(' differ'):
-            return 'binary'
-        m = HUNK_RE.match(line)
-        if m:
-            old_s = int(m.group(1))
+    hunks, left = [], None   # left: the '-' and '+' lines the current hunk still owes
+    for line in r.stdout.split(b'\n')[:-1]:
+        if line.startswith(b'@@'):
+            m = HUNK_RE.fullmatch(line)
+            if not m or left not in (None, [0, 0]):
+                return None
+            old_s, new_s = int(m.group(1)), int(m.group(3))
             old_c = 1 if m.group(2) is None else int(m.group(2))
-            new_s = int(m.group(3))
             new_c = 1 if m.group(4) is None else int(m.group(4))
+            if hunks and (old_s <= hunks[-1][0] or new_s <= hunks[-1][2]):
+                return None
             hunks.append((old_s, old_c, new_s, new_c))
+            left = [old_c, new_c]
+        elif left is None:   # the header: diff --git, index, ---, +++ (or Binary files ... differ)
+            if line.startswith(b'Binary files ') and line.endswith(b' differ'):
+                return 'binary'
+        elif line.startswith(b'-') and left[0] > 0:
+            left[0] -= 1
+        elif line.startswith(b'+') and left[1] > 0:
+            left[1] -= 1
+        elif not line.startswith(b'\\'):   # "\ No newline at end of file"
+            return None
+    if left not in (None, [0, 0]):
+        return None
     return hunks if hunks or old_oid == new_oid else None
 
 
@@ -396,9 +413,10 @@ def _no_silent_revert(git, b0, start, read, until):
     any path in `b0..start` that `start..read` deletes, recreates, replaces after creation, touches as a
     symlink/submodule/binary (unless its blob is unchanged from `b0` or unchanged in `start..read`), or removes from
     a pure insertion or expanded hunk of `b0..start`. Diffs blob oids directly (no pathspec glob/magic expansion).
-    Fail-closed limit: a stacked deletion of repeated lines where `b0..start` modified one of those lines (e.g.
-    `a\\nb` -> `b\\nb` -> `b`) is held rather than guessed by content. Fails closed to False on any git error or time
-    limit."""
+    Fail-closed limits: a stacked deletion of repeated lines where `b0..start` modified one of those lines (e.g.
+    `a\\nb` -> `b\\nb` -> `b`) is held rather than guessed by content; a stacked change that merged a newer base into
+    `read` is held once its parent squash-merged and it was rebased (a path that merge changed is in start..read but
+    not in b0..read). Fails closed to False on any git error or time limit."""
     sr = _diff_tree(git, start, read)
     br = _diff_tree(git, b0, read)
     bs = _diff_tree(git, b0, start)
@@ -465,7 +483,8 @@ def _no_silent_revert(git, b0, start, read, until):
                         return False
                 else:
                     b_s, b_c, _, bs_c = bs_hunk
-                    if b_c <= 0 or bs_c > b_c or r_c <= 0 or not _covers(br_deleted, br_deleted_s, b_s, b_s + b_c - 1):
+                    if (b_c <= 0 or bs_c > b_c or r_c <= 0 or r_c < s_c
+                            or not _covers(br_deleted, br_deleted_s, b_s, b_s + b_c - 1)):
                         return False
                 j += 1
     return True
@@ -1201,12 +1220,15 @@ class Queue:
             self.said.add(key)
             print(text)
 
-    def git(self, *a, fetch=False, errors='strict', repo=None):
+    def git(self, *a, fetch=False, errors='strict', repo=None, binary=False):
         """git in the cache, with the run's read token, and with no token at all when there is none (never gh's own
         login of the machine). `fetch`: the call fetches from the remote (only Queue.fetch's two), so it keeps what of
         the job's GIT_RUN the remote may need; every other call runs none of it (git_env). `errors`: how git's output
-        is decoded (UTF-8). `repo`: another repository than the cache (the merge check's own: holds_checked)."""
+        is decoded (UTF-8). `repo`: another repository than the cache (the merge check's own: holds_checked).
+        `binary`: the output as bytes, exactly as git wrote it (text reads a lone CR as a line break)."""
         argv, env = self.git_call(*a, fetch=fetch, repo=repo)
+        if binary:
+            return subprocess.run(argv, capture_output=True, env=env)
         return subprocess.run(argv, text=True, encoding='utf-8', errors=errors, capture_output=True, env=env)
 
     def git_call(self, *a, fetch=False, repo=None):
@@ -2866,6 +2888,10 @@ class Queue:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             except OSError:
+                if self.cfg.fast:   # fast_lane.sweep_scope: a run after one that did not succeed sweeps every PR
+                    print('another pr_queue run is going: this run judged nothing, so it fails and the next run judges '
+                          'every pull request (run the fast lane one run at a time: a concurrency group)')
+                    return 1
                 print('another pr_queue run is going: leaving it to that one')
                 return 0
             code = self.recover()
