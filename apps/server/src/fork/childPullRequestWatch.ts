@@ -44,7 +44,7 @@ type PullRequestKey = Pick<ThreadPullRequestLink, "host" | "repository" | "numbe
  * A watch's head once every check on it ended: green, or red with the checks that failed. Null
  * while a check runs or waits on an approval, before its first trusted read, and with no head.
  */
-export const judgedHeadOf = (
+const judgedHeadOf = (
   watch: NonNullable<ThreadPullRequestLink["watch"]>,
 ): HeadLedger.JudgedPush | null => {
   if (

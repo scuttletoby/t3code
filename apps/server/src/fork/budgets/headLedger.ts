@@ -28,10 +28,10 @@ export interface JudgedPush {
 }
 
 /** Judged heads kept per pull request, newest last: the loop detector looks at 3 or 4. */
-export const PUSHES_KEPT = 10;
+const PUSHES_KEPT = 10;
 /** Pull requests kept; the one changed longest ago goes first. */
-export const PULLS_KEPT = 500;
-export const LEDGER_FILE = "fork-head-ledger.json";
+const PULLS_KEPT = 500;
+const LEDGER_FILE = "fork-head-ledger.json";
 export const LEDGER_VERSION = 1;
 
 export interface LedgerPull {
@@ -40,7 +40,7 @@ export interface LedgerPull {
   readonly number: number;
 }
 
-export const ledgerKey = (pull: LedgerPull) =>
+const ledgerKey = (pull: LedgerPull) =>
   `${pull.host}/${pull.repository}#${pull.number}`.toLowerCase();
 
 /**
@@ -87,13 +87,13 @@ const parse = (text: string): unknown => {
   }
 };
 
-export interface ReadLedger {
+interface ReadLedger {
   readonly pulls: Map<string, ReadonlyArray<JudgedPush>>;
   /** Why it starts empty, for the log; null when it read. */
   readonly warning: string | null;
 }
 
-export function readLedger(text: string): ReadLedger {
+function readLedger(text: string): ReadLedger {
   const raw = parse(text);
   if (!isRecord(raw) || raw.version !== LEDGER_VERSION) {
     return {
@@ -112,7 +112,7 @@ export function readLedger(text: string): ReadLedger {
 }
 
 /** The judged heads the armed sweep's state file kept before this ledger (github.com only). */
-export function importArmedSweep(text: string | null): Map<string, ReadonlyArray<JudgedPush>> {
+function importArmedSweep(text: string | null): Map<string, ReadonlyArray<JudgedPush>> {
   const pulls = new Map<string, ReadonlyArray<JudgedPush>>();
   const raw = text === null ? null : parse(text);
   if (!isRecord(raw) || raw.version !== ARMED_SWEEP_VERSION || !isRecord(raw.tracked)) return pulls;
@@ -132,7 +132,7 @@ export function importArmedSweep(text: string | null): Map<string, ReadonlyArray
   return pulls;
 }
 
-export function writeLedger(pulls: ReadonlyMap<string, ReadonlyArray<JudgedPush>>): string {
+function writeLedger(pulls: ReadonlyMap<string, ReadonlyArray<JudgedPush>>): string {
   return `${JSON.stringify({ version: LEDGER_VERSION, pulls: Object.fromEntries(pulls) }, null, 2)}\n`;
 }
 
