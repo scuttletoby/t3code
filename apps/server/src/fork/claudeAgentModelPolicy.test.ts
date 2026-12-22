@@ -163,7 +163,7 @@ const context = (output: unknown) =>
     ?.additionalContext;
 
 const START_PASSES =
-  'Agent calls that pass: model "opus" (claude-opus-5-5 here) with effort medium, high, xhigh; model "fable" (claude-fable-5-2 here) with effort medium, high, xhigh.';
+  'Agent calls that pass: model "opus" (claude-opus-5-5 here) with effort high, xhigh; model "fable" (claude-fable-5-2 here) with effort high, xhigh.';
 
 describe("claudeAgentCallPick", () => {
   it("reads the alias as the full id this machine's Claude list maps it to, keeping the alias", () => {

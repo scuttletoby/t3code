@@ -73,7 +73,7 @@ Optional: `.github/review-kit.json`. No file means the defaults. Every key is op
 | ------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `version`           | `1` (a newer version is refused with a plain message: update the kit)                                                                                                       |
 | `queue_config`      | `.github/pr-queue.json`                                                                                                                                                     |
-| `runner`            | `{"model": "claude-opus-5-5", "effort": "medium"}`: every lens `weight_runners` does not set (hand-started lenses only; `lens_start` uses T3's `runner`)                    |
+| `runner`            | `{"model": "claude-opus-5-5", "effort": "high"}`: every lens `weight_runners` does not set (hand-started lenses only; `lens_start` uses T3's `runner`)                      |
 | `weight_runners`    | `{"critical": {"model": "claude-opus-5-5", "effort": "high"}}`: a runner or non-empty ordered list of runners per weight (`critical`, `normal`, `light`; merges per weight) |
 | `lens_runners`      | `{}`: `{"<lens>": <runner>}` for a lens that needs another runner (wins over both without advancing an ordered tier list)                                                   |
 | `audit_runner`      | `{"model": "claude-fable-5-2", "effort": "high"}`: the one audit of a pull request still stuck                                                                              |
@@ -114,7 +114,7 @@ What `lens_start` takes from the file, per lens, first match wins: the file's `l
 explicit `weight_runners.<weight>` in the file (a list's slot advances only over lenses that reach this step), else
 T3's weight runner or `runner`. The file's top-level `runner` and the default critical runner are never used by
 `lens_start`: they are the defaults for lenses started by hand, and T3's `runner` is that default on the machine, so a
-kit written for hand-started lenses (such as `runner` at `medium`) cannot lower T3's runner. A runner the file writes
+kit written for hand-started lenses (such as an old `runner` at `medium`) cannot lower T3's runner. A runner the file writes
 for a lens or weight below the effort T3 would give that lens is used, and `lens_start` says so in a note. Because T3's
 entries come first there, `plan` and `lens_start` can name different runners for one lens, and the shared assignment
 vectors pin only the file's own half. `lens_start` reads only `.github/review-kit.json`: a file kept under another
