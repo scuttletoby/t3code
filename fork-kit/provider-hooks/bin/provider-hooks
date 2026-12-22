@@ -8,6 +8,9 @@
                                           whenever the Claude managed settings change, then apply
   provider-hooks uninstall                remove the units and every file this tool wrote
   provider-hooks agy-hook PLAN INDEX      (run by Antigravity) one carried guard, in Antigravity's hook format
+  provider-hooks codex-hook SECONDS CLOSED COMMAND
+                                          (run by Codex) one carried file guard: each file an apply_patch writes,
+                                          as a Claude Code Write
 
 One source: the PreToolUse hooks in Claude Code's managed settings folder (root-owned; written by the guard
 kits). Nothing is copied by hand and no guard is changed: the same guard commands run, in each provider's own
@@ -24,6 +27,7 @@ import json
 import os
 import pwd
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -36,6 +40,12 @@ NAME = re.compile(r'[^a-z0-9]+')
 # Antigravity tool names (lowercased step types) whose call is a shell command line, and its MCP call
 AGY_SHELL = ('run_command', 'shell_exec')
 AGY_MCP = 'mcp.*'
+# Antigravity's file-write steps (mapped to Claude's Write, Edit, MultiEdit) and its memory tool (passed by its name:
+# memory notes are files to Claude, so a file guard sees both)
+AGY_FILE = ('write_to_file', 'replace_file_content', 'multi_replace_file_content')
+AGY_MEMORY = 'memory_write'
+FILE_TOOLS = ('Write', 'Edit', 'MultiEdit')
+CODEX_MATCHER = {'bash': '^Bash$', 'file': '^apply_patch$'}
 # set for every carried guard: which CLI runs it. A catch-all entry whose command reads it (overseer-guard's) is
 # carried for every tool: that guard reads the other CLIs' tool names itself
 PROVIDER_ENV = 'PROVIDER_HOOKS'
@@ -114,7 +124,9 @@ def read_source(p):
 def choose(groups):
     """(carried, left): carried = [{name, file, matcher, kind, command, timeout, failClosed}], left = [(what, why)].
     A group is carried when its tools exist in Codex and Antigravity under a faithful mapping:
-    - a plain list naming Bash (Monitor, Read, Grep... are Claude-only and dropped from the list);
+    - a plain list naming Bash, the file tools (Write, Edit, MultiEdit), or both (one carried guard each: Codex's
+      apply_patch and Antigravity's file steps are mapped to Write/Edit; Monitor, Read, Grep... are Claude-only and
+      dropped from the list);
     - a regex starting with ^mcp__ (MCP tool names are mcp__server__tool in Codex; agy-hook maps Antigravity's).
     - a catch-all whose commands read $PROVIDER_HOOKS (they handle the other CLIs' tools: overseer-guard).
     Everything else stays Claude-only: other catch-alls (they expect Claude's tool set), and regexes naming other
@@ -132,14 +144,16 @@ def choose(groups):
             if not all(f'${PROVIDER_ENV}' in h['command'] for h in hooks):
                 left.append((what, 'catch-all: its commands expect Claude Code tool names'))
                 continue
-            kind, codex_matcher = 'all', '.*'
+            kinds = [('all', '.*')]
         elif PLAIN.match(matcher):
-            if 'Bash' not in matcher.split('|'):
-                left.append((what, 'names only Claude Code tools (file tools differ in Codex and Antigravity)'))
+            names = matcher.split('|')
+            kinds = [(k, CODEX_MATCHER[k]) for k, tools in (('bash', ('Bash',)), ('file', FILE_TOOLS))
+                     if any(t in names for t in tools)]
+            if not kinds:
+                left.append((what, 'names only Claude Code tools with no counterpart in Codex and Antigravity'))
                 continue
-            kind, codex_matcher = 'bash', '^Bash$'
         elif matcher.startswith('^mcp__'):
-            kind, codex_matcher = 'mcp', matcher
+            kinds = [('mcp', matcher)]
             try:
                 re.compile(matcher)
             except re.error as exc:
@@ -148,7 +162,7 @@ def choose(groups):
         else:
             left.append((what, 'regex naming Claude Code tools (Agent, Task, ...): no faithful mapping'))
             continue
-        for h in hooks:
+        for (kind, codex_matcher), h in ((k, h) for k in kinds for h in hooks):
             m = re.search(r'/([A-Za-z0-9_.-]+-guard)\b', h['command'])
             base = NAME.sub('-', (m.group(1) if m else file.rsplit('.', 1)[0]).lower()).strip('-') or 'hook'
             seen[base] = seen.get(base, 0) + 1
@@ -179,10 +193,14 @@ def render_codex(carried, p):
     return '\n'.join(lines)
 
 
-def render_script(c):
+def render_script(c, p):
+    """A Bash or MCP guard runs as it is (Codex sends Claude's input); a file guard runs through `codex-hook`."""
+    run = c['command'].rstrip('\n')
+    if c['kind'] == 'file':
+        run = ' '.join(['exec', DEFAULTS['python'], '-IB', p(DEFAULTS['tool']), 'codex-hook', str(c['timeout']),
+                        '1' if c['failClosed'] else '0', shlex.quote(run)])
     return (f'#!/bin/sh\n# provider-hooks: from {DEFAULTS["source"]}/{c["file"]} (matcher {c["matcher"]}); '
-            f'do not edit (rewritten on every apply)\n{PROVIDER_ENV}=codex; export {PROVIDER_ENV}\n'
-            + c['command'].rstrip('\n') + '\n')
+            f'do not edit (rewritten on every apply)\n{PROVIDER_ENV}=codex; export {PROVIDER_ENV}\n' + run + '\n')
 
 
 def render_agy(carried, p):
@@ -192,7 +210,8 @@ def render_agy(carried, p):
     for i, c in enumerate(carried):
         cmd = ' '.join([DEFAULTS['python'], '-IB', p(DEFAULTS['tool']), 'agy-hook',
                         p(DEFAULTS['agyDir'] + '/antigravity-plan.json'), str(i)])
-        groups.append({'matcher': {'bash': '|'.join(AGY_SHELL), 'all': '.*'}.get(c['kind'], AGY_MCP),
+        groups.append({'matcher': {'bash': '|'.join(AGY_SHELL), 'all': '.*',
+                                   'file': '|'.join(AGY_FILE + (AGY_MEMORY,))}.get(c['kind'], AGY_MCP),
                        'hooks': [{'type': 'command', 'command': cmd, 'timeout': c['timeout'] + 5}]})
     hooks = {'fork-guards': {'PreToolUse': groups}} if groups else {}
     return json.dumps(plan, indent=2) + '\n', json.dumps(hooks, indent=2) + '\n'
@@ -338,7 +357,7 @@ def run_apply(p, dry=False, quiet=False):
     else:
         want = {c['name'] for c in carried}
         for c in carried:
-            if write_if_changed(os.path.join(cdir, c['name']), render_script(c), 0o755, dry):
+            if write_if_changed(os.path.join(cdir, c['name']), render_script(c, p), 0o755, dry):
                 changed.append(os.path.join(cdir, c['name']))
         if write_if_changed(req, render_codex(carried, p), 0o644, dry):
             changed.append(req)
@@ -398,6 +417,8 @@ def agy_event(ev):
     if name in AGY_SHELL:
         cmd = args.get('CommandLine')
         out.update(tool_name='Bash', tool_input={'command': cmd} if isinstance(cmd, str) else {})
+    elif name in AGY_FILE:
+        out.update(agy_file_step(name, args, out['cwd']))
     elif isinstance(args.get('ServerName'), str) and isinstance(args.get('ToolName'), str):
         a = args.get('Arguments')
         if isinstance(a, str):
@@ -410,6 +431,31 @@ def agy_event(ev):
     else:
         out.update(tool_name=name, tool_input=args)
     return out
+
+
+def _arg(args, *names):
+    """The first of `names` that is a string in args (Antigravity takes PascalCase and snake_case)."""
+    return next((args[n] for n in names if isinstance(args.get(n), str)), None)
+
+
+def agy_file_step(name, args, cwd):
+    """An Antigravity file-write step as Claude Code's Write, Edit or MultiEdit input (no file_path: unreadable)."""
+    path = _arg(args, 'TargetFile', 'target_file')
+    if path and not os.path.isabs(path) and cwd:
+        path = os.path.join(cwd, path)
+    if name == 'write_to_file':
+        content = _arg(args, 'CodeContent', 'code_content') or ''
+        return {'tool_name': 'Write', 'tool_input': {'file_path': path, 'content': content}}
+    chunks = (args.get('ReplacementChunks') or args.get('replacement_chunks') if name.startswith('multi_')
+              else [args])
+    edits = [{'old_string': _arg(c, 'TargetContent', 'target_content') or '',
+              'new_string': _arg(c, 'ReplacementContent', 'replacement_content') or ''}
+             for c in chunks if isinstance(c, dict)] if isinstance(chunks, list) else []
+    if not path or not edits:
+        return {'tool_name': 'Edit', 'tool_input': {}}
+    if name.startswith('multi_'):
+        return {'tool_name': 'MultiEdit', 'tool_input': {'file_path': path, 'edits': edits}}
+    return {'tool_name': 'Edit', 'tool_input': dict(edits[0], file_path=path)}
 
 
 def agy_hook(plan_path, index):
@@ -442,6 +488,11 @@ def agy_hook(plan_path, index):
             return answer({})
         if 'command' not in claude['tool_input']:
             return failed('command line unreadable')
+    elif g['kind'] == 'file':
+        if claude['tool_name'] not in FILE_TOOLS + (AGY_MEMORY,):
+            return answer({})
+        if claude['tool_name'] != AGY_MEMORY and not claude['tool_input'].get('file_path'):
+            return failed('file edit unreadable')
     elif g['kind'] != 'all' and not re.search(g['matcher'], claude['tool_name']):
         return answer({})
     cwd = claude['cwd'] if claude['cwd'] and os.path.isdir(claude['cwd']) else '/'
@@ -469,6 +520,162 @@ def agy_hook(plan_path, index):
     if isinstance(out, dict) and out.get('decision') == 'block':
         return answer({'decision': 'deny', 'reason': str(out.get('reason') or g['name'])[-REASON_MAX:]})
     return answer({})
+
+
+# ---------------------------------------------------------------- Codex runtime adapter (file guards)
+
+PATCH_FILE = re.compile(r'^\*\*\* (Add|Update|Delete) File: (.+)$')
+PATCH_END = '*** End Patch'
+
+
+def _seek(lines, pattern, start, eof=False):
+    """Where `pattern` starts in `lines` from `start` (at the end first for an end-of-file hunk), matched as
+    apply_patch does: exactly, then ignoring trailing, then all surrounding whitespace."""
+    n = len(pattern)
+    for norm in (lambda x: x, str.rstrip, str.strip):
+        want = [norm(x) for x in pattern]
+        for j in ([len(lines) - n] if eof else []) + list(range(start, len(lines) - n + 1)):
+            if j >= 0 and [norm(x) for x in lines[j:j + n]] == want:
+                return j
+    return None
+
+
+def _apply_hunks(old, body):
+    """The text of a file after an Update File body's hunks, or None when one does not fit."""
+    lines = old.split('\n')
+    if lines and lines[-1] == '':
+        lines.pop()
+    chunks, cur = [], None
+    for ln in body:
+        if ln.startswith('@@'):
+            cur = [ln[2:].strip() or None, [], [], False]
+            chunks.append(cur)
+        elif ln == '*** End of File':
+            if cur:
+                cur[3] = True
+        else:
+            if cur is None:
+                cur = [None, [], [], False]
+                chunks.append(cur)
+            tag, rest = ln[:1], ln[1:]
+            if tag not in (' ', '-', '+', ''):
+                return None
+            if tag != '+':
+                cur[1].append(rest)
+            if tag != '-':
+                cur[2].append(rest)
+    pos, edits = 0, []
+    for context, olds, news, eof in chunks:
+        if context is not None:
+            j = _seek(lines, [context], pos)
+            if j is None:
+                return None
+            pos = j + 1
+        if not olds:
+            edits.append((len(lines), 0, news))
+            continue
+        j = _seek(lines, olds, pos, eof)
+        if j is None:
+            return None
+        edits.append((j, len(olds), news))
+        pos = j + len(olds)
+    for at, n, news in sorted(edits, key=lambda e: e[0], reverse=True):
+        lines[at:at + n] = news
+    return '\n'.join(lines) + '\n'
+
+
+def patch_writes(text, cwd, remote=False):
+    """[(path, new text)] of the files an apply_patch patch writes (Add; Update with its hunks applied, at its Move
+    to path; Delete writes nothing), or None when the patch cannot be read. remote (Codex: the target is not on this
+    machine's disk): an Update cannot be worked out and is left out."""
+    if not isinstance(text, str) or '*** Begin Patch' not in text:
+        return None
+    lines = text[text.index('*** Begin Patch'):].split('\n')[1:]
+    out, i = [], 0
+    while i < len(lines):
+        if lines[i].strip() == PATCH_END:
+            return out
+        m = PATCH_FILE.match(lines[i])
+        if not m:
+            if lines[i].strip():
+                return None
+            i += 1
+            continue
+        op, path = m.group(1), os.path.normpath(os.path.join(cwd, os.path.expanduser(m.group(2).strip())))
+        i += 1
+        move = None
+        if op == 'Update' and i < len(lines) and lines[i].startswith('*** Move to: '):
+            move = os.path.normpath(os.path.join(cwd, os.path.expanduser(lines[i][13:].strip())))
+            i += 1
+        body = []
+        while i < len(lines) and not PATCH_FILE.match(lines[i]) and lines[i].strip() != PATCH_END:
+            body.append(lines[i])
+            i += 1
+        if op == 'Add':
+            out.append((path, ''.join(ln[1:] + '\n' for ln in body if ln.startswith('+'))))
+        elif op == 'Update' and not remote:
+            try:
+                with open(path, encoding='utf-8', errors='replace') as fh:
+                    new = _apply_hunks(fh.read(), body)
+            except OSError:
+                return None
+            if new is None:
+                return None
+            out.append((move or path, new))
+    return None   # no end marker: apply_patch refuses it too
+
+
+def codex_hook(seconds, closed, command):
+    """Codex runs a carried file guard through this: apply_patch becomes one Claude Code Write per file the patch
+    writes (its whole new text), each run through the guard; the first refusal is the answer, in Codex's format
+    (exit 2, the reason on stderr, or the guard's JSON deny). Any other tool is handed on as it came."""
+    closed, seconds = closed == '1', int(seconds)
+
+    def failed(why):
+        if closed:
+            print(f'{TOOL}: {why}; the call is refused', file=sys.stderr)
+            return 2
+        say(f'{why}; not checked')
+        return 0
+    try:
+        ev = json.loads(sys.stdin.read() or '{}')
+        if not isinstance(ev, dict):
+            raise ValueError('not an object')
+    except ValueError as exc:
+        return failed(f'hook input unreadable ({exc})')
+    inputs = [ev]
+    if ev.get('tool_name') == 'apply_patch':
+        ti = ev.get('tool_input') if isinstance(ev.get('tool_input'), dict) else {}
+        cwd = ev.get('cwd') if isinstance(ev.get('cwd'), str) and ev.get('cwd') else '/'
+        writes = patch_writes(ti.get('command'), cwd, ev.get('tool_target_is_remote') is True)
+        if writes is None:
+            return failed('patch unreadable')
+        inputs = [dict(ev, tool_name='Write', tool_input={'file_path': p, 'content': t}) for p, t in writes]
+    for one in inputs:
+        try:
+            r = subprocess.run(['/bin/sh', '-c', command], input=json.dumps(one), capture_output=True, text=True,
+                               timeout=seconds, env=dict(os.environ, **{PROVIDER_ENV: 'codex'}))
+        except subprocess.TimeoutExpired:
+            return failed(f'no answer within {seconds} s')
+        except OSError as exc:
+            return failed(f'could not run ({exc})')
+        if r.returncode == 2:
+            sys.stderr.write(r.stderr[-REASON_MAX:] or 'refused\n')
+            return 2
+        if r.returncode != 0:
+            if failed(f'guard failed (exit {r.returncode}): {r.stderr.strip()[-500:]}'):
+                return 2
+            continue
+        try:
+            out = json.loads(r.stdout) if r.stdout.strip() else {}
+        except ValueError:
+            out = {}
+        spec = out.get('hookSpecificOutput') if isinstance(out, dict) else None
+        if (isinstance(spec, dict) and spec.get('permissionDecision') == 'deny') or (
+                isinstance(out, dict) and out.get('decision') == 'block'):
+            sys.stdout.write(r.stdout)
+            return 0
+    return 0
 
 
 # ---------------------------------------------------------------- install / uninstall (root, Linux)
@@ -557,10 +764,16 @@ def main(argv=None):
     h = sub.add_parser('agy-hook')
     h.add_argument('plan')
     h.add_argument('index')
+    c = sub.add_parser('codex-hook')
+    c.add_argument('seconds')
+    c.add_argument('closed')
+    c.add_argument('guard')
     args = ap.parse_args(argv)
     p = Paths(args.root)
     if args.cmd == 'agy-hook':
         return agy_hook(args.plan, args.index)
+    if args.cmd == 'codex-hook':
+        return codex_hook(args.seconds, args.closed, args.guard)
     if args.cmd == 'plan':
         _, problems = run_apply(p, dry=True)
         return 1 if problems else 0

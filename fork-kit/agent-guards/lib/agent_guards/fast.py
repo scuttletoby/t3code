@@ -49,8 +49,10 @@ def capacity_pipe(data, env):
 
 
 def memory_index(data, env):
-    """PreToolUse: no Write/Edit/MultiEdit of a file named MEMORY.md or in a memory folder. PostToolUse: the session's index is not there,
-    or it is unchanged since the state file of this session (the guard's own first look, without writing)."""
+    """PreToolUse: no Write/Edit/MultiEdit of a file named MEMORY.md or in a memory folder, no Bash or Monitor command
+    holding both `memory` and `type` (a rule note written by the shell, #2385), and no Antigravity memory_write.
+    PostToolUse: the session's index is not there, or it is unchanged since the state file of this session (the
+    guard's own first look, without writing)."""
     from agent_guards import config
     settings, problem = config.load('memoryIndex')
     if problem:
@@ -60,8 +62,14 @@ def memory_index(data, env):
         return False
     name = ev.get('hook_event_name')
     if name == 'PreToolUse':
-        path = (ev.get('tool_input') or {}).get('file_path') or ''
-        if ev.get('tool_name') not in ('Write', 'Edit', 'MultiEdit'):
+        tool, ti = ev.get('tool_name'), ev.get('tool_input') or {}
+        if tool in ('Bash', 'Monitor'):
+            cmd = ti.get('command')
+            return not isinstance(cmd, str) or 'memory' not in cmd or 'type' not in cmd.lower()
+        if tool == 'memory_write':
+            return False
+        path = ti.get('file_path') or ''
+        if tool not in ('Write', 'Edit', 'MultiEdit'):
             return True
         # the index (budget) and any memory note (rule notes, #2381) go to the hook
         return os.path.basename(path) != 'MEMORY.md' and not any(
@@ -118,9 +126,9 @@ def leak(data, env):
 # rule-guard's words: a command with none of them anywhere in its text (quotes and backslashes taken out, as for
 # leak-guard) and no `<<` (a heredoc) breaks none of its rules. The T3 names and the heavy commands' first words come
 # from the machine file; the package runners can start either. rm: rmVar (#870). systemctl, the D-Bus clients and a
-# cgroup.freeze file: unitFreeze (12-19)
+# cgroup.freeze file: unitFreeze (12-19). sed: sedLink, sedVar; mv: mvMode (#2389)
 RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 'yarn', 'vp', 'rm', 'systemctl',
-              'busctl', 'gdbus', 'dbus-send', 'cgroup.freeze')
+              'busctl', 'gdbus', 'dbus-send', 'cgroup.freeze', 'sed', 'mv')
 # secretRead (#870): a command or a Read/Grep path with none of these in it (any case) names no secrets or key file
 # by its name; a glob or a brace (`.e*`, `{.env,x}`) may name one, in a path or with a program that reads files
 SECRET_HINT = re.compile(r'\.env|\.ssh|id_|\.pem|\.key|\.p12|\.pfx|\.ppk|\.jks|keystore|netrc|credentials|pgpass|'
@@ -135,7 +143,7 @@ READ_WORDS = re.compile(r'(?<![A-Za-z0-9_.-])(?:' + '|'.join('''cat tac head tai
 
 def rule(data, env):
     """rule-guard's own first step, as a word search: a Bash or Monitor command that names none of the programs its
-    rules read (git, gh, curl, wget, rm, a T3 name, a heavy command, a package runner; with testJobs on, a test
+    rules read (git, gh, curl, wget, rm, sed, mv, a T3 name, a heavy command, a package runner; with testJobs on, a test
     command; with typecheckJobs on, a type check command), holds no heredoc, no hint of a secrets or key file and no glob or brace with a program that reads files;
     a Read or Grep whose path and glob hold no such hint and no glob or brace; any other tool, but create_issue where
     ruleGuard.issueDuplicates (#1769), ruleGuard.issueCheckedRepos (issueFiling) or ruleGuard.issueLabels (#1255)
