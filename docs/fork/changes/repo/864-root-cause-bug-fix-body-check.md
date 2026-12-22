@@ -2,4 +2,4 @@
 - Why: root-cause fixes were asked for only in prose; nothing checked that a fix says which cause it fixed.
 - Setting: none
 - Default: report in fork CI; elsewhere when a project adds it
-- PR: [#864](https://github.com/scuttletoby/t3code/issues/864), [#1392](https://github.com/scuttletoby/t3code/pull/1392)
+- PR: [#864](https://github.com/scuttletoby/t3code/issues/864), [#1392](https://github.com/scuttletoby/t3code/pull/1392), [#2514](https://github.com/scuttletoby/t3code/pull/2514)

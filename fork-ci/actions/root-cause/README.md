@@ -135,7 +135,9 @@ export and the like in its output, not in the head run's) so a reviewer checks t
 
 The proof only warns, in `report` and `require` mode alike: `require` judges the body alone. The command runs the pull
 request's code, so the job that proves gets read permissions only; the command gets no token and none of the runner's
-files that change later steps (`GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, the summary). Fork CI runs it in
+files that change later steps (`GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, the summary). It runs with `PYTHONDONTWRITEBYTECODE=1`: a
+`.pyc` left by the head run would stand in for a same-size fix taken out. Other caches a test runner keeps between
+the two runs are the command's to switch off. Fork CI runs it in
 `.github/workflows/fork-root-cause.yml`: a body-check job first (no checkout but the action), then the proof job only
 when `tests` is not empty.
 
