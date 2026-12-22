@@ -263,30 +263,25 @@ class Daily(Case):
         self.assertEqual(read(run), before)
         self.assertTrue(os.path.isfile(self.path('state', 'daily', f'run-{self.today()}.3.txt')))
 
-    def test_later_the_same_day_it_runs_again_only_on_a_low_disk(self):
-        """The timer starts it every hour: the first start of the day runs whole; a later one deletes again only
-        while the disk has less than lowFreeGB free, and never in compare mode."""
+    def test_an_hourly_start_runs_only_on_a_low_disk(self):
+        """The timer starts it every hour as the low-disk safety net: no whole run once a day (finished checkouts go
+        on their events, fork-kit/checkout-cleanup). It deletes only while the disk has less than lowFreeGB free,
+        and never in compare mode; by hand it always runs whole."""
         first = self.old_dir('job-1')
         self.set_units(OFF)
         cfg = self.daily_cfg('run', ['old-retention.timer'])
         self.assertEqual(cfg.low_free_gb, 50)                               # twice t3-capacity's floor of 25 GB
-        self.assertEqual(self.daily(cfg, hourly=True)[0], 0)
-        self.assertFalse(os.path.exists(first))
-        second = self.old_dir('job-2')
-        code, lines = self.daily(cfg, free=50, hourly=True)
-        self.assertEqual(code, 0, lines)
-        self.assertTrue(os.path.isdir(second))                              # not low: once a day is enough
-        self.assertIn('is not under 50 GB (lowFreeGB): nothing to do', lines[-1])
-        self.assertFalse(os.path.exists(self.path('state', 'daily', f'run-{self.today()}.2.txt')))
+        for at in (self.now, self.now + 86400):                             # the first start of a day too
+            code, lines = self.daily(cfg, at=at, free=50, hourly=True)
+            self.assertEqual(code, 0, lines)
+            self.assertTrue(os.path.isdir(first))
+            self.assertIn('is not under 50 GB (lowFreeGB): nothing to do', lines[-1])
+        self.assertFalse(os.path.exists(self.path('state', 'daily', 'last.json')))
         code, lines = self.daily(cfg, free=49, hourly=True)
         self.assertEqual(code, 0, lines)
-        self.assertFalse(os.path.exists(second))                            # low: it runs again
+        self.assertFalse(os.path.exists(first))                             # low: it runs
         self.assertIn('49 GB free', lines[0])
-        # The next day starts whole whatever the disk.
-        third = self.old_dir('job-3')
-        self.assertEqual(self.daily(cfg, at=self.now + 86400, free=1000, hourly=True)[0], 0)
-        self.assertFalse(os.path.exists(third))
-        # Compare mode deletes nothing, so a second start the same day does nothing, low disk or not.
+        # Compare mode deletes nothing, so an hourly start does nothing, low disk or not.
         compare = self.daily_cfg(timers=['old-retention.timer'])
         code, lines = self.daily(compare, at=self.now + 86400, free=1, hourly=True)
         self.assertEqual(code, 0, lines)
@@ -303,7 +298,7 @@ class Daily(Case):
         first, second = self.old_dir('job-1'), self.old_dir('job-2')
         self.set_units(OFF)
         cfg = self.daily_cfg('run', ['old-retention.timer'])
-        code, lines = self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(1))
+        code, lines = self.daily(cfg, at=self.at_hour(0), free=1, hourly=True, budget=self.budget(1))
         self.assertEqual(code, 0, lines)
         self.assertFalse(os.path.lexists(first))
         self.assertTrue(os.path.isdir(second))                              # never started: whole
@@ -333,7 +328,7 @@ class Daily(Case):
             raise KeyboardInterrupt         # no Exception: nothing after the report runs, as when systemd kills it
 
         with self.assertRaises(KeyboardInterrupt):
-            self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(1), report=killed)
+            self.daily(cfg, at=self.at_hour(0), free=1, hourly=True, budget=self.budget(1), report=killed)
         self.assertFalse(os.path.lexists(first))
         status = self.status()
         self.assertEqual((status['exit'], status['stoppedEarly']), (0, {'left': 1, 'deleted': 1}))
@@ -348,7 +343,7 @@ class Daily(Case):
         job = self.old_dir('job-1')
         self.set_units(OFF)
         cfg = self.daily_cfg('run', ['old-retention.timer'])
-        code, lines = self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(0))
+        code, lines = self.daily(cfg, at=self.at_hour(0), free=1, hourly=True, budget=self.budget(0))
         self.assertEqual(code, 1, lines)
         self.assertTrue(os.path.isdir(job))
         self.assertIn('nothing deleted before the time ran out', lines[-1])
@@ -362,7 +357,7 @@ class Daily(Case):
         first, second = self.old_dir('job-1'), self.old_dir('job-2')
         self.set_units(OFF)
         cfg = self.daily_cfg('run', ['old-retention.timer'])
-        self.assertEqual(self.daily(cfg, at=self.at_hour(0), hourly=True, budget=self.budget(1))[0], 0)
+        self.assertEqual(self.daily(cfg, at=self.at_hour(0), free=1, hourly=True, budget=self.budget(1))[0], 0)
         self.assertFalse(os.path.lexists(first))
         self.set_units({'old-retention.timer': ['enabled', 'active']})
         code, lines = self.daily(cfg, at=self.at_hour(1), hourly=True)
@@ -406,10 +401,10 @@ class Daily(Case):
 
     def test_an_old_or_missing_status_file_reads_as_before(self):
         """A status file from before #1784 (no stoppedEarly), none, one it cannot read, or one of another day that
-        stopped early: today's run file decides, as before."""
+        stopped early: the disk decides, as for any hourly start."""
         self.set_units(OFF)
         cfg = self.daily_cfg('run', ['old-retention.timer'])
-        self.assertEqual(self.daily(cfg, at=self.at_hour(0), hourly=True)[0], 0)
+        self.assertEqual(self.daily(cfg, at=self.at_hour(0), free=1, hourly=True)[0], 0)
         status = self.status()
         yesterday = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(self.now - 86400))
         for name, text in (('old', json.dumps({k: v for k, v in status.items() if k != 'stoppedEarly'})),
@@ -639,8 +634,10 @@ class Command(Case):
             self.assertEqual(self.c.engine.main(['compare'], say=lines.append), 3)       # job-1: new only
             self.assertIn('new only (a bug until explained): 1', lines)
             self.assertEqual(self.c.engine.main(['daily', 'now'], say=lines.append), 2)
-            self.assertEqual(self.c.engine.main(['daily', '--hourly'], say=lines.append), 3)   # the timer's start
+            self.assertEqual(self.c.engine.main(['daily'], say=lines.append), 3)    # by hand: whole
             self.assertEqual(json.loads(self.out('last.json'))['exit'], 3)
+            self.assertEqual(self.c.engine.main(['daily', '--hourly'], say=lines.append), 0)   # the timer's start
+            self.assertIn('compare mode deletes nothing', lines[-1])
         missing = self.path('no-machine.json')
         with mock.patch.object(self.c.config, 'MACHINE_FILE', missing):
             for command in (['daily'], ['compare']):
@@ -706,22 +703,22 @@ class Alert(Case):
         self.set_units({'old-retention.timer': ['enabled', 'active']})
         sent = []
         for hour in range(5):
-            code, lines = self.hourly(cfg, hour, sent)
+            code, lines = self.hourly(cfg, hour, sent, free=1)
             self.assertEqual(code, 2, lines)
         self.assertEqual(len(sent), 1, sent)
         self.assertIn('refuses to delete while an old timer is on', sent[0])
         self.assertIn('alert not sent again: the same one went at', lines[-1])
         self.assertTrue(os.path.isfile(self.path('state', 'daily', 'last-alert.json')))
         self.set_units({'fail': True})                                      # another failure: sent at once
-        self.assertEqual(self.hourly(cfg, 5, sent)[0], 2)
+        self.assertEqual(self.hourly(cfg, 5, sent, free=1)[0], 2)
         self.assertEqual(len(sent), 2, sent)
         self.assertIn('cannot tell whether the old timers are on', sent[1])
-        self.assertEqual(self.hourly(cfg, 6, sent)[0], 2)
+        self.assertEqual(self.hourly(cfg, 6, sent, free=1)[0], 2)
         self.assertEqual(len(sent), 2, sent)
-        self.assertEqual(self.hourly(cfg, 6 + 24, sent)[0], 2)               # a day later: once more
+        self.assertEqual(self.hourly(cfg, 6 + 24, sent, free=1)[0], 2)               # a day later: once more
         self.assertEqual(len(sent), 3, sent)
         self.set_units(OFF)                                                 # it works: the file goes
-        self.assertEqual(self.hourly(cfg, 31, sent)[0], 0)
+        self.assertEqual(self.hourly(cfg, 31, sent, free=1)[0], 0)
         self.assertFalse(os.path.lexists(self.path('state', 'daily', 'last-alert.json')))
         self.set_units({'fail': True})                                      # the same failure again: news again
         self.assertEqual(self.hourly(cfg, 32, sent, by_hand=True)[0], 2)
@@ -741,9 +738,10 @@ class Alert(Case):
         sent = []
         for hour, free in ((0, 1000), (1, 10), (2, 1000), (3, 10), (4, 10)):
             code, lines = self.hourly(cfg, hour, sent, free=free)
-            self.assertEqual(code, 0 if free == 1000 and hour else 1, lines)
+            self.assertEqual(code, 0 if free == 1000 else 1, lines)
         self.assertTrue(os.path.isdir(young))
-        self.assertTrue(os.path.exists(self.path('state', 'daily', f'run-{self.today()}.4.txt')))
+        self.assertTrue(os.path.exists(self.path('state', 'daily', f'run-{self.today()}.3.txt')))
+        self.assertFalse(os.path.exists(self.path('state', 'daily', f'run-{self.today()}.4.txt')))
         self.assertEqual(len(sent), 1, sent)
         self.assertIn('exit 1: something failed', sent[0])
 
@@ -967,16 +965,16 @@ MUTATIONS = {
                                           'test_a_failed_daily_run_sends_one_alert_and_still_writes_its_status'),
     'daily: a crash writes a failed status': ('daily', "    except Exception as ex:         # a bug", "    except ImportError as ex:         # a bug",
                                               Daily, 'test_a_crash_writes_a_failed_status'),
-    'daily: once a day unless the disk is low': ('daily', "if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):",
+    'daily: an hourly start runs only on a low disk': ('daily', "if cfg.daily_mode != 'run' or (left is not None and left >= cfg.low_free_gb):",
                                                  "if cfg.daily_mode != 'run':", Daily,
-                                                 'test_later_the_same_day_it_runs_again_only_on_a_low_disk'),
-    'daily: a low disk runs again': ('daily', '(left is not None and left >= cfg.low_free_gb)', 'True', Daily,
-                                     'test_later_the_same_day_it_runs_again_only_on_a_low_disk'),
+                                                 'test_an_hourly_start_runs_only_on_a_low_disk'),
+    'daily: a low disk runs': ('daily', '(left is not None and left >= cfg.low_free_gb)', 'True', Daily,
+                                     'test_an_hourly_start_runs_only_on_a_low_disk'),
     'daily: the budget stops new deletes': ('engine', 'if really and budget is not None and (budget.left or budget.over()):',
                                             'if False:', Daily, EARLY),
     'daily: the run gets the budget': ('daily', "say=lines.append, budget=budget)", 'say=lines.append)', Daily, EARLY),
-    'daily: an early stop is not the day\'s run': ('daily', '    if stopped_early(cfg, today):\n        return None',
-                                                  '    if False:\n        return None', Daily, EARLY),
+    'daily: an early stop goes on at the next hourly start': ('daily', '    if hourly and not stopped_early(cfg, today):',
+                                                              '    if hourly:', Daily, EARLY),
     'daily: the status says it stopped early': ('daily', "    if budget.left:\n        status['stoppedEarly']",
                                                 "    if budget.left:\n        status['stopped']", Daily, EARLY),
     'daily: an early stop writes its status before the report': (

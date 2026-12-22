@@ -452,15 +452,17 @@ def install_packages(extra=()):
     return None
 
 
-def turned_off(pair, more=()):
+def turned_off(pair, more=(), timer_only=False):
     """A (service, timer) pair whose setting is off: stopped, and its files gone, when an earlier run wrote them (the
-    record says so; a hand-written file of the same name stays). Returns whether anything went."""
+    record says so; a hand-written file of the same name stays). `timer_only`: only the timer goes (a service that
+    events start now). Returns whether anything went."""
     done = k.record()
-    gone = [path for path in [*more, *(f'/etc/systemd/system/{u}' for u in pair)]
+    gone = [path for path in [*more, *(f'/etc/systemd/system/{u}' for u in (pair[1:] if timer_only else pair))]
             if (st := k.lstat(path)) and stat.S_ISREG(st.st_mode) and k.file_sha(path) in done.get(path, ())]
     if gone:
         k.run(['/usr/bin/systemctl', 'disable', '--now', pair[1]])
-        k.run(['/usr/bin/systemctl', 'stop', pair[0]])
+        if not timer_only:
+            k.run(['/usr/bin/systemctl', 'stop', pair[0]])
         for path in gone:
             os.unlink(k.ROOT + path)
             done.pop(path, None)
@@ -582,7 +584,9 @@ def setup(source, sha):
     if why := report_ready(c):
         return say(why) or 1
     if not c['checkoutCleanup'] and turned_off(k.CLEANUP_UNITS):
-        say('checkout-cleanup\'s daily job removed (the agent\'s settings and log stay)')
+        say('checkout-cleanup\'s job removed (the agent\'s settings and log stay)')
+    elif c['checkoutCleanup'] and turned_off(k.CLEANUP_UNITS, timer_only=True):
+        say('checkout-cleanup\'s daily timer removed: the machine\'s event sources start its service')
     had = k.netns_id(k.NETNS_PATH)
     why = k.load_firewall()   # now, not after the install: a tightened firewall must not wait for a download
     if why:
