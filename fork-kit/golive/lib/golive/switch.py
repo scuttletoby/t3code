@@ -1314,6 +1314,63 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     return main_rollout(target_cfg, adapter, False, manual, out, err, ssh_clients_ok=manual, target=asked)
 
 
+FOLLOW_LATER = 75  # EX_TEMPFAIL: a run is going or was just started; ask again on the next wake
+
+
+def _went_back_from(runs, version):
+    """The switch run that began installing `version` here and did not end ok (it went back, or stopped), or None."""
+    for run in reversed(runs):
+        if run['command'] == 'switch' and (run['end'] or {}).get('result') != 'ok' and any(
+                s['step'] in ('install-target', 'update') and (s['data'] or {}).get('version') == version
+                for s in run['steps']):
+            return run
+    return None
+
+
+def follow(cfg, adapter, tag, out=sys.stdout, err=sys.stderr):
+    """`t3-golive follow --target <tag>`: what a wake on "release published" runs (the caretaker's onRelease) until it
+    exits 0. 0: this build or a newer one is live. 75: a golive run is going, or this call started the rollout (as an
+    automatic update: it waits for the quiet point); ask again later. 1: refused (the first line says why), e.g. a run
+    needs settling, or a switch to this build went back here before (the next release is followed; by hand:
+    `t3-golive rollout --target <version>`)."""
+    def say(code, line):
+        print(f'golive: {line}', file=out)
+        return code
+
+    version = tag[1:] if tag.startswith('v') else tag
+    if not EXACT_VERSION.match(version):
+        return say(1, f'{tag!r} is not a release tag of an exact version')
+    if not cfg.release_base_url:
+        return say(1, 'following releases needs golive.releaseBaseUrl in the machine file')
+    busy = _rollout_busy(cfg.state_dir)
+    if busy is not None:
+        return say(FOLLOW_LATER, busy)
+    try:
+        with journal.lock(cfg.state_dir, 'follow', exclusive=False):
+            runs, _ = journal.read(cfg.state_dir)
+    except journal.Busy as e:
+        return say(FOLLOW_LATER, str(e))
+    except journal.Damaged as e:
+        return say(1, str(e))
+    if runs and journal.needs_settling(runs[-1]):
+        return say(1, f'{journal.describe(runs[-1])}; {journal.SETTLE_HINT}')
+    try:
+        svc = adapter.service()
+        running = live.live_server(cfg.home, svc['mainPid']) if svc['active'] else None
+    except (osadapter.AdapterError, live.NotLive):
+        running = None
+    if running is not None and live.compare_versions(running['version'], version) >= 0:
+        return say(0, f't3 {running["version"]} runs here: {version} or newer is live')
+    gone_back = _went_back_from(runs, version)
+    if gone_back is not None:
+        return say(1, f'a switch to t3 {version} went back here ({journal.describe(gone_back)}): not tried again on '
+                      f'its own; the next release is, or `t3-golive rollout --target {version}` by hand')
+    asked = {'T3CODE_UPDATE_TARGET_VERSION': version, 'T3CODE_UPDATE_ORIGIN': 'automatic'}
+    if update_request(cfg, adapter, asked, out, err) != 0:
+        return 1
+    return say(FOLLOW_LATER, f'started the move to t3 {version}; ask again later')
+
+
 def main_switch(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None):
     if target is not None:
         try:

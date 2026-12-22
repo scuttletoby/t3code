@@ -581,6 +581,13 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                    'T3CODE_UPDATE_ORIGIN (manual or automatic) set: checks the asked build is the rehearsed target and '
                    'starts `t3-golive switch` detached (manual: now, SSH clients included; automatic: at a quiet '
                    'point). Exit 0: it started; else the first line says why.')
+    p = sub.add_parser('follow', help='a release was published: move to it as an automatic update, until it is live',
+                       description='What a wake on "release published" runs (the caretaker\'s onRelease), again until '
+                                   'it exits 0. Exit 0: this build or a newer one is live. 75: a golive run is going, '
+                                   'or this started the rollout (stage, copy, rehearse, switch at the quiet point); '
+                                   'ask again later. 1: refused, the first line says why.')
+    p.add_argument('--target', dest='follow_tag', required=True, metavar='TAG',
+                   help='the published release tag (v<version>) or its exact version')
     p = sub.add_parser('switch-guard', help='after a switch run that died: put T3 back as its journal says',
                        description='What the switch guard runs (its unit and timer). Waits for the kit lock, then '
                                    'acts only if the given switch run is the last run and has no end line (it was '
@@ -633,8 +640,10 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     if args.command in ('back', 'status'):
         from golive import back  # it uses this module
         return back.main(args, cfg, adapter, out, err)
-    if args.command in ('switch', 'switch-guard', 'update-request', 'rollout'):
+    if args.command in ('switch', 'switch-guard', 'update-request', 'rollout', 'follow'):
         from golive import switch
+        if args.command == 'follow':
+            return switch.follow(cfg, adapter, args.follow_tag, out, err)
         if args.command == 'update-request':
             return switch.update_request(cfg, adapter, os.environ, out, err)
         if args.command == 'rollout':

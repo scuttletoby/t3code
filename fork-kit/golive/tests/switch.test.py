@@ -909,6 +909,55 @@ class UpdateRequest(SwitchBase):
         self.assertEqual(self.detached()[-1], [coldcopy.KIT_BIN, 'switch', '--here', '--target', newer])
 
 
+class Follow(SwitchBase):
+    """`t3-golive follow --target <tag>`: a wake on "release published" asks again until the release (or newer) is live."""
+    newer = '0.2.0-nightly.20261221.9999.fork.1'
+
+    def follow(self, tag):
+        out = io.StringIO()
+        return switch.follow(config.load(), self.adapter, tag, out, out), out.getvalue().splitlines()[-1]
+
+    def detached(self):
+        return [c[2] for c in self.m.calls('fake-adapter-calls.jsonl') if c[0] == 'run_detached']
+
+    def test_a_newer_release_starts_an_automatic_rollout_and_asks_again_later(self):
+        self.assertEqual(self.follow(f'v{self.newer}')[0], 1)  # no releaseBaseUrl: this machine follows no releases
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        code, line = self.follow(f'v{self.newer}')
+        self.assertEqual((code, line), (switch.FOLLOW_LATER, f'golive: started the move to t3 {self.newer}; ask again '
+                                                             'later'))
+        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', self.newer]])
+        with switch.rollout_lock(self.m.state, owner_label=f'rollout {self.newer}'):  # it runs: asked again later
+            self.assertEqual(self.follow(f'v{self.newer}')[0], switch.FOLLOW_LATER)
+        with journal.lock(self.m.state, 'switch', exclusive=True):
+            self.assertEqual(self.follow(f'v{self.newer}')[0], switch.FOLLOW_LATER)
+        self.assertEqual(len(self.detached()), 1)
+
+    def test_a_live_build_as_new_or_newer_is_done_and_a_bad_tag_is_refused(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        self.assertEqual(self.follow(f'v{fx.LIVE}'), (0, f'golive: t3 {fx.LIVE} runs here: {fx.LIVE} or newer is live'))
+        self.assertEqual(self.follow('v0.0.1')[0], 0)
+        self.assertEqual(self.follow('v../evil')[0], 1)
+        self.assertEqual(self.detached(), [])
+
+    def test_a_run_to_settle_or_a_build_a_switch_went_back_from_is_not_tried_on_its_own(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        with self.assertRaises(RuntimeError), journal.run(self.m.state, 'switch') as run:
+            with run.step('install-target', version=self.newer):
+                pass
+            raise RuntimeError('verify did not hold')
+        code, line = self.follow(f'v{self.newer}')
+        self.assertEqual(code, 1)
+        self.assertIn('settle', line)
+        journal.settle(self.m.state, 'W1 put the old build back')
+        code, line = self.follow(f'v{self.newer}')
+        self.assertEqual(code, 1)
+        self.assertIn(f'a switch to t3 {self.newer} went back here', line)
+        newest = '0.2.0-nightly.20261222.10000.fork.1'
+        self.assertEqual(self.follow(f'v{newest}')[0], switch.FOLLOW_LATER)  # the next release is followed
+        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', newest]])
+
+
 class StageAndRollout(SwitchBase):
     """`stage.ensure_staged` and `switch.run_rollout`: safe checksum staging + copy/rehearse/switch pipeline."""
 
