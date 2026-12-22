@@ -9,11 +9,16 @@ import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
+import * as Schema from "effect/Schema";
 import * as TestClock from "effect/testing/TestClock";
 
+import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../../peer/PeerMcpClient.ts";
 import {
   type FleetDeps,
+  layer,
   makeCollector,
   MACHINE_TIMEOUT,
   read,
@@ -147,6 +152,37 @@ describe("fleet usage collector", () => {
         windows: [],
       });
       expect(later.machines.find((m) => m.environmentId === "b")?.state).toBe("unknown");
+    }),
+  );
+
+  // Fork issue 2375: ws.ts's handlers have the links but not the peer client.
+  it.effect("asks linked machines through the peer client its layer was built with", () =>
+    Effect.gen(function* () {
+      const answer = yield* read({}).pipe(
+        Effect.provide(
+          layer.pipe(
+            Layer.provide(
+              Layer.mock(PeerLinks.PeerLinks)({
+                names: Effect.succeed([{ environmentId: id("b"), label: "b" }]),
+              }),
+            ),
+            Layer.provide(
+              Layer.succeed(
+                PeerMcpClient.PeerMcpClient,
+                PeerMcpClient.PeerMcpClient.of({
+                  call: (input) =>
+                    // oxlint-disable-next-line t3code/no-inline-schema-compile -- each call carries its own response schema
+                    Schema.decodeEffect(input.success)({ usage: snapshot("of-b") }).pipe(
+                      Effect.orDie,
+                    ),
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+      expect(answer.machines.find((m) => m.environmentId === "b")?.state).toBe("answered");
+      expect(answer.accounts.map((a) => a.key)).toContain("of-b");
     }),
   );
 
