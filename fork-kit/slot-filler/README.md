@@ -1215,6 +1215,11 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **T3 down or the token bad:** the run stops at its first call, logs why, and keeps everything. One such run is a
   skipped tick (exit 0); from the second in a row on it exits 1. When T3 answers
   again it logs that and carries on.
+- **A start that times out:** T3 took the start but gave no answer within the client's timeout (a slow linked
+  machine). It may have started there, so its marker stays and nothing more is asked on that machine this run
+  (reruns of the run included); every other item and machine is still handled, and the run exits 0. The next run
+  asks there again with the same request id, never on another machine meanwhile. Only T3 itself not answering
+  (refused, reset, 5xx) stops the run.
 - **Machine offline or environment unlinked:** T3 refuses the start (`environment_*`, `slots_full`, ...). The filler
   logs the refusal once, removes the marker (nothing was started), keeps the item, and tries the next allowed machine
   or the next run. Each clear refusal doubles that item's wait on that machine (1 minute, then 2, 4, ... up to 15),
@@ -1515,9 +1520,11 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   CONFLICTING on GitHub. One try per PR head and main. A PR
   still UNKNOWN, or one tried again later (below), keeps the catch-up pending (next run) for `pendingHours`.
 - **Other writers first:** a PR with other writer work is left alone and tried again next run: a queue item that
-  is not a lens and names the PR (a `pr` field, an id like `w-fix-<n>`, `#<n>` in its title, or `#<n>`, `PR <n>`
-  or `pull/<n>` in its brief), or such a `started/` record whose task T3 still lists as live (asked with the
-  filler's `server` settings; when T3 cannot be asked, every such record counts as live). A queued item the filler will
+  is not a lens and works on the PR itself (a `pr` field, a fix or rebase id like `w-fix-<n>`, `fix-red-<n>-…` or
+  `rebase-<n>-…`, or a brief line that pushes to the PR's head branch), or such a `started/` record whose task T3
+  still lists as live (asked with the filler's `server` settings; when T3 cannot be asked, every such record counts
+  as live). An item that only mentions the PR (an install job whose brief names it, `#<n>` in a title) is no writer
+  of it. A queued item the filler will
   not start (recorded in `state/blocked.json` or `state/notes.json`, or next to a non-retryable `started/` record) is
   logged once with why it is blocked and is not counted as a working writer. Its own items carry
   `"pr": <n>`. When the head or main moved, its own older `rebase-<n>-*` still in the queue is moved to

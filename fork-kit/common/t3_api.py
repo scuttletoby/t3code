@@ -26,11 +26,13 @@ class ApiError(Exception):
     """No answer from T3 (down, 5xx, unreadable): nothing is known. `code` is the refusal code when T3 answered one
     (`parent_missing`: that thread is gone or archived); `children` what T3 still lists under that gone thread (the
     slot filler's), or None. `transient`: T3 was not reached, its answer broke off, or it said 5xx; False for what a
-    retry does not mend (a token T3 does not take, a token file or URL that cannot be used)."""
+    retry does not mend (a token T3 does not take, a token file or URL that cannot be used). `timeout`: T3 took the
+    call but gave no answer within the client's timeout (it may still act on it)."""
 
-    def __init__(self, message, code=None, children=None, transient=False):
+    def __init__(self, message, code=None, children=None, transient=False, timeout=False):
         super().__init__(message)
         self.transient = transient
+        self.timeout = timeout
         self.code = code
         self.children = children
 
@@ -76,7 +78,8 @@ class Client:
                 return e.code, data
             raise ApiError(f'{method} {path}: HTTP {e.code}', transient=e.code >= 500)
         except (OSError, ValueError, http.client.HTTPException) as e:
-            raise ApiError(f'{method} {path}: {e}', transient=_not_reached(e))
+            raise ApiError(f'{method} {path}: {e}', transient=_not_reached(e),
+                           timeout=isinstance(getattr(e, 'reason', e), TimeoutError))
 
     def notify(self, thread, request_id, text):
         """One message into `thread` (queued after its run): {'state': 'sent'} or a refusal. T3 sends one message

@@ -773,14 +773,15 @@ class Tool:
                 self._briefs[path] = ''
         return self._briefs[path]
 
-    def names_pr(self, item, iid, n):
-        """Whether a queue item or started record names PR n of this repository. An item of another repository
-        (its own `repo`) never does: its PR numbers are that repository's."""
+    def works_on(self, item, iid, n, branch):
+        """Whether a queue item or started record works on PR n of this repository itself (slot-filler's
+        works_on_pr): a PR it only mentions is no writer of it. An item of another repository (its own `repo`)
+        never does: its PR numbers are that repository's."""
         own = item.get('repo')
         if isinstance(own, str) and own and own.lower() != self.repo.lower():
             return False
         text = str(item.get('text') or '') + '\n' + self.brief_text_of(item.get('brief'))
-        return self.slot_filler().names_pr(item, iid, n, text)
+        return self.slot_filler().works_on_pr(item, iid, n, branch, text)
 
     def slot_filler(self):
         """bin/slot-filler as a module (its T3 route client and shared item-id/retry helpers)."""
@@ -911,7 +912,7 @@ class Tool:
                 return 'blocked', f'started/{fname} exists (already started; task {st})', fnames
         return 'retryable', None, fnames
 
-    def queued_blocked_why(self, path, iid, n, own):
+    def queued_blocked_why(self, path, iid, n, own, branch):
         """('ok'|'blocked'|'covered_by_started', reason_or_none) for a queued writer item naming PR n."""
         name = os.path.basename(path)
         sf = self.slot_filler()
@@ -923,7 +924,7 @@ class Tool:
             for fn in fnames or [name]:
                 rec = read_item(os.path.join(started_dir, fn))
                 riid = str(rec.get('id') or fn[:-5])
-                if rec.get('kind') != 'lens' and (own.match(sf.base_item_id(riid, rec)) or self.names_pr(rec, riid, n)):
+                if rec.get('kind') != 'lens' and (own.match(sf.base_item_id(riid, rec)) or self.works_on(rec, riid, n, branch)):
                     return 'covered_by_started', None
             return 'blocked', st_why or f'started/{name} exists (already started)'
         retryable = st_state == 'retryable'
@@ -961,7 +962,7 @@ class Tool:
                  for n in sorted(os.listdir(d)) if n.endswith('.json')]
         return [p for p in paths if os.path.isfile(p)]
 
-    def writers(self, n, own_id):
+    def writers(self, n, own_id, branch):
         """(busy, stale): busy = other writer work on PR n (queued, or started and still live; not held outside the
         filler's focus: that may wait for weeks, and not a queued item the filler will not start); stale = our own
         queued or held `rebase-<n>-<older head>` items, which the current head replaces (a held one would hold back
@@ -979,8 +980,8 @@ class Tool:
                 continue
             elif waits_for_merge(item, n):
                 continue   # a follow-up that starts after PR n merges: it cannot bring PR n up to date
-            elif self.names_pr(item, iid, n):
-                qstate, qwhy = self.queued_blocked_why(path, iid, n, own)
+            elif self.works_on(item, iid, n, branch):
+                qstate, qwhy = self.queued_blocked_why(path, iid, n, own, branch)
                 if qstate == 'ok':
                     busy.append(f'queued {iid}')
                 elif qstate == 'blocked' and (n, iid) not in self._blocked_logged:
@@ -995,7 +996,7 @@ class Tool:
             iid = str(rec.get('id') or name[:-5])
             if iid == own_id or rec.get('kind') == 'lens':
                 continue
-            if not (own.match(sf.base_item_id(iid, rec)) or self.names_pr(rec, iid, n)):
+            if not (own.match(sf.base_item_id(iid, rec)) or self.works_on(rec, iid, n, branch)):
                 continue
             parent = rec.get('parentThreadId') or self.cfg.get('parentThreadId')
             live = self.live_children(parent) if parent and rec.get('taskId') else None
@@ -1055,7 +1056,7 @@ class Tool:
         if rec and rec.get('against') == main and head in (rec.get('head'), rec.get('commit')):
             return 'same'
         own_id = f'rebase-{n}-{head[:7]}-{main[:7]}'
-        busy, _ = self.writers(n, own_id)
+        busy, _ = self.writers(n, own_id, branch)
         if busy:
             self.log(f'#{n}: a writer works on it ({", ".join(busy[:4])}): left alone, next run')
             return 'retry'
@@ -1126,7 +1127,7 @@ class Tool:
                     st, n, head, main, 'history',
                     f'its head has {over} commits over {self.branch} but {since} since its fork point {fp[0][:12]}: '
                     f'{self.branch} already has {since - over} of them through another merge (a criss-cross), so '
-                    f'neither its replay nor a merge of {self.branch} is pushed; neither replayed nor merged'))
+                    f'neither its replay nor a merge of {self.branch} is pushed; neither replayed nor merged'), branch)
             if not conflicting:
                 self.log(f'#{n}: GitHub calls it {pr.get("mergeable")}, not CONFLICTING, and its head carries no '
                          f'old series: nothing to do')
@@ -1150,9 +1151,9 @@ class Tool:
             return 'retry'
         # keep: a --pr writer for a PR GitHub calls MERGEABLE; the timer must not cancel it as "no longer conflicts".
         return self.locked(n, own_id, lambda: self.queue(st, pr, main, base, files, why, own_id, refused=refused,
-                                                          tags=tags, keep=not conflicting))
+                                                          tags=tags, keep=not conflicting), branch)
 
-    def locked(self, n, own_id, act):
+    def locked(self, n, own_id, act, branch):
         """The slow work is done. The last writer check, moving our older item aside and the push or the queue
         item all happen under the filler's lock, so the filler starts nothing for this PR in between."""
         with self.filler_lock(f'#{n}'):
@@ -1160,7 +1161,7 @@ class Tool:
             self._children.clear()
             self._filler_notes = None
             self._filler_blocked = None
-            busy, stale = self.writers(n, own_id)
+            busy, stale = self.writers(n, own_id, branch)
             if busy:
                 self.log(f'#{n}: a writer came meanwhile ({", ".join(busy[:4])}): nothing done, next run')
                 return 'retry'
@@ -1246,7 +1247,8 @@ class Tool:
         # Not for a PR push() refuses as "no own change" first, nor in a dry run (push() stops before the check).
         stray = [] if self.dry or self.no_own_change(pr['headRefOid'], main, tree, tags, one) else \
             self.stray_paths(tree, pr['headRefOid'], base, tags)
-        got = self.locked(n, own_id, lambda: self.push(st, pr, main, base, tree, why, tags, one, stray))
+        got = self.locked(n, own_id, lambda: self.push(st, pr, main, base, tree, why, tags, one, stray),
+                          pr['headRefName'])
         if isinstance(got, dict):
             self.comment(st, n)   # a GitHub call: outside the lock
         return got
