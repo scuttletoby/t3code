@@ -42,7 +42,11 @@ level: it is judged, and a systemMessage names the cause.
 2. **An open pull request nobody watches.** Every open pull request by the project's author in its repo must be
    covered by a live wait of this thread naming it (a `pr` wait for that number, or `#<n>` in the wait's note), a
    running process matching the project's `armPattern` for that number, or an open ledger line with `#<n>` and a
-   live wake (`- [ ] merge #42 | wake: thread:<other orchestrator>` hands it to another thread). A pull request T3
+   live wake (`- [ ] merge #42 | wake: thread:<other orchestrator>` hands it to another thread). A child's pull
+   request is covered while the child's own line is open: its body says `Fixes #<issue>` or `Part of #<issue>`, and
+   an open line naming that issue has an `agent:` wake (`- [ ] fix #17 | wake: agent:writer-1`); closing the line
+   once the child reported back makes the pull request ask again. T3's own thread links cannot stand in: the CLI's
+   thread list leaves child threads out, and a child may run on another machine. A pull request T3
    watches for the thread (`watch_pull_request`) is covered by a line naming that watch:
    `- [ ] land #42 once green | wake: watch:#42`. When the open list (rule 2) was read after the ledger last
    changed and `#<pr>` is not in it, the pull request was merged or closed and the watch is dead (T3 wakes once on
@@ -231,6 +235,8 @@ would send and changes nothing.
   clears its item, also a pull request named as `#<n>`.
 - The owed-work check is a phrase list, not a reader: a promise in other words ("will send later") is missed (the
   other checks still run), and a running child counts only as an `agent:` or `bg:<agent id>` ledger line or a wait.
+- A child's pull request is known only by the issue its body names: one that names none, or an issue no open
+  `agent:` line names, blocks until a line names its own number.
 - The watchdog sees only waits in a project's wait list: a wait T3 pruned (past its kept hours) or a wait record
   without an end time (an older T3) is left to the hook's next stop.
 
