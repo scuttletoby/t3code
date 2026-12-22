@@ -15,6 +15,7 @@ import {
   makeWorkAdmissionGate,
   memoryUpdateHoldStore,
   UPDATE_HOLD_MARKER_FILE,
+  UpdateHoldMarkerError,
   UPDATE_HOLD_MAX_AGE_MS,
   WORK_ADMISSION_CONSUMERS,
   WorkAdmission,
@@ -279,4 +280,163 @@ describe("WorkAdmission", () => {
       expect((yield* WorkAdmission).heldFromBoot).toBe(false);
     }),
   );
+
+  // Fork (issue 886): the update barrier.
+  describe("update barrier", () => {
+    const raise = { by: "golive", targetVersion: "2" };
+    /** A gate after a startup that started what the last update held. */
+    const startedGate = Effect.gen(function* () {
+      const marker = yield* memoryUpdateHoldStore;
+      const gate = yield* makeWorkAdmissionGate({ marker });
+      yield* gate.finishHeldWork;
+      return { marker, gate };
+    });
+
+    it.effect("holds the outbox: a message saved while it is up starts once, after lift", () =>
+      Effect.gen(function* () {
+        const { gate } = yield* startedGate;
+        const saved = yield* Ref.make(0);
+        const starts = yield* Ref.make(0);
+        const worker = EffectWorker.OrchestrationEffectWorkerV2.of({
+          awaitWork: () => Effect.never,
+          runOnce: () =>
+            Ref.modify(saved, (count): [boolean, number] =>
+              count > 0 ? [true, count - 1] : [false, 0],
+            ).pipe(
+              Effect.tap((worked) =>
+                worked ? Ref.update(starts, (count) => count + 1) : Effect.void,
+              ),
+            ),
+          runRecoveryOnce: Effect.succeed(false),
+          nextClaimableAt: () => Effect.succeedNone,
+          drain: () => Effect.succeed(0),
+        });
+        yield* gate.raiseBarrier(raise);
+        yield* Ref.set(saved, 1);
+        const daemon = yield* Effect.forkChild(
+          EffectWorker.runDaemonWithOptions({ lanes }).pipe(
+            Effect.provideService(EffectWorker.OrchestrationEffectWorkerV2, worker),
+            Effect.provideService(WorkAdmission, gate),
+          ),
+        );
+        yield* settle;
+        expect(yield* Ref.get(starts)).toBe(0);
+        yield* gate.liftBarrier;
+        yield* settle;
+        expect(yield* Ref.get(starts)).toBe(1);
+        yield* Fiber.interrupt(daemon);
+      }),
+    );
+
+    it.effect(
+      "raised twice is one barrier; lift removes the marker, and with none up does nothing",
+      () =>
+        Effect.gen(function* () {
+          const { marker, gate } = yield* startedGate;
+          expect(yield* gate.liftBarrier).toEqual({ lifted: false });
+          const first = yield* gate.raiseBarrier(raise);
+          expect(first.raised).toBe(true);
+          const second = yield* gate.raiseBarrier({ by: "someone else", targetVersion: "3" });
+          expect(second).toMatchObject({ raised: false, barrier: first.barrier });
+          expect(yield* gate.barrier).toEqual(first.barrier);
+          expect(yield* gate.isHeld).toBe(true);
+          const written = {
+            heldAt: first.barrier.raisedAt,
+            targetVersion: "2",
+            barrier: first.barrier,
+          };
+          expect(yield* marker.current).toEqual(written);
+          // A stop now: the next startup reads it as a fresh update hold (step 3 keeps it up then).
+          const next = yield* makeWorkAdmissionGate({ marker });
+          expect(yield* next.heldForUpdate).toMatchObject({ runs: undefined });
+          expect(yield* gate.liftBarrier).toEqual({ lifted: true });
+          expect(yield* marker.current).toBeUndefined();
+          expect(yield* gate.isHeld).toBe(false);
+          expect(yield* gate.barrier).toBeUndefined();
+          expect(yield* gate.liftBarrier).toEqual({ lifted: false });
+        }),
+    );
+
+    it.effect("an automatic update's release keeps it up, and its marker keeps the barrier", () =>
+      Effect.gen(function* () {
+        const { marker, gate } = yield* startedGate;
+        const { barrier } = yield* gate.raiseBarrier(raise);
+        yield* gate.hold;
+        const hold = { heldAt: "2026-01-01T00:00:00.000Z", targetVersion: "5" };
+        yield* gate.markHeldForUpdate(hold);
+        expect(yield* marker.current).toEqual({ ...hold, barrier });
+        yield* gate.release;
+        const ran = yield* Ref.make(false);
+        const waiting = yield* Effect.forkChild(gate.admit(Ref.set(ran, true)));
+        yield* settle;
+        expect(yield* Ref.get(ran)).toBe(false);
+        expect(yield* marker.current).toEqual({ ...hold, barrier });
+        yield* gate.liftBarrier;
+        yield* Fiber.join(waiting);
+        expect(yield* Ref.get(ran)).toBe(true);
+        expect(yield* marker.current).toBeUndefined();
+      }),
+    );
+
+    it.effect(
+      "lifted while an automatic update holds: work stays held, its marker stays plain",
+      () =>
+        Effect.gen(function* () {
+          const { marker, gate } = yield* startedGate;
+          yield* gate.hold;
+          const hold = { heldAt: "2026-01-01T00:00:00.000Z", targetVersion: "5" };
+          yield* gate.markHeldForUpdate(hold);
+          const { barrier } = yield* gate.raiseBarrier(raise);
+          // The update's marker keeps its own start: the gate has been closed since then.
+          expect(yield* marker.current).toEqual({ ...hold, barrier });
+          yield* gate.liftBarrier;
+          expect(yield* gate.isHeld).toBe(true);
+          expect(yield* marker.current).toEqual(hold);
+          yield* gate.release;
+          expect(yield* gate.isHeld).toBe(false);
+          expect(yield* marker.current).toBeUndefined();
+        }),
+    );
+
+    it.effect(
+      "is refused before startup started the last update's work, and under --hold-work",
+      () =>
+        Effect.gen(function* () {
+          const marker = yield* memoryUpdateHoldStore;
+          const hold = {
+            heldAt: DateTime.formatIso(yield* DateTime.now),
+            targetVersion: "2",
+            runs: ["run-1"],
+            started: [],
+          };
+          yield* marker.set(hold);
+          const booting = yield* makeWorkAdmissionGate({ marker });
+          yield* booting.heldForUpdate;
+          const refusal = yield* Effect.flip(booting.raiseBarrier(raise));
+          expect(refusal.reason).toBe("work held by the last update has not all started yet");
+          expect(yield* booting.isHeld).toBe(false);
+          expect(yield* marker.current).toEqual(hold);
+          const heldFromBoot = yield* makeWorkAdmissionGate({ marker, heldFromBoot: true });
+          expect((yield* Effect.flip(heldFromBoot.raiseBarrier(raise))).reason).toBe(
+            "this server holds all work (--hold-work)",
+          );
+        }),
+    );
+
+    it.effect("a raise that cannot write its marker leaves the gate open", () =>
+      Effect.gen(function* () {
+        const gate = yield* makeWorkAdmissionGate({
+          marker: {
+            read: Effect.undefined,
+            write: () => Effect.fail(new UpdateHoldMarkerError({ reason: "disk full" })),
+            clear: Effect.void,
+          },
+        });
+        yield* gate.finishHeldWork;
+        expect((yield* Effect.flip(gate.raiseBarrier(raise))).reason).toBe("disk full");
+        expect(yield* gate.barrier).toBeUndefined();
+        expect(yield* gate.admit(Effect.succeed(1))).toBe(1);
+      }),
+    );
+  });
 });
