@@ -9,9 +9,13 @@ its own is the rule every kit shares (fork-kit/common/branch_work.py, which the 
 its own, or a commit in its reflog. A local branch not checked out in any worktree, with no upstream, whose tip is an
 ancestor of the default remote branch counts as merged before that reflog check. A branch that was only made and
 rebased onto the base has none: it is "unused", a note only when it was made more than staleDays ago and its
-worktree has no uncommitted or untracked files. No worktree with uncommitted or untracked files, and no worktree or
-branch in use by a live T3 thread or process, gets a removal hint. Fix hints use `git branch -d` for branches in the
-base, and `git branch -D` only when GitHub confirmed a merged pull request covering the branch's tip.
+worktree has no uncommitted or untracked files. No worktree with uncommitted or untracked files (worktrees.dirty,
+the files listed), and no worktree or branch in use by a live T3 thread or process, gets a removal hint. A thread is
+live while it is not settled, a run, request or wait of it is open, or a child of it is live; a settled thread with
+nothing open is done with its worktree. Fix hints delete with `git branch -D`: for a branch in the base, after
+`git merge-base --is-ancestor` checks the merge this check checked (`git branch -d` checks HEAD or the upstream
+instead, and refuses from a checkout on another branch); without that check only when GitHub confirmed a merged pull
+request covering the branch's tip.
 Fix hints quote every name (a branch name may hold `;`, `$`, ...).
 With "fix": true (and not a dry run) it runs `git worktree prune` (records of worktrees whose folder is gone) and
 safely removes unlocked merged worktrees (without `--force`, keeping the local branch) only when ALL hold: GitHub
@@ -208,13 +212,71 @@ def _path_uses(candidate, target):
     return c == t or t == '/' or c.startswith(t + '/')
 
 
+WAITS_FILE = 'waits.json'                 # T3's wait store, next to its database (WaitStore.ts)
+OPEN_WAITS = ('waiting', 'delivering')
+OPEN_TURNS = ('pending', 'running')
+OPEN_SESSIONS = ('starting', 'running', 'waiting')
+
+
+def _ids(db, tables, table, sql):
+    return {row[0] for row in db.execute(sql)} if table in tables else set()
+
+
+def _open_waits(db_path):
+    """Thread ids with a wait still open in the waits file next to db_path. None when the file is there but cannot
+    be read (then nothing is known); a missing file is no waits."""
+    path = os.path.join(os.path.dirname(db_path), WAITS_FILE)
+    try:
+        with open(path, encoding='utf-8') as f:
+            data = json.load(f)
+    except FileNotFoundError:
+        return set()
+    except (OSError, ValueError):
+        return None
+    waits = data.get('waits') if isinstance(data, dict) and data.get('version') == 1 else None
+    if not isinstance(waits, list) or not all(isinstance(w, dict) for w in waits):
+        return None
+    return {w.get('threadId') for w in waits if w.get('state') in OPEN_WAITS}
+
+
+def _live_threads(rows, busy):
+    """The ids of rows [(id, settled, parent id)] still at work: not settled, busy (a run, request or wait of its
+    own open), or the parent of a live one. A settled thread with nothing open is done with its worktree."""
+    live = {tid for tid, settled, _ in rows if not settled or tid in busy}
+    parents = {}
+    for tid, _, parent in rows:
+        if parent:
+            parents.setdefault(tid, set()).add(parent)
+    todo = list(live)
+    while todo:
+        for parent in parents.get(todo.pop(), ()):
+            if parent not in live:
+                live.add(parent)
+                todo.append(parent)
+    return live
+
+
 def _read_t3_live():
-    """(paths, branches_by_root, any_branches, unreadable) from T3's SQLite DBs (read-only).
-    Missing DBs mean no T3 on this machine; an existing DB that cannot be read sets unreadable=True (fail safe)."""
+    """(paths, branches_by_root, any_branches, unreadable) from T3's SQLite DBs (read-only): the worktrees and
+    branches of live threads (_live_threads) and of launches still under way. Missing DBs mean no T3 on this machine;
+    an existing DB (or its waits file) that cannot be read sets unreadable=True (fail safe)."""
     paths, by_root, any_branches, unreadable = set(), {}, set(), False
     db_files = []
     for pat in T3_WORKSPACE_GLOBS:
         db_files.extend(sorted(glob.glob(os.path.expanduser(pat))))
+
+    def bind(wt, br, pid, projects):
+        has_wt = isinstance(wt, str) and wt.startswith('/')
+        if has_wt:
+            paths.update(_norm_paths(wt))
+        if isinstance(br, str) and br:
+            roots = projects.get(pid) if pid in projects else ()
+            if roots:
+                for rt in roots:
+                    by_root.setdefault(rt, set()).add(br)
+            elif not has_wt:
+                any_branches.add(br)
+
     for db_path in db_files:
         try:
             db = sqlite3.connect(f'file:{db_path}?mode=ro', uri=True, timeout=5)
@@ -226,6 +288,21 @@ def _read_t3_live():
             if not tables.intersection(T3_THREAD_TABLES):
                 unreadable = True
                 continue
+            waits = _open_waits(db_path)
+            if waits is None:
+                unreadable = True
+                continue
+            busy = waits | _ids(db, tables, 'orchestration_v2_projection_provider_turns',
+                                'SELECT thread_id FROM orchestration_v2_projection_provider_turns WHERE status IN '
+                                f'{OPEN_TURNS!r}') \
+                | _ids(db, tables, 'orchestration_v2_projection_runtime_requests',
+                       "SELECT thread_id FROM orchestration_v2_projection_runtime_requests WHERE status = 'pending'") \
+                | _ids(db, tables, 'orchestration_v2_projection_provider_sessions',
+                       'SELECT thread_id FROM orchestration_v2_projection_provider_sessions WHERE status IN '
+                       f'{OPEN_SESSIONS!r}') \
+                | _ids(db, tables, 'projection_thread_sessions',
+                       'SELECT thread_id FROM projection_thread_sessions WHERE active_turn_id IS NOT NULL OR status IN '
+                       f'{OPEN_SESSIONS!r}')
             projects = {}
             if 'projection_projects' in tables:
                 cols = {row[1] for row in db.execute('PRAGMA table_info(projection_projects)')}
@@ -241,37 +318,34 @@ def _read_t3_live():
                             paths.update(normed)
                             if pid is not None:
                                 projects[pid] = normed
-            for table in ('projection_threads', 'orchestration_v2_thread_launch_workflows'):
-                if table not in tables:
-                    continue
+            threads = []      # (id, settled, parent id, worktree, branch, project id)
+            if 'projection_threads' in tables:
+                cols = {row[1] for row in db.execute('PRAGMA table_info(projection_threads)')}
+                conds = [f'{c} IS NULL' for c in ('deleted_at', 'archived_at') if c in cols]
+                sel = ', '.join(c if c in cols else 'NULL' for c in ('thread_id', 'settled_override', 'worktree_path',
+                                                                    'branch', 'project_id'))
+                for tid, override, wt, br, pid in db.execute(f'SELECT {sel} FROM projection_threads' + (
+                        ' WHERE ' + ' AND '.join(conds) if conds else '')):
+                    threads.append((tid, override == 'settled', None, wt, br, pid))
+            if 'orchestration_v2_thread_launch_workflows' in tables:
+                table = 'orchestration_v2_thread_launch_workflows'
                 cols = {row[1] for row in db.execute(f'PRAGMA table_info({table})')}
                 conds = [f'{c} IS NULL' for c in ('deleted_at', 'archived_at') if c in cols]
-                if table == 'orchestration_v2_thread_launch_workflows' and 'status' in cols:
+                if 'status' in cols:
                     conds.append("status NOT IN ('completed', 'failed', 'cancelled')")
-                wt_col = 'worktree_path' if 'worktree_path' in cols else 'NULL'
-                br_col = 'branch' if 'branch' in cols else 'NULL'
-                pr_col = 'project_id' if 'project_id' in cols else 'NULL'
-                q_sql = f'SELECT {wt_col}, {br_col}, {pr_col} FROM {table}' + (
-                    ' WHERE ' + ' AND '.join(conds) if conds else '')
-                for wt, br, pid in db.execute(q_sql):
-                    has_wt = isinstance(wt, str) and wt.startswith('/')
-                    if has_wt:
-                        paths.update(_norm_paths(wt))
-                    if isinstance(br, str) and br:
-                        roots = projects.get(pid) if pid in projects else ()
-                        if roots:
-                            for rt in roots:
-                                by_root.setdefault(rt, set()).add(br)
-                        elif not has_wt:
-                            any_branches.add(br)
+                sel = ', '.join(c if c in cols else 'NULL' for c in ('worktree_path', 'branch', 'project_id'))
+                for wt, br, pid in db.execute(f'SELECT {sel} FROM {table}' + (
+                        ' WHERE ' + ' AND '.join(conds) if conds else '')):
+                    bind(wt, br, pid, projects)      # a launch under way: its thread is not made yet
             if 'orchestration_v2_projection_threads' in tables:
                 cols = {row[1] for row in db.execute('PRAGMA table_info(orchestration_v2_projection_threads)')}
                 if 'payload_json' in cols:
                     live = ' AND '.join(f'{c} IS NULL' for c in ('deleted_at', 'archived_at') if c in cols)
+                    id_col = 'thread_id' if 'thread_id' in cols else 'NULL'
                     pr_col = 'project_id' if 'project_id' in cols else 'NULL'
-                    q_sql = (f'SELECT payload_json, {pr_col} FROM orchestration_v2_projection_threads'
+                    q_sql = (f'SELECT {id_col}, payload_json, {pr_col} FROM orchestration_v2_projection_threads'
                              + (f' WHERE {live}' if live else ''))
-                    for raw, pid in db.execute(q_sql):
+                    for tid, raw, pid in db.execute(q_sql):
                         if not isinstance(raw, str):
                             continue
                         try:
@@ -280,17 +354,13 @@ def _read_t3_live():
                             continue
                         if not isinstance(data, dict):
                             continue
-                        wt, br = data.get('worktreePath'), data.get('branch')
-                        has_wt = isinstance(wt, str) and wt.startswith('/')
-                        if has_wt and wt not in paths:
-                            paths.update(_norm_paths(wt))
-                        if isinstance(br, str) and br:
-                            roots = projects.get(pid) if pid in projects else ()
-                            if roots:
-                                for rt in roots:
-                                    by_root.setdefault(rt, set()).add(br)
-                            elif not has_wt:
-                                any_branches.add(br)
+                        lineage = data.get('lineage') if isinstance(data.get('lineage'), dict) else {}
+                        threads.append((tid, data.get('settledOverride') == 'settled', lineage.get('parentThreadId'),
+                                        data.get('worktreePath'), data.get('branch'), pid))
+            live_ids = _live_threads([(t[0], t[1], t[2]) for t in threads], busy)
+            for tid, _, _, wt, br, pid in threads:
+                if tid in live_ids:
+                    bind(wt, br, pid, projects)
         except sqlite3.Error:
             unreadable = True
         finally:
@@ -480,24 +550,54 @@ def in_progress(path):
     return any(os.path.exists(os.path.join(gitdir, name)) for name in IN_PROGRESS)
 
 
-def delete_flag(force_delete):
-    """`-D` only after GitHub confirmed a merged PR covering the branch's tip; `-d` otherwise."""
-    return '-D' if force_delete else '-d'
+def merge_guard(r, branch, checked):
+    """The start of a delete command: the merge this check checked, checked again. `checked` is the ref the tip is an
+    ancestor of (`git branch -d` checks HEAD or the upstream instead, so it refused from a checkout on another
+    branch), or None when GitHub confirmed a merged pull request covering the tip (no guard)."""
+    return f'git -C {qp(r)} merge-base --is-ancestor {q("refs/heads/" + branch)} {q(checked)} && ' if checked else ''
+
+
+def delete_cmd(r, branch, checked):
+    return f'{merge_guard(r, branch, checked)}git -C {qp(r)} branch -D {q(branch)}'
+
+
+def dirty_files(path):
+    """The uncommitted and untracked paths of a worktree ([] when clean), or None when git cannot tell (then it is
+    not removed either)."""
+    try:
+        p = git(path, 'status', '--porcelain', '-z', '--untracked-files=normal', ok=(0, 128))
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if p.returncode != 0:
+        return None
+    out, items = [], p.stdout.split('\0')
+    while items:
+        item = items.pop(0)
+        if len(item) > 3:
+            out.append(item[3:])
+            if item[0] in 'RC' and items:
+                items.pop(0)                     # a rename's old name
+    return sorted(out)
+
+
+def some_files(files, show=10):
+    return ', '.join(files[:show]) + (f' and {len(files) - show} more' if len(files) > show else '')
 
 
 def status(repo, branch, base, base_branch, gone, prs):
-    """('merged', why, force_delete), ('empty', (days, doubt), False), ('gone', why, False) or (None, None, False)."""
+    """(kind, why, checked): ('merged', why, the ref its tip is in, or None when a merged pull request covers it),
+    ('empty', (days, doubt), base), ('gone', why, None) or (None, None, None)."""
     if base and is_ancestor(repo, branch, base):
         has, why = own_work(repo, branch, base_branch)
-        return ('merged', f'merged into {base}', False) if has else ('empty', why, False)
+        return ('merged', f'merged into {base}', base) if has else ('empty', why, base)
     pr_num = prs.find(branch, allow_head_fallback=(branch in gone))
     if pr_num is not None:
-        return 'merged', f'merged in PR #{pr_num}', True
+        return 'merged', f'merged in PR #{pr_num}', None
     if branch in gone:
         why = ('upstream branch is gone, not verified merged' if prs.failed else
                f'upstream branch is gone, not merged into {base or "base"} (unmerged or closed PR)')
-        return 'gone', why, False
-    return None, None, False
+        return 'gone', why, None
+    return None, None, None
 
 
 def key_of(place, branch, repo):
@@ -561,7 +661,7 @@ for r in opt.get('repos') or [root]:
             continue                                 # the main worktree, a prunable record, a detached head
         if any(fnmatch.fnmatchcase(branch, pat) for pat in ignore):
             continue
-        kind, why, force_delete = status(repo, branch, base, base_branch, gone, prs)
+        kind, why, checked = status(repo, branch, base, base_branch, gone, prs)
         lock = ' (locked)' if t.get('locked') else ''
         key = key_of(t['worktree'], branch, repo)
         if kind == 'merged':
@@ -570,10 +670,11 @@ for r in opt.get('repos') or [root]:
                 emit('worktrees.merged-in-use', 'info', f'worktree of branch {branch}: {why}, but {in_use}{lock}',
                      t['worktree'], 'wait until the thread or process finishes before removing it', key=key)
                 continue
-            if dirty(t['worktree']):
-                emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}, but it has uncommitted or '
-                     f'untracked files{lock}', t['worktree'], 'commit them (a new pull request) or drop them; then '
-                     'remove the worktree', key=key)
+            files = dirty_files(t['worktree'])
+            if files != []:
+                emit('worktrees.dirty', 'warn', f'worktree of branch {branch}: {why}, but it has uncommitted or '
+                     f'untracked files: {some_files(files) if files else "git status could not tell"}{lock}',
+                     t['worktree'], 'commit them (a new pull request) or drop them; then remove the worktree', key=key)
             else:
                 wt = t['worktree']
                 removed, kept = False, []
@@ -595,13 +696,12 @@ for r in opt.get('repos') or [root]:
                                      f'removed clean merged worktree of branch {branch} (PR #{pr_num})', wt)
                                 removed = True
                 if not removed:
-                    flag = delete_flag(force_delete)
                     note = (f', and it holds ignored files that are only here ({len(kept)}: '
                             f'{", ".join(kept[:3])}{", ..." if len(kept) > 3 else ""})' if kept else '')
                     emit('worktrees.merged', 'warn', f'worktree of branch {branch}: {why}{note}{lock}', wt,
                          ('move out the ignored files you need (the removal deletes them), then: ' if kept else '')
-                         + f'git -C {qp(r)} worktree remove {q(wt)} && git -C {qp(r)} branch {flag} {q(branch)}',
-                         key=key)
+                         + f'{merge_guard(r, branch, checked)}git -C {qp(r)} worktree remove {q(wt)} && '
+                         f'git -C {qp(r)} branch -D {q(branch)}', key=key)
             continue
         if kind == 'gone':
             emit('worktrees.upstream-gone', 'info', f'worktree of branch {branch}: {why}{lock}', t['worktree'],
@@ -636,9 +736,9 @@ for r in opt.get('repos') or [root]:
         if any(fnmatch.fnmatchcase(branch, pat) for pat in ignore):
             continue
         if not up and remote_base and is_ancestor(repo, branch, remote_base):
-            kind, why, force_delete = 'merged', f'merged into {base}', False
+            kind, why, checked = 'merged', f'merged into {base}', remote_base
         else:
-            kind, why, force_delete = status(repo, branch, base, base_branch, gone, prs)
+            kind, why, checked = status(repo, branch, base, base_branch, gone, prs)
         key = key_of(r, branch, repo)
         if kind == 'merged':
             in_use = live.branch_in_use(repo, branch)
@@ -646,16 +746,14 @@ for r in opt.get('repos') or [root]:
                 emit('branches.merged', 'info', f'branch {branch}: {why}, but {in_use}', r,
                      'wait until the thread finishes before removing it', key=key)
             else:
-                flag = delete_flag(force_delete)
-                emit('branches.merged', 'info', f'branch {branch}: {why}', r,
-                     f'git -C {qp(r)} branch {flag} {q(branch)}', key=key)
+                emit('branches.merged', 'info', f'branch {branch}: {why}', r, delete_cmd(r, branch, checked), key=key)
         elif kind == 'gone':
             emit('branches.upstream-gone', 'info', f'branch {branch}: {why}', r,
                  'inspect it and push a new pull request, or drop it by hand if the work is dropped', key=key)
         elif kind == 'empty' and no_commits(why):
             in_use = live.branch_in_use(repo, branch)
             fix = ('wait until the thread finishes before removing it' if in_use else
-                   f'git -C {qp(r)} branch -d {q(branch)} (if it is not needed)')
+                   f'{delete_cmd(r, branch, checked)} (if it is not needed)')
             emit('branches.no-commits', 'info', f'branch {branch}: {no_commits_text(why)}', r, fix, key=key)
     if prs.error:
         emit('worktrees.partial', 'warn', 'GitHub did not answer which pull requests merged: branches merged by squash '

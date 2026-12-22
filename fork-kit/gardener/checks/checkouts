@@ -58,9 +58,9 @@ from a hook, GIT_CONFIG_PARAMETERS, GIT_INDEX_FILE) are dropped, and every git c
 (GIT_CEILING_DIRECTORIES) at the checkout's parent, so git reads the listed folder and never a repository around it,
 not even when the checkout's .git goes away mid-run.
 
-Time: all git commands of one run share timeoutSeconds, capped at the check's own checks[].timeoutSeconds (300 by
-default; the context's timeoutSeconds) less STOP_MARGIN, so the findings so far show instead of a failed check; each
-fetch also stops at fetchTimeoutSeconds. Past its time git gets TERM, so it removes its lock files, and KILL after
+Time: all git commands of one run share timeoutSeconds, capped at the check's own checks[].timeoutSeconds when its
+entry sets one (the context's timeoutSeconds) less STOP_MARGIN, so the findings so far show instead of a failed
+check; each fetch also stops at fetchTimeoutSeconds. Past its time git gets TERM, so it removes its lock files, and KILL after
 TERM_GRACE seconds. Git runs in the check's own process group: anything it started (ssh, a remote helper) ends with
 the check, when the runner stops the group, as does git itself if the runner's timeout comes first.
 
