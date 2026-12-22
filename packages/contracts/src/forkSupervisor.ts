@@ -1,7 +1,7 @@
 /**
- * Fork (supervisor, fork issue 1627, step 4): what the supervisor's dry run would send, as
- * `wait_list` shows it. It sends nothing; the server keeps the last tick's rows
- * in a state file, so a reader never waits on a tick.
+ * Fork (supervisor, fork issue 1627, steps 4-5): what the supervisor judged and whom it told, as
+ * `wait_list` shows it. The server keeps the last tick's rows in a state file, so a reader never
+ * waits on a tick.
  */
 import * as Schema from "effect/Schema";
 
@@ -31,10 +31,18 @@ export const ForkSupervisorRow = Schema.Struct({
   evidence: Schema.String,
   /** One delivery per key. */
   key: Schema.String,
+  /** A report event's delegated task. */
+  task: Schema.optionalKey(Schema.String),
   /** Ticks in a row the judge has given this key, this one included. */
   ticks: NonNegativeInt,
-  /** Seen on two ticks in a row and not held: what step 5 would send. */
+  /** Seen on two ticks in a row and not held: told now, unless it was told before. */
   wouldSend: Schema.Boolean,
+  /**
+   * How far up the ladder it went: 1 the thread to wake, 2 the thread a person reads for it, 3 the
+   * owner ("Waiting on you" and a push); `told` the threads told, in order. Absent: not told.
+   */
+  level: Schema.optionalKey(Schema.Literals([1, 2, 3])),
+  told: Schema.optionalKey(Schema.Array(Schema.String)),
   /** Why it is held, e.g. the thread to wake is running (its turn's end reads its results). */
   held: Schema.optionalKey(Schema.String),
   /** The threads it names, for a reader's own rows. */
@@ -56,8 +64,8 @@ export const ForkSupervisorSilence = Schema.Struct({
 export type ForkSupervisorSilence = typeof ForkSupervisorSilence.Type;
 
 export const ForkSupervisorDryRun = Schema.Struct({
-  /** Always true in this step: nothing is sent, woken or changed. */
-  dryRun: Schema.Literal(true),
+  /** True: nothing was told (a file from before step 5). */
+  dryRun: Schema.Boolean,
   /** The server's clock at the tick (ms). */
   tickedAt: NonNegativeInt,
   tick: NonNegativeInt,
