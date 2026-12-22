@@ -1,5 +1,5 @@
-- Change: Update pause barrier: a local program with the home's token raises it (`/api/fork/update-barrier`) so no new turn, launch, scheduled run or delegation starts, reads which threads are not yet at a safe point and why, and lifts it. Nothing raises it yet.
+- Change: Update pause barrier: a local program with the home's token raises it (`/api/fork/update-barrier`) so no new turn, launch, scheduled run or delegation starts, reads which threads are not yet at a safe point and why, and lifts it. A restart with it up boots behind it: restart continuations and held work start once, at the lift, which reports what became of each run. A barrier nobody lifts lifts itself after 2 h. Nothing raises it yet.
 - Why: An update should stop T3 only once every run is at a safe point, instead of waiting for a quiet time (#886).
 - Setting: none
 - Default: always (answers only a local caller with the token)
-- PR: [#2505](https://github.com/scuttletoby/t3code/pull/2505)
+- PR: [#2505](https://github.com/scuttletoby/t3code/pull/2505), boot behind it: B3 (this PR)
