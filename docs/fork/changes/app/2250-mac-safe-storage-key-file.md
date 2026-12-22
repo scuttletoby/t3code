@@ -2,4 +2,4 @@
 - Why: a self-signed fork build has a new code hash on every update, so macOS asked for the keychain item again after each one and the window froze until someone answered.
 - Setting: none
 - Default: always, on macOS
-- PR: [#2489](https://github.com/scuttletoby/t3code/pull/2489)
+- PR: [#2489](https://github.com/scuttletoby/t3code/pull/2489), [#2548](https://github.com/scuttletoby/t3code/pull/2548)
