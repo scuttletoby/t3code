@@ -241,8 +241,8 @@ Programs on this machine read the same count from `agent-slots.json` beside the 
 20 s. `slots` is `null` while slots are off or the count cannot be read; `max` is `null` with no
 machine limit. A reader counts it only for the pid in `server-runtime.json` and while it is fresh.
 Both `agent-slots` hooks read it through one reader (`fork-kit/common/t3_slot_count.py`), instead
-of counting processes: fork-kit/agent-guards' when its `t3ServerState` names the home, fork-kit/heavy's
-when its `t3_server_state` does.
+of counting processes: from this machine's T3 home (`$T3CODE_HOME`, else `~/.t3`) unless their
+setting (fork-kit/agent-guards' `t3ServerState`, fork-kit/heavy's `t3_server_state`) names another.
 
 Switch on: **Settings → Fork**, section Limit on running agents, "Limit running agents", or in `settings.json`:
 `"agentSlots": { "enabled": true, "maxPerMachine": 4 }`. With `enabled` and no limits set, nothing is

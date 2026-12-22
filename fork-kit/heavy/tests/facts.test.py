@@ -3777,7 +3777,7 @@ class CpuBrake(Case):
 
 
 class AgentSlots(Case):
-    def hook(self, event, alive, heavy=None, active=False, max_alive=10, t3_state=None):
+    def hook(self, event, alive, heavy=None, active=False, max_alive=10, t3_state=None, more_env=None):
         q, s, conf = (os.path.join(self.tmp, n) for n in ('q.md', 's.txt', 'c.json'))
         with open(q, 'w') as f:
             f.write('# Q\n## Ready\n- #1 a\n- #2 b\n## Waiting\n- #3 c\n')
@@ -3787,6 +3787,8 @@ class AgentSlots(Case):
             json.dump(dict({'sessions_file': s, 'queue': q, 'max_alive': max_alive},
                            **({'t3_server_state': t3_state} if t3_state else {})), f)
         env = self.m.env(AGENT_SLOTS_CONFIG=conf, AGENT_SLOTS_ALIVE=str(alive), PWD=self.work)
+        env.pop('T3CODE_HOME', None)                                # the T3 running these tests is not the hook's
+        env.update(more_env or {})
         if heavy:
             env['AGENT_SLOTS_HEAVY'] = heavy
         p = subprocess.run([SLOTS], input=json.dumps({'hook_event_name': event, 'session_id': 'ORCH',
@@ -3843,6 +3845,18 @@ class AgentSlots(Case):
         self.assertEqual(self.hook('Stop', 9, heavy, t3_state=state)['decision'], 'block')
         self.t3({'used': 4, 'max': 4})                              # full in T3: a stop passes, whatever pgrep says
         self.assertIsNone(self.hook('Stop', 0, heavy, t3_state=state))
+
+    def test_without_t3_server_state_the_count_is_this_machines_t3s(self):
+        # #849 S3: nothing names the T3 home; the hook reads T3's own ($T3CODE_HOME, else ~/.t3), and with neither
+        # it counts processes and says nothing more
+        heavy = self.fits(5)
+        home = os.path.dirname(os.path.dirname(self.t3({'used': 2, 'max': 4})))
+        msg = self.context(9, heavy, more_env={'T3CODE_HOME': home})
+        self.assertIn("Agent slots: 2/4 taken in T3's slot gate, 2 free", msg)
+        os.rename(home, os.path.join(self.m.home, '.t3'))           # ~/.t3: the server's default home
+        self.assertIn("Agent slots: 2/4 taken in T3's slot gate, 2 free", self.context(9, heavy))
+        shutil.rmtree(os.path.join(self.m.home, '.t3'))
+        self.assertIn('Agent slots: 9/10 claude processes alive, 1 free (machine fits', self.context(9, heavy))
 
     def test_a_finished_or_crashed_child_frees_its_slot_with_the_servers_next_count(self):
         heavy = self.fits(5)
