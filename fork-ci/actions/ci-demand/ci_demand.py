@@ -6,7 +6,7 @@ started -> completed time, all attempts), runs per workflow file, queue wait (jo
 per runner label set, and the share of completed runs that ended cancelled or failed.
 
   python3 -I ci_demand.py (--repo OWNER/REPO | --config FILE) (--days N | --since DAY --until DAY | --run ID...)
-                          --cache DIR [--max-requests N] [--reserve N] [--json]
+                          --cache DIR [--max-requests N] [--reserve N] [--max-skipped-runs N] [--json]
 
 A re-run's attempts count on the day the run was created (a re-run of a run created before the range is not
 counted), and queue wait includes time a job waits for an environment approval, not only for a runner.
@@ -19,8 +19,9 @@ It only ever sends GET requests (`gh api -X GET`): it never writes to GitHub. Ra
 X-RateLimit-Remaining falls below --reserve (default 20% of X-RateLimit-Limit, so a workflow token's 1000
 an hour works too) and after --max-requests requests; on 403/429 it waits Retry-After or
 the reset time when that is short (MAX_WAIT), else it stops. An isolated 5xx on one run's jobs page after retries skips
-that run so the rest can finish (counted in runs_without_jobs, exit 3); MAX_JOB_ERRORS consecutive live failures or
-every run failing still aborts (exit 2). A stop prints what it has, marked INCOMPLETE (exit 3):
+that run so the rest can finish (counted in runs_without_jobs, exit 3); MAX_JOB_ERRORS consecutive live
+failures, a failure past --max-skipped-runs skipped runs (default MAX_SKIPPED_RUNS) or every run failing
+still aborts (exit 2). A stop prints what it has, marked INCOMPLETE (exit 3):
 run it again with the same --cache and it goes on from the pages it already saved. A cache that could not be
 written is in the result (`cache_write_failed`), and then a stop does not say to run again: the pages
 that failed were not saved.
@@ -48,6 +49,7 @@ PAGE = 100
 SEARCH_CAP = 1000       # the runs list returns at most this many runs for one `created` query
 RETRIES = 3
 MAX_JOB_ERRORS = 3      # consecutive live runs whose /jobs hit 5xx after retries: treat as an outage and abort
+MAX_SKIPPED_RUNS = 10   # default --max-skipped-runs: at most this many 5xx runs skipped in one call, then abort
 FORMAT = 1              # cache file format: a file of another format (older or newer tool) is fetched again
 RESERVE_PCT = 20        # default --reserve: this share of X-RateLimit-Limit (1000 when the limit is not given)
 sleep = time.sleep      # tests replace these two
@@ -517,9 +519,13 @@ def main(argv=None):
     ap.add_argument('--max-requests', type=int, default=2000)
     ap.add_argument('--reserve', type=int, help=f'leave this much of the rate limit to others '
                     f'(default {RESERVE_PCT}%% of X-RateLimit-Limit)')
+    ap.add_argument('--max-skipped-runs', type=int, default=MAX_SKIPPED_RUNS,
+                    help='skip at most this many runs failing with a server error in one call; one more aborts (exit 2)')
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args(argv)
     try:
+        if args.max_skipped_runs < 0:
+            raise ValueError('--max-skipped-runs must be 0 or more')
         repo = repo_of(args)
         since, until = day_range(args, dt.datetime.fromtimestamp(now(), dt.timezone.utc).date())
     except (ValueError, OSError) as e:
@@ -550,6 +556,10 @@ def main(argv=None):
                     raise
                 consecutive_errors += 1
                 if consecutive_errors >= MAX_JOB_ERRORS:
+                    raise
+                if len(job_errors) >= args.max_skipped_runs:
+                    print(f'ci-demand: more than --max-skipped-runs {args.max_skipped_runs} runs failed '
+                          'with a server error', file=sys.stderr)
                     raise
                 job_errors.append((r['id'], e))
                 print(f'ci-demand: skipping run {r["id"]} ({e})', file=sys.stderr)
