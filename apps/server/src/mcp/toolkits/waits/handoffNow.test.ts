@@ -258,18 +258,20 @@ describe("state_now tool", () => {
     }),
   );
 
-  it.effect("says none for an empty list, off for waits switched off, unread where it cannot read", () =>
-    Effect.gen(function* () {
-      const state = yield* stateOf({ waits: { enabled: false, waits: [] } });
-      expect(state).toBe(
-        [
-          "Open child tasks: none.",
-          "Open waits: off on this server (wait_for is not available).",
-          "Scheduled tasks: unread; check list_scheduled_tasks before setting one.",
-          "Watched PRs: none.",
-          "Linked PRs not watched: none.",
-        ].join("\n"),
-      );
-    }),
+  it.effect(
+    "says none for an empty list, off for waits switched off, unread where it cannot read",
+    () =>
+      Effect.gen(function* () {
+        const state = yield* stateOf({ waits: { enabled: false, waits: [] } });
+        expect(state).toBe(
+          [
+            "Open child tasks: none.",
+            "Open waits: off on this server (wait_for is not available).",
+            "Scheduled tasks: unread; check list_scheduled_tasks before setting one.",
+            "Watched PRs: none.",
+            "Linked PRs not watched: none.",
+          ].join("\n"),
+        );
+      }),
   );
 });
