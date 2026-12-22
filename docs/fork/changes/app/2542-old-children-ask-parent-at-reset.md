@@ -1,0 +1,5 @@
+- Change: At a usage reset, a delegated child that stopped more than 24 hours ago asks its parent to resume or cancel it instead of resuming by itself, and a resume waits while its account still reads spent.
+- Why: Old children repeated work long done another way, and their resumed runs sat in "starting" unseen while the account was out again.
+- Setting: `server.limitResumeChildMaxAge`
+- Default: 24 hours
+- PR: [#2591](https://github.com/scuttletoby/t3code/pull/2591)

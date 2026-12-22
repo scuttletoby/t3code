@@ -1213,6 +1213,8 @@ describe("__fork-report settings", () => {
       "names the repo the lens tools of reviewRules (counted) act on; switches nothing",
     headlessUsageRefreshInterval: "on by default in every fork build; reads usage, changes no work",
     antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
+    limitResumeChildMaxAge:
+      "on by default in every fork build; only holds old resumes for the parent",
     mcpProfiles: "MCP profiles: nothing applies a profile yet",
     mcpProfile: "MCP profiles: nothing applies a profile yet",
     mcpSubagentProfile: "MCP profiles: nothing applies a profile yet",
