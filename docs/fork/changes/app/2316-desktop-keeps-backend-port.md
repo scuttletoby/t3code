@@ -1,0 +1,5 @@
+- Change: The desktop app starts its backend on the port it last served on when that port is free, and scans from 3773 only when it is not.
+- Why: A start while something held 3773 moved the app to 3774, and peer links to it went unreachable until paired again.
+- Setting: none
+- Default: always
+- PR: [#2488](https://github.com/scuttletoby/t3code/pull/2488)

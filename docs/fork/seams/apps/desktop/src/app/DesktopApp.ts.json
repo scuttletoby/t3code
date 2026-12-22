@@ -1,0 +1,13 @@
+{
+  "why": "#2316: the desktop backend keeps the port it last served on, so peer links to it stay reachable across restarts. resolveDesktopBackendPort first asks the fork file forkDesktopBackendPort.ts for the stored port (used when free on every host the scan probes), and the scan remembers the port it picks.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-22",
+    "added": [
+      "import * as ForkDesktopBackendPort from \"./forkDesktopBackendPort.ts\";",
+      "const forkStoredPort = yield* ForkDesktopBackendPort.storedSelection();",
+      "if (Option.isSome(forkStoredPort)) return forkStoredPort.value;",
+      "yield* ForkDesktopBackendPort.remember(port);"
+    ]
+  }
+}
