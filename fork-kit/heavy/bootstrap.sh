@@ -44,10 +44,36 @@ printf '%s\n' "$branch" | grep -Eqx '[A-Za-z0-9._/-]{1,100}' || die "bad --relea
 work="$(mktemp -d /tmp/heavy-bootstrap.XXXXXXXX)"
 trap 'rm -rf "${work:?}"' EXIT
 trap 'exit 1' INT TERM HUP
-fetch() { curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 0 -H 'Accept: application/vnd.github+json' -o "$2" "$1"; }
+fetch() { : > "$work/headers"; curl -fsSL --proto '=https' --tlsv1.2 --max-redirs 0 -H 'Accept: application/vnd.github+json' -D "$work/headers" ${3:+-K "$3"} -o "$2" "$1"; }
+# GitHub's API allows 60 anonymous calls an hour per address, shared by every install and agent on it: ask with the
+# gh login of root or of the sudo user when there is one (its account's limit, 5000 an hour), else anonymously
+token="$(gh auth token --hostname github.com </dev/null 2>/dev/null)" || token=''
+[ -n "$token" ] || [ -z "${SUDO_USER:-}" ] || token="$(runuser -u "$SUDO_USER" -- gh auth token --hostname github.com </dev/null 2>/dev/null)" || token=''
+case "$token" in *[!A-Za-z0-9_]*) token='' ;; esac  # one line of token characters: it goes into curl's config
+limited() {  # the X-RateLimit-* headers of the answer (as gh-cache reads them): a used-up limit is a wait
+  reset="$(tr -d '\r' < "$work/headers" | awk -F': *' 'tolower($1) == "x-ratelimit-remaining" { r = $2 }
+    tolower($1) == "x-ratelimit-reset" { t = $2 } END { if (r == "0" && t ~ /^[0-9]+$/) print t }')"
+  [ -n "$reset" ] || return 0
+  when="$(python3 -I -B -c 'import sys, time; t = int(sys.argv[1]); print(time.strftime("%Y-%m-%d %H:%M:%SZ", time.gmtime(t)), "(in %d min)" % max(1, -(-(t - int(time.time())) // 60)))' "$reset")"
+  if [ -n "$token" ]; then
+    echo "heavy-bootstrap: the gh login's GitHub API limit is used up: rate-limited until $when. Run this again then." >&2
+  else
+    echo "heavy-bootstrap: the anonymous GitHub API limit (60 an hour for this address) is used up: rate-limited until $when. Run this again then, or log in with gh first (as root or as the sudo user)." >&2
+  fi
+  exit 75
+}
+api() {  # GET $1 into $2; the token goes to curl on stdin, never on a command line or disk
+  if [ -n "$token" ]; then
+    printf 'header = "Authorization: Bearer %s"\n' "$token" | fetch "$1" "$2" - && return
+    grep '^HTTP/' "$work/headers" | tail -n 1 | grep -q ' 401' || { limited; return 1; }
+    token=''
+    echo "heavy-bootstrap: GitHub refused the gh login (401): asking anonymously" >&2
+  fi
+  fetch "$1" "$2" || { limited; return 1; }
+}
 
-fetch "$api/repos/$repo/branches/$branch" "$work/branch.json" || die "cannot read branch $branch of $repo"
-fetch "$api/repos/$repo/compare/$sha...$branch" "$work/compare.json" || die "cannot compare $sha with $branch"
+api "$api/repos/$repo/branches/$branch" "$work/branch.json" || die "cannot read branch $branch of $repo"
+api "$api/repos/$repo/compare/$sha...$branch" "$work/compare.json" || die "cannot compare $sha with $branch"
 python3 -I -B - "$work/branch.json" "$work/compare.json" "$sha" <<'PY' || die "$sha is not a release: it must be a commit on the protected branch $branch"
 import json, sys
 branch, compare = (json.load(open(p, encoding='utf-8')) for p in sys.argv[1:3])
