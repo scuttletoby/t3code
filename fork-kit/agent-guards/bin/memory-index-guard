@@ -93,7 +93,8 @@ def read(path):
 
 
 RULE_TYPES = ('feedback', 'rule', 'preference')
-TYPE_IN_TEXT = re.compile(r'(?:(?<![A-Za-z0-9_])|(?<=\\n))type[ \t]*:[ \t]*["\']?(' + '|'.join(RULE_TYPES) + r')\b', re.I)
+TYPE_IN_TEXT = re.compile(r'(?:(?<![A-Za-z0-9_])|(?<=\\n))type[ \t]*:[ \t]*["\']?(' + '|'.join(RULE_TYPES) + r')\b',
+                          re.I)
 # a shell write's target: after a redirect, `tee [-a]`, or a file of `sed -i` / `sed --in-place`
 SHELL_TARGET = re.compile(r'''(?:>>?|>\||\btee(?:[ \t]+-[A-Za-z]+)*[ \t]|'''
                           r'''\bsed(?:[ \t][^|;&\n]*?)?[ \t](?:-[A-Za-z]*i|--in-place)[^|;&\n]*?[ \t])'''
