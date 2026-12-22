@@ -223,6 +223,35 @@ function resumedRun(
   };
 }
 
+/** Each thread with work a stop now would cut (`whyNotPaused`), and its live runs. */
+export const readThreadsAtStop = Effect.fn("fork.updateBarrier.readThreadsAtStop")(function* (
+  projections: Pick<
+    ProjectionStore.ProjectionStoreV2["Service"],
+    "getRecoveryThreadIds" | "getRuntimeRecoveryProjection"
+  >,
+) {
+  const threadIds = yield* projections.getRecoveryThreadIds("runtime");
+  return yield* Effect.forEach(
+    threadIds,
+    (threadId) =>
+      projections.getRuntimeRecoveryProjection(threadId).pipe(
+        Effect.map((projection) => {
+          const why = whyNotPaused(projection);
+          return {
+            notPaused:
+              why === null
+                ? []
+                : [{ threadId: String(threadId), title: projection.thread.title, ...why }],
+            live: projection.runs
+              .filter((run) => LIVE_RUN_STATUSES.has(run.status))
+              .map((run) => ({ threadId: String(threadId), runId: String(run.id) })),
+          };
+        }),
+      ),
+    { concurrency: 2 },
+  );
+});
+
 export class UpdateBarrierService extends Context.Service<
   UpdateBarrierService,
   {
@@ -280,26 +309,7 @@ export const makeUpdateBarrier = (deps: {
   const status = Effect.gen(function* () {
     const barrier = yield* gate.barrier;
     const startingWork = yield* gate.inFlight;
-    const threadIds = yield* projections.getRecoveryThreadIds("runtime");
-    const threads = yield* Effect.forEach(
-      threadIds,
-      (threadId) =>
-        projections.getRuntimeRecoveryProjection(threadId).pipe(
-          Effect.map((projection) => {
-            const why = whyNotPaused(projection);
-            return {
-              notPaused:
-                why === null
-                  ? []
-                  : [{ threadId: String(threadId), title: projection.thread.title, ...why }],
-              live: projection.runs
-                .filter((run) => LIVE_RUN_STATUSES.has(run.status))
-                .map((run) => ({ threadId: String(threadId), runId: String(run.id) })),
-            };
-          }),
-        ),
-      { concurrency: 2 },
-    );
+    const threads = yield* readThreadsAtStop(projections);
     // The runs a stop now would cut: the lift's resume check reports on each.
     if (barrier !== undefined) {
       yield* gate.noteBarrierRuns(threads.flatMap((thread) => thread.live)).pipe(
@@ -375,7 +385,7 @@ export const layer = Layer.effect(
   }),
 );
 
-const json = (body: unknown, status: number) =>
+export const json = (body: unknown, status: number) =>
   HttpServerResponse.jsonUnsafe(body, { status, headers: { "cache-control": "no-store" } });
 const RaiseBody = Schema.Struct({
   by: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(200)),
@@ -387,7 +397,8 @@ const decodeRaiseBody = Schema.decodeUnknownOption(RaiseBody);
  * Only a local program holding the token: anyone else on or off this machine gets the plain 404
  * (no proxy, browser or remote caller learns the route is here), a local one without it a 401.
  */
-const handleUpdateBarrier = Effect.fn("fork.updateBarrier.handle")(function* <R>(
+export const handleLocalWithToken = Effect.fn("fork.updateBarrier.handle")(function* <R>(
+  name: string,
   readToken: Effect.Effect<string, ServerSecretStore.SecretStoreError>,
   answer: Effect.Effect<HttpServerResponse.HttpServerResponse, never, R>,
 ) {
@@ -397,11 +408,11 @@ const handleUpdateBarrier = Effect.fn("fork.updateBarrier.handle")(function* <R>
   }
   const token = yield* readToken.pipe(Effect.option);
   if (token._tag === "None") {
-    return json({ error: "the update barrier token could not be read" }, 503);
+    return json({ error: `the ${name} token could not be read` }, 503);
   }
   const sent = /^Bearer (\S+)$/.exec(request.headers.authorization ?? "")?.[1];
   if (sent === undefined || !timingSafeEqualBase64Url(sent, token.value)) {
-    return json({ error: "update barrier token missing or wrong" }, 401);
+    return json({ error: `${name} token missing or wrong` }, 401);
   }
   return yield* answer;
 });
@@ -440,10 +451,13 @@ export const layerRoute = Layer.unwrap(
     const lift = barrier.lift.pipe(
       Effect.map((answer) => json(answer, answer.state === "refused" ? 409 : 200)),
     );
+    const handleBarrier = <R>(
+      answer: Effect.Effect<HttpServerResponse.HttpServerResponse, never, R>,
+    ) => handleLocalWithToken("update barrier", readToken, answer);
     return Layer.mergeAll(
-      HttpRouter.add("GET", UPDATE_BARRIER_PATH, handleUpdateBarrier(readToken, status)),
-      HttpRouter.add("POST", UPDATE_BARRIER_RAISE_PATH, handleUpdateBarrier(readToken, raise)),
-      HttpRouter.add("POST", UPDATE_BARRIER_LIFT_PATH, handleUpdateBarrier(readToken, lift)),
+      HttpRouter.add("GET", UPDATE_BARRIER_PATH, handleBarrier(status)),
+      HttpRouter.add("POST", UPDATE_BARRIER_RAISE_PATH, handleBarrier(raise)),
+      HttpRouter.add("POST", UPDATE_BARRIER_LIFT_PATH, handleBarrier(lift)),
     );
   }),
 );
