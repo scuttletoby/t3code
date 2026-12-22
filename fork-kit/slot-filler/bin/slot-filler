@@ -1779,6 +1779,7 @@ class Filler:
         self.area_unread = {}        # PR or issue -> why GitHub did not say its area, this run
         self.focus_unread = {}       # queue item id -> why its area is unknown this run (it waits, it is not held)
         self.unjudged = []           # items that wait for their area: waiting work for the idle alarm
+        self.refusals = {}           # parent -> {tell id: (item id, why)}: told in one message per run
         self.batched = {}            # lens item id -> the item it starts with (or is starting with)
         self.backlog_dir = cfg.get('backlogDir') or os.path.join(os.path.dirname(self.q.rstrip('/')), 'backlog')
         self.idle_path = os.path.join(self.state, 'idle.json')
@@ -1862,10 +1863,10 @@ class Filler:
             self.notes_changed = True
             self.log(line)
 
-    def tell(self, rid, parent, text):
-        """One message to `parent` per request id: told.json keeps the ids T3 took, so it is never sent again. One T3
-        did not take is tried again on the next run. For a settled or gone parent the config's gets it. True when
-        delivered (or already in told.json), False when not delivered."""
+    def tell(self, rid, parent, text, also=()):
+        """One message to `parent` per request id: told.json keeps the ids T3 took (and `also`, the ids the message
+        stands for), so it is never sent again. One T3 did not take is tried again on the next run. For a settled or
+        gone parent the config's gets it. True when delivered (or already in told.json), False when not delivered."""
         try:
             told = read_json(self.told_path)
         except (OSError, ValueError):
@@ -1880,7 +1881,7 @@ class Filler:
             try:
                 ans = self.w.api.notify(parent, rid, text[:NOTIFY_MAX])
                 if isinstance(ans, dict) and ans.get('state') == 'sent':
-                    write_json(self.told_path, dict(told, **{rid: iso(self.w.now())}))
+                    write_json(self.told_path, dict(told, **{k: iso(self.w.now()) for k in (rid, *also)}))
                     self.log(f'told {parent}: {text}')
                     return True
                 why = str(ans)[:160]
@@ -2857,17 +2858,59 @@ class Filler:
         if not shape:
             return None
         texts = [it.get('id'), title, self.brief_of(it.get('brief'), {})]
-        ok, how = daytime_review.decide(shape, texts, self.w.now(),
-                                        self.cfg.get('nightlyAuditStateDir') or daytime_review.DEFAULT_STATE_DIR)
+        ok, how = daytime_review.decide(shape, texts, self.w.now(), self.night_dir())
         if ok:
             return None
-        return self.refuse_start(it, 'daytime', daytime_review.refusal(f'item {it.get("id")}', how)
-                                 + ' Delete it, or keep it for the night')
+        gone = daytime_review.replaced(it.get('id'), self.night_dir()) if shape == 'review' else None
+        if gone and gone[2]:      # covered, replaced_night moves it aside (a backlog item: the general refusal)
+            how = (f'night {gone[0]} was replaced by {gone[1]}, which does not cover {", ".join(gone[2])}: this lens '
+                   'never starts, and deleting it leaves those changes unreviewed')
+        return self.refuse_start(it, 'daytime', daytime_review.refusal('this review start', how)
+                                 + ' It stays queued; delete it when it is not wanted')
+
+    def night_dir(self):
+        return self.cfg.get('nightlyAuditStateDir') or daytime_review.DEFAULT_STATE_DIR
+
+    def replaced_night(self, it):
+        """Why a nightly audit lens goes to retired/ (never deleted), or None: its night was replaced, the open night
+        does not keep it, so it can never start, and a later night covers every change it was to read
+        (common/daytime_review.py replaced). Its parent has nothing to do: not told."""
+        if daytime_review is None or daytime_review.review_shape(
+                it.get('title'), '', role=it.get('role'), kind=it.get('kind')) != 'review':
+            return None
+        gone = daytime_review.replaced(it.get('id'), self.night_dir())
+        if not gone or gone[2]:
+            return None
+        return f'night {gone[0]} was replaced by {gone[1]}, which covers its changes'
 
     def refuse_start(self, it, key, why):
-        """`why` the item does not start, told once per item and reason to its parent; returned for the log."""
-        self.tell(f'dispatch:{it["id"]}:{key}', self.parent_of(it), f'[slot filler] not starting {it["id"]}: {why}.')
+        """`why` the item does not start, for the log; its parent hears it once per item and reason, in one message
+        per parent and run (tell_refusals)."""
+        self.refusals.setdefault(self.parent_of(it), {})[f'dispatch:{it["id"]}:{key}'] = (it['id'], why)
         return why
+
+    def tell_refusals(self):
+        """One message per parent for the refusals of this run it has not heard yet: how many, the item ids, and each
+        reason once. Each refusal is marked told on its own, so a later run tells only new ones."""
+        try:
+            told = read_json(self.told_path)
+        except (OSError, ValueError):
+            told = {}
+        told = told if isinstance(told, dict) else {}
+        for parent, got in self.refusals.items():
+            new = {rid: v for rid, v in sorted(got.items()) if rid not in told}
+            if len(new) == 1:
+                [(rid, (iid, why))] = new.items()
+                self.tell(rid, parent, f'[slot filler] not starting {iid}: {why}.')
+            elif new:
+                by_why = {}
+                for iid, why in new.values():
+                    by_why.setdefault(why, []).append(iid)
+                text = (f'[slot filler] not starting {len(new)} items: {", ".join(sorted(i for i, _ in new.values()))}.'
+                        + ''.join(f'\n- {", ".join(ids)}: {why}.' for why, ids in by_why.items()))
+                rid = 'dispatch:' + hashlib.sha256('\n'.join(new).encode()).hexdigest()[:16]
+                self.tell(rid, parent, text, also=list(new))
+        self.refusals = {}
 
     def label_gate_problem(self, n, head, repo):
         """None when the ready label may go on now, else (why, told): the body's issue check and, when the config names
@@ -6567,6 +6610,10 @@ class Filler:
                 for name in (it.get('machines') or list(self.cfg['machines'])):
                     wanted.setdefault(name, set()).add(it['kind'])
                 continue
+            gone = None if it.get('backlog') else self.replaced_night(it)
+            if gone:
+                self.retire(src or os.path.join(self.q, it['id'] + '.json'), gone, self.q)
+                continue      # before any hold: nothing to tell, and nothing waits on it any more
             live_why = None
             if it.get('head') is not None and not it.get('backlog'):
                 live_why, drop = self.live_pr_problem(it, [x[0] for x in items[at:]])
@@ -7164,6 +7211,7 @@ class Filler:
         backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free
+        self.tell_refusals()
         self.save_run_cap(queued | backlog_ids)
         self.note_batched()
         try:

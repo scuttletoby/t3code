@@ -19,6 +19,8 @@ def load(name, file):
 
 
 na = load('nightly_audit', 'nightly-audit')
+sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common'))
+import daytime_review as dr  # noqa: E402  the gate the slot filler asks about the items this tool queues
 installer = load('nightly_audit_install', 'nightly-audit-user-install')
 REPO = 'o/demo'
 FILLER = r'''
@@ -432,6 +434,24 @@ class Night(unittest.TestCase):
         self.tick('2026-12-21T01:15:00Z')
         st = self.state()
         self.assertEqual((st['current'], st['markers']['lastAudited']), (None, self.gh.head))
+
+    def test_a_replaced_nights_lens_starts_while_kept_and_goes_aside_once_a_later_night_covers_it(self):
+        self.commit('db/s.sql', 'Change the schema (#2)')
+        self.tick()                                 # 12-19 queues pr2's lenses; they never start (usage reserve)
+        self.tick('2026-12-21T01:05:00Z')           # 12-21 keeps them, so the gate lets them start
+        state, old = os.path.join(self.tmp, 'state'), 'na-demo-20261219-pr2-a'
+        self.assertEqual((dr.nightly([old], state), dr.replaced(old, state)), (old, None))
+        self.tick('2026-12-23T01:05:00Z')           # replaced again: pr2 is queued afresh, the old lens never starts
+        self.assertIn('na-demo-20261223-pr2-a', self.queued())
+        self.assertIsNone(dr.nightly([old], state))
+        self.assertEqual(dr.replaced(old, state), ('2026-12-19', '2026-12-23', []))
+        self.tick('2026-12-23T01:15:00Z')           # runs again: the same answer
+        self.assertEqual(dr.replaced(old, state), ('2026-12-19', '2026-12-23', []))
+        self.assertEqual(dr.nightly([old + '-fix'], state, ended_too=True), old + '-fix')   # fixes of it still run
+        st = self.state()                           # a later night that does not list pr2: nothing proves it covered
+        st['current']['groups'] = []
+        na.write_json(self.state_file, st)
+        self.assertEqual(dr.replaced(old, state), ('2026-12-19', '2026-12-23', ['pr2']))
 
     def test_a_report_counts_only_from_the_lenses_login_seat_and_target(self):
         self.commit('app/a.py', 'Add app (#1)')

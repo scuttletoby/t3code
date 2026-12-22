@@ -7,9 +7,12 @@ review passes only then:
 
   nightly       the text names a nightly audit item, `na-<project>-<yyyymmdd>-<group>...` (the ids nightly-audit
                 gives its lens items and writes in their briefs as `item: <id>`), and that night is the open night
-                of <stateDir>/<project>/state.json (`current.night`, `current.state` "open"). The audit's own state
-                decides, not the clock. A fix of a nightly finding may also name a night that already ended, as
-                long as the audit recorded it (<stateDir>/<project>/nights/<yyyy-mm-dd>.json).
+                of <stateDir>/<project>/state.json (`current.night`, `current.state` "open"), or the open night
+                keeps it (a lens an earlier, replaced night queued: its id is in one of the open night's groups).
+                The audit's own state decides, not the clock. A fix of a nightly finding may also name a night that
+                already ended, as long as the audit recorded it (<stateDir>/<project>/nights/<yyyy-mm-dd>.json).
+                A lens of a replaced night the open night does not keep never starts: `replaced` says whether a
+                later night covers its changes, so the slot filler can move it aside.
   owner-asked   one line `[owner-asked-review] "<the owner's words>" (owner <date>)`: a quote of at least
                 OWNER_QUOTE_MIN characters and a date (yyyy-mm-dd or mm-dd) at most `maxDays` old.
 
@@ -135,6 +138,67 @@ def _state(state_dir, project):
         return None
 
 
+def _open(st):
+    cur = (st or {}).get('current')
+    return cur if isinstance(cur, dict) and cur.get('state') == 'open' else None
+
+
+def _groups(night):
+    return [g for g in (night or {}).get('groups') or [] if isinstance(g, dict)]
+
+
+def _kept_ids(cur):
+    return {i for g in _groups(cur) for i in g.get('items') or [] if isinstance(i, str)}
+
+
+def _read(path):
+    try:
+        with open(path, encoding='utf-8') as f:
+            got = json.load(f)
+        return got if isinstance(got, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def replaced(item_id, state_dir=DEFAULT_STATE_DIR):
+    """For a lens item of a night the audit replaced (its record in nights/ says superseded) that the open night does
+    not keep: (its night, the latest night, the units of its group no later night covers). Covered means a lens
+    reported it (the ledger in state.json, or a finished group of a later night's record), or the open night reviews
+    it with another item or defers it to the next night (the markers never pass an unreviewed unit). An empty list:
+    nothing is lost when it goes. None for any other id (open or kept, an ended night, no record)."""
+    m = NIGHT_ID.fullmatch(item_id or '')
+    if not m or '/' in m.group(1) or m.group(1).startswith('.'):
+        return None
+    root = os.path.join(os.path.expanduser(state_dir), m.group(1))
+    night = f'{m.group(2)}-{m.group(3)}-{m.group(4)}'
+    rec = _read(os.path.join(root, 'nights', night + '.json'))
+    if not rec or rec.get('state') != 'superseded':
+        return None
+    st = _state(state_dir, m.group(1)) or {}
+    cur = _open(st)
+    if cur and (cur.get('night') == night or item_id in _kept_ids(cur)):
+        return None
+    group = next((g for g in _groups(rec) if item_id in (g.get('items') or [])), None)
+    units = [k for k in (group or {}).get('units') or [] if isinstance(k, str)]
+    if not units:
+        return night, (cur or {}).get('night') or night, [f'the group of {item_id} (not in the record of {night})']
+    ledger = st.get('units') if isinstance(st.get('units'), dict) else {}
+    covered = {k for k, v in ledger.items() if isinstance(v, dict) and v.get('reported')}
+    try:
+        later = sorted(n[:-5] for n in os.listdir(os.path.join(root, 'nights'))
+                       if n.endswith('.json') and n[:-5] > night)
+    except OSError:
+        later = []
+    for n in later:
+        covered |= {k for g in _groups(_read(os.path.join(root, 'nights', n + '.json'))) if g.get('done')
+                    for k in g.get('units') or []}
+    if cur:
+        covered |= {k for g in _groups(cur) if item_id not in (g.get('items') or []) for k in g.get('units') or []}
+        covered |= set(cur.get('deferred') or [])
+    latest = (cur or {}).get('night') or (later[-1] if later else night)
+    return night, latest, [k for k in units if k not in covered]
+
+
 def nightly(texts, state_dir=DEFAULT_STATE_DIR, ended_too=False):
     """The nightly audit item id one of `texts` names whose night is open in the audit's state (or, with ended_too,
     a night the audit recorded), else None."""
@@ -147,9 +211,8 @@ def nightly(texts, state_dir=DEFAULT_STATE_DIR, ended_too=False):
             if (project, night) in seen or '/' in project or project.startswith('.'):
                 continue
             seen.add((project, night))
-            st = _state(state_dir, project)
-            cur = (st or {}).get('current')
-            if isinstance(cur, dict) and cur.get('state') == 'open' and cur.get('night') == night:
+            cur = _open(_state(state_dir, project))
+            if cur and (cur.get('night') == night or m.group(0) in _kept_ids(cur)):
                 return m.group(0)
             if ended_too and os.path.isfile(os.path.join(os.path.expanduser(state_dir), project, 'nights',
                                                          night + '.json')):
