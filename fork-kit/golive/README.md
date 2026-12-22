@@ -485,7 +485,8 @@ it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `
 - **Following newer releases (`golive.releaseBaseUrl` set):** any newer exact version T3 asks for is accepted
   (not only the pin in `golive.targetVersion`). If that version is already staged and freshly rehearsed from the
   live build, `update-request` starts `t3-golive switch` detached (manual: now, SSH clients included, as
-  `--owner-says-go --ssh-clients-ok`; automatic: at the quiet point, which needs `quietCommand`). Otherwise it
+  `--owner-says-go --ssh-clients-ok`; automatic: at the quiet point, which needs `quietCommand`). Otherwise, once
+  the release's `SHA256SUMS` at `releaseBaseUrl` lists this machine's archive (else it refuses, so T3 shows why), it
   starts `t3-golive rollout --here --target <version>` detached (exiting 0 to T3 at once), which holds
   `<stateDir>/rollout.lock` across the whole pipeline: downloads and checksum-verifies the release into `stageDir`
   (`t3-golive stage`), takes a cold copy if no complete copy of the live build exists yet, rehearses on a clone

@@ -150,7 +150,8 @@ def user_npm_bin(path, target):
 
 
 def user_kit_unit(path):
-    """Match a user installer's Python job and its same-name timer. Never infer a kit from a unit name alone."""
+    """Match a user installer's Python job (NAME or fork-NAME running `NAME run`, NAME-report running `NAME report`)
+    and its same-name timer. Never infer a kit from a unit name alone."""
     job, ext = os.path.splitext(path)
     if ext not in ('.service', '.timer'):
         return False
@@ -173,12 +174,14 @@ def user_kit_unit(path):
         argv = shlex.split(commands[0].partition('=')[2])
     except (OSError, ValueError):
         return False
-    if len(argv) < 5 or argv[1:3] != ['-I', '-B'] or argv[4] != 'run':
+    # systemd reads a lone ";" word as the start of another command line.
+    if len(argv) < 5 or argv[1:3] != ['-I', '-B'] or argv[4] not in ('run', 'report') or ';' in argv:
         return False
     program = logical('~/' + argv[3][3:]) if argv[3].startswith('%h/') else argv[3]
     name = os.path.basename(program)
+    names = (name, 'fork-' + name) if argv[4] == 'run' else (name + '-report',)    # caretaker-user-install --report
     return (os.path.isabs(argv[0]) and re.fullmatch(r'python3(?:[.]\d+)?', os.path.basename(argv[0]))
-            and os.path.basename(job) in (name, 'fork-' + name) and user_kit_program(program))
+            and os.path.basename(job) in names and user_kit_program(program))
 
 
 checkouts = {}     # checkout folder -> (committed files and their folders, None) or (None, why git cannot read it)

@@ -3028,6 +3028,23 @@ export const make = Effect.gen(function* () {
     } satisfies HandoffThreadState;
   });
 
+  /** Every held queued run was last changed by restart recovery (`recoveryCancels.ts`). */
+  const heldByRecovery = (threadId: ThreadId, runs: ReadonlyArray<OrchestrationV2Run>) => {
+    const held = runs.filter((one) => one.status === "queued" && one.queueHeld === true);
+    if (held.length === 0 || Option.isNone(recoveryCancels)) return Effect.succeed(false);
+    return Effect.forEach(held, (one) =>
+      recoveryCancels.value.lastChangedByRecovery(threadId, one.id),
+    ).pipe(
+      Effect.map((byRecovery) => byRecovery.every(Boolean)),
+      Effect.catch((cause) =>
+        Effect.logWarning("handoff could not read who held the queue; it stays held", {
+          threadId,
+          cause,
+        }).pipe(Effect.as(false)),
+      ),
+    );
+  };
+
   /** A handoff run that ended: keep the thread read, or send the same text once more if it failed. */
   const handoffRunEnded = Effect.fn("HandoffService.handoffRunEnded")(
     function* (
@@ -3061,7 +3078,8 @@ export const make = Effect.gen(function* () {
         }
         // A handoff resent after a restart (or started while recovery held the queue) may leave
         // user follow-ups `queueHeld: true` after it completes cleanly; resume them unless stopped.
-        if (!handoffWriteStopped(turnItems)) {
+        // Only recovery's hold: a person's Stop or an unread steer still waits for the person.
+        if (!handoffWriteStopped(turnItems) && (yield* heldByRecovery(threadId, runs))) {
           yield* withStores(resumeBehindStarted(run, runs));
         }
         return;

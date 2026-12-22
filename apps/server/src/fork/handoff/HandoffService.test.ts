@@ -6513,7 +6513,7 @@ describe("HandoffService: a due handoff runs first and alone", () => {
   );
 
   it.effect(
-    "when a handoff run completes cleanly with recovery-held user messages behind it, handoffRunEnded resumes the queue",
+    "when a handoff run completes cleanly with recovery-held user messages behind it, handoffRunEnded resumes the queue, and a Stop-held one stays held",
     () =>
       Effect.gen(function* () {
         const doneHandoff = run({
@@ -6537,9 +6537,15 @@ describe("HandoffService: a due handoff runs first and alone", () => {
           ...sized(160_000),
           runs: [run(), doneHandoff, heldQueued],
         };
-        const { sent, emit } = yield* harness({ data, settings: on });
-        yield* emit(runUpdated(doneHandoff), "handoffRunEnded", 1);
-        expect(sent.some((cmd) => cmd.type === "queue.resume")).toBe(true);
+        const resumed = (recoveryCut: ReadonlyArray<string>) =>
+          Effect.gen(function* () {
+            const { sent, emit } = yield* harness({ data, settings: on, recoveryCut });
+            yield* emit(runUpdated(doneHandoff), "handoffRunEnded", 1);
+            return sent.some((cmd) => cmd.type === "queue.resume");
+          });
+        expect(yield* resumed([heldQueued.id])).toBe(true);
+        // Held by a person's Stop (or an unread steer), not by recovery: it waits for the person.
+        expect(yield* resumed([])).toBe(false);
       }),
   );
 

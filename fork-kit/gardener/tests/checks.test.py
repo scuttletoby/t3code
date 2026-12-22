@@ -1437,6 +1437,26 @@ class MachineTools(Check):
                          [('machine-tools.no-source', units + name)
                           for name in ('fork-job.service', 'fork-job.timer', 'job.service', 'job.timer')])
 
+    def test_a_user_kit_reporter_pair_runs_its_report_job(self):
+        kit = self.HOME + '/.local/share/fork-kit/caretaker'
+        units = self.HOME + '/.config/systemd/user/'
+        self.file(kit + '/bin/caretaker')
+        self.write(units + 'caretaker-report.service',      # as caretaker-user-install --report writes it
+                   f'[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I -B {kit}/bin/caretaker report\n')
+        self.write(units + 'caretaker-report.timer', '[Timer]\nOnBootSec=30s\n')
+        self.write(units + 'caretaker-other.service', f'[Service]\nExecStart=/usr/bin/python3 -I -B {kit}/bin/caretaker other\n')
+        self.write(units + 'caretaker-run.service', f'[Service]\nExecStart=/usr/bin/python3 -I -B {kit}/bin/caretaker run\n')
+        self.assertEqual(self.found(), [('machine-tools.no-source', units + name)
+                                        for name in ('caretaker-other.service', 'caretaker-run.service')])
+
+    def test_a_lone_semicolon_in_a_user_kit_job_is_a_second_command(self):
+        kit = self.HOME + '/.local/share/fork-kit/job'
+        units = self.HOME + '/.config/systemd/user/'
+        self.file(kit + '/bin/job')
+        self.write(units + 'job.service', f'[Service]\nType=oneshot\nExecStart=/usr/bin/python3 -I -B {kit}/bin/job run ; /tmp/x\n')
+        self.write(units + 'fork-job.service', f'[Service]\nExecStart=/usr/bin/python3 -I -B {kit}/bin/job run "a;b"\n')
+        self.assertEqual(self.found(), [('machine-tools.no-source', units + 'job.service')])
+
     def test_user_package_links_must_agree_with_the_bin_manifest(self):
         package = self.HOME + '/.local/lib/node_modules/@scope/tool'
         self.write(package + '/package.json', '{"bin":{"cli":"./bin/main"}}')
