@@ -40,7 +40,10 @@ that owns it within 10 minutes, once per head, with nothing registered.
 - The owner is its writer, not the orchestrator above it: a delegated thread that links the pull
   request (`link_pull_request`) wins over its parent's link; otherwise the thread updated last that
   links it. An archived one hands over to its nearest live parent, and when every one is archived,
-  the project's orchestrator ([`server.threadRoles`](server.threadRoles.md)) gets it. With `scope: "all"`, a pull request no
+  the project's orchestrator ([`server.threadRoles`](server.threadRoles.md)) gets it. A
+  `blocked` or `conflict` head has one answerer: a thread that links it, while one is live; else
+  the slot filler's rebase writer, and nobody is woken while a slot filler steps that repository
+  (the pr-steps route, [README](../README.md#pull-request-steps-route-apifork-pr-steps)). With `scope: "all"`, a pull request no
   thread links (armed by hand) goes to the orchestrator too
   ([#162](https://github.com/scuttletoby/t3code/issues/162)); with `linked` (default) it is left out.
 - Delivery: one message per thread per sweep, all its pull requests in it, queued after the

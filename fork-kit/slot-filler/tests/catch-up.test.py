@@ -8,7 +8,7 @@ Real git repositories in a temp folder; GitHub is a fake `gh` (a PR list file an
   python3 -I -B fork-kit/slot-filler/tests/catch-up.test.py
 """
 import datetime, fcntl, importlib.machinery, importlib.util, json, os, shutil, subprocess, sys, tempfile, threading
-import contextlib, io, unittest
+import contextlib, io, types, unittest
 from unittest import mock
 
 THIS = os.path.abspath(__file__)
@@ -1148,6 +1148,35 @@ class CatchUp(Base):
         self.put('w-fix-1', {'id': 'w-fix-1', 'kind': 'writer', 'pr': 1, 'title': '#1 fix', 'repo': 'o/other'})
         self.run_tool()
         self.assertNotEqual(self.repo.branch('pr1'), self.repo.pr_heads[1])
+
+    def test_a_conflict_its_writer_thread_answers_queues_no_writer_until_t3_hands_it_over(self):
+        """Fork #880 S4: one answerer. T3 (pr-steps, autostep's request) says the PR's own writer thread answers it:
+        no rebase writer; once T3 hands it to the slot filler (its writer never pushed), ours is queued."""
+        with open(self.cfg_path) as f:
+            cfg = json.load(f)
+        cfg['autostep'] = {'enabled': True}
+        with open(self.cfg_path, 'w') as f:
+            json.dump(cfg, f)
+        self.repo.catch_up()
+        head = self.repo.pr_heads[2]
+        sf = cu.Tool.slot_filler(types.SimpleNamespace())
+        asked = []
+
+        def answer(by):
+            def pr_steps(body):
+                asked.append(body)
+                return {'state': 'ok', 'contract': sf.STEPS_CONTRACT, 'steps': [
+                    {'number': 2, 'head': head, 'step': {'type': 'wait', 'why': 'w'},
+                     'answer': {'by': by, 'why': f'its writer thread t-9 answers it ({by})'}}]}
+            return mock.Mock(return_value=mock.Mock(pr_steps=pr_steps))
+        with mock.patch.object(sf, 'Api', answer('writer')):
+            out = self.run_tool()
+        self.assertEqual(self.ours(2), [])
+        self.assertTrue(any('no rebase writer queued: its writer thread t-9' in line for line in out), out)
+        self.assertEqual(asked[0]['repository'], 'o/r')
+        with mock.patch.object(sf, 'Api', answer('filler')):
+            self.run_tool()
+        self.assertEqual(self.ours(2), [f'{self.item_id(2, head)}.json'])
 
     def test_started_writer_blocks_while_live_only(self):
         self.repo.catch_up()

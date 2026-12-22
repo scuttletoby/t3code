@@ -1,12 +1,18 @@
 /**
  * Fork (issue 880): `wait_list`'s armed rows. Questions: does scope `thread` list only the pull
  * requests that wake the caller and `project` every one of its project? Is nothing listed while
- * the sweep is off, and does a failed sweep, or a repository left out, say so?
+ * the sweep is off, and does a failed sweep, or a repository left out, say so? Who answers a
+ * blocked head: its live writer, the slot filler, or nobody yet?
  */
 import { describe, expect, it } from "@effect/vitest";
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 
-import { armedRowsFor, publishArmedReport } from "./armedRows.ts";
+import {
+  armedRowsFor,
+  judgeBlockAnswer,
+  publishArmedReport,
+  TAKEOVER_MINUTES,
+} from "./armedRows.ts";
 import type { ArmedRow } from "./armedSweep.ts";
 
 const PROJECT = ProjectId.make("project-1");
@@ -29,6 +35,8 @@ const row = (
   threadId,
   projectId,
   wake: "sent",
+  writer: true,
+  wokenAt: null,
 });
 
 describe("armedRowsFor", () => {
@@ -101,5 +109,38 @@ describe("armedRowsFor", () => {
       error: "left out: acme/big: more than 200 open pull requests of ours, the rest not read",
       pullRequests: [{ pullRequest: "acme/app#1" }],
     });
+  });
+});
+
+describe("judgeBlockAnswer", () => {
+  const MIN = 60_000;
+  const blocked = (extra: Partial<ArmedRow>): ArmedRow => ({
+    ...row(1, ME, PROJECT),
+    state: "blocked",
+    wokenAt: 10 * MIN,
+    ...extra,
+  });
+  const input = { repository: "acme/app", number: 1, head: "abcdef1234", followed: true };
+  const at = (rows: ReadonlyArray<ArmedRow>, nowMs: number, firstSeenMs = 0) =>
+    judgeBlockAnswer(input, {
+      report: { mode: "on", sweptAt: 10 * MIN, pullRequests: rows },
+      sweepOn: true,
+      firstSeenMs,
+      nowMs,
+    }).by;
+
+  it("the woken writer answers until the takeover, then the slot filler", () => {
+    expect(at([blocked({})], 11 * MIN)).toBe("writer");
+    expect(at([blocked({})], (10 + TAKEOVER_MINUTES) * MIN)).toBe("filler");
+  });
+
+  it("the slot filler answers when no linking thread is live or the wake is capped", () => {
+    expect(at([blocked({ writer: false })], 11 * MIN)).toBe("filler");
+    expect(at([blocked({ wake: "capped" })], 11 * MIN)).toBe("filler");
+  });
+
+  it("a head the sweep has not judged yet waits for it; one it judged and did not list is the filler's", () => {
+    expect(at([], 11 * MIN, 10 * MIN + 1)).toBe("pending");
+    expect(at([], 11 * MIN, 9 * MIN)).toBe("filler");
   });
 });

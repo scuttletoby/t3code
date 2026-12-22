@@ -28,7 +28,8 @@ case "$*" in
   "pr edit"*) [ -e "$FAKE/edit_fail" ] && exit 1; [ -e "$FAKE/add_fail" ] && case " $* " in *" --add-label "*) exit 1;; esac; [ -e "$FAKE/remove_fail" ] && case " $* " in *" --remove-label "*) exit 1;; esac; for ((i = 0; i < ${#args[@]}; i++)); do [ "${args[i]}" = --add-label ] && echo "$3 ${args[i+1]}" >>"$FAKE/labels"; done; true;;
   "pr merge "*" --disable-auto"*) echo "$3" >>"$FAKE/disable_auto";;
   "pr merge"*) [ -e "$FAKE/merge_fail" ] && exit 1
-    case " $* " in *" --admin "*) ;; *) [ -e "$FAKE/merge_policy" ] && { [ -e "$FAKE/off_on_refuse" ] && cp "$FAKE/off_on_refuse" "$FAKE/view_pre"; echo "X the base branch policy prohibits the merge." >&2; exit 1; };; esac
+    case " $* " in *" --admin "*) ;; *) [ -e "$FAKE/merge_behind" ] && { echo "X the head branch is not up to date with the base branch" >&2; exit 1; }
+      [ -e "$FAKE/merge_policy" ] && { [ -e "$FAKE/off_on_refuse" ] && cp "$FAKE/off_on_refuse" "$FAKE/view_pre"; echo "X the base branch policy prohibits the merge." >&2; exit 1; };; esac
     echo "$3" >>"$FAKE/merged"
     a=""; case " $* " in *" --admin "*) a=" admin";; esac; echo "$3 $(flag --match-head-commit)$a" >>"$FAKE/merge_calls";;
   "pr comment"*) { echo -n "$3 "; cat "$(flag --body-file)"; } >>"$FAKE/comments"
@@ -43,6 +44,8 @@ case "$*" in
   "api repos/$REPO/actions/runs/900/jobs"*) jq -r "$(flag --jq)" "$FAKE/mainjobs.json";;
   "api repos/$REPO/issues/"*/events*) e=${2#repos/$REPO/issues/}; e=${e%%/*}
     if [ -e "$FAKE/events/$e.json" ]; then jq -r "$(flag --jq)" "$FAKE/events/$e.json" 2>/dev/null; else echo '[]' | jq -r "$(flag --jq)"; fi;;
+  "api -X PUT repos/$REPO/pulls/"*/update-branch*) [ -e "$FAKE/update_fail" ] && { echo "HTTP 422: merge conflict" >&2; exit 1; }
+    p=${4#repos/$REPO/pulls/}; echo "${p%%/*} $(flag -f)" >>"$FAKE/updates";;
   "issue list"*) cat "$FAKE/issues.json" 2>/dev/null || echo "[]";;
   "issue create"*) n=$(( $(jq length "$FAKE/issues.json" 2>/dev/null || echo 0) + 100 ))
     jq --arg t "$(flag --title)" --argjson n "$n" '. + [{number:$n,title:$t}]' "$FAKE/issues.json" 2>/dev/null >"$FAKE/i.tmp" \
@@ -100,6 +103,7 @@ ok "basic: run again merges nothing more" "$(fast; wc -l <"$FAKE/merge_calls")" 
 ok "basic: merge-ready once per head" "$(grep -c '^12 ' "$FAKE/labels")" "1"
 ok "basic: one head run for the cheap head, on its branch, none again" "$(cat "$FAKE/dispatches")" "workflow run fork-tests.yml -R scuttletoby/t3code --ref b12 -f ref=head12 -f head=true"
 ok "basic: idle marker when nothing merged" "$([ -e "$T/s/conveyor-idle" ] && echo yes || echo no)" "yes"
+ok "basic: no update from main for a PR that merges as it is" "$(grep -c update-branch "$FAKE/calls.log")" "0"
 
 # 1b. A label write that fails (rate limit) logs no success and is tried again next run.
 setup labelfail
@@ -117,6 +121,13 @@ ok "conflict: catch-up once per head+tip" "$(tr '\n' ' ' <"$FAKE/catchup.calls")
 echo tip2 >"$FAKE/tip"; fast >/dev/null
 ok "conflict: asked again after main moved" "$(wc -l <"$FAKE/catchup.calls")" "4"
 ok "conflict: no label, no merge" "$(cat "$FAKE/labels" "$FAKE/merge_calls" 2>/dev/null | wc -l)" "0"
+
+# 2b. Green, but GitHub refuses the merge while it reads BEHIND (a base that requires up to date): GitHub's update
+#     branch once per head + main tip, no admin merge, no label; asked again after main moved.
+setup behind
+jq -s . <(pr 3 green MERGEABLE | jq -c '.mergeStateStatus="BEHIND"') >"$FAKE/prs.json"; touch "$FAKE/merge_behind"
+fast >/dev/null; fast >/dev/null; echo tip2 >"$FAKE/tip"; fast >/dev/null
+ok "behind: one update per head + tip, no admin merge, no label" "$(tr '\n' ' ' <"$FAKE/updates")$(cat "$FAKE/merge_calls" "$FAKE/labels" 2>/dev/null | wc -l)" "3 expected_head_sha=head3 3 expected_head_sha=head3 0"
 
 # 3. Hold file: nothing labelled or merged. 4. Merge refused: the next run tries again.
 setup hold
@@ -327,6 +338,7 @@ setup headrefused; jq -s . <(pr 64 cheap MERGEABLE '["fork:merge-ready"]') >"$FA
 echo "could not create workflow dispatch event: HTTP 422: Unexpected inputs provided: [\"head\"]" >"$FAKE/dispatch_fail"
 fast >/dev/null; fast >/dev/null
 ok "head run: refused for good: recorded, logged once, sent no more" "$(cat "$T/s/merge-fast-head-runs") $(grep -c 'refused at' "$T/s/conveyor.log") $(grep -c 'workflow run' "$FAKE/calls.log")" "64 head64 refused 1 1"
+ok "head run: refused for good: one clean update from main per head + tip, the head as its lease" "$(cat "$FAKE/updates")" "64 expected_head_sha=head64"
 ok "head run: closed PRs' lines trimmed" "$(jq -s . <(pr 65 green MERGEABLE) >"$FAKE/prs.json"; fast >/dev/null; cat "$T/s/merge-fast-head-runs" | wc -l)" "0"
 
 # 5h. The label comes off between the bypass comment and the --admin call (bypass and merge policy): no --admin merge;

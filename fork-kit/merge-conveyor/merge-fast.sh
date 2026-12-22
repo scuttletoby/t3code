@@ -52,6 +52,12 @@
 #     (push, or re-run it by hand). A refusal that cannot change for that commit (its workflow file has no
 #     `head` input or no workflow_dispatch): "refused", logged once. Any other failed dispatch: logged once per head
 #     ("error"), tried again quietly each run. A head that moved before the dispatch: next run.
+#   - BEHIND only (#880 S4): a ready PR that cannot merge as it is only because main moved on gets GitHub's update
+#     branch (a clean merge of main, as pr-queue's #1035), with its head as a lease, once per head + main tip
+#     (update_base): a green merge GitHub refused while it reads BEHIND (a project whose base requires up to date),
+#     or a head run refused for good (its head's workflow file is too old: the update brings main's). Never a PR
+#     that can merge as it is (no up-to-date waits, no extra CI run), never a label: fork:merge-blocked is not this
+#     lane's; the ready label stays on, so the new head merges once green. A conflict is CONFLICTING above.
 #   - anything else (pending, UNKNOWN mergeable, head moved): left for a later run. Nothing is relabelled.
 #   - fork:merge-ready is the merge switch (12-19, #2166: merged 12 min after an agent took the label off to hold it).
 #     A GREEN merge and an owner bypass happen only while it is on. Off (taken_off): someone took it off when the
@@ -82,7 +88,10 @@
 # holds: the label goes on); a missing $HR is rebuilt from GitHub's run list; their lines name a head, so old lines never match a new head (an old $FF line of a head
 # still CHEAP, labelled for a full run that never came, gets its head run). $RO, $PO, $SELF and $HR keep only open
 # PRs' lines (trimmed at each full PR list).
-# A hold (merge-hold file, a workflows.movesBase run going) stops it before every merge.
+# An update ($UP) is recorded after GitHub answered: a stop before that asks again, and the lease (the head it read)
+# makes a second ask for a head that moved a refusal, never a second merge of main. A head that moves during the
+# update is the next run's: the new head is judged anew. An old or missing $UP only means the update is asked once more.
+# A hold (merge-hold file, a workflows.movesBase run going) stops it before every merge and every update.
 # Settings (env): MF_CONFIG (the project's config, needed) and MF_DIR (the state folder, needed): either missing or
 # wrong = nothing merged, exit 1. Optional: MF_HEAD_RUNS (2: head runs sent per conveyor call), MF_MAX (20),
 # MF_CU_BIN + MF_CU_CONFIG (catch-up-rebase, its config), MF_SLEEP. workflows.pullRequest's head run takes the inputs
@@ -136,6 +145,7 @@ SELF="$S/merge-fast-self-off"   # "<n> <head>": the conveyor took the ready labe
 HR="$S/merge-fast-head-runs"   # HR: "<n> <head>[ refused| ended| error]": head run sent / refused for good / ended still CHEAP (logged) / dispatch error logged
 HEADMAX="${MF_HEAD_RUNS:-2}"; HRN=0   # head runs GitHub took in this conveyor call
 case "$HEADMAX" in ''|*[!0-9]*) HEADMAX=2;; esac
+UP="$S/merge-fast-updates"   # "<n> <head> <main tip>": GitHub answered an update from main there (update_base)
 PO="$S/merge-fast-posted"   # "<n> <head> <bypass|policy>": that bypass's comment (+ issues, jsonl line) is posted
 declare -A TK=()   # taken_off's answer per "<n> <head>" this run
 CU_BIN="${MF_CU_BIN:-$HOME/.local/lib/slot-filler/catch-up-rebase}"; CU_CFG="${MF_CU_CONFIG:-$HOME/.config/slot-filler/config.json}"
@@ -190,7 +200,7 @@ list_prs(){ # the open PRs on the base branch into LIST, once per round: every p
   # Keep only open PRs' lines in the per-PR records (a full list only: under the limit).
   if [ "$(jq length <<<"$LIST")" -lt 100 ]; then
     o=" $(jq -r '[.[].number]|join(" ")' <<<"$LIST") "
-    for f in "$RO" "$PO" "$SELF" "$HR"; do
+    for f in "$RO" "$PO" "$SELF" "$HR" "$UP"; do
       [ -s "$f" ] || continue
       awk -v o="$o" 'index(o, " " $1 " ")' "$f" >"$f.tmp" && mv -f "$f.tmp" "$f"
     done
@@ -257,7 +267,8 @@ head_run(){ # <n> <head> <what>: at most one full run of $FULLWF at this head (i
   # once GitHub took it; "refused" / "ended" (a finished workflow_dispatch run of it on the head, whoever sent it) /
   # "error", each logged once (header). Non-zero when nothing was sent or recorded (tried again next run).
   local n=$1 h=$2 br o runs
-  grep -qE "^$n $h (refused|ended)\$" "$HR" 2>/dev/null && return 0
+  grep -qxF "$n $h refused" "$HR" 2>/dev/null && { update_base "$n" "$h" "head run refused for good"; return 0; }
+  grep -qxF "$n $h ended" "$HR" 2>/dev/null && return 0
   runs=$(gh_ run list -R "$R" --workflow "$FULLWF" --commit "$h" -L 20 --json status,event,conclusion 2>/dev/null) || return 1
   jq -e 'type == "array"' <<<"$runs" >/dev/null 2>&1 || return 1
   jq -e 'any(.[]; .status != "completed")' <<<"$runs" >/dev/null && return 1   # a run on this head is not finished
@@ -280,11 +291,25 @@ head_run(){ # <n> <head> <what>: at most one full run of $FULLWF at this head (i
   case "$o" in
     *"Unexpected inputs"*|*"does not have 'workflow_dispatch' trigger"*)   # that commit's workflow file: cannot change
       sed -i "/^$n $h error\$/d" "$HR" 2>/dev/null; echo "$n $h refused" >>"$HR"
-      log "#$n fast: head run of $FULLWF refused at ${h:0:12} ($o): not tried again at this head; a push brings the new workflow file";;
+      log "#$n fast: head run of $FULLWF refused at ${h:0:12} ($o): not tried again at this head; an update from $BASE brings the new workflow file"
+      update_base "$n" "$h" "head run refused for good";;
     *) grep -qxF "$n $h error" "$HR" 2>/dev/null || { echo "$n $h error" >>"$HR"
          log "#$n fast: error: could not dispatch the head run at ${h:0:12} ($o): tried again each run, logged once"; }
        return 1;;
   esac
+}
+update_base(){ # <n> <head> <why>: GitHub's update branch (a clean merge of main) for a ready PR that cannot merge as it
+  # is only because main moved on; the head is the lease. Once per head + main tip, after the hold. Never a label.
+  local n=$1 h=$2 t o why
+  tip; t=$TIP; [ -n "$t" ] || return 0
+  grep -qxF "$n $h $t" "$UP" 2>/dev/null && return 0
+  if why=$(merge_held); then log "fast: held before updating #$n: $why"; return 0; fi
+  if o=$(gh_ api -X PUT "repos/$R/pulls/$n/update-branch" -f expected_head_sha="$h" 2>&1); then
+    log "#$n fast: $3 at ${h:0:12}: updated from $BASE (GitHub's update branch, a clean merge); CI runs on the new head"
+  else
+    log "#$n fast: $3 at ${h:0:12}: GitHub refused the update from $BASE ($(tr -s '\n' ' ' <<<"$o" | cut -c1-200)): asked again when $BASE moves"
+  fi
+  echo "$n $h $t" >>"$UP"
 }
 ready_off(){ # <n> <head>: a head that would merge (green, or a bypass) but fork:merge-ready is off. Never merges here.
   local n=$1 h=$2
@@ -505,6 +530,9 @@ while [ "$merged" -lt "$MAX" ]; do
                       gh_ pr edit "$n" -R "$R" --add-label "$DEFER" >/dev/null 2>&1 || log "#$n fast: $DEFER label not added (the jsonl has it)"
                       [ "$merged" -lt "$MAX" ] || break;;
           *) log "#$n fast: merge rc=$rc ($(tr -s '\n' ' ' <<<"$mo" | cut -c1-200)), state now '${mc:-unreadable}': next run"
+             # Refused while GitHub reads it BEHIND (its base requires up to date): one clean update from main.
+             [ "$(gh_ pr view "$n" -R "$R" --json mergeStateStatus,headRefOid --jq '"\(.mergeStateStatus) \(.headRefOid)"' 2>/dev/null)" = "BEHIND $h" ] \
+               && { update_base "$n" "$h" "green, but $BASE requires it up to date"; continue; }
              # GitHub's "base branch policy prohibits" on a head this run read green (every check's newest run, the
              # five the ruleset requires among them): seen on heads whose newest Fork tests run is a label's, which
              # has none of the required checks. Owner bypass (approved 12-18): one --admin merge at the same head,
