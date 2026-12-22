@@ -29,11 +29,12 @@ request's code; the proof only ever warns.
 
   python3 -I root_cause.py --repo OWNER/NAME (--pr N | --issue N) [--mode report|require|off]
       [--labels bug,type:bug] [--title REGEX] [--prove true --command 'TEMPLATE WITH {files}' --path DIR]
-Writes status=not-a-fix|ok|lacking|could-not-read, missing=<JSON array of part names> and issues=<JSON array of the
+Writes status=not-a-fix|ok|lacking|could-not-read, missing=<JSON array of part names>, issues=<JSON array of the
 bug issues' numbers>, tests=<JSON array of the named test files the pull request adds or changes> and, with --prove
-true, proof=fails-on-base|passes-on-base|could-not-run|skipped and load-error=true|false to $GITHUB_OUTPUT (with --issue: status=rerun|could-not-read, rerun=<JSON array of the pull
-requests whose run was re-run> and failed=<JSON array of those whose re-run failed>; could-not-read when nothing
-was re-run and a failure was not a run older than 30 days). report (the default) never fails; require exits 1 when
+true, proof=fails-on-base|passes-on-base|could-not-run|skipped and load-error=true|false to $GITHUB_OUTPUT (with
+--issue: status=rerun|could-not-read, rerun=<JSON array of the pull requests whose run was re-run> and
+failed=<JSON array of those whose re-run failed>; could-not-read when nothing was re-run and a failure was not a run
+older than 30 days). report (the default) never fails; require exits 1 when
 the status is lacking or could-not-read (and on bad arguments or an unforeseen error); off checks nothing.
 """
 import argparse, json, os, re, subprocess, sys
