@@ -27,7 +27,7 @@ Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library 
 | `heavy leftovers`            | looks only: each leftover older than a limit, with its owner and age (below)                       |
 | `heavy docker-label`         | the owner label for a container a test starts (below)                                              |
 | `heavy --kind K <cmd>`       | waits in the memory queue until the job fits, then runs it (`--mb`, `--wait`, `--stall`, `--step`) |
-| `heavy queue [--json]`       | what the memory queue runs and holds, and the figures behind it                                    |
+| `heavy queue [--json]`       | what the memory queue runs and holds, its figures, and the capacity rule's answer for a new job    |
 | `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too)                                                   |
 | `heavy --measure K <cmd>`    | runs it as usual and records its peak memory under the kind K (below)                              |
 | `heavy capacity ...`         | the front of the machine's capacity check: a kind becomes its measured MB (below)                  |
