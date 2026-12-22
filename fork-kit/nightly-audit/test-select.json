@@ -7,11 +7,12 @@
         "fork-kit/nightly-audit/**",
         "fork-kit/common/daytime_review.py",
         ".github/nightly-audit.json",
+        ".github/fork-lens-fit.md",
         ".github/fork-pr-queue.json",
         ".github/workflows/fork-tests-full.yml",
         ".github/workflows/fork-release.yml"
       ],
-      "why": "its own folder, the daytime gate its test asks about its items, and the project config it loads with what that config names (gate rules, suite and deploy workflows)"
+      "why": "its own folder, the daytime gate its test asks about its items, and the project config it loads with what that config names (gate rules, lens prompt, suite and deploy workflows)"
     }
   ]
 }

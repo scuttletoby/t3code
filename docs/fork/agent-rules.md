@@ -25,8 +25,8 @@ enforces a rule, the tool is the authority.
 
 ## General first
 
-- CI, review, agent and ops tooling is general by default: project facts in a project config file, project-only
-  parts in a thin adapter, a "General vs project" section in each pull request. _Why: the next project gets it._
+- CI, review, agent and ops tooling is general by default: project facts in project config, project-only parts in
+  a thin adapter, "General vs project" and "Layer below" sections in each PR. _Why: the next project gets it._
 - A check that refuses beats a rule in a doc; call a guard a security boundary only when it is one.
   _Why: agents forget; checks do not._
 - No guessed waits, no time gates: wait on real progress, advance when the check passes. _Why: guesses fail._
