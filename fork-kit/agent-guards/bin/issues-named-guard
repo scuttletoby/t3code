@@ -14,7 +14,7 @@ body not known whole, no clone of that repository, no network, past SECONDS) the
 CI still checks the body. One GitHub query at most per call: only the first body of a call is checked.
 Fail open (exit 1, said on stderr): it saves a CI round, it guards nothing else. Tests: tests/issues-named.test.py
 """
-import io, json, os, re, subprocess, sys, tarfile, tempfile
+import io, json, os, re, signal, subprocess, sys, tarfile, tempfile
 
 NAME = 'issues-named-guard'
 TOOLS = {'Bash', 'Monitor'}
@@ -39,14 +39,20 @@ def _settings():
 SETTINGS, SETTINGS_PROBLEM = _settings()
 
 
+_RG = []
+
+
 def rule_guard():
     """bin/rule-guard as a module: its shell and gh reader, not a second one."""
+    if _RG:
+        return _RG[0]
     import importlib.machinery, importlib.util
     loader = importlib.machinery.SourceFileLoader('rule_guard', os.path.join(os.path.dirname(os.path.realpath(__file__)),
                                                                             'rule-guard'))
     spec = importlib.util.spec_from_loader('rule_guard', loader)
     mod = importlib.util.module_from_spec(spec)
     loader.exec_module(mod)
+    _RG.append(mod)
     return mod
 
 
@@ -151,17 +157,21 @@ def run_check(repo, body, number, head, cwd):
                 os.path.join(tmp, row['config']), '--body-file', '-']
         argv += ['--pr', str(number)] if number else ['--head', head] if head else []
         env = {k: v for k, v in os.environ.items() if not k.startswith('GITHUB_')}
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             cwd=tmp, start_new_session=True,
+                             env=dict(env, GITHUB_OUTPUT=out_file, GH_PROMPT_DISABLED='1', GH_NO_UPDATE_NOTIFIER='1'))
         try:
-            p = subprocess.run(argv, input=body, capture_output=True, text=True, timeout=SECONDS, cwd=tmp,
-                               env=dict(env, GITHUB_OUTPUT=out_file, GH_PROMPT_DISABLED='1', GH_NO_UPDATE_NOTIFIER='1'))
+            stdout, stderr = p.communicate(body, timeout=SECONDS)
         except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)   # its gh too
+            p.communicate()
             return None, f'the check had no answer from GitHub within {SECONDS} s'
         try:
             with open(out_file, encoding='utf-8') as f:
                 status = re.search(r'^status=(.*)$', f.read(), re.M).group(1)
         except (OSError, AttributeError):
             status = None
-    lines = [re.sub(r'^::(error|warning|notice)::', '', ln) for ln in p.stdout.splitlines() if ln.strip()]
+    lines = [re.sub(r'^::(error|warning|notice)::', '', ln) for ln in stdout.splitlines() if ln.strip()]
     if status == 'lacking' and p.returncode == 1:
         return (f'Refused by {NAME}: this pull request body fails the "Issues named" check that CI runs on it '
                 f'({ref.removeprefix("refs/remotes/")}\'s {CHECK}):\n' + '\n'.join(lines)
@@ -170,7 +180,7 @@ def run_check(repo, body, number, head, cwd):
         return None, None
     if status == 'lacking':   # the check only warns for this pull request
         return None, 'the "Issues named" check warns: ' + ' '.join(ln for ln in lines if 'issue-state: ' in ln)[:600]
-    why = ([ln for ln in lines if ln.startswith('issue-state: ')] or (p.stderr.strip().splitlines() or [''])[-1:])[0]
+    why = ([ln for ln in lines if ln.startswith('issue-state: ')] or (stderr.strip().splitlines() or [''])[-1:])[0]
     return None, f'the check could not run ({why[:300] or f"exit {p.returncode}"})'
 
 
