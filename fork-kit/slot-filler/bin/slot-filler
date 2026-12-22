@@ -1445,15 +1445,19 @@ def item_system(it):
 def heavy_level(path=HEAVY_PATH, timeout=HEAVY_TIMEOUT_S):
     """This machine's memory pressure level by the capacity rule, the one t3-capacity reports (the host kit's `heavy
     facts` level, whose cache carries the rule's hold-down; one rule, no PSI limits of the filler's own): 'none'
-    (the rule's ok), 'elevated' or 'severe'. None when the kit is missing, slow, broken or gives no level: unknown,
-    never calm (read_local_memory then reads PSI by the rule's limits, psi_level). heavy exits 75 when busy; its
-    answer still holds the level."""
+    (the rule's ok), 'elevated' or 'severe'. The level is per group and this filler starts agents, so it asks for an
+    agent kind: without one the kit judges a job's group (#2335). None when the kit is missing, slow, broken, could
+    not answer (exit 1) or gives no level: unknown, never calm (read_local_memory then reads PSI by the rule's
+    limits, psi_level). heavy exits 75 when busy; its answer still holds the level."""
     if not os.access(path, os.X_OK):
         return None
     try:
-        r = subprocess.run([path, 'facts'], capture_output=True, text=True, timeout=timeout)
+        r = subprocess.run([path, 'facts', '--kind', HEAVY_KINDS['writer']], capture_output=True, text=True,
+                           timeout=timeout)
         d = json.loads(r.stdout)
     except (OSError, subprocess.TimeoutExpired, ValueError, RecursionError):
+        return None
+    if r.returncode not in (0, 75):
         return None
     level = d.get('level') if isinstance(d, dict) else None
     return LEVELS.get(level) if isinstance(level, str) else None
