@@ -7,6 +7,7 @@
         stacks.teardown(name)                   # containers, volumes and networks of the stack gone (idempotent)
         stacks.release(name)                    # teardown + the lease gone (idempotent)
     stacks.list()                               # every stack: lease, containers, busy (by whom, since), stale reason
+    stacks.in_use()                             # [(name, why)] of held or running stacks: the host is busy (free/v1)
 
 A lease is a JSON file <root>/<name>.json: {"schema": "stack-lease/1", "name", "project", "slot", "ports": {key: host
 port}, "owner", "created"}, written by tmp+fsync+rename. Port block N is port_base + N*block .. +block-1; a block is
@@ -216,13 +217,16 @@ class Stacks:
     def _leases(self):
         """{name: lease, or None when it is damaged} of every lease file."""
         out = {}
-        if self.root.is_dir():
-            for f in sorted(self.root.glob('*.json')):
-                try:
-                    doc = json.loads(f.read_text())
-                except (OSError, ValueError):
-                    doc = None
-                out[f.stem] = doc if self._lease_ok(doc, f.stem) else None
+        try:
+            files = sorted(n for n in os.listdir(self.root) if n.endswith('.json'))
+        except FileNotFoundError:
+            return out          # no state root yet; one that cannot be listed raises (a glob would say "no leases")
+        for n in files:
+            try:
+                doc = json.loads((self.root / n).read_text())
+            except (OSError, ValueError):
+                doc = None
+            out[n[:-5]] = doc if self._lease_ok(doc, n[:-5]) else None
         return out
 
     def ports(self, slot, offsets):
@@ -297,6 +301,27 @@ class Stacks:
             out.append({'name': name, 'project': self.project(name), 'lease': lease, 'containers': cs, 'busy': busy,
                         'heldBy': self.holder(name) if busy else None,
                         'stale': None if busy else self._stale(name, name in leases, lease, cs)})
+        return out
+
+    def in_use(self):
+        """[(name, why)] of the stacks that make this host busy (#994 S4): every held stack, leased or not, every
+        leased stack that runs (not stale), and every damaged lease (whether it runs cannot be told). Stale stacks and
+        orphans are not in use. No state root: none. Docker is asked only for a lease that is not held. A state root
+        or lock folder that cannot be listed raises OSError, never "none in use"."""
+        try:
+            locks = os.listdir(self.root / '.locks')
+        except FileNotFoundError:
+            locks = []
+        held = {n[:-5] for n in locks if n.endswith('.lock') and NAME_RE.match(n[:-5]) and self.busy(n[:-5])}
+        leases, out = self._leases(), []
+        for name in sorted(held | set(leases)):
+            if name in held:
+                h = self.holder(name) or {}
+                out.append((name, f'held by {str(h.get("owner") or "?")[:60]} since {h.get("since") or "?"}'))
+            elif leases[name] is None:
+                out.append((name, 'damaged lease: whether it runs cannot be told'))
+            elif self._stale(name, True, leases[name], self.docker.containers(self.project(name))) is None:
+                out.append((name, 'runs'))
         return out
 
     def _stale(self, name, leased, lease, containers):
