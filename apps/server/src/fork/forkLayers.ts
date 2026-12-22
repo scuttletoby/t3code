@@ -57,6 +57,7 @@ import * as RoleQuestionRoutes from "./roleQuestionRoutes.ts";
 import * as RunRecorder from "./runRecords/RunRecorder.ts";
 import * as OutsideInputMarks from "./outsideInputMarks.ts";
 import * as OverseerProviders from "./overseerProviders.ts";
+import * as OrchestratorStateSources from "./orchestratorStateSources.ts";
 import * as OwnerQuestionThreadEnd from "./ownerQuestionThreadEnd.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import * as SteerIn from "./steerIn.ts";
@@ -106,7 +107,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   // Shadow of a notice digest (one wake per decision): counts, holds nothing.
   NoticeDigestShadow.layer,
   HeadlessUsageRefresher.layer,
-  HandoffService.layer,
+  // The orchestratorState sources: part 1 of a handoff and the state_now tool run them (issue 851).
+  HandoffService.layer.pipe(Layer.provideMerge(OrchestratorStateSources.layer)),
   // A thread stopped at its account's limit, its resume armed, resumes now on the next account
   // in the order with room (issue 881), instead of waiting for the reset.
   LimitResumeAccount.layer,

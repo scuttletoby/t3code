@@ -507,6 +507,8 @@ The new session's first message has these parts:
    an answer), and the watched pull requests with their checks. An agent reads the same lists at any
    time with the T3 tool `state_now` (no arguments, its own thread; in the `waits` group and the
    narrow `read` group), which also lists the linked pull requests the thread does not watch.
+   Both end with the output of each [`orchestratorState`](settings/server.orchestratorState.md)
+   source under its name (none set: nothing).
 2. **The old session's own handoff**, from the setting's `source`:
    - **`none`** (the default, and a handoff setting saved before the sources existed): no part 2
      but a line that no source is set. Nothing else runs.

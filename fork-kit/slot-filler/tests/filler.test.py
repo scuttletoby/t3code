@@ -986,6 +986,46 @@ class Caps(Base):
         self.assertEqual(self.run_filler(), 0)
         self.assertIn('late', self.started_ids())
 
+    def test_status_for_one_parent_lists_only_its_items_with_why_each_waits(self):
+        self.cfg['parents'] = [{'id': 'thread-sub'}]
+        self.w.api.own = {'thread-sub': []}
+        self.item('mine-runs', priority=9, parentThreadId='thread-sub')
+        self.item('mine-text', parentThreadId='thread-sub', waitsFor='after #12')
+        self.item('mine-later', folder=os.path.join(self.tmp, 'backlog'), parentThreadId='thread-sub',
+                  waitsFor='#13 merged')
+        self.item('theirs', waitsFor='after #14')
+        self.item('theirs-runs')
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['mine-runs', 'theirs-runs'])
+        self.item('mine-held', folder=os.path.join(self.q, 'held'), parentThreadId='thread-sub')
+        self.item('theirs-held', folder=os.path.join(self.q, 'held'))
+        for iid, parent in (('mine-sent', 'thread-sub'), ('theirs-sent', 'thread-orch')):
+            sf.write_json(os.path.join(self.state, 'inflight', iid + '.json'),
+                          {'machine': 'north', 'requestId': 'r-' + iid, 'parentThreadId': parent, 'item': {'id': iid}})
+        before = self.snapshot()
+
+        def text():
+            out = io.StringIO()
+            self.assertEqual(sf.parent_status(self.cfg, 'thread-sub', self.w, out), 0)
+            return out.getvalue()
+
+        free = ('"waitsFor" is free text ({!r}): the filler cannot check it, so the item never starts; put the '
+                'condition in readyWhen/waitsFor as data: [{{"type":"pr-merged","pr":<n>}}, ...]; kept')
+        self.assertEqual(text().splitlines(), [
+            'starting mine-sent on north: the start is sent, with no clear answer yet',
+            'queued mine-text: refused mine-text.json: ' + free.format('after #12'),
+            'backlog mine-later: refused backlog/mine-later.json: ' + free.format('#13 merged'),
+            'held mine-held: outside the focus',
+            'started mine-runs: task task-1 on local (running)',
+        ])
+        self.w.api.down = True
+        self.assertIn('started: unread (T3: GET /api/fork/delegate: connection refused)', text())
+        self.assertEqual(self.snapshot(), before)          # read-only
+        self.assertEqual(sf.parent_status(self.cfg, 'thread-none', self.w, io.StringIO()), 0)
+        out = io.StringIO()
+        sf.parent_status(self.cfg, 'thread-none', self.w, out)
+        self.assertEqual(out.getvalue(), 'nothing queued, held or started for this thread\n')
+
     def test_the_token_file_must_be_private(self):
         path = self.write('token', 'secret-token-value\n')
         api = sf.Api({'server': {'tokenFile': path}})

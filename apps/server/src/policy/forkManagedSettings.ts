@@ -20,6 +20,7 @@ const WHOLE_ONLY = [
   "mcpSubagentProfile",
   "mcpThreadProfiles",
   "modelPolicy",
+  "orchestratorState",
   "placement",
   "placementNeeds",
   "playtest",
