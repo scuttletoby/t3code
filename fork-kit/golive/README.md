@@ -55,13 +55,18 @@ at any step; one installer at a time. The steps are the cleaner's (`fork-kit/com
   install record). There is no plain copy to keep, so `uninstall` then removes `t3-golive` entirely, with the hand
   folder, like any install of the kit.
 - **Dedicated btrfs subvolume for `backupDir`.** On Linux when `golive.backupDir` is set in the machine file and
-  sits on a `btrfs` filesystem (with `btrfs` installed), `t3-golive-install install` makes `backupDir` its own
-  nested btrfs subvolume (excluded from parent snapshots such as `btrbk` on `@home`, so pruned copies and
-  rehearsal scratch free space right away). An existing folder is copied into a staging subvolume with CoW
-  reflinks (`FICLONE`, plain-copy + SHA256 fallback), verified, atomically exchanged (`renameat2`
-  `RENAME_EXCHANGE`, with two-step rename fallback), and only then is the old folder removed. Holds
-  `<stateDir>/lock` and refuses an unsettled run; safe to run again, to stop at any step, on empty state, and a
-  no-op on non-btrfs disks (ext4, XFS, macOS APFS). `uninstall` leaves `backupDir` untouched.
+  sits on a `btrfs` filesystem, `t3-golive-install install` makes `backupDir` its own nested btrfs subvolume
+  (excluded from parent snapshots such as `btrbk` on `@home`, so pruned copies and rehearsal scratch free space
+  right away). An existing folder is copied into a staging subvolume with CoW reflinks (`FICLONE`, plain-copy +
+  SHA256 fallback), verified, atomically exchanged (`renameat2` `RENAME_EXCHANGE`, with two-step rename fallback),
+  and only then is the old folder removed. backupDir's folder is the T3 user's, so root works only relative to it,
+  opened as `uninstall` opens the state folder, and follows no link there: it makes and deletes the subvolumes (by
+  ioctl, so no `btrfs` command is needed) and hands the new one to backupDir's owner through a descriptor; the copy,
+  the check and removing the old folder run as that owner. Holds `<stateDir>/lock` and does nothing while a run
+  needs settling. Where it cannot move `backupDir` (a run holds the lock, a leftover it did not make, a btrfs error)
+  it says why and leaves it as it was, and the install still finishes: fix that and install again. Safe to run
+  again, to stop at any step, on empty state, and a no-op on non-btrfs disks (ext4, XFS, macOS APFS). `uninstall`
+  leaves `backupDir` untouched.
 - **No uninstall under a run, or while one needs settling.** A golive run, the holder that keeps T3 stopped and the
   switch guard (and its timer) run the code of the version they started with (its real path), so an install keeps
   old version folders (installing the same release over a changed copy swaps in the same code). `uninstall` takes
