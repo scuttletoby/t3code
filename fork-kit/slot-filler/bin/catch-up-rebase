@@ -25,7 +25,9 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       `#<n>`/`PR <n>`/`pull/<n>` in its brief), or a started record like that whose task T3 still calls live
       (when T3 cannot be asked, every such started record counts as live). A writer that is in neither (a
       delegate an orchestrator started directly, a person) cannot be seen; the push lease below still refuses
-      to overwrite anything it pushed. This check runs first and again under the slot filler's lock
+      to overwrite anything it pushed. With autostep on, a writer item is not queued while T3's pr-steps answer
+      says the PR's own writer thread answers it (fork #880 S4: `writer` or `pending`; tried again next run; T3 not answering: queued as before). The
+      writer check runs first and again under the slot filler's lock
       (`<stateDir>/filler.lock`, held across the check, moving our older item aside and the push or the queue
       item, so the filler starts nothing for the PR in between; waited for up to FILLER_LOCK_WAIT_S, then try next
       run). Our own older `rebase-<n>-*` still in the queue is replaced: moved to `<cancelledDir>`, never a
@@ -168,7 +170,7 @@ state):
 Config: the `catchUp` block of the slot filler's config (README.md). Tests: tests/catch-up.test.py.
 """
 import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess
-import sys, tempfile, time, urllib.parse
+import sys, tempfile, time, types, urllib.parse
 
 NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
 # Git ignores the host's global and system config (hooks, url rewrites, signing, log.showSignature) and replace refs;
@@ -361,6 +363,7 @@ class Tool:
         self._children = {}
         self._filler_notes = None
         self._filler_blocked = None
+        self._steps = None   # PR number -> its pr-steps row, read once a run (answered_by_t3)
         self._blocked_logged = set()
         self._briefs = {}
         self._user_cfg = None
@@ -818,6 +821,27 @@ class Tool:
         self._live[parent] = live
         return live
 
+    def answered_by_t3(self, n, head):
+        """Why another agent answers PR n at this head (its writer thread, woken by T3's armed sweep, or the sweep has
+        not judged the head yet), or None: our writer does (fork #880 S4). Asked once a run through the pr-steps route
+        with autostep's request, only while autostep is on; T3 not asked or not answering: None, as before."""
+        if self._steps is None:
+            self._steps = {}
+            try:
+                sf = self.slot_filler()
+                a, _ = sf.Filler.autostep_cfg(types.SimpleNamespace(cfg=self.cfg, q=self.queue_dir))
+                if a is not None and a['repository'].lower() == self.repo.lower():
+                    ans = sf.Api(self.cfg).pr_steps(sf.steps_body(a))
+                    if isinstance(ans, dict) and ans.get('state') == 'ok' and ans.get('contract') == sf.STEPS_CONTRACT:
+                        self._steps = {r.get('number'): r for r in ans.get('steps') or [] if isinstance(r, dict)}
+            except Exception as e:   # noqa: BLE001 -- not asked: our writer answers, as before
+                self.log(f'cannot ask T3 who answers a conflict ({str(e)[:200]}): a writer is queued as before')
+        row = self._steps.get(n) or {}
+        answer = row.get('answer') if row.get('head') == head else None
+        if isinstance(answer, dict) and answer.get('by') in ('writer', 'pending'):
+            return str(answer.get('why'))[:300]
+        return None
+
     def filler_notes(self):
         if self._filler_notes is None:
             try:
@@ -1115,6 +1139,10 @@ class Tool:
             self.log(f'#{n}: its replay is not used: {refused}')
         if tree is not None and refused is None:
             return self.locked_push(st, pr, main, base, tree, why, own_id, tags, one=carried > 0)
+        other = self.answered_by_t3(n, head)
+        if other:
+            self.log(f'#{n}: no rebase writer queued: {other}; next run')
+            return 'retry'
         # keep: a --pr writer for a PR GitHub calls MERGEABLE; the timer must not cancel it as "no longer conflicts".
         return self.locked(n, own_id, lambda: self.queue(st, pr, main, base, files, why, own_id, refused=refused,
                                                           tags=tags, keep=not conflicting))
