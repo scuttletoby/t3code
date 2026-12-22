@@ -1,12 +1,8 @@
 {
   "why": "The thread details card's machine load covers the whole fleet (fork issue 1531): with two or more switched-on machines it hands over to components/fork/fleetLoad/ForkFleetMachineLoad.tsx (one CPU bar and one memory bar over every machine that answers, a colored piece and a legend entry per machine, offline machines named in the legend; the disk rows stay the thread's own machine's, drawn with this file's DiskTooltip, passed as a prop). One namespace import, and after upstream's hooks one fleet hook (gated by upstream's pollingActive) and one early return; with one machine upstream's card renders as before. Tested in components/fork/fleetLoad/fleetLoad.logic.test.ts.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-22",
-    "added": [
-      "import * as ForkFleet from \"../fork/fleetLoad/ForkFleetMachineLoad\"; // Fork: fleet machine load (issue 1531)",
-      "const fleet = ForkFleet.useFleetLoad(pollingActive, environmentId); // Fork: issue 1531",
-      "if (fleet) return <ForkFleet.Card {...fleet} DiskTooltip={DiskTooltip} />;"
-    ]
-  }
+  "added": [
+    "import * as ForkFleet from \"../fork/fleetLoad/ForkFleetMachineLoad\"; // Fork: fleet machine load (issue 1531)",
+    "const fleet = ForkFleet.useFleetLoad(pollingActive, environmentId); // Fork: issue 1531",
+    "if (fleet) return <ForkFleet.Card {...fleet} DiskTooltip={DiskTooltip} />;"
+  ]
 }
