@@ -7123,9 +7123,9 @@ class Filler:
             free_a, max_a, free_w, max_w = self.free(name, counts)
             if free_a == 0:
                 continue
-            kinds = wanted.get(name, set())
-            if kinds - {'writer'} or ('writer' in kinds and free_w > 0):
-                continue                                    # a ready item fits there, or one waits: not idle
+            if wanted.get(name):
+                continue                                    # an item fits there or waits (writers too, for a writer
+                                                            # slot): its leftover lens or other slots are not idle
             if self.capacity(name, 'other') or self.startable(name):
                 continue                                    # low memory or no usage left: nothing could start
             p = prev.get(name) if isinstance(prev.get(name), dict) else {}

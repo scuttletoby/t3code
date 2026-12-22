@@ -697,8 +697,8 @@ is finished, not held.
 
 A machine is idle on a run when it has a free agent slot, its capacity check passes, at least one account
 (`defaults.account`, or `claudeAgent`) passes the usage rules there, and no ready queue or backlog item fits it (a
-ready item that waits only for an account's usage does not count as idle; nor do writer items when only lens or other
-slots are free). An item that is queued but not ready (its `readyWhen` is not met yet, or its start is stopped) is work
+ready item that waits only for an account's usage does not count as idle; nor do the leftover lens or other slots of a
+machine whose writer slots are all taken while writers wait for it). An item that is queued but not ready (its `readyWhen` is not met yet, or its start is stopped) is work
 too, as a ready one of its kind is: no alarm for the machines it may run on. A writer held because its repository's
 runs could not be counted ([Run cap](#run-cap)) is no work: the machines it had room on count as idle, in a new streak,
 and the message says "the run cap holds writer starts: ..." with the error. An item that can never start is no work:
@@ -1499,7 +1499,7 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   `"pr": <n>`. When the head or main moved, its own older `rebase-<n>-*` still in the queue is moved to
   `cancelledDir` (default `<queueDir>/../cancelled`), so one PR never has two. The last check, that move and the
   push or queue item all run under the filler's `filler.lock`, so the filler starts nothing for the PR in
-  between (it waits up to 30 s for that lock; still held: next run). **Not seen:** a writer that is not in the
+  between (while a filler run holds that lock, it waits for the run to end). **Not seen:** a writer that is not in the
   queue or `started/` (a delegate an orchestrator started directly, a person working on the branch); the push
   lease (below) still refuses to overwrite a branch that moved.
 - **The replay:** base = the PR's merge base with main or with an old series tip (either tag kind), whichever
@@ -1585,8 +1585,9 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   marked `keepWhenMergeable`, which the timer does not cancel as "no longer conflicts" (it does once the PR's head
   moved).
   Exit 0: something done now (pushed, queued, or its head recorded); 3: nothing done (not open, left alone, not
-  CONFLICTING, a writer on it, to try again, another run holds the lock, or already handled for this head and
-  this main); 1: refused or stopped.
+  CONFLICTING, a writer on it, to try again, or already handled for this head and this main); 1: refused or
+  stopped. While a timer run holds `catch-up.lock`, `--pr` waits for it to end: its caller asks once per head
+  and main.
   Exit 3 prints the last log line (why nothing was done) to stderr.
   `--dry-run` logs what it would do and changes nothing (it fetches no blobs for the content check either).
   A failing run (exit 1, "refused" or "stopped") prints its reason to stderr as well as to the log.
