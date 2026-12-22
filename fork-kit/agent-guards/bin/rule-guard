@@ -63,6 +63,13 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             `heavy` with no --kind does not (3072 MB, learned as nothing); a test already in a job passes, so a fixed
             command is never wrapped twice. The fix: `heavy --kind <testKind> --mb <testMb> -- <the command>`.
             `--help`/`-h` pass. Not judged in text that runs on another machine.
+  typecheckJobs the same, for a type check (ruleGuard.typecheckCommands: tsc, tsgo, tsrs, vue-tsc, `effect-tsgo
+            tsc|tsrs|oxlint`, `oxlint --type-aware`, `vp check`, `vp lint`, `vp run typecheck`; a package script
+            judged as the command it runs), only where the machine file turns ruleGuard.typecheckJobs on. 12-18: a
+            plain `heavy npx effect-tsgo tsc` of the fork's server grew to 12 GB: plain heavy reserves nothing and
+            learns nothing, so it started with 2.5 GB free, used up the swap, and earlyoom killed it. As a
+            `heavy --kind typecheck` job it waits until its learned size fits. The fix: `heavy --kind
+            <typecheckKind> -- <the command>` (no --mb: the kind's learned need, at first its 3072 MB start cost).
   rmVar     (#870) a recursive `rm` (`-r`, `-R`, `--recursive` or a prefix like `--rec`, in any flag group; also
             in a `trap` text and run by xargs: the text piped in) of a path whose text holds a variable that may be
             empty: `$X`, `${X}`, `${X%/}`, `${X:-}`, `$1`, `$@`, or one a shell already expanded (`bash -c "rm -rf
@@ -179,7 +186,13 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
         {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']},
         {'words': ['node', '--test']}] + [
         {'words': [py, *rest]} for py in ('python', 'python3')
-        for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['*test_*.py'], ['*_test.py'])]}
+        for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['*test_*.py'], ['*_test.py'])],
+    'typecheckJobs': False, 'typecheckKind': 'typecheck',
+    'typecheckCommands': [{'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')] + [
+        {'words': ['effect-tsgo', w]} for w in ('tsc*', 'tsrs*', 'oxlint')] + [
+        {'words': ['oxlint', '--type-aware']}] + [
+        {'words': [*pre, 'vp', w]} for pre in ([], ['effect-tsgo']) for w in ('check', 'lint')] + [
+        {'words': ['vp', 'run', 'typecheck']}]}
 
 
 def _settings():
@@ -1341,18 +1354,33 @@ def heavy_job(ws, k):
     return found
 
 
-def test_row(words):
-    """The testCommands row that words are (match_row; flags may stand between its words), or None."""
-    return next((row for row in SETTINGS['testCommands'] if match_row(row['words'], words)), None)
+# A part that runs a kind of command only as a heavy job (#1538 tests, typecheckJobs type checks): its rows, its kind
+# and --mb (None: the kind's learned need), and the words of its refusal.
+JOB_PARTS = {
+    'testJobs': {'rows': 'testCommands', 'kind': 'testKind', 'mb': 'testMb', 'what': 'a test run',
+                 'noun': 'test run', 'short': 'test', 'job': 'a test job',
+                 'why': "One agent's tests grew to 3.9 GB inside its own session, which is why every agent holds a "
+                        'large memory reserve'},
+    'typecheckJobs': {'rows': 'typecheckCommands', 'kind': 'typecheckKind', 'mb': None, 'what': 'a type check',
+                      'noun': 'type check', 'short': 'type check', 'job': 'a typecheck job',
+                      'why': 'A plain `heavy npx effect-tsgo tsc` grew to 12 GB: plain heavy reserves nothing, so it '
+                             'started with 2.5 GB free, filled the swap and was killed by earlyoom'},
+}
 
 
-def test_run(words, cwd, depth=0, unknown=False):
-    """('', ) when `words` (from the program word on) are a test run (testCommands), (' (the script ..)',) when a
-    package script they run holds one (its text read as heavy() reads it; a command of the script that runs as a
-    heavy job passes), else None. pnpm and yarn run a program of that name when no script has it (`pnpm vitest`)."""
+def job_row(rows, words):
+    """The row of `rows` (testCommands, typecheckCommands) that words are (match_row; flags may stand between its
+    words), or None."""
+    return next((row for row in SETTINGS[rows] if match_row(row['words'], words)), None)
+
+
+def job_run(rows, words, cwd, depth=0, unknown=False):
+    """('', ) when `words` (from the program word on) are a command of `rows`, (' (the script ..)',) when a package
+    script they run holds one (its text read as heavy() reads it; a command of the script that runs as a heavy job
+    passes), else None. pnpm and yarn run a program of that name when no script has it (`pnpm vitest`)."""
     if any(w in HELP for w in words[1:]):
         return None
-    if test_row(words):
+    if job_row(rows, words):
         return ('',)
     sc = script_of(words)
     if not sc or depth >= MAX_SCRIPT:
@@ -1361,24 +1389,26 @@ def test_run(words, cwd, depth=0, unknown=False):
     scripts, path = package_scripts(workspace_root(cwd) if root or unknown else cwd) if cwd else (None, None)
     text = (scripts or {}).get(name)
     if not isinstance(text, str):
-        return ('',) if base(words[0]) in ('pnpm', 'yarn') and test_row([name, *extra]) else None
+        return ('',) if base(words[0]) in ('pnpm', 'yarn') and job_row(rows, [name, *extra]) else None
     r = Reader(os.path.dirname(path))
     r.read(text + ''.join(' ' + shlex.quote(a) for a in extra))
     for c in r.cmds:
         ws, k = command_at(c.words)
         if k < len(ws) and not c.job and heavy_job(ws, k) != 'kind':
             p, runner = program(ws, k)
-            if test_run(ws[p:] if runner else ws[k:], c.cwd, depth + 1, c.unknown):
+            if job_run(rows, ws[p:] if runner else ws[k:], c.cwd, depth + 1, c.unknown):
                 return (f' (the "{name}" script of {path}: `{text}`)',)
     return None
 
 
-def test_reason(cmd, ws, k, p, runner):
-    """The refusal reason when ws (a simple command, its command word at k) is a test run (#1538) that does not run
-    as a heavy job, else None. Only where ruleGuard.testJobs is on: heavy works for this machine's agents."""
+def job_reason(part, cmd, ws, k, p, runner):
+    """The refusal reason when ws (a simple command, its command word at k) is a command of JOB_PARTS[part] (tests:
+    #1538, type checks: typecheckJobs) that does not run as a heavy job, else None. Only where the machine file
+    turns that part on: heavy works for this machine's agents."""
+    spec = JOB_PARTS[part]
     if cmd.job or heavy_job(ws, k) == 'kind':
         return None
-    hit = test_run(ws[p:] if runner else ws[k:], cmd.cwd, 0, cmd.unknown)
+    hit = job_run(spec['rows'], ws[p:] if runner else ws[k:], cmd.cwd, 0, cmd.unknown)
     if not hit:
         return None
     first = next((i for i, w in enumerate(ws) if not ASSIGN.match(w)), k)   # its wrappers too (`timeout 60 ..`)
@@ -1388,16 +1418,16 @@ def test_reason(cmd, ws, k, p, runner):
         while first < k and ws[first].startswith('-') and ws[first] != '--':
             first += 2 if ws[first] in LONG_VALUES['heavy'] else 1
         first += first < k and ws[first] == '--'
-        plain = '`heavy` without --kind is not enough: it is not queued or learned as a test job. '
+        plain = f'`heavy` without --kind is not enough: it is not queued or learned as {spec["job"]}. '
     run = shlex.join(ws[first:]) if not any(HID in w for w in ws[first:]) else '<the command>'
-    fix = f'heavy --kind {SETTINGS["testKind"]} --mb {SETTINGS["testMb"]} -- {run}'
-    return (f'Refused by {NAME}: `{shown}`{hit[0]} is a test run, and on this machine an agent\'s test run goes '
-            f'through heavy as a test job (ruleGuard.testJobs). {plain}One agent\'s tests grew to 3.9 GB inside its '
-            'own session, '
-            'which is why every agent holds a large memory reserve; as a heavy job it waits for memory in the queue, '
+    mb = f' --mb {SETTINGS[spec["mb"]]}' if spec['mb'] else ''
+    fix = f'heavy --kind {SETTINGS[spec["kind"]]}{mb} -- {run}'
+    return (f'Refused by {NAME}: `{shown}`{hit[0]} is {spec["what"]}, and on this machine an agent\'s '
+            f'{spec["noun"]} goes through heavy as {spec["job"]} (ruleGuard.{part}). {plain}'
+            f'{spec["why"]}; as a heavy job it waits for memory in the queue, '
             f'its size is learned, and heavy.slice caps it. Run it as `{fix}` (a VAR=value goes before `heavy`; '
-            'in `cd DIR && ..` wrap only the test command). If heavy waits or gives up (exit 76: heavy.slice is '
-            'full), wait and run it through heavy again; never run it bare.')
+            f'in `cd DIR && ..` wrap only the {spec["short"]} command). If heavy waits or gives up '
+            '(exit 76: heavy.slice is full), wait and run it through heavy again; never run it bare.')
 
 
 def upstream(repo):
@@ -2670,10 +2700,11 @@ def reasons(cmd, ctx, depth=0):
                     'local whole-repo knip run used 3.4 GB for 14 minutes and filled a machine shared by other '
                     'agents. Run what you changed (`vp test run <file>`, `knip --workspace <dir>`, '
                     '`vp run check:changed`) and leave the whole run to CI.')
-    if SETTINGS['testJobs']:
-        why = ctx.run(test_reason, cmd, ws, k, p, runner)
-        if why:
-            return why
+    for part in JOB_PARTS:
+        if SETTINGS[part]:
+            why = ctx.run(job_reason, part, cmd, ws, k, p, runner)
+            if why:
+                return why
     return None
 
 
