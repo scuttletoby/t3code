@@ -201,8 +201,9 @@ its scope as a job).
   a reason to wait, and asks no memory on top). Swap is a machine-wide state, so with low swap the machine's level
   counts, not only the slice's pressure, also with `capacityCheck` false; low swap with no level (heavy facts did
   not answer), or a meminfo without a SwapFree or MemAvailable figure, waits (a wrong admit is the worst outcome).
-  Only a job that would start asks the level (one `heavy facts` run under the queue lock), never every waiter on
-  each look. Skipped on a machine without swap. budget
+  Only a job that would start asks the level, never every waiter on each look: with `capacityCheck` on it is the
+  level in the capacity check's own answer (one `heavy facts` run under the queue lock for both), with it off one
+  `heavy facts` run of its own. Skipped on a machine without swap. budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
   that is not clean cache, plus its swap (cache that can be dropped does not count); owed = for each admitted job,
   the part of its reservation its scope has not used yet (so a job that has not grown yet still holds its room, and
