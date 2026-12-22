@@ -8,6 +8,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import { AsyncResult, type Atom } from "effect/reactivity";
+import type { ComponentProps } from "react";
 import { expect, it, vi } from "vite-plus/test";
 
 import "~/index.css";
@@ -110,6 +111,7 @@ vi.mock(import("../media/mediaContent"), async (original) => ({
 import ChatMarkdown from "../ChatMarkdown";
 import { selectThreadRightPanelState, useRightPanelStore } from "../../rightPanelStore";
 import { ForkEnvironmentFilePanel } from "./forkEnvironmentFilePanel";
+import { RightPanelSurfaceContent } from "./RightPanelSurfaceContent";
 import { FILE_LINK_REVEAL_ATTRIBUTE } from "../files/fileSurfaceChrome";
 import { toastManager } from "../ui/toast";
 
@@ -403,3 +405,42 @@ it("the files viewer reads nothing from an environment this device is not connec
   );
   expect(state.createAssetUrl).not.toHaveBeenCalled();
 });
+
+// The store keeps these tabs in a thread without a workspace, which has no workspace file panel.
+it.each([
+  ["without a workspace", null, undefined],
+  ["with a workspace", "demo", "/tmp/project"],
+])(
+  "the right panel shows an environment file tab once %s",
+  async (_, projectName, workspaceRoot) => {
+    setup(["env-there"], [BUILD_BOX]);
+    state.noFileRead = true;
+    const surface = {
+      id: "file:/t3-environment/env-there/srv/app.log",
+      kind: "file",
+      relativePath: "/t3-environment/env-there/srv/app.log",
+      revealLine: null,
+      revealRequestId: 1,
+    } as const;
+    // Only what a file tab reads; the other surfaces' props stay unset.
+    const props = {
+      surface,
+      surfaces: [surface],
+      activeSurfaceId: surface.id,
+      threadRef: THREAD,
+      environmentId: HERE,
+      visible: true,
+      files: { projectName, workspaceRoot, availableEditors: [], pendingSurfaceIds: new Set() },
+    } as unknown as ComponentProps<typeof RightPanelSurfaceContent>;
+    await using screen = await render(
+      <AppAtomRegistryProvider>
+        <RightPanelSurfaceContent {...props} />
+      </AppAtomRegistryProvider>,
+    );
+    await vi.waitFor(() =>
+      expect(
+        [...screen.container.querySelectorAll("[role=alert]")].map((alert) => alert.textContent),
+      ).toEqual(["This device may not read files on Build box."]),
+    );
+  },
+);
