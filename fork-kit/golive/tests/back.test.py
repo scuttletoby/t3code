@@ -541,6 +541,12 @@ class W1(BackBase):
         self.assertTrue(any('threads: 40 at the copy, 43 now' in line for line in self.said), self.said)
         self.assertEqual(self.last_run()['end']['result'], 'ok')
 
+    def test_a_reserve_config_of_another_job_that_cannot_be_read_falls_back_to_the_kit_s_own_floor(self):
+        self.m.config(diskReserveConfigs=[self.m.path('etc/backup-reserve.json')])  # not there, or half-written
+        self.assertEqual(self.back('w1', lose_work_since=self.at)['version'], fx.LIVE)
+        self.assertEqual(self.db(), self.copied)
+        self.assertTrue(any('backup-reserve.json' in line and 'own floor' in line for line in self.said), self.said)
+
     def test_the_user_s_script_launcher_goes_back_to_the_old_build(self):
         """Upstream's script launcher, moved to the fork build by the switch: W1 points it at the build it verified."""
         script = self.m.path('user-bin/t3')
