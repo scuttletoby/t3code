@@ -2427,18 +2427,29 @@ def issue_duplicates_reason(ws, raws, k, cmd, ctx):
     """`gh issue create|new` at ws[k] (in the order gh reads it): duplicate_reason of the issue it makes."""
     if ws[k + 1:k + 2] != ['issue'] or ws[k + 2:k + 3] not in (['create'], ['new']) or cmd.remote:
         return None
-    known = Known(cmd, ctx)
-    flags = gh_flags([cat_shown(w, r, cmd, known) for w, r in zip(ws[k + 3:], raws[k + 3:])], f'issue.{ws[k + 2]}')
+    flags, given, body = gh_text(ws, raws, k, cmd, ctx)
     if any(f in ISSUE_PASS or HID in (f or v or '') for f, v in flags):
         return None
-    given = {GH_ISSUE_LONG.get(f, f): v for f, v in flags}   # the last one counts, as for gh: also `--body a -b b`
     repo = given.get('--repo') or gh_env_repo(ws, k, cmd.env)
     if repo is None and not cmd.unknown:
         repo = gh_default(cmd.cwd)
-    body = given.get('--body', '')
+    return duplicate_reason(repo, given.get('--title'), '' if body is NO_BODY else body)
+
+
+NO_BODY = type('NoBody', (), {'__repr__': lambda self: 'NO_BODY'})()   # gh_text: no --body or --body-file
+
+
+def gh_text(ws, raws, k, cmd, ctx):
+    """`gh GROUP VERB ARGS` at ws[k] (in the order gh reads it), the texts of `$(cat ..)` filled in: (its flags,
+    {flag: the last value, by its long name}, the body). The body is --body's text or --body-file's known text: None
+    when not all of it is known, NO_BODY when neither is given. Also issues-named-guard's reader (#2484)."""
+    known = Known(cmd, ctx)
+    flags = gh_flags([cat_shown(w, r, cmd, known) for w, r in zip(ws[k + 3:], raws[k + 3:])], f'{ws[k + 1]}.{ws[k + 2]}')
+    given = {GH_ISSUE_LONG.get(f, f): v for f, v in flags}   # the last one counts, as for gh: also `--body a -b b`
+    body = given.get('--body', NO_BODY)
     if '--body-file' in given:   # with no value: a `<(..)`, which is no word here
         body = None if given['--body-file'] is None else known.file(given['--body-file'], cmd)
-    return duplicate_reason(repo, given.get('--title'), body)
+    return flags, given, body
 
 
 def unguarded_vars(raw, safe=()):

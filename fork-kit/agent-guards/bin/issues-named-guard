@@ -1,0 +1,236 @@
+#!/usr/bin/python3 -IB
+"""Claude Code PreToolUse hook (Bash, Monitor; T3's pull_request_create and pull_request_update): the "Issues named"
+check's answer when a pull request body is written, not one CI round later (#2484). Part of fork-kit/agent-guards
+(README.md there, part "issuesNamed").
+
+For `gh pr create|new|edit` with --body or --body-file, and T3's tools' `body`, in a repository of issuesNamed.repos,
+it runs the check CI runs (fork-ci/actions/issue-state/issue_state.py `check --body-file -`) as the clone has it on
+<remote>/<branch>: main, which is what CI runs too. Not a copy in the kit: that would lag main until the next kit
+install, and the hook would refuse what CI passes. The command is read with rule-guard's reader (gh_text), so a
+`"$(cat <<'EOF' ..)"` body, a file written earlier in the same call and `--body-file -` with a heredoc are known.
+
+When CI would fail it refuses, with the check's own words and the accepted forms. When the check cannot run here (a
+body not known whole, no clone of that repository, no network, past SECONDS) the call runs with one line saying why:
+CI still checks the body. One GitHub query at most per call: only the first body of a call is checked.
+Fail open (exit 1, said on stderr): it saves a CI round, it guards nothing else. Tests: tests/issues-named.test.py
+"""
+import io, json, os, re, signal, subprocess, sys, tarfile, tempfile
+
+NAME = 'issues-named-guard'
+TOOLS = {'Bash', 'Monitor'}
+PR_TOOL = re.compile(r'^mcp__.+__pull_request_(create|update)$')   # T3's own (apps/server/src/mcp/toolkits/pullRequests)
+QUICK = re.compile(r'\bpr\b[\s\S]*\b(?:create|new|edit)\b')   # rule-guard's reader runs only past this
+CHECK = 'fork-ci/actions/issue-state/issue_state.py'
+CODE = ('fork-ci/actions/issue-state', 'fork-ci/actions/root-cause')   # the folders CI's sparse checkout takes
+SECONDS = 15
+KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+LATER = 'CI still checks it.'
+
+
+def _settings():
+    try:
+        sys.path.insert(0, os.path.join(KIT, 'lib'))
+        from agent_guards import config
+        return config.load('issuesNamed')
+    except BaseException as e:   # noqa: BLE001 - off without its config: no repository is named
+        return {'repos': []}, f'cannot load the kit\'s config code ({type(e).__name__}: {e})'
+
+
+SETTINGS, SETTINGS_PROBLEM = _settings()
+
+
+_RG = []
+
+
+def rule_guard():
+    """bin/rule-guard as a module: its shell and gh reader, not a second one."""
+    if _RG:
+        return _RG[0]
+    import importlib.machinery, importlib.util
+    loader = importlib.machinery.SourceFileLoader('rule_guard', os.path.join(os.path.dirname(os.path.realpath(__file__)),
+                                                                            'rule-guard'))
+    spec = importlib.util.spec_from_loader('rule_guard', loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    _RG.append(mod)
+    return mod
+
+
+def entry(repo):
+    return next((r for r in SETTINGS['repos'] if isinstance(repo, str) and r['repo'].lower() == repo.lower()), None)
+
+
+def bodies_of_bash(command, cwd):
+    """[(repo, body or None, number, head, cwd, why the body is not known)] of the `gh pr create|new|edit` commands
+    with a body in a repository of issuesNamed.repos."""
+    if 'gh' not in command or not QUICK.search(command):
+        return []
+    rg = rule_guard()
+    r = rg.Reader(cwd)
+    r.read(command)
+    ctx, out = rg.Ctx(r.cmds, command, r.spills), []
+    for cmd in r.cmds:
+        ws, k = rg.command_at(cmd.words)
+        if k >= len(ws) or rg.base(ws[k]) != 'gh' or cmd.script:
+            continue
+        raws = cmd.raws if len(cmd.raws) == len(ws) else list(ws)
+        order = rg.gh_canon(ws[k + 1:])
+        ws, raws = ws[:k + 1] + [ws[k + 1 + j] for j in order], raws[:k + 1] + [raws[k + 1 + j] for j in order]
+        if ws[k + 1:k + 2] != ['pr'] or ws[k + 2:k + 3] not in (['create'], ['new'], ['edit']):
+            continue
+        flags, given, body = rg.gh_text(ws, raws, k, cmd, ctx)
+        if any(f in ('--help', '-h', '--web', '-w') for f, _ in flags):
+            continue   # gh prints its help, or the body is written in the browser
+        repo = given.get('--repo') or rg.gh_env_repo(ws, k, cmd.env)
+        if repo is None and not cmd.unknown and not cmd.remote:
+            repo = rg.gh_default(cmd.cwd)
+        repo = rg.repo_of(repo) if isinstance(repo, str) else None
+        if not entry(repo) or (body is rg.NO_BODY and ws[k + 2] == 'edit'):
+            continue   # not a checked repository, or the body stays as it is
+        args = [v for f, v in flags if f is None]
+        number = head = None
+        if ws[k + 2] == 'edit' and args:
+            m = re.fullmatch(r'#?(\d+)|https?://[^\s]+/pull/(\d+)\S*', args[0])
+            number, head = (int(m.group(1) or m.group(2)), None) if m else (None, args[0])
+        elif ws[k + 2] != 'edit':
+            head = given.get('--head') or given.get('-H')
+        if head is None and number is None and cmd.cwd and not cmd.remote:
+            head = (rg.git_config(cmd.cwd) or {}).get(' head', [''])[0] or None
+        head = head.rpartition(':')[2] if head else None   # `--head owner:branch`
+        why = None
+        if cmd.remote or any(rg.base(w) == 'xargs' for w in ws[:k]):
+            why = 'it runs elsewhere (ssh, xargs)'
+        elif body is rg.NO_BODY:
+            why = 'it gives no --body or --body-file (gh fills one in)'
+        elif body is None or rg.HID in body:
+            why = 'its body is not known whole here (a variable, a command\'s output or stdin)'
+        out.append((repo, None if why else body, number, head, None if cmd.remote else cmd.cwd, why))
+    return out
+
+
+def body_of_tool(name, tool_input, cwd):
+    """bodies_of_bash() of T3's pull_request_create or pull_request_update call."""
+    if not isinstance(tool_input, dict) or not isinstance(tool_input.get('body'), str):
+        return []
+    rg = rule_guard()
+    repo = rg.repo_of(tool_input['repository']) if isinstance(tool_input.get('repository'), str) else rg.gh_default(cwd)
+    if not entry(repo):
+        return []
+    if tool_input.get('environmentId'):
+        return [(repo, None, None, None, None, 'it acts in another environment, whose clone is not here')]
+    number = tool_input.get('number') if name.endswith('update') and type(tool_input.get('number')) is int else None
+    head = tool_input.get('head') if name.endswith('create') else None
+    if not number and not head:
+        head = (rg.git_config(cwd) or {}).get(' head', [''])[0] or None
+    return [(repo, tool_input['body'], number, head, cwd, None)]
+
+
+def remote_for(rg, top, repo):
+    cfg = rg.git_config(top) or {}
+    return next((n for n in rg.remote_names(cfg) if (rg.repo_of((cfg.get(f'remote.{n}.url') or [''])[-1]) or '').lower()
+                 == repo.lower()), None)
+
+
+def run_check(repo, body, number, head, cwd):
+    """(refusal or None, note or None): the check of `body`, run from the clone's <remote>/<branch>."""
+    rg, row = rule_guard(), entry(repo)
+    top = cwd and subprocess.run(['git', '-C', cwd, 'rev-parse', '--show-toplevel'], capture_output=True, text=True,
+                                 timeout=5).stdout.strip()
+    remote = top and remote_for(rg, top, repo)
+    if not remote:
+        return None, f'no clone of {repo} here to take the check from'
+    ref = f'refs/remotes/{remote}/{row.get("branch", "main")}'
+    with tempfile.TemporaryDirectory(prefix='issues-named-') as tmp:
+        tar = subprocess.run(['git', '-C', top, 'archive', '--format=tar', ref, '--', *CODE, row['config']],
+                             capture_output=True, timeout=10)
+        if tar.returncode:
+            return None, f'git archive {ref} failed ({tar.stderr.decode("utf-8", "replace").strip()[-200:]})'
+        with tarfile.open(fileobj=io.BytesIO(tar.stdout)) as t:
+            for m in t.getmembers():
+                parts = m.name.split('/')
+                if m.isfile() and '..' not in parts and not m.name.startswith('/'):
+                    os.makedirs(os.path.join(tmp, os.path.dirname(m.name)), exist_ok=True)
+                    with open(os.path.join(tmp, m.name), 'wb') as f:
+                        f.write(t.extractfile(m).read())
+        out_file = os.path.join(tmp, 'status')
+        argv = [sys.executable, '-I', '-B', os.path.join(tmp, CHECK), 'check', '--repo', repo, '--config',
+                os.path.join(tmp, row['config']), '--body-file', '-']
+        argv += ['--pr', str(number)] if number else ['--head', head] if head else []
+        env = {k: v for k, v in os.environ.items() if not k.startswith('GITHUB_')}
+        p = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             cwd=tmp, start_new_session=True,
+                             env=dict(env, GITHUB_OUTPUT=out_file, GH_PROMPT_DISABLED='1', GH_NO_UPDATE_NOTIFIER='1'))
+        try:
+            stdout, stderr = p.communicate(body, timeout=SECONDS)
+        except subprocess.TimeoutExpired:
+            os.killpg(p.pid, signal.SIGKILL)   # its gh too
+            p.communicate()
+            return None, f'the check had no answer from GitHub within {SECONDS} s'
+        try:
+            with open(out_file, encoding='utf-8') as f:
+                status = re.search(r'^status=(.*)$', f.read(), re.M).group(1)
+        except (OSError, AttributeError):
+            status = None
+    lines = [re.sub(r'^::(error|warning|notice)::', '', ln) for ln in stdout.splitlines() if ln.strip()]
+    if status == 'lacking' and p.returncode == 1:
+        return (f'Refused by {NAME}: this pull request body fails the "Issues named" check that CI runs on it '
+                f'({ref.removeprefix("refs/remotes/")}\'s {CHECK}):\n' + '\n'.join(lines)
+                + '\nFix the body\'s Issues lines and run it again.'), None
+    if status in ('ok', 'not-checked'):
+        return None, None
+    if status == 'lacking':   # the check only warns for this pull request
+        return None, 'the "Issues named" check warns: ' + ' '.join(ln for ln in lines if 'issue-state: ' in ln)[:600]
+    why = ([ln for ln in lines if ln.startswith('issue-state: ')] or (stderr.strip().splitlines() or [''])[-1:])[0]
+    return None, f'the check could not run ({why[:300] or f"exit {p.returncode}"})'
+
+
+def answer(event, note):
+    text = f'{NAME}: the pull request body is not checked here: {note}. {LATER}' if note else ''
+    if SETTINGS_PROBLEM:
+        try:
+            from agent_guards import config
+            problem = config.problem_text(NAME, SETTINGS_PROBLEM)
+        except BaseException:   # noqa: BLE001 - no lib
+            problem = f'{NAME}: {SETTINGS_PROBLEM}; built-in defaults used. Tell the owner.'
+        sys.stderr.write(problem + '\n')
+        text = f'{text} {problem}'.strip()
+    if text:
+        print(json.dumps({'systemMessage': text, 'hookSpecificOutput': {
+            'hookEventName': 'PreToolUse', 'additionalContext': text}}))
+
+
+def main(argv=None):
+    """Exit 2 with the reason on stderr refuses; 0 lets the call run; 1 (this hook failed) lets it run, loudly."""
+    argv = sys.argv[1:] if argv is None else argv
+    if argv:
+        sys.stderr.write(f'usage: {NAME} (hook: PreToolUse JSON on stdin; its settings entry: `agent-guards hooks`)\n')
+        return 1
+    try:
+        event = json.loads(sys.stdin.read())
+        name, tool_input = event.get('tool_name'), event.get('tool_input') or {}
+        cwd = event.get('cwd') if isinstance(event.get('cwd'), str) else None
+        found = []
+        if SETTINGS['repos'] and name in TOOLS and isinstance(tool_input.get('command'), str):
+            found = bodies_of_bash(tool_input['command'], cwd)
+        elif SETTINGS['repos'] and isinstance(name, str) and PR_TOOL.match(name):
+            found = body_of_tool(name, tool_input, cwd)
+        why, note = None, None
+        if found:
+            repo, body, number, head, where, note = found[0]
+            if body is not None:
+                why, note = run_check(repo, body, number, head, where)
+            if len(found) > 1 and not why:
+                note = '; '.join(filter(None, [note, 'only the first pull request body of a call is checked']))
+    except BaseException as e:   # noqa: BLE001 - fail open: it saves a CI round
+        sys.stderr.write(f'{NAME}: failed ({type(e).__name__}: {e}); the pull request body is NOT checked here and '
+                         f'the call runs. {LATER}\n')
+        return 1
+    if why:
+        sys.stderr.write(why + '\n')
+        return 2
+    answer(event, note)
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

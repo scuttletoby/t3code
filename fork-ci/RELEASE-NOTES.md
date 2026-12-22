@@ -13,6 +13,12 @@ nothing.
 
 ## After ci/v14
 
+### issue-state: `check --body-file` judges a body that is not on GitHub yet (#2484)
+
+`check --body-file FILE|-` (with `--pr N` or `--head BRANCH`) gives the same answer as `check --pr N` for a body that
+is not posted yet, in one GitHub query at most. The action's inputs are unchanged. agent-guards' `issues-named-guard`
+runs it before `gh pr create|edit`.
+
 ### test-select: `--changed` reads `git diff -z` output too (#2493)
 
 The `--changed` file may now hold the paths as `git diff -z` writes them (a NUL after each path) as well as one per

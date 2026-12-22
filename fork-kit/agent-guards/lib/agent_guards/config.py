@@ -48,6 +48,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...],
                        "typecheckJobs": false, "typecheckKind": "typecheck",
                        "typecheckCommands": [{"words": ["tsc"]}, {"words": ["effect-tsgo", "tsc*"]}, ...]},
+    "issuesNamed":    {"repos": [{"repo": "owner/name", "config": ".github/fork-issue-state.json", "branch": "main"}]},
     "budgetedFiles":  {"stateDir": "~/.local/state/budgeted-files", "minIntervalSeconds": 120,
                        "files": [{"name": "orch-state", "kind": "generated", "path": "~/orch/STATE.md",
                                   "maxBytes": 15000, "parts": [...]}, ...]}
@@ -191,6 +192,20 @@ def _issue_checked(value):
             return _exact_repos([v['repo']])
         if not isinstance(v['use'], str) or not v['use'].strip() or '`' in v['use'] or '\n' in v['use']:
             return f'"use" must be the one-line command that files an issue there (no backticks), not {v["use"]!r}'
+    return None
+
+
+def _issues_named(value):
+    """issuesNamed.repos: [{"repo": "owner/name", "config": "the check's config in the repo", "branch": "main"}]."""
+    for v in value:
+        if not isinstance(v, dict) or not {'repo', 'config'} <= set(v) <= {'repo', 'config', 'branch'}:
+            return f'every entry must be {{"repo": "owner/name", "config": "path", "branch": "main"}}, not {v!r}'
+        if _exact_repos([v['repo']]):
+            return _exact_repos([v['repo']])
+        for key in ('config', 'branch'):
+            if key in v and not (isinstance(v[key], str) and re.fullmatch(r'[\w.-]+(?:/[\w.-]+)*', v[key])
+                                 and '..' not in v[key].split('/')):
+                return f'"{key}" must be a path in the repository or a branch name, not {v[key]!r}'
     return None
 
 
@@ -471,6 +486,9 @@ SPEC = {
         'typecheckJobs': (bool, False, None),
         'typecheckCommands': (list, TYPECHECK_COMMANDS, None),
         'typecheckKind': (str, 'typecheck', _kind),
+    },
+    'issuesNamed': {
+        'repos': (list, [], _issues_named),
     },
     'budgetedFiles': {
         'stateDir': (str, '~/.local/state/budgeted-files', _path),

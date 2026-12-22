@@ -140,6 +140,11 @@ merge, require the check job in the branch rules.
 The check also lists open issues whose text names a changed file by its full path and that the body does not name, at
 most 5. That list only warns, and an error while making it does not change the result.
 
+`check --body-file FILE` (`-`: stdin) judges a body that is not on GitHub yet, with `--pr N` for an existing pull
+request or `--head BRANCH` for a new one (`exemptBranches`; a new one counts as past `requireFrom`). It reads GitHub in
+one query at most and skips the changed-files list. agent-guards' `issues-named-guard` runs it, from the clone's main,
+when an agent writes a pull request body, so a body the check refuses is refused before it costs a CI round.
+
 ## State
 
 Nothing is stored outside the issues. Each `merge` run reads all pull requests merged into the default branch in the
