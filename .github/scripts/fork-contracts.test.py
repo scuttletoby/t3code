@@ -288,6 +288,10 @@ RESULT_JOBS = {"fork-tests.yml": "fork_ci_result"}
 # The second required check (#1858, the full-result check below): it needs fork_ci_result and is required next to
 # it, so fork_ci_result need not (and cannot: a needs cycle) need it.
 FULL_RESULT_JOB = "fork_full_result"
+# Jobs fork_ci_result may leave out of its needs, each with its reason. Every other job's failure must block a merge.
+RESULT_OPTIONAL = {FULL_RESULT_JOB: "it needs fork_ci_result and is a required check of its own (#1858)",
+                   "main_red": "it runs after a red fork_ci_result of a push to main, to name the merge (#862 S6)",
+                   "main_red_issue": "it files or closes the Main red issues after main_red (#862 S6)"}
 RESULT_IF = f"{HOME} && always()"
 RESULT_REFUSAL = ('if [[ "$OUTSIDE_PR" == true ]]; then\n'
                   '  echo "::error::outside PR: not tested here; a maintainer must review"\n'
@@ -324,7 +328,7 @@ def result_job_problems(name, job, jobs):
     if OUTSIDE_JOB not in needs:
         problems.append(f"{where}: does not need {OUTSIDE_JOB}")
     # The ruleset requires only this job: a job it does not need can fail, or be split off, and stay unseen.
-    unneeded = sorted(set(jobs) - set(needs) - {RESULT_JOBS[name]} - ({FULL_RESULT_JOB} if name == "fork-tests.yml" else set()))
+    unneeded = sorted(set(jobs) - set(needs) - {RESULT_JOBS[name]} - (set(RESULT_OPTIONAL) if name == "fork-tests.yml" else set()))
     if unneeded:
         problems.append(f"{where}: does not need {', '.join(unneeded)} (a failure there would not block a merge)")
     job_steps = job.get("steps") or []
@@ -4034,8 +4038,6 @@ for label, (text, extra) in {
     check(f"removed: {label} fails", bool(removed_problems(text, tree | extra)))
 
 # --- result ------------------------------------------------------------------------------------
-# Jobs fork_ci_result may leave out of its needs, each with its reason. Every other job's failure must block a merge.
-RESULT_OPTIONAL = {FULL_RESULT_JOB: "it needs fork_ci_result and is a required check of its own (#1858)"}
 
 
 def result_problems(wf):
