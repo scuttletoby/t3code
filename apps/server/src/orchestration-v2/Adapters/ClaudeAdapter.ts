@@ -8091,7 +8091,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
           yield* endSubagentCallsOfClosedQuery(liveQuery.nativeThreadId, "interrupted");
           yield* Deferred.succeed(liveQuery.closed, undefined);
         });
-        const downgrades = yield* Downgrade.make(modelCatalog, failStalledTurn, activeTurn); // Fork: no model downgrade
+        const downgrades = yield* Downgrade.make(() => modelCatalog, failStalledTurn, activeTurn); // Fork: no model downgrade
 
         const rememberProviderThread =
           /* Provider events include streaming deltas; avoid a span for each update. */
