@@ -7,7 +7,7 @@ BaseException raised right after a journal line, with the run's end line then cu
 Nothing here stops, starts or reads a real T3.
 python3 -I -B fork-kit/golive/tests/switch.test.py"""
 import contextlib
-import datetime, hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, \
+import datetime, errno, hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, \
     unittest, urllib.error, urllib.request
 from unittest import mock
 
@@ -2444,6 +2444,10 @@ class Prune(SwitchBase):
         self.assertNotIn(half, [f for f, _ in back.copies(cfg)])  # never a copy to back, rehearse or the count
         self.assertEqual(coldcopy.leftovers(self.m.backups), [half])
         self.assertTrue(switch.final(run))  # verified: the guard puts nothing back
+        [said] = [line for line in back.status(cfg, self.adapter)[1] if line.startswith('FAIL  journal:')]
+        self.assertIn(f'the switch verified t3 {fx.TARGET}', said)  # #1656: nothing to put back, only to settle
+        self.assertIn('t3-golive settle', said)
+        self.assertNotIn('take a way back', said)
         journal.settle(self.m.state, 'looked: the switch verified, a prune stopped')
         p = switch.prune.plan(cfg)
         self.assertEqual(p['remove'], [(half, 'unfinished removal')])
@@ -2470,6 +2474,11 @@ class Prune(SwitchBase):
         os.symlink(self.m.path('elsewhere'), target)  # a link named as a copy
         p = switch.prune.plan(config.load())
         self.assertEqual((p['remove'], p['skip']), ([], [(target, 'a link or not a folder')]))
+        half = os.path.join(self.m.backups, coldcopy.REMOVING + os.path.basename(target))
+        os.symlink(self.m.path('elsewhere'), half)  # #1656: a link named as a removal stopped half-way
+        self.assertEqual(switch.prune.plan(config.load())['skip'], [(half, 'a link or not a folder'),
+                                                                     (target, 'a link or not a folder')])
+        os.unlink(half)
         os.unlink(target)
         os.rename(self.m.path('elsewhere'), target)
         self.assertEqual(switch.prune.plan(config.load())['remove'], [(target, 'copy')])
@@ -2477,6 +2486,23 @@ class Prune(SwitchBase):
         self.assertEqual(switch.prune.plan(config.load())['remove'], [])
         os.makedirs(self.m.backups)
         self.assertEqual(switch.prune.plan(config.load())['remove'], [])
+
+    def test_a_journal_that_cannot_be_written_during_the_prune_ends_the_prune_not_the_switch(self):
+        # #1656: a full disk on the state folder; the switch is verified, nothing is lost
+        a, b = (self.old_copy(f'2026010{n}T000000Z') for n in (1, 2))
+        self.rehearsed()
+        real = journal.Run._append
+
+        def disk_full(run, event, **fields):
+            if fields.get('step') == 'prune' and fields.get('phase') == 'started' and fields['data']['path'] == b:
+                raise OSError(errno.ENOSPC, 'No space left on device')
+            return real(run, event, **fields)
+        with mock.patch.object(journal.Run, '_append', disk_full):
+            result = self.switch()
+        self.assertEqual((result['verified'], result['pruned']), (fx.TARGET, []))
+        self.assertTrue(any(line.startswith('old copies: pruning stopped (OSError') for line in self.said), self.said)
+        self.assertTrue(os.path.isdir(b))
+        self.assertEqual(self.last_run()['end']['result'], 'ok')
 
     def test_a_restore_stopped_half_way_or_an_unreadable_journal_prunes_nothing(self):
         self.old_copy('20260101T000000Z')
