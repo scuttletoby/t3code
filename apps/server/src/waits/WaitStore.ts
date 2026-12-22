@@ -2,6 +2,7 @@
  * Fork (waits): the stored waits file. Missing is empty; a newer version is never read or written;
  * a bad file (also an empty or blank one) is copied aside first, then replaced by what still
  * decodes, with a notice (kept until sent, same id on a rerun) per thread that lost an open wait.
+ * A version 1 file (before signals) is read as it is and written back as the current version.
  */
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- The notice ids must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
@@ -10,6 +11,8 @@ import { ThreadId } from "@t3tools/contracts";
 import {
   type WaitRecord,
   WaitRecord as WaitRecordSchema,
+  type WaitSignal,
+  WaitSignal as WaitSignalSchema,
   type WaitStoreFile,
   type WaitStoreNotice,
   WaitStoreNotice as WaitStoreNoticeSchema,
@@ -28,7 +31,9 @@ export const WAIT_STORE_FILE = "waits.json";
  * Once a build that reads this file is released, any new field, state or outcome must raise it:
  * an older build drops what it cannot decode when it rewrites the file.
  */
-const STORE_VERSION: WaitStoreFile["version"] = 1;
+const STORE_VERSION: WaitStoreFile["version"] = 2;
+/** Older versions this build reads; it writes them back as `STORE_VERSION`. */
+const READ_VERSIONS: ReadonlySet<unknown> = new Set([1, STORE_VERSION]);
 /** A bad file gives notices to at most this many threads; the rest are named in the log. */
 const MAX_NOTICES = 50;
 /**
@@ -40,6 +45,7 @@ export const MAX_STORE_BYTES = 8 * 1024 * 1024;
 
 const decodeRecord = Schema.decodeUnknownOption(WaitRecordSchema);
 const decodeNotice = Schema.decodeUnknownOption(WaitStoreNoticeSchema);
+const decodeSignal = Schema.decodeUnknownOption(WaitSignalSchema);
 const decodeThreadId = Schema.decodeUnknownOption(ThreadId);
 const parseJson = Schema.decodeUnknownOption(Schema.fromJsonString(Schema.Unknown));
 
@@ -47,6 +53,8 @@ export interface WaitStoreContents {
   readonly waits: ReadonlyArray<WaitRecord>;
   /** Notices not sent yet; see `WaitStoreNotice`. */
   readonly notices: ReadonlyArray<WaitStoreNotice>;
+  /** Signals kept for a wait, or taken (see `WaitSignal`); none in a file from before them. */
+  readonly signals?: ReadonlyArray<WaitSignal>;
 }
 
 /** A thread that had an open wait in a file that could not be read in full. */
@@ -144,8 +152,21 @@ function salvage(
       else dropped += 1;
     }
   }
-  return { waits, notices, lost: collectLost(lost), dropped };
+  const signals: WaitSignal[] = [];
+  const rawSignals = isObject(json) ? json.signals : undefined;
+  if (rawSignals !== undefined) {
+    for (const entry of Array.isArray(rawSignals) ? rawSignals : [rawSignals]) {
+      const decoded = decodeSignal(entry);
+      if (decoded._tag === "Some") signals.push(decoded.value);
+      else dropped += 1;
+    }
+  }
+  return { waits, notices, ...withSignals(signals), lost: collectLost(lost), dropped };
 }
+
+/** Contents leave `signals` out when there are none, as a file from before them reads. */
+const withSignals = (signals: ReadonlyArray<WaitSignal>) =>
+  signals.length === 0 ? {} : { signals };
 
 const encoder = new TextEncoder();
 
@@ -154,6 +175,7 @@ function serialise(contents: WaitStoreContents): string {
     version: STORE_VERSION,
     waits: contents.waits,
     ...(contents.notices.length === 0 ? {} : { notices: contents.notices }),
+    ...((contents.signals ?? []).length === 0 ? {} : { signals: contents.signals }),
   };
   return `${JSON.stringify(file, null, 2)}\n`;
 }
@@ -269,7 +291,11 @@ export const make = Effect.fn("WaitStore.make")(function* (input: { readonly fil
         text: noticeText(lost, path.basename(copyPath)),
       }))
       .filter((notice) => !known.has(notice.messageId));
-    const salvaged = { waits: kept.waits, notices: [...kept.notices, ...fresh] };
+    const salvaged = {
+      waits: kept.waits,
+      notices: [...kept.notices, ...fresh],
+      ...withSignals(kept.signals ?? []),
+    };
     const written = yield* write(salvaged).pipe(
       Effect.map((contents) => ({ contents, writeError: undefined })),
       Effect.catch((error) => Effect.succeed({ contents: salvaged, writeError: error.detail })),
@@ -314,10 +340,15 @@ export const make = Effect.fn("WaitStore.make")(function* (input: { readonly fil
     if (typeof version === "number" && Number.isInteger(version) && version > STORE_VERSION) {
       return { _tag: "Newer", version } satisfies WaitStoreLoad;
     }
-    if (version === STORE_VERSION && isObject(json) && Array.isArray(json.waits)) {
+    if (READ_VERSIONS.has(version) && isObject(json) && Array.isArray(json.waits)) {
       const kept = salvage(text, json);
       if (kept.dropped === 0) {
-        return { _tag: "Loaded", waits: kept.waits, notices: kept.notices } satisfies WaitStoreLoad;
+        return {
+          _tag: "Loaded",
+          waits: kept.waits,
+          notices: kept.notices,
+          ...withSignals(kept.signals ?? []),
+        } satisfies WaitStoreLoad;
       }
     }
     if (!input.repair) return { _tag: "Damaged" } satisfies WaitStoreLoad;

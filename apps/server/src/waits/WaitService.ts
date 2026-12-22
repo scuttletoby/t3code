@@ -14,6 +14,7 @@ import {
   type WaitKind,
   type WaitListResult,
   type WaitRecord,
+  type WaitSignalResult,
   type WaitSlotSpec,
   type WaitStoreNotice,
   type WaitTarget,
@@ -38,13 +39,18 @@ import {
   ENDED_PER_THREAD_FACTOR,
   joinedWakeMessage,
   type Judgement,
+  keptSignal,
   limitErrorWakes,
   MAX_ENDED_WAITS,
   MAX_HAND_OVERS,
   MAX_OPEN_WAITS,
+  MAX_SIGNALS,
   messageText,
   nextWaitState,
+  planSignal,
+  pruneSignals,
   shouldPruneWait,
+  signalDetail,
   validateWaitSpec,
   waitDeadline,
   type WaitEvent,
@@ -223,6 +229,7 @@ function intervalMs(target: WaitTarget, projectId: ProjectId, settings: ServerSe
     }
     case "unit":
     case "slot":
+    case "signal":
       return waitFor.unitSweepSeconds * 1000;
   }
 }
@@ -674,6 +681,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     current = {
       waits: load.waits.map((wait) => boundHeldSlot(wait, nowMs, reserveSeconds)),
       notices: load.notices,
+      signals: load.signals ?? [],
     };
     lastProblem = null;
     return { ok: true, contents: current } satisfies Loaded;
@@ -882,7 +890,8 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     }
     const judge = judgeOf(target.kind);
     const slotGate = target.kind === "slot" ? input.slots : undefined;
-    if (judge === undefined && slotGate === undefined) {
+    // A signal wait has no judge: `signal` meets it, or a kept signal at the store step below.
+    if (judge === undefined && slotGate === undefined && target.kind !== "signal") {
       return yield* failure("not_supported", `This server cannot wait for "${target.kind}" yet.`);
     }
     if (target.kind === "check") {
@@ -963,7 +972,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
       };
       // A slot wait asks the gate instead, which holds a slot it grants at once.
       started =
-        slotGate !== undefined
+        slotGate !== undefined || target.kind === "signal"
           ? null
           : yield* startJudgeWhenFree(
               target.kind,
@@ -1017,6 +1026,23 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
           const contents = yield* loadedOrFail(true);
           const again = yield* findOrRefuse(contents);
           if (Option.isSome(again)) return waitingResult(again.value, true);
+          // A signal sent before this wait meets it now, once: it is taken, and nothing is stored.
+          const kept =
+            target.kind === "signal"
+              ? keptSignal(contents.signals ?? [], threadId, target.spec.name)
+              : undefined;
+          if (kept !== undefined) {
+            const signals = (contents.signals ?? []).map((signal) =>
+              signal === kept ? { ...signal, state: "taken" as const, endedAt: iso(now) } : signal,
+            );
+            yield* commitOrFail({ ...contents, signals }, settings.waitFor);
+            return {
+              state: "met",
+              outcome: "met",
+              detail: signalDetail(kept),
+              next: "It is already met: nothing was stored and no message will come. Carry on.",
+            } satisfies WaitForResult;
+          }
           const builtWith = pinned;
           const record = {
             id: waitId,
@@ -1068,6 +1094,99 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
               );
         }),
       ),
+    );
+  });
+
+  /**
+   * `signal_send`: meets `to`'s open `signal` wait of this name, or is kept for its next one (see
+   * `WaitSignal`). Sent again by the same run, it is the same signal. Nothing is kept for a thread
+   * that is gone.
+   */
+  const signal = Effect.fn("WaitService.signal")(function* (request: {
+    readonly from: ThreadId;
+    readonly to: ThreadId;
+    readonly name: string;
+    /** The sender's active run; null: never taken for a repeat. */
+    readonly run: string | null;
+  }) {
+    const settings = yield* readSettings;
+    if (!settings.waitFor.enabled) {
+      return yield* failure("waits_off", "Waits are off. They are switched on in Settings.");
+    }
+    const { to, name } = request;
+    // Read before the lock; only a signal that would be kept needs it.
+    const receiver = yield* receiverOf(to);
+    return yield* lock.withPermits(1)(
+      Effect.gen(function* () {
+        const contents = yield* loadedOrFail(true);
+        const signals = contents.signals ?? [];
+        const now = yield* Clock.currentTimeMillis;
+        const plan = planSignal({ ...request, waits: contents.waits, signals, now });
+        switch (plan.type) {
+          case "duplicate": {
+            const { waitId } = plan.signal;
+            return {
+              state: plan.signal.state === "taken" ? "met" : "kept",
+              threadId: to,
+              ...(waitId === undefined ? {} : { waitId }),
+              duplicate: true,
+            } satisfies WaitSignalResult;
+          }
+          case "meets": {
+            const transition = nextWaitState(
+              plan.wait,
+              {
+                type: "judged",
+                judgement: { type: "met", outcome: "met", detail: signalDetail(plan.signal) },
+              },
+              now,
+              stateSettings(settings),
+            );
+            const waits = contents.waits.map((wait) =>
+              wait.id === plan.wait.id && transition !== null ? transition.record : wait,
+            );
+            yield* commitOrFail(
+              { ...contents, waits, signals: pruneSignals([...signals, plan.signal], now, settings.waitFor) },
+              settings.waitFor,
+            );
+            nextCheckAt.delete(plan.wait.id);
+            if (transition !== null) yield* logTransition(transition);
+            yield* onChange;
+            return { state: "met", threadId: to, waitId: plan.wait.id } satisfies WaitSignalResult;
+          }
+          case "keeps":
+          case "joins": {
+            if (receiver === null) {
+              return yield* failure(
+                "store_unavailable",
+                `Thread ${to} cannot be read now, so nothing was kept. Try again in a minute.`,
+              );
+            }
+            if (receiver.type === "gone") {
+              return yield* failure(
+                "not_found",
+                `Thread ${to} is archived or deleted, and has no open wait for "${name}". Nothing was kept.`,
+              );
+            }
+            const kept = signals.filter((entry) => entry.to === to && entry.state === "kept");
+            if (plan.type === "keeps" && kept.length >= settings.waitFor.maxPerThread) {
+              return yield* failure(
+                "too_many",
+                `Thread ${to} already has ${kept.length} signals no wait has taken, the most allowed.`,
+              );
+            }
+            const next = pruneSignals([...signals, plan.signal], now, settings.waitFor);
+            if (!next.includes(plan.signal) || next.length > MAX_SIGNALS) {
+              return yield* failure(
+                "too_many",
+                "The server already holds the most signals allowed. Try again later.",
+              );
+            }
+            yield* commitOrFail({ ...contents, signals: next }, settings.waitFor);
+            return { state: "kept", threadId: to } satisfies WaitSignalResult;
+          }
+        }
+      }),
     );
   });
 
@@ -1468,6 +1587,13 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     settings: ServerSettings,
     answerUntil: number,
   ) {
+    // Only `signal` meets it; judged here only for its deadline.
+    if (wait.kind === "signal") {
+      return answered({
+        type: "notYet",
+        detail: `No signal "${wait.spec.name}" came by the deadline.`,
+      });
+    }
     const judge = judgeOf(wait.kind);
     // Its deadline still ends it, so a wait this build cannot judge is never stuck.
     if (judge === undefined) {
@@ -2355,9 +2481,16 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
         const waits = loaded.contents.waits.filter(
           (wait) => !shouldPruneWait(wait, now, settings.waitFor),
         );
+        const before = loaded.contents.signals ?? [];
+        const signals = pruneSignals(before, now, settings.waitFor);
         const removed = loaded.contents.waits.length - waits.length;
-        if (removed === 0) return 0;
-        const written = yield* commitWaits(loaded.contents, waits, "pruned next time.", settings);
+        if (removed === 0 && signals === before) return 0;
+        const written = yield* commitWaits(
+          { ...loaded.contents, signals },
+          waits,
+          "pruned next time.",
+          settings,
+        );
         return written ? removed : 0;
       }),
     );
@@ -2683,6 +2816,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
 
   return {
     register,
+    signal,
     list,
     cancel,
     judgeDue,

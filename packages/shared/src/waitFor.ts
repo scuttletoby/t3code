@@ -17,6 +17,7 @@ import type {
   WaitOutcome,
   WaitRecord,
   WaitResult,
+  WaitSignal,
   WaitState,
   WaitTarget,
   WaitToolFailureCode,
@@ -169,6 +170,7 @@ function validateTarget({
     unit: input.unit,
     check: input.check,
     slot: input.slot,
+    signal: input.signal,
   };
   const given = Object.entries(fields).filter(([, value]) => value !== undefined);
   const other = given.find(([kind]) => kind !== input.kind);
@@ -275,6 +277,12 @@ function validateTarget({
         return refuse("invalid", `No provider instance "${account}".`);
       }
       return { ok: true, target: { kind: "slot", spec: account === undefined ? {} : { account } } };
+    }
+    case "signal": {
+      if (input.signal === undefined) {
+        return refuse("invalid", 'Kind "signal" needs "signal": {name}.');
+      }
+      return { ok: true, target: { kind: "signal", spec: { name: input.signal.name } } };
     }
   }
 }
@@ -1061,6 +1069,8 @@ export function waitTargetText(target: WaitTarget): string {
       return ["check", target.spec.name, ...target.spec.args].join(" ");
     case "slot":
       return target.spec.account === undefined ? "slot" : `slot ${target.spec.account}`;
+    case "signal":
+      return `signal ${target.spec.name}`;
   }
 }
 
@@ -1149,4 +1159,95 @@ export function joinedWakeMessage(waits: ReadonlyArray<WaitRecord>): string {
       return note === null ? line : `${line} ${note}`;
     })
     .join("\n");
+}
+
+/** Signals in the store in all, kept ones included; the oldest taken or joined go first. */
+export const MAX_SIGNALS = 1000;
+
+/** What one `signal_send` does to the store; see `WaitSignal`. */
+export type SignalPlan =
+  /** The same sender run sent it before: nothing changes. */
+  | { readonly type: "duplicate"; readonly signal: WaitSignal }
+  /** It meets this open wait; `signal` is stored as taken by it. */
+  | { readonly type: "meets"; readonly wait: WaitRecord; readonly signal: WaitSignal }
+  /** No open wait: kept for the next one, or joined to the one already kept. */
+  | { readonly type: "keeps" | "joins"; readonly signal: WaitSignal };
+
+export function planSignal(input: {
+  readonly waits: ReadonlyArray<WaitRecord>;
+  readonly signals: ReadonlyArray<WaitSignal>;
+  readonly to: ThreadId;
+  readonly name: string;
+  readonly from: ThreadId;
+  /** The sender's run; without one the send is never taken for a duplicate. */
+  readonly run: string | null;
+  readonly now: number;
+}): SignalPlan {
+  const { to, name, from, run } = input;
+  const same = (signal: WaitSignal) => signal.to === to && signal.name === name;
+  const earlier =
+    run === null
+      ? undefined
+      : input.signals.find((signal) => same(signal) && signal.from === from && signal.run === run);
+  if (earlier !== undefined) return { type: "duplicate", signal: earlier };
+  const sentAt = iso(input.now);
+  const base = { to, name, from, run: run ?? `none:${sentAt}`, sentAt };
+  const wait = input.waits.find(
+    (candidate) =>
+      candidate.kind === "signal" &&
+      candidate.state === "waiting" &&
+      candidate.threadId === to &&
+      candidate.spec.name === name,
+  );
+  if (wait !== undefined) {
+    return {
+      type: "meets",
+      wait,
+      signal: { ...base, state: "taken", waitId: wait.id, endedAt: sentAt },
+    };
+  }
+  return input.signals.some((signal) => same(signal) && signal.state === "kept")
+    ? { type: "joins", signal: { ...base, state: "joined", endedAt: sentAt } }
+    : { type: "keeps", signal: { ...base, state: "kept" } };
+}
+
+/** The signal a new `signal` wait of `to` takes at once, if one is kept. */
+export function keptSignal(
+  signals: ReadonlyArray<WaitSignal>,
+  to: ThreadId,
+  name: string,
+): WaitSignal | undefined {
+  return signals.find((signal) => signal.to === to && signal.name === name && signal.state === "kept");
+}
+
+/** A signal's wake detail: who sent it and when. */
+export function signalDetail(signal: WaitSignal): string {
+  return `Signal "${signal.name}" from thread ${messageText(signal.from, 200)} at ${signal.sentAt}.`;
+}
+
+/**
+ * Taken and joined signals leave after `keepEndedHours` (they only answer a repeated send), and
+ * beyond `MAX_SIGNALS` the oldest of them first. A kept signal stays until a wait takes it.
+ */
+export function pruneSignals(
+  signals: ReadonlyArray<WaitSignal>,
+  now: number,
+  settings: Pick<WaitForSettings, "keepEndedHours">,
+): ReadonlyArray<WaitSignal> {
+  const endedMs = (signal: WaitSignal) =>
+    signal.endedAt === undefined ? Number.NEGATIVE_INFINITY : Date.parse(signal.endedAt);
+  const fresh = signals.filter(
+    (signal) =>
+      signal.state === "kept" || now - endedMs(signal) < settings.keepEndedHours * MS_PER_HOUR,
+  );
+  const over = fresh.length - MAX_SIGNALS;
+  if (over <= 0) return fresh.length === signals.length ? signals : fresh;
+  // Not `toSorted`: Hermes lacks it.
+  const oldest = new Set(
+    fresh
+      .filter((signal) => signal.state !== "kept")
+      .sort((a, b) => endedMs(a) - endedMs(b))
+      .slice(0, over),
+  );
+  return fresh.filter((signal) => !oldest.has(signal));
 }

@@ -1,4 +1,4 @@
-import type { ThreadId } from "@t3tools/contracts";
+import { OrchestratorMcpFailure, type ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
 import { parentOf } from "../../../waits/WaitDelivery.ts";
@@ -61,6 +61,28 @@ const handlers = {
         projectId: caller.projectId,
         ...(parentThreadId === null ? {} : { parentThreadId }),
         input,
+      });
+    }),
+  ),
+  // A child signals its parent, as it reports to it; another named thread is checked as the
+  // thread tools check a thread they change.
+  signal_send: McpToolAccess.actsAsCaller((input, activeRunId) =>
+    Effect.gen(function* () {
+      const calling = yield* callingThread();
+      const to = input.threadId ?? parentOf(calling.caller);
+      if (to === null) {
+        return yield* new OrchestratorMcpFailure({
+          code: "invalid_request",
+          message: "This thread has no parent to signal. Name the thread with threadId.",
+        });
+      }
+      if (input.threadId !== undefined) yield* assertMayChange(calling, input.threadId);
+      const waits = yield* Waits;
+      return yield* waits.signal({
+        from: calling.caller.id,
+        to,
+        name: input.name,
+        run: activeRunId,
       });
     }),
   ),

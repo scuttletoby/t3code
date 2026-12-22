@@ -1,4 +1,4 @@
-- Change: Waits: agents can wait for a pull request, a file, a system unit, a named check command or a free agent slot (`wait_for`, `wait_list`, `wait_cancel`), and are woken when it happens.
+- Change: Waits: agents can wait for a pull request, a file, a system unit, a named check command, a free agent slot or a named signal another thread sends (`wait_for`, `wait_list`, `wait_cancel`, `signal_send`), and are woken when it happens.
 - Why: An agent no longer polls or sleeps while it waits.
 - Setting: `server.waitFor`, `server.waitChecks`, `projectOverride.waitChecks`
 - Default: off

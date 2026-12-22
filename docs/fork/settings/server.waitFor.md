@@ -18,6 +18,17 @@ refused (`too_many`, try again) and nothing is stored, rather than stored unjudg
 first sweep. `missing` is part of the wait's key only when it is `"ended"` (older waits keep their
 key), so the same unit asked with and without it makes two separate waits.
 
+A `signal` wait (`signal: {name}`) is met by `signal_send {name}` from another thread, by default
+the waiting thread's child (a child signals its parent; `threadId` names another thread, checked as
+the thread tools check one they change). Either order meets once: a signal sent before the wait is
+kept in the wait store, so a restart between the two loses nothing, and the next such wait takes it
+at once. A signal never meets a second wait, and one kept signal per thread and name stands for any
+others sent before a wait takes it, so a wait registered again later (a rerun with the same name)
+needs a new signal. The same run sending again is the same signal. Nothing is kept for a thread that
+is archived or deleted. Taken signals leave the store with ended waits (`keepEndedHours`); kept
+ones stay until a wait takes them. The store is version 2 from this change: an older build does not
+read or change it.
+
 The same switch turns on the delegated result reminder: when a `delegate_task` child ends and its
 result has still not reached the idle parent a couple of minutes later (upstream's own wake did not
 land), the parent gets one queued message naming those tasks. A result counts as unread while it is

@@ -109,7 +109,7 @@ it.layer(NodeServices.layer)("WaitStore", (it) => {
           assert.deepStrictEqual([loaded.waits, loaded.notices, loaded.lost], [[], [], []]);
           assert.strictEqual(yield* fs.readFileString(loaded.copyPath), text);
           assert.deepStrictEqual(JSON.parse(yield* fs.readFileString(filePath)), {
-            version: 1,
+            version: 2,
             waits: [],
           });
         }
@@ -165,7 +165,7 @@ it.layer(NodeServices.layer)("WaitStore", (it) => {
 
       yield* store.write({ waits: [wait] as never, notices: [] });
       assert.deepStrictEqual(JSON.parse(yield* fs.readFileString(filePath)), {
-        version: 1,
+        version: 2,
         waits: [wait],
       });
 
@@ -176,18 +176,49 @@ it.layer(NodeServices.layer)("WaitStore", (it) => {
     }),
   );
 
+  it.effect("a version 1 file is read as it is; its next write is version 2 with signals", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const { root, filePath } = yield* storeFile;
+      const wait = record();
+      yield* fs.writeFileString(filePath, JSON.stringify({ version: 1, waits: [wait] }));
+      const store = yield* makeStore(filePath);
+
+      const old = yield* store.load({ nowMs: NOW, repair: true });
+      assert.deepStrictEqual(old, { _tag: "Loaded", waits: [wait], notices: [] } as never);
+      assert.deepStrictEqual(yield* listCopies(root), []);
+      const signal = {
+        to: "thread-parent",
+        name: "ready",
+        from: "thread-a",
+        run: "run-1",
+        sentAt: "2026-11-14T11:59:00.000Z",
+        state: "kept",
+      };
+      yield* store.write({ waits: [wait] as never, notices: [], signals: [signal] as never });
+      assert.strictEqual(JSON.parse(yield* fs.readFileString(filePath)).version, 2);
+      const loaded = yield* store.load({ nowMs: NOW, repair: true });
+      assert.deepStrictEqual(loaded, {
+        _tag: "Loaded",
+        waits: [wait],
+        notices: [],
+        signals: [signal],
+      } as never);
+    }),
+  );
+
   it.effect(
     "a newer version is not read, copied or changed, even when this build cannot decode it",
     () =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
         const { root, filePath } = yield* storeFile;
-        const text = JSON.stringify({ version: 2, waits: [{ id: "new-shape" }], future: true });
+        const text = JSON.stringify({ version: 3, waits: [{ id: "new-shape" }], future: true });
         yield* fs.writeFileString(filePath, text);
         const store = yield* makeStore(filePath);
 
         const loaded = yield* store.load({ nowMs: NOW, repair: true });
-        assert.deepStrictEqual(loaded, { _tag: "Newer", version: 2 });
+        assert.deepStrictEqual(loaded, { _tag: "Newer", version: 3 });
         assert.strictEqual(yield* fs.readFileString(filePath), text);
         assert.deepStrictEqual(yield* listCopies(root), []);
       }),

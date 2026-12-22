@@ -12,6 +12,8 @@ import {
   WaitForResult,
   WaitListInput,
   WaitListResult,
+  WaitSignalInput,
+  WaitSignalResult,
   WaitToolFailure,
 } from "@t3tools/contracts/waitFor";
 import * as Schema from "effect/Schema";
@@ -80,7 +82,7 @@ const WaitsToolFailure = Schema.Union([WaitToolFailure, OrchestratorMcpFailure])
 
 const WaitForTool = Tool.make("wait_for", {
   description:
-    'Wait without polling for: a pull request\'s checks or merge, a file, a systemd unit ending, a configured check, or a free agent slot. Set `kind` and its field. Returns at once. End your turn; one message starting with [wait <id>] wakes this thread when it is met, times out or fails; the deadline counts from registration. A unit systemd does not know is refused (it has not started, or ended and was forgotten); unit.missing "ended" counts it as ended at once (a separate wait from one without it).',
+    'Wait without polling for: a pull request\'s checks or merge, a file, a systemd unit ending, a configured check, a free agent slot, or a named signal (signal_send). Set `kind` and its field. Returns at once. End your turn; one message starting with [wait <id>] wakes this thread when it is met, times out or fails; the deadline counts from registration. A unit systemd does not know is refused (it has not started, or ended and was forgotten); unit.missing "ended" counts it as ended at once (a separate wait from one without it).',
   parameters: WaitForInput,
   success: WaitForResult,
   failure: WaitsToolFailure,
@@ -91,6 +93,23 @@ const WaitForTool = Tool.make("wait_for", {
   .annotate(Tool.Readonly, false)
   .annotate(Tool.Destructive, false)
   // The same condition twice is the same wait.
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
+const SignalSendTool = Tool.make("signal_send", {
+  description:
+    "Send a named signal to your parent (or threadId). It meets that thread's wait_for signal of the name once, in either order: sent first, it is kept for the next such wait. A wait registered again later needs a new signal.",
+  parameters: WaitSignalInput,
+  success: WaitSignalResult,
+  failure: WaitsToolFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Send a signal")
+  .annotate(Tool.Readonly, false)
+  .annotate(Tool.Destructive, false)
+  // The same run sending it again is the same signal.
   .annotate(Tool.Idempotent, true)
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
@@ -498,6 +517,7 @@ const HostListTool = Tool.make("host_list", {
 
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
+  SignalSendTool,
   WaitListTool,
   WaitCancelTool,
   TaskListTool,

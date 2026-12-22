@@ -269,7 +269,7 @@ export const AgentSlotsSettingsPatch = Schema.Struct({
 } satisfies Record<keyof AgentSlotsSettings, unknown>);
 export type AgentSlotsSettingsPatch = typeof AgentSlotsSettingsPatch.Type;
 
-export const WaitKind = Schema.Literals(["pr", "file", "unit", "check", "slot"]);
+export const WaitKind = Schema.Literals(["pr", "file", "unit", "check", "slot", "signal"]);
 export type WaitKind = typeof WaitKind.Type;
 
 export const WaitPrUntil = Schema.Literals(["checks", "merged"]);
@@ -288,6 +288,10 @@ const FilePath = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(1
 const UnitName = Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(200));
 const CheckArg = Schema.String.check(Schema.isMaxLength(1000));
 const SlotAccount = ProviderInstanceId;
+/** A `signal` wait's name: one word of letters, digits and `._:/-`, such as `pr-2535-ready`. */
+export const WaitSignalName = Schema.String.check(
+  Schema.isPattern(/^[A-Za-z0-9][A-Za-z0-9._:/-]{0,99}$/u),
+);
 
 /** Stored form: every default filled in, so the same condition always gives the same key. */
 export const WaitPrSpec = Schema.Struct({
@@ -325,6 +329,7 @@ export const WaitCheckSpec = Schema.Struct({
   args: Schema.Array(CheckArg),
 });
 export const WaitSlotSpec = Schema.Struct({ account: Schema.optionalKey(SlotAccount) });
+export const WaitSignalSpec = Schema.Struct({ name: WaitSignalName });
 
 export const WaitTarget = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("pr"), spec: WaitPrSpec }),
@@ -332,6 +337,7 @@ export const WaitTarget = Schema.Union([
   Schema.Struct({ kind: Schema.Literal("unit"), spec: WaitUnitSpec }),
   Schema.Struct({ kind: Schema.Literal("check"), spec: WaitCheckSpec }),
   Schema.Struct({ kind: Schema.Literal("slot"), spec: WaitSlotSpec }),
+  Schema.Struct({ kind: Schema.Literal("signal"), spec: WaitSignalSpec }),
 ]);
 export type WaitTarget = typeof WaitTarget.Type;
 
@@ -424,10 +430,12 @@ export const WaitRecord = Schema.Union([
   Schema.Struct({ ...WaitRecordFields, kind: Schema.Literal("unit"), spec: WaitUnitSpec }),
   Schema.Struct({ ...WaitRecordFields, kind: Schema.Literal("check"), spec: WaitCheckSpec }),
   Schema.Struct({ ...WaitRecordFields, kind: Schema.Literal("slot"), spec: WaitSlotSpec }),
+  Schema.Struct({ ...WaitRecordFields, kind: Schema.Literal("signal"), spec: WaitSignalSpec }),
 ]);
 export type WaitRecord = typeof WaitRecord.Type;
 
-const WAIT_STORE_VERSION = 1;
+/** 2 added `signal` waits and `signals`; a version 1 file is read as it is. */
+const WAIT_STORE_VERSION = 2;
 
 /**
  * A message the server still owes a thread whose waits were lost in a store file that could not be
@@ -446,11 +454,35 @@ export const WaitStoreNotice = Schema.Struct({
 });
 export type WaitStoreNotice = typeof WaitStoreNotice.Type;
 
+/**
+ * One `signal_send`. A signal meets the open `signal` wait of its name that `to` registered, or is
+ * kept until `to` registers one: either order meets once. One signal is kept per receiver and name;
+ * another sent meanwhile joins it. A signal never meets a second wait, and the same sender run
+ * sending again is the same signal, so a wait registered again later needs a new one.
+ */
+export const WaitSignal = Schema.Struct({
+  /** The thread whose wait it meets; after a hand-over, that wait's first holder (`via[0]`). */
+  to: ThreadId,
+  name: WaitSignalName,
+  from: ThreadId,
+  /** The sender's run when it sent. */
+  run: TrimmedNonEmptyString.check(Schema.isMaxLength(200)),
+  sentAt: IsoDateTime,
+  /** `kept` until a wait takes it; `joined`: sent while another of its name was kept. */
+  state: Schema.Literals(["kept", "taken", "joined"]),
+  /** The wait it met; absent when a registration took it (nothing was stored then). */
+  waitId: Schema.optionalKey(WaitId),
+  /** When it was taken or joined; it leaves the file `keepEndedHours` later. */
+  endedAt: Schema.optionalKey(IsoDateTime),
+});
+export type WaitSignal = typeof WaitSignal.Type;
+
 /** `<stateDir>/waits.json`. A file with a higher version is neither read nor written. */
 export const WaitStoreFile = Schema.Struct({
-  version: Schema.Literal(WAIT_STORE_VERSION),
+  version: Schema.Literals([1, WAIT_STORE_VERSION]),
   waits: Schema.Array(WaitRecord),
   notices: Schema.optionalKey(Schema.Array(WaitStoreNotice)),
+  signals: Schema.optionalKey(Schema.Array(WaitSignal)),
 });
 export type WaitStoreFile = typeof WaitStoreFile.Type;
 
@@ -492,6 +524,7 @@ export const WaitForInput = Schema.Struct({
     }),
   ),
   slot: Schema.optionalKey(Schema.Struct({ account: Schema.optionalKey(SlotAccount) })),
+  signal: Schema.optionalKey(WaitSignalSpec),
   timeoutMinutes: Schema.optionalKey(PositiveInt),
   note: Schema.optionalKey(Schema.String.check(Schema.isMaxLength(200))),
 });
@@ -647,6 +680,23 @@ export const WaitCancelResult = Schema.Struct({
   notCancelled: Schema.Array(Schema.Struct({ waitId: WaitId, state: WaitState })),
 });
 export type WaitCancelResult = typeof WaitCancelResult.Type;
+
+/** `signal_send`: to the caller's parent unless `threadId` names another thread. */
+export const WaitSignalInput = Schema.Struct({
+  name: WaitSignalName,
+  threadId: Schema.optionalKey(ThreadId),
+});
+export type WaitSignalInput = typeof WaitSignalInput.Type;
+
+export const WaitSignalResult = Schema.Struct({
+  /** `met`: it met that thread's wait (`waitId`); `kept`: no wait yet, the next one takes it. */
+  state: Schema.Literals(["met", "kept"]),
+  threadId: ThreadId,
+  waitId: Schema.optionalKey(WaitId),
+  /** This run had sent it already; nothing changed. */
+  duplicate: Schema.optionalKey(Schema.Boolean),
+});
+export type WaitSignalResult = typeof WaitSignalResult.Type;
 
 export const WaitToolFailureCode = Schema.Literals([
   "waits_off",

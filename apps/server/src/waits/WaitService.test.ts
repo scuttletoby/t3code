@@ -3043,3 +3043,115 @@ it.layer(NodeServices.layer)("WaitService: monotonic clock and early messages (#
       ),
   );
 });
+
+it.layer(NodeServices.layer)("WaitService: signal waits (#852)", (it) => {
+  const signalWait = (name: string): WaitForInput => ({ kind: "signal", signal: { name } });
+  const storedSignals = (filePath: string) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      return (JSON.parse(yield* fs.readFileString(filePath)).signals ?? []) as ReadonlyArray<{
+        readonly state: string;
+        readonly waitId?: string;
+      }>;
+    });
+
+  it.effect("a signal meets its wait in either order: kept until the wait, or sent to it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const { filePath } = yield* workspace;
+      const send = fakeDelivery();
+      const service = yield* makeService({ filePath, delivery: send.delivery });
+
+      // Sent first: kept, and the wait registered after it is met at once; nothing is sent.
+      const early = yield* service.signal({ from: THREAD, to: PARENT, name: "early", run: "r1" });
+      assert.deepStrictEqual(early, { state: "kept", threadId: PARENT });
+      const met = yield* register(service, signalWait("early"), PARENT);
+      assert.strictEqual(met.state, "met");
+      assert.include(met.state === "met" ? met.detail : "", `from thread ${THREAD}`);
+      assert.deepStrictEqual(
+        (yield* storedSignals(filePath)).map((signal) => signal.state),
+        ["taken"],
+      );
+
+      // Waited for first: the signal ends the wait, and the sweep sends its one message.
+      const waiting = yield* register(service, signalWait("late"), PARENT);
+      if (waiting.state !== "waiting") return assert.fail("not waiting");
+      const late = yield* service.signal({ from: THREAD, to: PARENT, name: "late", run: "r1" });
+      assert.deepStrictEqual(late, { state: "met", threadId: PARENT, waitId: waiting.waitId });
+      yield* service.runDue();
+      assert.strictEqual(send.sent.length, 1);
+      assert.strictEqual(send.sent[0]!.threadId, PARENT);
+      assert.include(send.sent[0]!.text, `[wait ${waiting.waitId}] signal late: met.`);
+    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+  );
+
+  it.effect(
+    "a signal meets one wait only: a rerun of the name waits for a new one, and a repeat is none",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(NOW);
+        const { filePath } = yield* workspace;
+        const service = yield* makeService({ filePath });
+
+        const first = yield* register(service, signalWait("ready"), PARENT);
+        if (first.state !== "waiting") return assert.fail("not waiting");
+        yield* service.signal({ from: THREAD, to: PARENT, name: "ready", run: "r1" });
+        // The same run sending again is the same signal: nothing is kept for the next wait.
+        const repeat = yield* service.signal({ from: THREAD, to: PARENT, name: "ready", run: "r1" });
+        assert.deepStrictEqual(repeat, {
+          state: "met",
+          threadId: PARENT,
+          waitId: first.waitId,
+          duplicate: true,
+        });
+        yield* service.runDue();
+
+        const rerun = yield* register(service, signalWait("ready"), PARENT);
+        assert.strictEqual(rerun.state, "waiting");
+        if (rerun.state !== "waiting") return;
+        assert.notStrictEqual(rerun.waitId, first.waitId);
+        // Two runs signalling before a wait are one kept signal: one wait takes it, not two.
+        yield* service.cancel({ projectId: PROJECT, waitId: rerun.waitId });
+        yield* service.signal({ from: THREAD, to: PARENT, name: "ready", run: "r2" });
+        yield* service.signal({ from: OTHER_THREAD, to: PARENT, name: "ready", run: "r3" });
+        assert.strictEqual((yield* register(service, signalWait("ready"), PARENT)).state, "met");
+        assert.strictEqual((yield* register(service, signalWait("ready"), PARENT)).state, "waiting");
+      }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+  );
+
+  it.effect("a signal kept over a restart meets the wait registered after it", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const { filePath } = yield* workspace;
+      const before = yield* makeService({ filePath });
+      yield* before.signal({ from: THREAD, to: PARENT, name: "built", run: "r1" });
+
+      const restarted = yield* makeService({ filePath });
+      assert.strictEqual((yield* register(restarted, signalWait("built"), PARENT)).state, "met");
+      assert.deepStrictEqual(
+        (yield* storedSignals(filePath)).map((signal) => signal.state),
+        ["taken"],
+      );
+    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+  );
+
+  it.effect("a signal to a gone thread keeps nothing, but still meets the wait it left open", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const { filePath } = yield* workspace;
+      const send = fakeDelivery();
+      const service = yield* makeService({ filePath, delivery: send.delivery });
+      const waiting = yield* register(service, signalWait("open"), PARENT);
+      if (waiting.state !== "waiting") return assert.fail("not waiting");
+      send.receivers.set(PARENT, { type: "gone", parentThreadId: null });
+
+      const refused = yield* service
+        .signal({ from: THREAD, to: PARENT, name: "other", run: "r1" })
+        .pipe(Effect.flip);
+      assert.strictEqual(refused.code, "not_found");
+      assert.deepStrictEqual(yield* storedSignals(filePath), []);
+      const met = yield* service.signal({ from: THREAD, to: PARENT, name: "open", run: "r1" });
+      assert.deepStrictEqual(met, { state: "met", threadId: PARENT, waitId: waiting.waitId });
+    }).pipe(Effect.provide(ServerSettingsService.layerTest(ON))),
+  );
+});
