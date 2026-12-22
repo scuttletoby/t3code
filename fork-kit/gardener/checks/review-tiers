@@ -156,6 +156,12 @@ QUERY = '''query($q: String!, $first: Int!, $after: String) {
     } }
   }
 }''' % (MAX_FILES, MAX_COMMENTS, MAX_REVIEWS)
+FILES_QUERY = '''query($owner: String!, $name: String!, $number: Int!, $after: String) {
+  rateLimit { cost remaining }
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    files(first: %d, after: $after) { totalCount pageInfo { hasNextPage endCursor } nodes { path } }
+  } }
+}''' % MAX_FILES
 
 
 class Refused(Exception):
@@ -508,6 +514,37 @@ def gh_json(gh, args):
         fail(f'gh api {args[0]}: the answer is not JSON')
 
 
+def all_paths(gh, repo, number, min_left):
+    """(every path the pull request changed, None), paged as the merge gate reads them; (None, why) when GitHub
+    did not give them all (an error, the budget under min_left, or more files than it lists)."""
+    owner, name = repo.split('/', 1)
+    paths, after = [], None
+    while True:
+        args = ['api', 'graphql', '-f', f'query={FILES_QUERY}', '-f', f'owner={owner}', '-f', f'name={name}',
+                '-F', f'number={number}'] + (['-f', f'after={after}'] if after else [])
+        try:
+            p = subprocess.run([gh, *args], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            got = json.loads(p.stdout) if p.returncode == 0 else None
+        except (OSError, subprocess.TimeoutExpired, ValueError) as e:
+            return None, f'GitHub could not be asked ({type(e).__name__})'
+        data = got.get('data') if isinstance(got, dict) and not got.get('errors') else None
+        pr = ((data or {}).get('repository') or {}).get('pullRequest') if isinstance(data, dict) else None
+        files = pr.get('files') if isinstance(pr, dict) else None
+        if not isinstance(files, dict) or not isinstance(files.get('nodes'), list):
+            return None, 'GitHub did not answer the files query'
+        paths += [n['path'] for n in files['nodes'] if isinstance(n, dict) and isinstance(n.get('path'), str)]
+        page = files.get('pageInfo') or {}
+        if not page.get('hasNextPage'):
+            total = files.get('totalCount')
+            if isinstance(total, int) and total > len(paths):
+                return None, f'GitHub lists {len(paths)} of its {total} files'
+            return paths, None
+        left = (data.get('rateLimit') or {}).get('remaining')
+        if isinstance(left, int) and left < min_left:
+            return None, f'the GraphQL budget fell to {left} (under minRemaining {min_left})'
+        after = page.get('endCursor')
+
+
 def graphql_left(gh):
     got = gh_json(gh, ['rate_limit'])
     try:
@@ -722,7 +759,7 @@ def verdict_rules(f, lenses, rules, config_path, reviews=None):
     except review_judge.JudgeError as e:
         return 'the review rules', [f'its paths cannot be judged ({e})'[:300]], True
     weight, need = j.weight, getattr(rules.min_lenses, j.weight)
-    if not f['pathsComplete']:   # the paths past the first page may ask for more: the heaviest count
+    if not f['pathsComplete']:   # the paths past the ones read (all_paths) may ask for more: the heaviest count
         weight, need = 'critical', max(need, rules.min_lenses.critical)
     have = set(lenses)
     # the gate's own count: each named lens, once; with `reviews` (topics) no name is required
@@ -1139,6 +1176,15 @@ def main():
         note('the resume point in the cache is broken: dropped')
         resume = None
 
+    def put(node):
+        """The facts of a pull request the search read; the paths paged on an earlier run stay (a merged pull request's
+        files do not change), so each is paged once."""
+        new, old = facts(node, review, has_override, waivers), prs.get(str(node['number']))
+        if not new['pathsComplete'] and isinstance(old, dict) and old.get('pathsComplete') is True \
+                and old.get('mergedAt') == new['mergedAt']:
+            new.update(paths=old['paths'], pathsComplete=True)
+        prs[str(node['number'])] = new
+
     def since_day():
         if not searched:
             return start
@@ -1157,7 +1203,7 @@ def main():
             q = base_q + (f' updated:{lower}T00:00:00+00:00..{before}' if lower else f' updated:<={before}')
             got = search(ctx['gh'], q, pages, min_left)
             for n in got['nodes']:
-                prs[str(n['number'])] = facts(n, review, has_override, waivers)
+                put(n)
             pages -= got['used']
             if got['complete']:
                 searched, resume = resume['day'], None
@@ -1169,7 +1215,7 @@ def main():
             since = since_day()
             got = search(ctx['gh'], base_q + (f' updated:>={since}' if since > start else ''), pages, min_left)
             for n in got['nodes']:
-                prs[str(n['number'])] = facts(n, review, has_override, waivers)
+                put(n)
             if got['complete']:
                 searched = ctx['today']
             else:
@@ -1181,6 +1227,18 @@ def main():
                  'are not judged yet, the next run goes on where this one stopped', '',
                  'nothing to do if it clears in a run or two; else raise maxPages (and the timeout) or lower days')
     prs = {k: v for k, v in prs.items() if isinstance(v, dict) and (v.get('mergedAt') or '')[:10] >= start}
+    unpaged = {}           # a pull request whose files past the first page could not be read this run: why
+    low = None if left >= min_left else f'the GraphQL budget left this hour is {left}, under minRemaining {min_left}'
+    for number in sorted(prs, key=int):
+        if prs[number].get('pathsComplete') is not False:
+            continue
+        paths, why = (None, low) if low else all_paths(ctx['gh'], repo, int(number), min_left)
+        if paths is not None:  # read once: the cache keeps them
+            prs[number] = dict(prs[number], paths=paths, pathsComplete=True)
+            continue
+        unpaged[number] = why
+        if 'budget' in why:
+            low = why
     if path and not dry and not newer:
         data = {'version': CACHE_VERSION, 'key': key, 'prs': prs, 'from': start,
                 'searchedDay': searched or '1970-01-01'}
@@ -1229,7 +1287,8 @@ def main():
         judged = True
         extra = []
         if not f.get('pathsComplete', True):
-            extra.append(f'it changed more than {MAX_FILES} files')
+            extra.append(f'it changed more than {MAX_FILES} files, and the rest could not be read '
+                         f'({unpaged.get(number) or "not tried"}): judged at the heaviest')
         if not f.get('commentsComplete', True):
             extra.append(f'only its last {MAX_COMMENTS} comments and {MAX_REVIEWS} reviews were read')
         if f.get('lensesAfter'):

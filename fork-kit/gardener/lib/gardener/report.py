@@ -23,7 +23,7 @@ new one is opened. GitHub calls per run: at most one issue read (the number the 
 that does not give the open report issue, a search by title and, when that finds none, one by marker; and one write
 (create or edit).
 """
-import json, os, re, subprocess
+import base64, json, os, re, subprocess
 
 SEVERITY_ORDER = {'error': 0, 'warn': 1, 'info': 2}
 MAX_PART = 50000             # the gardener's part of the issue
@@ -301,6 +301,17 @@ class GitHub:
 
     def issue(self, repo, number):
         return self.call('GET', f'repos/{repo}/issues/{number}')
+
+    def file(self, repo, path):
+        """The text of a file at the repository's default branch."""
+        from urllib.parse import quote
+        got = self.call('GET', f'repos/{repo}/contents/{quote(path)}')
+        if not isinstance(got, dict) or got.get('encoding') != 'base64' or not isinstance(got.get('content'), str):
+            raise GitHubError(f'gh api GET repos/{repo}/contents/{path}: not a file')
+        try:
+            return base64.b64decode(got['content']).decode('utf-8')
+        except ValueError:
+            raise GitHubError(f'gh api GET repos/{repo}/contents/{path}: not UTF-8 text') from None
 
     def private(self, repo):
         """True, False, or None when GitHub does not say."""

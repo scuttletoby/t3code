@@ -18,8 +18,9 @@ For each project in the config (or the one `--project` names):
    [Window](#window)). If it is today, nothing happens: no check, no API call, unless the day's report issue is
    still to be written (then that alone is tried again). `--force` runs it again.
 2. **Window** (only with `--timer`, which the timer passes): see [Window](#window).
-3. **Checks**, one after another, each with its own timeout. A check that fails in any way becomes exactly one
-   finding and the next check still runs (see [Checks](#checks)).
+3. **Checks**, one after another, each until it finishes (no clock cuts off a check that works; one that does
+   nothing at all for 300 s is hung). A check that fails in any way becomes exactly one finding and the next check
+   still runs (see [Checks](#checks)).
 4. **Judgment** (optional): with a `model` configured, the findings go to a model (a local one, by design) for a
    draft opinion; see [Judgment](#judgment).
 5. **Report**: the full report is saved as `report.md` and the issue's part as `issue.md` in the state folder.
@@ -64,7 +65,7 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
       { "name": "context-budget", "options": { "files": { "AGENTS.md": 6000 } } },
       { "name": "worktrees", "fix": true },
       { "name": "review-tiers", "options": { "tiersFile": "ops/review-tiers.json" } },
-      { "path": "/srv/example/bin/doc-check", "id": "docs", "timeoutSeconds": 120 }
+      { "path": "/srv/example/bin/doc-check", "id": "docs" }
     ]
   }]
 }
@@ -89,13 +90,23 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `brief`                   | `{}`                       | `{rules, files}`: see [Brief](#brief)                                                                                                                                                                     |
 | `t3` (beside `stateDir`)  | none                       | `{serverUrl, tokenFile "file:PATH"}`: how the wakes of [Repair record](#repair-record) reach T3; none: the brief lists them                                                                               |
 | `model`                   | none                       | `{endpoint, model, timeoutSeconds 120, maxFiles 5, maxFileBytes 20000}`                                                                                                                                   |
+| `checksFile`              | none                       | a path in `repo` holding the project's whole check list, read from GitHub at its default branch on each run, in place of `checks` (giving both is refused; below)                                         |
 | `checks[].name`           |                            | a general check of this kit (below)                                                                                                                                                                       |
 | `checks[].path`           |                            | a project's own check: an absolute path or `~/...` (exactly one of the two)                                                                                                                               |
 | `checks[].id`             | the name, or the file name | names the check in the report; unique per project                                                                                                                                                         |
 | `checks[].options`        | `{}`                       | given to the check as it is                                                                                                                                                                               |
 | `checks[].fix`            | `false`                    | the check may make its documented fix                                                                                                                                                                     |
 | `checks[].publicText`     | `false`                    | a project's own check: its text and fix (masked) go to the issue; see [Report issue](#report-issue)                                                                                                       |
-| `checks[].timeoutSeconds` | `300`                      | 1 to 3600; then the check and everything it started is stopped                                                                                                                                            |
+| `checks[].timeoutSeconds` | none                       | 1 to 3600: a hard cap, only for a check that needs one (say why in its entry). Without it a check runs until it finishes, and is stopped only when hung (below)                                           |
+
+A check is **hung** when it and every process it started do nothing at all for 300 s: no output, no CPU time, no
+bytes read or written, no process started or ended. Then it is stopped with its children, as one failed-check
+finding. No clock stops a check that works.
+
+`checksFile` holds a JSON object with `checks` (a gardener project entry kept in the repository works as it is),
+checked like the machine file's list. It is read on every run, so the list that runs is the one the project merged
+and no copy on a machine goes stale. A file the gardener cannot read, or refuses, is one
+`gardener.checks-file-unreadable` error: none of its checks run that day, and no old list runs in their place.
 
 Paths starting with `~/` are in the home of the user that runs the gardener.
 
@@ -137,8 +148,9 @@ A check is any executable. It gets one JSON object on stdin:
 
 `cacheDir` is this check's own folder in the project's private state folder, kept between runs (the check makes it
 when it needs it); in a dry run (`dryRun` true) a check writes nothing there. `timeoutSeconds` is the check's own
-`checks[].timeoutSeconds`, after which the runner stops it: a check with a deadline of its own keeps under it. All
-three came later in version 1: read them with `.get()`.
+`checks[].timeoutSeconds` when its entry sets one, after which the runner stops it (a check with a deadline of its own
+keeps under it), else null: the check runs until it finishes. All three came later in version 1: read them with
+`.get()`.
 
 It runs in the project root, in a process group of its own. It prints one finding per line on stdout and nothing
 else (notes go to stderr), and exits 0:
@@ -190,14 +202,19 @@ All report only, and none needs root. Options as in each script's header.
   worktrees whose last commit is older than `staleDays` (14). `ignore`: branch patterns. No fetch: "merged" is as of
   the last fetch (plus GitHub merged PR check when `origin` is on GitHub). A worktree with no work of its own yet (or
   tracking the base itself) is not "merged"; a non-worktree local branch with no upstream whose tip is an ancestor of
-  the default remote branch is "merged". Fix hints quote every name, keep a leading `~/` expandable, use `git branch -D`
-  only after GitHub confirms a merged PR covering the branch's tip, and never suggest removing a dirty worktree or a
-  worktree/branch used by a live T3 thread or process. With `fix` (and not `--dry-run`), it runs `git worktree prune`
-  (records of worktrees whose folder is gone) and safely removes an unlocked merged worktree (without `--force`,
+  the default remote branch is "merged". Fix hints quote every name, keep a leading `~/` expandable, and delete with
+  `git branch -D` behind `git merge-base --is-ancestor` on the ref the merge was checked against (`git branch -d`
+  checks HEAD instead, and refuses from a checkout on another branch), or alone only after GitHub confirms a merged PR
+  covering the branch's tip. They never suggest removing a dirty worktree (`worktrees.dirty`, warn, its files listed)
+  or a worktree/branch used by a live T3 thread or process. A thread is live while it is not settled, or a run, request
+  or wait of it is open, or a child of it is live: a settled thread with nothing open holds nothing back. With `fix`
+  (and not `--dry-run`), it runs `git worktree prune` (records of worktrees whose folder is gone) and safely removes
+  an unlocked merged worktree (without `--force`,
   keeping the local branch) only when GitHub confirms a merged PR covering the branch tip, the worktree is clean with
   no git operation in progress, it holds no ignored file other than build output such as `node_modules` (the removal
-  deletes ignored files, so an ignored `.env` keeps it), no live process uses it, and no live T3 thread is bound to it; everything else stays
-  report only. Each ref and tip is its own repair record, so a branch merged after the last cleanup is new, never
+  deletes ignored files, so an ignored `.env` keeps it), no live process uses it, and no live T3 thread is bound to
+  it; everything else stays report only. Each ref and tip is its own repair record, so a branch merged after the last
+  cleanup is new, never
   "regressed"; a merged worktree in use is `worktrees.merged-in-use`, so its warning once the use ends is new too. When
   GitHub does not answer, `worktrees.partial` (warn) says so and the run closes no record.
 - **tool-turns**: whether this machine's Claude Code sessions batch their tool calls. One row (`tool-turns.week`,
@@ -217,9 +234,9 @@ All report only, and none needs root. Options as in each script's header.
   `run-u<N>` (`run-u<digits>.<suffix>` only: a failed one stays failed until `reset-failed`; `transient: true` counts
   them). Other `systemd-run` names such as `run-r<hex>`, and `run-u9backup.service`, are still counted. `ignore`: unit
   name patterns. `timeoutSeconds` (60): how long all the systemctl calls of one run may take together (one deadline,
-  up to four calls); keep it under the check's own `checks[].timeoutSeconds`, so its one-line message shows instead of
-  the runner's generic timeout. A oneshot job stays failed until its next run, and the next
-  good run clears the finding. A service manager that cannot answer, or hangs, fails the check, never "nothing
+  up to four calls); keep it under the check's own `checks[].timeoutSeconds` where its entry sets one, so its
+  one-line message shows instead of the runner's generic one. A oneshot job stays failed until its next run, and the
+  next good run clears the finding. A service manager that cannot answer, or hangs, fails the check, never "nothing
   failed". Fix hints quote unit names. Findings have no `where`, so the issue only counts them; the local report
   names each unit and how to read its log. Never fixes (no start, stop or reset).
 - **label-hygiene**: open issues of `repos` (default the project's `repo`) that still carry `status:needs-labels`
@@ -380,9 +397,9 @@ All report only, and none needs root. Options as in each script's header.
   `fetchTimeoutSeconds` 60; `fetch` false, or a dry run: the last fetch; a checkout's own `core.sshCommand` is
   used, else ssh in BatchMode; no hook, fsmonitor or submodule recursion runs, nor a credential helper but for the
   fetch; the caller's `GIT_DIR` and other repository `GIT_*` variables are dropped). All git commands of a run share
-  `timeoutSeconds` (240, capped at the check's own `checks[].timeoutSeconds` less 6 s, so the findings so far
-  show); past it git gets TERM (it removes its lock files), then KILL; git runs in the check's process group, so the
-  runner's stop ends it and what it started. Warnings: `checkouts.behind` (more than
+  `timeoutSeconds` (240, capped at the check's own `checks[].timeoutSeconds` less 6 s where its entry sets one, so
+  the findings so far show); past it git gets TERM (it removes its lock files), then KILL; git runs in the check's
+  process group, so the runner's stop ends it and what it started. Warnings: `checkouts.behind` (more than
   `maxBehindCommits`, 50, commits behind the remote default branch, or missing work older than `maxBehindDays`, 7),
   `dirty` (uncommitted or untracked files), `upstream-gone` (the current branch's upstream was deleted),
   `diverged` (the default branch has commits the remote lacks: local work, or a rebased remote), `in-progress` (a
@@ -442,8 +459,10 @@ All report only, and none needs root. Options as in each script's header.
   lens authors; a valid override comment before the merge settles a pull request, and so does a comment of a
   counted author whose first line starts with one of `waivers` (a person decided, at any time; anyone the queue
   counts for lenses can waive, the pull request's own author too). `exemptLabels`, `exemptAuthors`. Inline review
-  comments are not read; a pull request with more than 100 files is judged at the top tier (with the gate's
-  `review` block: as critical). `lensNames` `"topics"` (default `"required"`): a project whose lens names are
+  comments are not read; the files of a pull request with more than 100 are paged, once (the cache keeps them), so it
+  is judged by all its paths as the gate is; only when that paging fails (an error, the budget, more files than
+  GitHub lists) is it judged at the top tier (with the gate's `review` block: as critical), and its finding says why.
+  `lensNames` `"topics"` (default `"required"`): a project whose lens names are
   topics, not duties, is judged by how many distinct reviews (a lens and its `reviewer:`) came before the merge, and
   no name is required: two reviewers of one lens are two reviews, one reviewer's second round is one.
   Findings: `review-tiers.skipped` (warn) no lens at all before the merge; `review-tiers.short` lenses before the

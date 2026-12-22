@@ -1,7 +1,10 @@
 """gardener.runner: run one check under the contract (gardener.contract) and turn what it did into findings.
 
-A check that fails in any way (cannot start, exits non-zero, runs past its timeout, prints junk or too much)
-becomes exactly one finding, id gardener.check-failed, and never stops the run: the next check still runs.
+A check that fails in any way (cannot start, exits non-zero, hangs, runs past a timeout its entry sets, prints junk
+or too much) becomes exactly one finding, id gardener.check-failed, and never stops the run: the next check still runs.
+A check runs until it finishes, however long that takes: it is hung only when it and every process it started have
+done nothing at all (no output, no CPU time, no bytes read or written, no process started or ended) for
+STALL_SECONDS. A slow check that works is never cut off; a wait no one will end is.
 Its output is read as it comes, never more than contract.MAX_OUTPUT bytes of stdout and the last 4 KiB of stderr,
 so a check that prints without end costs no memory: it is stopped at the cap.
 
@@ -16,6 +19,8 @@ from gardener import config, contract
 FAILED = 'gardener.check-failed'
 ERR_KEEP = 4096
 CHUNK = 65536
+STALL_SECONDS = 300     # nothing at all done in the check's session this long: hung (not a cap on a working check)
+POLL = 5                # seconds between two looks at what the session did
 
 
 def command(check):
@@ -27,7 +32,7 @@ def command(check):
 def context(project, check, today, gh, cache_dir='', dry_run=False):
     """The contract's context. cacheDir: a folder the check may keep files in between runs (it makes it; empty when
     there is none); dryRun: true in `gardener run --dry-run`, when a check writes nothing, its cache neither;
-    timeoutSeconds: the check's own timeout, after which the runner stops it."""
+    timeoutSeconds: the hard cap its entry sets, or None (most checks: it runs until it finishes)."""
     return {'version': contract.VERSION,
             'project': {'name': project['name'], 'repo': project['repo'],
                         'root': config.expand(project['root']) if project['root'] else ''},
@@ -59,11 +64,69 @@ def _kill(proc):
         pass
 
 
+def _progress(sid):
+    """What the processes of session sid have done so far: (their ids, CPU ticks, bytes read and written), or None
+    when /proc cannot tell (then nothing is called hung)."""
+    pids, ticks, io = [], 0, 0
+    try:
+        names = os.listdir('/proc')
+    except OSError:
+        return None
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            with open(f'/proc/{name}/stat', 'rb') as f:
+                fields = f.read().rsplit(b')', 1)[1].split()      # the command name may hold blanks and ")"
+            if int(fields[3]) != sid:
+                continue
+            ticks += sum(int(x) for x in fields[11:15])          # utime stime cutime cstime
+        except (OSError, IndexError, ValueError):
+            continue
+        pids.append(int(name))
+        try:
+            with open(f'/proc/{name}/io') as f:
+                io += sum(int(v) for k, _, v in (ln.partition(':') for ln in f) if k in ('rchar', 'wchar'))
+        except (OSError, ValueError):
+            pass
+    return tuple(sorted(pids)), ticks, io
+
+
+class _Watch:
+    """Tells a hung check: nothing in its session moved for STALL_SECONDS (read when the run starts)."""
+
+    def __init__(self, proc):
+        self.sid, self.stall = proc.pid, STALL_SECONDS
+        self.seen, self.since, self.next = None, time.monotonic(), 0.0
+
+    def hung(self, output):
+        now = time.monotonic()
+        if now < self.next:
+            return False
+        self.next = now + POLL
+        state = _progress(self.sid)
+        if state is None or (state, output) != self.seen:
+            self.seen, self.since = (state, output), now
+            return False
+        return now - self.since >= self.stall
+
+
 def _talk(proc, data, deadline):
-    """Write data to the check's stdin and read its stdout and stderr until both close, the deadline passes or
-    stdout passes MAX_OUTPUT. (stdout bytes, last stderr bytes, None, 'timeout' or 'too-much')."""
+    """Write data to the check's stdin and read its stdout and stderr until both close and it exits, it hangs
+    (_Watch), the deadline (None: none) passes or stdout passes MAX_OUTPUT.
+    (stdout bytes, last stderr bytes, None, 'hung', 'timeout' or 'too-much')."""
     out, err = bytearray(), bytearray()
+    got = 0                                    # bytes read from it: err keeps only its tail
+    watch = _Watch(proc)
     sel = selectors.DefaultSelector()
+
+    def step():
+        return POLL if deadline is None else max(0.0, min(POLL, deadline - time.monotonic()))
+
+    def stop():
+        if deadline is not None and time.monotonic() >= deadline:
+            return 'timeout'
+        return 'hung' if watch.hung(got) else None
     try:
         pending = memoryview(data)
         os.set_blocking(proc.stdin.fileno(), False)
@@ -72,10 +135,10 @@ def _talk(proc, data, deadline):
         sel.register(proc.stderr, selectors.EVENT_READ, 'err')
         reading = 2
         while reading:
-            left = deadline - time.monotonic()
-            if left <= 0:
-                return out, err, 'timeout'
-            for key, _ in sel.select(left):
+            why = stop()
+            if why:
+                return out, err, why
+            for key, _ in sel.select(step()):
                 if key.data == 'in':
                     try:
                         pending = pending[os.write(key.fd, pending[:CHUNK]):]
@@ -88,6 +151,7 @@ def _talk(proc, data, deadline):
                         proc.stdin.close()
                     continue
                 chunk = os.read(key.fd, CHUNK)
+                got += len(chunk)
                 if not chunk:
                     sel.unregister(key.fileobj)
                     reading -= 1
@@ -99,11 +163,14 @@ def _talk(proc, data, deadline):
                     err += chunk
                     if len(err) > 2 * ERR_KEEP:
                         del err[:-ERR_KEEP]
-        try:
-            proc.wait(timeout=max(0.01, deadline - time.monotonic()))
-        except subprocess.TimeoutExpired:          # closed its output but runs on
-            return out, err, 'timeout'
-        return out, err, None
+        while True:                            # it closed its output; it may still run on
+            try:
+                proc.wait(timeout=max(0.01, step()))
+                return out, err, None
+            except subprocess.TimeoutExpired:
+                why = stop()
+                if why:
+                    return out, err, why
     finally:
         sel.close()
 
@@ -121,7 +188,8 @@ def run(project, check, today, gh, cache_dir='', dry_run=False):
     except OSError as e:
         return [failed(check, 'cannot start', str(e.strerror or e))], False
     try:
-        out, err, why = _talk(proc, ctx, time.monotonic() + check['timeoutSeconds'])
+        cap = check['timeoutSeconds']
+        out, err, why = _talk(proc, ctx, None if cap is None else time.monotonic() + cap)
     finally:
         _kill(proc)                            # nothing the check started outlives it
         try:
@@ -133,6 +201,10 @@ def run(project, check, today, gh, cache_dir='', dry_run=False):
                 f.close()
             except OSError:
                 pass
+    if why == 'hung':
+        return [failed(check, f'stopped: hung (nothing done for {STALL_SECONDS} s: no output, CPU time, I/O or process '
+                       'change by it or its children)', _last_line(err),
+                       'find what it waits on (a lock, a network call with no timeout of its own) and fix that')], False
     if why == 'timeout':
         return [failed(check, f'stopped after its timeout of {check["timeoutSeconds"]} s (timeoutSeconds)',
                        _last_line(err), 'make the check faster, or raise timeoutSeconds')], False
