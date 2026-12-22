@@ -113,7 +113,7 @@ export function parseHandoffWrite(
  * `HandoffService.rearm` sends once more when a restart's recovery cancelled it (`:retry1` and
  * `:resend` are those sends, so neither is sent again).
  */
-export const sentAgainAfterRestart = (threadId: ThreadId, run: OrchestrationV2Run) => {
+const sentAgainAfterRestart = (threadId: ThreadId, run: OrchestrationV2Run) => {
   if (run.status !== "cancelled" || run.startedAt !== null) return false;
   if (run.restartContinuationOfRunId !== undefined) return false;
   const handoff = parseHandoffMessageId(threadId, run.userMessageId);
