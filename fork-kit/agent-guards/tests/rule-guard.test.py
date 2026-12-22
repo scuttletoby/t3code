@@ -1295,6 +1295,13 @@ class TypecheckJobs(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
 
+    def test_a_version_call_checks_nothing_and_passes(self):
+        for cmd in ('tsc --version', 'npx tsc -v', 'tsgo -v', 'pnpm exec vue-tsc --version', 'oxlint --type-aware --version',
+                    'npx effect-tsgo tsc --version'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
+        self.assertIsNotNone(self.g.decide('vp check -v', self.tmp))   # -v is a version flag of tsc's family only
+
     def test_off_unless_the_machine_file_says_heavy_works_here(self):
         self.assertFalse(fx.config.defaults('ruleGuard')['typecheckJobs'])
         self.assertIsNone(fx.load_hook('rule-guard').decide('npx effect-tsgo tsc --noEmit', self.tmp))
