@@ -53,6 +53,7 @@ does not match itself as a pattern, and the queue then refuses to start.
 | `list_limit`               | no       | How many open pull requests to read (default 50).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | `update_when_base_was_red` | no       | `true` updates a behind pull request whose required checks failed only because the base commit they tested failed them too (section "The base was red"). Set it only when the job of every required check runs the `tested-base` action. Default `false`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `head_check_app`           | no       | The id of the GitHub App that alone posts `head_check` (the head gate, `../head-check/README.md`, "The gate"). The queue then counts only that App's newest check run of that name and ignores a job or commit status of the same name from anyone else; it skips a pull request whose gate check it cannot read. Add it only after every queue that reads this config runs a release that knows it: an older release refuses an unknown key.                                                                                                                                                                                                                                                                                                                               |
+| `head_check_dispatch`      | no       | Only beside `head_check_app`: the file name of the head gate's caller workflow in `.github/workflows` (say `head-gate.yml`), whose `workflow_dispatch` input `pr` it passes to the gate. The queue dispatches it with a pull request's number to judge its head again once the default branch's config changed ([Config changes](#config-changes)); the queue's token needs `actions: write`. Without it such a head is only told. Add it only after every queue that reads this config runs a release that knows it.                                                                                                                                                                                                                                                       |
 | `review`                   | no       | Which changed paths need which lens reads, and the round cap (section "Review rules"). Without it the queue and the gate behave as before.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `notify_command`           | no       | A command the queue runs once for each new notice it posts on an armed pull request it passes over (a conflict, a red, cancelled or missing check), so that someone learns of it without GitHub notifications: an argv list (no shell), the command a bare name on `PATH` or an absolute path. Section "Notify". Unset: no command, as before.                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | `notify_timeout_seconds`   | no       | How long `notify_command` may run before it is stopped (default 30, 1-300). Only with `notify_command`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
@@ -925,7 +926,7 @@ why on the pull request, once per head, check and reason, and passed over (with
   or `CANCELLED` after a red with nothing green since), behind or not. The
   newest run of the name counts, whichever workflow ran it, as the ruleset
   reads it. Its author fixes it; nothing in the queue re-runs it, except a
-  `head_check` judged under an older config (below).
+  `head_check` judged under an older config ([Config changes](#config-changes)).
 - up to date, and a required check's newest run ended without passing and
   without a red (`CANCELLED`, `STARTUP_FAILURE`, `STALE`, ...), and no
   workflow runs on the head any more (a newer run may still be queued): nothing
@@ -975,63 +976,99 @@ why on the pull request, once per head, check and reason, and passed over (with
   already re-ran is not told again. The re-run's own run then holds the queue
   like any running check.
 
-**A head check judged under an older config.** The head check reads the config
-from the default branch's tip when it runs, but GitHub keeps the merge commit of
-a run, and an armed pull request whose check failed under the old config (a
-`review.mode` switch away from `enforce`, a lens added to `lens_authors`) would
-stay red. So the queue re-runs that check's job once, when everything below is
-known, and tells the pull request otherwise:
+<a id="config-changes"></a>
+**Config changes: a head check judged under an older config.** The head check
+reads the config from the default branch's tip when it runs, but a judgement
+stays on the head: an armed pull request whose check failed under the old config
+(a `review.mode` switch away from `enforce`, a lens added to `lens_authors`)
+would stay red, and one whose check passed under an older, looser config (say
+`shadow` before the default branch switched to `enforce`) would merge under the
+old rules. So on every run, before its order (and in the fast lane before any
+merge), the queue judges every armed pull request again whose `head_check` ended
+under another config than the default branch's, red or green, once per head and
+config, when everything below is known:
 
-- the pull request is armed and its `head_check` is its only red required
-  check (a green pull request is never touched), and the check is a plain
-  Actions job (no `head_check_app`: the gate refuses re-runs on purpose);
-- the job's note, an annotation titled `pr_queue head-check config` among its
-  first 100, names the blob sha of the config the job read, and that is not the
-  blob of the config this queue run read from the default branch (its own
-  checkout, `committed_config`, the same file the check reads);
-- the job is the failed job the check's own link names, in a completed run of
-  this repository on this head (the same rules as for an older failed run,
-  above), and the head has not moved.
+- the pull request is armed (the fast lane: `fast.ready`), not a draft, not in a
+  conflict, and `head_check` is its only red required check or none is red (a
+  pull request with another red needs a push, which judges it again anyway);
+- the check's newest run ended red or green, and names the blob sha of the
+  config it was judged under, and that is not the blob of the config this queue
+  run read from the default branch (its own checkout, `committed_config`, the
+  same file the check reads). A plain Actions job names it in its note, an
+  annotation titled `pr_queue head-check config` among its first 100. The head
+  gate (`head_check_app`) names it as its check run's `external_id`, which only
+  its App can write (`../head-check/README.md`, "The gate");
+- a plain job: the job is the job the check's own link names, failed or passed
+  as the check says, in a completed run of this repository on this head (the
+  same rules as for an older failed run, above). While its run still goes on (a
+  job is re-run only in an ended run) the queue waits and says nothing; the fast
+  lane does not merge it meanwhile. The gate: the config names
+  `head_check_dispatch`, its caller workflow;
+- the head has not moved.
 
 Before the request `<repo>#head-check <head> config <blob>` is added to
-`STATE.reruns` (the queue's blob, under its lock), and only then `gh run rerun
---job` asks GitHub for that one job. So the queue asks at most once per head and
-default-branch config, whatever GitHub answered and however many runs follow; the
-re-run reads the same config the queue read, so its note then matches and nothing
-re-runs it again. Only a newer config on the default branch (a new key) can ask
-again, once. The record is checked before the Actions API is read, and a
-finished job's note is kept in `STATE.notes`, so a pull request told once costs
-no more reads on each run after. A finished job found without its note is kept
-so only when a later run finds none either (GitHub may show a job completed
-before its annotations), and a `STATE.notes` of the queue's user that does not
-parse is started again; one that is not the queue's own (a link, another user's,
-writable by others) is not used, and every note is read from GitHub. "Once" is per state file: a project that runs
-the queue with two `--state-file` paths gets up to one re-run per state file
-(still bounded); the reusable workflow refuses a run on any branch but the
-default one, whose config is the one the check reads. Each run that lists every
-open pull request (fewer than `list_limit`) drops the keys of heads that are no
-open pull request's head any more, and the notes of jobs no open pull request's
-checks link, so neither file grows for ever; a pull request closed and opened
-again at the same head can so get one more re-run per config.
+`STATE.reruns` (the queue's blob, under its lock), and only then the queue asks
+GitHub once: `gh run rerun --job` for a plain job, `gh workflow run
+<head_check_dispatch> -f pr=<n>` for the gate (the caller passes its `pr` input
+to the gate, which judges the head under the tip's config again). So the queue
+asks at most once per head and default-branch config, whatever GitHub answered
+and however many runs follow; the new judgement reads the same config the queue
+read, so its record then matches and nothing asks again. Only a config on the
+default branch the head was not asked for yet (a new key) can ask again, once: a
+config that flips back and forth (A, B, A, B) asks at most once per distinct
+config and head, and after that the pull request is told. While the new
+judgement runs, the check is in progress, so GitHub merges nothing on the old
+one.
 
-One window costs at most one re-run: the queue reads its config from its own
+The record is checked before the Actions API is read. A finished job's note is
+kept in `STATE.notes`, and so is a mark (`<repo> judged <head>`: blob) for a
+head whose check ended under the queue's config: a later run while the config
+stays reads nothing for it, not even the gate's check run. Any later run on that
+head reads the tip again, so it is judged under that config or a newer one,
+whose new blob voids the mark. A finished job found without its note is kept so
+only when a later run finds none either (GitHub may show a job completed before
+its annotations), and a `STATE.notes` of the queue's user that does not parse is
+started again; one that is not the queue's own (a link, another user's, writable
+by others) is not used, and every note is read from GitHub. "Once" is per state
+file: a project that runs the queue with two `--state-file` paths gets up to one
+request per state file (still bounded); the reusable workflow refuses a run on
+any branch but the default one, whose config is the one the check reads. Each
+run that lists every open pull request (fewer than `list_limit`, the fast lane
+too) drops the keys and marks of heads that are no open pull request's head any
+more, and the notes of jobs no open pull request's checks link, so neither file
+grows for ever; a pull request closed and opened again at the same head can so
+get one more request per config.
+
+One window costs at most one request: the queue reads its config from its own
 checkout of the default branch, made when its run started, and the check reads
 the tip when it runs. When the default branch changed the config in between, a
 check judged under the newer config names a blob the queue does not know yet,
-so the queue re-runs it once, keyed by its own older blob. That re-run reads the
+so the queue asks once, keyed by its own older blob. That judgement reads the
 newest config again, and the next queue run, whose checkout holds it, finds the
-note equal to its own blob and settles it. A run that stops after the record and before the request, a record
-that cannot be read or written, a refused request, or a head check that fails
-again under a config already asked for, is told on the pull request ("was judged
-under an older config": re-run it by hand or push), never re-run. A job with no
-note (a run of a release before this one, a bare gate run, a job that stopped
+record equal to its own blob and settles it.
+
+A run that stops after the record and before the request, a record that cannot
+be read or written, a refused request, a check still the older config's after
+the queue asked for this head and config, a green job the Actions API does not
+vouch for, or a gate with no `head_check_dispatch`, is told on the pull request
+("was judged under an older config": re-run it by hand, or dispatch the gate
+with its number, or push). The fast lane never merges such a pull request; with
+GitHub's auto-merge the queue cannot stop a green one from merging, so the notice
+says to turn auto-merge off if the new rules must judge it. A check with no
+record (a run of a release before the record, a job or gate run that stopped
 before it read the config, a default branch tip it could not read or fetch), a
-failed read of the annotations or a note equal to the queue's blob is an
-ordinary red. A default-branch config that is deleted or does not parse refuses
-the queue and the check alike; the check writes its note before it parses (git's
-null id, forty `0`s, for a tip without the config), so once the config is back
-the queue re-runs it once. A dry
-run says which job a real run would re-run and writes nothing.
+failed read of the annotations or a record equal to the queue's blob is judged
+as it is: a red is an ordinary red, a green counts. Neither is asked for: a
+re-run of an older release would run that release again. A default-branch config
+that is deleted or does not parse refuses the queue and the check alike; the
+check writes its record before it parses (git's null id, forty `0`s, for a tip
+without the config), so once the config is back the queue judges it once. A dry
+run says what a real run would ask for and writes nothing.
+
+In checkout mode a job is re-run only once its whole workflow run has ended. Keep
+the head check in a workflow of its own: inside a longer run, GitHub's auto-merge
+may merge a green pull request when the other checks of that run end, before
+the queue can ask (the fast lane waits for it).
 
 A head with no check and no workflow run at all still holds the queue: nothing
 tells "not started yet" from "never starts" (every workflow filtered out by

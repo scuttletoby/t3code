@@ -859,6 +859,21 @@ class Judge(Files, unittest.TestCase):
         self.assertTrue(v['title'].startswith('refused: '), v['title'])
         self.assertIn('has no config', v['title'])
 
+    def test_the_verdict_names_the_config_it_was_judged_under(self):   # the queue's rejudge reads it (finish)
+        # The blob of the base tip's config, also for a failure; git's null id for a base tip without one (judged
+        # under none: once one is back, the queue judges it again); none when nothing was judged at all.
+        def blob(base):
+            return subprocess.run(['git', '-C', self.w.remote, 'rev-parse', f'{base}:{T.CONFIG_PATH}'],
+                                  capture_output=True, text=True, check=True).stdout.strip()
+        for view in (T.pr([self.p.lens('correctness', self.read)], head=self.read), T.pr([], head=self.read)):
+            self.judge(self.routes(self.read), view)
+            self.assertEqual(self.verdict()['config'], blob(self.m1), self.verdict()['conclusion'])
+        bare_base = self.w.commit({'other.py': 'o\n'}, [])
+        self.judge(self.routes(self.read, base=bare_base), T.pr([], head=self.read))
+        self.assertEqual(self.verdict()['config'], H.NO_CONFIG)
+        self.judge(self.routes(self.read), T.pr([], head=self.read), remote=os.path.join(self.files, 'nowhere.git'))
+        self.assertNotIn('config', self.verdict(), self.verdict()['title'])
+
     def test_no_required_lens_is_a_failure_never_a_pass(self):   # lens minor: the old default "" passed a bare head
         head = self.w.commit(T.base_files(**{'x.py': T.lines(extra=['unread'], at=20)}), [self.m1])
         for lenses in ('', '\n'):
@@ -1350,6 +1365,17 @@ class StartFinish(Files, unittest.TestCase):
                 a, stdin = self.checks.calls[-1]
                 self.assertEqual(a[:4], ('api', '-X', 'PATCH', f'repos/{REPO}/check-runs/{len(self.checks.runs)}'))
                 self.assertEqual(json.loads(stdin)['status'], 'completed')
+
+    def test_finish_names_the_judged_config_as_the_check_runs_external_id(self):
+        # Only the gate App writes its check runs, so the queue trusts this record (pr_queue.rejudge); a verdict
+        # without one, with one that is no blob id, or a stop before the verdict names none.
+        blob = '1c' * 20
+        for verdict, want in ((self.verdict(config=blob), blob), (self.verdict(), None),
+                              (self.verdict(config='x' * 40), None), (None, None)):
+            with self.subTest(want=want, verdict=verdict is not None):
+                _, _, run = self.start()
+                self.finish(run, verdict)
+                self.assertEqual(json.loads(self.checks.calls[-1][1]).get('external_id'), want)
 
     def test_a_rejudge_that_stops_or_hits_an_api_error_leaves_no_pass(self):   # finding F2 (sec85 test)
         # Run 1 passed the head. Then the override is deleted and run 2 starts: whatever stops it, the newest gate
