@@ -5,6 +5,7 @@
  */
 import type { ArmedSweepSettings } from "@t3tools/contracts";
 
+import { type JudgedPush, recordPush } from "../budgets/headLedger.ts";
 import { detectLoop } from "../budgets/loopDetector.ts";
 
 /** The merge conveyor's label for a pull request it could not merge (fork-kit/labels). */
@@ -37,17 +38,6 @@ export interface ArmedPull {
   readonly labels: ReadonlyArray<string>;
 }
 
-/** One head of a followed pull request whose checks all ended (issue 860's loop detector). */
-export interface JudgedPush {
-  readonly head: string;
-  readonly result: "green" | "red";
-  /** The checks that failed on it; empty when green. */
-  readonly failures: ReadonlyArray<string>;
-}
-
-/** Judged heads kept per pull request, newest last: the loop detector looks at 3 or 4. */
-export const PUSHES_KEPT = 10;
-
 /** What the sweep remembers of a followed pull request between sweeps (the state file). */
 export interface Tracked {
   readonly id: string;
@@ -68,8 +58,6 @@ export interface Tracked {
   readonly missingSince: number | null;
   /** Auto-merge was on at some sweep; false: followed only for the blocked label. */
   readonly armedSeen: boolean;
-  /** Its heads whose checks all ended, in push order, newest last (at most `PUSHES_KEPT`). */
-  readonly pushes: ReadonlyArray<JudgedPush>;
 }
 
 export type WakeReason = "blocked" | "conflict" | "red" | "stalled" | "disarmed" | "closed";
@@ -91,6 +79,8 @@ export interface Judged {
    * did not go (no slot, a send error, a stop, no thread, dry) is asked again next sweep.
    */
   readonly final?: true;
+  /** This head's result once every check ended, for the head ledger (budgets/headLedger.ts). */
+  readonly push?: JudgedPush;
 }
 
 type JudgeSettings = Pick<
@@ -115,20 +105,8 @@ const trackedOf = (pull: ArmedPull, previous: Tracked | undefined): Tracked => {
     rerunSince: sameHead ? previous.rerunSince : null,
     missingSince: null,
     armedSeen: pull.armed || (previous?.armedSeen ?? false),
-    pushes: previous?.pushes ?? [],
   };
 };
-
-/**
- * The head's newest result, as its newest push: a re-run's result replaces the head's earlier one,
- * and a head pushed again (back to an older commit) moves to the end.
- */
-function recordPush(
-  pushes: ReadonlyArray<JudgedPush>,
-  push: JudgedPush,
-): ReadonlyArray<JudgedPush> {
-  return [...pushes.filter((entry) => entry.head !== push.head), push].slice(-PUSHES_KEPT);
-}
 
 /**
  * What the loop check counts as a red head's failures: its failed checks, less the aggregate ones
@@ -183,6 +161,8 @@ export function latestChecks(checks: ReadonlyArray<ArmedCheck>): ReadonlyArray<A
 export function judgePull(input: {
   readonly pull: ArmedPull;
   readonly previous: Tracked | undefined;
+  /** Its judged heads so far, oldest first (the head ledger). */
+  readonly pushes: ReadonlyArray<JudgedPush>;
   readonly nowMs: number;
   readonly settings: JudgeSettings;
 }): Judged {
@@ -290,8 +270,8 @@ export function judgePull(input: {
         notGreenSince: null,
         failedAt: null,
         rerunSince: null,
-        pushes: recordPush(base.pushes, { head: pull.head, result: "green", failures: [] }),
       },
+      push: { head: pull.head, result: "green", failures: [] },
     };
   }
   const names = `failing: ${failed.map((check) => check.name).join(", ")}`;
@@ -299,26 +279,32 @@ export function judgePull(input: {
   const endedAt = Math.max(
     ...failed.map((check) => check.completedAt ?? base.notGreenSince ?? nowMs),
   );
-  const pushes = recordPush(base.pushes, {
+  const push: JudgedPush = {
     head: pull.head,
     result: "red",
     failures: failed.map((check) => check.name),
-  });
+  };
   // Every check ended: a re-run that was running has finished (red), so its clock ends here.
-  const ended = { ...base, failedAt: endedAt, rerunSince: null, pushes };
+  const ended = { ...base, failedAt: endedAt, rerunSince: null };
   const graceLeft = endedAt + settings.rerunGraceMinutes * 60_000 - nowMs;
   if (graceLeft > 0) {
-    return notGreenOnly(
-      ended,
-      nowMs,
-      `${names}; waiting ${minutes(graceLeft)} more for its one re-run`,
-    );
+    return {
+      ...notGreenOnly(
+        ended,
+        nowMs,
+        `${names}; waiting ${minutes(graceLeft)} more for its one re-run`,
+      ),
+      push,
+    };
   }
-  return notGreen(`${names}${loopNote(pull, pushes, settings.aggregateChecks)}`, "red", {
-    failedAt: endedAt,
-    rerunSince: null,
-    pushes,
-  });
+  const pushes = recordPush(input.pushes, push);
+  return {
+    ...notGreen(`${names}${loopNote(pull, pushes, settings.aggregateChecks)}`, "red", {
+      failedAt: endedAt,
+      rerunSince: null,
+    }),
+    push,
+  };
 }
 
 /** Red inside its re-run grace: listed and its time counted, never stalled (the re-run decides). */

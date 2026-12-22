@@ -49,7 +49,7 @@ that owns it within 10 minutes, once per head, with nothing registered.
 - Delivery: one message per thread per sweep, all its pull requests in it, queued after the
   thread's current run and through the agent slot gate. Once per pull request, head and reason, and
   at most `maxWakesPerHead` (default 3) per head; a new head starts again (a pull request whose
-  head is capped stays followed, its pushed heads kept for the loop check). No slot, a send error, or
+  head is capped stays followed). No slot, a send error, or
   no thread to send to: asked again next sweep. A `closed` or `disarmed` pull request stays followed
   until that wake is sent (or the cap holds it), so it is never lost. A send the engine rejected is
   sent again with a new id, at most 3 tries, then given up (logged).
@@ -60,9 +60,12 @@ that owns it within 10 minutes, once per head, with nothing registered.
   caller's project, which is the one list of every armed pull request that has sat unmerged.
 - `dry`: the same lists and a log line for each wake it would send; it sends nothing and marks
   nothing sent, so turning it `on` sends what is due then.
-- State: `fork-armed-sweep.json` in the server's state directory, written atomically. Each
-  followed pull request keeps its last 10 heads whose checks all ended (green, or red and which
-  checks failed), for the loop check above; a file without them starts that count empty. A wake is
+- State: `fork-armed-sweep.json` in the server's state directory, written atomically. The loop
+  check's history, each pull request's last 10 heads whose checks all ended (green, or red and
+  which checks failed), is the head ledger `fork-head-ledger.json` beside it, which watched pull
+  requests feed too ([`server.childPullRequestWatch`](server.childPullRequestWatch.md)). The
+  ledger takes the heads this file kept before it once, when there is no ledger yet; a torn ledger
+  or one of another version starts empty, which only delays a loop verdict. A wake is
   written as pending before its send and settled from the engine's receipt after, so a sweep that
   stops half-way neither loses nor repeats one. A missing or unreadable file starts empty (a red
   already there wakes once); a file of a newer T3 stops the sweep and is never overwritten. A
