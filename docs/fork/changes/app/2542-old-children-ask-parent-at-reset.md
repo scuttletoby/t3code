@@ -2,4 +2,4 @@
 - Why: Old children repeated work long done another way, and their resumed runs sat in "starting" unseen while the account was out again.
 - Setting: `server.limitResumeChildMaxAge`
 - Default: 24 hours
-- PR: [#2542](https://github.com/scuttletoby/t3code/issues/2542)
+- PR: [#2591](https://github.com/scuttletoby/t3code/pull/2591)
