@@ -21,13 +21,20 @@ HIDDEN_ENV = re.compile(r'TOKEN|SECRET|PASSWORD|^ACTIONS_|^GITHUB_(?:ENV|PATH|OU
                         re.IGNORECASE)
 
 
+# As git-clean's (git_clean.test.py pins them): no global or system config or attributes, no hooks, fsmonitor,
+# commit-graph or replace refs.
+GIT_ENV = {'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_ATTR_NOSYSTEM': '1'}
+GIT_SAFE = ('-c', 'core.hooksPath=/dev/null', '-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false',
+            '-c', 'core.attributesFile=/dev/null', '--no-replace-objects')
+
+
 class CouldNotRun(Exception):
     """The comparison could not be made: the proof is could-not-run."""
 
 
 def _git(path, *args, stdin=None):
-    r = subprocess.run(['git', '--literal-pathspecs', '-C', path, *args], input=stdin, text=True, errors='replace',
-                       capture_output=True)
+    r = subprocess.run(['git', *GIT_SAFE, '--literal-pathspecs', '-C', path, *args], input=stdin, text=True,
+                       errors='replace', capture_output=True, env={**os.environ, **GIT_ENV})
     if r.returncode:
         raise CouldNotRun(f'git {args[0]} failed: {(r.stderr or "").strip()[:200]}')
     return r.stdout

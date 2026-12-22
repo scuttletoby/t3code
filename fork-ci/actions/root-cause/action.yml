@@ -83,7 +83,10 @@ runs:
   using: composite
   steps:
     # Only code from this action's folder (the caller's pinned SHA) runs, and with prove the caller's command on the
-    # test files in path: the pull request's code, so give that job no write permission.
+    # test files in path: the pull request's code, so give that job no write permission. With prove, before any git
+    # call, the checkout's .git config must be one actions/checkout writes (fork-ci git-clean): when it is not (one an
+    # earlier job left), no git runs and the proof is could-not-run with a warning; report only, so the step passes.
+    # Without prove there is no checkout and no git.
     - id: check
       shell: bash
       env:
@@ -97,4 +100,11 @@ runs:
         PROVE: ${{ inputs.prove }}
         COMMAND: ${{ inputs.command }}
         CHECKOUT: ${{ inputs.path }}
-      run: exec python3 -I "$GITHUB_ACTION_PATH/root_cause.py" --repo "$REPO" --pr "$PR" --issue "$ISSUE" --mode "$MODE" --labels "$LABELS" --title "$TITLE" --prove "$PROVE" --command "$COMMAND" --path "$CHECKOUT"
+      run: |
+        args=(--repo "$REPO" --pr "$PR" --issue "$ISSUE" --mode "$MODE" --labels "$LABELS" --title "$TITLE"
+              --prove "$PROVE" --command "$COMMAND" --path "$CHECKOUT")
+        if [ "$PROVE" = true ] && ! python3 -I "$GITHUB_ACTION_PATH/../git-clean/git_clean.py" check --path "$CHECKOUT" --require; then
+          echo "::warning::root-cause: no proof, git-clean refused the checkout's git config (above)"
+          args+=(--refused)
+        fi
+        exec python3 -I "$GITHUB_ACTION_PATH/root_cause.py" "${args[@]}"

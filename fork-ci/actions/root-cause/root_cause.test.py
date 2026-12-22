@@ -429,6 +429,7 @@ class ModesAndOutputs(unittest.TestCase):
         self.assertEqual(set(action['outputs']),
                          {'status', 'missing', 'issues', 'tests', 'proof', 'load-error', 'rerun', 'failed'})
         self.assertEqual(action['inputs']['prove']['default'], 'false')
+        self.assertIn('args+=(--refused)', step['run'], 'a refused checkout reaches the script as --refused')
 
 
 GIT_ENV = {**os.environ, 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1', 'GIT_AUTHOR_NAME': 't',
@@ -528,6 +529,16 @@ class ProveTheTestFailsOnBase(unittest.TestCase):
         command = 'test -z "$GH_TOKEN$GITHUB_OUTPUT$GITHUB_STEP_SUMMARY$GITHUB_ENV" && python3 {files}'
         _, out, _, _ = self.prove(gh, command, env={'GH_TOKEN': 'secret', 'GITHUB_ENV': '/x', 'PATH': os.environ['PATH']})
         self.assertEqual(out['proof'], 'fails-on-base')
+
+    def test_a_checkout_git_clean_refused_runs_no_git_and_could_not_run(self):
+        gh = self.pull_request({'lib.py': 'VALUE = 1\n'}, {'lib.py': 'VALUE = 2\n', 'test_lib.py': self.TEST}, self.BODY)
+        os.remove(os.path.join(self.checkout, '.git', 'HEAD'))   # any git call in the checkout fails
+        code, out, lines, summary = run(gh, '--prove', 'true', '--command', 'touch ran; python3 {files}',
+                                        '--path', self.checkout, '--refused')
+        self.assertEqual((code, out['status'], out['proof']), (0, 'lacking', 'could-not-run'))
+        self.assertTrue(any('git-clean refused' in line for line in lines if line.startswith('::warning::')))
+        self.assertIn('git-clean refused', summary)
+        self.assertFalse(os.path.exists(os.path.join(self.checkout, 'ran')))
 
     def test_nothing_to_prove_is_skipped_and_runs_nothing(self):
         cases = {'no regression test': ({'lib.py': 'VALUE = 2\n'}, 'Fixes #5\n'),

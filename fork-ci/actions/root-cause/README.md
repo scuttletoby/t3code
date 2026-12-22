@@ -124,8 +124,8 @@ caller's `command`, whose `{files}` becomes their paths, shell-quoted. They run 
 
 A failure on the merge base is `fails-on-base` (the test proves the fix), a pass `passes-on-base` (a warning: the
 test does not need the fix). `skipped` when there is nothing to prove: not a bug fix, no named test file the pull
-request adds or changes, or only test files changed (a flaky test fixed in itself). `could-not-run`: the checkout is
-not the head commit or has changes of its own, the merge base could not be read or fetched, the tests ran over 15
+request adds or changes, or only test files changed (a flaky test fixed in itself). `could-not-run`: git-clean refused the checkout's git config
+(below; no git runs then), the checkout is not the head commit or has changes of its own, the merge base could not be read or fetched, the tests ran over 15
 minutes (their whole process group is killed), or they fail on the head too. The summary and the log show the last 40
 lines of the deciding run's output (in the log between stop-commands markers, so no line becomes a workflow command).
 
@@ -140,6 +140,11 @@ files that change later steps (`GITHUB_ENV`, `GITHUB_PATH`, `GITHUB_OUTPUT`, the
 the two runs are the command's to switch off. Fork CI runs it in
 `.github/workflows/fork-root-cause.yml`: a body-check job first (no checkout but the action), then the proof job only
 when `tests` is not empty.
+
+Before any git call in the checkout, prove runs fork-ci [git-clean](../git-clean/README.md)'s `check --require` on
+`path`: a `.git` config that `actions/checkout` does not write (one an earlier job left, which could make git run its
+code) is refused with a warning, no git runs and the proof is `could-not-run`; the step still passes. Every git call
+then runs with git-clean's safe settings. Without `prove` there is no checkout and no git.
 
 Whether the fix reaches the cause rather than one case of it is a review lens question, a later part of the
 root-cause work.

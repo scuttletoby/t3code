@@ -341,6 +341,8 @@ def proof(gh, a, env, status, tests, commits):
     if not tests:
         return {'proof': 'skipped', 'reason': 'not a bug fix' if status == 'not-a-fix'
                 else 'the body names no regression test file the pull request adds or changes'}
+    if a.refused:
+        return {'proof': 'could-not-run', 'reason': 'git-clean refused the checkout\'s git config; no git ran'}
     try:
         return pv.prove(a.path, commits[0], merge_base(gh, a.repo, *commits), tests, a.command, is_test_file, env)
     except (pv.CouldNotRun, Unclear) as e:
@@ -454,6 +456,7 @@ def cli(argv=None, env=None, gh=None, out=print):
     p.add_argument('--prove', default='false')
     p.add_argument('--command', default='')
     p.add_argument('--path', default='.')
+    p.add_argument('--refused', action='store_true')   # git-clean refused the checkout's git config
     try:
         a = p.parse_args(argv)
         if a.mode not in MODES or not REPOSITORY.match(a.repo) or bool(a.pr) == bool(a.issue) or not (a.pr or a.issue).isdigit():
