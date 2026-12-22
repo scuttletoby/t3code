@@ -104,9 +104,9 @@ type BarrierProviderThread = BarrierProjection["providerThreads"][number];
  * PreToolUse hook (cleanPauseGate.ts), and Codex's once it has reached T3 (codexSafePoint.ts).
  * Antigravity and the other providers have none T3 can give a session.
  */
-export const holdsAtSafePoint = (providerThread: BarrierProviderThread, threadId: string) =>
-  providerThread.driver === "claudeAgent" ||
-  (providerThread.driver === "codex" && codexHasSafePoint(threadId));
+const holdsAtSafePoint = (providerThread: BarrierProviderThread | undefined, threadId: string) =>
+  providerThread?.driver === "claudeAgent" ||
+  (providerThread?.driver === "codex" && codexHasSafePoint(threadId));
 
 /**
  * Why a stop now would cut this thread's work, or null at a safe point: nothing running, asked or
@@ -116,7 +116,10 @@ export const holdsAtSafePoint = (providerThread: BarrierProviderThread, threadId
 export function whyNotPaused(
   projection: BarrierProjection,
   heldNativeIds: ReadonlySet<string> = new Set(),
-  holds: (providerThread: BarrierProviderThread, threadId: string) => boolean = holdsAtSafePoint,
+  holds: (
+    providerThread: BarrierProviderThread | undefined,
+    threadId: string,
+  ) => boolean = holdsAtSafePoint,
 ): { readonly why: string; readonly since: string | null } | null {
   const runs = projection.runs.filter((run) => run.status !== "rolled_back");
   const starting = runs.find((run) => run.status === "preparing" || run.status === "starting");
@@ -165,10 +168,7 @@ export function whyNotPaused(
           (candidate) => candidate.id === run.providerThreadId,
         ),
       }))
-      .find(
-        ({ providerThread }) =>
-          providerThread === undefined || !holds(providerThread, String(projection.thread.id)),
-      );
+      .find(({ providerThread }) => !holds(providerThread, String(projection.thread.id)));
     if (unheld === undefined) return null;
     const provider = unheld.providerThread?.driver ?? "its provider";
     return {
@@ -258,12 +258,16 @@ function resumedRun(
   };
 }
 
-/** Each thread with work a stop now would cut (`whyNotPaused`), and its live runs. */
+/**
+ * Each thread with work a stop now would cut (`whyNotPaused`), and its live runs. `holds`: whose next
+ * call waits, which only the barrier gives; a caller without one (the machine drain) passes its own.
+ */
 export const readThreadsAtStop = Effect.fn("fork.updateBarrier.readThreadsAtStop")(function* (
   projections: Pick<
     ProjectionStore.ProjectionStoreV2["Service"],
     "getRecoveryThreadIds" | "getRuntimeRecoveryProjection"
   >,
+  holds: Parameters<typeof whyNotPaused>[2] = holdsAtSafePoint,
 ) {
   const threadIds = yield* projections.getRecoveryThreadIds("runtime");
   const { nativeIds } = heldAtUpdateBarrier();
@@ -272,7 +276,7 @@ export const readThreadsAtStop = Effect.fn("fork.updateBarrier.readThreadsAtStop
     (threadId) =>
       projections.getRuntimeRecoveryProjection(threadId).pipe(
         Effect.map((projection) => {
-          const why = whyNotPaused(projection, nativeIds);
+          const why = whyNotPaused(projection, nativeIds, holds);
           return {
             notPaused:
               why === null

@@ -49,7 +49,7 @@ const handlerFor = (server: string) => ({
 });
 
 /** Codex's trust hash of the hook (pinned against Codex 0.179's `hooks/list` in the test). */
-export const codexSafePointHookHash = (server: string) =>
+const codexSafePointHookHash = (server: string) =>
   `sha256:${NodeCrypto.createHash("sha256")
     .update(sortedJson({ event_name: "pre_tool_use", matcher: "*", hooks: [handlerFor(server)] }))
     .digest("hex")}`;
