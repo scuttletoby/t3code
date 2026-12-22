@@ -1,0 +1,104 @@
+name: Fork root cause
+
+# Fork only. A bug-fix pull request says what really went wrong (a Cause at file:line) and which test proves it, and
+# that test fails on the merge base with the fix taken out (fork-ci/actions/root-cause/README.md). Report only: it
+# warns and never blocks a merge, so no ruleset requires it. A workflow of its own, not a job of Fork issue check: a
+# label change (a bug label added or removed) runs it again, and Issues named, a required check, must not be cancelled
+# and re-run by every label. A label change on a linked issue is judged at the pull request's next event (the example
+# caller's `issues` trigger is not allowed in fork workflows: fork-contracts.test.py).
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited, labeled, unlabeled]
+
+permissions: {}
+
+jobs:
+  check:
+    name: Root cause (report)
+    # Of the label changes, only a bug label's can change the answer.
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["bug","type:bug"]'), github.event.label.name)) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    # The newest body and labels are the ones that count.
+    concurrency:
+      group: fork-root-cause-check-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    permissions:
+      contents: read # the tree and the file a Cause names
+      issues: read # the linked issues' labels and titles
+      pull-requests: read # the body, labels and changed files
+    outputs:
+      tests: ${{ steps.check.outputs.tests }}
+    steps:
+      - name: Checkout the action
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: |
+            /fork-ci/actions/root-cause/
+          sparse-checkout-cone-mode: false
+
+      - name: The body names the cause and the regression test
+        id: check
+        uses: ./fork-ci/actions/root-cause
+        with:
+          mode: report
+
+  prove:
+    name: Root cause (proof)
+    needs: check
+    if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.check.outputs.tests != '' && needs.check.outputs.tests != '[]') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    concurrency:
+      group: fork-root-cause-prove-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    # The pull request's own tests run here: read permissions only, a GitHub-hosted runner, this repository's branches.
+    permissions:
+      contents: read
+      issues: read
+      pull-requests: read
+    steps:
+      - name: Checkout the head
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Install PyYAML
+        run: |
+          if ! python3 -c 'import yaml' 2>/dev/null; then
+            sudo apt-get update -qq -o Dir::Etc::sourcelist=/etc/apt/sources.list.d/ubuntu.sources -o Dir::Etc::sourceparts=/dev/null && sudo apt-get install -y -qq python3-yaml
+          fi
+
+      # Only a TypeScript test needs Vite+ and the workspace's packages.
+      - name: Setup CI dependencies
+        if: ${{ contains(needs.check.outputs.tests, '.ts"') || contains(needs.check.outputs.tests, '.tsx"') }}
+        uses: ./.github/actions/fork-setup-ci-deps
+
+      - name: The regression test fails with the fix taken out
+        uses: ./fork-ci/actions/root-cause
+        with:
+          mode: report
+          prove: "true"
+          # Each test file by its kind, as Fork tests runs it (fork-ci-tests.cjs RUNNER; vitest for the app's).
+          command: |
+            set -e
+            for f in {files}; do
+              case "$f" in
+                *.ts | *.tsx) vp test run "$f" ;;
+                *.py) python3 "$f" ;;
+                *.sh) bash "$f" ;;
+                *) node --test "$f" ;;
+              esac
+            done
+
+  outside_pr:
+    name: Outside pull request (root cause)
+    if: ${{ github.repository_id == '1455037189' && github.event.pull_request && github.event.pull_request.head.repo.full_name != github.repository }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    permissions: {}
+    steps:
+      - name: Refuse an outside pull request
+        run: |
+          echo "::error::outside PR: not tested here; a maintainer must review"
+          exit 1
