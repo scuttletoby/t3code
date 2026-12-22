@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/search-runner/tests/search-runner.test.mjs"],
+  "inputs": [
+    {
+      "test": "fork-kit/search-runner/**",
+      "reads": ["fork-kit/search-runner/**", "fork-kit/matched-views/**"],
+      "why": "its own folder and matched-views, whose PNG code and helpers it imports (Node's standard library only)"
+    }
+  ]
+}
