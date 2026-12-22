@@ -132,6 +132,9 @@ def check_project(raw, where):
             raise Problem(f'{where}: "{key}" must be a list of globs')
     if not isinstance(raw.get('areas', {}), dict):
         raise Problem(f'{where}: "areas" must map a name to a list of globs')
+    labels = raw.get('labels', [])
+    if not isinstance(labels, list) or not all(isinstance(x, str) and x.strip() for x in labels):
+        raise Problem(f'{where}: "labels" must list the label names every issue the night opens gets')
     for key in ('maxGroups', 'groupLines'):
         if key in raw and (not isinstance(raw[key], int) or isinstance(raw[key], bool) or raw[key] < 1):
             raise Problem(f'{where}: "{key}" must be a whole number of at least 1')
@@ -142,6 +145,7 @@ def check_project(raw, where):
     out.setdefault('criticalPaths', [])
     out.setdefault('ignorePaths', [])
     out.setdefault('areas', {})
+    out.setdefault('labels', [])
     out.setdefault('maxGroups', 10)
     out.setdefault('groupLines', 1500)
     out.setdefault('areaDepth', 1)
@@ -579,6 +583,10 @@ class Audit:
             self.finish(p, st, cur)
 
     # --- the night's report issue ---
+    def labels(self, cur, *own):
+        # a night opened before the config had labels keeps its saved config: none then
+        return list(dict.fromkeys([*own, *(cur['config'].get('labels') or [])]))
+
     def token(self, p, cur):
         return f'<!-- nightly-audit: {p["name"]} {cur["night"]} -->'
 
@@ -610,7 +618,7 @@ class Audit:
                       'decision issues and closes this issue when the night is clean.']
         title = f'Nightly audit {cur["night"]}: {rng}'
         got = self.gh.api(f'repos/{p["repo"]}/issues', 'POST', {'title': title, 'body': '\n'.join(lines),
-                                                                 'labels': [LABEL]})
+                                                                 'labels': self.labels(cur, LABEL)})
         self.log(p['name'], f'night {cur["night"]}: report issue #{got["number"]}')
         return got['number']
 
@@ -947,7 +955,7 @@ class Audit:
                           'Recommendation and detail: the lens report linked above.'])
         got = self.gh.api(f'repos/{p["repo"]}/issues', 'POST',
                           {'title': f'Nightly audit: {r["decision"][0][:80]}', 'body': body,
-                           'labels': [LABEL, DECISION_LABEL]})
+                           'labels': self.labels(cur, LABEL, DECISION_LABEL)})
         self.log(p['name'], f'decision issue #{got["number"]} from {iid}')
 
     def queue_red(self, p, st, cur, failing):
