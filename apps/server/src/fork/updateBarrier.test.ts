@@ -15,15 +15,20 @@ import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
+import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
+import { ThreadId } from "@t3tools/contracts";
+
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import {
   makeWorkAdmissionGate,
   memoryUpdateHoldStore,
   WORK_ADMISSION_CONSUMERS,
+  WorkAdmission,
 } from "../workAdmission.ts";
 import {
   layerRoute,
+  layerSafePoint,
   makeUpdateBarrier,
   UPDATE_BARRIER_LIFT_PATH,
   UPDATE_BARRIER_PATH,
@@ -32,6 +37,7 @@ import {
   UpdateBarrierService,
   whyNotPaused,
 } from "./updateBarrier.ts";
+import { cleanPauseHook, heldAtUpdateBarrier } from "./cleanPauseGate.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
 const run = (id: string, status: string) => ({
@@ -157,6 +163,82 @@ describe("update barrier service", () => {
       expect(yield* barrier.status).toMatchObject({ raised: false, paused: false });
       expect(yield* barrier.lift).toEqual({ state: "none" });
     }),
+  );
+
+  it.effect("a Claude call held before it starts reads paused and runs after the lift", () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const gate = yield* startedGate;
+        const native = (nativeId: string) => ({
+          driver: "claudeAgent",
+          nativeId,
+          strength: "strong",
+        });
+        const threads = yield* Ref.make<Record<string, never>>({
+          "thread-a": projection({
+            turnItems: [
+              item({ nativeItemRef: native("toolu_main"), title: "Bash" }),
+              // A Claude sub-agent: its item carries its agent id.
+              item({
+                id: "item-2",
+                type: "subagent",
+                origin: "provider_native",
+                nativeItemRef: native("agent-1"),
+                title: "Explore",
+              }),
+            ],
+          }),
+        });
+        const barrier = makeUpdateBarrier({
+          gate,
+          projections: fakeProjections(threads),
+          outbox: fakeOutbox(),
+        });
+        const reached: Array<() => void> = [];
+        // The route's own registration, on a gate that says when a call reaches its wait.
+        yield* Layer.build(layerSafePoint).pipe(
+          Effect.provideService(WorkAdmission, {
+            ...gate,
+            waitForBarrierLift: Effect.sync(() => reached.shift()?.()).pipe(
+              Effect.andThen(gate.waitForBarrierLift),
+            ),
+          }),
+        );
+        const ask = (id: string, agentId?: string) =>
+          Effect.gen(function* () {
+            const waiting = new Promise<void>((resolve) => reached.push(resolve));
+            const call = yield* Effect.forkChild(
+              Effect.promise(() =>
+                cleanPauseHook(ThreadId.make("thread-a")).hooks[0]!(
+                  {
+                    hook_event_name: "PreToolUse",
+                    tool_name: "Bash",
+                    tool_input: {},
+                    tool_use_id: id,
+                    ...(agentId === undefined ? {} : { agent_id: agentId }),
+                  } as unknown as HookInput,
+                  id,
+                  { signal: new AbortController().signal },
+                ),
+              ),
+            );
+            yield* Effect.promise(() => waiting);
+            return call;
+          });
+        yield* barrier.raise({ by: "golive", targetVersion: "2" });
+        expect((yield* barrier.status).notPaused[0]?.why).toBe("tool call running: Bash (+1 more)");
+        const main = yield* ask("toolu_main");
+        const sub = yield* ask("toolu_sub", "agent-1");
+        expect(main.pollUnsafe()).toBeUndefined();
+        expect(yield* barrier.status).toMatchObject({ paused: true, notPaused: [] });
+        // The supervisor reads no progress sample for it, so it never reads silent.
+        expect([...heldAtUpdateBarrier().threadIds]).toEqual(["thread-a"]);
+        expect((yield* barrier.lift).state).toBe("lifted");
+        expect(yield* Fiber.join(main)).toEqual({});
+        expect(yield* Fiber.join(sub)).toEqual({});
+        expect(heldAtUpdateBarrier().threadIds.size).toBe(0);
+      }),
+    ),
   );
 
   it.effect("the lift's resume check says what became of each run seen live, after a restart", () =>

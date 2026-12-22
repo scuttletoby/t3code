@@ -26,6 +26,7 @@ import {
   type WorkAdmissionGate,
 } from "../workAdmission.ts";
 import { isLocalProbeRequest } from "./activityProbe.ts";
+import { heldAtUpdateBarrier, registerUpdateBarrierWait } from "./cleanPauseGate.ts";
 
 export const UPDATE_BARRIER_PATH = "/api/fork/update-barrier";
 export const UPDATE_BARRIER_RAISE_PATH = `${UPDATE_BARRIER_PATH}/raise`;
@@ -98,10 +99,12 @@ const survivesStop = (item: TurnItem) => {
 /**
  * Why a stop now would cut this thread's work, or null when it is at a safe point: no tool call or
  * background work running, no approval or question open, no turn starting. A turn between model
- * outputs is at a safe point: the restart continues it in the same session.
+ * outputs is at a safe point: the restart continues it in the same session. So is a Claude call
+ * held before it starts (`heldNativeIds`: its tool use id, and its sub-agent's agent id).
  */
 export function whyNotPaused(
   projection: BarrierProjection,
+  heldNativeIds: ReadonlySet<string> = new Set(),
 ): { readonly why: string; readonly since: string | null } | null {
   const runs = projection.runs.filter((run) => run.status !== "rolled_back");
   const starting = runs.find((run) => run.status === "preparing" || run.status === "starting");
@@ -125,7 +128,8 @@ export function whyNotPaused(
       !(item.runId != null && rolledBack.has(String(item.runId))) &&
       (BACKGROUND_TYPES.has(item.type) ||
         (item.runId != null && liveRunIds.has(String(item.runId)))) &&
-      !survivesStop(item),
+      !survivesStop(item) &&
+      !heldNativeIds.has(item.nativeItemRef?.nativeId ?? ""),
   );
   const itemIds = new Set(
     projection.turnItems.flatMap((item) => [String(item.id), item.nativeItemRef?.nativeId ?? ""]),
@@ -231,12 +235,13 @@ export const readThreadsAtStop = Effect.fn("fork.updateBarrier.readThreadsAtStop
   >,
 ) {
   const threadIds = yield* projections.getRecoveryThreadIds("runtime");
+  const { nativeIds } = heldAtUpdateBarrier();
   return yield* Effect.forEach(
     threadIds,
     (threadId) =>
       projections.getRuntimeRecoveryProjection(threadId).pipe(
         Effect.map((projection) => {
-          const why = whyNotPaused(projection);
+          const why = whyNotPaused(projection, nativeIds);
           return {
             notPaused:
               why === null
@@ -382,6 +387,15 @@ export const layer = Layer.effect(
       projections: yield* ProjectionStore.ProjectionStoreV2,
       outbox: yield* EffectOutbox.EffectOutboxV2,
     });
+  }),
+);
+
+/** Claude tool calls wait at their safe point while the barrier is up (cleanPauseGate.ts). */
+export const layerSafePoint = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const gate = yield* WorkAdmission;
+    const run = Effect.runPromiseWith(yield* Effect.context<never>());
+    yield* registerUpdateBarrierWait((signal) => run(gate.waitForBarrierLift, { signal }));
   }),
 );
 
