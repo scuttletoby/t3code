@@ -2,4 +2,4 @@
 - Why: What waits outside T3, such as the slot filler's queue, was kept in a file by hand; a command that prints it at each read cannot go stale.
 - Setting: `server.orchestratorState`
 - Default: off (no sources)
-- PR: [#851](https://github.com/scuttletoby/t3code/issues/851)
+- PR: [#2535](https://github.com/scuttletoby/t3code/pull/2535)
