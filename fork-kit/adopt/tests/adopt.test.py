@@ -5,7 +5,8 @@ with each "why" filled in plans to nothing, a refused read stops the run with no
 created when missing, kept when it differs unless --update-labels, never made twice. `project`: the starter files, the
 offered secret scan (every push, a required check), the local copy it replaces (a real gitleaks run, never a mention),
 an old pin refused while the index names secretScan, pin updates that keep keys they do not know and move the
-pinFiles references, and `check` naming each file whose pin disagrees with the index. PinRelease: a hold keeps the pin
+pinFiles references, `check` naming each file whose pin disagrees with the index, and the starter policy files
+(each read by its own kit's parser, never written over the project's). PinRelease: a hold keeps the pin
 through its end date (also over a half-done --write), extra pin configs and workflow sha lines move with the pin, the
 pin PR's labels, and `pin --json`.
 
@@ -615,6 +616,56 @@ class ProjectTests(unittest.TestCase):
         path.write_text('custom CI\n')
         self.assertEqual(project.setup_plan(self.root, self.index), ({}, [project.STARTER]))
         self.assertEqual(path.read_text(), 'custom CI\n')
+
+    def test_init_names_a_policy_file_for_each_kit(self):
+        def gh(*args):
+            path = next(x for x in args if x.startswith('repos/'))
+            if '/matching-refs/' in path:
+                output = '"refs/tags/ci/v2"\n'
+            elif '/ref/tags/' in path:
+                output = json.dumps({'object': {'type': 'commit', 'sha': 'a' * 40}})
+            else:
+                output = json.dumps({'status': 'ahead'})
+            return subprocess.CompletedProcess(args, 0, output, '')
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = project.main(['init', '--repo', R, '--fork', 'owner/fork', '--test-json', '["make","test"]',
+                                 '--root', str(self.root)], gh=gh)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())['policies'], {
+            'review': '.github/review-kit.json', 'capacity': '.t3code/capacity-kinds.json',
+            'models': '.t3code/model-policy.json'})
+
+    def test_setup_writes_a_starter_policy_its_kit_reads_and_keeps_the_project_one(self):
+        fork = Path(KIT).parent
+        sys.path[:0] = [str(fork / 'review' / 'lib'), str(fork / 'heavy' / 'lib'), str(fork / 'model-guard' / 'lib')]
+        import heavy_measure, model_guard, review_kit  # noqa: E401
+        policies = {'review': 'review.json', 'capacity': 'ops/capacity.json', 'models': 'ops/models.json'}
+        index = project.parse_index({**self.index, 'policies': policies})
+        files, conflicts = project.setup_plan(self.root, index)
+        self.assertEqual((set(files) & set(policies.values()), conflicts), (set(policies.values()), []))
+        project.write_files(self.root, files, create=True)
+        review_kit.parse_settings((self.root / 'review.json').read_text())
+        heavy_measure.load_kinds(str(self.root / 'ops/capacity.json'))
+        model_guard.parse_policy((self.root / 'ops/models.json').read_text(), 'ops/models.json')
+        own = self.root / 'review.json'
+        own.write_text('{"version": 1, "lens_rounds": 3}\n')
+        self.assertEqual(project.setup_plan(self.root, index), ({}, []))
+        self.assertEqual(own.read_text(), '{"version": 1, "lens_rounds": 3}\n')
+        own.unlink()
+        own.mkdir()
+        with self.assertRaisesRegex(adopt.TemplateError, 'policies.review: review.json is not a file'):
+            project.setup_plan(self.root, index)
+
+    def test_policies_refuse_a_shared_path_or_a_file_adopt_writes(self):
+        for policies in ({'review': 'p.json', 'capacity': 'p.json'}, {'capacity': project.INDEX},
+                         {'models': project.PIN_WORKFLOW}):
+            with self.subTest(policies), self.assertRaisesRegex(adopt.TemplateError, 'policies'):
+                project.parse_index({**self.index, 'policies': policies})
+        with self.assertRaisesRegex(adopt.TemplateError, 'policies'):
+            project.parse_index({**self.index, 'workflow': '.github/workflows/ci.yml',
+                                 'policies': {'review': '.github/workflows/ci.yml'}})
 
     def test_setup_keeps_old_workflow_and_refuses_symlink(self):
         workflow = '.github/workflows/ci.yml'
