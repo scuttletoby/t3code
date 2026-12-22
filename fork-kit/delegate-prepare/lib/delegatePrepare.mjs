@@ -1,8 +1,7 @@
-// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-date, effecttsgo/global-timers -- a plain node script, outside the Effect runtime.
 /**
  * Fork: before a delegated agent starts, a script merges the project's base, installs and runs the
  * baseline tests of the touched files, by the project's `.t3code/prepare.json`. Plain node, node
- * built-ins only (`prepareCli.ts`). Docs: docs/fork/delegate-prepare.md.
+ * built-ins only (`bin/t3-prepare`). Docs: docs/fork/delegate-prepare.md.
  */
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
@@ -23,27 +22,11 @@ const TAIL_KEEP_BYTES = 64 * 1024;
 const CONFIG_KEYS = new Set(["base", "install", "baseline", "timeoutMinutes"]);
 const FILES_PLACEHOLDER = "{files}";
 
-export interface PrepareConfig {
-  /** The ref merged into the checkout before anything runs. */
-  readonly base: string;
-  /** Shell commands run in order in the checkout's top folder; the first failure stops the prepare. */
-  readonly install: ReadonlyArray<string>;
-  /** One shell command; `{files}` is replaced by the touched files. A red run is reported, not a failure. */
-  readonly baseline: string | undefined;
-  /** Per command; a command still running then is stopped and counts as failed (install) or red. */
-  readonly timeoutMinutes: number;
-}
-
-export type ParsedConfig =
-  | { readonly ok: true; readonly config: PrepareConfig }
-  | { readonly ok: false; readonly problem: string };
-
-const isNonEmptyString = (value: unknown): value is string =>
-  typeof value === "string" && value.trim().length > 0;
+const isNonEmptyString = (value) => typeof value === "string" && value.trim().length > 0;
 
 /** Parses `.t3code/prepare.json`. Fails closed: an unknown key (a typo such as `instal`) is refused. */
-export function parsePrepareConfig(text: string): ParsedConfig {
-  let raw: unknown;
+export function parsePrepareConfig(text) {
+  let raw;
   try {
     raw = JSON.parse(text);
   } catch (error) {
@@ -52,7 +35,7 @@ export function parsePrepareConfig(text: string): ParsedConfig {
   if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
     return { ok: false, problem: "must be a JSON object" };
   }
-  const record = raw as Record<string, unknown>;
+  const record = raw;
   const unknown = Object.keys(record).filter((key) => !CONFIG_KEYS.has(key));
   if (unknown.length > 0) {
     return { ok: false, problem: `unknown key(s) ${unknown.join(", ")}` };
@@ -85,114 +68,22 @@ export function parsePrepareConfig(text: string): ParsedConfig {
   return {
     ok: true,
     config: {
-      base: (record.base as string | undefined)?.trim() ?? DEFAULT_BASE,
-      install: (record.install as Array<string> | undefined) ?? [],
-      baseline: record.baseline as string | undefined,
-      timeoutMinutes: (timeout as number | undefined) ?? DEFAULT_TIMEOUT_MINUTES,
+      base: record.base?.trim() ?? DEFAULT_BASE,
+      install: record.install ?? [],
+      baseline: record.baseline,
+      timeoutMinutes: timeout ?? DEFAULT_TIMEOUT_MINUTES,
     },
   };
 }
 
-export interface CommandRun {
-  readonly command: string;
-  readonly exitCode: number | null;
-  readonly timedOut: boolean;
-  /** The signal that ended it, when one did. */
-  readonly signal: string | null;
-  /** The last lines of its output (stdout and stderr together). */
-  readonly tail: string;
-}
-
-export type MergeOutcome =
-  | { readonly status: "merged" | "up-to-date"; readonly base: string }
-  | {
-      readonly status: "conflicts";
-      readonly base: string;
-      readonly conflicts: ReadonlyArray<string>;
-    }
-  | { readonly status: "skipped"; readonly base: string | null; readonly reason: string };
-
-export type BaselineOutcome =
-  | ({ readonly status: "green" | "red"; readonly files: ReadonlyArray<string> } & CommandRun)
-  | { readonly status: "skipped"; readonly reason: string };
-
-export type FailedStep =
-  | "checkout"
-  | "clone"
-  | "branch"
-  | "config"
-  | "merge"
-  | "install"
-  | "baseline";
-
-export interface PrepareResult {
-  readonly version: 1;
-  /**
-   * `running` is written first, so a prepare stopped half-way never leaves an older run's result
-   * looking current; `pid` tells a reader whether that run is still alive. `no-config`: the project
-   * has no prepare config; nothing but the asked-for clone and branch was done.
-   */
-  readonly status: "running" | "prepared" | "no-config" | "failed";
-  readonly pid: number;
-  readonly checkout: string;
-  readonly branch: string | null;
-  readonly head: string | null;
-  readonly startedAt: string;
-  readonly finishedAt: string | null;
-  readonly merge: MergeOutcome | null;
-  readonly install: ReadonlyArray<CommandRun>;
-  readonly baseline: BaselineOutcome | null;
-  readonly failure: {
-    readonly step: FailedStep;
-    readonly message: string;
-    readonly tail?: string;
-  } | null;
-  readonly notes: ReadonlyArray<string>;
-}
-
-export interface PrepareOptions {
-  /** The checkout to prepare, or where `clone` puts it. */
-  readonly dir: string;
-  /** Clone this URL into `dir` when it does not exist; reuse `dir` when it is a clone of it. */
-  readonly clone?: string;
-  /** Switch to this branch: the local one, else the remote's, else a new one from the base. */
-  readonly branch?: string;
-  /** Overrides the config's base (also the start of a new branch when there is no config). */
-  readonly base?: string;
-  /** Files the work will touch, besides the ones the branch already changed against the base. */
-  readonly paths?: ReadonlyArray<string>;
-  /**
-   * The CLI: on SIGINT, SIGTERM or SIGHUP, stop the running command's process group, write a
-   * `failed` result and exit 128 + the signal's number.
-   */
-  readonly stopOnSignals?: boolean;
-  readonly now?: () => Date;
-  /** Progress and command output, as it comes (the CLI sends it to stderr). */
-  readonly log?: (text: string) => void;
-}
-
-export interface PrepareOutcome {
-  readonly result: PrepareResult;
-  /** The summary for the brief (also written as `t3-prepare.md`). */
-  readonly text: string;
-  /** 0 prepared (red baseline and conflicts included) or no config; 1 failed. */
-  readonly exitCode: 0 | 1;
-}
-
 const LOCK_FILE = "t3-prepare.lock";
-const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"] as const;
+const STOP_SIGNALS = ["SIGINT", "SIGTERM", "SIGHUP"];
 /** After a command exits, how long a process that left its group may hold its output open. */
 const EXIT_GRACE_MS = 1000;
 /** Shell exit codes for a command that is not executable or not found. */
 const COULD_NOT_RUN = new Set([126, 127]);
 
-interface GitRun {
-  readonly code: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-}
-
-const git = (cwd: string, args: ReadonlyArray<string>): GitRun => {
+const git = (cwd, args) => {
   const run = NodeChildProcess.spawnSync("git", args, {
     cwd,
     encoding: "utf8",
@@ -206,21 +97,20 @@ const git = (cwd: string, args: ReadonlyArray<string>): GitRun => {
   };
 };
 
-const gitOk = (cwd: string, args: ReadonlyArray<string>) => git(cwd, args).code === 0;
-const gitLine = (cwd: string, args: ReadonlyArray<string>): string | null => {
+const gitOk = (cwd, args) => git(cwd, args).code === 0;
+const gitLine = (cwd, args) => {
   const run = git(cwd, args);
   return run.code === 0 ? run.stdout.trim() : null;
 };
-const gitLines = (cwd: string, args: ReadonlyArray<string>): Array<string> =>
+const gitLines = (cwd, args) =>
   (gitLine(cwd, args) ?? "").split("\n").filter((line) => line.length > 0);
 /** Paths from a `-z` listing: raw names, never C-quoted (non-ASCII ones included). */
-const gitPaths = (cwd: string, args: ReadonlyArray<string>): Array<string> => {
+const gitPaths = (cwd, args) => {
   const run = git(cwd, args);
   return run.code === 0 ? run.stdout.split("\0").filter((path) => path.length > 0) : [];
 };
 
-const lastLines = (text: string): string =>
-  text.trimEnd().split("\n").slice(-TAIL_LINES).join("\n");
+const lastLines = (text) => text.trimEnd().split("\n").slice(-TAIL_LINES).join("\n");
 
 // oxlint-disable-next-line t3code/no-global-process-runtime -- A plain node script, no Effect runtime.
 const WINDOWS = NodeOS.platform() === "win32";
@@ -233,7 +123,7 @@ const WINDOWS_META = /([()\][!^"`<>&|;,=*? \t])/g;
  * Quoting for `{files}` in `sh` or Windows `cmd.exe`: caret-escaping outer quotes/metachars keeps
  * `.exe` and `.cmd` args intact (including `,`, `=`, `;`), and `%%cd:~0,0%` prevents `%VAR%` expansion.
  */
-export const shellQuote = (value: string, windows = WINDOWS): string => {
+export const shellQuote = (value, windows = WINDOWS) => {
   if ((windows ? WINDOWS_SAFE : POSIX_SAFE).test(value)) return value;
   if (!windows) return `'${value.replaceAll("'", "'\\''")}'`;
   const quoted = `"${value.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\*)$/, "$1$1")}"`;
@@ -241,14 +131,14 @@ export const shellQuote = (value: string, windows = WINDOWS): string => {
 };
 
 /** A touched file as the baseline command gets it: never read as an option (`-x` -> `./-x`). */
-const fileArgument = (path: string) => shellQuote(path.startsWith("-") ? `./${path}` : path);
+const fileArgument = (path) => shellQuote(path.startsWith("-") ? `./${path}` : path);
 
-const isAlive = (pid: number) => {
+const isAlive = (pid) => {
   try {
     process.kill(pid, 0);
     return true;
   } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "EPERM";
+    return error.code === "EPERM";
   }
 };
 
@@ -257,19 +147,13 @@ const isAlive = (pid: number) => {
  * stopped prepare stops what it started. Output goes to `log` as it comes; its tail is kept.
  * `track` gets the group's stop function while the command runs.
  */
-function runCommand(
-  command: string,
-  cwd: string,
-  timeoutMs: number,
-  log: (text: string) => void,
-  track: (stop: (() => void) | null) => void,
-): Promise<CommandRun> {
+function runCommand(command, cwd, timeoutMs, log, track) {
   return new Promise((resolve) => {
     let kept = "";
     let timedOut = false;
     let done = false;
-    let grace: ReturnType<typeof setTimeout> | undefined;
-    const keep = (chunk: Buffer) => {
+    let grace;
+    const keep = (chunk) => {
       const text = chunk.toString("utf8");
       log(text);
       kept = (kept + text).slice(-TAIL_KEEP_BYTES);
@@ -304,7 +188,7 @@ function runCommand(
       timedOut = true;
       stop();
     }, timeoutMs);
-    const finish = (code: number | null, signal: string | null) => {
+    const finish = (code, signal) => {
       if (done) return;
       done = true;
       clearTimeout(timer);
@@ -337,7 +221,12 @@ function runCommand(
   });
 }
 
-const nothingDone = (dir: string, startedAt: string): PrepareResult => ({
+/**
+ * The result (`t3-prepare.json`; facts-hook reads `status`, `pid`, `head`). `running` is written
+ * first, with `pid`, so a run stopped half-way never leaves an older result looking current; then
+ * `prepared`, `failed` or `no-config`. `head` is the commit prepared (null before the branch step).
+ */
+const nothingDone = (dir, startedAt) => ({
   version: 1,
   status: "running",
   pid: process.pid,
@@ -353,35 +242,26 @@ const nothingDone = (dir: string, startedAt: string): PrepareResult => ({
   notes: [],
 });
 
-const sameRemote = (left: string, right: string) =>
+const sameRemote = (left, right) =>
   left.replace(/\/+$/, "").replace(/\.git$/, "") ===
   right.replace(/\/+$/, "").replace(/\.git$/, "");
 
-const hasLocalChanges = (top: string) =>
+const hasLocalChanges = (top) =>
   (gitLine(top, ["status", "--porcelain", "--untracked-files=no"]) ?? "x").length > 0;
 
-const resolves = (top: string, ref: string) =>
-  gitOk(top, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
-
-type ConfigRead =
-  | { readonly ok: true; readonly config: PrepareConfig | null }
-  | { readonly ok: false; readonly problem: string };
+const resolves = (top, ref) => gitOk(top, ["rev-parse", "--verify", "--quiet", `${ref}^{commit}`]);
 
 /** The config in the checkout's work tree as it is now; null when the project has none. */
-const readConfig = (top: string): ConfigRead => {
+const readConfig = (top) => {
   const path = NodePath.join(top, PREPARE_CONFIG_PATH);
   if (!NodeFS.existsSync(path)) return { ok: true, config: null };
   const parsed = parsePrepareConfig(NodeFS.readFileSync(path, "utf8"));
   return parsed.ok ? parsed : { ok: false, problem: `${PREPARE_CONFIG_PATH}: ${parsed.problem}` };
 };
 
-type Lock =
-  | { readonly ok: true; readonly stalePid: number | null; readonly release: () => void }
-  | { readonly ok: false; readonly pid: number };
-
 /** One prepare per checkout. A lock whose process is gone is taken over and reported. */
-const takeLock = (path: string): Lock => {
-  let stalePid: number | null = null;
+const takeLock = (path) => {
+  let stalePid = null;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
       NodeFS.writeFileSync(path, `${process.pid}\n`, { flag: "wx" });
@@ -396,7 +276,7 @@ const takeLock = (path: string): Lock => {
       };
       return { ok: true, stalePid, release };
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+      if (error.code !== "EEXIST") throw error;
     }
     let pid = Number.NaN;
     try {
@@ -411,18 +291,23 @@ const takeLock = (path: string): Lock => {
   return { ok: false, pid: Number.NaN };
 };
 
-export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcome> {
+/**
+ * Prepares `options.dir` (`clone`, `branch`, `base`, `paths`: the CLI's flags). `stopOnSignals`: on
+ * SIGINT, SIGTERM or SIGHUP stop the running command's group, write `failed`, exit 128 + the signal.
+ * Returns `{result, text, exitCode}`: exit 0 prepared or no config, 1 failed.
+ */
+export async function runPrepare(options) {
   const now = options.now ?? (() => new Date());
   const log = options.log ?? (() => {});
   const dir = NodePath.resolve(options.dir);
-  let result: PrepareResult = nothingDone(dir, now().toISOString());
-  let resultDir: string | null = null;
-  const notes: Array<string> = [];
-  let step: FailedStep = "checkout";
-  let stopCommand: (() => void) | null = null;
+  let result = nothingDone(dir, now().toISOString());
+  let resultDir = null;
+  const notes = [];
+  let step = "checkout";
+  let stopCommand = null;
   let release = () => {};
 
-  const save = (next: PrepareResult): PrepareOutcome | null => {
+  const save = (next) => {
     result = next;
     const text = formatPrepareResult(next, resultDir);
     if (resultDir !== null) {
@@ -434,16 +319,16 @@ export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcom
       ? null
       : { result: next, text, exitCode: next.status === "failed" ? 1 : 0 };
   };
-  const fail = (failed: FailedStep, message: string, tail?: string): PrepareOutcome =>
+  const fail = (failed, message, tail) =>
     save({
       ...result,
       status: "failed",
       finishedAt: now().toISOString(),
       failure: tail === undefined ? { step: failed, message } : { step: failed, message, tail },
       notes: [...notes],
-    })!;
+    });
 
-  const onSignal = (signal: (typeof STOP_SIGNALS)[number]) => {
+  const onSignal = (signal) => {
     stopCommand?.();
     fail(step, `the prepare was stopped by ${signal} during ${step}`);
     release();
@@ -459,7 +344,7 @@ export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcom
     release();
   }
 
-  async function prepareSteps(): Promise<PrepareOutcome> {
+  async function prepareSteps() {
     // 1. The checkout. A new clone is made beside it and renamed into place, so a clone stopped
     // half-way is never at `dir`.
     if (options.clone !== undefined) {
@@ -513,7 +398,7 @@ export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcom
     const lock = takeLock(NodePath.join(gitDir, LOCK_FILE));
     if (!lock.ok) {
       // The other prepare's result stays as it is: nothing is written.
-      const refused: PrepareResult = {
+      const refused = {
         ...result,
         status: "failed",
         finishedAt: now().toISOString(),
@@ -545,9 +430,9 @@ export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcom
     // comes from the config the checkout has now.
     step = "branch";
     const remotes = gitLines(top, ["remote"]);
-    const remoteOf = (ref: string) => remotes.find((name) => ref.startsWith(`${name}/`)) ?? null;
-    const fetched = new Set<string>();
-    const fetchRemote = (remote: string | null) => {
+    const remoteOf = (ref) => remotes.find((name) => ref.startsWith(`${name}/`)) ?? null;
+    const fetched = new Set();
+    const fetchRemote = (remote) => {
       if (remote === null || fetched.has(remote)) return;
       fetched.add(remote);
       if (!gitOk(top, ["fetch", "--quiet", remote])) {
@@ -610,14 +495,14 @@ export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcom
     const config = read.config;
     if (config === null) {
       notes.push(`no ${PREPARE_CONFIG_PATH}: no merge, install or baseline`);
-      return save({ ...result, status: "no-config", finishedAt: now().toISOString(), notes })!;
+      return save({ ...result, status: "no-config", finishedAt: now().toISOString(), notes });
     }
     const base = options.base ?? config.base;
     fetchRemote(remoteOf(base));
 
     // 4. The base merged in.
     step = "merge";
-    let merge: MergeOutcome;
+    let merge;
     if (!resolves(top, base)) {
       merge = { status: "skipped", base, reason: `base ${base} not found` };
     } else if (hasLocalChanges(top)) {
@@ -652,10 +537,10 @@ export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcom
     // 5. Install.
     step = "install";
     const timeoutMs = config.timeoutMinutes * 60_000;
-    const track = (stop: (() => void) | null) => {
+    const track = (stop) => {
       stopCommand = stop;
     };
-    const installs: Array<CommandRun> = [];
+    const installs = [];
     for (const command of config.install) {
       log(`$ ${command}\n`);
       const run = await runCommand(command, top, timeoutMs, log, track);
@@ -675,7 +560,7 @@ export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcom
     // 6. Baseline tests of the touched files.
     step = "baseline";
     const files = touchedFiles(top, base, options.paths ?? []);
-    let baseline: BaselineOutcome;
+    let baseline;
     if (config.baseline === undefined) {
       baseline = { status: "skipped", reason: "no baseline command" };
     } else if (config.baseline.includes(FILES_PLACEHOLDER) && files.length === 0) {
@@ -708,7 +593,7 @@ export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcom
       finishedAt: now().toISOString(),
       baseline,
       notes,
-    })!;
+    });
   }
 }
 
@@ -718,11 +603,7 @@ export async function runPrepare(options: PrepareOptions): Promise<PrepareOutcom
  * stale code as prepared. A configured upstream is not used: it is often the base, which the merge
  * step brings in.
  */
-function bringUpToRemote(
-  top: string,
-  remote: string | null,
-  fetchRemote: (remote: string | null) => void,
-): { readonly failure: string | null; readonly note: string | null } {
+function bringUpToRemote(top, remote, fetchRemote) {
   const none = { failure: null, note: null };
   const branch = gitLine(top, ["symbolic-ref", "--quiet", "--short", "HEAD"]);
   if (branch === null) return none;
@@ -763,7 +644,7 @@ function bringUpToRemote(
 }
 
 /** The branch's own changes against the base, plus `extra`, that still exist (relative to `top`). */
-function touchedFiles(top: string, base: string, extra: ReadonlyArray<string>): Array<string> {
+function touchedFiles(top, base, extra) {
   const changed = resolves(top, base)
     ? gitPaths(top, ["diff", "--name-only", "-z", "--no-renames", `${base}...HEAD`])
     : [];
@@ -771,24 +652,24 @@ function touchedFiles(top: string, base: string, extra: ReadonlyArray<string>): 
   const asked = extra.map((path) =>
     NodePath.relative(top, NodePath.resolve(top, path)).replaceAll(NodePath.sep, "/"),
   );
-  const inside = (path: string) =>
+  const inside = (path) =>
     path.length > 0 && path !== ".." && !path.startsWith("../") && !NodePath.isAbsolute(path);
   return [...new Set([...changed, ...asked])]
     .filter((path) => inside(path) && NodeFS.existsSync(NodePath.join(top, path)))
     .sort();
 }
 
-const writeAtomic = (path: string, text: string) => {
+const writeAtomic = (path, text) => {
   const temporary = `${path}.${process.pid}.tmp`;
   NodeFS.writeFileSync(temporary, text);
   NodeFS.renameSync(temporary, path);
 };
 
-const fenced = (text: string) => `\n\n\`\`\`\n${text.replaceAll("```", "'''")}\n\`\`\``;
+const fenced = (text) => `\n\n\`\`\`\n${text.replaceAll("```", "'''")}\n\`\`\``;
 
 /** The summary for the brief: short, the facts an agent needs before it starts. */
-function formatPrepareResult(result: PrepareResult, resultDir: string | null): string {
-  const lines: Array<string> = [];
+function formatPrepareResult(result, resultDir) {
+  const lines = [];
   const at = [
     result.branch === null ? null : `branch ${result.branch}`,
     result.head === null ? null : `at ${result.head.slice(0, 10)}`,

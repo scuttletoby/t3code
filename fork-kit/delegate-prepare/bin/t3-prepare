@@ -1,0 +1,5 @@
+#!/usr/bin/env node
+// t3-prepare: set up a checkout before an agent starts (fork-kit/delegate-prepare/README.md).
+import { main } from "../lib/prepareCli.mjs";
+
+process.exitCode = await main(process.argv.slice(2), process.cwd());

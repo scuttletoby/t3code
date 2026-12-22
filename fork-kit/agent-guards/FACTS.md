@@ -142,12 +142,17 @@ from the header's is a `note:` line: the rest is still shown, and a broken row i
   something: `facts <words>` prints the matching rows". Then the project's `text`, and one line naming each record
   repo that is there (`Records: <path> (facts <words> searches it)`; never its content). All of it in at most
   `indexChars` characters: when the things are cut, the last one is followed by `+N more: run facts --index`.
+  Then, in a checkout [`t3-prepare`](../../docs/fork/delegate-prepare.md) prepared (its `t3-prepare.json` in the
+  checkout's git folder): the summary (`t3-prepare.md`) when the result is for the checkout's HEAD; one line when it
+  is for another commit (`The prepare result is for <sha>, not HEAD`), still running, or stopped half-way (its pid
+  gone: `The prepare was stopped: run t3-prepare again`).
 - **PreCompact**: adds to the compaction instructions: keep only the names of the things looked up or changed, not
   their rows (they are read again after compaction), and mark a thing whose row was not edited yet.
 
-No table with a row for the session and no record repo, or any other event: nothing. A broken `"facts"` part: the
+No table with a row for the session, no record repo and no prepare result, or any other event: nothing. A broken `"facts"` part: the
 defaults (nothing shown) and a note, as for every hook of the kit. It never fails a session: every error is caught,
-git is asked at most once with a 2 s timeout, and the record repo is only checked to be there.
+git is asked at most once with a 2 s timeout (once more for HEAD where a prepare result is), and the record repo is
+only checked to be there.
 
 ## The gardener's check
 
