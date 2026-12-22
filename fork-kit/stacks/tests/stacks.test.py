@@ -4,7 +4,7 @@ beyond binding a local port.
 
   python3 -I -B fork-kit/stacks/tests/stacks.test.py
 """
-import contextlib, io, json, os, shutil, signal, socket, subprocess, sys, tempfile, unittest
+import contextlib, datetime, io, json, os, shutil, signal, socket, subprocess, sys, tempfile, unittest
 from pathlib import Path
 from unittest import mock
 
@@ -15,6 +15,9 @@ sys.path.insert(0, LIB)
 
 import stacks as S  # noqa: E402
 from stacks import cli  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common'))
+import free_contract as fc  # noqa: E402
 
 OFFSETS = {'web': 0, 'db': 3}
 
@@ -206,7 +209,7 @@ class Stale(Temp):
         self.assertEqual((row['busy'], row['heldBy']['owner'], row['stale']), (True, 'me', None))
 
 
-class Cli(Temp):
+class WithMachineFile(Temp):
     def setUp(self):
         super().setUp()
         self.machine = self.tmp / 'machine.json'
@@ -224,6 +227,8 @@ class Cli(Temp):
             code = cli.main(list(argv), stacks=stacks)
         return code, out.getvalue(), err.getvalue()
 
+
+class Cli(WithMachineFile):
     def test_host_facts_come_from_the_machine_file(self):
         st = cli.from_machine_file(docker=self.docker)
         self.assertEqual((st.root, st.prefix, st.port_base, st.block, st.max), (self.root, 'p-', 50000, 10, 4))
@@ -254,6 +259,73 @@ class Cli(Temp):
         self.assertEqual(code, 0, err)
         self.assertEqual(self.st.get('x')['ports'], {'web': 50000})
         self.assertFalse(self.st.busy('x'))
+
+
+class Busy(WithMachineFile):
+    """`stacks busy`: free/v1 for idle restarts (#994 S4), judged by free/v1's one reader."""
+
+    def busy(self, stacks=None):
+        code, out, _ = self.run_cli('busy', '--json', stacks=stacks)
+        verdict, reason, _ = fc.judge(code, out.encode(), datetime.datetime.now(datetime.timezone.utc))
+        return verdict, reason
+
+    def lease(self, name):
+        with self.st.hold(name):
+            self.st.acquire(name, OFFSETS)
+
+    def test_a_held_stack_is_busy_naming_it_even_without_a_lease(self):
+        with self.st.hold('x', 'agent-1'):
+            verdict, reason = self.busy()
+        self.assertEqual(verdict, 'busy')
+        self.assertRegex(reason, r'^stack x held by agent-1 since 20')
+        self.assertEqual(self.busy(), ('free', ''))
+
+    def test_a_leased_stack_that_runs_is_busy(self):
+        self.lease('x')
+        self.docker.add('p-x', 'web')
+        self.assertEqual(self.busy(self.stacks()), ('busy', 'stack x runs'))
+
+    def test_stale_stacks_are_free(self):
+        for name in ('a', 'b'):
+            self.lease(name)
+        self.docker.add('p-b', 'web', state='exited')
+        self.docker.add('p-lost', 'web')
+        self.assertEqual(self.busy(self.stacks()), ('free', ''))
+
+    def test_a_damaged_lease_is_busy(self):
+        self.root.mkdir()
+        (self.root / 'x.json').write_text('{"schema": "stack-lease/1"')
+        self.assertEqual(self.busy(self.stacks()), ('busy', 'stack x damaged lease: whether it runs cannot be told'))
+
+    def test_a_state_root_that_cannot_be_listed_is_busy(self):
+        self.root.write_text('')
+        verdict, reason = self.busy()
+        self.assertEqual(verdict, 'busy')
+        self.assertTrue(reason.startswith('cannot tell: '), reason)
+
+    def test_a_host_without_stacks_is_free(self):
+        self.assertEqual(self.busy(), ('free', ''))                  # no state root yet
+        self.machine.write_text(json.dumps({'version': 1}))
+        self.assertEqual(self.busy(), ('free', ''))                  # no "stacks" section
+
+    def test_the_free_script_answers_for_the_stacks_command(self):
+        d = Path(os.path.realpath(tempfile.mkdtemp(prefix='stacks-free-')))
+        self.addCleanup(shutil.rmtree, d, True)
+        command = d / 'stacks'
+        command.write_text(f'#!{sys.executable} -IB\nimport sys\nsys.path.insert(0, {LIB!r})\n'
+                           f'from stacks import cli\ncli.MACHINE_PATH, cli.OWNER_UID = {str(self.machine)!r}, '
+                           f'{os.getuid()}\nsys.exit(cli.main(sys.argv[1:]))\n')
+        text = (Path(KIT).parent / 'common' / 'free' / 'stacks-busy').read_text()
+        self.assertIn('STACKS=/usr/local/bin/stacks\n', text)
+        script = d / 'stacks-busy'
+        script.write_text(text.replace('STACKS=/usr/local/bin/stacks\n', f'STACKS={command}\n'))
+        for f in (command, script):
+            os.chmod(f, 0o755)
+        self.assertEqual(fc.ask(str(script))[:2], ('free', ''))
+        with self.st.hold('x', 'agent-1'):
+            verdict, reason, _ = fc.ask(str(script))
+        self.assertEqual(verdict, 'busy')
+        self.assertIn('stack x held by agent-1', reason)
 
 
 if __name__ == '__main__':

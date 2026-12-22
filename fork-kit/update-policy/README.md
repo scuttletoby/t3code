@@ -121,7 +121,8 @@ container names, a script's answer) is escaped to one line, so it cannot forge a
 
 - **Package manager at work:** `apt`, `apt-get`, `aptitude`, `dpkg` or `unattended-upgrade` running.
 - **Busy scripts:** each of `busyScripts` is a [free/v1 script](../common/FREE.md) (absolute path, root's, no
-  arguments, 3 seconds); any answer but "free" is busy. `fork-kit/common/free/busy-while-running` is one to copy.
+  arguments, 3 seconds); any answer but "free" is busy. `fork-kit/common/free/busy-while-running` is one to copy;
+  `fork-kit/common/free/stacks-busy` makes held or running [stacks](../stacks/README.md#busy-for-idle-restarts) busy.
 
 `update-policy idle` shows what a tick would see now.
 

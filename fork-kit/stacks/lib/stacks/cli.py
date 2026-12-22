@@ -2,6 +2,7 @@
 section; the stack's name, compose file and port offsets come from the caller.
 
 Exit codes: 0 done, 2 refused or failed (the reason on stderr), 75 the stack is busy (held by another command).
+`busy` answers by free/v1 (fork-kit/common/FREE.md): 0 free, 75 busy, also when it cannot tell (never free then).
 """
 import argparse, json, os, re, secrets, sys
 
@@ -11,7 +12,7 @@ sys.path.insert(0, _common if os.path.isfile(os.path.join(_common, 'machine_file
                 else os.path.join(os.path.dirname(_kit), 'common'))
 import machine_file  # noqa: E402
 
-from stacks.core import Stacks  # noqa: E402
+from stacks.core import Stacks, now  # noqa: E402
 from stacks.docker import StackBusy, StackError, run_child  # noqa: E402
 
 KIT = 'stacks'
@@ -46,9 +47,13 @@ def host_facts(section, where='stacks'):
     return s
 
 
-def from_machine_file(**kw):
-    """Stacks on this host's facts (the machine file's "stacks" section); kw goes to Stacks (docker, free, ...)."""
-    s = host_facts(machine_file.read_section(KIT, MACHINE_PATH, OWNER_UID))
+def from_machine_file(optional=False, **kw):
+    """Stacks on this host's facts (the machine file's "stacks" section); kw goes to Stacks (docker, free, ...).
+    optional: None when the machine file or its "stacks" section is not there (this host runs no stacks)."""
+    section = machine_file.read_section(KIT, MACHINE_PATH, OWNER_UID, optional=optional)
+    if section is None:
+        return None
+    s = host_facts(section)
     return Stacks(s['stateRoot'], s['prefix'], s['portBase'], s['block'], s['maxStacks'], **kw)
 
 
@@ -81,6 +86,20 @@ def _print_list(rows):
         print(f'{r["name"]}\t{r["project"]}\tslot {lease.get("slot", "-")}\t{ports or "-"}\t{state}')
 
 
+def _busy(st, as_json):
+    """free/v1: busy while a stack is held or runs (Stacks.in_use). Anything it cannot read is busy, "cannot tell"."""
+    try:
+        st = st or from_machine_file(optional=True)
+        rows = st.in_use() if st else []
+        reason = '; '.join(f'stack {n} {why}' for n, why in rows[:3]) + (f'; {len(rows) - 3} more' if rows[3:] else '')
+    except (StackError, machine_file.MachineFileError, OSError) as e:
+        reason = f'cannot tell: {e}'
+    reason = ' '.join(reason.split())[:300]
+    answer = {'v': 1, 'free': not reason, 'at': now(), **({'reason': reason} if reason else {})}
+    print(json.dumps(answer) if as_json else reason or 'free')
+    return EX_BUSY if reason else 0
+
+
 def main(argv, stacks=None):
     ap = argparse.ArgumentParser(prog='stacks', description='Named compose stacks, port leases and holds.')
     sub = ap.add_subparsers(dest='verb', required=True)
@@ -98,11 +117,15 @@ def main(argv, stacks=None):
         p.add_argument('name')
         p.add_argument('--stop-seconds', type=int, default=180)
         p.add_argument('--owner')
+    p = sub.add_parser('busy', help='is a stack held or running here? exit 0 no, 75 yes (a free/v1 object with --json)')
+    p.add_argument('--json', action='store_true')
     p = sub.add_parser('hold', help='run a command holding the stack; stacks commands it runs act under the hold')
     p.add_argument('name')
     p.add_argument('--owner')
     cmd = argv[argv.index('--') + 1:] if '--' in argv else []
     a = ap.parse_args(argv[:argv.index('--')] if '--' in argv else argv)
+    if a.verb == 'busy':
+        return _busy(stacks, a.json)
     try:
         st = stacks or from_machine_file()
         if a.verb == 'list':

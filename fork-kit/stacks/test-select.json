@@ -3,8 +3,13 @@
   "inputs": [
     {
       "test": "fork-kit/stacks/**",
-      "reads": ["fork-kit/stacks/**", "fork-kit/common/machine_file.py"],
-      "why": "its own folder, and the machine file loader its CLI reads host facts with"
+      "reads": [
+        "fork-kit/stacks/**",
+        "fork-kit/common/machine_file.py",
+        "fork-kit/common/free/stacks-busy",
+        "fork-kit/common/free_contract.py"
+      ],
+      "why": "its own folder, the machine file loader its CLI reads host facts with, and the free script and free/v1 reader its busy answer is judged by"
     }
   ]
 }
