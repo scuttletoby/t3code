@@ -27,6 +27,8 @@ KITS = {
     'turn-end-guard': os.path.join(fx.FORK_KIT, 'turn-end-guard', 'sbin', 'turn-end-guard-install'),
     'update-policy': os.path.join(fx.FORK_KIT, 'update-policy', 'sbin', 'update-policy-install'),
 }
+# The kits bootstrap.sh must know, stated here only. delegate-prepare is a node kit, so not in the contract's KITS.
+BOOTSTRAP_KITS = sorted([*KITS, 'delegate-prepare'])
 
 
 class Contract:
@@ -692,8 +694,7 @@ class Bootstrap(fx.FakeHost):
 
     def test_the_kit_is_one_it_knows(self):
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1), 'fork-kit-bootstrap: --kit must be one of: '
-                         'agent-guards ci-lane claude-login cleaner clock delegate-prepare gardener golive heartbeat '
-                         'playtest-web schedule-kick turn-end-guard unit-watch update-policy')
+                         + ' '.join(BOOTSTRAP_KITS))
         self.assertIn('--kit must be one of', self.refused('--kit', '../heavy', '--repo', 'a/b', '--sha', SHA1))
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1, '--kit'),
                          'fork-kit-bootstrap: --kit needs a value')
@@ -701,9 +702,7 @@ class Bootstrap(fx.FakeHost):
     def test_only_the_kit_options_are_passed_on(self):
         """Nothing reaches the installer unchecked: a second --source would install a folder the release check
         never saw."""
-        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'clock', 'delegate-prepare', 'gardener',
-                    'golive', 'heartbeat', 'playtest-web', 'schedule-kick', 'turn-end-guard', 'unit-watch',
-                    'update-policy'):
+        for kit in BOOTSTRAP_KITS:
             for extra in (['--source', '/elsewhere'], ['--x']):
                 with self.subTest(kit=kit, extra=extra):
                     err = self.refused('--kit', kit, '--repo', 'a/b', '--sha', SHA1, *extra)
@@ -725,8 +724,7 @@ class Bootstrap(fx.FakeHost):
                 self.assertEqual(self.refused('--kit', kit, opt, '--repo', 'a/b', '--sha', SHA1),
                                  f'fork-kit-bootstrap: {opt} is not an option of --kit {kit}')
         # --force: update-policy's only
-        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'clock', 'delegate-prepare', 'gardener',
-                    'golive', 'heartbeat', 'playtest-web', 'schedule-kick', 'turn-end-guard', 'unit-watch'):
+        for kit in (k for k in BOOTSTRAP_KITS if k != 'update-policy'):
             with self.subTest(kit=kit, opt='--force'):
                 self.assertEqual(self.refused('--kit', kit, '--force', '--repo', 'a/b', '--sha', SHA1),
                                  f'fork-kit-bootstrap: --force is not an option of --kit {kit}')
@@ -921,7 +919,8 @@ MUTATIONS = {
         'bootstrap', ' [ -z "$opt" ] || die "$opt is not an option of --kit playtest-web" ;;', ' ;;',
         'test_only_the_kit_options_are_passed_on'),
     'bootstrap: an unknown kit is refused': (
-        'bootstrap', '  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner clock gardener golive heartbeat playtest-web schedule-kick turn-end-guard unit-watch update-policy" ;;', '  *) installer=x ;;',
+        # Only the start of the line, so a new kit never makes this stale; `#` drops the list of kits after it.
+        'bootstrap', '  *) die "--kit must be one of: ', '  *) installer=x ;; # ',
         'test_the_kit_is_one_it_knows'),
     'bootstrap: --settings is kept, nothing after it passed on': (
         'bootstrap', '    --settings|--no-settings) opt="$1"; shift ;;', '    --settings|--no-settings) break ;;',
