@@ -9,6 +9,7 @@ import { assert, describe, it } from "@effect/vitest";
 import { judgeSupervision } from "./judge.ts";
 import {
   buildSnapshot,
+  loopGoOnAfter,
   reportRuns,
   type SourceInput,
   type SourcePullRequest,
@@ -248,5 +249,24 @@ describe("supervisor sources", () => {
     );
     assert.deepStrictEqual(keys(parts), ["child_dead:thread:c:c-r1@c-r1:open"]);
     assert.deepStrictEqual(keys({ ...parts, liveSessions: new Set(["c"]) }), []);
+  });
+
+  it("takes the go-on head from the PR author's newest comment only", () => {
+    const [a, b, c] = ["a".repeat(40), "b".repeat(40), "c".repeat(40)];
+    const comment = (login: string, body: string, createdAt: string) => ({
+      author: { login },
+      body,
+      createdAt,
+    });
+    const comments = [
+      comment("writer", `Loop: go on after ${b}`, "2026-12-22T02:00:00Z"),
+      comment("writer", `Fixed by hand.\nloop: go on after ${a}`, "2026-12-22T01:00:00Z"),
+      // Anyone may comment on a public PR: a stranger's line lets nothing go on.
+      comment("stranger", `loop: go on after ${c}`, "2026-12-22T03:00:00Z"),
+      comment("writer", `loop: go on after ${c.slice(0, 7)}`, "2026-12-22T04:00:00Z"),
+    ];
+    assert.strictEqual(loopGoOnAfter({ author: { login: "Writer" }, comments }), b);
+    assert.isUndefined(loopGoOnAfter({ author: null, comments }));
+    assert.isUndefined(loopGoOnAfter({ author: { login: "writer" }, comments: [] }));
   });
 });
