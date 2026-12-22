@@ -188,8 +188,18 @@
       "typecheckJobs": true,
       "typecheckCommands": [
         { "words": ["tsc"] },
+        { "words": ["tsgo"] },
+        { "words": ["tsrs"] },
+        { "words": ["vue-tsc"] },
         { "words": ["effect-tsgo", "tsc*"] },
-        { "words": ["vp", "lint"] }
+        { "words": ["effect-tsgo", "tsrs*"] },
+        { "words": ["effect-tsgo", "oxlint"] },
+        { "words": ["oxlint", "--type-aware"] },
+        { "words": ["vp", "check"] },
+        { "words": ["vp", "lint"] },
+        { "words": ["effect-tsgo", "vp", "check"] },
+        { "words": ["effect-tsgo", "vp", "lint"] },
+        { "words": ["vp", "run", "typecheck"] }
       ],
       "typecheckKind": "typecheck"
     },

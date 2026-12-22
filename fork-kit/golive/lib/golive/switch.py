@@ -930,6 +930,8 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                     did.append(f'started {osadapter.UNIT}')
                 did += [coldcopy._run_command(p, cfg.home, coldcopy.HOOK_TIMEOUT)[1] for p in cfg.post_hooks]
             mine = runs[-1] if runs and runs[-1]['id'] == run_id else None
+            if mine is not None:
+                cfg = _installed_by(cfg, mine['steps'])
             if runs is not None and (mine is None or mine['end'] is not None or mine['settled']):
                 did.append(f'nothing to do: run {run_id} ended, was settled or is not the last run')
             elif mine is not None and _needs_consent(cfg, mine, lose_work_since):
@@ -973,6 +975,17 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
     except OSError:
         pass
     return did
+
+
+def _installed_by(cfg, steps):
+    """cfg targeting the build this switch run installed: a switch started with --target installs another build than
+    golive.targetVersion, and its guard is started without --target."""
+    version = next(((s['data'] or {}).get('version') for s in steps
+                    if s['step'] in ('install-target', 'update') and s['phase'] == 'started'), None)
+    try:
+        return cfg if version in (None, cfg.target_version) else cfg.with_target(version)
+    except ValueError:
+        return cfg
 
 
 def _resumed(run):
@@ -1113,9 +1126,15 @@ def _rollout_precheck(cfg, adapter, asked, manual):
             if order < 0:
                 return None, (f't3 {asked} is older than the live t3 {server["version"]}: '
                               'use `t3-golive back` for a downgrade')
-            return server['version'], None
     except journal.Busy as e:
         return None, str(e)
+    try:
+        live.staged_build(cfg.stage_dir, asked)
+    except live.NotLive:  # the rollout downloads it: refuse now (T3 shows why) what it could not find there
+        why = stage_mod.published(cfg, asked) if cfg.release_base_url else None
+        if why is not None:
+            return None, why
+    return server['version'], None
 
 
 def _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=None, has_migrations=False, reflink=None):

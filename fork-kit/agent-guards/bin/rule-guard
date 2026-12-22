@@ -430,6 +430,8 @@ HEAVY_VALUES = {'--reporter', '--outputFile', '--config', '-c', '--pool', '--env
                 '--minWorkers', '--testTimeout', '--hookTimeout', '--retry', '--bail', '--concurrency-limit', '--log',
                 '--tsConfig', '--max-issues'}
 HELP = {'--help', '-h'}
+# a version call checks or tests nothing; -v is --version only in tsc's family (pytest -v and vp check -v run it all)
+VERSION, TSC_FAMILY = {'--version'}, {'tsc', 'tsgo', 'tsrs', 'vue-tsc'}
 # ciRerun, runCancel (#2387): GitHub's re-run and cancel endpoints, and a workflow named by its file or id
 RERUN_API = re.compile(r'(?:^|/)actions/(?:runs/[^/]+/(?:rerun|rerun-failed-jobs|attempts/[^/]+/rerun)|jobs/[^/]+/rerun)/?$')
 CANCEL_API = re.compile(r'(?:^|/)actions/runs/[^/]+/(?:force-)?cancel/?$')
@@ -1567,7 +1569,9 @@ def job_run(rows, words, cwd, depth=0, unknown=False):
     """('', ) when `words` (from the program word on) are a command of `rows`, (' (the script ..)',) when a package
     script they run holds one (its text read as heavy() reads it; a command of the script that runs as a heavy job
     passes), else None. pnpm and yarn run a program of that name when no script has it (`pnpm vitest`)."""
-    if any(w in HELP for w in words[1:]):
+    if any(w in HELP or w in VERSION for w in words[1:]):
+        return None
+    if '-v' in words[1:] and base(words[0]) in TSC_FAMILY:
         return None
     if job_row(rows, words):
         return ('',)

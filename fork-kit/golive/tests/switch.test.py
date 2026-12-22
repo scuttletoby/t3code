@@ -848,7 +848,27 @@ class AlreadyLive(SwitchBase):
         self.assertEqual(self.switch(), {'nothing': 'already-on-target'})
 
 
-class UpdateRequest(SwitchBase):
+class Published:
+    """golive.releaseBaseUrl's SHA256SUMS, read by update-request before it starts a rollout: lists this machine's
+    archive of every version but those in self.unpublished."""
+    unpublished = ()
+
+    def setUp(self):
+        super().setUp()
+        self.sums_read = []
+
+        def sums(url, max_bytes):
+            self.sums_read.append(url)
+            version = url.rsplit('/', 2)[-2][1:]
+            if version in self.unpublished:
+                return b''
+            return f'{"0" * 64}  t3-{version}-{live.platform_key()}.tar.gz\n'.encode()
+        patcher = mock.patch.object(stage, '_download_bytes', side_effect=sums)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class UpdateRequest(Published, SwitchBase):
     """#1656: T3 hands an in-app update to updateCommand (bin/t3-golive-update): it starts the switch or says why."""
 
     def request(self, target=fx.TARGET, origin='manual'):
@@ -920,8 +940,18 @@ class UpdateRequest(SwitchBase):
         self.assertEqual(code, 0, out)
         self.assertEqual(self.detached()[-1], [coldcopy.KIT_BIN, 'switch', '--here', '--target', newer])
 
+    def test_with_release_base_url_a_version_it_does_not_publish_for_this_machine_is_refused_now(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        newer = self.unpublished = '0.2.0-nightly.20261221.9999.fork.1'
+        code, out = self.request(target=newer, origin='automatic')
+        self.assertEqual(code, 1)
+        self.assertIn(f't3-{newer}-{live.platform_key()}.tar.gz is not listed in '
+                      f'https://releases.example.test/download/v{newer}/SHA256SUMS', out.splitlines()[0])
+        self.assertIn(f'does not publish t3 {newer} for this machine', out.splitlines()[0])
+        self.assertEqual(self.detached(), [])
 
-class Follow(SwitchBase):
+
+class Follow(Published, SwitchBase):
     """`t3-golive follow --target <tag>`: a wake on "release published" asks again until the release (or newer) is live."""
     newer = '0.2.0-nightly.20261221.9999.fork.1'
 
@@ -1033,6 +1063,17 @@ class StageAndRollout(SwitchBase):
         self.assertFalse(downloaded_again)
         self.assertEqual(sha_again, digest)
         self.assertEqual(calls, [])
+
+    def test_a_disk_error_while_staging_is_refused_naming_the_path(self):
+        self.m.config(releaseBaseUrl='https://releases.example.test/download')
+        cfg = config.load()
+        full = OSError(errno.ENOSPC, 'No space left on device', cfg.stage_dir)
+        with mock.patch.object(stage.tempfile, 'mkdtemp', side_effect=full), \
+             self.assertRaises(journal.Refused) as cm:
+            stage.ensure_staged(cfg, '0.2.0-nightly.20261221.9999.fork.5', say=lambda *_: None,
+                                fetch_bytes=lambda *_: self.fail('nothing is fetched'))
+        self.assertIn(f"No space left on device: '{cfg.stage_dir}'", str(cm.exception))
+        self.assertIn('nothing live was changed', str(cm.exception))
 
     def test_stage_refuses_bad_checksum_symlink_traversal_and_http_redirect(self):
         self.m.config(releaseBaseUrl='https://releases.example.test/download')
@@ -1806,6 +1847,16 @@ class Guard(SwitchBase):
                 self.assertIn('putting T3 back failed', did)
                 self.assertEqual(self.downgrades(), [])
                 self.assertEqual(journal.read(self.m.state)[0][-1]['end']['result'], 'failed')
+
+    def test_the_guard_names_the_build_the_run_installed_not_the_machine_files(self):
+        # `switch --target` installs another build than golive.targetVersion, and its guard runs without --target.
+        self.rehearsed()
+        run = self.kill_after('update', 'done')
+        self.reboot()
+        did = ' '.join(switch.guard(config.load().with_target('9.9.9'), self.adapter, run['id'], False,
+                                    say=self.said.append))
+        self.assertIn(f'so t3 {fx.TARGET} may have served work since', did)
+        self.assertNotIn('9.9.9', did)
 
     def test_after_a_reboot_the_guard_with_the_copy_time_runs_w1(self):
         self.rehearsed()

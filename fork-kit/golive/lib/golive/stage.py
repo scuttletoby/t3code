@@ -229,10 +229,45 @@ def _stage_lock(state_dir):
         os.close(fd)
 
 
+def _archive_name(target):
+    key = live.platform_key()
+    if key is None or key.startswith('win32'):
+        raise journal.Refused(f'no release archive for this machine ({sys.platform})')
+    return f't3-{target}-{key}.tar.gz'
+
+
+def _listed_sha(cfg, target, archive_name, get_bytes):
+    """This archive's sha256 in the release's SHA256SUMS at golive.releaseBaseUrl, or Refused when it lists none."""
+    sums_url = asset_url(cfg.release_base_url, target, 'SHA256SUMS')
+    listed = _parse_sums(get_bytes(sums_url, MAX_SUMS_BYTES).decode('utf-8', errors='replace'))
+    if archive_name not in listed:
+        raise journal.Refused(f'{archive_name} is not listed in {sums_url}')
+    return listed[archive_name]
+
+
+def published(cfg, version, fetch_bytes=None):
+    """None when golive.releaseBaseUrl publishes this machine's archive of `version` (its SHA256SUMS lists it), else
+    why not. Reads only SHA256SUMS (at most MAX_SUMS_BYTES)."""
+    try:
+        _listed_sha(cfg, version, _archive_name(version), _download_bytes if fetch_bytes is None else fetch_bytes)
+    except journal.Refused as e:
+        return f'{e}: golive.releaseBaseUrl does not publish t3 {version} for this machine'
+    return None
+
+
 def ensure_staged(cfg, version=None, say=print, fetch_bytes=None, fetch_file=None):
     """Ensure `version` (default `cfg.target_version`) is staged in `cfg.stage_dir`, matching its SHA256SUMS line
     and extracted byte-for-byte. Returns `(binary_path, archive_sha256, downloaded_bool)`.
-    Idempotent: if already staged and valid, does no network I/O and returns `(binary, sha, False)`."""
+    Idempotent: if already staged and valid, does no network I/O and returns `(binary, sha, False)`.
+    A disk error (a full disk, a folder it may not write) is Refused naming the path: staging changes nothing live."""
+    try:
+        return _ensure_staged(cfg, version, say, fetch_bytes, fetch_file)
+    except OSError as e:
+        raise journal.Refused(f'staging t3 {cfg.target_version if version is None else version} in {cfg.stage_dir} '
+                              f'failed: {e}; nothing live was changed') from None
+
+
+def _ensure_staged(cfg, version, say, fetch_bytes, fetch_file):
     target = cfg.target_version if version is None else version
     if not isinstance(target, str) or not EXACT_VERSION.match(target):
         raise journal.Refused(f'{target!r} is not an exact version')
@@ -244,9 +279,7 @@ def ensure_staged(cfg, version=None, say=print, fetch_bytes=None, fetch_file=Non
     if not cfg.release_base_url:
         raise journal.Refused(f't3 {target} is not staged in {cfg.stage_dir}, and golive.releaseBaseUrl is not set '
                               'in the machine file')
-    key = live.platform_key()
-    if key is None or key.startswith('win32'):
-        raise journal.Refused(f'no release archive for this machine ({sys.platform})')
+    archive_name = _archive_name(target)
     if os.path.islink(cfg.stage_dir):
         raise journal.Refused(f'{cfg.stage_dir} is a link: stageDir must be a real folder')
     os.makedirs(cfg.stage_dir, mode=0o700, exist_ok=True)
@@ -256,7 +289,6 @@ def ensure_staged(cfg, version=None, say=print, fetch_bytes=None, fetch_file=Non
     if have < need:
         raise journal.Refused(f'{cfg.stage_dir}: {have // MB} MB free, needs {need // MB} MB to stage t3 {target} '
                               f'(stage {STAGE_MIN_BYTES // MB} MB + {floor_why})')
-    archive_name = f't3-{target}-{key}.tar.gz'
     get_bytes = _download_bytes if fetch_bytes is None else fetch_bytes
     get_file = _download_file if fetch_file is None else fetch_file
     with _stage_lock(cfg.state_dir):
@@ -269,13 +301,8 @@ def ensure_staged(cfg, version=None, say=print, fetch_bytes=None, fetch_file=Non
         _clean_stale_staging(cfg.stage_dir)
         tmp = tempfile.mkdtemp(prefix=f'{STAGING_PREFIX}{target}-', dir=cfg.stage_dir)
         try:
-            sums_url = asset_url(cfg.release_base_url, target, 'SHA256SUMS')
             say(f'staging t3 {target}: downloading SHA256SUMS')
-            sums_text = get_bytes(sums_url, MAX_SUMS_BYTES).decode('utf-8', errors='replace')
-            listed = _parse_sums(sums_text)
-            if archive_name not in listed:
-                raise journal.Refused(f'{archive_name} is not listed in {sums_url}')
-            expected_sha = listed[archive_name]
+            expected_sha = _listed_sha(cfg, target, archive_name, get_bytes)
             archive_url = asset_url(cfg.release_base_url, target, archive_name)
             tmp_archive = os.path.join(tmp, archive_name)
             say(f'staging t3 {target}: downloading {archive_name}')
