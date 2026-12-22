@@ -10,11 +10,13 @@ writes nothing, so two at once need no lock.
 General (any project, any Claude config dir). Project facts come from the machine file (agentSlots):
   sessionsFile   one session id per line, # comments (default "": the hook does nothing)
   queue          a markdown file; its ready list is the "- " lines under readyHeading (default "## Ready")
-  t3ServerState  the T3 home's userdata/server-runtime.json (default ""): the count is then T3's slot gate's own
-                 (server.agentSlots), from agent-slots.json beside it, which the server writes every 20 s
+  t3ServerState  the T3 home's userdata/server-runtime.json (default "": this machine's own T3 home,
+                 $T3CODE_HOME or ~/.t3). The count is T3's slot gate's own (server.agentSlots), from
+                 agent-slots.json beside it, which the server writes every 20 s
                  (apps/server/src/fork/agentSlotsCountFile.ts), read by fork-kit/common/t3_slot_count.py (the
                  reader heavy's agent-slots uses too). It counts only for the pid in server-runtime.json and while
-                 under 90 s old; else the hook counts processes and says why
+                 under 90 s old; else the hook counts processes and says why (quietly when nothing is named and
+                 there is no T3 home on this machine)
   maxAlive       agent processes at most (default 10), and the limit when T3 sets none for the machine;
                  processName the process counted without T3's count (default "claude")
   note           extra text for the context line, e.g. a build-agent limit (default "")
@@ -79,18 +81,20 @@ def _slot_count():
 
 
 def server_count(c, now=None):
-    """T3's slot gate's count as {'used', 'max'} (max None: no machine limit), or why it is not read (a str)."""
+    """T3's slot gate's count as {'used', 'max'} (max None: no machine limit), why it is not read (a str), or None
+    (nothing named and no T3 home on this machine)."""
     try:
         reader = _slot_count()
     except Exception as e:   # noqa: BLE001 - a copy without the reader counts processes and says why
         return f'cannot load the kit\'s slot count reader ({type(e).__name__})'
-    return reader.read(c['t3ServerState'], now)
+    return reader.read_named(c['t3ServerState'], now)
 
 
 def counted(c):
-    """(text, running, limit): T3's slot gate's count when t3ServerState names it and it reads, else processes."""
+    """(text, running, limit): T3's slot gate's count (the T3 home t3ServerState names, else this machine's) when it
+    reads, else processes."""
     mx = int(c['maxAlive'])
-    why = server_count(c) if c['t3ServerState'] else None
+    why = server_count(c)
     if isinstance(why, dict):
         if why['max'] is None:
             return f'{why["used"]}/{mx} taken in T3\'s slot gate (no machine limit there; maxAlive here)', why['used'], mx

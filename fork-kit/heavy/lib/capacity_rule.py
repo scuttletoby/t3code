@@ -493,13 +493,18 @@ PEAK_HEADROOM_PERCENT = 115     # a learned cost is the highest peak left plus t
 PEAK_ROUND_MB = 128             # ...rounded up to this many MB
 
 
-def record_agent_peak(runs, peak_mb, at_ms):
+def record_agent_peak(runs, peak_mb, at_ms, peak_s=None):
     """recordAgentPeak for one kind: `runs` with one more finished run ({mb, atMs}) that ended at at_ms (epoch ms). A
     peak that is not a positive finite number (an agent always uses memory) or a run with no time (an old file's bare
-    number) is no run, so it never counts toward AGENT_RUNS_TO_LOWER."""
+    number) is no run, so it never counts toward AGENT_RUNS_TO_LOWER. The kit's own addition (#1816 item 6, not in the
+    server's recordAgentPeak): peak_s, the whole seconds from the run's first reading to the reading that saw its
+    peak, kept as `peakS` when it is a number of at least 0 (unknown: left out); learning never reads it."""
     if not (is_num(peak_mb) and peak_mb > 0 and is_num(at_ms)):
         return list(runs)
-    return (list(runs) + [{'mb': math.ceil(peak_mb), 'atMs': math.floor(at_ms)}])[-AGENT_PEAK_RUNS:]
+    run = {'mb': math.ceil(peak_mb), 'atMs': math.floor(at_ms)}
+    if is_num(peak_s) and peak_s >= 0:
+        run['peakS'] = math.floor(peak_s)
+    return (list(runs) + [run])[-AGENT_PEAK_RUNS:]
 
 
 def recent_peaks(runs, now_ms):

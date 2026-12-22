@@ -47,6 +47,7 @@ class Slots(unittest.TestCase):
             f.write(QUEUE)
         self.configure()
         self.env = dict(os.environ, HOME=self.tmp, PATH=self.bin + os.pathsep + os.environ.get('PATH', ''))
+        self.env.pop('T3CODE_HOME', None)                        # the T3 running these tests is not the hook's
 
     def pgrep(self, n, args_file=None):
         path = os.path.join(self.bin, 'pgrep')
@@ -150,6 +151,20 @@ class Slots(unittest.TestCase):
         self.t3({'used': 6, 'max': 6})                              # full in T3: a stop passes, whatever pgrep says
         self.pgrep(0)
         self.assert_passed(self.run_hook('Stop'))
+
+    def test_without_a_setting_the_count_is_this_machines_t3s(self):
+        # #849 S3: no machine file names the T3 home; the hook reads T3's own ($T3CODE_HOME, else ~/.t3), and with
+        # neither it counts processes and says nothing more
+        self.pgrep(9)
+        home = os.path.dirname(self.t3({'used': 2, 'max': 6}))
+        self.configure()
+        self.env['T3CODE_HOME'] = home
+        self.assertIn("Agent slots: 2/6 taken in T3's slot gate, 4 free", self.context())
+        del self.env['T3CODE_HOME']
+        os.rename(home, os.path.join(self.tmp, '.t3'))              # ~/.t3: the server's default home
+        self.assertIn("Agent slots: 2/6 taken in T3's slot gate, 4 free", self.context())
+        shutil.rmtree(os.path.join(self.tmp, '.t3'))
+        self.assertTrue(self.context().startswith('Agent slots: 9/10 claude processes alive, 1 free (at most 4 '))
 
     def test_a_finished_or_crashed_child_frees_its_slot_with_the_servers_next_count(self):
         self.t3({'used': 6, 'max': 6})
