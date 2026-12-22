@@ -7,6 +7,12 @@ Active only in a session whose Claude process carries T3CODE_THREAD_ROLE=oversee
 thread holds a role as its process opens, and a command does not change it for the hooks (Claude Code's own settings
 files might, so a Bash command that writes one is refused). The settings entry exits at once without it, so other
 sessions pay one `[` test. A sub-agent's calls (agent_id) pass and are not counted.
+Codex and Antigravity (fork-kit/provider-hooks runs this guard there with PROVIDER_HOOKS set; PreToolUse only): Codex
+runs every thread in one shared process, so no marker can be on it. There the guard is active when T3's
+overseer-threads.json (beside server-runtime.json, from t3ServerState) names the call's thread: by T3CODE_THREAD_ID in
+the hook's env, else by the Codex session id. The same rules apply, with three differences: Codex's turn_id is the
+turn (Antigravity gives none: no turn limits there), there is no tool time (no PostToolUse; the wall limit is the net),
+and no Bash timeout cap (it is Claude Code's input; the other CLIs keep their own).
 
 PreToolUse, in this order (every refusal says what to do instead: delegate it to a child or a sub-orchestrator):
   foreground   an Agent/Task call without run_in_background: true
@@ -58,6 +64,9 @@ import fcntl, glob, json, os, re, sys, time
 
 NAME = 'overseer-guard'
 ROLE_ENV, ROLE = 'T3CODE_THREAD_ROLE', 'overseer'
+PROVIDER_ENV = 'PROVIDER_HOOKS'    # set by fork-kit/provider-hooks when Codex or Antigravity runs this guard
+THREAD_ENV = 'T3CODE_THREAD_ID'
+ROLE_FILE = 'overseer-threads.json'   # T3's server writes it beside server-runtime.json (fork overseerProviders.ts)
 # the tools that pass when a turn is locked, whatever the machine file says: each returns at once, and is how an
 # overseer replies, delegates, queues, watches or stops work. Matched by the exact name: Claude Code's own tools
 # (PASS_TOOLS), and T3's MCP tools under T3's server name (T3_PREFIX + T3_PASS_TOOLS), never another server's tool of
@@ -72,7 +81,7 @@ PERSON_TOOLS = ('AskUserQuestion', 'request_secret')   # their time is a person'
 LOCK_WAIT_SECONDS = 2        # the turn state's lock, waited for at most this long
 LATE_SECONDS = 5             # a call's end event reaches its hook at most about this long after the call ended
 DEFAULTS = {'logOnly': True, 'callCapSeconds': 30, 'turnBudgetSeconds': 120, 'turnWallSeconds': 600, 'passTools': [],
-            'editDirs': [], 'refuseCommands': [], 'stateDir': '~/.local/state/overseer-guard'}
+            'editDirs': [], 'refuseCommands': [], 'stateDir': '~/.local/state/overseer-guard', 't3ServerState': ''}
 INSTEAD = 'Delegate this to a child or a sub-orchestrator (delegate_task, or a background Agent), or queue it.'
 AGENT_TOOLS = ('Agent', 'Task')
 WAIT_TOOLS = ('WaitForMcpServers', 'preview_wait_for', 'playtest')   # tools that hold the call (MCP: by name)
@@ -168,6 +177,7 @@ def _settings():
         c, problem = config.load('overseerGuard')
         c['stateDir'] = config.expand(c['stateDir'])
         c['editDirs'] = [config.expand(d) for d in c['editDirs']]
+        c['t3ServerState'] = config.expand(c['t3ServerState']) if c['t3ServerState'] else ''
         return c, problem, config
     except BaseException as e:   # noqa: BLE001 - the guard works (log-only, the default) without its config
         return dict(DEFAULTS, stateDir=os.path.expanduser(DEFAULTS['stateDir'])), \
@@ -214,7 +224,7 @@ def refusal(event, settings, locked):
         path = ti.get(EDIT_TOOLS[tool])
         if not isinstance(path, str) or not inside(path, settings['editDirs']):
             return own_folders(settings['editDirs'])
-    if tool == 'Bash':
+    if tool == 'Bash' and not os.environ.get(PROVIDER_ENV):     # the timeout is Claude Code's input
         cap = settings['callCapSeconds'] * 1000
         given = ti.get('timeout')
         if not isinstance(given, (int, float)) or isinstance(given, bool) or given > cap:
@@ -911,6 +921,23 @@ def after(settings, event):
         os.unlink(state_path(settings, event))   # no prompt ids: only Stop, a message or idle time end a turn
 
 
+def provider_overseer(settings, event):
+    """True when provider-hooks runs this guard (Codex, Antigravity) for a thread that T3's overseer-threads.json
+    names: by the thread id in the hook's env, else by the provider's session id. Anything unreadable: False (the guard
+    fails open; the file is T3's, written only while it runs)."""
+    if not os.environ.get(PROVIDER_ENV) or not settings.get('t3ServerState'):
+        return False
+    try:
+        with open(os.path.join(os.path.dirname(settings['t3ServerState']), ROLE_FILE), encoding='utf-8') as f:
+            data = json.load(f)
+        threads, sessions = data.get('threads'), data.get('sessions')
+        thread = os.environ.get(THREAD_ENV) or (sessions.get(event.get('session_id')) if isinstance(sessions, dict)
+                                                 else None)
+        return isinstance(threads, dict) and isinstance(thread, str) and thread in threads
+    except (OSError, ValueError, AttributeError, TypeError):
+        return False
+
+
 def main(argv=None):
     """PreToolUse: exit 2 with the reason on stderr refuses; JSON with updatedInput rewrites; 0 lets it run."""
     argv = sys.argv[1:] if argv is None else argv
@@ -925,6 +952,9 @@ def main(argv=None):
     except BaseException:   # noqa: BLE001
         event = {}
     name = event.get('hook_event_name')
+    provider = name == 'PreToolUse' and not event.get('agent_id') and provider_overseer(settings, event)
+    if provider and event.get('prompt_id') is None and isinstance(event.get('turn_id'), str):
+        event['prompt_id'] = event['turn_id']             # Codex names its turn so
     notice = None
     if problem:
         text = _problem_text(problem)
@@ -932,7 +962,7 @@ def main(argv=None):
             notice = {'systemMessage': text}
         elif config.first_notice(text, event):
             notice = config.notice(NAME, problem, event)
-    if os.environ.get(ROLE_ENV) != ROLE or event.get('agent_id') or name != 'PreToolUse':
+    if not provider and (os.environ.get(ROLE_ENV) != ROLE or event.get('agent_id') or name != 'PreToolUse'):
         try:
             if os.environ.get(ROLE_ENV) == ROLE and not event.get('agent_id'):
                 after(settings, event)
@@ -952,7 +982,8 @@ def main(argv=None):
         until = 'until this turn ends. End it: the next message or task notification starts a new one.'
         locked = None
         try:
-            times = turn(settings, event)
+            # a provider without turn ids (Antigravity): no turn can be told from the next, so no turn limits
+            times = (0, 0) if provider and event.get('prompt_id') is None else turn(settings, event)
         except OSError as e:     # no turn limits then; the other rules stand, so this never locks a session
             times = (0, 0)
             text = (f'{NAME}: this turn\'s state in {settings["stateDir"]} cannot be kept ({type(e).__name__}: {e}), '

@@ -188,6 +188,26 @@ class ProviderHooks(unittest.TestCase):
             self.assertIn('is a link or not a folder', res.stderr)
             self.assertEqual(os.listdir(elsewhere), [], name)
 
+    def test_a_catch_all_that_reads_the_provider_is_carried_for_every_tool(self):
+        # overseer-guard's entry (issue 1510 S4): it reads $PROVIDER_HOOKS and finds the thread's role itself, so it
+        # runs for every tool of the other CLIs, told which CLI runs it; a catch-all without it stays Claude-only
+        r = self.r
+        cmd = (f'[ -n "$PROVIDER_HOOKS" ] || exit 0; printf %s "$PROVIDER_HOOKS" > {r.bin}/provider; '
+               'echo "refused for $PROVIDER_HOOKS" >&2; exit 2')
+        r.source('overseer.json', [{'hooks': [{'type': 'command', 'command': cmd, 'timeout': 60}]}])
+        res = r.run('apply')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('left out agent-guards.json None: catch-all', res.stdout)
+        group = tomllib.loads(r.read('/etc/codex/requirements.toml'))['hooks']['PreToolUse'][-1]
+        self.assertEqual(group['matcher'], '.*')
+        ran = subprocess.run(['/bin/sh', r.p(group['hooks'][0]['command'])], input='{}', capture_output=True,
+                             text=True, env={'PATH': os.environ['PATH']})
+        self.assertEqual((ran.returncode, r.read(f'{r.bin}/provider'.removeprefix(r.root))), (2, 'codex'))
+        pre = json.loads(r.read('/etc/fork-kit/provider-hooks/antigravity-hooks.json'))['fork-guards']['PreToolUse']
+        self.assertEqual(pre[-1]['matcher'], '.*')
+        step = {'toolCall': {'id': 't3', 'name': 'write_to_file', 'args': {'TargetFile': '/x'}}, 'cwd': '/'}
+        self.assertEqual(r.agy(len(pre) - 1, step), {'decision': 'deny', 'reason': 'refused for antigravity'})
+
     def test_antigravity_answers(self):
         r = self.r
         r.run('apply')

@@ -40,9 +40,15 @@ Only `PreToolUse` groups, and only when the tools they guard exist in the other 
 - A regex starting with `^mcp__` (GitHub post tools). Codex names MCP tools `mcp__server__tool`. For Antigravity,
   `agy-hook` maps an MCP call's `ServerName` / `ToolName` / `Arguments` to the same name and input.
 
+- A catch-all whose commands read `$PROVIDER_HOOKS` (agent-guards' `overseer-guard`): it reads the other CLIs' tool
+  names itself, so it runs for every tool (Codex matcher `.*`; for Antigravity, `agy-hook` maps each step as above
+  and passes any other step by its own name and arguments).
+
+Every carried guard runs with `PROVIDER_HOOKS` set to `codex` or `antigravity`, so it can tell which CLI runs it.
+
 Left Claude-only, with the reason shown by `plan`:
 
-- Catch-all groups, which expect Claude Code's tool set.
+- Other catch-all groups, which expect Claude Code's tool set.
 - File-tool groups (`Read`, `Write|Edit`). Codex edits are `apply_patch` text, and Antigravity has other step types.
 - Regexes naming other Claude tools (model-guard's `Agent|Task|...`). Codex's `spawn_agent` input is not Claude's.
   T3's model-policy lock covers model picks on every provider's T3 launch routes.
