@@ -50,6 +50,12 @@ import { LENS_ARM_OFF, LENS_ARM_TOOL } from "./reviewRules/lensArmTool.ts";
 import { LENS_REPORT_OFF, LENS_REPORT_TOOL } from "./reviewRules/lensReport.ts";
 import { installLensStartServer } from "./reviewRules/lensStartServer.ts";
 import {
+  CI_RERUN_TOOL,
+  CiRerunRefused,
+  ciRerunRequestOf,
+} from "./reviewRules/ciRerunKnownFailing.ts";
+import { Waits } from "../waits/WaitWorker.ts";
+import {
   LANE_TOOLS,
   LANE_TOOLS_OFF,
   laneToolsSearchable,
@@ -228,6 +234,8 @@ const makeVisible = Effect.gen(function* () {
   const lensStartOn = yield* makeLensStartOn;
   const laneToolsOn = yield* makeLaneToolsOn;
   const hostToolsOn = yield* makeHostToolsOn;
+  // Fork (ci_rerun): its known-failing check runs on the lens server the waits carry.
+  const lensStart = Option.getOrUndefined(yield* Effect.serviceOption(Waits))?.lensStart;
   /** Worked out now from the settings: kept when it applies, reused briefly when refused. */
   const workedOut = Effect.fnUntraced(function* (threadId: ThreadId) {
     const now = yield* Clock.currentTimeMillis;
@@ -294,6 +302,12 @@ const makeVisible = Effect.gen(function* () {
     if (!t3ToolAllowed(set, target)) {
       if (method === "tools/list") return false;
       return yield* new T3ToolOutsideProfile({ message: t3ToolRefusal(set, target) });
+    }
+    // Fork (ci_rerun): refused on a red whose failed test is on the known-failing list.
+    if (method === "tools/call" && target === CI_RERUN_TOOL && lensStart !== undefined) {
+      const request = ciRerunRequestOf(payload);
+      const why = request === null ? null : yield* lensStart.ciRerun(thread.threadId, request);
+      if (why !== null) return yield* new CiRerunRefused({ message: why });
     }
     // Fork (lanes): a search reads the setting as it is now, so lanes turned off since the last
     // list are not found.

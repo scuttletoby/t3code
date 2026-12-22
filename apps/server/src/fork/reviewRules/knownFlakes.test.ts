@@ -3,7 +3,9 @@
 // head still counts as readable for the lenses.
 import * as NodeFS from "node:fs";
 import { assert, describe, it } from "@effect/vitest";
+import * as Effect from "effect/Effect";
 
+import { type CiRerunWorld, knownFailingRerun } from "./ciRerunKnownFailing.ts";
 import {
   changedPaths,
   type FailedTest,
@@ -357,4 +359,43 @@ describe("redPartOf: the failed tests one red check names", () => {
       );
     }
   });
+});
+
+describe("knownFailingRerun: ci_rerun on a known-failing red", () => {
+  const BASE = "b".repeat(40);
+  const red = (name: string, file: string): RedCheck => ({
+    name,
+    conclusion: "failure",
+    steps: ["success", "failure"],
+    annotations: [
+      { level: "failure", path: file, title: null, message: `${file} failed (exit 1)` },
+    ],
+  });
+  const world = (checks: ReadonlyArray<RedCheck>): CiRerunWorld => ({
+    repo: "o/r",
+    readPullRefs: (pr) =>
+      Effect.succeed(pr === 7 ? { open: true, base: BASE, head: "a".repeat(40) } : null),
+    readFile: (ref, path) =>
+      Effect.succeed(
+        ref === BASE && path === KNOWN_FLAKES_PATH
+          ? JSON.stringify({ version: 1, flakes: FLAKES })
+          : null,
+      ),
+    readRedChecks: () => Effect.succeed(checks),
+  });
+  const OTHER = "scripts/other.test.py";
+
+  it.effect(
+    "a red whose failed test is listed is refused; an unlisted red, or another check, re-runs",
+    () =>
+      Effect.gen(function* () {
+        const both = [red("Fork kit 1", QUEUE), red("Fork kit 2", OTHER)];
+        assert.include(
+          (yield* knownFailingRerun(world(both), { pr: 7 })) ?? "",
+          `${QUEUE} (#1300)`,
+        );
+        assert.isNull(yield* knownFailingRerun(world([red("Fork kit 2", OTHER)]), { pr: 7 }));
+        assert.isNull(yield* knownFailingRerun(world(both), { pr: 7, check: "Fork kit 2" }));
+      }),
+  );
 });

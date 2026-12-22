@@ -210,7 +210,7 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
 # rule-guard's patterns (ruleGuard.off). prMerge was removed 12-19 (agents merge by hand again): the name is still
 # taken and does nothing, so a machine file that lists it stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
-         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling')
+         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel')
 # rule-guard's sharedUnits (unitFreeze, 12-19): systemd units and slices no agent may freeze or stop in place, as globs
 # over unit names: the CI runners, heavy and the merge queues every agent's work runs in. A machine lists its own
 SHARED_UNITS = ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*']
