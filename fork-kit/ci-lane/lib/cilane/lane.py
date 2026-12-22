@@ -27,6 +27,10 @@ WITNESS_MINUTES = 2         # a head with no Actions run to show who pushed it i
 REFUSED = 500               # untrusted heads remembered (not asked again)
 FINAL = ('passed', 'failed', 'fallback')
 TRUST_PATH = '.github/fork-fleet.json'
+# The required checks: the commit's merge queue config names them (required_checks, head_check). The lane never posts
+# one of them; a commit without that file or key keeps these names (#1157).
+QUEUE_PATH = '.github/fork-pr-queue.json'
+DEFAULT_REQUIRED = frozenset({'fork-ci-result', 'head_check'})
 EVENTS = ('push', 'pull_request')
 
 QUERY = '''query($owner: String!, $name: String!) {
@@ -505,6 +509,27 @@ class Lane:
             return 'pushed by the upstream sync: upstream code runs on GitHub-hosted runners only'
         return None
 
+    def required(self, sha):
+        """None, or why the lane posts nothing on this commit: its check name is one of the commit's required checks
+        (QUEUE_PATH's required_checks and head_check; DEFAULT_REQUIRED without that file or key), or that file cannot
+        be read. A check of ours under a required name would be the newest run of it, and the merge command holds a
+        head whose newest one is not by GitHub Actions."""
+        text = self.gh.file_at(QUEUE_PATH, sha)
+        names = DEFAULT_REQUIRED
+        if text is not None:
+            try:
+                q = json.loads(text)
+            except ValueError:
+                q = None
+            checks = q.get('required_checks', list(DEFAULT_REQUIRED)) if isinstance(q, dict) else None
+            if not isinstance(checks, list) or not all(isinstance(c, str) for c in checks) \
+                    or not isinstance(q.get('head_check', ''), str):
+                return f'{QUEUE_PATH} at this commit cannot be read, so its required checks are unknown'
+            names = {*checks, *([q['head_check']] if 'head_check' in q else [])}
+        if self.cfg['checkName'] in names:
+            return f'the lane\'s check name {self.cfg["checkName"]!r} is a required check of this commit ({QUEUE_PATH})'
+        return None
+
     def plan_head(self, sha, h, trust):
         """Who pushed it, then GitHub (a check of ours means this head was taken before), then the plan, then the
         check in progress, and only then the head with its queued jobs."""
@@ -514,6 +539,9 @@ class Lane:
                 self.log(f'WAIT {sha[:12]} ({h["what"]}): no Actions run shows who pushed it yet')
             self.state['waiting'][sha] = {'asked': iso(self.now)}
             return
+        if why is not None:
+            return self.refuse(sha, h, why)
+        why = self.required(sha)
         if why is not None:
             return self.refuse(sha, h, why)
         self.state['waiting'].pop(sha, None)

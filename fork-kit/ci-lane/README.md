@@ -85,8 +85,10 @@ the upstream sync tag prefix):
 - Before any verdict or cancel, the lane reads its check on GitHub: a check that is already completed with another
   conclusion keeps it (`KEPT`). So a journal restored from before a posted `failure` can never turn it into
   `success`, and a posted failure stays a failure when its head goes.
-- `checkName` may not be a required check (`fork-ci-result`, `head_check`), and a plan whose Actions checks include
-  it runs nothing.
+- `checkName` may not be a required check of the commit: the lane reads `required_checks` and `head_check` of its
+  `.github/fork-pr-queue.json` (without that file or key: `fork-ci-result`, `head_check`) and refuses a head whose
+  required checks include it, or whose file it cannot read, posting nothing on it. A plan whose Actions checks
+  include it runs nothing.
 
 ## Runs again, stops half-way, old or empty state
 
@@ -173,7 +175,7 @@ note), for a CI view.
 - `mode`: `shadow`, or `off` (nothing runs; Actions counts for everything). Phase 3 adds the required verdict.
 - `appId` and `auth.ghAs`: the CI App (Checks write; Actions, Contents and Pull requests read; this repository only),
   through the gh-apps kit's `gh-as`, so its key stays root's: this user, the jobs and the agents never read it.
-- `checkName`: not `fork-ci-result` or `head_check` (refused).
+- `checkName`: never a required check of the commit under test (that head is refused; see above).
 - `launch`: the fleet launcher's argv (with `sudo -n`, as the dispatcher runs it).
 
 **A gh-apps host of its own.** gh-apps lets every user in `agent_users` use every App of the host, and allows one

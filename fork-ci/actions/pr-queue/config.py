@@ -45,6 +45,7 @@ class Config:
     notify_timeout_seconds: int = 30
     priority_labels: tuple = ()   # label names, earliest first: their PRs are updated first (README.md, "Priority")
     label_run_checks: tuple = ()  # required checks only the ready label's run posts (README.md, "Config")
+    ci_check: str = None          # the required check holding the CI result (review_kit.py merge); None: its default
     fast: object = None           # FastRules: the fast lane (fast_lane.py, README.md "Fast lane"), or None
     # The git blob id of the file this was read from (pr_queue.committed_config, head_check.tip_config), never a JSON
     # key: the head check names it in its run (CONFIG_NOTE), and the queue re-runs a check judged under another one.
@@ -234,6 +235,8 @@ KEYS = {
                          'a list of distinct check names from required_checks, never head_check: the required checks '
                          'only the run the ready label starts posts (README.md, "Config")'),
     'fast': (False, _fast, 'the fast lane block (README.md, "Fast lane")'),
+    'ci_check': (False, _text, 'the required check holding the project\'s CI result, which `review_kit.py merge` '
+                 'reads itself (one of required_checks, never head_check)'),
 }
 
 
@@ -286,6 +289,9 @@ def parse(text, where='config'):
         problems.append('head_check_dispatch without head_check_app: only the head gate is dispatched')
     if not problems and set(raw.get('label_run_checks', ())) - (set(raw['required_checks']) - {raw.get('head_check')}):
         problems.append('label_run_checks names a check that is not one of required_checks, or head_check')
+    if not problems and 'ci_check' in raw and (raw['ci_check'] not in raw['required_checks']
+                                               or raw['ci_check'] == raw.get('head_check')):
+        problems.append(f'ci_check {raw["ci_check"]!r} is not one of required_checks, or is head_check')
     if not problems and raw.get('poll_seconds', 5) > raw.get('wait_seconds', 60):
         problems.append('poll_seconds is longer than wait_seconds')
     if not problems and 'notify_timeout_seconds' in raw and 'notify_command' not in raw:

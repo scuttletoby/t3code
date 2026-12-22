@@ -77,8 +77,8 @@ pull request is held and the held line names the file to pass.
   - a required lens has not read the head, or a finding or round is open;
   - the config at the base tip is missing, has no `review` block or is refused;
   - the running code is not the base tip's;
-  - the base config requires `fork-ci-result` and the newest run of it on the head is not green (red, still going, none
-    yet, or not by GitHub Actions). GitHub's required check holds such a head too, but a login the ruleset lets bypass
+  - the base config requires its CI result check (its `ci_check`, `fork-ci-result` when it names none) and the newest
+    run of it on the head is not green (red, still going, none yet, or not by GitHub Actions). GitHub's required check holds such a head too, but a login the ruleset lets bypass
     merges past it, so the conveyor reads the check itself;
   - that newest green run is no full run: it posted no `tested main` notice. Every push runs the full run (#1858); a
     head whose newest run is from before that may have only a cheap-tier run, whose green says nothing about the app
