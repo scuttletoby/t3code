@@ -53,9 +53,9 @@ All of them are the queue's, imported from `../pr-queue`, never copied:
   armed pull request at its next run. The path rules still diff the head
   against its merge base. In checkout mode the job writes the config's blob
   sha as a note (an annotation titled `pr_queue head-check config`, written
-  before the config is parsed): the queue re-runs a head check that failed
-  under another config than the default branch's, once per head and config
-  (pr-queue README, "The queue").
+  before the config is parsed): the queue re-runs a head check that failed or
+  passed under another config than the default branch's, once per head and
+  config (pr-queue README, "Config changes").
 - **Lenses by changed path** (`review_judge.py`, the pr-queue README, "Review
   rules"): when the default branch's config has a `review` block, the paths the head
   changes against its merge base (`git diff --name-status -M`, renames under
@@ -351,7 +351,12 @@ How it works:
   **finish** (it runs always, also after a failed or cancelled step) completes
   that check run with the verdict, or with a failure when there is none. The
   ruleset requires the check from that App alone, so a job of a pull
-  request's own workflow with the same name does not count.
+  request's own workflow with the same name does not count. finish also sets
+  the check run's `external_id` to the blob sha of the config the verdict was
+  judged under (the base tip's; forty `0`s for a tip without one; none when
+  nothing was judged): the queue dispatches the gate's caller once per head and
+  config when that is not the default branch's config any more, red or green
+  (config `head_check_dispatch`; pr-queue README, "Config changes").
 - A dispatch without a pull request number judges the head of every open
   pull request (the backfill, each head once, at most 256; more is refused).
   Heads no open, ready pull request into the default branch has get a failure.

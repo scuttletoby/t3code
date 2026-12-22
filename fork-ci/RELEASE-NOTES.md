@@ -13,6 +13,20 @@ nothing.
 
 ## After ci/v14
 
+### pr-queue and head gate: every armed head is judged again once when the default branch's config changes (#2183 follow-up)
+
+The queue (classic and fast lane) now judges an armed pull request's `head_check` again once per head and config
+when it ended under another config than the default branch's: green ones too (a head passed by a looser config, say
+`shadow` before `enforce`, no longer merges on that judgement), and in gate App mode, where it dispatches the gate's
+caller with the pull request's number. The fast lane never merges a head whose check is still the older config's.
+The gate's check run names the config it judged under as its `external_id`. New optional config key
+`head_check_dispatch` (pr-queue README, "Config changes").
+
+**Upgrade**: gate App projects: move the gate's pin and the queue's pin to this release, then add
+`head_check_dispatch` (the caller workflow's file name; its `workflow_dispatch` input must be `pr`); the queue's
+token needs `actions: write`. Gate runs of an older release carry no record and are never judged again. In checkout
+mode, keep the head check in a workflow of its own so a green one can be re-run before GitHub's auto-merge acts.
+
 ### test-select: the push's before-commit fetch sources the release's `git_retry` (#2251)
 
 The step sources `.github/scripts/fork-git-retry.sh` from the action's own pinned SHA, as the checkout action does,

@@ -489,6 +489,7 @@ class FastLane:
 
     # --- the sweep --------------------------------------------------------------------------------------------------
     def sweep(self, dry=False):
+        self.q.dry = dry   # as Queue.run: only a real run writes the NOTES cache (rejudge's job notes and marks)
         r = self.q.gh('pr', 'list', '--repo', self.repo, '--state', 'open', '--limit', str(self.cfg.list_limit),
                       '--json', FIELDS)
         try:
@@ -501,6 +502,10 @@ class FastLane:
         if len(prs) >= self.cfg.list_limit:
             print(f'WARNING: gh listed {len(prs)} open PRs, the list_limit: GitHub lists the newest first, so the '
                   'oldest ones may be missing. Raise list_limit (at most 100) or close old PRs')
+        elif not dry:   # every open PR is listed: rejudge's records of heads none has any more go (prune_records)
+            self.q.prune_records(prs)
+        # README.md, "Config changes": a head check judged under an older config is judged again before any merge
+        verdicts, rollups = self.q.rejudge_all(prs, lambda p: self.ready(p)[0], dry)
         merged = 0
         for p in sorted(prs, key=lambda p: p.get('createdAt') or ''):
             n, head = p.get('number'), (p.get('headRefOid') or '').lower()
@@ -509,7 +514,7 @@ class FastLane:
             ok, why = self.ready(p)
             if not ok:
                 continue
-            rollup = self.q.gate_rollup(p.get('statusCheckRollup'), head, n)
+            rollup = rollups[n] if n in rollups else self.q.gate_rollup(p.get('statusCheckRollup'), head, n)
             if rollup is None:
                 print(f'skip #{n}: its {self.cfg.head_check} check from the gate App is unknown (see above)')
                 continue
@@ -522,6 +527,14 @@ class FastLane:
                                 f'Merge {base} into it, resolve the conflict and push (`{self.cfg.push_command}`): '
                                 'the fast lane merges it once its checks pass.',
                                 still=lambda pr: pr.get('mergeStateStatus') == 'DIRTY', kind='conflict')
+                continue
+            rejudge = verdicts.get(n)
+            if rejudge:   # its head check is the older config's: never merged (nor bypassed) on that judgement
+                print(f'skip #{n}: its {self.cfg.head_check} was judged under an older config ('
+                      + {'asked': 'judged again now', 'wait': 'judged again once its run has ended',
+                         'stale': 'not judged again by the queue'}[rejudge] + ')')
+                if rejudge == 'stale' and not dry:
+                    self.q.tell_stale(p, n, head)
                 continue
             kind, reds, waiting = self.verdict(p)
             if kind == 'wait':
