@@ -25,6 +25,7 @@ import {
   HANDOFF_ACCOUNT_SUFFIX,
   HANDOFF_FALLBACK_SUFFIX,
   HANDOFF_LOUD_SUFFIX,
+  HANDOFF_RESEND_MARK,
   HANDOFF_RETRY_SUFFIX,
   handoffBlockers,
   handoffDispatchDropped,
@@ -103,12 +104,14 @@ describe("parseHandoffWriteMessageId", () => {
       loud: true,
       fallback: false,
       account: false,
+      resend: false,
     });
     expect(parseHandoffWrite(threadId, ids.messageId)).toEqual({
       runId,
       loud: false,
       fallback: false,
       account: false,
+      resend: false,
     });
     // The fallback follows its failure (any trigger but idle): before `:loud`, the same command id.
     const both = handoffWriteIds(threadId, runId, { loud: true, fallback: true });
@@ -121,15 +124,17 @@ describe("parseHandoffWriteMessageId", () => {
       loud: true,
       fallback: true,
       account: false,
+      resend: false,
     });
     expect(
       parseHandoffWrite(threadId, handoffWriteIds(threadId, runId, { fallback: true }).messageId),
-    ).toEqual({ runId, loud: false, fallback: true, account: false });
+    ).toEqual({ runId, loud: false, fallback: true, account: false, resend: false });
     // Account reason: before `:fallback` and `:loud`, keeping the same command id.
     const accountAll = handoffWriteIds(threadId, runId, {
       loud: true,
       fallback: true,
       account: true,
+      resend: false,
     });
     expect(accountAll).toEqual({
       commandId: ids.commandId,
@@ -140,13 +145,27 @@ describe("parseHandoffWriteMessageId", () => {
       loud: true,
       fallback: true,
       account: true,
+      resend: false,
     });
     expect(
       parseHandoffWrite(
         threadId,
         handoffWriteIds(threadId, runId, { fallback: true, account: true }).messageId,
       ),
-    ).toEqual({ runId, loud: false, fallback: true, account: true });
+    ).toEqual({ runId, loud: false, fallback: true, account: true, resend: false });
+    // The send again after a restart: its own command id, its mark first, so the last marks read.
+    const resend = handoffWriteIds(threadId, runId, { loud: true, fallback: true, resend: true });
+    expect(resend).toEqual({
+      commandId: `${ids.commandId}${HANDOFF_RESEND_MARK}`,
+      messageId: `${ids.messageId}${HANDOFF_RESEND_MARK}${HANDOFF_FALLBACK_SUFFIX}${HANDOFF_LOUD_SUFFIX}`,
+    });
+    expect(parseHandoffWrite(threadId, resend.messageId)).toEqual({
+      runId,
+      loud: true,
+      fallback: true,
+      account: false,
+      resend: true,
+    });
     expect(parseHandoffWriteMessageId(threadId, loud.messageId)).toBe(runId);
     expect(parseHandoffWriteMessageId(threadId, accountAll.messageId)).toBe(runId);
     expect(

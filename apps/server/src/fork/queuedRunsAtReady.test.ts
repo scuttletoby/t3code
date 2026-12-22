@@ -114,7 +114,7 @@ const makeLayerRuntime = (settings?: Parameters<typeof ServerSettings.layerTest>
       ),
     ),
     Layer.provide(layerServerConfig),
-    Layer.provide(ServerSettings.layerTest(settings)),
+    Layer.provideMerge(ServerSettings.layerTest(settings)),
     Layer.provide(
       Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
         getInstance: (instanceId) =>
@@ -308,6 +308,7 @@ describe("QueuedRunsAtReady", () => {
                 }),
               ),
               Layer.provide(Layer.mock(Orchestrator.OrchestratorV2)({})),
+              Layer.provide(ServerSettings.layerTest()),
               Layer.provide(SqlitePersistence.layerMemory),
             ),
           );
@@ -321,9 +322,14 @@ describe("QueuedRunsAtReady", () => {
     }),
   );
 
-  it.effect.each(["handoff", "handoff-write"] as const)(
-    "resumes the queue when recovery cancels an unstarted %s run (e.g. continuation off)",
-    (kind) =>
+  it.effect.each([
+    { kind: "handoff", continues: false },
+    { kind: "handoff-write", continues: false },
+    { kind: "handoff", continues: true },
+    { kind: "handoff-write", continues: true },
+  ] as const)(
+    "after recovery cancels an unstarted $kind run, the queue resumes unless the handoff sends it again (continues: $continues)",
+    ({ kind, continues }) =>
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
         const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
@@ -389,7 +395,8 @@ describe("QueuedRunsAtReady", () => {
                   runId: RunId.make(`${first.id}:other`),
                   providerInstanceId: first.providerInstanceId,
                   occurredAt: now,
-                  payload: completedRun(first, now),
+                  // It ended before the restart cut the send.
+                  payload: completedRun(first, DateTime.subtract(now, { minutes: 1 })),
                 },
               ],
             });
@@ -402,10 +409,19 @@ describe("QueuedRunsAtReady", () => {
         yield* Effect.yieldNow;
         yield* TestClock.adjust("1 second");
         const after = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
-        expect(after.runs.find((run) => run.id === queued.id)?.status).toBe("starting");
+        // Where threads continue after a restart, `HandoffService.rearm` sends it again and the
+        // queue waits behind that send.
+        expect(after.runs.find((run) => run.id === queued.id)?.status).toBe(
+          continues ? "queued" : "starting",
+        );
       }).pipe(
         Effect.scoped,
-        Effect.provide(makeLayerRuntime({ continueThreadsAfterServerUpdate: false })),
+        Effect.provide(
+          makeLayerRuntime({
+            continueThreadsAfterServerUpdate: continues,
+            handoff: { mode: "handoff" },
+          }),
+        ),
       ),
   );
 });

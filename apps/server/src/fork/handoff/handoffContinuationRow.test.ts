@@ -30,7 +30,7 @@ import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderRuntimeRecovery from "../../orchestration-v2/ProviderRuntimeRecoveryService.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import { continuationEffectId } from "./HandoffService.ts";
-import { HANDOFF_MESSAGE_PREFIX, handoffWriteIds } from "./handoffFacts.ts";
+import { handoffWriteIds } from "./handoffFacts.ts";
 
 const threadId = ThreadId.make("handoff-restart-thread");
 const writeRunId = RunId.make("write-2");
@@ -137,124 +137,5 @@ describe("restart continuation row id (#973)", () => {
       ]);
       expect(continuations.map((effect) => effect.id)).toEqual([continuationEffectId(writeRunId)]);
     }),
-  );
-
-  it.effect.each([
-    {
-      name: "handoff run",
-      messageId: MessageId.make(`${HANDOFF_MESSAGE_PREFIX}${threadId}:run-1`),
-    },
-    {
-      name: "write turn",
-      messageId: MessageId.make(handoffWriteIds(threadId, "run-1", { fallback: true }).messageId),
-    },
-  ])(
-    "recovery resends an unstarted server $name instead of cancelling it, bounded by MAX_RESENDS",
-    ({ messageId }) =>
-      Effect.gen(function* () {
-        const now = yield* DateTime.now;
-        const startingRun = {
-          id: writeRunId,
-          ordinal: 2,
-          providerInstanceId: instanceId,
-          modelSelection: { instanceId, model: "gpt-6" },
-          providerThreadId,
-          userMessageId: messageId,
-          activeAttemptId: attemptId,
-          status: "starting" as const,
-          requestedAt: now,
-          startedAt: null,
-          completedAt: null,
-        };
-        const unstartedProjection = {
-          ...cutWriteTurn(now),
-          runs: [startingRun],
-          providerTurns: [],
-          attempts: [{ id: attemptId, runId: writeRunId, rootNodeId: null, status: "pending" }],
-          nodes: [],
-        } as unknown as OrchestrationV2ThreadProjection;
-        const serverMessage = {
-          id: messageId,
-          threadId,
-          runId: writeRunId,
-          nodeId: null,
-          role: "user" as const,
-          streaming: false,
-          createdBy: "agent" as const,
-          creationSource: "server" as const,
-          text: "Handoff payload",
-          attachments: [],
-          createdAt: now,
-          updatedAt: now,
-        };
-
-        const runRecovery = (priorAttempts: number) =>
-          Effect.gen(function* () {
-            const committedEvents: Array<{ readonly type: string; readonly payload: unknown }> = [];
-            const writtenResends: Array<EffectOutbox.PendingOrchestrationEffectV2> = [];
-            const recovery = yield* ProviderRuntimeRecovery.make.pipe(
-              Effect.provide(
-                Layer.mergeAll(
-                  ServerSettings.layerTest({ continueThreadsAfterServerUpdate: true }),
-                  Layer.mock(ProjectionStore.ProjectionStoreV2)({
-                    getRecoveryThreadIds: () => Effect.succeed([threadId]),
-                    getRuntimeRecoveryProjection: () => Effect.succeed(unstartedProjection),
-                    getMessagesById: () => Effect.succeed(new Map([[messageId, serverMessage]])),
-                    getThreadRecords: () => Effect.succeed({ turnItems: [] } as never),
-                  }),
-                  Layer.mock(EventSink.EventSinkV2)({
-                    commitCommand: (input) => {
-                      committedEvents.push(...input.events);
-                      return Effect.succeed({ committed: true, cancelledEffectCount: 0 } as never);
-                    },
-                    writeWithEffects: (input) => {
-                      writtenResends.push(...input.effects);
-                      return Effect.succeed({ committed: true } as never);
-                    },
-                  }),
-                  IdAllocator.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
-                  Layer.mock(EffectWorker.OrchestrationEffectWorkerV2)({}),
-                  Layer.mock(EffectOutbox.EffectOutboxV2)({
-                    get: () => Effect.succeedNone,
-                    listByCommandId: () =>
-                      Effect.succeed(
-                        Array.from({ length: priorAttempts }, (_, index) => ({
-                          id: `prior-${index}`,
-                          attemptCount: 1,
-                        })) as never,
-                      ),
-                    reconcileAfterProcessLoss: Effect.succeed({ requeued: 0, cancelled: 0 }),
-                  }),
-                ),
-              ),
-            );
-            yield* recovery.reconcile("startup");
-            return { committedEvents, writtenResends };
-          });
-
-        // First restart: resent via provider-turn.start, not cancelled.
-        const first = yield* runRecovery(0);
-        expect(first.writtenResends.map((effect) => effect.request)).toEqual([
-          { type: "provider-turn.start", runId: writeRunId },
-        ]);
-        expect(
-          first.committedEvents.some(
-            (event) =>
-              event.type === "run.updated" &&
-              (event.payload as { readonly status?: string }).status === "cancelled",
-          ),
-        ).toBe(false);
-
-        // Past MAX_RESENDS (3): cancelled instead of resending forever.
-        const capped = yield* runRecovery(3);
-        expect(capped.writtenResends).toEqual([]);
-        expect(
-          capped.committedEvents.some(
-            (event) =>
-              event.type === "run.updated" &&
-              (event.payload as { readonly status?: string }).status === "cancelled",
-          ),
-        ).toBe(true);
-      }),
   );
 });

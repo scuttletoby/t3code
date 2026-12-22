@@ -12,6 +12,7 @@ import {
   type ModelSelection,
   type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
+  type ProjectId,
   type ProviderInstanceId,
   type RunId,
   type ThreadId,
@@ -33,6 +34,7 @@ import * as Option from "effect/Option";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { latestRootProviderFailure } from "@t3tools/shared/orchestrationV2ThreadError";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
 import * as EffectOutbox from "../../orchestration-v2/EffectOutbox.ts";
@@ -43,6 +45,10 @@ import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapter
 import * as RuntimeLayer from "../../orchestration-v2/runtimeLayer.ts";
 import * as ProviderRegistry from "../../provider/ProviderRegistry.ts";
 import { continuationStartRetryDelayMs } from "../../orchestration-v2/RestartBackgroundNote.ts";
+import {
+  restartContinuationBlocked,
+  restartStopRequested,
+} from "../../orchestration-v2/RestartContinuation.ts";
 import { forkParked } from "../../serverActivation.ts";
 import * as ServerSettings from "../../serverSettings.ts";
 import * as SlotGate from "../../slots/SlotGate.ts";
@@ -137,10 +143,13 @@ import {
   sessionStartRun,
   threadAvailable,
   parseHandoffMessageId,
+  parseHandoffWrite,
   parseHandoffWriteMessageId,
   isHandoffSend,
+  cutSendToRepeat,
   withoutQueued,
 } from "./handoffFacts.ts";
+import * as RecoveryCancels from "./recoveryCancels.ts";
 import { handoffMessageText } from "./handoffMessage.ts";
 import { readStateLists } from "../orchestratorState.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
@@ -328,6 +337,9 @@ export const make = Effect.gen(function* () {
   const accountMoves = yield* Effect.serviceOption(HandoffAccountMoves.HandoffAccountMoves);
   // The clean pause's `pause` waits (cleanPauseWaits.ts); without the store a restart drops them.
   const pauseWaits = yield* Effect.serviceOption(CleanPauseWaits.CleanPauseWaits);
+  // Which unstarted sends restart recovery cancelled (recoveryCancels.ts); the layer gives it, a
+  // test without one sends none of them again.
+  const recoveryCancels = yield* Effect.serviceOption(RecoveryCancels.RecoveryCancels);
   // A handoff that does not go writes a notice on the thread (handoffDispatch.ts); a server without
   // the sink logs only. The thread's open waits go into the handoff message, where waits run.
   const eventSink = yield* Effect.serviceOption(EventSink.EventSinkV2);
@@ -3015,6 +3027,8 @@ export const make = Effect.gen(function* () {
     function* (
       run: OrchestrationV2Run,
       source: { readonly runId: string; readonly retry: boolean },
+      /** Restart recovery cancelled it before it started (`sendCutAgain`). */
+      cutUnstarted = false,
     ) {
       const threadId = run.threadId;
       if (run.status === "completed") {
@@ -3048,7 +3062,8 @@ export const make = Effect.gen(function* () {
       }
       // A stopped handoff stays stopped: the person's Stop is not overridden by a retry.
       const retryableStatus =
-        run.status === "failed" || (run.status === "cancelled" && run.startedAt !== null);
+        run.status === "failed" ||
+        (run.status === "cancelled" && (run.startedAt !== null || cutUnstarted));
       if (source.retry || !retryableStatus) {
         return yield* Effect.logWarning("handoff not delivered; its text stays in the thread", {
           threadId,
@@ -3305,6 +3320,119 @@ export const make = Effect.gen(function* () {
       : undefined;
   };
 
+  /** `cutSendToRepeat`, within the notes lookback. */
+  const unstartedCut = (
+    threadId: ThreadId,
+    runs: ReadonlyArray<OrchestrationV2Run>,
+    nowMs: number,
+  ) => {
+    const run = cutSendToRepeat(threadId, runs);
+    if (run === undefined) return undefined;
+    const endedAgoMs =
+      run.completedAt === null ? 0 : nowMs - DateTime.toEpochMillis(run.completedAt);
+    return endedAgoMs <= Duration.toMillis(HANDOFF_REARM_NOTES_LOOKBACK) ? run : undefined;
+  };
+
+  /** Upstream's Resume for a queue recovery held behind a cut handoff, unless a person put the thread aside. */
+  const resumeRecoveryHold = Effect.fn("HandoffService.resumeRecoveryHold")(function* (
+    threadId: ThreadId,
+    cutRunId: RunId,
+  ) {
+    const { thread, runs } = yield* projections.getThreadRecords(threadId, ["runs"], {});
+    if (!runs.some((run) => run.status === "queued" && run.queueHeld === true)) return;
+    const now = yield* DateTime.now;
+    if (
+      thread.settledOverride === "settled" ||
+      (thread.snoozedUntil != null && DateTime.isGreaterThan(thread.snoozedUntil, now))
+    )
+      return;
+    yield* orchestrator
+      .dispatch({
+        type: "queue.resume",
+        commandId: CommandId.make(`server:handoff-recovery-resume:${threadId}:${cutRunId}`),
+        threadId,
+      })
+      .pipe(
+        Effect.catch((cause) =>
+          Effect.logWarning("handoff recovery-held queue not resumed", { threadId, cause }),
+        ),
+      );
+  });
+
+  /**
+   * Sends a cut handoff once more as its `:retry1`, a cut write turn as its `:resend`, where upstream
+   * sends an unattended prompt again: fixed ids, so a later restart makes no new run. Its held
+   * queue waits for that send, else resumes here (setting off: `queuedRunsAtReady.ts`).
+   */
+  const sendCutAgain = Effect.fn("HandoffService.sendCutAgain")(function* (
+    entry: { readonly id: ThreadId; readonly projectId: ProjectId },
+    cut: OrchestrationV2Run,
+    current: Effect.Success<typeof serverSettings.getSettings>,
+    followUps: FiberMap.FiberMap<ThreadId>,
+  ) {
+    if (!resolveProjectSettings(current, entry.projectId).settings.continueThreadsAfterServerUpdate)
+      return;
+    const records = yield* projections.getThreadRecords(
+      entry.id,
+      ["runtimeRequests", "providerTurns", "turnItems", "messages"],
+      { turnItemTypes: ["secret_request"], messageIds: [cut.userMessageId] },
+    );
+    const blocked =
+      restartContinuationBlocked(records, cut, yield* DateTime.now, false) ||
+      (yield* restartStopRequested(projections.getThreadRecords, records.thread, cut));
+    const handoff = parseHandoffMessageId(entry.id, cut.userMessageId);
+    if (!blocked && handoff !== null) {
+      const retryId = `${cut.userMessageId}${HANDOFF_RETRY_SUFFIX}`;
+      yield* FiberMap.run(
+        followUps,
+        entry.id,
+        handoffRunEnded(cut, handoff, true).pipe(
+          Effect.andThen(projections.getThreadRecords(entry.id, ["runs"], {})),
+          Effect.flatMap(({ runs }) =>
+            runs.some((run) => run.userMessageId === retryId)
+              ? Effect.void
+              : resumeRecoveryHold(entry.id, cut.id),
+          ),
+        ),
+      );
+      return yield* Effect.logInfo("handoff a restart cancelled before it started sent again", {
+        threadId: entry.id,
+        runId: cut.id,
+      });
+    }
+    const write = parseHandoffWrite(entry.id, cut.userMessageId);
+    const message = records.messages.find((candidate) => candidate.id === cut.userMessageId);
+    if (!blocked && write !== null && message !== undefined) {
+      const ids = handoffWriteIds(entry.id, write.runId, {
+        loud: write.loud,
+        fallback: write.fallback,
+        account: write.account,
+        resend: true,
+      });
+      const outcome = yield* withStores(
+        dispatchHandoff({
+          type: "message.dispatch",
+          commandId: CommandId.make(ids.commandId),
+          messageId: MessageId.make(ids.messageId),
+          threadId: entry.id,
+          text: message.text,
+          attachments: [],
+          createdBy: "agent",
+          creationSource: "server",
+          dispatchMode: { type: "start_immediately" },
+        }),
+      );
+      // Its end leads to the handoff as the first send's would (the turn end's loop).
+      if (outcome === "sent") {
+        return yield* Effect.logInfo(
+          "handoff write turn a restart cancelled before it started sent again",
+          { threadId: entry.id, runId: cut.id },
+        );
+      }
+    }
+    yield* resumeRecoveryHold(entry.id, cut.id);
+  });
+
   /** Notes too old to hand off now: one notice, unless the handoff already left one. */
   const noticeOldNotes = Effect.fn("HandoffService.noticeOldNotes")(function* (
     threadId: ThreadId,
@@ -3365,10 +3493,18 @@ export const make = Effect.gen(function* () {
       const rearmed = Effect.gen(function* () {
         // Queued before the restart, and off or blocked since: it must not start later.
         if (mode !== "handoff") return yield* withStores(dropBehindWrite(entry.id));
+        const { runs } = yield* projections.getThreadRecords(entry.id, ["runs"], {});
+        const unstarted = unstartedCut(entry.id, runs, startMs);
+        if (
+          unstarted !== undefined &&
+          Option.isSome(recoveryCancels) &&
+          (yield* recoveryCancels.value.lastChangedByRecovery(entry.id, unstarted.id))
+        ) {
+          return yield* sendCutAgain(entry, unstarted, current, followUps);
+        }
         if (touchedAgoMs > lookbackMs) {
           // A settled thread sends none, so one still queued goes too.
           if (entry.settledAt !== null) return yield* withStores(dropBehindWrite(entry.id));
-          const { runs } = yield* projections.getThreadRecords(entry.id, ["runs"], {});
           if (
             unsentNotes(entry.id, runs, startMs) === undefined &&
             recoveryCancelledHandoff(entry.id, runs, startMs) === undefined
@@ -3410,25 +3546,7 @@ export const make = Effect.gen(function* () {
             });
             return;
           }
-          if (read.records.runs.some((run) => run.status === "queued" && run.queueHeld === true)) {
-            yield* orchestrator
-              .dispatch({
-                type: "queue.resume",
-                commandId: CommandId.make(
-                  `server:handoff-recovery-resume:${entry.id}:${cut.run.id}`,
-                ),
-                threadId: entry.id,
-              })
-              .pipe(
-                Effect.catch((cause) =>
-                  Effect.logWarning("handoff recovery-held queue not resumed", {
-                    threadId: entry.id,
-                    cause,
-                  }),
-                ),
-              );
-          }
-          return;
+          return yield* resumeRecoveryHold(entry.id, cut.run.id);
         }
         if (read.queued !== undefined) {
           yield* dropPassed(entry.id, [...read.records.runs, read.queued]);
@@ -3688,6 +3806,8 @@ export const layer = Layer.effect(
   Layer.provide(HandoffCommand.layer),
   // Each thread's last move off an account, in the server's state folder.
   Layer.provide(HandoffAccountMoves.layer),
+  // Whether restart recovery cancelled a run, from the event log.
+  Layer.provide(RecoveryCancels.layer),
   // The clean pause's `pause` waits, in the server's state folder.
   Layer.provide(CleanPauseWaits.layer),
   Layer.provide(ProjectionStore.layer),

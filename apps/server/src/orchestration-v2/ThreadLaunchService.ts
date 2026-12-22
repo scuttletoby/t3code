@@ -317,10 +317,7 @@ export class ThreadLaunchService extends Context.Service<
     readonly childWorktreeRepositories: (input: {
       readonly projectId: ProjectId;
       readonly parentWorktreePath: string | null;
-    }) => Effect.Effect<
-      ReadonlyArray<{ readonly path: string }> | undefined,
-      TaskFolderError | ThreadLaunchNotRepositoryError
-    >;
+    }) => Effect.Effect<ReadonlyArray<{ readonly path: string }> | undefined, TaskFolderError>;
     /**
      * A person's worktree request runs in the folder when the project is a plain folder with no
      * repository to check out; agents keep the not-a-repository error from `checkWorktreeBase`.
@@ -2168,31 +2165,8 @@ const make = Effect.gen(function* () {
       return yield* new ThreadLaunchBaseRefRequiredError();
     });
 
-  const requireWorktreeRepository = Effect.fnUntraced(function* (
-    projectId: ProjectId,
-    plan: TaskFolders.TaskFolderPlan | null,
-  ) {
-    yield* TaskFolders.requireSomeRepository(plan);
-    if (
-      (plan === null ||
-        (!plan.projectIsRepository && !plan.laysOutFolder && plan.repositories.length === 0)) &&
-      (yield* isNonGitProject(projectId))
-    ) {
-      const project = Option.getOrUndefined(
-        yield* projects.getById(projectId).pipe(Effect.orElseSucceed(() => Option.none())),
-      );
-      return yield* new ThreadLaunchNotRepositoryError({
-        projectId,
-        projectTitle: project?.title ?? projectId,
-        workspaceRoot: project?.workspaceRoot ?? "",
-      });
-    }
-  });
-
   const childWorktreeRepositories: ThreadLaunchService["Service"]["childWorktreeRepositories"] =
     Effect.fn("ThreadLaunchService.childWorktreeRepositories")(function* (input) {
-      // launch() turns a Scratch worktree request into a root launch.
-      if (yield* managedFolders.isScratchProject(input.projectId)) return undefined;
       const parentFolder =
         input.parentWorktreePath === null
           ? null
@@ -2201,13 +2175,14 @@ const make = Effect.gen(function* () {
         const repositories = parentFolder.repositories.map((repository) => ({
           path: repository.repositoryPath,
         }));
-        const plan = yield* taskFolders.plan({ projectId: input.projectId, repositories });
-        yield* requireWorktreeRepository(input.projectId, plan);
+        yield* TaskFolders.requireSomeRepository(
+          yield* taskFolders.plan({ projectId: input.projectId, repositories }),
+        );
         return repositories;
       }
       // delegate_task cannot name repositories, so the agent cannot choose them for its child.
       const plan = yield* taskFolders.plan({ projectId: input.projectId, uncapped: true });
-      yield* requireWorktreeRepository(input.projectId, plan);
+      yield* TaskFolders.requireSomeRepository(plan);
       // Past the cap, the launch's own default selection would take none of them. A layout
       // command picks its own checkouts from an empty selection, so it keeps that.
       return plan !== null &&

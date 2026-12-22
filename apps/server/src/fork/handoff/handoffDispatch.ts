@@ -39,6 +39,7 @@ import {
   handoffWriteItems,
   latestStartedRun,
   parseHandoffMessageId,
+  parseHandoffWrite,
   parseHandoffWriteMessageId,
   recordsAtRunEnd,
   sameHandoffMessage,
@@ -684,10 +685,15 @@ const dispatchOne = Effect.fn("HandoffDispatch.dispatch")(function* <E = never, 
       : handoffBehindWrite(command.threadId, read.runs, handoff.runId);
   if (queued !== undefined)
     return yield* fillQueued(command, read, queued, holds, endWork, sourceStoppedAfterMs);
-  // The retry starts at once, before the messages that wait behind the failed first send; so does
-  // a handoff that holds the queue, before what queued since its source run ended.
+  // The retry starts at once, before the messages that wait behind the failed first send (a write
+  // turn's `:resend` too, behind the one a restart cut); so does a handoff that holds the queue,
+  // before what queued since its source run ended.
   const ownView: (now: HandoffRecords) => HandoffRecords =
-    handoff?.retry === true || (yield* queueHeld(command.threadId)) ? withoutQueued : (now) => now;
+    handoff?.retry === true ||
+    parseHandoffWrite(command.threadId, command.messageId)?.resend === true ||
+    (yield* queueHeld(command.threadId))
+      ? withoutQueued
+      : (now) => now;
   const records = ownView(read);
   const isThisSend = (run: OrchestrationV2Run) =>
     sameHandoffMessage(command.threadId, command.messageId, run.userMessageId);
