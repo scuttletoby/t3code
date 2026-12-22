@@ -261,28 +261,36 @@ export const routeAsyncSafeStorage = (
   };
 };
 
-/**
- * Listed after upstream's layer in main.ts, so it replaces upstream's service.
- * @public
- */
-export const layer = Layer.effect(
-  ElectronSafeStorage.ElectronSafeStorage,
-  Effect.gen(function* () {
-    if ((yield* HostProcess.Platform) !== "darwin") return yield* ElectronSafeStorage.make;
-    const path = yield* Path.Path;
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    // Electron names the keychain item after the launch name; DesktopApp renames the app later.
-    const appName = Electron.app.getName();
-    const service = yield* make({
-      keyFilePath: Effect.sync(() => path.join(Electron.app.getPath("userData"), KEY_FILE_NAME)),
-      readKeychainPassword: readKeychainPassword(appName).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-      ),
-    });
-    yield* Effect.acquireRelease(
-      Effect.sync(() => routeAsyncSafeStorage(Electron.safeStorage, service)),
-      (restore) => Effect.sync(restore),
-    );
-    return service;
-  }),
-);
+export const layerWith = (electron: {
+  readonly appName: () => string;
+  readonly userDataPath: () => string;
+  readonly safeStorage: () => AsyncSafeStorageApi;
+}) =>
+  Layer.effect(
+    ElectronSafeStorage.ElectronSafeStorage,
+    Effect.gen(function* () {
+      if ((yield* HostProcess.Platform) !== "darwin") return yield* ElectronSafeStorage.make;
+      const path = yield* Path.Path;
+      const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      // Electron names the keychain item after the launch name; DesktopApp renames the app later.
+      const appName = electron.appName();
+      const service = yield* make({
+        keyFilePath: Effect.sync(() => path.join(electron.userDataPath(), KEY_FILE_NAME)),
+        readKeychainPassword: readKeychainPassword(appName).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+        ),
+      });
+      yield* Effect.acquireRelease(
+        Effect.sync(() => routeAsyncSafeStorage(electron.safeStorage(), service)),
+        (restore) => Effect.sync(restore),
+      );
+      return service;
+    }),
+  );
+
+/** Listed after upstream's layer in main.ts, so it replaces upstream's service. */
+export const layer = layerWith({
+  appName: () => Electron.app.getName(),
+  userDataPath: () => Electron.app.getPath("userData"),
+  safeStorage: () => Electron.safeStorage,
+});
