@@ -18,6 +18,7 @@ FORK_CONFIG = os.path.join(REPO, '.t3code', 'issues.json')
 R = 'owner/repo'
 NOW = 1_800_000_000.0   # 2027-01-15T08:00:00Z
 HOUR = 3600
+FULL = ('type:feature', 'area:ci')   # with a size: every group FORK_CONFIG requires, so no status:needs-labels
 
 
 def stamp(seconds):
@@ -148,35 +149,37 @@ def claim_during(when, run_id, codes):
 
 class Status(unittest.TestCase):
     def test_sub_issues_make_it_big_in_place_of_another_size_and_a_second_run_changes_nothing(self):
-        gh = FakeGh([issue(1, 'type:feature', 'size:small', 'area:ci', sub=3), issue(2, 'size:medium')])
+        gh = FakeGh([issue(1, 'type:feature', 'size:small', 'area:ci', sub=3), issue(2, *FULL, 'size:medium')])
         code, lines = run(gh, 'status', '--repo', R)
         self.assertEqual((code, gh.writes), (0, []))
         self.assertIn('#1: + size:big; - size:small', lines)
         self.assertIn('1 issue to change; dry run', lines[-1])
         self.assertEqual(run(gh, 'status', '--repo', R, '--apply')[0], 0)
         self.assertEqual(gh.issues[1]['labels'], ['type:feature', 'area:ci', 'size:big'])
-        self.assertEqual(gh.issues[2]['labels'], ['size:medium'])
+        self.assertEqual(gh.issues[2]['labels'], [*FULL, 'size:medium'])
         gh.writes.clear()
         self.assertIn('0 issues to change; 0 changed', run(gh, 'status', '--repo', R, '--apply')[1][-1])
         self.assertEqual(gh.writes, [])
 
     def test_big_stays_when_the_sub_issues_go(self):
-        gh = FakeGh([issue(1, 'size:big', sub=0)])
+        gh = FakeGh([issue(1, *FULL, 'size:big', sub=0)])
         run(gh, 'status', '--repo', R, '--apply')
-        self.assertEqual((gh.writes, gh.issues[1]['labels']), ([], ['size:big']))
+        self.assertEqual((gh.writes, gh.issues[1]['labels']), ([], [*FULL, 'size:big']))
 
     def test_blocked_while_a_blocker_is_open_and_off_once_all_are_closed(self):
-        gh = FakeGh([issue(1, blockers=[(5, 'open'), (6, 'closed')]), issue(2, 'status:blocked', blockers=[(7, 'closed')]),
-                     issue(3, 'status:blocked', blockers=[(8, 'open')])])
+        ok = (*FULL, 'size:small')
+        gh = FakeGh([issue(1, *ok, blockers=[(5, 'open'), (6, 'closed')]),
+                     issue(2, *ok, 'status:blocked', blockers=[(7, 'closed')]),
+                     issue(3, *ok, 'status:blocked', blockers=[(8, 'open')])])
         run(gh, 'status', '--repo', R, '--apply')
-        self.assertEqual(gh.issues[1]['labels'], ['status:blocked'])
-        self.assertEqual(gh.issues[2]['labels'], [])
-        self.assertEqual(gh.issues[3]['labels'], ['status:blocked'])
+        self.assertEqual(gh.issues[1]['labels'], [*ok, 'status:blocked'])
+        self.assertEqual(gh.issues[2]['labels'], [*ok])
+        self.assertEqual(gh.issues[3]['labels'], [*ok, 'status:blocked'])
 
     def test_a_blocked_label_with_no_links_is_a_persons_and_stays(self):
-        gh = FakeGh([issue(1, 'status:blocked')])
+        gh = FakeGh([issue(1, *FULL, 'size:small', 'status:blocked')])
         run(gh, 'status', '--repo', R, '--apply')
-        self.assertEqual((gh.writes, gh.issues[1]['labels']), ([], ['status:blocked']))
+        self.assertEqual((gh.writes, gh.issues[1]['labels']), ([], [*FULL, 'size:small', 'status:blocked']))
         self.assertIn(f'repos/{R}/issues/1/dependencies/blocked_by', gh.reads)   # read: its links may all be gone
 
     def test_issues_with_no_links_and_no_label_cost_no_read(self):
@@ -190,24 +193,51 @@ class Status(unittest.TestCase):
         self.assertEqual(gh.writes, [])
 
     def test_a_label_the_repository_lacks_is_refused_before_any_write(self):
-        gh = FakeGh([issue(1, sub=2), issue(2, blockers=[(5, 'open')])], have=['size:big'])
+        gh = FakeGh([issue(1, *FULL, sub=2), issue(2, *FULL, 'size:small', blockers=[(5, 'open')])], have=['size:big'])
         code, lines = run(gh, 'status', '--repo', R, '--apply')
         self.assertEqual((code, gh.writes), (1, []))
         self.assertIn('refused: not in the repository yet (run sync --apply first): status:blocked', lines)
 
     def test_a_run_stopped_half_way_is_finished_by_the_next(self):
-        gh = FakeGh([issue(1, 'size:small', sub=2), issue(2, blockers=[(5, 'open')])], fail='stop after 1')
+        gh = FakeGh([issue(1, *FULL, 'size:small', sub=2), issue(2, *FULL, 'size:small', blockers=[(5, 'open')])],
+                    fail='stop after 1')
         code, lines = run(gh, 'status', '--repo', R, '--apply')
         self.assertEqual(code, 1)
         self.assertTrue(lines[-1].startswith('error: could not change'))
         gh.fail = None
         self.assertEqual(run(gh, 'status', '--repo', R, '--apply')[0], 0)
-        self.assertEqual((gh.issues[1]['labels'], gh.issues[2]['labels']), (['size:big'], ['status:blocked']))
+        self.assertEqual((gh.issues[1]['labels'], gh.issues[2]['labels']),
+                         ([*FULL, 'size:big'], [*FULL, 'size:small', 'status:blocked']))
 
     def test_a_label_taken_off_since_the_read_is_off_as_wanted(self):
-        gh = FakeGh([issue(1, 'status:blocked', blockers=[(5, 'closed')])],
+        gh = FakeGh([issue(1, *FULL, 'size:small', 'status:blocked', blockers=[(5, 'closed')])],
                     fail=('DELETE', 'labels/status', 'gh: Label does not exist (HTTP 404)'))
         self.assertEqual(run(gh, 'status', '--repo', R, '--apply')[0], 0)
+
+    def test_needs_labels_while_a_required_group_is_missing_and_off_once_all_are_there(self):
+        """#1255 S7. Also an issue a person filed on github.com with no label at all; size:big from sub-issues fills
+        the size group. State question: a second run changes nothing, and a fixed issue loses the label."""
+        gh = FakeGh([issue(1, 'type:bug'), issue(2), issue(3, *FULL, 'size:small', 'status:needs-labels'),
+                     issue(4, *FULL, sub=2), issue(5, *FULL, 'size:small')])
+        self.assertEqual(run(gh, 'status', '--repo', R, '--apply')[0], 0)
+        self.assertEqual([gh.issues[n]['labels'] for n in range(1, 6)],
+                         [['type:bug', 'status:needs-labels'], ['status:needs-labels'], [*FULL, 'size:small'],
+                          [*FULL, 'size:big'], [*FULL, 'size:small']])
+        gh.writes.clear()
+        self.assertIn('0 issues to change', run(gh, 'status', '--repo', R, '--apply')[1][-1])
+        self.assertEqual(gh.writes, [])
+        gh.issues[1]['labels'] += ['size:small', 'area:ui']
+        run(gh, 'status', '--repo', R, '--apply')
+        self.assertEqual(gh.issues[1]['labels'], ['type:bug', 'size:small', 'area:ui'])
+        # A config that requires no group leaves the label to whatever else sets it (another project's lint).
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            config = os.path.join(tmp, 'issues.json')
+            with open(config, 'w') as f:
+                json.dump({'labels': {}}, f)
+            gh = FakeGh([issue(1), issue(2, 'type:bug', 'status:needs-labels')])
+            code = labels.cli(['--config', config, 'status', '--repo', R, '--apply'], gh=gh, out=lambda _: None)
+            self.assertEqual((code, gh.writes), (0, []))
 
 
 class Claim(unittest.TestCase):

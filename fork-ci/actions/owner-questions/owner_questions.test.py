@@ -493,15 +493,19 @@ class TemplateDoc(unittest.TestCase):
 
 class Readme(unittest.TestCase):
     def test_the_example_workflow_runs_on_the_default_branch_only(self):
-        """Fix round 1 of #1121: a workflow_dispatch on a branch read that branch's config (any label). #1121 follow-up:
-        a schedule's payload may have no repository, which must not skip every scheduled run (as fork-secret-sweep.yml
-        lets a schedule through: it runs on the default branch)."""
+        """Fix round 1 of #1121: a workflow_dispatch on a branch read that branch's config (any label), so the job runs
+        only when the ref is the default branch. #1121 follow-up: a trigger whose payload may have no repository (a
+        schedule) would be skipped by that condition every time; #1255 runs it on issue events instead of a timer, so
+        every trigger of the example carries the repository (and an issue event runs on the default branch)."""
+        import yaml
         with open(os.path.join(HERE, 'README.md'), encoding='utf-8') as f:
             text = f.read()
-        example = text.split('```yaml\n', 1)[1].split('```', 1)[0]
-        self.assertIn('workflow_dispatch', example)
-        self.assertIn("    if: github.event_name == 'schedule' || github.ref == format('refs/heads/{0}',"
-                      " github.event.repository.default_branch)\n", example.split('  label:\n', 1)[1])
+        example = yaml.safe_load(text.split('```yaml\n', 1)[1].split('```', 1)[0])
+        triggers = set(example[True])   # YAML 1.1 reads the key `on` as true
+        self.assertIn('workflow_dispatch', triggers)
+        self.assertLessEqual(triggers, {'issues', 'issue_comment', 'workflow_dispatch'})   # no schedule
+        self.assertEqual(example['jobs']['label']['if'],
+                         "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
 
 
 if __name__ == '__main__':

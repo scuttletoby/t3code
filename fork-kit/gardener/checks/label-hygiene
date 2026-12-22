@@ -1,0 +1,55 @@
+#!/usr/bin/python3 -IB
+"""label-hygiene: open issues whose labels the label check (fork-kit/labels `status`, run by the issue-labels
+workflow on issue events) has flagged and nobody fixed, and open issues with no label at all (the workflow did not
+run for them, or the repository has none). One bulk read of the open issues per repository (all pages). Report only,
+even with "fix": the labels to add need a person's or a writer's judgement. Findings name issue numbers only, no
+titles: the report may be a public issue of another repository.
+
+Options:
+  repos  [OWNER/REPO] (default: the project's repo)
+"""
+import json, os, subprocess, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+NEEDS = 'status:needs-labels'   # the general set's lint label (fork-kit/labels/general.json)
+SHOWN = 30                      # issue numbers named in one finding; the rest are counted
+
+ctx = read_context()
+repos = ctx['options'].get('repos') or ([ctx['project']['repo']] if ctx['project']['repo'] else [])
+if not isinstance(repos, list) or not all(isinstance(r, str) and r.count('/') == 1 for r in repos):
+    sys.exit('repos must be a list of OWNER/REPO')
+if not repos:
+    emit('label-hygiene.no-repo', 'info', 'no repository to read: the project has no "repo" and the check no "repos"',
+         '')
+
+
+def count(rows, one, many):
+    return f'{len(rows)} open issue{"" if len(rows) == 1 else "s"} {one if len(rows) == 1 else many}'
+
+
+def numbers(rows):
+    shown = ', '.join(f'#{n}' for n in rows[:SHOWN])
+    return shown + (f' and {len(rows) - SHOWN} more' if len(rows) > SHOWN else '')
+
+
+for repo in repos:
+    path = f'repos/{repo}/issues?state=open&per_page=100'
+    p = subprocess.run([ctx['gh'], 'api', '--paginate', path, '--jq',
+                        '.[] | select(.pull_request == null) | {number, labels: [.labels[].name]} | @json'],
+                       capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        sys.exit(f'gh api {path}: {(p.stderr or p.stdout).strip()[-200:]}')
+    issues = [json.loads(line) for line in p.stdout.splitlines() if line.strip()]
+    flagged = sorted(i['number'] for i in issues if NEEDS in {n.lower() for n in i['labels']})
+    bare = sorted(i['number'] for i in issues if not i['labels'])
+    if flagged:
+        emit('label-hygiene.needs-labels', 'warn', f'{count(flagged, "still lacks", "still lack")} a '
+             f'required label: {numbers(flagged)}', repo,
+             'add the missing groups (`labels.py check` lists them); the issue-labels workflow then takes '
+             f'{NEEDS} off')
+    if bare:
+        emit('label-hygiene.unlabelled', 'warn', f'{count(bare, "has", "have")} no label at all, '
+             f'not even {NEEDS}: {numbers(bare)}', repo,
+             'check that the issue-labels workflow runs on issue events in this repository (and that `sync` made '
+             'its labels); then label them')

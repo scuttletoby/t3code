@@ -672,6 +672,35 @@ class WorkflowsOff(Check):
         self.assertEqual(self.ids(self.run_check('workflows-off', repo='')), ['workflows.no-repo'])
 
 
+class LabelHygiene(Check):
+
+    def fake_gh(self, issues, code=0):
+        return self.script('gh', f'''
+            import json, sys
+            assert sys.argv[1:4] == ['api', '--paginate', 'repos/example-owner/app/issues?state=open&per_page=100'], sys.argv
+            if {code}:
+                sys.stderr.write('HTTP 502: Bad Gateway\\n')
+                sys.exit({code})
+            for i in {issues!r}:
+                print(json.dumps(i))
+        ''')
+
+    def test_flagged_and_unlabelled_issues_are_reported_by_number(self):
+        """#1255 S4. State question: a clean repository, a failed read and no repository each say so, never "fine"."""
+        gh = self.fake_gh([{'number': 4, 'labels': ['type:bug', 'Status:Needs-Labels']}, {'number': 9, 'labels': []},
+                           {'number': 2, 'labels': ['status:needs-labels']},
+                           {'number': 5, 'labels': ['type:bug', 'size:small', 'area:ci']}])
+        found = self.run_check('label-hygiene', gh=gh)
+        self.assertEqual([(f['id'], f['where'], f['text']) for f in found], [
+            ('label-hygiene.needs-labels', 'example-owner/app', '2 open issues still lack a required label: #2, #4'),
+            ('label-hygiene.unlabelled', 'example-owner/app',
+             '1 open issue has no label at all, not even status:needs-labels: #9')])
+        self.assertEqual(self.run_check('label-hygiene', gh=self.fake_gh([{'number': 5, 'labels': ['type:bug']}])), [])
+        self.run_check('label-hygiene', gh=self.fake_gh([], code=1), code=1)
+        self.assertIn('Bad Gateway', self.last_stderr)
+        self.assertEqual(self.ids(self.run_check('label-hygiene', repo='')), ['label-hygiene.no-repo'])
+
+
 class WorkflowsOffKeepOn(Check):
     """workflows-off with keepOnStatus: the daily report shows each keep-on entry of the check's repositories."""
 

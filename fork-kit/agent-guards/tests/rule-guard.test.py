@@ -1270,7 +1270,8 @@ class IssueLabels(unittest.TestCase):
         self.g = self.load({'issueLabels': {FORK: ['type:', 'size:', 'area:']}})
 
     def load(self, part):
-        return fx.load_hook('rule-guard', fx.machine_file(self.tmp, {'ruleGuard': part}))
+        self.machine = fx.machine_file(self.tmp, {'ruleGuard': part})
+        return fx.load_hook('rule-guard', self.machine)
 
     def labels(self, *names):
         with open(os.path.join(self.tmp, 'labels.json'), 'w') as f:
@@ -1325,6 +1326,27 @@ class IssueLabels(unittest.TestCase):
         os.remove(os.path.join(self.tmp, 'labels.json'))   # gh fails (no network, no access)
         self.assertIsNone(self.g.decide(cmd))
         self.assertEqual(self.calls(), [f'label list --repo={FORK} --limit 1000 --json name'] * 3)
+
+    def test_t3_s_own_create_issue_tool_needs_the_same_labels(self):
+        tool, clone = 'mcp__t3-code__create_issue', os.path.join(self.tmp, 'clone')
+        subprocess.run(['git', 'init', '-q', clone], check=True)
+        subprocess.run(['git', '-C', clone, 'remote', 'add', 'origin', f'git@github.com:{FORK}.git'], check=True)
+        full = ['type:bug', 'Size:Small', 'area:ci']
+        for given, refused in (({'scope': FORK, 'labels': ['type:bug']}, True), ({}, True),   # {}: the clone's repo
+                               ({'scope': FORK.upper(), 'projectId': 'p', 'labels': []}, True),
+                               ({'scope': FORK, 'labels': full}, False), ({'labels': full}, False),
+                               ({'projectId': 'p'}, False), ({'scope': UP}, False),
+                               ({'scope': FORK, 'labels': 'type:bug'}, False),   # not a list: not T3's input
+                               ({'owner': 'a', 'repo': 'b'}, False)):   # another server's tool
+            for via in (None, 'fast'):
+                with self.subTest(given=given, via=via), mock.patch.object(fx, 'VIA', via):
+                    r = fx.run_hook('rule-guard', {'hook_event_name': 'PreToolUse', 'tool_name': tool, 'cwd': clone,
+                                                   'tool_input': {'title': 't', 'body': 'b', **given}}, self.machine)
+                    self.assertEqual(r.returncode, 2 if refused else 0, r.stderr)
+                    if refused:
+                        self.assertIn('ruleGuard.issueLabels', r.stderr)
+                        self.assertIn('`labels`, one of: size:big, size:small', r.stderr)
+        self.assertNotIn('--label', self.g.decide_create(tool, {'title': 't', 'scope': FORK}))
 
     def test_no_config_an_old_one_a_wrong_type_and_off_change_nothing(self):
         for part, problem in (({}, False), ({'upstreamRepos': [UP]}, False), ({'issueLabels': [FORK]}, True),
