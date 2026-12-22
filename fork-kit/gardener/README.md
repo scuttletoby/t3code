@@ -679,7 +679,9 @@ Config: the machine file's `"fork-align"` section (placeholder names):
   "holds": [{ "what": "kit:example-kit", "until": "2027-01-31", "why": "waiting for a fix" }],
   "kits": [
     { "dir": "gardener", "args": ["--kit", "gardener", "--timer"], "selfCheck": ["gardener-install", "self-check"] },
-    { "dir": "heavy", "bootstrap": "fork-kit/heavy/bootstrap.sh", "selfCheck": ["heavy-install", "self-check"] }
+    { "dir": "heavy", "bootstrap": "fork-kit/heavy/bootstrap.sh", "selfCheck": ["heavy-install", "self-check"] },
+    { "dir": "gh-apps", "bootstrap": "fork-kit/gh-apps/bootstrap.sh", "args": ["--agent-user", "AGENT_USER"],
+      "selfCheck": ["gh-apps-admin", "self-check"] }
   ]
 }
 ```
@@ -699,8 +701,10 @@ Config: the machine file's `"fork-align"` section (placeholder names):
 | `retryMinutes` | `60`                            | wait after a failed bump                                                       |
 
 A `kits` entry: `dir` (its folder under `libexec`), `bootstrap` (the script's path in the release, default
-`fork-kit/common/bootstrap.sh`), `args` (never `--repo`, `--sha` or `--source`: fork-align sets them) and `selfCheck`
-(a command run after the install).
+`fork-kit/common/bootstrap.sh`), `args` (never `--repo`, `--sha` or `--source`: fork-align sets them, before `args`)
+and `selfCheck` (a command run after the install, and after a rollback is judged by it too: make it the kit's own
+self-check). A kit installed by hand is reported behind until it has an entry; set it up with the options it was
+installed with (the installers keep their settings, so `args` holds only what must be given every run).
 
 Enable: as the user (with a `gh` login that can push branches and open pull requests in each repository)
 `systemctl --user daemon-reload && systemctl --user enable --now fork-align.timer`, and as root
@@ -709,7 +713,13 @@ project's checks for the daily report.
 
 State: every file is written whole (a temporary file, then a rename), so a stop half-way keeps the last whole
 version; a missing, broken or other-version `cache.json` or kit record is read as empty (everything is read again;
-a bump already open is found again by its branch); one run at a time (a lock; a second run stops at once). A bump
+a bump already open is found again by its branch). One run at a time, per lock (`<stateDir>/lock` for `check` and
+`tick`, `kits.lock` beside `kitsState` for `kits --apply`): the holder names itself in `<lock>.holder` (pid, command,
+release, and by when its current step ends: each git, gh, bootstrap or self-check call moves that on by its own
+timeout). A second run that would do the same (same command, same release) prints `skipped, run in progress` and
+exits 0; any other waits while the holder keeps within its time, then runs. It exits 1 only for a holder past its
+time (stuck) or a lock held, twice in a row, with no live record (not a fork-align run). A holder that dies releases
+the lock with it; its record is then ignored. A bump
 stopped half-way is finished by project.py itself (it reuses its pushed branch). A kit upgrade stopped half-way is
 the kit installer's own case (safe to run again); the next hourly run installs it again.
 
