@@ -69,7 +69,7 @@ NEVER = 'never reported'
 GATE_NOT_YET = 'not posted by the gate App yet'
 TESTED_BASE = 'pr_queue tested base'   # the annotation title the tested-base action writes (tested_base.py)
 # The annotation title the head check (../head-check, checkout mode) writes: the blob id of the config it judged under,
-# read from the default branch's tip at check time (config_rerun).
+# read from the default branch's tip at check time (rejudge).
 CONFIG_NOTE = 'pr_queue head-check config'
 BASE_RED = ('FAILURE', 'ERROR')   # "the base was red": a real failure. CANCELLED, STALE, STARTUP_FAILURE, TIMED_OUT,
 # SKIPPED, not reported or running say nothing about the base's code (a busy runner times out or cancels base runs)
@@ -169,10 +169,10 @@ FSCK_KNOWN = '.fsck-known'
 # through notify_command (report_bad).
 BAD, TOLD_BAD = '.bad', '.told-bad'
 # Beside STATE: every workflow run (repository#run id) the queue ever asked GitHub to re-run (old_red), and every head
-# check (repository#head-check head config blob) it re-ran because the config changed (config_rerun), written before
+# check (repository#head-check head config blob) it re-ran because the config changed (rejudge), written before
 # the request. STATE itself is only a stopped run's plan (any content there is finished first), so not in it.
 RERUNS = '.reruns'
-# A config_rerun key: the repository, the head, the default branch's config blob. prune_records drops one whose head
+# A rejudge key: the repository, the head, the default branch's config blob. prune_records drops one whose head
 # is no open pull request's head any more.
 CONFIG_KEY = re.compile(r'(.+)#head-check ([0-9a-f]{40}) config [0-9a-f]{40}')
 # Beside STATE: the note (job_note) of each finished job the queue read, {"repository job <id> <title>": sha, "" or
@@ -1105,7 +1105,7 @@ def committed_config(path, run=None):
                                      f'({err})')
         raise config.ConfigError(f'{path}: cannot read {rel} at {sha[:12]}: {err}')
     cfg = config.parse(out, f'{path} at {sha[:12]}')
-    # its blob id: what the head check names in its run (CONFIG_NOTE) when it read this same file (config_rerun)
+    # its blob id: what the head check names in its run (CONFIG_NOTE) when it read this same file (rejudge)
     return dataclasses.replace(cfg, blob=oid.lower()) if SHA.fullmatch(oid) else cfg
 
 
@@ -1608,7 +1608,7 @@ class Queue:
 
     def app_runs(self, head, name, app, n):
         """App `app`'s newest runs of check `name` on commit `head`, as rollup items (plus `check_suite`, the REST
-        suite), or None when they could not be read (printed)."""
+        suite, and `configBlob`), or None when they could not be read (printed)."""
         if not SHA.fullmatch(head or ''):
             print(f'#{n}: no head to read the {name} check of')
             return None
@@ -1624,7 +1624,10 @@ class Queue:
         return [{'__typename': 'CheckRun', 'name': name, 'status': (c.get('status') or '').upper(),
                  'conclusion': (c.get('conclusion') or '').upper() or None, 'startedAt': c.get('started_at'),
                  'workflowName': '', 'detailsUrl': c.get('details_url') or c.get('html_url'),
-                 'check_suite': c.get('check_suite')} for c in runs
+                 'check_suite': c.get('check_suite'),
+                 # the config blob the gate judged under (head_gate.py finish): only the App writes its check runs
+                 'configBlob': x if isinstance(x := c.get('external_id'), str) and SHA.fullmatch(x) else None}
+                for c in runs
                 if c.get('name') == name and (c.get('app') or {}).get('id') == app]
 
     def required_now(self, rollup):
@@ -1759,14 +1762,15 @@ class Queue:
             rf'https://github\.com/{re.escape(self.repo)}/actions/runs/(\d+)(?:/job/(\d+))?(?:[/?#]|$)', url, re.I)
         return (m[1], m[2]) if m else None
 
-    def failed_run(self, item, check, head, seen, own_head_check=False):
+    def failed_run(self, item, check, head, seen, own_head_check=False, passed=False):
         """(run id, None) when the Actions API (the read token's, never a URL alone) shows that the run `item` links is
         a completed workflow run of this repository on `head`, that the job its link names is that run's failed job
         `check` in the run's latest attempt, the job of exactly this check run (check_run_url), and that no job of the
         run failed head_check (a re-run of the gate fails by design: head_gate.py), else (None, why). Every page of the
         run's jobs is read; a page that fails, or a list that does not add up, is not known. A link that names no job
         does not tell which job made the check: notice only. seen: {run id: (run, jobs)} of this call. own_head_check:
-        `check` is the head check of a plain job (config_rerun), the one failed job this re-run is for."""
+        `check` is the head check of a plain job (rejudge), the one job this re-run is for; passed: that job passed
+        (lens.OK_CONCLUSIONS) instead of failing."""
         link = self.run_link(item)
         if not link:
             return None, 'no run of this repository'
@@ -1799,10 +1803,11 @@ class Queue:
             return None, f'run {rid} has not ended'
         job = next((x for x in jobs if str(x.get('id')) == jid), None)
         if not job or str(job.get('run_id')) != rid or job.get('name') != check \
-                or (job.get('conclusion') or '').upper() not in RED_STATES \
+                or (job.get('conclusion') or '').upper() not in (lens.OK_CONCLUSIONS if passed else RED_STATES) \
                 or not re.fullmatch(rf'https://api\.github\.com/repos/{re.escape(self.repo)}/check-runs/{jid}',
                                     job.get('check_run_url') or '', re.I):
-            return None, f'run {rid} shows no failed job {check} that is this check (job {jid}) in its latest attempt'
+            return None, (f'run {rid} shows no {"passed" if passed else "failed"} job {check} that is this check (job '
+                          f'{jid}) in its latest attempt')
         if self.cfg.head_check in failed and not own_head_check:
             return None, f'run {rid} also failed {self.cfg.head_check}, which a re-run fails'
         return rid, None
@@ -1914,65 +1919,143 @@ class Queue:
             print(f'#{n}: re-run of run {rid} ' + ('asked for' if r.returncode == 0 else
                                                    f'refused, not tried again: {r.stderr.strip()[:200]}'))
 
-    def config_rerun(self, p, n, head, dry):
-        """An armed PR whose only red required check is the head check of a plain Actions job (no head_check_app),
-        judged under another config than the queue's: its job's CONFIG_NOTE names another blob than self.cfg.blob, and
-        both read the config from the default branch (the queue from its checkout of it, the check from the branch's
-        tip at check time), so the default branch's config changed since the check ran (say its review mode). A
-        re-run reads the PR and the tip again, so the queue asks GitHub to re-run that job, once per head and config
-        blob: the key goes into STATE.reruns (under the queue's lock) before the request, so a later run, a run after a
-        stop between the two, and a re-run that is red again ask nothing again (and, checked before the Actions API is
-        read, cost no more than the job's note, which the NOTES cache keeps). A green PR, or one with another red,
-        is never touched. 'asked' when this call asked (dry: would ask; the PR is not told red), 'stale' when the
-        check is still the older config's but the queue asked before or cannot (told so, with the way out), None
-        when this is no such red (told as any red). Nothing is re-run when anything is unknown: no note (a release of
-        the check before CONFIG_NOTE, whose re-run runs that release again, or a check refused before it read the
-        config), a note GitHub did not give, a job the Actions API does not vouch for, a record that cannot be read
-        or written, a head that moved."""
-        check = self.cfg.head_check
-        reds = self.red_checks(p)
-        if set(reds) != {check} or self.cfg.head_check_app or not self.cfg.blob:
+    def rejudge_all(self, prs, armed, dry):
+        """README.md, "Config changes": every armed PR (`armed`) whose head check ended under another config than the
+        queue's is judged again once (rejudge). ({n: verdict}, {n: gate rollup}): the rollups with only the gate App's
+        head_check runs that this pass read (gate_rollup), so the sweep does not read them twice."""
+        verdicts, rollups = {}, {}
+        if not self.cfg.head_check or not self.cfg.blob:
+            return verdicts, rollups
+        for p in prs:
+            head = (p.get('headRefOid') or '').lower()
+            if p.get('isDraft') or not armed(p) or not SHA.fullmatch(head):
+                continue
+            if v := self.rejudge(p, p['number'], head, dry, rollups):
+                verdicts[p['number']] = v
+        return verdicts, rollups
+
+    def rejudge(self, p, n, head, dry, rollups):
+        """An armed PR whose head check's newest run ended, red or green, judged under another config than the queue's
+        (self.cfg.blob, the default branch's): a plain job's CONFIG_NOTE, or the gate App's check run's external_id
+        (head_gate.py finish), names another blob. The default branch's config changed since (say its review mode went
+        from shadow to enforce), so the head is judged again: a plain job is re-run (it reads the PR and the tip again),
+        the gate is dispatched with the PR's number (head_check_dispatch). Once per head and config blob: the key goes
+        into STATE.reruns (under the queue's lock) before the request, so a later run, a run after a stop between the
+        two, and a judgement that is still the older config's ask nothing again; only a new config (a new key) asks
+        again. A PR with another red (only a push helps it) or a conflict, a running or missing head check, and one a
+        green check has under the queue's blob are left alone; the last one is kept in the NOTES cache (`<repo> judged
+        <head>`: blob), so a later run reads nothing for it while the config stays.
+        Returns 'asked' when this call asked (dry: would ask), 'wait' while a plain job's run has not ended (a job is
+        re-run only in an ended run), 'stale' when the head check is still the older config's but the queue asked
+        before or cannot (the PR is told so, with the way out; the fast lane does not merge it), None otherwise.
+        Nothing is asked when anything is unknown: no record (a release of the check or the gate before it, whose
+        re-run would run that release again; a check refused before it read the config), a note GitHub did not give, a
+        job the Actions API does not vouch for, a record that cannot be read or written, a head that moved."""
+        check, blob, app = self.cfg.head_check, self.cfg.blob, self.cfg.head_check_app
+        settled = f'{self.repo.lower()} judged {head}'
+        cache = self.notes()
+        if cache and cache.get(settled) == blob:
             return None
-        item = reds[check]
-        if not (self.run_link(item) or (None, None))[1]:
+        if p.get('mergeStateStatus') == 'DIRTY':
             return None
-        note = self.job_note(item, CONFIG_NOTE, 'head check config')
-        if note is None or note == self.cfg.blob:
+        if any(c != check for c in self.red_checks(p)):   # the raw rollup: another red needs a push, and none is read
             return None
-        jid = self.run_link(item)[1]
-        print(f'#{n}: required check {check} failed under the config blob {note[:12]}, and the default branch\'s is '
-              f'{self.cfg.blob[:12]} now')
-        key = f'{self.repo.lower()}#head-check {head} config {self.cfg.blob}'
+        if app:
+            if n not in rollups:
+                rollups[n] = self.gate_rollup(p.get('statusCheckRollup'), head, n)
+            if rollups[n] is None:
+                return None
+            p = {**p, 'statusCheckRollup': rollups[n]}
+        red = self.red_checks(p).get(check)
+        green = None if red else self.newest_ok(p, check)
+        item = red or green
+        if not item:
+            return None   # running, never reported, or ended without passing or failing (stuck tells that)
+        link = None if app else self.run_link(item)
+        if app:
+            note = item.get('configBlob')
+        elif not (link and link[1]):
+            return None
+        else:
+            note = self.job_note(item, CONFIG_NOTE, 'head check config')
+        if note is None:
+            return None
+        if note == blob:
+            # red too: a later run on this head reads this config or a newer one. Read again: job_note may have
+            # just added this job's note to the cache
+            if not dry and (now := self.notes()) is not None:
+                self.write_notes({**now, settled: blob})
+            return None
+        what = 'failed' if red else 'passed'
+        print(f'#{n}: required check {check} {what} under the config blob {note[:12]}, and the default branch\'s is '
+              f'{blob[:12]} now')
+        key = f'{self.repo.lower()}#head-check {head} config {blob}'
         asked = self.reruns()   # before the Actions reads: a PR told once costs no more calls on each run after
         if asked is None or key in asked:
-            print(f'#{n}: the re-run of job {jid} is not asked for: ' + (
+            print(f'#{n}: {check} is not judged again: ' + (
                 'the queue asked for this head and config before' if asked is not None
                 else f'{self.state + RERUNS} cannot be read'))
             return 'stale'
-        rid, why = self.failed_run(item, check, head, {}, own_head_check=True)
-        if rid is None:
-            print(f'#{n}: {check} was judged under the config blob {note[:12]}, not today\'s {self.cfg.blob[:12]}, '
-                  f'but it is not re-run: {why}')
-            return None
+        if app:
+            if not self.cfg.head_check_dispatch:
+                print(f'#{n}: {check} is not judged again: the config names no head_check_dispatch')
+                return 'stale'
+            what = f'the gate ({self.cfg.head_check_dispatch}) for #{n}'
+        else:
+            seen = {}
+            rid, why = self.failed_run(item, check, head, seen, own_head_check=True, passed=bool(green))
+            if rid is None:
+                ran = (seen.get(link[0]) or ({},))[0]
+                if ran.get('status') and ran.get('status') != 'completed' and str(ran.get('id')) == link[0]:
+                    print(f'#{n}: {check} is judged again once its run {link[0]} has ended')
+                    return 'wait'
+                print(f'#{n}: {check} was judged under the config blob {note[:12]}, not today\'s {blob[:12]}, but it '
+                      f'is not re-run: {why}')
+                return 'stale' if green else None
+            what = f'job {link[1]}'
         if dry:
-            print(f'#{n}: a real run re-runs job {jid} once')
+            print(f'#{n}: a real run judges it again once: {what}')
             return 'asked'
         now = ((self.view(n) or {}).get('headRefOid') or '').lower()
         if now != head:
-            print(f'#{n}: its head moved from {head[:12]} (or could not be read): the re-run of job {jid} is not asked for')
+            print(f'#{n}: its head moved from {head[:12]} (or could not be read): {what} is not asked for')
             return None
         try:
             write_text(self.state + RERUNS, json.dumps(sorted(asked | {key})))
         except OSError as e:
-            print(f'::warning::pr-queue: could not write {self.state + RERUNS} ({e}): the re-run of job {jid} is not '
-                  'asked for')
+            print(f'::warning::pr-queue: could not write {self.state + RERUNS} ({e}): {what} is not asked for')
             return 'stale'
-        r = self.gh_write('run', 'rerun', '--job', jid, '--repo', self.repo)
+        # Actions write, as old_red's re-run: the gate's caller runs from the default branch, a re-run from the job's
+        r = (self.gh_write('workflow', 'run', self.cfg.head_check_dispatch, '--repo', self.repo, '-f', f'pr={n}')
+             if app else self.gh_write('run', 'rerun', '--job', link[1], '--repo', self.repo))
         if r.returncode != 0:
-            print(f'#{n}: the re-run of job {jid} was refused, not tried again: {r.stderr.strip()[:200]}')
+            print(f'#{n}: {what} was refused, not tried again: {r.stderr.strip()[:200]}')
             return 'stale'
-        print(f'#{n}: re-run of job {jid} asked for')
+        print(f'#{n}: {what} asked for, to judge it under the config blob {blob[:12]}')
         return 'asked'
+
+    def newest_ok(self, p, check):
+        """The rollup item of `check`'s newest run when it passed (lens.check_state 'ok'), else None."""
+        newest = None
+        for c in lens.latest_checks(p.get('statusCheckRollup') or []):
+            if (c.get('name') or c.get('context')) == check \
+                    and (newest is None or (c.get('startedAt') or '9999') >= (newest.get('startedAt') or '9999')):
+                newest = c
+        return newest if newest is not None and lens.check_state(newest) == 'ok' else None
+
+    def tell_stale(self, p, n, head):
+        """The notice of a head check still judged under an older config (rejudge 'stale')."""
+        check = self.cfg.head_check
+        if self.cfg.head_check_app:
+            how = ('dispatch the head gate with this pull request number (Actions, the gate caller, "Run workflow"; '
+                   'it reads the config again)')
+        else:
+            how = 're-run it by hand (Actions, "Re-run failed jobs" or "Re-run all jobs"; it reads the config again)'
+        self.tell_red(n, head, check, 'was judged under an older config',
+                      'Its newest run read the default branch\'s config before that changed, and the queue judges a '
+                      f'head again only once per config, or could not (its log says why): {how}, or push. Until then '
+                      'the fast lane does not merge it; GitHub\'s auto-merge still may when it is green, so turn '
+                      'auto-merge off if the new rules must judge it', link=self.check_link(p, check))
 
     def stuck_fix(self, what, base):
         if what == GATE_NOT_YET:   # the head gate's App posts it from a run of the default branch, not of this head
@@ -2216,8 +2299,9 @@ class Queue:
             print(f'::warning::pr-queue: could not write {self.state + NOTES} ({e})')
 
     def prune_records(self, prs):
-        """Under the lock, with every open PR listed: drop the config_rerun keys (STATE.reruns) of this repository
-        whose head is no open PR's head, and the NOTES of jobs no open PR's checks link, so neither grows for ever. A
+        """Under the lock, with every open PR listed: drop the rejudge keys (STATE.reruns) of this repository
+        whose head is no open PR's head, and the NOTES of jobs no open PR's checks link and of heads no open PR has (rejudge's
+        `judged` marks), so neither grows for ever. A
         PR closed and opened again at the same head may so get its head check re-run once more for one config:
         bounded by a person's action. The run-id keys of old_red name no head and stay. A record that cannot be read
         is left as it is (it already asks nothing, or is not used)."""
@@ -2235,8 +2319,13 @@ class Queue:
                     print(f'::warning::pr-queue: could not write {self.state + RERUNS} ({e})')
         cache = self.notes()
         if cache:
-            mine = f'{self.repo.lower()} job '
-            keep = {k: v for k, v in cache.items() if not k.startswith(mine) or k[len(mine):].split(' ', 1)[0] in jobs}
+            mine, judged = f'{self.repo.lower()} job ', f'{self.repo.lower()} judged '
+
+            def kept(k):
+                if k.startswith(mine):
+                    return k[len(mine):].split(' ', 1)[0] in jobs
+                return not k.startswith(judged) or k[len(judged):] in heads
+            keep = {k: v for k, v in cache.items() if kept(k)}
             if keep != cache:
                 self.write_notes(keep)
 
@@ -2845,13 +2934,15 @@ class Queue:
                   'oldest waiting ones may be missing. Raise list_limit (at most 100) or close old PRs')
         elif not dry:   # every open PR is in the list: what none of them names any more is never asked about again
             self.prune_records(prs)
+        # README.md, "Config changes": before the order, every armed PR, whichever holds the queue
+        verdicts, rollups = self.rejudge_all(prs, lambda p: bool(p.get('autoMergeRequest')), dry)
         cache = {}   # commit_checks: the base's checks read once per run
         for p in sorted(prs, key=self.queue_order):
             n = p['number']
             if p.get('isDraft') or not p.get('autoMergeRequest'):
                 continue
             head = p.get('headRefOid') or ''
-            rollup = self.gate_rollup(p.get('statusCheckRollup'), head.lower(), n)
+            rollup = rollups[n] if n in rollups else self.gate_rollup(p.get('statusCheckRollup'), head.lower(), n)
             if rollup is None:
                 print(f'skip #{n}: its {self.cfg.head_check} check from the gate App is unknown (see above)')
                 continue
@@ -2887,18 +2978,16 @@ class Queue:
             elif bad:
                 print(f'skip #{n}: required check {bad} failed (its author fixes it)')
             if bad:
-                rerun = self.config_rerun(p, n, head, dry)
-                if dry or rerun == 'asked':
+                rerun = verdicts.get(n)   # rejudge: this red may be the older config's
+                if dry or rerun in ('asked', 'wait'):
                     continue
                 if rerun == 'stale':
-                    self.tell_red(n, head, bad, 'was judged under an older config',
-                                  'Its run read the default branch\'s config before that changed, and the queue re-runs '
-                                  'it only once per head and config: re-run it by hand '
-                                  '(Actions, "Re-run failed jobs"; it reads the config again) or push',
-                                  link=self.red_link(p, bad))
+                    self.tell_stale(p, n, head)
                     continue
                 self.tell_red(n, head, bad, link=self.red_link(p, bad))
                 continue
+            if verdicts.get(n) == 'stale' and not dry:   # green under an older config: GitHub may still merge it
+                self.tell_stale(p, n, head)
             if p.get('mergeStateStatus') != 'BEHIND':
                 if p.get('mergeStateStatus') == 'UNKNOWN' and may_wait:
                     print(f'#{n}: merge state UNKNOWN (GitHub is still computing it): listing again in '

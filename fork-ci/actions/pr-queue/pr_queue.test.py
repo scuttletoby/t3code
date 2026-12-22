@@ -2163,6 +2163,7 @@ class StuckUpToDate(unittest.TestCase):
         the page of a run's jobs or of the gate history that fails; notes: {job id: its annotations} (None: the read
         fails)."""
         self.posted, self.updated, self.asked, self.reruns, self.annotated = [], [], [], [], []
+        self.dispatched, self.gate_read = [], []
         actions = self.ACTIONS if actions is None else actions
         listed = [{'number': 1, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1}, 'mergeStateStatus': 'BLOCKED',
                    'createdAt': '2026-11-07T00:00:01Z', 'statusCheckRollup': first, 'headRefOid': self.H1,
@@ -2190,6 +2191,9 @@ class StuckUpToDate(unittest.TestCase):
             if a[:2] == ('run', 'rerun'):
                 self.reruns.append(a[2:])
                 return failed('HTTP 403: Resource not accessible by personal access token') if rerun_fail else ok()
+            if a[:2] == ('workflow', 'run'):
+                self.dispatched.append(a[2:])
+                return failed('HTTP 403: Resource not accessible by personal access token') if rerun_fail else ok()
             if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/actions/runs/(\d+)(/jobs\?.*)?', a[1])):
                 run = actions.get(m[1])
                 if run is None:
@@ -2198,6 +2202,7 @@ class StuckUpToDate(unittest.TestCase):
                     return self.paged(run['jobs'], 'jobs', a[1], fail_page)
                 return ok(json.dumps({k: v for k, v in run.items() if k != 'jobs'}))
             if a[0] == 'api' and '/check-runs?' in a[1] and self.q.cfg.head_check_app:
+                self.gate_read.append(a[1].split('/commits/')[1].split('/')[0])
                 if 'filter=all' in a[1]:
                     return failed('boom') if gate_fails else self.paged(list(gate_all), 'check_runs', a[1], fail_page)
                 return ok(json.dumps({'check_runs': [c for c in gate_all if c.get('newest')]}))
@@ -2437,7 +2442,9 @@ class StuckUpToDate(unittest.TestCase):
                     text = f.read()
                 self.assertEqual(text == '{"half": ', kept, text)
                 if not kept:
-                    self.assertEqual(json.loads(text), {f'{REPO.lower()} job 8804 {Q.CONFIG_NOTE}': self.NEW_CFG})
+                    # and the head's mark: its head check was judged under the queue's config (rejudge reads no more)
+                    self.assertEqual(json.loads(text), {f'{REPO.lower()} job 8804 {Q.CONFIG_NOTE}': self.NEW_CFG,
+                                                        f'{REPO.lower()} judged {self.H1}': self.NEW_CFG})
 
     def test_a_head_check_red_is_re_run_only_when_all_of_it_is_known(self):
         # Green, another red, no note (a head check from before CONFIG_NOTE: its re-run runs that release again), a
@@ -2463,7 +2470,7 @@ class StuckUpToDate(unittest.TestCase):
                 self.assertEqual((code, self.reruns), (0, []), out)
                 self.assertFalse(os.path.exists(self.q.state + Q.RERUNS), out)
                 if name == 'dry':
-                    self.assertIn('a real run re-runs job 8801 once', out)
+                    self.assertIn('a real run judges it again once: job 8801', out)
                     self.assertFalse(os.path.exists(self.q.state + Q.NOTES), out)
         # A record that cannot be read, or a request GitHub refuses: nothing more is asked, and the PR is told.
         os.makedirs(os.path.dirname(self.q.state), exist_ok=True)
@@ -2483,6 +2490,165 @@ class StuckUpToDate(unittest.TestCase):
         self.assertEqual((self.reruns, len(self.posted)), (self.RERUN_8801, 1), out)
         code, out = self.head_red()
         self.assertEqual(self.reruns, [], out)
+
+    # README.md, "Config changes" (follow-up of #2183): every armed head is judged again once per config, green too
+    # (A7: a head judged by a looser config must not merge on that judgement) and in gate App mode (B4).
+    def head_green(self, blob=NEW_CFG, note=OLD_CFG, job=8801, **kw):
+        self.q.cfg = dataclasses.replace(self.q.cfg, blob=blob)
+        kw.setdefault('notes', {str(job): [{'title': Q.CONFIG_NOTE, 'message': note}] if note else []})
+        kw.setdefault('actions', {'88': {**self.HEAD_RUN['88'], 'jobs': [self.job(job, 'review-check', 'success', 88),
+                                                                          self.job(8802, 'build', 'success', 88)]}})
+        green = {**self.HEAD_RED, 'conclusion': 'SUCCESS',
+                 'detailsUrl': f'https://github.com/{REPO}/actions/runs/88/job/{job}'}
+        return self.sweep(self.checks(review_check=None) + [green], **kw)
+
+    def test_a_head_check_green_under_an_older_config_is_judged_again_once_per_head_and_config(self):
+        code, out = self.head_green()
+        self.assertEqual((code, self.reruns, self.posted), (0, self.RERUN_8801, []), out)
+        self.assertIn(f'passed under the config blob {self.OLD_CFG[:12]}', out)
+        # Again, and in a new process (the same --state-file): never a second request; the PR is told how, once.
+        for queue in (self.q, make_queue(self.d)):
+            self.q = queue
+            code, out = self.head_green(actions={})
+            self.assertEqual((self.reruns, len(self.posted)), ([], 1), out)
+            self.assertIn('was judged under an older config', self.posted[0])
+            self.assertIn('auto-merge', self.posted[0])
+        # The re-run passed under today's config: nothing more, and the head is marked, so a later run reads no note
+        # for it at all while the config stays (a job of the head with no cached note: not read).
+        code, out = self.head_green(note=self.NEW_CFG, job=8803)
+        self.assertEqual((self.reruns, self.posted, self.annotated), ([], [], ['8803']), out)
+        code, out = self.head_green(note=None, job=8806, notes={})
+        self.assertEqual((self.reruns, self.posted, self.annotated), ([], [], []), out)
+        # A new config: once more, for it (the mark is for the old blob only).
+        code, out = self.head_green(blob=self.NEWER_CFG, note=self.NEW_CFG, job=8803)
+        self.assertEqual(self.reruns, [('--job', '8803', '--repo', REPO)], out)
+
+    def test_a_green_is_judged_again_only_when_all_of_it_is_known(self):
+        # Another red (a push re-judges it), the same config, no note (an older release), a run still going (a job
+        # of a running run cannot be re-run: it waits, untold), a moved head, a dry run: nothing asked or recorded.
+        cases = {'another red': dict(first_red='build'), 'same config': dict(note=self.NEW_CFG), 'no note': dict(note=None),
+                 'running': dict(actions={'88': {**self.HEAD_RUN['88'], 'status': 'in_progress'}}),
+                 'moved': dict(moved=True), 'dry': dict(dry=True)}
+        for name, kw in cases.items():
+            with self.subTest(name):
+                self.d = tempfile.mkdtemp(prefix='pr-queue-stuck-')
+                self.addCleanup(shutil.rmtree, self.d, True)
+                self.q = make_queue(self.d)
+                if red := kw.pop('first_red', None):
+                    self.q.cfg = dataclasses.replace(self.q.cfg, blob=self.NEW_CFG)
+                    green = {**self.HEAD_RED, 'conclusion': 'SUCCESS'}
+                    code, out = self.sweep(self.checks(build='FAILURE', review_check=None) + [green],
+                                           actions=self.HEAD_RUN, notes={'8801': [{'title': Q.CONFIG_NOTE,
+                                                                                   'message': self.OLD_CFG}]})
+                else:
+                    code, out = self.head_green(**kw)
+                self.assertEqual((code, self.reruns), (0, []), out)
+                self.assertFalse(os.path.exists(self.q.state + Q.RERUNS), out)
+                self.assertNotIn('older config', ''.join(self.posted), out)
+
+    def test_a_config_that_flaps_judges_a_head_at_most_once_per_config(self):
+        a, b = self.OLD_CFG, self.NEW_CFG
+        self.head_green(blob=b, note=a)
+        self.assertEqual(self.reruns, self.RERUN_8801)
+        self.head_green(blob=a, note=b, job=8803)
+        self.assertEqual(self.reruns, [('--job', '8803', '--repo', REPO)])
+        for _ in range(3):   # back to b, again and again: b's key is there, so only a notice, never a request
+            code, out = self.head_green(blob=b, note=a, job=8805)
+            self.assertEqual(self.reruns, [], out)
+        with open(self.q.state + Q.RERUNS) as f:
+            self.assertEqual(len(json.load(f)), 2)
+
+    def test_a_stop_between_the_record_and_the_request_never_asks_again(self):
+        # The key is written before the request: a run killed right after it leaves no request, and the next run
+        # tells the PR the way out instead of asking (the record says it asked).
+        real = self.q.gh_write
+        def die(*a):
+            if a[:2] == ('run', 'rerun'):
+                raise Killed()
+            return real(*a)
+        self.q.gh_write = die
+        with self.assertRaises(Killed):
+            self.head_green()
+        self.q = make_queue(self.d)
+        code, out = self.head_green()
+        self.assertEqual((self.reruns, len(self.posted)), ([], 1), out)
+        self.assertIn('the queue asked for this head and config before', out)
+
+    def test_an_old_or_empty_record_asks_nothing_it_cannot_prove(self):
+        # No STATE.reruns yet: an empty record (asks). A record that is not the queue's: nothing asked, told. A NOTES
+        # cache that is missing or does not parse: the note is read from GitHub, never guessed.
+        code, out = self.head_green()
+        self.assertEqual(self.reruns, self.RERUN_8801, out)
+        Q.write_text(self.q.state + Q.RERUNS, '{"not": "a list"}')
+        Q.write_text(self.q.state + Q.NOTES, '{"half": ')
+        code, out = self.head_green(blob=self.NEWER_CFG, note=self.NEW_CFG, job=8803)
+        self.assertEqual((self.reruns, self.annotated, len(self.posted)), ([], ['8803'], 1), out)
+        # A forged mark is only ever the queue's own file (read_own): one writable by others is not used.
+        os.remove(self.q.state + Q.RERUNS)
+        Q.write_text(self.q.state + Q.NOTES, json.dumps({f'{REPO.lower()} judged {self.H1}': self.NEWER_CFG}))
+        os.chmod(self.q.state + Q.NOTES, 0o666)
+        code, out = self.head_green(blob=self.NEWER_CFG, note=self.NEW_CFG, job=8803)
+        self.assertEqual(self.reruns, [('--job', '8803', '--repo', REPO)], out)
+
+    GATE_CFG = dataclasses.replace(CFG, head_check_app=9, head_check_dispatch='head-gate.yml')
+
+    def gate_run(self, conclusion, blob):
+        return {'name': 'review-check', 'app': {'id': 9}, 'status': 'completed', 'conclusion': conclusion,
+                'started_at': '2026-11-12T01:00:00Z', 'newest': True, 'external_id': blob,
+                'details_url': f'https://github.com/{REPO}/actions/runs/99'}
+
+    def test_the_gate_judges_a_head_again_once_per_config_red_or_green(self):
+        # B4: in gate App mode a red (and a green: A7) under an older config is judged again by dispatching the
+        # gate's caller with the PR's number, once per head and config. The gate's record is its check run's
+        # external_id: only the App writes it.
+        for conclusion in ('failure', 'success'):
+            with self.subTest(conclusion):
+                self.d = tempfile.mkdtemp(prefix='pr-queue-stuck-')
+                self.addCleanup(shutil.rmtree, self.d, True)
+                self.q = make_queue(self.d, dataclasses.replace(self.GATE_CFG, blob=self.NEW_CFG))
+                old = [self.gate_run(conclusion, self.OLD_CFG)]
+                code, out = self.sweep(self.checks(), gate_all=old)
+                # #2 too, but its view here shows #1's head (moved): never asked for a head it may no longer have
+                want = [('head-gate.yml', '--repo', REPO, '-f', 'pr=1')]
+                self.assertEqual((code, self.dispatched, self.reruns), (0, want, []), out)
+                self.assertEqual(self.posted, [], out)
+                for queue in (self.q, make_queue(self.d, self.q.cfg)):
+                    self.q = queue
+                    code, out = self.sweep(self.checks(), gate_all=old)
+                    self.assertEqual(self.dispatched, [], out)
+                    if conclusion == 'failure':   # #1 is told how (the gate is dispatched by hand), not as any red
+                        self.assertIn('was judged under an older config', self.posted[0])
+                        self.assertIn('dispatch the head gate', self.posted[0])
+                # Judged under today's config: nothing more, and after one read neither head is read again by this
+                # pass (only #1 is, by the sweep itself: it holds the queue; #2 behind it is never read).
+                new = [self.gate_run(conclusion, self.NEW_CFG)]
+                self.sweep(self.checks(), gate_all=new)
+                self.assertEqual(self.dispatched, [])
+                code, out = self.sweep(self.checks(), gate_all=new)
+                self.assertEqual(self.dispatched, [], out)
+                if conclusion == 'success':
+                    self.assertNotIn(self.H2, self.gate_read, out)
+
+    def test_the_gate_is_judged_again_only_when_it_can_be(self):
+        # A gate run of a release before the record (no external_id), one whose record is no blob id, a gate with
+        # no head_check_dispatch (told: dispatch it by hand), a dispatch GitHub refuses (told, never asked again).
+        for name, cfg, run, told in (
+                ('no record', self.GATE_CFG, self.gate_run('success', None), False),
+                ('not a blob id', self.GATE_CFG, self.gate_run('success', 'x' * 40), False),
+                ('no dispatch', dataclasses.replace(CFG, head_check_app=9), self.gate_run('failure', self.OLD_CFG), True)):
+            with self.subTest(name):
+                self.d = tempfile.mkdtemp(prefix='pr-queue-stuck-')
+                self.addCleanup(shutil.rmtree, self.d, True)
+                self.q = make_queue(self.d, dataclasses.replace(cfg, blob=self.NEW_CFG))
+                code, out = self.sweep(self.checks(), gate_all=[run])
+                self.assertEqual((code, self.dispatched), (0, []), out)
+                self.assertEqual(any('older config' in x for x in self.posted), told, out)
+                self.assertFalse(os.path.exists(self.q.state + Q.RERUNS), out)
+        self.q = make_queue(self.d, dataclasses.replace(self.GATE_CFG, blob=self.NEW_CFG))
+        code, out = self.sweep(self.checks(), gate_all=[self.gate_run('failure', self.OLD_CFG)], rerun_fail=True)
+        self.assertEqual(len(self.dispatched), 1, out)
+        code, out = self.sweep(self.checks(), gate_all=[self.gate_run('failure', self.OLD_CFG)])
+        self.assertEqual(self.dispatched, [], out)
 
     def test_two_failed_required_jobs_of_one_run_ask_one_re_run(self):
         # Two required checks failed in one old workflow run: is that run re-run once (one request, one notice), and
@@ -5387,7 +5553,7 @@ class GitVersion(unittest.TestCase):
 class OnlyWritesUseTheCallersToken(unittest.TestCase):
     """The caller's token (a fine-grained PAT) cannot read check results: a read moved to it fails quietly (the queue
     waits behind a PR it can no longer judge). So every call made with it is one of these, by its source."""
-    WRITES = {('pr', 'comment'), ('pr', 'merge'), ('pr', 'update-branch'), ('run', 'rerun')}
+    WRITES = {('pr', 'comment'), ('pr', 'merge'), ('pr', 'update-branch'), ('run', 'rerun'), ('workflow', 'run')}
 
     def test_every_call_with_the_callers_token_is_a_write_or_the_one_view(self):
         import ast
@@ -5416,7 +5582,7 @@ PAT_CANNOT = ('GraphQL: Resource not accessible by personal access token (reposi
               'statusCheckRollup.contexts.nodes.0)')
 RUN_CANNOT = 'GraphQL: Resource not accessible by integration (enablePullRequestAutoMerge)'
 WRITES = (('pr', 'merge'), ('pr', 'comment'), ('pr', 'update-branch'), ('pr', 'edit'), ('pr', 'close'),
-          ('run', 'rerun'))
+          ('run', 'rerun'), ('workflow', 'run'))
 
 
 def reads_checks(a):
@@ -6250,6 +6416,16 @@ class GateApp(unittest.TestCase):
             with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, 'head_check_app is'):
                 config.parse(json.dumps({**CFG_RAW, 'head_check_app': bad}))
         self.assertIsNone(CFG.head_check_app)
+        # head_check_dispatch: a workflow file name of the repository, and only beside the App (only the gate is
+        # dispatched); never a path, an expression or a ref
+        for bad in ('', '../x.yml', '.github/workflows/g.yml', 'g.json', 'g.yml@main', 7, None):
+            with self.subTest(bad=bad), self.assertRaisesRegex(config.ConfigError, 'head_check_dispatch is'):
+                config.parse(json.dumps({**CFG_RAW, 'head_check_app': self.APP, 'head_check_dispatch': bad}))
+        with self.assertRaisesRegex(config.ConfigError, 'head_check_dispatch without head_check_app'):
+            config.parse(json.dumps({**CFG_RAW, 'head_check_dispatch': 'head-gate.yml'}))
+        self.assertEqual(config.parse(json.dumps({**CFG_RAW, 'head_check_app': self.APP,
+                                                  'head_check_dispatch': 'head-gate.yml'})).head_check_dispatch,
+                         'head-gate.yml')
 
     def test_a_release_without_the_key_refuses_a_config_with_it(self):   # the rollout order: code first, then key
         old = {k: v for k, v in config.KEYS.items() if k != 'head_check_app'}
@@ -6922,6 +7098,29 @@ class FastGh:
                 (w[0], w[1], w[2] if w[0] == 'pr' else '', '--admin' in w) for w in self.writes]
 
 
+class RejudgeGh(FastGh):
+    """FastGh plus what rejudge reads and asks: the head check job's config note (`note`), its run 1 on PR 1's head,
+    and a re-run of the job."""
+    def __init__(self, prs, note, job=12, **kw):
+        super().__init__(prs, **kw)
+        self.note, self.job = note, job
+
+    def __call__(self, *a):
+        if a[0] == 'api' and re.fullmatch(rf'repos/{REPO}/check-runs/{self.job}/annotations\?per_page=100', a[1]):
+            return ok(json.dumps([{'title': Q.CONFIG_NOTE, 'message': self.note}]))
+        if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/actions/runs/1(/jobs\?.*)?', a[1])):
+            if m[1]:
+                return ok(json.dumps({'total_count': 1, 'jobs': [
+                    {'id': self.job, 'run_id': 1, 'name': 'review-check', 'conclusion': 'success',
+                     'check_run_url': f'https://api.github.com/repos/{REPO}/check-runs/{self.job}'}]}))
+            return ok(json.dumps({'id': 1, 'head_sha': '01' * 20, 'repository': {'full_name': REPO},
+                                  'status': 'completed'}))
+        if a[:2] == ('run', 'rerun'):
+            self.writes.append(list(a))
+            return ok()
+        return super().__call__(*a)
+
+
 class FastLane(unittest.TestCase):
     CFG = config.parse(json.dumps(FAST_RAW))
 
@@ -6940,6 +7139,31 @@ class FastLane(unittest.TestCase):
             code, out = run_quiet(lambda: Q.fast_lane.FastLane(q).sweep(dry))
         self.assertEqual(code, 0, out)
         return out
+
+    def test_a_head_check_judged_under_an_older_config_is_never_merged_on_it(self):
+        # A7 where the queue merges: a green head check judged by the default branch's older (looser) config is judged
+        # again before any merge, once per head and config; until it is, the PR is not merged.
+        old, new = '0c' * 20, '1c' * 20
+        d = tempfile.mkdtemp(prefix='pr-queue-fast-')
+        self.addCleanup(shutil.rmtree, d, True)
+        cfg = dataclasses.replace(self.CFG, head_check='review-check', blob=new)
+
+        def sweep(note, job=12):   # a re-run's job has a new id
+            checks = [fast_check(c, 'SUCCESS') for c in ('build', 'test')] + [
+                fast_check('review-check', 'SUCCESS', f'https://github.com/{REPO}/actions/runs/1/job/{job}')]
+            gh = RejudgeGh([self.pr(1, statusCheckRollup=checks)], note, job)
+            q = make_queue(d, cfg=cfg)
+            q.gh = q.gh_write = gh
+            code, out = run_quiet(lambda: Q.fast_lane.FastLane(q).sweep(False))
+            self.assertEqual(code, 0, out)
+            return gh, out
+        gh, out = sweep(old)
+        self.assertEqual(gh.kinds(), [('run', 'rerun', '', False)], out)
+        gh, out = sweep(old)   # asked before (or a stop after the record): told how, never merged, never asked again
+        self.assertEqual(gh.kinds(), [('pr', 'comment', '1', False)], out)
+        self.assertIn('was judged under an older config', gh.comments[1][0])
+        gh, out = sweep(new, 13)   # the re-run judged it under today's config: merged as any green
+        self.assertEqual(gh.kinds(), [('pr', 'merge', '1', False)], out)
 
     def test_every_green_ready_pr_merges_in_one_sweep_at_its_head(self):
         gh = FastGh([self.pr(1), self.pr(2), self.pr(3, {'test': None}), self.pr(4, isDraft=True),

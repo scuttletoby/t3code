@@ -751,6 +751,17 @@ def default_tip(repo, gh, sleep):
 NO_CONFIG = '0' * 40   # the CONFIG_NOTE of a check whose default branch tip has no config (git's null id)
 
 
+def config_blob(checkout, path, tip):
+    """The blob id of the config `path` at commit `tip` (lower case, read as tip_config reads it), NO_CONFIG when the
+    tip is there and holds no such file, or None when that is unknown (the tip is not in the checkout): what the gate
+    names as the config it judged under (head_gate.py finish, the check run's external_id; the queue's rejudge)."""
+    b = checkout.git('rev-parse', '--verify', '-q', f'{tip}:{repo_path(path)}', errors='surrogateescape')
+    blob = b.stdout.strip().lower() if b.returncode == 0 else ''
+    if SHA.fullmatch(blob):
+        return blob
+    return NO_CONFIG if checkout.git('cat-file', '-e', f'{tip}^{{commit}}').returncode == 0 else None
+
+
 def tip_config(checkout, path, tip, problems, out=None):
     """The queue's config as the default branch's tip holds it now, never the pull request's own copy nor its merge
     commit's base: a pull request cannot widen whose comments count for its own check, and a re-run of an old merge

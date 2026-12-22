@@ -6,6 +6,7 @@ wrong list of required checks would update, wait for or pass over the wrong PRs,
 anything a project must decide; only timings have defaults.
 """
 import json
+import re
 from dataclasses import dataclass, field
 
 MERGE_METHODS = ('merge', 'squash', 'rebase')
@@ -37,6 +38,7 @@ class Config:
     list_limit: int = 50
     update_when_base_was_red: bool = False
     head_check_app: int = None
+    head_check_dispatch: str = None   # the gate caller's workflow file: the queue dispatches it with pr (rejudge)
     delete_branch: bool = False   # read and checked, never used: the queue deletes no branch (README.md, "Config")
     review: object = None         # review_config.ReviewRules, or None without the key (head_check judges by it)
     notify_command: tuple = ()    # argv the queue runs once per new notice (pr_queue.Queue.notify); () = none
@@ -51,6 +53,9 @@ class Config:
     def ready(self, n):
         """The command that re-arms PR n after a lens read, as the project writes it."""
         return self.ready_command.replace('{pr}', str(n))
+
+
+DISPATCH = re.compile(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml')
 
 
 def _text(v):
@@ -206,6 +211,10 @@ KEYS = {
     'head_check_app': (False, _int(1, 2 ** 53),
                        'the id of the GitHub App that alone posts head_check (the head gate): the queue then counts '
                        'only that App\'s check runs of that name'),
+    'head_check_dispatch': (False, lambda v: isinstance(v, str) and bool(DISPATCH.fullmatch(v)),
+                            'the file name of the head gate\'s caller workflow in .github/workflows (say '
+                            '"head-gate.yml"), whose workflow_dispatch input `pr` it passes to the gate: the queue '
+                            'dispatches it to judge a head again under a changed config (README.md, "Config changes")'),
     'review': (False, _review, 'the review rules block (README.md, "Review rules")'),
     'notify_command': (False, _notify_command,
                        'a non-empty list: the command and its first arguments (argv, no shell), the command a bare '
@@ -263,6 +272,8 @@ def parse(text, where='config'):
             problems.append('fast.unrelated.paths maps head_check: the lens gate is never bypassed')
     if not problems and 'head_check_app' in raw and 'head_check' not in raw:
         problems.append('head_check_app without head_check: there is no check for the App to post')
+    if not problems and 'head_check_dispatch' in raw and 'head_check_app' not in raw:
+        problems.append('head_check_dispatch without head_check_app: only the head gate is dispatched')
     if not problems and set(raw.get('label_run_checks', ())) - (set(raw['required_checks']) - {raw.get('head_check')}):
         problems.append('label_run_checks names a check that is not one of required_checks, or head_check')
     if not problems and raw.get('poll_seconds', 5) > raw.get('wait_seconds', 60):
