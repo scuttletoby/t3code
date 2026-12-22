@@ -226,9 +226,9 @@ REFUSED = [
     ('runCancel', 'id=$(gh run list -w "Fork tests" -L1 --json databaseId -q ".[0].databaseId"); gh api -X POST repos/o/r/actions/runs/$id/cancel'),
     # #2389: a sed address that may be empty changes every line
     ('sedVar', 'sed -i "${n}s/a/b/" notes.txt'),
-    ('sedVar', 'sed -e "$n d" notes.txt'),
+    ('sedVar', 'sed -e "$n d" notes.txt > notes.new'),
     ('sedVar', 'n=$(grep -n x f | cut -d: -f1); sed -ni"" "${n},$((n+2))p" f'),
-    ('sedVar', 'sed --expression="${LINE}d" f'),
+    ('sedVar', 'sed --in-place --expression="${LINE}d" f'),
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
@@ -418,6 +418,7 @@ PASSED = [
     "sed -i '$s/a/b/' notes.txt",                         # sedVar: in single quotes `$` is the last line
     'sed -i "\\$d" notes.txt',
     'sed -i "${n:?}s/a/b/" notes.txt',                    # guarded: the shell stops when it is empty
+    'sed -n "${n}p" notes.txt; sed "${n}d" notes.txt > /dev/null',   # prints only: nothing is changed
     'sed -n "1,${#x}p" notes.txt; sed "s/$x/y/" notes.txt; sed -i "/$x/d" notes.txt',   # no address variable
 ]
 

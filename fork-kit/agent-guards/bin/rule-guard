@@ -135,9 +135,9 @@ written with an unquoted heredoc each happened once). One pattern each, every re
   sedLink   (#2389) `sed -i` (any flag group holding i, `--in-place`) on a file that is a symlink, without
             `--follow-symlinks`: sed writes a new file in the link's place, so a link into another repo becomes a
             copy and the other repo never gets the edit.
-  sedVar    (#2389) a sed script whose address is a variable that may be empty (`sed -i "${n}s/a/b/"`, `-e "$n d"`;
-            not `${n:?}` and not in single quotes, where `$` is the last line): empty, the address is gone and the
-            command changes every line.
+  sedVar    (#2389) a sed that writes (in place, or its output redirected to a file) with a script whose address is a
+            variable that may be empty (`sed -i "${n}s/a/b/"`, `-e "$n d" f > g`; not `${n:?}` and not in single
+            quotes, where `$` is the last line): empty, the address is gone and the command changes every line.
   mvMode    (#2389) `mv TMP FILE` where TMP is written by a redirect earlier in the same call and FILE is executable:
             the new file has TMP's mode, so FILE loses its executable bit (and git records a mode change). A
             `chmod` of TMP before the mv passes.
@@ -2512,6 +2512,7 @@ def rm_var_reason(args, raws, safe=(), piped=None):
     return None
 
 
+REDIRECT_OUT = ('>', '>>', '>|', '&>', '&>>')
 SED_FLAGS = set('nErsuzb')   # GNU sed's one-letter flags that take no value
 
 
@@ -2594,9 +2595,13 @@ def address_vars(raw):
     return out
 
 
-def sed_var_reason(args, raws):
-    """`sed ARGS`: a refusal when a script's address is a variable that may be empty (#2389)."""
-    for raw in sed_parts(args, raws)[2]:
+def sed_var_reason(args, raws, cmd):
+    """`sed ARGS` that writes (in place, or its output redirected to a file): a refusal when a script's address is a
+    variable that may be empty (#2389). A sed that only prints passes."""
+    in_place, _, scripts, _ = sed_parts(args, raws)
+    if not in_place and not any(op in REDIRECT_OUT and t not in STDOUT_FILES | {'/dev/null'} for op, t in cmd.redirs):
+        return None
+    for raw in scripts:
         found = address_vars(raw)
         if found:
             name = re.match(r'[A-Za-z_]\w*|[0-9]', found[0].strip('${}')) if found[0] != '$X' else None
@@ -2621,9 +2626,6 @@ def sed_link_reason(args, where):
                     f'file it pointed to. Edit the target instead (`{os.path.realpath(p)}`), or add '
                     '`--follow-symlinks`.')
     return None
-
-
-REDIRECT_OUT = ('>', '>>', '>|', '&>', '&>>')
 
 
 def mv_mode_reason(args, cmd, ctx):
@@ -3054,7 +3056,7 @@ def reasons(cmd, ctx, depth=0):
         if why:
             return why
     if name == 'sed' and 'sedVar' not in OFF:
-        why = ctx.run(sed_var_reason, ws[k + 1:], raws[k + 1:])
+        why = ctx.run(sed_var_reason, ws[k + 1:], raws[k + 1:], cmd)
         if why:
             return why
     if cmd.remote:   # runs on another machine: its T3 binary, its load and its files are not this machine's
