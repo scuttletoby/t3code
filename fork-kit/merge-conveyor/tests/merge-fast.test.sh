@@ -162,11 +162,14 @@ ok "red: run again: no new merge, no second judgement" "$(wc -l <"$FAKE/merge_ca
 
 # 5b2. Night-only failures (owner 12-18): a night-only check, or a failed night-only step, is bypassed at once (no rerun);
 #      the secret scan never is.
+#      The night-only test file is a made-up name (nightTests): a real test's path here would pull it, and all it names,
+#      into this test's traced reads.
 setup night; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"
+jq '.checks.nightTests="^night/only[.]test[.]js$"' "$FORK_CFG" >"$T/night.json"; use_config "$T/night.json"
 echo '{"jobs":[]}' >"$FAKE/mainjobs.json"
 job 3101 failure "Fork lines in upstream files"
-job 3301 failure "Fork script tests"; printf 'x\n##[error].github/scripts/fork-seam-check.test.cjs failed (exit 1)\n' >"$FAKE/jobs/3301.log"
-job 3401 failure "Fork script tests"; printf '##[error].github/scripts/fork-seam-check.test.cjs failed (exit 1)\n##[error].github/scripts/other.test.cjs failed (exit 1)\n' >"$FAKE/jobs/3401.log"
+job 3301 failure "Fork script tests"; printf 'x\n##[error]night/only.test.js failed (exit 1)\n' >"$FAKE/jobs/3301.log"
+job 3401 failure "Fork script tests"; printf '##[error]night/only.test.js failed (exit 1)\n##[error]day/other.test.js failed (exit 1)\n' >"$FAKE/jobs/3401.log"
 jq -s . <(pr 30 green MERGEABLE '[]' false "No database schema changes" 3001) \
   <(pr 31 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3101) \
   <(pr 32 green MERGEABLE '[]' false "Secret scan" 3201) <(pr 33 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3301) \
@@ -393,7 +396,7 @@ ok "reads: one pass reads each PR, main's tip, main's jobs and each job once" \
 
 # 5e. Parse-whole (12-18: the conveyor failed twice on a live edit): the script is one { ...; exit; } group.
 pw=yes   # line 2 opens the group, the last line closes it (exit status only: no script text is handed on)
-sed -n 2p "$HERE/merge-fast.sh" | grep -q '^[{] # parse-whole ' || pw=no; tail -n 1 "$HERE/merge-fast.sh" | grep -qx 'exit; [}]' || pw=no
+[[ "$(sed -n 2p "$HERE/merge-fast.sh")" == '{ # parse-whole '* ]] || pw=no; [ "$(tail -n 1 "$HERE/merge-fast.sh")" = 'exit; }' ] || pw=no
 ok "parse-whole: merge-fast.sh opens and closes the group" "$pw" "yes"
 
 # 6. The hold check is merge-hold-lib.sh's, word for word.

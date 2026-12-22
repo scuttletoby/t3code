@@ -128,7 +128,7 @@ NEVER=${C[23]}   # never bypassed: a public repository's secret scan, outside PR
 # them on the base branch and fixes or files what they find. A failed check whose name matches NIGHT_CHECKS, or whose
 # failed step matches NIGHT_STEPS, counts as unrelated at once (no rerun first: they are not flaky, they are not run by day).
 # A step that runs many test files (NIGHT_TEST_STEPS): night-only when every file its log names as failed ("##[error]<file>
-# failed (exit N)", fork-ci-tests.cjs) matches NIGHT_TESTS.
+# failed (exit N)", the fork test runner's error line) matches NIGHT_TESTS.
 NIGHT_CHECKS=${C[24]}; NIGHT_STEPS=${C[25]}; NIGHT_TEST_STEPS=${C[26]}; NIGHT_TESTS=${C[27]}
 MAX="${MF_MAX:-20}"; SLEEP="${MF_SLEEP:-5}"; JL="$S/review-deferred.jsonl"; CF="$S/merge-fast-conflicts"; FF="$S/merge-fast-full"
 RO="$S/merge-fast-ready-off"   # RO: "<n> <head>[ unreadable| unknown]": held / logged there ("never": old, ignored)

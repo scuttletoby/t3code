@@ -25,7 +25,7 @@ GH
   cp "$HERE/merge-hold-lib.sh" "$T/s/"
 }
 check(){ if "${@:2}" >/dev/null 2>&1; then echo "ok   $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi; }
-has(){ echo "$1" | grep -qE -- "$2"; }
+has(){ grep -E -- "$2" <<<"$1" >/dev/null; }
 nogrep(){ ! grep -q -- "$1" "$2"; }
 held(){ ( MH_DIR="${MH_DIR-$T/s}"; . "$T/s/merge-hold-lib.sh"; merge_held ); }
 ORIG_PATH=$PATH
