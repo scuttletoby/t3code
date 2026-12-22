@@ -1,13 +1,15 @@
 /**
  * Fork: a Claude wake turn starts before its queued run, which waits for the last run's checkpoint
  * capture. A caller whose latest run is queued on its provider waits until the run leaves the queue
- * (no clock limit; a long wait is logged), then is loaded again and checked as before.
+ * (no clock limit; a long wait is logged), then is loaded again and checked as before. The slot
+ * filler's start is no turn of that thread: it never waits here, and wakes an idle parent itself.
  */
 import type { OrchestrationV2ThreadShell } from "@t3tools/contracts";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
 import { type Caller, isLiveCallerShell } from "../mcp/threadAccess.ts";
+import { FillerStart } from "./fillerParentRun.ts";
 
 /** How often a waiting caller looks again in its first minute, and after it. */
 const READ_AGAIN = Duration.millis(500);
@@ -40,6 +42,8 @@ export const afterQueuedRun =
     const queued = caller.caller;
     if (!waitsForQueuedRun(caller, queued)) return Effect.succeed(caller);
     return Effect.gen(function* () {
+      // A queue can wait for minutes (a busy thread, a usage limit): the filler's own wake loop is bounded.
+      if (yield* FillerStart) return caller;
       const longWaitMs = Duration.toMillis(LONG_WAIT);
       let waitedMs = 0;
       let loggedAtMs = 0;
