@@ -9,7 +9,7 @@
       "schedule": "04:00", "quietHours": "02:00-07:00", "timeZone": "Europe/London",
       "model": {"endpoint": "http://127.0.0.1:8080/v1", "model": "example-model"},
       "checks": [{"name": "context-budget", "options": {...}},
-                 {"path": "/srv/example/bin/doc-check", "id": "docs", "timeoutSeconds": 120}]
+                 {"path": "/srv/example/bin/doc-check", "id": "docs"}]
     }]
   }
 
@@ -124,7 +124,7 @@ def check(obj, where):
         'id': (str, '', lambda v: _name(v) if v else None),
         'options': (dict, None, None),
         'fix': (bool, False, None),
-        'timeoutSeconds': (int, 300, _seconds(1, 3600)),
+        'timeoutSeconds': (int, None, _seconds(1, 3600)),     # a hard cap only where a check needs one
         'publicText': (bool, False, None),
     }, where)
     if bool(c['name']) == bool(c['path']):

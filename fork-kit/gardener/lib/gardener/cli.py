@@ -590,7 +590,7 @@ def main(argv, gh_factory=report.GitHub):
                 + (', pulls its root first' if p['pull'] else ''))
             for c in p['checks']:
                 say(f'  {c["id"]}: {c["name"] or c["path"]}' + (' (fix)' if c['fix'] else '')
-                    + f', timeout {c["timeoutSeconds"]} s')
+                    + (f', timeout {c["timeoutSeconds"]} s' if c['timeoutSeconds'] else ''))
         return 0
     if args.project is not None:
         projects = [p for p in projects if p['name'] == args.project]

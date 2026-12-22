@@ -18,8 +18,9 @@ For each project in the config (or the one `--project` names):
    [Window](#window)). If it is today, nothing happens: no check, no API call, unless the day's report issue is
    still to be written (then that alone is tried again). `--force` runs it again.
 2. **Window** (only with `--timer`, which the timer passes): see [Window](#window).
-3. **Checks**, one after another, each with its own timeout. A check that fails in any way becomes exactly one
-   finding and the next check still runs (see [Checks](#checks)).
+3. **Checks**, one after another, each until it finishes (no clock cuts off a check that works; one that does
+   nothing at all for 300 s is hung). A check that fails in any way becomes exactly one finding and the next check
+   still runs (see [Checks](#checks)).
 4. **Judgment** (optional): with a `model` configured, the findings go to a model (a local one, by design) for a
    draft opinion; see [Judgment](#judgment).
 5. **Report**: the full report is saved as `report.md` and the issue's part as `issue.md` in the state folder.
@@ -64,7 +65,7 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
       { "name": "context-budget", "options": { "files": { "AGENTS.md": 6000 } } },
       { "name": "worktrees", "fix": true },
       { "name": "review-tiers", "options": { "tiersFile": "ops/review-tiers.json" } },
-      { "path": "/srv/example/bin/doc-check", "id": "docs", "timeoutSeconds": 120 }
+      { "path": "/srv/example/bin/doc-check", "id": "docs" }
     ]
   }]
 }
@@ -95,7 +96,7 @@ A key it does not know, or a value it cannot use, refuses the whole section: a t
 | `checks[].options`        | `{}`                       | given to the check as it is                                                                                                                                                                               |
 | `checks[].fix`            | `false`                    | the check may make its documented fix                                                                                                                                                                     |
 | `checks[].publicText`     | `false`                    | a project's own check: its text and fix (masked) go to the issue; see [Report issue](#report-issue)                                                                                                       |
-| `checks[].timeoutSeconds` | `300`                      | 1 to 3600; then the check and everything it started is stopped                                                                                                                                            |
+| `checks[].timeoutSeconds` | none                       | 1 to 3600: a hard cap, only for a check that needs one (say why in its entry); then the check and everything it started is stopped. Without it a check runs until it finishes, and is stopped only when hung: no output, CPU time, I/O or process change by it or its children for 300 s |
 
 Paths starting with `~/` are in the home of the user that runs the gardener.
 
@@ -137,8 +138,9 @@ A check is any executable. It gets one JSON object on stdin:
 
 `cacheDir` is this check's own folder in the project's private state folder, kept between runs (the check makes it
 when it needs it); in a dry run (`dryRun` true) a check writes nothing there. `timeoutSeconds` is the check's own
-`checks[].timeoutSeconds`, after which the runner stops it: a check with a deadline of its own keeps under it. All
-three came later in version 1: read them with `.get()`.
+`checks[].timeoutSeconds` when its entry sets one, after which the runner stops it (a check with a deadline of its own
+keeps under it), else null: the check runs until it finishes. All three came later in version 1: read them with
+`.get()`.
 
 It runs in the project root, in a process group of its own. It prints one finding per line on stdout and nothing
 else (notes go to stderr), and exits 0:
@@ -219,8 +221,8 @@ All report only, and none needs root. Options as in each script's header.
   `run-u<N>` (`run-u<digits>.<suffix>` only: a failed one stays failed until `reset-failed`; `transient: true` counts
   them). Other `systemd-run` names such as `run-r<hex>`, and `run-u9backup.service`, are still counted. `ignore`: unit
   name patterns. `timeoutSeconds` (60): how long all the systemctl calls of one run may take together (one deadline,
-  up to four calls); keep it under the check's own `checks[].timeoutSeconds`, so its one-line message shows instead of
-  the runner's generic timeout. A oneshot job stays failed until its next run, and the next
+  up to four calls); keep it under the check's own `checks[].timeoutSeconds` where its entry sets one, so its
+  one-line message shows instead of the runner's generic one. A oneshot job stays failed until its next run, and the next
   good run clears the finding. A service manager that cannot answer, or hangs, fails the check, never "nothing
   failed". Fix hints quote unit names. Findings have no `where`, so the issue only counts them; the local report
   names each unit and how to read its log. Never fixes (no start, stop or reset).
@@ -382,8 +384,8 @@ All report only, and none needs root. Options as in each script's header.
   `fetchTimeoutSeconds` 60; `fetch` false, or a dry run: the last fetch; a checkout's own `core.sshCommand` is
   used, else ssh in BatchMode; no hook, fsmonitor or submodule recursion runs, nor a credential helper but for the
   fetch; the caller's `GIT_DIR` and other repository `GIT_*` variables are dropped). All git commands of a run share
-  `timeoutSeconds` (240, capped at the check's own `checks[].timeoutSeconds` less 6 s, so the findings so far
-  show); past it git gets TERM (it removes its lock files), then KILL; git runs in the check's process group, so the
+  `timeoutSeconds` (240, capped at the check's own `checks[].timeoutSeconds` less 6 s where its entry sets one, so
+  the findings so far show); past it git gets TERM (it removes its lock files), then KILL; git runs in the check's process group, so the
   runner's stop ends it and what it started. Warnings: `checkouts.behind` (more than
   `maxBehindCommits`, 50, commits behind the remote default branch, or missing work older than `maxBehindDays`, 7),
   `dirty` (uncommitted or untracked files), `upstream-gone` (the current branch's upstream was deleted),

@@ -269,6 +269,8 @@ class Checks(gf.Temp):
         return [ln for ln in self.parts(out)[1].splitlines() if '| gardener.check-failed:' in ln]
 
     def test_a_check_that_hangs_is_stopped_with_its_children(self):
+        """#2282: no clock cuts a check off; one that, with all it started, does nothing at all (no output, CPU, I/O
+        or process change) for STALL_SECONDS is hung."""
         pidfile = os.path.join(self.tmp, 'child.pid')
         hang = self.script('hang', f'''
             import subprocess, sys, time
@@ -279,11 +281,12 @@ class Checks(gf.Temp):
             time.sleep(600)
         ''')
         start = time.monotonic()
-        out = self.run_checks({'path': hang, 'timeoutSeconds': 1})
+        with mock.patch.object(runner, 'STALL_SECONDS', 1), mock.patch.object(runner, 'POLL', 0.1):
+            out = self.run_checks({'path': hang})
         self.assertLess(time.monotonic() - start, 10)
         rows = self.failed_rows(out)
         self.assertEqual(len(rows), 1, out)
-        self.assertIn('stopped after its timeout of 1 s', rows[0])
+        self.assertIn('stopped: hung (nothing done for 1 s', rows[0])
         self.assertNotIn('printed before it hung', out)              # a stopped check's lines are not trusted
         with open(pidfile) as f:
             child = int(f.read())
@@ -295,6 +298,25 @@ class Checks(gf.Temp):
             time.sleep(0.1)
         else:
             self.fail('the hung check\'s child still runs')
+
+    def test_a_slow_check_that_works_is_not_cut_off(self):
+        """#2282: a check with no timeoutSeconds has no cap: one that works (here: CPU time in a child, no output) for
+        many times the stall window finishes and its findings count. A cap its entry sets still stops it."""
+        self.assertIsNone(config.check({'path': '/x/c'}, 'c')['timeoutSeconds'])
+        slow = self.script('slow', f'''
+            import subprocess, sys
+            sys.stdin.read()
+            subprocess.run([sys.executable, '-c', 'import time\\nend = time.monotonic() + 3\\n'
+                            'while time.monotonic() < end: pass'], check=True)
+            print('{{"id": "slow.done", "severity": "info", "text": "finished in the end"}}')
+        ''')
+        with mock.patch.object(runner, 'STALL_SECONDS', 0.5), mock.patch.object(runner, 'POLL', 0.1):
+            out = self.run_checks({'path': slow})
+            self.assertIn('slow.done: finished in the end', out)
+            self.assertEqual(self.failed_rows(out), [])
+            rows = self.failed_rows(self.run_checks({'path': slow, 'timeoutSeconds': 1}))
+        self.assertEqual(len(rows), 1)
+        self.assertIn('stopped after its timeout of 1 s', rows[0])
 
     def test_a_check_that_prints_junk(self):
         for name, body in (('text', 'print("hello, I am not JSON")'),
@@ -396,7 +418,7 @@ class Checks(gf.Temp):
         cache = os.path.join(self.state_dir, 'example', 'cache', 'spy')
         self.assertEqual(ctx, {'version': contract.VERSION, 'check': 'spy', 'options': {'a': 1}, 'fix': False,
                                'today': '2026-11-23', 'gh': 'gh', 'cwd': self.root, 'cacheDir': cache,
-                               'dryRun': False, 'timeoutSeconds': 300,
+                               'dryRun': False, 'timeoutSeconds': None,
                                'project': {'name': 'example', 'repo': 'example-owner/app', 'root': self.root}})
         self.assertFalse(os.path.exists(cache))                        # the check makes it when it needs it
         self.assertEqual(self.run_cli('run', '--dry-run')[0], 0)
@@ -1033,8 +1055,14 @@ MUTATIONS = {
         'cli', "check['fix'] and not args.dry_run", "check['fix']",
         'DryRun.test_dry_run_prints_and_writes_nothing_even_after_a_run'),
     'a hung check is stopped': (
-        'runner', "time.monotonic() + check['timeoutSeconds']", "time.monotonic() + check['timeoutSeconds'] * 15",
+        'runner', "        return now - self.since >= self.stall\n", "        return False\n",
         'Checks.test_a_check_that_hangs_is_stopped_with_its_children'),
+    'a working check is not called hung': (
+        'runner', "        if state is None or (state, output) != self.seen:", "        if state is None:",
+        'Checks.test_a_slow_check_that_works_is_not_cut_off'),
+    'an entry\'s cap still stops a check': (
+        'runner', "        if deadline is not None and time.monotonic() >= deadline:\n            return 'timeout'",
+        "        if False:\n            return 'timeout'", 'Checks.test_a_slow_check_that_works_is_not_cut_off'),
     'the hung check\'s group is killed': (
         'runner', 'start_new_session=True', 'start_new_session=False',
         'Checks.test_a_check_that_hangs_is_stopped_with_its_children'),

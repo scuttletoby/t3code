@@ -5,12 +5,13 @@ process group of its own, and writes one JSON object to its stdin:
 
   {"version": 1, "project": {"name": "...", "repo": "OWNER/REPO" or "", "root": "/path" or ""},
    "check": "<id>", "options": {...}, "fix": false, "today": "YYYY-MM-DD", "gh": "gh",
-   "cacheDir": "/state/<project>/cache/<id>", "dryRun": false, "timeoutSeconds": 300}
+   "cacheDir": "/state/<project>/cache/<id>", "dryRun": false, "timeoutSeconds": null}
 
 cacheDir, dryRun and timeoutSeconds came later in version 1, so a check reads them with .get(). cacheDir is a folder
 only this check of this project uses, kept between runs, in the private state folder; the check makes it when it
 needs it. dryRun: the run is a dry run, and the check writes nothing there. timeoutSeconds: the check's own
-checks[].timeoutSeconds, after which the runner stops it (a check with a deadline of its own keeps under it).
+checks[].timeoutSeconds when its entry sets one, after which the runner stops it (a check with a deadline of its own
+keeps under it); null: no cap, the check runs until it finishes (gardener.runner: only a hung one is stopped).
 
 It prints its findings to stdout, one JSON object per line, and exits 0 (with or without findings):
 
@@ -22,8 +23,8 @@ error, warn, info, `where`, `fix` and `key` are optional strings; no other keys.
 the finding's stable name in the repair record (gardener.repairs), for a check that has several findings of one id in
 one place. A check changes nothing unless "fix" is true, and then only what its README says. Empty lines are
 ignored; anything else on stdout (a line that is not such an object), an exit code other than 0, more than
-MAX_OUTPUT bytes or a run past its timeout makes the whole check one failed-check finding: the runner never trusts
-part of a broken check's output. stderr (its last 4 KiB) is kept only for the local report and log, never the issue.
+MAX_OUTPUT bytes, a hang or a run past its entry's timeout makes the whole check one failed-check finding: the
+runner never trusts part of a broken check's output. stderr (its last 4 KiB) is kept only for the local report and log, never the issue.
 
 Check programs written in Python can use read_context() and emit() below.
 """
