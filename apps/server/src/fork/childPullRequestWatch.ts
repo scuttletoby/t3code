@@ -1,7 +1,8 @@
 /**
  * Fork (issue 851): a PR a local `delegate_task` child links itself is watched for its parent
  * through upstream's PullRequestWatchService, once per child and PR, unless the parent already has
- * it on its list. Off unless `childPullRequestWatch`. Docs: docs/fork/README.md.
+ * it on its list. Off unless `childPullRequestWatch`. Docs: docs/fork/README.md. With the setting
+ * on or off, each watched link's judged head goes into the head ledger (issue 860 S2).
  */
 import type {
   OrchestrationV2AppThread,
@@ -22,6 +23,7 @@ import {
   threadPullRequestKeysEqual,
   threadPullRequestsOf,
 } from "../sourceControl/threadPullRequests.ts";
+import * as HeadLedger from "./budgets/headLedger.ts";
 import { isDelegatedTask } from "./delegatedResults/delegatedResults.ts";
 
 /**
@@ -37,6 +39,27 @@ const CHILD_LINK_SOURCES: ReadonlySet<ThreadPullRequestLink["source"]> = new Set
 ]);
 
 type PullRequestKey = Pick<ThreadPullRequestLink, "host" | "repository" | "number">;
+
+/**
+ * A watch's head once every check on it ended: green, or red with the checks that failed. Null
+ * while a check runs or waits on an approval, before its first trusted read, and with no head.
+ */
+const judgedHeadOf = (
+  watch: NonNullable<ThreadPullRequestLink["watch"]>,
+): HeadLedger.JudgedPush | null => {
+  if (
+    watch.headSha === null ||
+    watch.checksPending !== false ||
+    watch.awaitingBaseline !== undefined ||
+    (watch.awaitingApproval?.length ?? 0) > 0
+  ) {
+    return null;
+  }
+  if (watch.failedChecks.length > 0) {
+    return { head: watch.headSha, result: "red", failures: watch.failedChecks };
+  }
+  return watch.passed ? { head: watch.headSha, result: "green", failures: [] } : null;
+};
 
 /** One child and PR, once. */
 const handledKey = (childThreadId: ThreadId, link: PullRequestKey): string =>
@@ -104,6 +127,7 @@ export const make = Effect.fn("ChildPullRequestWatch.make")(function* () {
   const threads = yield* ThreadManagement.ThreadManagementService;
   const watches = yield* PullRequestWatchService.PullRequestWatchService;
   const settings = yield* ServerSettingsService;
+  const ledger = yield* HeadLedger.HeadLedger;
   // Child and PR keys acted on, with when; kept for twice the freshness window, after which a
   // link is too old to act on anyway.
   const handled = new Map<string, number>();
@@ -209,9 +233,26 @@ export const make = Effect.fn("ChildPullRequestWatch.make")(function* () {
     return { type: "acted", parentThreadId, links } satisfies ReactOutcome;
   });
 
+  /**
+   * A head already in the ledger with this result is left in its place: a thread whose watch was
+   * read before another thread's newer head must not move its older head after that one.
+   */
+  const recordHeads = Effect.fn("ChildPullRequestWatch.recordHeads")(function* (
+    thread: OrchestrationV2AppThread,
+  ) {
+    for (const link of threadPullRequestsOf(thread)) {
+      const push = link.watch === undefined ? null : judgedHeadOf(link.watch);
+      if (push === null) continue;
+      const known = yield* ledger.pushes(link);
+      if (known.some((entry) => HeadLedger.samePush(entry, push))) continue;
+      yield* ledger.record(link, push);
+    }
+  });
+
   const onEvent = (event: OrchestrationV2DomainEvent) =>
     event.type === "thread.pull-request-synced"
-      ? react(event.payload).pipe(
+      ? recordHeads(event.payload).pipe(
+          Effect.andThen(react(event.payload)),
           Effect.asVoid,
           Effect.catchCause((cause) =>
             Effect.logWarning("child pull request watch: check failed", {
@@ -226,7 +267,7 @@ export const make = Effect.fn("ChildPullRequestWatch.make")(function* () {
     yield* forkParked(Stream.runForEach(threads.streamDomainEvents, onEvent));
   });
 
-  return { react, start, handled };
+  return { react, recordHeads, start, handled };
 });
 
 /**
@@ -235,4 +276,7 @@ export const make = Effect.fn("ChildPullRequestWatch.make")(function* () {
  */
 export const layer = Layer.effectDiscard(
   make().pipe(Effect.flatMap((service) => service.start())),
-).pipe(Layer.provide(PullRequestWatchService.layer));
+).pipe(
+  // The head ledger is shared with the armed sweep: layers memoize by reference.
+  Layer.provide(Layer.mergeAll(PullRequestWatchService.layer, HeadLedger.layer)),
+);

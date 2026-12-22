@@ -1,0 +1,5 @@
+- Change: One pushed-heads ledger (`fork-head-ledger.json` in the state directory): each pull request's last 10 heads whose checks all ended, green or red with the failed checks, for the loop detector (#860). The armed PR sweep and every watched pull request's reads feed it, so the history exists with the sweep off; the pushes the sweep's own file kept are imported once.
+- Why: The loop history lived only in the armed sweep, off by default, so on a default install nothing fed the loop detector.
+- Setting: none
+- Default: always
+- PR: [#2504](https://github.com/scuttletoby/t3code/pull/2504)

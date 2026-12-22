@@ -15,6 +15,7 @@ import {
   type Tracked,
   wakeKey,
 } from "./armedJudge.ts";
+import { type JudgedPush, recordPush } from "../budgets/headLedger.ts";
 
 const MIN = 60_000;
 const NOW = 1_000 * MIN;
@@ -48,7 +49,6 @@ const tracked = (overrides: Partial<Tracked> = {}): Tracked => ({
   rerunSince: null,
   missingSince: null,
   armedSeen: true,
-  pushes: [],
   ...overrides,
 });
 
@@ -66,23 +66,26 @@ const pending = (name: string): ArmedCheck => ({ name, state: "pending", complet
 function sweeper() {
   const noGrace = { ...settings, rerunGraceMinutes: 0 };
   let previous: Tracked | undefined;
-  const sweep = (head: string, checks: ArmedCheck[]) => {
-    let judged = judgePull({
+  // The head ledger, as the sweep keeps it.
+  let pushes: ReadonlyArray<JudgedPush> = [];
+  const judge = (head: string, checks: ArmedCheck[]) => {
+    const judged = judgePull({
       pull: pull({ head, checks }),
       previous,
+      pushes,
       nowMs: NOW,
       settings: noGrace,
     });
-    judged = judgePull({
-      pull: pull({ head, checks }),
-      previous: judged.next!,
-      nowMs: NOW,
-      settings: noGrace,
-    });
+    if (judged.push !== undefined) pushes = recordPush(pushes, judged.push);
     previous = judged.next!;
-    return judged.verdict.type === "wake" ? judged.verdict.detail : judged.verdict.type;
+    return judged;
   };
-  return { sweep, pushes: () => previous?.pushes ?? [] };
+  const sweep = (head: string, checks: ArmedCheck[]) => {
+    judge(head, checks);
+    const { verdict } = judge(head, checks);
+    return verdict.type === "wake" ? verdict.detail : verdict.type;
+  };
+  return { sweep, pushes: () => pushes };
 }
 
 interface Row {
@@ -235,7 +238,13 @@ const rows: ReadonlyArray<Row> = [
 
 describe("judgePull", () => {
   it.each(rows)("$name", (row) => {
-    const judged = judgePull({ pull: row.pull, previous: row.previous, nowMs: NOW, settings });
+    const judged = judgePull({
+      pull: row.pull,
+      previous: row.previous,
+      pushes: [],
+      nowMs: NOW,
+      settings,
+    });
     const verdict =
       judged.verdict.type === "wake" ? `wake:${judged.verdict.reason}` : judged.verdict.type;
     expect(verdict).toBe(row.verdict);
@@ -251,12 +260,14 @@ describe("judgePull", () => {
     const first = judgePull({
       pull: pull({ armed: false }),
       previous: tracked(),
+      pushes: [],
       nowMs: NOW,
       settings,
     });
     const second = judgePull({
       pull: pull({ armed: false }),
       previous: first.next!,
+      pushes: [],
       nowMs: NOW + 5 * MIN,
       settings,
     });
@@ -267,7 +278,7 @@ describe("judgePull", () => {
     // A first run fails at +13, fork-ci re-runs it at +25; the head is 30 min old at +30.
     const at = (minutes: number) => NOW + minutes * MIN;
     const step = (previous: Tracked | undefined, minutes: number, checks: ArmedCheck[]) =>
-      judgePull({ pull: pull({ checks }), previous, nowMs: at(minutes), settings });
+      judgePull({ pull: pull({ checks }), previous, pushes: [], nowMs: at(minutes), settings });
     const first = step(undefined, 0, [pending("test")]);
     const failedRun = { name: "test", state: "failure" as const, completedAt: at(13) };
     const red = step(first.next!, 13, [failedRun]);
@@ -294,6 +305,7 @@ describe("judgePull", () => {
     const judged = judgePull({
       pull: pull({ checks: [failed("lint", 20), failed("test", 15)] }),
       previous: undefined,
+      pushes: [],
       nowMs: NOW,
       settings,
     });
@@ -313,6 +325,7 @@ describe("judgePull", () => {
         labels: [BLOCKED_LABEL],
       }),
       previous: undefined,
+      pushes: [],
       nowMs: NOW,
       settings,
     });
@@ -377,6 +390,7 @@ describe("judgePull", () => {
     const judged = judgePull({
       pull: pull({ checks: [failed("test", 0)] }),
       previous: undefined,
+      pushes: [],
       nowMs: NOW,
       settings: { ...settings, rerunGraceMinutes: 0 },
     });
