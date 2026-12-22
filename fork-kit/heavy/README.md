@@ -783,7 +783,10 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   x 1.15, rounded up to 128 MB; so one huge run never sets a cost, and an old spike stops pricing agents after a
   day; the start cost until 10 runs in that window and when there is none, then never below half of it, never above
   4x it; one shared case file, `agent-learning.json`, checks both). Each run keeps when it ended; the runs of an
-  older `agent-runs.json` have no time, so they count as old (its live scopes are kept). Two
+  older `agent-runs.json` have no time, so they count as old (its live scopes are kept). Each run also keeps
+  `peakS`, the seconds from its first reading to the reading that saw its peak (#1816: the data to tune the rule's
+  `growthRoom.agentSettledSeconds` from; learning never reads it). It is as fine as the readings are frequent; a
+  scope a kit before it followed keeps none unless its peak rises again. Two
   readers at once record a run once: under the file lock a scope that is no longer followed is followed again
   only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
   scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents cost
@@ -936,10 +939,11 @@ Two thin callers come with it:
   here) the wall clock alone counts, and any question's time in the future starts again now.
 - `bin/agent-slots` (not linked onto PATH: a host wires it in itself): a Claude Code hook (UserPromptSubmit, Stop)
   for orchestrator sessions: free agent slots are the smaller of the process limit and the machine's `fits` for
-  its kind. With `t3_server_state` (the T3 home's `userdata/server-runtime.json`) in its config, the running agents
-  and the limit are T3's slot gate's own count (`server.agentSlots`), read by `fork-kit/common/t3_slot_count.py`
-  (the reader agent-guards' hook uses too, #849); a stale or unreadable count falls back to the process count and
-  the line says why. `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
+  its kind. The running agents and the limit are T3's slot gate's own count (`server.agentSlots`), read by
+  `fork-kit/common/t3_slot_count.py` (the reader agent-guards' hook uses too, #849) from this machine's T3 home
+  (`$T3CODE_HOME`, else `~/.t3`), or the `userdata/server-runtime.json` that `t3_server_state` in its config names;
+  a stale or unreadable count falls back to the process count and the line says why (no T3 home and nothing named:
+  the process count, quietly). `--help` prints its usage: heavy-install's self-test starts each of the three commands of a new copy
   (`bin/heavy`, `bin/t3-capacity`, `bin/agent-slots`) with it before the copy is switched in.
 
 A `heavy facts` that does not answer within 5 s (it is killed), fails or prints something else is never free for

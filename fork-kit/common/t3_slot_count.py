@@ -6,6 +6,11 @@ The server writes `agent-slots.json` beside the home's `server-runtime.json` at 
 (apps/server/src/fork/agentSlotsCountFile.ts): {"version": 1, "pid", "writtenAt", "slots": {"used", "max"}}.
 `slots` is null while slots are off or the count cannot be read; `max` is null with no machine limit.
 
+Which T3: the runtime file a hook's setting names, else this machine's own T3 home (`$T3CODE_HOME`, which T3 gives
+the agents it starts, else ~/.t3, the server's default), so no machine file has to name it (#849 S3, #2376: no
+per-machine paths). With no setting and no server-runtime.json there, T3 is not on this machine: `read_named` says
+nothing and the hooks count processes.
+
 The count is used only for the pid in server-runtime.json and while under 90 s old. A link or a pipe is never
 read, and nothing is read past 64 KiB. Standard library only; it never raises.
 Tests: fork-kit/agent-guards/tests/agent-slots.test.py, fork-kit/heavy/tests/facts.test.py (AgentSlots).
@@ -33,6 +38,27 @@ def _read_json(path):
 
 def _count(v):
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
+def default_runtime(env=None):
+    """This machine's T3 home's userdata/server-runtime.json: $T3CODE_HOME, else ~/.t3 (the server's default)."""
+    env = os.environ if env is None else env
+    home = env.get('T3CODE_HOME') or os.path.join(os.path.expanduser('~'), '.t3')
+    return os.path.join(home, 'userdata', 'server-runtime.json')
+
+
+def read_named(named, now=None, env=None):
+    """`read` of the runtime file `named` names, else of this machine's T3 home (`default_runtime`). None: nothing
+    named and no server-runtime.json there (no T3 on this machine, nothing to say). Never raises."""
+    if named:
+        return read(named, now)
+    try:
+        runtime = default_runtime(env)
+        if not os.path.lexists(runtime):
+            return None
+    except Exception:   # noqa: BLE001 - no home to resolve: no T3 here
+        return None
+    return read(runtime, now)
 
 
 def read(runtime, now=None):
