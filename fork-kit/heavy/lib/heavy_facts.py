@@ -1373,7 +1373,8 @@ def cgroup_tier(cgroup, uid):
 
 
 AGENT_RUNS_FILE = 'agent-runs.json'             # #882 D5: the peaks of this user's finished agent scopes
-AGENT_RUNS_VERSION = 3                          # v3: runs {mb, atMs}; v2: runs bare MB (no time), live by kind
+AGENT_RUNS_VERSION = 3                          # v3: runs {mb, atMs[, peakS]}; v2: runs bare MB (no time), live by
+#                                                 kind
 #                                                 (v1: one list, any T3 scope)
 AGENT_LIVE_MAX = 256                            # live scopes kept at most (more: the newest stay, a note)
 AGENT_STEP_MB = 32                              # a live peak is kept rounded up to this: fewer writes, never lower
@@ -1429,8 +1430,10 @@ def _scope_gone(rel):
 
 
 def read_agent_runs(rule, path, notes):
-    """(runs {kind: [{mb, atMs}]}, live {scope: {kind, mb, first, last}}, writable) from the agent runs file (first,
-    last: the epoch seconds of the scope's first and last reading; None when the entry has none). Missing, broken,
+    """(runs {kind: [{mb, atMs[, peakS]}]}, live {scope: {kind, mb, first, last, peak}}, writable) from the agent runs
+    file (first, last, peak: the epoch seconds of the scope's first and last reading and of the one its kept peak last
+    rose at; None when the entry has none; peakS: a finished run's peak - first, #1816 item 6; a file without them,
+    from a kit before them, reads as before). Missing, broken,
     another shape or a version before 2: no runs (the start cost; the next write starts it again). Version 2: its runs
     are bare MB with no time, so they count as old (no runs, the start cost), its live scopes are kept. A newer kit's:
     no runs and never written (as the server's agent-peaks.json). Bad entries are dropped: a run goes through
@@ -1457,15 +1460,17 @@ def read_agent_runs(rule, path, notes):
         if kind in kinds and isinstance(peaks, list):
             for peak in peaks:
                 peak = peak if isinstance(peak, dict) else {'mb': peak}        # v2's bare MB: no time, no run
-                runs[kind] = cr.record_agent_peak(runs.get(kind, []), peak.get('mb'), peak.get('atMs'))
+                runs[kind] = cr.record_agent_peak(runs.get(kind, []), peak.get('mb'), peak.get('atMs'),
+                                                  peak.get('peakS'))
     live = {}
     for scope, rec in data['live'].items():
         rec = rec if isinstance(rec, dict) else {}
         mb = rec.get('mb')
         if (isinstance(scope, str) and scope.startswith('/') and rec.get('kind') in kinds and cr.is_num(mb)
                 and 0 < mb <= MAX_LIVE_MB):
-            first, last = (rec.get(k) if cr.is_num(rec.get(k)) and rec[k] > 0 else None for k in ('first', 'last'))
-            live[scope] = {'kind': rec['kind'], 'mb': math.ceil(mb), 'first': first, 'last': last}
+            first, last, peak = (rec.get(k) if cr.is_num(rec.get(k)) and rec[k] > 0 else None
+                                 for k in ('first', 'last', 'peak'))
+            live[scope] = {'kind': rec['kind'], 'mb': math.ceil(mb), 'first': first, 'last': last, 'peak': peak}
     return {k: r for k, r in runs.items() if r}, live, True
 
 
@@ -1537,15 +1542,21 @@ def learn_agents(rule, path, seen, notes, now_s=None):
                     first, last = min(old.get('first') or now_s, now_s), old.get('last')
                     if last is None or last - first < AGENT_RUN_SECONDS:     # once it lasted: no write per reading
                         last = max(last or now_s, now_s)
+                    # peak: when the kept peak last rose (#1816 item 6: how long agents take to reach their peak).
+                    # It moves only with mb, so it costs no write of its own. An entry from a kit before it has none
+                    # until its peak rises again; if it never does, its run keeps no peakS (unknown, never a guess).
+                    peak = now_s if step > old.get('mb', 0) else old.get('peak')
                     live[scope] = {'kind': rec['kind'], 'mb': max(old.get('mb', 0), step), 'first': first,
-                                   'last': last}
+                                   'last': last, 'peak': peak}
                 for scope in sorted(s for s in live if s not in seen and _scope_gone(s)):
                     rec = live.pop(scope)
                     kind, before = rec['kind'], runs.get(rec['kind'], [])
                     lasted = rec['first'] is not None and rec['last'] is not None and \
                         rec['last'] - rec['first'] >= AGENT_RUN_SECONDS
                     if lasted or cr.short_run_counts(rule, before, kind, rec['mb'], now_s * 1000):
-                        runs[kind] = cr.record_agent_peak(before, rec['mb'], now_s * 1000)
+                        peak_s = rec['peak'] - rec['first'] if rec.get('peak') is not None and \
+                            rec['first'] is not None and rec['peak'] >= rec['first'] else None
+                        runs[kind] = cr.record_agent_peak(before, rec['mb'], now_s * 1000, peak_s)
                 if len(live) > AGENT_LIVE_MAX:          # only scopes still there can be this many: keep this read's
                     keep = sorted(live, key=lambda s: (s not in seen, s))[:AGENT_LIVE_MAX]
                     notes.append(f'{len(live)} live agent scopes: only {AGENT_LIVE_MAX} are followed')

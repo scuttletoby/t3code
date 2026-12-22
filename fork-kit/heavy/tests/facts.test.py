@@ -2288,8 +2288,8 @@ class AgentCosts(Case):
         shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
 
     @staticmethod
-    def live(mb, kind=WRITER, first=NOW_S, last=NOW_S):
-        return {'kind': kind, 'mb': mb, 'first': first, 'last': last}
+    def live(mb, kind=WRITER, first=NOW_S, last=NOW_S, peak=NOW_S):
+        return {'kind': kind, 'mb': mb, 'first': first, 'last': last, 'peak': peak}
 
     def test_a_fresh_machine_costs_the_start_value_until_enough_runs_ended(self):
         self.m.agent('live', 250)
@@ -2393,6 +2393,30 @@ class AgentCosts(Case):
             d = self.facts('--kind', WRITER, '--fresh')[1]
             self.assertEqual(self.runs(), {WRITER: [224] * RUNS_TO_LOWER + [1504] * n})
             self.assertEqual(d['memory']['costMb'], cost)
+
+    def test_a_run_keeps_how_long_it_took_to_reach_its_peak(self):
+        # #1816 item 6: tuning agentSettledSeconds needs how long agents take to reach their peak. A run keeps the
+        # seconds from its first reading to the one that saw its peak (peakS); an entry from a kit before it, whose
+        # peak never rose again, keeps none (unknown, never a guess), and runs without it still teach the cost.
+        unit = self.unit(1)
+        for demand, at in ((100, NOW), (300, LATER), (250, NOW + datetime.timedelta(seconds=90))):
+            self.m.agent(None, demand, unit=unit)
+            self.facts('--kind', WRITER, '--fresh', now=at)
+        shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
+        self.facts('--kind', WRITER, '--fresh', now=NOW + datetime.timedelta(seconds=120))
+        self.assertEqual(self.file()['runs'][WRITER], [{'mb': 320, 'atMs': (NOW_S + 120) * 1000, 'peakS': 30}])
+        old = self.unit(2)
+        self.m.agent(None, 200, unit=old)
+        data = self.file()
+        data['live'] = {f'{AGENTS}/{old}': {'kind': WRITER, 'mb': 224, 'first': NOW_S, 'last': LATER_S}}
+        data['runs'][WRITER] += timed([200] * (RUNS_TO_LOWER - 1))
+        with open(self.state(), 'w') as f:
+            json.dump(data, f)
+        self.facts('--kind', WRITER, '--fresh', now=LATER)
+        shutil.rmtree(self.m.root + f'{AGENTS}/{old}')
+        d = self.facts('--kind', WRITER, '--fresh', now=LATER)[1]
+        self.assertEqual(self.file()['runs'][WRITER][-1], {'mb': 224, 'atMs': LATER_S * 1000})
+        self.assertEqual(d['memory']['costMb'], learned_mb([320] + [200] * (RUNS_TO_LOWER - 1) + [224], WRITER))
 
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
         # memory.stat gone: the scope is not counted at all; unreadable (EACCES) or broken: it owes its full cost.
@@ -3777,7 +3801,7 @@ class CpuBrake(Case):
 
 
 class AgentSlots(Case):
-    def hook(self, event, alive, heavy=None, active=False, max_alive=10, t3_state=None):
+    def hook(self, event, alive, heavy=None, active=False, max_alive=10, t3_state=None, more_env=None):
         q, s, conf = (os.path.join(self.tmp, n) for n in ('q.md', 's.txt', 'c.json'))
         with open(q, 'w') as f:
             f.write('# Q\n## Ready\n- #1 a\n- #2 b\n## Waiting\n- #3 c\n')
@@ -3787,6 +3811,8 @@ class AgentSlots(Case):
             json.dump(dict({'sessions_file': s, 'queue': q, 'max_alive': max_alive},
                            **({'t3_server_state': t3_state} if t3_state else {})), f)
         env = self.m.env(AGENT_SLOTS_CONFIG=conf, AGENT_SLOTS_ALIVE=str(alive), PWD=self.work)
+        env.pop('T3CODE_HOME', None)                                # the T3 running these tests is not the hook's
+        env.update(more_env or {})
         if heavy:
             env['AGENT_SLOTS_HEAVY'] = heavy
         p = subprocess.run([SLOTS], input=json.dumps({'hook_event_name': event, 'session_id': 'ORCH',
@@ -3843,6 +3869,18 @@ class AgentSlots(Case):
         self.assertEqual(self.hook('Stop', 9, heavy, t3_state=state)['decision'], 'block')
         self.t3({'used': 4, 'max': 4})                              # full in T3: a stop passes, whatever pgrep says
         self.assertIsNone(self.hook('Stop', 0, heavy, t3_state=state))
+
+    def test_without_t3_server_state_the_count_is_this_machines_t3s(self):
+        # #849 S3: nothing names the T3 home; the hook reads T3's own ($T3CODE_HOME, else ~/.t3), and with neither
+        # it counts processes and says nothing more
+        heavy = self.fits(5)
+        home = os.path.dirname(os.path.dirname(self.t3({'used': 2, 'max': 4})))
+        msg = self.context(9, heavy, more_env={'T3CODE_HOME': home})
+        self.assertIn("Agent slots: 2/4 taken in T3's slot gate, 2 free", msg)
+        os.rename(home, os.path.join(self.m.home, '.t3'))           # ~/.t3: the server's default home
+        self.assertIn("Agent slots: 2/4 taken in T3's slot gate, 2 free", self.context(9, heavy))
+        shutil.rmtree(os.path.join(self.m.home, '.t3'))
+        self.assertIn('Agent slots: 9/10 claude processes alive, 1 free (machine fits', self.context(9, heavy))
 
     def test_a_finished_or_crashed_child_frees_its_slot_with_the_servers_next_count(self):
         heavy = self.fits(5)
