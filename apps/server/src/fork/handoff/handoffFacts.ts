@@ -12,6 +12,7 @@ import {
   backgroundWorkHoldsCompletion,
   derivePendingBackgroundWork,
 } from "@t3tools/shared/orchestrationV2PendingBackgroundWork";
+import { runRanAfter } from "@t3tools/shared/orchestrationV2ThreadError";
 
 import { isActiveRun } from "../../orchestration-v2/CommandPolicy.ts";
 import type { HandoffBlocker, HandoffFacts } from "./handoffDecision.ts";
@@ -53,11 +54,12 @@ export function parseHandoffMessageId(
 }
 
 /**
- * Write turn message id: `handoff-write:<thread>:<run>`, then `:account` (account order),
- * `:fallback` (any trigger but idle), `:loud` (alerts). The command id has no suffix, so a second
- * trigger for the run cannot start a second write turn.
+ * Write turn message id: `handoff-write:<thread>:<run>`, then `:resend` (sent again after a restart;
+ * first, so readers of the last marks still read them), `:account` (account order), `:fallback` (any
+ * trigger but idle), `:loud` (alerts). The command id has no other mark: one write turn per trigger.
  */
 export const HANDOFF_WRITE_PREFIX = "handoff-write:";
+export const HANDOFF_RESEND_MARK = ":resend";
 export const HANDOFF_ACCOUNT_SUFFIX = ":account";
 export const HANDOFF_FALLBACK_SUFFIX = ":fallback";
 export const handoffWriteIds = (
@@ -67,15 +69,20 @@ export const handoffWriteIds = (
     readonly loud?: boolean;
     readonly fallback?: boolean;
     readonly account?: boolean;
+    readonly resend?: boolean;
   } = {},
-) => ({
-  commandId: `server:${HANDOFF_WRITE_PREFIX}${threadId}:${sourceRunId}`,
-  messageId: `${HANDOFF_WRITE_PREFIX}${threadId}:${sourceRunId}${marks.account === true ? HANDOFF_ACCOUNT_SUFFIX : ""}${marks.fallback === true ? HANDOFF_FALLBACK_SUFFIX : ""}${marks.loud === true ? HANDOFF_LOUD_SUFFIX : ""}`,
-});
+) => {
+  const resend = marks.resend === true ? HANDOFF_RESEND_MARK : "";
+  return {
+    commandId: `server:${HANDOFF_WRITE_PREFIX}${threadId}:${sourceRunId}${resend}`,
+    messageId: `${HANDOFF_WRITE_PREFIX}${threadId}:${sourceRunId}${resend}${marks.account === true ? HANDOFF_ACCOUNT_SUFFIX : ""}${marks.fallback === true ? HANDOFF_FALLBACK_SUFFIX : ""}${marks.loud === true ? HANDOFF_LOUD_SUFFIX : ""}`,
+  };
+};
 
 /**
  * The source run a write turn's message id names, whether it alerts, whether the fallback
- * follows its failure, and whether the account order started it; null for any other id.
+ * follows its failure, whether the account order started it, and whether it is the send again
+ * after a restart; null for any other id.
  */
 export function parseHandoffWrite(
   threadId: ThreadId,
@@ -85,6 +92,7 @@ export function parseHandoffWrite(
   readonly loud: boolean;
   readonly fallback: boolean;
   readonly account: boolean;
+  readonly resend: boolean;
 } | null {
   const prefix = `${HANDOFF_WRITE_PREFIX}${threadId}:`;
   if (!messageId.startsWith(prefix)) return null;
@@ -94,23 +102,54 @@ export function parseHandoffWrite(
   const fallback = rest.endsWith(HANDOFF_FALLBACK_SUFFIX);
   if (fallback) rest = rest.slice(0, -HANDOFF_FALLBACK_SUFFIX.length);
   const account = rest.endsWith(HANDOFF_ACCOUNT_SUFFIX);
-  const runId = account ? rest.slice(0, -HANDOFF_ACCOUNT_SUFFIX.length) : rest;
-  return runId === "" ? null : { runId, loud, fallback, account };
+  if (account) rest = rest.slice(0, -HANDOFF_ACCOUNT_SUFFIX.length);
+  const resend = rest.endsWith(HANDOFF_RESEND_MARK);
+  const runId = resend ? rest.slice(0, -HANDOFF_RESEND_MARK.length) : rest;
+  return runId === "" ? null : { runId, loud, fallback, account, resend };
 }
+
+/**
+ * A handoff's first send or a write turn that was cancelled before it started, which
+ * `HandoffService.rearm` sends once more when a restart's recovery cancelled it (`:retry1` and
+ * `:resend` are those sends, so neither is sent again).
+ */
+const sentAgainAfterRestart = (threadId: ThreadId, run: OrchestrationV2Run) => {
+  if (run.status !== "cancelled" || run.startedAt !== null) return false;
+  if (run.restartContinuationOfRunId !== undefined) return false;
+  const handoff = parseHandoffMessageId(threadId, run.userMessageId);
+  if (handoff !== null) return !handoff.retry;
+  return parseHandoffWrite(threadId, run.userMessageId)?.resend === false;
+};
+
+/** The run that ended last of those not queued (upstream's `runRanAfter`), if it is sent again. */
+export const cutSendToRepeat = (
+  threadId: ThreadId,
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): OrchestrationV2Run | undefined => {
+  const newest = withoutQueued({ runs }).runs.reduce<OrchestrationV2Run | undefined>(
+    (latest, run) => (latest === undefined || runRanAfter(run, latest) ? run : latest),
+    undefined,
+  );
+  return newest !== undefined && sentAgainAfterRestart(threadId, newest) ? newest : undefined;
+};
 
 /** The source run a write turn's message id names; null for any other id. */
 export const parseHandoffWriteMessageId = (threadId: ThreadId, messageId: string): string | null =>
   parseHandoffWrite(threadId, messageId)?.runId ?? null;
 
-/** Whether two message ids are one handoff, or one write turn, of a source run; `:loud` and the other marks aside. */
+/**
+ * Whether two message ids are one send of a source run's handoff or write turn: a `:retry1` or a
+ * `:resend` is a send of its own; `:loud` and the other marks aside.
+ */
 export function sameHandoffMessage(threadId: ThreadId, left: string, right: string): boolean {
   const handoff = parseHandoffMessageId(threadId, left);
   if (handoff !== null) {
     const other = parseHandoffMessageId(threadId, right);
     return other?.runId === handoff.runId && other.retry === handoff.retry;
   }
-  const write = parseHandoffWriteMessageId(threadId, left);
-  return write !== null && write === parseHandoffWriteMessageId(threadId, right);
+  const write = parseHandoffWrite(threadId, left);
+  const other = parseHandoffWrite(threadId, right);
+  return write !== null && other?.runId === write.runId && other.resend === write.resend;
 }
 
 /** More than upstream's chain of restart continuations (3, `RestartContinuation.ts`) ever makes. */
@@ -423,12 +462,24 @@ export function handoffDispatchDropped(
   const latest = latestStartedRun(projection.runs);
   // A write turn starts only at its source run.
   if (handoff === null) return latest?.id !== write;
-  // The retry follows only its own failed or recovery-cancelled first send: never a stopped one, and never a retry.
+  // The retry follows only its own failed or recovery-cancelled first send (one cancelled before
+  // it started, too, when nothing started since): never a stopped one, and never a retry.
   if (handoff.retry) {
+    const first = command.messageId.slice(0, -HANDOFF_RETRY_SUFFIX.length);
+    const own =
+      latest?.userMessageId === first
+        ? latest
+        : projection.runs.find(
+            (run) =>
+              run.userMessageId === first &&
+              run.status === "cancelled" &&
+              run.startedAt === null &&
+              (latest === undefined || run.ordinal > latest.ordinal),
+          );
     return (
       handoff.runId.endsWith(HANDOFF_RETRY_SUFFIX) ||
-      latest?.userMessageId !== command.messageId.slice(0, -HANDOFF_RETRY_SUFFIX.length) ||
-      (latest.status !== "failed" && latest.status !== "cancelled")
+      own === undefined ||
+      (own.status !== "failed" && own.status !== "cancelled")
     );
   }
   // After its source run, only that run's own write turn (or its restart continuation), once it

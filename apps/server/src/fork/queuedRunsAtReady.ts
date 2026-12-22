@@ -5,6 +5,7 @@
  */
 import { CommandId, type OrchestrationV2Run, type ThreadId } from "@t3tools/contracts";
 import { latestExecutedRun } from "@t3tools/shared/orchestrationV2ThreadError";
+import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -13,12 +14,16 @@ import * as SqlClient from "effect/sql/SqlClient";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { forkParked } from "../serverActivation.ts";
+import * as ServerSettings from "../serverSettings.ts";
 import * as ServerLifecycleEvents from "../serverLifecycleEvents.ts";
 import * as WorkAdmission from "../workAdmission.ts";
-import { HANDOFF_MESSAGE_PREFIX, HANDOFF_WRITE_PREFIX } from "./handoff/handoffFacts.ts";
-
-/** `ProviderRuntimeRecoveryService` commits each thread's changes under such a command id. */
-const RECOVERY_COMMAND_PREFIX = "command:runtime-reconcile:";
+import {
+  HANDOFF_MESSAGE_PREFIX,
+  HANDOFF_WRITE_PREFIX,
+  cutSendToRepeat,
+} from "./handoff/handoffFacts.ts";
+import { threadHandoffSettings } from "./handoff/handoffOwner.ts";
+import { RECOVERY_COMMAND_PREFIX } from "./handoff/recoveryCancels.ts";
 
 /** An older message waits for the person: its moment may have passed. Events are kept a day too. */
 const MAX_QUEUED_AGE_HOURS = 24;
@@ -86,6 +91,7 @@ const resumeHeldQueues = Effect.gen(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const sql = yield* SqlClient.SqlClient;
+  const settings = yield* ServerSettings.ServerSettingsService;
 
   const resumeThread = Effect.fn("QueuedRunsAtReady.resumeThread")(function* (threadId: ThreadId) {
     const { thread, runs } = yield* projections.getThreadRecords(threadId, ["runs"]);
@@ -121,13 +127,23 @@ const resumeHeldQueues = Effect.gen(function* () {
         AND stream_id = ${threadId} AND event_type IN ('run.created', 'run.updated')
       ORDER BY sequence ASC
     `;
-    // A handoff or write-turn send that recovery cancelled before it started (e.g. continuation
-    // off or resend limit hit) is no work cut: no send starts it again (handoffRunRemoved), so
-    // the queue goes on here and the next turn end decides again.
+    // A handoff or write-turn send that recovery cancelled before it started is no work cut when
+    // nothing sends it again (handoffRunRemoved): the queue goes on here and the next turn end
+    // decides again. Where threads continue after a restart, `HandoffService.rearm` sends the
+    // newest one again and the queue waits for it (`sendCutAgain`).
+    const current = yield* settings.getSettings;
+    const cut = cutSendToRepeat(threadId, runs);
+    const sentAgain =
+      cut !== undefined &&
+      resolveProjectSettings(current, thread.projectId).settings.continueThreadsAfterServerUpdate &&
+      threadHandoffSettings(current, thread.projectId, threadId).mode === "handoff"
+        ? cut.id
+        : undefined;
     const handoffsCut = new Set<string>(
       runs.flatMap((run) =>
         run.status === "cancelled" &&
         run.startedAt === null &&
+        run.id !== sentAgain &&
         (run.userMessageId.startsWith(HANDOFF_MESSAGE_PREFIX) ||
           run.userMessageId.startsWith(HANDOFF_WRITE_PREFIX))
           ? [run.id]
