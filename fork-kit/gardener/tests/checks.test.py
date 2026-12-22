@@ -894,6 +894,27 @@ class InstallDrift(Check):
                                                                           'config': config}))
         self.assertEqual(self.ids(found), ['install-drift.claude-settings-missing'])
 
+    def test_a_user_copy_older_than_main_is_reported(self):
+        src = os.path.join(self.tmp, 'src')
+        os.makedirs(os.path.join(src, 'bin'))
+        with open(os.path.join(src, 'bin', 'tool'), 'w') as f:
+            f.write('new\n')
+        self.git(src, 'init', '-q')
+        self.git(src, 'add', '-A')
+        self.git(src, 'commit', '-q', '-m', 'tool')
+        if not os.path.isdir(os.path.join(self.root, '.git')):
+            self.git(self.root, 'init', '-q')
+        self.git(self.root, 'fetch', '-q', src, '+HEAD:refs/remotes/origin/main')
+        os.makedirs(self.prefix + '/home/u/tool')
+        with open(self.prefix + '/home/u/tool/tool', 'w') as f:
+            f.write('old\n')
+        opts = self.opts(userCopies={'/home/u/tool/tool': 'bin/tool'})
+        found = self.run_check('install-drift', opts)
+        self.assertEqual((self.ids(found), found[0]['severity']), (['install-drift.user-copy'], 'warn'))
+        with open(self.prefix + '/home/u/tool/tool', 'w') as f:
+            f.write('new\n')
+        self.assertEqual(self.run_check('install-drift', opts), [])
+
     @unittest.skipIf(os.geteuid() == 0, 'root reads everything')
     def test_unreadable_paths_are_a_note_not_drift(self):
         os.makedirs(self.prefix + '/opt/kit-a/private')
