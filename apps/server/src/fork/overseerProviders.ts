@@ -27,10 +27,10 @@ import { overseerWaitRefusal } from "./overseerThreads.ts";
 import type { RoleQuestionRole } from "./roleQuestion.ts";
 
 /** The file's name, in the folder of the server's server-runtime.json. */
-export const OVERSEER_THREADS_FILE = "overseer-threads.json";
+const OVERSEER_THREADS_FILE = "overseer-threads.json";
 
 /** How often the file is checked against the roles and sessions; it is written only on a change. */
-export const OVERSEER_THREADS_INTERVAL = Duration.seconds(2);
+const OVERSEER_THREADS_INTERVAL = Duration.seconds(2);
 
 /** The provider whose sessions carry their role on the process and refuse waits in a hook. */
 const CLAUDE_DRIVER = "claudeAgent";
@@ -40,7 +40,7 @@ const CLAUDE_DRIVER = "claudeAgent";
  * file and the MCP check have only the thread id. A pointer to an archived or deleted thread names
  * a thread that runs no session, so it changes nothing.
  */
-export function roleByPointer(
+function roleByPointer(
   roles: ThreadRoles | null | undefined,
   threadId: ThreadId,
   assistantEnabled: boolean,
