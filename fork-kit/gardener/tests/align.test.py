@@ -402,7 +402,8 @@ class Kits(Base):
         self.assertFalse(align.read_state(self.cfg['kitsState']).get('kits'))   # no kit marked failed
         self.assertFalse(os.path.exists(os.path.dirname(self.archive(SHA[8]))))
         self.env.no_download = set()
-        with mock.patch.object(self.env, 'archive', lambda repo, sha, path, mirror: open(path, 'wb').write(b'\x1f\x8b')):
+        cut = lambda repo, sha, path, mirror: open(path, 'wb').write(b'\x1f\x8b')   # noqa: E731
+        with mock.patch.object(self.env, 'archive', cut):
             with self.assertRaisesRegex(align.Unreadable, 'archive of release .* is broken'):   # cut short
                 align.apply_kits(self.cfg, self.env, NOW)
         self.assertEqual(self.boots(), [])
