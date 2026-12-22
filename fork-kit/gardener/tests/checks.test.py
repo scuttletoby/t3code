@@ -3592,30 +3592,52 @@ MUTATIONS = {
         'checks/checkouts', "if not (e.code == 129 and 'unknown option' in str(e) and 'source' in str(e)):",
         'if False:', 'Checkouts.test_check_attr_failing_for_another_reason_is_no_fast_forward'),
     "checkouts: an ignored .gitattributes counts every filter": (
-        'checks/checkouts', "    if ignored_attributes(top, written):\n        return sorted(drivers)\n", '',
+        'checks/checkouts', "    if unread_attributes(top, written, target):\n        return sorted(drivers)\n", '',
         'Checkouts.test_an_ignored_gitattributes_the_checkout_would_read_counts_every_filter'),
     "checkouts: ignored .gitattributes files below the top folder are listed": (
         'checks/checkouts', ", ':(glob,icase,top)**/.gitattributes')", ')',
         'Checkouts.test_an_ignored_gitattributes_in_a_folder_above_a_written_file_counts_every_filter'),
     "checkouts: every folder above a written file counts": (
-        'checks/checkouts', '        while d and d not in folders:', '        while False:',
+        'checks/checkouts', "            d = os.path.dirname(d)\n", "            break\n",
         'Checkouts.test_an_ignored_gitattributes_in_a_folder_above_a_written_file_counts_every_filter'),
     "checkouts: an ignored .gitattributes above no written file does not count": (
-        'checks/checkouts', 'if p and os.path.dirname(p).casefold() in folders}', 'if p}',
-        'Checkouts.test_an_ignored_gitattributes_above_no_written_file_holds_nothing_back'),
+        'checks/checkouts', "if p and os.path.join(os.path.dirname(p), '.gitattributes').casefold() in above}",
+        'if p}', 'Checkouts.test_an_ignored_gitattributes_above_no_written_file_holds_nothing_back'),
     "checkouts: folders above a written file are matched without case": (
-        'checks/checkouts', '        d = os.path.dirname(p).casefold()\n', '        d = os.path.dirname(p)\n',
+        'checks/checkouts', "above.setdefault(name.casefold(), set()).add(name)",
+        "above.setdefault(name, set()).add(name)",
         'Checkouts.test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case'),
-    "checkouts: ignored .gitattributes files are listed from the top folder": (
-        'checks/checkouts', "    if ignored_attributes(top, written):", "    if ignored_attributes(folder, written):",
-        'Checkouts.test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case'),
+    "checkouts: an ignored .gitattributes' own folder is matched without case": (
+        'checks/checkouts', "os.path.join(os.path.dirname(p), '.gitattributes').casefold() in above}",
+        "os.path.join(os.path.dirname(p), '.gitattributes') in above}",
+        'Checkouts.test_an_ignored_gitattributes_whose_own_folder_differs_only_in_case_counts'),
+    "checkouts: ignored .gitattributes files are listed in any capitals": (
+        'checks/checkouts', "':(glob,icase,top).gitattributes', ':(glob,icase,top)**/.gitattributes'",
+        "':(glob,top).gitattributes', ':(glob,top)**/.gitattributes'",
+        'Checkouts.test_an_ignored_top_gitattributes_in_other_capitals_counts_every_filter'),
+    "checkouts: a committed .gitattributes in other capitals counts": (
+        'checks/checkouts', "and above.get(p.casefold(), set()) - {p}}", "and above.get(p, set()) - {p}}",
+        'Checkouts.test_a_tracked_gitattributes_in_other_capitals_counts_every_filter'),
+    "checkouts: a committed .gitattributes in a folder of other capitals counts": (
+        'checks/checkouts', "    found |= {p for p in out.split('\\0')", "    found |= {p for p in ()",
+        'Checkouts.test_a_tracked_gitattributes_whose_folder_differs_only_in_case_counts_every_filter'),
+    "checkouts: a path that is not UTF-8 is read as bytes": (
+        'checks/checkouts', "                             errors='surrogateescape', env=",
+        "                             env=",
+        'Checkouts.test_a_path_that_is_not_utf8_never_crashes_the_check'),
+    "checkouts: a git message that is not UTF-8 is shown escaped": (
+        'checks/checkouts', "first = first.encode('utf-8', 'surrogateescape').decode('utf-8', 'backslashreplace')",
+        "first = first", 'Checkouts.test_a_path_that_is_not_utf8_never_crashes_the_check'),
+    "checkouts: a listed folder must be the checkout's top folder": (
+        'checks/checkouts', "own = code == 0 and bool(gitdir) and os.path.samefile(top, folder)",
+        "own = code == 0 and bool(gitdir)",
+        'Checkouts.test_a_listed_folder_that_is_no_checkout_of_its_own_is_never_read_as_the_one_around_it'),
+    "checkouts: git never looks above the checkout": (
+        'checks/checkouts', "env=dict(env, GIT_CEILING_DIRECTORIES=os.path.dirname(repo)))", "env=env)",
+        'Checkouts.test_a_checkout_whose_git_folder_goes_mid_run_never_reaches_the_repository_around_it'),
     "checkouts: the merge goes to the commit that was checked": (
         'checks/checkouts', "'--quiet', target, timeout=RUN_TIMEOUT)", "'--quiet', ref, timeout=RUN_TIMEOUT)",
         'Checkouts.test_the_fast_forward_goes_to_the_commit_the_filters_were_checked_for'),
-    "checkouts: the attributes are read from the top folder": (
-        'checks/checkouts', "_, out = git(top, 'check-attr', '-z', '--stdin', '--source',",
-        "_, out = git(folder, 'check-attr', '-z', '--stdin', '--source',",
-        'Checkouts.test_a_checkout_listed_by_a_folder_inside_it_reads_the_attributes_from_the_top'),
     'install-drift: no prefix option': (
         'checks/install-drift', "prefix = os.environ.get('GARDENER_TEST_PREFIX', '')",
         "prefix = opt.get('prefix') or os.environ.get('GARDENER_TEST_PREFIX', '')",
