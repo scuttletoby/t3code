@@ -34,7 +34,7 @@ export type BudgetCheck =
   | { readonly type: "stopped"; readonly used: number; readonly budget: number };
 
 /** The reason the parent reads at the end of the task's result. No tag in it: a copy sets none. */
-export const budgetStopReason = (used: number, budget: number): string =>
+const budgetStopReason = (used: number, budget: number): string =>
   `Stopped by its token budget: this task used ${used.toLocaleString("en-US")} of its ` +
   `${budget.toLocaleString("en-US")} tokens (input plus output, all of its runs). To go on, send ` +
   "it again with a higher run-budget tag; a continuation of this task counts from this total.";
