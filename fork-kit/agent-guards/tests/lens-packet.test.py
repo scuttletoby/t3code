@@ -11,6 +11,8 @@ import json, os, shutil, subprocess, sys, tempfile, unittest
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
+import guard_env  # noqa: E402,F401
 CMD = os.path.join(KIT, 'bin', 'fork-lens-packet')
 
 SECTIONS = ('## Pull request', '## Pull request comments', '## Commits', '## Lens questions', '## State question', '## Linked issues',

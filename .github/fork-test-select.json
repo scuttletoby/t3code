@@ -435,6 +435,11 @@
       "why": "the install tests: install_fixture.py copies fork-ci/actions/pr-queue (the gardener gate) beside the kit, and fork-kit/common/bootstrap.sh, which they run, names every kit's installer"
     },
     {
+      "test": "fork-kit/common/tests/guard_override.test.py",
+      "reads": ["fork-kit/*/tests/*.test.py"],
+      "why": "it checks that every guard suite imports fork-kit/common/tests/guard_env.py, so a new or changed suite runs it"
+    },
+    {
       "test": ".github/scripts/fork-ci-tests.test.cjs",
       "reads": [
         ".github/**",

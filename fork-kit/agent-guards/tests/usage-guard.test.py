@@ -11,6 +11,8 @@ import tempfile
 import unittest
 
 GUARD = Path(__file__).resolve().parents[1] / 'bin' / 'usage-guard'
+sys.path.insert(0, str(GUARD.parents[2] / 'common' / 'tests'))
+import guard_env  # noqa: E402
 READER = GUARD.parents[2] / 'common' / 't3_codex_usage.py'
 NOW = datetime.datetime(2026, 11, 21, 12, 0, tzinfo=datetime.timezone.utc)
 RUN_GUARD = """
@@ -743,7 +745,7 @@ runpy.run_path(sys.argv[1], run_name="__main__")
                 env = dict(os.environ, HOME=folder, CLAUDE_CONFIG_DIR=str(root / 'claude'),
                            USAGE_GUARD_CONFIG=str(cfg), USAGE_GUARD_MODEL_POLICY='',
                            T3CODE_GUARD_APPROVALS_DIR=str(approvals_dir),
-                           T3CODE_THREAD_ID='thread-override')
+                           T3CODE_THREAD_ID='thread-override', **{guard_env.MACHINE_VAR: str(machine)})
                 env.pop('CLAUDE_PROJECT_DIR', None)
                 ev = {'tool_name': tool, 'tool_input': inp, 'session_id': 's-ov', 'cwd': folder,
                       'tool_use_id': tool_use_id}
