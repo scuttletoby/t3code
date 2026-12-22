@@ -3593,14 +3593,14 @@ MUTATIONS = {
     'a finding id is a dotted name': (
         'contract', "    if not ID.fullmatch(obj['id']):", "    if False:", 'Contract.test_parse_finding'),
     'a branch with no work of its own is not merged': (
-        'checks/worktrees', "return ('merged', f'merged into {base}', False) if has else ('empty', why, False)",
-        "return ('merged', f'merged into {base}', False)", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
+        'checks/worktrees', "return ('merged', f'merged into {base}', base) if has else ('empty', why, base)",
+        "return ('merged', f'merged into {base}', base)", 'Worktrees.test_a_fresh_worktree_is_not_merged'),
     'a rebase is no commit of its own': (
         'common/branch_work.py', '    if any(WORK.match(s.strip()) for s in subjects):',
         "    if any(not s.startswith('branch: Created from') for s in subjects):",
         'Worktrees.test_a_worktree_only_rebased_onto_main_is_not_merged'),
     'worktrees: no removal hint while a merged worktree has files in it': (
-        'checks/worktrees', "            if dirty(t['worktree']):\n", '            if False:\n',
+        'checks/worktrees', "            if files != []:\n", '            if False:\n',
         'Worktrees.test_no_removal_hint_while_a_worktree_has_uncommitted_files'),
     'worktrees: an unused worktree with files in it is no finding': (
         'checks/worktrees', "if no_commits(why) and not dirty(t['worktree']):", 'if no_commits(why):',
@@ -3612,13 +3612,30 @@ MUTATIONS = {
         'checks/worktrees', '        if not up and remote_base and is_ancestor(repo, branch, remote_base):',
         '        if False:', 'Worktrees.test_a_local_branch_with_no_upstream_in_origin_main_is_merged'),
     'worktrees: upstream gone alone is not merged': (
-        'checks/worktrees', '    if pr_num is not None:\n        return \'merged\', f\'merged in PR #{pr_num}\', True',
-        '    if pr_num is not None or branch in gone:\n        return \'merged\', \'gone\', True',
+        'checks/worktrees', '    if pr_num is not None:\n        return \'merged\', f\'merged in PR #{pr_num}\', None',
+        '    if pr_num is not None or branch in gone:\n        return \'merged\', \'gone\', None',
         'Worktrees.test_upstream_gone_is_not_merged_unless_in_base_or_github_merged_pr'),
-    'worktrees: squash-merged PRs use git branch -D': (
-        'checks/worktrees', "    return '-D' if force_delete else '-d'",
-        "    return '-d'",
-        'Worktrees.test_upstream_gone_is_not_merged_unless_in_base_or_github_merged_pr'),
+    'worktrees: a delete hint works from a checkout on another branch': (
+        'checks/worktrees', "git -C {qp(r)} branch -D {q(branch)}'\n", "git -C {qp(r)} branch -d {q(branch)}'\n",
+        'Worktrees.test_a_delete_command_works_whatever_the_main_checkout_has_checked_out'),
+    'worktrees: a delete hint checks the merge it reports first': (
+        'checks/worktrees', "{q(checked)} && ' if checked else ''", "{q(checked)} && ' if False else ''",
+        'Worktrees.test_a_delete_command_works_whatever_the_main_checkout_has_checked_out'),
+    'worktrees: a settled thread with nothing open is not live': (
+        'checks/worktrees', 'if not settled or tid in busy}', 'if True}',
+        'Worktrees.test_a_settled_thread_with_nothing_pending_is_not_live'),
+    'worktrees: an open wait keeps a settled thread live': (
+        'checks/worktrees', "    return {w.get('threadId') for w in waits if w.get('state') in OPEN_WAITS}",
+        '    return set()', 'Worktrees.test_a_settled_thread_with_nothing_pending_is_not_live'),
+    'worktrees: a live child keeps its parent live': (
+        'checks/worktrees', '                live.add(parent)\n', '                pass\n',
+        'Worktrees.test_a_settled_thread_with_nothing_pending_is_not_live'),
+    'review-tiers: the files past the first page are paged': (
+        'checks/review-tiers', '        if paths is not None:  # read once', '        if False:  # read once',
+        'ReviewTiers.test_the_files_of_a_pull_request_over_100_are_paged_and_judged_by_their_tier'),
+    'review-tiers: paths paged before stay': (
+        'checks/review-tiers', "            new.update(paths=old['paths'], pathsComplete=True)", '            pass',
+        'ReviewTiers.test_the_files_of_a_pull_request_over_100_are_paged_and_judged_by_their_tier'),
     'worktrees: no removal hint while a live T3 thread or process uses a worktree': (
         'checks/worktrees', '            in_use = live.worktree_in_use(t[\'worktree\'], repo, branch)\n            if in_use:',
         '            in_use = None\n            if in_use:',

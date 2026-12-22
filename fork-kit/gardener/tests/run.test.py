@@ -903,6 +903,37 @@ class Config(gf.Temp):
             json.dump({'version': 1}, f)
         self.assertEqual(self.run_cli('run')[0], 2)
 
+    def test_the_check_list_is_read_from_the_projects_default_branch(self):
+        """#1064 S4: with checksFile the checks are the file's at the repository's default branch, read each run, so
+        no machine copy goes stale; one it cannot read runs none of them (never an old list), with one error. Both a
+        list here and the file is refused."""
+        good = self.finding_script('demo', GOOD)
+        path = '.t3code/gardener.json'
+        entry = self.project([], checksFile=path)
+        del entry['checks']
+        self.write_machine(entry)
+        self.gh.files[(gf.REPO, path)] = json.dumps({'name': 'example', 'checks': [{'path': good, 'id': 'from-repo'}]})
+        code, out = self.run_cli('run', '--dry-run')
+        self.assertEqual(code, 0, out)
+        self.assertIn('| warn | from-repo | demo.thing: a thing to look at', out)
+        self.assertIn('file', self.gh.calls)
+        self.gh.files[(gf.REPO, path)] = json.dumps({'checks': [{'path': good, 'id': 'renamed'}]})
+        self.assertIn('| warn | renamed | demo.thing', self.run_cli('run', '--dry-run')[1])     # read each run
+        for broken in (None, '{not json', json.dumps({'checks': [{'path': good, 'colour': 1}]})):
+            with self.subTest(broken=broken):
+                if broken is None:
+                    del self.gh.files[(gf.REPO, path)]
+                else:
+                    self.gh.files[(gf.REPO, path)] = broken
+                code, out = self.run_cli('run', '--dry-run')
+                self.assertEqual(code, 0, out)
+                self.assertIn('gardener.checks-file-unreadable', out)
+                self.assertNotIn('demo.thing', out)
+        self.write_machine(self.project([{'path': good}], checksFile=path))
+        code, out = self.run_cli('run', '--dry-run')
+        self.assertEqual(code, 2)
+        self.assertIn('give "checks" or "checksFile", not both', out)
+
     def test_typos_and_bad_values_are_refused_whole(self):
         good = self.finding_script('demo', GOOD)
         for bad in ({'checks': [{'path': good, 'timeout': 5}]},
