@@ -5,11 +5,17 @@
       "test": "fork-kit/adopt/**",
       "reads": [
         ".t3code/issues.json",
+        "fork-ci/actions/head-check/**",
+        "fork-ci/actions/pr-queue/**",
         "fork-kit/adopt/**",
+        "fork-kit/common/machine_file.py",
+        "fork-kit/heavy/lib/heavy_measure.py",
         "fork-kit/labels/**",
+        "fork-kit/model-guard/lib/model_guard.py",
+        "fork-kit/review/lib/**",
         "fork-kit/toolfit/toolfit.py"
       ],
-      "why": "the adopter, its example template and test fixtures, the labels kit (the general label set), and toolfit, which it runs to render a project"
+      "why": "the adopter, its example template and test fixtures, the labels kit (the general label set), toolfit, which it runs to render a project, and the review, heavy and model-guard parsers its starter policy files must pass"
     }
   ]
 }
