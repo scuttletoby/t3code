@@ -6,8 +6,10 @@
 
 Copies the tool to ~/.local/share/fork-kit/checkout-cleanup and starts it daily: a systemd user timer on Linux and
 in WSL, a launchd agent on macOS, a scheduled task (PowerShell) on Windows. First it does a dry run with the same
-settings, and installs nothing when the tool refuses them. Run again: updates the copy and the job. --uninstall
-takes the job and the copy away and leaves the settings and the log. No root. Exit 0 done, 2 an error.
+settings, and installs nothing when the tool refuses them. When the job cannot be started (a user manager that is
+masked or not running), every file this run wrote is taken back: the job and the copy stay as they were. Run again:
+updates the copy and the job. --uninstall takes the job and the copy away and leaves the settings and the log. No
+root. Exit 0 done, 2 an error.
 """
 import argparse, os, plistlib, shutil, subprocess, sys
 
@@ -68,9 +70,45 @@ def job(platform, home, argv, path):
 def write(path, data):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     part = path + '.part'
-    with open(part, 'wb') as f:
-        f.write(data)
-    os.replace(part, path)
+    try:
+        with open(part, 'wb') as f:
+            f.write(data)
+        os.replace(part, path)
+    except BaseException:
+        if os.path.lexists(part):
+            os.unlink(part)
+        raise
+
+
+class Undo:
+    """What an install changes, so a failed one can put it back: each file as it was (or none), each folder it made."""
+
+    def __init__(self):
+        self.files, self.folders = {}, []
+
+    def write(self, path, data):
+        if path not in self.files:
+            self.files[path] = None
+            if os.path.lexists(path):
+                with open(path, 'rb') as f:
+                    self.files[path] = f.read()
+        made, folder = [], os.path.dirname(path)
+        while not os.path.isdir(folder):
+            made.append(folder)
+            folder = os.path.dirname(folder)
+        self.folders += reversed(made)
+        write(path, data)
+
+    def back(self):
+        for path, data in self.files.items():
+            if data is None:
+                if os.path.lexists(path):
+                    os.unlink(path)
+            else:
+                write(path, data)
+        for folder in reversed(self.folders):
+            if os.path.isdir(folder) and not os.listdir(folder):
+                os.rmdir(folder)
 
 
 def call(argv, must=True, run=subprocess.run):
@@ -90,18 +128,39 @@ def install(config, home, platform=sys.platform, run=subprocess.run, path=None):
     dry = call([python, '-I', '-B', FILES[0][1], *tail, '--dry-run'], must=False, run=run)
     if dry.returncode not in (0, 1):
         raise Refused(f'the dry run refused, nothing installed: {dry.stderr.strip()[:500]}')
-    for name, source in FILES:
-        with open(source, 'rb') as f:
-            write(os.path.join(dest, *name.split('/')), f.read())
     files, start, stop = job(platform, home, [python, '-I', '-B', os.path.join(dest, 'bin', 'checkout-cleanup'), *tail],
                              path or os.environ.get('PATH', os.defpath))
-    for name, data in files.items():
-        write(name, data)
-    if platform == 'darwin':        # bootstrap refuses a label that is loaded already
-        for argv in stop:
-            call(argv, must=False, run=run)
-    for argv in start:
-        call(argv, run=run)
+    existed = any(os.path.lexists(name) for name in files)   # a job of an earlier install
+    undo = Undo()
+    try:
+        for name, source in FILES:
+            with open(source, 'rb') as f:
+                undo.write(os.path.join(dest, *name.split('/')), f.read())
+        for name, data in files.items():
+            undo.write(name, data)
+        if platform == 'darwin':        # bootstrap refuses a label that is loaded already
+            for argv in stop:
+                call(argv, must=False, run=run)
+        for argv in start:
+            call(argv, run=run)
+    except BaseException as ex:
+        # a failed start (a masked user manager: no bus) leaves the job as it was, never this run's files half-used
+        def again(argv):
+            try:
+                call(argv, must=False, run=run)
+            except Refused:
+                pass
+        if platform != 'win32' and not existed:
+            for argv in stop:
+                again(argv)
+        undo.back()
+        if platform == 'darwin' and existed:
+            again(start[0])
+        elif platform not in ('darwin', 'win32'):
+            again(['systemctl', '--user', 'daemon-reload'])
+        if isinstance(ex, Refused):
+            raise Refused(f'{ex}; nothing changed (this run\'s files were taken back)') from None
+        raise
     print(dry.stdout, end='')
     print(f'installed in {dest}, runs daily; the first run deletes what the dry run above names')
 

@@ -452,6 +452,22 @@ def install_packages(extra=()):
     return None
 
 
+def turned_off(pair, more=()):
+    """A (service, timer) pair whose setting is off: stopped, and its files gone, when an earlier run wrote them (the
+    record says so; a hand-written file of the same name stays). Returns whether anything went."""
+    done = k.record()
+    gone = [path for path in [*more, *(f'/etc/systemd/system/{u}' for u in pair)]
+            if (st := k.lstat(path)) and stat.S_ISREG(st.st_mode) and k.file_sha(path) in done.get(path, ())]
+    if gone:
+        k.run(['/usr/bin/systemctl', 'disable', '--now', pair[1]])
+        k.run(['/usr/bin/systemctl', 'stop', pair[0]])
+        for path in gone:
+            os.unlink(k.ROOT + path)
+            done.pop(path, None)
+        keep(done)
+    return bool(gone)
+
+
 def report_ready(c):
     """The caretaker reporter's group and key (caretakerReport), made when missing; or, without one in the machine
     file, the reporter an earlier run set up stopped and its files gone. Safe to stop anywhere: the key is made beside
@@ -459,18 +475,7 @@ def report_ready(c):
     REPORT_GROUP is closed). Returns why not, or None."""
     r = c['caretakerReport']
     if not r:
-        done, gone = k.record(), []
-        for path in [k.REPORT_HOSTS] + [f'/etc/systemd/system/{u}' for u in k.REPORT_UNITS]:
-            st = k.lstat(path)
-            if st and stat.S_ISREG(st.st_mode) and k.file_sha(path) in done.get(path, ()):
-                gone.append(path)
-        if gone:
-            k.run(['/usr/bin/systemctl', 'disable', '--now', k.REPORT_UNITS[1]])
-            k.run(['/usr/bin/systemctl', 'stop', k.REPORT_UNITS[0]])
-            for path in gone:
-                os.unlink(k.ROOT + path)
-                done.pop(path, None)
-            keep(done)
+        if turned_off(k.REPORT_UNITS, [k.REPORT_HOSTS]):
             say(f'caretaker reporter removed (its key {k.REPORT_KEY} and group {k.REPORT_GROUP} stay)')
         return None
     if k.gid(k.REPORT_GROUP) is None:
@@ -557,7 +562,8 @@ def setup(source, sha):
             put(f'{version}/{dst}', f.read(), mode)
     put(f'{k.OPT}/current', sha, None, link=True)
     done = k.record()
-    quiet = set(k.report_files(c))   # the reporter's files: T3 does not run with them (no restart for them)
+    # the reporter's and the cleanup's files: T3 does not run with them (no restart for them)
+    quiet = {*k.report_files(c), *k.cleanup_files(c)}
     for path, (text, mode) in files.items():   # recorded old and new before the write, new alone after it
         if same(path, text, mode):
             continue
@@ -575,6 +581,8 @@ def setup(source, sha):
         return say(why) or 1
     if why := report_ready(c):
         return say(why) or 1
+    if not c['checkoutCleanup'] and turned_off(k.CLEANUP_UNITS):
+        say('checkout-cleanup\'s daily job removed (the agent\'s settings and log stay)')
     had = k.netns_id(k.NETNS_PATH)
     why = k.load_firewall()   # now, not after the install: a tightened firewall must not wait for a download
     if why:
