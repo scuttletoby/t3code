@@ -8,6 +8,7 @@ import {
   MCP_BUILTIN_TOOLS_NONE,
   MCP_PROFILE_ALL,
   MCP_T3_UNGROUPED_TOOLS,
+  type McpProfileResolved,
   type McpT3ToolGroup,
   ProviderDriverKind,
 } from "@t3tools/contracts";
@@ -210,6 +211,38 @@ export const MCP_PROFILE_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set([
  */
 export const builtinToolsNoneRefusal = (profileName: string, driver: string): string =>
   `This thread's MCP profile "${profileName}" has builtinTools "${MCP_BUILTIN_TOOLS_NONE}" (no shell, file or web tools), and ${driver} cannot run a thread without its built-in tools (only Claude can), so this turn was not started. Switch the thread to a Claude instance, or pick a profile without builtinTools "${MCP_BUILTIN_TOOLS_NONE}" (such as "${MCP_PROFILE_ALL}") for this thread in Settings.`;
+
+const outsideServersRefusal = (
+  resolved: McpProfileResolved,
+  driver: ProviderDriverKind,
+  instanceId: string,
+): string => {
+  // A parent's profile (here, or the one another machine carried) can cut even `all` down.
+  const profile = resolved.narrowedByParent
+    ? `("${resolved.name}", cut down to its parent thread's)`
+    : `"${resolved.name}"`;
+  return `This thread's MCP profile ${profile} leaves out some outside MCP servers, and ${driver} (provider instance ${instanceId}) does not apply a profile's outside servers (only Claude and Codex do), so this turn was not started: it would get every outside MCP server. Switch the thread to a Claude or Codex instance, or pick "${MCP_PROFILE_ALL}" (or a profile whose servers are "all") for this thread in Settings.`;
+};
+
+/**
+ * Why a turn of a thread with this profile cannot run on `driver`, or null when it can. One rule
+ * for the turn check (mcpProfileTurnCheck.ts) and the handoff's pick of a new session's provider
+ * (handoff/handoffOwner.ts), so a handoff never moves a thread where every turn is refused.
+ */
+export function mcpProfileDriverRefusal(
+  resolved: McpProfileResolved,
+  driver: ProviderDriverKind,
+  instanceId: string,
+): string | null {
+  if (
+    resolved.profile.builtinTools === MCP_BUILTIN_TOOLS_NONE &&
+    driver !== ProviderDriverKind.make("claudeAgent")
+  ) {
+    return builtinToolsNoneRefusal(resolved.name, driver);
+  }
+  if (MCP_PROFILE_DRIVERS.has(driver) || resolved.profile.servers === "all") return null;
+  return outsideServersRefusal(resolved, driver, instanceId);
+}
 
 /**
  * The drivers a delegation sends a narrower profile to on another machine

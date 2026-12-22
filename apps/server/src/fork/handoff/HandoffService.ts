@@ -156,6 +156,7 @@ import { OrchestratorStateSources } from "../orchestratorStateSources.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import * as ThreadQueueGate from "../threadQueueGate.ts";
 import { relayShowsFinish } from "./handoffRelayView.ts";
+import { makeThreadMcpProfiles } from "../claudeMcpProfile.ts";
 import { handoffInstanceBlocked, threadHandoff, threadHandoffSettings } from "./handoffOwner.ts";
 
 /** Part 3 reads the turn items of this many latest runs; the budget keeps the newest of them. */
@@ -321,6 +322,7 @@ export const make = Effect.gen(function* () {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+  const profileFor = yield* makeThreadMcpProfiles;
   const outbox = yield* EffectOutbox.EffectOutboxV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   // A due handoff holds its thread's queue (threadQueueGate.ts); without the gate nothing is held.
@@ -625,7 +627,7 @@ export const make = Effect.gen(function* () {
       now: DateTime.formatIso(yield* DateTime.now),
     };
     if (kept !== undefined) return { input, decision: cleanPauseDecision(input) };
-    const { blocked, ...resolved } = yield* threadHandoff(current, thread).pipe(
+    const { blocked, ...resolved } = yield* threadHandoff(current, thread, profileFor).pipe(
       Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
     );
     if (resolved.mode !== "handoff" || blocked !== null) return null;
@@ -1128,7 +1130,7 @@ export const make = Effect.gen(function* () {
     readPath: string | undefined,
     startsBackground: boolean,
   ) {
-    const { blocked } = yield* threadHandoff(reading.current, reading.thread).pipe(
+    const { blocked } = yield* threadHandoff(reading.current, reading.thread, profileFor).pipe(
       Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
     );
     if (blocked !== null) return null;
@@ -1320,14 +1322,26 @@ export const make = Effect.gen(function* () {
 
   // The cause last logged for a thread whose handoff cannot run; cleared when it can again.
   const blockedLogged = new Map<ThreadId, string>();
+  // The setting's instance last logged as passed over for a thread's MCP profile.
+  const modelSkippedLogged = new Map<ThreadId, ProviderInstanceId>();
   const readThread = Effect.fn("HandoffService.readThread")(function* (threadId: ThreadId) {
     const current = yield* serverSettings.getSettings;
     const thread = yield* projections.getThread(threadId);
-    const { blocked, ...resolved } = yield* threadHandoff(current, thread).pipe(
+    const { blocked, ...resolved } = yield* threadHandoff(current, thread, profileFor).pipe(
       Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
     );
     // Off (the default) and `compact` read nothing more.
     if (resolved.mode !== "handoff") return null;
+    const skippedKey =
+      resolved.modelSkipped === null ? undefined : resolved.modelSkipped.instanceId;
+    if (skippedKey === undefined) modelSkippedLogged.delete(threadId);
+    if (skippedKey !== undefined && modelSkippedLogged.get(threadId) !== skippedKey) {
+      modelSkippedLogged.set(threadId, skippedKey);
+      yield* Effect.logWarning(
+        "handoff: the setting's model cannot run this thread's MCP profile; the new session stays on the thread's model",
+        { threadId, ...resolved.modelSkipped },
+      );
+    }
     // Same rule as the compaction wrapper (handoffOwner.ts): a handoff that cannot run sends
     // nothing, and idle compaction covers the thread instead. Read again at every step.
     if (blocked === null) blockedLogged.delete(threadId);
