@@ -2157,9 +2157,10 @@ GONE = shown(LoadState='not-found', ActiveState='inactive', ControlGroup='', Typ
 @unittest.skipUnless(sys.platform.startswith('linux') and os.geteuid() != 0, 'Linux, not as root')
 class Launcher(unittest.TestCase):
     """fork-fleet-launch.sh with a fake systemd-run, systemctl, chown, pgrep, setpriv, ip, nft, iptables and id (it
-    runs here as this user, not root; LauncherAsRoot runs the real ones). The fake systemd-run records each unit it
-    starts, with its user, for `systemctl list-units` and `systemctl show` (with --wait, check-net's probe, it runs the
-    command itself, or exits $REC/probe-exit when that file exists). The fake ip keeps the namespaces and links
+    runs here as this user, not root; LauncherAsRoot runs the real ones). The fake stat says WORK_ROOT's file system is
+    ext2/ext3 (the launcher refuses btrfs, which may hold this host's temp folder) and passes every other call on. The
+    fake systemd-run records each unit it starts, with its user, for `systemctl list-units` and `systemctl show` (with
+    --wait, check-net's probe, it runs the command itself, or exits $REC/probe-exit when that file exists). The fake ip keeps the namespaces and links
     it made in $REC/netns and $REC/links; the fake iptables has a DOCKER-USER chain only when $REC/docker-user exists;
     the fake id answers from $REC/id-<flag>-<user> when that file exists, and the fake readlink tells where this
     host's /etc/resolv.conf leads from $REC/resolv-target when that file exists (both kinds of host, on any host)."""
@@ -2246,6 +2247,7 @@ class Launcher(unittest.TestCase):
         'readlink': '#!/usr/bin/env bash\nif [[ "$*" == "-f -- /etc/resolv.conf" && -e $REC/resolv-target ]]; then '
                     'cat -- "$REC/resolv-target"; exit 0; fi\n'
                     'for p in /usr/bin/readlink /bin/readlink; do [[ -x $p ]] && exec "$p" "$@"; done\nexit 127\n',
+        'stat': '#!/bin/sh\ncase "$*" in "-f -c %T -- "*) echo ext2/ext3; exit 0 ;; esac\nexec /usr/bin/stat "$@"\n',
     }
     PRIVATE4 = ('0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 169.254.0.0/16 172.16.0.0/12 192.0.0.0/24 '
                 '192.168.0.0/16 198.18.0.0/15 224.0.0.0/4 240.0.0.0/4')
@@ -2314,6 +2316,12 @@ class Launcher(unittest.TestCase):
             f.write(text)
         os.chmod(p, mode)
         return p
+
+    def stat_owner(self, pattern=None):
+        """bin/stat: the fake stat, and with PATTERN a `stat -c %u` that says uid 4242 owns the paths it matches (the
+        tests cannot chown)."""
+        owner = f'[ "$1 $2 $3" = "-c %u --" ] && case $4 in {pattern}) echo 4242; exit 0;; esac\n' if pattern else ''
+        self.write('bin/stat', self.FAKES['stat'].replace('\n', '\n' + owner, 1), 0o755)
 
     def conf(self, extra='', **over):
         settings = dict(RUNNER_USERS=','.join(self.USERS), TEMPLATE=self.template, WORK_ROOT=self.path('var/runners'),
@@ -3101,14 +3109,13 @@ class Launcher(unittest.TestCase):
         # PR #213 re-check 2 (security N5): in a sticky folder others may write, the folder below it must be root's
         # (here: this user's): another user who made it may rename it away and put a link in its place (a stat that
         # says so: the tests cannot chown).
-        self.write('bin/stat', '#!/bin/sh\n[ "$1 $2 $3" = "-c %u --" ] && case $4 in */open/own) echo 4242; exit 0;; '
-                   'esac\nexec /usr/bin/stat "$@"\n', 0o755)
+        self.stat_owner('*/open/own')
         # #226 item 6: every folder on the way is checked for its owner now, sticky one above it or not.
         self.refused(f'{self.path("open/own")}, a folder of uid 4242')
         os.chmod(self.path('open'), 0o1775)   # its group, the same
         self.refused(f'{self.path("open/own")}, a folder of uid 4242')
         os.chmod(self.path('open'), 0o1777)
-        os.remove(self.path('bin/stat'))
+        self.stat_owner()
         self.start(self.NAME)
 
     def test_the_folder_rule_says_the_fix(self):
@@ -3138,10 +3145,9 @@ class Launcher(unittest.TestCase):
         self.refused(f'goes through {self.path("pub/hl")}, in {self.path("pub")}')
         os.chmod(self.path('pub'), 0o755)
         # A link another user owns (a stat that says so: the tests cannot chown): that user could repoint it.
-        self.write('bin/stat', '#!/bin/sh\n[ "$1 $2 $3" = "-c %u --" ] && case $4 in */pub/hl) echo 4242; exit 0;; esac\n'
-                   'exec /usr/bin/stat "$@"\n', 0o755)
+        self.stat_owner('*/pub/hl')
         self.refused(f'goes through {self.path("pub/hl")}, a link of uid 4242')
-        os.remove(self.path('bin/stat'))
+        self.stat_owner()
         os.chmod(self.path('pub'), 0o1777)   # sticky: only a link's owner may swap it, and that is this user (root)
         self.start(self.NAME)
 
@@ -3162,13 +3168,12 @@ class Launcher(unittest.TestCase):
         os.chmod(self.path('grp'), 0o755)
         # The folder another user owns (a stat that says so: the tests cannot chown), sticky or not: that user may
         # remove the link and make another.
-        self.write('bin/stat', '#!/bin/sh\n[ "$1 $2 $3" = "-c %u --" ] && case $4 in */grp) echo 4242; exit 0;; esac\n'
-                   'exec /usr/bin/stat "$@"\n', 0o755)
+        self.stat_owner('*/grp')
         for mode in (0o755, 0o1777):
             with self.subTest(mode=oct(mode)):
                 os.chmod(self.path('grp'), mode)
                 self.refused(f'goes through {self.path("grp/hl")}, in {self.path("grp")}, a folder of uid 4242')
-        os.remove(self.path('bin/stat'))
+        self.stat_owner()
         for mode, name in ((0o755, 'fleet-vm-t3code-11'), (0o1775, 'fleet-vm-t3code-12')):   # its owner's, or sticky
             with self.subTest(mode=oct(mode)):
                 os.chmod(self.path('grp'), mode)
@@ -3184,11 +3189,10 @@ class Launcher(unittest.TestCase):
         self.conf(HOOK=self.write('own/sub/hook.sh', '#!/bin/sh\n', 0o755))
         for folder, pattern in ((self.path('own'), '*/own'), ('/', '/')):
             with self.subTest(folder):
-                self.write('bin/stat', '#!/bin/sh\n[ "$1 $2 $3" = "-c %u --" ] && case $4 in '
-                           f'{pattern}) echo 4242; exit 0;; esac\nexec /usr/bin/stat "$@"\n', 0o755)
+                self.stat_owner(pattern)
                 self.refused(f', a folder of uid 4242: its owner could swap a link into it (only root\'s folders, or '
                              f'this user\'s: chown root: {folder}, or move the path out of it)')   # PR #240 fix 1
-        os.remove(self.path('bin/stat'))
+        self.stat_owner()
         self.start(self.NAME)
 
     def walls_root(self, conf, files=(), links=(), dirs=()):
@@ -5705,9 +5709,10 @@ class LaneJob(unittest.TestCase):
 class LauncherAsRoot(unittest.TestCase):
     """fork-fleet-launch.sh as root with two real runner users and the real chown, pgrep, setpriv and find (systemd-run
     and systemctl stay fakes: no unit really starts; ip, nft and iptables are the fakes too, but for the network test,
-    which makes real namespaces). Item 1 of round 2: a slot's user cannot read or change another slot's copy, HOME or
-    start config, and nothing a job leaves (files in HOME, a running process) reaches the next job of that user.
-    Round 3: root deletes nothing in /dev/shm (the swap race), and check-net proves a runner's network for real."""
+    which makes real namespaces; stat answers WORK_ROOT's file system type as Launcher's does). Item 1 of round 2: a
+    slot's user cannot read or change another slot's copy, HOME or start config, and nothing a job leaves (files in
+    HOME, a running process) reaches the next job of that user. Round 3: root deletes nothing in /dev/shm (the swap
+    race), and check-net proves a runner's network for real."""
 
     USERS = ('fork-fleet-t1', 'fork-fleet-t2')
     NAME = Launcher.NAME
@@ -5735,7 +5740,7 @@ class LauncherAsRoot(unittest.TestCase):
         for d in ('rec', 'bin', 'template/bin', 'linger'):
             os.makedirs(self.path(d))
         os.chmod(self.rec, 0o700)
-        for name in ('systemd-run', 'systemctl', 'ip', 'nft', 'iptables', 'curl'):
+        for name in ('systemd-run', 'systemctl', 'ip', 'nft', 'iptables', 'curl', 'stat'):
             Launcher.write(self, f'bin/{name}', Launcher.FAKES[name].replace('$REC', self.rec), 0o755)
         for x in 'ab':
             Launcher.write(self, f'rec/own-{x}', f'{Launcher.OWN}\n', 0o644)
