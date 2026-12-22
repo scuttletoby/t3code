@@ -134,6 +134,8 @@ RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 
 SECRET_HINT = re.compile(r'\.env|\.ssh|id_|\.pem|\.key|\.p12|\.pfx|\.ppk|\.jks|keystore|netrc|credentials|pgpass|'
                          r'hosts\.yml', re.I)
 GLOB = re.compile(r'[*?\[{]')
+# rule-guard's START_TOOL (loadGate, #2387): the tools that start a child (fast.test.py checks they match)
+START_TOOL = re.compile(r'^(?:Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads|schedule_task))$')
 # rule-guard's READERS, STDIN_READERS, cp and dd (fast.test.py checks this holds them), and `<`
 READ_WORDS = re.compile(r'(?<![A-Za-z0-9_.-])(?:' + '|'.join('''cat tac head tail less more most bat batcat nl od xxd
     hexdump strings base64 base32 grep egrep fgrep zgrep rg ag ack sed awk gawk mawk cut sort uniq jq yq diff column
@@ -147,7 +149,7 @@ def rule(data, env):
     command; with typecheckJobs on, a type check command), holds no heredoc, no hint of a secrets or key file and no glob or brace with a program that reads files;
     a Read or Grep whose path and glob hold no such hint and no glob or brace; any other tool, but create_issue where
     ruleGuard.issueDuplicates (#1769), ruleGuard.issueCheckedRepos (issueFiling) or ruleGuard.issueLabels (#1255)
-    names a repo."""
+    names a repo, and a child start while loadGate is on (#2387: its brief is read)."""
     from agent_guards import config
     settings, problem = config.load('ruleGuard')
     if problem:   # the guard says so in its answer
@@ -160,6 +162,8 @@ def rule(data, env):
         return not (isinstance(tool_input, dict) and any(
             isinstance(tool_input.get(k), str) and (SECRET_HINT.search(tool_input[k]) or GLOB.search(tool_input[k]))
             for k in ('file_path', 'path', 'glob')))
+    if tool not in {'Bash', 'Monitor'} and START_TOOL.match(str(tool)):
+        return 'loadGate' in settings['off']
     if tool not in {'Bash', 'Monitor'}:
         return not ((settings['issueDuplicates'] or settings['issueCheckedRepos'] or settings['issueLabels'])
                     and str(tool).endswith('__create_issue'))

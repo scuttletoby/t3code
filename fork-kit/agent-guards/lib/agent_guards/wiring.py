@@ -38,7 +38,8 @@ Monitor too, except poll-loop-guard: an until-condition in a Monitor is the righ
 is wired for Bash only. Claude Code still runs the Bash entries for a Monitor call, with tool_name "Bash", so
 poll-loop-guard tells a Monitor apart by its tool_use_id in the transcript and lets its local waits through.
 leak-guard has a second entry for the fork's own MCP tools that post to GitHub (leak.POST_TOOLS_MATCHER), and rule-guard
-one for the tool that makes an issue (issuedup.TOOL_MATCHER, #1769).
+one for the tool that makes an issue (issuedup.TOOL_MATCHER, #1769) and one for the tools that start or schedule a child
+(loadGate, #2387).
 """
 import json
 
@@ -50,6 +51,8 @@ BIN = '/usr/local/bin'
 REVIEW_START_MATCHER = r'^(Agent|Task|Skill|mcp__.+__(delegate_task|lens_start|t3_thread_launch|create_threads))$'
 # the tools that start a child agent (usage-guard: native Agent/Task + T3 MCP start tools)
 USAGE_GUARD_MATCHER = r'^(Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads))$'
+# the tools whose brief starts a child now or on a schedule (rule-guard loadGate, #2387)
+LOAD_GATE_MATCHER = r'^(Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads|schedule_task))$'
 # T3's tools that write a pull request body (issues-named-guard, #2484)
 PR_BODY_MATCHER = r'^mcp__.+__pull_request_(create|update)$'
 DROP_IN_NAME = 'agent-guards.json'
@@ -106,6 +109,7 @@ ENTRIES = (
     ('PreToolUse', POST_TOOLS_MATCHER, ['leak-guard']),   # the fork's GitHub post tools (MCP)
     ('PreToolUse', 'Bash|Monitor|Read|Grep', ['rule-guard']),   # Read, Grep: secretRead (#870)
     ('PreToolUse', CREATE_ISSUE_MATCHER, ['rule-guard']),   # issueDuplicates (#1769)
+    ('PreToolUse', LOAD_GATE_MATCHER, ['rule-guard']),    # loadGate: the briefs of child starts (#2387)
     ('PreToolUse', 'Bash|Monitor', ['issues-named-guard']),   # `gh pr create|edit` with a body (#2484)
     ('PreToolUse', PR_BODY_MATCHER, ['issues-named-guard']),
     ('PreToolUse', REVIEW_START_MATCHER, ['review-guard']),   # daytime review starts (owner 12-19)
