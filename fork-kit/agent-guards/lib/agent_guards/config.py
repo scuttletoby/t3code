@@ -44,7 +44,9 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "sharedUnits": ["ci.slice", "heavy.slice", "*runner*", "*merge-queue*"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
-                       "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...]},
+                       "testCommands": [{"words": ["vitest"]}, {"words": ["python3", "-m", "pytest"]}, ...],
+                       "typecheckJobs": false, "typecheckKind": "typecheck",
+                       "typecheckCommands": [{"words": ["tsc"]}, {"words": ["effect-tsgo", "tsc*"]}, ...]},
     "budgetedFiles":  {"stateDir": "~/.local/state/budgeted-files", "minIntervalSeconds": 120,
                        "files": [{"name": "orch-state", "kind": "generated", "path": "~/orch/STATE.md",
                                   "maxBytes": 15000, "parts": [...]}, ...]}
@@ -238,6 +240,15 @@ TEST_COMMANDS = [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', '
     {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']}, {'words': ['node', '--test']},
 ] + [{'words': [py, *rest]} for py in ('python', 'python3')
      for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['*test_*.py'], ['*_test.py'])]
+# rule-guard's typecheckCommands: type checks (tsc, tsgo, tsrs, the Effect builds, and vp's lint and check, which
+# type check where the lint config has typeAware). Where ruleGuard.typecheckJobs is on, each runs only as a heavy job
+# (`heavy --kind <typecheckKind> -- <command>`: no --mb, the kind's learned need). 12-18: a plain `heavy npx
+# effect-tsgo tsc` grew to 12 GB; plain heavy reserves and learns nothing, so it started with 2.5 GB free.
+TYPECHECK_COMMANDS = [{'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')] + [
+    {'words': ['effect-tsgo', w]} for w in ('tsc*', 'tsrs*', 'oxlint')] + [
+    {'words': ['oxlint', '--type-aware']}] + [
+    {'words': [*pre, 'vp', w]} for pre in ([], ['effect-tsgo']) for w in ('check', 'lint')] + [
+    {'words': ['vp', 'run', 'typecheck']}]
 KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')   # heavy_queue.KIND_RE
 
 
@@ -454,6 +465,9 @@ SPEC = {
         'testCommands': (list, TEST_COMMANDS, None),
         'testKind': (str, 'test', _kind),
         'testMb': (int, 768, _positive),
+        'typecheckJobs': (bool, False, None),
+        'typecheckCommands': (list, TYPECHECK_COMMANDS, None),
+        'typecheckKind': (str, 'typecheck', _kind),
     },
     'budgetedFiles': {
         'stateDir': (str, '~/.local/state/budgeted-files', _path),
@@ -607,6 +621,7 @@ def _record_problem(k, v):
 
 ROW_CHECKS = {'refuseScripts': _row_problem, 'projects': _project_problem, 'records': _record_problem,
               'heavyCommands': _heavy_problem, 'testCommands': _heavy_problem,
+              'typecheckCommands': _heavy_problem,
               'refuseCommands': _command_row_problem, 'files': _budget_problem}
 
 

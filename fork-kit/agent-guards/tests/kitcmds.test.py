@@ -600,6 +600,22 @@ class Precheck(Base):
         self.assertIn(['test', 'run', 'src/a.test.ts'], self.words('vp'))
         self.assertIn('x ok 2', r.stdout)
 
+    def test_where_type_checks_are_heavy_jobs_the_lint_runs_through_heavy_and_never_bare(self):
+        """ruleGuard.typecheckJobs: vp lint type checks (typeAware; 12-18 a plain-heavy tsgo grew to 12 GB), so it runs
+        as `heavy --kind typecheck --` (no --mb: the learned need); with no heavy on PATH it fails, never bare."""
+        machine = fx.machine_file(self.tmp, {'ruleGuard': {'typecheckJobs': True}})
+        self.only_these_tools()
+        r = self.precheck('--no-fork-checks', '--no-tests', machine=machine)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('lint did not run', r.stdout)
+        self.assertFalse([w for w in self.words('vp') if w[:1] == ['lint']])
+        self.fake('heavy', 'import subprocess\n'
+                           'sys.exit(subprocess.run(sys.argv[sys.argv.index("--") + 1:]).returncode)')
+        r = self.precheck('--no-fork-checks', '--no-tests', machine=machine)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([j[:3] for j in self.words('heavy')], [['--kind', 'typecheck', '--']])
+        self.assertTrue([w for w in self.words('vp') if w[:1] == ['lint']])
+
     def test_a_lint_failure_still_runs_the_tests_and_fails_at_the_end(self):
         r = self.precheck(env={'FAKE_LINT_FAIL': '1'})
         self.assertEqual(r.returncode, 1)
