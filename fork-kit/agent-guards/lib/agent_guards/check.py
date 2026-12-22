@@ -8,7 +8,8 @@ the state files a hook writes in a configured absolute folder for those made-up 
 
 A hook that is not wired is reported as MISSING (a problem); agent-slots with no sessionsFile only gets its pass
 case (it does nothing for any session then); facts-hook wants context when the machine has a state table with a row
-or a record repo for the check's folder, else nothing.
+or a record repo for the check's folder, else nothing. Last, a warning (not a problem) while the agent login is an
+admin of a repo in actionsDisable.notAdminRepos (agent_login).
 """
 import datetime, json, os, shutil, signal, subprocess, tempfile
 
@@ -273,6 +274,46 @@ def usage_guard_cases(tmp, sid):
     ]
 
 
+GH = 'gh'    # tests only: a stand-in
+
+
+def agent_login(say=print):
+    """Warn while the login this user's gh uses (with this environment: GH_TOKEN wins over the saved login; git push
+    uses it too) is an admin of a repo in actionsDisable.notAdminRepos: an admin can switch Actions off for the
+    whole repo, which no guard stops (#1824). Read only, one `gh api repos/O/R` per listed repo, none without a list.
+    A failed call or an answer without permissions.admin warns too: it is never read as "not admin". That field is
+    the account's role on the repo, so a token of an admin account counts as admin whatever its own permissions.
+    The number of warnings."""
+    warned = 0
+    for repo in config.load('actionsDisable')[0]['notAdminRepos']:
+        admin, why = _admin(repo)
+        if admin is False:
+            say(f'PASS agent login: not an admin of {repo}')
+            continue
+        warned += 1
+        say(f'WARN agent login: an admin of {repo}, so it can switch Actions off there (#1824: an agent login '
+            'without Administration)' if admin else f'WARN agent login: cannot tell whether it is an admin of {repo} '
+            f'({why})')
+    return warned
+
+
+def _admin(repo):
+    """(permissions.admin of the repo for gh's login, or None; why None)."""
+    env = dict(os.environ, GH_PROMPT_DISABLED='1', GH_NO_UPDATE_NOTIFIER='1')
+    try:
+        r = subprocess.run([GH, 'api', f'repos/{repo}'], stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                           timeout=60, env=env)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return None, f'gh: {e}'
+    if r.returncode != 0:
+        return None, f'gh exit {r.returncode}: {r.stderr.strip()[-200:]}'
+    try:
+        admin = json.loads(r.stdout)['permissions']['admin']
+    except (ValueError, KeyError, TypeError):
+        admin = None
+    return (admin, None) if isinstance(admin, bool) else (None, 'no permissions.admin in its answer')
+
+
 def run(settings, source, say=print):
     """Run every case against the hooks in `settings` (a settings object read from `source`). 0: all as wanted."""
     tmp = tempfile.mkdtemp(prefix='agent-guards-check-')
@@ -313,6 +354,7 @@ def run(settings, source, say=print):
             bad += not ok
             note = '' if ok else f' (wanted {want}; stderr: {r.stderr.strip()[-200:]!r})'
             say(f'{"PASS" if ok else "FAIL"} {hook} ({event}) {label}: {got}{note}')
+        warned = agent_login(say)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
         try:
@@ -320,5 +362,6 @@ def run(settings, source, say=print):
             _remove(os.path.join(config.expand(config.load('bgGuard')[0]['stateDir']), sid + '.count'))
         except Exception:  # noqa: BLE001 - leftovers of a made-up session are harmless
             pass
-    say(f'check: {source}: ' + ('OK' if not bad else f'{bad} problem(s)'))
+    say(f'check: {source}: ' + ('OK' if not bad else f'{bad} problem(s)')
+        + (f', {warned} warning(s)' if warned else ''))
     return 0 if not bad else 1
