@@ -1,0 +1,5 @@
+- Change: Every setting (server, project, client, desktop app, files, setup steps and the kit's machine file sections) has one class: how it spreads over linked machines, how an agent may change it and the tool that changes it today; a test fails on a setting without one and writes the table to `docs/fork/settings/INVENTORY.md`.
+- Why: The fleet-wide settings sync (#2376) and the agents' settings tool (#2400) both start from one checked list instead of guesses.
+- Setting: none
+- Default: always
+- PR: [#2471](https://github.com/scuttletoby/t3code/pull/2471)
