@@ -73,9 +73,13 @@ Finished nights are kept in `nights/<night>.json`, briefs in `briefs/`, one line
   already queued still run: the next night keeps those groups with their item ids (the slot filler's daytime gate
   lets an item the open night keeps start) and reads their reports on the old issue. A group superseded a second time
   is queued afresh; the slot filler moves the old night's unstarted lens aside once a later night covers its changes.
-- **Old or empty state**: no state, no last audited commit, a marker the branch no longer contains (history
-  rewritten) or a state file that cannot be read (set aside as `state.json.unreadable-<time>`): a full baseline over
-  every commit after `auditFrom`, never less review. With no `auditFrom` there, the night stops with an error instead
+- **History rewritten** (a fork that follows its upstream by a rebase): the marker is no longer on the branch. The
+  night reviews from where the old and the new history part, and skips each commit whose `git patch-id --stable`
+  matches a commit of the old `coveredFrom..lastAudited` (the cache keeps that history under `refs/audited/last`). A
+  commit whose patch changed in the rebase is reviewed again. With the old commits gone from the cache it is a full
+  baseline as below.
+- **Old or empty state**: no state, no last audited commit, or a state file that cannot be read (set aside as
+  `state.json.unreadable-<time>`): a full baseline over every commit after `auditFrom`, never less review. With no `auditFrom` there, the night stops with an error instead
   of guessing a time window. State without `coveredFrom` (from older versions) counts as covered from its marker on.
   When `auditFrom` is earlier, the next night also reviews that gap, minus the units the archived nights reported.
 - **Another run at the same time**: a lock; the second exits 0 at once.
@@ -99,6 +103,7 @@ Read at the target commit; no file means the project is off. See [project.exampl
 | `labels`                                           | labels every issue the night opens also gets (report and decision issues): the project's required ones     |
 | `lens`, `writer`                                   | `{"priority": n}`; writer also `capacityMb`                                                                |
 | `auditFrom`                                        | a full commit SHA: every change after it is audited; set it earlier to have a night review older merges    |
+| `upstream`, `upstreamBranch`                       | the `owner/name` a fork follows (branch `main`): commits reachable from it are upstream's, never audited   |
 | `maxGroups`, `groupLines`, `maxAttempts`, `branch` | see above                                                                                                  |
 
 ## Host config: `~/.config/nightly-audit/config.json`
@@ -125,5 +130,8 @@ fork-kit/nightly-audit/bin/nightly-audit-user-install [--config FILE]   # system
 nightly-audit plan [--project NAME] [--now 2026-12-19T01:05:00Z]        # what a run would do now; changes nothing
 nightly-audit status                                                    # markers and the open night per project
 ```
+
+The timer runs a copy, so it does not follow main by itself: run the installer again from an up-to-date checkout
+after a change here. The gardener's install-drift check reports a copy that is not main's (its `userCopies` option).
 
 Tests: `python3 -I -B fork-kit/nightly-audit/tests/audit.test.py`.

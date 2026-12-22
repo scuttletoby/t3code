@@ -894,6 +894,27 @@ class InstallDrift(Check):
                                                                           'config': config}))
         self.assertEqual(self.ids(found), ['install-drift.claude-settings-missing'])
 
+    def test_a_user_copy_older_than_main_is_reported(self):
+        src = os.path.join(self.tmp, 'src')
+        os.makedirs(os.path.join(src, 'bin'))
+        with open(os.path.join(src, 'bin', 'tool'), 'w') as f:
+            f.write('new\n')
+        self.git(src, 'init', '-q')
+        self.git(src, 'add', '-A')
+        self.git(src, 'commit', '-q', '-m', 'tool')
+        if not os.path.isdir(os.path.join(self.root, '.git')):
+            self.git(self.root, 'init', '-q')
+        self.git(self.root, 'fetch', '-q', src, '+HEAD:refs/remotes/origin/main')
+        os.makedirs(self.prefix + '/home/u/tool')
+        with open(self.prefix + '/home/u/tool/tool', 'w') as f:
+            f.write('old\n')
+        opts = self.opts(userCopies={'/home/u/tool/tool': 'bin/tool'})
+        found = self.run_check('install-drift', opts)
+        self.assertEqual((self.ids(found), found[0]['severity']), (['install-drift.user-copy'], 'warn'))
+        with open(self.prefix + '/home/u/tool/tool', 'w') as f:
+            f.write('new\n')
+        self.assertEqual(self.run_check('install-drift', opts), [])
+
     @unittest.skipIf(os.geteuid() == 0, 'root reads everything')
     def test_unreadable_paths_are_a_note_not_drift(self):
         os.makedirs(self.prefix + '/opt/kit-a/private')
@@ -1856,6 +1877,9 @@ class ReviewTiers(Check):
         }))
         self.git(self.root, 'add', '-A')
         self.git(self.root, 'commit', '-q', '-m', 'add nightly audit config')
+        self.commit_msg('feat: before the audit (#9)')
+        sha10 = self.commit_msg('feat: before the audit, no number')
+        covered = self.commit_msg('feat: before the audit, in an archived night (#11)')
         self.commit_msg('feat: one (#1)')
         sha6 = self.commit_msg('feat: custom squash title without pr number')
         self.commit_msg('chore: ignored file (#8)')
@@ -1868,7 +1892,7 @@ class ReviewTiers(Check):
         state_dir = self.write_audit_state({
             'repo': 'example-owner/app',
             'lastNight': '2026-11-23',
-            'markers': {'lastAudited': last_audited},
+            'markers': {'lastAudited': last_audited}, 'coveredFrom': covered,
             'units': {'pr2': {'reported': True, 'night': '2026-11-23'}},
             'current': {
                 'state': 'open', 'night': '2026-11-23', 'target': target,
@@ -1877,8 +1901,15 @@ class ReviewTiers(Check):
                 'deferred': ['pr4'],
             },
         })
+        night = os.path.join(state_dir, 'app', 'nights', '2026-11-20.json')
+        os.makedirs(os.path.dirname(night))
+        with open(night, 'w') as f:
+            json.dump({'units': {'pr11': {'pr': 11}, 'pr9': {'pr': 9}},
+                       'groups': [{'units': ['pr11'], 'done': True}, {'units': ['pr9'], 'done': False}]}, f)
         p6 = pr(6, ['mods/chat/C.java'])
         p6['mergeCommit'] = {'oid': sha6}
+        p10 = pr(10, ['mods/chat/C.java'])
+        p10['mergeCommit'] = {'oid': sha10}
         nodes = [[
             pr(1, ['mods/chat/C.java']),
             pr(2, ['mods/chat/C.java']),
@@ -1888,23 +1919,28 @@ class ReviewTiers(Check):
             p6,
             pr(7, ['mods/chat/C.java']),
             pr(8, ['mods/chat/ignored/X.java']),
+            pr(9, ['mods/chat/C.java']),
+            p10,
+            pr(11, ['mods/chat/C.java']),
         ]]
         found = self.check(self.fake_gh(nodes), {'tiersFile': TIERS_PATH, 'nightlyAuditState': state_dir})
         got = self.by_pr(found)
-        self.assertEqual(sorted(got), ['#7', '#8'])
+        # merged before the audit's first night and finished by no archived night: no lens read them
+        self.assertEqual(sorted(got), ['#10', '#7', '#8', '#9'])
         self.assertIn('not covered by the nightly audit', got['#7']['fix'])
         notes = [f for f in found if f['id'] == 'review-tiers.nightly-audit']
         self.assertEqual(len(notes), 1)
-        self.assertIn('covers 6 merged pull request(s)', notes[0]['text'])
-        self.assertIn('audited: 3, queued: 2, pending next night: 1', notes[0]['text'])
+        self.assertIn('covers 7 merged pull request(s)', notes[0]['text'])
+        self.assertIn('audited: 4, queued: 2, pending next night: 1', notes[0]['text'])
         # Turning nightlyAuditConfig off falls back to daytime pull-request lenses for every PR.
         found_off = self.check(self.fake_gh([[]]), {'tiersFile': TIERS_PATH, 'nightlyAuditConfig': False})
-        self.assertEqual(sorted(self.by_pr(found_off)), [f'#{i}' for i in range(1, 9)])
+        self.assertEqual(sorted(self.by_pr(found_off)), sorted(f'#{i}' for i in range(1, 12)))
 
     def test_nightly_audit_missing_or_stale_state_never_silently_skips(self):
         self.write('.github/nightly-audit.json', json.dumps({'version': 1, 'branch': 'main'}))
         self.git(self.root, 'add', '-A')
         self.git(self.root, 'commit', '-q', '-m', 'add nightly audit config')
+        covered = self.git(self.root, 'rev-parse', 'HEAD')
         last_audited = self.commit_msg('feat: one (#1)')
         self.commit_msg('feat: two (#2)')
         gh = self.fake_gh([[
@@ -1917,7 +1953,7 @@ class ReviewTiers(Check):
         self.assertEqual(sorted(self.by_pr(found)), ['#1', '#2'])
         # Stale audit (lastNight 5 days old): warns, counts already-audited #1, flags pending #2.
         stale_dir = self.write_audit_state({
-            'repo': 'example-owner/app', 'lastNight': '2026-11-18',
+            'repo': 'example-owner/app', 'lastNight': '2026-11-18', 'coveredFrom': covered,
             'markers': {'lastAudited': last_audited}, 'units': {}, 'current': None,
         }, subdir='stale')
         found = self.check(self.fake_gh([[]]), {'tiersFile': TIERS_PATH, 'nightlyAuditState': stale_dir})
@@ -1968,9 +2004,10 @@ class ReviewTiers(Check):
         self.write('.github/nightly-audit.json', json.dumps({'version': 1, 'branch': 'main'}))
         self.git(self.root, 'add', '-A')
         self.git(self.root, 'commit', '-q', '-m', 'add nightly audit')
+        covered = self.git(self.root, 'rev-parse', 'HEAD')
         last_audited = self.commit_msg('feat: one (#1)')
         state_dir = self.write_audit_state({
-            'repo': 'example-owner/app', 'lastNight': '2026-11-23',
+            'repo': 'example-owner/app', 'lastNight': '2026-11-23', 'coveredFrom': covered,
             'markers': {'lastAudited': last_audited}, 'units': {}, 'current': None,
         }, subdir='shadow')
         found2 = self.check(self.fake_gh([[]]), {'nightlyAuditState': state_dir})

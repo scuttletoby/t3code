@@ -254,6 +254,18 @@ class Checkpoints(Case):
         expected_stay = sorted(self.v2_ref('s:orch', n) for n in (0, 3, 4, 5, 6))
         self.assertEqual(self.list_t3_refs(), expected_stay)
 
+    def test_live_scope_without_a_whole_active_ordinal_keeps_every_ref(self):
+        db = self.create_v2_db()
+        self.add_thread(db, 't-odd', days_ago=0, active_pt='pt-new')
+        self.add_scope(db, 's:odd', 't-odd')
+        self.add_cp(db, 'cp-1', 't-odd', 's:odd', 1, run_id='r-1', pt_id='pt-old', days_ago=20)
+        self.add_cp(db, 'cp-2', 't-odd', 's:odd', 'x', run_id='r-2', pt_id='pt-new', days_ago=20)
+        db.close()
+        self.write_ref(self.v2_ref('s:odd', 1), days_ago=20)
+        code, lines = self.run_cleaner(self.cp_cfg(days=7, supersededDays=7))
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.list_t3_refs(), [self.v2_ref('s:odd', 1)])
+
     def test_empty_or_missing_databases_prune_nothing_and_corrupt_refuses(self):
         ref = self.v2_ref('s:any', 1)
         self.write_ref(ref, days_ago=30)

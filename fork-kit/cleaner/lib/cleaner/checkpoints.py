@@ -13,7 +13,8 @@ indefinitely. This rule reads T3's SQLite databases read-only (`mode=ro`, matchi
 Ownership comes strictly from the database records, never from absence: a ref whose scope or thread is not in any local
 T3 database is always kept (another T3 home may own it). Unreadable or unrecognized databases fail closed (nothing
 deleted, exit 1). Ref deletion uses one atomic `git update-ref --no-deref -z --stdin` CAS transaction (`delete ref
-old-oid`), followed by `git gc --prune=1.hour.ago` so concurrent git writes stay safe.
+old-oid`), followed by a plain `git gc`: git's own `gc.pruneExpire` (2 weeks by default) still holds every unreachable
+object, so a deleted branch or dropped stash elsewhere in the repository stays recoverable.
 """
 import base64, datetime, glob, hashlib, json, os, re, sqlite3, stat
 
@@ -29,7 +30,6 @@ V2_REF_RE = re.compile(r'^refs/t3/orchestration-v2/checkpoints/([A-Za-z0-9_-]+)/
 V1_REF_RE = re.compile(r'^refs/t3/checkpoints/([A-Za-z0-9_-]+)/turn/(0|[1-9]\d*)$')
 THREAD_TABLES = ('projection_threads', 'orchestration_v2_projection_threads')
 LOCK_FILES = ('index.lock', 'packed-refs.lock')
-GC_PRUNE_EXPIRE = '1.hour.ago'
 
 
 def scope_key(scope_id):
@@ -254,11 +254,11 @@ def _read_v2(db, path, tables, state):
         for sid, srows in by_scope.items():
             sk = scope_to_key.get(sid) or scope_key(sid)
             state.v2_scopes.setdefault(sk, set()).add(tid)
-            active_rows = [r for r in srows if r[5] == apt]
-            if not active_rows:
+            active_ords = [r[3] for r in srows if r[5] == apt and isinstance(r[3], int)]
+            if not active_ords:
                 state.keep_all_scopes.add(sk)
                 continue
-            min_active_ord = min(r[3] for r in active_rows if isinstance(r[3], int))
+            min_active_ord = min(active_ords)
             keep_ids = set()
             for _, cid, pid, ordn, _, pt in srows:
                 if ordn == 0 or pt == apt:
@@ -527,7 +527,7 @@ def delete(item):
     git(item.path, 'update-ref', '--no-deref', '-z', '--stdin', stdin=payload)
     gc_note = ''
     try:
-        git(item.path, 'gc', f'--prune={GC_PRUNE_EXPIRE}')
+        git(item.path, 'gc', '--quiet')
     except Unreadable as ex:
         gc_note = f'; gc skipped: {ex}'
     after = _dir_bytes(common_dir) if common_dir else before
