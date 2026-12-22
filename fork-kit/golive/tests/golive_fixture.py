@@ -107,7 +107,7 @@ class Machine:
         self.state = self.path('kit-state')
         self.backups = self.path('backups')
         self.bin = self.path('bin')
-        self.server, self.http = None, None
+        self.server, self.http, self.loopback_hold = None, None, None
         self.listen()
         self.strays = []  # stray servers a test started (spawn_stray)
         self.serving = None  # the fd by which the fake launcher holds the serving lock (LAUNCHER_SERVES)
@@ -180,19 +180,39 @@ class Machine:
         (config.MACHINE_FILE, config.MACHINE_OWNER, osadapter.SYSTEMCTL, osadapter.SYSTEMD_RUN,
          osadapter.CGROUP_FILE, path, handoff.CGROUP_OF, strays.NET_TCP, live.fork_report) = self._saved
         os.environ['PATH'] = path or ''
-        self.http.shutdown()
-        self.http.server_close()
+        self._stop_listening()
         shutil.rmtree(self.root, ignore_errors=True)
 
     def listen(self, host=None, says=None):
         """The HTTP listener of the fake servers spawned from now on, on a free port of `host` (None: 127.0.0.1, and
         the runtime record names no host). This process answers; a fake server inherits the socket, so it is that
-        server's own listener as /proc shows it."""
+        server's own listener as /proc shows it.
+
+        On another IPv4 address (127.0.0.2) the port is held on 127.0.0.1 too, as tests ask or listen on loopback at
+        the same port (#2513): the kernel picks a port free on `host` only, so it can be taken on 127.0.0.1. The hold
+        is bound, not listening: loopback refuses, no other socket takes the port, and `listener` can still bind it
+        (both reuse the address)."""
+        self._stop_listening()
+        self.host = host
+        for _ in range(100):
+            self.http = listener(host or '127.0.0.1', says)
+            self.port = self.http.server_address[1]
+            if not host or ':' in host or host in ('127.0.0.1', '0.0.0.0'):
+                return
+            try:
+                self.loopback_hold = bound('127.0.0.1', self.port)
+                return
+            except OSError:  # taken on 127.0.0.1: pick another port
+                self._stop_listening()
+        raise RuntimeError(f'no port free on both {host} and 127.0.0.1 in 100 picks')
+
+    def _stop_listening(self):
         if self.http is not None:
             self.http.shutdown()
             self.http.server_close()
-        self.http, self.host = listener(host or '127.0.0.1', says), host
-        self.port = self.http.server_address[1]
+        if self.loopback_hold is not None:
+            self.loopback_hold.close()
+        self.http = self.loopback_hold = None
 
     # --- the pieces; each test changes what it needs afterwards ---
     def standard(self, version=LIVE, target=TARGET):
@@ -415,6 +435,19 @@ def listener(host, says=None, port=0):
     found.says = says
     threading.Thread(target=found.serve_forever, args=(0.02,), daemon=True).start()
     return found
+
+
+def bound(host, port):
+    """A socket bound to host:port and not listening: it holds the port; a listener that reuses the address may
+    still bind it."""
+    sock = socket.socket()
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+    except OSError:
+        sock.close()
+        raise
+    return sock
 
 
 def kill(proc):
