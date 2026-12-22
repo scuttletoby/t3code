@@ -39,6 +39,7 @@ import {
   hasClaudeManagedMcpConfig,
   makeClaudeEnvironment,
 } from "../provider/Drivers/ClaudeHome.ts";
+import * as Downgrade from "../fork/claudeModelDowngrade.ts"; // Fork: no model downgrade
 import {
   readClaudeLaunchArgSettings,
   readClaudeUserSettings,
@@ -142,6 +143,7 @@ export const makeClaudeTextGeneration = Effect.fn("makeClaudeTextGeneration")(fu
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
   const serverConfig = yield* ServerConfig.ServerConfig;
+  environment = Downgrade.fallbackOffEnv(environment); // Fork: no model downgrade
   const claudeEnvironment = yield* makeClaudeEnvironment(claudeSettings, environment);
   const scopedModelCatalog = modelCatalog.pipe(
     Effect.map((catalog) => scopeClaudeModelCatalog(catalog, claudeSettings.customModels)),
