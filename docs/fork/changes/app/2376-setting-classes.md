@@ -2,4 +2,4 @@
 - Why: The fleet-wide settings sync (#2376) and the agents' settings tool (#2400) both start from one checked list instead of guesses.
 - Setting: none
 - Default: always
-- PR: [#2376](https://github.com/scuttletoby/t3code/issues/2376), [#2400](https://github.com/scuttletoby/t3code/issues/2400)
+- PR: [#2471](https://github.com/scuttletoby/t3code/pull/2471)
