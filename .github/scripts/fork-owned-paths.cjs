@@ -102,7 +102,7 @@ function main(env = process.env, log = console.error) {
   };
   try {
     const event = env.GITHUB_EVENT_NAME || "unknown";
-    // A push to main's post-merge check (#862 S5): the change since the last verified commit. The detector
+    // A push to main's post-merge check: the change since the last verified commit. The detector
     // ran with --full there, so this prints the gates for every path, fork-owned or not.
     const base = event === "push" ? env.FORK_OWNED_BASE || "" : "";
     if (event !== "pull_request" && !base) return no(`a ${event} run.`);
