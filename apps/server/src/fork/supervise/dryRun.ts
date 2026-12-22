@@ -34,6 +34,12 @@ const HELD_WHILE_RUNNING = new Set<SupervisorEventKind>([
   "target_gone",
 ]);
 
+/**
+ * A report check is shown, never told: its false alarms are seen in the rows first, and telling
+ * the parent is its own step (fork issue 810, step 5).
+ */
+const REPORT_CHECK_SHOWN_ONLY = "a report check is shown here, not told to the parent yet";
+
 /** Thread ids a subject names. */
 const subjectThreads = (subject: string): ReadonlyArray<string> =>
   subject.startsWith("thread:")
@@ -88,13 +94,15 @@ export function makeDryLedger() {
         ...new Set(threads.flatMap((id) => context.projectOf.get(id) ?? [])),
       ].toSorted();
       const held =
-        event.notify === undefined || !HELD_WHILE_RUNNING.has(event.kind)
-          ? undefined
-          : context.running.has(event.notify)
-            ? `${event.notify} is running; its turn's end reads its results`
-            : context.unreadThreads.has(event.notify)
-              ? `${event.notify} could not be read on this tick; it may be running`
-              : undefined;
+        event.kind === "report_mismatch"
+          ? REPORT_CHECK_SHOWN_ONLY
+          : event.notify === undefined || !HELD_WHILE_RUNNING.has(event.kind)
+            ? undefined
+            : context.running.has(event.notify)
+              ? `${event.notify} is running; its turn's end reads its results`
+              : context.unreadThreads.has(event.notify)
+                ? `${event.notify} could not be read on this tick; it may be running`
+                : undefined;
       return {
         kind: event.kind,
         subject: event.subject,

@@ -1,0 +1,5 @@
+- Change: Supervisor event `report_mismatch`: when a delegated child's run ends, its report is checked against the records: the PR and head its last `PR <URL>, head <SHA>, checks and reviews <state>` line names (read once from the forge; an earlier head of the PR is superseded, not wrong), a green claim against the head's checks, one `N. done` / `N. not done: why` line per top-level numbered brief item, and each `#issuecomment-N` it names (exists, this machine's login, after the task started). `wait_list` and the fleet view show the row; it is not told to the parent yet. Runs that ended before the check first ran (`supervisor-report-check.json`) are never judged.
+- Why: A parent took a child's report at its word; a wrong head, CI state, missing brief item or comment went unnoticed until someone looked.
+- Setting: `server.waitFor`
+- Default: on (with `server.waitFor`; shown only, delivery is #810 step 5)
+- PR: [#2578](https://github.com/scuttletoby/t3code/pull/2578)
