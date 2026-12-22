@@ -2,8 +2,9 @@
 the state block at the top of an issue. The check and the merge job both use this module, so they cannot disagree.
 
 A pull request body says, one issue per line (best under a heading `## Issues`, but a line anywhere counts). A line
-counts only when it is one of these forms from its start to its end (a list mark, bold and a full stop are allowed); one
-that starts like a form and goes on differently is unclear, and nothing is done for its issues:
+counts only when it is one of these forms from its start to its end (a list mark, bold and a full stop are allowed, and
+a comment after it: COMMENT); one that starts like a form and goes on differently is unclear, and nothing is done for
+its issues:
   Fixes #12                         the whole issue is finished
   Part of #12: done S1, S3          these steps are finished
   new: one line                     directly below (or after a `;`): work this found, a new step of that issue
@@ -34,9 +35,11 @@ LIST = r'(?:(?:[-*+]|[0-9]{1,3}[.)])\s+)?'
 LEAD = re.compile(rf' {{0,3}}{LIST}\**')
 STOP = r'[\s*]{0,9}\.?[\s*]{0,9}'
 STEP_LIST = r'S[1-9][0-9]{0,3}(?:(?:\s*,\s*(?:and\s+)?|\s+and\s+|\s*&\s*)S[1-9][0-9]{0,3})*'
-DONE = re.compile(rf'done:?[\s*]+(?P<steps>{STEP_LIST}){STOP}', re.IGNORECASE)
+DONE = re.compile(rf'done:?[\s*]+(?P<steps>{STEP_LIST})', re.IGNORECASE)
 STEP_ID = re.compile(r'\bS([1-9][0-9]{0,3})\b', re.IGNORECASE)
-NOTHING = re.compile(rf'nothing\s+(?:is\s+)?finished{STOP}', re.IGNORECASE)
+NOTHING = re.compile(r'nothing\s+(?:is\s+)?finished', re.IGNORECASE)
+# Words after a form, a comment: in brackets, after a full stop or `;`, or after a dash between spaces.
+COMMENT = re.compile(r'[\s*]*(?:[(\[–—]|[.;]\s|\s-\s)')
 LIKE_STEPS = re.compile(r'[\s*:;,.–—-]*(?:done\b.*\bS[0-9]|nothing\s+(?:is\s+)?finished\b)', re.IGNORECASE)
 NEW = r'new[\s*]*:[\s*]*'
 NEW_INLINE = re.compile(rf';[\s*]*{NEW}', re.IGNORECASE)
@@ -63,6 +66,7 @@ class Claim:
     def __init__(self, issue, fixes=False, unclear=''):
         self.issue, self.fixes, self.unclear = issue, fixes, unclear   # unclear: why, for a person to read
         self.done, self.new, self.nothing, self.text = [], [], False, ''
+        self.more = False   # words after the form
 
     def add(self, other):
         """The same issue named again: everything said about it counts, so it must not contradict itself."""
@@ -134,6 +138,8 @@ def claims(body, repo):
         if here and here[0][0].start() - at == LEAD.match(line).end():
             (m, numbers), *here = here
             claim = _claim(raw[i], line, m, m.end() - at, numbers)
+            if claim.more and here:   # another issue in its words: which of them is meant is the question
+                claim = Claim(claim.issue, unclear=_unreadable(raw[i], claim.fixes, claim.issue))
             above = [claim]
             if claim.unclear:   # every issue of the line: which of them is meant is the question
                 above = [Claim(n, unclear=claim.unclear) for n in dict.fromkeys(numbers + [n for _, ns in here for n in ns])]
@@ -163,7 +169,8 @@ def claims(body, repo):
 def _unreadable(line, fixes, n):
     form = f'`Fixes #{n}`' if fixes else (f'`Part of #{n}: done S1, S3` (or `: nothing finished`, or `: what is done` for '
                                           'an issue without steps)')
-    return f'{quoted(line)} cannot be read. Write {form} on a line of its own, one issue per line, with nothing after it'
+    return (f'{quoted(line)} cannot be read. Write {form} on a line of its own, one issue per line; more words go '
+            'after it in brackets or after a full stop')
 
 
 def _misplaced(line):
@@ -177,28 +184,37 @@ def _claim(raw, line, m, end, numbers):
     if len(numbers) > 1 or end > len(line):   # GitHub closes only the first of `Fixes #1, #2`
         return unclear
     if claim.fixes:
-        return claim if re.fullmatch(STOP, line[end:]) else unclear
+        return _rest(claim, raw, line, end, len(line)) or unclear
     news = list(NEW_INLINE.finditer(line, end))
     for new, after in zip(news, [*(n.start() for n in news[1:]), len(line)]):
         claim.new.append(one_line(raw[new.end():after].strip(' ;*')))
     stop = news[0].start() if news else len(line)
     if not all(says(t) for t in claim.new):
         return unclear
-    if re.fullmatch(STOP, line[end:stop]):
-        return claim
     colon = re.compile(r'[\s*]*:[\s*]*').match(line, end, stop)
     if not colon:
-        return unclear
+        return _rest(claim, raw, line, end, stop) or unclear
     what, words = line[colon.end():stop], raw[colon.end():stop]
-    done = DONE.fullmatch(what)
-    if done:
+    done, nothing = DONE.match(what), NOTHING.match(what)
+    if done and _rest(claim, raw, line, colon.end() + done.end(), stop):
         claim.done = list(dict.fromkeys(int(n) for n in STEP_ID.findall(done.group('steps'))))
-    elif NOTHING.fullmatch(what):
+    elif nothing and _rest(claim, raw, line, colon.end() + nothing.end(), stop):
         claim.nothing = True
     elif LIKE_STEPS.match(words) or NEW_INSIDE.search(what) or not says(words):
         return unclear
     else:
         claim.text = one_line(words.strip(' .;,*_'))
+    return claim
+
+
+def _rest(claim, raw, line, end, stop):
+    """The claim when line[end:stop] is nothing or a comment (its text then), else None. A `new:` in a comment would be
+    lost, so that is not one."""
+    if re.fullmatch(STOP, line[end:stop]):
+        return claim
+    if not COMMENT.match(line, end, stop) or NEW_INSIDE.search(raw[end:stop]):
+        return None
+    claim.more, claim.text = True, one_line(raw[end:stop].strip(' .;*_–—-'))
     return claim
 
 
