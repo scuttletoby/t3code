@@ -1,0 +1,11 @@
+{
+  "why": "macOS safe storage without the login keychain (fork issue 2250): one import of the fork file electron/forkMacSafeStorage.ts and one entry in layerElectron's Layer.mergeAll, listed right after upstream's ElectronSafeStorage.layer so the later layer's service replaces it. On macOS the fork layer keeps Electron's safe-storage key in a 0600 file in userData (copied once from the keychain item, so old data still decrypts) and routes Electron's async safe storage, which Clerk's token store calls directly, to the same key; on other platforms it builds upstream's service unchanged. ElectronSafeStorage.ts and its callers do not change.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-22",
+    "added": [
+      "import * as ForkMacSafeStorage from \"./electron/forkMacSafeStorage.ts\"; // Fork: macOS safe-storage key file",
+      "ForkMacSafeStorage.layer, // Fork: after upstream's safe storage, so it replaces it on macOS"
+    ]
+  }
+}
