@@ -315,16 +315,21 @@ describe("guard requests above the composer", () => {
 
     state.guardAnswer = { state: "decided", decision: "approved", wake: woken };
     const line = (n: number) => screen.getByRole("listitem").filter({ hasText: `Start task ${n}` });
+    // An override is allowed only beside its whole payload: not on the line itself.
+    expect(line(1).getByRole("button", { name: "Allow once" }).elements()).toHaveLength(0);
+    await line(1).getByRole("button", { name: "Review" }).click();
     await line(1).getByRole("button", { name: "Allow once" }).click();
     await expect.element(line(1)).not.toBeInTheDocument();
 
     state.guardAnswer = { state: "decided", decision: "declined", wake: woken };
+    await line(2).getByRole("button", { name: "Review" }).click();
     await line(2).getByRole("button", { name: "Decline" }).click();
     await expect.element(line(2)).not.toBeInTheDocument();
 
     // Decided, but its thread was not told: one line stays to send that again, or to put away.
     const failed = { type: "failed", message: "The thread could not be woken." } as const;
     state.guardAnswer = { state: "decided", decision: "approved", wake: failed };
+    await line(3).getByRole("button", { name: "Review" }).click();
     await line(3).getByRole("button", { name: "Allow once" }).click();
     state.guardAnswer = { state: "already", decision: "approved", wake: woken };
     await line(3).getByRole("button", { name: "Try again" }).click();
@@ -352,7 +357,7 @@ describe("guard requests above the composer", () => {
     );
     expect(height()).toBeLessThan(window.innerHeight / 3);
 
-    await screen.getByRole("button", { name: "Details" }).first().click();
+    await screen.getByRole("button", { name: "Review" }).first().click();
     await expect.element(screen.getByText('{"input":{"title":"Start task 1"}}')).toBeVisible();
     expect(height()).toBeLessThan(window.innerHeight / 3);
   });

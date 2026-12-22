@@ -14,10 +14,17 @@ import { approvalsForThread } from "./guardApprovals.logic";
 
 const NONE: ReadonlyArray<ComposerBannerStackItem> = [];
 const NO_MACHINES: ReadonlyArray<EnvironmentId> = [];
-const OVERRIDE = "Allow once lets the thread retry that exact call once.";
+// A request is allowed only in its card, where all it lets run shows; the banner never presents
+// text an agent could write as if it were the request.
+const REVIEW = "Review a request to see its exact call;";
+const OVERRIDE = "Allow once lets the thread retry it once.";
 const COMMAND =
   "Allow once wakes the thread that hit the guard to run exactly that command; nothing waits meanwhile.";
-const DESCRIPTION = { override: OVERRIDE, command: COMMAND, mixed: `${OVERRIDE} ${COMMAND}` };
+const DESCRIPTION = {
+  override: `${REVIEW} ${OVERRIDE}`,
+  command: `${REVIEW} ${COMMAND}`,
+  mixed: `${REVIEW} ${OVERRIDE} ${COMMAND}`,
+};
 
 export function useGuardApprovalItems(
   threadRef: ScopedThreadRef | null,
