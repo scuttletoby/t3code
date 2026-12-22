@@ -190,9 +190,12 @@ All report only, and none needs root. Options as in each script's header.
   worktrees whose last commit is older than `staleDays` (14). `ignore`: branch patterns. No fetch: "merged" is as of
   the last fetch (plus GitHub merged PR check when `origin` is on GitHub). A worktree with no work of its own yet (or
   tracking the base itself) is not "merged"; a non-worktree local branch with no upstream whose tip is an ancestor of
-  the default remote branch is "merged". Fix hints quote every name, keep a leading `~/` expandable, use `git branch -D`
-  only after GitHub confirms a merged PR covering the branch's tip, and never suggest removing a dirty worktree or a
-  worktree/branch used by a live T3 thread or process. With `fix` (and not `--dry-run`), it runs `git worktree prune`
+  the default remote branch is "merged". Fix hints quote every name, keep a leading `~/` expandable, and delete with
+  `git branch -D` behind `git merge-base --is-ancestor` on the ref the merge was checked against (`git branch -d`
+  checks HEAD instead, and refuses from a checkout on another branch), or alone only after GitHub confirms a merged PR
+  covering the branch's tip. They never suggest removing a dirty worktree (`worktrees.dirty`, warn, its files listed)
+  or a worktree/branch used by a live T3 thread or process. A thread is live while it is not settled, or a run, request
+  or wait of it is open, or a child of it is live: a settled thread with nothing open holds nothing back. With `fix` (and not `--dry-run`), it runs `git worktree prune`
   (records of worktrees whose folder is gone) and safely removes an unlocked merged worktree (without `--force`,
   keeping the local branch) only when GitHub confirms a merged PR covering the branch tip, the worktree is clean with
   no git operation in progress, no live process uses it, and no live T3 thread is bound to it; everything else stays
