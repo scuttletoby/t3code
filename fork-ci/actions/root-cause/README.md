@@ -35,29 +35,29 @@ such a pull request is judged again at its next push or edit. At most 20 pull re
 change, and a warning says how many more link the issue. An issue's title edit (a new "flaky") is judged at the pull
 request's next event.
 
-| Input    | Default                       | What it is                                                                    |
-| -------- | ----------------------------- | ----------------------------------------------------------------------------- |
-| `mode`   | `report`                      | `report` warns and never fails; `require` fails the step; `off` reads nothing |
-| `labels` | `bug,type:bug`                | the bug labels, comma-separated, case ignored; replaces the default list      |
-| `title`  | `\bflak(?:y\|e\|es\|iness)\b` | a linked issue whose title matches (case ignored) is a flaky-test issue       |
-| `pr`     | the event's pull request      | the pull request number                                                       |
-| `issue`  | the `issues` event's issue    | re-run the checks of the open pull requests that link it (no `pr` then)       |
-| `repo`   | `github.repository`           | only this repository's issues count as linked                                 |
-| `prove`  | `false`                       | `true`: run the named test with the fix taken out ([Prove](#prove))           |
-| `command`| none                          | with `prove`, the shell command that runs the test files; `{files}` is them   |
-| `path`   | `.`                           | with `prove`, a checkout of the pull request's head commit                    |
-| `token`  | `github.token`                | reads the pull request, issues and contents; re-runs runs for `issue`         |
+| Input     | Default                       | What it is                                                                    |
+| --------- | ----------------------------- | ----------------------------------------------------------------------------- |
+| `mode`    | `report`                      | `report` warns and never fails; `require` fails the step; `off` reads nothing |
+| `labels`  | `bug,type:bug`                | the bug labels, comma-separated, case ignored; replaces the default list      |
+| `title`   | `\bflak(?:y\|e\|es\|iness)\b` | a linked issue whose title matches (case ignored) is a flaky-test issue       |
+| `pr`      | the event's pull request      | the pull request number                                                       |
+| `issue`   | the `issues` event's issue    | re-run the checks of the open pull requests that link it (no `pr` then)       |
+| `repo`    | `github.repository`           | only this repository's issues count as linked                                 |
+| `prove`   | `false`                       | `true`: run the named test with the fix taken out ([Prove](#prove))           |
+| `command` | none                          | with `prove`, the shell command that runs the test files; `{files}` is them   |
+| `path`    | `.`                           | with `prove`, a checkout of the pull request's head commit                    |
+| `token`   | `github.token`                | reads the pull request, issues and contents; re-runs runs for `issue`         |
 
-| Output    | Value                                                                                        |
-| --------- | -------------------------------------------------------------------------------------------- |
-| `status`  | `not-a-fix`, `ok`, `lacking` or `could-not-read` (with `issue`: `rerun` or `could-not-read`) |
-| `missing` | the parts the body lacks, a JSON array (names below)                                         |
-| `issues`  | the numbers that made it a bug fix (the pull request's own for its own label), a JSON array  |
-| `tests`   | the test files the Regression test part names that the pull request adds or changes, JSON    |
-| `proof`   | with `prove`: `fails-on-base`, `passes-on-base`, `could-not-run` or `skipped`; else empty    |
-| `load-error` | with `prove`: `true` when the test failed on the merge base only as far as loading       |
-| `rerun`   | with `issue`: the pull requests whose run was re-run, a JSON array                           |
-| `failed`  | with `issue`: the pull requests whose re-run failed, a JSON array                            |
+| Output       | Value                                                                                        |
+| ------------ | -------------------------------------------------------------------------------------------- |
+| `status`     | `not-a-fix`, `ok`, `lacking` or `could-not-read` (with `issue`: `rerun` or `could-not-read`) |
+| `missing`    | the parts the body lacks, a JSON array (names below)                                         |
+| `issues`     | the numbers that made it a bug fix (the pull request's own for its own label), a JSON array  |
+| `tests`      | the test files the Regression test part names that the pull request adds or changes, JSON    |
+| `proof`      | with `prove`: `fails-on-base`, `passes-on-base`, `could-not-run` or `skipped`; else empty    |
+| `load-error` | with `prove`: `true` when the test failed on the merge base only as far as loading           |
+| `rerun`      | with `issue`: the pull requests whose run was re-run, a JSON array                           |
+| `failed`     | with `issue`: the pull requests whose re-run failed, a JSON array                            |
 
 ## Which pull requests are bug fixes
 
