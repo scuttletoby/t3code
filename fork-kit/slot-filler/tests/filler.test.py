@@ -4454,16 +4454,13 @@ class IdleAlarm(Base):
         self.runs(4, start=4)
         self.assertEqual(len(self.w.api.notified), 2)
 
-    def test_a_waiting_writer_is_no_work_for_a_machine_with_no_writer_slot(self):
+    def test_a_waiting_writer_is_work_for_a_machine_whose_writer_slots_are_taken(self):
         self.w.prs[7] = pending()
         self.w.api.live = [{'taskId': f't{i}', 'status': 'running', 'live': True, 'environmentId': None}
                            for i in range(2)]               # 2 writers: the last slot takes only a lens or other
         self.item('w1', readyWhen={'type': 'pr-green', 'pr': 7})
         self.runs(3)
-        self.assertEqual(len(self.w.api.notified), 1)
-        self.item('l1', kind='lens', readyWhen={'type': 'pr-green', 'pr': 7})
-        self.runs(5, start=20)
-        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertEqual(self.w.api.notified, [])
 
     def test_a_lost_answer_never_drops_the_alarm_of_a_machine_that_joined_since(self):
         self.cfg['machines']['north']['maxAgents'] = 2
@@ -4521,7 +4518,7 @@ class IdleAlarm(Base):
         self.runs(3, start=10)
         self.assertEqual(len(self.w.api.notified), 1)
 
-    def test_a_ready_item_that_fits_is_waiting_not_idle_but_only_writers_with_no_writer_slot_is(self):
+    def test_a_ready_item_that_fits_is_waiting_not_idle_nor_writers_that_wait_for_a_writer_slot(self):
         self.cfg['machines']['local']['capacity'] = {}
         self.meter('claudeAgent', 99)                       # the item is ready and fits, its account is full
         self.cfg['defaults']['account'] = ['claudeAgent', 'claude-anne']
@@ -4534,7 +4531,10 @@ class IdleAlarm(Base):
         self.w.api.live = [{'taskId': f't{i}', 'status': 'running', 'live': True, 'environmentId': None}
                            for i in range(2)]           # 2 writers: the last slot takes only a lens or other
         self.item('w2')
-        self.runs(3, start=5)
+        self.runs(3, start=5)                               # writers wait for those slots: the last one is no idle
+        self.assertEqual(self.w.api.notified, [])
+        os.remove(os.path.join(self.q, 'w2.json'))          # nothing waits: the free slot is idle
+        self.runs(3, start=8)
         self.assertEqual(len(self.w.api.notified), 1)
         self.assertIn('local 1/3 agents (0/2 writers) free', self.w.api.notified[0][2])
 
