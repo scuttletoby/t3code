@@ -97,6 +97,7 @@ import {
   handoffNewerRules,
 } from "./handoffMessage.ts";
 import { STATE_LISTS_READ_LIMIT } from "../orchestratorState.ts";
+import * as RecoveryCancels from "./recoveryCancels.ts";
 import { HANDOFF_NOT_SENT_TITLE } from "./handoffDispatch.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import { RELAY_COMPLETION_HOLD_MS } from "./handoffShell.ts";
@@ -265,6 +266,10 @@ const harness = (state: {
    * before the start. None: the list is empty.
    */
   restart?: { readonly touchedAgoMs: number; readonly settled?: boolean };
+  /** `continueThreadsAfterServerUpdate` (default: the default, on). */
+  continueAfterRestart?: boolean;
+  /** The runs restart recovery cancelled (`recoveryCancels.ts`); none: a server without the read. */
+  recoveryCut?: ReadonlyArray<string>;
 }) =>
   Effect.gen(function* () {
     yield* TestClock.setTime(NOW_MS);
@@ -536,6 +541,8 @@ const harness = (state: {
           modelPolicy: state.modelPolicy ?? DEFAULT_SERVER_SETTINGS.modelPolicy,
           autoResumeLimitedThreads:
             state.autoResume ?? DEFAULT_SERVER_SETTINGS.autoResumeLimitedThreads,
+          continueThreadsAfterServerUpdate:
+            state.continueAfterRestart ?? DEFAULT_SERVER_SETTINGS.continueThreadsAfterServerUpdate,
           projectSettingsOverrides:
             state.project === undefined && state.projectProviderInstances === undefined
               ? {}
@@ -672,6 +679,12 @@ const harness = (state: {
             if (pauseWaits.get(id)?.id === holdId) pauseWaits.delete(id);
           }),
       }),
+      state.recoveryCut === undefined
+        ? Layer.empty
+        : Layer.mock(RecoveryCancels.RecoveryCancels)({
+            lastChangedByRecovery: (_threadId, cutRunId) =>
+              Effect.succeed(state.recoveryCut?.includes(cutRunId) === true),
+          }),
       state.lists === undefined
         ? Layer.empty
         : Layer.merge(
@@ -6386,6 +6399,93 @@ describe("HandoffService: a due handoff runs first and alone", () => {
         yield* pass(MINUTE_MS);
         expect(messages(second.sent)).toEqual([]);
         expect(second.sent.some((cmd) => cmd.type === "queue.resume")).toBe(true);
+      }),
+  );
+
+  it.effect.each([
+    {
+      kind: "handoff",
+      cutId: handoffMessageId,
+      againId: `${handoffMessageId}${HANDOFF_RETRY_SUFFIX}`,
+    },
+    {
+      kind: "write turn",
+      cutId: handoffWriteIds(threadId, runId, { fallback: true }).messageId,
+      againId: handoffWriteIds(threadId, runId, { fallback: true, resend: true }).messageId,
+    },
+  ])(
+    "a $kind restart recovery cancelled before it started goes once more where threads continue after a restart",
+    ({ cutId, againId }) =>
+      Effect.gen(function* () {
+        const cut = run({
+          id: RunId.make("cut-2"),
+          ordinal: 2,
+          userMessageId: MessageId.make(cutId),
+          status: "cancelled",
+          requestedAt: at(-MINUTE_MS),
+          startedAt: null,
+          completedAt: at(),
+        });
+        const heldQueued = run({
+          id: RunId.make("queued-3"),
+          ordinal: 3,
+          userMessageId: MessageId.make("user-follow-up"),
+          status: "queued",
+          queueHeld: true,
+          startedAt: null,
+          completedAt: null,
+        });
+        const baseData = sized(160_000);
+        const data: OrchestrationV2ThreadProjection = {
+          ...baseData,
+          runs: [run(), cut, heldQueued],
+          messages: [
+            ...baseData.messages,
+            { ...baseData.messages[0]!, id: MessageId.make(cutId), runId: cut.id, text: "Sent." },
+          ],
+        };
+        const restartWith = (options: {
+          continueAfterRestart: boolean;
+          recoveryCut: boolean;
+          cutMessageId?: string;
+        }) =>
+          Effect.gen(function* () {
+            const cutId = MessageId.make(options.cutMessageId ?? cut.userMessageId);
+            const restarted = yield* harness({
+              data: {
+                ...data,
+                runs: data.runs.map((one) =>
+                  one.id === cut.id ? { ...one, userMessageId: cutId } : one,
+                ),
+                messages: data.messages.map((one) =>
+                  one.runId === cut.id ? { ...one, id: cutId } : one,
+                ),
+              },
+              settings: on,
+              restart: { touchedAgoMs: MINUTE_MS },
+              continueAfterRestart: options.continueAfterRestart,
+              recoveryCut: options.recoveryCut ? [cut.id] : [],
+            });
+            yield* restarted.emit(null, "rearm", 1);
+            yield* pass(MINUTE_MS);
+            return restarted.sent.flatMap((command) =>
+              command.type === "message.dispatch" ? [command.messageId as string] : [],
+            );
+          });
+        const sent = yield* restartWith({ continueAfterRestart: true, recoveryCut: true });
+        expect(sent[0]).toBe(againId);
+        expect(sent.filter((id) => id === againId || id === cutId)).toEqual([againId]);
+        // Off, or cancelled by someone else (a queued one taken out): nothing goes again.
+        expect(yield* restartWith({ continueAfterRestart: false, recoveryCut: true })).toEqual([]);
+        expect(yield* restartWith({ continueAfterRestart: true, recoveryCut: false })).toEqual([]);
+        // The send again was itself cut by the next restart: it does not go a third time.
+        expect(
+          yield* restartWith({
+            continueAfterRestart: true,
+            recoveryCut: true,
+            cutMessageId: againId,
+          }),
+        ).toEqual([]);
       }),
   );
 
