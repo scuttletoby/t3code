@@ -1,10 +1,7 @@
 /**
- * Fork (issue 860 S4, tag part): a delegated task whose text carries `[run-budget: tokens=N]` is
- * stopped once its runs, continuations included, have used more than N tokens (input plus output,
- * as run records count them). Checked when one of its provider turns starts or ends, never on a
- * timer. The stop is upstream's `run.interrupt` with a reason, which ends the task's result, so the
- * parent's wake says why and how to go on. A task without the tag, a task delegated from a linked
- * machine, and a task that already ended are never stopped. Docs: docs/fork/run-records.md.
+ * Fork (issue 860 S4): a task past its `[run-budget: tokens=N]`, continuations included, is stopped
+ * by upstream's `run.interrupt`, whose reason ends the parent's result. Checked at provider turn
+ * start and end, never on a timer. Docs: docs/fork/run-records.md.
  */
 import {
   CommandId,

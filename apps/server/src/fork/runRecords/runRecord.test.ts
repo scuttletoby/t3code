@@ -315,9 +315,13 @@ describe("readBudgetTag", () => {
       ["tokens=300k", 300_000],
       ["tokens=2 million", 2_000_000],
       ["tokens=1e6", 1_000_000],
+      ["tokens=1.1M", 1_100_000],
     ];
     for (const [tag, tokens] of cases) {
-      assert.deepStrictEqual(readBudgetTag(`go [run-budget: ${tag}] now`), { tokens, refused: null });
+      assert.deepStrictEqual(readBudgetTag(`go [run-budget: ${tag}] now`), {
+        tokens,
+        refused: null,
+      });
     }
     for (const tag of ["", "1000", "tokens=", "tokens=0", "tokens=2.5", "tokens=2x", "time=1h"]) {
       assert.deepStrictEqual(readBudgetTag(`[run-budget: ${tag}]`), { tokens: null, refused: tag });
