@@ -2,7 +2,7 @@
 run twice, stop after each step then run again, a fresh machine with zero Apps, upgrade keeps keys, uninstall leaves
 nothing, a bad sudoers file is never placed, a sha that is not a protected release is refused.
 python3 -I -B fork-kit/gh-apps/tests/install.test.py   (the same with real users and sudo: tests/root.test.py, CI)"""
-import contextlib, hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, unittest
+import contextlib, hashlib, io, json, os, shutil, stat, subprocess, sys, tarfile, tempfile, time, unittest
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import kit_fixture as kf  # noqa: E402
@@ -593,8 +593,9 @@ class Admin(Base):
 
 @unittest.skipIf(os.geteuid() == 0, 'as root the real installer would run at the end')
 class Bootstrap(unittest.TestCase):
-    """bootstrap.sh with a fake curl and a fake id in front of PATH (a copy with only PATH and its temp folder
-    changed). The installer it starts at the end is the real one, which refuses because this is not root."""
+    """bootstrap.sh with a fake curl, gh, runuser and id in front of PATH (a copy with only PATH and its temp folder
+    changed). The installer it starts at the end is the real one, which refuses because this is not root. The fake
+    gh has a login only when FAKE_GH_TOKEN is set; the fake runuser sets it to "gho_user_" + the user's name."""
 
     def setUp(self):
         self.tmp = os.path.realpath(tempfile.mkdtemp(prefix='ghapps-boot-'))
@@ -612,11 +613,24 @@ class Bootstrap(unittest.TestCase):
         with open(self.script, 'w') as f:
             f.write(text)
         self.write_bin('id', 'echo 0')
+        self.write_bin('gh', '[ "$*" = "auth token --hostname github.com" ] && [ -n "${FAKE_GH_TOKEN:-}" ] && echo "$FAKE_GH_TOKEN"')
+        self.write_bin('runuser', '[ "$1 $3" = "-u --" ] || exit 2; u="$2"; shift 3; FAKE_GH_TOKEN="gho_user_$u" exec "$@"')
+        # fix/limit: the API's answer is a used-up limit resetting at that time; fix/bad-token: that token gets a 401
         self.write_bin('curl', f'''echo "$@" >> {self.log}
-out='' url=''
+out='' url='' hdr='' auth=''
 while [ $# -gt 0 ]; do
-  case "$1" in -o|-H|--proto|--max-redirs) [ "$1" = -o ] && out="$2"; shift 2 ;; -*) shift ;; *) url="$1"; shift ;; esac
+  case "$1" in
+    -o|-H|--proto|--max-redirs|--connect-timeout|--max-time|-D|-K)
+      [ "$1" = -o ] && out="$2"; [ "$1" = -D ] && hdr="$2"; [ "$1" = -K ] && auth="$(cat "$2")"; shift 2 ;;
+    -*) shift ;; *) url="$1"; shift ;;
+  esac
 done
+echo "$url ${{auth:-anonymous}}" >> {self.log}.auth
+answer() {{ printf 'HTTP/2 %s\r\n' "$1" > "$hdr"; [ -z "${{2:-}}" ] || printf 'x-ratelimit-remaining: 0\r\nx-ratelimit-reset: %s\r\n' "$2" >> "$hdr"; printf '\r\n' >> "$hdr"; exit 22; }}
+case "$url" in */branches/*|*/compare/*)
+  [ ! -f {self.fix}/bad-token ] || case "$auth" in *"Bearer $(cat {self.fix}/bad-token)"*) answer 401 ;; esac
+  [ ! -f {self.fix}/limit ] || answer 403 "$(cat {self.fix}/limit)" ;;
+esac
 case "$url" in
   */branches/*) cp {self.fix}/branch.json "$out" ;;
   */compare/*) cp {self.fix}/compare.json "$out" ;;
@@ -634,6 +648,10 @@ esac''')
     def tearDown(self):
         shutil.rmtree(self.tmp)
 
+    def put(self, name, text):
+        with open(os.path.join(self.fix, name), 'w') as f:
+            f.write(text)
+
     def write_bin(self, name, body):
         with open(os.path.join(self.bin, name), 'w') as f:
             f.write('#!/bin/sh\n' + body + '\n')
@@ -647,10 +665,10 @@ esac''')
             with open(os.path.join(self.fix, name), 'w') as f:
                 json.dump(data, f)
 
-    def run_it(self, *extra, sha=SHA_A):
+    def run_it(self, *extra, sha=SHA_A, env=None):
         args = ['--repo', 'octo/t3code', '--sha', sha, '--agent-user', 'agent', *extra]
         proc = subprocess.run(['/bin/sh', self.script, *args], capture_output=True, text=True, timeout=120,
-                              env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8'})
+                              env={'PATH': '/usr/bin:/bin', 'LANG': 'C.UTF-8', **(env or {})})
         self.assertEqual([n for n in os.listdir(self.tmp) if n.startswith('gh-apps-bootstrap.')], [],
                          'the work folder was left behind')
         return proc
@@ -670,6 +688,43 @@ esac''')
         for line in kf.read(self.log).splitlines():
             self.assertIn('--proto =https', line)
             self.assertIn('--max-redirs 0', line)
+
+    def test_api_calls_use_the_gh_login_and_a_used_up_limit_says_until_when(self):
+        api = ['https://api.github.com/repos/octo/t3code/branches/ci-release',
+               f'https://api.github.com/repos/octo/t3code/compare/{SHA_A}...ci-release']
+        tar = f'https://codeload.github.com/octo/t3code/tar.gz/{SHA_A}'
+        bearer = 'header = "Authorization: Bearer {}"'.format
+        for env, bad, token in (({'FAKE_GH_TOKEN': 'gho_root'}, None, 'gho_root'),        # root's own login first
+                                ({'FAKE_GH_TOKEN': 'gho_root', 'SUDO_USER': 'alice'}, None, 'gho_root'),
+                                ({'SUDO_USER': 'alice'}, None, 'gho_user_alice'),          # else the sudo user's
+                                ({}, None, None),                                          # no login: anonymous
+                                ({'FAKE_GH_TOKEN': 'gho_ok\nurl = "https://x"'}, None, None),  # not one token
+                                ({'FAKE_GH_TOKEN': 'gho_old'}, 'gho_old', None)):          # a refused login: anonymous
+            with self.subTest(env=env, bad=bad):
+                for f in (self.log, self.log + '.auth', os.path.join(self.fix, 'bad-token')):
+                    os.path.exists(f) and os.unlink(f)
+                bad and self.put('bad-token', bad)
+                proc = self.run_it(env=env)
+                self.assertIn(f'download sha256 {self.tar_sha}', proc.stdout + proc.stderr)
+                self.assertEqual('GitHub refused the gh login (401)' in proc.stderr, bool(bad))
+                calls = kf.read(self.log + '.auth').splitlines()
+                want = [f'{u} {bearer(token) if token else "anonymous"}' for u in api] + [f'{tar} anonymous']
+                self.assertEqual(calls[-3:], want)                  # a refused login asks its first call again
+                self.assertNotIn(token or bad or 'gho_', kf.read(self.log), 'a token on curl\'s command line')
+        os.unlink(os.path.join(self.fix, 'bad-token'))
+        reset = int(time.time()) + 600
+        when = time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(reset))
+        self.put('limit', str(reset))
+        for env, says in (({}, 'the anonymous GitHub API limit (60 an hour for this address) is used up: '
+                                f'rate-limited until {when} (in 10 min). Run this again then, or log in with gh'),
+                          ({'FAKE_GH_TOKEN': 'gho_root'}, "the gh login's GitHub API limit is used up: "
+                                                          f'rate-limited until {when} (in 10 min). Run this again then.')):
+            with self.subTest(limit=env):
+                os.unlink(self.log)
+                proc = self.run_it(env=env)
+                self.assertEqual(proc.returncode, 75, proc.stderr)
+                self.assertIn(says, proc.stderr)
+                self.assertEqual(self.curl_urls(), api[:1], 'went on after a used-up limit')
 
     def test_a_sha_that_is_not_a_protected_release_is_refused(self):
         for protected, status, base in ((False, 'ahead', SHA_A), (True, 'diverged', SHA_A), (True, 'behind', SHA_A),
