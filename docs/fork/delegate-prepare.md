@@ -1,16 +1,17 @@
 # Delegate prepare: set up a checkout before an agent starts
 
 A delegated writer or lens should start by thinking, not by cloning, merging, installing and running
-tests. `prepareCli.ts` does those fixed steps by script, before the agent starts, and writes what it
+tests. `t3-prepare` does those fixed steps by script, before the agent starts, and writes what it
 found for the brief: where the checkout is, whether the base merged or conflicted, and which baseline
 tests were already red. A red baseline found before the agent starts stops it from "fixing" a test
 that was red before its change.
 
-It is a plain node script with no T3 server behind it:
+It is a host kit command, [fork-kit/delegate-prepare](../../fork-kit/delegate-prepare/README.md):
+plain node (22.7 or newer, standard library only), with no T3 server and no fork checkout behind
+it:
 
 ```sh
-node apps/server/src/fork/delegatePrepare/prepareCli.ts \
-  [--dir <checkout>] [--clone <url>] [--branch <name>] [--base <ref>] [--json] [--paths <file>...]
+t3-prepare [--dir <checkout>] [--clone <url>] [--branch <name>] [--base <ref>] [--json] [--paths <file>...]
 ```
 
 General vs project: the script is general; each project gives its own install and test commands in
@@ -73,7 +74,7 @@ Progress and command output go to stderr.
 
 | Exit  | Meaning                                                                                                                                               |
 | ----- | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 0     | Prepared (a red baseline or a merge conflict included), or no project config                                                                          |
+| 0     | Prepared (a red baseline or a merge conflict included), or no project config, or `--help`                                                             |
 | 1     | The prepare failed: checkout, clone, branch, config, a merge that failed without conflicts, install, a baseline that could not run or was killed      |
 | 2     | Bad arguments                                                                                                                                         |
 | 128+N | Stopped by a signal (SIGINT, SIGTERM, SIGHUP) during install or baseline: the running command's process group is stopped and the result says `failed` |
@@ -84,27 +85,32 @@ Progress and command output go to stderr.
 summary in the brief, or tell the agent where the result file is.
 
 ```sh
-node <fork checkout>/apps/server/src/fork/delegatePrepare/prepareCli.ts \
-  --clone https://github.com/<owner>/<repo> --dir <work folder> --branch <pr branch>
+t3-prepare --clone https://github.com/<owner>/<repo> --dir <work folder> --branch <pr branch>
 ```
 
 **`delegate_task` with `isolation: "worktree"`:** upstream runs the project's `runOnWorktreeCreate`
-script (an entry of `scripts` in `t3.json`) in each new worktree. Upstream's `async` defaults to
+script (an entry of `scripts` in `t3.json`) in each new worktree, in a terminal of the machine that
+holds it, so `t3-prepare` must be installed on every machine a project's worktrees are made on. Upstream's `async` defaults to
 `true`, which starts the agent while the script still runs and only records a failure. Set
 `"async": false` so the agent waits for the prepare and a failed prepare fails the launch:
 
 ```json
 {
   "name": "Prepare",
-  "command": "node <fork checkout>/apps/server/src/fork/delegatePrepare/prepareCli.ts",
+  "command": "t3-prepare",
   "icon": "configure",
   "runOnWorktreeCreate": true,
   "async": false
 }
 ```
 
-The agent then reads `"$(git rev-parse --absolute-git-dir)/t3-prepare.md"`. That runs on every new
-worktree thread, not only delegated ones.
+That runs on every new worktree thread, not only delegated ones.
+
+**How the agent gets the result:** agent-guards' `facts-hook` adds it to the session's first context
+(and again after a compaction): the summary when the result is for the checkout's HEAD; one line when
+it is for another commit, still running, or stopped half-way
+([FACTS.md](../../fork-kit/agent-guards/FACTS.md#the-hook)). No brief needs to mention it. Without that
+hook (another provider), the agent reads `"$(git rev-parse --absolute-git-dir)/t3-prepare.md"`.
 
 ## When it runs again, stops half-way, or meets old or empty state
 
@@ -137,8 +143,7 @@ worktree thread, not only delegated ones.
 
 ## Not yet
 
-- `delegate_task` does not run the prepare itself or put its result into the child's prompt: no fork
-  seat on that path sees the new worktree or the prompt, and adding one is new upstream lines
-  (`.github/fork-seams.json`).
+- `delegate_task` does not run the prepare itself: the project's worktree setup script does, so no
+  fork seat on that path is needed.
 - Push and stop: writers already push and stop, and the pull request watch wakes them
   ([#991](https://github.com/scuttletoby/t3code/issues/991)).
