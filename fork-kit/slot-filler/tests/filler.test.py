@@ -5,7 +5,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
-import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, time
+import contextlib, datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, time
 import unittest, urllib.parse, zlib
 from unittest.mock import patch
 
@@ -186,7 +186,8 @@ class FakeWorld:
         self.learned_reads = 0
         self.token_scopes = ['repo']
         self.scope_reads = 0
-        self.token_fp = 'sha256:aaaaaaaaaaaa'   # this machine's token fingerprint (None: gh has no token)
+        self.token_fp = 'sha256:aaaaaaaaaaaa'   # the token git pushes with here (None: git has no credential)
+        self.gh_token_fp = 'same'               # gh's token ('same': the one git pushes with)
         self.system_name = 'linux'              # this machine's system (local_system's answer)
         self.probe_answer = None                # the push probe's answer (True, False, None: unknown)
         self.probes = []                        # the machine of every push probe
@@ -197,6 +198,9 @@ class FakeWorld:
 
     def fingerprint(self):
         return self.token_fp
+
+    def gh_fingerprint(self):
+        return self.token_fp if self.gh_token_fp == 'same' else self.gh_token_fp
 
     def system(self):
         return self.system_name
@@ -242,6 +246,10 @@ class FakeWorld:
             raise RuntimeError('gh: could not connect')
         if len(args) > 1 and '/git/matching-refs/heads/recovery/' in args[1]:
             return list(self.refs)
+        if len(args) > 1 and '/actions/runs?head_sha=' in args[1]:
+            # a head's workflow runs (fix-red: was the failed check's run cancelled and replaced?)
+            return [r for p in self.prs_of(args).values() if f'head_sha={p["headRefOid"]}&' in args[1]
+                    for r in p.get('workflowRuns', [])]
         if len(args) > 1 and '/actions/runs' in args[1]:
             # the run cap (common/hosted_jobs.py): each run has one finished hosted job, started when it was created
             path, query = args[1].split('?', 1)
@@ -1271,8 +1279,9 @@ class PerAccountCap(Base):
 
 
 class EffortOptionIds(Base):
-    """Providers name the effort option differently (antigravity: thought_level): defaults.effortOptionIds maps the
-    account the item starts as to its option id; any other account, or no map, sends effort."""
+    """Providers name the effort option differently (antigravity: thought_level, Codex: reasoningEffort):
+    defaults.effortOptionIds maps the account the item starts as to its option id; without a map the item sends its
+    instance's provider's own id, and effort for an instance of no known provider."""
 
     def setUp(self):
         super().setUp()
@@ -1293,10 +1302,12 @@ class EffortOptionIds(Base):
         self.run_filler()
         self.assertEqual(self.option_ids(), ['effort'])
 
-    def test_no_map_sends_effort(self):
-        self.item('n1', account='antigravity', model='gemini-4-neon')
+    def test_no_map_sends_the_providers_own_id(self):
+        # #2062: an item named by account only (no `provider`) sends the id its instance's provider reads
+        self.item('c1', account='codex', model='gpt-test-codex', effort='high')
         self.run_filler()
-        self.assertEqual(self.option_ids(), ['effort'])
+        self.assertEqual(self.w.api.starts[0]['task']['target']['options'],
+                         [{'id': 'reasoningEffort', 'value': 'high'}])
 
 
 class HoldFiles(Base):
@@ -3395,8 +3406,12 @@ class AddItem(Base):
         self.assertEqual(rc, 3)
         self.assertIn('no model of jobKind "cx" it may use has an account there', err)
         self.assertEqual(self.add(self.spec('j2', jobKind='cx'))[0], 0)            # north has a codex account
-        self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo'],
+        self.write('state/capabilities.json', json.dumps({'local': {'scopes': ['repo'],    # old: scopes only
                                                                     'at': self.w.now().timestamp()}}))
+        self.assertEqual(self.add(self.spec('n0', needs=['workflowPush'], machines=['local']))[0], 0)
+        self.write('state/capabilities.json', json.dumps({'local': {
+            'canPushWorkflows': False, 'how': 'token scopes', 'token': 'sha256:aaaaaaaaaaaa',
+            'at': self.w.now().timestamp()}}))
         rc, _, err = self.add(self.spec('n1', needs=['workflowPush'], machines=['local']))
         self.assertEqual(rc, 3)
         self.assertIn('it needs workflowPush, and no machine of local can push workflow files', err)
@@ -3411,7 +3426,8 @@ class AddItem(Base):
         self.assertEqual(rc, 3)
         self.assertIn('it needs os:windows, and no machine of local runs windows (this machine runs linux', err)
         self.assertEqual(self.add(self.spec('o2', needs=['os:windows']))[0], 0)    # north's facts: not read here
-        self.assertEqual(self.queue_names(), ['j2.json', 'n2.json', 'n3.json', 'n4.json', 'o2.json', 'p2.json'])
+        self.assertEqual(self.queue_names(), ['j2.json', 'n0.json', 'n2.json', 'n3.json', 'n4.json', 'o2.json',
+                                              'p2.json'])
 
     def test_check_writes_nothing(self):
         it = self.spec('w1')
@@ -6255,6 +6271,15 @@ class FixRed(Base):
         self.assertEqual(len(self.w.api.starts), 1)
         self.assertEqual(self.queued_ids(), ['l7'])
 
+    def test_a_failure_of_a_cancelled_run_a_newer_run_replaced_is_not_red(self):
+        # #2061: fork:merge-ready starts the full run and cancels the cheap one; its result job still fails
+        self.w.prs[7] = red()
+        self.w.prs[7]['checks'][0]['suite'] = 11
+        self.w.prs[7]['workflowRuns'] = [{'id': 101, 'conclusion': None, 'suite': 12, 'workflow': 5},
+                                         {'id': 100, 'conclusion': 'cancelled', 'suite': 11, 'workflow': 5}]
+        self.run_filler()
+        self.assertEqual((self.w.api.starts, self.queued_ids()), ([], ['l7']))
+
     def repair_says(self, code, out):
         self.cfg['repairs'] = {'gardener': '/usr/local/bin/gardener', 'project': 'app'}
         self.w.capacity[('/usr/local/bin/gardener', 'repair', 'ask', '--project', 'app', '--pr', '7', '--head', HEAD,
@@ -6972,10 +6997,25 @@ MUTATIONS = {
     'workflowPush: the scope label only while the measured token\'s yes is kept': (
         "if fp and fresh and c.get('canPushWorkflows') is True:\n", "if fp and c.get('canPushWorkflows') is True:\n",
         'Memory.test_probe_workflows_label_prints_the_fingerprint_and_the_scope_only_for_the_measured_token'),
-    'workflowPush: add ignores a no measured for another token': (
-        "    if c.get('token') is not None and c.get('token') != f.w.fingerprint():   # measured for another token\n"
+    'workflowPush: add ignores a no measured for another token or an old scopes-only record': (
+        "    if c.get('token') is None or c.get('token') != f.w.fingerprint():   # old (scopes only), or another token\n"
         "        return False\n", "",
         'AddItem.test_an_item_no_allowed_machine_can_run_is_refused'),
+    'workflowPush: gh scopes say only for the token git pushes with': (
+        "if fp and fp == w.gh_fingerprint() else None", "if fp else None",
+        'Memory.test_git_pushing_with_another_credential_than_gh_is_measured_by_the_push_probe'),
+    'workflowPush: probe-workflows measures a kept answer again before its age': (
+        "c, fresh = workflow_record(caps, name, w, refresh=CAPS_REFRESH_S)", "c, fresh = workflow_record(caps, name, w)",
+        'Memory.test_probe_workflows_measures_a_kept_answer_again_before_its_age_drops_the_label'),
+    'workflowPush: a refused restore push marks the machine refused': (
+        "                    if on_refused and workflow_refusal(r.stderr):\n                        on_refused()\n", "",
+        'Recovery.test_a_restore_push_refused_for_workflows_marks_this_machine_refused'),
+    'fix-red: a cancelled run a newer run replaced is not red': (
+        "            if p['replaced']:\n                return None\n", "",
+        'FixRed.test_a_failure_of_a_cancelled_run_a_newer_run_replaced_is_not_red'),
+    'effort: an account-only item sends its provider\'s own option id': (
+        "'options': [{'id': self.effort_option_id(acct, inst_prov),", "'options': [{'id': 'effort',",
+        'EffortOptionIds.test_no_map_sends_the_providers_own_id'),
     'workflowPush: a fix-red writer for a workflow change needs it': (
         "            self.mark_workflow_push(item, n)\n", "",
         'FixRed.test_a_fix_red_writer_for_a_workflow_change_needs_a_machine_that_can_push_workflows'),
@@ -8037,6 +8077,29 @@ class Memory(Base):
         self.run_filler()
         self.assertNotIn('w2', self.started_ids())
         self.assertEqual(self.w.probes, ['local', 'local'])
+
+    def test_git_pushing_with_another_credential_than_gh_is_measured_by_the_push_probe(self):
+        # #1657: gh's scopes say nothing about the credential git pushes with (e.g. a GitHub App's token)
+        self.w.api.mem = {}
+        self.w.token_scopes = ['repo', 'workflow']
+        self.w.gh_token_fp = 'sha256:cccccccccccc'
+        self.w.probe_answer = False
+        self.item('w1', needs=['workflowPush'])
+        self.run_filler()
+        self.assertEqual((self.started_ids(), self.w.scope_reads, self.w.probes), ([], 0, ['local']))
+
+    def test_probe_workflows_measures_a_kept_answer_again_before_its_age_drops_the_label(self):
+        path = self.write('cfg.json', json.dumps({'stateDir': self.state, 'repo': 'example/app'}))
+        self.w.token_scopes = None
+        self.w.probe_answer = True
+        sf.probe_workflows(path, world=self.w, out=io.StringIO())
+        self.w.now = lambda: NOW + datetime.timedelta(hours=5, minutes=30)   # a timer tick before the 6 h age
+        sf.probe_workflows(path, world=self.w, out=io.StringIO())
+        self.assertEqual(self.w.probes, ['this', 'this'])
+        self.w.now = lambda: NOW + datetime.timedelta(hours=6, minutes=10)
+        out = io.StringIO()
+        sf.probe_workflows(path, label=True, world=self.w, out=out)
+        self.assertIn('github-scope:workflow', out.getvalue())
 
     def test_the_machine_list_shows_whether_each_machine_can_push_workflows(self):
         self.w.api.mem['env-north']['labels'] = ['github-scope:workflow', 'github-token:sha256:cccccccccccc']
@@ -9143,6 +9206,22 @@ class Recovery(unittest.TestCase):
         self.assertEqual(self.git(self.origin, 'rev-parse', 'refs/heads/fix/ci'), self.head)
         self.assertEqual(self.git(self.origin, 'for-each-ref', 'refs/heads/recovery/'), '')
         self.assertIn('pushed fix/ci', out)
+
+    def test_a_restore_push_refused_for_workflows_marks_this_machine_refused(self):
+        # #1657: wherever a workflow push is refused, refusedAt is written, so a kept yes is measured again
+        self.assertEqual(self.save().returncode, 0)
+        other = os.path.join(self.tmp, 'other')
+        self.git(self.tmp, 'clone', '-q', self.origin, other)
+        state = os.path.join(self.tmp, 'state')
+        cfg = os.path.join(self.tmp, 'cfg.json')
+        with open(cfg, 'w') as f:
+            json.dump({'stateDir': state, 'machines': {'here': {}}}, f)
+        out = io.StringIO()
+        with patch.dict(os.environ, GIT_ENV), contextlib.redirect_stdout(out):
+            self.assertEqual(sf.main(['restore', 'w-fix-9', '--repo-dir', other, '--config', cfg]), 1)
+        self.assertIn('push of fix/ci refused', out.getvalue())
+        with open(os.path.join(state, 'capabilities.json')) as f:
+            self.assertIsInstance(json.load(f)['here']['refusedAt'], float)
 
     def test_restore_pushes_only_the_items_own_branch_never_another_one_in_the_bundle(self):
         self.git(self.writer, 'checkout', '-q', 'main')
