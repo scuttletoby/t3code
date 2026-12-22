@@ -28,8 +28,8 @@ export type StepsRead =
 const NO_STEPS: StepsRead = { ok: true, records: [] };
 
 /**
- * Steps a removed guess made from a child's result text (#2434): never read, so they show nowhere
- * and the next change writes the file without them.
+ * Steps an earlier build guessed from a child's result text: never read, so they show nowhere and
+ * the next change writes the file without them.
  */
 const GUESSED_ASK = "step_child_";
 
