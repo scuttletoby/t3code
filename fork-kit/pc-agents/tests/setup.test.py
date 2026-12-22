@@ -1310,6 +1310,51 @@ class Reporter(Case):
                 self.assertIn(words, out)
 
 
+class Cleanup(Case):
+    """checkoutCleanup: checkout-cleanup once a day as a kit system timer, as the agent under T3's walls (the agent's
+    own user timer cannot run: its user manager is masked)."""
+
+    def test_on_walled_as_the_agent_then_again_then_off(self):
+        service, timer = (f'/etc/systemd/system/{u}' for u in k.CLEANUP_UNITS)
+        self.ready()
+        os.unlink(self.path('/log/systemctl'))
+        self.machine({**CONFIG, 'checkoutCleanup': True})
+        code, out = self.setup_run()
+        self.assertEqual(code, 0, out)
+        unit = self.read(service)
+        for line in ('User=agent', 'Group=agent', 'Requisite=t3code-agents.service', 'PartOf=t3code-agents.service',
+                     'ExecStart=/usr/bin/python3 -I -B /opt/pc-agents/current/checkout-cleanup/bin/checkout-cleanup '
+                     'run --config /home/agent/.config/fork-kit/checkout-cleanup.json', *k.sandbox(k.config())):
+            self.assertIn(line + '\n', unit)
+        self.assertIn('OnCalendar=*-*-* 04:30\nRandomizedDelaySec=30min\nPersistent=true\n', self.read(timer))
+        self.assertIn('enable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer '
+                      'pc-agents-checkout-cleanup.timer', self.log())
+        self.assertFalse([line for line in self.log() if line.startswith('restart')])   # T3 does not run with them
+        code, out = self.check()
+        self.assertEqual(code, 0, out)
+        # no settings yet: the release's copy refuses, exit 2 (the unit fails), and deletes nothing
+        done = subprocess.run([sys.executable, '-I', '-B', self.path(f'/opt/pc-agents/{SHA1}/checkout-cleanup/bin/'
+                                                                       'checkout-cleanup'),
+                               'run', '--config', self.path('/home/agent/.config/fork-kit/checkout-cleanup.json')],
+                              capture_output=True, text=True)
+        self.assertEqual((done.returncode, done.stdout), (2, ''), done.stderr)
+        self.assertIn('checkout-cleanup.json', done.stderr)
+        before = self.snapshot()
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assertEqual(self.snapshot(), before)
+        self.write(service, unit.replace('User=agent', 'User=root'))
+        self.assertIn('FAIL  file:pc-agents-checkout-cleanup.service', self.check()[1])
+        self.write(service, unit)
+        self.machine(CONFIG)
+        code, out = self.setup_run()
+        self.assertEqual(code, 0, out)
+        self.assertIn('disable --now pc-agents-checkout-cleanup.timer', self.log())
+        for p in (service, timer):
+            self.assertFalse(os.path.lexists(self.path(p)), p)
+            self.assertNotIn(p, k.record())
+        self.assertEqual(self.check()[0], 0)
+
+
 # Whether a release holds every CODE source: .github/scripts/fork-ci-release.test.py, for every kit (one place).
 
 

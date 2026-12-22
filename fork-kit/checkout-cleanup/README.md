@@ -62,7 +62,11 @@ As the user whose checkouts these are, never root. It does a dry run first and i
 refused, copies the tool to `~/.local/share/fork-kit/checkout-cleanup`, and starts it daily: a systemd user timer, a
 launchd agent or a scheduled task. A day missed while the machine was off runs at the next start. On Linux and WSL a
 user timer runs only while the user is logged in, unless `loginctl enable-linger` is on. Run it again to update;
-`--uninstall` removes the job and the copy.
+`--uninstall` removes the job and the copy. When the job cannot be started (a user manager that is masked or not
+running), it takes back every file it wrote: a first install leaves nothing, a later one the job and copy as they were.
+
+**A pc-agents machine** masks the agent's user manager, so no user timer runs there: turn on `checkoutCleanup` in the
+kit's machine file instead ([pc-agents: Checkout cleanup](../pc-agents/README.md#checkout-cleanup-opt-in)).
 
 **A Windows PC with WSL** is several machines: install it in each distro for that distro's folders, and on Windows for
 the folders on its drives. A root on a Windows drive is refused inside WSL, because git and T3 there see neither the
