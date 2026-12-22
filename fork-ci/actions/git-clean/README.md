@@ -26,11 +26,11 @@ of its own steps runs pull request code.
 - **Both:** it then refuses a `.git` at the checkout path whose config `actions/checkout` does not write (below).
 
 The fork-ci actions that read a checkout with git (docs-scope, job-changed, test-select, head-check, weakened-tests,
-pr-queue's tested-base) run the same check as their first step, and every git call of theirs runs with no global or
+pr-queue's tested-base, root-cause's prove) run the same check as their first step, and every git call of theirs runs with no global or
 system config or attributes (`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_NOSYSTEM=1`, `GIT_ATTR_NOSYSTEM=1`,
 `core.attributesFile=/dev/null`) and with hooks, `core.fsmonitor`, the commit-graph and replace refs off. On a refusal
 the report-only actions do not fail: tested-base writes no note, weakened-tests reports `status` `refused` and replaces
-its earlier comment. The others fail the step. Their `path` input must be relative to the workspace.
+its earlier comment, root-cause's `proof` is `could-not-run`. The others fail the step. Their `path` input must be relative to the workspace.
 
 ## Usage
 
