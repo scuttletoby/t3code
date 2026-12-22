@@ -2,4 +2,4 @@
 - Why: Upstream keeps only local machines' running threads synced, and only on desktop; a remote thread you switched away from took seconds to catch up.
 - Setting: none
 - Default: always
-- PR: [#2599](https://github.com/scuttletoby/t3code/pull/2599)
+- PR: [#2603](https://github.com/scuttletoby/t3code/pull/2603)
