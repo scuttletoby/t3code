@@ -442,7 +442,9 @@ REPO_TOP = os.path.dirname(os.path.dirname(KIT))
 FORK_CHECK_FILES = ('.github/workflows/fork-checks.yml', '.github/scripts/fork-schema-check.cjs',
                     '.github/scripts/fork-upstream-files-check.cjs', '.github/scripts/fork-seam-check.cjs',
                     '.github/scripts/fork-test-names-check.cjs',   # the upstream-files check requires it
-                    '.github/scripts/fork-follow-config.cjs')      # the seam check requires it
+                    '.github/scripts/fork-follow-config.cjs',      # the seam check requires it
+                    '.github/scripts/fork-matrix-budget-check.cjs',
+                    '.github/scripts/fork-ci-cache-keys.cjs')      # the matrix budget check requires it
 with open(os.path.join(REPO_TOP, FORK_CHECK_FILES[0])) as _f:   # the upstream-files check's list, as CI has it
     UPSTREAM_FILES = next(ln.split(':', 1)[1].strip() for ln in _f if ln.strip().startswith('UPSTREAM_FILES:'))
 ORCHESTRATOR = UPSTREAM_FILES.split()[0]   # one file it guards
@@ -719,9 +721,11 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         head, main = git('rev-parse', 'HEAD', cwd=self.repo), git('rev-parse', 'origin/main', cwd=self.repo)
         self.assertEqual([c[2:] for c in self.calls() if c[0].endswith('.cjs')], [
-            [mb, head], ['--config-ref', main, mb, head, UPSTREAM_FILES], ['--config-ref', main, mb, head]])
+            [mb, head], ['--config-ref', main, mb, head, UPSTREAM_FILES], ['--config-ref', main, mb, head],
+            [mb, head]])
         self.assertEqual([c[0] for c in self.calls() if c[0].endswith('.cjs')],
-                         ['fork-schema-check.cjs', 'fork-upstream-files-check.cjs', 'fork-seam-check.cjs'])
+                         ['fork-schema-check.cjs', 'fork-upstream-files-check.cjs', 'fork-seam-check.cjs',
+                          'fork-matrix-budget-check.cjs'])
         self.assertTrue(all(c[1] == self.repo for c in self.calls() if c[0].endswith('.cjs')))
 
     def test_a_slow_fork_check_is_never_silent_and_never_cut_off(self):

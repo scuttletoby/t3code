@@ -283,7 +283,7 @@ jobs:
       - name: Test the check
         if: steps.light.outputs.light != 'true'
         timeout-minutes: 5
-        run: node --test .github/scripts/fork-schema-check.test.cjs .github/scripts/fork-upstream-files-check.test.cjs .github/scripts/fork-seam-check.test.cjs
+        run: node --test .github/scripts/fork-schema-check.test.cjs .github/scripts/fork-upstream-files-check.test.cjs .github/scripts/fork-seam-check.test.cjs .github/scripts/fork-matrix-budget-check.test.cjs
 
       # T3 has no down-migrations, so a fork migration strands installs that return to upstream.
       - name: Refuse schema and migration changes
@@ -323,6 +323,17 @@ jobs:
           HEAD_SHA: ${{ steps.range.outputs.head }}
           FORK_SEAM_FROM_UPSTREAM: ${{ steps.range.outputs.upstream != '' }}
         run: node .github/scripts/fork-seam-check.cjs --config-ref "$DEFAULT_SHA" "$BASE_SHA" "$HEAD_SHA"
+
+      # Hosted CI job volume is a budget (#2387 S4): speed work cuts jobs, never adds parallel shards. No fork workflow's
+      # matrix job may run more parallel jobs than the base's .github/fork-matrix-budget.json allows (fork-tests.yml's
+      # shards are read where the `changes` job sets them); a raise is its own pull request changing that file alone.
+      - name: Refuse more parallel CI jobs
+        if: ${{ !cancelled() && steps.range.outputs.base != '' && steps.light.outputs.light != 'true' }}
+        timeout-minutes: 5
+        env:
+          BASE_SHA: ${{ steps.range.outputs.base }}
+          HEAD_SHA: ${{ steps.range.outputs.head }}
+        run: node .github/scripts/fork-matrix-budget-check.cjs "$BASE_SHA" "$HEAD_SHA"
 
   outside_pr:
     name: Outside pull request
