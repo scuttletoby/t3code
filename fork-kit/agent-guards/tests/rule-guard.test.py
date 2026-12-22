@@ -214,10 +214,27 @@ REFUSED = [
     ('unitFreeze', 'dbus-send --session --print-reply --dest=org.freedesktop.systemd1 /org/freedesktop/systemd1 '
                    'org.freedesktop.systemd1.Manager.KillUnit string:ci.slice string:all int32:19'),
     ('unitFreeze', 'cd /sys/fs/cgroup/heavy.slice && echo 1 > cgroup.freeze'),
+    # #2387: a re-run outside ci_rerun, which refuses a red on the known-failing list
+    ('ciRerun', 'gh run rerun 123 --failed'),
+    ('ciRerun', 'gh -R o/r run rerun 123'),
+    ('ciRerun', 'gh run rerun --job 456'),
+    ('ciRerun', 'gh api -X POST repos/o/r/actions/runs/123/rerun-failed-jobs'),
+    ('ciRerun', 'gh api --method POST repos/o/r/actions/jobs/456/rerun'),
+    # #2387: a cancel of runs found by a workflow's name (two workflows may share one)
+    ('runCancel', 'gh run list -w "Fork tests" -s in_progress --json databaseId -q ".[].databaseId" | xargs -n1 gh run cancel'),
+    ('runCancel', 'for id in $(gh run list --workflow=CI --json databaseId -q ".[].databaseId"); do gh run cancel "$id"; done'),
+    ('runCancel', 'id=$(gh run list -w "Fork tests" -L1 --json databaseId -q ".[0].databaseId"); gh api -X POST repos/o/r/actions/runs/$id/cancel'),
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
 PASSED = [
+    'gh run list -w fork-tests.yml -s in_progress --json databaseId -q ".[].databaseId" | xargs -n1 gh run cancel',
+    'gh run list --workflow=.github/workflows/ci.yaml -L1 --json databaseId | jq .; gh run cancel 123',
+    'gh run cancel 123',
+    'gh run list -w "Fork tests" --json conclusion',
+    'gh run rerun --help',
+    'gh api repos/o/r/actions/runs/123',
+    'echo "gh run rerun 123 --failed"',
     'git commit -m "fix the thing"',
     'git commit -m "say what the CI skip marker does"',
     'git commit -m "skip-checks are off"',
@@ -401,7 +418,8 @@ class Rules(unittest.TestCase):
     def test_each_rule_refuses_its_pattern_with_the_reason_and_the_fix(self):
         words = {'ciSkip': 'CI-skip marker', 'gitStash': 'git stash', 't3Cli': 'T3 CLI', 'heavy': 'whole',
                  'heredoc': 'unquoted heredoc', 'rmVar': ':?}',
-                 'secretRead': 'secret', 'unitFreeze': 'root causes only'}
+                 'secretRead': 'secret', 'unitFreeze': 'root causes only', 'ciRerun': 'ci_rerun',
+                 'runCancel': 'workflow file'}
         for rule, cmd in REFUSED:
             with self.subTest(cmd=cmd):
                 why = G.decide(cmd, '/tmp')

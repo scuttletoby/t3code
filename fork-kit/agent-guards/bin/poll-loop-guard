@@ -18,10 +18,12 @@ condition counts), when it waits long; or a check after long top-level sleeps:
             40)`, `{1..40}`, a counter test `[ $n -lt 3 ]` or `(( n < 3 ))`) when its sleeps add up to more than
             maxSleepSeconds (default 120; a count it cannot read is one round); top-level sleeps over that, then a
             check (`sleep 300; gh run view 1`);
-  or        `gh run watch`, `gh pr checks --watch`, and `watch -n N <check>` (a loop of N s rounds).
+  or        `gh run watch`, `gh pr checks --watch`, and `watch -n N <check>` (a loop of N s rounds);
+  a gate    (#2387, foreground or background) top-level sleeps over maxSleepSeconds, then any command but a look at
+            its own background job (`sleep 1800 && gh pr merge 5`): a guessed wait before an action.
 Lets through: a retry loop (a command tried again after a sleep, with no check inside that loop, even when the same
 call reads a file before or after it), short waits (a loop of 1 s sleeps for a local server, a few rounds that stay
-under the limit), a sleep with no check after it, a counter test (`[ $n -lt 3 ]` is a bound, not a check), any
+under the limit), a sleep with nothing after it, a counter test (`[ $n -lt 3 ]` is a bound, not a check), any
 command run in the background (`run_in_background`: the host wakes the agent when it ends), and text that only names
 these (echo, a commit message, a heredoc into a file, a comment; a quoted "#1150" is no comment).
 Also lets through a wait on the agent's OWN background job, in the foreground too (bg-guard refuses to let the turn
@@ -554,6 +556,8 @@ class Reading:
         self.prev = None       # the command before this one (`pgrep -f x | xargs kill`)
         self.into_kill = 0     # inside `kill $(...)`
         self.top_slept = 0.0   # the plain sleeps at the top so far (not inside a loop)
+        self.gates = []        # commands that run after top-level sleeps over maxSleepSeconds (#2387)
+        self.own_seen = False
         self.stack = [frame('top')]
 
     def _nested(self, text, depth):
@@ -832,6 +836,7 @@ class Reading:
 
     def _check(self, kind, name):
         if kind == 'own':      # a look at the agent's own background job: waiting for it is the way bg-guard asks
+            self.own_seen = True
             return
         if self._in_loop():
             self.stack[-1][kind].append(name)
@@ -912,6 +917,14 @@ class Reading:
         elif word == 'xargs' and piped and prev and prev[0] == 'pgrep' and \
                 any(os.path.basename(a) == 'kill' for a in args) and '-0' not in args:
             self._self_kill('pgrep', prev[1], ' | xargs kill')
+        gate = word not in SHELLS and word not in ('sleep', 'eval') and not self._in_loop() \
+            and self.top_slept > self.s['maxSleepSeconds']
+        self.own_seen = False
+        self._classify(word, args, piped, depth)
+        if gate and not self.own_seen:     # a wait on its own background job is what bg-guard asks for
+            self.gates.append(word)
+
+    def _classify(self, word, args, piped, depth):
         if word == 'sleep':
             self._sleep(sum(seconds(a, self.s['loopSleepSeconds']) for a in args if not a.startswith('-')) or 0)
         elif word in SHELLS:
@@ -979,13 +992,15 @@ def verdict(command, settings, background=False, own=None, monitor=False):
     r.read(command)
     if r.kills and sys.platform != 'darwin':   # macOS's pkill and pgrep leave out their own ancestors
         return r.kills[0][0], r.kills[0][1], 'kill'
+    gate = r.gates and (r.gates[0], f'it sleeps {r.top_slept:g} s first (more than {settings["maxSleepSeconds"]} s), '
+                                    'then runs it', 'gate')
     if background:
-        return None
+        return gate or None
     if r.watch:
         return ', '.join(sorted(set(r.watch))), 'it waits for CI to finish', 'ci'
     found = [f for f in r.found if f[2] == 'ci'] if monitor else r.found
     if not found:
-        return None
+        return None if monitor else gate or None
     return next((f for f in found if f[2] == 'ci'), found[0])
 
 
@@ -1020,6 +1035,13 @@ def reason(what, why, kind, settings):
                 "own text: bracket one letter (`pkill -f '[v]itest run'`, and don't name the process elsewhere in "
                 'the same command), or kill by PID (`kill "$(cat run.pid)"`). Not refused: -x, -A '
                 '(--ignore-ancestors), -F, or a pattern from a variable.')
+    if kind == 'gate':
+        return (f'Refused by {NAME}: this command starts `{what}` after a guessed wait ({why}), in the foreground or '
+                'the background. A time gate fires too early or too late and holds a slot while it sleeps. Start it '
+                'when what it waits for happens: push and stop for CI (watch_pull_request wakes you), '
+                'run_in_background plus t3_background_wait for a job, Monitor with an until-condition for a file '
+                'or a process, or the capacity check (`t3-capacity MB && cmd`) for room. Not refused: a sleep '
+                f'alone, or up to {settings["maxSleepSeconds"]} s before a command.')
     way = ('To wait for CI or a pull request: push and stop (or watch_pull_request); you are told when it ends.'
            if kind == 'ci' else
            'To wait for a job, a file or a process: run the job with run_in_background and wait with '

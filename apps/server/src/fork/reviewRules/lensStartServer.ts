@@ -36,6 +36,7 @@ import type { WaitDelivery } from "../../waits/WaitDelivery.ts";
 import type { WaitAction } from "../../waits/WaitService.ts";
 import * as PacingExemption from "../pacingExemption.ts";
 import * as LensArmOverrides from "./lensArmOverrides.ts";
+import { knownFailingRerun } from "./ciRerunKnownFailing.ts";
 import type { RedCheck } from "./knownFlakes.ts";
 import {
   drivenByAnotherAgent,
@@ -698,6 +699,16 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       return red;
     });
 
+    const readPullRefs = Effect.fn("LensStartServer.readPullRefs")(function* (number: number) {
+      if (repo === null) return null;
+      const answer = yield* ghJson(cwd, ["api", `repos/${repo}/pulls/${number}`]);
+      if (!isRecord(answer) || !isRecord(answer.base) || !isRecord(answer.head)) return null;
+      const { sha: base } = answer.base;
+      const { sha: head } = answer.head;
+      if (typeof base !== "string" || typeof head !== "string") return null;
+      return { open: answer.state === "open", base, head };
+    });
+
     /** An issue's state; "pull" for a pull request's number, null for a number GitHub does not know. */
     const readIssue = Effect.fn("LensStartServer.readIssue")(function* (number: number) {
       if (repo === null) return null;
@@ -775,6 +786,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
       readFile,
       readChanges,
       readRedChecks,
+      readPullRefs,
       readIssue,
       checkout,
       children,
@@ -900,6 +912,30 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
   const reportLock = yield* Semaphore.make(1);
   const noStart = () =>
     Effect.succeed<StartAnswer>({ type: "refused", code: "orchestration_error", message: "none" });
+
+  /**
+   * ci_rerun's known-failing check (ciRerunKnownFailing.ts) for the calling thread: the pull request it names, else
+   * its branch's. Another repository than the project's: not judged here.
+   */
+  const ciRerun = Effect.fn("LensStartServer.ciRerun")(function* (
+    threadId: ThreadId,
+    request: {
+      readonly number?: number | undefined;
+      readonly repository?: string | undefined;
+      readonly check?: string | undefined;
+    },
+  ) {
+    const shell = yield* threads.getThreadShell(threadId).pipe(Effect.orElseSucceed(() => null));
+    const branch = shell?.branchPullRequest ?? null;
+    const pr = request.number ?? branch?.number;
+    if (shell === null || pr === undefined) return null;
+    const world = yield* worldFor({ threadId, projectId: shell.projectId, start: noStart });
+    const repository =
+      request.repository ?? (request.number === undefined ? branch?.repository : undefined);
+    if (repository !== undefined && repository.toLowerCase() !== world.repo?.toLowerCase())
+      return null;
+    return yield* knownFailingRerun(world, { pr, check: request.check });
+  });
 
   /**
    * lens_report for a lens child (lensReport.ts): its stored record names the lens and head, GitHub the pull
@@ -1362,6 +1398,7 @@ export const makeLensStartServer = Effect.fn("LensStartServer.make")(function* (
 
   return {
     worldFor,
+    ciRerun,
     startInRequest,
     startForWait,
     action,
