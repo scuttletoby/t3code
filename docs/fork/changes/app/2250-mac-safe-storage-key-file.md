@@ -1,0 +1,5 @@
+- Change: on macOS the desktop app keeps Electron's safe-storage key in a file only the user can read (mode 0600, copied once from the login keychain) instead of asking the keychain, for its own secrets and for Clerk's sign-in token.
+- Why: a self-signed fork build has a new code hash on every update, so macOS asked for the keychain item again after each one and the window froze until someone answered.
+- Setting: none
+- Default: always, on macOS
+- PR: [#2489](https://github.com/scuttletoby/t3code/pull/2489)
