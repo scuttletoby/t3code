@@ -337,6 +337,10 @@ abc1234 and nobody works on it (waiting on it: ...; run 1 of 2)"). Off without a
   every waiting item names machines but none of them is in the config, nothing is queued and that is logged once.
   Priority: `fixRed.priority` (default 0), raised to one above the highest of the waiting items, every queued
   lens item and every lens-watch file. `account`, `model`, `effort`, `role`, `isolation` come from `fixRed`.
+- **A replaced run is not red:** a failure from a workflow run that was cancelled while a newer run of the same
+  workflow on the same head exists (queued, running or done; e.g. `fork:merge-ready` starts the full run and cancels
+  the cheap one, whose result job still fails) queues nothing and counts toward no `maxRuns` (#2061). The newer
+  run's own result decides. The head's runs are read only for a failed check, once per run.
 - **One per head:** a head whose fix-red started already never gets another. A new head gets a new one, until
   `fixRed.maxRuns` (2) fix-red items of the PR have started; then the PR is not queued again.
 - **Listed in status:** a PR still red after its fix-red ran on this head, or after `maxRuns` red heads, is noted
@@ -560,20 +564,26 @@ nobody measured counts as "cannot".
 
 - **This machine:** its record in `<stateDir>/capabilities.json`, `{canPushWorkflows: true | false | null, how,
   token, at}`. `token` is a fingerprint (`sha256:` and 12 hex digits of the token's hash), never the token; nothing
-  prints or stores the token. A classic token answers from its `X-OAuth-Scopes` (`gh api -i /`). A token without
-  that header (fine-grained) gets the push probe: one root commit that adds only `.github/workflows/probe.yml` (a
+  prints or stores the token. The token measured is the one `git push` uses: git's own credential helpers for
+  `https://github.com/<repo>.git` (`git credential fill`, never a prompt), as a writer's push asks them, so a host
+  whose git pushes with a GitHub App token ([gh-apps](../gh-apps/README.md) `--git-credential`) or a stored token is
+  measured with that, not with gh's login. When that token is gh's too, a classic token answers from its
+  `X-OAuth-Scopes` (`gh api -i /`). Otherwise (a fine-grained token without that header, or git pushing with
+  another credential than gh's) it gets the push probe, pushed with git's own credentials: one root commit that adds only `.github/workflows/probe.yml` (a
   workflow that runs only by hand, so its push starts no run) goes to `refs/heads/probe/workflows-<machine>` and is
   deleted at once. Pushed: yes; refused for the workflow permission: no; anything else (no network, no access):
-  unknown. The record is kept 6 hours (10 minutes while unknown) and measured again at once when `gh auth token`
-  gives another token (another fingerprint), or after a writer's push from it was refused (`refusedAt`, see
-  [Refused pushes](#refused-pushes-recovery-branches)).
+  unknown. The record is kept 6 hours (10 minutes while unknown) and measured again at once when git's credential
+  is another token (another fingerprint), or after a push from it was refused (`refusedAt`: a writer's recovery
+  branch, see [Refused pushes](#refused-pushes-recovery-branches), or a `slot-filler restore` push refused for the
+  workflow permission). `slot-filler probe-workflows` measures a yes or no again once it is 5 hours old, so a timer
+  tick just before the 6-hour age never drops the label.
 - **A linked machine:** the placement label `github-scope:workflow` its T3 reports. Its `factsCommand` (see
   [placement-facts](../placement-facts/README.md)) prints it with one line: `slot-filler probe-workflows --label`.
   That needs only a config with `stateDir` (and `repo`) there, prints `github-token:<fingerprint>`, and adds
   `github-scope:workflow` while that machine's record says yes for that same token and is kept (under 6 hours old,
   no newer refused push). It measures nothing (a facts read must answer within 5 seconds), so run
-  `slot-filler probe-workflows` on that machine from its timer, more often than every 6 hours (a record past its age
-  drops the label until it is measured again; a fine-grained token keeps its fingerprint when its workflow
+  `slot-filler probe-workflows` on that machine from its timer, at least hourly (it measures again past 5 hours, so
+  the label stays up; a record past its 6-hour age drops the label until it is measured again; a fine-grained token keeps its fingerprint when its workflow
   permission is taken away, so only a new measurement sees that): one line, exit 0 when it can, 1 when not or
   unknown.
 - **The machine list:** `slot-filler status` shows each machine's answer: `workflow push yes (push probe, token
@@ -953,8 +963,11 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   reset time has passed do not count: the same rules as the usage guard.
   `maxUsedPercentByAccount` `{meterName: percent}` (also from `guardConfig`) gives one meter its own cap in place of
   `maxUsedPercent`; a meter not in it uses `maxUsedPercent`.
-- `defaults.effortOptionIds` `{account: optionId}`: the id of the effort option sent for an item that starts as that
-  account (default `effort`; antigravity rejects `effort` and takes `thought_level`).
+- `defaults.effortOptionIds` `{account or provider: optionId}`: the id of the effort option sent for an item that
+  starts as that account (or an instance of that provider). Without one, the provider's own id: Claude `effort`,
+  Codex `reasoningEffort`, antigravity `thought_level` (another id is dropped). An item named by account only (no
+  `provider`) takes the provider of its instance: the machine's `providers` list that names it, else its id
+  (`codex`, `codex_*`, `antigravity*`, `claude*`); an instance of no known provider sends `effort` (#2062).
 - Hold files: `<stateDir>/holds/<account>.json` `{"until": "<ISO time>", "why": "..."}` holds that account on every
   machine until `until` (the item waits, logged as "out of usage until ... (hold file)"), also an account no meter
   covers (antigravity). An unreadable file, or one without a zoned `until`, holds too (fail closed); a past `until`
@@ -1270,8 +1283,8 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   second `probe-workflows` asks nothing (`status` and `--label` never measure). A probe stopped half-way leaves
   either no record (measured again next time) or a probe ref on GitHub, which the next probe force-pushes and
   deletes; the record is written whole after the probe. An old record without `canPushWorkflows` (scopes only) is
-  measured again before a workflow item is placed; until then `add` still reads its scopes. A changed token (another
-  fingerprint) is measured again at once, and `--label` drops `github-scope:workflow` until it is. A broken or
+  measured again before a workflow item is placed, and `add` never counts it (nor a no for another token) as a
+  known no. A changed token (another fingerprint) is measured again at once, and `--label` drops `github-scope:workflow` until it is. A broken or
   missing `capabilities.json` is measured again; nothing unknown counts as "can".
 - **Recovery branches:** a writer that saves again pushes to the same `recovery/<id>`, replacing its own stale one
   (lease on the value it just read). A bundle is complete or absent: it is written whole, then committed and pushed
