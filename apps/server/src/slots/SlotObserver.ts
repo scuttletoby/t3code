@@ -26,6 +26,7 @@ import {
   readBoxOomKills,
   readBoxPsi,
   readMachine,
+  withBoxLimits,
   readPieceDemand,
   type CapacityHost,
 } from "@t3tools/shared/capacityReadings";
@@ -126,6 +127,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
   // The systemd user manager's cgroup; agent scopes live below it. A wrong guess only reads as
   // "scope gone", which keeps the piece at its full cost.
   const userRoot = uid === undefined ? null : `/user.slice/user-${uid}.slice/user@${uid}.service`;
+  const agentsBox = userRoot === null ? null : `${userRoot}${slicePath("app-t3code-agents.slice")}`;
   const agentScope = yield* AgentScope;
   const kind = CAPACITY_RULE.unknownKinds.other;
   const fibers = yield* FiberSet.make<void>();
@@ -180,7 +182,11 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
 
   /** The machine and each piece; `boxes`: the slices of the pieces whose scope reads live. */
   const readAll = async (pieces: ReadonlyArray<OwnPiece>) => {
-    const machine = await readMachine(host);
+    // Agents start under the agents slice's limits and those of every group above it.
+    const machine =
+      agentsBox === null
+        ? await readMachine(host)
+        : await withBoxLimits(host, await readMachine(host), agentsBox);
     const read: Array<CapacityPiece> = [];
     const boxes = new Set<string>();
     for (const piece of pieces) {

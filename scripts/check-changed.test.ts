@@ -5,6 +5,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import { expect } from "vite-plus/test";
 import { afterAll, assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -184,6 +185,12 @@ function launcherFixture() {
       fs.mkdirSync(path.dirname(dest), { recursive: true });
       fs.writeFileSync(dest, 'export declare const generated: number;\\n');
     }
+    if (process.env.HANG_STEP === args[0]) {
+      const child = (await import('node:child_process')).spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
+      fs.writeFileSync(process.env.HANG_PIDS, process.pid + ' ' + child.pid);
+      setInterval(() => {}, 1000);
+      await new Promise(() => {});
+    }
     if (process.env.NOISY_STEP === args[0]) {
       for (let i = 1; i <= 50; i += 1) console.log('✓ ok line ' + i);
       console.log('FAIL packages/example/foo.test.ts');
@@ -265,6 +272,65 @@ function launcherFixture() {
     },
   };
 }
+
+it.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+  "stops every step when its caller exits without passing on a signal",
+  async () => {
+    using project = launcherFixture();
+    project.write(project.source, "export const value = 2;\n");
+    const pidFile = NodePath.join(
+      NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "hang-")),
+      "pids",
+    );
+    // Like `vp run`: the script runs in a group of its own, so the caller's death sends it nothing.
+    const caller = NodeChildProcess.spawn(
+      process.execPath,
+      [
+        "-e",
+        `const c = require("node:child_process").spawn(process.execPath, ["scripts/check-changed.ts", "HEAD"], { stdio: "ignore", detached: true });
+         process.stdout.write(c.pid + "\\n"); setInterval(() => {}, 1000);`,
+      ],
+      {
+        cwd: project.root,
+        env: {
+          ...env,
+          TEMP: NodeOS.tmpdir(),
+          RECORDS: NodePath.join(project.root, "records"),
+          HANG_STEP: "exec",
+          HANG_PIDS: pidFile,
+        },
+        stdio: ["ignore", "pipe", "inherit"],
+      },
+    );
+    const alive = (pid: number) => {
+      try {
+        process.kill(pid, 0);
+        return true;
+      } catch {
+        return false;
+      }
+    };
+    let stdout = "";
+    caller.stdout.on("data", (chunk) => (stdout += String(chunk)));
+    const pids: Array<number> = [];
+    const poll = { timeout: 20_000, interval: 50 };
+    try {
+      await expect.poll(() => stdout.includes("\n"), poll).toBe(true);
+      pids.push(Number(stdout.trim()));
+      await expect
+        .poll(() => NodeFS.existsSync(pidFile) && NodeFS.readFileSync(pidFile, "utf8"), poll)
+        .toBeTruthy();
+      pids.push(...NodeFS.readFileSync(pidFile, "utf8").split(" ").map(Number));
+      expect(pids.map(alive)).toEqual([true, true, true]);
+      caller.kill("SIGKILL");
+      await expect.poll(() => pids.filter(alive), poll).toEqual([]);
+    } finally {
+      caller.kill("SIGKILL");
+      for (const pid of pids.filter(alive)) process.kill(pid, "SIGKILL");
+      NodeFS.rmSync(NodePath.dirname(pidFile), { recursive: true, force: true });
+    }
+  },
+);
 
 it("invalidates cached checks for same-size tracked binary edits", () => {
   using project = launcherFixture();
