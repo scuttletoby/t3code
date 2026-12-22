@@ -136,7 +136,7 @@ READ_WORDS = re.compile(r'(?<![A-Za-z0-9_.-])(?:' + '|'.join('''cat tac head tai
 def rule(data, env):
     """rule-guard's own first step, as a word search: a Bash or Monitor command that names none of the programs its
     rules read (git, gh, curl, wget, rm, a T3 name, a heavy command, a package runner; with testJobs on, a test
-    command), holds no heredoc, no hint of a secrets or key file and no glob or brace with a program that reads files;
+    command; with typecheckJobs on, a type check command), holds no heredoc, no hint of a secrets or key file and no glob or brace with a program that reads files;
     a Read or Grep whose path and glob hold no such hint and no glob or brace; any other tool, but create_issue where
     ruleGuard.issueDuplicates (#1769) or ruleGuard.issueCheckedRepos (issueFiling) names a repo."""
     from agent_guards import config
@@ -160,6 +160,8 @@ def rule(data, env):
     words = set(RULE_WORDS) | set(settings['t3Names']) | {r['words'][0] for r in settings['heavyCommands']}
     if settings['testJobs']:   # #1538: test runs are read only where they must run as heavy jobs
         words |= {r['words'][0] for r in settings['testCommands']}
+    if settings['typecheckJobs']:   # type checks too, where they must run as heavy jobs
+        words |= {r['words'][0] for r in settings['typecheckCommands']}
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
     found = re.compile(r'(?<![A-Za-z0-9_.-])(' + '|'.join(re.escape(w) for w in sorted(words)) + r')(?![A-Za-z0-9_-])')
     return ('<<' not in plain and not found.search(plain) and not SECRET_HINT.search(plain)
