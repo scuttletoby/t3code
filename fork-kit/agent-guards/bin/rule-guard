@@ -22,6 +22,9 @@ written with an unquoted heredoc each happened once). One pattern each, every re
   t3Cli     a T3 CLI (ruleGuard.t3Names, default `t3`; also through npx, bunx, pnpm dlx|exec, npm exec, bun x, vp
             exec) that is not one of ruleGuard.t3Binaries (the running server's own binary, by its real path; none
             set: every one is refused). Another version opens the live database. `--version` and `--help` alone pass.
+            Also in a shell script file the command runs, one level deep (#2499: `bash FILE`, `sh -e FILE`, `source
+            FILE`, `. FILE`, `./FILE` with a shell first line or none, `sh < FILE`, `cat FILE | sh`; not over 1 MB,
+            not a binary): only this rule judges a script's commands.
   upstream  a write to a repo of ruleGuard.upstreamRepos (globs; empty: the rule does nothing): a gh command that is
             not read-only whose repo is one (`-R|--repo`, GH_REPO as a prefix or set by an `export` that reaches gh
             (`unset`, `export -n` and `env -u|-i` take it back; Reader.read says which reach: one that runs for sure
@@ -62,7 +65,11 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             is not inside a `heavy --kind K` job. Any kind passes (the job is queued, learned and capped either way);
             `heavy` with no --kind does not (3072 MB, learned as nothing); a test already in a job passes, so a fixed
             command is never wrapped twice. The fix: `heavy --kind <testKind> --mb <testMb> -- <the command>`.
-            `--help`/`-h` pass. Not judged in text that runs on another machine.
+            `--help`/`-h` pass. Not judged in text that runs on another machine. A script run in other packages or
+            another folder (`pnpm --filter web test`, `pnpm -r test`, `npm --prefix DIR test`, `pnpm -C DIR vitest`)
+            is judged as the script of each workspace package that has it, or of that folder; a `for f in WORDS`
+            loop's `"$f"` as each word (`for f in *.test.py; do python3 "$f"; done`). With no `heavy` on PATH the
+            fix cannot run: the part is off and says so on every call (#1616).
   typecheckJobs the same, for a type check (ruleGuard.typecheckCommands: tsc, tsgo, tsrs, vue-tsc, `effect-tsgo
             tsc|tsrs|oxlint`, `oxlint --type-aware`, `vp check`, `vp lint`, `vp run typecheck`; a package script
             judged as the command it runs), only where the machine file turns ruleGuard.typecheckJobs on. 12-18: a
@@ -126,43 +133,44 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             workflows may share one name. A name in a variable, or a lookup in an earlier call, is not seen.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
-backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before
-the command word; commands inside `$(..)`, backticks and `<(..)`; shell text handed on (`bash -c '..'`, `eval ..`,
-`ssh host ..` (its words after the host, as ssh joins them), `watch '..'`, a heredoc into a shell), the command of
-xargs and of find's -exec, and git aliases (`-c alias.X=..` and the clone's config; `!` aliases as shell text), read
-again by the same rules. `((..))` and `$((..))` are arithmetic: a `<<` there is no heredoc. t3Cli and heavy do not
-judge text that runs on another machine (ssh): its binary and its load are not this machine's. Text that only mentions a
-command passes: echo, grep, a heredoc into a file (its text is no command), a comment, a commit message (except the
-marker itself, which is what ciSkip reads).
+backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before the
+command word; commands inside `$(..)`, backticks and `<(..)`; shell text handed on (`bash -c '..'`, `eval ..`, `ssh
+host ..` (its words after the host, as ssh joins them), `watch '..'`, a heredoc into a shell), the command of xargs
+and of find's -exec, and git aliases (`-c alias.X=..` and the clone's config; `!` aliases as shell text), read again
+by the same rules; the text of an `echo` or `printf` piped into a shell too. `((..))` and `$((..))` are arithmetic: a
+`<<` there is no heredoc. t3Cli and heavy do not judge text that runs on another machine (ssh): its binary and its
+load are not this machine's. Text that only mentions a command passes: echo, grep, a heredoc into a file (its text is
+no command), a comment, a commit message (except the marker itself, which is what ciSkip reads).
 
-Not covered (a mistake guard, not a wall): a command built at run time or kept in a variable, a script file, a
-heredoc piped into a shell (`cat <<EOF | bash`), `$(..)` inside `${..}`, the fork's MCP post tools (they are no
-shell text; issueDuplicates and issueFiling read `create_issue`), a remote's URL rewritten by `insteadOf`, a heavy command's flag outside HEAVY_VALUES with its value as
-the next word after the row's words (`vp test --shard 1/4` reads `1/4` as a filter and passes), a message given by
-`-C|-c COMMIT`, a `gh api graphql` mutation for upstream (it names a node id, not a repo), a message file written by
-another program (cp, a script) or a `cat` of a file into the message across a pipe of more than one step, xargs
-reading its command from stdin, a shell function or alias of the agent's shell, a package script run through `pnpm
--C DIR`, `--prefix`, turbo or nx, `pnpm -r test`-style recursion of other runners than vp, GIT_DIR set by `export`
-in an earlier command, GH_REPO set by `read`, `printf -v` or `source` (a plain `GH_REPO=x` and `declare` make it
-unknown: refused with no -R) or dropped by `sudo`, a gh flag newer than gh 2.45's tables with `--help` as its value,
-and with an unknown folder (`git -C "$VAR"`, `cd "$VAR"`): a remote other than "upstream" that points upstream only
-in that folder, a gh write naming no repo whose clone the guard sees but that folder's remotes differ (worktrees of
-one clone share them), and a package script from a folder with no package.json above (nothing to look up; with one,
-the workspace root's script is judged, so `cd "$PKG" && vp run test` from the root is refused: the safe side); for
-rmVar, a `$(..)` in the path (a command's output) and `find -delete`; for secretRead, a file named in a variable (`cat
-"$F"`), a folder searched whole (`grep -r KEY .`), a copy read later (`cp .env x; cat x`), a loop reading it (`while
-read ..; done < .env`), a symlink to one, `git show`/`git diff` of one, `sed 'r FILE'`, awk's getline, openssl `-in`
-and an interpreter that opens it; for unitFreeze, `kill -STOP PID` / `pkill -STOP` of a runner's processes (no unit
-is named), a unit that sits in a shared slice by its own name (list it), `systemctl stop`, `set-property`, units
-piped in through xargs, and a relative cgroup.freeze path after a `cd` it cannot follow; for issueFiling, a GraphQL
-`createIssue` (it names a node id, not a repo), `gh issue transfer` and curl to the issues API.
+Not covered (a mistake guard, not a wall): a command built at run time or kept in a variable, a script file (but for
+t3Cli), a heredoc piped into a shell (`cat <<EOF | bash`), `$(..)` inside `${..}`, the fork's MCP post tools (they
+are no shell text; issueDuplicates and issueFiling read `create_issue`), a remote's URL rewritten by `insteadOf`, a
+heavy command's flag outside HEAVY_VALUES with its value as the next word after the row's words (`vp test --shard
+1/4` reads `1/4` as a filter and passes), a message given by `-C|-c COMMIT`, a `gh api graphql` mutation for upstream
+(it names a node id, not a repo), a message file written by another program (cp, a script) or a `cat` of a file into
+the message across a pipe of more than one step, xargs reading its command from stdin, a shell function or alias of
+the agent's shell, for heavy, a package script run through `pnpm -C DIR`, `--prefix`, turbo or nx and `pnpm -r
+test`-style recursion of other runners than vp, GIT_DIR set by `export` in an earlier command, GH_REPO set by `read`,
+`printf -v` or `source` (a plain `GH_REPO=x` and `declare` make it unknown: refused with no -R) or dropped by `sudo`,
+a gh flag newer than gh 2.45's tables with `--help` as its value, and with an unknown folder (`git -C "$VAR"`, `cd
+"$VAR"`): a remote other than "upstream" that points upstream only in that folder, a gh write naming no repo whose
+clone the guard sees but that folder's remotes differ (worktrees of one clone share them), and a package script from
+a folder with no package.json above (nothing to look up; with one, the workspace root's script is judged, so `cd
+"$PKG" && vp run test` from the root is refused: the safe side); for rmVar, a `$(..)` in the path (a command's
+output) and `find -delete`; for secretRead, a file named in a variable (`cat "$F"`), a folder searched whole (`grep
+-r KEY .`), a copy read later (`cp .env x; cat x`), a loop reading it (`while read ..; done < .env`), a symlink to
+one, `git show`/`git diff` of one, `sed 'r FILE'`, awk's getline, openssl `-in` and an interpreter that opens it; for
+unitFreeze, `kill -STOP PID` / `pkill -STOP` of a runner's processes (no unit is named), a unit that sits in a shared
+slice by its own name (list it), `systemctl stop`, `set-property`, units piped in through xargs, and a relative
+cgroup.freeze path after a `cd` it cannot follow; for issueFiling, a GraphQL `createIssue` (it names a node id, not a
+repo), `gh issue transfer` and curl to the issues API.
 
 ruleGuard.off names rules to turn off. A broken ruleGuard part keeps the built-in defaults and says so on every call.
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code shows
 as a hook error and then runs the command. Exit 2 (refuse) is only ever the answer to a pattern it found. It writes
 nothing but issueDuplicates' cache. Tests: fork-kit/agent-guards/tests/rule-guard.test.py (and fast.test.py: the fast path).
 """
-import fnmatch, json, os, re, shlex, shutil, signal, subprocess, sys
+import fnmatch, glob, json, os, re, shlex, shutil, signal, subprocess, sys
 
 NAME = 'rule-guard'
 # the names ruleGuard.off takes; prMerge (#870) was removed 12-19 (agents merge by hand again): its name and
@@ -191,8 +199,9 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
         {'words': ['vp', 'test']}, {'words': ['bun', 'test']}, {'words': ['deno', 'test']},
         {'words': ['node', '--test']}] + [
-        {'words': [py, *rest]} for py in ('python', 'python3')
-        for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['*test_*.py'], ['*_test.py'])],
+        {'words': [py, *rest]} for py in ('python', 'python3', 'python3.*')
+        for rest in (['-m', 'pytest'], ['-m', 'unittest'], ['*.test.py'], ['test_*.py'], ['*/test_*.py'],
+                     ['*_test.py'])],
     'typecheckJobs': False, 'typecheckKind': 'typecheck',
     'typecheckCommands': [{'words': [w]} for w in ('tsc', 'tsgo', 'tsrs', 'vue-tsc')] + [
         {'words': ['effect-tsgo', w]} for w in ('tsc*', 'tsrs*', 'oxlint')] + [
@@ -212,11 +221,20 @@ def _settings():
 
 
 SETTINGS, SETTINGS_PROBLEM = _settings()
+# testJobs and typecheckJobs say "run it as `heavy --kind ..`"; with no heavy here that fix cannot run (#1616): the
+# machine file is wrong, so the part keeps its default (off) and the problem is said on every call
+_NO_HEAVY = [p for p in ('testJobs', 'typecheckJobs') if SETTINGS.get(p)] if not shutil.which('heavy') else []
+if _NO_HEAVY:
+    SETTINGS = dict(SETTINGS, **dict.fromkeys(_NO_HEAVY, False))
+    SETTINGS_PROBLEM = '; '.join(filter(None, [SETTINGS_PROBLEM, ', '.join(f'ruleGuard.{p}' for p in _NO_HEAVY)
+                                               + ' is on, but no `heavy` is on PATH, so its fix cannot run: off']))
 OFF = set(SETTINGS['off'])
 HID = '\x00'   # text the guard cannot know ($X, ${..}, the output of $(..)), as part of a word
 MAX_DEPTH = 20
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'su', 'runuser'}
 TEXT_ARGS = {'watch'}
+SCRIPT_SHELLS = SHELLS - {'su', 'runuser'}   # the ones that run a script file named as their first operand
+SHELL_VALUES = {'-o', '+o', '-O', '+O', '--rcfile', '--init-file'}
 SSH_VALUES = 'BbcDEeFIiJLlmOoPpQRSWw'   # ssh's one-letter flags that take a value
 FIND_EXEC = {'-exec', '-execdir', '-ok', '-okdir'}
 TOOLS = {'Bash', 'Monitor'}
@@ -265,8 +283,8 @@ GIT_KNOWN = set('''add am annotate apply archive bisect blame branch bundle cat-
 MAX_ALIAS = 5
 # runners that start a package's program: (runner, the word after it, or None); then the program (maybe NAME@VERSION)
 RUNNERS = {('npx', None), ('bunx', None), ('pnpm', 'dlx'), ('pnpm', 'exec'), ('npm', 'exec'), ('bun', 'x'),
-           ('vp', 'exec'), ('yarn', 'dlx'), ('yarn', 'exec')}
-RUNNER_VALUES = {'-p', '--package', '-c', '--call'}
+           ('vp', 'exec'), ('yarn', 'dlx'), ('yarn', 'exec'), ('uv', 'run'), ('uvx', None)}
+RUNNER_VALUES = {'-p', '--package', '-c', '--call', '--with', '--python', '--project', '--directory', '--from'}
 T3_HARMLESS = {'--version', '-v', '-V', '--help', '-h', 'help'}
 # gh: what posts nothing (as leak-guard reads it)
 GH_READ = {'view', 'list', 'ls', 'status', 'checks', 'diff', 'download', 'watch', 'checkout', 'co', 'clone'}
@@ -386,7 +404,10 @@ PM_OWN = set('''add audit bin cache ci config create dedupe deploy dlx env exec 
 # run the workspace root's script, and those whose value is the next word
 SCRIPT_WIDE = {'-r', '--recursive', '--filter', '-F', '-w', '--workspace', '--workspaces', '-ws', '-C', '--dir',
                '--prefix', '--cwd'}
+SCRIPT_DIR = {'-C', '--dir', '--prefix', '--cwd'}   # of SCRIPT_WIDE: the folder it runs in, the next word
+SCRIPT_WIDE_VALUES = {'--filter', '-F', '--workspace', '-w'}   # of SCRIPT_WIDE: a value names the packages
 SCRIPT_ROOT = {'vp': {'-w', '--workspace-root'}, 'pnpm': {'-w', '--workspace-root'}}
+MAX_PACKAGES = 200   # a workspace's packages read for a script run in other packages (testJobs, typecheckJobs)
 SCRIPT_VALUES = {'--concurrency-limit', '--log', '--loglevel', '--reporter', '--workspace-concurrency'}
 # a heavy command's flags whose value is the next word (it narrows nothing), and the flags that only ask for help
 HEAVY_VALUES = {'--reporter', '--outputFile', '--config', '-c', '--pool', '--environment', '--mode', '--maxWorkers',
@@ -418,18 +439,21 @@ class Cmd:
     one that may not reach it}), as they were when it was read, whether it runs inside a heavy job (a child shell
     of `heavy --kind K bash -c '..'`), and the branches, loops, function bodies and `||` it runs in (when: a command
     whose `when` starts with another's runs only where that one ran). The op `<(` in its redirections: it reads
-    something that cannot be known (a `<(..)`, an unquoted heredoc with a variable)."""
+    something that cannot be known (a `<(..)`, an unquoted heredoc with a variable). script: the script file it was
+    read from (read_script), else None. alts: its words with a `for` loop's variable as each of the loop's words
+    (loop_alts), for the job parts."""
     __slots__ = ('words', 'raws', 'docs', 'pipe_in', 'cwd', 'redirs', 'prev', 'remote', 'unknown', 'origin', 'env',
-                 'job', 'when')
+                 'job', 'when', 'script', 'alts')
 
     def __init__(self, words, raws, pipe_in, cwd, remote=False, unknown=False, env=None):
         self.words, self.raws, self.docs, self.pipe_in, self.cwd = words, raws, [], pipe_in, cwd
         self.redirs, self.prev, self.remote, self.unknown, self.origin = [], None, remote, unknown, None
-        self.env, self.job, self.when = dict(env or {}), False, ()
+        self.env, self.job, self.when, self.script, self.alts = dict(env or {}), False, (), None, ()
 
     def copy(self, words, raws):
         c = Cmd(words, raws, self.pipe_in, self.cwd, self.remote, self.unknown, self.env)
         c.docs, c.redirs, c.prev, c.origin, c.job = self.docs, self.redirs, self.prev, self.origin or self, self.job
+        c.script, c.alts = self.script, self.alts
         return c
 
 
@@ -493,6 +517,50 @@ def command_at(ws):
     return ws, len(ws)
 
 
+LOOP_REF = re.compile(r'"?\$(?:\{(\w+)\}|(\w+))"?')
+MAX_LOOP_WORDS = 8
+
+
+def loop_alts(words, raws, loops):
+    """The words of a command in `for NAME in WORDS` loops ({NAME: WORDS}) with a word that is just `$NAME` as each
+    of the loop's words (the first MAX_LOOP_WORDS that are known): `python3 "$f"` in `for f in *.test.py`."""
+    out = []
+    if len(raws) != len(words):
+        return ()
+    for name, values in loops.items():
+        at = {i for i, r in enumerate(raws) if (m := LOOP_REF.fullmatch(r)) and name in m.groups()}
+        if at:
+            out += [[v if i in at else w for i, w in enumerate(words)] for v in values[:MAX_LOOP_WORDS] if HID not in v]
+    return tuple(out)
+
+
+def script_run(ws, k):
+    """How the simple command ws (its command word at k) runs a shell script: ('file', FILE) for `bash FILE`, `sh
+    -e FILE`, `source FILE`, `. FILE`; ('exec', PATH) for a command word with a `/` (a script when its first line
+    names a shell or it has none); ('stdin', None) for a shell that reads its commands on stdin; else None (`-c`
+    text is read by _handed_on, `-n` runs nothing)."""
+    if k >= len(ws):
+        return None
+    name, args = base(ws[k]), ws[k + 1:]
+    if name in ('source', '.'):
+        return ('file', args[0]) if args else None
+    if name in SCRIPT_SHELLS:
+        i = 0
+        while i < len(args) and args[i][:1] in '-+' and len(args[i]) > 1:
+            w = args[i]
+            if w == '--':
+                i += 1
+                break
+            if not w.startswith('--'):
+                if 'c' in w[1:] or 'n' in w[1:]:
+                    return None
+                if 's' in w[1:]:
+                    return ('stdin', None)
+            i += 2 if w in SHELL_VALUES else 1
+        return ('file', args[i]) if i < len(args) else ('stdin', None)
+    return ('exec', ws[k]) if '/' in ws[k] else None
+
+
 class Reader:
     """Reads shell text into self.cmds (every simple command, at any depth) and self.heredocs ((quoted, text))."""
 
@@ -501,6 +569,7 @@ class Reader:
         self.env = dict(env or {})
         self.sure = True   # whether the text being read runs for sure in the shell it is read for (eval: its place)
         self.job = False   # whether the text being read runs inside a heavy job (`heavy --kind K bash -c '..'`)
+        self.script = None   # the script file the text being read is (read_script): only t3Cli judges its commands
         self.frames = []   # the groups of this shell open around what is read (an eval's text is read inside them)
         # {variable: how many exports may set it}; the function bodies' commands ((start, stop, their own counts))
         self.touched, self.bodies = {}, []
@@ -527,6 +596,36 @@ class Reader:
             return read(*args, **kw)
         finally:
             self.cwd, self.unknown, self.env, self.sure, self.frames = saved
+
+    def read_script(self, path, depth, need_shell_line=False):
+        """Read a shell script file the command runs, one level deep (#2499): not from a script, another machine, a
+        folder it cannot know or a path in a variable; not a file over MAX_FILE, a binary, or (need_shell_line) one
+        whose first line names no shell."""
+        if self.script or self.remote or self.unknown or not path or HID in path:
+            return
+        full = _at(self.cwd, path)
+        try:
+            if full is None or not os.path.isfile(full) or os.path.getsize(full) > MAX_FILE:
+                return
+            with open(full, 'rb') as f:
+                data = f.read(MAX_FILE)
+        except (OSError, ValueError):
+            return
+        if b'\0' in data:
+            return
+        text = data.decode('utf-8', 'replace')
+        if need_shell_line and text.startswith('#!'):
+            line = text.split('\n', 1)[0][2:].split()
+            prog = base(line[0]) if line else ''
+            if prog == 'env':
+                prog = next((base(w) for w in line[1:] if not w.startswith('-')), '')
+            if prog not in SCRIPT_SHELLS:
+                return
+        self.script = path
+        try:
+            self.child(self.read, text, depth=depth + 1)
+        finally:
+            self.script = None
 
     def handed_on(self, ws, depth, sure=True):
         """Read the shell text a simple command hands on (sure: whether the command runs for sure in this shell, which
@@ -562,6 +661,9 @@ class Reader:
             elif shell and C_FLAG.match(w) and n + 1 < len(ws):
                 self.child(self.read, ws[n + 1], depth=depth + 1)
                 break
+        run = script_run(ws, k)
+        if run and run[0] != 'stdin':
+            self.read_script(run[1], depth, run[0] == 'exec')
         if k < len(ws):
             word, args = base(ws[k]), ws[k + 1:]
             if word == 'eval':   # runs in this shell: its exports count where the eval itself runs for sure
@@ -587,11 +689,31 @@ class Reader:
                         if j > i + 1:
                             self.cmds.append(Cmd(args[i + 1:j], raws[i + 1:j], '', self.cwd, self.remote,
                                                  self.unknown, self.env))
-                            self.cmds[-1].job = self.job
+                            self.cmds[-1].job, self.cmds[-1].script = self.job, self.script
                             self.handed_on(args[i + 1:j], depth + 1)
                         i = j
                     i += 1
         return bool(shell), False
+
+    def piped_script(self, c, depth):
+        """A shell that reads its commands on stdin: a `< FILE`, or the files of a `cat` piped into it, are read as
+        script files; the text of an `echo` or `printf` piped into it as its commands (#1616)."""
+        for op, target in c.redirs:
+            if op == '<':
+                self.read_script(target, depth)
+        if c.prev is not None:
+            ws, k = command_at(c.prev.words)
+            name, args = (base(ws[k]), ws[k + 1:]) if k < len(ws) else ('', [])
+            if name == 'cat':
+                for f in _cat_files(ws, k):
+                    if f != '-':
+                        self.read_script(f, depth)
+            elif name == 'echo':
+                while args and re.fullmatch(r'-[neE]+', args[0]):
+                    args = args[1:]
+                self.child(self.read, ' '.join(args), depth=depth + 1)
+            elif name == 'printf' and args and args[0] != '-v':
+                self.child(self.read, ' '.join(args).replace('\\n', '\n'), depth=depth + 1)
 
     def arith(self, s, i, depth):
         """s[i:] is inside `((`: skip to its `))` (a `<<` there is a shift, no heredoc), reading the commands of a
@@ -859,6 +981,8 @@ class Reader:
             if cmd:
                 if cmd[0] in HEADS:
                     open_(cmd[0])
+                    if cmd[0] == 'for' and len(cmd) > 2 and cmd[2] == 'in':
+                        frames[-1]['loop'] = (cmd[1], cmd[3:])
                 elif cmd[0] in CLOSERS:
                     if groups and groups[-1] != '(':
                         close_(sep)
@@ -866,9 +990,14 @@ class Reader:
                     pipe_in = s[state['pipe']:start] if start is not None and start > state['pipe'] else ''
                     c = Cmd(cmd, rs, pipe_in, self.cwd, self.remote, self.unknown, self.env)
                     c.redirs, c.prev, c.job, c.when = mine.get('redirs', []), state['from'], self.job, when()
+                    c.script = self.script
+                    loops = {f['loop'][0]: f['loop'][1] for f in frames if f.get('loop')}
+                    c.alts = loop_alts(cmd, rs, loops) if loops else ()
                     self.cmds.append(c)
                     mine['cmd'] = c
                     mine['shell'], mine['remote'] = self.handed_on(cmd, depth, place(sep) == 'sure')
+                    if not mine['remote'] and (script_run(*command_at(cmd)) or ('',))[0] == 'stdin':
+                        self.piped_script(c, depth)
                     made = c
                     if cmd[0] in ('cd', 'pushd', 'popd'):
                         if cmd[0] == 'cd' and len(cmd) == 2 and HID not in cmd[1] and cmd[1] != '-':
@@ -882,7 +1011,8 @@ class Reader:
                 made = Cmd([], [], '', self.cwd, self.remote, self.unknown, self.env)
                 made.redirs = mine['redirs']
                 self.cmds.append(made)
-            if made is None and not self.remote and any('>' in op for op, _t in mine.get('redirs', ())):
+            if made is None and not self.remote and not self.script and any(
+                    '>' in op for op, _t in mine.get('redirs', ())):
                 c = Cmd([':' if empty and not state['closed'] else '}'], [], '', self.cwd, False, self.unknown)
                 c.redirs, c.when = mine['redirs'], when()
                 self.spills.append((len(self.cmds), c))
@@ -912,7 +1042,8 @@ class Reader:
                 i += 1
                 for delim, tabs, quoted, owner in pending:
                     body, i = self.heredoc(s, i, delim, tabs)
-                    self.heredocs.append((quoted, body))
+                    if not self.script:
+                        self.heredocs.append((quoted, body))
                     if owner.get('cmd'):
                         owner['cmd'].docs.append(body)
                     if not literal(quoted, body):
@@ -1247,15 +1378,16 @@ def narrowed(row, skipped, rest):
     return False
 
 
-def script_of(words):
-    """(script name, its arguments, whether the workspace root's script is meant) of a package script run
-    (SCRIPT_RUN), or None; None too for a run in other packages or another folder (SCRIPT_WIDE: --filter, -r,
-    --prefix: the script found is not the one run). The runner's flags before the name are skipped, a SCRIPT_VALUES
-    flag with its value (`vp run --concurrency-limit 4 test`, `pnpm -s test`)."""
+def script_of(words, places=False):
+    """(script name, its arguments, whether the workspace root's script is meant, where) of a package script run
+    (SCRIPT_RUN), or None. A run in other packages or another folder (SCRIPT_WIDE: --filter, -r, --prefix) is None,
+    or with `places` its where is ('dir', DIR) (-C, --dir, --prefix, --cwd) or ('wide',) (other packages); else where
+    is None. The runner's flags before the name are skipped, a SCRIPT_VALUES flag with its value (`vp run
+    --concurrency-limit 4 test`, `pnpm -s test`)."""
     name, args = base(words[0]), words[1:]
     if name not in SCRIPT_RUN:
         return None
-    i, sub, root = 0, None, False
+    i, sub, root, where = 0, None, False, None
     while i < len(args):
         w = args[i]
         if not w.startswith('-') or w == '-':
@@ -1267,16 +1399,22 @@ def script_of(words):
         if flag in SCRIPT_ROOT.get(name, ()):
             root = True
         elif flag in SCRIPT_WIDE:
-            return None
+            if not places:
+                return None
+            value = w.partition('=')[2] if '=' in w else args[i + 1] if i + 1 < len(args) else ''
+            takes = flag in SCRIPT_DIR or flag in SCRIPT_WIDE_VALUES
+            where = ('dir', value) if flag in SCRIPT_DIR and value and HID not in value and not where else ('wide',)
+            i += 2 if takes and '=' not in w else 1
+            continue
         i += 2 if flag in SCRIPT_VALUES and '=' not in w else 1
     if i >= len(args) or HID in args[i]:
         return None
     if sub is None:
         if name == 'npm' and args[i] in NPM_TEST:
-            return 'test', args[i + 1:], root
+            return 'test', args[i + 1:], root, where
         if name not in ('pnpm', 'yarn') or args[i] in PM_OWN:
             return None   # pnpm and yarn run a script named as their first word
-    return args[i], args[i + 1:], root
+    return args[i], args[i + 1:], root, where
 
 
 def workspace_root(cwd):
@@ -1320,6 +1458,30 @@ def package_scripts(cwd):
     return None, None
 
 
+def workspace_packages(root):
+    """The package folders of the workspace at `root` (pnpm-workspace.yaml's packages, else package.json's
+    "workspaces"; one glob level, `!` patterns skipped), at most MAX_PACKAGES."""
+    pats = []
+    try:
+        with open(os.path.join(root, 'pnpm-workspace.yaml'), encoding='utf-8') as f:
+            pats = [m.group(1) for m in re.finditer(r'(?m)^\s*-\s*[\'"]?([^\'"#\s]+)', f.read(MAX_FILE))]
+    except OSError:
+        try:
+            with open(os.path.join(root, 'package.json'), encoding='utf-8') as f:
+                ws = json.loads(f.read(MAX_FILE)).get('workspaces')
+            ws = ws.get('packages') if isinstance(ws, dict) else ws
+            pats = [p for p in ws if isinstance(p, str)] if isinstance(ws, list) else []
+        except (OSError, ValueError, AttributeError):
+            pass
+    out = []
+    for pat in pats:
+        if not pat.startswith('!'):
+            for d in sorted(glob.glob(os.path.join(root, pat.replace('**', '*')))):
+                if os.path.isfile(os.path.join(d, 'package.json')) and d not in out:
+                    out.append(d)
+    return out[:MAX_PACKAGES]
+
+
 def heavy(words, cwd, depth=0, unknown=False):
     """(what, the row's why) when `words` (from the command word on) are a whole-repo run, also through a package
     script, else None. `unknown`: it runs in a folder the guard cannot know (after `cd "$VAR"`): a script is looked
@@ -1330,7 +1492,7 @@ def heavy(words, cwd, depth=0, unknown=False):
     sc = script_of(words)
     if not sc or not cwd or depth >= MAX_SCRIPT:
         return None
-    name, extra, root = sc
+    name, extra, root, _ = sc
     scripts, path = package_scripts(workspace_root(cwd) if root or unknown else cwd)
     text = (scripts or {}).get(name)
     if not isinstance(text, str):
@@ -1393,22 +1555,34 @@ def job_run(rows, words, cwd, depth=0, unknown=False):
         return None
     if job_row(rows, words):
         return ('',)
-    sc = script_of(words)
+    sc = script_of(words, places=True)
     if not sc or depth >= MAX_SCRIPT:
         return None
-    name, extra, root = sc
-    scripts, path = package_scripts(workspace_root(cwd) if root or unknown else cwd) if cwd else (None, None)
-    text = (scripts or {}).get(name)
-    if not isinstance(text, str):
-        return ('',) if base(words[0]) in ('pnpm', 'yarn') and job_row(rows, [name, *extra]) else None
-    r = Reader(os.path.dirname(path))
-    r.read(text + ''.join(' ' + shlex.quote(a) for a in extra))
-    for c in r.cmds:
-        ws, k = command_at(c.words)
-        if k < len(ws) and not c.job and heavy_job(ws, k) != 'kind':
-            p, runner = program(ws, k)
-            if job_run(rows, ws[p:] if runner else ws[k:], c.cwd, depth + 1, c.unknown):
-                return (f' (the "{name}" script of {path}: `{text}`)',)
+    name, extra, root, where = sc
+    if where and where[0] == 'dir':   # -C DIR, --prefix DIR: that folder's script
+        folders = [_at(cwd, where[1])]
+    elif where:   # --filter, -r, npm's -w/-ws: the script of each package that has one (#1616)
+        folders = workspace_packages(workspace_root(cwd)) if cwd and depth < 2 else []
+    else:
+        folders = [workspace_root(cwd) if root or unknown else cwd]
+    for folder in folders:
+        scripts, path = package_scripts(folder) if folder else (None, None)
+        if where and where[0] == 'wide' and path != os.path.join(folder or '', 'package.json'):
+            continue
+        text = (scripts or {}).get(name)
+        if not isinstance(text, str):
+            if base(words[0]) in ('pnpm', 'yarn') and not (where and where[0] == 'wide') \
+                    and job_row(rows, [name, *extra]):
+                return ('',)
+            continue
+        r = Reader(os.path.dirname(path))
+        r.read(text + ''.join(' ' + shlex.quote(a) for a in extra))
+        for c in r.cmds:
+            ws, k = command_at(c.words)
+            if k < len(ws) and not c.job and heavy_job(ws, k) != 'kind':
+                p, runner = program(ws, k)
+                if job_run(rows, ws[p:] if runner else ws[k:], c.cwd, depth + 1, c.unknown):
+                    return (f' (the "{name}" script of {path}: `{text}`)',)
     return None
 
 
@@ -1420,6 +1594,13 @@ def job_reason(part, cmd, ws, k, p, runner):
     if cmd.job or heavy_job(ws, k) == 'kind':
         return None
     hit = job_run(spec['rows'], ws[p:] if runner else ws[k:], cmd.cwd, 0, cmd.unknown)
+    for alt in () if hit else cmd.alts:   # `for f in *.test.py; do python3 "$f"; done`
+        a, ak = command_at(alt)
+        if ak < len(a) and heavy_job(a, ak) != 'kind':
+            ap, ar = program(a, ak)
+            hit = job_run(spec['rows'], a[ap:] if ar else a[ak:], cmd.cwd, 0, cmd.unknown)
+            if hit:
+                break
     if not hit:
         return None
     first = next((i for i, w in enumerate(ws) if not ASSIGN.match(w)), k)   # its wrappers too (`timeout 60 ..`)
@@ -2643,6 +2824,8 @@ def reasons(cmd, ctx, depth=0):
             return None
         return next((SECRET_REASON.format('`$(< FILE)`', t.split('/')[-1]) for op, t in cmd.redirs
                      if op == '<' and secret_file(t)), None)
+    if cmd.script:   # a script file the command runs (#2499): its T3 CLI only, the rest is the project's
+        return None if 't3Cli' in OFF else ctx.run(t3_reason, cmd, ws, k)
     raws = cmd.raws if len(cmd.raws) == len(ws) else list(ws)   # env -S split the words: no source text for them
     name = base(ws[k])
     if 'unitFreeze' not in OFF:   # also on another machine: its CI runners are shared too
@@ -2697,17 +2880,10 @@ def reasons(cmd, ctx, depth=0):
     if cmd.remote:   # runs on another machine: its T3 binary and its load are not this machine's
         return None
     p, runner = program(ws, k)
-    prog = program_name(ws[p], runner)
-    if 't3Cli' not in OFF and prog in SETTINGS['t3Names'] and HID not in ws[p]:
-        args = ws[p + 1:]
-        if not (args and all(a in T3_HARMLESS for a in args)) and not ctx.run(own_t3, ws[p], runner, cmd.cwd):
-            have = ', '.join(SETTINGS['t3Binaries'])
-            return (f'Refused by {NAME}: `{ws[p]}` is a T3 CLI that is not the running server\'s. A T3 CLI of '
-                    'another version opens the live database and can change it under the server. '
-                    + (f'Run the server\'s own binary ({have}) by that path.' if have else
-                       'No server binary is set for this machine (ruleGuard.t3Binaries), so every T3 CLI run is '
-                       'refused: use the T3 tools of the session instead, or ask the owner.')
-                    + ' `--version` and `--help` alone pass.')
+    if 't3Cli' not in OFF:
+        why = ctx.run(t3_reason, cmd, ws, k)
+        if why:
+            return why
     if 'heavy' not in OFF:
         hit = ctx.run(heavy, ws[p:] if runner else ws[k:], cmd.cwd, 0, cmd.unknown)
         if hit:
@@ -2806,6 +2982,24 @@ def gh_env_repo(ws, k, env):
     return repo
 
 
+def t3_reason(cmd, ws, k):
+    """The refusal reason when ws (its command word at k) runs a T3 CLI that is not the server's own, else None."""
+    p, runner = program(ws, k)
+    if program_name(ws[p], runner) not in SETTINGS['t3Names'] or HID in ws[p]:
+        return None
+    args = ws[p + 1:]
+    if (args and all(a in T3_HARMLESS for a in args)) or own_t3(ws[p], runner, cmd.cwd):
+        return None
+    have = ', '.join(SETTINGS['t3Binaries'])
+    where = f' (in the script {cmd.script} this command runs)' if cmd.script else ''
+    return (f'Refused by {NAME}: `{ws[p]}`{where} is a T3 CLI that is not the running server\'s. A T3 CLI of '
+            'another version opens the live database and can change it under the server. '
+            + (f'Run the server\'s own binary ({have}) by that path.' if have else
+               'No server binary is set for this machine (ruleGuard.t3Binaries), so every T3 CLI run is '
+               'refused: use the T3 tools of the session instead, or ask the owner.')
+            + ' `--version` and `--help` alone pass.')
+
+
 def own_t3(word, runner, cwd):
     """Whether `word` is one of ruleGuard.t3Binaries, by its real path (never through a package runner)."""
     if runner or not SETTINGS['t3Binaries']:
@@ -2855,7 +3049,7 @@ def decide(command, cwd=None):
         if why:
             return why
     if 'runCancel' not in OFF:
-        why = ctx.run(cancel_by_name_reason, r.cmds)
+        why = ctx.run(cancel_by_name_reason, [c for c in r.cmds if not c.script])
         if why:
             return why
     if ctx.errors:
