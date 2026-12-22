@@ -2,7 +2,7 @@
  * Fork (one place for owner asks, fork issue 2269): `fork.ownerRead` and `fork.ownerAct`, the owner
  * views of one machine over upstream's WebSocket RPC (its transport and auth), so a client reads and
  * answers every linked machine's prompt cards, owner questions, needs-you steps and guard approvals,
- * not only those of its own server. Each view's shape is the one its HTTP route answers.
+ * and drains it (issue 884), not only its own server. Each view's shape is the one its HTTP route answers.
  */
 import * as Rpc from "effect/rpc/Rpc";
 import * as Schema from "effect/Schema";
@@ -14,6 +14,11 @@ import {
   GuardApprovalDecideInput,
   GuardApprovals,
 } from "./forkGuardApprovals.ts";
+import {
+  MachineDrainAnswer,
+  MachineDrainStatus,
+  MachineUndrainAnswer,
+} from "./forkMachineDrain.ts";
 import { NeedsYouStepDoneAnswer, NeedsYouSteps } from "./forkNeedsYouSteps.ts";
 import { PromptIndex, PromptMirror } from "./forkPromptMirror.ts";
 import {
@@ -40,6 +45,8 @@ export const ForkOwnerReadInput = Schema.Union([
   Schema.Struct({ view: Schema.Literal("roleQuestions"), threadId: ThreadId }),
   /** Commands an agent guard refused, waiting on a person. */
   Schema.Struct({ view: Schema.Literal("guardApprovals") }),
+  /** The machine's drain and whether its threads are at a safe point. */
+  Schema.Struct({ view: Schema.Literal("machineDrain") }),
 ]);
 export type ForkOwnerReadInput = typeof ForkOwnerReadInput.Type;
 
@@ -49,6 +56,7 @@ export const ForkOwnerReadAnswer = Schema.Union([
   Schema.Struct({ view: Schema.Literal("steps"), steps: NeedsYouSteps }),
   Schema.Struct({ view: Schema.Literal("roleQuestions"), questions: RoleQuestionsRead }),
   Schema.Struct({ view: Schema.Literal("guardApprovals"), approvals: GuardApprovals }),
+  Schema.Struct({ view: Schema.Literal("machineDrain"), status: MachineDrainStatus }),
   /**
    * The server cannot answer it: the part does not run there (`not_run`), the thread is not there
    * (`thread_not_here`), or the read failed now (`failed`). Never shown as "nothing waits".
@@ -70,6 +78,10 @@ export const ForkOwnerActInput = Schema.Union([
   Schema.Struct({ act: Schema.Literal("roleDismiss"), id: NonEmptyId }),
   /** Approve or Decline of a command an agent guard refused. */
   Schema.Struct({ act: Schema.Literal("guardDecide"), ...GuardApprovalDecideInput.fields }),
+  /** The owner's Drain: no new work starts on the machine until an undrain. */
+  Schema.Struct({ act: Schema.Literal("drain") }),
+  /** The owner's Undrain: ends any drain, a sleep's too. */
+  Schema.Struct({ act: Schema.Literal("undrain") }),
 ]);
 export type ForkOwnerActInput = typeof ForkOwnerActInput.Type;
 
@@ -80,6 +92,8 @@ export const ForkOwnerActAnswer = Schema.Union([
     answer: RoleQuestionActionAnswer,
   }),
   Schema.Struct({ act: Schema.Literal("guardDecide"), answer: GuardApprovalDecideAnswer }),
+  Schema.Struct({ act: Schema.Literal("drain"), answer: MachineDrainAnswer }),
+  Schema.Struct({ act: Schema.Literal("undrain"), answer: MachineUndrainAnswer }),
   /** The part does not run on that server: nothing was done. */
   Schema.Struct({ act: Schema.Literal("unavailable"), why: Schema.Literal("not_run") }),
 ]);

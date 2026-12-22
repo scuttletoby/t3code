@@ -15,6 +15,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import { type MachineDrain, WorkAdmission, type WorkAdmissionGate } from "../workAdmission.ts";
+import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import {
   handleLocalWithToken,
   json,
@@ -169,6 +170,9 @@ export const layer = Layer.effect(
   }),
 );
 
+/** The `by` of a drain the app's Drain button started (fork.ownerAct). */
+const APP_DRAIN_BY = "the owner, from the app";
+
 const Trigger = Schema.Literals(["owner", "sleep"]);
 const StartBody = Schema.Struct({
   by: Schema.String.check(Schema.isNonEmpty(), Schema.isMaxLength(200)),
@@ -192,6 +196,18 @@ export const layerRoute = Layer.unwrap(
         Effect.logWarning("the machine drain token could not be made", { cause }),
       ),
     );
+    // The app's Drain button (fork.ownerAct): an owner's drain, whose undrain ends any drain.
+    yield* OwnerViews.register({
+      machineDrain: machineDrain.status.pipe(
+        Effect.catchCause((cause) =>
+          Effect.logWarning("machine drain could not read thread state", { cause }).pipe(
+            Effect.as("failed" as const),
+          ),
+        ),
+      ),
+      drain: machineDrain.drain({ by: APP_DRAIN_BY, trigger: "owner" }),
+      undrain: machineDrain.undrain({}),
+    });
     const handle = <R>(answer: Effect.Effect<HttpServerResponse.HttpServerResponse, never, R>) =>
       handleLocalWithToken("machine drain", readToken, answer);
     const status = machineDrain.status.pipe(

@@ -26,6 +26,7 @@ import {
   MachineDrainService,
   makeMachineDrain,
 } from "./machineDrain.ts";
+import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 
 const at = (iso: string) => DateTime.makeUnsafe(iso);
 const projection = (toolStatus: string) =>
@@ -163,6 +164,65 @@ describe("machine drain route", () => {
       const ended = yield* send(HttpClientRequest.post(MACHINE_DRAIN_END_PATH, { headers: token }));
       expect(JSON.parse(ended.text)).toMatchObject({ state: "undrained" });
       expect(yield* gate.isHeld).toBe(false);
+    }).pipe(
+      Effect.scoped,
+      Effect.provide(
+        ServerConfig.layerTest(process.cwd(), { prefix: "t3-machine-drain-" }).pipe(
+          Layer.provideMerge(NodeServices.layer),
+        ),
+      ),
+    ),
+  );
+
+  it.effect("the app's Drain and Undrain reach it through the owner views (fork.ownerAct)", () =>
+    Effect.gen(function* () {
+      const gate = yield* drainableGate;
+      const machine = makeMachineDrain({
+        gate,
+        projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
+      });
+      const services = yield* Layer.build(
+        HttpRouter.serve(layerRoute, { disableListenLog: true, disableLogger: true }).pipe(
+          Layer.provideMerge(Layer.succeed(MachineDrainService, machine)),
+          Layer.provideMerge(OwnerViews.layer),
+          Layer.provideMerge(
+            ServerSecretStore.layer.pipe(Layer.provide(NodeCrypto.layerSecureRandom)),
+          ),
+          Layer.provideMerge(NodeHttpServer.layerTest),
+        ),
+      );
+      const views = Context.get(services, OwnerViews.OwnerViews);
+      const read = OwnerViews.read({ view: "machineDrain" }).pipe(
+        Effect.provideService(OwnerViews.OwnerViews, views),
+      );
+      const act = (input: Parameters<typeof OwnerViews.act>[0]) =>
+        OwnerViews.act(input).pipe(Effect.provideService(OwnerViews.OwnerViews, views));
+
+      expect(yield* read).toMatchObject({ view: "machineDrain", status: { draining: false } });
+      // The machine slept first: the owner's Drain takes it over, so the wake leaves it on.
+      yield* machine.drain({ by: "desktop", trigger: "sleep" });
+      expect(yield* act({ act: "drain" })).toMatchObject({
+        act: "drain",
+        answer: { state: "draining", drain: { trigger: "owner" } },
+      });
+      expect(yield* machine.undrain({ onlyTrigger: "sleep" })).toMatchObject({ state: "none" });
+      // A second client's press: one drain, answered as already on.
+      expect(yield* act({ act: "drain" })).toMatchObject({
+        answer: { state: "draining", alreadyDraining: true },
+      });
+      expect(yield* read).toMatchObject({ status: { draining: true, drained: true } });
+      expect(yield* act({ act: "undrain" })).toMatchObject({
+        act: "undrain",
+        answer: { state: "undrained" },
+      });
+      expect(yield* act({ act: "undrain" })).toEqual({
+        act: "undrain",
+        answer: { state: "none", drain: null },
+      });
+      expect(yield* gate.isHeld).toBe(false);
+      // The owner's Undrain ends a sleep's drain too.
+      yield* machine.drain({ by: "desktop", trigger: "sleep" });
+      expect(yield* act({ act: "undrain" })).toMatchObject({ answer: { state: "undrained" } });
     }).pipe(
       Effect.scoped,
       Effect.provide(

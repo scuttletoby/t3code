@@ -11,6 +11,9 @@ import type {
   GuardApprovalDecideAnswer,
   GuardApprovalDecideInput,
   GuardApprovals,
+  MachineDrainAnswer,
+  MachineDrainStatus,
+  MachineUndrainAnswer,
   NeedsYouStepDoneAnswer,
   NeedsYouSteps,
   PromptIndex,
@@ -44,6 +47,9 @@ export interface OwnerViewParts {
   readonly guardDecide: (
     input: GuardApprovalDecideInput,
   ) => Effect.Effect<GuardApprovalDecideAnswer>;
+  readonly machineDrain: Effect.Effect<MachineDrainStatus | "failed">;
+  readonly drain: Effect.Effect<MachineDrainAnswer>;
+  readonly undrain: Effect.Effect<MachineUndrainAnswer>;
 }
 
 export class OwnerViews extends Context.Service<
@@ -146,6 +152,14 @@ export const read = (input: ForkOwnerReadInput): Effect.Effect<ForkOwnerReadAnsw
                 approvals,
               })),
             );
+      case "machineDrain":
+        return parts.machineDrain === undefined
+          ? Effect.succeed(unavailableRead("not_run"))
+          : orUnavailable(
+              Effect.map(parts.machineDrain, (status): ForkOwnerReadAnswer =>
+                status === "failed" ? unavailableRead("failed") : { view: "machineDrain", status },
+              ),
+            );
     }
   });
 
@@ -185,5 +199,13 @@ export const act = (input: ForkOwnerActInput): Effect.Effect<ForkOwnerActAnswer>
               }),
               (answer) => ({ act: "guardDecide", answer }),
             );
+      case "drain":
+        return parts.drain === undefined
+          ? Effect.succeed(unavailableAct)
+          : Effect.map(parts.drain, (answer) => ({ act: "drain", answer }));
+      case "undrain":
+        return parts.undrain === undefined
+          ? Effect.succeed(unavailableAct)
+          : Effect.map(parts.undrain, (answer) => ({ act: "undrain", answer }));
     }
   });
