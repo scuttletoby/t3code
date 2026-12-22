@@ -10,8 +10,8 @@ import {
   type OrchestrationV2ThreadShell,
   ProviderInstanceId,
   ThreadId,
-  type WaitListResult,
 } from "@t3tools/contracts";
+import type { WaitListResult } from "@t3tools/contracts/waitFor";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpSchema, McpServer } from "effect/ai";
@@ -102,7 +102,7 @@ const toolsLayer = (
                 projectId: McpToolAccessTestkit.liveThreadShell(THREAD).projectId,
                 scope: "thread",
               });
-              return state.waits ?? { enabled: true, waits: [] };
+              return state.waits ?? { enabled: true, waits: [], checks: [] };
             }),
         }),
         state.scheduled ?? Layer.empty,
@@ -262,7 +262,7 @@ describe("state_now tool", () => {
     "says none for an empty list, off for waits switched off, unread where it cannot read",
     () =>
       Effect.gen(function* () {
-        const state = yield* stateOf({ waits: { enabled: false, waits: [] } });
+        const state = yield* stateOf({ waits: { enabled: false, waits: [], checks: [] } });
         expect(state).toBe(
           [
             "Open child tasks: none.",

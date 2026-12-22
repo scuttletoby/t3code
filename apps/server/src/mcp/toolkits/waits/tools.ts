@@ -383,7 +383,7 @@ const HandoffNowTool = Tool.make("handoff_now", {
 // Fork (issue 851): the calling thread's live state, read now, instead of a hand-kept list.
 const StateNowTool = Tool.make("state_now", {
   description:
-    "This thread's live state from T3: open child tasks, open waits, scheduled tasks, watched and unwatched linked PRs. Read only.",
+    "This thread's open child tasks, waits, scheduled tasks and linked PRs (watched or not), read now from T3.",
   success: StateNowToolResult,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
