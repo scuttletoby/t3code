@@ -1,5 +1,5 @@
-- Change: fork-ci action **root-cause**: a pull request that carries a bug label or links a bug or flaky-test issue must name its cause at a real `file:line` (a changed file or one at the head, a line within it) and a regression test file it adds or changes; `report` mode warns, `require` mode fails the step.
+- Change: fork-ci action **root-cause**: a pull request that carries a bug label or links a bug or flaky-test issue must name its cause at a real `file:line` (a changed file or one at the head, a line within it) and a regression test file it adds or changes; `report` mode warns, `require` mode fails the step. With `prove`, the named test runs on the head and again with every changed non-test file put back to the merge base, and the result is `fails-on-base`, `passes-on-base` or `could-not-run` (warns only). Fork CI runs both in report mode (`fork-root-cause.yml`).
 - Why: root-cause fixes were asked for only in prose; nothing checked that a fix says which cause it fixed.
 - Setting: none
-- Default: when a project adds it
-- PR: [#864](https://github.com/scuttletoby/t3code/issues/864), [#1392](https://github.com/scuttletoby/t3code/pull/1392)
+- Default: report in fork CI; elsewhere when a project adds it
+- PR: [#864](https://github.com/scuttletoby/t3code/issues/864), [#1392](https://github.com/scuttletoby/t3code/pull/1392), [#2514](https://github.com/scuttletoby/t3code/pull/2514)

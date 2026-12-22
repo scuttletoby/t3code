@@ -23,16 +23,26 @@ edited body or label is judged afresh. A label change on a linked issue starts n
 request whose body links issue N. Only fixed part names, issue numbers and label names leave this script; no body
 text reaches the log, the summary or an output.
 
+With --prove true, the regression test files the body names and the pull request adds or changes run in --path, a
+checkout of the pull request's head: once as they are, then with the fix taken out (prove.py). That runs the pull
+request's code; the proof only ever warns.
+
   python3 -I root_cause.py --repo OWNER/NAME (--pr N | --issue N) [--mode report|require|off]
-      [--labels bug,type:bug] [--title REGEX]
-Writes status=not-a-fix|ok|lacking|could-not-read, missing=<JSON array of part names> and issues=<JSON array of the
-bug issues' numbers> to $GITHUB_OUTPUT (with --issue: status=rerun|could-not-read, rerun=<JSON array of the pull
-requests whose run was re-run> and failed=<JSON array of those whose re-run failed>; could-not-read when nothing
-was re-run and a failure was not a run older than 30 days). report (the default) never fails; require exits 1 when
+      [--labels bug,type:bug] [--title REGEX] [--prove true --command 'TEMPLATE WITH {files}' --path DIR]
+Writes status=not-a-fix|ok|lacking|could-not-read, missing=<JSON array of part names>, issues=<JSON array of the
+bug issues' numbers>, tests=<JSON array of the named test files the pull request adds or changes> and, with --prove
+true, proof=fails-on-base|passes-on-base|could-not-run|skipped and load-error=true|false to $GITHUB_OUTPUT (with
+--issue: status=rerun|could-not-read, rerun=<JSON array of the pull requests whose run was re-run> and
+failed=<JSON array of those whose re-run failed>; could-not-read when nothing was re-run and a failure was not a run
+older than 30 days). report (the default) never fails; require exits 1 when
 the status is lacking or could-not-read (and on bad arguments or an unforeseen error); off checks nothing.
 """
 import argparse, json, os, re, subprocess, sys
 from urllib.parse import quote, unquote
+
+sys.dont_write_bytecode = True   # no __pycache__ in the action folder
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import prove as pv   # noqa: E402 - the action's own folder (python3 -I leaves it off the path)
 
 MODES = ('report', 'require', 'off')
 DEFAULT_LABELS = 'bug,type:bug'
@@ -160,6 +170,12 @@ def locations(text, repo):
     return out[:MAX_LOCATIONS]
 
 
+def named_tests(body, changed, repo):
+    """The paths in `changed` that the body's Regression test part names, in the order of `changed`."""
+    named = test_files('\n'.join(parts(body).get('test', [])), repo)
+    return [p for p in changed if any(names(n, link)(p) for n, link in named)]
+
+
 def missing(body, changed, repo, located):
     """The part names the body lacks, in a fixed order. `changed` is the paths the pull request adds or changes
     (not the ones it deletes); `located(name, line, link)` says whether a place is a real line of a real file."""
@@ -279,7 +295,7 @@ class Places:
 
 
 def judge(gh, repo, pr, labels, title):
-    """(status, missing, bug issues as [(number, why)])."""
+    """(status, missing, bug issues as [(number, why)], the named test files it adds or changes, (head, base))."""
     data = _api(gh, f'repos/{repo}/pulls/{pr}')
     if not isinstance(data, dict):
         raise Unclear(f'pull request {pr} not found')
@@ -297,7 +313,7 @@ def judge(gh, repo, pr, labels, title):
         if why:
             bugs.append((n, why))
     if not bugs:
-        return 'not-a-fix', [], []
+        return 'not-a-fix', [], [], [], None
     head, base = (data.get('head') or {}).get('sha'), (data.get('base') or {}).get('sha')
     if not head or not base:
         raise Unclear('the pull request names no head or base commit')
@@ -307,7 +323,32 @@ def judge(gh, repo, pr, labels, title):
         raise Unclear('the changed files are not a list of files')
     kept = [f['filename'] for f in files if f.get('status') != 'removed']
     lacks = missing(body, kept, repo, Places(gh, repo, head, base, files))
-    return ('lacking' if lacks else 'ok'), lacks, bugs
+    return ('lacking' if lacks else 'ok'), lacks, bugs, named_tests(body, kept, repo), (head, base)
+
+
+def merge_base(gh, repo, head, base):
+    data = _api(gh, f'repos/{repo}/compare/{base}...{head}?per_page=1')
+    sha = ((data or {}).get('merge_base_commit') or {}).get('sha') if isinstance(data, dict) else None
+    if not isinstance(sha, str) or not re.fullmatch(r'[0-9a-f]{40}', sha):
+        raise pv.CouldNotRun('the merge base was not found')
+    return sha
+
+
+def proof(gh, a, env, status, tests, commits):
+    """prove.prove's answer for this pull request, or skipped with the reason there was nothing to prove."""
+    if status == 'could-not-read':
+        return {'proof': 'skipped', 'reason': 'the pull request could not be read'}
+    if not tests:
+        return {'proof': 'skipped', 'reason': 'not a bug fix' if status == 'not-a-fix'
+                else 'the body names no regression test file the pull request adds or changes'}
+    if a.refused:
+        return {'proof': 'could-not-run', 'reason': 'git-clean refused the checkout\'s git config; no git ran'}
+    try:
+        return pv.prove(a.path, commits[0], merge_base(gh, a.repo, *commits), tests, a.command, is_test_file, env)
+    except (pv.CouldNotRun, Unclear) as e:
+        return {'proof': 'could-not-run', 'reason': str(e)}
+    except Exception as e:   # noqa: BLE001 - never a crash of the report
+        return {'proof': 'could-not-run', 'reason': f'unexpected error: {type(e).__name__}: {e}'}
 
 
 def rerun(gh, repo, issue, workflow_ref):
@@ -349,7 +390,28 @@ def escape(text):
     return str(text).replace('%', '%25').replace('\r', '%0D').replace('\n', '%0A')
 
 
-def render(pr, status, lacks, bugs, reason):
+PROOF_TEXT = {
+    'fails-on-base': 'fails on the merge base with the fix taken out: it proves the fix',
+    'passes-on-base': 'passes on the merge base with the fix taken out: it does not prove the fix',
+    'could-not-run': 'could not be compared with the merge base',
+}
+
+
+def render_proof(pr, tests, result):
+    if result['proof'] == 'skipped':
+        return ['', f'Proof: skipped ({result["reason"]}).']
+    lines = ['', f'Proof: `{", ".join(tests)}` {PROOF_TEXT[result["proof"]]}'
+             + (f' ({escape(result["reason"])})' if result.get('reason') else '') + '.']
+    if result.get('load_error'):
+        lines.append('It failed on the merge base because it could not load (load error): check that it fails for '
+                     'the cause, not only for a name the fix adds.')
+    if result.get('tail'):
+        lines += ['', f'<details><summary>Output, last {pv.TAIL} lines</summary>', '', pv.fenced(result['tail']), '',
+                  '</details>']
+    return lines
+
+
+def render(pr, status, lacks, bugs, reason, tests=(), result=None):
     lines = ['### root-cause', '']
     if status == 'could-not-read':
         lines.append(f'Could not read #{pr}: {escape(reason)}')
@@ -364,6 +426,8 @@ def render(pr, status, lacks, bugs, reason):
             lines += ['', 'A bug-fix body says what really went wrong and where, and which test proves it:', '',
                       '```markdown', '**Cause:** what went wrong, at `path/to/file.ts:42`.',
                       '**Regression test:** `path/to/file.test.ts`, red on the old code.', '```']
+    if result:
+        lines += render_proof(pr, tests, result)
     return '\n'.join(lines) + '\n'
 
 
@@ -389,10 +453,16 @@ def cli(argv=None, env=None, gh=None, out=print):
     p.add_argument('--mode', default='report')
     p.add_argument('--labels', default=DEFAULT_LABELS)
     p.add_argument('--title', default=DEFAULT_TITLE)
+    p.add_argument('--prove', default='false')
+    p.add_argument('--command', default='')
+    p.add_argument('--path', default='.')
+    p.add_argument('--refused', action='store_true')   # git-clean refused the checkout's git config
     try:
         a = p.parse_args(argv)
         if a.mode not in MODES or not REPOSITORY.match(a.repo) or bool(a.pr) == bool(a.issue) or not (a.pr or a.issue).isdigit():
             raise ValueError('mode, repo, pr or issue')
+        if a.prove not in ('true', 'false') or (a.prove == 'true' and '{files}' not in a.command):
+            raise ValueError('prove or command')
         title = re.compile(a.title, re.IGNORECASE)
     except (SystemExit, ValueError, re.error):
         out(f'::{"error" if strict else "warning"}::root-cause: bad arguments; nothing was checked')
@@ -404,9 +474,9 @@ def cli(argv=None, env=None, gh=None, out=print):
     if a.issue:
         return cli_rerun(a, env, gh, out, level)
     labels = {x.strip().lower() for x in a.labels.split(',') if x.strip()}
-    status, lacks, bugs, reason = 'could-not-read', [], [], ''
+    status, lacks, bugs, tests, commits, reason = 'could-not-read', [], [], [], None, ''
     try:
-        status, lacks, bugs = judge(gh, a.repo, a.pr, labels, title)
+        status, lacks, bugs, tests, commits = judge(gh, a.repo, a.pr, labels, title)
     except Unclear as e:
         reason = str(e)
     except Exception as e:   # noqa: BLE001 - an unforeseen error is a "could not read", never a quiet pass
@@ -417,13 +487,32 @@ def cli(argv=None, env=None, gh=None, out=print):
         out(f'::{level}::root-cause: #{a.pr} is a bug fix and its body lacks: {", ".join(lacks)}'
             ' (a Cause part with file:line, a Regression test part naming the changed test file)')
     out(f'root-cause: #{a.pr} {status}' + (f' ({", ".join(f"#{n} {escape(w)}" for n, w in bugs)})' if bugs else ''))
+    result = proof(gh, a, env, status, tests, commits) if a.prove == 'true' else None
+    if result:
+        log_proof(a.pr, result, out)
     try:
-        append(env.get('GITHUB_STEP_SUMMARY'), render(a.pr, status, lacks, bugs, reason))
+        append(env.get('GITHUB_STEP_SUMMARY'), render(a.pr, status, lacks, bugs, reason, tests, result))
         append(env.get('GITHUB_OUTPUT'), f'status={status}\nmissing={json.dumps(lacks)}\n'
-               f'issues={json.dumps([n for n, _ in bugs])}\n')
+               f'issues={json.dumps([n for n, _ in bugs])}\ntests={json.dumps(tests)}\n'
+               + (f'proof={result["proof"]}\nload-error={str(result.get("load_error", False)).lower()}\n'
+                  if result else ''))
     except OSError as e:
         out(f'::{level}::root-cause: could not write the outputs: {escape(e)}')
     return 1 if a.mode == 'require' and status in ('lacking', 'could-not-read') else 0
+
+
+def log_proof(pr, result, out):
+    """The proof only warns, in either mode: whether it may block a merge is the owner's later decision."""
+    kind, why = result['proof'], escape(result.get('reason') or '')
+    if kind == 'passes-on-base':
+        out(f'::warning::root-cause: #{pr} regression test {PROOF_TEXT[kind]}')
+    elif kind == 'could-not-run':
+        out(f'::warning::root-cause: #{pr} regression test {PROOF_TEXT[kind]}: {why}')
+    out(f'root-cause: #{pr} proof {kind}' + (' (load error)' if result.get('load_error') else '')
+        + (f' ({why})' if kind == 'skipped' else ''))
+    if result.get('tail'):
+        for line in pv.log_block(result['tail']):
+            out(line)
 
 
 def cli_rerun(a, env, gh, out, level):
