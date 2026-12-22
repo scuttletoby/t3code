@@ -1,11 +1,9 @@
 // oxlint-disable effecttsgo/node-builtin-import -- a plain node script, outside the Effect runtime.
 /**
- * Fork: `node apps/server/src/fork/delegatePrepare/prepareCli.ts [--dir <checkout>] [--clone <url>]
- * [--branch <name>] [--base <ref>] [--json] [--paths <file>...]`. Summary on stdout, progress on
- * stderr. Exit 0 prepared or no config, 1 failed, 2 bad arguments. docs/fork/delegate-prepare.md.
+ * `t3-prepare` (bin/t3-prepare). Summary on stdout, progress on stderr. Exit 0 prepared or no
+ * config, 1 failed, 2 bad arguments. docs/fork/delegate-prepare.md.
  */
 import * as NodePath from "node:path";
-import * as NodeURL from "node:url";
 
 import { type PrepareOptions, runPrepare } from "./delegatePrepare.ts";
 
@@ -52,25 +50,27 @@ export function parsePrepareArgs(argv: ReadonlyArray<string>, cwd: string): Prep
   };
 }
 
-const isMain =
-  process.argv[1] !== undefined &&
-  import.meta.url === NodeURL.pathToFileURL(NodePath.resolve(process.argv[1])).href;
-if (isMain) {
-  let args: PrepareArgs | undefined;
+export const USAGE =
+  "t3-prepare [--dir <checkout>] [--clone <url>] [--branch <name>] [--base <ref>] [--json] [--paths <file>...]\n";
+
+/** The command: its exit code. */
+export async function main(argv: ReadonlyArray<string>, cwd: string): Promise<number> {
+  if (argv.includes("--help")) {
+    process.stdout.write(USAGE);
+    return 0;
+  }
+  let args: PrepareArgs;
   try {
-    args = parsePrepareArgs(process.argv.slice(2), process.cwd());
+    args = parsePrepareArgs(argv, cwd);
   } catch (error) {
-    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-    process.exitCode = 2;
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n${USAGE}`);
+    return 2;
   }
-  if (args !== undefined) {
-    const { json } = args;
-    const outcome = await runPrepare({
-      ...args.options,
-      stopOnSignals: true,
-      log: (text) => process.stderr.write(text),
-    });
-    process.stdout.write(json ? `${JSON.stringify(outcome.result, null, 2)}\n` : outcome.text);
-    process.exitCode = outcome.exitCode;
-  }
+  const outcome = await runPrepare({
+    ...args.options,
+    stopOnSignals: true,
+    log: (text) => process.stderr.write(text),
+  });
+  process.stdout.write(args.json ? `${JSON.stringify(outcome.result, null, 2)}\n` : outcome.text);
+  return outcome.exitCode;
 }

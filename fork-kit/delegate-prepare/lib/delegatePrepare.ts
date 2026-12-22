@@ -2,7 +2,7 @@
 /**
  * Fork: before a delegated agent starts, a script merges the project's base, installs and runs the
  * baseline tests of the touched files, by the project's `.t3code/prepare.json`. Plain node, node
- * built-ins only (`prepareCli.ts`). Docs: docs/fork/delegate-prepare.md.
+ * built-ins only (`bin/t3-prepare`). Docs: docs/fork/delegate-prepare.md.
  */
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
