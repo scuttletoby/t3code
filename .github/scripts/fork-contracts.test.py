@@ -5976,7 +5976,8 @@ for label, conc in {
 # lookup is tested in fork-tested-tree.test.py). Here: the wiring that makes its answer reach every job, and the mark.
 MAIN_PUSH_IF = ("inputs.ref == '' && github.event_name == 'push' && "
                 "github.ref == format('refs/heads/{0}', github.event.repository.default_branch)")
-VERIFY_DEPTH = "${{ needs.changes.outputs.verify_depth || 2 }}"
+# The test jobs' history on a push: back to L at most (fork-tested-tree.py's MAX_RANGE_COMMITS + 1).
+VERIFY_DEPTH = "${{ github.event_name == 'push' && 101 || 2 }}"
 
 
 def main_verify_problems(wf):
@@ -5990,9 +5991,12 @@ def main_verify_problems(wf):
     run = " ".join(str(v.get("run", "")).split())
     if run != 'python3 -I .github/scripts/fork-tested-tree.py verify || echo "mode=all" >> "$GITHUB_OUTPUT"':
         problems.append("changes: the verify step does not run `fork-tested-tree.py verify`, falling back to mode=all")
-    for later in ("fork_only", "vitest", "tooling", "warm", "release"):
+    for later in ("fork_only", "vitest", "tooling", "release"):
         if "verify" not in order or later not in order or order.index("verify") > order.index(later):
             problems.append(f"changes: the verify step is not before {later}")
+    if "warm" not in order or "verify" not in order or order.index("warm") > order.index("verify") \
+            or (v.get("env") or {}).get("CACHE_MISS") != "${{ steps.warm.outputs.warm }}":
+        problems.append("changes: the verify step does not take the warm step's cache miss (a miss runs every job)")
     since = "steps.verify.outputs.mode == 'since'"
     for sid, key in (("fork_only", "FORK_OWNED_BASE"), ("vitest", "SINCE"), ("tooling", "VERIFY_BASE")):
         s = st.get(sid) or {}
@@ -6002,8 +6006,6 @@ def main_verify_problems(wf):
             problems.append(f"changes: {sid}'s {key} is not the verified commit")
     if "steps.verify.outputs.mode == 'all'" not in str((st.get("release") or {}).get("if", "")):
         problems.append("changes: an unclear post-merge check does not run every job")
-    if (changes.get("permissions") or {}).get("checks") != "read":
-        problems.append("changes: no checks: read for the `tested main` notice")
     outs = changes.get("outputs") or {}
     for mode, warm, want in (("nothing", "5", "5"), ("since", "5", ""), ("all", "5", ""), ("", "", "")):
         ctx = {"steps": {"verify": {"outputs": {"mode": mode}}, "warm": {"outputs": {"warmed_by": warm}}}}
@@ -6013,10 +6015,8 @@ def main_verify_problems(wf):
             got = f"(cannot be evaluated: {e})"
         if got != want:
             problems.append(f"changes: warmed_by is {got!r} on mode {mode!r} with warm caches, not {want!r}")
-    for key, value in (("main_verify", "${{ steps.verify.outputs.mode }}"),
-                       ("verify_depth", "${{ steps.verify.outputs.depth }}")):
-        if outs.get(key) != value:
-            problems.append(f"changes: output {key} is not {value}")
+    if outs.get("main_verify") != "${{ steps.verify.outputs.mode }}":
+        problems.append("changes: output main_verify is not the verify step's mode")
     for job in ("test", "test_web", "test_server"):
         co = next((s for s in (jobs.get(job) or {}).get("steps") or [] if s.get("name") == "Checkout"), {})
         if str((co.get("with") or {}).get("fetch-depth")) != VERIFY_DEPTH:
@@ -6031,6 +6031,11 @@ def main_verify_problems(wf):
     if "Main verified" not in names or any(c not in names or names.index(c) > names.index("Main verified")
                                            for c in checks):
         problems.append("fork_ci_result: `Main verified` is not after every check step")
+    named = "Tested main commit ${{ needs.changes.outputs.tested_main || 'none' }}"
+    step_named = next((s for s in result if s.get("name") == named), {})
+    if not step_named or "if" in step_named or "Main verified" not in names \
+            or not names.index("Main verified") < names.index(named) < names.index("Tested main"):
+        problems.append(f"fork_ci_result: no `{named}` step, with no if, between `Main verified` and `Tested main`")
     wire = next((s for s in result if s.get("name") == "Require client wire measurements"), {})
     if "needs.changes.outputs.vitest_changed == ''" not in str(wire.get("if", "")):
         problems.append("fork_ci_result: the client wire benchmark is required of a run that ran changed files only")
@@ -6313,11 +6318,9 @@ def head_run_problems(tests, scan):
     if (dispatch.get("head") or {}).get("type") != "boolean" or (dispatch.get("head") or {}).get("default") is not False:
         problems.append("fork-tests.yml: no workflow_dispatch input head (boolean, default false)")
     changes = jobs.get("changes") or {}
-    # checks: read is the post-merge check's `tested main` read (main-verify).
-    if (changes.get("permissions") or {}) != {"actions": "read", "checks": "read", "contents": "read",
-                                              "pull-requests": "read"}:
-        problems.append("fork-tests.yml: changes: permissions are not exactly actions: read, checks: read, "
-                        "contents: read, pull-requests: read")
+    if (changes.get("permissions") or {}) != {"actions": "read", "contents": "read", "pull-requests": "read"}:
+        problems.append("fork-tests.yml: changes: permissions are not exactly actions: read, contents: read, "
+                        "pull-requests: read")
     steps = {st.get("id") or st.get("name"): st for st in changes.get("steps") or []}
     resolve, release = steps.get("resolve") or {}, steps.get("release") or {}
     run = resolve.get("run") or ""
