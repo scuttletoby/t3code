@@ -1,0 +1,5 @@
+- Change: `ci_rerun` refuses to re-run a pull request whose red names a failed test that `.github/fork-known-flakes.json` (read at the pull request's base) lists; the refusal names the test and its issue. Only the named check's tests count when the call names one; a read that fails lets the re-run through.
+- Why: a test that fails the same way twice is fixed first; a re-run only gets past it and spends CI.
+- Setting: none
+- Default: always (only repositories with that list; without it nothing is refused)
+- PR: [#2387](https://github.com/scuttletoby/t3code/issues/2387)

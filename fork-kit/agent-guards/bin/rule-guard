@@ -118,6 +118,12 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             `scope`, else the clone's repo; a GitHub server's `owner` + `repo`). The checked command runs gh in its own
             process, which this hook never sees, so it passes. What it cannot tell passes (a repo in a variable, a
             GH_REPO an export may or may not set, a T3 `projectId` alone), and so does `--help`.
+  ciRerun   (#2387) `gh run rerun` and `gh api` POSTs to a re-run endpoint (`actions/runs/N/rerun`, `rerun-failed-jobs`,
+            `actions/jobs/N/rerun`): a re-run outside ci_rerun, which refuses a red whose failed test is on the
+            known-failing list (.github/fork-known-flakes.json). `--help`/`-h` pass.
+  runCancel (#2387) one call that cancels a run (`gh run cancel`, a POST to `actions/runs/N/cancel` or `force-cancel`)
+            and looks runs up by a workflow's name (`gh run list|view -w NAME`, not a `*.yml` file or an id): two
+            workflows may share one name. A name in a variable, or a lookup in an earlier call, is not seen.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before
@@ -162,7 +168,7 @@ NAME = 'rule-guard'
 # the names ruleGuard.off takes; prMerge (#870) was removed 12-19 (agents merge by hand again): its name and
 # ruleGuard.directMergeRepos are still taken and do nothing, so a machine file that lists them stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
-         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling')
+         'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -349,7 +355,8 @@ GH_SHORT_VALUES = dict(row.split('=') for row in '''issue.create=FRTablmpt issue
     project.item-edit=qt project.item-list=Lqt project.link=RT project.mark-template=qt project.unlink=RT
     release.create=FRnt release.delete=R release.delete-asset=R release.edit=FRnt release.upload=R repo.create=dghlprst
     repo.archive= repo.delete= repo.deploy-key=Rqt repo.edit=dh repo.fork= repo.rename=R repo.set-default= repo.sync=bs
-    repo.unarchive= cache.delete=R run.cancel=R run.delete=R run.rerun=Rj workflow.disable=R workflow.enable=R
+    repo.unarchive= cache.delete=R run.cancel=R run.delete=R run.rerun=Rj run.list=LRbceqstuw run.view=Rajqt
+    workflow.disable=R workflow.enable=R
     workflow.run=FRfr api=FHXfpqt label.create=Rcd label.delete=R label.edit=Rcdn ruleset.check=R secret.delete=Raeo
     secret.set=Rabeforv variable.delete=Reo variable.set=Rbeforv'''.split())
 GH_SHORT_VALUES.update({'pr.new': GH_SHORT_VALUES['pr.create'], 'issue.new': GH_SHORT_VALUES['issue.create'],
@@ -386,6 +393,10 @@ HEAVY_VALUES = {'--reporter', '--outputFile', '--config', '-c', '--pool', '--env
                 '--minWorkers', '--testTimeout', '--hookTimeout', '--retry', '--bail', '--concurrency-limit', '--log',
                 '--tsConfig', '--max-issues'}
 HELP = {'--help', '-h'}
+# ciRerun, runCancel (#2387): GitHub's re-run and cancel endpoints, and a workflow named by its file or id
+RERUN_API = re.compile(r'(?:^|/)actions/(?:runs/[^/]+/(?:rerun|rerun-failed-jobs|attempts/[^/]+/rerun)|jobs/[^/]+/rerun)/?$')
+CANCEL_API = re.compile(r'(?:^|/)actions/runs/[^/]+/(?:force-)?cancel/?$')
+WORKFLOW_FILE = re.compile(r'(?:[^/]*/)*[^/]+\.ya?ml|\d+')
 MAX_SCRIPT = 5
 WGET_WRITES = ('--post-data', '--post-file', '--body-data', '--body-file', '--method')
 GH_URL = re.compile(r'github\.com(?::\d+)?[:/]+(?:repos/)?([\w.-]+)/([\w.-]+?)(?:\.git)?(?:[/?#]|$)', re.I)
@@ -2659,6 +2670,10 @@ def reasons(cmd, ctx, depth=0):
             why = ctx.run(issue_labels_reason, ws[k + 1:], gh_env_repo(ws, k, cmd.env))
             if why:
                 return why
+        if 'ciRerun' not in OFF:
+            why = ctx.run(ci_rerun_reason, ws[k + 1:])
+            if why:
+                return why
         if ('issueDuplicates' not in OFF and SETTINGS['issueDuplicates']
                 and not any(base(w) == 'xargs' for w in ws[:k])):
             why = ctx.run(issue_duplicates_reason, ws, raws, k, cmd, ctx)
@@ -2706,6 +2721,53 @@ def reasons(cmd, ctx, depth=0):
             if why:
                 return why
     return None
+
+
+def ci_rerun_reason(args):
+    """ciRerun (#2387): `gh run rerun`, or a POST to a re-run endpoint (args: gh's words, gh_canon order)."""
+    if args[:2] == ['run', 'rerun']:
+        hit = not gh_given(args[2:], 'run.rerun', HELP)
+    elif args[:1] == ['api']:
+        method, endpoint = gh_api_call(args)
+        hit = method == 'POST' and bool(endpoint) and bool(RERUN_API.search(endpoint.split('?')[0]))
+    else:
+        return None
+    return (f'Refused by {NAME}: this re-runs CI outside ci_rerun. A red whose failed test is on the repository\'s '
+            'known-failing list (.github/fork-known-flakes.json) is fixed first, never re-run to get past it, and '
+            'ci_rerun checks that list; a test that failed the same way twice belongs on it, with its fix issue. Fix '
+            'the cause and push, or re-run through ci_rerun. An infrastructure red gets its one automatic re-run '
+            '(fork-ci-rerun.yml).') if hit else None
+
+
+def gh_words(cmd):
+    """The words after `gh` of a simple command that runs gh, in the order gh reads them, or None."""
+    ws, k = command_at(cmd.words)
+    if k >= len(ws) or base(ws[k]) != 'gh':
+        return None
+    args = ws[k + 1:]
+    return [args[j] for j in gh_canon(args)]
+
+
+def cancel_by_name_reason(cmds):
+    """runCancel (#2387): a call that cancels a run and looks runs up by a workflow's name (not its file or id)."""
+    names, cancels = [], False
+    for cmd in cmds:
+        args = gh_words(cmd)
+        if not args:
+            continue
+        if args[:2] == ['run', 'cancel'] and not gh_given(args[2:], 'run.cancel', HELP):
+            cancels = True
+        elif args[:1] == ['api']:
+            method, endpoint = gh_api_call(args)
+            cancels = cancels or (method == 'POST' and bool(endpoint) and bool(CANCEL_API.search(endpoint)))
+        elif args[:2] in (['run', 'list'], ['run', 'view']):
+            names += [v for f, v in gh_flags(args[2:], f'run.{args[1]}') if f in ('-w', '--workflow') and v
+                      and '$' not in v and not WORKFLOW_FILE.fullmatch(v)]
+    if not (cancels and names):
+        return None
+    return (f'Refused by {NAME}: this cancels runs it finds by the workflow name `{names[0]}`. Two workflows can '
+            'share one name, so the lookup can pick the other one\'s runs. Name the workflow by its workflow file: '
+            '`gh run list -w fork-tests.yml ...` (`gh workflow list` shows each name\'s file).')
 
 
 def gh_env_repo(ws, k, env):
@@ -2790,6 +2852,10 @@ def decide(command, cwd=None):
     ctx = Ctx(r.cmds, command, r.spills)
     for cmd in r.cmds:
         why = ctx.run(reasons, cmd, ctx)
+        if why:
+            return why
+    if 'runCancel' not in OFF:
+        why = ctx.run(cancel_by_name_reason, r.cmds)
         if why:
             return why
     if ctx.errors:
