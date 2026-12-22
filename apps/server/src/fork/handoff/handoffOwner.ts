@@ -21,6 +21,8 @@ import * as Orchestrator from "../../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ProviderAdapterRegistry from "../../orchestration-v2/ProviderAdapterRegistry.ts";
 import * as ServerSettings from "../../serverSettings.ts";
+import { type LineageThread, makeThreadMcpProfiles } from "../claudeMcpProfile.ts";
+import { mcpProfileDriverRefusal } from "../mcpProfile.ts";
 
 /**
  * A thread's handoff settings and mode: its project's override, else the server's; a thread that
@@ -51,27 +53,72 @@ export type HandoffBlocked = {
   readonly reason: "instance-off" | "instance-missing";
 };
 
+/** A thread's resolved MCP profile, or the resolver's refusal (claudeMcpProfile.ts). */
+export type HandoffProfileFor = Effect.Success<typeof makeThreadMcpProfiles>;
+
+/** The handoff setting's model, passed over: its provider cannot run the thread's MCP profile. */
+export type HandoffModelSkipped = {
+  readonly instanceId: ProviderInstanceId;
+  readonly reason: string;
+};
+
+/**
+ * Why the setting's model would put the thread where every turn is refused (the turn check's rule,
+ * mcpProfileTurnCheck.ts), or null. A model on the thread's own provider, an instance that is not
+ * registered (`handoffInstanceBlocked` says so) or a profile that cannot be worked out (refused on
+ * every provider alike) is not passed over.
+ */
+const settingModelSkipped = Effect.fn("HandoffOwner.settingModelSkipped")(function* (
+  thread: LineageThread & { readonly modelSelection: ModelSelection },
+  setting: ModelSelection | undefined,
+  profileFor: HandoffProfileFor,
+) {
+  if (setting === undefined || setting.instanceId === thread.modelSelection.instanceId) return null;
+  const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+  const driverOf = (instanceId: ProviderInstanceId) =>
+    adapters.get(instanceId).pipe(
+      Effect.map((adapter) => adapter.driver),
+      Effect.orElseSucceed(() => null),
+    );
+  const driver = yield* driverOf(setting.instanceId);
+  if (driver === null || driver === (yield* driverOf(thread.modelSelection.instanceId))) {
+    return null;
+  }
+  const resolved = yield* profileFor(thread).pipe(Effect.orElseSucceed(() => null));
+  if (resolved === null) return null;
+  const reason = mcpProfileDriverRefusal(resolved, driver, setting.instanceId);
+  return reason === null ? null : ({ instanceId: setting.instanceId, reason } as HandoffModelSkipped);
+});
+
 /**
  * One source for the wrapper and the service: a thread's handoff settings and mode, and whether the
  * handoff can run. Its instance (`modelSelection`, else the thread's, as `send` sends) must be on for
- * the project (upstream's rule) and registered (upstream's lookup, where a send to it fails).
+ * the project (upstream's rule) and registered (upstream's lookup, where a send to it fails). A
+ * `modelSelection` whose provider cannot run the thread's MCP profile is dropped from the settings
+ * (`modelSkipped` says why), so the new session stays on the thread's own model.
  */
 export const threadHandoff = Effect.fn("HandoffOwner.threadHandoff")(function* (
   current: Pick<
     ServerSettingsValue,
     "assistant" | "handoff" | "projectSettingsOverrides" | "providerInstances" | "threadRoles"
   >,
-  thread: {
-    readonly id: ThreadId;
-    readonly projectId: ProjectId;
-    readonly modelSelection: ModelSelection;
-  },
+  thread: LineageThread & { readonly modelSelection: ModelSelection },
+  profileFor: HandoffProfileFor,
 ) {
   const resolved = threadHandoffSettings(current, thread.projectId, thread.id);
-  if (resolved.mode !== "handoff") return { ...resolved, blocked: null };
-  const instanceId = (resolved.settings.modelSelection ?? thread.modelSelection).instanceId;
+  if (resolved.mode !== "handoff") return { ...resolved, blocked: null, modelSkipped: null };
+  const modelSkipped = yield* settingModelSkipped(
+    thread,
+    resolved.settings.modelSelection,
+    profileFor,
+  );
+  const { modelSelection: _skipped, ...withoutModel } = resolved.settings;
+  const settings = modelSkipped === null ? resolved.settings : withoutModel;
+  const instanceId = (settings.modelSelection ?? thread.modelSelection).instanceId;
   return {
     ...resolved,
+    settings,
+    modelSkipped,
     blocked: yield* handoffInstanceBlocked(current, thread.projectId, instanceId),
   };
 });
@@ -140,12 +187,13 @@ export const make = Effect.gen(function* () {
   const serverSettings = yield* ServerSettings.ServerSettingsService;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+  const profileFor = yield* makeThreadMcpProfiles;
   const handoffOwns = Effect.fn("HandoffOwner.handoffOwns")(
     function* (threadId: ThreadId) {
       const thread = yield* projections.findThread(threadId);
       if (thread === null) return false;
       const current = yield* serverSettings.getSettings;
-      const handoff = yield* threadHandoff(current, thread).pipe(
+      const handoff = yield* threadHandoff(current, thread, profileFor).pipe(
         Effect.provideService(ProviderAdapterRegistry.ProviderAdapterRegistryV2, adapters),
       );
       if (handoff.mode === "handoff" && handoff.blocked !== null)

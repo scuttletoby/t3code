@@ -35,6 +35,7 @@ import * as AccountOrder from "../usage/accountOrder.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as UsageReadingsHistory from "../usage/UsageReadingsHistory.ts";
 import { admitSend, reasonHere } from "./agentSlotRoutes.ts";
+import { makeThreadMcpProfiles } from "./claudeMcpProfile.ts";
 import {
   type AccountMove,
   accountMoveHeld,
@@ -238,6 +239,7 @@ export const make = Effect.gen(function* () {
   const settings = yield* ServerSettings.ServerSettingsService;
   const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
   const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+  const profileFor = yield* makeThreadMcpProfiles;
   const pacer = yield* Effect.serviceOption(UsagePacer.UsagePacer);
   const moves = yield* Effect.serviceOption(HandoffAccountMoves.HandoffAccountMoves);
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
@@ -281,7 +283,7 @@ export const make = Effect.gen(function* () {
     const { thread, run } = stopped;
     const kept = keptOnUpstream(current, thread, run);
     if (kept !== null) return yield* tellOnce(thread.id, kept);
-    const handoff = yield* threadHandoff(current, thread);
+    const handoff = yield* threadHandoff(current, thread, profileFor);
     // The handoff service moves a handoff thread that stopped at the limit (docs/fork/handoff.md).
     if (handoff.mode === "handoff" && handoff.blocked === null) return;
     const order = AccountOrder.orderThatApplies(current, thread.projectId);
