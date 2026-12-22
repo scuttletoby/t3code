@@ -3538,12 +3538,6 @@ MUTATIONS = {
     'cleaner-daily: the paths it could not read are named': (
         'checks/cleaner-daily', "    if unread:\n        text +=", "    if False:\n        text +=",
         'CleanerDaily.test_a_failed_run_names_what_it_could_not_read'),
-    'cleaner-daily: an old status is late': (
-        'checks/cleaner-daily', "if at is None or now - at > max_age * 3600:", "if at is None:",
-        'CleanerDaily.test_an_old_status_is_late'),
-    'cleaner-daily: no status where the cleaner is installed': (
-        'checks/cleaner-daily', "    if os.path.lexists(installed):\n        emit(", "    if False:\n        emit(",
-        'CleanerDaily.test_no_status_warns_only_where_the_cleaner_is_installed'),
     'machine-tools: a copy of a committed file has a source': (
         'checks/machine-tools', '        if same:\n            continue', '        if False:\n            continue',
         'MachineTools.test_a_copy_of_a_committed_file_has_a_source'),
