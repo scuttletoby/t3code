@@ -43,15 +43,14 @@ import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import {
   ENFORCE_START,
   enforceCeilings,
-  enforceCosts,
   enforceDecision,
   enforceStep,
   learnedAgentMb,
   recordAgentPeak,
-  runningKind,
   shortAgentRunCounts,
   slotRuleObservation,
   unreadFixed,
+  UNREAD_AGENT_CEILING,
   WRITER_KIND,
   type AgentPeaks,
   type EnforceState,
@@ -100,7 +99,7 @@ const UNREAD_SETTINGS: ServerSettingsValue = {
     ...DEFAULT_SERVER_SETTINGS.agentSlots,
     enabled: true,
     mode: "fixed",
-    maxPerMachine: CAPACITY_RULE.ceilings.agent,
+    maxPerMachine: UNREAD_AGENT_CEILING,
     maxPerAccount: {},
     minFreeMemoryMb: 0,
   },
@@ -741,15 +740,6 @@ const make = Effect.gen(function* () {
     { readonly mb: number; readonly firstMs: number; readonly lastMs: number }
   >();
   /**
-   * When each running agent's demand was first read in its current run (`monotonicMs`, by thread;
-   * any agent, not only the gate's children): the run's age the rule's settled test reads. A new run
-   * of the thread, or the thread no longer shown running, starts it over.
-   */
-  const runFirstReads = new Map<
-    string,
-    { readonly runId: string | undefined; readonly firstMs: number }
-  >();
-  /**
    * The peaks of their finished runs, by kind: the agent costs are learned from them (dynamic slots
    * D5). Kept in `agent-peaks.json` when the gate has the file (the server's `layer`; a test gate
    * over `layerOver` without it keeps them in memory only), so a restart goes on from them.
@@ -892,19 +882,6 @@ const make = Effect.gen(function* () {
       (running ?? []).map((agent) => agent.threadId),
       Object.keys(ruleState.fallback.agentKills),
     );
-    // A count read that failed (`running` undefined) shows no runs: no run is taken for ended on it.
-    if (running !== undefined) {
-      const runs = new Map(running.map((agent) => [agent.threadId, agent.runId]));
-      for (const [threadId, first] of runFirstReads) {
-        if (!runs.has(threadId) || runs.get(threadId) !== first.runId) {
-          runFirstReads.delete(threadId);
-        }
-      }
-      for (const [threadId, demandMb] of read?.demand ?? []) {
-        if (demandMb === null || !runs.has(threadId) || runFirstReads.has(threadId)) continue;
-        runFirstReads.set(threadId, { runId: runs.get(threadId), firstMs: readMs });
-      }
-    }
     if (read !== null) {
       tier = read.tier;
       for (const [threadId, demandMb] of read.demand) {
@@ -941,7 +918,7 @@ const make = Effect.gen(function* () {
       unreadWarned = true;
       yield* Effect.logWarning(
         "agent slots: the memory readings fail; agents are counted against the fixed limit until they read again",
-        { limit: CAPACITY_RULE.ceilings.agent },
+        { limit: UNREAD_AGENT_CEILING },
       );
     } else if (ruleState.unreadSinceMs === null) {
       unreadWarned = false;
@@ -960,26 +937,17 @@ const make = Effect.gen(function* () {
     read: { readonly running: ReadonlyArray<RunningAgent>; readonly visible: ReadonlySet<string> },
     nowMs: number,
   ) {
-    const { read: facts, step, readMs } = yield* readAndStep(read.running, nowMs);
+    const { read: facts, step } = yield* readAndStep(read.running, nowMs);
     yield* endFinishedRuns(read.visible);
     const state = ruleState;
     const peaks = agentPeaks;
     const at = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
-    const learned = enforceCosts(CAPACITY_RULE, state.fallback.raises, peaks, nowMs);
     const capacity =
       (record: boolean) =>
       (ask: CapacityAsk): CapacityRefusal | null => {
         const running = ask.running.map((agent) => {
           const kind = kinds.get(agent.threadId) ?? WRITER_KIND;
-          const demandMb = facts?.demand.get(agent.threadId) ?? null;
-          const first = runFirstReads.get(agent.threadId);
-          return demandMb === null || first === undefined
-            ? { kind, demandMb }
-            : {
-                kind,
-                demandMb,
-                runSeconds: Math.max(0, Math.floor((readMs - first.firstMs) / 1000)),
-              };
+          return { kind, demandMb: facts?.demand.get(agent.threadId) ?? null };
         });
         const starting = [
           ...ask.starting.map((entry) => entry.kind ?? WRITER_KIND),
@@ -1020,14 +988,6 @@ const make = Effect.gen(function* () {
               used: Math.max(0, Math.floor(decision.freeMb ?? 0)),
               max: decision.costMb,
             };
-          case "writers": {
-            const writers =
-              running.filter(
-                (piece) =>
-                  runningKind(CAPACITY_RULE, piece.kind, piece.demandMb, learned) === WRITER_KIND,
-              ).length + starting.filter((kind) => kind === WRITER_KIND).length;
-            return { reason: "writers", used: writers, max: writers };
-          }
           case "ceiling":
             return {
               reason: "ceiling",
@@ -1035,7 +995,7 @@ const make = Effect.gen(function* () {
               // Unread: the count-only limit (`enforceDecision`); else the ceiling of this reading.
               max:
                 decision.marginMb === null
-                  ? CAPACITY_RULE.ceilings.agent
+                  ? UNREAD_AGENT_CEILING
                   : enforceCeilings(CAPACITY_RULE, facts?.facts.cpuCores, state.fallback.on, tier)
                       .agent,
             };
@@ -1161,7 +1121,7 @@ const make = Effect.gen(function* () {
       settingsUnread = true;
       return Effect.logWarning(
         "agent slots: the settings cannot be read; the fixed limit of agents applies until they can",
-        { limit: CAPACITY_RULE.ceilings.agent, cause },
+        { limit: UNREAD_AGENT_CEILING, cause },
       ).pipe(Effect.as(UNREAD_SETTINGS));
     }),
     Effect.asSome,

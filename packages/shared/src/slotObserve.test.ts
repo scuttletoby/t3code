@@ -74,7 +74,10 @@ describe("observeSlotAnswers", () => {
       previous: calmFor,
       nowMs: 0,
     });
-    expect(decisions.map((decision) => decision.owedMb)).toEqual([2 * cost, 3 * cost, 3 * cost]);
+    // Unread, each owes its usual use and, while at most 3 run, two whole growths are kept.
+    const usual = CAPACITY_RULE.kinds[other]!.usualMb!;
+    const owed = (count: number) => count * usual + 2 * (cost - usual);
+    expect(decisions.map((decision) => decision.owedMb)).toEqual([owed(2), owed(3), owed(3)]);
   });
 
   it("starts elevated and needs calm before the rule says ok", () => {
@@ -638,7 +641,10 @@ describe("enforce: the agent peaks file (dynamic slots D5, kept across restarts)
 
 describe("enforce: ceilings and floors", () => {
   it("lifts to min(3 x cores, 64); the fallback keeps the fixed 10, never above derived", () => {
-    expect(enforceCeilings(CAPACITY_RULE, 4, false, "full")).toEqual({ agent: 12, job: 4 });
+    expect(enforceCeilings(CAPACITY_RULE, 4, false, "full")).toEqual({
+      agent: 12,
+      job: CAPACITY_RULE.ceilings.job,
+    });
     expect(enforceCeilings(CAPACITY_RULE, 32, false, "full").agent).toBe(MAX_AGENT_CEILING);
     expect(enforceCeilings(CAPACITY_RULE, 12, true, "full").agent).toBe(10);
     expect(enforceCeilings(CAPACITY_RULE, 2, true, "full").agent).toBe(6);
@@ -726,40 +732,26 @@ describe("enforce: ceilings and floors", () => {
     );
   });
 
-  it("an unread agent never settles: it keeps its whole debt where a read one leaves room", () => {
-    // Six writers at a light start owe 6 x 384. Read and run ten minutes, only two of them may
-    // still grow (2 x 384 kept): a light agent fits in the 1200 MB above the margin.
+  it("an unread agent owes as a read one at a light start, whatever its age", () => {
+    // Six writers at a light start owe their usual use (none left) and two whole growths kept
+    // (2 x 384): a light agent fits in the 1200 MB above the margin, read or not.
     const facts = machine({ availableMb: 1639 + 1200 });
-    const read = Array.from({ length: 6 }, () => ({
-      kind: WRITER_KIND,
-      demandMb: LIGHT_MB,
-      runSeconds: CAPACITY_RULE.growthRoom.agentSettledSeconds,
-    }));
+    const read = Array.from({ length: 6 }, () => ({ kind: WRITER_KIND, demandMb: LIGHT_MB }));
     const unread = read.map(({ kind }) => ({ kind, demandMb: null }));
-    expect(decide({ facts, running: unread })).toMatchObject({ admit: false, reason: "budget" });
-    expect(decide({ facts, running: read })).toMatchObject({ admit: true, reason: "fits" });
+    const growths = 2 * (WRITER_MB - LIGHT_MB);
+    expect(decide({ facts, running: unread })).toMatchObject({ admit: true, owedMb: growths });
+    expect(decide({ facts, running: read })).toMatchObject({ admit: true, owedMb: growths });
   });
 
-  it("a kind lie: a light agent that grew past a light cost counts as a writer", () => {
-    // 2 cores: room for no build, so two writers at most.
-    const facts = machine({ cpuCores: 2 });
-    const liar = { kind: LIGHT_KIND, demandMb: 1_500 };
-    const writer = { kind: WRITER_KIND, demandMb: 800 };
-    expect(decide({ facts, running: [writer, liar], ask: WRITER_KIND })).toMatchObject({
-      admit: false,
-      reason: "writers",
-    });
+  it("a kind lie: a light agent that grew past a light cost owes as a writer", () => {
+    const liar = { kind: LIGHT_KIND, demandMb: 500 };
+    expect(decide({ running: [liar] }).owedMb).toBe(WRITER_MB - 500);
     const honest = { kind: LIGHT_KIND, demandMb: 300 };
-    expect(decide({ facts, running: [writer, honest], ask: WRITER_KIND }).admit).toBe(true);
+    expect(decide({ running: [honest] }).owedMb).toBe(LIGHT_MB - 300);
   });
 
-  it("where growth cannot be seen, a light role never dodges the writers cap", () => {
-    const facts = machine({ cpuCores: 2 });
-    const unseen = lights(2, null);
-    expect(decide({ facts, running: unseen, ask: WRITER_KIND })).toMatchObject({
-      admit: false,
-      reason: "writers",
-    });
+  it("where growth cannot be seen, a light role owes as a writer", () => {
+    expect(decide({ running: lights(1, null) }).owedMb).toBe(WRITER_MB - LIGHT_MB);
     expect(runningKind(CAPACITY_RULE, LIGHT_KIND, null, enforceCosts(CAPACITY_RULE, 0))).toBe(
       WRITER_KIND,
     );
@@ -905,7 +897,8 @@ describe("enforce: one reading steps the level, the fallback and the unread time
   };
 
   it("one swap drop is one sample; a steady fill confirms though asks fall between", () => {
-    const swapAt = (freeMb: number) => host({ swap: { totalMb: 4096, freeMb } });
+    // No PSI here: the swap trend counts only on a machine without it.
+    const swapAt = (freeMb: number) => host({ swap: { totalMb: 4096, freeMb }, psi: null });
     const settled = fromRestart(swapAt(600)).state;
     const confirmMs = CAPACITY_RULE.pressure.elevatedConfirmSeconds * 1000;
     const first = enforceStep(CAPACITY_RULE, settled, reading(305_000, swapAt(500))).state;
@@ -1053,7 +1046,8 @@ describe("enforce: one reading steps the level, the fallback and the unread time
     const filling = enforceStep(
       CAPACITY_RULE,
       first,
-      reading(30_000, host({ swap: { totalMb: 4096, freeMb: 820 - 200 } })),
+      // No PSI here: the swap trend counts only on a machine without it.
+      reading(30_000, host({ swap: { totalMb: 4096, freeMb: 820 - 200 }, psi: null })),
     ).state;
     expect(filling.pressure).toMatchObject({ level: "elevated", calmSinceMs: null });
     const blind = enforceStep(CAPACITY_RULE, filling, reading(60_000, null)).state;

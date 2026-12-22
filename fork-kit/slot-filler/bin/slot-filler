@@ -5109,7 +5109,9 @@ class Filler:
         asks the same rule for that many MB when it is more than the rule's own number, never less: it replaces the
         command's last argument when the rule says that argument is its MB number (a `t3-capacity` command, or
         `"mbArg": true`; `t3-capacity 1536` becomes `t3-capacity 3072`) and the `free` rule's availableMb. A rule
-        with neither never passes for it: nothing there says how much it would ask for."""
+        with neither never passes for it: nothing there says how much it would ask for. A command that takes the MB
+        number answers for it: its exit code decides and a `free` rule can only refuse more (#882 S7: the filler
+        and t3-capacity give one answer; a `free` rule once passed an 8192 MB item t3-capacity refused)."""
         cap = (self.cfg['machines'][name].get('capacity') or {})
         rule = cap.get(kind, cap.get('default'))
         if not rule:
@@ -5140,11 +5142,13 @@ class Filler:
         if mb is not None and not swapped and not free:
             return (f'waiting for {mb} MB on {name}: its capacity rule ({" ".join(command)}) does not end in an MB '
                     'number to replace (a t3-capacity command, or "mbArg": true)')
-        why = self.capacity_check(name, command, free)
+        why = self.capacity_check(name, command, free, verdict=mb_arg)
         return f'waiting for {max(asked)} MB on {name}: {why}' if why and mb is not None else why
 
-    def capacity_check(self, name, command, free):
+    def capacity_check(self, name, command, free, verdict=False):
         rc, out = self.w.run(command)
+        if free and verdict and rc != 0:
+            return f'{name} capacity NOT OK ({" ".join(command)})'
         if free:
             line = next((l for l in (out or '').splitlines() if 'available=' in l), '')
             vals = dict(re.findall(r'(\w+)=(\d+)MB', line))

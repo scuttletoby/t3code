@@ -86,10 +86,10 @@ class Files(unittest.TestCase):
         self.assertEqual(cr.parse_rule(bad, FORMAT)[1], ['rule.margin.minMb: expected uint, got -1',
                                                          'rule.floors.agent: expected uint, got true'])
         wrong = copy.deepcopy(RULE_JSON)
-        wrong['unknownKinds']['job'] = wrong['writers']['kind']
+        wrong['unknownKinds']['job'] = wrong['unknownKinds']['other']
         wrong['kinds']['//note'] = {'group': 'job', 'startMb': 0, 'startCentiCores': 0}
         rule, errors = cr.parse_rule(wrong, FORMAT)
-        self.assertEqual(errors, [f'rule.unknownKinds.job: "{wrong["writers"]["kind"]}" is not a job kind'])
+        self.assertEqual(errors, [f'rule.unknownKinds.job: "{wrong["unknownKinds"]["other"]}" is not a job kind'])
         self.assertEqual(cr.parse_rule(RULE_JSON, {'format': 'capacity-format/2'})[1],
                          ['format file: not capacity-format/1'])
         # a format file older than growthRoom passes a rule without it: the usual error, never a KeyError
@@ -155,6 +155,7 @@ class Vectors(unittest.TestCase):
         self.assertEqual(quiet, ['kinds.agent-light.startCentiCores +1', 'kinds.agent-light.startCentiCores -1',
                                  'kinds.agent-writer.startCentiCores +1', 'kinds.agent-writer.startCentiCores -1',
                                  'cpu.pressureSomeAvg10Pct +1', 'cpu.pressureSomeAvg10Pct -1',
+                                 'cpu.pressureSomeAvg60Pct +1', 'cpu.pressureSomeAvg60Pct -1',
                                  'cpu.loadPerCorePercent +1', 'cpu.loadPerCorePercent -1'],
                          'rule numbers no vector holds: a change to them goes unseen by both evaluators')
 

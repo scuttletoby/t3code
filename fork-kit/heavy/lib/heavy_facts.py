@@ -144,6 +144,8 @@ def cpu_reading(host):
     capped = cr.is_num(rd._container_cpus(host, 'v2'))
     read = rd._read_text(host, rd.CGROUP + '/cpu.pressure' if capped else '/proc/pressure/cpu')
     some = rd._psi_line('some', read['text']) if 'text' in read else None
+    m = re.search(r'^some avg10=[0-9]+\.[0-9]+ avg60=([0-9]+\.[0-9]+) ', read['text'], re.M | re.A) \
+        if some is not None else None
     online = rd._read_text(host, '/sys/devices/system/cpu/online')
     cores = 0
     for part in online.get('text', '').strip().split(',') if 'text' in online else ():
@@ -152,13 +154,16 @@ def cpu_reading(host):
         if cores is None:
             break
     return {'pressureSome10': float(some) if some is not None and float(some) <= 100 else None,
+            'pressureSome60': float(m.group(1)) if m and float(m.group(1)) <= 100 else None,
             'hostCores': cores or None}
 
 
 def cpu_busy(rule, cpu, load):
-    """Why the CPU is too busy for one more job (the rule's optional `cpu`, #1047), or None. Memory alone missed a
-    machine whose CPU was taken by work outside heavy (containers its user started). CPU pressure decides where it
-    is read (at or above pressureSomeAvg10Pct); the 1-minute load only where it is not (at or above
+    """Why the CPU is too busy for one more start of any kind (the rule's optional `cpu`, #1047; agents too since #882
+    S7: an agent's tool children compete for the same cores), or None. Memory alone missed a machine whose CPU was
+    taken by work outside heavy (containers its user started). CPU pressure decides where it is read (at or above
+    pressureSomeAvg10Pct, or while the slower avg60 is still at or above pressureSomeAvg60Pct: the hysteresis, held by
+    the kernel's own average, so no state is kept and a restart loses none); the 1-minute load only where it is not (at or above
     loadPerCorePercent of the host's online CPUs: the load is the host's, and it counts tasks waiting for I/O too, so
     it never overrides a pressure reading). A missing reading brakes nothing: the memory rule still decides."""
     c, cpu = rule.get('cpu'), cpu or {}
@@ -166,12 +171,55 @@ def cpu_busy(rule, cpu, load):
         return None
     psi, cores = cpu.get('pressureSome10'), cpu.get('hostCores')
     if psi is not None:
-        return f'cpu pressure {psi:g}% (some avg10; the brake is {c["pressureSomeAvg10Pct"]:g}%)' \
-            if psi >= c['pressureSomeAvg10Pct'] else None
+        if psi >= c['pressureSomeAvg10Pct']:
+            return f'cpu pressure {psi:g}% (some avg10; the brake is {c["pressureSomeAvg10Pct"]:g}%)'
+        slow, held = cpu.get('pressureSome60'), c.get('pressureSomeAvg60Pct')
+        if cr.is_num(slow) and cr.is_num(held) and slow >= held:
+            return f'cpu pressure {slow:g}% (some avg60; the brake holds until it is under {held:g}%)'
+        return None
     if cr.is_num(load) and cr.is_num(cores) and cores > 0 and load * 100 >= cores * c['loadPerCorePercent']:
         return f'cpu load {load:g} on {cores:g} cores (no CPU pressure reading; the brake is ' \
             f'{c["loadPerCorePercent"]}% of the cores)'
     return None
+
+
+CAP_WALK_DEPTH = 8        # cap_psi: cgroup levels below the root it looks at
+CAP_WALK_DIRS = 4000      # ... and at most this many cgroups (one read pass stays in milliseconds)
+CAP_AT_LIMIT_PERCENT = 90  # a cgroup "sits at its own limit" when its memory.current is at least this share of it
+
+
+def cap_psi(host, m):
+    """#2188: the memory PSI ({someAvg10Pct, fullAvg10Pct}) of the cgroup that sits at its own memory limit and stalls
+    most (its own memory.pressure some avg10), or None: none at its limit, cgroup v1, or nothing could be read. A
+    cgroup whose limit is memory.high or memory.max below "max" and whose memory.current is at least
+    CAP_AT_LIMIT_PERCENT of the smaller one reclaims its own pages: the machine's PSI holds that stall too while the
+    rest of the machine is calm. A cgroup gone mid-walk, an unreadable limit or pressure file: skipped (no discount
+    from it, never calmer). Keeps nothing between reads."""
+    if m.get('cgroup') != 'v2':
+        return None
+    best, seen, todo = None, 0, [('', 0)]
+    while todo and seen < CAP_WALK_DIRS:
+        rel, depth = todo.pop()
+        seen += 1
+        if rel:
+            limits = []
+            for name in ('memory.high', 'memory.max'):
+                text = rd._read_text(host, rd.CGROUP + rel + '/' + name).get('text', '').strip()
+                if text.isdigit():
+                    limits.append(int(text))
+            cur = rd._read_text(host, rd.CGROUP + rel + '/memory.current').get('text', '').strip() if limits else ''
+            if limits and cur.isdigit() and int(cur) * 100 >= min(limits) * CAP_AT_LIMIT_PERCENT:
+                psi = rd._psi_of(rd._read_text(host, rd.CGROUP + rel + '/memory.pressure'))
+                if isinstance(psi, dict) and (best is None or psi['someAvg10Pct'] > best['someAvg10Pct']):
+                    best = psi
+        if depth >= CAP_WALK_DEPTH:
+            continue
+        try:
+            with os.scandir(host.root + rd.CGROUP + rel) as it:
+                todo.extend((rel + '/' + e.name, depth + 1) for e in it if e.is_dir(follow_symlinks=False))
+        except OSError:
+            continue
+    return best
 
 
 def cg(path):
@@ -800,15 +848,24 @@ def reserve_dir_spec(required):
 
 
 def capacity_settings(mf, section_spec, path=None, owner_uid=0):
-    """heavy.capacity of the machine file (mf: fork-kit/common/machine_file.py): {'holds': [...]}. A missing file,
-    section or key is no holds; anything broken raises mf.MachineFileError naming the key."""
+    """heavy.capacity of the machine file (mf: fork-kit/common/machine_file.py): {'holds': [...], 'reserveDirs': [...],
+    'ceilings': {group: n}}. A missing file, section or key is no holds and the rule's own ceilings; anything broken
+    raises mf.MachineFileError naming the key. `ceilings` ({"agent": n, "job": n}, either may be left out) is this
+    machine's safety stop for a broken reading (#882 S7), in place of the rule's; memory and pressure still decide."""
     where = path or mf.default_path()
     section = mf.read_section('heavy', path, owner_uid, optional=True)
     if section is None:
-        return {'holds': [], 'reserveDirs': []}
+        return {'holds': [], 'reserveDirs': [], 'ceilings': {}}
     section = mf.fields(section, section_spec, f'{where}: heavy')
-    cap = mf.fields(section.get('capacity') or {}, {'holds': (list, [], None), 'reserveDirs': (list, [], None)},
+    cap = mf.fields(section.get('capacity') or {}, {'holds': (list, [], None), 'reserveDirs': (list, [], None),
+                                                    'ceilings': (dict, {}, None)},
                     f'{where}: heavy.capacity')
+    ceilings = {}
+    for group, n in cap['ceilings'].items():
+        if group not in ('agent', 'job') or type(n) is not int or not 1 <= n <= MAX_CEILING:
+            raise mf.MachineFileError(f'{where}: heavy.capacity.ceilings.{group}: a whole number from 1 to '
+                                      f'{MAX_CEILING} for "agent" or "job"')
+        ceilings[group] = n
     if len(cap['holds']) > MAX_HOLDS:
         raise mf.MachineFileError(f'{where}: heavy.capacity.holds: at most {MAX_HOLDS}')
     spec = hold_spec(mf.REQUIRED)
@@ -831,7 +888,10 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
         if any(d['user'] == o['user'] for o in dirs):
             raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs[{i}]: user {d["user"]!r} is there twice')
         dirs.append(d)
-    return {'holds': holds, 'reserveDirs': dirs}
+    return {'holds': holds, 'reserveDirs': dirs, 'ceilings': ceilings}
+
+
+MAX_CEILING = 256       # a machine's own safety stop (heavy.capacity.ceilings) is at most this many pieces of a group
 
 
 DISK_FLOOR_GB = 25     # #982: below this much free disk on the work filesystem t3-capacity says NOT OK
@@ -1099,24 +1159,6 @@ def empty_cgroup(folder):
 
 
 CLOCK_TICKS = os.sysconf('SC_CLK_TCK')     # /proc/<pid>/stat start times count these since boot
-
-
-def scope_age(folder):
-    """Seconds since the scope's oldest process started, by the boot clock (its /proc/<pid>/stat start time against
-    /proc/uptime), or None when no start time can be read (the agent counts as young: the safe side). Never the
-    wall clock: a forward step (NTP, a VM or laptop resume) would settle every young agent at once (#1816 item 2)."""
-    try:
-        uptime = float(_read('/proc/uptime', 256).split()[0])
-    except (OSError, ValueError, IndexError):
-        return None
-    starts = []
-    for pid in scope_pids(folder):
-        try:
-            text = _read(f'/proc/{int(pid)}/stat', 4096)
-            starts.append(int(text[text.rindex(')') + 2:].split()[19]) / CLOCK_TICKS)   # field 22, starttime
-        except (OSError, ValueError, IndexError):
-            continue
-    return max(0, int(uptime - min(starts))) if starts else None
 
 
 def scope_demand(host, folder, empty=None):
@@ -1645,9 +1687,6 @@ def read_machine(rule, where, carry, now):
                 unit = agent_unit(os.path.basename(s))
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
                 pieces.append({'kind': kind, 'demandMb': demand})
-                age = scope_age(s)
-                if age is not None:      # an agent's reading is its usual use only after it settled (capacity rule)
-                    pieces[-1]['runSeconds'] = age
                 agents += 1
                 # Learned only from units that name their kind (the gate's runs), from their real use (anon + shmem
                 # + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that read files learns
@@ -1728,7 +1767,7 @@ def read_machine(rule, where, carry, now):
             'tier': tier,
             'facts': {'totalMb': m['totalMb'], 'availableMb': m['availableMb'], 'cpuCores': m['cpuCores'],
                       'pieceCaps': tier == 'full', 'swap': m['swap'], 'psi': m['psi'], 'osLevel': m['osLevel'],
-                      'pieces': pieces},
+                      'capPsi': cap_psi(host, m) if full else None, 'pieces': pieces},
             'boxPsi': box_psi, 'reservations': res, 'learned': learned, 'carry': carry,
             'notes': notes, 'load1': load1(), 'cpu': cpu_reading(host),
             'queue': {'running': running, 'waiting': waiting, 'agents': agents}}
@@ -1876,22 +1915,6 @@ def facts_for(readings, group, cwds, job=None):
     return facts
 
 
-def _writer_rule(rule, learned):
-    """A view of `rule` whose `writers.buildKind` carries the flat build kind's learned cost without passing it in
-    `learned` (which `cr.decision` would also apply to every live piece of `buildKind`, inflating a running
-    `build.*` job's live debt)."""
-    bk = rule['writers']['buildKind']
-    if not (isinstance(learned, dict) and bk in learned) or rule['kinds'][bk].get('plusDeclared'):
-        return rule
-    build = cr.cost_of(rule, bk, {bk: learned[bk]}, None)
-    spec = dict(rule['kinds'][bk], startMb=build['mb'], startCentiCores=build['centiCores'])
-    alias = f'{bk}#writer-build'
-    while alias in rule['kinds']:
-        alias += '_'
-    return dict(rule, kinds=dict(rule['kinds'], **{alias: spec}),
-                writers=dict(rule['writers'], buildKind=alias))
-
-
 MB_KIND = 'MB alone'            # no ticket or scope can have this kind (KIND_RE): only the ask itself
 
 
@@ -1933,10 +1956,6 @@ def own_job_room(facts, d, held_mb):
     return max(0, min(held_mb, math.floor(facts['availableMb']) - d['marginMb'] - d['reservedMb']))
 
 
-ROOM_TERMS = {'marginMb': 'the margin', 'reservedMb': 'unused reservations',
-              'usualMb': 'the usual use of running agents and jobs', 'growthMb': 'room kept for agents to grow'}
-
-
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
@@ -1948,11 +1967,9 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     if need_mb is not None:
         ask['declaredMb'] = need_mb
     facts_group = facts_for(readings, group, cwds, job)
-    writer_rule = _writer_rule(rule, learned)
     ask_learned = kind_learned(rule, learned, raw_kind or ask_rk, ask_rk)
-    eval_rule = writer_rule if ask_rk == rule['writers']['kind'] else rule
-    if (ask_rk != rule['writers']['kind'] and ask_rk in ask_learned
-            and not rule['kinds'][ask_rk].get('plusDeclared')
+    eval_rule = rule
+    if (ask_rk in ask_learned and not rule['kinds'][ask_rk].get('plusDeclared')
             and any(cr.capacity_kind(rule, p['kind']) == ask_rk for p in facts_group['pieces'])):
         ask['declaredMb'] = cr.cost_of(rule, ask_rk, ask_learned, need_mb)['mb']
         ask_learned = {k: v for k, v in ask_learned.items() if k != ask_rk}
@@ -1973,26 +1990,26 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
         free_mb = free_mb if own_room is None or free_mb is None else max(free_mb, own_room)
     basic = readings['tier'] not in ('full', 'machine')
     # #1683: an ask inside the room its own job still holds is free at level ok however the others' debts stand.
-    # #1694: only those debts (a refusal for the budget): the job ceiling, a kind's maxAtOnce and the cores still hold
+    # #1694: only those debts (a refusal for the budget): the job ceiling and the cores still hold
     within = (own_room is not None and d['level'] == 'ok' and d['reason'] in OWN_ROOM_REASONS
               and d['costMb'] <= own_room)
     # the rule alone decides: for a kind with its floor (a declared size is already a floor of the cost), for MB alone
     # as for a job of that size without it (_mb_rule)
     roomy = not basic and (within or d['admit'])
-    # the CPU brake (#1047): jobs only (MB alone asks for a job), never past what memory refused
+    # the CPU brake (#1047; every kind since #882 S7), never past what memory refused
     busy_cpu = cpu_busy(rule, readings.get('cpu'), readings['load1'])
-    free = roomy and not (busy_cpu and group == 'job')
+    free = roomy and not busy_cpu
     fits = {}
     for k, spec in rule['kinds'].items():
         g = spec['group']
-        if basic or busy_cpu and g == 'job':
+        if basic or busy_cpu:
             fits[k] = 0
             continue
         fg = facts_for(readings, g, cwds, job)
         fl = kind_learned(rule, learned, k, k)
         step = {'kind': k, 'count': rule['ceilings'][g]}
-        step_rule = writer_rule if k == rule['writers']['kind'] else rule
-        if (k != rule['writers']['kind'] and k in fl and not spec.get('plusDeclared')
+        step_rule = rule
+        if (k in fl and not spec.get('plusDeclared')
                 and any(cr.capacity_kind(rule, p['kind']) == k for p in fg['pieces'])):
             step['declaredMb'] = cr.cost_of(rule, k, fl, None)['mb']
             fl = {}
@@ -2027,16 +2044,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
         out['reason'] = f'{kind}: {busy_cpu}' if kind else busy_cpu
     elif not free:
         why = 'basic tier' if basic and d['admit'] else d['reason']
-        room = d.get('room') if not basic else None
-        # a budget refusal names the room the rule used (#1762's growth room, not freeMb, which counts every agent's
-        # whole debt) and the term that took most of it
-        free_text = f'{free_mb} MB free' if room is None else (
-            f'room {math.floor(room["roomMb"])} MB = available {math.floor(room["availableMb"])} - margin '
-            f'{room["marginMb"]} - reserved {math.floor(room["reservedMb"])} - usual use '
-            f'{math.floor(room["usualMb"])} - growth {math.floor(room["growthMb"])}; most taken by '
-            f'{ROOM_TERMS[room["largest"]]}')
-        if room is not None:
-            out['memory']['roomMb'] = math.floor(room['roomMb'])
+        free_text = f'{free_mb} MB free'
         if own_room is not None:                     # inside its own heavy job: the room that job still holds
             free_text += f'; own job holds {own_room} MB'
         out['reason'] = f'{kind or f"{need_mb} MB"}: {why}' + \
@@ -2643,6 +2651,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
                                      os.getuid() if ROOT else 0)
         where['holds'], where['reserveDirs'] = settings['holds'], settings['reserveDirs']
+        rule = dict(rule, ceilings=dict(rule['ceilings'], **settings['ceilings']))
         where['user'] = user_name()
         where['key'] = '\n'.join((slice_name, where['queueDir'], where['reserveDir'], where['user'],
                                   json.dumps(where['holds'], sort_keys=True),

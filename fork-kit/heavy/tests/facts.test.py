@@ -181,6 +181,15 @@ class Case(unittest.TestCase):
     def cost(self, kind):
         return RULE['kinds'][kind]['startMb']
 
+    def owed(self, *demands, kind=WRITER):
+        """What live agents of `kind` at these demands owe at their start cost (#882 S7): each its usual use less its
+        demand, and the growthRoom's share of them (max(keptGrowths, ceil(n / agentsPerKeptGrowth))) the rest."""
+        cost, usual, room = self.cost(kind), cr.usual_mb(RULE, kind), RULE['growthRoom']
+        lacks = [min(cost - d, max(0, usual - d)) for d in demands]
+        rests = sorted((cost - d - u for d, u in zip(demands, lacks)), reverse=True)
+        kept = max(room['keptGrowths'], -(-len(demands) // room['agentsPerKeptGrowth']))
+        return sum(lacks) + sum(rests[:kept])
+
     def machine_file(self, data, mode=0o644):
         path = self.m.root + '/etc/fork-kit/machine.json'
         for folder in ('/etc', '/etc/fork-kit'):
@@ -210,33 +219,20 @@ class Ledger(Case):
         self.m.write(MANAGER + '/app.slice/app-t3code.slice/other.service/x.scope/memory.stat', 'anon 1\n')
         code, d = self.facts('--kind', WRITER, '--fresh')
         self.assertEqual(d['queue']['agents'], 3)
-        self.assertEqual(d['memory']['owedMb'], 3 * (self.cost(WRITER) - 100), 'unlabelled agents owe a writer each')
+        self.assertEqual(d['memory']['owedMb'], self.owed(100, 100, 100), 'unlabelled agents owe a writer each')
         self.assertLess(d['fits'][WRITER], idle['fits'][WRITER])
         self.assertLess(d['memory']['freeMb'], idle['memory']['freeMb'])
 
-    def test_idle_agents_leave_room_for_one_more_only_once_they_settled(self):
-        # Six agents at 100 MB owe 6 x 668 = 4008: just started they keep it all (5500 - 1639 - 4008 < 384). Run an
-        # hour, only their usual use (6 x 284) and two growths (2 x 384) stay: 5500 - 1639 - 2472 = 1389.
-        # Their age is the boot clock's (#1816 item 2): a wall-clock step forward (an old scope folder) settles none.
+    def test_idle_agents_owe_their_usual_use_and_a_few_growths_whatever_their_age(self):
+        # #882 S7: six agents at 100 MB owe their usual use (6 x 284) and two whole growths (2 x 384): 2472, so a light
+        # agent fits (5500 - 1639 - 2472 = 1389) seconds after they started, as an hour later. Their whole debts
+        # (6 x 668 = 4008) would leave no room.
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 5500))
-        tick = os.sysconf('SC_CLK_TCK')
-
-        def started(seconds_ago, uptime=90000):
-            self.m.write('/proc/uptime', f'{uptime}.25 1.00\n')
-            for i in range(6):
-                self.m.write(f'/proc/{700 + i}/stat',
-                             f'{700 + i} (node (x)) S 1' + ' 0' * 17 + f' {(uptime - seconds_ago) * tick} 0 0\n')
         for i in range(6):
-            self.m.agent(f'a{i}', 100, pids=[700 + i])
-        started(10)
-        self.assertEqual(self.facts('--kind', 'agent-light', '--fresh')[0], 75)
-        then = time.time() - 3600
-        for i in range(6):
-            os.utime(f'{self.m.root}{AGENTS}/t3code-a{i}-0a1b2c3d.scope', (then, then))
-        self.assertEqual(self.facts('--kind', 'agent-light', '--fresh')[0], 75, 'the wall clock settles nobody')
-        started(3600)
+            self.m.agent(f'a{i}', 100)
         code, d = self.facts('--kind', 'agent-light', '--fresh')
-        self.assertEqual((code, d['free']), (0, True), d)
+        self.assertEqual((code, d['memory']['owedMb']), (0, self.owed(*[100] * 6)), d)
+        self.assertEqual(self.owed(*[100] * 6), 2472)
 
     def test_agent_scopes_with_an_escaped_label_or_outside_the_agents_slice_count(self):
         # #800: an escaped label (systemd's \x2d) or T3 under a slice of another name never gives 0 agents
@@ -249,7 +245,7 @@ class Ledger(Case):
             self.m.write(box + '/memory.pressure', CALM)
         d = self.facts('--kind', WRITER, '--fresh')[1]
         self.assertEqual(d['queue']['agents'], 3)
-        self.assertEqual(d['memory']['owedMb'], 3 * (self.cost(WRITER) - 100))
+        self.assertEqual(d['memory']['owedMb'], self.owed(100, 100, 100))
         self.assertTrue(any('t3code-b-0a1b2c3d.scope is not below an app-t3code slice' in n for n in d['notes']),
                         d['notes'])
 
@@ -277,7 +273,7 @@ class Ledger(Case):
         self.m.write(OTHER + '/heavy.slice/memory.pressure', CALM)
         code, d = self.facts('--kind', WRITER, '--fresh')
         self.assertEqual(d['queue'], {'running': 0, 'waiting': 0, 'agents': 1}, d['notes'])
-        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100)
+        self.assertEqual(d['memory']['owedMb'], self.owed(100))
         self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
         # fail closed: no file (an old kernel or a fake tree), a garbled one, an unreadable one each count in full
         scope(f'{AGENTS}/run-none.scope', None)
@@ -292,7 +288,7 @@ class Ledger(Case):
         with mock.patch.object(hf, '_read', refused):
             d = self.facts('--kind', WRITER, '--fresh')[1]
         self.assertEqual(d['queue']['agents'], 4, d['notes'])
-        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 3 * self.cost(WRITER))
+        self.assertEqual(d['memory']['owedMb'], self.owed(100, 0, 0, 0))
         # just made: systemd has not moved its process in yet, so populated 0 is not proof; nor is an unknown age
         for name in ('run-none', 'run-garbled', 'run-locked'):
             shutil.rmtree(f'{self.m.root}{AGENTS}/{name}.scope')
@@ -307,7 +303,7 @@ class Ledger(Case):
         with mock.patch.object(hf.os, 'stat', no_age):
             d = self.facts('--kind', WRITER, '--fresh')[1]
         self.assertEqual(d['queue']['agents'], 3, d['notes'])
-        self.assertEqual(d['memory']['owedMb'], self.cost(WRITER) - 100 + 2 * self.cost(WRITER))
+        self.assertEqual(d['memory']['owedMb'], self.owed(100, 0, 0))
         self.assertTrue(any(n.startswith('43 empty scope(s) not counted') for n in d['notes']), d['notes'])
         # a live ticket whose scope reads empty (it is between its start and its job) still owes its cost
         for name in ('run-starting', 'run-ageless'):
@@ -440,7 +436,9 @@ class Ledger(Case):
         self.assertEqual((code, d['memory']['availableMb'], d['cpu']['pressureSome10']), (75, 3072, 95.0), d['notes'])
         self.assertIn('job-build: cpu pressure 95%', d['reason'])
         self.assertIn('T3_CAPACITY_BOX ci-light.slice', d['reason'], 'it says which check refused')
-        self.assertEqual(self.facts('--kind', WRITER, env=self.LIGHT)[0], 0, 'an agent is not braked, its room is 3 GB')
+        code, d = self.facts('--kind', WRITER, env=self.LIGHT)
+        self.assertEqual(code, 75, 'an agent is braked by the slice CPU too (#882 S7)')
+        self.assertIn(f'{WRITER}: cpu pressure 95%', d['reason'])
         self.room(box, 4096, used=1536, cache=512, cpu=1)
         self.assertEqual(self.facts('--mb', '2048', env=self.LIGHT)[0], 0)
         self.assertEqual(self.facts('--mb', '3500', env=self.LIGHT)[0], 75, 'fits the machine, not the slice')
@@ -785,6 +783,23 @@ class Ledger(Case):
         self.machine_file({'version': 1, 'heavy': {'capacity': {
             'reserveDirs': [dict(good, user=f'u{i}') for i in range(8)]}}})
         self.assertEqual(self.facts('--fresh')[0], 0, 'at most 8')
+
+    def test_a_machine_sets_its_own_safety_stop_and_a_broken_one_fails_closed(self):
+        # #882 S7: the rule's ceilings are a safety stop; a machine file may set its own, never a broken one
+        self.m.write('/sys/devices/system/cpu/online', '0-63\n')
+        self.m.write('/proc/meminfo', self.m.meminfo(65536, 60000))
+        for i in range(3):
+            self.m.agent(f'a{i}', 300, pids=(100 + i,))
+        self.assertEqual(self.facts('--kind', WRITER, '--fresh')[0], hf.EXIT_FREE, 'the rule: memory decides')
+        self.machine_file({'version': 1, 'heavy': {'capacity': {'ceilings': {'agent': 3}}}})
+        code, d = self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(code, hf.EXIT_BUSY, d)
+        self.assertIn('ceiling', d['reason'])
+        self.assertEqual(self.facts('--kind', 'job-build', '--fresh')[0], hf.EXIT_FREE, 'the job stop is the rule\'s')
+        for bad in ({'agent': 0}, {'agent': 257}, {'agent': '3'}, {'agent': 3.5}, {'agent': True}, {'other': 3}, []):
+            with self.subTest(bad=bad):
+                self.machine_file({'version': 1, 'heavy': {'capacity': {'ceilings': bad}}})
+                self.assertEqual(self.facts('--fresh'), (1, None))
 
     def test_a_home_behind_an_automount_is_read_only_for_a_person_with_a_session(self):
         # #951: the machine tier read every passwd home on every call, so an autofs /home mounted them all; a home
@@ -1791,7 +1806,9 @@ class State(Case):
 
     def test_the_last_swap_reading_carries_to_the_next_call(self):
         # #839: swap that fills between two `heavy facts` calls is seen only through the swap free carried in the
-        # cache (the trend); without it each call would see no trend and stay "ok"
+        # cache (the trend); without it each call would see no trend and stay "ok". The trend counts only where the
+        # machine has no PSI (#882 S7), so this machine has none.
+        os.unlink(self.m.root + '/proc/pressure/memory')
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288, swap_free=600))
         self.assertEqual(self.facts('--mb', '64')[1]['level'], 'ok', 'no trend yet')
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288, swap_free=500))
@@ -2550,8 +2567,9 @@ class AgentCosts(Case):
 
 class FirstJob(Case):
     def test_the_first_queued_job_starts_past_what_many_agents_owe_and_the_next_waits_for_its_end(self):
-        """#1762's second reading, through the queue's own gate and the capacity rule: no job runs, 7 agents owe 6220 MB
-        of 7703 MB available, three jobs wait."""
+        """#1762's second reading, through the queue's own gate and the capacity rule: no job runs, three jobs wait. The 7
+        agents owe 4108 MB (#882 S7: usual use 5 x 116 + 2 x 228, three growths of 1024), where their whole debts were
+        6220 MB of the 7703 available."""
         self.m.write('/proc/meminfo', self.m.meminfo(11900, 7703, swap_free=2610))
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
@@ -2578,7 +2596,7 @@ class FirstJob(Case):
             for t in (second, third):
                 self.addCleanup(hq.close, t)
             self.assertEqual(q.look(first)[:2], (True, 'fits'))
-            self.assertEqual(answers, [(1190, 6220, 293)])
+            self.assertEqual(answers, [(1190, 4108, 2405)])
             first.data['state'] = 'admitted'                    # as Queue.enter does
             q.write(first)
             for t in (second, third):
@@ -2590,10 +2608,9 @@ class FirstJob(Case):
 
     def test_a_job_beside_a_running_one_gets_what_two_growing_writers_leave(self):
         """The follow-up of #1762: 5 writers that use 234 to 363 MB and one build, with the writers' real last 20 runs.
-        Their p95 (832 left out, 768 x 1.15 = 883) prices a writer at 896 MB: 5 x 896 - 1498 (their use) + 1594 (the
-        build) = 4576 owed. A job leaves the build, each writer's usual use (422) and two whole growths of 896 - 384:
-        7282 - 1190 - 1594 - 422 - 2 x 512 = 3052 MB, so a 3072 MB job waits. At the highest run (832, so 1024 MB a
-        writer) they owed 5216 MB with the build."""
+        Their p95 (832 left out, 768 x 1.15 = 883) prices a writer at 896 MB. Owed (#882 S7): the build's 1594, each
+        writer's usual use (422) and two whole growths of 896 - 384: 1594 + 422 + 2 x 512 = 3040, free 7282 - 1190 -
+        3040 = 3052 MB, so a 3072 MB job waits. At the highest run (832, so 1024 MB a writer) owed is 3296."""
         self.m.write('/proc/meminfo', self.m.meminfo(11900, 7282, swap_free=2610))
         runs = [320, 288, 320, 768, 352, 352, 288, 320, 352, 832, 288, 480, 480, 320, 288, 224, 384, 352, 256, 320]
         path = os.path.join(self.m.home, '.local', 'state', 'heavy', RUNS_FILE)
@@ -2605,11 +2622,11 @@ class FirstJob(Case):
         def runs_file(mbs, at_s=NOW_S):
             return json.dumps({'v': 3, 'runs': {WRITER: timed(mbs, at_s)}, 'live': {}})
         for name, text, owed, largest in (
-                ('the real runs', runs_file(runs), 4576, 3052),
+                ('the real runs', runs_file(runs), 3040, 3052),
                 # the 5120 is left out, the 832 counts: 957, up to 1024 a writer; growths 2 x 640
-                ('one 5120 MB run', runs_file(runs[:-1] + [5120]), 5216, 2796),
-                ('runs older than 24 hours: the start cost', runs_file(runs, NOW_S - 86400), 3936, 3308),
-                ('a damaged file: the start cost', '{"v": 3, "ru', 3936, 3308)):
+                ('one 5120 MB run', runs_file(runs[:-1] + [5120]), 3296, 2796),
+                ('runs older than 24 hours: the start cost', runs_file(runs, NOW_S - 86400), 2784, 3308),
+                ('a damaged file: the start cost', '{"v": 3, "ru', 2784, 3308)):
             with self.subTest(name):
                 with open(path, 'w') as f:
                     f.write(text)
@@ -2622,9 +2639,9 @@ class FirstJob(Case):
                     code, d = self.facts(*kind, '--mb', str(largest + 1), '--fresh')
                     self.assertEqual(code, hf.EXIT_BUSY, kind)
                     self.assertIn(': budget (', d['reason'])
-                    # the line shows the room the rule used (#1762), not the free figure that counts whole debts
-                    self.assertEqual(d['memory']['roomMb'], largest, kind)
-                    self.assertIn(f'room {largest} MB = available ', d['reason'])
+                    # free is the room the rule used (#882 S7: one number), not a figure of whole debts
+                    self.assertEqual(d['memory']['freeMb'], largest, kind)
+                    self.assertIn(f'({largest} MB free, ', d['reason'])
         with open(path, 'w') as f:
             f.write(runs_file(runs))
         # really low: 5000 - 1190 - 1594 (the build) - 422 (usual use) - 1024 (two that grow) = 770
@@ -2638,7 +2655,7 @@ class FirstJob(Case):
         os.unlink(self.m.cache)
         for mb, ok in (('3072', False), ('1536', True)):        # before a build, before a writer
             code, out, err = self.cli([T3CAP, mb])
-            want = f'OK: free=1516MB need={mb}MB available=7282MB' if ok else f'NOT OK: {mb} MB: budget ('
+            want = f'OK: free=3052MB need={mb}MB available=7282MB' if ok else f'NOT OK: {mb} MB: budget ('
             self.assertEqual((code, out.startswith(want)), (0 if ok else 1, True), out + err)
         self.m.write('/proc/meminfo', low)
         os.unlink(self.m.cache)
@@ -2648,21 +2665,23 @@ class FirstJob(Case):
 
     def test_mb_alone_beside_fresh_agents_gets_no_first_job_room(self):
         """MB alone never counts as a job, so with no job running every asker would get the first job's room. 8 fresh
-        writers at the start cost: 7000 - 1190 - 8 x 334 (usual use) - 2 x 384 = 2370; heavy's first job, which then
-        counts, 7000 - 1190 - 2 x 718 = 4374."""
+        writers at the start cost: 7000 - 1190 - 8 x 334 (usual use) - 3 x 384 (ceil(8 / 3) that grow) = 1986; heavy's
+        first job, which then counts, 7000 - 1190 - 2 x 718 = 4374."""
         self.m.write('/proc/meminfo', self.m.meminfo(11900, 7000, swap_free=2610))
         for i in range(8):
             self.m.agent(None, 50, unit=f't3code-claude-writer-{i:08x}.scope')
-        for ask, largest in ((('--kind', 'test'), 4374), ((), 2370)):
+        for ask, largest in ((('--kind', 'test'), 4374), ((), 1986)):
             self.assertEqual([self.facts(*ask, '--mb', str(mb), '--fresh')[0] for mb in (largest, largest + 1)],
                              [hf.EXIT_FREE, hf.EXIT_BUSY], ask)
         self.m.job('test', 768, demand_mb=768)                  # beside a job that owes nothing: the same
-        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('2370', '2371')],
+        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('1986', '1987')],
                          [hf.EXIT_FREE, hf.EXIT_BUSY])
 
     def test_the_first_job_leaves_a_reservation_whole_that_agents_work_in(self):
-        """The start debts of agents in a reserved folder (3 x 500 MB) come off its hold, but the first job does not
-        pay them, so it leaves what is reserved and not used: 7703 - 1190 - (2500 - 804) - 2 x 1208 = 2401 MB."""
+        """The start debts of agents in a reserved folder (3 x 500 MB) come off its hold (196 held). The agents owe their
+        usual use (3 x 116 + 2 x 184) and two growths of 1024 (#882 S7): 2764. The only job may start down to the
+        severe line (the floor: 7703 - 2764 - 4344 = 595); the room the first job keeps (7703 - 1190 - (2500 - 804) -
+        2 x 1208 = 2401, the reservation left whole) is smaller here (vectors hold that case)."""
         self.m.write('/proc/meminfo', self.m.meminfo(11900, 7703, swap_free=2610))
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
@@ -2675,10 +2694,10 @@ class FirstJob(Case):
             folder, use = (app, 268) if i < 3 else (os.path.join(self.tmp, 'elsewhere'), 200)
             self.m.process(4001 + i, f'{folder}/{i}', use)
             self.m.agent(None, use, pids=(4001 + i,), unit=f't3code-claude-writer-{i:08x}.scope')
-        code, d = self.facts('--kind', 'test', '--mb', '2401', '--fresh')
+        code, d = self.facts('--kind', 'test', '--mb', '4344', '--fresh')
         self.assertEqual((code, d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['holdMb']),
-                         (hf.EXIT_FREE, 1190, 3 * 1140 + 2 * 1208, 196))
-        self.assertEqual(self.facts('--kind', 'test', '--mb', '2402', '--fresh')[0], hf.EXIT_BUSY)
+                         (hf.EXIT_FREE, 1190, 3 * 116 + 2 * 184 + 2 * 1024, 196))
+        self.assertEqual(self.facts('--kind', 'test', '--mb', '4345', '--fresh')[0], hf.EXIT_BUSY)
 
     def test_once_no_job_runs_the_head_of_the_queue_goes_before_a_later_job(self):
         """With the 20 s hold of a NOT OK (hf.hold), as heavy asks: the head was told NOT OK while the first job ran,
@@ -2799,7 +2818,7 @@ class T3Capacity(Case):
         self.assertEqual(len(out.splitlines()), 1, out)
         self.assertRegex(out.strip(),
                          r'^NOT OK: 99999 MB.* \(free=-?\d+MB need=99999MB available=\d+MB swapfree=\d+MB ')
-        self.assertRegex(out.strip(), r' disk=\S+ room=\d+MB\)$')     # a budget refusal shows the room it used
+        self.assertRegex(out.strip(), r' disk=\S+\)$')     # free= is the room it used: no second number
         self.assertIn('never pipe it', err)
         code, out, _ = self.cli([T3CAP, '--kind', WRITER])
         self.assertEqual((code, len(out.splitlines())), (0, 1))
@@ -3724,12 +3743,13 @@ class OneFile(Case):
 
 class CpuBrake(Case):
     """#1047: memory alone said OK for a build while containers outside heavy kept every core busy. The rule's `cpu`
-    brakes one more job (and MB alone, which asks for a job) on CPU pressure or load per core; agents are not braked,
-    and a machine with no CPU PSI or load reading is braked by nothing more than before."""
+    brakes one more start of any kind (agents too since #882 S7: their tool children share the cores) on CPU pressure
+    or load per core, and holds while the slower avg60 is still high (the hysteresis, kept by the kernel); a machine
+    with no CPU PSI or load reading is braked by nothing more than before."""
     CPU = RULE['cpu']
 
-    def cpu(self, some):
-        self.m.write('/proc/pressure/cpu', f'some avg10={some:.2f} avg60=0.00 avg300=0.00 total=0\n')
+    def cpu(self, some, slow=0):
+        self.m.write('/proc/pressure/cpu', f'some avg10={some:.2f} avg60={slow:.2f} avg300=0.00 total=0\n')
 
     def test_calm_or_no_reading_brakes_nothing(self):
         for setup in (lambda: None, lambda: self.cpu(self.CPU['pressureSomeAvg10Pct'] - 1),
@@ -3740,16 +3760,24 @@ class CpuBrake(Case):
                 self.assertEqual(code, 0, d)
                 self.assertGreater(d['fits']['job-build'], 0)
 
-    def test_pressure_brakes_jobs_not_agents(self):
+    def test_pressure_brakes_every_start(self):
         self.cpu(self.CPU['pressureSomeAvg10Pct'])
         code, d = self.facts('--kind', 'job-build')
         self.assertEqual(code, hf.EXIT_BUSY, d)
         self.assertIn('job-build: cpu pressure', d['reason'])
         self.assertEqual(d['cpu']['pressureSome10'], self.CPU['pressureSomeAvg10Pct'])
-        self.assertEqual({k: n for k, n in d['fits'].items() if RULE['kinds'][k]['group'] == 'job'},
-                         {k: 0 for k, v in RULE['kinds'].items() if v['group'] == 'job'})
+        self.assertEqual(d['fits'], {k: 0 for k in RULE['kinds']})
+        code, d = self.facts('--kind', WRITER, '--fresh')
+        self.assertEqual(code, hf.EXIT_BUSY, d)
+        self.assertIn(f'{WRITER}: cpu pressure', d['reason'])
+
+    def test_the_slow_average_holds_the_brake_until_it_falls(self):
+        self.cpu(self.CPU['pressureSomeAvg10Pct'] - 1, self.CPU['pressureSomeAvg60Pct'])
+        code, d = self.facts('--kind', WRITER)
+        self.assertEqual(code, hf.EXIT_BUSY, d)
+        self.assertIn('some avg60', d['reason'])
+        self.cpu(self.CPU['pressureSomeAvg10Pct'] - 1, self.CPU['pressureSomeAvg60Pct'] - 1)
         self.assertEqual(self.facts('--kind', WRITER, '--fresh')[0], 0)
-        self.assertGreater(self.facts('--kind', WRITER)[1]['fits'][WRITER], 0)
 
     def test_load_per_core_brakes(self):
         cores = 8
@@ -3766,7 +3794,7 @@ class CpuBrake(Case):
         code, out, _ = self.cli([T3CAP, '--long', '64'])
         self.assertEqual(code, 1, out)
         self.assertRegex(out.splitlines()[-1], r'^NOT OK: cpu pressure 100% ')
-        self.assertEqual(self.cli([T3CAP, '--long', '--kind', WRITER])[0], 0, 'an agent is not braked')
+        self.assertEqual(self.cli([T3CAP, '--long', '--kind', WRITER])[0], 1, 'an agent is braked too')
 
     def test_a_rule_without_cpu_brakes_nothing(self):
         rule = {k: v for k, v in RULE.items() if k != 'cpu'}
@@ -3897,6 +3925,10 @@ class AgentSlots(Case):
         self.t3({'used': 1, 'max': None})
         self.assertIn("1/4 taken in T3's slot gate (no machine limit there; max_alive here), 3 free",
                       self.context(0, self.fits(5), max_alive=4, t3_state=state))
+        # #882 S7: no max_alive (the default) is no count of its own: the machine's fits decide, past the old 10
+        self.assertIn("1 taken in T3's slot gate (no machine limit there; the machine decides), 14 free",
+                      self.context(0, self.fits(14), max_alive=None, t3_state=state))
+        self.assertIn('12 claude processes alive, 3 free', self.context(12, self.fits(3), max_alive=None))
 
     def test_a_count_it_cannot_trust_falls_back_to_processes_and_says_why(self):
         heavy = self.fits(5)
@@ -4013,7 +4045,7 @@ class Kinds(Case):
         code, d = self.facts('--kind', 'build')
         self.assertEqual(code, 75, d)
         self.assertFalse(d['free'])
-        self.assertIn('ceiling', d['reason'])
+        self.assertIn('cores', d['reason'], 'their cores are counted')
         self.assertEqual(d['queue'], {'running': 6, 'waiting': 0, 'agents': 0})
         self.assertEqual(d['memory']['owedMb'], 5 * (self.cost(self.JOB) - 10) + self.cost('job-test') - 10)
 
@@ -4091,11 +4123,11 @@ class Kinds(Case):
         self.assertEqual((code, d['kind'], d['memory']['costMb'], d['memory']['owedMb']),
                          (0, 'job-test', light_mb, light_mb - 100))
 
-        # Shared rule limits (maxAtOnce on job-typecheck) still hold across sub-kinds of one rule kind.
+        # No kind limit (#882 S7): a second sub-kind of job-typecheck waits for memory alone, which owes the first's debt.
         self.m.job('typecheck.a', self.cost('job-typecheck'), demand_mb=10)
         code, d = self.facts('--kind', 'typecheck.b', '--fresh')
-        self.assertEqual((code, d['free'], d['kind']), (75, False, 'job-typecheck'))
-        self.assertIn('kind-limit', d['reason'])
+        self.assertEqual((d['kind'], d['memory']['owedMb'] - (light_mb - 100)), ('job-typecheck',
+                                                                                   self.cost('job-typecheck') - 10))
 
         # Running build.small keeps its own live debt on agent-writer asks while flat build's peak still caps writers.
         for name in os.listdir(os.path.join(self.m.queue, 'heavy.slice')):
@@ -4108,14 +4140,13 @@ class Kinds(Case):
         writer_d = self.facts('--kind', 'agent-writer', '--fresh')[1]
         self.assertEqual(plain_d['memory']['owedMb'], build_small_mb - 100)
         self.assertEqual(writer_d['memory']['owedMb'], build_small_mb - 100)
-        # With 16 cores and 10 GB available, idle_free (~8461 MB) fits 1 learned flat build (4736 MB -> writer cap 2)
-        # vs 4 start builds (2048 MB -> cap 8): fits['agent-writer'] still uses flat build's peak while keeping
-        # build.small's own lower live debt (1948 MB).
+        # With 16 cores and 10 GB available: no writers cap (#882 S7), memory alone: more writers fit than the old cap
+        # of 2 (1 learned flat build of 4736 MB), and build.small keeps its own lower live debt (1948 MB).
         self.m.write('/sys/devices/system/cpu/online', '0-15\n')
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 10000))
         tight_d = self.facts('--kind', 'agent-writer', '--fresh')[1]
         self.assertEqual(tight_d['memory']['owedMb'], build_small_mb - 100)
-        self.assertEqual(tight_d['fits']['agent-writer'], 2)
+        self.assertGreater(tight_d['fits']['agent-writer'], 2)
         self.m.write('/sys/devices/system/cpu/online', '0-7\n')
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288))
 
@@ -4722,6 +4753,7 @@ class OwnJob(Case):
     def test_its_own_job_is_not_a_live_piece_for_the_job_ceiling_either(self):
         ceiling = RULE['ceilings']['job']
         self.m.write('/sys/devices/system/cpu/online', '0-63\n')        # the cores never stop the next job here
+        self.m.write('/proc/meminfo', self.m.meminfo(65536, 60000))     # nor memory: only the ceiling
         for n in range(ceiling):
             self.job(64, 64, n)
         self.outside()
@@ -4775,7 +4807,7 @@ class OwnJob(Case):
         return self.facts('--mb', '0', '--fresh')[1]
 
     def test_an_ask_within_what_its_job_holds_is_free_when_other_debts_overdraw(self):
-        d0 = self.overdrawn()
+        d0 = self.overdrawn(avail=6000)
         self.assertLess(d0['memory']['freeMb'], 0, d0)
         self.assertEqual(self.facts('--mb', '2048')[0], hf.EXIT_BUSY, 'outside: as before')
         self.inside(self.PLAIN)
@@ -4784,28 +4816,28 @@ class OwnJob(Case):
         self.assertEqual(d['ownJob'], {'scope': self.PLAIN, 'heldMb': held}, d)
         self.assertEqual((code, d['memory']['freeMb']), (hf.EXIT_FREE, held), d)    # #1334 alone: 1617 MB, busy
         self.assertEqual(self.facts('--mb', str(held))[0], hf.EXIT_FREE, 'all it holds')
-        # past it the rule decides: 7000 - the margin 1639 - usual use (8 x 84) - two that grow (2 x 384) = 3921
-        self.assertEqual(self.facts('--mb', '3921')[0], hf.EXIT_FREE)
-        self.assertEqual(self.facts('--mb', '3922')[0], hf.EXIT_BUSY, 'one MB more than the machine has for a job')
+        self.assertEqual(self.facts('--mb', str(held + 1))[0], hf.EXIT_BUSY, 'the rule has less here')
         self.assertEqual(self.facts('--kind', 'job-test')[0], hf.EXIT_FREE, 'a job-* kind within it too')
-        self.assertGreater(self.cost('job-typecheck'), held)
-        self.assertEqual(self.facts('--kind', 'job-typecheck')[0], hf.EXIT_FREE, 'a job-* kind past it: the rule')
         self.assertEqual(self.facts('--kind', WRITER)[0], hf.EXIT_BUSY, 'never an agent')
         self.inside(self.PLAIN, '/sub')              # a cgroup below it (no nested heavy there) gets nothing
         self.assertEqual(self.facts('--mb', '2048')[0], hf.EXIT_BUSY)
+        # past what it holds the rule decides: 7500 - the margin - the others' debts (the 8 agents owe their usual
+        # use and three growths, #882 S7) = 4037
+        self.overdrawn(avail=7500)
+        self.inside(self.PLAIN)
+        self.assertEqual(self.facts('--mb', '4037')[0], hf.EXIT_FREE)
+        self.assertEqual(self.facts('--mb', '4038')[0], hf.EXIT_BUSY, 'one MB more than the machine has for a job')
+        self.assertGreater(self.cost('job-typecheck'), held)
+        self.assertEqual(self.facts('--kind', 'job-typecheck')[0], hf.EXIT_FREE, 'a job-* kind past it: the rule')
 
-    def test_its_own_room_skips_only_the_others_debts_never_a_kind_limit(self):
-        # #1694: inside a build job that holds about 4 GB, a second typecheck still waits for the running one
-        # (maxAtOnce), and a job past the ceiling of the others still waits, however much its own job holds
+    def test_its_own_room_skips_only_the_others_debts_never_the_ceiling(self):
+        # #1694: inside a build job that holds about 4 GB, a job past the ceiling of the others still waits, however
+        # much its own job holds (no kind limit since #882 S7: the ceiling is the one count left)
         self.m.write('/sys/devices/system/cpu/online', '0-63\n')        # the cores never stop the next job here
+        self.m.write('/proc/meminfo', self.m.meminfo(65536, 60000))
         self.job(4096, 96)
-        self.m.job('typecheck', self.cost('job-typecheck'), demand_mb=96, scope='heavy-sh-00000001.scope')
         self.inside(self.J)
-        code, d = self.facts('--kind', 'job-typecheck', '--fresh')
-        self.assertLessEqual(self.cost('job-typecheck'), d['ownJob']['heldMb'], d)
-        self.assertEqual(code, hf.EXIT_BUSY, d)
-        self.assertIn('kind-limit', d.get('reason', ''), d)
-        for n in range(2, RULE['ceilings']['job'] + 1):
+        for n in range(1, RULE['ceilings']['job'] + 1):
             self.job(64, 64, n)
         code, d = self.facts('--kind', 'job-test', '--fresh')
         self.assertLessEqual(d['memory']['costMb'], d['ownJob']['heldMb'], d)

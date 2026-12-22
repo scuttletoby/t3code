@@ -25,47 +25,44 @@ of `heavy facts`) must judge the same way: the kit's `fork-kit/common/free_contr
 
 ```
 margin   = max(margin.minMb, totalPercent of total)    x noSwapOrNoCapsPercent without swap or per-piece caps
-owed     = sum over live pieces: max(0, cost(kind) - demand)
-reserved = sum over reservations: max(0, mb - use)
+debt     = max(0, cost(kind) - demand)                  of each live piece
+owed     = sum over jobs: debt
+         + sum over agents: min(debt, max(0, usual(kind) - demand))
+         + the K largest rests (debt - what that agent owed above) of the agents
+K        = max(growthRoom.keptGrowths, ceil(agents / growthRoom.agentsPerKeptGrowth))
+reserved = sum over reservations: max(0, mb - use - owedMb)
 free     = available - margin - owed - reserved
 ```
 
+One budget, one number (#882 S7): `free` is what every asker gets, an agent of each kind, a build, a test, a
+server. A job owes all it may still grow to its cost. An agent owes what it lacks to its kind's usual use
+(`usualMb`: what that kind was measured to use, tool children included; without it `learnedBounds.minPercent` of
+its start cost), and only `K` agents are owed a whole growth to their cost at the same time: not all agents peak at
+once (measured 12-19..12-22, 334 runs: a writer's p75 peak is 384 MB, its cost up to 1.9 GB). That is the bounded
+overspend: one whole growth kept per `agentsPerKeptGrowth` agents, at least `keptGrowths`. If more do grow in full
+they grow into the margin and then swap, and the pressure level refuses the next start. An agent's age does not
+count (`runSeconds` is not read).
+
 A piece is admitted, in this order:
 
-1. **Refused at once:** unreadable readings; its group's ceiling reached; level `severe`; its kind's
-   `maxAtOnce` reached.
-2. **Admitted (`fits`)** when the level is `ok`, a writer is under the writers cap, a job's cores fit
-   (`sum of live job cores + its cores <= jobCoresPercent of cores`) and `cost <= free`.
+1. **Refused at once:** unreadable readings; its group's ceiling reached; level `severe`.
+2. **Admitted (`fits`)** when the level is `ok`, a job's cores fit (`sum of live job cores + its cores <=
+   jobCoresPercent of cores`) and `cost <= free`.
 3. **Else admitted under the floor (`floor`)** when fewer than `floors[group]` pieces of its group run and
    `available - owed - min(cost, start cost) >= severe line` (`margin x severe.availableBelowMarginPercent`).
    The floor passes the budget, the elevated brake, reservations and a bad learned cost; never a ceiling,
    `severe` or the severe line, so on a machine smaller than the floor physical memory wins.
-4. **Else a piece refused only by `budget` is admitted** when
-   `cost <= available - margin - unused reservations - kept` (#1762 for jobs, #1811 for agents). `owed` is every
-   agent at its kind's cost at the same moment; several agents could owe more than the machine has free, and then no
-   job or agent started (six idle writers at a learned 2 GB peak owed 10 GB on a 16 GB machine). So a piece leaves
-   room for what is likely:
-   - for a job while no other job runs and `floors.job` is above 0, `kept` is the two largest debts (reason `floor`);
-   - else (reason `fits`), `kept` is what the running jobs owe, what each agent lacks to its usual use
-     (`minPercent` of its kind's start cost, the lowest cost it can learn), and the `growthRoom.keptGrowths`
-     largest rests of the debts.
-   - An agent start keeps `max(growthRoom.keptGrowths, ceil(n / growthRoom.agentsPerKeptGrowth))` rests, `n` the
-     live agents: past `keptGrowths * agentsPerKeptGrowth` agents the room grows by one kept rest per
-     `agentsPerKeptGrowth` more. Beside it an agent keeps its whole debt unless it
-     is settled: its demand is a trusted reading and its `runSeconds` is at least `growthRoom.agentSettledSeconds`.
-     A fan-out read seconds after its start sits at boot memory and still grows; a reading without a run time (the
-     server's unread agents, another user's) is never settled. The server's `runSeconds` is the time since the
-     agent's demand was first read in its current run (any running agent; a new run of the thread starts over),
-     on the monotonic clock, so a wall-clock step does not settle young agents; the kit's is its own agent scope's age.
+4. **Else the first job (#1762)**: a job while no other job runs and `floors.job` is above 0, refused by `budget`
+   alone, is admitted (`floor`) when `cost <= available - margin - unused reservations - the keptGrowths largest
+   debts`: it does not pay the agents' usual use one by one, only room for the largest that may grow. Unused is
+   `mb - useMb`, without `owedMb` taken off.
+5. **Else refused** with the first failed check: `elevated`, `cores`, `budget`.
 
-   Unused is `mb - useMb`, without `owedMb` taken off: this piece does not pay most debts, so they free no
-   reservation. If more agents do grow in full, they grow into the margin and then into swap; the pressure level
-   (step 1 and `elevated`) then refuses, and the agents' ceiling and the writers cap still hold.
-
-5. **Else refused** with the first failed check: `elevated`, `writers`, `cores`, `budget`.
-
-Writers cap: `max(writers.min, writers.perBuildThatFits x builds that fit the idle machine)`, where the idle
-machine is `available + demand of live pieces - margin - reserved`, and builds are also limited by job cores.
+**Ceilings** are a safety stop for a broken reading (agents not seen, a demand read as 0), not a limit: memory and
+pressure decide. The shipped ones (`ceilings`) sit above what a 32 GB machine runs; a machine may set its own
+(the kit's `heavy.capacity.ceilings` in machine.json). T3's slot gate counts agents against a fixed ten
+(`UNREAD_AGENT_CEILING`) only where it has no trusted reading (its fallback, the basic tier, readings that fail).
+No kind has a count of its own: a second type-check or a fifth writer waits for memory alone.
 
 Kinds: unknown names are expensive, never cheap: a name starting with `unknownKinds.jobPrefix` counts as
 `unknownKinds.job`, anything else as `unknownKinds.other` (a writer). A `plusDeclared` kind costs `startMb` plus
@@ -76,9 +73,17 @@ job whose own tool reserved more than its kind's cost (heavy's `--mb` or learned
 marked `unlearned: true` (another user's agent) costs as if nothing were learned: the start cost.
 
 **Pressure level.** `severe` or `elevated` when any of its limits is met (PSI, available against the margin,
-swap under `swapFreeBelowPercent` free that is also filling; the OS level where there is no PSI). Swap
-counts by its trend, not its level: it is filling when its free MB fell by more than `swapFillingMb` since
-the last read, and swap full of old cold pages is no signal. `calm` needs no stall, available memory at
+swap under `swapFreeBelowPercent` free that is also filling where the machine has no PSI; the OS level where there
+is no PSI). Swap counts by its trend, not its level: it is filling when its free MB fell by more than
+`swapFillingMb` since the last read, and swap full of old cold pages is no signal. Where PSI is read the swap trend
+does not count: when a swapped-out process ends, the kernel refills its slots with other cold pages, and free swap
+falls at 13 MB/s with PSI under 1 % (12-22); PSI sees real swap traffic as stalls.
+
+**A cgroup at its own limit (#2188).** `capPsi` is the memory PSI of the worst cgroup that sits at its own
+`memory.high` or `memory.max` (the kit reads it; T3's reader does not yet). Such a cgroup stalls only itself, but
+its stalls show in the machine's PSI. For the `elevated` and `calm` tests the machine PSI counts less that cgroup's
+(`max(0, psi - capPsi)`, some and full apart); the `severe` line keeps the raw machine PSI. A missing or broken
+`capPsi` takes nothing off. `calm` needs no stall, available memory at
 `availableAtLeastMarginPercent` of the margin and swap that is not filling. A read with no swap trend yet (the
 first after a start) may start the calm wait but never ends it: the step down waits for a read that sees the
 trend. PSI is the worst of the machine's (`psi`) and the box's the piece
@@ -96,9 +101,10 @@ elevatedSeenMs}` between reads, one per box it asks for (the level includes that
 `elevatedSeenMs` (an older caller's) has none pending; no previous state means the raw level; no
 clock means no step down; a clock that went back restarts the wait.
 
-**CPU brake (`cpu`, optional).** `pressureSomeAvg10Pct` and `loadPerCorePercent`: one more job is refused while
-the CPU pressure (`some avg10`) reaches the first, or, where no pressure is read, the 1-minute load per CPU
-reaches the second. Only the host kit reads it
+**CPU brake (`cpu`, optional).** `pressureSomeAvg10Pct`, `pressureSomeAvg60Pct` and `loadPerCorePercent`: one
+more start of any kind (#882 S7: CPU is its own signal) is refused while the CPU pressure (`some avg10`) reaches
+the first or its `avg60` still stands at the second (the hold-down: a short calm second does not release it), or,
+where no pressure is read, the 1-minute load per CPU reaches the third. Only the host kit reads it
 for now (`fork-kit/heavy`, README "CPU brake"); this evaluator and its vectors do not, so no vector holds its
 numbers. A rule without it has no brake.
 
@@ -131,6 +137,7 @@ numbers. A rule without it has no brake.
 | `totalMb`, `availableMb`, `cpuCores` | numbers                                                                                      | unreadable: nothing admitted                   |
 | `pieceCaps`                          | each piece runs under its own memory cap                                                     | `false`: wider margin                          |
 | `pieces`                             | `[{kind, demandMb, declaredMb?, unlearned?, runSeconds?}]`, `demandMb` `null`: not measured  | unreadable                                     |
+| `capPsi`                             | the PSI of the worst cgroup at its own memory limit `{someAvg10Pct, fullAvg10Pct}`           | absent, `null` or broken: nothing taken off    |
 | `reservations`                       | `[{mb, useMb, owedMb?}]`, `owedMb`: what live pieces working in it still owe, not held twice | absent or `null`: none; not a list: unreadable |
 | `swap`                               | `{totalMb, freeMb}`; `null` or `totalMb` 0: no swap                                          | `"unreadable"`: elevated + wider margin        |
 | `psi`                                | the machine's memory PSI `{someAvg10Pct, fullAvg10Pct}` (0-100); `null`: the OS has none     | `"unreadable"`: elevated                       |
@@ -227,7 +234,7 @@ capacity.
 `cases` in the format file are `{spec, json, ok, why}`: parse `json` (a parse refusal is `ok: false`), check it
 against `spec`, compare with `ok`. Every checker runs them.
 
-After the format, the rule is cross-checked: the kinds `unknownKinds` and `writers` name exist in the right
+After the format, the rule is cross-checked: the kinds `unknownKinds` names exist in the right
 group; every kind's `startMb` is at least 1; `learnedBounds.minPercent <= maxPercent`; `minTotalMb <=
 maxTotalMb`. Notes inside `kinds` are dropped, never kinds.
 

@@ -8,20 +8,21 @@ Acts only for the session ids in sessions_file; every other session exits at onc
 
 Config (~/.config/agent-slots/config.json, or $AGENT_SLOTS_CONFIG):
   {"sessions_file": "<one session id per line, # comments>", "queue": "<markdown file>", "ready_heading": "## Ready",
-   "max_alive": 10, "process_name": "claude", "kind": "agent-writer", "note": "<extra text for the context line>",
+   "max_alive": null, "process_name": "claude", "kind": "agent-writer", "note": "<extra text for the context line>",
    "t3_server_state": "<the T3 home's userdata/server-runtime.json>"}
 free = min(limit - running, the machine's "fits" for kind). Running and limit are T3's slot gate's own count
 (server.agentSlots, from agent-slots.json beside t3_server_state, read by fork-kit/common/t3_slot_count.py, the one
 reader agent-guards' agent-slots uses too, #849) when that count reads; t3_server_state unset ("") is this machine's
-own T3 home ($T3CODE_HOME, else ~/.t3). max_alive is the limit when T3 sets none. Else (a count it cannot trust, or
-no T3 home here and nothing named) live process_name processes and max_alive, and the line says why when a T3 count
-was there to read. heavy facts that does not answer within 5 s
+own T3 home ($T3CODE_HOME, else ~/.t3). max_alive is the limit when T3 sets none; null (the default, #882 S7) is
+none of its own: the machine's fits decide (they hold the capacity rule's safety stop). Else (a count it cannot
+trust, or no T3 home here and nothing named) live process_name processes and max_alive, and the line says why when a
+T3 count was there to read. heavy facts that does not answer within 5 s
 or cannot answer: the machine has no free slot (the line says why). The ready list is the "- " lines under
 ready_heading. Never fails a call because of its own error.
 """
 import json, os, subprocess, sys
 
-DEFAULTS = {'sessions_file': '', 'queue': '', 'ready_heading': '## Ready', 'max_alive': 10, 'process_name': 'claude',
+DEFAULTS = {'sessions_file': '', 'queue': '', 'ready_heading': '## Ready', 'max_alive': None, 'process_name': 'claude',
             'kind': 'agent-writer', 'note': '', 't3_server_state': ''}
 
 
@@ -89,15 +90,16 @@ def server_count(c):
 def counted(c):
     """(text, running, limit): T3's slot gate's count (the T3 home t3_server_state names, else this machine's) when
     it reads, else processes."""
-    mx = int(c['max_alive'])
+    mx = None if c['max_alive'] is None else int(c['max_alive'])
+    of = '' if mx is None else f'/{mx}'
     why = server_count(c)
     if isinstance(why, dict):
         if why['max'] is None:
-            return f'{why["used"]}/{mx} taken in T3\'s slot gate (no machine limit there; max_alive here)', \
-                why['used'], mx
+            mine = 'max_alive here' if mx is not None else 'the machine decides'
+            return f'{why["used"]}{of} taken in T3\'s slot gate (no machine limit there; {mine})', why['used'], mx
         return f'{why["used"]}/{why["max"]} taken in T3\'s slot gate', why['used'], why['max']
     n = alive(c)
-    text = f'{n}/{mx} {c["process_name"]} processes alive'
+    text = f'{n}{of} {c["process_name"]} processes alive'
     return (text + (f' (T3\'s slot count not read: {why})' if why else '')), n, mx
 
 
@@ -122,7 +124,7 @@ def decide(data, c):
     event = data.get('hook_event_name', '')
     text, n, mx = counted(c)
     fits, said = machine(c['kind'])
-    free = min(max(0, mx - n), fits)
+    free = fits if mx is None else min(max(0, mx - n), fits)
     ready = ready_items(c)
     head = '; '.join(ready[:3])
     msg = (f'Agent slots: {text}, {free} free ({said}'
