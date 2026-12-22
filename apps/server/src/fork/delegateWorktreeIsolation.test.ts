@@ -1,10 +1,6 @@
 /**
  * Fork: `delegate_task` with isolation "worktree" through the real orchestrator and launch service.
- * Seat 1 (`delegateChecks.beforeWorkspace`) refuses a parent whose project folder
- * is not a Git repository before any child task or thread exists; a Scratch parent still delegates,
- * because upstream's `checkWorktreeBase` passes Scratch. The seat's own rules are in
- * `delegateChecks.test.ts`; these tests keep the whole path honest without fork lines in
- * upstream's `OrchestratorMcpService.test.ts`.
+ * Kept out of upstream's `OrchestratorMcpService.test.ts`; the seat's own rules are in `delegateChecks.test.ts`.
  */
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
