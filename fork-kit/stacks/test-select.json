@@ -1,7 +1,5 @@
 {
-  "tests": [
-    "fork-kit/stacks/tests/stacks.test.py"
-  ],
+  "tests": ["fork-kit/stacks/tests/stacks.test.py"],
   "inputs": [
     {
       "test": "fork-kit/stacks/**",
