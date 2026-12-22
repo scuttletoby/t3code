@@ -151,7 +151,7 @@ function climb(entry: LedgerEntry, tick: LadderTick, from: string | null): Ledge
 }
 
 /** Whether the thread told at this level has had its turn and the key is still given. */
-function overdue(entry: LedgerEntry, now: ThreadNow): boolean {
+export function overdue(entry: LedgerEntry, now: ThreadNow): boolean {
   if (now.kind === "gone") return true;
   if (now.kind === "unread") return false;
   if (now.stuck) return true;

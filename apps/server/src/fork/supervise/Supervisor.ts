@@ -55,6 +55,7 @@ import {
   stepLadder,
   stepText,
   stepThread,
+  overdue,
   type ThreadNow,
 } from "./ladder.ts";
 import { awakeTick, makeProgressBook, type ProgressReading, readScopeCounters } from "./sampler.ts";
@@ -81,6 +82,8 @@ export const LEDGER_FILE = "supervisor-ledger.json";
 export const ALERTS_FILE = "supervisor-alerts.json";
 /** Written each tick, also while off: fork-kit/heartbeat tells the owner when it stops. */
 export const HEARTBEAT_FILE = "supervisor-heartbeat.json";
+/** The oldest owner events in the alerts file: fork-kit/heartbeat reads at most 64 KiB of it. */
+const MAX_ALERTS = 40;
 /** The heartbeat's promise: a tick at most this many intervals apart (a slow tick is no stop). */
 const HEARTBEAT_INTERVALS = 3;
 
@@ -657,7 +660,10 @@ export const make = Effect.fn("Supervisor.make")(function* (
     const climbFrom = new Set([
       ...entries
         .filter(
-          (entry) => entry.level === 1 && (entry.state === "sent" || entry.state === "refused"),
+          (entry) =>
+            entry.level === 1 &&
+            (entry.state === "refused" ||
+              (entry.state === "sent" && overdue(entry, threadNow(entry.told.at(-1)!)))),
         )
         .flatMap((entry) => entry.told.slice(-1)),
       ...dry.rows
@@ -700,16 +706,17 @@ export const make = Effect.fn("Supervisor.make")(function* (
     yield* saveLedger(acted);
     ledger = acted;
 
-    const alerts = acted.flatMap((entry) => {
-      if (entry.state !== "listing" && entry.state !== "listed") return [];
+    const owed = acted
+      .filter((entry) => entry.state === "listing" || entry.state === "listed")
+      .toSorted((a, b) => a.at - b.at)
+      .slice(0, MAX_ALERTS);
+    const alerts = owed.map((entry) => {
       const text = stepText(entry);
-      return [
-        {
-          key: entry.key,
-          text: `${text.step} ${text.why}`,
-          since: DateTime.formatIso(DateTime.makeUnsafe(entry.at)),
-        },
-      ];
+      return {
+        key: entry.key,
+        text: `${text.step} ${text.why}`,
+        since: DateTime.formatIso(DateTime.makeUnsafe(entry.at)),
+      };
     });
     yield* writeFile(alertsPath, `${yield* encodeAlerts({ version: 1, alerts })}\n`);
 

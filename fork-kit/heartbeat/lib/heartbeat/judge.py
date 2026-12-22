@@ -106,6 +106,23 @@ def step(state, reading, reads):
     return state, to_send, lines
 
 
+def owner_step(told, alerts):
+    """(told, to_send) for the supervisor's owner events (read.owner_alerts): each key is sent once, tried at most
+    MAX_TRIES times. `told` maps a key to {'tries', 'sent'}; a key the file no longer lists was handled and is
+    forgotten (the supervisor never lists a handled key again)."""
+    keys = {alert['key'] for alert in alerts}
+    told = {key: entry for key, entry in told.items() if key in keys}
+    to_send = [(alert['key'], alert['text']) for alert in alerts
+               if not told.get(alert['key'], {}).get('sent') and told.get(alert['key'], {}).get('tries', 0) < MAX_TRIES]
+    return told, to_send
+
+
+def owner_sent(told, key, ok):
+    """`told` after one try to send the owner event `key`."""
+    tries = told.get(key, {}).get('tries', 0)
+    return {**told, key: {'tries': tries + 1, 'sent': bool(ok)}}
+
+
 def sent(state, key, ok):
     """The state after one try to send the alert of episode `key`; a key that is not the open episode's (a late
     result) changes nothing."""
