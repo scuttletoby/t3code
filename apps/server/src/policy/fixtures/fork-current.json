@@ -98,6 +98,10 @@
       "value": false,
       "locked": true
     },
+    "limitResumeChildMaxAge": {
+      "value": 86400000,
+      "locked": true
+    },
     "mcpCarriedProfiles": {
       "value": "apply",
       "locked": true

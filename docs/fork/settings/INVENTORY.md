@@ -79,6 +79,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.keepAwakeWhileAgentsWork`           | fleet           | harmless | none (#2400)                        |
 | `server.lanes`                              | fleet           | harmless | none (#2400)                        |
 | `server.limitReportOnce`                    | fleet           | harmless | none (#2400)                        |
+| `server.limitResumeChildMaxAge`             | fleet           | harmless | none (#2400)                        |
 | `server.mcpCarriedProfiles`                 | fleet           | guard    | none (#2400)                        |
 | `server.mcpGatewayEnabled`                  | fleet           | risky    | none (#2400)                        |
 | `server.mcpProfile`                         | fleet           | guard    | none (#2400)                        |

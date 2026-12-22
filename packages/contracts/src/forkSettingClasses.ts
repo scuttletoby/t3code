@@ -106,6 +106,7 @@ export const SERVER_SETTING_CLASSES = {
   childPullRequestWatch: fleet(),
   orchestratorState: machineMeaning("risky"),
   limitReportOnce: fleet(),
+  limitResumeChildMaxAge: fleet(),
   lanes: fleet(),
   armedSweep: fleet(),
   hostTools: fleet("guard"),
