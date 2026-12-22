@@ -378,7 +378,10 @@ details stay in the local `prune-plan.json`.
         "remindMinutes": 120,
         "fixLabel": "<label that merges a PR first>"
       },
-      "onRelease": { "command": ["/usr/local/bin/t3-golive", "follow", "--target"], "timeoutSeconds": 300 },
+      "onRelease": {
+        "command": ["/usr/local/bin/t3-golive", "follow", "--target"],
+        "timeoutSeconds": 300
+      },
       "writer": {
         "parentThreadId": "<thread>",
         "model": "<model>",
