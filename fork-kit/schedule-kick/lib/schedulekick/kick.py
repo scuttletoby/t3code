@@ -57,8 +57,9 @@ REF_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._/-]{0,199}\Z')
 HOLD_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\Z')
 INPUT_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_-]{0,99}\Z')
 ENTRY_KEYS = {'repo', 'workflow', 'cron', 'ref', 'inputs', 'graceMinutes', 'holds'}
-HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass', 'maxRunsPer10Minutes', 'maxRunsPerHour',
-              'maxHoldMinutes', 'quietMinutes'}
+HEADS_KEYS = {'repo', 'workflow', 'graceMinutes', 'maxPerPass', 'maxHostedJobsPer10Minutes', 'maxHostedJobsPerHour',
+              'hostedJobsPerRun', 'maxHoldMinutes', 'quietMinutes',
+              'maxRunsPer10Minutes', 'maxRunsPerHour'}     # the last two: the run counts before #2438, no longer read
 KEEP_ON_KEYS = {'repo', 'workflows', 'every', 'off', 'maxPerPass', 'maxBackoffSeconds', 'actionsSwitch'}
 MAX_HEADS = 10
 MAX_KEEP_ON = 10
@@ -115,10 +116,11 @@ class Entry:
 
 
 class HeadsEntry:
-    def __init__(self, repo, workflow, grace, per_pass, runs_per_10=headsmod.RUNS_PER_10_MINUTES,
-                 runs_per_hour=headsmod.RUNS_PER_HOUR, max_hold=headsmod.HOLD_MINUTES, quiet=headsmod.QUIET_MINUTES):
+    def __init__(self, repo, workflow, grace, per_pass, jobs_per_10=headsmod.JOBS_PER_10_MINUTES,
+                 jobs_per_hour=headsmod.JOBS_PER_HOUR, max_hold=headsmod.HOLD_MINUTES, quiet=headsmod.QUIET_MINUTES,
+                 jobs_per_run=headsmod.JOBS_PER_RUN):
         self.repo, self.workflow, self.per_pass = repo, workflow, per_pass
-        self.runs_per_10, self.runs_per_hour = runs_per_10, runs_per_hour
+        self.jobs_per_10, self.jobs_per_hour, self.jobs_per_run = jobs_per_10, jobs_per_hour, jobs_per_run
         self.grace = datetime.timedelta(minutes=grace)
         self.max_hold = datetime.timedelta(minutes=max_hold)
         self.quiet = datetime.timedelta(minutes=quiet) if quiet else None     # 0: no quiet check
@@ -365,16 +367,17 @@ def _heads_entry(raw, n):
         raise ConfigError(f'{where}.quietMinutes must be 0 (off) or a whole number of minutes above graceMinutes '
                           f'({wait}), at most {headsmod.MAX_QUIET_MINUTES}')
     caps = []
-    for key, default in (('maxRunsPer10Minutes', headsmod.RUNS_PER_10_MINUTES),
-                         ('maxRunsPerHour', headsmod.RUNS_PER_HOUR)):
+    for key, default, top in (('maxHostedJobsPer10Minutes', headsmod.JOBS_PER_10_MINUTES, headsmod.MAX_JOBS),
+                              ('maxHostedJobsPerHour', headsmod.JOBS_PER_HOUR, headsmod.MAX_JOBS),
+                              ('hostedJobsPerRun', headsmod.JOBS_PER_RUN, headsmod.MAX_JOBS_PER_RUN)):
         value = raw.get(key, default)
-        if type(value) is not int or not 1 <= value <= headsmod.MAX_RUNS:
-            raise ConfigError(f'{where}.{key} must be a whole number, 1 to {headsmod.MAX_RUNS}')
+        if type(value) is not int or not 1 <= value <= top:
+            raise ConfigError(f'{where}.{key} must be a whole number, 1 to {top}')
         caps.append(value)
     hold = raw.get('maxHoldMinutes', headsmod.HOLD_MINUTES)
     if type(hold) is not int or not 1 <= hold <= headsmod.MAX_HOLD_MINUTES:
         raise ConfigError(f'{where}.maxHoldMinutes must be a whole number of minutes, 1 to {headsmod.MAX_HOLD_MINUTES}')
-    return HeadsEntry(repo, workflow, wait, per_pass, *caps, hold, quiet)
+    return HeadsEntry(repo, workflow, wait, per_pass, caps[0], caps[1], hold, quiet, caps[2])
 
 
 def _keep_on_entry(raw, n):
@@ -519,7 +522,7 @@ class ByOwner:
     graphql_remaining, graphql_reset = _budget('graphql_remaining'), _budget('graphql_reset')
     runs_since, dispatch = _routed('runs_since'), _routed('dispatch')     # no `run`: nothing calls it here, and
     # routed to a gh-as login it would reach GhAsApi.run, the subprocess runner, with the repository as the program
-    graphql, runs_created = _routed('graphql'), _routed('runs_created')     # heads.py's pass and its run cap
+    graphql, get_json = _routed('graphql'), _routed('get_json')     # heads.py's pass and its run cap
     workflows, enable = _routed('workflows'), _routed('enable')
     actions_enabled, turn_actions_on = _routed('actions_enabled'), _routed('turn_actions_on')
     latest_run = _routed('latest_run')                                  # heads.py's quiet check
@@ -784,7 +787,7 @@ def _tick(cfg, folder, api, now, out, err, alert=None):
                                              lambda: write_json(state_path, state),
                                              lambda e: limited(state, now, e), heads_alert,
                                              lambda: getattr(api, 'remaining', None) is not None
-                                             and api.remaining < MIN_REMAINING, run_counts),
+                                             and api.remaining < MIN_REMAINING, run_counts, folder),
               lambda h, m: headsmod.fail(state, h.key, now, m, BACKOFF, MAX_WAIT), h) for h in cfg.heads]
     for key, label, work, on_fault, item in jobs:
         if paused is not None:
@@ -975,9 +978,9 @@ def main(argv, api_factory=make_api, out=sys.stdout, err=sys.stderr):
                   f'slot to handle now {iso(e.slot(now))}{login(e.repo)}', file=out)
         for h in cfg.heads:
             print(f'{h.repo} {h.workflow}: heads without a run get one dispatch after {h.grace.seconds // 60} min, '
-                  f'at most {h.per_pass} a pass, while the repository started fewer than {h.runs_per_10} runs in '
-                  f'10 minutes and {h.runs_per_hour} in an hour (held at most {h.max_hold.total_seconds() // 60:.0f} '
-                  'min); '
+                  f'at most {h.per_pass} a pass, while the repository started fewer than {h.jobs_per_10} hosted '
+                  f'jobs in 10 minutes and {h.jobs_per_hour} in an hour (held at most '
+                  f'{h.max_hold.total_seconds() // 60:.0f} min); '
                   + (f'alert when one waits {int(h.quiet.total_seconds()) // 60} min and the repository has no new run'
                      if h.quiet else 'no quiet alert') + login(h.repo), file=out)
         for k in cfg.keep_on:

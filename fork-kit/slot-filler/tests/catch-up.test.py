@@ -17,6 +17,8 @@ BIN = os.environ.get('CATCH_UP_BIN') or os.path.join(KIT, 'bin', 'catch-up-rebas
 # The line .github/.gitattributes carries (its own check: .github/scripts/fork-gitattributes.test.py).
 UNION_ATTRS = 'fork-ci-tests.txt merge=union\n'
 UTC = datetime.timezone.utc
+# The run cap these tests use: one hosted job a fake run, a push taken as 5 (the defaults: README.md, Run cap)
+CAP = {'maxHostedJobsPer10Minutes': 20, 'maxHostedJobsPerHour': 100, 'hostedJobsPerWriter': 5}
 TAG = 'fork-follow/pre-v9-old'
 
 FAKE_GH = r'''
@@ -31,13 +33,24 @@ elif args[:2] == ["pr", "view"]:
     p = os.path.join(d, "comments.jsonl")
     rows = [json.loads(x) for x in open(p)] if os.path.exists(p) else []
     print(json.dumps({"comments": [{"body": r["body"]} for r in rows if r["pr"] == args[2]]}))
-elif args[:1] == ["api"] and "/actions/runs?" in args[1]:   # the run cap's count: runs.json holds created times
+elif args[:1] == ["api"] and "/actions/runs" in args[1]:
+    # the run cap's count (common/hosted_jobs.py): runs.json holds created times, one hosted job each
     if os.path.exists(os.path.join(d, "runs-down")):
         sys.stderr.write("HTTP 502\n")
         sys.exit(1)
+    import zlib
     p = os.path.join(d, "runs.json")
-    since = urllib.parse.parse_qs(args[1].split("?", 1)[1])["created"][0].removeprefix(">=")
-    print(len([t for t in (json.load(open(p)) if os.path.exists(p) else []) if t >= since]))
+    ids = {zlib.crc32(f"{n} {t}".encode()): t for n, t in enumerate(json.load(open(p)) if os.path.exists(p) else [])}
+    path, query = args[1].split("?", 1)
+    q = urllib.parse.parse_qs(query)
+    if path.endswith("/jobs"):
+        print(json.dumps({"total_count": 1, "jobs": [{"status": "completed", "conclusion": "success",
+                                                      "runner_group_name": "GitHub Actions",
+                                                      "started_at": ids[int(path.split("/")[-2])]}]}))
+    else:
+        since, size, page = q["created"][0].removeprefix(">="), int(q["per_page"][0]), int(q["page"][0])
+        rows = [{"id": n, "created_at": t, "status": "completed", "run_attempt": 1} for n, t in ids.items() if t >= since]
+        print(json.dumps({"total_count": len(rows), "workflow_runs": rows[(page - 1) * size:page * size]}))
 elif args[:2] == ["pr", "comment"]:
     fail = os.path.join(d, "comment-fails")   # holds how many posts fail (empty: one)
     if os.path.exists(fail):
@@ -65,6 +78,7 @@ def load():
 
 
 cu = load()
+cu.hosted_jobs.COUNT_TTL_S = 0     # every run counts again here (common/tests/hosted_jobs.test.py tests the cache)
 
 
 class Crash(Exception):
@@ -202,6 +216,7 @@ class Base(unittest.TestCase):
         with open(self.cfg_path, 'w') as f:
             json.dump({'stateDir': self.state, 'queueDir': self.queue, 'repo': 'o/r',
                        'log': os.path.join(self.tmp, 'filler.log'), 'gh': [sys.executable, '-I', fake],
+                       'runCap': CAP,
                        'catchUp': {'origin': self.repo.origin,     # its writers report to their own thread
                                    'writer': {'priority': 7, 'machines': ['main'],
                                               'parentThreadId': 'thread-reviews'}}},
@@ -373,7 +388,7 @@ class CatchUp(Base):
         with open(self.cfg_path) as f:
             cfg = json.load(f)
         with open(self.cfg_path, 'w') as f:
-            json.dump({**cfg, 'runCap': cap}, f)
+            json.dump({**cfg, 'runCap': {**CAP, **cap} if isinstance(cap, dict) else cap}, f)
 
     def after(self, minutes):
         return self.t0 + datetime.timedelta(minutes=minutes)
@@ -386,13 +401,13 @@ class CatchUp(Base):
 
     def test_the_run_cap_holds_pushes_while_the_repository_started_enough_runs(self):
         for runs, cap, pushed, why in (
-                ([], None, [1, 3, 4, 5], '2 PR(s) held by the run cap (0 runs in the last 10 minutes, at most 20; 0 in '
-                 'the last hour, at most 100; plus 4 push(es) of this run, 5 runs each): #6 #7, the oldest for 0 '
+                ([], None, [1, 3, 4, 5], '2 PR(s) held by the run cap (0 hosted jobs in the last 10 minutes, at most 20; 0 in '
+                 'the last hour, at most 100; plus 4 push(es) of this run, 5 jobs each): #6 #7, the oldest for 0 '
                  'minutes (after 30 one goes anyway)'),
-                ([1] * 14 + [30] * 60, None, [1, 3], '(14 runs in the last 10 minutes, at most 20; 74 in the last hour'),
-                ([9] * 20, None, [], '(20 runs in the last 10 minutes, at most 20; 20 in the last hour'),
-                ([30] * 100 + [61] * 9, None, [], '(0 runs in the last 10 minutes, at most 20; 100 in the last hour'),
-                ([1] * 20, {'maxRunsPer10Minutes': 50}, [1, 3, 4, 5, 6, 7], None)):
+                ([1] * 14 + [30] * 60, None, [1, 3], '(14 hosted jobs in the last 10 minutes, at most 20; 74 in the last hour'),
+                ([9] * 20, None, [], '(20 hosted jobs in the last 10 minutes, at most 20; 20 in the last hour'),
+                ([30] * 100 + [61] * 9, None, [], '(0 hosted jobs in the last 10 minutes, at most 20; 100 in the last hour'),
+                ([1] * 20, {'maxHostedJobsPer10Minutes': 50}, [1, 3, 4, 5, 6, 7], None)):
             with self.subTest(runs=len(runs), cap=cap):
                 self.setUp()
                 self.stale(3, 4, 5, 6, 7)
@@ -401,7 +416,8 @@ class CatchUp(Base):
                     self.set_cap(cap)
                 out = self.run_tool(now=self.t0)
                 self.assertEqual(self.pushed(), pushed, out)
-                self.assertEqual(len([c for c in self.calls() if c[0] == 'api']), 2)   # one count a run
+                self.assertEqual(len([c for c in self.calls() if c[0] == 'api' and c[1].endswith('&page=1')
+                                      and '/jobs?' not in c[1]]), 1)   # one count a run
                 st = self.read_state()
                 self.assertEqual(sorted(st['held']), [str(n) for n in self.heads if n not in pushed])
                 self.assertEqual(st['tags'][TAG]['state'], 'pending' if why else 'done')
@@ -412,8 +428,8 @@ class CatchUp(Base):
                     self.assertIn(why, held[0])
 
     def test_a_pr_held_too_long_goes_anyway_one_a_run_the_oldest_first(self):
-        for runs, why in (([1] * 20, '(20 runs in the last 10 minutes'),
-                          ([None], '(its runs could not be counted: gh api repos/o/r/actions/runs?')):
+        for runs, why in (([1] * 20, ' hosted jobs in the last 10 minutes, at most 20'),
+                          ([None], '(its hosted jobs could not be counted: runs of o/r: gh api repos/o/r/actions/runs?')):
             with self.subTest(runs=len(runs)):
                 self.setUp()
                 self.stale(3, 4)
@@ -438,8 +454,8 @@ class CatchUp(Base):
         self.runs(self.t0, *[1] * 20)
         self.run_tool(now=self.t0)                         # only PR 3 is held
         self.mergeable[1] = 'CONFLICTING'
-        self.runs(self.after(5), *[1] * 15)                # room for one push
-        self.run_tool(now=self.after(5))
+        self.runs(self.after(11), *[1] * 15)               # room for one push (the first 20 left the 10 minutes)
+        self.run_tool(now=self.after(11))
         self.assertEqual(self.pushed(), [3])
 
     def test_a_push_past_the_cap_that_origin_refuses_leaves_the_turn_to_the_next_pr(self):
@@ -498,7 +514,8 @@ class CatchUp(Base):
         self.assertNotIn('held', self.read_state())
 
     def test_a_bad_run_cap_is_refused(self):
-        for bad in (5, {'maxRunsPerHour': 0}, {'maxRunsPer10Minutes': 101}, {'maxRunsPerHour': '40'}, {'perHour': 40},
+        for bad in (5, {'maxHostedJobsPerHour': 0}, {'maxHostedJobsPer10Minutes': 5001}, {'hostedJobsPerWriter': 501},
+                    {'maxHostedJobsPerHour': '40'}, {'perHour': 40},
                     {'maxHoldMinutes': 0}, {'maxHoldMinutes': 1441}, {'maxHoldMinutes': True}):
             self.set_cap(bad)
             with self.subTest(bad=bad), self.assertRaises(cu.Refused):

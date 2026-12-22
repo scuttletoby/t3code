@@ -7,7 +7,7 @@
   schedule-kick-install self-check
 
 install copies bin/schedule-kick, sbin/schedule-kick-install, lib/schedulekick/, systemd/, README.md and
-fork-kit/common/{kit_install,machine_file,alert}.py of one release into /usr/local/libexec/schedule-kick/versions/<sha>/ (with
+fork-kit/common/{kit_install,machine_file,alert,hosted_jobs}.py of one release into /usr/local/libexec/schedule-kick/versions/<sha>/ (with
 MANIFEST.sha256), checks the copy, switches the link `current` to it and links /usr/local/bin/schedule-kick and
 /usr/local/sbin/schedule-kick-install to it. With --timer it also writes the kit's timers: the user units
 schedule-kick.service and schedule-kick.timer in /etc/systemd/user/, which run `schedule-kick tick` every 5 minutes,
@@ -54,7 +54,8 @@ class ScheduleKickInstaller(kit_install.Installer):
     LINKS = {'/usr/local/bin/schedule-kick': 'bin/schedule-kick',
              '/usr/local/sbin/schedule-kick-install': 'sbin/schedule-kick-install'}
     SOURCE_FILES = ('bin/schedule-kick', 'sbin/schedule-kick-install', 'README.md', 'common/kit_install.py',
-                    'common/machine_file.py', 'common/alert.py') + tuple(f'systemd/{u}' for u in TIMER_UNITS) \
+                    'common/machine_file.py', 'common/alert.py', 'common/hosted_jobs.py') \
+        + tuple(f'systemd/{u}' for u in TIMER_UNITS) \
         + tuple(f'systemd/system/{u}' for u in SYSTEM_UNITS)
     EXECUTABLE = frozenset({'bin/schedule-kick', 'sbin/schedule-kick-install'})
     PACKAGE = 'schedulekick'
