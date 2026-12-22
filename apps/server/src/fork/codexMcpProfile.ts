@@ -35,7 +35,7 @@ import {
 } from "./mcpT3ToolSets.ts";
 import { GUARD_APPROVALS_ENV, guardApprovalsDir } from "./guardApprovals/guardApprovalsStore.ts";
 import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
-import { codexHasSafePoint, codexSafePointConfig, noteCodexSafePoint } from "./codexSafePoint.ts";
+import { codexSafePointConfig } from "./codexSafePoint.ts";
 import { noteCodexSession } from "./overseerCodexSessions.ts";
 import { overseerSessionNote, roleByPointer } from "./overseerThreads.ts";
 
@@ -246,8 +246,6 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     known.set(child, threadId);
     children.add(child);
     carried.set(child, carriedBy(parent));
-    // Its copy of the parent's config holds the parent's safe-point hook (issue 886).
-    if (codexHasSafePoint(parent)) noteCodexSafePoint(child);
   };
   /** Adopts the Codex thread when Codex says it is a sub-agent of a thread T3 knows. */
   const adoptByRead = (nativeId: string) =>
@@ -358,7 +356,6 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     if (loaded !== undefined) {
       known.set(loaded, threadId);
       carried.set(loaded, carriedHere);
-      if (safePoint !== undefined) noteCodexSafePoint(loaded);
       noteCodexSession(loaded, threadId); // overseer threads file (issue 1510 S4)
     }
     return response;

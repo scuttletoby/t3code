@@ -83,21 +83,24 @@ export const codexSafePointConfig = (
   };
 };
 
-/** Codex threads (native ids) loaded with the hook, oldest first; bounded like the adapter's. */
-const withHook = new Set<string>();
+/**
+ * T3 threads whose Codex session has called the hook in this server's life, oldest first: the proof
+ * that Codex runs it (one with Codex's hooks turned off never calls). Bounded; a forgotten one, or
+ * one not proven yet, reads as having no safe point until its next call reaches the hook.
+ */
+const proven = new Set<string>();
 const MAX_THREADS = 4096;
 
-export const noteCodexSafePoint = (nativeThreadId: string) => {
-  withHook.delete(nativeThreadId);
-  withHook.add(nativeThreadId);
-  for (const oldest of withHook) {
-    if (withHook.size <= MAX_THREADS) break;
-    withHook.delete(oldest);
+const noteProven = (threadId: ThreadId) => {
+  proven.delete(threadId);
+  proven.add(threadId);
+  for (const oldest of proven) {
+    if (proven.size <= MAX_THREADS) break;
+    proven.delete(oldest);
   }
 };
 
-/** A Codex thread this server loaded with the hook. One it forgot reads as having none. */
-export const codexHasSafePoint = (nativeThreadId: string) => withHook.has(nativeThreadId);
+export const codexHasSafePoint = (threadId: string) => proven.has(threadId);
 
 /** Empty: Codex reads the hook's answer as hook output, and an empty one lets the call go on. */
 export const SafePointToolResult = Schema.Struct({});
@@ -110,6 +113,7 @@ export const safePointCall = Effect.fn("codexSafePoint.call")(function* <E, R>(
   caller: Effect.Effect<ThreadId, E, R>,
 ) {
   const threadId = yield* caller;
+  noteProven(threadId);
   // A stop of the turn ends the hook's call, and its signal ends the wait.
   yield* Effect.promise((signal) => waitAtSafePoint({ threadId, nativeIds: [] }, signal));
   return {};

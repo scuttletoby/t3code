@@ -55,7 +55,7 @@ import {
   withCodexMcpProfiles,
   type ProfileById,
 } from "./codexMcpProfile.ts";
-import { codexHasSafePoint, codexSafePointConfig } from "./codexSafePoint.ts";
+import { codexSafePointConfig } from "./codexSafePoint.ts";
 import type { McpProfileResolved, McpProfileSet } from "./mcpProfile.ts";
 import * as T3ToolSets from "./mcpT3ToolSets.ts";
 import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
@@ -756,8 +756,7 @@ describe("withCodexMcpProfiles", () => {
   );
 
   // Does every T3 thread load with the update barrier's safe-point hook, which Codex trusts and
-  // gives time past the barrier's own limit, and does T3 then count the thread as held there
-  // (issue 886 B6)? A load with no T3 thread or no T3 server gets none.
+  // gives time past the barrier's own limit (issue 886 B6)? A load without T3's server gets none.
   it.effect("a T3 thread loads with the update barrier's safe-point hook, trusted", () =>
     Effect.gen(function* () {
       const fake = makeFakeCodex();
@@ -789,18 +788,11 @@ describe("withCodexMcpProfiles", () => {
         ...threadConfig("hooked")["mcp_servers.t3-code"],
         tool_timeout_sec: 7500,
       });
-      assert.isTrue(codexHasSafePoint(id));
-      // Codex's own sub-agent copies the hook with the parent's config.
-      const child = fake.spawnChild(id);
-      yield* fake.emit("item/started", spawned(id, [child]));
-      assert.isTrue(codexHasSafePoint(child));
-
       const bare = (yield* client.request("thread/start", {
         cwd: "/workspace",
         config: { [THREAD_KEY]: "bare" },
       } as never)) as { readonly thread: { readonly id: string } };
       assert.isUndefined(fake.threads.get(bare.thread.id)!.config["hooks.PreToolUse"]);
-      assert.isFalse(codexHasSafePoint(bare.thread.id));
     }),
   );
 
