@@ -29,6 +29,7 @@ import * as ServerConfig from "../config.ts";
 import * as OrchestratorMcpService from "../mcp/OrchestratorMcpService.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -149,9 +150,16 @@ const target: DelegateChecks.DelegateTarget = {
   supportedRuntimeModes: undefined,
 };
 
+/** Upstream's launch service for a parent whose project folder is a Git repository. */
+const launchInGit = Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+  isNonGitProject: () => Effect.succeed(false),
+});
 /** Every service the checks may read but settings fails the test if it is read. */
 const untouchedButSettings = Layer.mergeAll(
   Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+  Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+    isNonGitProject: () => Effect.die("project folder read"),
+  }),
   Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.die("providers read") }),
   Layer.mock(SlotGate.SlotGate)({
     acquire: () => Effect.die("slot acquired"),
@@ -278,6 +286,7 @@ const placementIn = (mode: "off" | "advise") =>
       }),
     }),
     Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+    launchInGit,
     Layer.mock(ProviderRegistry.ProviderRegistry)({
       getProviders: Effect.succeed([] as ReadonlyArray<ServerProvider>),
     }),
@@ -362,12 +371,71 @@ const pacingOff = (mode: "off" | "advise" | "enforce" | "unreadable") =>
             } as never),
     }),
     Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+    launchInGit,
     Layer.mock(ProviderRegistry.ProviderRegistry)({
       getProviders: Effect.succeed([] as ReadonlyArray<ServerProvider>),
     }),
   );
 
 type Target = OrchestratorMcpTarget;
+
+describe("fork delegation checks: a worktree child needs a Git repository (#2395)", () => {
+  it.effect("seat 1 refuses a worktree child where upstream's check finds no repository", () =>
+    Effect.gen(function* () {
+      const askedFor: Array<unknown> = [];
+      const launch = (found: "none" | "plain folder") =>
+        Layer.mock(ThreadLaunchService.ThreadLaunchService)({
+          isNonGitProject: () => Effect.succeed(true),
+          checkWorktreeBase: (input) =>
+            Effect.suspend(() => {
+              askedFor.push(input);
+              return found === "none"
+                ? Effect.fail(
+                    new ThreadLaunchService.ThreadLaunchNotRepositoryError({
+                      projectId: parent.thread.projectId,
+                      projectTitle: "Notes",
+                      workspaceRoot: "/work/notes",
+                    }),
+                  )
+                : Effect.void;
+            }),
+        });
+      const ask = (isolation: "shared" | "worktree", found: "none" | "plain folder") =>
+        DelegateChecks.make(host).pipe(
+          Effect.flatMap((checks) =>
+            checks.beforeWorkspace({
+              isRetry: false,
+              parent,
+              requested: undefined,
+              runtimeMode: undefined,
+              isolation,
+              cwd: undefined,
+              target,
+            }),
+          ),
+          Effect.match({ onFailure: (refusal) => refusal, onSuccess: () => "passed" as const }),
+          // The later layer's launch service stands in for the one in `placementIn`.
+          Effect.provide(Layer.merge(placementIn("off"), launch(found))),
+        );
+      const refused = yield* ask("worktree", "none");
+      assert.notStrictEqual(refused, "passed");
+      if (refused !== "passed") {
+        assert.strictEqual(refused.code, "invalid_request");
+        assert.include(refused.message, 'not a Git repository, so isolation "worktree"');
+      }
+      assert.deepStrictEqual(askedFor, [
+        {
+          projectId: parent.thread.projectId,
+          workspaceStrategy: { type: "worktree", baseRef: "HEAD" },
+        },
+      ]);
+      // A plain folder that tracks repositories (or Scratch) passes upstream's check.
+      assert.strictEqual(yield* ask("worktree", "plain folder"), "passed");
+      assert.strictEqual(yield* ask("shared", "none"), "passed");
+      assert.lengthOf(askedFor, 2, "a shared child asks nothing");
+    }),
+  );
+});
 
 describe("fork delegation checks: a child's own options", () => {
   const effort = { id: "variant", value: "high" } as const;
@@ -837,6 +905,8 @@ describe("fork delegation checks: usage pacing exemptions (#1638)", () => {
         }),
       }),
       Layer.mock(ThreadManagementService.ThreadManagementService)({}),
+      launchInGit,
+      launchInGit,
       Layer.mock(ProviderRegistry.ProviderRegistry)({
         getProviders: Effect.succeed([] as ReadonlyArray<ServerProvider>),
       }),

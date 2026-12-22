@@ -30,6 +30,7 @@ import * as Ref from "effect/Ref";
 import type * as Scope from "effect/Scope";
 
 import { resolveRuntimeMode } from "../mcp/delegatedTaskModes.ts";
+import * as ThreadLaunchService from "../orchestration-v2/ThreadLaunchService.ts";
 import * as ThreadManagementService from "../orchestration-v2/ThreadManagementService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
@@ -372,6 +373,33 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   const steerCuts = SteerIn.makeTaskWaitCuts(threadManagement);
   const profileById = yield* makeThreadMcpProfilesById;
   const assistantMarks = yield* makeAssistantThreadMarks;
+  const threadLaunch = yield* ThreadLaunchService.ThreadLaunchService;
+
+  /**
+   * A worktree child of a project folder with no Git repository is refused before any child
+   * exists; upstream finds out only when the launch fails. `checkWorktreeBase` is
+   * upstream's own check: it passes Scratch and a plain folder that tracks repositories.
+   */
+  const refuseNonGitWorktree = Effect.fn("DelegateChecks.refuseNonGitWorktree")(function* (
+    input: BeforeWorkspaceInput,
+  ) {
+    const projectId = input.parent.thread.projectId;
+    if (input.isolation !== "worktree" || !(yield* threadLaunch.isNonGitProject(projectId))) return;
+    const notRepository = yield* threadLaunch
+      .checkWorktreeBase({ projectId, workspaceStrategy: { type: "worktree", baseRef: "HEAD" } })
+      .pipe(
+        Effect.as(false),
+        Effect.catchTags({ ThreadLaunchNotRepositoryError: () => Effect.succeed(true) }),
+        // Any other answer is upstream's to give, from the launch itself.
+        Effect.orElseSucceed(() => false),
+      );
+    if (notRepository) {
+      return yield* failure(
+        "invalid_request",
+        `This project folder is not a Git repository, so isolation "worktree" cannot create a worktree. Use isolation "shared", or delegate from a project that has a Git repository.`,
+      );
+    }
+  });
   /**
    * A sub-agent of the assistant or of a thread it started is marked as the assistant's on itself
    * (`assistantThreadMarks.ts`), so it keeps the owner's rule when its parent is deleted or the
@@ -846,6 +874,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
       (input.isRetry
         ? Effect.succeed<BeforeWorkspaceResult>({ target: input.target })
         : Effect.gen(function* () {
+            yield* refuseNonGitWorktree(input);
             const target = yield* ownTarget(input.target, input.requested);
             const policyNote = yield* policyCheck("delegate_task", target, input.requested);
             const paced = yield* paceTarget({ ...input, target });

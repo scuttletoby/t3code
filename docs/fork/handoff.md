@@ -208,6 +208,12 @@ account with room that lists the same model (the reason `limit`), at any size fr
 - **A restart before the send** reads the thread again at start (within the same lookback as the
   idle timer) and decides as the run's end would, with the same per-run ids, so at most one
   handoff is sent.
+- **A restart between the send and its start:** upstream's recovery cancels the handoff or write
+  turn as it does any server prompt. Where threads continue after an update
+  (`continueThreadsAfterServerUpdate`), the start sends it once more (the handoff as its `:retry1`,
+  the write turn as its `:resend`), never a third time, and the queue recovery held waits for that
+  send. Only the event's command id tells recovery's cancel from a person's
+  (`recoveryCancels.ts`). With the setting off, or when the send does not go, the queue resumes.
 
 ## Hand off now
 

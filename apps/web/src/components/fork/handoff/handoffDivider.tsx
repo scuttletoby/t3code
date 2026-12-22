@@ -37,6 +37,7 @@ const HANDOFF_HEADER = /^\[T3 handoff ([1-9]\d{0,8})\]/;
 const HANDOFF_WRITE_PREFIX = "handoff-write:";
 const HANDOFF_ACCOUNT_SUFFIX = ":account";
 const HANDOFF_FALLBACK_SUFFIX = ":fallback";
+const HANDOFF_RESEND_MARK = ":resend";
 /** The line every write turn's prompt holds (server `handoffWriteText`). */
 const HANDOFF_WRITE_LINE = "Start your reply with this line, alone: [T3 handoff notes]";
 /** The first line of the old session's notes reply (server `HANDOFF_AGENT_MARKER`). */
@@ -66,7 +67,7 @@ export function parseHandoffMessageId(threadId: string, messageId: string): stri
   return rest === "" ? null : rest;
 }
 
-/** Parses `handoff-write:<thread>:<run>[:account][:fallback][:loud]` for `threadId`; null for any other id. */
+/** Parses `handoff-write:<thread>:<run>[:resend][:account][:fallback][:loud]` for `threadId`; null for any other id. */
 function parseHandoffWriteId(threadId: string, messageId: string): string | null {
   const prefix = `${HANDOFF_WRITE_PREFIX}${threadId}:`;
   if (!messageId.startsWith(prefix)) return null;
@@ -74,6 +75,7 @@ function parseHandoffWriteId(threadId: string, messageId: string): string | null
   if (rest.endsWith(HANDOFF_LOUD_SUFFIX)) rest = rest.slice(0, -HANDOFF_LOUD_SUFFIX.length);
   if (rest.endsWith(HANDOFF_FALLBACK_SUFFIX)) rest = rest.slice(0, -HANDOFF_FALLBACK_SUFFIX.length);
   if (rest.endsWith(HANDOFF_ACCOUNT_SUFFIX)) rest = rest.slice(0, -HANDOFF_ACCOUNT_SUFFIX.length);
+  if (rest.endsWith(HANDOFF_RESEND_MARK)) rest = rest.slice(0, -HANDOFF_RESEND_MARK.length);
   return rest === "" ? null : rest;
 }
 
