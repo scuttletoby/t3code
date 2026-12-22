@@ -1,14 +1,15 @@
 /**
- * Fork: where a Claude tool call meets the account order's clean pause (cleanPause.ts, issue 881).
- * The handoff service owns the decision but is built above the provider adapters, so it registers
- * its check here when it starts and the adapter's hook (claudeMcpProfile.ts) asks through it. No
- * check registered (a server or test without the handoff service): every call runs.
+ * Fork: where a Claude tool call meets the account order's clean pause (issue 881) and the update
+ * barrier (issue 886). The handoff service and the work gate are built above the provider adapters,
+ * so they register here and the adapter's hook (claudeMcpProfile.ts) asks through them. None
+ * registered (a server or test without them): every call runs.
  */
 import type { HookCallbackMatcher } from "@anthropic-ai/claude-agent-sdk";
 import type { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import type * as Scope from "effect/Scope";
 
+import { UPDATE_HOLD_MAX_AGE_MS } from "../workAdmission.ts";
 import type { CleanPauseToolCall } from "./cleanPause.ts";
 import { startsSessionBackgroundWork } from "./handoff/handoffDecision.ts";
 
@@ -38,10 +39,67 @@ export type CompactReport = (report: {
   readonly trigger: string;
 }) => void;
 
+/** Waits while the update barrier is up; resolves `true` once it lifted, `false` if none was up. */
+export type UpdateBarrierWait = (signal: AbortSignal) => Promise<boolean>;
+
 const RUN: CleanPauseGateAnswer = { kind: "run" };
 
 let registered: CleanPauseCheck | undefined;
 let compactReport: CompactReport | undefined;
+let barrierWait: UpdateBarrierWait | undefined;
+
+/** Calls waiting at the safe point, by tool use id: the barrier status and the supervisor read it. */
+const heldCalls = new Map<string, { readonly threadId: ThreadId; readonly agentId?: string }>();
+
+/**
+ * What waits for the barrier now: the threads, and the native ids of their held calls and of the
+ * Claude sub-agents those calls belong to (a sub-agent's item carries its agent id).
+ */
+export const heldAtUpdateBarrier = () => ({
+  threadIds: new Set([...heldCalls.values()].map((call) => String(call.threadId))),
+  nativeIds: new Set(
+    [...heldCalls].flatMap(([id, call]) =>
+      call.agentId === undefined ? [id] : [id, call.agentId],
+    ),
+  ),
+});
+
+/** Registers the work gate's barrier wait for the scope's life, like {@link registerCleanPauseCheck}. */
+export const registerUpdateBarrierWait = (
+  wait: UpdateBarrierWait,
+): Effect.Effect<void, never, Scope.Scope> =>
+  Effect.acquireRelease(
+    Effect.sync(() => {
+      barrierWait = wait;
+    }),
+    () =>
+      Effect.sync(() => {
+        if (barrierWait === wait) barrierWait = undefined;
+      }),
+  );
+
+/**
+ * Holds the call at the safe point while the barrier is up, so the run stays running and a stop
+ * writes its continuation. Fails open: no wait registered or a wait that errs lets the call run.
+ */
+async function waitAtSafePoint(
+  call: { readonly id: string; readonly threadId: ThreadId; readonly agentId?: string },
+  signal: AbortSignal,
+) {
+  const wait = barrierWait;
+  if (wait === undefined || signal.aborted) return false;
+  heldCalls.set(call.id, {
+    threadId: call.threadId,
+    ...(call.agentId === undefined ? {} : { agentId: call.agentId }),
+  });
+  try {
+    return await wait(signal);
+  } catch {
+    return false;
+  } finally {
+    heldCalls.delete(call.id);
+  }
+}
 
 /**
  * Registers `check` (and `onCompact`) for the scope's life; a later registration replaces it, its
@@ -80,15 +138,22 @@ export async function askCleanPause(ask: Parameters<CleanPauseCheck>[0]) {
   }
 }
 
+// Claude Code lets a call go ahead when its hook times out: past the barrier's own limit, as it
+// lifts itself by then (UPDATE_HOLD_MAX_AGE_MS).
+const HOOK_TIMEOUT_SECONDS = Math.ceil(UPDATE_HOLD_MAX_AGE_MS / 1000) + 300;
+
 /**
  * The PreToolUse matcher for one thread's Claude queries: every tool, a sub-agent's calls too (they
  * spend the same account). A held call is refused before it starts; its refusal tells the agent to
- * end the turn, whose end hands the thread off.
+ * end the turn, whose end hands the thread off. That refusal comes first; otherwise, while the
+ * update barrier is up, the call waits here for the lift and is then asked again.
  */
 export const cleanPauseHook = (threadId: ThreadId): HookCallbackMatcher => ({
+  timeout: HOOK_TIMEOUT_SECONDS,
   hooks: [
-    async (input) => {
+    async (input, _toolUseId, { signal }) => {
       let ask: Parameters<CleanPauseCheck>[0];
+      let agentId: string | undefined;
       try {
         if (input.hook_event_name !== "PreToolUse") return {};
         const { tool_use_id: id, tool_name: name, tool_input: toolInput } = input;
@@ -105,10 +170,19 @@ export const cleanPauseHook = (threadId: ThreadId): HookCallbackMatcher => ({
           ...(typeof input.agent_id === "string" ? { subagent: true } : {}),
           ...(startsSessionBackgroundWork(name, toolInput) ? { startsBackground: true } : {}),
         };
+        agentId = typeof input.agent_id === "string" ? input.agent_id : undefined;
       } catch {
         return {};
       }
-      const answer = await askCleanPause(ask);
+      let answer = await askCleanPause(ask);
+      if (answer.kind !== "hold") {
+        const call = { id: ask.tool.id, threadId, ...(agentId === undefined ? {} : { agentId }) };
+        if (await waitAtSafePoint(call, signal)) {
+          // Stopped while it waited: the call never starts, whatever this answers.
+          if (signal.aborted) return {};
+          answer = await askCleanPause(ask);
+        }
+      }
       if (answer.kind === "run") return {};
       if (answer.kind === "note") {
         return {
