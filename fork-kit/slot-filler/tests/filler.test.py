@@ -782,7 +782,6 @@ class Caps(Base):
                       out.getvalue())
 
     def test_the_start_asks_for_the_model_effort_parent_and_machine(self):
-        self.cfg['machines']['north']['worktreeIsolation'] = True     # opted in: its project is a git checkout
         self.item('w1', machines=['north'], role='worker', isolation='worktree')
         self.run_filler()
         b = self.w.api.starts[0]
@@ -1529,7 +1528,8 @@ class LinkedMachines(Base):
         self.assertNotIn('projectId', targets['Task w2'])
 
     def test_worktree_isolation_on_a_machine_without_it_is_refused_when_read(self):
-        self.item('wt1', machines=['north'], isolation='worktree')            # linked: off by default
+        self.cfg['machines']['north']['worktreeIsolation'] = False            # not a git checkout either
+        self.item('wt1', machines=['north'], isolation='worktree')
         self.cfg['machines']['local']['worktreeIsolation'] = False            # not a git checkout
         self.item('wt2', machines=['local'], isolation='worktree')
         self.run_filler()
@@ -1544,6 +1544,7 @@ class LinkedMachines(Base):
 
     def test_a_worktree_item_without_machines_runs_only_where_it_can(self):
         self.cfg['machines']['local']['maxAgents'] = 0
+        self.cfg['machines']['north']['worktreeIsolation'] = False
         self.item('wt1', isolation='worktree')
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])
@@ -1557,9 +1558,47 @@ class LinkedMachines(Base):
         self.run_filler()
         self.assertTrue(any('refused wt2.json: "isolation": "worktree" cannot run on local, north' in l
                             for l in self.log_lines()))
-        self.item('w3', machines=['north'])                                    # no isolation: fine there
+        self.item('w3', kind='other', machines=['north'])                      # no isolation: fine there
         self.run_filler()
         self.assertIn('w3', self.started_ids())
+
+    def test_a_writer_on_a_linked_machine_gets_its_own_worktree(self):
+        # 12-19: two writers on a linked machine shared its project checkout; one switched the branch under the
+        # other's uncommitted edits.
+        self.cfg['machines']['north'].update(maxAgents=8, maxWriters=8)
+        self.item('w1', machines=['north'])
+        self.item('l1', kind='lens', machines=['north'])
+        self.item('w2', machines=['local'])
+        self.item('w3', machines=['north'], isolation='shared')                # the owner's explicit choice stands
+        self.run_filler()
+        self.assertEqual({b['task']['title']: b['task'].get('isolation') for b in self.w.api.starts},
+                         {'Task w1': 'worktree', 'Task l1': None, 'Task w2': None, 'Task w3': 'shared'})
+        self.cfg['machines']['north']['worktreeIsolation'] = False             # no worktree there: no writer either
+        self.item('w4', machines=['north'])
+        self.item('l2', kind='lens', machines=['north'])
+        self.run_filler()
+        self.assertNotIn('w4', self.started_ids())
+        self.assertIn('l2', self.started_ids())
+        self.assertTrue(any('waiting w4' in l and 'north has no worktree isolation (a writer on a linked machine '
+                            'needs its own worktree)' in l for l in self.log_lines()), self.log_lines())
+
+    def test_a_writers_retry_asks_for_the_same_worktree_and_an_unpushed_parent_only_backs_off(self):
+        self.item('w1', machines=['north'])
+        self.w.api.refuse_next = [('orchestration_error', 'stopped answering'),
+                                  ('parent_not_pushed', 'Isolation "worktree" on a linked machine starts the child '
+                                   "from the parent's pushed commit.")]
+        self.run_filler()                                  # unclear: pinned to north, asked again with the same id
+        self.w.now = lambda: NOW + datetime.timedelta(seconds=61)
+        self.run_filler()                                  # a clear refusal: nothing started, the slot kept
+        self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
+        self.assertTrue(any('refused w1 on north: parent_not_pushed' in l for l in self.log_lines()))
+        self.assertFalse(any('not keeping a slot on north for w1' in l for l in self.log_lines()))
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=20)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        bodies = self.w.api.starts
+        self.assertEqual([b['task']['isolation'] for b in bodies], ['worktree'] * 3)
+        self.assertEqual(bodies[0]['requestId'], bodies[1]['requestId'])
 
 
 class OtherRepos(Base):
@@ -6944,9 +6983,16 @@ MUTATIONS = {
         "            if True:\n                return account, None\n",
         'AccountFallback.test_a_full_first_account_falls_back_to_the_second'),
     'worktree isolation is checked': (
-        "        return bool(m.get('worktreeIsolation', not m.get('environmentId')))\n",
+        "        return bool(self.cfg['machines'][name].get('worktreeIsolation', True))\n",
         "        return True\n",
         'LinkedMachines.test_worktree_isolation_on_a_machine_without_it_is_refused_when_read'),
+    'a writer on a linked machine gets its own worktree': (
+        "        return 'worktree' if it['kind'] == 'writer' and self.cfg['machines'][name].get('environmentId') else None\n",
+        "        return None\n",
+        'LinkedMachines.test_a_writer_on_a_linked_machine_gets_its_own_worktree'),
+    'an unpushed parent is a clear refusal': (
+        "'bad_request', 'parent_not_pushed'))", "'bad_request'))",
+        'LinkedMachines.test_a_writers_retry_asks_for_the_same_worktree_and_an_unpushed_parent_only_backs_off'),
     'a usage refusal holds only that account': (
         "        usage = bool(account) and code.startswith('usage_')\n", "        usage = False\n",
         'AccountFallback.test_a_pacing_hold_on_the_first_moves_to_the_second_while_its_meter_is_low'),
