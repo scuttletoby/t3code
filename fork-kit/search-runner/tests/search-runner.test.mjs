@@ -16,7 +16,8 @@ const ROOT = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "search-runner-te
 NodeTest.after(() => NodeFS.rmSync(ROOT, { recursive: true, force: true }));
 
 // The generator writes design.json from its parameters. With a file "stop-at-<n>" beside it, its n-th call kills the
-// runner (a real stop half-way) and removes the file, so the next run goes through.
+// runner (a real stop half-way) and removes the file, so the next run goes through. A rehearsal's step also keeps the
+// steps before it (read from prevDir) in its design's history.
 const GENERATOR = `
 import * as fs from "node:fs";
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
@@ -25,7 +26,12 @@ fs.appendFileSync(here + "calls.log", "gen " + input.variant + "\\n");
 const calls = fs.readFileSync(here + "calls.log", "utf8").split("\\n").filter((l) => l.startsWith("gen ")).length;
 const stop = here + "stop-at-" + calls;
 if (fs.existsSync(stop)) { fs.rmSync(stop); process.kill(process.ppid, "SIGKILL"); process.exit(1); }
-fs.writeFileSync(input.dir + "/design.json", JSON.stringify({ params: input.params, seed: input.seed }));
+const design = { params: input.params, seed: input.seed };
+if (input.step) {
+  const before = input.prevDir ? JSON.parse(fs.readFileSync(input.prevDir + "/design.json", "utf8")).history : [];
+  design.history = [...before, input.step];
+}
+fs.writeFileSync(input.dir + "/design.json", JSON.stringify(design));
 `;
 
 // The simulator: layouts "a" and "a2" are near twins that score best; "b" differs and scores lower. Each variant gets
@@ -36,7 +42,8 @@ import { encodePng } from ${JSON.stringify(PNG)};
 const input = JSON.parse(fs.readFileSync(0, "utf8"));
 const here = new URL(".", import.meta.url).pathname;
 fs.appendFileSync(here + "calls.log", "sim " + input.variant + "\\n");
-const design = JSON.parse(fs.readFileSync(input.dir + "/design.json", "utf8"));
+const last = input.steps ? input.dir + "/step-" + input.steps : input.dir;
+const design = JSON.parse(fs.readFileSync(last + "/design.json", "utf8"));
 const offset = Number(process.argv[2] ?? 0);
 const table = { a: [0.95, 0.9, 0.1], a2: [0.94, 0.9, 0.11], b: [0.5, 0.1, 0.9], h: [0.7, 0.5, 0.5] };
 const [score, x, y] = table[design.params.layout];
@@ -174,6 +181,70 @@ NodeTest.test(
     NodeAssert.deepEqual(NodeFS.readFileSync(NodePath.join(w.out, "search.json")), first);
   },
 );
+
+NodeTest.test(
+  "a rehearsal resumes at the step it stopped at; a longer one keeps the steps done",
+  () => {
+    const generator = { command: [process.execPath, "gen.mjs"], version: "1", steps: 3 };
+    const w = workspace({ count: 2, generator });
+    // Variant 1 does steps 1-3; the run is stopped in variant 2's step 2 (the 5th generator call).
+    NodeFS.writeFileSync(NodePath.join(w.dir, "stop-at-5"), "");
+    NodeAssert.notEqual(w.run().status, 0);
+    NodeAssert.deepEqual(w.calls(), { gen: 5, sim: 1, product: 0 });
+    ok(w.run());
+    NodeAssert.deepEqual(w.calls(), { gen: 2, sim: 1, product: 0 }, "variant 2 resumes at step 2");
+    const last = (steps) =>
+      JSON.parse(
+        NodeFS.readFileSync(
+          NodePath.join(
+            w.out,
+            "variants",
+            w.report().variants[1].key,
+            "out",
+            `step-${steps}`,
+            "design.json",
+          ),
+          "utf8",
+        ),
+      );
+    NodeAssert.deepEqual(last(3).history, [1, 2, 3]);
+    w.writeSpec({ ...w.spec, generator: { ...generator, steps: 5 } });
+    ok(w.run());
+    NodeAssert.deepEqual(
+      w.calls(),
+      { gen: 4, sim: 2, product: 0 },
+      "steps 4 and 5 only, scored again",
+    );
+    NodeAssert.deepEqual(last(5).history, [1, 2, 3, 4, 5]);
+    ok(w.run());
+    NodeAssert.deepEqual(w.calls(), { gen: 0, sim: 0, product: 0 });
+    // Without steps the generator's output is one folder again: every variant is made again.
+    w.writeSpec({ ...w.spec, generator: { ...generator, steps: undefined } });
+    ok(w.run());
+    NodeAssert.deepEqual(w.calls(), { gen: 2, sim: 2, product: 0 });
+  },
+);
+
+NodeTest.test("a missing tool stops the run before any command runs, naming it", () => {
+  const w = workspace({ generator: { command: ["no-such-scene-tool"], version: "1" } });
+  const r = w.run();
+  NodeAssert.equal(r.status, 2, r.stderr);
+  NodeAssert.match(r.stderr, /generator needs no-such-scene-tool, which is not on PATH/);
+  NodeAssert.equal(
+    NodeFS.existsSync(NodePath.join(w.out, "variants")),
+    false,
+    "no record is written",
+  );
+  w.writeSpec({
+    ...w.spec,
+    generator: { command: [process.execPath, "gen.mjs"], version: "1" },
+    evaluators: [{ ...w.spec.evaluators[0], needs: ["no-such-blender"] }],
+  });
+  const needs = w.run();
+  NodeAssert.equal(needs.status, 2, needs.stderr);
+  NodeAssert.match(needs.stderr, /evaluator walk needs no-such-blender, which is not on PATH/);
+  NodeAssert.deepEqual(w.calls(), { gen: 0, sim: 0, product: 0 });
+});
 
 NodeTest.test(
   "near-identical winners collapse to one finalist, with its best and worst approach",
