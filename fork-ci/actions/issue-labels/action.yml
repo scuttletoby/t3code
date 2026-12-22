@@ -1,8 +1,8 @@
 name: issue-labels
 description: >-
   Keeps a repository's issue labels in line with GitHub's own links and with agent claims, using the fork kit's label
-  tool (fork-kit/labels): `status` puts size:big on an issue with sub-issues and status:blocked on one an open issue
-  blocks, `stale` takes off agent claims older than `hours` that no open pull request mentions, `sync` creates and
+  tool (fork-kit/labels): `status` puts size:big on an issue with sub-issues, status:blocked on one an open issue
+  blocks and status:needs-labels on one that lacks a required group, `stale` takes off agent claims older than `hours` that no open pull request mentions, `sync` creates and
   fixes the labels from the config. A dry run unless `apply` is true. GitHub only; needs gh and python3. Usage:
   README.md next to this file.
 inputs:
