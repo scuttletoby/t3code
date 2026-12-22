@@ -17,6 +17,7 @@ import type * as Path from "effect/Path";
 
 import * as ServerConfig from "../../config.ts";
 import {
+  cleanGuardRequests,
   consumeGuardOverride,
   declinedText,
   decideGuardApproval,
@@ -35,6 +36,7 @@ import {
   makeOverrideMemoryStore,
   OVERRIDE_VALID_MS,
   overrideSha,
+  PENDING_MS,
 } from "./guardApprovalsStore.ts";
 
 const withConfig = <A, E>(
@@ -647,6 +649,77 @@ it.effect("override: declined request refuses consume; missing threadId or bad s
         ),
         { approved: false, reason: "declined", id },
       );
+    }),
+  ),
+);
+
+// Issue 2404: a request's file goes once nothing needs it, and its approval still works once.
+it.effect("requests are removed once decided or expired; cleaning again changes nothing", () =>
+  withConfig(
+    Effect.gen(function* () {
+      const store = yield* makeGuardApprovalsStore;
+      const overrides = makeOverrideMemoryStore();
+      const dir = store.dir!;
+      const files = () => NodeFS.readdirSync(NodePath.join(dir, "requests")).toSorted();
+      const world = fakeWorld(TREE);
+      const allow = (id: string, by: GuardApprovalsWorld = world, at = NOW) =>
+        decideGuardApproval(
+          store,
+          by,
+          { id, decision: "approve", commandSha256: OVERRIDE_SHA, cwd: CWD },
+          at,
+          overrides,
+        );
+
+      // Allowed: the file goes at once, a second tap finds the first, the approval passes once.
+      const allowed = "8888888888888888";
+      writeRequest(dir, `${allowed}.json`, overrideRequest(allowed, "child"));
+      assert.strictEqual((yield* allow(allowed)).state, "decided");
+      assert.deepStrictEqual(files(), []);
+      assert.strictEqual((yield* allow(allowed)).state, "already");
+      const use = (toolUseId: string) =>
+        consumeGuardOverride(
+          overrides,
+          { guard: "usage-guard", threadId: "child", inputSha256: OVERRIDE_SHA, toolUseId },
+          NOW + 1000,
+        ).approved;
+      assert.deepStrictEqual([use("tu_1"), use("tu_2")], [true, false]);
+
+      // Left by an older version: a decided request's file, and undecided ones past their life.
+      writeRequest(dir, `${allowed}.json`, overrideRequest(allowed, "child"));
+      const oldOverride = { createdAt: NOW - OVERRIDE_VALID_MS };
+      writeRequest(
+        dir,
+        "9999999999999999.json",
+        overrideRequest("9999999999999999", "child", oldOverride),
+      );
+      const oldCommand = { createdAt: NOW - PENDING_MS };
+      writeRequest(dir, "aaaaaaaaaaaaaaa1.json", request("aaaaaaaaaaaaaaa1", "child", oldCommand));
+      // Still needed: an open request, and a decision whose wake failed (the next tap sends it).
+      const open = "bbbbbbbbbbbbbbb1";
+      writeRequest(dir, `${open}.json`, overrideRequest(open, "child"));
+      const unwoken = "ccccccccccccccc1";
+      writeRequest(dir, `${unwoken}.json`, overrideRequest(unwoken, "child"));
+      const failed = yield* allow(
+        unwoken,
+        fakeWorld(TREE, () => "failed"),
+      );
+      assert.strictEqual(failed.state === "decided" ? failed.wake.type : null, "failed");
+      // An approved command's file too: the wake of a long command points at it.
+      const command = "ddddddddddddddd1";
+      writeRequest(dir, `${command}.json`, request(command, "child"));
+      yield* decideGuardApproval(store, world, tap(command), NOW, overrides);
+
+      const kept = [open, unwoken, command].map((id) => `${id}.json`);
+      for (const at of [NOW, NOW + 1]) {
+        yield* cleanGuardRequests(store, at, overrides);
+        assert.deepStrictEqual(files(), kept);
+      }
+      // A restart loses the unused approval, so its file must not keep the guard from asking anew.
+      yield* cleanGuardRequests(store, NOW + 2, makeOverrideMemoryStore());
+      assert.deepStrictEqual(files(), [`${open}.json`, `${command}.json`]);
+      yield* cleanGuardRequests(store, NOW + DECISION_VALID_MS, overrides);
+      assert.deepStrictEqual(files(), []);
     }),
   ),
 );

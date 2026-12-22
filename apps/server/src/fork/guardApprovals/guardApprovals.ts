@@ -440,6 +440,50 @@ const decideLocked = Effect.fn("fork.guardApprovals.decideLocked")(function* (
   } satisfies Step;
 });
 
+/**
+ * Whether nothing needs the request's file any more. Undecided: its life is over. Decided: the
+ * decision's life is over, its override cannot be used (used, or lost in a restart), or its wake
+ * went out. An approved command's file stays until then: a long command's wake points at it.
+ */
+const requestDone = Effect.fn("fork.guardApprovals.requestDone")(function* (
+  store: Pick<GuardApprovalsStore, "ledger">,
+  request: GuardRequest,
+  now: number,
+  overrides?: OverrideMemoryStore,
+) {
+  const recorded = yield* store.ledger(request.id);
+  if (recorded.type === "unreadable") return false;
+  if (recorded.type === "none") return request.createdAt <= now - lifeMsOf(request);
+  const { entry } = recorded;
+  if (entry.until <= now) return true;
+  if (request.kind === "override" && entry.decision === "approved") {
+    return entry.wokenAt !== null || !(overrides?.hasLive(entry.id, now) ?? false);
+  }
+  return entry.wokenAt !== null && entry.decision === "declined";
+});
+
+/**
+ * Removes the request files nothing needs any more; safe to run again at any time. The ledger entry
+ * stays, so a removed request can never be decided a second time, nor its approval be used twice.
+ */
+export const cleanGuardRequests = Effect.fn("fork.guardApprovals.clean")(function* (
+  store: Pick<GuardApprovalsStore, "read" | "ledger" | "removeRequest">,
+  now: number,
+  overrides?: OverrideMemoryStore,
+) {
+  yield* deciding.withPermits(1)(
+    Effect.gen(function* () {
+      const read = yield* store.read;
+      if (!read.ok) return;
+      for (const request of read.requests) {
+        if (yield* requestDone(store, request, now, overrides)) {
+          yield* store.removeRequest(request.id);
+        }
+      }
+    }),
+  );
+});
+
 export const decideGuardApproval = Effect.fn("fork.guardApprovals.decide")(function* (
   store: GuardApprovalsStore,
   world: GuardApprovalsWorld,
@@ -454,6 +498,7 @@ export const decideGuardApproval = Effect.fn("fork.guardApprovals.decide")(funct
   }
   // Outside the lock: a slow wake never holds up another tap or the list.
   const wake = yield* wakeOnce(store, world, step.wake, now);
+  yield* cleanGuardRequests(store, now, overrides);
   return { ...step.answer, wake } satisfies GuardApprovalDecideAnswer;
 });
 
