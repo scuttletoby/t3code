@@ -1646,6 +1646,19 @@ class Status(BackBase):
         self.assertIn(f'FAIL  http: http://127.0.0.1:{self.m.port} is not the live server: pid {self.m.server.pid} '
                       'does not listen there; the host the server recorded (192.0.2.1) is not an address of this', out)
 
+    def test_the_port_on_another_address_is_held_on_loopback_too(self):
+        # #2513: the kernel picks a port free on 127.0.0.2 only; the first pick here is taken on 127.0.0.1.
+        taken = socket.create_server(('127.0.0.1', 0))
+        self.addCleanup(taken.close)
+        picks, pick = iter([taken.getsockname()[1]]), fx.listener
+        with mock.patch.object(fx, 'listener', lambda host, says=None, port=0: pick(host, says, next(picks, port))):
+            self.m.listen('127.0.0.2')
+        self.assertNotEqual(self.m.port, taken.getsockname()[1])
+        with socket.socket() as other, self.assertRaises(OSError):
+            other.bind(('127.0.0.1', self.m.port))   # held there: nothing else takes it
+        with self.assertRaises(ConnectionRefusedError):
+            socket.create_connection(('127.0.0.1', self.m.port), timeout=5).close()   # and nothing answers there
+
     def test_http_reaches_a_server_on_all_addresses_over_loopback(self):
         for host in ('0.0.0.0', '::') if socket.has_dualstack_ipv6() else ('0.0.0.0',):
             with self.subTest(host):
