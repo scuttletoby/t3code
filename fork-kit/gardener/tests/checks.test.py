@@ -941,6 +941,56 @@ class InstallDrift(Check):
         self.assertEqual(self.ids(found), ['install-drift.unreadable'])
 
 
+class UsagePace(Check):
+    """usage-pace reads only the usage-pace.json the T3 server writes (apps/server/src/fork/fleetUsage/usagePace.ts)."""
+
+    def pace_file(self, *accounts, text=None):
+        path = os.path.join(self.tmp, 'userdata', 'usage-pace.json')
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            f.write(text if text is not None else json.dumps(
+                {'version': 1, 'writtenAt': '2026-11-23T10:00:00.000Z', 'accounts': list(accounts)}))
+        return path
+
+    def account(self, key, used, elapsed, verdict='ahead', reset_hours=48, standing=None, **more):
+        resets = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=reset_hours)
+        window = {'id': 'seven_day', 'kind': 'weekly', 'label': 'Weekly', 'verdict': verdict, 'usedPercent': used,
+                  'elapsedPercent': elapsed, 'aheadPoints': used - elapsed, 'resetsAt': resets.isoformat()}
+        return {'key': key, 'driver': 'claudeAgent', 'standing': standing or verdict.replace('onPace', 'room'),
+                'checkedAt': '2026-11-23T09:59:00.000Z', 'windows': [window], **more}
+
+    def test_an_account_ahead_by_more_than_the_threshold_is_one_warning(self):
+        path = self.pace_file(self.account('a' * 32, 50, 25), self.account('b' * 32, 30, 25))
+        found = self.run_check('usage-pace', {'file': path})
+        self.assertEqual(self.ids(found), ['usage-pace.ahead', 'usage-pace.summary'])
+        [warn] = [f for f in found if f['severity'] == 'warn']
+        self.assertEqual(warn['text'], 'claudeAgent account aaaaaaaa is 25 points ahead of pace: Weekly 50% used with '
+                                       '25% of the window gone (read 2026-11-23 09:59 UTC)')
+        self.assertEqual(self.ids(self.run_check('usage-pace', {'file': path, 'aheadPoints': 30})),
+                         ['usage-pace.summary'])
+
+    def test_a_torn_file_is_unreadable_never_zero(self):
+        whole = json.dumps({'version': 1, 'writtenAt': '2026-11-23T10:00:00.000Z',
+                            'accounts': [self.account('a' * 32, 50, 25)]})
+        for text in (whole[:len(whole) // 2], '', json.dumps({'version': 2, 'accounts': []})):
+            with self.subTest(text=text[:20]):
+                found = self.run_check('usage-pace', {'file': self.pace_file(text=text)})
+                self.assertEqual([(f['id'], f['severity']) for f in found], [('usage-pace.unreadable', 'warn')])
+
+    def test_no_read_is_no_data_and_a_read_of_a_reset_window_is_stale(self):
+        never = {'key': 'c' * 32, 'driver': 'codex', 'standing': 'unknown', 'unknownReason': 'noReading',
+                 'checkedAt': None, 'windows': []}
+        path = self.pace_file(never, self.account('d' * 32, 90, 10, reset_hours=-1))
+        found = self.run_check('usage-pace', {'file': path})
+        self.assertEqual(self.ids(found), ['usage-pace.no-data', 'usage-pace.stale', 'usage-pace.summary'])
+        self.assertEqual(found[-1]['text'], '2 accounts (written 2026-11-23 10:00 UTC): 0 ahead of pace by more than '
+                                            '20 points, 0 within it, 1 no data, 1 stale, 0 without limits')
+
+    def test_no_file_is_a_note(self):
+        found = self.run_check('usage-pace', {'file': os.path.join(self.tmp, 'none', 'usage-pace.json')})
+        self.assertEqual([(f['id'], f['severity']) for f in found], [('usage-pace.no-file', 'info')])
+
+
 class EfficiencyDone(Check):
     """#2388: an efficiency issue is done only when a merged pull request closed it, the change runs on this machine
     (each kit it changed runs a release with its merge) and it names what enforces it (`Enforced by: <path>`)."""

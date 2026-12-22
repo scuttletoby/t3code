@@ -1,0 +1,116 @@
+#!/usr/bin/python3 -IB
+"""usage-pace: each account's usage against its pace, from the usage-pace.json this machine's T3 server writes at
+each usage read (apps/server/src/fork/fleetUsage/usagePace.ts). Report only; it reads that one file and nothing else.
+
+Options:
+  file         the file (default: $T3CODE_HOME/userdata/usage-pace.json, else ~/.t3/userdata/usage-pace.json)
+  aheadPoints  20: a window the server judges ahead of pace by more than this many points (used % minus the share of
+               the window gone) is a warning
+"""
+import datetime, json, os, stat, sys
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
+from gardener.contract import emit, read_context  # noqa: E402
+
+MAX_BYTES = 1 << 20
+FIX_SERVER = 'update or restart this machine\'s T3 server; it writes the file again at its next usage read'
+
+ctx = read_context()
+opt = ctx['options']
+home = os.environ.get('T3CODE_HOME') or os.path.join(os.path.expanduser('~'), '.t3')
+path = os.path.expanduser(opt.get('file') or os.path.join(home, 'userdata', 'usage-pace.json'))
+limit = opt.get('aheadPoints', 20)
+if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not 0 <= limit <= 100:
+    raise SystemExit('usage-pace: option aheadPoints must be a number from 0 to 100')
+
+
+def when(text):
+    """An ISO time as an aware datetime; None when it is not one."""
+    try:
+        t = datetime.datetime.fromisoformat(text.replace('Z', '+00:00'))
+    except (AttributeError, TypeError, ValueError):
+        return None
+    return t if t.tzinfo else None
+
+
+def number(v):
+    return v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))
+
+
+def valid(doc):
+    """The server's version 1 shape, whole; a torn or foreign file is never read in part."""
+    if not (isinstance(doc, dict) and doc.get('version') == 1 and when(doc.get('writtenAt'))
+            and isinstance(doc.get('accounts'), list)):
+        return False
+    for a in doc['accounts']:
+        if not (isinstance(a, dict) and isinstance(a.get('key'), str) and isinstance(a.get('driver'), str)
+                and a.get('standing') in ('ahead', 'room', 'noLimits', 'unknown')
+                and (a.get('checkedAt') is None or when(a['checkedAt'])) and isinstance(a.get('windows'), list)):
+            return False
+        for w in a['windows']:
+            if not (isinstance(w, dict) and isinstance(w.get('label'), str) and isinstance(w.get('verdict'), str)
+                    and all(number(w.get(k)) for k in ('usedPercent', 'elapsedPercent', 'aheadPoints'))
+                    and (w.get('resetsAt') is None or when(w['resetsAt']))):
+                return False
+    return True
+
+
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    emit('usage-pace.no-file', 'info', 'no usage-pace.json: this machine\'s T3 server has written none (no server '
+         'here, one older than the file, or no usage read since it started), so usage pace is not measured', path,
+         FIX_SERVER)
+    sys.exit(0)
+except OSError as e:
+    emit('usage-pace.unreadable', 'warn', f'usage-pace.json cannot be read ({e.strerror})', path, FIX_SERVER)
+    sys.exit(0)
+try:
+    data = os.read(fd, MAX_BYTES + 1) if stat.S_ISREG(os.fstat(fd).st_mode) else b''
+finally:
+    os.close(fd)
+try:
+    doc = json.loads(data) if 0 < len(data) <= MAX_BYTES else None
+except ValueError:
+    doc = None
+if not valid(doc):
+    emit('usage-pace.unreadable', 'warn', 'usage-pace.json is torn, empty or of another version: usage pace is not '
+         'measured', path, FIX_SERVER)
+    sys.exit(0)
+
+now = datetime.datetime.now(datetime.timezone.utc)
+fmt = '%Y-%m-%d %H:%M UTC'
+counts = {'ahead': 0, 'within': 0, 'no data': 0, 'stale': 0, 'no limits': 0}
+for a in doc['accounts']:
+    name = f'{a["driver"]} account {a["key"][:8]}'
+    read = when(a['checkedAt']) if a['checkedAt'] else None
+    read_text = f'read {read.astimezone(datetime.timezone.utc).strftime(fmt)}' if read else 'never read'
+    if a['standing'] == 'noLimits':
+        counts['no limits'] += 1
+        continue
+    if a['standing'] == 'unknown':
+        counts['no data'] += 1
+        emit('usage-pace.no-data', 'info', f'{name}: no data ({a.get("unknownReason") or "unknown"}, {read_text}), '
+             'so not known to be on pace', path, key=a['key'])
+        continue
+    # A window whose reset has passed holds the window before's value: nothing is known of the current one.
+    live = [w for w in a['windows'] if w['resetsAt'] and when(w['resetsAt']) > now]
+    if not live:
+        counts['stale'] += 1
+        emit('usage-pace.stale', 'info', f'{name}: stale, its last read ({read_text}) is of a window that has reset '
+             'since', path, FIX_SERVER, key=a['key'])
+        continue
+    over = [w for w in live if w['verdict'] == 'ahead' and w['aheadPoints'] is not None and w['aheadPoints'] > limit]
+    if not over:
+        counts['within'] += 1
+        continue
+    counts['ahead'] += 1
+    worst = max(w['aheadPoints'] for w in over)
+    windows = '; '.join(f'{w["label"]} {w["usedPercent"]:g}% used with {w["elapsedPercent"]:.0f}% of the window gone'
+                        for w in over)
+    emit('usage-pace.ahead', 'warn', f'{name} is {worst:.0f} points ahead of pace: {windows} ({read_text})', path,
+         'move work to an account with room, or lower its effort until the window resets', key=a['key'])
+
+written = when(doc['writtenAt']).astimezone(datetime.timezone.utc).strftime(fmt)
+emit('usage-pace.summary', 'info', f'{len(doc["accounts"])} accounts (written {written}): {counts["ahead"]} ahead '
+     f'of pace by more than {limit:g} points, {counts["within"]} within it, {counts["no data"]} no data, '
+     f'{counts["stale"]} stale, {counts["no limits"]} without limits', path)
