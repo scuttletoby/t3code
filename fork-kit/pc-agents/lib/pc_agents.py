@@ -48,8 +48,9 @@ REPORT = 'pc-agents-report'
 REPORT_GROUP = 'pc-agents-report'
 REPORT_UNITS = (REPORT + '.service', REPORT + '.timer')
 STATIC += (REPORT_UNITS[0],)
-# checkout-cleanup once a day (checkoutCleanup in the machine file; README "Checkout cleanup"): as the agent, under T3's
-# walls, from the release folder. A system timer: the agent's own user timer cannot run (its user manager is masked).
+# checkout-cleanup (checkoutCleanup in the machine file; README "Checkout cleanup"): as the agent, under T3's walls,
+# from the release folder. A system service the machine's event sources start; no timer (an earlier kit's daily timer,
+# CLEANUP_UNITS[1], is removed by setup).
 CLEANUP = 'pc-agents-checkout-cleanup'
 CLEANUP_UNITS = (CLEANUP + '.service', CLEANUP + '.timer')
 STATIC += (CLEANUP_UNITS[0],)
@@ -357,13 +358,12 @@ def config():
 
 def units(c):
     """The kit's units on this machine: UNITS, and the reporter's and the cleanup's when the machine file has them."""
-    return UNITS + (REPORT_UNITS if c['caretakerReport'] else ()) + (CLEANUP_UNITS if c['checkoutCleanup'] else ())
+    return UNITS + (REPORT_UNITS if c['caretakerReport'] else ()) + (CLEANUP_UNITS[:1] if c['checkoutCleanup'] else ())
 
 
 def timers(c):
     """The kit's timers on this machine, enabled and running with T3."""
-    return TIMERS + (REPORT_UNITS[1:] if c['caretakerReport'] else ()) + \
-        (CLEANUP_UNITS[1:] if c['checkoutCleanup'] else ())
+    return TIMERS + (REPORT_UNITS[1:] if c['caretakerReport'] else ())
 
 
 def report_group_problem(c):
@@ -679,7 +679,7 @@ SystemCallArchitectures=native
 
 
 def cleanup_files(c):
-    """checkout-cleanup's units (checkoutCleanup): the release's copy run daily as the agent, under T3's own walls
+    """checkout-cleanup's unit (checkoutCleanup): the release's copy, started by an event, run as the agent, under T3's own walls
     (only the agent's home writable, the agent's network namespace and firewall), reading the agent's own settings
     file. Only while T3 runs (Requisite=), and stopped with it: a walls check that stops T3 stops it too. Not PartOf=,
     which also passes on T3's restarts (setup, an update) and would cut a run mid-delete."""
@@ -705,9 +705,6 @@ TimeoutStartSec=2h
 Nice=10
 {walls}
 ''', 0o644),
-        sd + CLEANUP_UNITS[1]: (HEAD + '[Unit]\nDescription=checkout-cleanup once a day (pc-agents kit)\n\n[Timer]\n'
-                                'OnCalendar=*-*-* 04:30\nRandomizedDelaySec=30min\nPersistent=true\n\n[Install]\n'
-                                'WantedBy=timers.target\n', 0o644),
     }
 
 

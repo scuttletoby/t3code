@@ -2242,21 +2242,17 @@ class CleanerDaily(Check):
         self.assertIn('/work/a (Permission denied)', found[0]['text'])
         self.assertIn('half deleted /work/b', found[0]['text'])
 
-    def test_an_old_status_is_late(self):
-        self.wrote(hours_ago=31)
-        found = self.run_check('cleaner-daily', self.opts())
-        self.assertEqual(self.ids(found), ['cleaner-daily.late'])
-        self.assertEqual(self.run_check('cleaner-daily', self.opts(maxAgeHours=48)), [])
-        self.wrote(at='not a time')
-        self.assertEqual(self.ids(self.run_check('cleaner-daily', self.opts())), ['cleaner-daily.late'])
-
-    def test_no_status_warns_only_where_the_cleaner_is_installed(self):
-        self.assertEqual(self.run_check('cleaner-daily', self.opts()), [])
+    def test_an_old_or_missing_status_is_no_finding(self):
+        """The hourly timer runs whole only on a low disk: how old its status is, or that there is none, says
+        nothing."""
         with open(self.cmd, 'w') as f:
             f.write('#!/bin/sh\n')
-        found = self.run_check('cleaner-daily', self.opts())
-        self.assertEqual(self.ids(found), ['cleaner-daily.no-status'])
-        self.assertEqual(found[0]['severity'], 'warn')
+        self.assertEqual(self.run_check('cleaner-daily', self.opts()), [])
+        for at in (31, 24 * 400):
+            self.wrote(hours_ago=at)
+            self.assertEqual(self.run_check('cleaner-daily', self.opts(maxAgeHours=30)), [])
+        self.wrote(at='not a time')
+        self.assertEqual(self.run_check('cleaner-daily', self.opts()), [])
 
     def test_a_broken_or_other_version_status_is_an_error(self):
         os.makedirs(os.path.dirname(self.status))
@@ -3571,12 +3567,6 @@ MUTATIONS = {
     'cleaner-daily: the paths it could not read are named': (
         'checks/cleaner-daily', "    if unread:\n        text +=", "    if False:\n        text +=",
         'CleanerDaily.test_a_failed_run_names_what_it_could_not_read'),
-    'cleaner-daily: an old status is late': (
-        'checks/cleaner-daily', "if at is None or now - at > max_age * 3600:", "if at is None:",
-        'CleanerDaily.test_an_old_status_is_late'),
-    'cleaner-daily: no status where the cleaner is installed': (
-        'checks/cleaner-daily', "    if os.path.lexists(installed):\n        emit(", "    if False:\n        emit(",
-        'CleanerDaily.test_no_status_warns_only_where_the_cleaner_is_installed'),
     'machine-tools: a copy of a committed file has a source': (
         'checks/machine-tools', '        if same:\n            continue', '        if False:\n            continue',
         'MachineTools.test_a_copy_of_a_committed_file_has_a_source'),

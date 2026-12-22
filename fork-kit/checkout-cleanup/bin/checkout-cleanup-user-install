@@ -1,17 +1,17 @@
 #!/usr/bin/env python3
-"""checkout-cleanup-user-install: checkout-cleanup once a day for this user (fork-kit/checkout-cleanup/README.md).
+"""checkout-cleanup-user-install: checkout-cleanup for this user, run by events (fork-kit/checkout-cleanup/README.md).
 
   checkout-cleanup-user-install [--config FILE]
   checkout-cleanup-user-install --uninstall
 
-Copies the tool to ~/.local/share/fork-kit/checkout-cleanup and starts it daily: a systemd user timer on Linux and
-in WSL, a launchd agent on macOS, a scheduled task (PowerShell) on Windows. First it does a dry run with the same
-settings, and installs nothing when the tool refuses them. When the job cannot be started (a user manager that is
-masked or not running), every file this run wrote is taken back: the job and the copy stay as they were. Run again:
-updates the copy and the job. --uninstall takes the job and the copy away and leaves the settings and the log. No
-root. Exit 0 done, 2 an error.
+Copies the tool to ~/.local/share/fork-kit/checkout-cleanup, where the machine's event sources run it
+(`checkout-cleanup event ...`). It starts no timer: a daily job that an earlier install started (a systemd user timer,
+a launchd agent, a scheduled task) is stopped and its files removed. First it does a dry run with the same settings,
+and installs nothing when the tool refuses them; a copy that fails half-way takes back every file it wrote. Run again:
+updates the copy. --uninstall takes the copy (and any old job) away and leaves the settings and the log. No root.
+Exit 0 done, 2 an error.
 """
-import argparse, os, plistlib, shutil, subprocess, sys
+import argparse, os, shutil, subprocess, sys
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -28,43 +28,39 @@ class Refused(Exception):
     pass
 
 
-def unit_word(text):
-    """One quoted word of a systemd unit line."""
-    return '"' + text.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%').replace('$', '$$') + '"'
-
-
 def power_shell(text):
     return "'" + text.replace("'", "''") + "'"
 
 
-def job(platform, home, argv, path):
-    """(the job's files {path: bytes}, the commands that start it, the commands that stop it) for one OS. `path` is
-    the PATH the job gets: launchd and systemd give a short one, where git may not find its login helper."""
+def old_job(platform, home):
+    """The daily job an earlier install started: (its files, the commands that stop it). None of them fail when the
+    job is not there."""
     if platform == 'darwin':
-        plist = os.path.join(home, 'Library', 'LaunchAgents', f'{LABEL}.plist')
         uid = getattr(os, 'getuid', lambda: 0)()
-        stop = ['launchctl', 'bootout', f'gui/{uid}/{LABEL}']
-        body = plistlib.dumps({'Label': LABEL, 'ProgramArguments': argv, 'EnvironmentVariables': {'PATH': path},
-                               'StartCalendarInterval': {'Hour': 4, 'Minute': 30}, 'ProcessType': 'Background'})
-        return {plist: body}, [['launchctl', 'bootstrap', f'gui/{uid}', plist]], [stop]
+        return [os.path.join(home, 'Library', 'LaunchAgents', f'{LABEL}.plist')], \
+            [['launchctl', 'bootout', f'gui/{uid}/{LABEL}']]
     if platform == 'win32':
-        arguments = subprocess.list2cmdline(argv[1:])
-        start = (f'$ErrorActionPreference = "Stop"; Register-ScheduledTask -Force -TaskName {power_shell(JOB)} '
-                 f'-Action (New-ScheduledTaskAction -Execute {power_shell(argv[0])} -Argument {power_shell(arguments)}) '
-                 '-Trigger (New-ScheduledTaskTrigger -Daily -At 04:30) '
-                 '-Settings (New-ScheduledTaskSettingsSet -StartWhenAvailable) | Out-Null')
-        stop = f'Unregister-ScheduledTask -Confirm:$false -TaskName {power_shell(JOB)}'
-        return {}, [['powershell', '-NoProfile', '-NonInteractive', '-Command', start]], \
-            [['powershell', '-NoProfile', '-NonInteractive', '-Command', stop]]
+        stop = (f'Unregister-ScheduledTask -Confirm:$false -ErrorAction SilentlyContinue -TaskName {power_shell(JOB)}')
+        return [], [['powershell', '-NoProfile', '-NonInteractive', '-Command', stop]]
     units = os.path.join(home, '.config', 'systemd', 'user')
-    service = (f'[Unit]\nDescription=Delete agent checkouts that are over\n\n[Service]\nType=oneshot\nNice=10\n'
-               f'Environment={unit_word("PATH=" + path).replace("$$", "$")}\n'
-               f'ExecStart={" ".join(map(unit_word, argv))}\n')
-    timer = ('[Unit]\nDescription=checkout-cleanup once a day\n\n[Timer]\nOnCalendar=*-*-* 04:30\n'
-             'RandomizedDelaySec=30min\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n')
-    return ({os.path.join(units, f'{JOB}.service'): service.encode(), os.path.join(units, f'{JOB}.timer'): timer.encode()},
-            [['systemctl', '--user', 'daemon-reload'], ['systemctl', '--user', 'enable', '--now', f'{JOB}.timer']],
-            [['systemctl', '--user', 'disable', '--now', f'{JOB}.timer']])
+    return [os.path.join(units, f'{JOB}.timer'), os.path.join(units, f'{JOB}.service')], \
+        [['systemctl', '--user', 'disable', '--now', f'{JOB}.timer']]
+
+
+def remove_old_job(platform, home, run):
+    """Stops the daily job of an earlier install and removes its files. A user manager that cannot answer (masked,
+    not running) stops nothing that runs; the files go all the same, so no later start finds the job."""
+    files, stop = old_job(platform, home)
+    there = [name for name in files if os.path.lexists(name)]
+    if platform != 'win32' and not there:
+        return False
+    for argv in stop:
+        call(argv, must=False, run=run)
+    for name in there:
+        os.unlink(name)
+    if platform not in ('darwin', 'win32'):
+        call(['systemctl', '--user', 'daemon-reload'], must=False, run=run)
+    return bool(there)
 
 
 def write(path, data):
@@ -132,66 +128,34 @@ def call(argv, must=True, run=subprocess.run):
     return done
 
 
-def install(config, home, platform=sys.platform, run=subprocess.run, path=None):
+def install(config, home, platform=sys.platform, run=subprocess.run):
     dest = os.path.join(home, *HOME_DIR)
     python = getattr(sys, '_base_executable', None) or sys.executable      # not a virtual environment's: that may go
-    tail = ['run'] + (['--config', os.path.abspath(os.path.expanduser(config))] if config else [])
-    dry = call([python, '-I', '-B', FILES[0][1], *tail, '--dry-run'], must=False, run=run)
+    tail = ['--config', os.path.abspath(os.path.expanduser(config))] if config else []
+    dry = call([python, '-I', '-B', FILES[0][1], 'run', *tail, '--dry-run'], must=False, run=run)
     if dry.returncode not in (0, 1):
         raise Refused(f'the dry run refused, nothing installed: {dry.stderr.strip()[:500]}')
-    files, start, stop = job(platform, home, [python, '-I', '-B', os.path.join(dest, 'bin', 'checkout-cleanup'), *tail],
-                             path or os.environ.get('PATH', os.defpath))
-    # a job of an earlier install: its timer or plist, the file that gets enabled (Windows: none, never stopped)
-    existed = bool(files) and os.path.lexists(list(files)[-1])
     undo = Undo()
     try:
         for name, source in FILES:
             with open(source, 'rb') as f:
                 undo.write(os.path.join(dest, *name.split('/')), f.read())
-        for name, data in files.items():
-            undo.write(name, data)
-        if platform == 'darwin':        # bootstrap refuses a label that is loaded already
-            for argv in stop:
-                call(argv, must=False, run=run)
-        for argv in start:
-            call(argv, run=run)
     except BaseException as ex:
-        # a failed start (a masked user manager: no bus) leaves the job as it was, never this run's files half-used
-        def again(argv):
-            try:
-                call(argv, must=False, run=run)
-            except Refused:
-                pass
-        if platform != 'win32' and not existed:
-            for argv in stop:
-                again(argv)
         try:
             undo.back()
-            lost = None
         except OSError as back:
-            lost = back
-        if platform == 'darwin' and existed:
-            again(start[0])
-        elif platform not in ('darwin', 'win32'):
-            again(['systemctl', '--user', 'daemon-reload'])
-        if lost:
-            raise Refused(f'{ex}; this run\'s files could not all be taken back ({lost}): run --uninstall') from None
-        if isinstance(ex, Refused):
-            raise Refused(f'{ex}; nothing changed (this run\'s files were taken back)') from None
+            raise Refused(f'{ex}; this run\'s files could not all be taken back ({back}): run --uninstall') from None
         raise
+    removed = remove_old_job(platform, home, run)
     print(dry.stdout, end='')
-    print(f'installed in {dest}, runs daily; the first run deletes what the dry run above names')
+    command = subprocess.list2cmdline([python, '-I', '-B', os.path.join(dest, 'bin', 'checkout-cleanup'), 'event', *tail])
+    print(f'installed in {dest}{"; the old daily job is removed" if removed else ""}. No timer: the machine\'s event '
+          f'sources run `{command} --thread ID | --path FOLDER | --branch NAME`; the first run deletes what the dry '
+          'run above names')
 
 
 def uninstall(home, platform=sys.platform, run=subprocess.run):
-    files, _, stop = job(platform, home, ['python'], '')
-    for argv in stop:
-        call(argv, must=False, run=run)
-    for name in files:
-        if os.path.lexists(name):
-            os.unlink(name)
-    if platform not in ('darwin', 'win32'):
-        call(['systemctl', '--user', 'daemon-reload'], must=False, run=run)
+    remove_old_job(platform, home, run)
     dest = os.path.join(home, *HOME_DIR)
     if os.path.isdir(dest) and not os.path.islink(dest):
         shutil.rmtree(dest)

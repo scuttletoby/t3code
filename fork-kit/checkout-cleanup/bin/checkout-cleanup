@@ -2,16 +2,24 @@
 """checkout-cleanup: delete agent checkouts (git worktrees and clones) that are over and hold nothing of their own
 (fork-kit/checkout-cleanup/README.md). Linux, WSL, macOS and Windows; Python 3.9 or later, standard library only.
 
+  checkout-cleanup event [--thread ID] [--path FOLDER] [--branch NAME] [--dry-run] [--config FILE]
   checkout-cleanup run [--dry-run] [--config FILE]
 
-Settings: the "checkout-cleanup" section of the machine file (fork-kit/common/README.md), or of FILE in that shape.
-Anything it cannot read or tell is kept. A delete first renames the checkout to `.checkout-cleanup-deleting-<name>`
-beside it, so a delete that stops half-way can never be read as a checkout again: later runs name it and leave it.
+`event` judges only the checkouts an event names (a T3 thread ended, a pull request closed, a folder T3 is done
+with); `run` judges every checkout in the roots. Both read everything live, wait for a run that is on, and first
+finish a delete that an earlier run stopped half-way. There is no wait and no age rule: a checkout is over when every
+T3 thread that works in it has ended, or, when no thread knows it, when GitHub says a pull request of its branch has
+ended with its HEAD; it goes when, besides, nothing in it is only there and nothing uses it.
 
-Exit 0 done; 1 something needs a person (a half-deleted checkout, a delete that failed, an answer that could not be
-read); 2 refused, nothing deleted (bad settings, run as root, another run is on).
+Settings: the "checkout-cleanup" section of the machine file (fork-kit/common/README.md), or of FILE in that shape.
+Anything it cannot read or tell is kept. A delete is written to a journal in stateDir, then renames the checkout to
+`.checkout-cleanup-deleting-<name>` beside it, looks once more and removes it: a delete that stops half-way is never
+read as a checkout again, and the next run finishes it (or puts it back) from the journal.
+
+Exit 0 done; 1 something needs a person (a delete that failed, a half-deleted folder with no journal, an answer that
+could not be read); 2 refused, nothing deleted (bad settings, run as root).
 """
-import argparse, datetime, fnmatch, glob, json, os, re, shutil, socket, sqlite3, stat, subprocess, sys, time
+import argparse, datetime, errno, fnmatch, glob, hashlib, json, os, re, shutil, socket, sqlite3, stat, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -27,8 +35,12 @@ from machine_file import REQUIRED, MachineFileError  # noqa: E402
 NAME = 'checkout-cleanup'
 DELETING = '.checkout-cleanup-deleting-'
 WINDOWS = os.name == 'nt'
-DAY, GB = 86400, 1 << 30
-GIT_SECONDS = 180
+GB = 1 << 30
+GIT_SECONDS = 180       # also how long GitHub may take to answer one question
+JOURNAL_VERSION = 1
+# A pull request's repository on GitHub, from the origin URL as written.
+GITHUB = re.compile(r'^(?:https://(?:[^@/]*@)?github\.com/|ssh://git@github\.com/|git@github\.com:)'
+                    r'([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)(?:\.git)?/?$', re.I)
 LOG_BYTES = 1 << 20
 OID = re.compile(r'^[0-9a-f]{40}([0-9a-f]{24})?$')
 # Ignored files and folders that a build or a tool makes again, matched against the ignored entry's own name (or
@@ -68,7 +80,9 @@ ROOT_SPEC = {'path': (str, REQUIRED, None),
              'depth': (int, 2, lambda v: None if 1 <= v <= 5 else 'must be from 1 to 5')}
 SPEC = {
     'roots': (list, REQUIRED, lambda v: None if v else 'must name at least one folder'),
-    'days': ((int, float), 2, lambda v: None if v >= 2 else 'must be 2 or more'),
+    # An older setting (a wait after a thread ended or a file changed). Read and ignored: no wait is kept any more.
+    'days': ((int, float), None, None),
+    'githubCommand': (list, ['gh'], lambda v: _strings(v) or (None if v else 'must name a program')),
     't3Databases': (list, ['~/.t3/userdata/statev2.sqlite'], _strings),
     'regenerable': (list, REGENERABLE, _strings),
     'minFreeGB': ((int, float), 50, lambda v: None if v >= 0 else 'must be 0 or more'),
@@ -156,7 +170,7 @@ class Settings:
             if not WINDOWS and windows_drive(real, listed):
                 raise Refused(f'{where}.roots: {path} is on a Windows drive: run this tool on Windows for it')
             self.roots.append((real, root['depth']))
-        self.days, self.regenerable, self.min_free = values['days'], values['regenerable'], values['minFreeGB']
+        self.regenerable, self.min_free, self.github = values['regenerable'], values['minFreeGB'], values['githubCommand']
         self.databases = [expand(p, f'{where}.t3Databases') for p in values['t3Databases']]
         self.state = expand(values['stateDir'], f'{where}.stateDir')
         if values['diskPaths'] is None:
@@ -247,32 +261,11 @@ def is_link(st):
     return stat.S_ISLNK(st.st_mode) or bool(getattr(st, 'st_file_attributes', 0) & 0x400)
 
 
-def git_use(git_dir):
-    """The newest sign that a git command worked in the checkout. The reflog counts by the times written in it: `git
-    gc` in the repository rewrites that file, and packs, for every worktree."""
-    newest = 0.0
-    for name in ('HEAD', 'index', 'ORIG_HEAD', 'FETCH_HEAD', 'COMMIT_EDITMSG'):
-        if os.path.lexists(os.path.join(git_dir, name)):
-            st = os.lstat(os.path.join(git_dir, name))
-            newest = max(newest, st.st_mtime, st.st_ctime)
-    log = os.path.join(git_dir, 'logs', 'HEAD')
-    if os.path.exists(log):
-        with open(log, encoding='utf-8', errors='surrogateescape') as f:
-            for found in re.findall(r'> (\d+) [+-]\d{4}(?:\t|$)', f.read(), re.M):
-                newest = max(newest, float(found))
-    return newest
-
-
-def newest_change(top, recent, why):
-    """The newest change of anything in `top` but its `.git` (git_use). Keep (`why`) at the first one after `recent`,
-    and for another git folder or another disk inside.
-
-    A file with several names (pnpm's store) counts by its mtime only: linking it elsewhere changes its ctime."""
+def nothing_inside(top):
+    """Keep for another git folder (a nested clone, a submodule) or another disk anywhere in `top`."""
     first = os.lstat(top)
-    newest, todo = max(first.st_mtime, first.st_ctime), [top]
+    todo = [top]
     while todo:
-        if newest > recent:
-            raise Keep(why)
         folder = todo.pop()
         with os.scandir(folder) as entries:
             for entry in entries:
@@ -281,14 +274,10 @@ def newest_change(top, recent, why):
                         continue
                     raise Keep(f'another git folder inside ({os.path.relpath(folder, top)})')
                 st = os.lstat(entry.path)
-                newest = max(newest, st.st_mtime, st.st_ctime if st.st_nlink == 1 or stat.S_ISDIR(st.st_mode) else 0)
                 if stat.S_ISDIR(st.st_mode) and not is_link(st):
                     if st.st_dev != first.st_dev:
                         raise Keep(f'another disk is mounted inside ({entry.name})')
                     todo.append(entry.path)
-    if newest > recent:
-        raise Keep(why)
-    return newest
 
 
 def first_line(path):
@@ -516,15 +505,80 @@ class Threads:
         when it is the checkout, in it, or around it (a scratch folder with a clone in it, below the root). Keep
         while one has not ended, or a project lives there."""
         for folder in self.projects:
-            if within(folder, path) or (within(path, folder) and within(folder, root) and folder != root):
+            if near(folder, path, root):
                 raise Keep('a T3 project lives in it')
         times = []
         for folder, when, name in self.folders:
-            if within(folder, path) or (within(path, folder) and within(folder, root) and folder != root):
+            if near(folder, path, root):
                 if when is None:
                     raise Keep(f'its thread has not ended ({name})')
                 times.append(when)
         return max(times, default=None)
+
+
+def near(folder, path, root):
+    """True when `folder` is the checkout `path`, in it, or around it below `root` (all from same())."""
+    return within(folder, path) or (within(path, folder) and within(folder, root) and folder != root)
+
+
+class PullRequests:
+    """What GitHub says about the pull requests of a checkout's branch right now, asked once per branch and run
+    through `githubCommand` (gh). Only the origin URL as written names the repository; whether the work is pushed is
+    asked of the remote itself (all_pushed)."""
+
+    def __init__(self, command):
+        self.command, self.answers = command, {}
+
+    def where(self, path):
+        """(owner, name, branch) of a checkout on a branch whose origin is on GitHub, else None."""
+        branch = run_git(path, 'symbolic-ref', '-q', '--short', 'HEAD')
+        url = run_git(path, 'config', '--get', 'remote.origin.url')
+        found = GITHUB.match(url.stdout.strip()) if not url.returncode else None
+        if branch.returncode or not branch.stdout.strip() or not found:
+            return None
+        return found.group(1), found.group(2), branch.stdout.strip()
+
+    def ask(self, owner, name, branch):
+        key = (owner.lower(), name.lower(), branch)
+        if key in self.answers:
+            return self.answers[key]
+        if not shutil.which(self.command[0]):
+            raise Keep(f'{self.command[0]} is not here to ask GitHub about its pull requests')
+        argv = [*self.command, 'api', '-X', 'GET', f'repos/{owner}/{name}/pulls', '-f', 'state=all',
+                '-f', f'head={owner}:{branch}', '-f', 'per_page=100']
+        try:
+            done = subprocess.run(argv, capture_output=True, encoding='utf-8', errors='replace', timeout=GIT_SECONDS,
+                                  stdin=subprocess.DEVNULL)
+            pulls = json.loads(done.stdout) if not done.returncode else None
+        except (OSError, subprocess.TimeoutExpired, ValueError) as ex:
+            raise Unreadable(f'GitHub: {ex}') from None
+        if pulls is None:
+            raise Unreadable(f'GitHub: {(done.stderr.strip().splitlines() or ["no answer"])[0][:200]}')
+        if not isinstance(pulls, list) or not all(isinstance(p, dict) for p in pulls):
+            raise Unreadable('GitHub: an answer this tool does not read')
+        self.answers[key] = pulls
+        return pulls
+
+    def check(self, path, head, known):
+        """Keep while an open pull request has the branch. With no T3 thread that knows the checkout (`known`
+        False), keep too unless a pull request of the branch has ended (merged or closed) with HEAD as its head:
+        that is then all that says it is over. A known checkout whose origin is not on GitHub, or on a machine
+        without the command, is judged by its threads alone. Returns the ended pull request's number or None."""
+        where = self.where(path)
+        if where is None:
+            if known:
+                return None
+            raise Keep('no T3 thread knows it, and it has no branch with an origin on GitHub: nothing says it is over')
+        if known and not shutil.which(self.command[0]):
+            return None
+        pulls = self.ask(*where)
+        live = [p.get('number') for p in pulls if p.get('state') == 'open']
+        if live:
+            raise Keep(f'an open pull request has its branch (#{live[0]})')
+        done = [p.get('number') for p in pulls if p.get('state') == 'closed' and (p.get('head') or {}).get('sha') == head]
+        if not known and not done:
+            raise Keep('no T3 thread knows it, and no ended pull request of its branch has its HEAD')
+        return done[0] if done else None
 
 
 def _file_uri(path):
@@ -565,9 +619,10 @@ class Checkout:
 class Run:
     def __init__(self, settings, really, say, now=None):
         self.cfg, self.really, self.say, self.now = settings, really, say, now or time.time()
-        self.remotes, self.threads = Remotes(), None
+        self.remotes, self.threads, self.pulls = Remotes(), None, PullRequests(settings.github)
         self.trouble, self.unread = [], []      # for a person (also an alert); no answer this time (log only)
         self.deleted = self.kept = 0
+        self.journaled = set()                  # same() of every half-deleted folder a journal names
 
     def checkouts(self):
         """Every folder with a `.git` below the roots, to each root's depth; never through a link. Folders an
@@ -593,6 +648,8 @@ class Run:
                     if not stat.S_ISDIR(st.st_mode) or is_link(st):
                         continue
                     if entry.name.startswith(DELETING):
+                        if same(entry.path) in self.journaled:
+                            continue            # finish() has named it already
                         self.trouble.append(f'half deleted: {entry.path} (an earlier run stopped in it; it passed every '
                                             'check before, look at it and delete it by hand)')
                     elif os.path.lexists(os.path.join(entry.path, '.git')):
@@ -637,8 +694,6 @@ class Run:
         path = checkout.path
         self.guard(path)
         ended = self.threads.ended(same(path), same(checkout.root))
-        if ended is not None and self.now - ended < self.cfg.days * DAY:
-            raise Keep(f'its thread ended under {self.cfg.days} days ago')
         if os.path.lexists(os.path.join(path, 'KEEP')):
             raise Keep('a KEEP file')
         dot = os.path.join(path, '.git')
@@ -657,22 +712,20 @@ class Run:
             linked_worktrees(git_dir)
             if same(os.path.join(git_dir, 'objects')) in borrowed:
                 raise Keep(f'a clone borrows its objects ({borrowed[same(os.path.join(git_dir, "objects"))]})')
-        recent, why = self.now - self.cfg.days * DAY, f'a file in it changed under {self.cfg.days} days ago'
-        newest = git_use(git_dir)
-        if newest > recent:
-            raise Keep(why)
-        newest = max(newest, newest_change(path, recent, why))
+        nothing_inside(path)
         if run_git(path, 'rev-parse', '-q', '--verify', 'HEAD').returncode:
             raise Keep('HEAD has no commit')
         checkout.state = git_state(path, checkout.kind, git_dir)
         no_changes(path, self.cfg.regenerable)
         all_pushed(path, checkout.kind, self.remotes)
-        when = f'thread ended {int((self.now - ended) // DAY)} days ago' if ended is not None else \
-            f'no thread known, unchanged for {int((self.now - newest) // DAY)} days'
+        pull = self.pulls.check(path, checkout.state[0], ended is not None)
+        when = 'its threads ended' if ended is not None else f'no thread known, pull request #{pull} ended'
         checkout.why = f'{checkout.kind}, {when}, clean, pushed'
 
     def delete(self, checkout):
-        """Rename first, look once more where no path leads to it, then remove. A change seen there puts it back."""
+        """Journal, rename, look once more where no path leads to it, then remove (finish_one). A change seen there
+        puts it back. The journal is written before the rename, so a run that stops anywhere after it leaves what
+        the next run needs to finish or undo the delete."""
         path = checkout.path
         gone = os.path.join(os.path.dirname(path), DELETING + os.path.basename(path))
         if os.path.lexists(gone):
@@ -681,21 +734,60 @@ class Run:
         if checkout.kind == 'worktree':
             common = os.path.join(checkout.git_dir, first_line(os.path.join(checkout.git_dir, 'commondir')))
         self.guard(path)
+        entry = {'version': JOURNAL_VERSION, 'path': path, 'gone': gone, 'root': checkout.root,
+                 'kind': checkout.kind, 'gitDir': checkout.git_dir, 'common': common,
+                 'state': list(checkout.state), 'checked': False}
+        record = self.record(gone)
+        write_json(record, entry)
         try:
             os.rename(path, gone)
         except OSError as ex:
+            os.unlink(record)
             raise Keep(f'in use: it cannot be renamed ({ex.strerror})') from None
-        try:
-            if git_state(gone, checkout.kind, checkout.git_dir) != checkout.state:
-                raise Keep('a commit or ref in it changed during the check')
-            no_changes(gone, self.cfg.regenerable)
-        except BaseException:
-            os.rename(gone, path)
-            raise
-        remove_tree(gone)
+        self.finish_one(record, entry)
+
+    def record(self, gone):
+        """The journal file of the delete that renames a checkout to `gone`."""
+        return os.path.join(self.cfg.state, 'deleting', hashlib.sha256(same(gone).encode('utf-8', 'surrogateescape'))
+                            .hexdigest()[:32] + '.json')
+
+    def look_again(self, entry):
+        """Keep, after the rename, when a commit or ref moved, a file changed, a T3 thread took the folder or a
+        process works in it."""
+        gone = entry['gone']
+        if git_state(gone, entry['kind'], entry['gitDir']) != tuple(entry['state']):
+            raise Keep('a commit or ref in it changed during the check')
+        no_changes(gone, self.cfg.regenerable)
+        now = Threads(self.cfg.databases)       # read again: a thread may have taken the folder since the first look
+        now.ended(same(entry['path']), same(entry['root']))
+        for folder in working_folders():
+            if within(same(folder), same(gone)):
+                raise Keep('a process works in it')
+
+    def finish_one(self, record, entry):
+        """One delete of the journal, from wherever it stopped: before the rename (the journal goes), renamed and not
+        looked at again (look, then remove or put back), looked at (remove), removed (only the journal goes)."""
+        path, gone = entry['path'], entry['gone']
+        if not entry['checked']:
+            if not os.path.lexists(gone):       # stopped before the rename, or put back
+                os.unlink(record)
+                return False
+            if os.path.lexists(path):
+                raise Keep(f'half deleted: {gone}, and {path} is there again: look at both and delete one by hand')
+            try:
+                self.look_again(entry)
+            except BaseException:
+                os.rename(gone, path)
+                os.unlink(record)
+                raise
+            entry['checked'] = True
+            write_json(record, entry)
+        if os.path.lexists(gone):
+            remove_tree(gone)
+        common = entry.get('common')
         if common and not os.path.lexists(path):    # remove only this worktree's admin entry, never touching path
             worktrees = same(os.path.join(common, 'worktrees'))
-            admin = checkout.git_dir
+            admin = entry['gitDir']
             try:
                 st = os.lstat(admin)
             except OSError:
@@ -707,6 +799,47 @@ class Run:
                     remove_tree(admin)
                 except OSError:
                     pass
+        os.unlink(record)
+        return True
+
+    def finish(self):
+        """Every delete an earlier run stopped half-way, finished or put back from its journal. A dry run only names
+        them. A journal it cannot read, or one that names a folder outside the roots, is left for a person."""
+        folder = os.path.join(self.cfg.state, 'deleting')
+        names = sorted(n for n in os.listdir(folder) if n.endswith('.json')) if os.path.isdir(folder) else []
+        for name in names:
+            record = os.path.join(folder, name)
+            try:
+                with open(record, encoding='utf-8') as f:
+                    entry = json.load(f)
+                if not isinstance(entry, dict) or entry.get('version') != JOURNAL_VERSION \
+                        or not all(isinstance(entry.get(k), str) for k in ('path', 'gone', 'root', 'kind', 'gitDir')):
+                    raise ValueError('not a journal this tool reads')
+                gone = entry['gone']
+                if os.path.basename(gone) != DELETING + os.path.basename(entry['path']) \
+                        or os.path.dirname(gone) != os.path.dirname(entry['path']) \
+                        or not any(within(same(gone), same(root)) and same(gone) != same(root)
+                                   for root, _ in self.cfg.roots):
+                    raise ValueError('it names a folder outside the configured roots')
+            except (OSError, ValueError) as ex:
+                self.trouble.append(f'a delete journal cannot be used: {record} ({ex}); look at it by hand')
+                continue
+            self.journaled.add(same(gone))
+            if not self.really:
+                self.say(f'would finish the delete an earlier run stopped in: {gone}')
+                continue
+            try:
+                if self.finish_one(record, entry):
+                    self.say(f'finished the delete an earlier run stopped in: {entry["path"]}')
+            except Keep as ex:
+                if os.path.lexists(gone):       # both folders are there: nothing was moved
+                    self.trouble.append(str(ex))
+                    continue
+                self.say(f'put back {entry["path"]}, which an earlier run stopped deleting: {ex}')
+                if isinstance(ex, Unreadable):
+                    self.unread.append(entry['path'])
+            except (OSError, ValueError) as ex:
+                self.trouble.append(f'FAILED to finish the delete of {entry["path"]} ({gone}): {ex}')
 
     def low_disks(self):
         out = []
@@ -720,16 +853,20 @@ class Run:
                 out.append(f'LOW DISK: {free:.1f} GB free on the disk of {path}, under {self.cfg.min_free} GB')
         return out
 
-    def whole(self):
-        """The run. Returns the exit code."""
+    def whole(self, pick=None):
+        """The run: every checkout in the roots, or those `pick(run, checkout)` takes (an event). Returns the exit
+        code."""
         for root in self.cfg.missing:
             self.say(f'root not there, skipped: {root}')
+        self.finish()
         found = self.checkouts()
         try:
             self.threads, borrowed = Threads(self.cfg.databases), self.borrowers(found)
+            if pick is not None:
+                found = [checkout for checkout in found if pick(self, checkout)]
         except (Unreadable, OSError) as ex:
             self.trouble.append(f'could not read, every checkout kept: {ex}')
-            self.kept, found = len(found), []
+            self.kept, found = len(found) if pick is None else 0, []
         for checkout in found:
             try:
                 self.judge(checkout, borrowed)
@@ -825,34 +962,82 @@ def remove_tree(path):
     shutil.rmtree(top, **handler)
 
 
+def write_json(path, data):
+    """Written whole: a new file renamed over the old one, so a reader never sees half of one."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    part = path + '.part'
+    with open(part, 'w', encoding='utf-8') as f:
+        json.dump(data, f)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(part, path)
+
+
+def picker(threads=(), paths=(), branches=()):
+    """What an event names: the checkouts T3 threads `threads` work in (read from T3 now, never from the event), the
+    checkout at, in or around each of `paths`, and every checkout whose HEAD is on one of `branches`."""
+    wanted = [same(os.path.abspath(os.path.expanduser(p))) for p in paths]
+
+    def pick(run, checkout):
+        me, root = same(checkout.path), same(checkout.root)
+        if any(near(p, me, root) for p in wanted):
+            return True
+        if any(key in threads and near(folder, me, root) for folder, _, key in run.threads.folders):
+            return True
+        if branches:
+            done = run_git(checkout.path, 'symbolic-ref', '-q', '--short', 'HEAD')
+            return not done.returncode and done.stdout.strip() in branches
+        return False
+    return pick
+
+
 def lock(path):
-    """One run at a time. The lock goes with the process, so a killed run leaves none."""
+    """One run at a time: a later one waits for it (an event's run is never dropped). The lock goes with the process,
+    so a killed run leaves none."""
     f = open(path, 'a+')
     try:
         if WINDOWS:
             import msvcrt
-            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+            while True:
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)   # tries for 10 seconds, then raises: ask again
+                    break
+                except OSError as ex:
+                    if ex.errno not in (getattr(errno, 'EDEADLOCK', errno.EDEADLK), errno.EACCES):
+                        raise
         else:
             import fcntl
-            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+            fcntl.flock(f, fcntl.LOCK_EX)
+    except BaseException:
         f.close()
-        raise Refused('another run is on') from None
+        raise
     return f
 
 
 def main(argv):
     parser = argparse.ArgumentParser(prog=NAME)
-    parser.add_argument('command', choices=['run'])
+    parser.add_argument('command', choices=['run', 'event'])
     parser.add_argument('--dry-run', action='store_true', help='print what a run would delete; change nothing')
     parser.add_argument('--config', metavar='FILE', help='a file in the shape of the machine file (needed on Windows)')
+    parser.add_argument('--thread', action='append', default=[], metavar='ID',
+                        help='event: the checkouts this T3 thread works in (archived, deleted, settled, its task ended)')
+    parser.add_argument('--path', action='append', default=[], metavar='FOLDER',
+                        help='event: the checkout at, in or around this folder')
+    parser.add_argument('--branch', action='append', default=[], metavar='NAME',
+                        help='event: every checkout on this branch (its pull request was closed or merged)')
     args = parser.parse_args(argv)
+    named = args.thread or args.path or args.branch
+    if args.command == 'event' and not named:
+        parser.error('event needs --thread, --path or --branch')
+    if args.command == 'run' and named:
+        parser.error('--thread, --path and --branch are for event')
+    pick = picker(set(args.thread), args.path, set(args.branch)) if args.command == 'event' else None
     try:
         if not WINDOWS and os.geteuid() == 0:
             raise Refused('run it as the user whose checkouts these are, not as root')
         settings = Settings(args.config)
         if args.dry_run:
-            return Run(settings, False, print).whole()
+            return Run(settings, False, print).whole(pick)
         os.makedirs(settings.state, mode=0o700, exist_ok=True)
         held = lock(os.path.join(settings.state, 'lock'))
         name = os.path.join(settings.state, 'cleanup.log')
@@ -863,7 +1048,7 @@ def main(argv):
                 log.write(f'{datetime.datetime.now(datetime.timezone.utc):%Y-%m-%dT%H:%M:%SZ} {line}\n')
                 log.flush()
                 print(line.encode('utf-8', 'backslashreplace').decode(), flush=True)
-            return Run(settings, True, say).whole()
+            return Run(settings, True, say).whole(pick)
     except (Refused, OSError) as ex:
         print(f'{NAME}: {ex}', file=sys.stderr)
         return 2

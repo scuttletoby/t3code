@@ -168,13 +168,13 @@ All report only, and none needs root. Options as in each script's header.
   (`state`, default `~/.local/state/fork-align/latest.json`): repositories behind the latest release, holds with no
   end (an error) or expired, bump pull requests closed without merging (an error), kits behind and failed kit
   upgrades (an error), the T3 build behind, skill copies that differ, and a result older than `staleMinutes` (90).
-- **cleaner-daily**: the last daily run of the [cleaner](../cleaner/README.md) (`fork-cleaner daily`), from its status
+- **cleaner-daily**: the last whole run of the [cleaner](../cleaner/README.md) (`fork-cleaner daily`), from its status
   file (`statusFile`, default `~/.local/state/fork-cleaner/daily/last.json`). A run that ended 1 (something failed or
   could not be read: the paths are named) or 2 (it refused to run, for example while an old timer is on) is
-  `cleaner-daily.failed`, an error; a status older than `maxAgeHours` (30) is `cleaner-daily.late`; a broken one is
-  `cleaner-daily.unreadable`. No status file where the cleaner's command (`installed`, default
-  `/usr/local/bin/fork-cleaner`) is installed is a warning; no cleaner, no finding. This is how a failed run reaches
-  the orchestrator on a machine whose machine.json has no alert channel. Never fixes.
+  `cleaner-daily.failed`, an error; a broken one is `cleaner-daily.unreadable`. The hourly timer runs whole only on a
+  low disk (finished checkouts go on their events, [checkout-cleanup](../checkout-cleanup/README.md)), so an old
+  status, or none, is no finding (`maxAgeHours` and `installed` are read and ignored). This is how a failed run
+  reaches the orchestrator on a machine whose machine.json has no alert channel. Never fixes.
 - **context-budget**: instruction files (`files`: `{path: bytes}`), memory indexes (`memoryIndexes`: size,
   `indexMaxChars` 6000, lines over `indexMaxLine` 160, entries whose file is missing, files the index does not
   list) and skills (`skillDirs`: each `*/SKILL.md` against `skillMaxBytes` 8000; a missing or broken one is a

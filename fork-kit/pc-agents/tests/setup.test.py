@@ -1311,8 +1311,8 @@ class Reporter(Case):
 
 
 class Cleanup(Case):
-    """checkoutCleanup: checkout-cleanup once a day as a kit system timer, as the agent under T3's walls (the agent's
-    own user timer cannot run: its user manager is masked)."""
+    """checkoutCleanup: checkout-cleanup as a kit system service that events start, as the agent under T3's walls (the
+    agent's own user manager is masked). No timer: an earlier kit's daily one is removed."""
 
     def test_on_walled_as_the_agent_then_again_then_off(self):
         service, timer = (f'/etc/systemd/system/{u}' for u in k.CLEANUP_UNITS)
@@ -1327,9 +1327,8 @@ class Cleanup(Case):
                      'ExecStart=/usr/bin/python3 -I -B /opt/pc-agents/current/checkout-cleanup/bin/checkout-cleanup '
                      'run --config /home/agent/.config/fork-kit/checkout-cleanup.json', *k.sandbox(k.config())):
             self.assertIn(line + '\n', unit)
-        self.assertIn('OnCalendar=*-*-* 04:30\nRandomizedDelaySec=30min\nPersistent=true\n', self.read(timer))
-        self.assertIn('enable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer '
-                      'pc-agents-checkout-cleanup.timer', self.log())
+        self.assertFalse(os.path.lexists(self.path(timer)))
+        self.assertIn('enable --now t3code-agents.service pc-agents-walls.timer pc-agents-update.timer', self.log())
         self.assertFalse([line for line in self.log() if line.startswith('restart')])   # T3 does not run with them
         code, out = self.check()
         self.assertEqual(code, 0, out)
@@ -1346,6 +1345,15 @@ class Cleanup(Case):
         self.write(service, unit.replace('User=agent', 'User=root'))
         self.assertIn('FAIL  file:pc-agents-checkout-cleanup.service', self.check()[1])
         self.write(service, unit)
+        # An earlier kit's daily timer (in the record) goes; the service stays for the events.
+        old = '[Timer]\nOnCalendar=*-*-* 04:30\n'
+        self.write(timer, old)
+        with open(self.path(k.RECORD), 'a', encoding='utf-8') as f:
+            f.write(f'{k.sha(old)}\t{timer}\n')
+        self.assertEqual(self.setup_run()[0], 0)
+        self.assertFalse(os.path.lexists(self.path(timer)))
+        self.assertTrue(os.path.isfile(self.path(service)))
+        self.assertIn('disable --now pc-agents-checkout-cleanup.timer', self.log())
         self.machine(CONFIG)
         code, out = self.setup_run()
         self.assertEqual(code, 0, out)
