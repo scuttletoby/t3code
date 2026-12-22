@@ -193,9 +193,10 @@ folder (mode 0600, made at the first start), sent base64url-encoded as `Authoriz
 - `GET /api/fork/update-barrier` answers `{raised, barrier, paused, startingWork, notPaused: [{threadId,
   title, why, since}]}`. `paused` is true only while raised, with nothing still starting through the
   gate and every thread at a safe point: no tool call or background work of its own session running,
-  no approval or question open, no turn starting. A turn between model outputs, a delegated child (it
-  is judged on its own thread), a thread wait and a held Claude tool call (below) are safe points.
-  `503` when thread state cannot be read.
+  no approval or question open, no turn starting. A delegated child (it is judged on its own thread),
+  a thread wait and a held tool call (below) are safe points, and so is a turn between model outputs
+  on a provider whose next call is held. A turn on any other provider is paused only once it has
+  ended; until then it is named with "no safe-point hook". `503` when thread state cannot be read.
   While raised, each read also records the threads' live runs in the barrier (the runs a stop would cut).
 - `POST /api/fork/update-barrier/lift` opens the gate again, or answers `"none"` with no barrier up. An
   automatic update's own hold, if one is on, stays. The answer is the resume check:
@@ -212,13 +213,22 @@ commits. A missing, unreadable or invalid marker boots open. So does one older t
 nobody lifts lifts itself 2 hours after it was raised, in the running server or at the next start, and
 logs a warning.
 
-**Claude's safe point.** While the barrier is up, a Claude run's next tool call (a native sub-agent's
-too) waits in its PreToolUse hook before it starts, so the run stays running and a stop writes its
-continuation; after the restart the agent asks for the call again. A call already running finishes.
-The account order's clean pause still refuses first, and the clean pause is asked again after the
-lift. The call goes on at the lift or the self-lift; a stop of the run ends the wait, and a wait that
-cannot be read lets the call run. The supervisor takes no progress sample of a held run, so it never
-reads as silent. Codex and Antigravity have no safe point yet (#886 step B6).
+**Safe points: Claude and Codex.** While the barrier is up, a Claude or Codex run's next tool call (a
+native sub-agent's too) waits in its PreToolUse hook before it starts, so the run stays running and a
+stop writes its continuation; after the restart the agent asks for the call again. A call already
+running finishes. On Claude the account order's clean pause still refuses first, and is asked again
+after the lift. The call goes on at the lift or the self-lift; a stop of the run ends the wait, and a
+wait that cannot be read, or a hook that fails, lets the call run. The supervisor takes no progress
+sample of a held run, so it never reads as silent.
+
+Codex gets its hook in each T3 thread's own config, as an `mcp_tool` hook on T3's server (a tool no
+model is shown), trusted by its hash in the same config: Codex runs a hook given there only when that
+config trusts it. The hook's timeout and T3's server timeout are both past the self-lift. A Codex
+thread counts as held only once its hook has reached T3 since the server started, the proof that Codex
+runs it (with Codex hooks turned off it never does); until then its turn pauses only once it ends. Its
+first call after the barrier goes up still waits at the hook, and proves it. Antigravity and the other
+providers have no hook T3 can give a session (Antigravity reads its hooks from one profile file, the
+machine's guard hooks), so their turns pause only once they end.
 
 ## Machine drain route (`/api/fork/machine-drain`)
 

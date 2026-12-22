@@ -7,6 +7,7 @@ import { assertSameLink } from "../../linkOrigin.ts";
 import * as McpToolAccess from "../../McpToolAccess.ts";
 import { assertTargetWithinLimits, type Caller, unavailable } from "../../threadAccess.ts";
 import { armedRowsFor } from "../../../fork/armedSweep/armedRows.ts";
+import { safePointCall } from "../../../fork/codexSafePoint.ts";
 import { lensArmCall } from "../../../fork/reviewRules/lensArmTool.ts";
 import {
   laneBoardCall,
@@ -156,6 +157,10 @@ const handlers = {
       path: input.path,
       ...(input.after === undefined ? {} : { after: input.after }),
     }).pipe(Effect.map(asListResult)),
+  ),
+  // Fork (update barrier, issue 886 B6): Codex's hook, for the caller's own thread only.
+  update_barrier_safe_point: McpToolAccess.readsAsCaller(() =>
+    safePointCall(callingThread().pipe(Effect.map(({ caller }) => caller.id))),
   ),
 } satisfies McpToolAccess.Handlers<typeof WaitsToolkit.tools>;
 

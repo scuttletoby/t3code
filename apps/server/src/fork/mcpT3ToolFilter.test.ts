@@ -67,6 +67,7 @@ import { Waits } from "../waits/WaitWorker.ts";
 import { makeClaudeMcpProfiles } from "./claudeMcpProfile.ts";
 import * as McpT3ToolFilter from "./mcpT3ToolFilter.ts";
 import * as McpT3ToolRule from "./mcpT3ToolRule.ts";
+import { CODEX_SAFE_POINT_TOOL } from "./codexSafePoint.ts";
 import * as LensArm from "./reviewRules/lensArmTool.ts";
 import { LaneStore } from "./lanes/LaneStore.ts";
 import * as LaneToolsVisibility from "./lanes/laneToolsVisibility.ts";
@@ -405,6 +406,21 @@ describe("the T3 tool filter on /mcp", () => {
         // An outside client of this machine has no profile: only upstream's own rules apply (the
         // wait tools that act as the calling thread are hidden from a client with none).
         expect(grouped(yield* list("outside"))).toEqual({ waits: ["wait_cancel"], prs: true });
+      }),
+    ),
+  );
+
+  // Is Codex's update barrier hook never shown to a model, yet answered under every profile, since
+  // a refusal would let the held call start (issue 886 B6)?
+  it.effect("the update barrier's Codex hook: never listed, callable under any profile", () =>
+    withServer(({ list, call }) =>
+      Effect.gen(function* () {
+        expect(yield* list("all")).not.toContain(CODEX_SAFE_POINT_TOOL);
+        for (const profile of ["all", "none", "prs"]) {
+          const answer = yield* call(profile, CODEX_SAFE_POINT_TOOL);
+          expect(answer.error).toBeUndefined();
+          expect(answer.result?.isError).not.toBe(true);
+        }
       }),
     ),
   );
