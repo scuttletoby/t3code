@@ -120,6 +120,20 @@ export function validateSpec(doc, file) {
   if (!wholeIn(run.jobs ?? 1, 1, 64)) throw bad("run.jobs: a whole number from 1 to 64");
   if (run.via !== undefined && !isArgv(run.via))
     throw bad("run.via: a list of strings put before every command");
+  if (doc.handmade !== undefined && !Array.isArray(doc.handmade))
+    throw bad("handmade: a list of handmade entries");
+  const handmade = (doc.handmade ?? []).map((h, i) => {
+    const where = `handmade[${i}]`;
+    const shape = `${where}: {"id", "dir": folder} or {"id", "command": [...], "version": "..."}`;
+    if (!isObject(h) || (h.dir === undefined) === (h.command === undefined)) throw bad(shape);
+    if (!ID_RE.test(h.id ?? "")) throw bad(`${where}.id: a name (letters, digits, ._-)`);
+    const title = isText(h.title) ? h.title : h.id;
+    if (h.dir === undefined) return { id: h.id, title, ...command(h, where, bad) };
+    if (!isText(h.dir)) throw bad(`${where}.dir: a folder, relative to the spec's folder`);
+    return { id: h.id, title, dir: h.dir };
+  });
+  if (new Set(handmade.map((h) => h.id)).size !== handmade.length)
+    throw bad("handmade: two have the same id");
   return {
     title: isText(doc.title) ? doc.title : "Search",
     seed: doc.seed,
@@ -132,6 +146,7 @@ export function validateSpec(doc, file) {
     finalists: { max, distance },
     jobs: run.jobs ?? 1,
     via: run.via ?? [],
+    handmade,
   };
 }
 
@@ -214,34 +229,94 @@ function readRecord(file) {
 
 const saveRecord = (file, rec) => writeAtomic(file, `${JSON.stringify(rec, null, 2)}\n`);
 
+// A handmade entry is evaluated as a variant with key "handmade-<id>", no index, seed or parameters, and its id in
+// `handmade` / SEARCH_HANDMADE.
 function adapterInput(v, dir, extra = {}) {
   const input = { variant: v.key, index: v.index, seed: v.seed, params: v.params, dir, ...extra };
+  if (v.handmade) input.handmade = v.handmade;
   const env = {
     SEARCH_VARIANT: v.key,
-    SEARCH_SEED: String(v.seed),
+    SEARCH_SEED: v.seed === null ? "" : String(v.seed),
     SEARCH_PARAMS: JSON.stringify(v.params),
     SEARCH_DIR: dir,
+    SEARCH_HANDMADE: v.handmade ?? "",
   };
   if (extra.evalDir) env.SEARCH_EVAL_DIR = extra.evalDir;
   return { input: JSON.stringify(input), env };
 }
 
-// variants/<key>/generated.json is written last, after the generator succeeded, so a stop half-way leaves no record
-// and the variant runs again. A new generator version starts the variant's folder over, its scores included.
+// What the runner works on: a variant (variants/<key>/, made by the spec's generator) or a handmade entry
+// (handmade/<id>/, made by its own command or read from its folder). `source` is what an evaluator's record must have
+// been made from to be trusted: the generator's or the handmade command's version, or the handmade folder's content
+// hash. Both kinds go through the same generate and evaluate below.
+function variantItem(v, ctx) {
+  const home = NodePath.join(ctx.out, "variants", v.key);
+  const { generator } = ctx.spec;
+  return { ...v, home, dir: NodePath.join(home, "out"), generator, source: generator.version };
+}
+
+function handmadeItem(h, ctx) {
+  const home = NodePath.join(ctx.out, "handmade", h.id);
+  const item = {
+    key: `handmade-${h.id}`,
+    index: null,
+    seed: null,
+    params: {},
+    handmade: h.id,
+    home,
+  };
+  if (h.command)
+    return { ...item, dir: NodePath.join(home, "out"), generator: h, source: h.version };
+  const dir = NodePath.resolve(ctx.cwd, h.dir);
+  return { ...item, dir, source: folderHash(dir) };
+}
+
+// "content <16 hex>" over every file's relative path and bytes (a link to a file counts as the file, any other link
+// by its target), or an error text when the folder is gone or unreadable.
+function folderHash(root) {
+  const lines = [];
+  const walk = (dir, rel) => {
+    const entries = NodeFS.readdirSync(dir, { withFileTypes: true });
+    for (const e of entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))) {
+      const path = NodePath.join(dir, e.name);
+      const name = rel ? `${rel}/${e.name}` : e.name;
+      if (e.isDirectory()) walk(path, name);
+      else if (
+        e.isFile() ||
+        (e.isSymbolicLink() && NodeFS.statSync(path, { throwIfNoEntry: false })?.isFile())
+      )
+        lines.push(`${name}\0${sha256(NodeFS.readFileSync(path))}`);
+      else if (e.isSymbolicLink()) lines.push(`${name}\0link ${NodeFS.readlinkSync(path)}`);
+    }
+  };
+  try {
+    if (!NodeFS.statSync(root).isDirectory()) return { error: `${root} is not a folder` };
+    walk(root, "");
+  } catch (e) {
+    return {
+      error:
+        e.code === "ENOENT" ? `${root} is gone` : `cannot read ${root}: ${e.code ?? e.message}`,
+    };
+  }
+  return `content ${sha256(Buffer.from(lines.join("\n"))).slice(0, 16)}`;
+}
+
+// <home>/generated.json is written last, after the generator succeeded, so a stop half-way leaves no record and the
+// variant runs again. A new generator version starts the variant's folder over, its scores included.
 async function generate(v, ctx) {
-  const dir = NodePath.join(ctx.out, "variants", v.key);
+  const dir = v.home;
   const file = NodePath.join(dir, "generated.json");
   const rec = readRecord(file);
-  if (rec && rec.generator === ctx.spec.generator.version && (rec.ok || !ctx.retryFailed)) {
+  const { generator } = v;
+  if (rec && rec.generator === generator.version && (rec.ok || !ctx.retryFailed)) {
     ctx.stats.generatedReused++;
     return rec;
   }
   NodeFS.rmSync(dir, { recursive: true, force: true });
-  const outDir = NodePath.join(dir, "out");
+  const outDir = v.dir;
   NodeFS.mkdirSync(outDir, { recursive: true });
-  const { generator, via } = ctx.spec;
   const r = await runCommand(generator.command, {
-    via,
+    via: ctx.spec.via,
     cwd: ctx.cwd,
     timeoutSeconds: generator.timeoutSeconds,
     ...adapterInput(v, outDir),
@@ -302,16 +377,17 @@ function parseResult(stdout, ev, ctx, evalDir) {
   return res;
 }
 
-// variants/<key>/eval-<id>.json holds one evaluator's result for the generated variant; it is trusted only for the
-// same evaluator version, the same generator version and (rank evaluator) the features the spec names now.
+// <home>/eval-<id>.json holds one evaluator's result for the generated variant; it is trusted only for the same
+// evaluator version, the same source (its `generator` field: see variantItem) and (rank evaluator) the features the
+// spec names now.
 async function evaluate(v, ev, ctx) {
-  const dir = NodePath.join(ctx.out, "variants", v.key);
+  const dir = v.home;
   const file = NodePath.join(dir, `eval-${ev.id}.json`);
   const rec = readRecord(file);
   const fresh =
     rec &&
     rec.version === ev.version &&
-    rec.generator === ctx.spec.generator.version &&
+    rec.generator === v.source &&
     (!rec.ok ||
       ev.id !== ctx.spec.rank ||
       ctx.spec.features.every((f) => finite(rec.features?.[f])));
@@ -326,14 +402,14 @@ async function evaluate(v, ev, ctx) {
     via: ctx.spec.via,
     cwd: ctx.cwd,
     timeoutSeconds: ev.timeoutSeconds,
-    ...adapterInput(v, NodePath.join(dir, "out"), { evaluator: ev.id, evalDir }),
+    ...adapterInput(v, v.dir, { evaluator: ev.id, evalDir }),
   });
   ctx.stats.evaluated++;
   const next = {
     record: RECORD_VERSION,
     evaluator: ev.id,
     version: ev.version,
-    generator: ctx.spec.generator.version,
+    generator: v.source,
   };
   if (r.error) Object.assign(next, { ok: false, error: `${ev.id}: ${r.error}` });
   else {
@@ -388,6 +464,92 @@ function approachesOf(evals, spec) {
   return { best: pick((x, y) => x > y), worst: pick((x, y) => x < y) };
 }
 
+const checksOf = (evals) =>
+  Object.fromEntries(
+    Object.entries(evals).map(([id, r]) => [
+      id,
+      r.ok ? { score: r.score, pass: r.pass } : { error: r.error },
+    ]),
+  );
+
+const productOf = (evals, products) =>
+  products
+    .filter((e) => evals[e.id])
+    .map((e) => {
+      const r = evals[e.id];
+      return r.ok ? { id: e.id, score: r.score, pass: r.pass } : { id: e.id, error: r.error };
+    });
+
+// How one product check sets a finalist against a handmade entry: a pass beats a fail, else the higher score wins.
+function productVerdict(a, b) {
+  if (!a || !b || a.error || b.error) return "unchecked";
+  const passes = typeof a.pass === "boolean" && typeof b.pass === "boolean";
+  if (passes && a.pass !== b.pass) return a.pass ? "better" : "worse";
+  if (finite(a.score) && finite(b.score))
+    return a.score > b.score ? "better" : a.score < b.score ? "worse" : "equal";
+  return passes ? "equal" : "unchecked";
+}
+
+// Each finalist against the handmade entry: in the simulator (the rank score) and in the product checks together
+// ("better" only when it is better in one and worse in none; "none" without a product check). A finalist "really
+// beats" the handmade entry only when the product checks say so; a simulator-only win is a flag.
+function compareHandmade(h, finalists, products) {
+  if (h.status !== "scored") return;
+  h.compare = finalists.map((f) => {
+    const simulator = f.score > h.score ? "better" : f.score < h.score ? "worse" : "equal";
+    const each = products.map((e) =>
+      productVerdict(
+        f.product.find((p) => p.id === e.id),
+        h.product.find((p) => p.id === e.id),
+      ),
+    );
+    let product = "none";
+    if (each.includes("unchecked")) product = "unchecked";
+    else if (each.includes("better") && each.includes("worse")) product = "mixed";
+    else if (each.length) product = ["worse", "better"].find((x) => each.includes(x)) ?? "equal";
+    return { finalist: f.id, simulator, product };
+  });
+  h.beatenBy = h.compare.filter((c) => c.product === "better").map((c) => c.finalist);
+  h.simulatorOnly = h.compare
+    .filter((c) => c.simulator === "better" && c.product !== "better")
+    .map((c) => c.finalist);
+  for (const c of h.compare.filter((x) => h.simulatorOnly.includes(x.finalist))) {
+    const why = c.product === "none" ? "no product check" : `product check ${c.product}`;
+    h.flags.push(`${c.finalist.replace("-", " ")} beats it only in the simulator (${why})`);
+  }
+}
+
+function handmadeReport(spec, results, finalists, products) {
+  return spec.handmade.map((entry) => {
+    const { item, gen, evals = {} } = results.get(`handmade-${entry.id}`);
+    const h = { id: entry.id, title: entry.title };
+    if (entry.dir === undefined) Object.assign(h, { from: "command", version: entry.version });
+    else
+      Object.assign(h, {
+        from: "folder",
+        dir: entry.dir,
+        version: typeof item.source === "string" ? item.source : null,
+      });
+    const rank = evals[spec.rank];
+    const error =
+      item.source?.error ?? gen?.error ?? Object.values(evals).find((r) => !r.ok)?.error;
+    if (rank?.ok)
+      Object.assign(h, { status: "scored", score: rank.score, features: rank.features });
+    else h.status = "failed";
+    if (error) h.error = error;
+    Object.assign(h, approachesOf(evals, spec));
+    h.checks = checksOf(evals);
+    h.product = productOf(evals, products);
+    h.flags = h.status === "scored" ? [] : [`not scored: ${error ?? "no result"}`];
+    for (const p of h.product) {
+      if (p.error) h.flags.push(`product check ${p.error}`);
+      else if (p.pass === false) h.flags.push(`${p.id} fails it`);
+    }
+    compareHandmade(h, finalists, products);
+    return h;
+  });
+}
+
 function buildReport(spec, list, empty, results, groups) {
   const groupOf = new Map();
   groups.forEach((g, i) => g.members.forEach((m) => groupOf.set(m.key, i + 1)));
@@ -405,12 +567,7 @@ function buildReport(spec, list, empty, results, groups) {
       });
     else row.status = "failed";
     if (error) row.error = error;
-    row.checks = Object.fromEntries(
-      Object.entries(evals).map(([id, r]) => [
-        id,
-        r.ok ? { score: r.score, pass: r.pass } : { error: r.error },
-      ]),
-    );
+    row.checks = checksOf(evals);
     return row;
   });
   const products = spec.evaluators.filter((e) => e.kind === "product");
@@ -430,12 +587,7 @@ function buildReport(spec, list, empty, results, groups) {
       members: g.members.length,
       ...approachesOf(evals, spec),
     });
-    f.product = products
-      .filter((e) => evals[e.id])
-      .map((e) => {
-        const r = evals[e.id];
-        return r.ok ? { id: e.id, score: r.score, pass: r.pass } : { id: e.id, error: r.error };
-      });
+    f.product = productOf(evals, products);
     f.flags = [];
     for (const p of f.product) {
       if (p.error) f.flags.push(`product check ${p.error}`);
@@ -464,6 +616,10 @@ function buildReport(spec, list, empty, results, groups) {
       }
     }
   }
+  // Handmade entries come last and only when the spec names some, so a spec without them writes the same bytes.
+  const handmade = spec.handmade.length
+    ? { handmade: handmadeReport(spec, results, finalists, products) }
+    : {};
   return {
     format: REPORT_FORMAT,
     title: spec.title,
@@ -483,21 +639,27 @@ function buildReport(spec, list, empty, results, groups) {
     asked: spec.finalists.max,
     finalists,
     variants: variantsOut,
+    ...handmade,
   };
 }
 
-// finalists/views/<finalist>@best.png and @worst.png: the views of each finalist's best and worst approach, in
-// matched-views' naming, with finalists/views.json its list of expected views (compare against another folder).
+// finalists/views/<finalist>@best.png and @worst.png (handmade entries: handmade-<id>@best.png): the views of each
+// one's best and worst approach, in matched-views' naming, with finalists/views.json its list of expected views
+// (compare against another folder).
 function finalistViews(report, out) {
   const dir = NodePath.join(out, "finalists");
   NodeFS.rmSync(dir, { recursive: true, force: true });
   NodeFS.mkdirSync(NodePath.join(dir, "views"), { recursive: true });
   const views = [];
-  for (const f of report.finalists) {
+  const shown = [
+    ...report.finalists.map((f) => [f.id, f]),
+    ...(report.handmade ?? []).map((h) => [`handmade-${h.id}`, h]),
+  ];
+  for (const [id, f] of shown) {
     for (const side of ["best", "worst"]) {
       const a = f[side];
       if (!a?.view) continue;
-      const name = `${f.id}@${side}`;
+      const name = `${id}@${side}`;
       let buf = null;
       try {
         buf = NodeFS.readFileSync(NodePath.join(out, a.view));
@@ -530,6 +692,23 @@ function thumb(out, a) {
   }
 }
 
+const finalistList = (ids) => {
+  const n = ids.map((id) => id.split("-")[1]);
+  const list = n.length === 1 ? n[0] : `${n.slice(0, -1).join(", ")} and ${n.at(-1)}`;
+  return `finalist${n.length > 1 ? "s" : ""} ${list}`;
+};
+
+// The one-line answer for a scored handmade entry: does a finalist really beat it (in the product checks)?
+function verdictText(report, h) {
+  if (h.beatenBy.length) return `beaten in the product check by ${finalistList(h.beatenBy)}`;
+  if (!report.evaluators.some((e) => e.kind === "product")) {
+    return h.simulatorOnly.length
+      ? `no product check; ${finalistList(h.simulatorOnly)} beat${h.simulatorOnly.length > 1 ? "" : "s"} it in the simulator`
+      : "no finalist beats it";
+  }
+  return "no finalist beats it in the product check";
+}
+
 const paramsText = (p) =>
   Object.entries(p)
     .map(([k, v]) => `${k} ${typeof v === "number" ? num(v) : v}`)
@@ -553,6 +732,19 @@ function renderPage(report, out) {
   }
   const flagged = report.finalists.filter((f) => f.flags.length).length;
   if (flagged) todo.push(`${flagged} finalist(s) flagged: see their cards`);
+  const hand = report.handmade ?? [];
+  const handFlagged = hand.filter((h) => h.flags.length).length;
+  if (handFlagged) todo.push(`${handFlagged} handmade entry(ies) flagged: see their cards`);
+  const checks = (f) =>
+    f.product.length
+      ? `<ul class="checks">${f.product
+          .map((p) =>
+            p.error
+              ? `<li class="bad">${esc(p.id)}: no result</li>`
+              : `<li class="${p.pass === false ? "bad" : "ok"}">${esc(p.id)}: ${p.pass === undefined ? "" : p.pass ? "pass " : "fail "}${finite(p.score) ? num(p.score) : ""}</li>`,
+          )
+          .join("")}</ul>`
+      : `<p class="meta">No real-product check.</p>`;
   const approach = (f, side) =>
     `<figure class="shot">${thumb(out, f[side])}<figcaption><b>${side}</b> ${f[side] ? `${esc(f[side].name)} · ${num(f[side].score)}` : "—"}</figcaption></figure>`;
   const card = (f, i) =>
@@ -563,16 +755,29 @@ function renderPage(report, out) {
     (f.best
       ? `<div class="row">${approach(f, "best")}${approach(f, "worst")}</div>`
       : `<p class="meta">No approaches reported.</p>`) +
-    (f.product.length
-      ? `<ul class="checks">${f.product
-          .map((p) =>
-            p.error
-              ? `<li class="bad">${esc(p.id)}: no result</li>`
-              : `<li class="${p.pass === false ? "bad" : "ok"}">${esc(p.id)}: ${p.pass === undefined ? "" : p.pass ? "pass " : "fail "}${finite(p.score) ? num(p.score) : ""}</li>`,
-          )
-          .join("")}</ul>`
-      : `<p class="meta">No real-product check.</p>`) +
+    checks(f) +
     f.flags.map((t) => `<p class="flag">${esc(t)}</p>`).join("") +
+    `</article>`;
+  const handCard = (h) =>
+    `<article class="card hand${h.flags.length ? " flagged" : ""}"><h2>Handmade: ${esc(h.title)} <span class="score">${h.status === "scored" ? num(h.score) : "not scored"}</span></h2>` +
+    `<p class="meta">${h.from === "folder" ? `folder ${esc(h.dir)}${h.version ? ` · ${esc(h.version)}` : ""}` : `command v${esc(h.version)}`}</p>` +
+    (h.status === "scored"
+      ? `<p class="verdict">${esc(verdictText(report, h))}</p>` +
+        `<p class="meta">${esc(paramsText(h.features))}</p>` +
+        (h.best
+          ? `<div class="row">${approach(h, "best")}${approach(h, "worst")}</div>`
+          : `<p class="meta">No approaches reported.</p>`) +
+        checks(h) +
+        (h.compare.length
+          ? `<ul class="vs">${h.compare
+              .map(
+                (c) =>
+                  `<li>Finalist ${esc(c.finalist.split("-")[1])}: simulator ${c.simulator}${c.product === "none" ? "" : ` · product ${c.product}`}</li>`,
+              )
+              .join("")}</ul>`
+          : "")
+      : "") +
+    h.flags.map((t) => `<p class="flag">${esc(t)}</p>`).join("") +
     `</article>`;
   const rows = [...scored].sort((a, b) => b.score - a.score || a.index - b.index).concat(failed);
   const finalistOf = new Map(report.finalists.map((f, i) => [f.key, i + 1]));
@@ -586,9 +791,11 @@ function renderPage(report, out) {
         `<td data-label="parameters">${esc(paramsText(v.params))}${v.error ? `<br>${esc(v.error)}` : ""}</td></tr>`,
     )
     .join("");
+  const handCards = hand.map(handCard).join("");
   const body = report.empty
-    ? `<p class="empty">Nothing to search: ${esc(report.empty)}.</p>`
-    : `<section><div class="grid">${report.finalists.map(card).join("") || `<p class="empty">No variant was scored.</p>`}</div></section>` +
+    ? `<p class="empty">Nothing to search: ${esc(report.empty)}.</p>` +
+      (handCards ? `<section><div class="grid">${handCards}</div></section>` : "")
+    : `<section><div class="grid">${report.finalists.map(card).join("") || `<p class="empty">No variant was scored.</p>`}${handCards}</div></section>` +
       `<section><h2>All variants <span class="meta">(${fmt(report.variants.length)}${rows.length > TABLE_ROWS ? `, first ${TABLE_ROWS} shown` : ""})</span></h2>` +
       `<div class="scroll"><table><thead><tr><th>variant</th><th>score</th><th>group</th><th>parameters</th></tr></thead><tbody>${table}</tbody></table></div></section>`;
   return `<!doctype html>
@@ -602,7 +809,7 @@ h1{font-size:18px;margin:0 0 4px}h2{font-size:15px;margin:0 0 6px}.score{color:v
 .sum,.meta,.empty{color:var(--muted)}.sum{margin:0 0 8px;font-size:13px}.meta{font-size:12px}
 .todo{margin:0 0 8px;padding-left:20px;color:var(--warn)}section{border-top:1px solid var(--line);padding:12px 0}
 .grid{display:flex;flex-wrap:wrap;gap:12px}.card{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:8px;width:340px;max-width:100%;overflow-wrap:anywhere}
-.card.flagged{border-top:3px solid var(--warn)}.card p{margin:4px 0}.row{display:flex;flex-wrap:wrap;gap:12px}
+.card.flagged{border-top:3px solid var(--warn)}.card.hand{border-style:dashed}.verdict{font-weight:600}.vs{margin:4px 0;padding-left:18px;font-size:12px}.card p{margin:4px 0}.row{display:flex;flex-wrap:wrap;gap:12px}
 .shot{margin:4px 0}.shot img{display:block;max-width:100%;height:auto}.shot figcaption{font-size:12px}
 .px{image-rendering:pixelated;image-rendering:crisp-edges}
 .slot{width:160px;height:96px;border:2px dashed var(--line);display:flex;align-items:center;justify-content:center;text-align:center;color:var(--muted);font-size:12px}
@@ -612,7 +819,7 @@ tr.fin td{font-weight:600}
 @media (max-width:640px){table,tbody,tr,td{display:block}thead{display:none}tr{border-bottom:1px solid var(--line);padding:4px 0}td{border:0;padding:2px 0}td::before{content:attr(data-label) ": ";color:var(--muted)}}
 </style></head><body>
 <header><h1>${esc(report.title)}</h1>
-<p class="sum">${fmt(report.variants.length)} variants · ${fmt(scored.length)} scored · ${fmt(failed.length)} failed · ${fmt(report.groups)} groups · ${report.finalists.length} finalists · seed ${report.seed} · generator v${esc(report.generator)} · ${esc(evs)} · ranked by ${esc(report.rank)}</p>
+<p class="sum">${fmt(report.variants.length)} variants · ${fmt(scored.length)} scored · ${fmt(failed.length)} failed · ${fmt(report.groups)} groups · ${report.finalists.length} finalists${hand.length ? ` · ${hand.length} handmade` : ""} · seed ${report.seed} · generator v${esc(report.generator)} · ${esc(evs)} · ranked by ${esc(report.rank)}</p>
 ${todo.length ? `<ul class="todo">${todo.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}</header>
 ${body}
 </body></html>
@@ -667,7 +874,8 @@ export async function run({ spec: specFile, out, jobs, retryFailed = false }) {
       retryFailed,
       stats,
     };
-    const { list, empty } = variants(spec);
+    const { list: drawn, empty } = variants(spec);
+    const list = drawn.map((v) => variantItem(v, ctx));
     const results = new Map();
     const width = jobs ?? spec.jobs;
     await pool(list, width, async (v) => {
@@ -687,9 +895,23 @@ export async function run({ spec: specFile, out, jobs, retryFailed = false }) {
       }));
     const groups = groupVariants(scored, spec.features, spec.finalists.distance);
     const late = spec.evaluators.filter((e) => e.stage === "finalists");
-    await pool(groups.slice(0, spec.finalists.max), width, async (g) => {
-      for (const ev of late) results.get(g.lead.key).evals[ev.id] = await evaluate(g.lead, ev, ctx);
-    });
+    // The finalists' late checks and the handmade entries (every evaluator, the finalists-only ones too) share one
+    // pool. Handmade entries are scored after the finalists are picked and never take part in picking them.
+    const tasks = [
+      ...groups.slice(0, spec.finalists.max).map((g) => async () => {
+        for (const ev of late)
+          results.get(g.lead.key).evals[ev.id] = await evaluate(g.lead, ev, ctx);
+      }),
+      ...spec.handmade.map((h) => async () => {
+        const item = handmadeItem(h, ctx);
+        const gen = item.generator ? await generate(item, ctx) : undefined;
+        const evals = {};
+        if (typeof item.source === "string" && (!gen || gen.ok))
+          for (const ev of spec.evaluators) evals[ev.id] = await evaluate(item, ev, ctx);
+        results.set(item.key, { item, gen, evals });
+      }),
+    ];
+    await pool(tasks, width, (task) => task());
     const report = buildReport(spec, list, empty, results, groups);
     finalistViews(report, out);
     writeAtomic(NodePath.join(out, "search.html"), renderPage(report, out));
@@ -711,6 +933,12 @@ export function summaryLines({ report, stats, ms, out }) {
       `finalist ${i + 1}: variant ${f.index} score ${num(f.score)} (best of ${f.members})${ways}`,
     );
     for (const flag of f.flags) lines.push(`FLAG finalist ${i + 1}: ${flag}`);
+  }
+  for (const h of report.handmade ?? []) {
+    if (h.status === "scored")
+      lines.push(`handmade ${h.id}: score ${num(h.score)}; ${verdictText(report, h)}`);
+    else lines.push(`handmade ${h.id}: not scored`);
+    for (const flag of h.flags) lines.push(`FLAG handmade ${h.id}: ${flag}`);
   }
   const failed = report.variants.filter((v) => v.status === "failed").length;
   lines.push(
