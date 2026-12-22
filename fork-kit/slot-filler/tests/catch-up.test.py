@@ -1146,15 +1146,22 @@ class CatchUp(Base):
         self.assertEqual(self.read_state()['tags'][TAG]['state'], 'pending')   # tried again next run
         self.assertTrue(any('#2: a writer works on it (queued w-rebase-2)' in line for line in out), out)
 
-    def test_queued_items_that_name_the_pr_block_the_push(self):
-        """A queued writer on PR 1 (named in its brief, title, pr field or id) holds the push back. A lens, a
-        writer of another PR, or a follow-up that starts only after PR 1 merges does not: counting that follow-up
-        would leave a conflicting PR 1 with no rebase, ever."""
-        brief = os.path.join(self.tmp, 'brief.md')
-        with open(brief, 'w') as f:
-            f.write('TASK: fix the CI of PR #1\n')
-        for item, blocks in (({'kind': 'writer', 'brief': brief}, True),
-                             ({'kind': 'writer', 'title': '#1 fix the test'}, True),
+    def test_queued_items_that_work_on_the_pr_block_the_push(self):
+        """A queued writer of PR 1 (its pr field, a fix or rebase id, a brief that pushes to its branch) holds the
+        push back. An item that only mentions PR 1 (an install job's brief, 12-22: #2549), a lens, a writer of
+        another PR, or a follow-up that starts only after PR 1 merges does not: counting it would leave a
+        conflicting PR 1 with no rebase until it ran, or ever."""
+        def brief(name, text):
+            path = os.path.join(self.tmp, name)
+            with open(path, 'w') as f:
+                f.write(text)
+            return path
+        mentions = brief('mentions.md', 'TASK: install the fork with PR #1 and pull/1 included\n')
+        pushes = brief('pushes.md', 'Fix the test, then git push --force-with-lease origin HEAD:pr1\n')
+        for item, blocks in (({'kind': 'writer', 'brief': pushes}, True),
+                             ({'id': 'fix-red-1-abcdef1', 'kind': 'writer'}, True),
+                             ({'kind': 'other', 'title': 'Install #1 and #2', 'brief': mentions}, False),
+                             ({'kind': 'writer', 'title': '#1 fix the test'}, False),
                              ({'kind': 'other', 'pr': 1}, True),
                              ({'id': 'w-fix-1-test', 'kind': 'writer'}, True),
                              ({'kind': 'writer', 'pr': 1, 'readyWhen': {'type': 'pr-merged', 'pr': 7}}, True),
