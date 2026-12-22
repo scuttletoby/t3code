@@ -31,8 +31,9 @@ const factsLine = (row: ForkSettingDefault) =>
   `Default: ${defaultText(row)}, ${row.off ? "which leaves the machine as upstream's" : "which differs from upstream's"}. ` +
   `Decided in [${row.decidedIn}](https://github.com/scuttletoby/t3code/issues/${row.decidedIn.slice(1)}).`;
 
+// INVENTORY.md is every setting's class, written by contracts' forkSettingClasses.test.ts.
 const pages = NodeFS.readdirSync(repoUrl(SETTINGS_DIR))
-  .filter((name) => name !== "README.md")
+  .filter((name) => name !== "README.md" && name !== "INVENTORY.md")
   .toSorted();
 
 describe("fork settings docs (docs/fork/settings/)", () => {
