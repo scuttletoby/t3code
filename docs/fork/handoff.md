@@ -498,7 +498,9 @@ The new session's first message has these parts:
 
 1. **T3's state**, read when it is sent: the handoff's number, the thread, the run it was made from,
    the model and effort of the new session, the open child tasks (and which wait for an approval or
-   an answer), and the watched pull requests with their checks.
+   an answer), and the watched pull requests with their checks. An agent reads the same lists at any
+   time with the T3 tool `state_now` (no arguments, its own thread; in the `waits` group and the
+   narrow `read` group), which also lists the linked pull requests the thread does not watch.
 2. **The old session's own handoff**, from the setting's `source`:
    - **`none`** (the default, and a handoff setting saved before the sources existed): no part 2
      but a line that no source is set. Nothing else runs.
