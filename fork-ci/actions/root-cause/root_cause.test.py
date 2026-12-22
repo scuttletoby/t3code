@@ -464,17 +464,17 @@ class ProveTheTestFailsOnBase(unittest.TestCase):
         merge_base = commit(base)
         main = commit({**base, 'later.txt': 'main moved on\n'})
         git(work, 'checkout', '-q', '-b', 'fix', merge_base)
-        head = commit(head)
+        head_sha = commit(head)
         git(d.name, 'clone', '-q', '--bare', work, 'origin.git')
         os.makedirs(self.checkout)
         git(self.checkout, 'init', '-q')
         git(self.checkout, 'remote', 'add', 'origin', 'file://' + os.path.join(d.name, 'origin.git'))
-        git(self.checkout, 'fetch', '-q', '--depth=1', 'origin', head)
+        git(self.checkout, 'fetch', '-q', '--depth=1', 'origin', head_sha)
         git(self.checkout, 'checkout', '-q', '--detach', 'FETCH_HEAD')
         files = [{'filename': n, 'status': 'added' if n not in base else 'modified'} for n in head
                  if base.get(n) != head[n]]
         files += [{'filename': n, 'status': 'removed'} for n in base if n not in head]
-        return FakeGh(body, {5: bug()}, files=files, commits=(head, main, merge_base))
+        return FakeGh(body, {5: bug()}, files=files, commits=(head_sha, main, merge_base))
 
     def prove(self, gh, command='python3 {files}', env=None):
         return run(gh, '--prove', 'true', '--command', command, '--path', self.checkout, env=env)
