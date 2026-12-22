@@ -7,3 +7,4 @@
 export * from "./forkOwnerViews.ts"; // its role-question views read forkRoleQuestions.ts
 export * from "./forkRoleQuestions.ts";
 export * from "./threadRolesRule.ts";
+export * from "./forkSettingClasses.ts";
