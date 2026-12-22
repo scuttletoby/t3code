@@ -287,6 +287,17 @@ class NamedPaths(Repo):
         self.one("SCRIPT = os.path.join(ROOT, 'tools', 'run.py')\n",
                  {'tools/run.py': 'import dep\n', 'tools/dep.py': ''}, 'tools/dep.py')
 
+    def test_a_module_loaded_from_a_computed_name_in_a_known_folder(self):   # what it names counts, as for an import
+        for code in ("import importlib.util\ndef load(name):\n    return importlib.util.spec_from_file_location("
+                     "name, os.path.join(ROOT, 'tools', 'mut', f'{name}.py'))\nload('batch')\n",
+                     "import runpy\ndef run(k):\n    runpy.run_path(os.path.join(ROOT, 'tools', 'mut', 'b' + k))\n"):
+            with self.subTest(code):
+                self.setUp()
+                self.one(code, {'tools/mut/batch.py': "import os\nSLOT = os.path.join(os.path.dirname(__file__), "
+                                                      "'..', 'slot.py')\n", 'tools/mut/other.py': '',
+                                'tools/slot.py': '', 'tools/unrelated.py': ''},
+                         'tools/slot.py', ['tools/unrelated.py'])
+
     def test_pathlib_parent_and_parents(self):
         self.one("from pathlib import Path\nA = Path(__file__).parent / 'data.json'\n"
                  "B = Path(__file__).resolve().parents[1] / 'conf' / 'b.toml'\n",
@@ -634,6 +645,17 @@ class FailClosed(Repo):
             with self.subTest(code):
                 self.setUp()
                 self.always(code, 'runs a module by a name it cannot work out')
+
+    def test_a_function_of_its_own_named_run_module_is_not_runpy(self):   # only an import from runpy makes it that
+        for code, imported in (("def run_module(m):\n    return m\ndef f(m):\n    run_module(m)\n", False),
+                               ("from runpy import run_module as rm\ndef f(m):\n    rm(m)\n", True),
+                               ("from runpy import *\ndef f(m):\n    run_module(m)\n", True)):
+            with self.subTest(code):
+                self.setUp()
+                if imported:
+                    self.always(code, 'runs a module by a name it cannot work out')
+                else:
+                    self.never(code, {}, 'tools/alone.py')
 
     def test_git_dash_m_is_not_python(self):
         self.never("import subprocess\ndef f(m):\n    subprocess.run(['git', 'commit', '-m', m])\n", {},

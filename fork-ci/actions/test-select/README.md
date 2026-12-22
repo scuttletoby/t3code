@@ -171,7 +171,12 @@ Worked out from the checkout on every run (never cached, so it cannot go stale),
   file's folder, the `sys.path` entries it can work out (`sys.path.insert`/`append`, under any alias; one list for
   the whole process), `import_roots`; a module more than one of them holds counts in each. Relative imports and
   packages (`__init__.py`, also `from . import x`), `importlib.import_module`, `__import__`, `python -m`/
-  `runpy.run_module` (in a list or a command string) with a name it can work out; each followed to its own inputs;
+  `runpy.run_module` (in a list or a command string) with a name it can work out; each followed to its own inputs.
+  A bare `run_module(...)` or `import_module(...)` counts only when the file imports it from `runpy` or `importlib`
+  (also under an alias): a function of its own by that name is just a function. A module loaded from a path
+  (`importlib.util.spec_from_file_location`, `importlib.machinery.SourceFileLoader`, `runpy.run_path`) whose last
+  part is computed (`os.path.join(TOOLS, f"{name}.py")`) follows each `.py` file directly in that folder (that the
+  known start of the name allows) where the folder counts as an input (below): a load is an import, not a read;
 - every path a Python file names that the action can work out: string literals, `__file__`, `os.path.join`,
   `dirname`, `abspath`, `pathlib` `/`, `.parent`, `.parents[n]`, `.joinpath`, f-strings, `+`, `'/'.join`,
   `.format`, `%`, `a or b` and `a if c else b` (each side), a loop variable over a literal list (each element), a
