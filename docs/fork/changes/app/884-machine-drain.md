@@ -2,4 +2,4 @@
 - Why: A machine that goes away (shutdown, a closed lid) should stop taking work and leave its running turns at a safe point first (#884 S3).
 - Setting: none
 - Default: always (answers only a local caller with the token)
-- PR: this PR
+- PR: [#2583](https://github.com/scuttletoby/t3code/pull/2583)
