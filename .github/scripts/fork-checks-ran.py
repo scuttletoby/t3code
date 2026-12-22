@@ -62,7 +62,9 @@ GITHUB_WORKFLOW_REF, HEAD_RUN (true/false; a head run also reads GITHUB_SHA), GI
 import http.client, json, os, re, subprocess, sys, time, urllib.error, urllib.parse, urllib.request
 
 CONFIG_PATH = '.github/fork-actions-policies.json'
-TESTS_WORKFLOW = '.github/workflows/fork-tests.yml'   # the workflow whose fork-ci-result a ruleset requires
+# The workflow whose result check a ruleset requires. The check's name is the config's (.github/fork-pr-queue.json,
+# ci_check; #1157): this script judges runs by this workflow, never by that name, so its messages name no check.
+TESTS_WORKFLOW = '.github/workflows/fork-tests.yml'
 SHA = re.compile(r'[0-9a-f]{40}')
 NUMBER = re.compile(r'[1-9][0-9]*')
 # Seconds per git call, and git calls at most: 4 local reads and two fetches (the base commit, the config's blob) of
@@ -282,13 +284,13 @@ def not_a_pull_request(env, say):
     workflow = wf_ref[len(repo) + 1:].split('@')[0]
     if workflow != TESTS_WORKFLOW:
         say(f'not a pull request ({event}), called by {workflow}: its check runs are named "<caller job> / ... / '
-            'fork-ci-result", not the required fork-ci-result; nothing to check')
+            '<check>", never the required result check itself; nothing to check')
         return 0
     default = env.get('DEFAULT_BRANCH', '')
     if default and ref == f'refs/heads/{default}':
         say(f'not a pull request ({event}) on {default}: fork-checks runs only on pull requests; nothing to check')
         return 0
-    say(f'::error::a {event} run of {TESTS_WORKFLOW} on {ref or "no ref"} puts its fork-ci-result on that commit, '
+    say(f'::error::a {event} run of {TESTS_WORKFLOW} on {ref or "no ref"} puts its result check on that commit, '
         f'which may be an open pull request\'s head that fork-checks never passed (#430), so it fails. Run it from '
         f'the default branch ({default or "unknown"}) and name the commit or branch to test: '
         f'dispatch fork-tests.yml on {default or "the default branch"} with ref=<branch>')
@@ -317,7 +319,7 @@ def head_run_env(env, api, say):
             and isinstance(p['base'].get('sha'), str)] if isinstance(prs, list) else []
     if len(mine) != 1:
         say(f'::error::a head run on {branch}: {len(mine)} open pull requests from this repository have it as their '
-            f'head, so this run cannot be judged as one pull request\'s run, and its fork-ci-result would land on {sha} '
+            f'head, so this run cannot be judged as one pull request\'s run, and its result check would land on {sha} '
             'unchecked (#430): it fails. Push again, or run Fork tests from the pull request.')
         return 1
     p = mine[0]

@@ -86,9 +86,9 @@ FULL_RUN = [{'annotation_level': 'notice', 'title': 'tooling tests', 'message': 
             {'annotation_level': 'notice', 'title': 'tested main', 'message': 'a' * 40}]
 
 
-def ci(head, *runs, notes=FULL_RUN):
-    """The routes of `head`'s fork-ci-result check runs, and of each run's notices (`notes`)."""
-    return {f'repos/{REPO}/commits/{head}/check-runs?check_name={RESULT}&filter=all&per_page=100':
+def ci(head, *runs, notes=FULL_RUN, name=RESULT):
+    """The routes of `head`'s fork-ci-result (or `name`) check runs, and of each run's notices (`notes`)."""
+    return {f'repos/{REPO}/commits/{head}/check-runs?check_name={name}&filter=all&per_page=100':
             {'total_count': len(runs), 'check_runs': list(runs)},
             **{f'repos/{REPO}/check-runs/{r["id"]}/annotations?per_page=100': notes for r in runs}}
 
@@ -272,6 +272,17 @@ class Merge(unittest.TestCase):
         self.tip = self.w.commit(base_files(own))   # a project with its own CI: no such check required, none read
         head = self.w.commit(base_files(own, **{'apps/server/src/x.ts': 'changed\n'}), [self.tip])
         code, out, gh = self.run_merge(head, ['code'], routes=ci(head, ci_run(1, 'failure')))
+        self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
+        # #1157: the config's ci_check names the CI result; the head is judged by it, not by fork-ci-result (green).
+        cfg = json.loads(FORK_CONFIG)
+        renamed = json.dumps({**cfg, 'ci_check': 'ci-verdict',
+                              'required_checks': [c if c != RESULT else 'ci-verdict' for c in cfg['required_checks']]})
+        self.tip = self.w.commit(base_files(renamed))
+        head = self.w.commit(base_files(renamed, **{'apps/server/src/x.ts': 'changed\n'}), [self.tip])
+        verdict = lambda c: ci(head, ci_run(3, c, name='ci-verdict'), name='ci-verdict')
+        code, out, gh = self.run_merge(head, ['code'], routes=verdict('failure'))
+        self.assertHeld(code, out, gh, 'ci-verdict on')
+        code, out, gh = self.run_merge(head, ['code'], routes={**ci(head, ci_run(1, 'failure')), **verdict('success')})
         self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
 
     def test_a_green_check_that_is_no_full_run_holds(self):

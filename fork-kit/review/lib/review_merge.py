@@ -51,13 +51,13 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 # The code that judges: this command, the kit it is part of, and the gate code they import. It must be the base tip's.
 CODE_DIRS = ('fork-kit/review/lib', 'fork-ci/actions/head-check', 'fork-ci/actions/pr-queue')
 
-# The fork's CI result. GitHub's required check holds a red head too, but a login the ruleset lets bypass merges past
-# it, so the conveyor reads the check itself (#1873). A green full run counts, one of only the changed parts too
-# (#1858); a config that does not require the check asks for none. A full run is one that posted TESTED_MAIN (the main
-# commit it tested, a notice of fork-tests.yml's fork_ci_result). Every pull request push runs the full run (#1858);
-# a head whose newest run is from before that may have only a cheap-tier run, whose green says nothing about the app
-# jobs and posts none. How old that main
-# commit may be is the conveyor's call (fork-merge-skip.cjs), not this command's.
+# The project's CI result: the config's ci_check, CI_CHECK when it names none (a config from before the key, #1157).
+# GitHub's required check holds a red head too, but a login the ruleset lets bypass merges past it, so the conveyor
+# reads the check itself (#1873). A green full run counts, one of only the changed parts too (#1858); a config that
+# does not require the check asks for none. A full run is one that posted TESTED_MAIN (the main commit it tested, a
+# notice of fork-tests.yml's fork_ci_result). Every pull request push runs the full run (#1858); a head whose newest
+# run is from before that may have only a cheap-tier run, whose green says nothing about the app jobs and posts none.
+# How old that main commit may be is the conveyor's call (fork-merge-skip.cjs), not this command's.
 CI_CHECK = 'fork-ci-result'
 TESTED_MAIN = 'tested main'
 
@@ -190,31 +190,33 @@ def newest_run(repo, sha, name, gh):
 
 
 def ci_problem(repo, sha, cfg, gh):
-    """None when the newest CI_CHECK run on `sha` is green, by GitHub Actions and a full run (it posted TESTED_MAIN), or
-    when the config does not require that check, and the newest run of each of the config's `label_run_checks` (checks
-    only a full run posts, such as fork-full-result) is green and by GitHub Actions too; else why the pull request is
-    held. Only the newest counts: a newer red or unfinished run holds, whatever an older one said, a green re-run after
-    a red one merges, and a newer cheap run (from before every push ran the full run, #1858) holds after a full one."""
+    """None when the newest run of the config's ci_check (CI_CHECK without one) on `sha` is green, by GitHub Actions
+    and a full run (it posted TESTED_MAIN), or when the config does not require that check, and the newest run of
+    each of the config's `label_run_checks` (checks only a full run posts, such as fork-full-result) is green and by
+    GitHub Actions too; else why the pull request is held. Only the newest counts: a newer red or unfinished run
+    holds, whatever an older one said, a green re-run after a red one merges, and a newer cheap run (from before every
+    push ran the full run, #1858) holds after a full one."""
     fresh = ('push, close and reopen the pull request, or dispatch a head run on its branch (gh workflow run '
              'fork-tests.yml --ref <the pull request\'s branch> -f ref=<the head> -f head=true); a re-run keeps the '
              'old run\'s workflow file and base')
-    if CI_CHECK in cfg.required_checks:
-        run, why = newest_run(repo, sha, CI_CHECK, gh)
+    ci = cfg.ci_check or CI_CHECK
+    if ci in cfg.required_checks:
+        run, why = newest_run(repo, sha, ci, gh)
         if why:
             return why
         if run is None:
-            return f'{sha[:12]} has no {CI_CHECK} run yet: wait for its CI'
+            return f'{sha[:12]} has no {ci} run yet: wait for its CI'
         state = run['conclusion'] if run['status'] == 'completed' else run['status']
         if state != 'success':
-            return f'{CI_CHECK} on {sha[:12]} is {state}, not green: wait for it, or fix it'
+            return f'{ci} on {sha[:12]} is {state}, not green: wait for it, or fix it'
         if (run.get('app') or {}).get('slug') != 'github-actions':
-            return f'{CI_CHECK} on {sha[:12]} is not by GitHub Actions'
+            return f'{ci} on {sha[:12]} is not by GitHub Actions'
         notes, why, _ = head_gate.api(gh, f'repos/{repo}/check-runs/{run["id"]}/annotations?per_page=100')
         if not isinstance(notes, list):
-            return f'could not read the notices of {CI_CHECK} on {sha[:12]}: {why or "not a list"}'
+            return f'could not read the notices of {ci} on {sha[:12]}: {why or "not a list"}'
         if not any(isinstance(n, dict) and n.get('annotation_level') == 'notice' and n.get('title') == TESTED_MAIN
                    and pr_queue.SHA.fullmatch(str(n.get('message') or '').strip()) for n in notes):
-            return (f'{CI_CHECK} on {sha[:12]} is green but no full run on main (no `{TESTED_MAIN}` notice): a '
+            return (f'{ci} on {sha[:12]} is green but no full run on main (no `{TESTED_MAIN}` notice): a '
                     f'run from before every push ran the full run (#1858), or a stacked pull request\'s run of its '
                     f'parent branch (retargeted to main since, which starts no run). Wait while a Fork tests run is '
                     f'queued or running on this head; else {fresh}')
