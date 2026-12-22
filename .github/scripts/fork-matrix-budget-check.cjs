@@ -1,19 +1,7 @@
-// Fork only: refuses a change that adds parallel CI jobs (#2387 S4). Hosted CI job volume is a budget: speed work
-// cuts jobs, never adds parallel shards (owner 12-12: compute over wall time).
-// Usage: fork-matrix-budget-check.cjs <base> <head>
-//
-// Each job of <head>'s .github/workflows/fork-*.yml with a strategy.matrix gets its width: the product of its axes
-// plus its `include` rows (an `exclude` is not taken off: never too few). An axis read from another job's output,
-// `${{ fromJSON(needs.JOB.outputs.OUT).KEY }}` (fork-tests.yml's shards, worked out at run time), is as wide as the
-// longest KEY list among the JSON literals that job can give OUT: the default in the output's expression and each
-// `echo 'OUT={...}' >> "$GITHUB_OUTPUT"` of its steps. So the place where the shard counts are set is what is read.
-// A matrix made from other data (one row per pull request head) is named by its expression instead.
-//
-// The budget is <base>'s .github/fork-matrix-budget.json (a gate file: a raise is its own reviewed pull request),
-// never <head>'s, so a change cannot raise its own. A <base> without the file (the change that adds it) reads
-// <head>'s; neither has one: an empty budget. Refused: a job wider than its budget, a matrix job the budget does not
-// name, a data matrix whose expression is not the budget's. Nothing runs; git only reads.
-// Tests: fork-matrix-budget-check.test.cjs.
+// Fork only: `<this> <base> <head>` refuses a fork-*.yml matrix job at <head> wider than <base>'s
+// .github/fork-matrix-budget.json allows (never <head>'s, so a change cannot raise its own), or one it does not name.
+// A matrix read from another job's output is as wide as the widest JSON literal that job can set (the shard counts);
+// a matrix from other data is named by its expression. Width: axes multiplied, plus include rows (no exclude).
 
 const { execFileSync } = require("node:child_process");
 const { parseYaml } = require("./fork-ci-cache-keys.cjs");
@@ -51,7 +39,10 @@ function outputWidth(expr, jobs) {
   const [, , out, key] = match;
   const literals = [...String(job.outputs?.[out] ?? "").matchAll(QUOTED_JSON)].map((m) => m[1]);
   const escaped = out.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  const echo = new RegExp(`echo\\s+['"]${escaped}=(\\{.*?\\})['"]\\s*>>\\s*"?\\$GITHUB_OUTPUT`, "g");
+  const echo = new RegExp(
+    `echo\\s+['"]${escaped}=(\\{.*?\\})['"]\\s*>>\\s*"?\\$GITHUB_OUTPUT`,
+    "g",
+  );
   for (const step of Array.isArray(job.steps) ? job.steps : []) {
     literals.push(...[...String(step?.run ?? "").matchAll(echo)].map((m) => m[1]));
   }
@@ -85,7 +76,8 @@ function width(matrix, jobs) {
         : typeof value === "string"
           ? outputWidth(value, jobs)
           : null;
-    if (size === null) return `${axis}: ${typeof value === "string" ? value.trim() : JSON.stringify(value)}`;
+    if (size === null)
+      return `${axis}: ${typeof value === "string" ? value.trim() : JSON.stringify(value)}`;
     n *= size;
     axes = true;
   }
@@ -128,10 +120,14 @@ function overBudget(have, allowed) {
   const out = [];
   for (const [key, n] of Object.entries(have).sort(([a], [b]) => a.localeCompare(b))) {
     const cap = allowed[key];
-    if (cap === undefined) out.push(`${key}: a matrix job (${JSON.stringify(n)}) that ${BUDGET} does not name`);
+    if (cap === undefined)
+      out.push(`${key}: a matrix job (${JSON.stringify(n)}) that ${BUDGET} does not name`);
     else if (Number.isInteger(n) && Number.isInteger(cap)) {
       if (n > cap) out.push(`${key}: ${n} parallel jobs, the budget is ${cap}`);
-    } else if (n !== cap) out.push(`${key}: its matrix is ${JSON.stringify(n)}, the budget names ${JSON.stringify(cap)}`);
+    } else if (n !== cap)
+      out.push(
+        `${key}: its matrix is ${JSON.stringify(n)}, the budget names ${JSON.stringify(cap)}`,
+      );
   }
   return out;
 }
@@ -156,7 +152,9 @@ function main(argv, log = console.log, error = console.error) {
   }
   const found = overBudget(have, allowed);
   if (found.length > 0) {
-    error(`fork-matrix-budget-check: this change adds parallel CI jobs (${where} ${BUDGET}; #2387):`);
+    error(
+      `fork-matrix-budget-check: this change adds parallel CI jobs (${where} ${BUDGET}; #2387):`,
+    );
     for (const line of found) error(`  ${line}`);
     error(
       "Hosted CI job volume is a budget: speed work cuts jobs, never adds parallel shards. Make the work faster " +

@@ -579,6 +579,9 @@ key, when set, replaces vp's step in any project: lint replaces vp fmt and vp li
 that only check), test replaces vp test run (it runs whenever tests run, touched or not; *.test.py, *.test.sh and
 node --test files still run by themselves). Not a vp project and no key, or an empty list: a note that no command
 is configured, never a failure. An index that cannot be read, or a malformed precheck key, fails.
+Each run has its own folder in ~/.local/state/fork-precheck/runs/: removed when nothing failed, else kept and printed
+with the commands that rerun only what failed (its rerun.sh; vitest narrowed to the failed files by its report).
+fork-cleaner removes a kept one 7 days after it last changed.
 Exit 0: all passed; 1: a step failed (each step still runs; also when the capacity check then said NOT OK); 2: a
 wrong call, not a checkout, or the capacity check could not answer (any exit but 0 or 1, as a t3-capacity that takes
 no --kind gives) when nothing had failed; 3: the capacity check said NOT OK and nothing had failed (fmt, lint and

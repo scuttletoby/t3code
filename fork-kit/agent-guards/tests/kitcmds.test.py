@@ -1016,7 +1016,7 @@ class Precheck(Base):
         cmds, problem = kitcmds.fork_check_commands(
             REPO_TOP, 'HEAD', {'DEFAULT_SHA': 'd', 'BASE_SHA': 'b', 'HEAD_SHA': 'h'}, self.tmp)
         self.assertIsNone(problem, 'this repository\'s own workflow still reads')
-        self.assertEqual([n for n, _ in cmds], ['schema', 'upstream-files', 'seam'])
+        self.assertEqual([n for n, _ in cmds], ['schema', 'upstream-files', 'seam', 'matrix-budget'])
 
     def test_a_dash_run_step_is_read(self):
         def extra_step():

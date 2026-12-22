@@ -40,7 +40,10 @@ jobs:
 ${extra}`;
 const budget = (test = 2) =>
   JSON.stringify({
-    jobs: { "fork-tests.yml#test": test, "fork-tests.yml#gate": "include: ${{ fromJSON(needs.changes.outputs.prs) }}" },
+    jobs: {
+      "fork-tests.yml#test": test,
+      "fork-tests.yml#gate": "include: ${{ fromJSON(needs.changes.outputs.prs) }}",
+    },
   });
 
 function repo() {
@@ -68,7 +71,11 @@ function check(dir, base, head) {
   const cwd = process.cwd();
   process.chdir(dir);
   try {
-    const code = main([base, head], (l) => out.push(l), (l) => out.push(l));
+    const code = main(
+      [base, head],
+      (l) => out.push(l),
+      (l) => out.push(l),
+    );
     return { code, text: out.join("\n") };
   } finally {
     process.chdir(cwd);
@@ -83,7 +90,10 @@ test("more shards where they are set, a wider matrix or a new matrix job is refu
   const cases = [
     [{ split: "[1,2,3]" }, "fork-tests.yml#test: 3 parallel jobs, the budget is 2"],
     [
-      { extra: "  more:\n    runs-on: x\n    strategy:\n      matrix:\n        os: [a, b]\n    steps:\n      - run: echo\n" },
+      {
+        extra:
+          "  more:\n    runs-on: x\n    strategy:\n      matrix:\n        os: [a, b]\n    steps:\n      - run: echo\n",
+      },
       "fork-tests.yml#more: a matrix job (2) that .github/fork-matrix-budget.json does not name",
     ],
   ];
@@ -95,10 +105,16 @@ test("more shards where they are set, a wider matrix or a new matrix job is refu
     assert.match(text, /never adds parallel shards/);
   }
   // A change cannot raise its own budget: the base's is read.
-  const raised = commit({ ".github/workflows/fork-tests.yml": workflow({ split: "[1,2,3]" }), [BUDGET]: budget(3) });
+  const raised = commit({
+    ".github/workflows/fork-tests.yml": workflow({ split: "[1,2,3]" }),
+    [BUDGET]: budget(3),
+  });
   assert.equal(check(dir, base, raised).code, 1);
   // A raise of its own (the owner's decision) passes, and the next change may then use it.
-  const onlyBudget = commit({ ".github/workflows/fork-tests.yml": workflow(), [BUDGET]: budget(3) });
+  const onlyBudget = commit({
+    ".github/workflows/fork-tests.yml": workflow(),
+    [BUDGET]: budget(3),
+  });
   assert.equal(check(dir, base, onlyBudget).code, 0);
   const uses = commit({ ".github/workflows/fork-tests.yml": workflow({ split: "[1,2,3]" }) });
   assert.equal(check(dir, onlyBudget, uses).code, 0);
@@ -106,7 +122,10 @@ test("more shards where they are set, a wider matrix or a new matrix job is refu
   assert.equal(check(dir, base, cut).code, 0);
   // A data matrix is named by its expression: another one is refused.
   const other = commit({
-    ".github/workflows/fork-tests.yml": workflow().replace("needs.changes.outputs.prs", "needs.changes.outputs.all"),
+    ".github/workflows/fork-tests.yml": workflow().replace(
+      "needs.changes.outputs.prs",
+      "needs.changes.outputs.all",
+    ),
   });
   assert.match(check(dir, base, other).text, /fork-tests\.yml#gate: its matrix is/);
 });
@@ -117,12 +136,19 @@ test("the repository's fork workflows are within its budget, and fork-checks.yml
   const files = { [BUDGET]: fs.readFileSync(path.join(REPO_ROOT, BUDGET), "utf8") };
   for (const name of fs.readdirSync(path.join(REPO_ROOT, ".github", "workflows"))) {
     if (/^fork-.*\.ya?ml$/.test(name)) {
-      files[`.github/workflows/${name}`] = fs.readFileSync(path.join(REPO_ROOT, ".github", "workflows", name), "utf8");
+      files[`.github/workflows/${name}`] = fs.readFileSync(
+        path.join(REPO_ROOT, ".github", "workflows", name),
+        "utf8",
+      );
     }
   }
   const head = commit(files);
   const { code, text } = check(dir, head, head);
   assert.equal(code, 0, text);
-  const step = /^ +run: node \.github\/scripts\/fork-matrix-budget-check\.cjs "\$BASE_SHA" "\$HEAD_SHA"$/m;
-  assert.ok(step.test(fs.readFileSync(CHECKS, "utf8")), "fork-checks.yml runs the check on the range");
+  const step =
+    /^ +run: node \.github\/scripts\/fork-matrix-budget-check\.cjs "\$BASE_SHA" "\$HEAD_SHA"$/m;
+  assert.ok(
+    step.test(fs.readFileSync(CHECKS, "utf8")),
+    "fork-checks.yml runs the check on the range",
+  );
 });
