@@ -157,9 +157,9 @@ describe("the fork's start rows (#126)", () => {
     expect(
       MODEL_POLICY_START_ROWS.map((row) => [row.driver, row.model, row.efforts, row.defaultEffort]),
     ).toEqual([
-      ["claudeAgent", "claude-opus-5-5", ["medium", "high", "xhigh"], "high"],
-      ["claudeAgent", "claude-opus-5-6", ["medium", "high", "xhigh"], "high"],
-      ["claudeAgent", "claude-fable-5-2", ["medium", "high", "xhigh"], "high"],
+      ["claudeAgent", "claude-opus-5-5", ["high", "xhigh"], "high"],
+      ["claudeAgent", "claude-opus-5-6", ["high", "xhigh"], "high"],
+      ["claudeAgent", "claude-fable-5-2", ["high", "xhigh"], "high"],
       ["antigravity", "gemini-4-neon", ["high"], "high"],
     ]);
     const saved = { mode: "advise", allow: MODEL_POLICY_START_ROWS };
@@ -167,6 +167,18 @@ describe("the fork's start rows (#126)", () => {
     expect(decodeServer(encodeServer(decodeServer({ modelPolicy: saved }))).modelPolicy).toEqual(
       saved,
     );
+  });
+
+  it("let no Claude row run at medium, low or max (#2468)", () => {
+    const claude = MODEL_POLICY_START_ROWS.filter((row) => row.driver === "claudeAgent");
+    expect(claude.length).toBeGreaterThan(0);
+    for (const row of claude) {
+      // A row without efforts checks none, so it would let medium through too.
+      expect(
+        row.efforts?.filter((e) => ["low", "medium", "max"].includes(e)),
+        row.model,
+      ).toEqual([]);
+    }
   });
 
   it("are not the setting's default: a file without rows keeps meaning none", () => {
