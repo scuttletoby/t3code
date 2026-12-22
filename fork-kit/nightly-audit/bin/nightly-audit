@@ -17,6 +17,7 @@ import argparse, base64, datetime, fcntl, hashlib, json, os, re, subprocess, sys
 sys.dont_write_bytecode = True
 VERSION = 1
 SHA = re.compile(r'^[0-9a-f]{40}$')
+UPSTREAM_REF, AUDITED_REF = 'refs/upstream/head', 'refs/audited/last'
 NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,23}$')
 PR_SUBJECT = (re.compile(r'\(#(\d+)\)\s*$'), re.compile(r'^Merge pull request #(\d+) '))
 REPORT_KEYS = ('blocker', 'major', 'minor', 'decision')
@@ -136,6 +137,8 @@ def check_project(raw, where):
     for key in ('baselineSince', 'baselineDays'):
         if key in raw:
             raise Problem(f'{where}: "{key}" is gone: "auditFrom" (a commit) says where audits start, not a time')
+    if raw.get('upstream') is not None and not re.match(r'^[\w.-]+/[\w.-]+$', str(raw['upstream'])):
+        raise Problem(f'{where}: "upstream" must be the "owner/name" this fork follows (its commits are not audited)')
     if not isinstance(raw.get('areas', {}), dict):
         raise Problem(f'{where}: "areas" must map a name to a list of globs')
     labels = raw.get('labels', [])
@@ -147,6 +150,7 @@ def check_project(raw, where):
     out = dict(raw)
     out['window'] = {'start': w['start'], 'hours': hours}
     out.setdefault('branch', 'main')
+    out.setdefault('upstreamBranch', 'main')
     out.setdefault('suites', [])
     out.setdefault('criticalPaths', [])
     out.setdefault('ignorePaths', [])
@@ -280,14 +284,47 @@ class Repo:
             self.git('remote', 'add', 'origin', self.url)
         self.git('fetch', '-q', '--filter=blob:none', 'origin', f'+refs/heads/{branch}:refs/heads/{branch}')
 
+    def fetch_upstream(self, url, branch):
+        """The ref whose history is upstream's, not the project's own (left out of every range)."""
+        self.git('fetch', '-q', '--no-tags', '--filter=blob:none', url, f'+refs/heads/{branch}:{UPSTREAM_REF}')
+        return UPSTREAM_REF
+
+    def pin(self, sha):
+        # a rewritten branch leaves the audited commits unreachable here: this ref keeps them for patch matching
+        if os.path.isdir(self.path) and self.has(sha):
+            self.git('update-ref', AUDITED_REF, sha, check=False)
+
     def has(self, sha):
         return bool(sha) and self.git('cat-file', '-e', f'{sha}^{{commit}}', check=False).returncode == 0
 
     def is_ancestor(self, a, b):
         return self.has(a) and self.git('merge-base', '--is-ancestor', a, b, check=False).returncode == 0
 
-    def first_parent(self, base, target):
-        return [x for x in self.git('rev-list', '--first-parent', '--reverse', f'{base}..{target}').stdout.split() if x]
+    def first_parent(self, base, target, exclude=None):
+        args = ['--not', exclude] if exclude else []
+        return [x for x in self.git('rev-list', '--first-parent', '--reverse', f'{base}..{target}', *args).stdout.split()
+                if x]
+
+    def merge_base(self, a, b):
+        got = self.git('merge-base', a, b, check=False).stdout.strip()
+        return got if SHA.match(got) else None
+
+    def patch_ids(self, shas):
+        """{sha: stable patch id}; None when a diff cannot be read (then nothing is matched, so all is reviewed)."""
+        if not shas:
+            return {}
+        env = dict(os.environ, GIT_TERMINAL_PROMPT='0')
+        git = ['git', '-c', 'credential.helper=', '-c', 'credential.helper=!gh auth git-credential', '--git-dir',
+               self.path]
+        diff = subprocess.run([*git, 'diff-tree', '--stdin', '-p', '-m', '--first-parent', '--root', '--no-renames'],
+                              input=('\n'.join(shas) + '\n').encode(), capture_output=True, env=env, timeout=600)
+        if diff.returncode:
+            return None
+        ids = subprocess.run([*git, 'patch-id', '--stable'], input=diff.stdout, capture_output=True, env=env,
+                             timeout=600)
+        if ids.returncode:
+            return None
+        return {c: pid for pid, c in (line.split() for line in ids.stdout.decode().splitlines() if line.strip())}
 
     def commit(self, sha):
         subject, author, when = self.git('log', '-1', '--format=%s%x00%an%x00%cI', sha).stdout.rstrip('\n').split('\0')
@@ -490,20 +527,30 @@ class Audit:
             return None
         m = st['markers']
         repo = self.repo(p)
+        if m['lastAudited']:
+            repo.pin(m['lastAudited'])              # state from before the pin: kept before the fetch moves the branch
         repo.fetch(cfg['branch'])                   # a cache, not state: `plan` fetches too
+        upstream = None
+        if cfg.get('upstream'):
+            upstream = repo.fetch_upstream(p.get('upstreamRemote') or f'https://github.com/{cfg["upstream"]}.git',
+                                           cfg['upstreamBranch'])
         need_suites = bool(cfg['suites']) and m['lastPassed'] != head
         cur = {'night': night, 'state': 'open', 'startedAt': stamp(self.now), 'target': head, 'config': cfg,
                'base': None, 'baseline': False, 'gap': None, 'issue': None, 'groups': [], 'suites': {},
                'suiteResult': None, 'work': [], 'decisions': [], 'minors': [], 'deferred': []}
         kept = st.pop('kept', None) or {'groups': [], 'units': {}}
         st.pop('baselineFrom', None)                # a time window of older versions: auditFrom replaces it
-        ranges, cur['coveredFrom'] = self.audit_ranges(p, st, cfg, repo, head, night, cur)
+        ranges, cur['coveredFrom'], audited = self.audit_ranges(p, st, cfg, repo, head, night, cur, upstream)
         need_lenses = bool(ranges) or m['lastAudited'] != head or st.get('coveredFrom') != cur['coveredFrom']
         units, earlier = [], set()
         for lo, hi, gap in ranges:
             if gap:
                 earlier = self.reported_in_archives(p)
-            for sha in repo.first_parent(lo, hi):
+            shas = repo.first_parent(lo, hi, upstream)
+            same = (repo.patch_ids(shas) or {}) if audited and not gap else {}
+            for sha in shas:
+                if same.get(sha) in audited:
+                    continue            # a rewritten copy of a reviewed commit, its patch unchanged
                 c = repo.commit(sha)
                 key, pr = unit_of(c)
                 if st['units'].get(key, {}).get('reported') or key in kept['units'] or (gap and key in earlier):
@@ -522,6 +569,7 @@ class Audit:
             if need_lenses:
                 m['lastAudited'], st['coveredFrom'] = head, cur['coveredFrom']
                 st['units'] = {}
+                repo.pin(head)
             self.log(p['name'], f'night {night}: nothing to do at {head[:7]}')
             self.archive(p, st, cur)
             st['current'] = None
@@ -535,18 +583,19 @@ class Audit:
                             f'{"yes" if need_suites else "no (passed)"}')
         return cur
 
-    def audit_ranges(self, p, st, cfg, repo, head, night, cur):
-        """([(from, to, is_gap)] first-parent ranges this night reviews, the coverage start once it finishes). Two
-        records say what is reviewed: `lastAudited` (the end) and `coveredFrom` (the start: everything after it up to
-        `lastAudited` was reviewed). The project's `auditFrom` says where audits begin; any part of auditFrom..head
-        outside that record is reviewed now, so a night never trusts a time window."""
+    def audit_ranges(self, p, st, cfg, repo, head, night, cur, upstream=None):
+        """([(from, to, is_gap)] first-parent ranges this night reviews, the coverage start once it finishes, the
+        patch ids already reviewed on a rewritten history). Two records say what is reviewed: `lastAudited` (the end)
+        and `coveredFrom` (the start: everything after it up to `lastAudited` was reviewed). The project's `auditFrom`
+        says where audits begin; any part of auditFrom..head outside that record is reviewed now, so a night never
+        trusts a time window."""
         m, frm, branch = st['markers'], cfg.get('auditFrom'), cfg['branch']
         if frm and not repo.is_ancestor(frm, head):
             raise Problem(f'{p["repo"]}: auditFrom {frm[:7]} is not on {branch}')
-        base = m['lastAudited']
+        base, audited = m['lastAudited'], set()
         if base and not repo.is_ancestor(base, head):
             self.log(p['name'], f'night {night}: last audited {base[:7]} is not on {branch}')
-            base = None
+            base, audited = self.rewritten(p, st, repo, base, head, night, upstream)
         if base is None:
             # empty, old or rewritten history: everything since the project's auditFrom (more review, never less)
             if not frm:
@@ -554,7 +603,7 @@ class Audit:
                               '"auditFrom" (the commit after which every change is audited)')
             cur.update(baseline=True, base=frm)
             self.log(p['name'], f'night {night}: full baseline from auditFrom {frm[:7]}')
-            return ([(frm, head, False)] if frm != head else []), frm
+            return ([(frm, head, False)] if frm != head else []), frm, set()
         cur['base'] = base
         out = [(base, head, False)] if base != head else []
         covered = st.get('coveredFrom')
@@ -566,8 +615,25 @@ class Audit:
             cur['gap'] = [frm, end]
             out.insert(0, (frm, end, True))
             self.log(p['name'], f'night {night}: also {frm[:7]}..{end[:7]}, which no night covered')
-            return out, frm
-        return out, end
+            return out, frm, audited
+        return out, end, audited
+
+    def rewritten(self, p, st, repo, old, head, night, upstream):
+        """(merge base, reviewed patch ids) for a marker the branch lost to a rebase: the night reviews from where
+        the old and new histories part, minus the commits whose patch a night already reviewed. (None, set()) when
+        what was reviewed is not known here (a full baseline then)."""
+        mb = repo.merge_base(old, head) if repo.has(old) else None
+        covered = st.get('coveredFrom') or mb   # state from before coveredFrom: covered up to its marker
+        if not mb or not repo.is_ancestor(covered, old):
+            self.log(p['name'], f'night {night}: the reviewed commits before {old[:7]} are not known here')
+            return None, set()
+        ids = repo.patch_ids(repo.first_parent(mb if repo.is_ancestor(covered, mb) else covered, old, upstream))
+        if ids is None:
+            self.log(p['name'], f'night {night}: the reviewed commits before {old[:7]} have no readable diff')
+            return None, set()
+        self.log(p['name'], f'night {night}: rewritten from {mb[:7]}; {len(ids)} reviewed patch(es) are not read '
+                            'again')
+        return mb, set(ids.values())
 
     def reported_in_archives(self, p):
         """Units the finished or superseded nights kept in `nights/` reported: a gap night skips them."""
@@ -1057,6 +1123,7 @@ class Audit:
             # a night opened before coveredFrom existed records none: coverage is then known from the marker on
             m['lastAudited'], st['coveredFrom'] = cur['target'], cur.get('coveredFrom')
             st['units'] = {}
+            self.repo(p).pin(cur['target'])
         if cur['suiteResult'] == 'passed':
             m['lastPassed'] = cur['passedSha']
         dep = cur['config'].get('deployed')
