@@ -586,11 +586,16 @@ def _row_problem(k, v):
 
 def _project_problem(k, v):
     """The problem of one facts.projects row, or None."""
-    if not isinstance(v, dict) or set(v) - {'match', 'dirs', 'text', 'name'} or not isinstance(v.get('match'), str) \
-            or not isinstance(v.get('dirs', []), list) or not isinstance(v.get('text', ''), str) \
-            or not isinstance(v.get('name', ''), str):
+    if not isinstance(v, dict) or set(v) - {'match', 'dirs', 'text', 'name', 'start', 'compact'} \
+            or not isinstance(v.get('match'), str) or not isinstance(v.get('dirs', []), list) \
+            or not isinstance(v.get('text', ''), str) or not isinstance(v.get('name', ''), str) \
+            or not isinstance(v.get('compact', ''), str) or 'start' in v and not (
+                isinstance(v['start'], list) and v['start'] and all(isinstance(a, str) and a for a in v['start'])):
         return (f'entry {k} must be {{"match": "<host/owner/repo or a folder>", "dirs": [<paths>], "text": "<text>", '
-                '"name": "<its folder under the record repo\'s projects folder>"}')
+                '"name": "<its folder under the record repo\'s projects folder>", "start": ["<command>", "<arg>"], '
+                '"compact": "<a text file>"}')
+    if v.get('compact') and _path(v['compact']):
+        return f'entry {k}: "compact" {v["compact"]!r} {_path(v["compact"])}'
     if v.get('name') and not _NAME_RE.match(v['name']):
         return f'entry {k}: "name" must be one folder name (letters, digits, . _ -), not {v["name"]!r}'
     m = v['match']
