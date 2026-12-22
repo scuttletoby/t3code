@@ -224,6 +224,11 @@ REFUSED = [
     ('runCancel', 'gh run list -w "Fork tests" -s in_progress --json databaseId -q ".[].databaseId" | xargs -n1 gh run cancel'),
     ('runCancel', 'for id in $(gh run list --workflow=CI --json databaseId -q ".[].databaseId"); do gh run cancel "$id"; done'),
     ('runCancel', 'id=$(gh run list -w "Fork tests" -L1 --json databaseId -q ".[0].databaseId"); gh api -X POST repos/o/r/actions/runs/$id/cancel'),
+    # #2389: a sed address that may be empty changes every line
+    ('sedVar', 'sed -i "${n}s/a/b/" notes.txt'),
+    ('sedVar', 'sed -e "$n d" notes.txt > notes.new'),
+    ('sedVar', 'n=$(grep -n x f | cut -d: -f1); sed -ni"" "${n},$((n+2))p" f'),
+    ('sedVar', 'sed --in-place --expression="${LINE}d" f'),
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
@@ -410,6 +415,11 @@ PASSED = [
     'busctl --user call org.freedesktop.systemd1 /org/freedesktop/systemd1 org.freedesktop.systemd1.Manager '
     'KillUnit ssi my.service all "$SIG"',
     "git commit -m 'guards: no more systemctl --user freeze ci.slice'",
+    "sed -i '$s/a/b/' notes.txt",                         # sedVar: in single quotes `$` is the last line
+    'sed -i "\\$d" notes.txt',
+    'sed -i "${n:?}s/a/b/" notes.txt',                    # guarded: the shell stops when it is empty
+    'sed -n "${n}p" notes.txt; sed "${n}d" notes.txt > /dev/null',   # prints only: nothing is changed
+    'sed -n "1,${#x}p" notes.txt; sed "s/$x/y/" notes.txt; sed -i "/$x/d" notes.txt',   # no address variable
 ]
 
 
@@ -419,7 +429,7 @@ class Rules(unittest.TestCase):
         words = {'ciSkip': 'CI-skip marker', 'gitStash': 'git stash', 't3Cli': 'T3 CLI', 'heavy': 'whole',
                  'heredoc': 'unquoted heredoc', 'rmVar': ':?}',
                  'secretRead': 'secret', 'unitFreeze': 'root causes only', 'ciRerun': 'ci_rerun',
-                 'runCancel': 'workflow file'}
+                 'runCancel': 'workflow file', 'sedVar': 'every line'}
         for rule, cmd in REFUSED:
             with self.subTest(cmd=cmd):
                 why = G.decide(cmd, '/tmp')
@@ -452,6 +462,47 @@ class Rules(unittest.TestCase):
             # an old file at a reused path: the text the command writes there is what counts
             for cmd in ("printf 'clean\\n' > msg.txt && git commit -F msg.txt",
                         "cat > msg.txt <<'EOF'\nclean\nEOF\ngit commit -F msg.txt"):
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(G.decide(cmd, d), cmd)
+
+    def test_sed_in_place_on_a_symlink_is_refused_unless_it_follows_the_link(self):
+        """#2389: sed -i puts a new file in a link's place, so the other repo never gets the edit."""
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, 'real.md'), 'w') as f:
+                f.write('a\n')
+            os.symlink(os.path.join(d, 'real.md'), os.path.join(d, 'link.md'))
+            for cmd in ("sed -i 's/a/b/' link.md", "sed -Ei.bak -e 's/a/b/' real.md link.md",
+                        f"sed --in-place 's/a/b/' {d}/link.md", "sed -i '' 's/a/b/' link.md"):
+                with self.subTest(cmd=cmd):
+                    why = G.decide(cmd, d)
+                    self.assertIn('a symlink', why or '')
+                    self.assertIn(os.path.realpath(os.path.join(d, 'real.md')), why)
+            for cmd in ("sed -i 's/a/b/' real.md", "sed -i --follow-symlinks 's/a/b/' link.md",
+                        "sed 's/a/b/' link.md > out.md", "sed -n -e p link.md"):
+                with self.subTest(cmd=cmd):
+                    self.assertIsNone(G.decide(cmd, d), cmd)
+
+    def test_mv_of_a_redirected_file_over_an_executable_is_refused(self):
+        """#2389: `sed .. > tmp && mv tmp script` leaves the script without its executable bit."""
+        with tempfile.TemporaryDirectory() as d:
+            for name, mode in (('run.sh', 0o755), ('notes.md', 0o644)):
+                with open(os.path.join(d, name), 'w') as f:
+                    f.write('x\n')
+                os.chmod(os.path.join(d, name), mode)
+            os.mkdir(os.path.join(d, 'bin'))
+            os.symlink(os.path.join(d, 'run.sh'), os.path.join(d, 'bin', 'run.sh'))
+            for cmd in ("sed 's/a/b/' run.sh > run.sh.new && mv run.sh.new run.sh",
+                        'tmp=$(mktemp); sed "s/a/b/" run.sh > "$tmp"; mv -f "$tmp" run.sh',
+                        f"cat > /tmp/x <<'EOF'\ny\nEOF\nmv /tmp/x {d}/run.sh"):
+                with self.subTest(cmd=cmd):
+                    why = G.decide(cmd, d)
+                    self.assertIn('executable bit', why or '')
+                    self.assertIn('chmod --reference=', why)
+            for cmd in ("sed 's/a/b/' notes.md > n.new && mv n.new notes.md",          # not executable
+                        "sed 's/a/b/' run.sh > r.new && chmod +x r.new && mv r.new run.sh",
+                        "sed 's/a/b/' run.sh > r.new && chmod --reference=run.sh r.new && mv r.new run.sh",
+                        'mv build/run.sh run.sh', "mv other.sh run.sh",               # not written by a redirect
+                        "sed 's/a/b/' run.sh > r.new && mv r.new bin/run.sh"):         # a link: not a file's mode
                 with self.subTest(cmd=cmd):
                     self.assertIsNone(G.decide(cmd, d), cmd)
 

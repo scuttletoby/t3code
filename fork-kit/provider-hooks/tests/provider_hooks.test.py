@@ -75,6 +75,9 @@ class Root:
         return json.loads(r.stdout)
 
 
+FILE_STEPS = 'write_to_file|replace_file_content|multi_replace_file_content|memory_write'
+
+
 def agy_shell(cmd, cwd='/'):
     return {'toolCall': {'id': 't1', 'name': 'run_command', 'args': {'CommandLine': cmd, 'Cwd': cwd}},
             'conversationId': 'c1', 'cwd': cwd, 'hookEventName': 'PreToolUse'}
@@ -108,8 +111,8 @@ class ProviderHooks(unittest.TestCase):
         self.assertEqual(req['hooks']['managed_dir'], '/usr/local/libexec/provider-hooks/codex')
         groups = req['hooks']['PreToolUse']
         self.assertEqual([g['matcher'] for g in groups],
-                         ['^Bash$', '^Bash$', '^mcp__.+__(create_issue|comment_on_issue)$', '^Bash$'])
-        self.assertEqual(groups[0]['hooks'][0]['timeout'], 600)
+                         ['^apply_patch$', '^Bash$', '^Bash$', '^mcp__.+__(create_issue|comment_on_issue)$', '^Bash$'])
+        self.assertEqual(groups[1]['hooks'][0]['timeout'], 600)
         for g in groups:   # every named script exists, is executable and holds the guard's own command
             script = r.p(g['hooks'][0]['command'])
             self.assertTrue(os.stat(script).st_mode & stat.S_IXUSR)
@@ -118,7 +121,8 @@ class ProviderHooks(unittest.TestCase):
         self.assertIn("left out model-guard.json '^(Agent|Task|mcp__.+__delegate_task)$'", res.stdout)
         agy = json.loads(r.read('/etc/fork-kit/provider-hooks/antigravity-hooks.json'))
         pre = agy['fork-guards']['PreToolUse']
-        self.assertEqual([g['matcher'] for g in pre], ['run_command|shell_exec'] * 2 + ['mcp.*', 'run_command|shell_exec'])
+        self.assertEqual([g['matcher'] for g in pre], [FILE_STEPS] + ['run_command|shell_exec'] * 2
+                         + ['mcp.*', 'run_command|shell_exec'])
         link = os.path.join(r.home, '.gemini', 'config', 'hooks.json')
         self.assertEqual(os.readlink(link), r.p('/etc/fork-kit/provider-hooks/antigravity-hooks.json'))
         # runs again: nothing to write, check is clean
@@ -212,37 +216,105 @@ class ProviderHooks(unittest.TestCase):
         r = self.r
         r.run('apply')
         seen = os.path.join(r.bin, 'seen.json')
-        # 0: fail-closed Bash guard. Refusal -> deny with the guard's reason; pass -> {} (never "allow")
-        self.assertEqual(r.agy(0, agy_shell('gh issue create BAD')),
+        # 1: fail-closed Bash guard (0 is the file guard). Refusal -> deny with the guard's reason; pass -> {} (never "allow")
+        self.assertEqual(r.agy(1, agy_shell('gh issue create BAD')),
                          {'decision': 'deny', 'reason': 'refused: names BAD'})
         with open(seen) as fh:
             ev = json.load(fh)
         self.assertEqual((ev['tool_name'], ev['tool_input'], ev['tool_use_id'], ev['session_id'], ev['cwd']),
                          ('Bash', {'command': 'gh issue create BAD'}, 't1', 'c1', '/'))
-        self.assertEqual(r.agy(0, agy_shell('ls')), {})
-        self.assertEqual(r.agy(1, agy_shell('JSONDENY')), {'decision': 'deny', 'reason': 'json no'})
+        self.assertEqual(r.agy(1, agy_shell('ls')), {})
+        self.assertEqual(r.agy(2, agy_shell('JSONDENY')), {'decision': 'deny', 'reason': 'json no'})
         # a guard that fails: fail-closed refuses, fail-open lets it through
-        self.assertEqual(r.agy(0, agy_shell('CRASH'))['decision'], 'deny')
-        self.assertEqual(r.agy(1, agy_shell('CRASH')), {})
+        self.assertEqual(r.agy(1, agy_shell('CRASH'))['decision'], 'deny')
+        self.assertEqual(r.agy(2, agy_shell('CRASH')), {})
         # a shell call whose command cannot be read: fail-closed refuses
         bad = agy_shell('x')
         del bad['toolCall']['args']['CommandLine']
-        self.assertEqual(r.agy(0, bad)['decision'], 'deny')
+        self.assertEqual(r.agy(1, bad)['decision'], 'deny')
         # MCP: ServerName/ToolName map to the Claude name; other tools never reach the guard
         os.unlink(seen)
         mcp = {'toolCall': {'id': 't2', 'name': 'mcp_tool', 'args': {
             'ServerName': 't3-code', 'ToolName': 'create_issue', 'Arguments': '{"title": "BAD"}'}}, 'cwd': '/'}
-        self.assertEqual(r.agy(2, mcp)['decision'], 'deny')
+        self.assertEqual(r.agy(3, mcp)['decision'], 'deny')
         with open(seen) as fh:
             ev = json.load(fh)
         self.assertEqual((ev['tool_name'], ev['tool_input']), ('mcp__t3-code__create_issue', {'title': 'BAD'}))
         os.unlink(seen)
         mcp['toolCall']['args']['ToolName'] = 'list_issues'
-        self.assertEqual(r.agy(2, mcp), {})
+        self.assertEqual(r.agy(3, mcp), {})
         self.assertFalse(os.path.exists(seen))
         # a missing plan refuses (the guard cannot be read)
         os.unlink(r.p('/etc/fork-kit/provider-hooks/antigravity-plan.json'))
-        self.assertEqual(r.agy(0, agy_shell('ls'))['decision'], 'deny')
+        self.assertEqual(r.agy(1, agy_shell('ls'))['decision'], 'deny')
+
+    def test_a_file_guard_sees_codex_apply_patch_as_a_write_of_each_file(self):
+        """#2385: memory-index-guard's Write group runs for apply_patch, given each file's whole new text."""
+        r = self.r
+        self.assertEqual(r.run('apply').returncode, 0)
+        os.makedirs(os.path.dirname(r.p('/usr/local/libexec/provider-hooks/provider-hooks')), exist_ok=True)
+        shutil.copy(TOOL, r.p('/usr/local/libexec/provider-hooks/provider-hooks'))
+        group = tomllib.loads(r.read('/etc/codex/requirements.toml'))['hooks']['PreToolUse'][0]
+        self.assertEqual(group['matcher'], '^apply_patch$')
+        work = os.path.join(r.root, 'work')
+        os.makedirs(work)
+        with open(os.path.join(work, 'note.md'), 'w') as fh:
+            fh.write('---\ntype: project\n---\nkeep\n')
+        seen = os.path.join(r.bin, 'seen.json')
+
+        def codex(patch):
+            if os.path.exists(seen):
+                os.unlink(seen)
+            ev = {'session_id': 's', 'cwd': work, 'hook_event_name': 'PreToolUse', 'tool_name': 'apply_patch',
+                  'tool_input': {'command': patch}, 'tool_use_id': 'u'}
+            return subprocess.run(['/bin/sh', r.p(group['hooks'][0]['command'])], input=json.dumps(ev),
+                                  capture_output=True, text=True)
+        res = codex('*** Begin Patch\n*** Update File: note.md\n@@\n ---\n-type: project\n+type: BAD\n'
+                    '*** End Patch\n')
+        self.assertEqual((res.returncode, res.stderr), (2, 'refused: names BAD\n'))
+        with open(seen) as fh:
+            ev = json.load(fh)
+        self.assertEqual((ev['tool_name'], ev['tool_input']),
+                         ('Write', {'file_path': os.path.join(work, 'note.md'), 'content': '---\ntype: BAD\n---\nkeep\n'}))
+        res = codex('*** Begin Patch\n*** Add File: new/a.md\n+ok\n*** Add File: b.md\n+BAD\n*** End Patch')
+        self.assertEqual(res.returncode, 2)   # the second file is refused
+        with open(seen) as fh:
+            self.assertEqual(json.load(fh)['tool_input'], {'file_path': os.path.join(work, 'b.md'), 'content': 'BAD\n'})
+        self.assertEqual(codex('*** Begin Patch\n*** Add File: ok.md\n+fine\n*** End Patch').returncode, 0)
+        self.assertEqual(codex('*** Begin Patch\n*** Delete File: note.md\n*** End Patch').returncode, 0)
+        self.assertFalse(os.path.exists(seen))   # a delete writes nothing: the guard is not asked
+        # a hunk that does not fit, or no patch at all: apply_patch refuses it too; a fail-open guard passes it
+        res = codex('*** Begin Patch\n*** Update File: note.md\n@@\n-not there\n+BAD\n*** End Patch')
+        self.assertEqual(res.returncode, 0)
+        self.assertIn('patch unreadable; not checked', res.stderr)
+
+    def test_antigravity_file_steps_reach_a_file_guard_as_claude_file_tools(self):
+        """#2385: write_to_file, replace_file_content and multi_replace_file_content map to Write, Edit and
+        MultiEdit; memory_write passes by its own name; a shell step does not reach the file guard."""
+        r = self.r
+        r.run('apply')
+        seen = os.path.join(r.bin, 'seen.json')
+
+        def step(name, **args):
+            return {'toolCall': {'id': 't', 'name': name, 'args': args}, 'cwd': '/w', 'hookEventName': 'PreToolUse'}
+        for ev, tool, ti in (
+                (step('write_to_file', TargetFile='/w/a.md', CodeContent='BAD'), 'Write',
+                 {'file_path': '/w/a.md', 'content': 'BAD'}),
+                (step('replace_file_content', TargetFile='m/a.md', TargetContent='x', ReplacementContent='BAD',
+                      StartLine=1), 'Edit', {'file_path': '/w/m/a.md', 'old_string': 'x', 'new_string': 'BAD'}),
+                (step('multi_replace_file_content', target_file='/w/a.md',
+                      replacement_chunks=[{'target_content': 'x', 'replacement_content': 'BAD'}]), 'MultiEdit',
+                 {'file_path': '/w/a.md', 'edits': [{'old_string': 'x', 'new_string': 'BAD'}]}),
+                (step('memory_write', scope='global', path='topics/a.md', mode='create', content='BAD'),
+                 'memory_write', {'scope': 'global', 'path': 'topics/a.md', 'mode': 'create', 'content': 'BAD'})):
+            with self.subTest(ev['toolCall']['name']):
+                self.assertEqual(r.agy(0, ev), {'decision': 'deny', 'reason': 'refused: names BAD'})
+                with open(seen) as fh:
+                    got = json.load(fh)
+                self.assertEqual((got['tool_name'], got['tool_input']), (tool, ti))
+        os.unlink(seen)
+        self.assertEqual(r.agy(0, agy_shell('echo BAD')), {})
+        self.assertFalse(os.path.exists(seen))
 
     def test_install_and_uninstall(self):
         r = self.r
@@ -262,7 +334,7 @@ class ProviderHooks(unittest.TestCase):
         self.assertEqual(r.run('install', env=env).returncode, 0)   # again: no harm
         # the written Antigravity command runs as is (it names the installed copy)
         agy = json.loads(r.read('/etc/fork-kit/provider-hooks/antigravity-hooks.json'))
-        cmd = agy['fork-guards']['PreToolUse'][0]['hooks'][0]['command']
+        cmd = agy['fork-guards']['PreToolUse'][1]['hooks'][0]['command']
         out = subprocess.run(['/bin/sh', '-c', cmd], input=json.dumps(agy_shell('echo BAD')), capture_output=True,
                              text=True)
         self.assertEqual(json.loads(out.stdout)['decision'], 'deny', out.stderr)

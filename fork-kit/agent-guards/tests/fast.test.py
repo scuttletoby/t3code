@@ -206,6 +206,10 @@ class MemoryPreViaFast(ViaFast, MEM.Pre):
     """memory-index-guard's PreToolUse tests, through the fast path: the same answers?"""
 
 
+class MemoryRuleNotesViaFast(ViaFast, MEM.RuleNotes):
+    """memory-index-guard's rule-note tests (file tools, the shell, memory_write), through the fast path."""
+
+
 class MemoryPostViaFast(ViaFast, MEM.Post):
     """memory-index-guard's PostToolUse tests (the state file, a changed index), through the fast path."""
 

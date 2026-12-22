@@ -91,7 +91,7 @@ CLOSED_SECONDS, OPEN_SECONDS = 600, 60
 SECONDS_ENV = 'AGENT_GUARDS_HOOK_SECONDS'
 # (event, matcher or None, [hook]): one settings entry each, in this order
 ENTRIES = (
-    ('PreToolUse', 'Write|Edit|MultiEdit', ['memory-index-guard']),
+    ('PreToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['memory-index-guard']),   # Bash: rule notes (#2385)
     ('PreToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', ['budgeted-files-guard']),
     ('PreToolUse', 'Bash|Monitor', ['actions-disable-guard']),
     ('PreToolUse', 'Bash|Monitor', ['capacity-pipe-guard']),

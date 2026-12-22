@@ -140,6 +140,45 @@ class RuleNotes(Base):
         self.assertEqual(fx.answer(r), 'refused', r.stdout)
         self.assert_passed(self.pre('Write', file_path=os.path.join(self.tmp, 'docs', 'n.md'), content=self.RULE))
 
+    def test_a_rule_note_written_by_the_shell_is_refused(self):
+        """#2385: a heredoc, printf, tee or sed -i into a memory folder, on any provider's shell."""
+        mem = os.path.join(self.proj, 'memory')
+
+        def bash(cmd):
+            return self.run_hook({'hook_event_name': 'PreToolUse', 'tool_name': 'Bash', 'cwd': self.proj,
+                                  'tool_input': {'command': cmd}})
+        for cmd in (f"cat > {mem}/feedback_x.md <<'EOF'\n{self.RULE}EOF",
+                    "printf -- '---\\ntype: feedback\\n---\\nAlways Z\\n' >memory/r.md",
+                    f"echo 'type: rule' | tee -a \"{mem}/r.md\"",
+                    "sed -i 's/type: project/type: feedback/' memory/fact.md",
+                    f"cat > ~/.claude/projects/-srv-work/memory/r.md <<'EOF'\n{self.RULE}EOF"):
+            with self.subTest(cmd=cmd):
+                r = bash(cmd)
+                self.assertEqual(fx.answer(r), 'refused', r.stdout)
+                self.assertIn('Fix it or file an issue', r.stdout)
+        for cmd in (f"cat > {mem}/fact.md <<'EOF'\n{self.FACT}EOF", "grep -l 'type: feedback' memory/*.md",
+                    "sed -n '/type: feedback/p' memory/fact.md", f"cat > {self.tmp}/docs.md <<'EOF'\n{self.RULE}EOF",
+                    'ls memory'):
+            with self.subTest(cmd=cmd):
+                self.assert_passed(bash(cmd))
+
+    def test_an_antigravity_preference_memory_is_refused_facts_pass(self):
+        """#2385: Antigravity's memory_write; its rule type is preference (the default of a new global topic)."""
+        def write(**ti):
+            return self.run_hook({'hook_event_name': 'PreToolUse', 'tool_name': 'memory_write', 'tool_input': ti})
+        for ti in ({'scope': 'global', 'path': 'topics/style.md', 'mode': 'create', 'content': 'Always Z.'},
+                   {'scope': 'project', 'path': 'topics/x.md', 'mode': 'create', 'type': 'preference', 'content': 'Z'},
+                   {'scope': 'global', 'path': 'preferences.md', 'mode': 'patch', 'old_text': 'a', 'new_text': 'b'}):
+            with self.subTest(ti=ti):
+                r = write(**ti)
+                self.assertEqual(fx.answer(r), 'refused', r.stdout)
+                self.assertIn('Fix it or file an issue', r.stdout)
+        for ti in ({'path': 'topics/db.md', 'mode': 'create', 'type': 'project', 'content': 'The db is on port 1.'},
+                   {'scope': 'global', 'path': 'topics/t.md', 'mode': 'create', 'type': 'gotcha', 'content': 'x'},
+                   {'path': 'MEMORY.md', 'mode': 'patch', 'old_text': 'a', 'new_text': 'b'}):
+            with self.subTest(ti=ti):
+                self.assert_passed(write(**ti))
+
 
 class Post(Base):
     def test_a_change_over_budget_blocks_once(self):

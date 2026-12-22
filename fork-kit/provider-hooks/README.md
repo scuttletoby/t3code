@@ -37,6 +37,13 @@ Only `PreToolUse` groups, and only when the tools they guard exist in the other 
 - A plain name list that includes `Bash`, carried as Bash. Codex sends shell calls as `Bash` with `tool_input.command`,
   the same input the guards read. For Antigravity, `agy-hook` maps `run_command` / `shell_exec` (`args.CommandLine`)
   to that shape. Claude-only names in the list (`Monitor`, `Read`, `Grep`) are dropped.
+- A plain name list that includes a file tool (`Write`, `Edit`, `MultiEdit`), carried as one more guard for file
+  writes (a list with `Bash` too is carried twice). Codex: matcher `^apply_patch$`; the guard runs through
+  `provider-hooks codex-hook`, which reads the patch and runs the guard once per file it writes, as a Claude `Write`
+  of the file's whole new text (an Update's hunks applied to the file, at its `Move to` path; a Delete writes
+  nothing). Antigravity: `write_to_file`, `replace_file_content` and `multi_replace_file_content` become `Write`,
+  `Edit` and `MultiEdit`. Its memory tool, `memory_write`, reaches the guard by its own name and arguments (memory
+  notes are files to Claude Code, so a file guard sees both): memory-index-guard reads it.
 - A regex starting with `^mcp__` (GitHub post tools). Codex names MCP tools `mcp__server__tool`. For Antigravity,
   `agy-hook` maps an MCP call's `ServerName` / `ToolName` / `Arguments` to the same name and input.
 
@@ -49,14 +56,16 @@ Every carried guard runs with `PROVIDER_HOOKS` set to `codex` or `antigravity`, 
 Left Claude-only, with the reason shown by `plan`:
 
 - Other catch-all groups, which expect Claude Code's tool set.
-- File-tool groups (`Read`, `Write|Edit`). Codex edits are `apply_patch` text, and Antigravity has other step types.
+- Groups naming only other Claude tools (`Read`, `Grep`): Codex and Antigravity have no counterpart with their input.
 - Regexes naming other Claude tools (model-guard's `Agent|Task|...`). Codex's `spawn_agent` input is not Claude's.
   T3's model-policy lock covers model picks on every provider's T3 launch routes.
 - Other events: Stop hooks need `T3CODE_THREAD_ID`, which Codex and Antigravity hooks do not get.
 
 ## How a refusal looks
 
-- Codex: the guard exits 2 with the reason on stderr, the same as in Claude Code.
+- Codex: the guard exits 2 with the reason on stderr, the same as in Claude Code. Through `codex-hook`, the first file
+  a guard refuses is the answer. A patch it cannot read (no end marker, a hunk that does not fit the file: apply_patch
+  refuses those too) is refused for a fail-closed guard and let through, with a note on stderr, for the others.
 - Antigravity: `agy-hook` runs the guard with the Claude-shaped input. A guard exit of 2, or a JSON `deny`,
   becomes `{"decision": "deny", "reason": ...}`. A pass becomes `{}` ("no opinion"), never `allow`, so
   Antigravity's own permission prompt still applies. A guard marked `onFailure: block` (fail-closed) also refuses
@@ -79,5 +88,6 @@ Left Claude-only, with the reason shown by `plan`:
 
 - Antigravity has no system-wide hooks location, so the per-user link is the only way in. The link points to a
   root-owned file that the user cannot edit, but the user can remove the link. `check` reports that.
-- The tool takes each CLI's hook input from that CLI's documentation (Codex 0.179 hooks docs, and the hooks
-  document embedded in Antigravity 1.5.x). Check one live session per provider after installing.
+- The tool takes each CLI's hook input from that CLI's documentation (Codex 0.179 hooks docs: apply_patch is
+  `tool_input.command`, the patch text; the hooks document embedded in Antigravity 1.5.x, and its file and
+  `memory_write` argument names). Check one live session per provider after installing.
