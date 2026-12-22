@@ -367,6 +367,72 @@ class Check(unittest.TestCase):
         self.assertIn('cannot read', r.stderr)
 
 
+GH_STAND_IN = '''#!{python}
+import json, sys
+with open({log!r}, 'a') as f:
+    f.write(' '.join(sys.argv[1:]) + '\\n')
+answers = {answers!r}
+repo = sys.argv[2][len('repos/'):]
+if repo not in answers:
+    sys.exit('gh: Not Found (HTTP 404)')
+print(json.dumps(answers[repo]))
+'''
+
+
+class AgentLogin(unittest.TestCase):
+    """agent-guards check, its agent-login part (#1824): a warning while the login this user's gh uses is an admin
+    of a repo in actionsDisable.notAdminRepos. A stand-in gh answers `gh api repos/O/R` and logs each call."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='agent-guards-login-')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(fx.use_machine, fx.NO_MACHINE)
+        self.addCleanup(setattr, check, 'GH', check.GH)
+        self.log = os.path.join(self.tmp, 'gh.log')
+
+    def run_login(self, repos, answers):
+        fx.use_machine(fx.own_machine(self.tmp, {'actionsDisable': {'notAdminRepos': repos}} if repos else None))
+        check.GH = os.path.join(self.tmp, 'gh')
+        with open(check.GH, 'w') as f:
+            f.write(GH_STAND_IN.format(python=sys.executable, log=self.log, answers=answers))
+        os.chmod(check.GH, 0o700)
+        lines = []
+        warned = check.agent_login(say=lines.append)
+        return warned, lines
+
+    def calls(self):
+        try:
+            with open(self.log) as f:
+                return f.read().splitlines()
+        except FileNotFoundError:
+            return []
+
+    def test_an_admin_login_on_a_listed_repo_is_a_warning_naming_it(self):
+        warned, lines = self.run_login(['owner/guarded'], {'owner/guarded': {'permissions': {'admin': True}}})
+        self.assertEqual(warned, 1, lines)
+        self.assertEqual([ln for ln in lines if ln.startswith('WARN')], lines, lines)
+        self.assertIn('owner/guarded', lines[0])
+        self.assertIn('admin', lines[0])
+        self.assertEqual(self.calls(), ['api repos/owner/guarded'])
+
+    def test_a_login_that_is_not_admin_gives_no_warning(self):
+        warned, lines = self.run_login(['owner/guarded'], {'owner/guarded': {'permissions': {'admin': False}}})
+        self.assertEqual(warned, 0, lines)
+        self.assertFalse([ln for ln in lines if ln.startswith('WARN')], lines)
+        self.assertEqual(lines, ['PASS agent login: not an admin of owner/guarded'])
+
+    def test_no_listed_repos_is_no_warning_and_no_call(self):
+        warned, lines = self.run_login([], {})
+        self.assertEqual((warned, lines, self.calls()), (0, [], []))
+
+    def test_an_answer_that_cannot_tell_is_a_warning(self):
+        # a failed call (404), and an answer without permissions.admin: never read as "not admin"
+        warned, lines = self.run_login(['owner/unseen', 'owner/bare'], {'owner/bare': {'name': 'bare'}})
+        self.assertEqual(warned, 2, lines)
+        self.assertEqual(len(lines), 2, lines)
+        for repo, line in zip(('owner/unseen', 'owner/bare'), lines):
+            self.assertTrue(line.startswith('WARN') and repo in line and 'cannot tell' in line, line)
+
 
 def load_cli():
     import importlib.machinery, importlib.util

@@ -154,7 +154,8 @@
       "refuseScripts": [
         { "name": "example_garden.py", "flag": "--fix", "why": "disables workflows in the forks" }
       ],
-      "strict": false
+      "strict": false,
+      "notAdminRepos": ["example-owner/repo"]
     },
     "capacityPipe": { "commands": ["t3-capacity"] },
     "ruleGuard": {
