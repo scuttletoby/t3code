@@ -650,12 +650,20 @@ and every machine is then asked as before.
 
 ## Run cap
 
-A writer's pushes start CI runs, and GitHub blocks a repository's Actions when it starts too many (#1858). So a
-ready writer item starts only while the item's repository (its `repo`, else the config's) started fewer than
-`runCap.maxRunsPer10Minutes` (default 20) Actions runs in the last 10 minutes and fewer than `runCap.maxRunsPerHour`
-(default 100) in the last hour. Every workflow and every event counts, also runs the filler did not cause. Each writer
-of that repository started in the last 10 minutes takes one more from that room, as it pushes only later. One
-runs-list call per repository a pass, made only once a writer is ready and a machine has room for it. A held item
+A writer's pushes start CI runs, and GitHub blocks a repository's Actions when it uses too much hosted compute
+(#1858: the fork was blocked at about 400 hosted jobs an hour). So a ready writer item starts only while the item's
+repository (its `repo`, else the config's) started fewer than `runCap.maxHostedJobsPer10Minutes` (default 80)
+**GitHub-hosted jobs** in the last 10 minutes and fewer than `runCap.maxHostedJobsPerHour` (default 320) in the last
+hour (#2438). Only a job a GitHub-hosted runner took counts: a job on a self-hosted runner, a skipped one and one
+cancelled before a runner took it do not, so a repository whose heavy CI runs on its own runners is held only by its
+hosted jobs. Every workflow and every event counts, also runs the filler did not cause; a re-run counts again. Each
+writer of that repository started in the last 10 minutes takes `runCap.hostedJobsPerWriter` (default 10: a pull
+request's Fork tests run is about 9 hosted jobs) more from that room, as it pushes only later. The count
+(`common/hosted_jobs.py`, shared with schedule-kick and catch-up-rebase) is made once per repository a pass, only once a
+writer is ready and a machine has room for it: the runs created in the last hour, and the jobs of each run its cache
+(`hosted-jobs-<owner>--<name>.json` in the state folder) does not hold as finished; a count younger than 2 minutes
+is answered from the cache, and through gh-cache an unchanged page costs no quota. `maxRunsPer10Minutes` and
+`maxRunsPerHour` (the run counts before #2438) are no longer read; a config that has them still loads. A held item
 waits, logged as "the run cap holds writer starts: ...", and starts on a later pass. Lenses and other kinds push
 nothing and never wait for it. `slot-filler status` prints the config repository's counts and whether writers start.
 
@@ -665,13 +673,15 @@ backlog).
 The log says "start of ... sent although the run cap is reached", with the counts and how long it was held, and
 `slot-filler status` prints how many writers are held, for how long the oldest is, and the last one sent this way.
 
-`schedule-kick`'s `heads` entries have the same three keys and defaults (its README says how they were chosen), and
-`catch-up-rebase` reads this same `runCap` object for its pushes (#1914): one setting for both. GitHub does not publish
-its limit, so the caps are a margin, not a guarantee: lower the hour cap when a run starts more jobs again.
+`schedule-kick`'s `heads` entries have the same caps and defaults (`hostedJobsPerRun` for a dispatch; the defaults and
+why live in `common/hosted_jobs.py`), and `catch-up-rebase` reads this same `runCap` object for its pushes (#1914): one
+setting for both. GitHub does not publish its limit, so the caps are a margin, not a guarantee.
 
-A count that fails (GitHub down, or a repository gh cannot read) holds the writers too, also one held for
-`maxHoldMinutes` (its clock runs on, so it goes once a count works). It is logged once for each held item, `status`
-prints the error, and the [idle alarm](#idle-alarm) tells the parent when the machines stand idle for it.
+A count that fails (GitHub down, a repository gh cannot read, or one run's jobs that cannot be read: never a partial
+count, which would read low) holds the writers too, with the same longest hold: one held `maxHoldMinutes` still
+starts, one every 5 minutes (#2438: a count that keeps failing must not hold writers for good, nor open the cap). It
+is logged once for each held item, `status` prints the error, and the [idle alarm](#idle-alarm) tells the parent when
+the machines stand idle for it.
 
 ## Usage reserve mode
 
@@ -822,7 +832,12 @@ comes after about three minutes instead of 45 seconds.
     }
   },
   "memory": { "floorMb": 1024, "settleSeconds": 120, "costMb": { "writer": 1536, "light": 322 } },
-  "runCap": { "maxRunsPer10Minutes": 20, "maxRunsPerHour": 100, "maxHoldMinutes": 30 },
+  "runCap": {
+    "maxHostedJobsPer10Minutes": 80,
+    "maxHostedJobsPerHour": 320,
+    "hostedJobsPerWriter": 10,
+    "maxHoldMinutes": 30
+  },
   "wake": {
     "files": ["<T3 home>/userdata/agent-ended.json"],
     "waitSeconds": 60,
@@ -998,8 +1013,10 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
 - `serverOnlyPaths` (default: the home folder, `queueDir` and `stateDir`): the folders whose files only this
   machine has, for the inlined-brief check above. A list given here replaces the default; `/` alone is ignored.
   Each entry must be absolute after `~` and `$VAR` are expanded (a relative one is refused when the config loads).
-- `runCap` (optional; whole numbers, `maxRunsPer10Minutes` and `maxRunsPerHour` from 1 to 100, `maxHoldMinutes` from 1
-  to 1440): the [run cap](#run-cap), also read by `catch-up-rebase`; each left out keeps its default.
+- `runCap` (optional; whole numbers, `maxHostedJobsPer10Minutes` and `maxHostedJobsPerHour` from 1 to 5000,
+  `hostedJobsPerWriter` from 1 to 500, `maxHoldMinutes` from 1 to 1440): the [run cap](#run-cap), also read by
+  `catch-up-rebase`; each left out keeps its default. `maxRunsPer10Minutes` and `maxRunsPerHour` are accepted and
+  ignored (#2438).
 - Children the filler did not start count as `unknownKindCountsAs` (default `writer`, the safe side).
 - Slots are counted from the children of every parent the filler knows (see
   [Several parent threads](#several-parent-threads)). Agents of other threads on the same machine are not seen
@@ -1333,8 +1350,11 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   they start a pass later. An unknown hold start (no or a broken file, an unreadable time, one ahead of the clock) is
   now, so it waits at most `maxHoldMinutes` more and nothing goes early. A start cut short is asked again from its
   marker without asking the cap (at most that one item). A config without `runCap`, or without `maxHoldMinutes` in it,
-  gets the defaults. An empty runs list is full room. A count that fails holds the writers until a pass can count,
-  however long they were held; their clocks run on, and then one every 5 minutes goes. `uncounted` in `idle.json` marks an idle
+  gets the defaults. An empty runs list is full room. A count that fails holds the writers like a reached cap: after
+  `maxHoldMinutes` one every 5 minutes goes, the others wait (#2438). The hosted-job cache
+  (`hosted-jobs-<owner>--<name>.json`) is a temporary file then a rename, written only when what it holds changes; one
+  that is missing, broken, of another format or repository, or ahead of the clock is read again from GitHub (more
+  calls, never a wrong count), and a count that failed half-way keeps the runs it read. `uncounted` in `idle.json` marks an idle
   streak of such a hold; a file without it (from before) starts a new streak, so it sends at most one more alarm.
 - **Told once, runs again or stops half-way:** `told.json` is written after T3 took the message. A stop in between
   sends it again with the same request id, which T3 takes as one message within the same half hour of the clock (a
@@ -1566,13 +1586,14 @@ On the 11-29 catch-up that is 21 PRs pushed and 9 writers instead of 31 writers.
   head, not on main or any tag) is in a tag's old series by patch-id or by author, date and subject (fork #43: a
   PR from a series older than every tag). A series' patch-ids are kept in `<stateDir>/catch-up-series/<tip>.json`
   (the first time fetches its blobs: a minute or two per tag).
-- **Run cap (#1858):** each push starts CI runs, and a catch-up can push most open PRs at once. Before the first push of
-  a run, two small runs-list calls count the runs the repository started in the last 10 minutes and the last hour, of
-  every workflow and every event (GitHub blocks a whole repository's Actions for its compute, not one workflow's). A
-  run pushes only while fewer than `maxRunsPer10Minutes` (1 to 100, default 20) were created in the last 10 minutes and
-  fewer than `maxRunsPerHour` (1 to 100, default 100) in the last hour. Each push of its own counts as 5 runs (a push
-  starts 4 to 5), so on a quiet repository a run pushes 4 PRs, not all of them. The other PRs are held for a later
-  run. The count includes runs this tool did not start, so set the caps above the repository's normal rate.
+- **Run cap (#1858, #2438):** each push starts CI runs, and a catch-up can push most open PRs at once. Before the first
+  push of a run, it counts the GitHub-hosted jobs the repository started in the last 10 minutes and the last hour, of
+  every workflow and every event (the slot filler's count, `common/hosted_jobs.py`, and its cache in `stateDir`; GitHub
+  blocks a whole repository's Actions for its hosted compute, not one workflow's). A run pushes only while fewer than
+  `maxHostedJobsPer10Minutes` (default 80) started in the last 10 minutes and fewer than `maxHostedJobsPerHour`
+  (default 320) in the last hour. Each push of its own counts as `hostedJobsPerWriter` (default 10) jobs, so on a quiet
+  repository a run pushes 8 PRs, not all of them. The other PRs are held for a later run. Self-hosted and skipped jobs
+  do not count. A dry run reads no cache and writes none.
 - **A hold is never silent and never endless.** Each run logs one line, and `catch-up-rebase --status` prints it: how
   many PRs are held and which, the counts and how long the oldest has waited. When room opens, the PR held longest goes
   first. A PR held for `maxHoldMinutes` (1 to 1440, default 30) is pushed although the cap is reached, at most one a run
@@ -1628,7 +1649,7 @@ broken state file is refused and kept.
 | ------------------------------------ | --------------------------------------------------------------------------------------------------- |
 | A second run                         | it counts again from GitHub; only since when each PR is held is kept (`held` in `catch-up.json`)    |
 | A run stopped half-way               | each hold is written at once, so no waiting time is lost; pushed PRs are recorded as before         |
-| A config without the run cap's keys  | the defaults: 20 in 10 minutes, 100 an hour, held at most 30 minutes                                |
+| A config without the run cap's keys  | the defaults: 80 hosted jobs in 10 minutes, 320 an hour, 10 a push, held at most 30 minutes         |
 | A state file from before the run cap | no PR is held yet: a hold starts now                                                                |
 | An empty run list                    | full room                                                                                           |
 | A GitHub error on the count          | the PRs are held, the line says why, the next run asks again; after `maxHoldMinutes` one a run goes |
