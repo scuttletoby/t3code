@@ -47,12 +47,19 @@ describe("needsYouStepsView", () => {
     expect(view.rows).toEqual([
       {
         id: "a",
+        threadId: "thread:a",
         title: "Needs you at Desk",
         step: "Do a",
         detail: 'Screen capture needs it. Asked by the thread "Build".',
       },
-      { id: "b", title: "Needs you at Desk", step: "Do b", detail: "It asked for a key!" },
-      { id: "c", title: "Needs you at Desk", step: "Do c", detail: "" },
+      {
+        id: "b",
+        threadId: "thread:b",
+        title: "Needs you at Desk",
+        step: "Do b",
+        detail: "It asked for a key!",
+      },
+      { id: "c", threadId: "thread:c", title: "Needs you at Desk", step: "Do c", detail: "" },
     ]);
   });
 

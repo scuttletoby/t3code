@@ -1,5 +1,0 @@
-- Change: When a delegated task ends and its result asks the person in plain text ("waiting on you", "needs your review", "the owner needs to sign in"), the server records that line as a needs-you step on the parent thread, once per task. `NEED:` lines (meant for the parent), negations ("nothing needs you"), quotes, code blocks, inline code, quoted or parenthesised spans, markdown table rows, and descriptive or feature-name references do not count.
-- Why: A child that asks in its own thread is not seen; the owner reads the top orchestrator and the "Waiting on you" page.
-- Setting: none
-- Default: always
-- PR: [#2269](https://github.com/scuttletoby/t3code/issues/2269)

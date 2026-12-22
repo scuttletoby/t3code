@@ -3,6 +3,7 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   type ServerProvider,
+  ThreadId,
 } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
@@ -185,6 +186,7 @@ describe("waitingEmptyTitle", () => {
   const steps = (nothingWaits: boolean, rows = 0) => ({
     rows: Array.from({ length: rows }, (_, i) => ({
       id: String(i),
+      threadId: ThreadId.make(`thread:${i}`),
       title: "Needs you at Desk",
       step: "Do it",
       detail: "",

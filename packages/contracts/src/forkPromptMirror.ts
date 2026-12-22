@@ -43,8 +43,10 @@ export const MirrorEntry = Schema.Struct({
   /** The prompt's id on its machine (request or card); `null` when not known. */
   promptId: Schema.NullOr(Schema.String),
   kind: Schema.NullOr(MirrorKind),
-  /** A secret's or pairing card's label, an approval's kind; never a value. */
+  /** A secret's or pairing card's label, an approval's kind, a step's whole text; never a value. */
   label: Schema.NullOr(Schema.String),
+  /** A step's reason, in the agent's words; absent when it gave none, and from older builds. */
+  why: Schema.optionalKey(Schema.String),
   /** `offline`: open when its machine last answered; it cannot be answered until it is back. */
   status: Schema.Literals(["open", "unknown", "offline"]),
   reason: Schema.NullOr(MirrorUnknownReason),

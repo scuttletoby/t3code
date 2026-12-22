@@ -4,11 +4,14 @@
  * has Done; needsYouSteps.logic.ts decides the rows.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: this page is the fork's own and its text is English only; upstream's translation catalogs hold no fork keys. */
+import type { EnvironmentId } from "@t3tools/contracts";
+import { useNavigate } from "@tanstack/react-router";
 import { MonitorSmartphoneIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { useEnvironments, usePrimaryEnvironmentId } from "~/state/environments";
+import { buildThreadRouteParams } from "~/threadRoutes";
 
 import { markNeedsYouStepDone, readNeedsYouSteps } from "./needsYouStepsApi";
 import {
@@ -26,6 +29,8 @@ const READ_EVERY_MS = 30_000;
 
 /** The primary machine's steps as the page shows them, a Done for one, and a read now. */
 export function useNeedsYouSteps(): {
+  /** The machine whose steps these are; `null` while no machine is connected. */
+  readonly environmentId: EnvironmentId | null;
   readonly view: NeedsYouStepsView;
   readonly done: (id: string) => Promise<void>;
   readonly refresh: () => void;
@@ -100,6 +105,7 @@ export function useNeedsYouSteps(): {
   };
 
   return {
+    environmentId: primaryId,
     view: needsYouStepsView(state.load, machine, new Set(state.doneHere.keys())),
     done,
     refresh: read,
@@ -109,7 +115,8 @@ export function useNeedsYouSteps(): {
 }
 
 export function NeedsYouSteps({ steps }: { readonly steps: ReturnType<typeof useNeedsYouSteps> }) {
-  const { view, done, pressing, doneError } = steps;
+  const { environmentId, view, done, pressing, doneError } = steps;
+  const navigate = useNavigate();
   if (view.rows.length === 0 && view.problem === null) return null;
   return (
     <section aria-label="Steps that need you at a machine" className="flex flex-col gap-1">
@@ -127,14 +134,30 @@ export function NeedsYouSteps({ steps }: { readonly steps: ReturnType<typeof use
             <p className="text-sm break-words">{row.step}</p>
             {row.detail ? <p className="text-xs text-muted-foreground">{row.detail}</p> : null}
           </div>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={pressing.has(row.id)}
-            onClick={() => void done(row.id)}
-          >
-            Done
-          </Button>
+          <div className="flex shrink-0 flex-wrap justify-end gap-1.5">
+            {environmentId === null ? null : (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() =>
+                  void navigate({
+                    to: "/$environmentId/$threadId",
+                    params: buildThreadRouteParams({ environmentId, threadId: row.threadId }),
+                  })
+                }
+              >
+                Open its thread
+              </Button>
+            )}
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={pressing.has(row.id)}
+              onClick={() => void done(row.id)}
+            >
+              Mark step done
+            </Button>
+          </div>
         </div>
       ))}
       {view.problem ? (
