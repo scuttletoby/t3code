@@ -1770,6 +1770,8 @@ class Hook(unittest.TestCase):
             for tool, ti in (('mcp__t3-code__delegate_task', {'title': 't', 'task': gate}),
                              ('Agent', {'description': 'd', 'prompt': gate}),
                              ('mcp__t3-code__t3_thread_launch', {'title': 't', 'message': gate}),
+                             ('mcp__t3-code__schedule_task', {'schedule': {'type': 'interval', 'everyMs': 60000},
+                                                              'prompt': gate}),
                              ('mcp__t3-code__create_threads', {'threads': [{'title': 'a', 'prompt': 'Fix it.'},
                                                                            {'title': 'b', 'prompt': gate}]})):
                 with self.subTest(gate=gate, tool=tool):

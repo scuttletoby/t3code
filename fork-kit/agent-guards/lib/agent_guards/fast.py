@@ -135,7 +135,7 @@ SECRET_HINT = re.compile(r'\.env|\.ssh|id_|\.pem|\.key|\.p12|\.pfx|\.ppk|\.jks|k
                          r'hosts\.yml', re.I)
 GLOB = re.compile(r'[*?\[{]')
 # rule-guard's START_TOOL (loadGate, #2387): the tools that start a child (fast.test.py checks they match)
-START_TOOL = re.compile(r'^(?:Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads))$')
+START_TOOL = re.compile(r'^(?:Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads|schedule_task))$')
 # rule-guard's READERS, STDIN_READERS, cp and dd (fast.test.py checks this holds them), and `<`
 READ_WORDS = re.compile(r'(?<![A-Za-z0-9_.-])(?:' + '|'.join('''cat tac head tail less more most bat batcat nl od xxd
     hexdump strings base64 base32 grep egrep fgrep zgrep rg ag ack sed awk gawk mawk cut sort uniq jq yq diff column

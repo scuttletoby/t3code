@@ -143,9 +143,9 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             `chmod` of TMP before the mv passes.
   loadGate  (#2387) a brief that gates its work on a load condition of its own ("only when the load average is
             under 2", "wait until the machine is idle", "if 8 GB is free"): work is gated on the capacity check only.
-            Read in the text of each start: the Agent tool's prompt, delegate_task's task, t3_thread_launch's message
-            and create_threads' prompts. The rule is fork-kit/common/load_gate.py, which the slot filler's item check
-            uses too; a code span or a fenced block is a quote and passes.
+            Read in the text of each start: the Agent tool's prompt, delegate_task's task, t3_thread_launch's message,
+            create_threads' prompts and schedule_task's prompt. The rule is fork-kit/common/load_gate.py, which the
+            slot filler's item check uses too; a code span or a fenced block is a quote and passes.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before the
@@ -2994,9 +2994,9 @@ def decide_create(tool, tool_input, cwd=None):
     return duplicate_reason(repo, title, body) if isinstance(title, str) and isinstance(body, str) else None
 
 
-# loadGate (#2387): the tools that start a child, and the field of each that holds its brief
-START_TOOL = re.compile(r'^(?:Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads))$')
-START_TEXT = {None: 'prompt', 'delegate_task': 'task', 't3_thread_launch': 'message'}
+# loadGate (#2387): the tools that start a child (or schedule one), and the field of each that holds its brief
+START_TOOL = re.compile(r'^(?:Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads|schedule_task))$')
+START_TEXT = {'delegate_task': 'task', 't3_thread_launch': 'message'}   # else prompt
 
 
 def _load_gate():
@@ -3015,7 +3015,7 @@ def decide_start(tool, tool_input):
         return None
     kind = m.group(1)
     briefs = ([t.get('prompt') for t in tool_input.get('threads') or [] if isinstance(t, dict)]
-              if kind == 'create_threads' else [tool_input.get(START_TEXT[kind])])
+              if kind == 'create_threads' else [tool_input.get(START_TEXT.get(kind, 'prompt'))])
     rule = _load_gate()
     for text in briefs:
         phrase = rule.found(text)

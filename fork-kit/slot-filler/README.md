@@ -262,7 +262,7 @@ item is added, not minutes later in the log (or never: a kind no machine takes j
 the brief itself: a brief, `prompt` or rendered template that gates its work on a load condition of its own ("only
 when the load average is under 2", "wait until the machine is idle", "if 8 GB is free") is refused, since work is
 gated on the capacity check only (#2387; `common/load_gate.py`, which rule-guard's `loadGate` uses for
-delegate_task). A phrase in a code span is a quote and passes. On top of those rules it refuses what the timer would
+child starts and schedules). A phrase in a code span is a quote and passes. On top of those rules it refuses what the timer would
 only find out later:
 
 - a field the README does not list for an item (a misspelt `machine` or `readywhen` is otherwise ignored without a
