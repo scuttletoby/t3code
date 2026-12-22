@@ -798,7 +798,6 @@ comes after about three minutes instead of 45 seconds.
     "mac": {
       "environmentId": "<linked environment id>",
       "projectId": "<that machine's project id>",
-      "worktreeIsolation": false,
       "maxAgents": 2
     }
   },
@@ -816,8 +815,7 @@ comes after about three minutes instead of 45 seconds.
 }
 ```
 
-A queue item for a linked machine names it and leaves out `isolation`, since the child runs in that project's
-checkout:
+A queue item for a linked machine names it:
 
 ```json
 {
@@ -829,6 +827,17 @@ checkout:
   "account": ["claudeAgent"]
 }
 ```
+
+**Writers on a linked machine get their own worktree.** Every child there starts in that machine's one project
+checkout, so two writers sharing it switch branches under each other's edits. A writer started there asks T3 for
+`"isolation": "worktree"` unless its item names an `isolation` itself (an explicit `"shared"` is the owner's choice):
+T3 there makes the child a worktree from the project's default branch on its remote, or, with placement on here, from
+the parent's pushed commit (refused `parent_not_pushed` while it is not pushed; the item backs off and tries again).
+A machine with `worktreeIsolation: false` takes no such writer (`<name> has no worktree isolation`). The worktree
+belongs to the child thread there, so that machine's own worktree cleanup removes it (Settings, Worktrees, Cleanup:
+merged pull requests, days settled or inactive; a worktree with local changes is kept). A retry sends the same
+request id, so T3 there replays the first launch and its worktree, never a second one; a start left over from before
+this rule keeps the shared checkout it started in. Lenses and other kinds still run in the project's checkout.
 
 - A machine without `environmentId` is the server's own machine.
 - `maxAgents`, `maxWriters` (optional, whole numbers): a count cap, an owner setting only. Without them there is
@@ -855,10 +864,10 @@ checkout:
   has no project for ..."). With `projects`, the config's repository needs an entry or `projectId`. Check that it
   is that repository's checkout: a `projectId` of another project (an empty scratch project) sends every item of
   the config's repository there.
-- `worktreeIsolation` (default: false when the machine has an `environmentId`, else true): whether T3 can give a
-  child its own worktree there. Set it to false for a project that is not a git checkout. An item with
-  `"isolation": "worktree"` is refused when it is read (logged once, kept) if one of the machines it names, or
-  every machine when it names none, has this false. When it names no machines, it runs only where this is true.
+- `worktreeIsolation` (default: true): whether T3 can give a child its own worktree there. Set it to false for a
+  project that is not a git checkout. An item with `"isolation": "worktree"` is refused when it is read (logged
+  once, kept) if one of the machines it names, or every machine when it names none, has this false. When it names
+  no machines, it runs only where this is true. A linked machine with it false takes no writer (see above).
 - `inlineBrief` (default: true when the machine has an `environmentId`): the brief's text goes in the task
   text, since another machine cannot read this machine's files (at most 100,000 characters, else refused). An
   inlined brief that names a file in this machine's own folders (`serverOnlyPaths`: an absolute, `~/`, `$HOME/` or

@@ -229,12 +229,13 @@ DEFINITE = frozenset((
     'capability_denied', 'parent_not_active', 'provider_unavailable', 'model_unavailable',
     'runtime_mode_escalation_denied', 'interaction_mode_escalation_denied', 'task_not_found', 'thread_not_found',
     'run_not_found', 'thread_not_sendable', 'invalid_request', 'thread_credential_required', 'target_required',
-    'usage_pacing_hold', 'slots_full', 'parent_missing', 'request_rejected', 'bad_request'))
+    'usage_pacing_hold', 'slots_full', 'parent_missing', 'request_rejected', 'bad_request', 'parent_not_pushed'))
 # Definite refusals that clear on their own (a parent run starts, a provider comes back, a new request id): a queue
 # item refused with one keeps a slot while it backs off. Any other definite refusal (model_unavailable,
 # capability_denied, invalid_request, ...) is about the item itself and does not clear, and a usage refusal holds
 # only that account: neither keeps a slot. An unclear answer (not in DEFINITE) keeps one: it may clear.
-CLEARS = frozenset(('parent_not_active', 'provider_unavailable', 'thread_not_sendable', 'request_rejected'))
+CLEARS = frozenset(('parent_not_active', 'provider_unavailable', 'thread_not_sendable', 'request_rejected',
+                    'parent_not_pushed'))
 
 # What a refusal means, said in the log so it is not misread: an idle parent is no fault of the machine.
 UNREACHABLE_RE = re.compile(r'did not answer|stopped answering')
@@ -1990,15 +1991,14 @@ class Filler:
         if it.get('isolation') not in (None, '', 'shared', 'worktree'):
             return None, '"isolation" must be "shared" or "worktree"'
         if it.get('isolation') == 'worktree':
-            # T3 refuses a worktree child on a linked machine (it runs in that project's checkout) and on a project
-            # that is not a git checkout (no VCS driver): refuse it here, not at every start.
+            # T3 refuses a worktree child on a project that is not a git checkout (no VCS driver): refuse it here,
+            # not at every start.
             named = it.get('machines')
             pool = named or list(self.cfg['machines'])
             no = [m for m in pool if not self.worktree_ok(m)]
             if no and (named or len(no) == len(pool)):
-                return None, (f'"isolation": "worktree" cannot run on {", ".join(no)} (a linked machine runs in its '
-                              'project\'s checkout; worktreeIsolation is false there): drop "isolation" or name '
-                              'other machines')
+                return None, (f'"isolation": "worktree" cannot run on {", ".join(no)} (worktreeIsolation is false '
+                              'there): drop "isolation" or name other machines')
         for key in ('area', 'lens') if self.cfg.get('areas') or self.cfg.get('focus') else ():   # unused without them
             if key in it and not (isinstance(it[key], str) and ID_RE.fullmatch(it[key])):
                 return None, f'"{key}" must be a name (letters, digits, . _ -), or left out'
@@ -4363,9 +4363,16 @@ class Filler:
 
     # --- slots -----------------------------------------------------------------------------------------------
     def worktree_ok(self, name):
-        """Whether T3 can give a child its own worktree there: off by default on a linked machine."""
-        m = self.cfg['machines'][name]
-        return bool(m.get('worktreeIsolation', not m.get('environmentId')))
+        """Whether T3 can give a child its own worktree there (false for a project that is not a git checkout)."""
+        return bool(self.cfg['machines'][name].get('worktreeIsolation', True))
+
+    def isolation_on(self, it, name):
+        """The isolation a start of `it` there asks for: the item's own, else a worktree for a writer on a linked
+        machine. Writers there all start in that machine's one project checkout, so two of them sharing it switch
+        branches under each other's edits."""
+        if it.get('isolation'):
+            return it['isolation']
+        return 'worktree' if it['kind'] == 'writer' and self.cfg['machines'][name].get('environmentId') else None
 
     def takes(self, name, kind):
         """Whether the machine takes items of this kind (its `kinds`; default: every kind)."""
@@ -5671,9 +5678,11 @@ class Filler:
                         text = f.read(MAX_INLINE + 1)
                 prompt += lens_format_tail(fmt, text + prompt)
         task = {'task': prompt, 'title': it['title'][:120], 'target': target}
-        for k in ('role', 'isolation'):
-            if it.get(k):
-                task[k] = it[k]
+        if it.get('role'):
+            task['role'] = it['role']
+        isolation = self.isolation_on(it, name)
+        if isolation:
+            task['isolation'] = isolation
         # Per-role tools: a child of this kind starts with the named MCP profile (T3 refuses one wider than the
         # parent's). A lens reads; it needs read-only GitHub and the repository, not the writer's tools.
         profile = (self.cfg.get('roleProfiles') or {}).get(it['kind'])
@@ -6661,7 +6670,7 @@ class Filler:
             asked, it = it, self.usage_fallback(it)
             allowed = it.get('machines') or list(self.cfg['machines'])
             fitting = [name for name in allowed if name not in self.offline and self.takes(name, it['kind']) and not (
-                it.get('isolation') == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name)]
+                self.isolation_on(it, name) == 'worktree' and not self.worktree_ok(name)) and self.fits(it, name)]
             reasons, backed, ranked = [], None, []
             for i, name in enumerate(allowed):
                 if name in self.offline:      # an item names only machines from the config (read_item)
@@ -6673,8 +6682,9 @@ class Filler:
                 if name in full:      # the same words every pass, so a quiet run writes nothing new
                     reasons.append(self.full_why.get(name, f'{name} full'))
                     continue
-                if it.get('isolation') == 'worktree' and not self.worktree_ok(name):
-                    reasons.append(f'{name} has no worktree isolation')
+                if self.isolation_on(it, name) == 'worktree' and not self.worktree_ok(name):
+                    reasons.append(f'{name} has no worktree isolation' + (
+                        '' if it.get('isolation') else ' (a writer on a linked machine needs its own worktree)'))
                     continue
                 backoff = self.waiting_on(it['id'], name)
                 if backoff:
