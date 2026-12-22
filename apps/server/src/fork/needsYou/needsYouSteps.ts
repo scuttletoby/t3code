@@ -4,6 +4,8 @@
  */
 import type { NeedsYouStep } from "@t3tools/contracts";
 
+import { redactTokenShapes } from "../../hostTools/hostRedact.ts";
+
 export type StepState = "open" | "done" | "withdrawn";
 
 export interface StepRecord {
@@ -26,9 +28,12 @@ export const MAX_OPEN_PER_THREAD = 5;
 /** A settled step is kept this long, so its thread can still read that it was done. */
 export const KEEP_SETTLED_MS = 7 * 24 * 60 * 60 * 1000;
 
-/** Text as one plain line of at most `max` characters (no control or format characters). */
-const foldLine = (text: string, max: number): string => {
-  const line = text.replace(/[\s\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
+/** Text as one plain line (no control or format characters). */
+const oneLine = (text: string): string =>
+  text.replace(/[\s\p{Cc}\p{Cf}\p{Zl}\p{Zp}]+/gu, " ").trim();
+
+/** A line cut to at most `max` characters. */
+const capLine = (line: string, max: number): string => {
   const chars = Array.from(line);
   return chars.length <= max
     ? line
@@ -68,8 +73,18 @@ export const recordStep = (
     readonly newId: string;
   },
 ): RecordStepResult => {
-  const step = foldLine(input.step, STEP_MAX);
-  if (step === "") return { type: "refused", reason: "the step is empty" };
+  const stepLine = oneLine(input.step);
+  if (stepLine === "") return { type: "refused", reason: "the step is empty" };
+  const whyLine = oneLine(input.why);
+  // Checked whole, before the cap: a cut token is still part of a secret.
+  if (redactTokenShapes(stepLine) !== stepLine || redactTokenShapes(whyLine) !== whyLine) {
+    return {
+      type: "refused",
+      reason:
+        "the step or its why looks like it holds a token or key; never put a secret in a step, ask for it with request_secret",
+    };
+  }
+  const step = capLine(stepLine, STEP_MAX);
   const kept = pruneSteps(records, input.now);
   const open = kept.filter((record) => record.state === "open");
   const same = open.find((record) => record.threadId === input.threadId && record.step === step);
@@ -87,7 +102,7 @@ export const recordStep = (
     id: input.newId,
     threadId: input.threadId,
     step,
-    why: foldLine(input.why, WHY_MAX),
+    why: capLine(whyLine, WHY_MAX),
     createdAt: input.now,
     state: "open",
     settledAt: null,
