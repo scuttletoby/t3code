@@ -117,10 +117,13 @@ const oneLine = (text: string) => text.replaceAll(/\s+/gu, " ").trim().slice(0, 
  * The real parts. The links and the peer client come from the layer: the round runs in its first
  * reader's context, and ws.ts's handlers hold PeerLinks but not PeerMcpClient (fork issue 2375).
  */
-const liveDeps = (
-  peerLinks: PeerLinks.PeerLinks["Service"],
-  client: PeerMcpClient.PeerMcpClient["Service"],
-): FleetDeps => ({
+export const liveDeps = ({
+  links,
+  client,
+}: {
+  readonly links: Pick<PeerLinks.PeerLinks["Service"], "disabled" | "names">;
+  readonly client: PeerMcpClient.PeerMcpClient["Service"];
+}): FleetDeps => ({
   here: Effect.serviceOption(Environment.ServerEnvironment).pipe(
     Effect.flatMap(
       Option.match({
@@ -135,7 +138,7 @@ const liveDeps = (
     Effect.orElseSucceed(() => null),
   ),
   snapshotHere: readSnapshot(),
-  links: (peerLinks.disabled === undefined ? peerLinks.names : Effect.succeed([])).pipe(
+  links: (links.disabled === undefined ? links.names : Effect.succeed([])).pipe(
     Effect.orElseSucceed(() => []),
   ),
   ask: (environmentId) =>
@@ -175,8 +178,9 @@ class ForkFleetUsage extends Context.Service<
 export const layer = Layer.effect(
   ForkFleetUsage,
   Effect.gen(function* () {
-    const deps = liveDeps(yield* PeerLinks.PeerLinks, yield* PeerMcpClient.PeerMcpClient);
-    return ForkFleetUsage.of(yield* makeCollector(deps));
+    const links = yield* PeerLinks.PeerLinks;
+    const client = yield* PeerMcpClient.PeerMcpClient;
+    return ForkFleetUsage.of(yield* makeCollector(liveDeps({ links, client })));
   }),
 );
 

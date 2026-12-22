@@ -138,7 +138,9 @@ export const layerRuntimeServices = Layer.mergeAll(
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
   // Layers memoize by reference, so these are the links and client Settings and agents use.
-  FleetUsage.layer.pipe(Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer)))),
+  FleetUsage.layer.pipe(
+    Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
+  ),
   // fork.ownerRead / fork.ownerAct: each owner view's route layer registers its read and act here,
   // so /ws answers them with the same stores and locks (fork issue 2269).
   OwnerViews.layer,
