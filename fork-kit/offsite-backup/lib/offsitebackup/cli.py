@@ -199,19 +199,21 @@ def cmd_verify(cfg, paths):
     say(f'newest backup {snap["short_id"]} of {snap["time"][:19]}Z, {len(snaps)} backups in the repository')
     target = tempfile.mkdtemp(prefix='offsite-verify-', dir=VERIFY_TMP)
     try:
-        argv = [RESTIC, 'restore', snap['id'], '--target', target]
-        for p in paths:
-            argv += ['--include', p]
-        subprocess.check_call(argv, env=env, stdout=subprocess.DEVNULL)
-        bad = 0
-        for p in paths:
+        for p in paths:   # one call per path: restic 0.16 skipped an empty file among several --include
+            subprocess.check_call([RESTIC, 'restore', snap['id'], '--target', target, '--include', p], env=env,
+                                  stdout=subprocess.DEVNULL)
+        bad, results = 0, []
+        for p in paths:   # first every sha256: opening a restored database lets SQLite remove its -wal file
             src = source_path(p, cfg['snapshots'], picked)
             restored = target + p
             files = [restored] if os.path.isfile(restored) else \
                 [os.path.join(d, f) for d, _, fs in os.walk(restored) for f in fs]
             if not files:
-                say(f'MISSING {p}: not in the restored backup')
-                bad += 1
+                if not os.path.lexists(src):
+                    say(f'OK {p}: not in the source snapshot either (nothing to restore)')
+                else:
+                    say(f'MISSING {p}: in the source but not in the restored backup')
+                    bad += 1
                 continue
             for r in sorted(files):
                 rel = r[len(target):]
@@ -222,10 +224,11 @@ def cmd_verify(cfg, paths):
                     note = 'sha256 same as the source' if same else 'sha256 DIFFERS from the source'
                 else:
                     same, note = True, 'source gone (snapshot aged out): sha256 not compared'
-                good, what = check_content(r)
-                say(f'{"OK" if same and good else "BAD"} {rel} {os.path.getsize(r)} bytes, {note}'
-                    f'{", " + what if what else ""}')
-                bad += 0 if same and good else 1
+                results.append((r, rel, os.path.getsize(r), same, note))
+        for r, rel, size, same, note in results:
+            good, what = check_content(r)
+            say(f'{"OK" if same and good else "BAD"} {rel} {size} bytes, {note}{", " + what if what else ""}')
+            bad += 0 if same and good else 1
         say('verify passed' if not bad else f'verify FAILED: {bad} bad')
         return 0 if not bad else 1
     finally:

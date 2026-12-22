@@ -144,9 +144,10 @@ class Verify(Temp):
 
     def put_backup(self, content_from):
         repo = os.path.join(self.fake, 'repo-content') + self.data
-        os.makedirs(repo)
-        import shutil
-        shutil.copy(os.path.join(content_from, 'app.sqlite'), repo)
+        if content_from:
+            os.makedirs(repo)
+            import shutil
+            shutil.copy(os.path.join(content_from, 'app.sqlite'), repo)
         with open(os.path.join(self.fake, 'snapshots.json'), 'w') as f:
             json.dump([{'id': 'f' * 64, 'short_id': 'ffffffff', 'time': '2026-12-22T03:20:00.0Z',
                         'tags': ['offsite-backup', 'source:%s=%s' % (self.data, os.path.basename(self.snap))]}],
@@ -159,6 +160,26 @@ class Verify(Temp):
         self.assertIn('sha256 same as the source', out)
         self.assertIn('quick_check ok', out)
         self.assertEqual([x for x in os.listdir(self.tmp) if x.startswith('offsite-verify-')], [])
+
+    def test_verify_keeps_a_restored_wal_file_while_it_checks_the_database(self):
+        live = os.path.join(self.snap, 'wal.sqlite')
+        db = sqlite3.connect(live)
+        db.execute('pragma journal_mode=wal')
+        db.execute('create table t(x)')
+        db.execute("insert into t values ('y')")
+        db.commit()
+        repo = os.path.join(self.fake, 'repo-content') + self.data
+        os.makedirs(repo)
+        import shutil
+        for name in ('wal.sqlite', 'wal.sqlite-wal'):
+            shutil.copy(os.path.join(self.snap, name), repo)
+        db.close()   # the source keeps its copy: compare against the files as they were copied
+        for name in ('wal.sqlite', 'wal.sqlite-wal'):
+            shutil.copy(os.path.join(repo, name), self.snap)
+        self.put_backup(None)
+        code, out = self.run_cmd('verify', self.data + '/wal.sqlite', self.data + '/wal.sqlite-wal')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(out.count('sha256 same as the source'), 2, out)
 
     def test_verify_fails_when_the_restored_copy_differs(self):
         other = os.path.join(self.tmp, 'other')
