@@ -10,6 +10,7 @@
 #   claude-login  fork-kit/claude-login/sbin/claude-login-install  [--timer | --no-timer]
 #   cleaner   fork-kit/cleaner/sbin/fork-cleaner-install   [--timer | --no-timer]
 #   clock     fork-kit/clock/sbin/clock-install            [--timer | --no-timer]
+#   delegate-prepare  fork-kit/delegate-prepare/sbin/delegate-prepare-install  (none)
 #   gardener  fork-kit/gardener/sbin/gardener-install      [--timer | --no-timer]
 #   golive    fork-kit/golive/sbin/t3-golive-install       (none)
 #   heartbeat  fork-kit/heartbeat/sbin/t3-heartbeat-install  [--timer | --no-timer]
@@ -51,6 +52,7 @@ case "$kit" in
   claude-login) installer='sbin/claude-login-install' ;;
   cleaner) installer='sbin/fork-cleaner-install' ;;
   clock) installer='sbin/clock-install' ;;
+  delegate-prepare) installer='sbin/delegate-prepare-install'; [ -z "$opt" ] || die "$opt is not an option of --kit delegate-prepare" ;;
   gardener) installer='sbin/gardener-install' ;;
   golive) installer='sbin/t3-golive-install'; [ -z "$opt" ] || die "$opt is not an option of --kit golive" ;;
   heartbeat) installer='sbin/t3-heartbeat-install' ;;
@@ -59,7 +61,7 @@ case "$kit" in
   turn-end-guard) installer='sbin/turn-end-guard-install' ;;
   unit-watch) installer='sbin/unit-watch-install' ;;
   update-policy) installer='sbin/update-policy-install' ;;
-  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner clock gardener golive heartbeat playtest-web schedule-kick turn-end-guard unit-watch update-policy" ;;
+  *) die "--kit must be one of: agent-guards ci-lane claude-login cleaner clock delegate-prepare gardener golive heartbeat playtest-web schedule-kick turn-end-guard unit-watch update-policy" ;;
 esac
 [ -z "$force" ] || [ "$kit" = update-policy ] || die "--force is not an option of --kit $kit"
 [ -z "$system" ] || [ "$kit" = schedule-kick ] || die "$system is not an option of --kit $kit"

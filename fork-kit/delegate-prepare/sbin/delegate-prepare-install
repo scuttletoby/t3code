@@ -1,0 +1,65 @@
+#!/usr/bin/python3 -IB
+"""delegate-prepare-install: install, uninstall or check the delegate-prepare kit, as root
+(fork-kit/delegate-prepare/README.md).
+
+  delegate-prepare-install install --source KIT_FOLDER --sha RELEASE_SHA
+  delegate-prepare-install uninstall
+  delegate-prepare-install self-check
+
+install copies bin/t3-prepare, lib/{delegatePrepare,prepareCli}.mjs, sbin/delegate-prepare-install, README.md and
+fork-kit/common/{kit_install,machine_file}.py of one release into /usr/local/libexec/delegate-prepare/versions/<sha>/
+(with MANIFEST.sha256), checks the copy (its installer's --help, and `t3-prepare --help` under the node on PATH or in
+/usr/local/bin, 22.7 or newer), switches the link `current` to it and links /usr/local/bin/t3-prepare and
+/usr/local/sbin/delegate-prepare-install to it. It writes no config: each project's .t3code/prepare.json says what a
+prepare runs. uninstall is refused while a prepare runs. Safe to run again, and to
+stop at any step; one installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
+"""
+import os, shutil, subprocess, sys
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
+try:
+    import kit_install  # noqa: E402
+except ImportError as e:     # a copy without common/kit_install.py (changed or partly removed by hand)
+    sys.exit(f'delegate-prepare-install: cannot load its installer code ({e}): install again with the bootstrap, '
+             'as root (fork-kit/delegate-prepare/README.md, Install)')
+
+COMMAND = 'bin/t3-prepare'
+
+
+class DelegatePrepareInstaller(kit_install.Installer):
+    PROG = 'delegate-prepare-install'
+    PROGRAM = __file__
+    KIT = 'delegate-prepare'
+    ETC = '/etc/delegate-prepare'
+    LIBEXEC = '/usr/local/libexec/delegate-prepare'
+    LINKS = {'/usr/local/bin/t3-prepare': COMMAND,
+             '/usr/local/sbin/delegate-prepare-install': 'sbin/delegate-prepare-install'}
+    SOURCE_FILES = (COMMAND, 'lib/delegatePrepare.mjs', 'lib/prepareCli.mjs', 'sbin/delegate-prepare-install',
+                    'README.md', 'common/kit_install.py', 'common/machine_file.py')
+    EXECUTABLE = frozenset({COMMAND, 'sbin/delegate-prepare-install'})
+    # The shared self-test runs HELP with Python: here only the installer is Python; the command is checked below.
+    HELP = ('sbin/delegate-prepare-install', 'self-check')
+
+    def self_test(self, dest):
+        problems = super().self_test(dest)
+        node = shutil.which('node', path=os.pathsep.join(filter(None, (os.environ.get('PATH'), '/usr/local/bin'))))
+        if node is None:
+            return problems + ['t3-prepare runs under node, and no node is on PATH or in /usr/local/bin']
+        r = subprocess.run([node, os.path.join(dest, COMMAND), '--help'], capture_output=True, text=True,
+                           timeout=60, stdin=subprocess.DEVNULL, cwd=dest)
+        if r.returncode != 0 or 't3-prepare [--dir' not in r.stdout:
+            problems.append(f'{COMMAND} --help failed under {node} (it needs node 22.7 or newer): '
+                            f'{(r.stderr or r.stdout).strip()[:200]}')
+        return problems
+
+
+INSTALLER = DelegatePrepareInstaller()
+
+
+def main(argv, stop_after=None):
+    return INSTALLER.main(argv, stop_after, doc=__doc__)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
