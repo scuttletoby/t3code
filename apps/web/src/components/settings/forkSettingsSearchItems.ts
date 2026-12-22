@@ -362,6 +362,14 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     scope: "environment-defaults",
   },
   {
+    id: "machine-drain",
+    title: "Drain this machine",
+    to: FORK_PAGE,
+    searchTerms: ["drain undrain machine sleep lid close shutdown go away placement available"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
     id: "placement",
     title: "Where delegated work runs",
     to: FORK_PAGE,
