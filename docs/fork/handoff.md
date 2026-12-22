@@ -64,6 +64,14 @@ rolling back.
 The new session runs on `modelSelection`, else the thread's current model, as for every thread, on
 the account the order below picks. Then the model policy decides, as below.
 
+A `modelSelection` on a provider that cannot run the thread's MCP profile is passed over, and the
+new session stays on the thread's own model. That is the turn check's rule
+(`mcpProfileDriverRefusal` in `fork/mcpProfile.ts`): a profile that leaves out outside servers runs
+only on Claude or Codex, and `builtinTools: "none"` only on Claude. Without it, the assistant (its
+built-in profile has no outside servers) moved to such a provider and then had every turn refused
+(#879). The log says "handoff: the setting's model cannot run this thread's MCP profile" once per
+thread and instance.
+
 ## The new session's model
 
 The model policy ([`server.modelPolicy`](model-policy.md)) decides the new session's model, as it
