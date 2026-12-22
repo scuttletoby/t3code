@@ -502,5 +502,18 @@
     "slots": 2,
     "reserveMb": 4096,
     "freeCommand": "/opt/fork-fleet/free-memory"
+  },
+  "offsite-backup": {
+    "repository": "rclone:remote:backup-repo",
+    "passwordFile": "file:/etc/offsite-backup/restic-password",
+    "rcloneConfig": "/etc/offsite-backup/rclone.conf",
+    "snapshots": [
+      { "mount": "/home", "dir": "/mnt/top/@btrbk-snapshots", "prefix": "@home.", "maxAgeHours": 3 }
+    ],
+    "paths": ["/home/user/app-data", "/etc"],
+    "exclude": ["/home/user/app-data/cache", "**/node_modules"],
+    "mustExist": [{ "path": "/home/user/app-data/app.sqlite", "minBytes": 1048576 }],
+    "verifyPaths": ["/home/user/app-data/app.sqlite"],
+    "limitUploadKiB": 8192
   }
 }

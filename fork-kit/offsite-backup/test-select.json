@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/offsite-backup/tests/offsite.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/offsite-backup/**",
+      "reads": ["fork-kit/offsite-backup/**", "fork-kit/common/machine_file.py"],
+      "why": "its own folder and the machine-file loader it uses"
+    }
+  ]
+}
