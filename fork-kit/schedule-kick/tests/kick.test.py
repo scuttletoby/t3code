@@ -16,7 +16,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kick_fixture import KIT, LIB, FakeApi, at, github, keepon, kick, red_check  # noqa: E402
+from kick_fixture import COMMON, KIT, LIB, FakeApi, at, github, keepon, kick, red_check  # noqa: E402
 
 THIS = os.path.abspath(__file__)
 BIN = os.path.join(KIT, 'bin', 'schedule-kick')
@@ -100,6 +100,8 @@ runs = load('runs.json', [])
 if args[3:5] == ['run', 'list']:
     since = args[args.index('--created') + 1][2:]
     print(json.dumps([r for r in runs if r['createdAt'] >= since]))
+elif args[3:6] == ['api', '-X', 'GET']:
+    print(json.dumps({'total_count': 0, 'workflow_runs': []}))
 elif args[3:5] == ['workflow', 'run']:
     import datetime
     runs.append({'createdAt': datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ'),
@@ -824,10 +826,11 @@ class Transports(Temp):
         self.assertEqual((m1, p1), ('GET', f'{runs}?created=%3E%3D2026-11-21T04%3A17%3A00Z&branch=main&per_page=100'))
         self.assertEqual(h1['Authorization'], 'Bearer tok123')
         self.assertEqual((m2, json.loads(b2)), ('POST', {'ref': 'main', 'inputs': {'mode': 'quick'}}))
-        # heads.py's run cap: every workflow of the repository; GitHub's total, with the smallest page
-        self.assertEqual(api.runs_created(R1, at('2026-11-21T04:17:00')), 120)
-        self.assertEqual(TokenServer.seen[2][1],
-                         f'/repos/{R1}/actions/runs?created=%3E%3D2026-11-21T04%3A17%3A00Z&per_page=1')
+        # heads.py's run cap (common/hosted_jobs.py): a GET of the path asked, of that repository only
+        self.assertEqual(api.get_json(R1, f'repos/{R1}/actions/runs?per_page=30&page=1')['total_count'], 120)
+        self.assertEqual(TokenServer.seen[2][1], f'/repos/{R1}/actions/runs?per_page=30&page=1')
+        with self.assertRaises(github.ApiError):
+            api.get_json(R1, 'repos/other/repo/actions/runs')
 
     def test_token_api_reads_a_rate_limit(self):
         base = self.server()
@@ -891,15 +894,14 @@ class Transports(Temp):
         api = github.GhAsApi(self.gh_as, self.tmp)
         with mock.patch.dict(os.environ, {'GH_TOKEN': 'person', 'GITHUB_TOKEN': 'person', 'GH_CONFIG_DIR': '/x'}):
             self.assertEqual(api.runs_since(R1, 'nightly.yml', 'main', at('2026-11-21T04:17:00')), [])
-            self.assertEqual(api.runs_created(R1, at('2026-11-21T04:17:00')), 0)
+            api.get_json(R1, f'repos/{R1}/actions/runs?per_page=30&page=1')
             api.dispatch(R1, 'nightly.yml', 'main', {'mode': 'quick', 'x': 'a=b'})
         with open(os.path.join(os.path.dirname(self.gh_as), 'calls.json')) as f:
             calls = json.load(f)
         self.assertEqual([c['argv'] for c in calls], [
             ['--repo', R1, 'gh', 'run', 'list', '--workflow', 'nightly.yml', '--branch', 'main', '--created',
              '>=2026-11-21T04:17:00Z', '--limit', '100', '--json', 'createdAt,event,headBranch'],
-            ['--repo', R1, 'gh', 'run', 'list', '--created', '>=2026-11-21T04:17:00Z', '--limit', '100', '--json',
-             'createdAt'],
+            ['--repo', R1, 'gh', 'api', '-X', 'GET', f'repos/{R1}/actions/runs?per_page=30&page=1'],
             ['--repo', R1, 'gh', 'workflow', 'run', 'nightly.yml', '--ref', 'main', '-f', 'mode=quick', '-f',
              'x=a=b']])
         for c in calls:
@@ -926,7 +928,7 @@ class Command(Temp):
         base = {'PATH': '/usr/bin:/bin', 'HOME': self.tmp, 'XDG_CONFIG_HOME': os.path.join(self.tmp, 'cfg'),
                 'XDG_STATE_HOME': os.path.join(self.tmp, 'st')}
         program = [BIN] if not trust_me else ['-c', (
-            f'import sys; sys.path.insert(0, {LIB!r}); from schedulekick import kick; '
+            f'import sys; sys.path[:0] = [{LIB!r}, {COMMON!r}]; from schedulekick import kick; '
             f'kick.TRUSTED_OWNERS = (0, {os.getuid()}); sys.exit(kick.main(sys.argv[1:]))')]
         return subprocess.run([sys.executable, '-I', '-B', *program, *args], capture_output=True, text=True,
                               env=dict(base, **(env or {})), timeout=120, stdin=subprocess.DEVNULL)
