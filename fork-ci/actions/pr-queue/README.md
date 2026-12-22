@@ -1531,10 +1531,15 @@ requests changes), signed commits, resolved conversations, a review of the last 
 not allow, a locked branch, linear history with `merge_method` "merge", any other rule kind or setting, classic
 protection that also binds admins (`enforce_admins`), or a ruleset the token may not bypass. It also needs GitHub's merge state to be BLOCKED or UNSTABLE (blocked only by the
 checks), and right before the admin merge it reads the pull request again: the same head, still ready, the same red
-checks and nothing else red or running. Turn "Require branches to be up to date" off: the fast lane brings nothing up
-to date. The queue's token must be the repository owner's (an admin), and the branch rules must let admins
+checks and nothing else red or running. The queue's token must be the repository owner's (an admin), and the branch rules must let admins
 bypass them (classic protection: "Do not allow bypassing" off; a ruleset: the owner on the bypass list), or GitHub
 refuses the admin merge and the pull request is told (`bypass-refused`).
+
+The fast lane does not honour "Require branches to be up to date" (a ruleset's strict status check policy, classic
+protection's `strict`): it neither reads the setting nor waits for a pull request that is behind, and the owner's token
+passes the rule on the plain merge as well, without a word. So a head tested on an older base merges. That is by
+design: no merge train and no up-to-date waits, and the project's nightly suites on the base branch catch what two
+merges break together. Turn the setting off so the branch rules say what happens.
 
 What happens when it runs again: every pull request is judged anew from GitHub; a merged one is no longer listed, an
 issue with the same title (open or closed) is reused, and the comment is said once per head. Stopped half-way: issues
