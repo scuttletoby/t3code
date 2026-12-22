@@ -37,14 +37,24 @@ export interface KitAsk {
   readonly mb: number;
 }
 
+/**
+ * What the kit's `heavy facts` answers say beyond one ask, for a slot filler on another machine.
+ * `tier`: the capacity rule's tier there (`full`, `machine`, or `basic`, where t3-capacity never
+ * says OK); `none` with no kit; `unknown` when no answer says it (a kit not run, broken or older).
+ */
+export interface KitReading {
+  readonly costs: Readonly<Record<string, number>>;
+  readonly tier: string;
+}
+
+const NO_KIT: KitReading = { costs: {}, tier: "none" };
+
 export class KitFacts extends Context.Service<
   KitFacts,
   {
     readonly ask: (input: KitAsk) => Effect.Effect<KitAnswer>;
-    /** Each kind's learned cost per start (`readKitCosts`); a kind the kit cannot say is left out. */
-    readonly costs: (
-      kinds: ReadonlyArray<string>,
-    ) => Effect.Effect<Readonly<Record<string, number>>>;
+    /** Each kind's learned cost per start and the kit's tier (`readKit`). */
+    readonly reading: (kinds: ReadonlyArray<string>) => Effect.Effect<KitReading>;
   }
 >()("t3/slots/KitFacts") {}
 
@@ -193,36 +203,49 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
  * last runs used, its start cost until it has runs), when it is a whole number above 0; else none.
  * Its exit code does not matter: heavy exits 75 when the kind does not fit now, with the same answer.
  */
-const costOf = (stdout: string): number | undefined => {
+interface KindFacts {
+  readonly cost?: number;
+  readonly tier?: string;
+}
+
+const factsOf = (stdout: string): KindFacts => {
   let parsed: unknown;
   try {
     parsed = JSON.parse(stdout);
   } catch {
-    return undefined;
+    return {};
   }
-  const memory =
+  const answer =
     typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Record<string, unknown>).memory
-      : undefined;
+      ? (parsed as Record<string, unknown>)
+      : {};
+  const memory = answer.memory;
   const mb =
     typeof memory === "object" && memory !== null && !Array.isArray(memory)
       ? (memory as Record<string, unknown>).costMb
       : undefined;
-  return typeof mb === "number" && Number.isInteger(mb) && mb > 0 ? mb : undefined;
+  return {
+    ...(typeof mb === "number" && Number.isInteger(mb) && mb > 0 ? { cost: mb } : {}),
+    ...(typeof answer.tier === "string" && /^[a-z]{1,16}$/u.test(answer.tier)
+      ? { tier: answer.tier }
+      : {}),
+  };
 };
 
 /**
  * Fork: the kit's learned cost per start of each kind, from `heavy facts --kind K` (the
- * slot filler reads this machine's the same way), so a filler on another machine can place by them.
- * A kind whose answer is missing, slow, cut or not a whole cost is left out; never fails.
+ * slot filler reads this machine's the same way), and the tier those answers name, so a filler on
+ * another machine can place by them. A kind whose answer is missing, slow, cut or not a whole cost
+ * is left out; never fails.
  */
-export const readKitCosts = Effect.fn("KitFacts.readKitCosts")(function* (
+export const readKit = Effect.fn("KitFacts.readKit")(function* (
   heavyPath: string,
   uid: number,
   kinds: ReadonlyArray<string>,
 ) {
   const resolved = yield* Effect.promise(() => resolveTrusted(heavyPath, uid));
-  if (resolved.type !== "file") return {};
+  if (resolved.type === "missing") return NO_KIT;
+  if (resolved.type === "unsafe") return { costs: {}, tier: "unknown" } satisfies KitReading;
   const runner = yield* ProcessRunner.ProcessRunner;
   const one = (kind: string) =>
     runner
@@ -236,18 +259,19 @@ export const readKitCosts = Effect.fn("KitFacts.readKitCosts")(function* (
         outputMode: "truncate",
       })
       .pipe(
-        Effect.map((out) =>
-          out.timedOut || out.stdoutTruncated || out.stdoutInvalidUtf8
-            ? undefined
-            : costOf(out.stdout),
+        Effect.map((out): KindFacts =>
+          out.timedOut || out.stdoutTruncated || out.stdoutInvalidUtf8 ? {} : factsOf(out.stdout),
         ),
-        Effect.orElseSucceed(() => undefined),
-        Effect.map((mb) => [kind, mb] as const),
+        Effect.orElseSucceed((): KindFacts => ({})),
+        Effect.map((facts) => [kind, facts] as const),
       );
   const answers = yield* Effect.forEach(kinds, one, { concurrency: "unbounded" });
-  return Object.fromEntries(
-    answers.flatMap(([kind, mb]) => (mb === undefined ? [] : [[kind, mb] as const])),
-  ) as Readonly<Record<string, number>>;
+  return {
+    costs: Object.fromEntries(
+      answers.flatMap(([kind, { cost }]) => (cost === undefined ? [] : [[kind, cost] as const])),
+    ),
+    tier: answers.find(([, { tier }]) => tier !== undefined)?.[1].tier ?? "unknown",
+  } satisfies KitReading;
 });
 
 /** The kit at `heavyPath` (tests give their own); `uid`: the user this server runs as. */
@@ -262,8 +286,8 @@ const layerAt = (heavyPath: string, uid: number) =>
             Effect.provideService(ProcessRunner.ProcessRunner, runner),
           );
         }),
-        costs: Effect.fn("KitFacts.costs")(function* (kinds: ReadonlyArray<string>) {
-          return yield* readKitCosts(heavyPath, uid, kinds).pipe(
+        reading: Effect.fn("KitFacts.reading")(function* (kinds: ReadonlyArray<string>) {
+          return yield* readKit(heavyPath, uid, kinds).pipe(
             Effect.provideService(ProcessRunner.ProcessRunner, runner),
           );
         }),
@@ -284,8 +308,8 @@ export const layer = Layer.unwrap(
             ask: Effect.fn("KitFacts.absent")(function* () {
               return yield* Effect.succeed({ type: "absent" } satisfies KitAnswer);
             }),
-            costs: Effect.fn("KitFacts.noCosts")(function* () {
-              return yield* Effect.succeed({});
+            reading: Effect.fn("KitFacts.noKit")(function* () {
+              return yield* Effect.succeed(NO_KIT);
             }),
           }),
         );

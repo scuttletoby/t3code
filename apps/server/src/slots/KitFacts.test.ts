@@ -51,15 +51,15 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
         const path = NodePath.join(dir, "current", "bin", "heavy");
         const answer = yield* askReal(path);
         assert.deepStrictEqual(answer, { type: "absent" });
-        const costs = yield* KitFacts.readKitCosts(path, UID, ["agent-writer"]).pipe(
+        const reading = yield* KitFacts.readKit(path, UID, ["agent-writer"]).pipe(
           Effect.provide(realRunner),
         );
-        assert.deepStrictEqual(costs, {});
+        assert.deepStrictEqual(reading, { costs: {}, tier: "none" });
       }),
     );
 
     it.live(
-      "learned costs: each kind's memory.costMb, busy or free; a bad or missing one left out",
+      "learned costs: each kind's memory.costMb, busy or free, a bad or missing one left out; the tier an answer names",
       () =>
         Effect.gen(function* () {
           const dir = scratch();
@@ -67,18 +67,18 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
             dir,
             [
               `case "$3" in`,
-              `  agent-writer) printf '{"v":1,"free":false,"at":"%s","memory":{"costMb":2048}}' "$now"; exit 75 ;;`,
+              `  agent-writer) printf '{"v":1,"free":false,"at":"%s","tier":"basic","memory":{"costMb":2048}}' "$now"; exit 75 ;;`,
               `  agent-light) printf '{"v":1,"free":true,"at":"%s","memory":{"costMb":384.5}}' "$now" ;;`,
               `  *) printf '{"v":1,"free":true,"at":"%s"}' "$now" ;;`,
               `esac`,
             ].join("\n"),
           );
-          const costs = yield* KitFacts.readKitCosts(path, UID, [
+          const reading = yield* KitFacts.readKit(path, UID, [
             "agent-writer",
             "agent-light",
             "agent-other",
           ]).pipe(Effect.provide(realRunner));
-          assert.deepStrictEqual(costs, { "agent-writer": 2048 });
+          assert.deepStrictEqual(reading, { costs: { "agent-writer": 2048 }, tier: "basic" });
         }),
     );
 
