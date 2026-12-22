@@ -91,17 +91,20 @@ class FakeEnv:
         self.calls.append(('raw', rel, sha))
         return b'#!/bin/sh\n'
 
-    def archive(self, repo, sha, path):
+    def archive(self, repo, sha, path, mirror):
         """A release archive holding the two bootstraps, each naming its own path."""
         self.calls.append(('archive', sha))
         if sha in self.no_download:
-            raise align.Unreadable(f'https://codeload.github.com/{repo}/tar.gz/{sha}: HTTP Error 429')
+            raise align.Unreadable(f'git fetch {repo} {sha[:12]}: HTTP 429')
         with tarfile.open(path, 'w:gz') as t:
             for rel in ('fork-kit/common/bootstrap.sh', 'fork-kit/heavy/bootstrap.sh'):
                 data = f'#!/bin/sh\n# {rel}\n'.encode() + (b'' if sha in self.old_boot else b'  --archive) ;;\n')
                 info = tarfile.TarInfo(f'fork-{sha}/{rel}')
                 info.size = len(data)
                 t.addfile(info, io.BytesIO(data))
+
+    def keep(self, mirror, shas):
+        self.calls.append(('keep', mirror, sorted(shas)))
 
     def run(self, args, cwd=None, timeout=600, env=None):
         self.calls.append(('run', tuple(args)))
@@ -388,6 +391,7 @@ class Kits(Base):
         self.assertEqual(given, [f'{SHA[8]} {self.archive(SHA[8])}', f'{SHA[5]} -'] * 2 +
                          [f'{SHA[8]} {self.archive(SHA[8])}'] * 2)
         self.assertFalse(os.path.exists(releases))               # nothing kept after the run
+        self.assertEqual([c[2] for c in self.env.calls if c[0] == 'keep'], [sorted([SHA[8], SHA[5]])])
 
     def test_a_failed_download_stops_the_run_and_the_next_run_tries_again(self):
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
@@ -398,8 +402,9 @@ class Kits(Base):
         self.assertFalse(align.read_state(self.cfg['kitsState']).get('kits'))   # no kit marked failed
         self.assertFalse(os.path.exists(os.path.dirname(self.archive(SHA[8]))))
         self.env.no_download = set()
-        with mock.patch.object(self.env, 'archive', lambda repo, sha, path: open(path, 'wb').write(b'\x1f\x8b')):
-            with self.assertRaisesRegex(align.Unreadable, 'download of release .* is broken'):   # cut short
+        cut = lambda repo, sha, path, mirror: open(path, 'wb').write(b'\x1f\x8b')   # noqa: E731
+        with mock.patch.object(self.env, 'archive', cut):
+            with self.assertRaisesRegex(align.Unreadable, 'archive of release .* is broken'):   # cut short
                 align.apply_kits(self.cfg, self.env, NOW)
         self.assertEqual(self.boots(), [])
         s = align.apply_kits(self.cfg, self.env, NOW + datetime.timedelta(hours=1))
@@ -505,6 +510,77 @@ class Kits(Base):
         self.assertEqual(s['kits']['heavy']['result'], 'behind')
         self.assertFalse(os.path.exists(self.cfg['kitsState']))
         self.assertEqual(self.boots(), [])
+
+
+class Mirror(unittest.TestCase):
+    """The real Env.archive and Env.keep: git fetches a release into a mirror from a local stand-in for GitHub."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='align-mirror-')
+        src = os.path.join(self.tmp, 'github', SRC)
+        self.git = lambda *a, cwd=src: subprocess.run(['git', *a], cwd=cwd, check=True, capture_output=True,
+                                                      text=True).stdout.strip()
+        os.makedirs(src)
+        self.git('init', '--quiet', '--initial-branch=ci-release')
+        self.sha = []
+        for n in (1, 2):
+            os.makedirs(os.path.join(src, 'fork-kit', 'common'), exist_ok=True)
+            with open(os.path.join(src, 'fork-kit', 'common', 'bootstrap.sh'), 'w') as f:
+                f.write(f'#!/bin/sh\n# release {n}\n')
+            self.git('add', '-A')
+            self.git('-c', 'user.name=t', '-c', 'user.email=t@example.com', 'commit', '--quiet', '-m', f'r{n}')
+            self.sha.append(self.git('rev-parse', 'HEAD'))
+        self.git('config', 'uploadpack.allowAnySHA1InWant', 'true')   # as GitHub answers a want of any commit
+        patch = mock.patch.object(align, 'GITHUB', 'file://' + os.path.join(self.tmp, 'github') + '/')
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.env = align.Env({'gh': 'gh', 'git': 'git'})
+        self.ran = []
+        run = self.env.run
+        self.env.run = lambda args, **kw: self.ran.append(args[3] if args[1] == '--git-dir' else args[1]) or \
+            run(args, **kw)
+        self.mirror = os.path.join(self.tmp, 'mirror.git')
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def archive(self, sha):
+        path = os.path.join(self.tmp, f'{sha}.tar.gz')
+        self.env.archive(SRC, sha, path, self.mirror)
+        with tarfile.open(path) as t:
+            return t.extractfile(f'fork-{sha}/fork-kit/common/bootstrap.sh').read().decode()
+
+    def test_each_release_is_fetched_once_and_only_its_ref_is_kept(self):
+        self.assertEqual(self.archive(self.sha[0]), '#!/bin/sh\n# release 1\n')
+        self.assertEqual(os.stat(self.mirror).st_mode & 0o777, 0o700)
+        self.ran.clear()
+        self.archive(self.sha[0])                                   # runs again: nothing fetched
+        self.assertNotIn('fetch', self.ran)
+        self.assertEqual(self.archive(self.sha[1]), '#!/bin/sh\n# release 2\n')
+        self.assertIn('fetch', self.ran)
+        self.env.keep(self.mirror, {self.sha[1]})
+        refs = self.git('--git-dir', self.mirror, 'for-each-ref', '--format=%(refname)', cwd=self.tmp)
+        self.assertEqual(refs, f'refs/releases/{self.sha[1]}')
+        self.assertEqual(self.git('--git-dir', self.mirror, 'config', 'gc.autoDetach', cwd=self.tmp), 'false')
+
+    def test_an_empty_half_made_or_damaged_mirror_is_made_again(self):
+        os.makedirs(self.mirror)                                    # empty
+        os.makedirs(self.mirror + '.new/objects')                   # an init that stopped half-way
+        self.assertIn('release 1', self.archive(self.sha[0]))
+        self.assertFalse(os.path.exists(self.mirror + '.new'))
+        blob = self.git('rev-parse', f'{self.sha[0]}:fork-kit/common/bootstrap.sh')
+        os.unlink(os.path.join(self.mirror, 'objects', blob[:2], blob[2:]))   # damaged: the commit is there, a file not
+        with self.assertRaisesRegex(align.Unreadable, 'git'):
+            self.archive(self.sha[0])
+        self.assertFalse(os.path.exists(self.mirror))               # the next run starts again
+        self.assertIn('release 1', self.archive(self.sha[0]))
+
+    def test_a_failed_fetch_is_an_error_and_keeps_a_sound_mirror(self):
+        self.archive(self.sha[0])
+        with self.assertRaisesRegex(align.Unreadable, f'git fetch {SRC} {"f" * 12}'):
+            self.archive('f' * 40)                                  # not on the server
+        self.assertEqual(self.git('--git-dir', self.mirror, 'for-each-ref', '--format=%(refname)', cwd=self.tmp),
+                         f'refs/releases/{self.sha[0]}')
 
 
 class Config(unittest.TestCase):
