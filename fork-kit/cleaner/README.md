@@ -1297,8 +1297,8 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
   mid-run leaves either the old refs or the pruned refs intact. Missing or empty
   T3 databases prune nothing (refs whose scope or thread is not in any local database are always kept); unreadable or
   corrupt databases fail closed (exit 1, nothing deleted). Live threads keep `ordinal/0`, every checkpoint of their
-  active provider thread and its parent baseline, any unrecorded/newer baseline, run-fork ancestry, and in-flight
-  outbox threads.
+  active provider thread and its parent baseline, every checkpoint with no recorded provider thread, any unrecorded
+  ordinal, run-fork ancestry, and in-flight outbox threads.
 - **tmp, an orphaned worktree stopped half-way:** as any temp entry: `half deleted`, judged no more.
 - **tmp, the drive or repository of a worktree comes back:** a worktree whose git folder may be elsewhere is
   `unknown parent` and kept; once the drive is mounted again or `git worktree repair` ran, the next run judges it
