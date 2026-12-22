@@ -8,7 +8,11 @@ import io, json, os, shutil, subprocess, sys, tempfile, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 
-TOOL = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'sbin', 'speed-hooks-user-install')
+KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
+import guard_env  # noqa: E402,F401
+
+TOOL = os.path.join(KIT, 'sbin', 'speed-hooks-user-install')
 loader = SourceFileLoader('speed_hooks_user_install', TOOL)
 tool = module_from_spec(spec_from_loader('speed_hooks_user_install', loader))
 loader.exec_module(tool)

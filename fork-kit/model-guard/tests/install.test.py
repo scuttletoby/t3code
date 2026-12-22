@@ -12,6 +12,8 @@ sys.dont_write_bytecode = True   # the CI runner has no -B: a __pycache__ in an 
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SHA1, SHA2 = 'a' * 40, 'b' * 40
+sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
+import guard_env  # noqa: E402,F401
 sys.path.insert(0, os.path.join(KIT, 'lib'))
 import model_guard  # noqa: E402
 
@@ -162,13 +164,15 @@ class Install(unittest.TestCase):
         code, out = self.self_check()
         self.assertEqual(code, 0, out)
         self.assertIn('mode advise', out)
-        # the installed hook runs from its own version folder and refuses when it finds no policy (/etc/fork-kit
-        # outside the test folder; a stand-in system log, so the test writes nothing to the real one)
-        run = ('import runpy, sys, types; log = types.ModuleType("syslog"); log.LOG_USER = log.LOG_WARNING = 0; '
+        # the installed hook runs from its own version folder and refuses when it finds no policy (a machine file that is
+        # not there, never this machine's own; a stand-in system log, so the test writes nothing to the real one)
+        version = self.path(f'/usr/local/libexec/model-guard/versions/{SHA1}')
+        run = ('import runpy, sys, types; sys.path.insert(0, sys.argv.pop(1)); import machine_file; '
+               'missing = sys.argv.pop(1); machine_file.default_path = lambda platform=None: missing; log = types.ModuleType("syslog"); log.LOG_USER = log.LOG_WARNING = 0; '
                'log.openlog = lambda *a: None; log.syslog = lambda p, t: print("LOG " + t, file=sys.stderr); '
                'sys.modules["syslog"] = log; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name="__main__")')
-        r = subprocess.run([sys.executable, '-I', '-B', '-c', run,
-                            self.path(f'/usr/local/libexec/model-guard/versions/{SHA1}/bin/model-guard')],
+        r = subprocess.run([sys.executable, '-I', '-B', '-c', run, os.path.join(version, 'common'),
+                            self.path('/etc/fork-kit/not-there.json'), os.path.join(version, 'bin', 'model-guard')],
                            input='{"tool_name": "Agent", "tool_input": {}}', capture_output=True, text=True)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(json.loads(r.stdout)['hookSpecificOutput']['permissionDecision'], 'deny')

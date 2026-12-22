@@ -17,14 +17,12 @@ sys.dont_write_bytecode = True   # the CI runner has no -B: no __pycache__ besid
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BIN, LIB = os.path.join(KIT, 'bin'), os.path.join(KIT, 'lib')
+sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
+import guard_env  # noqa: E402  (first: no hook a test starts sees the T3 the tests run in)
 sys.path.insert(0, LIB)
 from agent_guards import config, wiring  # noqa: E402
 
 NO_MACHINE = '/nonexistent-agent-guards-test/machine.json'   # not there: every hook uses its defaults
-# Tests run inside a T3 session must not file approval requests for the owner in that real T3 (actions-disable-guard):
-# no hook a test starts sees the session's T3 folders; a test that wants them sets them itself.
-for _name in ('T3CODE_GUARD_APPROVALS_DIR', 'T3CODE_HOME', 'T3CODE_THREAD_ID'):
-    os.environ.pop(_name, None)
 # The kit's own state table (facts.KIT_TABLE, COMMANDS.md): a test that is not about it points it at a file that is not
 # there through this variable, which only RUNNER reads (the kit never does), so its tables are the test's alone.
 KIT_TABLE_VAR = 'AGENT_GUARDS_TEST_KIT_TABLE'
@@ -37,6 +35,7 @@ if os.environ.get('AGENT_GUARDS_TEST_KIT_TABLE'):
     from agent_guards import facts
     facts.KIT_TABLE = os.environ['AGENT_GUARDS_TEST_KIT_TABLE']
 config.MACHINE_PATH, config.OWNER_UID = machine, int(uid)
+config.machine_file.default_path = lambda platform=None: machine
 sys.argv = [hook] + sys.argv[5:]
 runpy.run_path(hook, run_name='__main__')
 '''
@@ -46,6 +45,7 @@ lib, machine, uid, hook = sys.argv[1:5]
 sys.path.insert(0, lib)
 from agent_guards import config
 config.MACHINE_PATH, config.OWNER_UID = machine, int(uid)
+config.machine_file.default_path = lambda platform=None: machine
 from agent_guards import fast
 sys.exit(fast.main([hook] + sys.argv[5:]))
 '''
@@ -159,7 +159,8 @@ def run_hook(name, event, machine=NO_MACHINE, env=None, cwd=None, timeout=60, ar
     else:
         raise ValueError(f'parent: {parent!r}')
     p = subprocess.Popen(argv, executable=exe, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                         text=True, cwd=cwd, env=env if env is not None else dict(os.environ), start_new_session=True)
+                         text=True, cwd=cwd, env={**(os.environ if env is None else env), guard_env.MACHINE_VAR: machine},
+                         start_new_session=True)
     try:
         out, err = p.communicate(text, timeout=timeout)
     except subprocess.TimeoutExpired:

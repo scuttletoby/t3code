@@ -193,3 +193,6 @@ release branch, downloads exactly that commit and runs the kit's installer; it p
 rule in a copy of the engine or the bootstrap and shows its test then fails.
 `python3 -I -B fork-kit/common/tests/machine_file.test.py` (temporary files only, no root). Its red check breaks
 each file-safety rule in a copy of the loader and shows the test for that rule then fails.
+
+Every guard suite imports [tests/guard_env.py](tests/guard_env.py) before any guard code. An agent runs these suites
+inside a T3 thread, and a refusal under test would otherwise ask the owner "Allow this once?" for real.

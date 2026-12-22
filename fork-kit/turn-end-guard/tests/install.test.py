@@ -9,6 +9,7 @@ import json, os, shutil, subprocess, sys, unittest
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
+import guard_env  # noqa: E402,F401
 import install_fixture as fx  # noqa: E402
 
 DROP_IN = '/etc/claude-code/managed-settings.d/turn-end-guard.json'
