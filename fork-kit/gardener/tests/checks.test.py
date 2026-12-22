@@ -533,12 +533,23 @@ class Worktrees(Check):
         # 7. local-only merge without a GitHub PR -> kept
         self.merged('wt-local-only')
         self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'wt-local-only'), 'wt-local-only')
+        # 8. clean merged PR worktree holding an ignored .env (git worktree remove would delete it) -> kept;
+        # ignored build output (wt-squash's node_modules) keeps nothing
+        with open(os.path.join(self.root, '.git', 'info', 'exclude'), 'a') as f:
+            f.write('.env\nnode_modules/\n')
+        self.branch_with_commit('wt-env')
+        self.git(self.root, 'worktree', 'add', '-q', os.path.join(trees, 'wt-env'), 'wt-env')
+        with open(os.path.join(trees, 'wt-env', '.env'), 'w') as f:
+            f.write('TOKEN=only-here')
+        os.makedirs(os.path.join(trees, 'wt-squash', 'node_modules', 'pkg'))
+        with open(os.path.join(trees, 'wt-squash', 'node_modules', 'pkg', 'index.js'), 'w') as f:
+            f.write('')
 
         self.git(self.root, 'remote', 'set-url', 'origin', 'https://github.com/example-owner/app.git')
         prs = [
             {'number': 101 + i, 'headRefName': b, 'headRefOid': self.git(self.root, 'rev-parse', f'refs/heads/{b}'),
              'isCrossRepository': False, 'state': 'MERGED'}
-            for i, b in enumerate(('wt-squash', 'wt-regular', 'wt-dirty', 'wt-proc', 'wt-t3', 'wt-locked'))
+            for i, b in enumerate(('wt-squash', 'wt-regular', 'wt-dirty', 'wt-proc', 'wt-t3', 'wt-locked', 'wt-env'))
         ]
         gh = self.script('gh', f'import json; print(json.dumps({prs!r}))')
 
@@ -582,8 +593,11 @@ class Worktrees(Check):
         self.assertEqual(removed, {os.path.join(trees, 'wt-squash'), os.path.join(trees, 'wt-regular')})
         self.assertFalse(os.path.exists(os.path.join(trees, 'wt-squash')))
         self.assertFalse(os.path.exists(os.path.join(trees, 'wt-regular')))
-        for kept in ('wt-dirty', 'wt-proc', 'wt-t3', 'wt-locked', 'wt-local-only'):
+        for kept in ('wt-dirty', 'wt-proc', 'wt-t3', 'wt-locked', 'wt-local-only', 'wt-env'):
             self.assertTrue(os.path.isdir(os.path.join(trees, kept)), kept)
+        env = [f for f in found if f['where'] == os.path.join(trees, 'wt-env')]
+        self.assertEqual([f['id'] for f in env], ['worktrees.merged'], env)
+        self.assertIn('ignored files that are only here (1: .env)', env[0]['text'])
         # local branches stay untouched; repeat run is idempotent (no more removals)
         branches = self.git(self.root, 'branch', '--list')
         self.assertIn('wt-squash', branches)
