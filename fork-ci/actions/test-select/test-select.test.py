@@ -762,6 +762,22 @@ class EveryTest(Repo):
         with open(out) as f:
             self.assertEqual(f.read().splitlines(), self.every())
 
+    def test_a_changed_list_in_either_format(self):   # one path per line, or `git diff -z`; else every test
+        self.base({'tests/test_tp.py': 'import os\n'})
+        self.pr({'tools/alone.py': 'X = 2\n', 'tests/test_tp.py': 'import sys\n'})
+        nul = subprocess.run(['git', 'diff', '--name-only', '-z', 'HEAD^1', 'HEAD'], cwd=self.d, check=True,
+                             capture_output=True).stdout
+        changed, out = os.path.join(self.d, '.changed'), os.path.join(self.d, '.out')
+        picked = []
+        for raw in (nul, nul.replace(b'\0', b'\n'), b'tests/test_tp.py tools/alone.py\n', b'\0\0'):
+            with open(changed, 'wb') as f:
+                f.write(raw)
+            with contextlib.redirect_stdout(io.StringIO()):
+                TS.main(['--root', self.d, '--event', 'pull_request', '--changed', changed, '--out', out])
+            with open(out) as f:
+                picked.append(f.read().splitlines())
+        self.assertEqual(picked, [['tests/test_tp.py']] * 2 + [self.every()] * 2)
+
     def test_a_head_that_is_not_the_merge_commit(self):   # docs-scope's rule: an unclear change is a full run
         self.base({})
         self.pr({'tools/alone.py': 'X = 2\n'})

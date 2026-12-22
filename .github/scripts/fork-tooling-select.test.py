@@ -7,6 +7,7 @@ import importlib.util, json, os, pathlib, re, shutil, subprocess, sys, tempfile,
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / '.github/scripts/fork-tooling-select.py'
+CI_CHANGES = ROOT / '.github/actions/ci-changes/action.yml'
 SELECT_DIR = ROOT / 'fork-ci/actions/test-select'
 GIT_ENV = {'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_TERMINAL_PROMPT': '0',
            'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@example.invalid',
@@ -142,9 +143,9 @@ class Fixture(unittest.TestCase):
         cp = os.path.join(self.tmp, 'changed')
         if os.path.exists(cp):
             os.remove(cp)
-        if changed_file:
-            with open(cp, 'w') as f:
-                f.write(''.join(c + '\n' for c in changed))
+        if changed_file:   # bytes: the file as it is
+            with open(cp, 'wb') as f:
+                f.write(changed if isinstance(changed, bytes) else ''.join(c + '\0' for c in changed).encode())
         env = {**BASE_ENV, 'FORK_TOOLING_ROOT': self.root, 'EVENT_NAME': event, 'BASE_REF': base,
                'DEFAULT_BRANCH': default, 'FORK_CI_TOOLING_SELECT': switch, 'GITHUB_EVENT_PATH': self.event,
                'CHANGED_PATHS': cp, 'GITHUB_OUTPUT': out, **(extra or {})}
@@ -204,12 +205,22 @@ class EveryTestRuns(Fixture):
         self.runs_all('no changed paths', changed=[], changed_file=False)
         self.runs_all('lists no path', changed=[])
 
+    def test_changed_paths_in_another_format(self):
+        # One path per line (what the action wrote once), a list cut short, no text: read as `git diff -z` each is one
+        # long path that only a `**` read matches.
+        a, b = b'fork-kit/alpha/lib/a.py', b'fork-kit/beta/lib/b.py'
+        for raw in (a + b'\n' + b + b'\n', a + b'\0' + b, a):
+            self.runs_all('not `git diff -z` output', secret='true', changed=raw)
+        self.runs_all('not UTF-8', secret='true', changed=a + b'\xff\0')
+        for raw in (a + b'\n' + b + b'\n\0', b'gone/x.py\0gone/y.py\0'):
+            self.runs_all('is a file of the repository', secret='true', changed=raw)
+
     def test_a_new_test_the_map_does_not_name(self):
         for new in ('fork-kit/alpha/tests/new.test.py', 'fork-ci/actions/gamma/deep/n.test.cjs',
                     '.github/scripts/fork-new.test.sh'):
             self.runs_all('looks like a fork test the map does not name', changed=['fork-kit/alpha/lib/a.py', new])
         # Not a fork test's name: the map decides as usual (here: an unmapped path, so every test).
-        self.runs_all('an unmapped path', changed=['.github/scripts/other.test.py'])
+        self.runs_all('an unmapped path', changed=['fork-kit/alpha/lib/a.py', '.github/scripts/other.test.py'])
 
     def test_shared_code_or_the_list(self):
         self.runs_all('fork-kit/common/x.py changed (shared kit code)', changed=['fork-kit/common/x.py'])
@@ -220,7 +231,7 @@ class EveryTestRuns(Fixture):
                       changed=['.github/fork-test-select.json', 'fork-kit/alpha/tests/a.test.py'])
 
     def test_an_unmapped_path(self):
-        self.runs_all('an unmapped path', changed=['README.md'])
+        self.runs_all('an unmapped path', changed=['docs/other.md'])
 
     def test_a_map_with_a_gap_fails_closed(self):
         broken = config()
@@ -280,6 +291,27 @@ class EveryTestRuns(Fixture):
 
 class Selection(Fixture):
     """What a pull request picks, and the gates of the jobs that run only tooling tests."""
+
+    def test_it_reads_the_file_the_ci_changes_action_writes(self):
+        """The action's own script (upstream's) on a real merge commit: a change of its file's format, name or place
+        fails here, not as a pull request that quietly runs almost no test."""
+        import yaml
+        script, = (s['run'] for s in yaml.safe_load(CI_CHANGES.read_text())['runs']['steps'] if 'run' in s)
+        self.write('.github/scripts/ci-changes.cjs', '')   # its own decision is not looked at here
+        self.write('fork-kit/alpha/lib/old.py', '# fixture\n' * 9)
+        self.track()
+        git(self.root, 'checkout', '-q', '-b', 'change')
+        self.write('fork-ci/actions/gamma/g.py', '# changed\n')
+        self.write('fork-kit/alpha/lib/nämé \n x.py', '# new\n')
+        git(self.root, 'mv', 'fork-kit/alpha/lib/old.py', 'fork-kit/beta/lib/new.py')   # both its paths count
+        self.track()
+        git(self.root, 'checkout', '-q', 'main')
+        git(self.root, 'merge', '-q', '--no-ff', '-m', 'merge', 'change')
+        env = {**BASE_ENV, **GIT_ENV, 'EVENT_NAME': 'pull_request', 'BEFORE_SHA': '', 'RUNNER_TEMP': self.tmp,
+               'GITHUB_OUTPUT': os.devnull}
+        subprocess.run(['bash', '-c', script], cwd=self.root, env=env, check=True, capture_output=True)
+        self.picks([], ['fork-kit/alpha/tests/a.test.py', 'fork-kit/beta/tests/b.test.py',
+                        'fork-ci/actions/gamma/g.test.py'], extra={'CHANGED_PATHS': '', 'RUNNER_TEMP': self.tmp})
 
     def test_an_app_change_picks_none_and_skips_every_tooling_job(self):
         got = self.picks(['apps/web/main.ts'], [])
@@ -343,6 +375,8 @@ class Selection(Fixture):
         self.star()
         got = self.picks(['docs/other.md'], ['.github/scripts/fork-whole.test.py'])
         self.assertEqual({g: got[g] for g in GATES}, {g: 'false' for g in GATES})
+        self.write('.repos/x/y.ts', '')
+        self.track()
         self.picks(['.repos/x/y.ts'], ['.github/scripts/fork-whole.test.py'])   # excluded by `!/.repos/`
         # The map's no_test_reads say no test reads it: named, so not unknown (only `**` would read it).
         self.picks(['apps/web/main.ts'], ['.github/scripts/fork-whole.test.py'])
