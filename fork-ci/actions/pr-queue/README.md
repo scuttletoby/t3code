@@ -1488,6 +1488,7 @@ ready, goes through every open ready pull request (oldest first) and:
   "ready": "auto-merge",
   "hold_labels": ["hold"],
   "authors": [],
+  "workflows": {"test": ".github/workflows/ci.yml"},
   "unrelated": {
     "issue_label": "ci:unrelated-failure",
     "paths": {"plugins": ["plugins/**"]},
@@ -1503,7 +1504,13 @@ ready, goes through every open ready pull request (oldest first) and:
 | `ready`       | `"auto-merge"` | Which pull requests are ready: auto-merge armed, `"label:<name>"` (that label), or `"open"` (every open one). |
 | `hold_labels` | `[]`           | A pull request with one of these labels is left alone.                                                        |
 | `authors`     | `[]` (all)     | Only these authors' pull requests (an App as its slug): a public repository's owner-only lane.                |
+| `workflows`   | `{}`           | A required check's workflow file: only that file's runs of the check count, passed or red.                    |
 | `unrelated`   | none           | The bypass rules below. Without them a red required check always waits for a fix.                             |
+
+A pull request can add a workflow with a job named like any required check, and GitHub's rollup names the check, not
+the workflow file that ran it. Map every required check a workflow posts in `workflows` (and pin it to GitHub Actions
+in the ruleset, `integration_id` 15368), so a job of that name from another file never counts. A pull request that
+edits the mapped file itself still runs its own version: the review rules cover the workflow files.
 
 The evidence, each enough on its own; anything unsure (a read that failed, a file list GitHub cut at 3,000 files)
 counts as caused by the change:
@@ -1512,10 +1519,19 @@ counts as caused by the change:
   them and none of the `shared` paths. `shared` is required with `paths`: the globs a change to which can break
   every check, the workflow files at least (`[".github/**"]`), plus build files every check uses. Both names of a
   renamed file count;
-- `base_red`: on the newest base commit (at most 5 back) that has a run of the check from the same workflow as the
-  red one, run for a push to (or the schedule of) the base branch, that run failed too. Only check runs count (anyone
-  with write access can post a commit status; a merged pull request's own runs are not the base's), and a run still
-  going there decides nothing.
+- `base_red`: every red run of the check failed as the base fails it. The run's job names the base commit it tested
+  (the `tested-base` action's note, as in "The base was red"). On the newest base commit from that one up to the tip
+  (at most 5 back) that has a run of the check from the same workflow, run for a push to (or the schedule of) the
+  base branch, that run failed (`failure`: a time-out, a start-up failure, a cancel or a wait for approval says
+  nothing about the code). And the pull request's run failed only in steps that failed in the base's run, and only
+  in tests that failed there: its failure annotations (path, title and message), not counting the runner's "Process
+  completed with exit code". A run that names no failed step or no failing test, or has 10 failing tests or more
+  (GitHub keeps 10 error annotations of a step), is no evidence. So the check's test step must report each failing
+  test as an error annotation (`::error file=...::<test name>`, as most test reporters can). Only check runs count
+  (anyone with write access can post a commit status; a merged pull request's own runs are not the base's), and a
+  run still going, or a run of the workflow still queued on a newer base commit, decides nothing. The annotations are
+  the job's own output, so a pull request that changes the test runner can write them: keep the runner under the
+  review rules.
 
 `never` lists checks that are never bypassed, such as a secret scan (a public repository's); `head_check` never is
 either. Every check named in `never` or `paths` must be one of `required_checks` (a typo would drop the guard).
@@ -1532,11 +1548,14 @@ protection, with the queue's token) and refuses the bypass when they need someth
 check that is not in `required_checks`, an approving review the pull request does not have (or a review that
 requests changes), signed commits, resolved conversations, a review of the last push, a merge method the rules do
 not allow, a locked branch, linear history with `merge_method` "merge", any other rule kind or setting, classic
-protection that also binds admins (`enforce_admins`), or a ruleset the token may not bypass. It also needs GitHub's merge state to be BLOCKED or UNSTABLE (blocked only by the
+protection that also binds admins (`enforce_admins`), or a ruleset the token may not bypass for pull requests only
+(its bypass mode `always` lets the token push to the base past every rule). It also needs GitHub's merge state to be BLOCKED or UNSTABLE (blocked only by the
 checks), and right before the admin merge it reads the pull request again: the same head, still ready, the same red
 checks and nothing else red or running. The queue's token must be the repository owner's (an admin), and the branch rules must let admins
 bypass them (classic protection: "Do not allow bypassing" off; a ruleset: the owner on the bypass list), or GitHub
-refuses the admin merge and the pull request is told (`bypass-refused`).
+refuses the admin merge and the pull request is told (`bypass-refused`). The ruleset's bypass entry for the owner
+must say "For pull requests only" (`bypass_mode: pull_request`); with "Always" the fast lane merges nothing, not
+even a green pull request, and says so.
 
 The fast lane does not honour "Require branches to be up to date" (a ruleset's strict status check policy, classic
 protection's `strict`): it neither reads the setting nor waits for a pull request that is behind, and the owner's token
@@ -1553,6 +1572,14 @@ like any other and is never bypassed.
 
 Run it on events, never on a timer (see "Use it"): after the CI workflow completes, when a pull request is armed,
 labelled or marked ready, on a commit status, and on a push to the base branch.
+
+A run judges only the pull requests its event names when it names some: a `pull_request_target`'s pull request, or
+the open pull requests whose head is a `workflow_run`'s, a `check_suite`'s or a `status`'s commit. Every open pull
+request is judged on a push, a dispatch or a schedule, on an event for a commit no open pull request has (a base
+commit's run is evidence for `base_red`), and when the run before it (its workflow's run number less one) did not end
+in success: the concurrency group keeps one run waiting and cancels the one it replaces, so a waiting run may stand
+for events it never saw. So run the fast lane one run at a time (the reusable workflow's concurrency group, or one of
+your own): a run that finds another going judges nothing and fails, so the next one judges every pull request.
 
 ## Use it
 
@@ -1667,8 +1694,8 @@ checkout of its config, in a job with the read permissions above:
     token: ${{ secrets.PR_QUEUE_TOKEN }}
 ```
 
-With `update_when_base_was_red`, the job of every required check runs
-`tested-base` right after its checkout of the merge commit (`path` is the
+With `update_when_base_was_red` or the fast lane's `base_red`, the job of every
+required check runs `tested-base` right after its checkout of the merge commit (`path` is the
 checkout's path relative to the workspace, default `.`; an absolute path or a
 `.git` that fork-ci git-clean refuses writes no note):
 
