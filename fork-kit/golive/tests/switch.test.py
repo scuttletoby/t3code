@@ -6,6 +6,7 @@ target is not installed, migrates the database and prunes the other runtimes, as
 BaseException raised right after a journal line, with the run's end line then cut off, as a SIGKILL leaves it.
 Nothing here stops, starts or reads a real T3.
 python3 -I -B fork-kit/golive/tests/switch.test.py"""
+import contextlib
 import datetime, hashlib, io, json, os, shutil, signal, subprocess, sys, tarfile, tempfile, threading, time, \
     unittest, urllib.error, urllib.request
 from unittest import mock
@@ -652,6 +653,17 @@ class Refusals(SwitchBase):
     def test_migrations_differ_from_the_rehearsal(self):
         self.rehearsed(migrations=[82])
         self.refused('migrations')
+
+    def test_identical_build_migrations_do_not_skip_a_failed_rehearsal_of_the_staged_build(self):
+        self.m.set_report({**self.before, 'database': {**self.before['database'], 'pendingMigrations': []}})
+        sha = live.staged_build(self.m.stage, fx.TARGET)[1]
+        with contextlib.suppress(RuntimeError), journal.run(self.m.state, 'rehearse', scratch=True) as r:
+            with r.step('clone', targetVersion=fx.TARGET, targetSha256=sha):
+                raise RuntimeError('R3: the rehearsal server never got ready')
+        with mock.patch.object(live, 'build_migrations', return_value={'head': 83, 'ids': list(range(1, 84))}):
+            self.refused('rehearsal of this build', 'did not pass')
+            self.rehearsed(migrations=[], fromVersion='0.1.8')  # a later pass of it, from another live version
+            self.assertTrue(self.switch())
 
     def test_unknown_counts_refuse(self):
         self.rehearsed()

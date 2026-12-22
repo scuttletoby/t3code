@@ -1567,10 +1567,11 @@ def _reserve_from_config(cfg_path, total, dev):
     return best, f'reserve {"/".join(parts)} from {cfg_path}'
 
 
-def floor_bytes(cfg, path):
+def floor_bytes(cfg, path, unreadable=None):
     """(bytes, why) that must remain free on the filesystem holding `path`: the strictest of golive.freeFloorMb,
     golive.freeFloorPct, the shared machine "disk" section (minFreePct/minFreeGb), and any configured
-    golive.diskReserveConfigs on the same disk."""
+    golive.diskReserveConfigs on the same disk. unreadable(why): a reserve config that cannot be read is left out
+    and said, not refused (a way back must not be stopped by another job's half-written file)."""
     ex = _existing(path)
     total, dev = _total_bytes(ex), _device(ex)
     best, why = cfg.free_floor_mb * MB, f'floor {cfg.free_floor_mb} MB'
@@ -1586,7 +1587,13 @@ def floor_bytes(cfg, path):
             parts = ([f'{spct:g}%'] if spct else []) + ([f'{sgb:g} GB'] if sgb else [])
             best, why = shared_b, f'machine disk reserve {"/".join(parts)} ({shared_b // MB} MB)'
     for reserve_path in getattr(cfg, 'disk_reserve_configs', ()):
-        ext_b, ext_why = _reserve_from_config(reserve_path, total, dev)
+        try:
+            ext_b, ext_why = _reserve_from_config(reserve_path, total, dev)
+        except journal.Refused as e:
+            if unreadable is None:
+                raise
+            unreadable(str(e).removesuffix('; nothing was changed'))
+            continue
         if ext_b > best:
             best, why = ext_b, f'{ext_why} ({ext_b // MB} MB)'
     return best, why

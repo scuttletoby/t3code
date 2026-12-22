@@ -150,6 +150,25 @@ def passed_rehearsal(cfg, from_version, target_sha):
     return dict(data, seconds=math.ceil(sum(took)))
 
 
+def failed_rehearsal(cfg, target_sha):
+    """Why the staged build (archive sha256 target_sha) may not go without a passed rehearsal even when no migration
+    would run (live.rehearsal_needed), or None: the last rehearsal that ran it did not pass (it did not start, the
+    counts differed). A pass that is only stale or from another live version does not stop it. A rehearsal refused
+    before its first step ran no build; a failed one that does not name its build (an older kit's) counts when last."""
+    runs, _ = journal.read(cfg.state_dir)
+    tried = [r for r in runs if r['command'] == 'rehearse' and r['steps']]
+    for n, run in enumerate(reversed(tried)):
+        data = next((s['data'] for s in run['steps'] if (s['step'], s['phase']) == ('result', 'done')), None)
+        passed = bool(run['end'] and run['end']['result'] == 'ok' and isinstance(data, dict))
+        if not passed:
+            data = next((s['data'] for s in run['steps'] if (s['step'], s['phase']) == ('clone', 'started')), None)
+        sha = (data or {}).get('targetSha256')
+        if sha == target_sha or (sha is None and not passed and n == 0):
+            return None if passed else (f'the last rehearsal of this build (began {run["began"]}) did not pass: '
+                                        f'{(run["end"] or {}).get("detail") or "it never ended"}; rehearse again')
+    return None
+
+
 def _repoint(run, home, version):
     """Point every `t3` launcher of this home at `version` (launchers.py: symlinks and upstream's scripts)."""
     run.require_step('repoint the t3 links')
@@ -510,6 +529,9 @@ def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
         need_reh, mig_reason = live.rehearsal_needed(server['binary'], binary, result.get('pendingMigrations'))
         if need_reh:
             raise
+        failed = failed_rehearsal(cfg, sha)
+        if failed is not None:
+            raise journal.Refused(failed) from None
         say(f'rehearsal skipped: {mig_reason}')
         rehearsal = {'migrations': [], 'seconds': 0, 'skipped': True, 'reason': mig_reason}
     if result.get('pendingMigrations') != rehearsal['migrations']:
@@ -1173,7 +1195,11 @@ def run_rollout(cfg, adapter, owner_says_go=False, say=print, ssh_clients_ok=Fal
             passed_rehearsal(cfg, live_version, sha)
         except journal.Refused:
             need_rehearsal, mig_reason = live.rehearsal_needed(server['binary'], binary, pending)
-            if not need_rehearsal:
+            failed = None if need_rehearsal else failed_rehearsal(cfg, sha)
+            if failed is not None:
+                need_rehearsal = True
+                say(f'not skipping the rehearsal: {failed}')
+            elif not need_rehearsal:
                 say(f'skipping rehearsal: {mig_reason}')
         copy_dir = _find_live_copy(cfg, live_version) if need_rehearsal else None
         _rollout_space_check(cfg, live_version, need_rehearsal, existing_copy=copy_dir,
@@ -1296,9 +1322,10 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
             can_switch = True
         except journal.Refused as e:
             need_reh, _ = live.rehearsal_needed(result['live']['binary'], binary, result.get('pendingMigrations'))
-            can_switch = not need_reh
+            failed = None if need_reh else failed_rehearsal(target_cfg, sha)
+            can_switch = not need_reh and failed is None
             if not can_switch and not target_cfg.release_base_url:
-                return refuse(str(e))
+                return refuse(failed or str(e))
         if can_switch:
             return main_switch(target_cfg, adapter, False, manual, out, err, ssh_clients_ok=manual,
                                target=(asked if asked != cfg.target_version else None))

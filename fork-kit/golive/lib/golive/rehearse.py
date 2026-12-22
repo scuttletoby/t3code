@@ -840,7 +840,8 @@ def run_rehearse(cfg, copy_dir=None, port=None, say=print):
         result = {'copy': p['copy'], 'copySha256': coldcopy._hash(os.path.join(p['copy'], coldcopy.MANIFEST)),
                   'fromVersion': p['from'], 'targetVersion': cfg.target_version, 'targetSha256': p['targetSha256'],
                   'port': p['port']}
-        with run.step('clone', copy=p['copy'], home=p['home']) as facts:
+        with run.step('clone', copy=p['copy'], home=p['home'], targetVersion=cfg.target_version,
+                      targetSha256=p['targetSha256']) as facts:  # a failed run names the build too
             result['leftOut'] = facts['leftOut'] = _clone(run, cfg, p)
         for line in result['leftOut']:
             say(f'left out of the clone: {line}')
