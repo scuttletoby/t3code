@@ -348,6 +348,9 @@ export interface WorkAdmissionGate {
    * it. Work an update held that startup deferred for the barrier starts before this returns.
    * `lifted: false` when none was up. */
   readonly liftBarrier: Effect.Effect<LiftedBarrier, UpdateHoldMarkerError>;
+  /** Waits while the barrier is up: until it lifts, or at most until it would lift itself, so it
+   * never waits for good. `true` when a barrier was up. */
+  readonly waitForBarrierLift: Effect.Effect<boolean>;
   /** The machine drain, while it is on. */
   readonly drain: Effect.Effect<MachineDrain | undefined>;
   /**
@@ -497,6 +500,8 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
   const open = yield* Latch.make(
     !heldFromBoot && bootBarrier === undefined && bootDrain === undefined,
   );
+  // Open while no barrier is up: Claude tool calls wait on it (cleanPauseGate.ts).
+  const barrierDown = yield* Latch.make(bootBarrier === undefined);
   const runHeldWorkStarter = Ref.get(heldWorkStarter).pipe(
     Effect.flatMap((start) => start ?? Effect.void),
   );
@@ -527,6 +532,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
           yield* marker.clear;
         }
         yield* Ref.update(state, (next) => ({ ...next, barrier: undefined }));
+        yield* barrierDown.open;
         const drained = current.drain !== undefined;
         if (!current.held && !drained) yield* open.open;
         // A drain keeps the held work back: its end starts it.
@@ -733,6 +739,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
             { ...current, barrier },
           ]);
           yield* open.close;
+          yield* barrierDown.close;
           // An update hold's marker (gate closed since its `heldAt`) keeps its fields. On an open
           // gate a marker is one a failed clear left, and is replaced.
           const existing = before.held ? yield* marker.read : undefined;
@@ -744,6 +751,7 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
             Effect.tapError(() =>
               Effect.gen(function* () {
                 yield* Ref.update(state, (current) => ({ ...current, barrier: undefined }));
+                yield* barrierDown.open;
                 if (!before.held && before.drain === undefined) yield* open.open;
               }),
             ),
@@ -775,6 +783,13 @@ export const makeWorkAdmissionGate = Effect.fn("workAdmission.makeWorkAdmissionG
         }),
       ),
     liftBarrier: liftWhere(),
+    waitForBarrierLift: Effect.gen(function* () {
+      const barrier = (yield* Ref.get(state)).barrier;
+      if (barrier === undefined) return false;
+      const leftMs = barrierLeftMs(barrier, DateTime.toEpochMillis(yield* DateTime.now));
+      if (leftMs > 0) yield* barrierDown.await.pipe(Effect.timeoutOption(Duration.millis(leftMs)));
+      return true;
+    }),
     drain: Ref.get(state).pipe(Effect.map((current) => current.drain)),
     startDrain: (input) =>
       serially(
@@ -852,6 +867,7 @@ const passThrough: WorkAdmissionGate = {
   raiseBarrier: () => Effect.fail(new UpdateHoldMarkerError({ reason: "this gate holds nothing" })),
   noteBarrierRuns: () => Effect.void,
   liftBarrier: Effect.succeed({ lifted: false }),
+  waitForBarrierLift: Effect.succeed(false),
   drain: Effect.undefined,
   startDrain: () => Effect.fail(new UpdateHoldMarkerError({ reason: "this gate holds nothing" })),
   endDrain: () => Effect.succeed({ ended: false, drain: undefined }),
