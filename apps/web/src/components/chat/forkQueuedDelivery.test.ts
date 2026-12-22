@@ -3,7 +3,7 @@ import { RunId } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
 import { expect, it } from "vite-plus/test";
 
-import { queuedDelivery, queuePauseReason } from "./forkQueuedDelivery";
+import { queuedDelivery, queuedStartFailure, queuePauseReason } from "./forkQueuedDelivery";
 
 const entry = (
   run: Partial<QueuedThreadRun["run"]>,
@@ -129,6 +129,7 @@ const unfinishedSetup = { startedAt: null, workspacePreparation: { type: "worktr
 const laterTurn = { providerInstanceId: "claude", completedAt: at(9), ordinal: 2 };
 const held = { queueHeld: true };
 const limited = { runs: [ran("failed")], turnItems: [failure("usage_limit")] };
+const startFailure = failure("unknown", { code: "queued_start_failed", message: "no instance" });
 const worktreeFix = "Retry the worktree setup or choose a workspace";
 const starts = "Resume thread or Send now starts it";
 
@@ -190,6 +191,12 @@ it.each([
     { runs: [ran("interrupted", unfinishedSetup)], thread: { worktreePath: "/c/wt" } },
     starts,
   ],
+  [
+    "a queued message before it that could not start",
+    held,
+    { runs: [ran("failed")], turnItems: [startFailure] },
+    "The queued message before this could not start",
+  ],
   ["a Stop", held, { runs: [ran("interrupted")] }, "The last turn was stopped."],
   [
     "a turn a restart cut off",
@@ -214,4 +221,58 @@ it.each([
   );
   if (says === null) expect(why).toBeNull();
   else expect(why).toContain(says);
+});
+
+const failedMessage = {
+  id: "message:failed",
+  createdBy: "user",
+  text: "run the tests",
+  attachments: [],
+};
+const failedStart = { ...ran("failed", { startedAt: null }), userMessageId: "message:failed" };
+it.each([
+  [
+    "a queued message the server could not start",
+    { runs: [failedStart], turnItems: [startFailure], messages: [failedMessage] },
+    "no instance",
+  ],
+  [
+    "with only held messages queued after it",
+    {
+      runs: [failedStart, { ...ran("queued", { completedAt: null }), ordinal: 2 }],
+      turnItems: [startFailure],
+      messages: [failedMessage],
+    },
+    "no instance",
+  ],
+  [
+    "a turn that failed once it ran",
+    { runs: [failedStart], turnItems: [failure("unknown")], messages: [failedMessage] },
+    null,
+  ],
+  [
+    "a turn that ran since",
+    {
+      runs: [failedStart, ran("completed", laterTurn)],
+      turnItems: [startFailure],
+      messages: [failedMessage],
+    },
+    null,
+  ],
+  [
+    "an agent's message, which is not the person's to send again",
+    {
+      runs: [failedStart],
+      turnItems: [startFailure],
+      messages: [{ ...failedMessage, createdBy: "agent" }],
+    },
+    null,
+  ],
+  [
+    "its message not at hand",
+    { runs: [failedStart], turnItems: [startFailure], messages: [] },
+    null,
+  ],
+] as const)("a queued start to retry: %s", (_name, projection, reason) => {
+  expect(queuedStartFailure(projection as never)?.reason ?? null).toBe(reason);
 });
