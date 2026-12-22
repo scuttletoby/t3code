@@ -15,7 +15,9 @@ import argparse, datetime, fnmatch, glob, json, os, re, shutil, socket, sqlite3,
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
-for _common in (os.path.join(KIT, 'common'), os.path.join(os.path.dirname(KIT), 'common')):   # installed, checkout
+# installed by checkout-cleanup-user-install, a checkout, pc-agents' release folder
+for _common in (os.path.join(KIT, 'common'), os.path.join(os.path.dirname(KIT), 'common'),
+                os.path.join(os.path.dirname(KIT), 'lib')):
     if os.path.isfile(os.path.join(_common, 'machine_file.py')):
         sys.path.insert(0, _common)
         break
