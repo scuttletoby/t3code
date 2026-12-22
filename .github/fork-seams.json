@@ -273,8 +273,8 @@
       "gone": 1
     },
     "apps/server/src/orchestration-v2/Orchestrator.ts": {
-      "lines": 2,
-      "gone": 1
+      "lines": 3,
+      "gone": 2
     },
     "apps/web/src/components/settings/ConnectionsSettings.tsx": {
       "lines": 1,
