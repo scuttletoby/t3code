@@ -296,7 +296,10 @@ All report only, and none needs root. Options as in each script's header.
   kits on another release. The claude-settings kit has no installer: with `claudeSettings` (`{config, files,
   command}`, the same config and `--file`s the machine's `claude-settings apply` uses) it runs `claude-settings
   check`, and a settings file not in step is an error (`install-drift.claude-settings`, key names only, never
-  values); a missing command or config is a warning.
+  values); a missing command or config is a warning. Per-user installers (nightly-audit, gh-cache, caretaker) keep
+  no record: with `userCopies` (`{"~/.local/share/fork-kit/nightly-audit/bin/nightly-audit":
+  "fork-kit/nightly-audit/bin/nightly-audit"}`) each copy is compared with its source on the project's origin/HEAD,
+  and a copy that is not that file is a warning (`install-drift.user-copy`): run that kit's user installer again.
 - **machine-tools**: the tools the machine needs and the ones it runs without a source. Each of `tools`
   (`{path, source}`, a path absolute or `~/...`) that is not there is an error (`machine-tools.missing`) that names
   where it comes from. A machine that is set up again or moved is told what it still lacks. Each entry of the

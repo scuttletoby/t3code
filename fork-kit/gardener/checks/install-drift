@@ -7,7 +7,8 @@ check reads every such record it can (as the user the gardener runs as) and repo
 it, the way `<kit>-install self-check` does without needing root. It also names the release each kit runs (its
 `current` link) and, with "release" set, each kit on another one. With "claudeSettings" set, it also runs the
 claude-settings kit's `claude-settings check` (that kit has no installer or install record) and reports a settings
-file that is not in step.
+file that is not in step. With "userCopies" set, it compares each copy a per-user installer made (no record) with
+its source file on the project's origin/HEAD (else origin/main), so a copy older than main is reported.
 
 A path this user cannot read is a note (`install-drift.unreadable`), unless its own six-column row says this user
 may not read it: owned by another user, with no read bit for others and none for a group this user is not in (the
@@ -21,6 +22,8 @@ Options:
   claudeSettings  {"config": path, "files": [settings.json paths], "command": path}: run `claude-settings check`
             with that config (paths may start with ~/); "command" defaults to claude-settings on PATH, "files" to
             the tool's own default. Not set: not run
+  userCopies  {copy path (may start with ~/): its source path in the project}: a copy whose content is not the
+            source's at the project's origin/HEAD is reported. Needs the project's root
 """
 import glob, grp, hashlib, os, pwd, shutil, subprocess, sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(__file__))), 'lib'))
@@ -134,3 +137,34 @@ if cs:
                  'claude-settings check: ' + ('settings not in step: ' if code == 1 else f'failed (exit {code}): ')
                  + '; '.join(lines[:5]) + (' ...' if len(lines) > 5 else ''), config,
                  f'run claude-settings apply --config {config} (with the same --file list)')
+
+copies = opt.get('userCopies') or {}
+root = ctx['project'].get('root') or ''
+
+
+def git_out(*args, data=None):
+    try:
+        r = subprocess.run(['git', '-C', root, *args], input=data, capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout.decode().strip() if r.returncode == 0 else None
+
+
+ref = next((r for r in ('origin/HEAD', 'origin/main') if root and git_out('rev-parse', '--verify', '-q', r)), None)
+for copy, source in sorted(copies.items()) if ref else ():
+    want = git_out('rev-parse', '--verify', '-q', f'{ref}:{source}')
+    try:
+        with open(prefix + os.path.expanduser(copy), 'rb') as f:
+            have = git_out('hash-object', '--stdin', data=f.read())
+    except OSError as e:
+        have = e.strerror
+    if want is None:
+        emit('install-drift.user-copy', 'warn', f'{copy}: its source {source} is not on {ref}', copy,
+             'fix this check\'s "userCopies"', key=copy)
+    elif have != want:
+        emit('install-drift.user-copy', 'warn', f'{copy} is not {source} as on {ref} '
+             f'({git_out("rev-parse", "--short=12", ref)})', copy,
+             f'run the kit\'s user installer from a checkout at {ref} again (it updates the copy)', key=copy)
+if copies and not ref:
+    emit('install-drift.user-copy', 'warn', 'userCopies is set, but the project has no root with origin/HEAD or '
+         'origin/main to compare with', 'userCopies', 'run the check for a project with a root folder')

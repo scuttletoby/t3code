@@ -13,6 +13,7 @@
     "workflow": "fork-release.yml"
   },
   "criticalFrom": ".github/fork-pr-queue.json",
+  "upstream": "pingdotgg/t3code",
   "ignorePaths": ["docs/fork/ci-tests/**"],
   "writer": {
     "priority": 5,
