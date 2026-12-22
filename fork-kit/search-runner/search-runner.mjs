@@ -52,7 +52,16 @@ function command(doc, where, bad) {
   if (doc.timeoutSeconds !== undefined && !(finite(doc.timeoutSeconds) && doc.timeoutSeconds > 0)) {
     throw bad(`${where}.timeoutSeconds: a number above 0`);
   }
-  return { command: doc.command, version: doc.version, timeoutSeconds: doc.timeoutSeconds ?? 0 };
+  if (doc.needs !== undefined && !(Array.isArray(doc.needs) && doc.needs.every((s) => isText(s))))
+    throw bad(
+      `${where}.needs: a list of the programs the command runs (found before the run starts)`,
+    );
+  return {
+    command: doc.command,
+    version: doc.version,
+    timeoutSeconds: doc.timeoutSeconds ?? 0,
+    needs: doc.needs ?? [],
+  };
 }
 
 export function validateSpec(doc, file) {
@@ -83,6 +92,11 @@ export function validateSpec(doc, file) {
     }
   }
   const generator = command(doc.generator, "generator", bad);
+  if (doc.generator.steps !== undefined) {
+    if (!wholeIn(doc.generator.steps, 1, 100_000))
+      throw bad("generator.steps: a whole number from 1 to 100000");
+    generator.steps = doc.generator.steps;
+  }
   if (!Array.isArray(doc.evaluators) || doc.evaluators.length === 0)
     throw bad("evaluators: a list of at least one");
   const evaluators = doc.evaluators.map((e, i) => {
@@ -178,6 +192,40 @@ export function variants(spec) {
   return { list, empty: null };
 }
 
+// Every program a spec runs is found before anything runs: a missing tool (a scene adapter's Blender or OpenUSD on a
+// machine without it) is one refusal, not a failed record per variant that would outlive installing it.
+function missingTools(spec, cwd) {
+  const uses = [
+    ["run.via", spec.via.slice(0, 1)],
+    ...[["generator", spec.generator], ...spec.evaluators.map((e) => [`evaluator ${e.id}`, e])]
+      .concat(spec.handmade.filter((h) => h.command).map((h) => [`handmade ${h.id}`, h]))
+      .map(([where, c]) => [where, [c.command[0], ...c.needs]]),
+  ];
+  const dirs = (process.env.PATH ?? "").split(NodePath.delimiter).filter(Boolean);
+  const runnable = (path) => {
+    try {
+      NodeFS.accessSync(path, NodeFS.constants.X_OK);
+      return NodeFS.statSync(path).isFile();
+    } catch {
+      return false;
+    }
+  };
+  const missing = [];
+  for (const [where, programs] of uses)
+    for (const p of programs) {
+      if (
+        p.includes("/")
+          ? runnable(NodePath.resolve(cwd, p))
+          : dirs.some((d) => runnable(NodePath.join(d, p)))
+      )
+        continue;
+      missing.push(
+        `${where} needs ${p}, which is ${p.includes("/") ? "not a runnable file" : "not on PATH"}`,
+      );
+    }
+  return missing;
+}
+
 function runCommand(argv, { via, cwd, input, env, timeoutSeconds }) {
   const full = [...via, ...argv];
   return new Promise((resolve) => {
@@ -242,6 +290,9 @@ function adapterInput(v, dir, extra = {}) {
     SEARCH_HANDMADE: v.handmade ?? "",
   };
   if (extra.evalDir) env.SEARCH_EVAL_DIR = extra.evalDir;
+  if (extra.steps !== undefined) env.SEARCH_STEPS = String(extra.steps);
+  if (extra.step !== undefined)
+    Object.assign(env, { SEARCH_STEP: String(extra.step), SEARCH_PREV_DIR: extra.prevDir ?? "" });
   return { input: JSON.stringify(input), env };
 }
 
@@ -252,7 +303,10 @@ function adapterInput(v, dir, extra = {}) {
 function variantItem(v, ctx) {
   const home = NodePath.join(ctx.out, "variants", v.key);
   const { generator } = ctx.spec;
-  return { ...v, home, dir: NodePath.join(home, "out"), generator, source: generator.version };
+  const source = generator.steps
+    ? `${generator.version}, ${generator.steps} steps`
+    : generator.version;
+  return { ...v, home, dir: NodePath.join(home, "out"), generator, source };
 }
 
 function handmadeItem(h, ctx) {
@@ -304,11 +358,17 @@ function folderHash(root) {
 // <home>/generated.json is written last, after the generator succeeded, so a stop half-way leaves no record and the
 // variant runs again. A new generator version starts the variant's folder over, its scores included.
 async function generate(v, ctx) {
+  if (v.generator.steps) return rehearse(v, ctx);
   const dir = v.home;
   const file = NodePath.join(dir, "generated.json");
   const rec = readRecord(file);
   const { generator } = v;
-  if (rec && rec.generator === generator.version && (rec.ok || !ctx.retryFailed)) {
+  if (
+    rec &&
+    rec.generator === generator.version &&
+    rec.done === undefined &&
+    (rec.ok || !ctx.retryFailed)
+  ) {
     ctx.stats.generatedReused++;
     return rec;
   }
@@ -326,6 +386,49 @@ async function generate(v, ctx) {
   if (r.error) next.error = `generator: ${r.error}`;
   saveRecord(file, next);
   return next;
+}
+
+// A rehearsal (generator.steps): the generator runs once per step, step k writing out/step-<k>/ from the step before
+// (prevDir). generated.json is rewritten after every step that ended, so a stop or a failure half-way resumes at the
+// first step not done (its half-written folder made again) and a longer rehearsal keeps the steps already done.
+async function rehearse(v, ctx) {
+  const file = NodePath.join(v.home, "generated.json");
+  const { generator } = v;
+  const { steps } = generator;
+  const stepDir = (k) => NodePath.join(v.dir, `step-${k}`);
+  const old = readRecord(file);
+  const same = old?.generator === generator.version && Number.isInteger(old.done);
+  // A record without `ok` or `error` is a rehearsal stopped half-way: it resumes.
+  const failed = old?.error && old.done < steps && !ctx.retryFailed;
+  if (same && (old.ok ? old.done === steps : failed)) {
+    ctx.stats.generatedReused++;
+    return old;
+  }
+  if (!same) NodeFS.rmSync(v.home, { recursive: true, force: true });
+  for (let k = steps + 1; same && k <= old.done; k++)
+    NodeFS.rmSync(stepDir(k), { recursive: true, force: true });
+  const done = same ? Math.min(old.done, steps) : 0;
+  const rec = { record: RECORD_VERSION, key: v.key, generator: generator.version, ok: false, done };
+  ctx.stats[done < steps ? "generated" : "generatedReused"]++;
+  for (let k = rec.done + 1; k <= steps; k++) {
+    NodeFS.rmSync(stepDir(k), { recursive: true, force: true });
+    NodeFS.mkdirSync(stepDir(k), { recursive: true });
+    const r = await runCommand(generator.command, {
+      via: ctx.spec.via,
+      cwd: ctx.cwd,
+      timeoutSeconds: generator.timeoutSeconds,
+      ...adapterInput(v, stepDir(k), { step: k, steps, prevDir: k > 1 ? stepDir(k - 1) : null }),
+    });
+    if (r.error) {
+      rec.error = `generator step ${k} of ${steps}: ${r.error}`;
+      break;
+    }
+    rec.done = k;
+    if (k < steps) saveRecord(file, rec);
+  }
+  rec.ok = !rec.error;
+  saveRecord(file, rec);
+  return rec;
 }
 
 function parseResult(stdout, ev, ctx, evalDir) {
@@ -402,7 +505,7 @@ async function evaluate(v, ev, ctx) {
     via: ctx.spec.via,
     cwd: ctx.cwd,
     timeoutSeconds: ev.timeoutSeconds,
-    ...adapterInput(v, v.dir, { evaluator: ev.id, evalDir }),
+    ...adapterInput(v, v.dir, { evaluator: ev.id, evalDir, steps: v.generator?.steps }),
   });
   ctx.stats.evaluated++;
   const next = {
@@ -626,6 +729,7 @@ function buildReport(spec, list, empty, results, groups) {
     seed: spec.seed,
     count: spec.count,
     generator: spec.generator.version,
+    ...(spec.generator.steps ? { steps: spec.generator.steps } : {}),
     evaluators: spec.evaluators.map((e) => ({
       id: e.id,
       kind: e.kind,
@@ -819,7 +923,7 @@ tr.fin td{font-weight:600}
 @media (max-width:640px){table,tbody,tr,td{display:block}thead{display:none}tr{border-bottom:1px solid var(--line);padding:4px 0}td{border:0;padding:2px 0}td::before{content:attr(data-label) ": ";color:var(--muted)}}
 </style></head><body>
 <header><h1>${esc(report.title)}</h1>
-<p class="sum">${fmt(report.variants.length)} variants · ${fmt(scored.length)} scored · ${fmt(failed.length)} failed · ${fmt(report.groups)} groups · ${report.finalists.length} finalists${hand.length ? ` · ${hand.length} handmade` : ""} · seed ${report.seed} · generator v${esc(report.generator)} · ${esc(evs)} · ranked by ${esc(report.rank)}</p>
+<p class="sum">${fmt(report.variants.length)} variants · ${fmt(scored.length)} scored · ${fmt(failed.length)} failed · ${fmt(report.groups)} groups · ${report.finalists.length} finalists${hand.length ? ` · ${hand.length} handmade` : ""} · seed ${report.seed} · generator v${esc(report.generator)}${report.steps ? `, ${fmt(report.steps)} steps` : ""} · ${esc(evs)} · ranked by ${esc(report.rank)}</p>
 ${todo.length ? `<ul class="todo">${todo.map((t) => `<li>${esc(t)}</li>`).join("")}</ul>` : ""}</header>
 ${body}
 </body></html>
@@ -859,6 +963,10 @@ export async function run({ spec: specFile, out, jobs, retryFailed = false }) {
   const spec = validateSpec(readJson(specFile, "spec"), specFile);
   if (jobs !== undefined && !wholeIn(jobs, 1, 64))
     throw new InputError("--jobs: a whole number from 1 to 64");
+  const cwd = NodePath.dirname(NodePath.resolve(specFile));
+  const missing = missingTools(spec, cwd);
+  if (missing.length)
+    throw new InputError(`cannot run: ${missing.join("; ")} (install it or change the spec)`);
   out = NodePath.resolve(out);
   NodeFS.mkdirSync(out, { recursive: true });
   const release = lock(out);
@@ -870,7 +978,7 @@ export async function run({ spec: specFile, out, jobs, retryFailed = false }) {
     const ctx = {
       spec,
       out,
-      cwd: NodePath.dirname(NodePath.resolve(specFile)),
+      cwd,
       retryFailed,
       stats,
     };
