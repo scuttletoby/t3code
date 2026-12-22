@@ -630,7 +630,7 @@ export const WaitListResult = Schema.Struct({
       pullRequests: Schema.Array(WaitArmedPullRequest),
     }),
   ),
-  /** Fork (issue 1627): what the supervisor would send about this thread (its project's, with scope "project"); dry run, nothing is sent. */
+  /** Fork (issue 1627): what the supervisor judged about this thread (its project's, with scope "project") and whom it told. */
   supervisor: Schema.optionalKey(ForkSupervisorDryRun),
 });
 export type WaitListResult = typeof WaitListResult.Type;

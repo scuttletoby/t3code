@@ -254,6 +254,22 @@ class Checkpoints(Case):
         expected_stay = sorted(self.v2_ref('s:orch', n) for n in (0, 3, 4, 5, 6))
         self.assertEqual(self.list_t3_refs(), expected_stay)
 
+    def test_live_checkpoint_with_no_recorded_provider_thread_is_kept(self):
+        db = self.create_v2_db()
+        self.add_thread(db, 't-gap', days_ago=0, active_pt='pt-new')
+        self.add_scope(db, 's:gap', 't-gap')
+        self.add_cp(db, 'cp-1', 't-gap', 's:gap', 1, run_id='r-1', pt_id='pt-old', days_ago=20)
+        # no provider thread is recorded for its run, so nothing says it is superseded
+        self.add_cp(db, 'cp-2', 't-gap', 's:gap', 2, run_id='r-gone', days_ago=20)
+        self.add_cp(db, 'cp-3', 't-gap', 's:gap', 3, run_id='r-3', pt_id='pt-old', days_ago=20)
+        self.add_cp(db, 'cp-5', 't-gap', 's:gap', 5, run_id='r-5', pt_id='pt-new', days_ago=20)
+        db.close()
+        for ordn in (1, 2, 3, 5):
+            self.write_ref(self.v2_ref('s:gap', ordn), days_ago=20)
+        code, lines = self.run_cleaner(self.cp_cfg(days=7, supersededDays=7))
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(self.list_t3_refs(), sorted(self.v2_ref('s:gap', n) for n in (2, 5)))
+
     def test_live_scope_without_a_whole_active_ordinal_keeps_every_ref(self):
         db = self.create_v2_db()
         self.add_thread(db, 't-odd', days_ago=0, active_pt='pt-new')
