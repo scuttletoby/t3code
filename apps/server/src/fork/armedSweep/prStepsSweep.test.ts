@@ -1,11 +1,12 @@
 /**
  * Fork (issue 862, fix 2): one steps sweep over a fake GitHub. It asks GitHub as little as it can
  * (one list page, details of the green heads only), refuses a partial answer whole, and reads the
- * queue config at the default branch.
+ * queue config at the default branch. The route leaves a blocked head to its live writer.
  */
 import { describe, expect, it } from "@effect/vitest";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
-import { AuthOrchestrationReadScope } from "@t3tools/contracts";
+import { AuthOrchestrationReadScope, ThreadId } from "@t3tools/contracts";
+import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
@@ -13,6 +14,7 @@ import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
 
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 
+import { publishArmedReport } from "./armedRows.ts";
 import { DEFAULT_LABELS, DEFAULT_REVIEWERS } from "./prSteps.ts";
 import { buildListRequest, parseDetailAnswer, parseListAnswer } from "./prStepsGitHub.ts";
 import { StepsError, sweepSteps, type StepsWorld } from "./prStepsSweep.ts";
@@ -712,5 +714,58 @@ describe("pull request steps: the route", () => {
         expect((yield* post(labels(["x", "y"]), read)).status).toBe(200);
         expect((yield* post(labels(["x\u0000y"]), read)).status).toBe(502);
       }).pipe(Effect.scoped),
+  );
+
+  it.effect("a rebase waits while the blocked head's writer thread answers it", () =>
+    Effect.gen(function* () {
+      const blocked = { labels: { totalCount: 1, nodes: [{ name: DEFAULT_LABELS.blocked }] } };
+      const { world } = fakeGitHub([node(7, [run("ci-result", "FAILURE")], blocked)], {});
+      const handler = yield* makeHandler(
+        auth,
+        world,
+        Effect.succeed(["acme/app"]),
+        Effect.succeed(true),
+      );
+      const services = yield* Layer.build(
+        HttpRouter.serve(HttpRouter.add("POST", "/api/fork/pr-steps", handler), {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(Layer.provideMerge(NodeHttpServer.layerTest)),
+      );
+      const now = yield* Clock.currentTimeMillis;
+      publishArmedReport({
+        mode: "on",
+        sweptAt: now,
+        pullRequests: [
+          {
+            pullRequest: "acme/app#7",
+            url: "https://github.com/acme/app/pull/7",
+            title: "Pull 7",
+            head: HEAD.slice(0, 7),
+            state: "blocked",
+            detail: "labelled fork:merge-blocked",
+            notGreenSince: null,
+            threadId: ThreadId.make("thread-writer"),
+            projectId: null,
+            wake: "sent",
+            writer: true,
+            wokenAt: now,
+          },
+        ],
+      });
+      const answer = yield* Context.get(services, HttpClient.HttpClient).execute(
+        HttpClientRequest.post("/api/fork/pr-steps").pipe(
+          HttpClientRequest.setHeaders({ authorization: `Bearer ${AuthOrchestrationReadScope}` }),
+          HttpClientRequest.bodyJsonUnsafe({ repository: "acme/app", configPath: "c.json" }),
+        ),
+      );
+      publishArmedReport(null);
+      const [row] = ((yield* answer.json) as { steps: ReadonlyArray<object> }).steps;
+      expect(row).toMatchObject({
+        step: { type: "wait", why: expect.stringContaining("thread-writer") },
+        answer: { by: "writer", threadId: "thread-writer" },
+      });
+      expect(row).not.toHaveProperty("block");
+    }).pipe(Effect.scoped),
   );
 });

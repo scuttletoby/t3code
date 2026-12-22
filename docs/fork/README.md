@@ -165,6 +165,16 @@ once-per-head record.
   `fixRound` with the findings, but at the last round a `skip` (a person decides); none is `label`
   once GitHub says it merges. A report without a findings section, a file rename (GitHub names no
   old path), more than 100 files or a config the gate refuses is a `skip` saying why.
+- One answerer per blocked or conflicting head (#880 S4). Each such row (not a `skip`) also has
+  `answer: {by, why}`, decided from the armed sweep's last report: `writer` (with `threadId`) while
+  the sweep, `on`, follows the pull request and woke a live thread that links it; `pending` while
+  the sweep has not judged that head yet; else `filler`. A `rebase` that is not the filler's is a
+  `wait`, and catch-up-rebase queues no writer for it. The writer has 30 minutes from its wake: a
+  head that has not moved by then is the filler's. A head answered `filler` stays the filler's, and
+  the sweep wakes nobody for it, nor for a blocked head no linking thread is live for while a filler
+  asked for that repository in the last 30 minutes. This is held in memory: after a T3 restart the
+  sweep may wake a writer for a head the filler took just before it; the push leases keep the two
+  from overwriting each other.
 
 ## Machine facts on `t3_environment_read`
 

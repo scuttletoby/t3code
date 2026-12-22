@@ -28,6 +28,7 @@ import {
   type Verdict,
   wakeKey,
 } from "./armedJudge.ts";
+import { fillerAnswers } from "./armedRows.ts";
 import { EMPTY_STATE, readState, SENT_KEEP_MS, type SweepState, writeState } from "./armedState.ts";
 
 /** At most this many requests per sweep: pages of the searches, chunks of the followed ids. */
@@ -112,6 +113,10 @@ export interface SweepReport {
 export interface ArmedRow extends Omit<WaitArmedPullRequest, "notGreenSince" | "notGreenMinutes"> {
   readonly notGreenSince: number | null;
   readonly projectId: ProjectId | null;
+  /** The woken thread links the pull request itself (not a parent or the orchestrator it went to). */
+  readonly writer: boolean;
+  /** When this head's wake for `state` was sent. */
+  readonly wokenAt: number | null;
 }
 
 type Owner =
@@ -120,6 +125,7 @@ type Owner =
       readonly threadId: ThreadId;
       readonly projectId: ProjectId | null;
       readonly note: string | null;
+      readonly writer: boolean;
     }
   | { readonly type: "none"; readonly projectId: ProjectId | null };
 
@@ -168,6 +174,7 @@ export const makeSweep = (world: ArmedWorld) => {
         threadId: owner.threadId,
         projectId: owner.projectId,
         note: null,
+        writer: links.some((link) => link.threadId === owner.threadId),
       } satisfies Owner;
     }
     // Linked, but every owner is archived or gone: handed over. Not linked: only with scope `all`.
@@ -180,6 +187,7 @@ export const makeSweep = (world: ArmedWorld) => {
       threadId: fallback,
       projectId,
       note: links.length === 0 ? "no thread links it" : "its thread is archived",
+      writer: false,
     } satisfies Owner;
   });
 
@@ -332,12 +340,14 @@ export const makeSweep = (world: ArmedWorld) => {
         threadId: owner.type === "thread" ? owner.threadId : null,
         projectId: owner.projectId,
         wake: "none",
+        writer: owner.type === "thread" && owner.writer,
+        wokenAt: null,
       };
       if (verdict.type === "wake") {
         const key = wakeKey(pull, verdict.reason);
         const head = headKey(pull);
         if (sent[key] !== undefined) {
-          rows.push({ ...row, wake: "sent" });
+          rows.push({ ...row, wake: "sent", wokenAt: sent[key] });
           continue;
         }
         if ((perHead.get(head) ?? 0) >= settings.maxWakesPerHead) {
@@ -345,6 +355,17 @@ export const makeSweep = (world: ArmedWorld) => {
           // A last wake the cap holds is never sent: nothing more to follow. Any other is still
           // followed as it was judged, so its pushed heads (the loop check's history) are kept.
           if (finals.delete(pull.id)) delete tracked[pull.id];
+          continue;
+        }
+        // One answerer per block (issue 880 S4): the slot filler's rebase writer, not a wake too.
+        if (
+          (verdict.reason === "blocked" || verdict.reason === "conflict") &&
+          fillerAnswers(pull, row.writer, nowMs)
+        ) {
+          rows.push({
+            ...row,
+            detail: `${row.detail}; the slot filler's rebase writer answers it`,
+          });
           continue;
         }
         if (owner.type === "none") {
@@ -389,7 +410,9 @@ export const makeSweep = (world: ArmedWorld) => {
     const mark = (keys: ReadonlyArray<string>, wake: ArmedRow["wake"]) => {
       for (const key of keys) {
         const index = dueRows.get(key);
-        if (index !== undefined) rows[index] = { ...rows[index]!, wake };
+        if (index !== undefined) {
+          rows[index] = { ...rows[index]!, wake, wokenAt: wake === "sent" ? nowMs : null };
+        }
       }
     };
     for (const [threadId, lines] of due) {
