@@ -1511,18 +1511,22 @@ class ReviewTiers(Check):
         self.git(self.root, 'add', '-A')
         self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'files')
 
-    def fake_gh(self, pages, remaining=4000, fail_page=None, fail_first=(), contents=None):
+    def fake_gh(self, pages, remaining=4000, fail_page=None, fail_first=(), contents=None, files=None):
         """pages: lists of pull request nodes, one per search page. fail_page: that page fails (1 = the first).
         fail_first: pages of these sizes get a GraphQL error. A query with an "updated" range (a resumed search) gets
         only the nodes in it, paged again at the same size (the search is newest first, like GitHub's).
         contents: the repository's files on its default branch, {path: text, or an HTTP status it fails with, or
-        "offline"}; a path not in it is a 404. Default: TIERS_PATH holds TIERS."""
+        "offline"}; a path not in it is a 404. Default: TIERS_PATH holds TIERS. files: {pull request number: all its
+        paths}, served 100 a page to the files query; a pull request not in it gets a GraphQL error."""
         data = os.path.join(self.tmp, 'gh-pages.json')
         with open(data, 'w') as f:
             json.dump(pages, f)
         files = os.path.join(self.tmp, 'gh-contents.json')
         with open(files, 'w') as f:
             json.dump({TIERS_PATH: json.dumps(TIERS)} if contents is None else contents, f)
+        pr_files = os.path.join(self.tmp, 'gh-pr-files.json')
+        with open(pr_files, 'w') as f:
+            json.dump({str(k): v for k, v in (files or {}).items()}, f)
         return self.script('gh', f"""
             import json, re, sys, urllib.parse
             a = sys.argv[1:]
@@ -1544,6 +1548,18 @@ class ReviewTiers(Check):
                 sys.exit(0)
             assert a[:2] == ['api', 'graphql'], a
             opts = dict(x.split('=', 1) for x in a[2:] if '=' in x)
+            if 'number' in opts:
+                got = json.load(open({pr_files!r})).get(opts['number'])
+                if got is None:
+                    print(json.dumps({{'errors': [{{'message': 'Could not resolve to a PullRequest'}}]}}))
+                    sys.exit(0)
+                at = int(opts.get('after', 'f0')[1:])
+                print(json.dumps({{'data': {{'rateLimit': {{'cost': 1, 'remaining': {remaining}}},
+                                  'repository': {{'pullRequest': {{'files': {{
+                                      'totalCount': len(got), 'nodes': [{{'path': x}} for x in got[at:at + 100]],
+                                      'pageInfo': {{'hasNextPage': at + 100 < len(got),
+                                                   'endCursor': 'f%d' % (at + 100)}}}}}}}}}}}}))
+                sys.exit(0)
             page = int(opts.get('after', 'c0')[1:])
             if page + 1 == {fail_page!r}:
                 sys.stderr.write('HTTP 502: Bad Gateway\\n')
@@ -1664,8 +1680,26 @@ class ReviewTiers(Check):
                                comments_total=150)]])
         got = self.by_pr(self.check(gh))
         self.assertIn('tier 3 asks', got['#1']['text'])
-        self.assertIn('it changed more than 100 files', got['#1']['text'])
+        self.assertIn('it changed more than 100 files, and the rest could not be read (GitHub did not answer the '
+                      'files query): judged at the heaviest', got['#1']['text'])
         self.assertIn('only its last 100 comments and 50 reviews were read', got['#1']['text'])
+
+    def test_the_files_of_a_pull_request_over_100_are_paged_and_judged_by_their_tier(self):
+        """#2076: the gate reads every file, so the check pages them too: 250 doc files are tier 0, not the top
+        tier. Paged once: the next run reads them from the cache."""
+        docs = [f'docs/f{i}.md' for i in range(250)]
+        gh = self.fake_gh([[pr(1, docs[:100], files_total=250), pr(2, ['docs/a.md'] * 100 + ['mods/chat/C.java'],
+                                                                  files_total=101)]],
+                          files={1: docs, 2: ['docs/a.md'] * 100 + ['mods/chat/C.java']})
+        got = self.by_pr(self.check(gh))
+        self.assertEqual(sorted(got), ['#2'])                     # 1 is tier 0; 2's last file is tier 2
+        self.assertIn('tier 2 asks', got['#2']['text'])
+        self.assertNotIn('100 files', got['#2']['text'])
+        pages = [c for c in self.calls() if c[:2] == ['api', 'graphql'] and any(x.startswith('number=') for x in c)]
+        self.assertEqual(len(pages), 4)                           # 3 pages of #1, 1 of #2
+        os.remove(self.log)
+        self.assertEqual(sorted(self.by_pr(self.check(gh))), ['#2'])
+        self.assertFalse([c for c in self.calls() if any(x.startswith('number=') for x in c)])
 
     def test_override_waiver_and_exemptions_settle_a_pull_request(self):
         gh = self.fake_gh([[

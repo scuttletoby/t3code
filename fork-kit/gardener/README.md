@@ -446,8 +446,9 @@ All report only, and none needs root. Options as in each script's header.
   lens authors; a valid override comment before the merge settles a pull request, and so does a comment of a
   counted author whose first line starts with one of `waivers` (a person decided, at any time; anyone the queue
   counts for lenses can waive, the pull request's own author too). `exemptLabels`, `exemptAuthors`. Inline review
-  comments are not read; a pull request with more than 100 files is judged at the top tier (with the gate's
-  `review` block: as critical). `lensNames` `"topics"` (default `"required"`): a project whose lens names are
+  comments are not read; the files of a pull request with more than 100 are paged, once (the cache keeps them), so it
+  is judged by all its paths as the gate is; only when that paging fails (an error, the budget, more files than
+  GitHub lists) is it judged at the top tier (with the gate's `review` block: as critical), and its finding says why. `lensNames` `"topics"` (default `"required"`): a project whose lens names are
   topics, not duties, is judged by how many distinct reviews (a lens and its `reviewer:`) came before the merge, and
   no name is required: two reviewers of one lens are two reviews, one reviewer's second round is one.
   Findings: `review-tiers.skipped` (warn) no lens at all before the merge; `review-tiers.short` lenses before the
