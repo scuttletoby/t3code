@@ -331,6 +331,7 @@ const antigravityUserConfigFiles = [
   ["AGENTS.md"],
   ["GEMINI.md"],
   ["config", "mcp_config.json"],
+  ["config", "hooks.json"], // Fork: machine guard hooks (the provider-hooks kit)
 ] as const;
 
 const RuleCopiesJson = Schema.fromJsonString(Schema.Record(Schema.String, Schema.String));
