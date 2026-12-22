@@ -1,0 +1,10 @@
+{
+  "_doc": "Fork only (#2387 S4): the most parallel jobs each matrix job of the fork's workflows may run, read by .github/scripts/fork-matrix-budget.py at a pull request's base, never its head. Hosted CI job volume is a budget: speed work cuts jobs, never adds parallel shards (owner 12-12). fork-tests.yml's test jobs run one shard each, and a split release run (fork-release.yml) the counts here: the `changes` job's `shards` output, its default and its `Split release shards` step, is where they are set. A data matrix (one row per pull request head) is named by its expression. Raising a number is an owner decision: its own pull request, changing this file alone.",
+  "jobs": {
+    "fork-head-gate.yml#gate": "include: ${{ fromJSON(needs.guard.outputs.prs) }}",
+    "fork-tests.yml#test": 2,
+    "fork-tests.yml#test_server": 6,
+    "fork-tests.yml#test_web": 2,
+    "fork-windows-tests.yml#test": 14
+  }
+}

@@ -1946,7 +1946,7 @@ class ForkConfigRules(unittest.TestCase):
         # request): the gate holds such an edit until the gate rule's lenses read its head, and then lets it merge.
         # The scripts come from the rule, not by name: the test map's trace follows every path a test names.
         scripts = [p for p in FORK_RAW['review']['rules'][0]['paths'] if p.endswith('.cjs')]
-        self.assertEqual(len(scripts), 4)
+        self.assertEqual(len(scripts), 5)
         for changed in (*scripts, '.gitattributes'):
             with self.subTest(changed):
                 base, head = self.pair(changed)

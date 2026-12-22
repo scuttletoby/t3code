@@ -8,6 +8,7 @@ import {
   parseEstimate,
   parseRunRecordLines,
   parseTaskLabels,
+  readBudgetTag,
   readEstimateTag,
   runRecordLane,
   type RunRecordInput,
@@ -301,6 +302,36 @@ describe("parseTaskLabels", () => {
         refused: tag,
       });
     }
+  });
+});
+
+describe("readBudgetTag", () => {
+  it("reads a budget's token count and refuses, never guesses, anything else", () => {
+    const cases: ReadonlyArray<readonly [string, number]> = [
+      ["tokens=1000", 1000],
+      ["tokens = 1,500,000", 1_500_000],
+      ["TOKENS=2M", 2_000_000],
+      ["tokens=2.5m", 2_500_000],
+      ["tokens=300k", 300_000],
+      ["tokens=2 million", 2_000_000],
+      ["tokens=1e6", 1_000_000],
+      ["tokens=1.1M", 1_100_000],
+    ];
+    for (const [tag, tokens] of cases) {
+      assert.deepStrictEqual(readBudgetTag(`go [run-budget: ${tag}] now`), {
+        tokens,
+        refused: null,
+      });
+    }
+    for (const tag of ["", "1000", "tokens=", "tokens=0", "tokens=2.5", "tokens=2x", "time=1h"]) {
+      assert.deepStrictEqual(readBudgetTag(`[run-budget: ${tag}]`), { tokens: null, refused: tag });
+    }
+    assert.strictEqual(readBudgetTag("no tag here"), null);
+    // A mention without its `]` is passed over, as for the other tags.
+    assert.deepStrictEqual(readBudgetTag("see [run-budget: below\n[run-budget: tokens=5k]"), {
+      tokens: 5000,
+      refused: null,
+    });
   });
 });
 
