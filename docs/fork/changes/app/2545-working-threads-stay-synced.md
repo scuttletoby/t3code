@@ -1,0 +1,5 @@
+- Change: Every working thread on every connected machine stays synced while the app is open, on web and desktop, so switching back to one shows its current state at once.
+- Why: Upstream keeps only local machines' running threads synced, and only on desktop; a remote thread you switched away from took seconds to catch up.
+- Setting: none
+- Default: always
+- PR: [#2603](https://github.com/scuttletoby/t3code/pull/2603)
