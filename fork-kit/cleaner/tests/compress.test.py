@@ -115,11 +115,20 @@ class Compress(Case):
     def test_the_plan_changes_nothing_reads_nothing_and_says_what_it_frees(self):
         path = self.big('old.jsonl')
         before = os.stat(path)
-        code, lines = self.run_cleaner(self.cold_cfg(), really=False)
+        # Its opens too: a noatime mount never changes an access time, so the times alone cannot see a read there.
+        real_open, opened = os.open, []
+        def spy(file, flags, *args, **kwargs):
+            opened.append((os.path.basename(os.fsdecode(file)), flags))
+            return real_open(file, flags, *args, **kwargs)
+        with mock.patch('os.open', spy):
+            code, lines = self.run_cleaner(self.cold_cfg(), really=False)
         self.assertEqual(code, 0, lines)
         self.assertEqual(self.files(), ['old.jsonl'])
         after = os.stat(path)
         self.assertEqual((after.st_atime_ns, after.st_mtime_ns), (before.st_atime_ns, before.st_mtime_ns))
+        reads = [flags for name, flags in opened if name == 'old.jsonl']
+        noatime = getattr(os, 'O_NOATIME', 0)
+        self.assertTrue(reads and all(flags & noatime == noatime for flags in reads), opened)
         self.assertTrue(any(line.startswith(f'would compress {path} (') for line in lines), lines)
         summary = [line for line in lines if line.startswith('  compress-cold: would compress 1 file (')]
         self.assertEqual(len(summary), 1, lines)
@@ -1343,11 +1352,16 @@ class Above(Case):
             if here == '/':
                 break
             here = os.path.dirname(here)
+        def closed(refusal):   # a folder the walk must read that this user cannot open (a root-only btrfs top
+            # folder, where the subvolumes are mounted from): the guard rightly refuses it; the cleaner runs as root.
+            m = refusal is not None and re.fullmatch(r'(/.*): Permission denied', refusal.detail)
+            return bool(m) and refusal.code == 'could not read' and not os.access(m.group(1), os.R_OK | os.X_OK)
         if layered:
             self.assertEqual((got.code, 'is not a local filesystem' in got.detail), ('could not read', True), got)
         else:
-            self.assertIsNone(got)
-        self.assertIsNone(guard.above_refusal(cold, real, layered=True))
+            self.assertTrue(got is None or closed(got), got)
+        got = guard.above_refusal(cold, real, layered=True)
+        self.assertTrue(got is None or closed(got), got)
         index = real.held(self.dir)
         stale = self.c.facts.Mounts(
             real.points | {self.dir}, real.lines + [(self.dir, real.lines[index][1], '/')], (), {}, (), real.whole,

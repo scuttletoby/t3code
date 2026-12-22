@@ -1,13 +1,10 @@
 /**
- * Fork: the handoff message (design 4.3). Part 1 is T3's own state, read at send time; part 2 the
- * `command` source's output or the old session's reply to the write turn; part 3 upstream's
- * transcript selection with a smaller budget; part 4 the rules. Pure, but for part 2's fence token.
+ * Fork: the handoff message (design 4.3). Part 1 is T3's own state (`orchestratorState.ts`), read
+ * at send time; part 2 the `command` source's output or the old session's reply to the write turn;
+ * part 3 upstream's transcript selection with a smaller budget; part 4 the rules. Pure, but for
+ * part 2's fence token.
  */
-import type {
-  ModelSelection,
-  OrchestrationV2ThreadProjection,
-  ScheduledTask,
-} from "@t3tools/contracts";
+import type { ModelSelection, OrchestrationV2ThreadProjection } from "@t3tools/contracts";
 import {
   handoffCoverage,
   historicalMessage,
@@ -19,6 +16,7 @@ import {
   visibleConversationItems,
   visibleDeltaRunOrdinals,
 } from "../../orchestration-v2/ContextHandoffService.ts";
+import { stateLines, type StateScheduledTasks, type StateWaits } from "../orchestratorState.ts";
 import { HANDOFF_AGENT_MARKER } from "./handoffAgent.ts";
 import type { HandoffCommandResult } from "./handoffCommand.ts";
 import type { HandoffBlocker } from "./handoffDecision.ts";
@@ -27,8 +25,6 @@ import type { HandoffBlocker } from "./handoffDecision.ts";
 const HANDOFF_TRANSCRIPT_BUDGET = 8_000;
 
 const EFFORT_OPTION_IDS = ["effort", "reasoningEffort"];
-
-const OPEN_CHILD = new Set(["idle", "pending", "running", "waiting"]);
 
 /** What part 2's begin and end lines name: the command's output, or the old session's notes. */
 export const HANDOFF_COMMAND_FENCE = "handoff command output";
@@ -86,47 +82,6 @@ export const handoffNewerRules = (count: number) =>
 /** Part 2 of a handoff queued while the old session still writes its notes. */
 export const HANDOFF_NOTES_IN_THREAD = `The old session's handoff notes are its last reply in this thread, which starts with ${HANDOFF_AGENT_MARKER}: read it first with t3_thread_read. If there is none, this handoff has T3's state and the recent conversation only.`;
 
-/** A list part 1 could not read: the new session checks it before it sets a wake. */
-export type HandoffUnread = "unread";
-
-/** The thread's open waits (`wait_for`); "off" where the server has waits switched off. */
-export type HandoffWaits =
-  | ReadonlyArray<{
-      readonly waitId: string;
-      readonly kind: string;
-      readonly target: string;
-      readonly state: string;
-    }>
-  | "off"
-  | HandoffUnread;
-
-/** The scheduled tasks whose runs come into this thread. */
-export type HandoffScheduledTasks =
-  | ReadonlyArray<Pick<ScheduledTask, "id" | "title" | "schedule" | "nextRunAt">>
-  | HandoffUnread;
-
-/** The enabled scheduled tasks bound to `threadId` whose runs continue it, from all tasks. */
-export const threadScheduledTasks = (
-  tasks: ReadonlyArray<ScheduledTask>,
-  threadId: string,
-): ReadonlyArray<ScheduledTask> =>
-  tasks.filter(
-    (task) => task.enabled && task.threadId === threadId && task.threadMode !== "new_thread",
-  );
-
-const whenRuns = (schedule: ScheduledTask["schedule"]) => {
-  switch (schedule.type) {
-    case "interval":
-      return `every ${Math.max(1, Math.round(schedule.everyMs / 60_000))} min`;
-    case "fixed_time":
-      return `at ${schedule.timeOfDay}`;
-    case "once":
-      return `once at ${schedule.runAt}`;
-    case "webhook":
-      return "on its webhook";
-  }
-};
-
 /** After a run stopped at the usage limit, with the person's auto-resume on: carry it on. */
 export const HANDOFF_LIMIT_RESUME_RULES =
   "The last request stopped at a usage limit before it finished. Carry it on from where it stopped, from the recent conversation above. Earlier history: t3_thread_read.";
@@ -165,9 +120,9 @@ export function handoffMessageText(input: {
   /** Messages known to wait behind this handoff; absent when it did not wait in the queue. */
   readonly newerMessages?: number | undefined;
   /** The thread's open waits; absent reads as unread. */
-  readonly waits?: HandoffWaits | undefined;
+  readonly waits?: StateWaits | undefined;
   /** The thread's scheduled tasks (`threadScheduledTasks`); absent reads as unread. */
-  readonly scheduledTasks?: HandoffScheduledTasks | undefined;
+  readonly scheduledTasks?: StateScheduledTasks | undefined;
   /** Draws part 2's fence token (default: `randomFenceToken`). */
   readonly fenceToken?: () => string;
 }): string {
@@ -175,12 +130,6 @@ export function handoffMessageText(input: {
   const { thread, subagents } = input.records;
   const model = input.modelSelection;
   const effort = model.options?.find((option) => EFFORT_OPTION_IDS.includes(option.id))?.value;
-  const children = subagents.filter(
-    (child) => child.origin === "app_owned" && OPEN_CHILD.has(child.status),
-  );
-  const prs = (thread.pullRequests ?? []).filter((pr) => pr.watch !== undefined);
-  const waits = input.waits ?? "unread";
-  const scheduled = input.scheduledTasks ?? "unread";
   const facts = [
     `[T3 handoff ${input.number}] Thread ${thread.id}, made from run ${input.sourceRunId} at ${input.nowIso}.`,
     `Model: ${model.instanceId} ${model.model}, ${effort === undefined ? "no effort set (warning)" : `effort ${String(effort)}`}.`,
@@ -197,48 +146,12 @@ export function handoffMessageText(input: {
       : [
           `Run ${input.sourceRunId} stopped at its account's usage limit before it finished: its request is not done.`,
         ]),
-    children.length === 0
-      ? "Open child tasks: none."
-      : [
-          "Open child tasks (their results arrive here as messages):",
-          ...children.map(
-            (child) =>
-              `- ${child.title ?? child.prompt.slice(0, 80)} (task ${child.id}, thread ${child.childThreadId ?? "none"}, ${child.status === "waiting" ? "waits for an approval or an answer" : child.status})`,
-          ),
-        ].join("\n"),
-    // Every wake the rules name has a line: entries, none, off or unread, never left out.
-    waits === "unread"
-      ? "Open waits: unread; check wait_list before setting one."
-      : waits === "off"
-        ? "Open waits: off on this server (wait_for is not available)."
-        : waits.length === 0
-          ? "Open waits: none."
-          : [
-              "Open waits (their wakes arrive here):",
-              ...waits.map(
-                (wait) => `- ${wait.waitId}: ${wait.kind} ${wait.target} (${wait.state})`,
-              ),
-            ].join("\n"),
-    scheduled === "unread"
-      ? "Scheduled tasks: unread; check list_scheduled_tasks before setting one."
-      : scheduled.length === 0
-        ? "Scheduled tasks for this thread: none."
-        : [
-            "Scheduled tasks for this thread (their runs arrive here):",
-            ...scheduled.map(
-              (task) =>
-                `- ${task.id} ${task.title}: ${whenRuns(task.schedule)}, next run ${task.nextRunAt ?? "none set"}`,
-            ),
-          ].join("\n"),
-    prs.length === 0
-      ? "Watched PRs: none."
-      : [
-          "Watched PRs (their wakes arrive here):",
-          ...prs.map(
-            (pr) =>
-              `- #${pr.number} ${pr.url}: checks ${pr.watch?.failedChecks.length ? `failed (${pr.watch.failedChecks.join(", ")})` : pr.watch?.passed ? "passed" : "pending"}`,
-          ),
-        ].join("\n"),
+    ...stateLines({
+      subagents,
+      pullRequests: thread.pullRequests,
+      waits: input.waits ?? "unread",
+      scheduledTasks: input.scheduledTasks ?? "unread",
+    }),
   ].join("\n");
 
   const items = visibleConversationItems(input.records, input.records.turnItems);

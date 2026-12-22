@@ -63,6 +63,7 @@ import {
   hostToolsCallersOnly,
 } from "../../../hostTools/hostReadTools.ts";
 import { HandoffNowToolResult } from "./handoffNow.ts";
+import { StateNowToolResult } from "./stateNow.ts";
 import {
   NeedsYouStepToolInput,
   NeedsYouStepToolResult,
@@ -379,6 +380,22 @@ const HandoffNowTool = Tool.make("handoff_now", {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+// Fork (issue 851): the calling thread's live state, read now, instead of a hand-kept list.
+const StateNowTool = Tool.make("state_now", {
+  description:
+    "This thread's open child tasks, waits, scheduled tasks and linked PRs (watched or not), read now from T3.",
+  success: StateNowToolResult,
+  failure: OrchestratorMcpFailure,
+  failureMode: "return",
+  dependencies,
+})
+  .annotate(Tool.Title, "Show this thread's state now")
+  .annotate(Tool.Readonly, true)
+  .annotate(Tool.Destructive, false)
+  .annotate(Tool.Idempotent, true)
+  .annotate(Tool.OpenWorld, false)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 // Fork (seamless prompts, issue 808 row 7): a step only a person at this machine can take, shown
 // to the owner on Waiting on you. In no group (fork/mcpProfile.ts), as request_secret: any agent
 // may meet an operating system's prompt. Its description is also the guidance to avoid them.
@@ -496,6 +513,7 @@ export const WaitsToolkit = Toolkit.make(
   LaneClaimTool,
   LaneReleaseTool,
   HandoffNowTool,
+  StateNowTool,
   NeedsYouStepTool,
   OwnerDeviceTool,
   HostReadTool,
