@@ -16,6 +16,7 @@ import type { ChatComposerProps } from "../../chat/ChatComposer";
 import { stackedThreadToast, toastManager } from "../../ui/toast";
 import { useForkQuickReplySend } from "../assistantLook/quickReplies";
 import { disconnectedChip, heldSendChip } from "./heldSendChip";
+import { useForkQueuedStartRetry } from "./queuedStartRetry";
 import {
   cancelForkHeldSend,
   type ForkSendWhenReadyProps,
@@ -143,6 +144,8 @@ export function useForkSendWhenReady(input: {
   useEffect(() => () => cancelForkHeldSend(targetKey), [targetKey]);
   // The assistant look's quick-reply buttons send through this composer's send (quickReplies.ts).
   useForkQuickReplySend(targetKey, send);
+  const retryChip = useForkQueuedStartRetry(target);
+  const bannerItems = retryChip === null ? input.bannerItems : [...input.bannerItems, retryChip];
 
   const waitText = wait === null ? null : sendWaitText(wait, input.environmentLabel);
   const props = forkSendWhenReadyProps({
@@ -156,11 +159,10 @@ export function useForkSendWhenReady(input: {
   });
   if (!held) {
     // Upstream's disconnected state is laid over while a draft can be held, so say it here.
-    if (wait !== "disconnected" || owner !== null || !hasContent) return props;
-    return {
-      ...props,
-      bannerItems: [...input.bannerItems, disconnectedChip(input.environmentLabel)],
-    };
+    if (wait !== "disconnected" || owner !== null || !hasContent) {
+      return retryChip === null ? props : { ...props, bannerItems };
+    }
+    return { ...props, bannerItems: [...bannerItems, disconnectedChip(input.environmentLabel)] };
   }
   const status =
     owner !== null
@@ -169,5 +171,5 @@ export function useForkSendWhenReady(input: {
         ? "Sends after the send under way goes through"
         : waitText;
   const chip = heldSendChip(status, () => cancelForkHeldSend(targetKey));
-  return { ...props, bannerItems: [...input.bannerItems, chip] };
+  return { ...props, bannerItems: [...bannerItems, chip] };
 }
