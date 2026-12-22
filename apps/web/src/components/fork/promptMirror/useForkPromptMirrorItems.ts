@@ -84,8 +84,12 @@ export function promptMirrorAnswerCard(
   return (entry) => {
     const answer = answerHere(entry, parent, connected);
     if (answer === null) return null;
+    const opensThread =
+      answer.kind === "step" &&
+      (answer.threadRef.environmentId !== parent.environmentId ||
+        answer.threadRef.threadId !== parent.threadId);
     return {
-      card: createElement(PromptMirrorAnswer, { answer }),
+      card: createElement(PromptMirrorAnswer, opensThread ? { answer, opensThread } : { answer }),
       machine: createElement(PromptMirrorMachineName, {
         environmentId: answer.threadRef.environmentId,
       }),

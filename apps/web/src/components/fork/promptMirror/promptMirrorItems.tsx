@@ -21,9 +21,13 @@ import {
 } from "lucide-react";
 import type { ReactNode } from "react";
 
+import { ComposerBanner } from "../../chat/ComposerBanner";
 import type { ComposerBannerStackItem } from "../../chat/ComposerBannerStack";
 
-/** Cards shown one by one; the rest are counted in one more card, so the composer stays in view. */
+/**
+ * Cards shown one by one; the rest are counted in one more card, so the composer stays in view.
+ * Steps are not counted here: they share one block of their own.
+ */
 export const PROMPT_MIRROR_CARDS_SHOWN = 3;
 
 const KIND_TEXT: Record<MirrorKind, string> = {
@@ -181,22 +185,6 @@ function entryItem(
   if (entry.status === "offline") {
     return { id, variant: "warning", icon: <WifiOffIcon />, title, description: OFFLINE_TEXT };
   }
-  if (entry.kind === "step") {
-    const answer = answerCard(entry);
-    return {
-      id,
-      variant: "warning",
-      icon: <HandIcon />,
-      title,
-      description:
-        answer === null ? (
-          `Only a person at ${machineName(entry)} can do it. Mark it done on that machine's Waiting on you page.`
-        ) : (
-          <>Only a person at {answer.machine} can do it. Mark it done here once it is done.</>
-        ),
-      ...(answer === null ? {} : { children: answer.card }),
-    };
-  }
   const secret = entry.kind === "secret" || entry.kind === "pairing";
   const own = entry.taskId === null ? "its own thread" : "the task's own thread";
   // A task's question or approval is upstream's to answer (its child cards), never asked here.
@@ -236,6 +224,59 @@ function entryItem(
   };
 }
 
+const isStep = (entry: MirrorEntry): boolean => entry.kind === "step" && entry.status !== "unknown";
+
+/** Who recorded a step, and what is done with it from here. */
+function stepSource(entry: MirrorEntry, answer: PromptMirrorAnswerHere | null): ReactNode {
+  const by = entry.task === null ? "a thread" : `“${entry.task}”`;
+  if (entry.status === "offline")
+    return `Recorded by ${by} on ${machineName(entry)}. ${OFFLINE_TEXT}`;
+  if (answer === null) {
+    return `Recorded by ${by} on ${machineName(entry)}. Only a person there can do it; mark it done on that machine's Waiting on you page.`;
+  }
+  return (
+    <>
+      Recorded by {by} on {answer.machine}. Only a person there can do it.
+    </>
+  );
+}
+
+/**
+ * Every step in one low block that scrolls, each whole with its reason (issue 2434), as the guard
+ * requests are (issue 2404): a long step is read here, not behind a hover.
+ */
+function stepsItem(
+  steps: ReadonlyArray<MirrorEntry>,
+  answerCard: PromptMirrorAnswerCard,
+): ComposerBannerStackItem {
+  return {
+    id: "fork-prompt-mirror:steps",
+    variant: "warning",
+    icon: <HandIcon />,
+    title:
+      steps.length === 1 ? "A step only you can take" : `${steps.length} steps only you can take`,
+    children: (
+      <ComposerBanner.Scroll className="max-h-[min(9rem,25dvh)]">
+        <ul aria-label="Steps only you can take" className="flex flex-col gap-2 ps-8 sm:ps-7">
+          {steps.map((entry) => {
+            const answer = answerCard(entry);
+            return (
+              <li key={entryKey(entry)} className="flex min-w-0 flex-col gap-0.5 text-xs">
+                <p className="font-medium break-words text-foreground">{entry.label}</p>
+                {entry.why ? (
+                  <p className="break-words text-muted-foreground">{entry.why}</p>
+                ) : null}
+                <p className="text-muted-foreground">{stepSource(entry, answer)}</p>
+                {answer === null ? null : answer.card}
+              </li>
+            );
+          })}
+        </ul>
+      </ComposerBanner.Scroll>
+    ),
+  };
+}
+
 /**
  * The banners for a parent's cards, oldest first as the server lists them; none for no cards.
  * `connected`: the environments this app is connected to now, where it could answer a prompt.
@@ -245,11 +286,14 @@ export function promptMirrorItems(
   connected: ReadonlySet<EnvironmentId>,
   answerCard: PromptMirrorAnswerCard = NO_ANSWER,
 ): ReadonlyArray<ComposerBannerStackItem> {
-  const shown = entries
+  const steps = entries.filter(isStep);
+  const prompts = steps.length === 0 ? entries : entries.filter((entry) => !isStep(entry));
+  const shown = prompts
     .slice(0, PROMPT_MIRROR_CARDS_SHOWN)
     .map((entry) => entryItem(entry, connected, answerCard));
-  const rest = entries.slice(PROMPT_MIRROR_CARDS_SHOWN);
-  if (rest.length === 0) return shown;
+  const rest = prompts.slice(PROMPT_MIRROR_CARDS_SHOWN);
+  const block = steps.length === 0 ? [] : [stepsItem(steps, answerCard)];
+  if (rest.length === 0) return block.length === 0 ? shown : [...shown, ...block];
   return [
     ...shown,
     {
@@ -263,6 +307,7 @@ export function promptMirrorItems(
       ),
       description: "Each is answered in its own thread.",
     },
+    ...block,
   ];
 }
 

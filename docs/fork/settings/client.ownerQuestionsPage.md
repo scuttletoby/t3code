@@ -35,7 +35,7 @@ agent records one with the T3 tool `needs_you_step` (the exact step and why; at 
 thread and 20 per machine, the same open step from the same thread once). The tool's description is
 also the agents' guidance: avoid what makes the machine's OS ask a person, and use `request_secret`
 for a password or token. The tool does not wait: the agent checks the step later by its id, or
-withdraws it. Each row has **Done**; a step is settled once (done or withdrawn, whichever comes
+withdraws it. Each row opens the thread that recorded it and has **Mark step done**; a step is settled once (done or withdrawn, whichever comes
 first), and a settled step is kept a week so its thread can still read that it was done. Every MCP
 profile keeps the tool, as `request_secret`. The steps live in `needs-you-steps.json` in the
 server's state folder; a file that cannot be read is named on the page, never shown as nothing
