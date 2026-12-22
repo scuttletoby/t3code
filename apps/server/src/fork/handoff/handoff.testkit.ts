@@ -246,9 +246,12 @@ export function awarenessShell(
 /**
  * Upstream's adapter lookup for the handoff's tests: an instance in `missing()` (read at each call,
  * so a test may change it) is not registered and fails as upstream's registry does for a removed
- * instance; any other one is there.
+ * instance; any other one is there, on its driver in `drivers` (none: Claude).
  */
-export const adapterRegistry = (missing: () => ReadonlySet<string> = () => new Set()) =>
+export const adapterRegistry = (
+  missing: () => ReadonlySet<string> = () => new Set(),
+  drivers: Readonly<Record<string, ProviderDriverKind>> = {},
+) =>
   Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({
     get: (instanceId) =>
       Effect.suspend(() =>
@@ -256,7 +259,9 @@ export const adapterRegistry = (missing: () => ReadonlySet<string> = () => new S
           ? Effect.fail(
               new ProviderAdapterRegistry.ProviderAdapterRegistryLookupError({ instanceId }),
             )
-          : Effect.succeed({} as never),
+          : Effect.succeed({
+              driver: drivers[instanceId] ?? ProviderDriverKind.make("claudeAgent"),
+            } as never),
       ),
   });
 
