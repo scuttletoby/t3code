@@ -53,6 +53,8 @@ class Load(unittest.TestCase):
         self.assertEqual(config.harness_env(section), ({'BASH_MAX_OUTPUT_LENGTH': '12000', 'MAX_MCP_OUTPUT_TOKENS': '15000', 'API_TIMEOUT_MS': '300000'}, []))
         for hook in config.HOOKS:
             self.assertEqual(set(section[hook]), set(config.SPEC[hook]) - config.RETIRED.get(hook, set()), hook)
+        # a list there replaces the default rows: a machine copied from the example keeps every type check guarded
+        self.assertEqual(section['ruleGuard']['typecheckCommands'], config.defaults('ruleGuard')['typecheckCommands'])
 
     def test_a_broken_file_or_section_gives_the_defaults_and_names_the_problem(self):
         cases = {
