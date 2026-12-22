@@ -1,0 +1,5 @@
+- Change: agent-guards kit: `issues-named-guard` runs the "Issues named" check on a pull request body when it is written (`gh pr create|edit` with a body, T3's `pull_request_create` and `pull_request_update`), with the check code of the clone's main, and refuses with the check's own text when CI would fail.
+- Why: a body worded in a way the check refuses cost a CI round each time, at least five times on one day.
+- Setting: the machine file's `agent-guards.issuesNamed.repos`
+- Default: off (no repository)
+- PR: [#2484](https://github.com/scuttletoby/t3code/issues/2484)
