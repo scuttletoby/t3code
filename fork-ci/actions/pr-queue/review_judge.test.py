@@ -1324,10 +1324,11 @@ FORK_CONFIG = '.github/fork-pr-queue.json'
 # Every other file under .github stays critical: a new one fails this test until it is sorted.
 NOT_GATE = ('.github/fork-ci-tests.txt', '.github/fork-seams.json', '.github/fork-test-names.json')
 # fork-kit folders that are gate settings (#82): review is the lens-format checker and the lens skill (what a lens
-# report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design). Every
-# other fork-kit folder runs machines, agents or checkout tools and is read by no part of the merge gate, so it stays
+# report must say to count), gh-apps keeps the gate App's key and mints its tokens (the gate-trust design),
+# merge-conveyor is the merge path itself (it merges green pull requests and makes the owner bypass). Every other
+# fork-kit folder runs machines, agents or checkout tools and is read by no part of the merge gate, so it stays
 # normal with the code lens (discovered from fork-kit/ without a hand-kept list).
-GATE_KITS = ('gh-apps', 'review')
+GATE_KITS = ('gh-apps', 'merge-conveyor', 'review')
 
 
 class ForkConfig(unittest.TestCase):
