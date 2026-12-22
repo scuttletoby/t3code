@@ -489,6 +489,15 @@
       }
     },
     {
+      "name": "the default runner runs a normal change's lens on Opus 5.5 high, never medium",
+      "config": { "version": 1 },
+      "weight": "normal",
+      "lenses": ["code"],
+      "expected": {
+        "code": { "model": "claude-opus-5-5", "effort": "high" }
+      }
+    },
+    {
       "name": "normal tier uses runner when normal is not in weight_runners",
       "config": {
         "version": 1,
