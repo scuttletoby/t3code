@@ -4,7 +4,7 @@ and meets old or empty state.
 
   python3 -I -B fork-kit/gardener/tests/align.test.py
 """
-import base64, contextlib, datetime, fcntl, io, json, os, shutil, subprocess, sys, tempfile, unittest
+import base64, contextlib, datetime, fcntl, io, json, os, shutil, subprocess, sys, tarfile, tempfile, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -42,6 +42,8 @@ class FakeEnv:
         self.selfcheck = {}             # self-check command -> the kit sha it fails at
         self.libexec = None             # folder of kit folders: a good bootstrap switches current
         self.on_branch = {}             # sha -> compare status against ci-release (else diverged)
+        self.no_download = set()        # shas whose archive download fails
+        self.old_boot = set()           # shas whose bootstraps predate --archive
 
     def ls_remote(self, repo, *refs):
         self.calls.append(('ls-remote', repo))
@@ -87,8 +89,19 @@ class FakeEnv:
 
     def raw(self, repo, sha, rel):
         self.calls.append(('raw', rel, sha))
-        self.last_raw = rel
         return b'#!/bin/sh\n'
+
+    def archive(self, repo, sha, path):
+        """A release archive holding the two bootstraps, each naming its own path."""
+        self.calls.append(('archive', sha))
+        if sha in self.no_download:
+            raise align.Unreadable(f'https://codeload.github.com/{repo}/tar.gz/{sha}: HTTP Error 429')
+        with tarfile.open(path, 'w:gz') as t:
+            for rel in ('fork-kit/common/bootstrap.sh', 'fork-kit/heavy/bootstrap.sh'):
+                data = f'#!/bin/sh\n# {rel}\n'.encode() + (b'' if sha in self.old_boot else b'  --archive) ;;\n')
+                info = tarfile.TarInfo(f'fork-{sha}/{rel}')
+                info.size = len(data)
+                t.addfile(info, io.BytesIO(data))
 
     def run(self, args, cwd=None, timeout=600, env=None):
         self.calls.append(('run', tuple(args)))
@@ -104,7 +117,12 @@ class FakeEnv:
             return ok(self.pr_state.get(args[3], 'OPEN') + '\n')
         if args[0] == 'sh':             # a kit's bootstrap: --kit names it, else the folder of its own script
             sha = args[args.index('--sha') + 1]
-            kit = args[args.index('--kit') + 1] if '--kit' in args else self.last_raw.split('/')[1]
+            with open(args[1], encoding='utf-8') as f:
+                own = f.read().split('\n')[1].split('/')[1]
+            kit = args[args.index('--kit') + 1] if '--kit' in args else own
+            if '--archive' in args:     # the run's one download of this release
+                with tarfile.open(args[args.index('--archive') + 1]) as t:
+                    assert t.getnames()[0].startswith(f'fork-{sha}/'), t.getnames()
             code = self.boot.get((kit, sha), 1)
             if code == 0:
                 link = os.path.join(self.libexec, kit, 'current')
@@ -341,6 +359,53 @@ class Kits(Base):
     def boots(self):
         return [c for c in self.env.calls if c[0] == 'run' and c[1][0] == 'sh']
 
+    def archive(self, sha):
+        return os.path.join(os.path.dirname(self.cfg['kitsState']), 'releases', f'{sha}.tar.gz')
+
+    def downloads(self):
+        return [c for c in self.env.calls if c[0] in ('archive', 'raw')]
+
+    def test_one_run_downloads_each_release_once_for_every_kit(self):
+        """Four kits on one commit: one download, every bootstrap installs from it; two of them roll back to the
+        release before, downloaded once too (its bootstraps predate --archive: they download it themselves)."""
+        for kit in ('cleaner', 'clock'):
+            os.makedirs(os.path.join(self.cfg['libexec'], kit))
+            os.symlink(f'versions/{SHA[5]}', os.path.join(self.cfg['libexec'], kit, 'current'))
+            self.cfg['kits'].insert(0, {'dir': kit, 'bootstrap': 'fork-kit/common/bootstrap.sh',
+                                        'args': ['--kit', kit, '--timer'], 'selfCheck': []})
+        self.env.boot = {(k, s): 0 for k in ('gardener', 'heavy', 'cleaner', 'clock') for s in (SHA[8], SHA[5])}
+        self.env.boot[('cleaner', SHA[8])] = self.env.boot[('clock', SHA[8])] = 1
+        self.env.old_boot = {SHA[5]}
+        releases = os.path.dirname(self.archive(SHA[8]))
+        os.makedirs(releases)
+        open(self.archive(SHA[8]), 'wb').close()                 # an empty copy a stopped run left: not used
+        s = align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual({k: v['result'] for k, v in s['kits'].items()}, {
+            'gardener': 'installed', 'heavy': 'installed', 'cleaner': 'rolled-back', 'clock': 'rolled-back'})
+        self.assertEqual(self.downloads(), [('archive', SHA[8]), ('archive', SHA[5])])
+        given = [b[1][b[1].index('--sha') + 1] + ' ' + (b[1][b[1].index('--archive') + 1] if '--archive' in b[1]
+                                                        else '-') for b in self.boots()]
+        self.assertEqual(given, [f'{SHA[8]} {self.archive(SHA[8])}', f'{SHA[5]} -'] * 2 +
+                         [f'{SHA[8]} {self.archive(SHA[8])}'] * 2)
+        self.assertFalse(os.path.exists(releases))               # nothing kept after the run
+
+    def test_a_failed_download_stops_the_run_and_the_next_run_tries_again(self):
+        self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
+        self.env.no_download = {SHA[8]}
+        with self.assertRaisesRegex(align.Unreadable, '429'):
+            align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(self.boots(), [])
+        self.assertFalse(align.read_state(self.cfg['kitsState']).get('kits'))   # no kit marked failed
+        self.assertFalse(os.path.exists(os.path.dirname(self.archive(SHA[8]))))
+        self.env.no_download = set()
+        with mock.patch.object(self.env, 'archive', lambda repo, sha, path: open(path, 'wb').write(b'\x1f\x8b')):
+            with self.assertRaisesRegex(align.Unreadable, 'download of release .* is broken'):   # cut short
+                align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(self.boots(), [])
+        s = align.apply_kits(self.cfg, self.env, NOW + datetime.timedelta(hours=1))
+        self.assertEqual({k: v['result'] for k, v in s['kits'].items()}, {'gardener': 'installed',
+                                                                            'heavy': 'installed'})
+
     def test_behind_kits_are_installed_gardener_last_then_left_alone(self):
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
         s = align.apply_kits(self.cfg, self.env, NOW)
@@ -379,7 +444,8 @@ class Kits(Base):
         self.cfg['kits'][1]['args'] = ['--replace-t3-capacity']   # heavy's bootstrap refuses --sha after its options
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
         align.apply_kits(self.cfg, self.env, NOW)
-        self.assertEqual(self.boots()[0][1][2:], ('--repo', SRC, '--sha', SHA[8], '--replace-t3-capacity'))
+        self.assertEqual(self.boots()[0][1][2:], ('--repo', SRC, '--sha', SHA[8], '--archive', self.archive(SHA[8]),
+                                                   '--replace-t3-capacity'))
 
     def test_an_unmanaged_kit_behind_says_it_needs_setup_first(self):
         self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
