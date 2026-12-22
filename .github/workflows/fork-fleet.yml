@@ -31,6 +31,9 @@ name: Fork fleet sweep
 # GitHub-hosted job no runner took (no runner, no step ran, GitHub's "not acquired by Runner"
 # annotation: none of our code ran), unless another job failed or a newer push run carries its
 # commits; otherwise it says so with an error (#2573). checks: read reads that annotation.
+# A push run whose lost jobs are its macOS jobs is re-run from its route instead, when the
+# owner's Mac reports a free slot (the release setting and the Mac's heartbeat below): route
+# then sends the macOS jobs to the Mac, or GitHub-hosted if it went away (#2573 option 2).
 on:
   workflow_dispatch:
   workflow_run:
@@ -91,8 +94,10 @@ jobs:
             /.github/scripts/fork-fleet.py
           sparse-checkout-cone-mode: false
 
-      - name: Re-run what the release pool did not finish, GitHub-hosted
+      - name: Re-run what the release pool or GitHub's runners did not finish
         env:
           RELEASE_RUN_ID: ${{ github.event.workflow_run.id }}
+          FLEET_MODE: ${{ vars.FORK_RELEASE_RUNNERS }}
+          FLEET_BEACON_MAC: ${{ vars.FLEET_BEACON_MAC }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -I .github/scripts/fork-fleet.py rescue-release
