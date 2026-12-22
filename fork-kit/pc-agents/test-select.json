@@ -50,6 +50,8 @@
         "apps/server/src/serviceLauncher.ts",
         "apps/server/src/usage/UsagePacingGate.ts",
         "fork-kit/caretaker/**",
+        "fork-kit/checkout-cleanup/bin/checkout-cleanup",
+        "fork-kit/common/alert.py",
         "fork-kit/common/t3_api.py",
         "fork-kit/desk/**",
         "fork-kit/pc-agents/**",

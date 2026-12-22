@@ -48,6 +48,12 @@ REPORT = 'pc-agents-report'
 REPORT_GROUP = 'pc-agents-report'
 REPORT_UNITS = (REPORT + '.service', REPORT + '.timer')
 STATIC += (REPORT_UNITS[0],)
+# checkout-cleanup once a day (checkoutCleanup in the machine file; README "Checkout cleanup"): as the agent, under T3's
+# walls, from the release folder. A system timer: the agent's own user timer cannot run (its user manager is masked).
+CLEANUP = 'pc-agents-checkout-cleanup'
+CLEANUP_UNITS = (CLEANUP + '.service', CLEANUP + '.timer')
+STATIC += (CLEANUP_UNITS[0],)
+CLEANUP_CONFIG = '/.config/fork-kit/checkout-cleanup.json'   # under the agent's HOME: its settings, the agent's own
 UPDATE_STATE = STATE + '/auto-update.json'   # the automatic update's journal and last result (root's, never the agent's)
 LOCK = '/run/pc-agents/setup.lock'   # setup and the automatic update take it: never two at once
 KEEP_VERSIONS = 3   # T3 version folders kept after an automatic update: the new one, the one before (rollback), one more
@@ -135,6 +141,9 @@ CODE['fork-kit/caretaker/bin/caretaker'] = ('caretaker/bin/caretaker', 0o755)
 CODE['fork-kit/common/t3_api.py'] = ('caretaker/common/t3_api.py', 0o644)
 for _n in CARETAKER_LIB:
     CODE[f'fork-kit/caretaker/lib/caretaker/{_n}.py'] = (f'caretaker/lib/caretaker/{_n}.py', 0o644)
+# checkout-cleanup's own file; it finds alert.py and machine_file.py in the release's lib/
+CODE['fork-kit/checkout-cleanup/bin/checkout-cleanup'] = ('checkout-cleanup/bin/checkout-cleanup', 0o755)
+CODE['fork-kit/common/alert.py'] = ('lib/alert.py', 0o644)
 for _w, _m in (('linux', 0o755), ('wsl2', 0o755), ('linux.fixture.json', 0o644), ('wsl2.fixture.json', 0o644)):
     CODE['.github/scripts/fork-fleet-walls/' + _w] = ('walls/fork-fleet-walls/' + _w, _m)
 
@@ -179,6 +188,7 @@ SPEC = {
     'sudoRules': (list, [], lambda v: rules_problem(v)),
     'keepUserManager': (bool, False, None),
     'caretakerReport': (dict, {}, None),   # {} : no reporter; else REPORT_SPEC (config() checks it)
+    'checkoutCleanup': (bool, False, None),
 }
 # A path glob the reporter's unit passes on its command line: absolute or under the agent's home (~/), of characters
 # systemd and the shell take as they are (no blank, quote, %, $ or backslash)
@@ -346,13 +356,14 @@ def config():
 
 
 def units(c):
-    """The kit's units on this machine: UNITS, and the reporter's when the machine file has one."""
-    return UNITS + (REPORT_UNITS if c['caretakerReport'] else ())
+    """The kit's units on this machine: UNITS, and the reporter's and the cleanup's when the machine file has them."""
+    return UNITS + (REPORT_UNITS if c['caretakerReport'] else ()) + (CLEANUP_UNITS if c['checkoutCleanup'] else ())
 
 
 def timers(c):
     """The kit's timers on this machine, enabled and running with T3."""
-    return TIMERS + (REPORT_UNITS[1:] if c['caretakerReport'] else ())
+    return TIMERS + (REPORT_UNITS[1:] if c['caretakerReport'] else ()) + \
+        (CLEANUP_UNITS[1:] if c['checkoutCleanup'] else ())
 
 
 def report_group_problem(c):
@@ -667,6 +678,38 @@ SystemCallArchitectures=native
     }
 
 
+def cleanup_files(c):
+    """checkout-cleanup's units (checkoutCleanup): the release's copy run daily as the agent, under T3's own walls
+    (only the agent's home writable, the agent's network namespace and firewall), reading the agent's own settings
+    file. Only while T3 runs (Requisite=), and stopped with it (PartOf=): a walls check that stops T3 stops it too."""
+    if not c['checkoutCleanup']:
+        return {}
+    walls = '\n'.join(sandbox(c))
+    sd = '/etc/systemd/system/'
+    return {
+        sd + CLEANUP_UNITS[0]: (HEAD + f'''[Unit]
+Description=checkout-cleanup: the agent's finished checkouts deleted (pc-agents kit)
+Requisite={UNIT}
+After={UNIT}
+PartOf={UNIT}
+
+[Service]
+Type=oneshot
+User={USER}
+Group={USER}
+Environment=HOME={HOME} PATH={HOME}/.local/bin:/usr/local/bin:/usr/bin:/bin
+WorkingDirectory={HOME}
+ExecStart=/usr/bin/python3 -I -B {OPT}/current/checkout-cleanup/bin/checkout-cleanup run --config {HOME}{CLEANUP_CONFIG}
+TimeoutStartSec=2h
+Nice=10
+{walls}
+''', 0o644),
+        sd + CLEANUP_UNITS[1]: (HEAD + '[Unit]\nDescription=checkout-cleanup once a day (pc-agents kit)\n\n[Timer]\n'
+                                'OnCalendar=*-*-* 04:30\nRandomizedDelaySec=30min\nPersistent=true\n\n[Install]\n'
+                                'WantedBy=timers.target\n', 0o644),
+    }
+
+
 def render(c):
     """{path: (text, mode)} of every file the kit owns, from the config alone (the same every run)."""
     settings = {**KIT_SETTINGS, **c['lockedSettings']}
@@ -754,6 +797,7 @@ WantedBy=multi-user.target
                                  'OnActiveSec=10min\nOnUnitActiveSec=1h\nRandomizedDelaySec=20min\n\n[Install]\n'
                                  'WantedBy=timers.target\n', 0o644),
         **report_files(c),
+        **cleanup_files(c),
     }
 
 
