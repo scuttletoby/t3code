@@ -506,6 +506,10 @@ class Verify(unittest.TestCase):
         cases = [('since', VFake([run(2, head=self.a)], jobs={2: [verified_job()]}),
                   f'mode=since\nsince={self.a}\ndepth=2\n'),
                  ('an API error', VFake([run(2, head=self.a)], fail=('actions/runs/',)), 'mode=all\n')]
+        old = {k: os.environ.get(k) for k in env}
+        os.environ.update(env)
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in old.items()])
         for label, fake, want in cases:
             with self.subTest(label):
                 out.write_text('')

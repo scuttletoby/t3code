@@ -208,10 +208,12 @@ class Wiring(unittest.TestCase):
 
     def test_the_notice_comes_after_every_check_of_fork_ci_result(self):
         # A step after it that fails (a missing test record, say) would leave a red result carrying the notice. Only
-        # the tested-tree mark (#1390, fork-tested-tree.test.py) follows it: two steps that cannot fail.
+        # the tested-tree mark (#1390, fork-tested-tree.test.py) follows it: two steps that cannot fail. The
+        # post-merge mark (#862 S5) is just before it, an echo.
         steps = jobs()['fork_ci_result']['steps']
-        self.assertEqual([s.get('name') for s in steps[-4:]],
-                         ['Tooling scope', 'Tested main', 'Full suite', "Tested tree ${{ steps.suite.outputs.mark || 'none' }}"])
+        self.assertEqual([s.get('name') for s in steps[-5:]],
+                         ['Tooling scope', 'Main verified', 'Tested main', 'Full suite',
+                          "Tested tree ${{ steps.suite.outputs.mark || 'none' }}"])
         self.assertEqual([s.get('name') for s in steps].count('Tested main'), 1)
 
 
