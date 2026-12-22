@@ -10,6 +10,7 @@ import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Ref from "effect/Ref";
 import { HttpClient, HttpClientRequest, HttpRouter } from "effect/http";
@@ -74,6 +75,15 @@ const fakeProjections = (threads: Ref.Ref<Record<string, never>>) =>
       Ref.get(threads).pipe(Effect.map((current) => current[threadId]!)),
   }) as never;
 
+/** The outbox's restart continuations by source run id, with their status. */
+const fakeOutbox = (continuations: Record<string, string> = {}) =>
+  ({
+    get: (effectId: string) => {
+      const status = continuations[effectId.replace("effect:restart-continuation:", "")];
+      return Effect.succeed(status === undefined ? Option.none() : Option.some({ status }));
+    },
+  }) as never;
+
 describe("whyNotPaused", () => {
   it("cuts own session work, not a delegated child, a wait or model output", () => {
     // Between model outputs: the restart continues the turn in its session.
@@ -113,7 +123,11 @@ describe("update barrier service", () => {
       const threads = yield* Ref.make<Record<string, never>>({
         "thread-a": projection({ turnItems: [item({})] }),
       });
-      const barrier = makeUpdateBarrier({ gate, projections: fakeProjections(threads) });
+      const barrier = makeUpdateBarrier({
+        gate,
+        projections: fakeProjections(threads),
+        outbox: fakeOutbox(),
+      });
       expect(yield* barrier.raise({ by: "golive", targetVersion: "2" })).toMatchObject({
         state: "raised",
         alreadyRaised: false,
@@ -134,9 +148,64 @@ describe("update barrier service", () => {
         "thread-a": projection({ turnItems: [item({ status: "completed" })] }),
       });
       expect(yield* barrier.status).toMatchObject({ paused: true, notPaused: [] });
-      expect(yield* barrier.lift).toEqual({ state: "lifted" });
+      // Lifted without a stop: the run it saw live is still running.
+      expect(yield* barrier.lift).toEqual({
+        state: "lifted",
+        heldRuns: [],
+        runs: [{ threadId: "thread-a", runId: "run-1", outcome: "running" }],
+      });
       expect(yield* barrier.status).toMatchObject({ raised: false, paused: false });
       expect(yield* barrier.lift).toEqual({ state: "none" });
+    }),
+  );
+
+  it.effect("the lift's resume check says what became of each run seen live, after a restart", () =>
+    Effect.gen(function* () {
+      const marker = yield* memoryUpdateHoldStore;
+      const gate = yield* makeWorkAdmissionGate({ marker });
+      for (const consumer of WORK_ADMISSION_CONSUMERS) yield* gate.register(consumer);
+      yield* gate.finishHeldWork;
+      const live = (id: string) => projection({ runs: [run(id, "running")] });
+      const threads = yield* Ref.make<Record<string, never>>({
+        "thread-a": live("run-a"),
+        "thread-b": live("run-b"),
+        "thread-c": live("run-c"),
+        "thread-d": live("run-d"),
+      });
+      const before = makeUpdateBarrier({
+        gate,
+        projections: fakeProjections(threads),
+        outbox: fakeOutbox(),
+      });
+      yield* before.raise({ by: "golive", targetVersion: "2" });
+      expect(yield* before.status).toMatchObject({ paused: true });
+      // The stop and the restart: the new process boots behind the barrier the marker holds.
+      const restarted = yield* makeWorkAdmissionGate({ marker });
+      yield* restarted.heldForUpdate;
+      yield* Ref.set(threads, {
+        "thread-a": projection({ runs: [run("run-a", "interrupted")] }),
+        "thread-b": projection({ runs: [run("run-b", "interrupted")] }),
+        "thread-c": projection({ runs: [run("run-c", "completed")] }),
+        "thread-d": projection({ runs: [run("run-d", "interrupted")] }),
+      });
+      const after = makeUpdateBarrier({
+        gate: restarted,
+        projections: fakeProjections(threads),
+        outbox: fakeOutbox({ "run-a": "pending", "run-d": "cancelled" }),
+      });
+      expect(yield* after.status).toMatchObject({ raised: true, paused: true });
+      const lifted = yield* after.lift;
+      expect(lifted).toMatchObject({
+        state: "lifted",
+        runs: [
+          { runId: "run-a", outcome: "continues" },
+          { runId: "run-b", outcome: "not-continued" },
+          { runId: "run-c", outcome: "ended" },
+          { runId: "run-d", outcome: "not-continued", why: "its restart continuation cancelled" },
+        ],
+      });
+      // Startup has not started what the update held yet: the marker keeps that, not the barrier.
+      expect(yield* marker.current).not.toHaveProperty("barrier");
     }),
   );
 
@@ -146,6 +215,7 @@ describe("update barrier service", () => {
       const barrier = makeUpdateBarrier({
         gate,
         projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
+        outbox: fakeOutbox(),
       });
       const starting = yield* Effect.forkChild(gate.admit(Effect.never));
       for (let i = 0; i < 20; i++) yield* Effect.yieldNow;
@@ -164,6 +234,7 @@ describe("update barrier service", () => {
       const barrier = makeUpdateBarrier({
         gate,
         projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
+        outbox: fakeOutbox(),
       });
       expect(yield* barrier.raise({ by: "golive", targetVersion: "2" })).toEqual({
         state: "refused",
@@ -182,6 +253,7 @@ describe("update barrier route", () => {
       const barrier = makeUpdateBarrier({
         gate,
         projections: fakeProjections(yield* Ref.make<Record<string, never>>({})),
+        outbox: fakeOutbox(),
       });
       const services = yield* Layer.build(
         HttpRouter.serve(layerRoute, { disableListenLog: true, disableLogger: true }).pipe(
@@ -249,7 +321,7 @@ describe("update barrier route", () => {
       const lifted = yield* send(
         HttpClientRequest.post(UPDATE_BARRIER_LIFT_PATH, { headers: token }),
       );
-      expect(JSON.parse(lifted.text)).toEqual({ state: "lifted" });
+      expect(JSON.parse(lifted.text)).toEqual({ state: "lifted", heldRuns: [], runs: [] });
       expect(yield* gate.isHeld).toBe(false);
     }).pipe(
       Effect.scoped,
