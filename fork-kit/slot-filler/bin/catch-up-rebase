@@ -29,8 +29,8 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       says the PR's own writer thread answers it (fork #880 S4: `writer` or `pending`; tried again next run; T3 not answering: queued as before). The
       writer check runs first and again under the slot filler's lock
       (`<stateDir>/filler.lock`, held across the check, moving our older item aside and the push or the queue
-      item, so the filler starts nothing for the PR in between; waited for up to FILLER_LOCK_WAIT_S, then try next
-      run). Our own older `rebase-<n>-*` still in the queue is replaced: moved to `<cancelledDir>`, never a
+      item, so the filler starts nothing for the PR in between; waited for until the filler run that holds it
+      ends). Our own older `rebase-<n>-*` still in the queue is replaced: moved to `<cancelledDir>`, never a
       second (one being started, with an `inflight/` marker, is left alone: next run);
     - its head is read again: `refs/pull/<n>/head`, or its branch when GitHub left that ref stale (it can for hours
       on a conflicting PR); neither equal to the PR list's head = try next run; that branch not on GitHub =
@@ -109,14 +109,15 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
  3. marks the catch-up done when no PR is still to try (GitHub says UNKNOWN, a writer works on it, its head moved
     or its push was refused), or after `pendingHours`; never in a run that skipped a PR for a network error. A PR
     still to try that the run cap holds, or first held less than `pendingHours` ago, keeps it pending past that.
-`catch-up-rebase --pr N` does step 2 for one PR now, with no catch-up needed (for the conveyor or by hand). On a
+`catch-up-rebase --pr N` does step 2 for one PR now, with no catch-up needed (for the conveyor or by hand). Its
+caller asks once per head and main, so it waits for a catch-up run that holds catch-up.lock instead of exiting. On a
 PR GitHub calls MERGEABLE it acts only when the head carries an old series (a writer merged the rewritten main
 into the old branch): with the current main in it, it becomes one commit on main with the same tree; after an
 older main (main moved since), its own changes are replayed onto main as above. Both get the content checks; a
 replay that conflicts queues a writer marked `keepWhenMergeable`, which the timer does not cancel as "no longer
 conflicts" (it does once the PR's head moved: nothing else would replace it). It
 exits 0 when something was done now (pushed, queued, or a record of its head written) and 3 when nothing was
-(not open, left alone, not CONFLICTING, a writer works on it, tried again later, another run holds the lock, or
+(not open, left alone, not CONFLICTING, a writer works on it, tried again later, or
 already handled for this head and this main: logged "nothing done"; the last log line goes to stderr too).
 `catch-up-rebase --status` prints the run cap, the PRs it holds and the pending catch-ups, from the state file alone.
 `--dry-run` logs what it would do and writes, pushes and posts nothing (nor works out the content check's paths,
@@ -170,7 +171,7 @@ state):
 Config: the `catchUp` block of the slot filler's config (README.md). Tests: tests/catch-up.test.py.
 """
 import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess
-import sys, tempfile, time, types, urllib.parse
+import sys, tempfile, types, urllib.parse
 
 NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
 # Git ignores the host's global and system config (hooks, url rewrites, signing, log.showSignature) and replace refs;
@@ -187,10 +188,9 @@ CATCH_UP_MARK = 'catch-up-rebase (fork-kit/slot-filler)'
 SETTLED = ('completed', 'failed', 'cancelled', 'interrupted')
 RETRYABLE_STATUSES = ('failed', 'cancelled')
 _SLOT_FILLER = None
-SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy, retry, lock held, already handled)
+SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy, retry, already handled)
 COMMENT_TRIES = 5   # a "## Rebase" comment that fails this many times is given up (logged)
 LIST_LIMIT = 300    # gh pr list --limit: a full page may miss open PRs, so none counts as closed then
-FILLER_LOCK_WAIT_S = 30   # the filler holds filler.lock for most of a busy minute: wait this long for it
 # The run cap (#1858): a timer run pushes only while the repository has started fewer runs than these, counted over
 # every workflow and event (GitHub blocked the whole fork's Actions for its compute, not one workflow's). The names,
 # defaults and bounds are those of schedule-kick's `heads` (#1909); a PR held maxHoldMinutes is pushed anyway.
@@ -996,25 +996,20 @@ class Tool:
     @contextlib.contextmanager
     def filler_lock(self, what):
         """Holds the slot filler's own lock (`<stateDir>/filler.lock`, as bin/slot-filler takes it), so the filler
-        starts no queue item meanwhile. Waits up to FILLER_LOCK_WAIT_S for it; yields False when the filler still
-        holds it then (try next run). A dry run takes no lock."""
+        starts no queue item meanwhile. A filler run holds it for its whole run, so this waits for the release, as
+        `slot-filler add` does: a --pr caller asks once per head and main, and nothing would try it again. A dry run
+        takes no lock."""
         if self.dry:
-            yield True
+            yield
             return
         fd = os.open(os.path.join(self.state_dir, 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            end = time.monotonic() + FILLER_LOCK_WAIT_S
-            while True:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                    break
-                except BlockingIOError:
-                    if time.monotonic() >= end:
-                        self.log(f'{what}: the slot filler held its lock for {FILLER_LOCK_WAIT_S:g} s; next run')
-                        yield False
-                        return
-                    time.sleep(0.2)
-            yield True
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                self.log(f'{what}: waits for the slot filler run that holds its lock')
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
         finally:
             os.close(fd)
 
@@ -1150,9 +1145,7 @@ class Tool:
     def locked(self, n, own_id, act):
         """The slow work is done. The last writer check, moving our older item aside and the push or the queue
         item all happen under the filler's lock, so the filler starts nothing for this PR in between."""
-        with self.filler_lock(f'#{n}') as held:
-            if not held:
-                return 'retry'
+        with self.filler_lock(f'#{n}'):
             self._live.clear()
             self._children.clear()
             self._filler_notes = None
@@ -1738,9 +1731,7 @@ class Tool:
                 drop.append((path, n, 'the PR no longer conflicts'))
         if not drop:
             return
-        with self.filler_lock('dropping old rebase items') as held:
-            if not held:
-                return
+        with self.filler_lock('dropping old rebase items'):
             for path, n, why in drop:
                 if self.cancel(path, f'#{n}: {why}') and not self.dry:
                     if (st['prs'].get(str(n)) or {}).get('item') == os.path.basename(path)[:-5]:
@@ -1995,10 +1986,10 @@ def main(argv=None):
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            if a.pr is not None:
-                print('catch-up-rebase: another run holds the lock; nothing done', file=sys.stderr)
-                return SKIPPED
-            return 0
+            if a.pr is None:
+                return 0   # a timer run: the running one goes on
+            tool.log(f'#{a.pr}: waits for the catch-up run that holds catch-up.lock')
+            fcntl.flock(lock, fcntl.LOCK_EX)
         try:
             code = tool.run(only_pr=a.pr)
             if code == SKIPPED:   # why nothing was done: the caller sees the output, not the filler's log
