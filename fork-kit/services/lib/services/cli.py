@@ -255,10 +255,9 @@ def uninstall(cfg, project, name):
                 say(f'{info["path"]} kept: it could not be stopped ({e})')
                 code = 1
                 continue
-            if units.ours(info['path']):
-                os.unlink(decl.PREFIX + info['path'])
-                say(f'stopped, disabled and removed {info["path"]}')
-                reload.add((scope, info['user']))
+            os.unlink(decl.PREFIX + info['path'])
+            say(f'stopped, disabled and removed {info["path"]}')
+            reload.add((scope, info['user']))
         for scope, user in sorted(reload):
             try:
                 systemctl(cfg, scope, user, 'daemon-reload')

@@ -1,0 +1,83 @@
+#!/usr/bin/python3 -IB
+"""fork-services-install: install, uninstall or check the services kit, as root (fork-kit/services/README.md).
+
+  fork-services-install install --source KIT_FOLDER --sha RELEASE_SHA
+  fork-services-install uninstall
+  fork-services-install self-check
+
+install copies bin/fork-services, sbin/fork-services-install, lib/services/, README.md, project.example.json and
+fork-kit/common/{kit_install,machine_file}.py of one release into /usr/local/libexec/fork-services/versions/<sha>/
+(with MANIFEST.sha256), checks the copy (every module imports, `fork-services --help`), switches the link `current`
+to it and links /usr/local/bin/fork-services and /usr/local/sbin/fork-services-install to it. It writes no
+declaration and no unit: the owner writes /etc/fork-kit/services/<project>.json by hand and runs `fork-services
+install` (README.md). uninstall is refused while a unit `fork-services install` wrote is there (each one's
+ExecStopPost= runs this kit's code): `fork-services uninstall PROJECT` removes them first. Safe to run again, and to
+stop at any step; one installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
+"""
+import os, re, sys
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
+try:
+    import kit_install  # noqa: E402
+except ImportError as e:     # a copy without common/kit_install.py (changed or partly removed by hand)
+    sys.exit(f'fork-services-install: cannot load its installer code ({e}): install again with the bootstrap, as '
+             'root (fork-kit/services/README.md, Install)')
+
+UNIT_DIRS = ('/etc/systemd/system', '/etc/systemd/user')
+UNIT = re.compile(r'fork-svc\.[a-z0-9-]+\.[a-z0-9-]+\.service\Z')
+UNIT_HEADER = '# fork-kit services: written by fork-services install'     # lib/services/units.py HEADER
+
+
+class ServicesInstaller(kit_install.Installer):
+    PROG = 'fork-services-install'
+    PROGRAM = __file__
+    KIT = 'services'
+    ETC = '/etc/fork-services'
+    LIBEXEC = '/usr/local/libexec/fork-services'
+    LINKS = {'/usr/local/bin/fork-services': 'bin/fork-services',
+             '/usr/local/sbin/fork-services-install': 'sbin/fork-services-install'}
+    SOURCE_FILES = ('bin/fork-services', 'sbin/fork-services-install', 'README.md', 'project.example.json',
+                    'common/kit_install.py', 'common/machine_file.py')
+    EXECUTABLE = frozenset({'bin/fork-services', 'sbin/fork-services-install'})
+    PACKAGE = 'services'
+    MODULES = ('__init__', 'cli', 'decl', 'units')
+    HELP = ('bin/fork-services', 'fork-services install [PROJECT ...]')
+
+    def service_units(self):
+        """The units `fork-services install` wrote, in either folder."""
+        found = []
+        for folder in UNIT_DIRS:
+            try:
+                names = sorted(os.listdir(self.p(folder)))
+            except FileNotFoundError:
+                continue
+            for name in names:
+                path = os.path.join(self.p(folder), name)
+                if UNIT.match(name) and os.path.isfile(path) and not os.path.islink(path):
+                    try:
+                        with open(path, encoding='utf-8') as f:
+                            if f.readline().startswith(UNIT_HEADER):
+                                found.append(f'{folder}/{name}')
+                    except (OSError, UnicodeDecodeError):
+                        continue
+        return found
+
+    def uninstall_guard(self):
+        left = self.service_units()
+        if left:
+            raise self.Refused('uninstall refused: these units run this kit\'s code when they stop, and would be left '
+                               'with nothing to run:\n  ' + '\n  '.join(left) + '\nRemove them first (`fork-services '
+                               'uninstall PROJECT`, as root) and run uninstall again')
+        return super().uninstall_guard()
+
+
+INSTALLER = ServicesInstaller()
+
+
+def main(argv, stop_after=None):
+    return INSTALLER.main(argv, stop_after, doc=__doc__)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
