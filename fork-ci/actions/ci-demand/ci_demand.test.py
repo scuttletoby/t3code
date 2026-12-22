@@ -815,11 +815,11 @@ class RateLimit(Case):
         j104 = f'{R}/104/jobs?filter=all&per_page=100&page=1'
         err502 = [{'status': 502, 'body': {'message': 'Server Error'}}]
         self.serve({**self.routes, J101: err502, j104: err502})
-        self.assertEqual(self.numbers('--max-skipped-runs', '3')[0], 3, self.err)   # under the cap: skipped
-        code, doc = self.numbers('--max-skipped-runs', '2')   # J102 between them resets only the streak
+        self.assertEqual(self.numbers('--max-skipped-runs', '2')[0], 3, self.err)   # both skipped
+        code, doc = self.numbers('--max-skipped-runs', '1')   # two failures, not in a row: the cap, not the streak
         self.assertEqual((code, doc), (2, None))
-        self.assertIn('2 runs failed with a server error (--max-skipped-runs 2)', self.err)
-        self.assertEqual(self.run_main('--max-skipped-runs', '0')[0], 2)
+        self.assertIn('more than --max-skipped-runs 1 runs failed', self.err)
+        self.assertEqual(self.run_main('--max-skipped-runs', '-1')[0], 2)
 
     def test_all_jobs_5xx_on_single_run_range_fails_with_api_error(self):
         self.routes[J201] = [{'status': 502, 'body': {'message': 'Server Error'}}]
