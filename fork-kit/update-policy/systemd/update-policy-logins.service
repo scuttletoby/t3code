@@ -1,0 +1,20 @@
+# update-policy kit: written by update-policy-install. Do not edit: run the installer again.
+[Unit]
+Description=update-policy logins: alert a spike of failed ssh logins as it happens (fork-kit/update-policy)
+ConditionPathExists=/usr/local/libexec/update-policy/current/bin/update-policy
+After=systemd-journald.service
+
+[Service]
+Type=simple
+# as root: the system journal and the alert command's root-only secret
+ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/update-policy/current/bin/update-policy logins
+# journalctl ended: again in a minute. A machine file it cannot use (exit 78) stays failed, for the baseline check
+Restart=always
+RestartSec=1min
+RestartPreventExitStatus=78
+Nice=5
+UMask=0022
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

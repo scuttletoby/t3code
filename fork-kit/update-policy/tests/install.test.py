@@ -19,7 +19,7 @@ UNIT_DIR = '/etc/systemd/system'
 UNITS = tuple(f'{UNIT_DIR}/{n}' for n in ('update-policy.service', 'update-policy.timer',
                                           'update-policy-baseline.service', 'update-policy-baseline.timer',
                                           'update-policy-boot.service', 'update-policy-exposure.service',
-                                          'update-policy-exposure.timer'))
+                                          'update-policy-exposure.timer', 'update-policy-logins.service'))
 APT = '/etc/apt/apt.conf.d/zz-update-policy'
 FILES = UNITS + (APT,)
 FOREIGN = 'Unattended-Upgrade::Automatic-Reboot "true";\n'
@@ -80,6 +80,9 @@ class Install(fx.FakeHost):
                       'update-policy exposure-alert', exposure)               # the alert as root
         self.assertIn('Persistent=true\n', self.read(UNITS[6]))
         self.assertIn('WantedBy=multi-user.target\n', self.read(UNITS[4]))
+        logins = self.read(UNITS[7])
+        self.assertIn('update-policy logins\n', logins)
+        self.assertIn('\nRestart=always\n', logins)
         self.assertTrue(self.config()['timer'])
         self.assertEqual(self.run_main('self-check')[0], 0)
         with open(self.path(APT), 'a') as f:                             # changed by hand: self-check says so
@@ -130,12 +133,15 @@ class Install(fx.FakeHost):
         self.assertEqual(self.calls, [(('daemon-reload',), False),
                                       (('enable', '--now', 'update-policy.timer', 'update-policy-baseline.timer',
                                         'update-policy-exposure.timer'), False),
-                                      (('enable', 'update-policy-boot.service'), False)])
+                                      (('enable', 'update-policy-boot.service', 'update-policy-logins.service'),
+                                       False),
+                                      (('restart', 'update-policy-logins.service'), False)])
         self.calls.clear()
         code, out, _ = self.install('--no-timer')
         self.assertEqual(code, 0)
         self.assertEqual(self.calls, [(('disable', '--now', 'update-policy.timer', 'update-policy-baseline.timer',
-                                        'update-policy-exposure.timer', 'update-policy-boot.service'), False),
+                                        'update-policy-exposure.timer', 'update-policy-boot.service',
+                                        'update-policy-logins.service'), False),
                                       (('daemon-reload',), False)])
         self.assertEqual(self.there(), [False] * len(FILES))
         self.assertIn('unattended-upgrades\' own Automatic-Reboot setting applies', out)
@@ -144,8 +150,23 @@ class Install(fx.FakeHost):
         self.assertEqual(self.install('--timer')[0], 0)
         self.calls.clear()
         self.assertEqual(self.run_main('uninstall')[0], 0)
-        self.assertEqual([c[0][0] for c in self.calls], ['disable', 'daemon-reload'])
+        self.assertEqual([c[0][0] for c in self.calls], ['stop', 'disable', 'daemon-reload'])
         self.assertEqual(self.there(), [False] * len(FILES))
+
+    def test_the_login_follower_runs_each_new_release_and_stops_before_uninstall_looks_for_code_in_use(self):
+        self.assertEqual(self.install('--timer', sha=SHA1)[0], 0)
+        self.calls.clear()
+        self.assertEqual(self.install(sha=SHA2)[0], 0)                   # an upgrade: the old code would run on
+        self.assertIn((('restart', 'update-policy-logins.service'), True), self.calls)
+        self.calls.clear()
+        seen = []
+        with mock.patch.object(self.m, 'in_use', lambda: seen.append([c[0] for c in self.calls]) or ['pid 7: x']):
+            code, _, err = self.run_main('uninstall')
+        self.assertEqual(code, 1)
+        self.assertIn('code of this kit is in use', err)
+        self.assertEqual(seen, [[('stop', 'update-policy-logins.service')]])     # stopped before the look
+        self.assertEqual(self.calls[-1][0], ('start', 'update-policy-logins.service'))  # refused: on again
+        self.assertEqual(self.there(), [True] * len(FILES))
 
     def test_units_that_cannot_be_enabled_leave_apts_own_restarts_on(self):
         self.systemctl_error = {'enable': 'Failed to enable unit: Access denied'}
@@ -251,6 +272,15 @@ MUTATIONS = {
     'apt still restarting fails the install': (
         'installer', "            if not plan['force']:", "            if False:",
         'test_apt_still_restarting_by_itself_fails_the_install_unless_forced'),
+    'the follower stops before the in-use check': (
+        'installer', "            err = self.systemctl('stop', LOGINS)", "            err = None",
+        'test_the_login_follower_runs_each_new_release_and_stops_before_uninstall_looks_for_code_in_use'),
+    'a refused uninstall starts the follower again': (
+        'installer', "                self.systemctl('start', LOGINS)", "                pass",
+        'test_the_login_follower_runs_each_new_release_and_stops_before_uninstall_looks_for_code_in_use'),
+    'each install restarts the follower': (
+        'installer', "                     ('restart', LOGINS)):", "                     ):",
+        'test_the_login_follower_runs_each_new_release_and_stops_before_uninstall_looks_for_code_in_use'),
     'timer: kept by a run without the option': (
         'installer', "bool(self.read_config().get('timer'))", 'False',
         'test_uninstall_leaves_nothing_the_state_too'),

@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fixture as fx  # noqa: E402
 from fixture import at, settings, tick, window  # noqa: E402
 import alert  # noqa: E402
-from updatepolicy import exposure  # noqa: E402
+from updatepolicy import exposure, logins  # noqa: E402
 
 MIN = datetime.timedelta(minutes=1)
 # a fake GitHub token for the alertCommand refusal, built at run time so the source holds no token-shaped string
@@ -136,14 +136,22 @@ class Decide(unittest.TestCase):
         self.assertEqual([a[1:3] for a in acts], [('alert', 'restart-pending'), ('log', 'info')])
         self.assertEqual(state['window'], '2026-11-25')
 
-    def test_live_never_restarts_and_alerts_once_per_window(self):
+    def test_live_never_restarts_alerts_at_first_sight_then_once_a_day_at_the_quiet_hour(self):
         looks = Looks([])
-        acts, _ = self.run_ticks(at('2026-11-24 04:00'), at('2026-11-25 07:30'), looks,
-                                 s=fx.make_settings(role='live'))
+        acts, state = self.run_ticks(at('2026-11-24 01:00'), at('2026-11-26 07:30'), looks,
+                                     s=fx.make_settings(role='live'))
         self.assertNotIn('restart', [a[1] for a in acts])
         self.assertEqual(looks.asked, 0)                         # idle or not does not matter
-        self.assertEqual([(a[0], a[2]) for a in acts], [('05:00', 'live-restart-pending')] * 2)
+        # at once, not hours later in the window; that window is then skipped, the next ones remind
+        self.assertEqual([(a[0], a[2]) for a in acts], [('01:00', 'live-restart-pending'),
+                                                         ('05:00', 'live-restart-pending'),
+                                                         ('05:00', 'live-restart-pending')])
         self.assertIn('Role live: this machine never restarts by itself', acts[0][3])
+        # a new boot with a restart pending again is a new first sight
+        self.boot += '+'
+        acts, _ = self.run_ticks(at('2026-11-26 12:00'), at('2026-11-26 12:05'), looks,
+                                 s=fx.make_settings(role='live'), state=state)
+        self.assertEqual([(a[0], a[2]) for a in acts], [('12:00', 'live-restart-pending')])
 
     def test_booted_inside_the_window_no_second_restart(self):
         self.booted = at('2026-11-24 05:03')             # a restart by hand, or the kit's before its state was lost
@@ -304,11 +312,28 @@ class TickOnHost(fx.HostCase):
             if isinstance(s, Exception):
                 raise s
             return s
-        return tick.tick(self.m, read, lambda _s: self.looks())
+        return tick.tick(self.m, read, lambda _s: self.looks(), self.watch)
+
+    def watch(self, s, st, now):
+        return [], st
 
     def state(self):
         with open(self.root + '/var/lib/update-policy/state.json') as f:
             return json.load(f)
+
+    def test_the_tick_alerts_what_the_watch_sees_and_a_watch_that_breaks_stops_nothing(self):
+        self.watch = lambda s, st, now: ([('alert', 'disk-full', 'disk / is 96% full (more than 90%)')],
+                                         dict(st, watch={'disk /': '2026-11-24T05:00:00Z'}))
+        self.m.clock = at('2026-11-24 12:00')                    # outside the window: the restart policy is quiet
+        self.assertEqual(self.tick(), 0)
+        self.assertEqual(self.m.alerts, [('disk-full', 'disk / is 96% full (more than 90%)')])
+        self.assertEqual(self.state()['watch'], {'disk /': '2026-11-24T05:00:00Z'})
+        self.watch = lambda s, st, now: 1 / 0
+        self.m.clock = at('2026-11-25 05:00')
+        self.pending(SINCE, ['linux-image-6.8.0-50-generic'])
+        self.assertEqual(self.tick(), 1)
+        self.assertEqual(len(self.m.reboots), 1)                  # the restart policy still ran
+        self.assertIn('the watch (disk, ports, backups) broke: ZeroDivisionError', self.m.log.text())
 
     def test_the_state_is_written_before_the_restart(self):
         self.pending(SINCE, ['linux-image-6.8.0-50-generic'])
@@ -479,6 +504,90 @@ class TickOnHost(fx.HostCase):
         self.assertEqual((self.m.log, self.m.alerts), ([], []))
 
 
+def entry(t, pid, message, ident='sshd'):
+    """One journal record as `journalctl --output=json` prints it."""
+    return json.dumps({'__REALTIME_TIMESTAMP': str(int(t.timestamp() * 1e6)), '_PID': str(pid),
+                       'SYSLOG_IDENTIFIER': ident, 'MESSAGE': message}) + '\n'
+
+
+def attempt(t, pid, addr='203.0.113.5', user='admin'):
+    """One failed connection: sshd's two lines for an unknown user."""
+    return [entry(t, pid, f'Invalid user {user} from {addr} port {40000 + pid}'),
+            entry(t, pid, f'Connection closed by invalid user {user} {addr} port {40000 + pid} [preauth]')]
+
+
+class Logins(fx.HostCase):
+    """The failed-login follower: a fake journal, a fixed clock, the alerts it sends."""
+
+    def setUp(self):
+        super().setUp()
+        self.now = at('2026-11-24 12:00')
+        self.m = fx.FakeMachine(self.host, self.now)
+        self.s = fx.make_settings(alertCommand=['/usr/local/bin/notify'], logins={'failures': 5, 'minutes': 10})
+
+    def feed(self, lines, spikes=None):
+        spikes = spikes or logins.Spikes(5, 10)
+        out = []
+        for line in lines:
+            got = logins.parse(line)
+            if got:
+                text = spikes.add(*got)
+                if text:
+                    out.append((got[0], text))
+        return out, spikes
+
+    def test_a_spike_of_failed_ssh_logins_is_one_alert_then_at_most_one_an_hour(self):
+        lines = [x for i in range(12) for x in attempt(self.now + i * MIN, 100 + i)]
+        found, spikes = self.feed(lines)
+        self.assertEqual([t for t, _ in found], [self.now + 4 * MIN])      # the fifth connection, once
+        self.assertIn('5 failed ssh logins in 10 min (alert at 5), from 1 address: 203.0.113.5 (5)', found[0][1])
+        later = self.now + 65 * MIN
+        found, _ = self.feed([x for i in range(5) for x in attempt(later + i * MIN, 300 + i, '198.51.100.7')],
+                             spikes)
+        self.assertEqual([t for t, _ in found], [later + 4 * MIN])         # an hour on: the next spike alerts
+
+    def test_failures_spread_wider_than_the_window_are_no_spike(self):
+        lines = [x for i in range(8) for x in attempt(self.now + 3 * i * MIN, 100 + i)]
+        lines += [entry(self.now, 900 + i, f'Accepted publickey for deploy from 192.0.2.{i} port 22 ssh2: ED25519')
+                  for i in range(10)]
+        lines += [entry(self.now, 950 + i, 'Received disconnect from 192.0.2.9 port 22:11: Bye Bye [preauth]')
+                  for i in range(10)]
+        self.assertEqual(self.feed(lines)[0], [])
+
+    def test_the_address_is_sshds_own_not_one_in_the_user_name(self):
+        lines = [x for i in range(5)
+                 for x in attempt(self.now + i * MIN, 100 + i, user='x from 198.51.100.9 port 22')]
+        self.assertIn('from 1 address: 203.0.113.5 (5)', self.feed(lines)[0][0][1])
+        raw = json.loads(entry(self.now, 7, ''))
+        raw['MESSAGE'] = list(b'Failed password for root from 192.0.2.1 port 22 ssh2')     # journald's bytes form
+        self.assertEqual(logins.parse(json.dumps(raw))[1:], ('7', '192.0.2.1'))
+        self.assertIsNone(logins.parse('not json'))
+
+    def test_run_follows_the_journal_from_one_window_back_and_a_restart_does_not_alert_twice(self):
+        self.host.journal = [x for i in range(5) for x in attempt(self.now - (5 - i) * MIN, 100 + i)]
+        self.assertEqual(logins.run(self.m, lambda: self.s), 1)             # the journal ended: systemd restarts it
+        argv = self.host.calls[0][0]
+        self.assertEqual(argv[:4], ['journalctl', '--follow', '--output=json', '--no-pager'])
+        self.assertIn(f'--since=@{int((self.now - 10 * MIN).timestamp())}', argv)
+        self.assertIn('SYSLOG_IDENTIFIER=sshd-session', argv)
+        self.assertEqual([e for e, _ in self.m.alerts], ['login-failures'])
+        self.assertEqual(self.m.read_state('logins')['alertAt'], '2026-11-24T11:59:00Z')
+        logins.run(self.m, lambda: self.s)                                   # restarted: reads the window again
+        self.assertEqual(len(self.m.alerts), 1)
+        self.m.alert_error = 'exit 9'
+        self.m.write_state({}, 'logins')
+        logins.run(self.m, lambda: self.s)
+        self.assertEqual(self.m.read_state('logins')['lastAlertError'], 'exit 9')
+
+    def test_a_machine_file_it_cannot_use_stops_the_follower_for_good(self):
+        def broken():
+            raise settings.MachineFileError('/etc/fork-kit/machine.json: no "update-policy" section')
+        self.assertEqual(logins.run(self.m, broken), logins.EXIT_CONFIG)
+        self.assertEqual(self.host.calls, [])
+        with open(os.path.join(fx.KIT, 'systemd', 'update-policy-logins.service')) as f:
+            self.assertIn(f'RestartPreventExitStatus={logins.EXIT_CONFIG}', f.read())
+
+
 class Cli(fx.HostCase):
     def test_tick_runs_from_the_command(self):
         self.pending(SINCE)
@@ -486,6 +595,18 @@ class Cli(fx.HostCase):
         s = fx.make_settings()
         self.assertEqual(tick.tick(m, lambda: s, lambda _s: []), 0)
         self.assertEqual(m.reboots, [])
+
+    def test_tick_from_the_command_runs_the_watch(self):
+        self.write('/proc/stat', 'cpu 1 2 3\nbtime 1763596800\n')
+        self.write(tick.BOOT_ID, 'boot-1\n')
+        self.write('/proc/net/tcp', '  sl  local_address rem_address   st\n'
+                   '   0: 00000000:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 1 1 0\n')
+        self.host.answers['/usr/local/bin/notify'] = (0, '', '')
+        s = fx.make_settings(alertCommand=['/usr/local/bin/notify'], baseline={'ports': [], 'diskPercent': 100})
+        self.assertEqual(fx.cli.main(['tick'], host=self.host, read_settings=lambda: s), 0)
+        sent = [c for c in self.host.calls if c[0] == ['/usr/local/bin/notify']]
+        self.assertEqual([(c[2]['UPDATE_POLICY_EVENT'], c[1]) for c in sent],
+                         [('new-port', 'listening on tcp 0.0.0.0:8080: not in baseline.ports\n')])
 
     def test_idle_and_status_commands(self):
         s = fx.make_settings(role='live')
@@ -574,12 +695,35 @@ MUTATIONS = {
         'tick', "timeout=s.get('alertTimeout') or alert_channel.TIMEOUT)", "timeout=None)",
         'TickOnHost.test_the_alert_goes_out_with_the_channel_timeout'),
     'live never restarts': (
-        'tick', "    if s['role'] not in settings_mod.RESTARTS:\n        if 'live' not in alerted:",
-        "    if False:\n        if 'live' not in alerted:",
-        'Decide.test_live_never_restarts_and_alerts_once_per_window'),
+        'tick', "    if s['role'] not in settings_mod.RESTARTS:\n        if 'live' not in alerted",
+        "    if False:\n        if 'live' not in alerted",
+        'Decide.test_live_never_restarts_alerts_at_first_sight_then_once_a_day_at_the_quiet_hour'),
     'only live roles skip restarts': (
         'settings', "RESTARTS = ('dev', 'personal')", "RESTARTS = ('dev', 'personal', 'live')",
-        'Decide.test_live_never_restarts_and_alerts_once_per_window'),
+        'Decide.test_live_never_restarts_alerts_at_first_sight_then_once_a_day_at_the_quiet_hour'),
+    'live: an alert at first sight': (
+        'tick', "    if live and pending and st.get('liveBoot') != boot:", "    if False:",
+        'Decide.test_live_never_restarts_alerts_at_first_sight_then_once_a_day_at_the_quiet_hour'),
+    'the tick runs the watch': (
+        'tick', "            wacts, st = watch(s, st, now)", "            wacts = []",
+        'TickOnHost.test_the_tick_alerts_what_the_watch_sees_and_a_watch_that_breaks_stops_nothing'),
+    'a spike counts connections in the window': (
+        'logins', "        while self.seen and self.seen[0][0] <= t - self.span:", "        while False:",
+        'Logins.test_failures_spread_wider_than_the_window_are_no_spike'),
+    'one connection counts once': (
+        'logins', "        if pid in self.pids:\n            return None", "        if False:\n            return None",
+        'Logins.test_a_spike_of_failed_ssh_logins_is_one_alert_then_at_most_one_an_hour'),
+    'at most one failed-login alert an hour': (
+        'logins', "        if self.last and t < self.last + QUIET:", "        if False:",
+        'Logins.test_a_spike_of_failed_ssh_logins_is_one_alert_then_at_most_one_an_hour'),
+    'the address is sshd\'s own': (
+        'logins', r"ADDR_RE = re.compile(r'([0-9A-Fa-f:.]+) port [0-9]+(?: ssh2| \[preauth\])*\Z')",
+        r"ADDR_RE = re.compile(r'([0-9A-Fa-f:.]+) port [0-9]+')",
+        'Logins.test_the_address_is_sshds_own_not_one_in_the_user_name'),
+    'the cooldown outlives a restart': (
+        'logins', "    spikes = Spikes(s['logins']['failures'], s['logins']['minutes'], tick.parse(st.get('alertAt')))",
+        "    spikes = Spikes(s['logins']['failures'], s['logins']['minutes'], None)",
+        'Logins.test_run_follows_the_journal_from_one_window_back_and_a_restart_does_not_alert_twice'),
     'busy: no restart': (
         'tick', "    if busy:\n        st['busy'] = busy", "    if False:\n        st['busy'] = busy",
         'Decide.test_busy_through_the_window_alerts_once_after_it_and_restarts_never'),

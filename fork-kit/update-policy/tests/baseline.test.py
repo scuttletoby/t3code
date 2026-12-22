@@ -37,6 +37,7 @@ class Baseline(fx.HostCase):
         self.host.answers.update({
             'apt-config': (0, APT_GOOD, ''),
             'systemctl is-enabled': (0, 'enabled\n', ''),
+            'systemctl is-active': (0, 'active\n', ''),
             'sshd': (0, SSHD_GOOD, ''),
         })
         self.write('/usr/bin/unattended-upgrade')
@@ -111,14 +112,24 @@ class Baseline(fx.HostCase):
         self.host.answers['systemctl is-enabled'] = lambda argv: (
             (4, 'not-found\n', '') if argv[2].startswith('update-policy') else (0, 'enabled\n', ''))
         lines = self.drift({'lastAlertError': 'exit 7'})
-        self.assertEqual(len(lines), 5, lines)
+        self.assertEqual(len(lines), 6, lines)
         self.assertIn('unattended-upgrades restarts by itself (Unattended-Upgrade::Automatic-Reboot is "true")',
                       lines[0])
         self.assertIn('update-policy.timer is installed but not-found, not enabled: pending restarts are neither '
                       'made nor reported', lines[1])
         self.assertIn('update-policy-baseline.timer is installed but not-found', lines[2])
         self.assertIn('update-policy-boot.service is installed but not-found', lines[3])
-        self.assertEqual(lines[4], 'the last alert failed: exit 7')
+        self.assertIn('update-policy-logins.service is installed but not-found', lines[4])
+        self.assertEqual(lines[5], 'the last alert failed: exit 7')
+
+    def test_the_failed_login_watch_not_running_or_its_alert_failing_is_drift(self):
+        self.host.answers['systemctl is-active'] = (3, 'inactive\n', '')
+        self.assertEqual(self.drift(), ['update-policy-logins.service is inactive, not running: failed ssh logins '
+                                        'are not watched (systemctl restart update-policy-logins)'])
+        self.host.answers['systemctl is-active'] = (3, 'activating\n', '')      # restarting after a stop: fine
+        self.assertEqual(self.drift(), [])
+        self.m.write_state({'lastAlertError': 'exit 9'}, 'logins')
+        self.assertEqual(self.drift(), ['the last failed-login alert failed: exit 9'])
 
     def test_a_failed_tick_unit_is_drift(self):
         self.host.answers['systemctl is-failed'] = lambda argv: (
@@ -193,6 +204,55 @@ class Baseline(fx.HostCase):
             self.assertEqual(self.drift(baseline={'diskPercent': 96}), [])
         self.assertEqual(self.drift(baseline={'diskPaths': ['/nope']}),
                          ['cannot read the disk of /nope (No such file or directory)'])
+
+    def test_a_backup_missing_or_older_than_its_hours_is_drift(self):
+        self.write('/srv/backup/last-ok', mtime=self.now - fx.datetime.timedelta(hours=30))
+        backups = [{'path': '/srv/backup/last-ok', 'maxHours': 26}, {'path': '/srv/other/last-ok', 'maxHours': 2}]
+        self.assertEqual(self.drift(baseline={'backups': backups}), [
+            'backup missed: /srv/backup/last-ok is 30 h old (more than 26 h)',
+            'backup missed: /srv/other/last-ok does not exist (no backup has finished)'])
+        self.assertEqual(self.drift(baseline={'backups': [dict(backups[0], maxHours=31)]}), [])
+        with self.assertRaisesRegex(fx.settings.MachineFileError, 'maxHours'):
+            fx.make_settings(baseline={'backups': [{'path': '/srv/backup/last-ok'}]})
+        with self.assertRaisesRegex(fx.settings.MachineFileError, 'absolute path'):
+            fx.make_settings(baseline={'backups': [{'path': 'last-ok', 'maxHours': 26}]})
+
+    def watch(self, s, state):
+        acts, st = baseline.watch(self.host, s, state, self.now)
+        return [a[1:] for a in acts], st
+
+    def test_a_full_disk_a_new_port_and_a_missed_backup_alert_at_the_first_tick_that_sees_them(self):
+        s = fx.make_settings(baseline={'ports': ['tcp/22'], 'backups': [{'path': '/srv/b/ok', 'maxHours': 26}]})
+        self.ports(tcp=[('00000000:1F90', '00000000:0000', '0A', 4242)])
+        self.write('/proc/77/comm', 'python3\n')
+        os.makedirs(self.root + '/proc/77/fd')
+        os.symlink('socket:[4242]', self.root + '/proc/77/fd/5')
+        full = os.statvfs_result((4096, 4096, 1000, 50, 40, 0, 0, 0, 0, 255))
+        with mock.patch.object(baseline.os, 'statvfs', return_value=full):
+            acts, st = self.watch(s, {})
+            self.assertEqual(acts, [
+                ('new-port', 'listening on tcp 0.0.0.0:8080 (python3): not in baseline.ports'),
+                ('disk-full', 'disk / is 96% full (more than 90%)'),
+                ('backup-missed', 'backup missed: /srv/b/ok does not exist (no backup has finished)')])
+            self.assertEqual(self.watch(s, st), ([], st))         # the next ticks: the daily baseline repeats it
+        self.assertEqual(self.watch(fx.make_settings(), {}), ([], {}))      # no ports list, no backups: nothing
+
+    def test_a_problem_that_comes_back_alerts_again_at_most_once_a_day(self):
+        s = fx.make_settings(baseline={'ports': []})
+        self.ports(tcp=[('00000000:1F90', '00000000:0000', '0A', 1)])
+        acts, st = self.watch(s, {})
+        self.assertEqual([a[0] for a in acts], ['new-port'])
+        self.ports()
+        acts, st = self.watch(s, st)                                         # gone: nothing to say
+        self.ports(tcp=[('00000000:1F90', '00000000:0000', '0A', 1)])
+        self.now += fx.datetime.timedelta(hours=2)
+        self.assertEqual(self.watch(s, st)[0], [])                           # back within the day: no second alert
+        self.ports()
+        self.now += fx.datetime.timedelta(hours=23)
+        acts, st = self.watch(s, st)
+        self.assertEqual(st, {})                                             # gone after a day: forgotten
+        self.ports(tcp=[('00000000:1F90', '00000000:0000', '0A', 1)])
+        self.assertEqual([a[0] for a in self.watch(s, st)[0]], ['new-port'])
 
     def ports(self, tcp=(), tcp6=(), udp=(), udp6=()):
         for name, rows in (('tcp', tcp), ('tcp6', tcp6), ('udp', udp), ('udp6', udp6)):
@@ -308,6 +368,18 @@ MUTATIONS = {
     'Match blocks: -C for each user': (
         'baseline', "    for user in s['baseline']['sshUsers']:", "    for user in []:",
         'Baseline.test_a_match_block_that_allows_passwords_is_seen'),
+    'a missed backup is drift': (
+        'baseline', "        if age > b['maxHours'] * 3600:", "        if False:",
+        'Baseline.test_a_backup_missing_or_older_than_its_hours_is_drift'),
+    'the watch alerts what it sees first': (
+        'baseline', "    new = [(k, found[k]) for k in found if k not in seen]", "    new = []",
+        'Baseline.test_a_full_disk_a_new_port_and_a_missed_backup_alert_at_the_first_tick_that_sees_them'),
+    'the watch forgets after a day': (
+        'baseline', "if k in found or now - (tick.parse(v) or now) < REALERT}", "if k in found}",
+        'Baseline.test_a_problem_that_comes_back_alerts_again_at_most_once_a_day'),
+    'the failed-login watch must run': (
+        'baseline', "    if word not in ('active', 'activating', 'reloading'):", "    if False:",
+        'Baseline.test_the_failed_login_watch_not_running_or_its_alert_failing_is_drift'),
     'facts it cannot read are drift': (
         'baseline', "        return out + [cfg]", "        return out",
         'Baseline.test_facts_it_cannot_read_are_drift'),
