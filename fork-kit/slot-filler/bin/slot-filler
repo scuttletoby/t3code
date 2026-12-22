@@ -26,8 +26,9 @@ Each run (one at a time: a flock; a second run exits at once):
     older than maxAgeMinutes, as usage-guard does). An item (or the defaults) may name an ordered list of accounts:
     the first one with usage left on that machine is used, and kept in the marker; a machine's `accounts` map runs
     an account as the one that machine has (or never, null), and its `kinds` say what it takes. A brief for another
-    machine goes inline (with the machine's `inlinePreamble`), and a new start is refused there when it names a file
-    in this machine's own folders (`serverOnlyPaths`). An item's PRs live in its `repo` (default: the config's);
+    machine goes inline (with the machine's `inlinePreamble`; a brief rendered from an item's `template` + `vars`
+    goes inline on every machine), and a new start is refused there when it names a file in this machine's own
+    folders (`serverOnlyPaths`). An item's PRs live in its `repo` (default: the config's);
     a machine runs it only in its project for that repo (`projects`), never in another. Each start writes the intent
     marker first, then asks
     POST /api/fork/delegate (the server's own delegate_task as the parent thread), then moves the item to started/

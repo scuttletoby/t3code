@@ -15,6 +15,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 THIS = os.path.abspath(__file__)
 KIT = os.path.dirname(os.path.dirname(THIS))
 BIN = os.environ.get('SLOT_FILLER_BIN') or os.path.join(KIT, 'bin', 'slot-filler')
+# The repository's own brief templates (.t3code/briefs/), each with sample vars for its test.
+REPO_TEMPLATES = os.path.join(os.path.dirname(os.path.dirname(KIT)), '.t3code', 'briefs')
+TEMPLATE_SAMPLES = {'writer': {'task': 'Retry the login', 'issues': '#1 S2'},
+                    'design': {'task': 'Merge by auto-merge', 'issues': '#2 S7'},
+                    'lens': {'pr': 3, 'head': 'a' * 40, 'lens': 'code'}}
 UTC = datetime.timezone.utc
 NOW = datetime.datetime(2026, 11, 21, 12, 0, 0, tzinfo=UTC)
 HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
@@ -3144,6 +3149,19 @@ class AddItem(Base):
         self.assertEqual(self.queue_names(), [])
         self.assertEqual(self.add(it)[0], 0)
         self.assertEqual(sf.read_json(os.path.join(self.q, 't1.json')), it)
+
+    def test_the_repo_templates_render_with_their_sample_vars(self):
+        self.cfg['briefTemplates'] = REPO_TEMPLATES
+        self.assertEqual(sorted(n[:-3] for n in os.listdir(REPO_TEMPLATES) if n.endswith('.md')),
+                         sorted(TEMPLATE_SAMPLES))
+        f = sf.Filler(self.cfg, self.w)
+        for name, given in TEMPLATE_SAMPLES.items():
+            with self.subTest(template=name):
+                it, why = f.check_item({'id': name, 'title': name, 'kind': 'lens' if name == 'lens' else 'writer',
+                                        'template': name, 'vars': given}, name)
+                self.assertIsNone(why)            # a {field} without a sample var (or a sample it lacks) is refused
+                with open(it['brief']) as fh:
+                    self.assertIsNone(sf.TEMPLATE_FIELD_RE.search(fh.read()))
 
     def test_a_kind_no_allowed_machine_takes_is_refused(self):
         self.cfg['machines']['local']['kinds'] = ['lens', 'other']
