@@ -82,6 +82,26 @@ class Idle(Case):
         code, lines = self.run_cleaner(cfg)                      # runs again: nothing left to do
         self.assertEqual((code, [line for line in lines if line.startswith('deleted ')]), (0, []))
 
+    def test_the_run_folders_fork_precheck_keeps_go_7_days_after_they_last_changed(self):
+        """#2387: built in, with no idle section: fork-precheck keeps a run folder after a failure, and they never
+        grow without end. Its other entries stay; a must-keep path over it leaves it out (it may only keep more)."""
+        runs = ('home', '.local', 'state', 'fork-precheck', 'runs')
+        old = self.age(self.file(os.path.join(self.mkdir(*runs, 'run-20261201T000000Z-a1'), 'rerun.sh'), 'x'), 8)
+        young = self.age(self.file(os.path.join(self.mkdir(*runs, 'run-20261220T000000Z-b2'), 'rerun.sh'), 'x'), 3)
+        other = self.age(self.mkdir(*runs, 'notes'), 30)
+        self.age(os.path.dirname(old), 8)
+        self.age(os.path.dirname(young), 3)
+        plan = self.plan(self.cfg())
+        self.assertIn('runs: 7 days)', self.assertDeletes(plan, os.path.dirname(old), 'idle').why)
+        for path in (os.path.dirname(young), other):
+            self.assertNotCandidate(plan, path)
+        code, lines = self.run_cleaner(self.cfg())
+        self.assertEqual(code, 0, lines)
+        self.assertEqual([os.path.lexists(p) for p in (os.path.dirname(old), os.path.dirname(young), other)],
+                         [False, True, True])
+        keep = self.cfg(mustKeep=[os.path.join(self.home, '.local', 'state')])
+        self.assertEqual(keep.idle_roots, frozenset())
+
     def test_the_newest_change_inside_counts(self):
         one = self.server('plugins', 'a', '.local', 'one')
         cfg = self.idle_cfg(self.servers())

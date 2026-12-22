@@ -579,6 +579,9 @@ key, when set, replaces vp's step in any project: lint replaces vp fmt and vp li
 that only check), test replaces vp test run (it runs whenever tests run, touched or not; *.test.py, *.test.sh and
 node --test files still run by themselves). Not a vp project and no key, or an empty list: a note that no command
 is configured, never a failure. An index that cannot be read, or a malformed precheck key, fails.
+Each run has its own folder in ~/.local/state/fork-precheck/runs/: removed when nothing failed, else kept and printed
+with the commands that rerun only what failed (its rerun.sh; vitest narrowed to the failed files by its report).
+fork-cleaner removes a kept one 7 days after it last changed.
 Exit 0: all passed; 1: a step failed (each step still runs; also when the capacity check then said NOT OK); 2: a
 wrong call, not a checkout, or the capacity check could not answer (any exit but 0 or 1, as a t3-capacity that takes
 no --kind gives) when nothing had failed; 3: the capacity check said NOT OK and nothing had failed (fmt, lint and
@@ -794,9 +797,59 @@ def config_ref(prog, top, base, default, head, tmp):
     return head
 
 
-def fork_checks(prog, top, base):
+# The run folder (#2387): on a failure fix in place and rerun only what failed. Each run gets its own folder here: the
+# fork checks' scripts as the base has them, a failing check's whole output and vitest's report. It is removed when
+# nothing failed, else kept with rerun.sh, the commands of the failed steps only; fork-cleaner's idle rule removes a
+# kept one 7 days after it last changed (its built-in entry for this folder, cleaner/lib/cleaner/config.py).
+RUNS_DIR = '~/.local/state/fork-precheck/runs'
+VITEST_REPORT = 'vitest.json'
+
+
+class Run:
+    def __init__(self):
+        root = os.path.expanduser(RUNS_DIR)
+        os.makedirs(root, mode=0o700, exist_ok=True)
+        self.path = tempfile.mkdtemp(prefix=time.strftime('run-%Y%m%dT%H%M%SZ-', time.gmtime()), dir=root)
+        self.reruns = []
+
+    def failed(self, argv, output=None, name=None):
+        """A failed step: its command reruns it alone; its whole output, when captured, goes to <n>-<name>.log."""
+        self.reruns.append(list(argv))
+        if output:
+            log = f'{len(self.reruns)}-{re.sub(r"[^A-Za-z0-9._-]", "_", name or "step")}.log'
+            with open(os.path.join(self.path, log), 'w', encoding='utf-8') as f:
+                f.write(output)
+
+    def end(self, prog, top):
+        """Removes the folder when no step with a command failed; else keeps it and says what reruns the failed."""
+        if not self.reruns:
+            shutil.rmtree(self.path, True)
+            return
+        lines = [shlex.join(argv) for argv in self.reruns]
+        with open(os.path.join(self.path, 'rerun.sh'), 'w', encoding='utf-8') as f:
+            f.write('#!/bin/sh\n# what failed in this fork-precheck run, and only that\nset -e\ncd '
+                    + shlex.quote(top) + '\n' + '\n'.join(lines) + '\n')
+        _say(prog, f'kept the run folder {self.path} (fork-cleaner removes it 7 days after it last changed); rerun '
+                   f'only what failed, from {top} (or sh {os.path.join(self.path, "rerun.sh")}):')
+        for line in lines:
+            print(f'  {line}', flush=True)
+
+
+def vitest_failed(run, top):
+    """The test files vitest's report in the run folder names as failed (relative to top), or None: no report."""
+    try:
+        with open(os.path.join(run.path, VITEST_REPORT), encoding='utf-8') as f:
+            report = json.load(f)
+        files = [os.path.relpath(r['name'], top) for r in report['testResults'] if r.get('status') == 'failed']
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return None
+    return files or None
+
+
+def fork_checks(prog, top, base, run):
     """Runs the fork checks; returns (the failed steps' names, whether they ran), printing only failing lines. A base
-    without them (no fork-checks.yml and no fork check script: a project that uses the fork's CI) is a note."""
+    without them (no fork-checks.yml and no fork check script: a project that uses the fork's CI) is a note. REF's
+    scripts are copied into the run folder, so a failed check's rerun runs the script it ran."""
     code, default, err = _run([GIT, '-C', top, 'rev-parse', '--verify', '--quiet', f'{base}^{{commit}}'], timeout=30)
     code2, mb, err2 = _run([GIT, '-C', top, 'merge-base', base, 'HEAD'], timeout=30)
     code3, head, err3 = _run([GIT, '-C', top, 'rev-parse', 'HEAD'], timeout=30)
@@ -807,29 +860,28 @@ def fork_checks(prog, top, base):
     if has_fork_checks(top, base) is False:
         _say(prog, f'no fork checks in this project ({FORK_CHECKS_WORKFLOW} is not in {base}): skipped')
         return [], False
-    tmp = tempfile.mkdtemp(prefix='fork-precheck-')
-    try:
-        values = {'DEFAULT_SHA': config_ref(prog, top, base, default.strip(), head.strip(), tmp),
-                  'BASE_SHA': mb.strip(), 'HEAD_SHA': head.strip()}
-        cmds, problem = fork_check_commands(top, base, values, tmp)
-        if cmds is None:
-            _say(prog, f'fork checks FAILED: {problem}', err=True)
-            return ['fork checks (not runnable)'], True
-        failed = []
-        for name, cmd in cmds:
-            code, out, err = _run_check(prog, name, cmd, top)
-            if code == 0:
-                continue
-            lines = [ln for ln in (err or out).splitlines() if ln.strip()] or [f'exit {code}, no output']
-            _say(prog, f'{name} check FAILED (exit {code}):', err=True)
-            for ln in lines[:FORK_CHECK_LINES]:
-                print(f'  {ln}', file=sys.stderr)
-            if len(lines) > FORK_CHECK_LINES:
-                print(f'  ... +{len(lines) - FORK_CHECK_LINES} more', file=sys.stderr)
-            failed.append(f'{name} check (exit {code})')
-        return failed, True
-    finally:
-        shutil.rmtree(tmp, True)
+    tmp = os.path.join(run.path, 'fork-checks')
+    os.makedirs(tmp, exist_ok=True)
+    values = {'DEFAULT_SHA': config_ref(prog, top, base, default.strip(), head.strip(), tmp),
+              'BASE_SHA': mb.strip(), 'HEAD_SHA': head.strip()}
+    cmds, problem = fork_check_commands(top, base, values, tmp)
+    if cmds is None:
+        _say(prog, f'fork checks FAILED: {problem}', err=True)
+        return ['fork checks (not runnable)'], True
+    failed = []
+    for name, cmd in cmds:
+        code, out, err = _run_check(prog, name, cmd, top)
+        if code == 0:
+            continue
+        lines = [ln for ln in (err or out).splitlines() if ln.strip()] or [f'exit {code}, no output']
+        _say(prog, f'{name} check FAILED (exit {code}):', err=True)
+        for ln in lines[:FORK_CHECK_LINES]:
+            print(f'  {ln}', file=sys.stderr)
+        if len(lines) > FORK_CHECK_LINES:
+            print(f'  ... +{len(lines) - FORK_CHECK_LINES} more', file=sys.stderr)
+        failed.append(f'{name} check (exit {code})')
+        run.failed(cmd, out + err, f'{name}-check')
+    return failed, True
 
 
 # --push also runs the `fast` parts of the check record config (fork-ci check-record, #1858) that the commits reach:
@@ -839,7 +891,7 @@ CHECK_RECORD_CONFIG = '.github/fork-check-record.json'
 CHECK_RECORD_SCRIPTS = ('fork-ci/actions/check-record/check_record.py', 'fork-ci/actions/git-clean/git_clean.py')
 
 
-def record_fast_parts(prog, top, base):
+def record_fast_parts(prog, top, base, run):
     """Runs the fast parts REF's check record config names that the commits from the merge-base to HEAD reach;
     returns the failed ones. Nothing when REF has no config."""
     config = _show(top, base, CHECK_RECORD_CONFIG)
@@ -890,6 +942,7 @@ def record_fast_parts(prog, top, base):
             for ln in lines[-FORK_CHECK_LINES:]:
                 print(f'  {ln}', file=sys.stderr)
             failed.append(f'check record part {name} (exit {code})')
+            run.failed(argv, out + err, f'{name}-part')
     return failed
 
 
@@ -1083,6 +1136,14 @@ def precheck(argv):
         _say(prog, f'no changed files against {base}: nothing to check')
         return 0
     _say(prog, f'{len(files)} changed file(s) against {base}')
+    run = Run()
+    try:
+        return _precheck_steps(prog, top, base, files, fetched, push, tests_on, kind, fork_on, run)
+    finally:
+        run.end(prog, top)
+
+
+def _precheck_steps(prog, top, base, files, fetched, push, tests_on, kind, fork_on, run):
     paths = [f if not f.startswith('-') else f'./{f}' for f in files]
     failed, differ = ([] if fetched else [f'base fetch ({base})']), []
     if push:     # fmt and lint read the files on disk: a checked file that differs from HEAD is not what is pushed
@@ -1113,6 +1174,7 @@ def precheck(argv):
             code, _, _ = _run(step, cwd=top, capture=False)
             if code != 0:
                 failed.append(f'lint: {shlex.join(step)} (exit {code})')
+                run.failed(step)
     elif not vp_proj:
         done = ['no lint']
         _say(prog, f'note: no lint command configured (not a vp project; set precheck.lint in {PROJECT_INDEX})')
@@ -1134,6 +1196,7 @@ def precheck(argv):
             _say(prog, ' '.join(step))
             code, _, _ = _run(step + ['--no-error-on-unmatched-pattern'] + paths, cwd=top, capture=False)
             if code != 0:
+                run.failed(step + ['--no-error-on-unmatched-pattern'] + paths)
                 failed.append(f'{label} (exit {code}' + (': heavy gave up waiting for memory, heavy.slice is full; '
                                                          'run it again later' if label == 'lint' and lint_job
                                                          and code == 76 else '') + ')')
@@ -1144,13 +1207,13 @@ def precheck(argv):
         _say(prog, 'fork checks (fork-checks.yml\'s node steps; commits to HEAD)')
         if not push and code == 0 and dirty.strip():
             _say(prog, 'note: uncommitted changes are not in the fork checks (they read commits, as CI does)')
-        fork_failed, ran = fork_checks(prog, top, base)
+        fork_failed, ran = fork_checks(prog, top, base, run)
         failed += fork_failed
         done += ['fork checks'] if ran else []
     record = push and _show(top, base, CHECK_RECORD_CONFIG) is not None
     if record:
         _say(prog, f'check record: the fast parts the commits reach ({CHECK_RECORD_CONFIG} at {base})')
-        failed += record_fast_parts(prog, top, base)
+        failed += record_fast_parts(prog, top, base, run)
         done.append('check record fast parts')
     tests = touched_tests(top, files) if tests_on else []
     own_tests, skipped = own.get('test') if tests_on else None, []
@@ -1163,6 +1226,8 @@ def precheck(argv):
     elif own_tests == []:
         _say(prog, f'note: no test command configured (precheck.test in {PROJECT_INDEX} is empty)')
     cmds = test_commands(tests, vp or ['vp'], own_tests)
+    vitest = [*(vp or ['vp']), 'test', 'run']
+    report = ['--reporter=default', '--reporter=json', f'--outputFile.json={os.path.join(run.path, VITEST_REPORT)}']
     what = f'{len(tests)} test file(s)' if own_tests is None else f'{len(cmds)} test command(s)'
     if cmds:
         gate = shutil.which('t3-capacity')
@@ -1194,10 +1259,13 @@ def precheck(argv):
             failed.append(f'the {what} did not run: this machine runs agents\' tests as heavy jobs '
                           '(ruleGuard.testJobs) and no `heavy` is on PATH; they never run bare')
         for cmd in cmds if job is not None else []:
+            ours = own_tests is None and cmd[:len(vitest)] == vitest   # vitest's report names the failed files
             cmd = job + cmd
             _say(prog, ' '.join(cmd))
-            code, _, _ = _run(cmd, cwd=top, capture=False)
+            code, _, _ = _run(cmd + report if ours else cmd, cwd=top, capture=False)
             if code != 0:
+                only = vitest_failed(run, top) if ours else None
+                run.failed(job + vitest + only if only else cmd)
                 failed.append(f'{" ".join(cmd)} (exit {code}' + (': heavy gave up waiting for memory, heavy.slice is '
                                                                  'full; run it again later' if job and code == 76
                                                                  else '') + ')')
