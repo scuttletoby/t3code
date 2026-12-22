@@ -121,10 +121,7 @@ def _judge_one(n, c, issue, block, owner_label):
         return
     if c.new and issue['state'] == 'CLOSED' and (block is None or issue['stateReason'] in ('NOT_PLANNED', 'DUPLICATE')):
         yield 'it is closed, so `new:` would be lost. Name an open issue for that work'
-    if block is None:
-        if c.done:
-            yield (f'it has no state block, so no {_steps(c.done)}. Write `Part of #{n}: what is done` in words, or give '
-                   'the issue a block')
+    if block is None:   # one single step: `done S1` is words, a comment, as `what is done` is
         return
     unknown = [s for s in c.done if s not in block.steps]
     if unknown:
