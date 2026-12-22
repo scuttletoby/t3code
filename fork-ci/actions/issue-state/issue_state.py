@@ -2,6 +2,7 @@
 """issue-state: a pull request says what it does to issues (check), and merging it updates them (merge).
 
   python3 -I -B issue_state.py check --repo OWNER/NAME --pr N [--config .t3code/issues.json]
+  python3 -I -B issue_state.py check --repo OWNER/NAME --body-file FILE|- [--pr N] [--head BRANCH] [--config ..]
   python3 -I -B issue_state.py merge --repo OWNER/NAME [--config .t3code/issues.json] [--dry-run]
 
 Off unless the config has a `state` section. The texts are in issue_text.py, the rules in README.md next to this file.
@@ -337,6 +338,25 @@ ISSUE = ('__typename ... on Issue { number title body state stateReason createdA
 PR = 'number title body author { __typename login } headRefName'
 
 
+def issue_fields(numbers):
+    return ' '.join(f'i{n}: issueOrPullRequest(number: {n}) {{ {ISSUE} }}' for n in numbers)
+
+
+def issues_in(found, numbers):
+    """GitHub.issues() of one query's answer."""
+    out = {}
+    for n in numbers:
+        x = found.get(f'i{n}')
+        if x and x['__typename'] == 'Issue' and x['number'] == n \
+                and x['repository']['nameWithOwner'] == found['nameWithOwner']:
+            reopened = x['timelineItems']['nodes']
+            out[n] = {**{k: x[k] for k in ('number', 'title', 'state', 'stateReason', 'createdAt', 'lastEditedAt')},
+                      'body': x['body'] or '',
+                      'labels': [lab['name'] for lab in x['labels']['nodes']],
+                      'reopenedAt': reopened[0]['createdAt'] if reopened else None}
+    return out
+
+
 class GitHub:
     def __init__(self, run, repo):
         self.run, self.repo = run, repo
@@ -376,16 +396,7 @@ class GitHub:
         """{number: issue} of those that are issues of this repository (not a pull request, not moved, not deleted)."""
         out, numbers = {}, sorted(numbers)
         for i in range(0, len(numbers), BATCH):
-            found = self.query(' '.join(f'i{n}: issueOrPullRequest(number: {n}) {{ {ISSUE} }}' for n in numbers[i:i + BATCH]))
-            for n in numbers[i:i + BATCH]:
-                x = found.get(f'i{n}')
-                if x and x['__typename'] == 'Issue' and x['number'] == n \
-                        and x['repository']['nameWithOwner'] == found['nameWithOwner']:
-                    reopened = x['timelineItems']['nodes']
-                    out[n] = {**{k: x[k] for k in ('number', 'title', 'state', 'stateReason', 'createdAt', 'lastEditedAt')},
-                              'body': x['body'] or '',
-                              'labels': [lab['name'] for lab in x['labels']['nodes']],
-                              'reopenedAt': reopened[0]['createdAt'] if reopened else None}
+            out.update(issues_in(self.query(issue_fields(numbers[i:i + BATCH])), numbers[i:i + BATCH]))
         return out
 
     def with_edits(self, issue, merged):
@@ -440,6 +451,26 @@ def check(github, number, config):
     except Exception as e:   # noqa: BLE001 - this list only warns, so it never changes the result
         near, unread = [], f'the open issues were not searched for the changed files: {e}'
     return ('lacking' if problems else 'ok'), problems, effects, near, unread
+
+
+def check_body(github, body, number, head, config):
+    """check() of a body that is not on GitHub yet: agent-guards' issues-named-guard runs it before `gh pr create|edit`
+    (#2484). One query at most, for the named issues and pull request `number` (None: a new one from the branch
+    `head`). The open issues are not searched for the changed files: that part only warns."""
+    claims, _, closing = it.claims(body, github.repo)
+    named = [] if len(claims) > MAX_ISSUES else list(dict.fromkeys([*claims, *closing]))[:MAX_ISSUES]
+    if len(named) > BATCH:
+        raise rc.Unclear(f'the body names {len(named)} issues, more than one query reads ({BATCH})')
+    fields = ([f'pullRequest(number: {number}) {{ {PR} state }}'] if number else []) + ([issue_fields(named)] if named else [])
+    found = github.query(' '.join(fields)) if fields else {}
+    pr = found.get('pullRequest') if number else {'author': None, 'headRefName': head or '', 'state': 'OPEN'}
+    if not pr:
+        raise rc.Unclear(f'no pull request #{number}')
+    why = 'closed' if pr['state'] != 'OPEN' else exempt(pr, config)
+    if why:
+        return f'not checked ({why})', [], [], [], ''
+    problems, effects = judge(number or 0, body, github.repo, issues_in(found, named), config['ownerLabel'])
+    return ('lacking' if problems else 'ok'), problems, effects, [], ''
 
 
 def nearby(github, number, changed, named):
@@ -544,9 +575,19 @@ def cli(argv=None, env=None, gh=None, out=print, now=None):
     p.add_argument('--pr', type=int)
     p.add_argument('--config', default='.t3code/issues.json')
     p.add_argument('--dry-run', action='store_true')
+    p.add_argument('--body-file', help='check only: this body instead of the pull request\'s on GitHub (- is stdin)')
+    p.add_argument('--head', help='with --body-file and no --pr: the branch of the new pull request')
     a = p.parse_args(argv)
-    if not rc.REPOSITORY.match(a.repo) or (a.command == 'check' and not a.pr):
-        p.error('--repo must be owner/name, and check needs --pr')
+    if not rc.REPOSITORY.match(a.repo) or (a.command == 'check' and not a.pr and a.body_file is None):
+        p.error('--repo must be owner/name, and check needs --pr or --body-file')
+    body = None
+    if a.command == 'check' and a.body_file is not None:
+        try:
+            with (open(0, encoding='utf-8', closefd=False) if a.body_file == '-' else
+                  open(a.body_file, encoding='utf-8')) as f:
+                body = f.read()
+        except (OSError, ValueError) as e:
+            p.error(f'--body-file: {e}')
     try:
         config = load_config(a.config)
     except ConfigError as e:
@@ -562,14 +603,16 @@ def cli(argv=None, env=None, gh=None, out=print, now=None):
         except rc.Unclear as e:
             out(f'::error::issue-state: {rc.escape(e)}; the next run makes up for this one')
             return 1
-    strict = config['mode'] == 'require' and a.pr >= config['requireFrom']
-    level = 'error' if strict else 'warning'
+    # a new pull request (no --pr) gets a number past every one so far
+    strict = config['mode'] == 'require' and (a.pr or config['requireFrom']) >= config['requireFrom']
+    level, which = ('error' if strict else 'warning'), f'#{a.pr}' if a.pr else 'the new pull request'
     try:
-        status, problems, effects, near, unread = check(github, a.pr, config)
+        status, problems, effects, near, unread = (check(github, a.pr, config) if body is None else
+                                                   check_body(github, body, a.pr, a.head, config))
     except Exception as e:   # noqa: BLE001 - an unforeseen error is a "could not read", never a quiet pass
         why = str(e) if isinstance(e, rc.Unclear) else f'unexpected {type(e).__name__}: {e}'
         status, problems, effects, near, unread = 'could-not-read', [why], [], [], ''
-    lines = [f'### issue-state: #{a.pr} {status}', '']
+    lines = [f'### issue-state: {which} {status}', '']
     for problem in problems:
         out(f'::{level}::issue-state: {rc.escape(problem)}')
         lines.append(f'- {problem}')
@@ -587,7 +630,7 @@ def cli(argv=None, env=None, gh=None, out=print, now=None):
         lines += ['', 'Open issues that name a file this changes (is their text still true?):', *(f'- {s}' for s in shown)]
     if unread:
         out(f'::notice::issue-state: {rc.escape(unread)}')
-    out(f'issue-state: #{a.pr} {status}')
+    out(f'issue-state: {which} {status}')
     rc.append(env.get('GITHUB_STEP_SUMMARY'), '\n'.join(lines) + '\n')
     rc.append(env.get('GITHUB_OUTPUT'), f'status={status.split(" (")[0].replace(" ", "-")}\n')
     return 1 if strict and problems else 0
