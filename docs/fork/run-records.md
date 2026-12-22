@@ -62,6 +62,21 @@ Put these anywhere in the `delegate_task` task text:
     that decides: `[run-estimate: 30-40m]` and further down `[run-estimate: 1h 2M tokens]` refuses
     `30-40m`, so a typo in the real tag is counted, not hidden. Only when no tag decides is the
     first one passed over refused.
+- `[run-budget: tokens=2M]`: the most tokens the task may use, counted as the summary counts them
+  (input, cache included, plus output) over all of the task's runs: a restart's continuation, a
+  Continue or a usage-limit reset counts on from the total, never from 0. The count takes `,`
+  groups, `k`, `M` (here always million), `B`, `thousand`, `million`, `billion` and `1e6`.
+  - When one of the task's provider turns starts or ends past the budget, its run is stopped with
+    upstream's Stop. The task ends interrupted, and its result, delivered to the parent as any other,
+    ends with how many of how many tokens it used and how to go on: delegate it again with a higher
+    budget. A turn that is running is not cut off mid-way, so a task can end above its budget by
+    up to one turn; a task whose last turn passed the budget and finished is not stopped.
+  - No tag, a tag that cannot be read (logged once as a warning) or a task that already ended:
+    nothing is stopped. Only tasks delegated from a thread on this machine; a task from a linked
+    machine is not budgeted here yet.
+  - It reads the same records as the rest and keeps no file. Each run is stopped at most once (a
+    run that has a Stop already, a person's or the budget's, is left alone), and after a server
+    restart the next turn of the task is checked again.
 - Characters are what a person sees: an emoji or a letter with its accent counts as one, and a cut
   never splits one.
 

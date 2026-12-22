@@ -61,6 +61,7 @@ import * as OrchestratorStateSources from "./orchestratorStateSources.ts";
 import * as OwnerQuestionThreadEnd from "./ownerQuestionThreadEnd.ts";
 import * as OwnerViews from "./ownerViews/ownerViewsRpc.ts";
 import * as SteerIn from "./steerIn.ts";
+import * as TaskBudget from "./budgets/taskBudget.ts";
 import * as Supervisor from "./supervise/Supervisor.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
@@ -119,6 +120,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   StopFinishedChildren.layer,
   // A person's steer parked for an earlier run joins the thread's next steerable turn (issue 1499).
   SteerIn.layer,
+  // A delegated task past its `[run-budget: tokens=N]` is stopped, its parent told why (issue 860).
+  TaskBudget.layer,
   // A queue that only the restart held, on a thread with nothing cut, starts once the server is ready.
   QueuedRunsAtReady.layer,
   // Host tools: the outside input marks of deleted threads move to their live children (issue 885).

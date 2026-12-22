@@ -276,6 +276,37 @@ export function parseEstimate(text: string): RunEstimate | null {
   return readEstimateTag(text)?.estimate ?? null;
 }
 
+const BUDGET_TAGS = /\[run-budget:([^\][\n]*)(\]?)/giu;
+/** `tokens=2M`, `tokens = 1,500,000`, `tokens=300k`, `tokens=2 million`, `tokens=1e6`. */
+const BUDGET_TEXT =
+  /^tokens\s*=\s*(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?(?:e\+?\d+)?)\s*(k|m|b|thousand|mil|million|billion)?$/iu;
+
+/** What a `[run-budget: tokens=N]` tag says: its token count, or the tag text when unreadable. */
+export interface BudgetTag {
+  readonly tokens: number | null;
+  readonly refused: string | null;
+}
+
+/**
+ * `[run-budget: tokens=2M]` in a text (issue 860), null when there is none. The first closed tag
+ * that fits `MAX_TAG_CHARS` decides, as for the estimate. A count that is not a whole number of
+ * tokens above zero, or any other text, refuses the tag: a refused budget stops nothing.
+ */
+export function readBudgetTag(text: string): BudgetTag | null {
+  const tag = decidingTag(text, BUDGET_TAGS, (candidate) => overTagLimit(candidate) === null);
+  if (tag === null) return null;
+  const match = tag.closed ? BUDGET_TEXT.exec(tag.text) : null;
+  const scaled =
+    match === null
+      ? Number.NaN
+      : Number(match[1]!.replaceAll(",", "")) * TOKEN_SCALES[(match[2] ?? "").toLowerCase()]!;
+  // `1.1M` is 1100000.0000000002 in floating point; `2.5` alone is not a whole token count.
+  const tokens = Math.round(scaled);
+  return Math.abs(scaled - tokens) < 1e-6 && Number.isSafeInteger(tokens) && tokens > 0
+    ? { tokens, refused: null }
+    : { tokens: null, refused: capTagText(tag.text) };
+}
+
 /**
  * `[run-kind: ...]` in a text, cut to `MAX_TAG_CHARS`; null when there is none. The first closed tag
  * decides, as for the estimate. It is refused when it is empty; with no closed tag, the first
