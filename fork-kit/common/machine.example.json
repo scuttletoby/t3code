@@ -484,6 +484,13 @@
       { "name": "build-box", "host": "192.0.2.20", "roles": ["build"] }
     ]
   },
+  "stacks": {
+    "stateRoot": "/var/lib/fork-stacks",
+    "prefix": "stack-",
+    "portBase": 42000,
+    "block": 20,
+    "maxStacks": 8
+  },
   "desk": {
     "pool": "pc",
     "host": "fleet-host.example",
