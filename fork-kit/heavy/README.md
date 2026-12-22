@@ -124,6 +124,13 @@ limits), or when the slice has neither `MemoryMax` nor `MemoryHigh`.
 up and prints the one line. With `HEAVY_KEEP=1`, the inner one gets a scope of its own (outside the outer one).
 `HEAVY_KEEP` is in the command's environment, so commands it starts that also use heavy keep their leftovers too.
 
+**Lock order.** Never wait in heavy (plain or `--kind`) while you hold a lock that a heavy job may wait for. An
+admitted job keeps its reservation and its place under the rule's job ceiling until its command ends, also while
+that command waits for your lock. So your wait for capacity counts the very jobs that wait for you, and neither side
+moves until a time limit ends one of them. heavy cannot see your lock. Take heavy first and your lock inside the job
+(a queued build's wrapper does this), or give the lock back while heavy waits, as a `t3-capacity` loop that gives
+back its slot on each NOT OK does.
+
 ## Memory queue
 
 One queue for every heavy job of a user on the machine (CI jobs, agent builds, test servers), instead of a fixed
