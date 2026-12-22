@@ -963,20 +963,27 @@ def rule_answer():
     return hf.ask(hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__))
 
 
+def level_of(d):
+    """The capacity rule's pressure level in a `heavy facts` answer (free or busy), None without one."""
+    return d.get('level') if isinstance(d, dict) else None
+
+
 def machine_level():
     """(level, why): the machine's memory pressure level by the capacity rule, as t3-capacity reports it (one rule:
     `heavy facts`, whose cache carries the rule's hold-down from read to read); level None when it gave no answer.
-    The queue asks it only while swap is low (lib/heavy_queue.py), whether or not capacityCheck is on."""
+    The queue asks it only while swap is low and capacityCheck is off (lib/heavy_queue.py): with the check on, the
+    level comes with its answer."""
     _, why, d = rule_answer()
-    return (d.get('level') if isinstance(d, dict) else None), why
+    return level_of(d), why
 
 
 def capacity_check(slice_name=None):
-    """(kind, mb) -> (free?, why): this kit's `heavy facts --fresh` for the job (#866), judged by free/v1's reader,
-    with the same 20 s hold of a NOT OK as t3-capacity (lib/heavy_facts.py checked: one source); busy, no answer
+    """(kind, mb) -> (free?, why, level): this kit's `heavy facts --fresh` for the job (#866), judged by free/v1's
+    reader, with the same 20 s hold of a NOT OK as t3-capacity (lib/heavy_facts.py checked: one source); busy, no answer
     within 5 s or a broken answer is not free. Raises CheckCannotRun when this kit's facts can never answer free (the
     capacity rule not installed with it, a broken machine file, a basic tier machine: #981): waiting would only end
-    at --wait. slice_name: heavy's slice (its folder must be listable)."""
+    at --wait. slice_name: heavy's slice (its folder must be listable). level: the capacity rule's pressure level in
+    that answer (level_of), which the queue needs while swap is low: one `heavy facts` run for both."""
     hf = facts_module()
     heavy = hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__)     # tests: a fake `heavy facts`
     if heavy == os.path.realpath(__file__):
@@ -985,8 +992,8 @@ def capacity_check(slice_name=None):
             raise CheckCannotRun(why)
 
     def check(kind, mb):
-        verdict, why, _ = hf.checked(heavy, kind, mb, fresh=True)
-        return verdict == 'free', why
+        verdict, why, d = hf.checked(heavy, kind, mb, fresh=True)
+        return verdict == 'free', why, level_of(d)
     return check
 
 
@@ -1065,7 +1072,7 @@ def run(argv, cfg, job=None):
             # under the queue lock, held until the scope can be counted: two waiters never take the same room
             admission = queue_for(hq, cfg, systemctl, slice_cg, limits, settings=settings)
             try:
-                hq.capacity_wait(lambda: check(None, None), (job or {}).get('wait', DEFAULT_WAIT),
+                hq.capacity_wait(lambda: check(None, None)[:2], (job or {}).get('wait', DEFAULT_WAIT),
                                  settings['pollSeconds'], lock=admission)
             except OSError as e:
                 say(f'memory queue: {e}; not running {argv[0]}')

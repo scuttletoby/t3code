@@ -95,7 +95,8 @@ WAITS_MAX_BYTES = 1 << 20
 SAMPLE_SECONDS = 3
 CAPACITY_SECONDS = 7        # one `heavy facts` answer (heavy_facts.ANSWER_SECONDS, 5) and its hold (HOLD_LOCK_SECONDS,
                             # 2) under the queue lock
-LEVEL_SECONDS = 5           # one `heavy facts` answer for the machine's pressure level (low swap only)
+LEVEL_SECONDS = 5           # one `heavy facts` answer for the machine's pressure level (low swap and no capacity
+                            # check only: with one, its own answer carries the level)
 LEVELS = ('ok', 'elevated', 'severe')   # the capacity rule's pressure levels (lib/capacity_rule.py)
 
 
@@ -374,7 +375,15 @@ class Box:
             level, why = self.level()
         except Exception as e:          # the reader itself failed: unknown, never ok
             return None, f'{e.__class__.__name__}: {e}'
-        return (level, why) if level in LEVELS else (None, why or f'no level in the answer ({level!r})')
+        return self.known_level(level, why)
+
+    @staticmethod
+    def known_level(level, why):
+        """(level, why) for one of LEVELS, else (None, why that names the missing level): a busy answer without
+        one says its busy reason, which alone would read as the level's."""
+        if level in LEVELS:
+            return level, why
+        return None, 'no level' + ('' if level is None else f' ({level!r})') + (f': {why}' if why else '')
 
     def scope_used(self, scope):
         folder = self.folder(scope) if scope else None
@@ -483,7 +492,7 @@ class Queue:
     def lock_wait(self):
         """How long the verbs and the peaks wait for the queue lock: longer than one admit command can hold it."""
         return LOCK_TIMEOUT + (self.cfg['admitTimeoutSeconds'] if self.cfg.get('admitCommand') else 0) + \
-            (CAPACITY_SECONDS if self.capacity else 0) + (LEVEL_SECONDS if self.box.level is not None else 0)
+            (CAPACITY_SECONDS if self.capacity else LEVEL_SECONDS if self.box.level is not None else 0)
 
     def __enter__(self):
         self.take(self.monotonic() + self.lock_wait())
@@ -613,16 +622,10 @@ class Queue:
                     return False, f'{low} and available memory is unknown (no MemAvailable figure in meminfo)', fig
 
         def admit(reason):
-            """The admit, after the level check of low swap: only a job that would start asks the level (a `heavy
-            facts` run under the queue lock), never each waiter on each look while swap stays low for hours."""
-            if low is None:
-                return True, reason, fig
-            level, why = self.box.machine_level()
-            if level is None:
-                return False, (f'{low} and the machine memory pressure is unknown ({why}): cannot tell cold '
-                               f'pages from swapping'), fig
-            if level != 'ok':
-                return False, f'{low} and the machine memory pressure is {level} (the capacity rule)', fig
+            """An admit by the queue's own rule. With low swap it names it (fig 'swapLow'): look() then asks the level,
+            so only a job that would start asks it, never each waiter on each look while swap stays low for hours."""
+            if low is not None:
+                fig['swapLow'] = low
             return True, reason, fig
 
         def need(t):
@@ -715,15 +718,30 @@ class Queue:
         return False, f'the admit command says not now ({what}{detail})'
 
     def ask_capacity(self, kind, mb):
-        """(admit?, reason) from the machine's capacity rule (#866: heavy checks it itself, so a job started right
-        after a NOT OK still waits). Anything but a clear "free" is not now: busy, no answer, a broken answer."""
+        """(admit?, reason, (level, why)) from the machine's capacity rule (#866: heavy checks it itself, so a job
+        started right after a NOT OK still waits). Anything but a clear "free" is not now: busy, no answer, a broken
+        answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked."""
         if self.capacity is None:
-            return True, 'fits'
+            return True, 'fits', None
         try:
-            ok, why = self.capacity(kind, mb)
+            ok, why, level = self.capacity(kind, mb)
         except Exception as e:          # the check itself failed: never a yes
-            ok, why = False, f'{e.__class__.__name__}: {e}'
-        return (True, 'fits') if ok is True else (False, f'the capacity check says not now ({why})')
+            ok, why, level = False, f'{e.__class__.__name__}: {e}', None
+        if ok is not True:
+            return False, f'the capacity check says not now ({why})', None
+        return True, 'fits', (level, why)
+
+    def swap_level(self, low, answer):
+        """(admit?, reason) of a job the queue admits while swap is low (decide: fig 'swapLow'): only at the capacity
+        rule's level ok. answer: (level, why) from the capacity check's own answer, so a start runs one `heavy facts`
+        under the lock, not two; None (capacityCheck off): the box's reader. Unknown waits: never ok."""
+        level, why = self.box.machine_level() if answer is None else self.box.known_level(*answer)
+        if level is None:
+            return False, (f'{low} and the machine memory pressure is unknown ({why}): cannot tell cold pages from '
+                           f'swapping')
+        if level != 'ok':
+            return False, f'{low} and the machine memory pressure is {level} (the capacity rule)'
+        return True, 'fits'
 
     def look(self, t):
         """One look for waiting ticket t (under the lock): the queue's rule, the machine's capacity rule, then the
@@ -736,10 +754,13 @@ class Queue:
         ok, why, fig = self.decide(t, live, self.box.facts(self.cfg))
         refused = False
         if ok:
-            ok, why = self.ask_capacity(t.kind, t.mb)
+            ok, why, level = self.ask_capacity(t.kind, t.mb)
+            refused = not ok
+            if ok and fig.get('swapLow'):   # the queue's own rule, as the room: not a refusal (hookNo)
+                ok, why = self.swap_level(fig['swapLow'], level)
             if ok:
                 ok, why = self.ask_hook(t.mb)
-            refused = not ok
+                refused = not ok
         marks = {'hookNo': refused, 'idleNo': refused and idle and HELD not in why}
         if any(t.data.get(k, False) != v for k, v in marks.items()):
             t.data.update(marks)

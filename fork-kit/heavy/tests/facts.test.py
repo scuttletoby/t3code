@@ -2570,7 +2570,7 @@ class FirstJob(Case):
         def capacity(kind, mb):
             code, d = self.facts('--kind', kind, '--mb', str(mb), '--fresh')
             answers.append((d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['freeMb']))
-            return code == hf.EXIT_FREE, d.get('reason', 'free')
+            return code == hf.EXIT_FREE, d.get('reason', 'free'), d.get('level')
         q = hq.Queue(box, hq.machine_file.fields({}, hq.SETTINGS, 'test'), out=lambda m: None, capacity=capacity)
         with q:
             first, second, third = (q.create('test', mb, f'heavy-test-{i}.scope', 'x')
@@ -2700,7 +2700,7 @@ class FirstJob(Case):
             code, d = self.facts('--kind', kind, '--mb', str(mb), '--fresh')
             verdict, held, _ = hf.hold(f'{kind}:{mb}', 'free' if code == hf.EXIT_FREE else 'busy',
                                        now_ms=int(clock[0] * 1000), folder=holds, who=f'{kind}-{mb}')
-            return verdict == 'free', held or d.get('reason', 'free')
+            return verdict == 'free', held or d.get('reason', 'free'), d.get('level')
 
         for name, head_mb, head_looks, head_goes in (('fits', 3072, True, True), ('never fits', 5400, True, False),
                                                      ('stopped', 3072, False, False)):
@@ -2908,17 +2908,17 @@ class T3Capacity(Case):
             code, out, err = self.cli([sys.executable, '-I', '-B', '-c', ask, HEAVY, '' if mb is None else str(mb),
                                        kind or ''])
             self.assertEqual(code, 0, err)
-            return eval(out)            # (free?, why) from our own print
+            return eval(out)            # (free?, why, level) from our own print
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 2048))      # busy for a build of 2048 MB and a job
         self.assertEqual(self.cli([T3CAP, '--long', '--kind', 'job-build', '2048'])[0], 1)
         self.assertFalse(heavy_check()[0])                               # heavy's plain ask: busy, held from now
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 12288))     # free again a second later
         os.unlink(self.m.cache)
-        free, why = heavy_check('job-build', 2048)
+        free, why, _ = heavy_check('job-build', 2048)
         self.assertEqual((free, why.startswith('held: NOT OK ')), (False, True), f't3-capacity\'s NOT OK: {why}')
-        free, why = heavy_check()
+        free, why, _ = heavy_check()
         self.assertEqual((free, why.startswith('held: NOT OK ')), (False, True), f'heavy\'s own NOT OK: {why}')
-        self.assertEqual(heavy_check('job-test', 512), (True, ''), 'another question is not held')
+        self.assertEqual(heavy_check('job-test', 512), (True, '', 'ok'), 'another question is not held')
 
     def test_the_hold_runs_again_and_meets_old_broken_or_foreign_state(self):
         folder = os.path.join(self.tmp, 'hold')

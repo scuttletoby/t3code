@@ -219,11 +219,12 @@ class QueueTests(unittest.TestCase):
         with q:
             return q.tickets()
 
-    def decide(self, mb, keep=True, **cfg):
+    def decide(self, mb, keep=True, look=False, **cfg):
+        """The queue's rule for a new waiter of mb; look: one whole look (with low swap, the machine's level too)."""
         q = self.queue(**cfg) if cfg else self.q
         me = self.other('me', mb)
         with q:
-            answer = q.decide(me, q.tickets(), self.host.box.facts(q.cfg))
+            answer = q.look(me) if look else q.decide(me, q.tickets(), self.host.box.facts(q.cfg))
         if not keep:
             self.hq().close(me)                     # gone before the next look
         return answer
@@ -371,17 +372,17 @@ class QueueTests(unittest.TestCase):
         # each job for 1 GB of available memory on top, beside ~1 % pressure. Low swap asks nothing more of memory:
         # the job and vmReserveMb fit in available memory, so it starts while the machine is calm
         self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=0)
-        self.assertTrue(self.decide(3072, keep=False)[0])
+        self.assertTrue(self.decide(3072, keep=False, look=True)[0])
         self.host.set_avail(1124, swap_total_mb=4096, swap_free_mb=0)     # 100 + vmReserveMb 1024: just covered
-        self.assertTrue(self.decide(100, keep=False)[0])
+        self.assertTrue(self.decide(100, keep=False, look=True)[0])
         self.host.set_avail(1123, swap_total_mb=4096, swap_free_mb=0)     # the box check still holds it
-        self.assertFalse(self.decide(100, keep=False)[0])
+        self.assertFalse(self.decide(100, keep=False, look=True)[0])
         self.host.set_level('severe')
         self.host.set_avail(2124, swap_total_mb=0, swap_free_mb=0)        # no swap at all: no swap check
-        self.assertTrue(self.decide(100, keep=False)[0])
+        self.assertTrue(self.decide(100, keep=False, look=True)[0])
         self.host.set_avail(2124, swap_total_mb=4096, swap_free_mb=0)     # swapFreeMinMb 0: the swap check is off
-        self.assertFalse(self.decide(100, keep=False)[0])
-        self.assertTrue(self.decide(100, keep=False, swapFreeMinMb=0)[0])
+        self.assertFalse(self.decide(100, keep=False, look=True)[0])
+        self.assertTrue(self.decide(100, keep=False, look=True, swapFreeMinMb=0)[0])
 
     def test_low_swap_waits_while_the_machine_is_under_memory_pressure(self):
         # swap is a machine-wide state: a quiet slice says nothing about other slices swapping hard (skyrpg#2514).
@@ -391,13 +392,13 @@ class QueueTests(unittest.TestCase):
         for level, admit in (('ok', True), ('elevated', False), ('severe', False)):
             with self.subTest(level=level):
                 self.host.set_level(level)
-                ok, why, _ = self.decide(100, keep=False, capacityCheck=False)
+                ok, why, _ = self.decide(100, keep=False, look=True, capacityCheck=False)
                 self.assertEqual(ok, admit, why)
                 if not admit:
                     self.assertIn(f'swap free 214 MB is under swapFreeMinMb 1024 MB and the machine memory pressure '
                                   f'is {level}', why)
         self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=2000)    # enough swap: no machine check
-        self.assertTrue(self.decide(100, keep=False)[0])
+        self.assertTrue(self.decide(100, keep=False, look=True)[0])
 
     def test_low_swap_asks_the_level_only_for_a_job_that_would_start(self):
         # each ask is a `heavy facts` run under the queue lock: a waiter that does not fit never asks, however long
@@ -406,10 +407,10 @@ class QueueTests(unittest.TestCase):
         asked = []
         self.host.box.level = lambda: asked.append(1) or ('ok', None)
         self.host.set_slice(used_mb=4000)
-        self.assertFalse(self.decide(2048, keep=False)[0])
+        self.assertFalse(self.decide(2048, keep=False, look=True)[0])
         self.assertEqual(asked, [])
         self.host.set_slice(used_mb=0)
-        self.assertTrue(self.decide(2048, keep=False)[0])
+        self.assertTrue(self.decide(2048, keep=False, look=True)[0])
         self.assertEqual(asked, [1])
 
     def test_low_swap_with_unknown_machine_pressure_waits(self):
@@ -422,9 +423,33 @@ class QueueTests(unittest.TestCase):
                              ('not a level', lambda: ('calm', None)), ('broken', broken), ('no reader', None)):
             with self.subTest(name):
                 self.host.box.level = reader
-                ok, why, _ = self.decide(100, keep=False)
+                ok, why, _ = self.decide(100, keep=False, look=True)
                 self.assertFalse(ok)
                 self.assertIn('and the machine memory pressure is unknown', why)
+        # a busy answer (exit 75) without a level: its busy reason alone would read as the level's
+        self.host.box.level = lambda: (None, 'job-default: ceiling')
+        self.assertIn('memory pressure is unknown (no level: job-default: ceiling)',
+                      self.decide(100, keep=False, look=True)[1])
+
+    def test_low_swap_with_a_capacity_check_takes_the_level_from_its_answer(self):
+        # #2335: the capacity check is a `heavy facts` run under the queue lock whose answer carries the level: a
+        # start asks it once, not a second time for the level (the lock waits for one answer, not two)
+        self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=214)
+        asked = []
+        self.host.box.level = lambda: asked.append(1) or ('ok', None)
+        for level, admit, why in (('ok', True, 'fits'), ('elevated', False, 'memory pressure is elevated'),
+                                  (None, False, 'memory pressure is unknown (no level: free)')):
+            with self.subTest(level=level):
+                q, calls = self.checked([(True, 'free')], level=level)
+                me = self.other('me', 100)
+                with q:
+                    ok, got, _ = q.look(me)
+                self.hq().close(me)
+                self.assertEqual((ok, len(calls)), (admit, 1), got)
+                self.assertIn(why, got)
+                self.assertIs(me.data.get('hookNo', False), False, 'the level is the queue\'s rule, not a refusal')
+        self.assertEqual(asked, [], 'the box reader is not asked beside the capacity check')
+        self.assertEqual(q.lock_wait(), self.hq().LOCK_TIMEOUT + self.hq().CAPACITY_SECONDS)
 
     def test_a_missing_meminfo_figure_is_never_a_silent_admit(self):
         self.host.set_avail(22000, swap_total_mb=8192, swap_free_mb=None)
@@ -473,8 +498,9 @@ class QueueTests(unittest.TestCase):
 
     # ---------- #866: the machine's capacity rule, asked by heavy itself ----------
 
-    def checked(self, answers, **cfg):
-        """A queue whose capacity check is a fake: it answers from the list (the last answer repeats)."""
+    def checked(self, answers, level='ok', **cfg):
+        """A queue whose capacity check is a fake: it answers from the list (the last answer repeats), each answer
+        at the pressure level `level`."""
         calls = []
 
         def capacity(kind, mb):
@@ -482,7 +508,7 @@ class QueueTests(unittest.TestCase):
             answer = answers[min(len(calls), len(answers)) - 1]
             if isinstance(answer, Exception):
                 raise answer
-            return answer
+            return (*answer, level)
         q = self.hq().Queue(self.host.box, dict(self.cfg, **cfg), now=self.clock.now, sleep=self.clock.sleep,
                             monotonic=self.clock.monotonic, out=self.lines.append, capacity=capacity)
         return q, calls
@@ -573,7 +599,7 @@ class QueueTests(unittest.TestCase):
 
         def slow_capacity(kind, mb):
             self.clock.t += 1.5
-            return True, 'free'
+            return True, 'free', 'ok'
         q = hq.Queue(self.host.box, self.cfg, now=self.clock.now, sleep=self.clock.sleep,
                      monotonic=self.clock.monotonic, out=self.lines.append, capacity=slow_capacity)
         self.lines.clear()
@@ -1905,10 +1931,17 @@ MUTATIONS = {
                            'if False:', 'test_memory_pressure_admits_nobody'),
     'the swap floor': ('            if swap_free < floor:\n', '            if False:\n',
                        'test_low_swap_waits_while_the_machine_is_under_memory_pressure'),
-    'machine pressure holds low swap': ("            if level != 'ok':\n", '            if False:\n',
+    'machine pressure holds low swap': ("        if level != 'ok':\n", '        if False:\n',
                                         'test_low_swap_waits_while_the_machine_is_under_memory_pressure'),
-    'unknown machine pressure holds low swap': ('            if level is None:\n', '            if False:\n',
-                                                'test_low_swap_with_unknown_machine_pressure_waits'),
+    'unknown machine pressure holds low swap': (
+        '        level, why = self.box.machine_level() if answer is None else self.box.known_level(*answer)\n',
+        '        level, why = self.box.machine_level() if answer is None else self.box.known_level(*answer)\n'
+        "        level = level or 'ok'\n",
+        'test_low_swap_with_unknown_machine_pressure_waits'),
+    'a capacity check\'s own answer carries the level': (
+        '        level, why = self.box.machine_level() if answer is None else self.box.known_level(*answer)\n',
+        '        level, why = self.box.machine_level()\n',
+        'test_low_swap_with_a_capacity_check_takes_the_level_from_its_answer'),
     'a machine without swap skips the swap check': ('        if floor and swap_total != 0:', '        if floor:',
                                                     'test_low_swap_counts_only_with_memory_pressure'),
     'no SwapFree figure is no admit': ('            if swap_free is None:\n',
