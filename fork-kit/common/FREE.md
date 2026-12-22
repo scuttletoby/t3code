@@ -76,6 +76,8 @@ size as busy. An answer without `memory.freeMb` makes no memory claim; the consu
     starts, so name that. Wine usually names its process after the `.exe` (`game.exe`, cut to 15 characters, as
     `ps -e -o comm=` shows it), not `wine`. Naming an interpreter makes the machine busy whenever any script of
     that interpreter runs.
+  - [stacks-busy](free/stacks-busy): busy while a stack of the [stacks kit](../stacks/README.md#busy-for-idle-restarts)
+    is held or runs; set `STACKS` in a copy to the stacks command's path.
 
 Several conditions in one script: call the others from it and answer busy when one is busy.
 

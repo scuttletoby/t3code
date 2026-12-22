@@ -1,0 +1,9 @@
+#!/bin/sh
+# A free/v1 script (FREE.md): busy while a stack of the stacks kit (fork-kit/stacks) is held or runs on this host, so
+# an idle restart skips it. A stale stack (nothing runs, an orphan) is free; a damaged lease or a state root that
+# cannot be read is busy ("cannot tell"). Copy it, set STACKS to the absolute path of a root-owned copy of
+# fork-kit/stacks/bin/stacks, make the copy root's and not writable by others, and name the copy as the free command.
+# It asks the Docker its caller reaches (root: the system one); a rootless Docker's stacks are not seen as running.
+STACKS=/usr/local/bin/stacks
+
+exec "$STACKS" busy --json
