@@ -22,7 +22,6 @@ import type { AgentPeaks } from "@t3tools/shared/slotObserve";
 import type { DeepPartial } from "@t3tools/shared/Struct";
 import { DISPATCH_SAFETY_MS, type SlotReservation } from "@t3tools/shared/agentSlots";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -249,23 +248,6 @@ const peaksFileSavesIn = (baseDir: string, saved: Queue.Queue<boolean>) =>
       };
     }),
   ).pipe(Layer.provide(peaksFileIn(baseDir)));
-
-/** `self` on the current clock with its wall time `ahead` and its monotonic time unchanged. */
-const wallClockAhead =
-  (ahead: Duration.Duration) =>
-  <A, E, R>(self: Effect.Effect<A, E, R>) =>
-    Clock.clockWith((clock) => {
-      const aheadMs = Duration.toMillis(ahead);
-      const wallMs = () => clock.currentTimeMillisUnsafe() + aheadMs;
-      const wallNanos = () => clock.currentTimeNanosUnsafe() + BigInt(aheadMs) * 1_000_000n;
-      return Effect.provideService(self, Clock.Clock, {
-        ...clock,
-        currentTimeMillisUnsafe: wallMs,
-        currentTimeMillis: Effect.sync(wallMs),
-        currentTimeNanosUnsafe: wallNanos,
-        currentTimeNanos: Effect.sync(wallNanos),
-      });
-    });
 
 const acquire = SlotGate.SlotGate.pipe(
   Effect.flatMap((gate) => gate.acquire({ callerThreadId: caller, targetInstanceId: MAIN })),
@@ -1519,9 +1501,10 @@ describe("SlotGate enforce mode", () => {
     }),
   );
 
-  it.effect("two starts in one second: the second counts the first's whole cost", () =>
+  it.effect("two starts in one second: the second counts the first", () =>
     Effect.gen(function* () {
-      // Margin 2458 MB; two running agents with no reading owe 768 MB: 574 MB left, one agent.
+      // Margin 2458 MB; two running agents with no reading owe a writer's growth each (2 x 384):
+      // 574 MB left, one agent. Beside it the first start owes its usual use (352): 222.
       const world = enforceWorld(3_800);
       world.threads = TWO_RUNNING;
       const [first, second, shown] = yield* run(
@@ -1537,10 +1520,10 @@ describe("SlotGate enforce mode", () => {
       assert.strictEqual(first.type, "allow");
       assert.strictEqual(second.type, "refuse");
       if (second.type === "refuse") {
-        assert.include(second.message, "only 190 MB of memory is free for new work");
+        assert.include(second.message, "only 222 MB of memory is free for new work");
         assert.deepInclude(second.refusal, { type: "full" });
       }
-      assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", owedMb: 1152 });
+      assert.deepInclude(shown?.last, { rule: "refuse", reason: "budget", owedMb: 1120 });
     }),
   );
 
@@ -1548,7 +1531,6 @@ describe("SlotGate enforce mode", () => {
     "a restart mid-run counts every running agent as a writer, elevated and in fallback",
     () =>
       Effect.gen(function* () {
-        // 8 cores and room for four builds: four writers at most (two per build that fits, by cores).
         const world = enforceWorld(12_000);
         world.threads = [];
         const before = yield* run(
@@ -1564,36 +1546,32 @@ describe("SlotGate enforce mode", () => {
                 allowed.type === "allow" ? allowed.token : null,
                 ThreadId.make(id),
               );
-              // Their own scopes read small: they stay light (unread growth would count as writers).
               world.threads.push({ id, unit: `${id}.scope` });
               scopeFiles(world, `${id}.scope`, 200);
             }
-            // The four run as light agents: a writer still fits.
-            return yield* ask(WRITER_KIND);
+            return [yield* ask(WRITER_KIND), yield* status] as const;
           }),
         );
-        assert.strictEqual(before.type, "allow");
-        // A new gate (a server restart, the four still running) knows no kinds: four writers.
+        // Light at 200 MB: each lacks 152 to its usual use, two growths of 32 kept.
+        assert.strictEqual(before[0].type, "allow");
+        assert.deepInclude(before[1]?.last, { pieces: 4, owedMb: 4 * 152 + 2 * 32 });
+        // A new gate (a server restart, the four still running) knows no kinds: four writers, each
+        // 184 MB short of a writer's usual use, two growths of 384 kept. Memory decides, no count.
         const after = yield* run(
           world,
           {},
           Effect.gen(function* () {
             yield* warmUp;
-            // A light start beside them: counted, but no writer.
-            const light = yield* ask(LIGHT_KIND);
-            assert.strictEqual(light.type, "allow");
-            const writer = yield* ask(WRITER_KIND);
-            // Runs again: the same answer, no record left behind by the refusal.
-            return [writer, yield* ask(WRITER_KIND), yield* status] as const;
+            return [yield* ask(WRITER_KIND), yield* status] as const;
           }),
         );
-        assert.deepStrictEqual([after[0].type, after[1].type], ["refuse", "refuse"]);
-        // The true number: 4 writers (5 agents counted).
-        if (after[0].type === "refuse") {
-          assert.include(after[0].message, "4 writing agents are running or starting");
-        }
-        assert.deepInclude(after[2]?.last, { reason: "writers", pieces: 5 });
-        assert.strictEqual(after[2]?.fallback, true);
+        assert.strictEqual(after[0].type, "allow");
+        assert.deepInclude(after[1]?.last, {
+          reason: "fits",
+          pieces: 4,
+          owedMb: 4 * 184 + 2 * 384,
+        });
+        assert.strictEqual(after[1]?.fallback, true);
       }),
   );
 
@@ -2129,10 +2107,11 @@ describe("SlotGate enforce mode", () => {
 
   it.effect("a light role whose growth cannot be read counts as a writer", () =>
     Effect.gen(function* () {
-      // Four agents started as light, with no scopes to read (growth unseen): four writers.
+      // Four agents started as light, with no scopes to read (growth unseen): four writers at a
+      // light start, two of their growths (384 each) kept. As light agents they would owe nothing.
       const world = enforceWorld(12_000);
       world.threads = [];
-      const [light, writer] = yield* run(
+      const [light, shown] = yield* run(
         world,
         {},
         Effect.gen(function* () {
@@ -2144,54 +2123,12 @@ describe("SlotGate enforce mode", () => {
             yield* gate.started(allowed.type === "allow" ? allowed.token : null, ThreadId.make(id));
             world.threads.push({ id });
           }
-          return [yield* ask(LIGHT_KIND), yield* ask(WRITER_KIND)] as const;
+          return [yield* ask(LIGHT_KIND), yield* status] as const;
         }),
       );
-      // Another light start fits; a writer does not: the four count as writers.
       assert.strictEqual(light.type, "allow");
-      assert.strictEqual(writer.type, "refuse");
-      if (writer.type === "refuse") {
-        assert.include(writer.message, "writing agents are running or starting");
-      }
+      assert.deepInclude(shown?.last, { pieces: 4, owedMb: 2 * 384 });
     }),
-  );
-
-  it.effect(
-    "any running agent settles 600 s after its run was first read on the monotonic clock; a wall-clock jump does not settle it; a new run starts over",
-    () =>
-      Effect.gen(function* () {
-        // Three agents the gate did not start (no kind: writers) use 100 MB each. A light start
-        // fits only while they count at their usual use, i.e. once they settled
-        // (growthRoom.agentSettledSeconds): 4600 MB free is under the 4846 MB their whole debts
-        // need and over the 4462 MB of three usual uses and two growths.
-        const world = enforceWorld(4_600);
-        world.threads = ["a", "b", "c"].map((id) => ({ id, unit: `${id}.scope` }));
-        for (const id of ["a", "b", "c"]) scopeFiles(world, `${id}.scope`, 100);
-        const askLight = Effect.gen(function* () {
-          const answer = yield* ask(LIGHT_KIND);
-          yield* SlotGate.SlotGate.pipe(
-            Effect.flatMap((gate) => gate.release(answer.type === "allow" ? answer.token : null)),
-          );
-          return answer.type;
-        });
-        const answers = yield* run(
-          world,
-          {},
-          Effect.gen(function* () {
-            yield* warmUp;
-            const young = yield* askLight;
-            // The wall clock steps 600 s ahead (a resume, an NTP step); the monotonic clock does not.
-            const jumped = yield* askLight.pipe(wallClockAhead(Duration.seconds(600)));
-            yield* TestClock.adjust(Duration.seconds(600));
-            const settled = yield* askLight;
-            // c's run ended and the next one started between two readings.
-            world.threads[2] = { id: "c", unit: "c.scope", run: "run:c-2" };
-            const resumed = yield* askLight;
-            return [young, jumped, settled, resumed];
-          }),
-        );
-        assert.deepStrictEqual(answers, ["refuse", "refuse", "allow", "refuse"]);
-      }),
   );
 
   it.effect("the fallback ends after ten calm minutes and trips again on a new OOM kill", () =>
@@ -2422,16 +2359,16 @@ describe("SlotGate enforce mode", () => {
     }),
   );
 
-  it.effect("a held slot owes a writer's cost: a start that fits only without it is refused", () =>
+  it.effect("a held slot owes as a writer: a start that fits only without it is refused", () =>
     Effect.gen(function* () {
-      // Margin 2458 MB; two running agents with no reading owe 768 MB, 968 MB more is free: a
-      // light start (384) fits, not beside a held slot (a writer's 768).
+      // Margin 2458 MB; two running agents with no reading owe 768 MB, 600 MB more is free: a
+      // light start (384) fits, not beside a held slot (a writer's usual use, 384).
       const results: Array<string> = [];
       for (const holds of [
         [],
         [{ key: "w_held", threadId: ThreadId.make("waiter"), untilMs: 600_000 }],
       ]) {
-        const world = enforceWorld(2458 + 768 + 968);
+        const world = enforceWorld(2458 + 768 + 600);
         world.threads = TWO_RUNNING;
         const answer = yield* run(
           world,
@@ -2451,7 +2388,7 @@ describe("SlotGate enforce mode", () => {
         );
       }
       assert.strictEqual(results[0], "allow (0)");
-      assert.include(results[1], "only 200 MB of memory is free for new work");
+      assert.include(results[1], "only 216 MB of memory is free for new work");
     }),
   );
 
@@ -2801,7 +2738,7 @@ describe("SlotGate enforce mode", () => {
         assert.strictEqual(first.type, "allow");
         assert.strictEqual(second.type, "refuse");
         if (second.type === "refuse")
-          assert.include(second.message, "only 190 MB of memory is free");
+          assert.include(second.message, "only 222 MB of memory is free");
         assert.strictEqual(kit.asked.length, 1);
       }),
     );

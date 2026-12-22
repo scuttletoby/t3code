@@ -3552,6 +3552,30 @@ class ItemCapacity(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1', 'l2'])
 
+    def test_a_free_rule_beside_t3_capacity_never_passes_what_t3_capacity_refuses(self):
+        # #882 S7, 12-22 02:35Z: the filler counted 14074 MB available for an 8192 MB item, and in that child
+        # t3-capacity 8192 said NOT OK (free -2758 MB): one answer now, the command's
+        cap = '/usr/local/bin/t3-capacity'
+        self.cfg['machines']['local']['capacity']['default'] = {
+            'command': [cap, '1024'], 'free': {'availableMb': 1024, 'swapfreeMb': 0}}
+        line = 'free=-2758MB need=8192MB available=14074MB swapfree=82MB disk=140GB'
+        self.w.capacity[(cap, '8192')] = (1, f'NOT OK: 8192 MB: budget ({line})\n')
+        self.item('l1', kind='lens', capacityMb=8192)
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertTrue(any('waiting l1:' in l and f'waiting for 8192 MB on local: local capacity NOT OK ({cap} 8192)'
+                            in l for l in self.log_lines()), self.log_lines())
+        self.w.capacity[(cap, '8192')] = (0, 'OK: free=9000MB need=8192MB available=14074MB swapfree=82MB\n')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+        # the free rule still refuses more: less available than it asks for
+        self.cfg['machines']['local']['capacity']['default']['free']['availableMb'] = 20000
+        self.w.capacity[(cap, '1024')] = (0, 'OK: free=9000MB need=1024MB available=14074MB swapfree=82MB\n')
+        self.item('l2', kind='lens')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+        self.assertTrue(any('local low on memory' in l for l in self.log_lines()))
+
     def test_a_smaller_capacity_mb_never_lowers_the_rule_number(self):
         self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
         self.w.capacity[('cap',)] = (1, 'available=600MB swapfree=1100MB\nNOT OK\n')

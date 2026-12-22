@@ -24,9 +24,7 @@ export type CapacityReason =
   | "unreadable"
   | "ceiling"
   | "severe"
-  | "kind-limit"
   | "elevated"
-  | "writers"
   | "cores"
   | "budget"
   /** Admitted by the slot gate's read-only gate (`slotObserve.ts`), never by this rule. */
@@ -36,7 +34,8 @@ export interface CapacityKindSpec {
   readonly group: CapacityGroup;
   readonly startMb: number;
   readonly startCentiCores: number;
-  readonly maxAtOnce?: number;
+  /** An agent's usual use (measured): what it owes beside its demand (README.md "The rule"). */
+  readonly usualMb?: number;
   /** The cost is `startMb` plus the size the piece declares (a test server's heap). */
   readonly plusDeclared?: boolean;
   readonly declaredFallbackMb?: number;
@@ -64,23 +63,21 @@ export interface CapacityRule {
   };
   readonly learnedBounds: { readonly minPercent: number; readonly maxPercent: number };
   readonly jobCoresPercent: number;
-  readonly writers: {
-    readonly kind: string;
-    readonly buildKind: string;
-    readonly perBuildThatFits: number;
-    readonly min: number;
-  };
   readonly floors: CapacityPerGroup;
+  /** A safety stop for a broken reading, not a limit (README.md "Ceilings"). */
   readonly ceilings: CapacityPerGroup;
   readonly pressure: PressureRule;
-  /** Room a budget-refused ask leaves for live pieces that grow (README.md "The rule", step 4). */
+  /** What live agents are still likely to grow, counted in owed (README.md "The rule"). */
   readonly growthRoom: {
     readonly keptGrowths: number;
     readonly agentsPerKeptGrowth: number;
-    readonly agentSettledSeconds: number;
   };
-  /** The CPU brake for one more job; read by the host kit's evaluator only (README.md "CPU brake"), not by this one. */
-  readonly cpu?: { readonly pressureSomeAvg10Pct: number; readonly loadPerCorePercent: number };
+  /** The CPU brake for one more start; read by the host kit's evaluator only (README.md "CPU brake"), not by this one. */
+  readonly cpu?: {
+    readonly pressureSomeAvg10Pct: number;
+    readonly pressureSomeAvg60Pct?: number;
+    readonly loadPerCorePercent: number;
+  };
 }
 
 /** The rule from parsed JSON, or the reasons it cannot be used (shape, then cross-references). */
@@ -105,8 +102,6 @@ export function parseCapacityRule(
   };
   needKind(rule.unknownKinds.job, "job", "unknownKinds.job");
   needKind(rule.unknownKinds.other, "agent", "unknownKinds.other");
-  needKind(rule.writers.kind, "agent", "writers.kind");
-  needKind(rule.writers.buildKind, "job", "writers.buildKind");
   for (const [name, spec] of Object.entries(rule.kinds)) {
     if (spec.startMb < 1) errors.push(`rule.kinds.${name}.startMb: must be at least 1`);
   }
@@ -137,13 +132,13 @@ export interface CapacityPiece {
   readonly demandMb: number | null;
   readonly declaredMb?: number;
   readonly unlearned?: boolean;
-  /** Seconds it has run (absent: just started, or the age is not known). */
+  /** Seconds it has run (absent: just started, or the age is not known). Not used by the rule. */
   readonly runSeconds?: number;
 }
 
 /**
  * MB held for a folder or a name; `useMb` is what the holder uses now (`null`: unknown, holds all),
- * `owedMb` what live pieces working in it still owe (counted in their debts, so not held twice).
+ * `owedMb` what live pieces working in it still owe at their full cost (not held twice).
  */
 export interface CapacityReservation {
   readonly mb: number;
@@ -167,6 +162,11 @@ export interface CapacityFacts {
   readonly psi?: CapacityPsi | null | "unreadable";
   /** The memory PSI of the box (cgroup, slice) the asked piece goes into; absent without boxes. */
   readonly boxPsi?: CapacityPsi | null | "unreadable";
+  /**
+   * The memory PSI of a cgroup that sits at its own memory limit; the machine's PSI counts
+   * without it, but for the severe line. Absent, `null` or broken: no discount.
+   */
+  readonly capPsi?: CapacityPsi | null | "unreadable";
   readonly osLevel?: CapacityLevel | null | "unreadable";
   readonly pieces?: ReadonlyArray<CapacityPiece> | null;
   readonly reservations?: ReadonlyArray<CapacityReservation> | null;
@@ -183,14 +183,11 @@ interface Readings extends PressureReadings {
   readonly pieces: ReadonlyArray<{
     readonly kind: string;
     readonly demandMb: number;
-    /** `demandMb` is a trusted reading taken after the piece ran `agentSettledSeconds`. */
-    readonly settled: boolean;
     readonly declaredMb: unknown;
     readonly unlearned: boolean;
   }>;
-  readonly demandSumMb: number;
   readonly reservedMb: number;
-  /** Reserved and not used, whatever live pieces owe there. */
+  /** Reserved and not used, whatever live pieces owe there (the first job's room). */
   readonly unusedReservedMb: number;
 }
 
@@ -216,12 +213,10 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
     const record = isPlainObject(piece) ? piece : {};
     const demand = record.demandMb;
     const measured = isFiniteNumber(demand) && demand >= 0 && demand <= totalMb;
-    const run = record.runSeconds;
     return {
       kind: typeof record.kind === "string" ? record.kind : "",
       // An impossible demand (negative, larger than the machine) is not trusted: it owes in full.
       demandMb: measured ? floorMb(demand) : 0,
-      settled: measured && isFiniteNumber(run) && run >= rule.growthRoom.agentSettledSeconds,
       declaredMb: record.declaredMb,
       unlearned: record.unlearned === true,
     };
@@ -267,14 +262,20 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
     availableMb: floorMb(availableMb),
     centiCores: Math.floor(cpuCores * 100),
     pieces,
-    demandSumMb: pieces.reduce((sum, piece) => sum + piece.demandMb, 0),
     reservedMb,
     unusedReservedMb,
     swap,
     psi: readPsi(facts.psi),
     boxPsi: readPsi(facts.boxPsi),
+    capPsi: capPsiOf(facts.capPsi),
     osLevel,
   };
+}
+
+/** A cgroup's PSI at its own limit: only a good reading discounts (never calmer than the machine). */
+function capPsiOf(value: unknown): CapacityPsi | null {
+  const psi = readPsi(value);
+  return typeof psi === "object" && psi !== null ? psi : null;
 }
 
 /** The kind a name stands for: itself when known, else the rule's expensive default for its group. */
@@ -442,11 +443,9 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       group: rule.kinds[pieceKind]!.group,
       cost: pieceCost,
       demandMb: piece.demandMb,
-      settled: piece.settled,
     };
   });
-  const debts = live.map((piece) => Math.max(0, piece.cost.mb - piece.demandMb));
-  const owedMb = sumOf(debts);
+  const { owedMb, debts } = owedOf(rule, live);
   const freeMb = readings.availableMb - marginMb - owedMb - readings.reservedMb;
   const pressure = pressureOf(rule, readings, marginMb, input);
   const result = (admit: boolean, reason: CapacityReason): CapacityDecision => ({
@@ -463,30 +462,13 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   });
 
   const groupLive = live.filter((piece) => piece.group === spec.group).length;
+  // A safety stop for a broken reading, not a limit: memory and pressure decide.
   if (groupLive >= rule.ceilings[spec.group]) return result(false, "ceiling");
   if (pressure.level === "severe") return result(false, "severe");
-  if (
-    spec.maxAtOnce !== undefined &&
-    live.filter((piece) => piece.kind === kind).length >= spec.maxAtOnce
-  ) {
-    return result(false, "kind-limit");
-  }
 
   const coreLimit = Math.floor((readings.centiCores * rule.jobCoresPercent) / 100);
   const fail = ((): CapacityReason | null => {
     if (pressure.level !== "ok") return "elevated";
-    if (kind === rule.writers.kind) {
-      const build = costOf(rule, rule.writers.buildKind, input.learned, undefined);
-      const idleFreeMb =
-        readings.availableMb + readings.demandSumMb - marginMb - readings.reservedMb;
-      const byMemory = Math.floor(Math.max(0, idleFreeMb) / build.mb);
-      const byCores = build.centiCores > 0 ? Math.floor(coreLimit / build.centiCores) : byMemory;
-      const writerCap = Math.max(
-        rule.writers.min,
-        rule.writers.perBuildThatFits * Math.min(byMemory, byCores),
-      );
-      if (live.filter((piece) => piece.kind === kind).length >= writerCap) return "writers";
-    }
     if (spec.group === "job") {
       const jobCores = live.reduce(
         (sum, piece) => sum + (piece.group === "job" ? piece.cost.centiCores : 0),
@@ -504,33 +486,48 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   const afterMb = readings.availableMb - owedMb - floorCostMb;
   const aboveSevere = afterMb * 100 >= marginMb * rule.pressure.severe.availableBelowMarginPercent;
   if (groupLive < rule.floors[spec.group] && aboveSevere) return result(true, "floor");
-  // A job leaves room for what other jobs owe, each agent's usual use (the lowest cost its kind
-  // can learn) and the largest growths; the one job the floor lets in counts as running. An agent
-  // start leaves it only beside settled agents (others keep their whole debt), keeping more growths
-  // as agents add up. Debts it does not pay come off no reservation.
-  if (fail === "budget") {
-    const room = rule.growthRoom;
-    const agentAsk = spec.group === "agent";
-    const firstJob = !agentAsk && groupLive === 0 && rule.floors.job > 0;
-    const growths = agentAsk
-      ? Math.max(room.keptGrowths, ceilDiv(groupLive, room.agentsPerKeptGrowth))
-      : room.keptGrowths;
-    const usual = live.map((piece, index) => {
-      if (firstJob) return 0;
-      if (piece.group === "job" || (agentAsk && !piece.settled)) return debts[index]!;
-      const lowestMb = ceilDiv(
-        rule.kinds[piece.kind]!.startMb * rule.learnedBounds.minPercent,
-        100,
-      );
-      return Math.min(debts[index]!, Math.max(0, lowestMb - piece.demandMb));
-    });
-    const spikes = debts.map((mb, index) => mb - usual[index]!).sort((a, b) => b - a);
-    const keptMb = sumOf(usual) + sumOf(spikes.slice(0, growths));
+  // The first job while none runs leaves room for `keptGrowths` whole debts only (agents
+  // hardly ever all grow at once, and builds are what writers wait for), beside the margin and all
+  // unused reservations (this job pays no debt, so debts there free none of it).
+  if (fail === "budget" && spec.group === "job" && groupLive === 0 && rule.floors.job > 0) {
+    const keptMb = sumOf([...debts].sort((a, b) => b - a).slice(0, rule.growthRoom.keptGrowths));
     if (cost.mb <= readings.availableMb - marginMb - readings.unusedReservedMb - keptMb) {
-      return result(true, groupLive < rule.floors[spec.group] ? "floor" : "fits");
+      return result(true, "floor");
     }
   }
   return result(false, fail);
+}
+
+/** An agent kind's usual use: its measured `usualMb`, else the lowest cost it can learn. */
+function usualMbOf(rule: CapacityRule, kind: string): number {
+  const spec = rule.kinds[kind]!;
+  return spec.usualMb ?? ceilDiv(spec.startMb * rule.learnedBounds.minPercent, 100);
+}
+
+/**
+ * What live pieces may still grow (README.md "The rule"): a job its whole debt; an agent what it
+ * lacks to its usual use, plus the largest rests of `max(keptGrowths, ceil(agents / agentsPerKeptGrowth))`
+ * agents, as agents hardly ever grow at once. If more do, the pressure level brakes every start.
+ */
+function owedOf(
+  rule: CapacityRule,
+  live: ReadonlyArray<{
+    readonly kind: string;
+    readonly group: CapacityGroup;
+    readonly cost: Cost;
+    readonly demandMb: number;
+  }>,
+): { readonly owedMb: number; readonly debts: ReadonlyArray<number> } {
+  const room = rule.growthRoom;
+  const agents = live.filter((piece) => piece.group === "agent").length;
+  const growths = Math.max(room.keptGrowths, ceilDiv(agents, room.agentsPerKeptGrowth));
+  const debts = live.map((piece) => Math.max(0, piece.cost.mb - piece.demandMb));
+  const usual = live.map((piece, index) => {
+    if (piece.group === "job") return debts[index]!;
+    return Math.min(debts[index]!, Math.max(0, usualMbOf(rule, piece.kind) - piece.demandMb));
+  });
+  const rests = debts.map((mb, index) => mb - usual[index]!).sort((a, b) => b - a);
+  return { owedMb: sumOf(usual) + sumOf(rests.slice(0, growths)), debts };
 }
 
 export interface CapacityFillStep {

@@ -140,8 +140,6 @@ def parse_rule(value, fmt=None):
             errors.append(f'rule.{where}: "{name}" is not a {group} kind')
     need(rule['unknownKinds']['job'], 'job', 'unknownKinds.job')
     need(rule['unknownKinds']['other'], 'agent', 'unknownKinds.other')
-    need(rule['writers']['kind'], 'agent', 'writers.kind')
-    need(rule['writers']['buildKind'], 'job', 'writers.buildKind')
     errors.extend(f'rule.kinds.{n}.startMb: must be at least 1' for n, s in rule['kinds'].items() if s['startMb'] < 1)
     if rule['learnedBounds']['minPercent'] > rule['learnedBounds']['maxPercent']:
         errors.append('rule.learnedBounds: minPercent is above maxPercent')
@@ -177,17 +175,30 @@ def read_psi(value):
     return {'someAvg10Pct': some, 'fullAvg10Pct': full} if ok else 'unreadable'
 
 
+def _without_cap(psi, cap):
+    """The machine's PSI less the stall of one cgroup at its own memory limit (#2188): that cgroup reclaims its own
+    pages and holds the root's some/full up while the rest of the machine is calm. The severe line never uses it."""
+    if not (isinstance(psi, dict) and isinstance(cap, dict)):
+        return psi
+    return {k: max(0, psi[k] - cap[k]) for k in ('someAvg10Pct', 'fullAvg10Pct')}
+
+
 def raw_level(prule, r, margin, previous_swap_free=None):
     """(level, calm, trend known, unread). Swap counts by its trend, not its level: nearly full and filling is
     elevated, filling is never calm; with no previous swap read the trend is unknown (see next_pressure). unread: the
-    level is "elevated" because a part could not be read (it then goes up at once, see next_pressure)."""
+    level is "elevated" because a part could not be read (it then goes up at once, see next_pressure). The machine's
+    PSI counts without the stall of a cgroup at its own limit (capPsi) except for the severe line. The swap trend
+    counts only where the machine has no PSI: where the kernel says how long tasks wait for memory, that decides, and
+    free swap moves by tens of MB a second with nobody waiting (swap full of idle pages refills after a process
+    exits; 12-22: 13 MB/s over 30 s, PSI some under 1 %)."""
     el, sev, calm = prule['elevated'], prule['severe'], prule['calm']
     reads = [p for p in (r['psi'], r['boxPsi']) if isinstance(p, dict)]
+    soft = [p for p in (_without_cap(r['psi'], r.get('capPsi')), r['boxPsi']) if isinstance(p, dict)]
     avail100 = r['availableMb'] * 100
     if (any(p['fullAvg10Pct'] >= sev['psiFullAvg10Pct'] for p in reads)
             or avail100 < margin * sev['availableBelowMarginPercent'] or r['osLevel'] == 'severe'):
         return 'severe', False, True, False
-    swap = r['swap'] if isinstance(r['swap'], dict) else None
+    swap = r['swap'] if isinstance(r['swap'], dict) and r['psi'] is None else None
     trend_known = swap is None or is_num(previous_swap_free)
     filling = (swap is not None and is_num(previous_swap_free)
                and previous_swap_free - swap['freeMb'] > prule['swapFillingMb'])
@@ -195,12 +206,12 @@ def raw_level(prule, r, margin, previous_swap_free=None):
         return 'elevated', False, True, True
     if (r['osLevel'] == 'elevated'
             or any(p['someAvg10Pct'] >= el['psiSomeAvg10Pct'] or p['fullAvg10Pct'] >= el['psiFullAvg10Pct']
-                   for p in reads)
+                   for p in soft)
             or avail100 < margin * el['availableBelowMarginPercent']
             or (filling and swap['freeMb'] * 100 < swap['totalMb'] * el['swapFreeBelowPercent'])):
         return 'elevated', False, True, False
     quiet = (all(p['someAvg10Pct'] < calm['psiSomeAvg10Pct'] and p['fullAvg10Pct'] < calm['psiFullAvg10Pct']
-                 for p in reads)
+                 for p in soft)
              and avail100 >= margin * calm['availableAtLeastMarginPercent']
              and not filling)
     return 'ok', quiet, trend_known, False
@@ -275,11 +286,7 @@ def _read_facts(rule, facts):
         rec = piece if isinstance(piece, dict) else {}
         pieces.append({'kind': rec['kind'] if isinstance(rec.get('kind'), str) else '',
                        'demandMb': reading(rec.get('demandMb')), 'declaredMb': rec.get('declaredMb'),
-                       'unlearned': rec.get('unlearned') is True,
-                       # measured after it settled: a trusted reading of a piece that ran long enough to grow
-                       'settled': is_num(rec.get('demandMb')) and 0 <= rec['demandMb'] <= total_raw
-                       and is_num(rec.get('runSeconds'))
-                       and rec['runSeconds'] >= rule['growthRoom']['agentSettledSeconds']})
+                       'unlearned': rec.get('unlearned') is True})
     reservations = facts.get('reservations')
     reservations = [] if reservations is None else reservations
     if not isinstance(reservations, list):
@@ -302,9 +309,16 @@ def _read_facts(rule, facts):
     if os_level is not None and not (isinstance(os_level, str) and os_level in ('ok', 'elevated', 'severe')):
         os_level = 'unreadable'
     return {'totalMb': total, 'availableMb': math.floor(avail), 'centiCores': math.floor(cores * 100),
-            'pieces': pieces, 'demandSumMb': sum(p['demandMb'] for p in pieces), 'reservedMb': reserved,
-            'unusedReservedMb': unused, 'swap': swap, 'psi': read_psi(facts.get('psi')),
-            'boxPsi': read_psi(facts.get('boxPsi')), 'osLevel': os_level}
+            'pieces': pieces, 'reservedMb': reserved, 'unusedReservedMb': unused,
+            'swap': swap, 'psi': read_psi(facts.get('psi')),
+            'boxPsi': read_psi(facts.get('boxPsi')), 'capPsi': _cap_psi(facts.get('capPsi')), 'osLevel': os_level}
+
+
+def _cap_psi(value):
+    """The PSI of the cgroup that sits at its own memory limit (#2188), or None: anything but a good reading is no
+    discount (never calmer than the machine's own PSI)."""
+    p = read_psi(value)
+    return p if isinstance(p, dict) else None
 
 
 def capacity_kind(rule, kind):
@@ -362,9 +376,37 @@ def level(rule, facts, previous=None, now_ms=None):
     return p['level'], p, margin
 
 
+def usual_mb(rule, kind):
+    """An agent kind's usual use: its measured usualMb, else the lowest cost it can learn."""
+    spec = rule['kinds'][kind]
+    if 'usualMb' in spec:
+        return spec['usualMb']
+    return _ceil_div(spec['startMb'] * rule['learnedBounds']['minPercent'], 100)
+
+
+def owed_of(rule, live):
+    """(owed, debts): what live pieces are still likely to grow (README "The rule"). Each job owes its whole debt (its
+    cost less its demand: jobs reach their peak within their short run). Each agent owes its usual use (its kind's
+    measured usualMb, else the lowest cost it can learn: learnedBounds.minPercent of its start cost) less its
+    demand, never more than its debt; beside that only the largest
+    rests (debt less usual) of max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) agents are owed: agents hardly
+    ever grow at once (the bounded overspend), and if more do, the pressure level brakes every start."""
+    debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
+    room = rule['growthRoom']
+    agents = sum(p['group'] == 'agent' for p in live)
+    growths = max(room['keptGrowths'], _ceil_div(agents, room['agentsPerKeptGrowth']))
+
+    def usual_of(p, debt):
+        if p['group'] == 'job':
+            return debt
+        return min(debt, max(0, usual_mb(rule, p['kind']) - p['demandMb']))
+    usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
+    rests = sorted((debt - u for debt, u in zip(debts, usual)), reverse=True)
+    return sum(usual) + sum(rests[:growths]), debts
+
+
 def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
-    """capacityDecision: admit one piece of ask['kind'] or not, and why (the same keys as the TypeScript; a budget
-    refusal past the growth room adds 'room', for display only: Python's t3-capacity line, not in the twin)."""
+    """capacityDecision: admit one piece of ask['kind'] or not, and why (the same keys as the TypeScript)."""
     kind = capacity_kind(rule, ask['kind'])
     spec = rule['kinds'][kind]
     cost = cost_of(rule, kind, learned, ask.get('declaredMb'))
@@ -379,9 +421,8 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
         pk = capacity_kind(rule, p['kind'])
         live.append({'kind': pk, 'group': rule['kinds'][pk]['group'],
                      'cost': cost_of(rule, pk, None if p['unlearned'] else learned, p['declaredMb']),
-                     'demandMb': p['demandMb'], 'settled': p['settled']})
-    debts = [max(0, p['cost']['mb'] - p['demandMb']) for p in live]
-    owed = sum(debts)
+                     'demandMb': p['demandMb']})
+    owed, debts = owed_of(rule, live)
     free = r['availableMb'] - margin - owed - r['reservedMb']
     pressure = _pressure_of(rule, r, margin, previous, now_ms)
 
@@ -390,25 +431,15 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
                 'freeMb': free, 'marginMb': margin, 'owedMb': owed, 'reservedMb': r['reservedMb'],
                 'costMb': cost['mb']}
     group_live = sum(p['group'] == spec['group'] for p in live)
-    if group_live >= rule['ceilings'][spec['group']]:
+    if group_live >= rule['ceilings'][spec['group']]:       # a safety stop for a broken reading, not a limit
         return result(False, 'ceiling')
     if pressure['level'] == 'severe':
         return result(False, 'severe')
-    if 'maxAtOnce' in spec and sum(p['kind'] == kind for p in live) >= spec['maxAtOnce']:
-        return result(False, 'kind-limit')
     core_limit = math.floor(r['centiCores'] * rule['jobCoresPercent'] / 100)
 
     def fail():
         if pressure['level'] != 'ok':
             return 'elevated'
-        if kind == rule['writers']['kind']:
-            build = cost_of(rule, rule['writers']['buildKind'], learned, None)
-            idle_free = r['availableMb'] + r['demandSumMb'] - margin - r['reservedMb']
-            by_memory = math.floor(max(0, idle_free) / build['mb'])
-            by_cores = math.floor(core_limit / build['centiCores']) if build['centiCores'] > 0 else by_memory
-            cap = max(rule['writers']['min'], rule['writers']['perBuildThatFits'] * min(by_memory, by_cores))
-            if sum(p['kind'] == kind for p in live) >= cap:
-                return 'writers'
         if spec['group'] == 'job':
             job_cores = sum(p['cost']['centiCores'] for p in live if p['group'] == 'job')
             if job_cores + cost['centiCores'] > core_limit:
@@ -422,41 +453,13 @@ def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
     above_severe = after * 100 >= margin * rule['pressure']['severe']['availableBelowMarginPercent']
     if group_live < rule['floors'][spec['group']] and above_severe:
         return result(True, 'floor')
-    # #1762: agents hardly ever all grow at once, so a job leaves room for two of them to grow in full, not for all.
-    # It also leaves what other jobs owe and each agent's usual use (the lowest cost its kind can learn), but for the one
-    # job the floor lets in: that then counts as running. Without a job floor (heavy_facts._mb_rule: an ask that never
-    # counts as a job) every asker would get that room.
-    # Debts it does not pay come off no reservation either: it leaves all that is reserved and not used.
-    if why == 'budget':
-        # An agent start gets that room only beside agents measured after they settled (younger or unread ones keep
-        # their whole debt), and it keeps one whole growth per agentsPerKeptGrowth agents, not a fixed two.
-        room = rule['growthRoom']
-        agent_ask = spec['group'] == 'agent'
-        first_job = not agent_ask and group_live == 0 and rule['floors']['job'] > 0
-        growths = max(room['keptGrowths'], _ceil_div(group_live, room['agentsPerKeptGrowth'])) if agent_ask \
-            else room['keptGrowths']
-
-        def usual_of(p, debt):
-            if first_job:
-                return 0
-            if p['group'] == 'job':
-                return debt
-            if agent_ask and not p['settled']:
-                return debt
-            lowest = _ceil_div(rule['kinds'][p['kind']]['startMb'] * rule['learnedBounds']['minPercent'], 100)
-            return min(debt, max(0, lowest - p['demandMb']))
-        usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
-        spikes = sorted((debt - u for debt, u in zip(debts, usual)), reverse=True)
-        kept = sum(usual) + sum(spikes[:growths])
-        room_mb = r['availableMb'] - margin - r['unusedReservedMb'] - kept
-        if cost['mb'] <= room_mb:
-            return result(True, 'floor' if group_live < rule['floors'][spec['group']] else 'fits')
-        # Display only (t3-capacity): the room this refusal used and its terms, so a reader sees which one took it
-        # (freeMb above counts every debt in full, which this room does not). No caller decides on it.
-        terms = {'marginMb': margin, 'reservedMb': r['unusedReservedMb'], 'usualMb': sum(usual),
-                 'growthMb': sum(spikes[:growths])}
-        return dict(result(False, why), room={'roomMb': room_mb, 'availableMb': r['availableMb'], **terms,
-                                              'largest': max(terms, key=terms.get)})
+    # #1762: the first job while none runs leaves room for keptGrowths whole debts only (agents hardly ever all grow
+    # at once, and builds are what writers wait for), beside the margin and all unused reservations: this job pays
+    # no debt, so the debts of pieces working in a reservation free none of it.
+    if why == 'budget' and spec['group'] == 'job' and group_live == 0 and rule['floors']['job'] > 0:
+        kept = sum(sorted(debts, reverse=True)[:rule['growthRoom']['keptGrowths']])
+        if cost['mb'] <= r['availableMb'] - margin - r['unusedReservedMb'] - kept:
+            return result(True, 'floor')
     return result(False, why)
 
 
