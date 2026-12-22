@@ -2,4 +2,4 @@
 - Why: Unattended work that runs long should stop itself at a cost its parent set, and say why.
 - Setting: none
 - Default: only tasks that carry the tag
-- PR: [#860](https://github.com/scuttletoby/t3code/issues/860)
+- PR: [#2564](https://github.com/scuttletoby/t3code/pull/2564)
