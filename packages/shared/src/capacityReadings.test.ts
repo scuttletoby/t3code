@@ -12,6 +12,7 @@ import {
   readBoxPsi,
   readMachine,
   readPieceDemand,
+  withBoxLimits,
 } from "./capacityReadings.ts";
 import {
   CAPACITY_RULE,
@@ -196,6 +197,43 @@ describe("capacity readings: a failed reading never admits more", () => {
       ask: { kind: "agent-light" },
     });
     expect(decision.owedMb).toBe(768);
+  });
+});
+
+describe("capacity readings: limits above a box", () => {
+  const account = "/sys/fs/cgroup/user.slice/user-1.slice";
+  const box = "/user.slice/user-1.slice/user@1.service/agents.slice";
+  const capped = {
+    [`${account}/memory.high`]: `${4 * 1024 ** 3}\n`,
+    [`${account}/memory.max`]: "max\n",
+    [`${account}/memory.current`]: `${3 * 1024 ** 3}\n`,
+    [`${account}/memory.stat`]: `anon 1\ninactive_file ${1024 ** 3}\n`,
+    [`${account}/user@1.service/agents.slice/memory.high`]: "max\n",
+  };
+
+  it("holds total and available to the smallest limit on the way down", async () => {
+    const host = hostOf("linux-v2", { files: capped });
+    const machine = await readMachine(host);
+    expect(machine).toMatchObject({ totalMb: 12122, availableMb: 6886 });
+    expect(await withBoxLimits(host, machine, box)).toMatchObject({
+      totalMb: 4096,
+      availableMb: 2048,
+    });
+  });
+
+  it("no limit leaves the machine; an unreadable limit or use is no free room", async () => {
+    const lifted = hostOf("linux-v2", {
+      files: { ...capped, [`${account}/memory.high`]: "max\n" },
+    });
+    expect(await withBoxLimits(lifted, await readMachine(lifted), box)).toEqual(
+      await readMachine(lifted),
+    );
+    for (const broken of ["memory.high", "memory.stat"]) {
+      const host = hostOf("linux-v2", {
+        files: { ...capped, [`${account}/${broken}`]: { error: "unreadable" } },
+      });
+      expect((await withBoxLimits(host, await readMachine(host), box)).availableMb).toBeNull();
+    }
   });
 });
 

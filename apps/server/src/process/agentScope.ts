@@ -38,17 +38,29 @@ export function ownedAgentSlice(stateDir: string): string {
 }
 
 const GiB = 1024 ** 3;
+// The server shares every limit above the agents slice; this much of the smallest stays its own.
+const SERVER_RESERVE = 2 * GiB;
 
-/**
- * Agents leave about 6 GB free before throttling and 4 GB before an OOM kill (at
- * least half and three quarters of RAM go to agents) so the server and sshd keep
- * working. Without swap, MemoryHigh stalls every agent and never reaches the kill.
- */
-function agentSliceMemoryLimits(totalBytes: number, hasSwap: boolean) {
-  return {
-    high: hasSwap ? Math.max(totalBytes - 6 * GiB, Math.floor(totalBytes / 2)) : "infinity",
-    max: Math.max(totalBytes - 4 * GiB, Math.floor(totalBytes * 0.75)),
-  };
+// Agents leave 6 GB of RAM free before throttling and 4 GB before an OOM kill, and stop
+// SERVER_RESERVE below a smaller limit above the slice, so the kernel never throttles the server
+// for them. Without swap, MemoryHigh stalls every agent and never reaches the kill.
+function agentSliceMemoryLimits(totalBytes: number, hasSwap: boolean, capBytes?: number) {
+  const max = Math.min(
+    Math.max(totalBytes - 4 * GiB, Math.floor(totalBytes * 0.75)),
+    capBytes === undefined
+      ? Infinity
+      : Math.max(capBytes - SERVER_RESERVE, Math.floor(capBytes / 2)),
+  );
+  const high = Math.min(
+    Math.max(totalBytes - 6 * GiB, Math.floor(totalBytes / 2)),
+    max - Math.min(2 * GiB, Math.floor(max / 4)),
+  );
+  return { high: hasSwap ? high : "infinity", max };
+}
+
+function cgroupLimit(text: string): number | undefined {
+  const value = text.trim();
+  return /^\d+$/.test(value) ? Number(value) : undefined;
 }
 
 export interface ScopeState {
@@ -279,37 +291,76 @@ export const make = Effect.gen(function* () {
         Effect.map((text) => /^SwapTotal:\s*0 kB$/m.exec(text) === null),
         Effect.orElseSucceed(() => true),
       );
-      let appliedTotal: number | undefined;
-      let appliedHasSwap: boolean | undefined;
+      // The manager's cgroup (`user@1000.service`) never moves while it runs; empty until read.
+      let managerControlGroup = "";
+      // The smallest memory.high or memory.max from the root down to the agents slice's parent.
+      // A level that is `max`, missing or unreadable (no cgroup v2) limits nothing.
+      const readParentCap = Effect.gen(function* () {
+        if (managerControlGroup === "") {
+          const shown = yield* run(systemctl, ["--user", "show", "--property=ControlGroup"]);
+          if (shown._tag === "None" || shown.value.code !== 0) return undefined;
+          managerControlGroup = parseKeyValues(shown.value.stdout).get("ControlGroup") ?? "";
+          if (managerControlGroup === "") return undefined;
+        }
+        const levels = [
+          ...managerControlGroup.split("/").filter(Boolean),
+          "app.slice",
+          AGENTS_PARENT_SLICE,
+        ];
+        let cap: number | undefined;
+        for (let depth = 1; depth <= levels.length; depth++) {
+          const controlGroup = `/${levels.slice(0, depth).join("/")}`;
+          for (const file of ["memory.high", "memory.max"]) {
+            const limit = cgroupLimit(yield* readCgroupFile(controlGroup, file));
+            if (limit !== undefined) cap = Math.min(cap ?? limit, limit);
+          }
+        }
+        return cap;
+      });
+      // A restart always writes, replacing a previous server's runtime drop-in.
+      let applied: { total: number; hasSwap: boolean; cap: number | undefined } | undefined;
       const memoryLimitsLock = yield* Semaphore.make(1);
       const applyMemoryLimits = memoryLimitsLock.withPermits(1)(
         Effect.gen(function* () {
-          const total = totalMemoryBytes();
-          const hasSwap = yield* readHasSwap;
-          if (total === appliedTotal && hasSwap === appliedHasSwap) return;
-          const limits = agentSliceMemoryLimits(total, hasSwap);
-          const applied = yield* setProperties(AGENT_SLICE, [
+          const reading = {
+            total: totalMemoryBytes(),
+            hasSwap: yield* readHasSwap,
+            cap: yield* readParentCap,
+          };
+          if (
+            applied !== undefined &&
+            reading.total === applied.total &&
+            reading.hasSwap === applied.hasSwap &&
+            reading.cap === applied.cap
+          ) {
+            return undefined;
+          }
+          const limits = agentSliceMemoryLimits(reading.total, reading.hasSwap, reading.cap);
+          const set = yield* setProperties(AGENT_SLICE, [
             `MemoryHigh=${limits.high}`,
             `MemoryMax=${limits.max}`,
           ]);
-          if (!applied) return;
-          if (appliedTotal !== undefined) {
+          if (!set) return limits;
+          if (applied !== undefined) {
             yield* Effect.logInfo("Agent memory limits follow a memory change", {
               slice: AGENT_SLICE,
-              previousTotal: appliedTotal,
-              total,
+              previousTotal: applied.total,
+              previousParentCap: applied.cap,
+              total: reading.total,
+              parentCap: reading.cap,
               ...limits,
             });
           }
-          appliedTotal = total;
-          appliedHasSwap = hasSwap;
+          applied = reading;
+          return limits;
         }),
       );
-      yield* applyMemoryLimits;
+      const limits = yield* applyMemoryLimits;
       yield* setProperties(AGENTS_PARENT_SLICE, AGENTS_PARENT_PROPERTIES);
       yield* Effect.logInfo("Agent scopes are on", {
         slice: AGENT_SLICE,
-        ...agentSliceMemoryLimits(totalMemoryBytes(), yield* readHasSwap),
+        ...limits,
+        parentCap: applied?.cap,
         oomPolicy: supportsOomPolicy,
       });
       return {

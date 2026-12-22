@@ -42,10 +42,16 @@ const withFakeSystemd = <A, E>(
     oomPolicy = true,
     leftovers = false,
     liveOwner = false,
+    managerControlGroup,
+    cgroupFiles = {},
   }: {
     readonly oomPolicy?: boolean;
     readonly leftovers?: boolean;
     readonly liveOwner?: boolean;
+    /** What `systemctl --user show` reports for the manager; unset: nothing. */
+    readonly managerControlGroup?: string;
+    /** Below the cgroup root, written before the server starts. */
+    readonly cgroupFiles?: Record<string, string>;
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -54,6 +60,10 @@ const withFakeSystemd = <A, E>(
       NodeFS.writeFileSync(NodePath.join(bin, name), "", { mode: 0o755 });
     }
     const cgroupRoot = NodePath.join(bin, "cgroup");
+    for (const [file, text] of Object.entries(cgroupFiles)) {
+      NodeFS.mkdirSync(NodePath.dirname(NodePath.join(cgroupRoot, file)), { recursive: true });
+      NodeFS.writeFileSync(NodePath.join(cgroupRoot, file), text);
+    }
     const units = new Map<string, FakeUnit>();
     const calls: Array<ReadonlyArray<string>> = [];
     const failingVerbs = new Set<string>();
@@ -79,6 +89,11 @@ const withFakeSystemd = <A, E>(
           if (failingVerbs.has(verb!)) return output("", 1);
           if (verb === "reset-failed") units.delete(unit);
           if (verb !== "show") return output("");
+          if (unit.startsWith("--property=")) {
+            return output(
+              managerControlGroup === undefined ? "" : `ControlGroup=${managerControlGroup}\n`,
+            );
+          }
           const state = units.get(unit);
           return output(
             state === undefined
@@ -165,6 +180,11 @@ const exitedAgent = (
   }
   units.set(unit, { activeState: "active", result: "success", oomPolicy, controlGroup });
 };
+
+const memoryLimitsOf = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
+  calls
+    .filter(([, verb, , slice]) => verb === "set-property" && slice === "app-t3code-agents.slice")
+    .map((args) => args.slice(4));
 
 const stopsOf = (calls: ReadonlyArray<ReadonlyArray<string>>) =>
   calls.filter(([, verb]) => verb === "stop");
@@ -270,12 +290,7 @@ describe("AgentScope service", () => {
     withFakeSystemd(({ scope, calls, failingVerbs, memory }) =>
       Effect.gen(function* () {
         const launch = scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
-        const memoryLimits = () =>
-          calls
-            .filter(
-              ([, verb, , slice]) => verb === "set-property" && slice === "app-t3code-agents.slice",
-            )
-            .map((args) => args.slice(4));
+        const memoryLimits = () => memoryLimitsOf(calls);
         yield* launch;
         yield* launch;
         expect(memoryLimits()).toEqual([[`MemoryHigh=${10 * GiB}`, `MemoryMax=${12 * GiB}`]]);
@@ -303,6 +318,41 @@ describe("AgentScope service", () => {
       }),
     ),
   );
+
+  it.effect("keeps agents below a smaller limit above their slice, as that limit changes", () => {
+    const account = "/user.slice/user-1.slice";
+    return withFakeSystemd(
+      ({ scope, calls, cgroupRoot }) =>
+        Effect.gen(function* () {
+          const launch = scope.wrap({ command: "agent", args: [], name: "t", threadId: "a" });
+          // 16 GiB of RAM, but the account stalls at 6.5 GiB: 2 GiB of it stays the server's.
+          yield* launch;
+          expect(memoryLimitsOf(calls)).toEqual([
+            [`MemoryHigh=${3.375 * GiB}`, `MemoryMax=${4.5 * GiB}`],
+          ]);
+
+          // The admin lifts the account's limits while the server runs.
+          for (const file of ["memory.high", "memory.max"]) {
+            NodeFS.writeFileSync(NodePath.join(cgroupRoot, account, file), "max\n");
+          }
+          yield* launch;
+          expect(memoryLimitsOf(calls).at(-1)).toEqual([
+            `MemoryHigh=${10 * GiB}`,
+            `MemoryMax=${12 * GiB}`,
+          ]);
+        }),
+      {
+        managerControlGroup: `${account}/user@1.service`,
+        cgroupFiles: {
+          [`${account}/memory.high`]: `${6.5 * GiB}\n`,
+          [`${account}/memory.max`]: `${7 * GiB}\n`,
+          [`${account}/user@1.service/app.slice/memory.high`]: "max\n",
+          // A folder where a file should be reads as unreadable: no limit, as without cgroup v2.
+          [`${account}/user@1.service/app.slice/memory.max/x`]: "",
+        },
+      },
+    );
+  });
 
   it.effect("stops agents a killed server left before startup completes", () =>
     withFakeSystemd(
