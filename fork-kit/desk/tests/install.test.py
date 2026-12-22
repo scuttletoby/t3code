@@ -1581,6 +1581,14 @@ class Release(unittest.TestCase):
             r = subprocess.run(['sh', boot, '--repo', 'a/b', '--sha', 'a' * 40], capture_output=True, text=True,
                                env=env)
             self.assertIn('run this as root', r.stderr)
+            # --archive (fork-align's one download for all kits): root runs what is in it, so a file a user can
+            # change, or a path that is not plain, is refused; a root file passes on to the root-only line
+            for archive, msg in ((boot, '--archive must be'), ('kit.tar.gz', '--archive must be'),
+                                 ('/usr/bin/../bin/env', '--archive must be'), ('/usr/bin/env', 'run this as root')):
+                r = subprocess.run(['sh', boot, '--repo', 'a/b', '--sha', 'a' * 40, '--archive', archive],
+                                   capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn(msg, r.stderr)
 
 
 if __name__ == '__main__':

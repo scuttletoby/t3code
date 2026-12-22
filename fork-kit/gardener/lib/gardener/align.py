@@ -28,7 +28,8 @@ State: every file is written whole (temporary file, then rename), so a stop half
 version; a missing or unreadable state file is an empty one (everything is read again); one run at a time (a
 lock), and a run again with nothing changed reads only the heads.
 """
-import base64, datetime, fcntl, json, os, re, shutil, subprocess, sys, tempfile, time, urllib.request
+import base64, datetime, fcntl, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time
+import urllib.error, urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 _common = os.path.join(_kit, 'common')
@@ -322,6 +323,82 @@ class Env:
                 return resp.read()
         except OSError as e:
             raise Unreadable(f'{url}: {e}') from None
+
+    def archive(self, repo, sha, path):
+        """The release archive of `sha` (codeload answers directly: a redirect is refused) into `path`, whole or not
+        at all. A 429 with a Retry-After of up to 5 minutes is waited out once."""
+        url = f'https://codeload.github.com/{repo}/tar.gz/{sha}'
+        for first in (True, False):
+            self.step(f'download {sha[:12]}', 900)
+            try:
+                with _NO_REDIRECT.open(url, timeout=120) as resp, open(path + '.part', 'wb') as f:
+                    shutil.copyfileobj(resp, f)
+                os.replace(path + '.part', path)
+                return
+            except urllib.error.HTTPError as e:
+                wait = (e.headers.get('Retry-After') or '').strip()
+                if not (first and e.code == 429 and wait.isdigit() and int(wait) <= 300):
+                    raise Unreadable(f'{url}: {e}') from None
+                print(f'fork-align: {url}: 429, waiting {wait}s as GitHub asks', file=sys.stderr, flush=True)
+                self.step('wait for GitHub', int(wait))
+                _sleep(int(wait))
+            except OSError as e:
+                raise Unreadable(f'{url}: {e}') from None
+
+
+class _Refuse(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args, **kwargs):
+        return None
+
+
+_NO_REDIRECT = urllib.request.build_opener(_Refuse)
+
+
+class Releases:
+    """The release archives one `kits --apply` run needs, each downloaded once and shared by every kit's bootstrap
+    (--archive), in a folder only root can change (the bootstraps refuse any other). The folder is emptied at the
+    start and end of each run, so a copy from a run that stopped half-way is never used."""
+
+    def __init__(self, env, repo, folder):
+        self.env, self.repo, self.folder = env, repo, folder
+        self.files, self.scripts = {}, {}
+
+    def __enter__(self):                        # entered after the run's lock: one run at a time uses the folder
+        shutil.rmtree(self.folder, ignore_errors=True)
+        os.mkdir(self.folder, 0o700)
+        return self
+
+    def get(self, sha):
+        """The archive of release `sha`, downloaded and read through once: a cut or broken download is Unreadable."""
+        if sha not in self.files:
+            path = os.path.join(self.folder, f'{sha}.tar.gz')
+            self.env.archive(self.repo, sha, path)
+            try:
+                with tarfile.open(path, 'r:gz') as t:
+                    top = {m.name.split('/')[0] for m in t.getmembers()}
+            except (OSError, EOFError, tarfile.TarError) as e:
+                raise Unreadable(f'the download of release {sha[:12]} is broken: {e}') from None
+            if len(top) != 1:
+                raise Unreadable(f'the download of release {sha[:12]} does not have one top folder')
+            self.files[sha] = path, top.pop()
+        return self.files[sha][0]
+
+    def script(self, sha, rel):
+        """The file `rel` of release `sha`, from its archive."""
+        if (sha, rel) not in self.scripts:
+            path = self.get(sha)
+            with tarfile.open(path, 'r:gz') as t:
+                try:
+                    m = t.getmember(f'{self.files[sha][1]}/{rel}')
+                except KeyError:
+                    m = None
+                if m is None or not m.isfile():
+                    raise Unreadable(f'release {sha[:12]} has no file {rel}')
+                self.scripts[sha, rel] = t.extractfile(m).read()
+        return self.scripts[sha, rel]
+
+    def __exit__(self, *exc):
+        shutil.rmtree(self.folder, ignore_errors=True)
 
 
 # ---- reading ---------------------------------------------------------------------------------------------------
@@ -687,7 +764,8 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
                 'kits': {k['dir']: {'result': (have.get(k['dir']) or {}).get('status', 'missing'),
                                     'sha': (have.get(k['dir']) or {}).get('sha', '')} for k in cfg['kits']}}
     latest = latest_release(env, cfg['source'])
-    with Lock(os.path.join(os.path.dirname(path), 'kits.lock'), 'kits --apply', latest['sha']) as lock:
+    with Lock(os.path.join(os.path.dirname(path), 'kits.lock'), 'kits --apply', latest['sha']) as lock, \
+            Releases(env, cfg['source'], os.path.join(os.path.dirname(path), 'releases')) as releases:
         env.step = lock.step
         state = read_state(path)
         kits = state.setdefault('kits', {})
@@ -711,13 +789,14 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
             if rec.get('result') in ('failed', 'rolled-back') and rec.get('sha') == latest['sha']:
                 continue                          # not again until a newer release
             prev = have['sha'] if have else ''
-            ok, err = install_kit(env, cfg, k, latest['sha'])
+            releases.get(latest['sha'])          # a failed download stops the run and records nothing: next run again
+            ok, err = install_kit(env, cfg, k, latest['sha'], releases)
             if ok:
                 kits[name] = {'result': 'installed', 'sha': latest['sha'], 'from': prev, 'at': now.isoformat()}
             else:
                 back = ''
                 if prev:
-                    back_ok, back_err = install_kit(env, cfg, k, prev)
+                    back_ok, back_err = install_kit(env, cfg, k, prev, releases)
                     back = 'rolled back to the previous release' if back_ok else f'roll back failed too: {back_err}'
                 kits[name] = {'result': 'rolled-back' if back.startswith('rolled') else 'failed',
                               'sha': latest['sha'], 'from': prev, 'at': now.isoformat(),
@@ -727,18 +806,21 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
         return state
 
 
-def install_kit(env, cfg, kit, sha):
-    """The kit's own bootstrap at release `sha`, then its self-check. (ok, error)."""
+def install_kit(env, cfg, kit, sha, releases):
+    """The kit's own bootstrap at release `sha`, from the run's one download of it, then its self-check.
+    (ok, error)."""
     tmp = tempfile.mkdtemp(prefix='fork-align-kit-')
     try:
         script = os.path.join(tmp, 'bootstrap.sh')
         try:
-            data = env.raw(cfg['source'], sha, kit['bootstrap'])
+            data = releases.script(sha, kit['bootstrap'])
         except Unreadable as e:
             return False, str(e)
         with open(script, 'wb') as f:
             f.write(data)
-        args = ['sh', script, '--repo', cfg['source'], '--sha', sha, *kit['args']]   # heavy's takes them first
+        # a bootstrap from before --archive (a roll back to an older release) downloads the release itself
+        archive = ['--archive', releases.get(sha)] if b'--archive)' in data else []
+        args = ['sh', script, '--repo', cfg['source'], '--sha', sha, *archive, *kit['args']]   # heavy's: them first
         r = env.run(args, cwd=tmp, timeout=1800)
         if r.returncode:
             return False, f'bootstrap: {(r.stderr or r.stdout or "failed").strip()[-300:]}'

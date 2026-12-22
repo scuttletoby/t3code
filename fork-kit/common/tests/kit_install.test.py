@@ -744,6 +744,26 @@ class Bootstrap(fx.FakeHost):
                 with self.subTest(args=args):
                     self.assertIn('run this as root', self.refused('--repo', 'a/b', '--sha', SHA1, *args))
 
+    def test_an_archive_anyone_but_root_can_change_is_refused(self):
+        """--archive (fork-align's one download for all its kits) takes the place of the download, so root runs what
+        is in it: the file and each folder above it are root's and writable by no one else.
+        Checked as a user, whose own file is not root's; a root file passes on to the root-only line."""
+        if os.geteuid() == 0:
+            self.skipTest("as root, this user's file is root's")
+        mine = os.path.join(tempfile.mkdtemp(prefix='bootstrap-archive-'), 'release.tar.gz')
+        self.addCleanup(shutil.rmtree, os.path.dirname(mine), ignore_errors=True)
+        open(mine, 'wb').close()
+        for kit, extra in (('common', ['--kit', 'cleaner']), ('heavy', []), ('model-guard', [])):   # desk, gh-apps:
+            # in their own tests (their bootstraps name files this test's reads do not hold)
+            script = os.path.join(fx.FORK_KIT, kit, 'bootstrap.sh')
+            for archive, says in ((mine, '--archive must be'), ('release.tar.gz', '--archive must be'),
+                                  ('/usr/bin/../bin/env', '--archive must be'), ('/usr/bin/env', 'run this as root')):
+                with self.subTest(kit=kit, archive=archive):
+                    done = subprocess.run(['sh', script, '--repo', 'a/b', '--sha', SHA1, '--archive', archive, *extra],
+                                          capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+                    self.assertEqual(done.returncode, 1, done.stdout)
+                    self.assertIn(says, done.stderr)
+
 
 class SelfTestRuns(unittest.TestCase):
     """The fixture's self-test runs: a pass is run once per command and tree, wherever the tree is; a failure, or any
