@@ -49,6 +49,7 @@ import { materializeReplayTranscriptRuntimeInstructions } from "../../testkit/Re
 import { layerTest as settingsLayerTest, ServerSettingsService } from "../serverSettings.ts";
 import * as OwnerQuestionStore from "./ownerQuestionStore.ts";
 import { ownerQuestionId, ownerQuestionReply } from "./roleQuestion.ts";
+import { overseerSessionNote } from "./overseerThreads.ts";
 import * as RoleQuestionSeat from "./roleQuestionSeat.ts";
 
 const PROJECT = ProjectId.make("project-1");
@@ -373,6 +374,27 @@ describe("RoleQuestionSeat in the Codex adapter", () => {
           params?: { item?: { type?: string } };
         };
         if (frame?.params?.item?.type === "commandExecution") return [];
+        // The fixture's thread is its project's orchestrator, so T3 adds its role note to the turn.
+        if (entry.type === "expect_outbound" && frame?.method === "turn/start") {
+          const turnStart = entry.frame as { params: Record<string, unknown> };
+          return [
+            {
+              ...entry,
+              frame: {
+                ...turnStart,
+                params: {
+                  ...turnStart.params,
+                  additionalContext: {
+                    t3_code_role: {
+                      kind: "application",
+                      value: overseerSessionNote("orchestrator"),
+                    },
+                  },
+                },
+              },
+            },
+          ];
+        }
         if (
           entry.type === "emit_inbound" &&
           labelOf(entry) === "item/commandExecution/requestApproval"

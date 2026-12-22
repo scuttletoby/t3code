@@ -72,7 +72,8 @@ class Entries(unittest.TestCase):
                                  ('PostToolUse', 'Read|Grep|Glob|LS|NotebookRead|Bash', [60]),
                                  ('PostToolUse', 'Write|Edit|MultiEdit|Bash|Monitor', [60]),   # budgeted-files-guard
                                  ('UserPromptSubmit', '', [60, 60]), ('Stop', '', [60, 60, 60]),
-                                 ('SessionStart', '', [60, 60]), ('PreCompact', '', [60])]))
+                                 ('SessionStart', '', [60, 60]), ('SessionStart', '', [60]),   # overseer-guard
+                                 ('PreCompact', '', [60])]))
         for _e, _m, cmd in wiring.commands_in({'hooks': wiring.hooks()}):
             self.assertIn('/usr/local/bin/', cmd)
             fast = any(f'g=/usr/local/bin/{h};' in cmd for h in wiring.FAST_HOOKS)
@@ -221,7 +222,8 @@ class Entries(unittest.TestCase):
         entries = [(e, h) for e, xs in wiring.hooks(self.bin, sys.executable).items() for x in xs for h in x['hooks']
                    if '/overseer-guard;' in h['command']]
         self.assertEqual(sorted(e for e, _h in entries),
-                         ['PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'Stop', 'UserPromptSubmit'])
+                         ['PostToolUse', 'PostToolUseFailure', 'PreToolUse', 'SessionStart', 'Stop',
+                          'UserPromptSubmit'])
         for event, h in entries:
             with self.subTest(event):
                 self.assertNotIn('onFailure', h)
