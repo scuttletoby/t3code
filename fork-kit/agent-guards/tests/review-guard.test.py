@@ -75,6 +75,14 @@ class ReviewGuard(unittest.TestCase):
         self.assertEqual(code, 2, err)
         self.assertIn('in no user message of this session', err)
 
+    def test_the_open_pr_work_usage_guard_asks_for_is_no_review(self):
+        """#2500: usage-guard's open-pr hint is the daytime rule's own wording, so a line written from it passes."""
+        sys.path.insert(0, os.path.join(os.path.dirname(fx.KIT), 'common'))
+        import usage_reserve
+        about = usage_reserve.DEFAULT_KINDS['open-pr']['about']
+        code, err = self.run_hook(agent('Finish PR #42', f'[important:open-pr] {about}\nGet PR #42 green.'))
+        self.assertEqual((code, err), (0, ''))
+
 
 if __name__ == '__main__':
     unittest.main()

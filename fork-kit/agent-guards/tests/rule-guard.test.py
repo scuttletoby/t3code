@@ -940,6 +940,30 @@ class Configured(unittest.TestCase):
         self.assertIn(self.t3, why)   # names the binary to use
         self.assertIn('T3 CLI', self.g.decide('npx t3 pair', self.tmp))   # a runner never runs the server's own
 
+    def test_a_t3_cli_in_a_script_file_the_command_runs_is_judged_too(self):
+        """#2499: one level into a shell script the command runs; there only t3Cli applies (a project script's
+        other commands are not this guard's business)."""
+        d = tempfile.mkdtemp(dir=self.tmp)
+        for name, text in (('other.sh', f'#!/bin/bash\nset -e\n{self.other} pair\n'), ('plain', 'npx t3 pair\n'),
+                           ('own.sh', f'#!/bin/sh\n{self.t3} pair\n'), ('stash.sh', '#!/bin/sh\ngit stash\n'),
+                           ('deeper.sh', '#!/bin/sh\nbash other.sh\n'), ('tool.py', '#!/usr/bin/python3\n# t3 pair\n'),
+                           ('bin.sh', '\0ELF t3 pair\n')):
+            with open(os.path.join(d, name), 'w') as f:
+                f.write(text)
+            os.chmod(os.path.join(d, name), 0o755)
+        for cmd in ('bash other.sh', 'sh -e ./other.sh', './other.sh', 'source other.sh', '. other.sh', './plain',
+                    f'{d}/other.sh', 'sh < other.sh', 'cat other.sh | bash', './plain 2>&1 | tail -1'):
+            with self.subTest(cmd=cmd):
+                why = self.g.decide(cmd, d)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('T3 CLI', why)
+                self.assertIn('script', why)
+        for cmd in ('bash own.sh', 'bash stash.sh', 'bash deeper.sh', './tool.py', 'bash bin.sh', 'cat other.sh',
+                    'bash -n other.sh', 'bash missing.sh', 'bash "$D/other.sh"'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, d), cmd)
+        self.assertIsNone(self.g.decide('bash other.sh', None))   # a relative path needs the folder
+
     def test_a_heavy_row_of_the_machines_own(self):
         self.assertIn('the whole suite', self.g.decide('pnpm test', self.tmp))
         self.assertIsNone(self.g.decide('pnpm test src/a.test.ts', self.tmp))
@@ -1059,6 +1083,16 @@ class Scripts(unittest.TestCase):
         fx.use_machine(fx.NO_MACHINE)
 
 
+def heavy_on_path(tmp):
+    """PATH with a `heavy` in it (the part's fix runs it): the job parts need one on the machine (#1616)."""
+    os.makedirs(os.path.join(tmp, 'heavy-bin'), exist_ok=True)
+    path = os.path.join(tmp, 'heavy-bin', 'heavy')
+    with open(path, 'w') as f:
+        f.write('#!/bin/sh\n')
+    os.chmod(path, 0o755)
+    return mock.patch.dict(os.environ, {'PATH': os.path.dirname(path) + ':/usr/bin:/bin'})
+
+
 class TestJobs(unittest.TestCase):
     """#1538: where the machine file says heavy works for the agents (ruleGuard.testJobs), a Node or Python test run
     runs only as a heavy job (`heavy --kind test`): queued for memory, learned per kind, capped in heavy.slice."""
@@ -1068,8 +1102,14 @@ class TestJobs(unittest.TestCase):
         cls.tmp = tempfile.mkdtemp(prefix='rule-guard-tests-')
         with open(os.path.join(cls.tmp, 'package.json'), 'w') as f:
             json.dump({'scripts': {'test': 'vitest run', 'test:job': 'heavy --kind test -- vitest run',
-                                   'lint': 'oxlint .'}}, f)
-        cls.g = fx.load_hook('rule-guard', fx.machine_file(cls.tmp, {'ruleGuard': {'testJobs': True, 'testMb': 1024}}))
+                                   'lint': 'oxlint .'}, 'workspaces': ['packages/*']}, f)
+        for name, scripts in (('web', {'test': 'vitest run --project web'}), ('docs', {'test': 'echo none'})):
+            os.makedirs(os.path.join(cls.tmp, 'packages', name))
+            with open(os.path.join(cls.tmp, 'packages', name, 'package.json'), 'w') as f:
+                json.dump({'name': name, 'scripts': scripts}, f)
+        cls.machine = fx.machine_file(cls.tmp, {'ruleGuard': {'testJobs': True, 'testMb': 1024}})
+        with heavy_on_path(cls.tmp):
+            cls.g = fx.load_hook('rule-guard', cls.machine)
 
     @classmethod
     def tearDownClass(cls):
@@ -1104,6 +1144,56 @@ class TestJobs(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
 
+    def assert_refused(self, cmds):
+        for cmd in cmds:
+            with self.subTest(cmd=cmd):
+                why = self.g.decide(cmd, self.tmp)
+                self.assertIsNotNone(why, cmd)
+                self.assertIn('test job', why)
+
+    def test_a_script_whose_name_only_holds_test_is_no_test_run(self):
+        """#1616: pytest's names are test_*.py and *_test.py; `latest_report.py` is no test."""
+        for cmd in ('python3 latest_report.py', 'python3 tools/contest_score.py', 'python3 attest_x.py'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
+        self.assert_refused(['python3 test_x.py', 'python3 -B tools/test_x.py', 'python3 x_test.py'])
+
+    def test_a_test_script_run_in_other_packages_or_another_folder_is_a_test_run(self):
+        """#1616: a scope flag runs the script of other packages (looked up in the workspace's packages) or of a
+        folder (looked up there)."""
+        self.assert_refused(['pnpm --filter web test', 'pnpm -r test', 'npm --prefix packages/web test',
+                             'vp run --filter web test', 'pnpm -C packages/docs vitest', 'npm -ws test',
+                             'pnpm --dir=packages/web test'])
+        for cmd in ('npm --prefix packages/docs test', 'pnpm -r lint', 'pnpm -C packages/docs install'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(self.g.decide(cmd, self.tmp), cmd)
+
+    def test_a_loop_over_test_files_is_a_test_run(self):
+        """#1616: `for f in *.test.py; do python3 "$f"; done` runs each test file bare."""
+        self.assert_refused(['for f in tools/*.test.py; do python3 "$f"; done',
+                             'for t in a.test.ts b.test.ts; do vitest run "${t}" || exit 1; done'])
+        self.assertIsNone(self.g.decide('for f in *.md; do python3 tools/lint.py "$f"; done', self.tmp))
+
+    def test_uv_run_and_a_versioned_python_are_test_runs_too(self):
+        self.assert_refused(['uv run pytest -q', 'uv run --with pytest-xdist pytest', 'uvx pytest',
+                             'uv run python -m pytest', 'python3.12 -m pytest', 'python3.12 tools/x.test.py'])
+
+    def test_text_piped_into_a_shell_is_read_as_its_commands(self):
+        """#1616: `echo CMD | bash` runs CMD; the whole-run rule (heavy) had the same gap."""
+        self.assert_refused(['echo "vitest run" | bash', "printf 'pytest -q\\n' | sh"])
+        self.assertIn('whole', G.decide('echo "vp test" | bash', self.tmp))
+        self.assertIsNone(self.g.decide('echo "vitest run" | tee notes.txt', self.tmp))
+
+    def test_with_no_heavy_on_path_the_part_is_off_and_says_so(self):
+        """#1616: a refusal whose fix (`heavy --kind test ..`) cannot run here helps nobody: the machine file says
+        heavy works, but it is not there. The part keeps its default (off) and the problem is said on every call."""
+        with mock.patch.dict(os.environ, {'PATH': '/nonexistent'}):
+            g = fx.load_hook('rule-guard', self.machine)
+        self.assertIsNone(g.decide('vitest run a.test.ts', self.tmp))
+        self.assertIn('heavy', g.SETTINGS_PROBLEM)
+        self.assertIn('ruleGuard.testJobs', g.SETTINGS_PROBLEM)
+        fx.use_machine(fx.NO_MACHINE)
+
     def test_off_unless_the_machine_file_says_heavy_works_here(self):
         """A host where the agent has no systemd user manager (heavy cannot start a scope there) or no heavy kit:
         the machine file leaves testJobs off, and a test run passes as before."""
@@ -1125,7 +1215,8 @@ class TypecheckJobs(unittest.TestCase):
         with open(os.path.join(cls.tmp, 'package.json'), 'w') as f:
             json.dump({'scripts': {'check': 'vp run --filter m typecheck && effect-tsgo vp check',
                                    'tc:job': 'heavy --kind typecheck -- tsc --noEmit', 'fmt': 'vp fmt'}}, f)
-        cls.g = fx.load_hook('rule-guard', fx.machine_file(cls.tmp, {'ruleGuard': {'typecheckJobs': True}}))
+        with heavy_on_path(cls.tmp):
+            cls.g = fx.load_hook('rule-guard', fx.machine_file(cls.tmp, {'ruleGuard': {'typecheckJobs': True}}))
 
     @classmethod
     def tearDownClass(cls):
