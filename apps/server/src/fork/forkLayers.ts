@@ -10,6 +10,8 @@ import type * as CloudLink from "../cloud/CloudLink.ts";
 import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import type * as ServerConfig from "../config.ts";
 import type * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
+import * as PeerLinks from "../peer/PeerLinks.ts";
+import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
 import type * as ThreadHandoff from "../peer/handoff/ThreadHandoff.ts";
 import * as PlaytestRoutes from "../playtest/playtestRoutes.ts";
@@ -137,7 +139,10 @@ export const layerRuntimeServices = Layer.mergeAll(
   AssistantKeeper.layer.pipe(Layer.provideMerge(ThreadRoleTargets.layer)),
   FactsCommands.layer,
   // fork.fleetUsage: the fleet's usage round, shared by every reader for a minute (fork issue 1146).
-  FleetUsage.layer,
+  // Layers memoize by reference, so these are the links and client Settings and agents use.
+  FleetUsage.layer.pipe(
+    Layer.provide(PeerMcpClient.layer.pipe(Layer.provideMerge(PeerLinks.layer))),
+  ),
   // fork.ownerRead / fork.ownerAct: each owner view's route layer registers its read and act here,
   // so /ws answers them with the same stores and locks (fork issue 2269).
   OwnerViews.layer,

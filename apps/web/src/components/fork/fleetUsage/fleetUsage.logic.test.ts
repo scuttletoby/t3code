@@ -19,7 +19,11 @@ import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
 import { describe, expect, it } from "vite-plus/test";
 
-import { combinePoolAccounts, withoutCoveredNotices } from "./combinedUsage.logic";
+import {
+  combinedResetCountdowns,
+  combinePoolAccounts,
+  withoutCoveredNotices,
+} from "./combinedUsage.logic";
 import {
   mergeFleetPresentations,
   receiveFleetUsage,
@@ -717,6 +721,62 @@ describe("combinePoolAccounts", () => {
     expect(combined.find((pool) => pool.driver === "codex")).toBe(
       pools.find((pool) => pool.driver === "codex"),
     );
+  });
+});
+
+// Fork issue 2315: a combined bar names each account's reset when the resets differ.
+describe("combinedResetCountdowns", () => {
+  const weekly = (resetsInMs: number) => ({
+    id: "seven_day",
+    kind: "weekly" as const,
+    label: "Weekly",
+    usedPercent: 50,
+    resetsAt: new Date(NOW + resetsInMs).toISOString(),
+    windowDurationMins: 7 * 24 * 60,
+  });
+  const combined = (resets: ReadonlyArray<number>) => {
+    const presentations: LimitPresentations = new Map([
+      [
+        EnvironmentId.make("here"),
+        {
+          entry: { target: { label: "Desk" } },
+          serverConfig: {
+            providers: resets.map((resetsInMs, index) =>
+              makeProvider({
+                instanceId: ProviderInstanceId.make(`claude-${index}`),
+                displayName: `claude-${index}`,
+                auth: { status: "authenticated", email: `${index}@example.com` },
+                usageLimits: {
+                  checkedAt: new Date(NOW - MINUTE).toISOString(),
+                  windows: [weekly(resetsInMs)],
+                },
+              }),
+            ),
+          },
+        },
+      ],
+    ]);
+    const [pool] = combinePoolAccounts(
+      collectLimitPools(collectLimitAccounts(presentations), NOW),
+      NOW,
+    );
+    return combinedResetCountdowns(pool!, NOW, (window) =>
+      window.resetsAt ? `in ${(Date.parse(window.resetsAt) - NOW) / HOUR}h` : null,
+    );
+  };
+
+  it("lists each account's countdown when they differ, and none beside the bar's own when equal", () => {
+    expect(combined([5 * HOUR, 2 * HOUR])).toEqual([
+      {
+        id: "seven_day",
+        label: "Weekly",
+        countdowns: [
+          { key: expect.any(String), name: "claude-1", text: "in 2h" },
+          { key: expect.any(String), name: "claude-0", text: "in 5h" },
+        ],
+      },
+    ]);
+    expect(combined([3 * HOUR, 3 * HOUR])).toEqual([]);
   });
 });
 

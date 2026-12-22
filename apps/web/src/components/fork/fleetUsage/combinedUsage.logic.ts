@@ -1,7 +1,7 @@
 /**
- * Fork (combined usage bars, fork issue 2099): one bar per limit window for all accounts of a
- * provider, drawn as upstream draws a single account, and no "could not read" notice for an
- * instance that another machine reads.
+ * Fork (combined usage bars, fork issues 2099 & 2315): one bar per limit window for all accounts of
+ * a provider, drawn as upstream draws a single account, each account's reset named where the resets
+ * differ, and no "could not read" notice for an instance that another machine reads.
  */
 import {
   PROVIDER_DISPLAY_NAMES,
@@ -9,6 +9,7 @@ import {
   type ServerProviderUsageWindow,
 } from "@t3tools/contracts";
 import {
+  collectLimitPools,
   type LimitAccount,
   type LimitPool,
   type LimitPoolMember,
@@ -117,6 +118,31 @@ export function combinePoolAccounts(
       }),
     };
   });
+}
+
+/**
+ * Per window of a combined bar, each account's reset countdown (fork issue 2315), only where the
+ * accounts' countdowns read differently: the bar's own countdown already shows an equal one.
+ */
+export function combinedResetCountdowns(
+  pool: LimitPool,
+  now: number,
+  format: (window: ServerProviderUsageWindow) => string | null,
+) {
+  if (pool.accounts.length < 2) return [];
+  return collectLimitPools(pool.accounts, now).flatMap((uncombined) =>
+    uncombined.windows.flatMap((window) => {
+      const countdowns = window.resets.flatMap(({ member }) => {
+        const text = format(member.window);
+        return text === null
+          ? []
+          : [{ key: member.account.key, name: accountLabel(member.account), text }];
+      });
+      return new Set(countdowns.map((countdown) => countdown.text)).size < 2
+        ? []
+        : [{ id: window.id, label: window.label, countdowns }];
+    }),
+  );
 }
 
 const loginKey = (
