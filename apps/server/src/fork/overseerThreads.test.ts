@@ -1,11 +1,6 @@
 import type { HookInput } from "@anthropic-ai/claude-agent-sdk";
 import { assert, describe, it } from "@effect/vitest";
-import {
-  ProjectId,
-  ProviderInstanceId,
-  ServerSettingsError,
-  ThreadId,
-} from "@t3tools/contracts";
+import { ProjectId, ProviderInstanceId, ServerSettingsError, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 
@@ -411,7 +406,12 @@ describe("overseer threads on other providers (issue 1510 S4)", () => {
   // session hook on Claude (which tells its sub-agents apart)?
   it.effect.each([
     { name: "codex orchestrator: refused", driver: "codex", me: ME, refused: true },
-    { name: "claude orchestrator: its hook decides", driver: "claudeAgent", me: ME, refused: false },
+    {
+      name: "claude orchestrator: its hook decides",
+      driver: "claudeAgent",
+      me: ME,
+      refused: false,
+    },
     { name: "codex thread without a role", driver: "codex", me: HELPER, refused: false },
   ])("$name", ({ driver, me, refused }) =>
     Effect.gen(function* () {
