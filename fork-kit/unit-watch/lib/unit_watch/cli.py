@@ -7,6 +7,8 @@ failed runs (fork-kit/unit-watch/README.md).
   unit-watch status                   the settings, the kept state, the queued messages and the failed units now;
                                       changes nothing
   unit-watch test                     queue one test message for the thread and send what is queued
+  unit-watch note TEXT                queue TEXT (another kit's report, e.g. a service that crashed and restarts)
+                                      and send what is queued
 
 Settings: the machine file's "unit-watch" section (fork-kit/common/README.md). Exit codes: 0 everything sent (or
 nothing to send); 1 a message is still queued (T3 down, its token unusable, no slot to wake the thread: tried again
@@ -768,13 +770,21 @@ def _due(kept, now, cfg):
 
 
 def test(cfg, world, say=print):
+    return note(cfg, world, f'[unit-watch] {cfg["machineName"]}: test message. Failed systemd units of this machine '
+                'are reported to this thread.', say)
+
+
+def note(cfg, world, text, say=print):
+    """Queue one message another kit wrote (redacted, cut to what T3 takes) and send what is queued: the same
+    outbox, retries and exit codes as a scan's alerts."""
+    text = alert.redact(text)
+    text = text if len(text) <= t3_api.NOTIFY_MAX else text[:t3_api.NOTIFY_MAX - 3] + '...'
     lock = _lock(cfg)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
         path = _state_path(cfg)
         state = load(path, say)
-        state = enqueue(state, [f'[unit-watch] {cfg["machineName"]}: test message. Failed systemd units of this '
-                                'machine are reported to this thread.'], world.now(), say)
+        state = enqueue(state, [text], world.now(), say)
         save(path, state)
         code = flush(cfg, world, state, path, say)[1]
     finally:
@@ -816,7 +826,11 @@ def main(argv, say=print, world=None):
     woken = None
     if cmd == 'scan' and len(argv) == 3 and argv[1] == '--woken-by':
         woken, argv = re.sub(r'[^A-Za-z0-9@._:\\-]', '?', argv[2])[:200], argv[:1]
-    if argv in (['--help'], ['-h']) or len(argv) != 1 or cmd not in ('scan', 'status', 'test'):
+    text = None
+    if cmd == 'note' and len(argv) == 2 and argv[1].strip():
+        text, argv = argv[1], argv[:1]
+    if argv in (['--help'], ['-h']) or len(argv) != 1 or cmd not in ('scan', 'status', 'test', 'note') \
+            or (cmd == 'note' and text is None):
         print(__doc__, file=sys.stdout if argv in (['--help'], ['-h']) else sys.stderr)
         return 0 if argv in (['--help'], ['-h']) else 2
     try:
@@ -826,6 +840,8 @@ def main(argv, say=print, world=None):
             return status(cfg, world, say)
         if cmd == 'test':
             return test(cfg, world, say)
+        if cmd == 'note':
+            return note(cfg, world, text, say)
         return scan(cfg, world, say, woken)
     except (machine_file.MachineFileError, Broken, OSError) as ex:
         say(f'unit-watch: {ex}')
