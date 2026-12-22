@@ -121,10 +121,8 @@ const table: ReadonlyArray<{
 ];
 
 describe("checkReport", () => {
-  for (const row of table) {
-    it(row.name, () => {
-      const input = { report: row.report, brief: row.brief ?? null, records: row.records };
-      assert.deepStrictEqual(checkReport(input).map(mismatchText), row.expected);
-    });
-  }
+  it.each(table)("$name", (row) => {
+    const input = { report: row.report, brief: row.brief ?? null, records: row.records };
+    assert.deepStrictEqual(checkReport(input).map(mismatchText), row.expected);
+  });
 });
