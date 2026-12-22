@@ -1130,6 +1130,27 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(st['memory']['freeMb'], 4608 - 1000)
         for key in ('budgetMb', 'reservedMb', 'freeMb', 'pressureFull10'):
             self.assertIn(key, st['memory'])
+        # #2335: room in the queue's own budget is not admission: the capacity rule must say free too, so its answer
+        # for a new job shows beside it (asked outside the queue lock), and a check that is off says so
+        asked = []
+
+        def rule():
+            asked.append(self.q.lock_fd)
+            return 'busy', 'job-default: ceiling', {'kind': 'job-default', 'memory': {'freeMb': 0}}
+        st = self.hq().status(self.q, rule)
+        self.assertEqual(st['capacity'], {'asked': True, 'free': False, 'kind': 'job-default',
+                                          'reason': 'job-default: ceiling', 'freeMb': 0})
+        self.assertEqual(asked, [None])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(self.hq().queue_main(self.q, [], rule), 0)
+        self.assertIn('free in its budget 3608', out.getvalue())
+        self.assertIn('capacity rule for a new job (job-default): not now: job-default: ceiling', out.getvalue())
+        off = self.queue(capacityCheck=False)
+        self.assertEqual(self.hq().status(off, rule)['capacity'],
+                         {'asked': False, 'free': None, 'kind': None, 'reason': 'heavy.queue.capacityCheck is false',
+                          'freeMb': None})
+        self.assertEqual(len(asked), 2)
 
     # ---------- peaks ----------
 
@@ -1958,6 +1979,9 @@ MUTATIONS = {
                                               '            if waited >= limit:',
                                               '            if waited >= limit:',
                                               'test_a_job_without_kind_asks_under_the_queue_lock_and_keeps_it_once_free'),
+    'heavy queue shows the capacity rule\'s answer beside its own room': (
+        "'capacity': capacity_answer(queue, rule), 'jobs': rows}", "'jobs': rows}",
+        'test_queue_status_has_the_free_v1_memory_and_queue_fields'),
     'a plain waiter tries the lock LOCK_MIN even with --wait 0': (
         'max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN)', 'start + limit',
         'test_a_queue_lock_that_stays_taken_gives_up_on_time_without_asking'),

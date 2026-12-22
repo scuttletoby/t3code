@@ -957,12 +957,17 @@ def queue_for(hq, cfg, systemctl, slice_cg, limits, capacity=None, settings=None
     return hq.Queue(box, settings or hq.settings(), capacity=capacity)
 
 
+def rule_answer():
+    """This kit's `heavy facts` for a new job of no kind, judged by free/v1's reader: (verdict, why, object or None)."""
+    hf = facts_module()
+    return hf.ask(hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__))
+
+
 def machine_level():
     """(level, why): the machine's memory pressure level by the capacity rule, as t3-capacity reports it (one rule:
     `heavy facts`, whose cache carries the rule's hold-down from read to read); level None when it gave no answer.
     The queue asks it only while swap is low (lib/heavy_queue.py), whether or not capacityCheck is on."""
-    hf = facts_module()
-    _, why, d = hf.ask(hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__))
+    _, why, d = rule_answer()
     return (d.get('level') if isinstance(d, dict) else None), why
 
 
@@ -1448,7 +1453,7 @@ def queue_verb(verb, args):
         systemctl = tool('systemctl')
         limits = {}
         slice_cg = check_slice(systemctl, cfg['slice'], limits)
-        return hq.queue_main(queue_for(hq, cfg, systemctl, slice_cg, limits), args)
+        return hq.queue_main(queue_for(hq, cfg, systemctl, slice_cg, limits), args, rule_answer)
     except (Refused, OSError, ImportError, SyntaxError, subprocess.SubprocessError) as e:
         say(f'{verb}: {e}')
         return 1
