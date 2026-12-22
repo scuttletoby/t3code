@@ -491,6 +491,44 @@ class CheckRun(unittest.TestCase):
                 self.assertIn('HTTP 502', out)
             self.assertEqual(run(100, 'changedFiles', body='No issue: a typo')[0], 1)
 
+    def test_a_body_not_on_github_yet_is_judged_the_same_with_one_query(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            config, body_file = os.path.join(tmp, 'issues.json'), os.path.join(tmp, 'body.md')
+            with open(config, 'w') as f:
+                json.dump({'state': {'mode': 'require', 'requireFrom': 100, 'mergedSince': '2026-12-01',
+                                     'exemptBranches': ['bot/*']}}, f)
+            fake = FakeGitHub([issue(5)], [])
+            queries = []
+
+            def gh(*args, stdin=None):
+                queries.append(args[-1])
+                if 'pullRequest(' in args[-1]:
+                    pr = {**pull(150, ''), 'state': 'CLOSED' if '150' in args[-1] else 'OPEN'}
+                    issues = fake.query(args[-1])[0]
+                    return st.subprocess.CompletedProcess(args, 0, json.dumps(
+                        {'data': {'repository': {'nameWithOwner': REPO, 'pullRequest': pr, **issues}}}), '')
+                return fake(*args, stdin=stdin)
+
+            def run(body, *more):
+                queries.clear()
+                with open(body_file, 'w') as f:
+                    f.write(body)
+                lines = []
+                code = st.cli(['check', '--repo', REPO, '--config', config, '--body-file', body_file, *more], env={},
+                              gh=gh, out=lines.append)
+                return code, '\n'.join(lines), len(queries)
+            code, out, reads = run('## Issues\nPart of #5: done S9')
+            self.assertEqual((code, reads), (1, 1), out)
+            self.assertIn('::error::issue-state: #5: it has no step S9. Its open steps: S2 The check', out)
+            self.assertIn('Part of #N: done S1, S3', out)
+            self.assertEqual(run('## Issues\nPart of #5: done S2 (the check)')[::2], (0, 1))
+            self.assertEqual(run('No issue: a typo')[::2], (0, 0))
+            self.assertEqual(run('Text')[0], 1)
+            self.assertEqual(run('Text', '--head', 'bot/x')[0], 0)
+            self.assertEqual(run('Part of #5: done S9', '--pr', '150')[::2], (0, 1))   # closed: not checked
+            self.assertEqual(run('Part of #5: done S9', '--pr', '99')[::2], (0, 1))    # before requireFrom: warns
+            self.assertEqual(run('Part of #5: done S9', '--pr', '151')[::2], (1, 1))
+
 
 if __name__ == '__main__':
     unittest.main()
