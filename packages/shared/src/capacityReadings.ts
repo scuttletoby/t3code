@@ -410,6 +410,49 @@ export async function readBoxPsi(
 }
 
 /**
+ * The machine held to the `memory.high` / `memory.max` of a box (`/a.slice/b.slice`) and of every
+ * cgroup above it (cgroup v2; a capped user account): total to the smallest limit, available to the
+ * least room left under one (its use less reclaimable page cache). `max` or a missing file limits
+ * nothing; a limit that, or whose use, cannot be read makes available unknown.
+ */
+export async function withBoxLimits(
+  host: CapacityHost,
+  machine: MachineReadings,
+  box: string,
+): Promise<MachineReadings> {
+  if (machine.cgroup !== "v2") return machine;
+  const parts = cgroupPath(box)?.split("/").filter(Boolean);
+  if (parts === undefined) return { ...machine, availableMb: null };
+  let { totalMb, availableMb } = machine;
+  for (let depth = 1; depth <= parts.length; depth++) {
+    const base = `${CGROUP}/${parts.slice(0, depth).join("/")}`;
+    let limit: number | null = null;
+    let broken = false;
+    for (const file of ["memory.high", "memory.max"]) {
+      const read = await readText(host, `${base}/${file}`);
+      if ("error" in read) broken ||= read.error !== "missing";
+      else if (!/^max\n?$/.test(read.text)) {
+        const value = oneNumber(read.text);
+        if (value === null) broken = true;
+        else limit = Math.min(limit ?? value, value);
+      }
+    }
+    if (broken) availableMb = null;
+    if (limit === null) continue;
+    const current = oneNumber(await textOf(host, `${base}/memory.current`));
+    const stat = await textOf(host, `${base}/memory.stat`);
+    const inactive = stat === null ? null : statBytes(stat, "inactive_file");
+    const roomMb =
+      current === null || inactive === null
+        ? null
+        : mbOf(Math.max(0, limit - Math.max(0, current - inactive)));
+    totalMb = totalMb === null ? null : Math.min(totalMb, mbOf(limit) ?? totalMb);
+    availableMb = availableMb === null || roomMb === null ? null : Math.min(availableMb, roomMb);
+  }
+  return { ...machine, totalMb, availableMb };
+}
+
+/**
  * The OOM kills of a box's processes (`memory.events` `oom_kill`, which counts them below the box
  * too and by any OOM killer, the kernel's or the box's own cap). `null` without cgroup v2, or when
  * the file is missing or broken.

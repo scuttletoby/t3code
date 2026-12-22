@@ -786,6 +786,17 @@ const checkChanged = Effect.fn("checkChanged")(function* (input: {
   return true;
 });
 
+// `vp run` exits on SIGTERM without passing it on, so a `timeout` around it left this script and
+// its lint running with no caller. A new parent means the caller is gone: interrupting the run
+// kills each step's process group. Windows keeps the exited parent's id.
+const caller = process.ppid;
+const callerGone = Effect.gen(function* () {
+  if ((yield* HostProcess.Platform) === "win32" || caller <= 1) return yield* Effect.never;
+  while (process.ppid === caller) yield* Effect.sleep("1 second");
+  yield* Console.error("check:changed: its caller exited; stopped every step.");
+  return false;
+});
+
 export const checkChangedCommand = Command.make(
   "check-changed",
   {
@@ -821,6 +832,7 @@ export const checkChangedCommand = Command.make(
   (input) =>
     checkChanged(input).pipe(
       Effect.catch((message) => Console.error(message).pipe(Effect.as(false))),
+      Effect.raceFirst(callerGone),
       // exitCode, not a failed exit: runMain calls process.exit() on failure, and
       // piped stdout is asynchronous on macOS, so it would cut off step output.
       Effect.flatMap((ok) =>
