@@ -45,7 +45,9 @@ export function armedRowsFor(request: {
         ...row,
         notGreenSince: notGreenSince === null ? null : isoOf(notGreenSince),
         notGreenMinutes:
-          notGreenSince === null ? null : Math.max(0, Math.floor((sweptAt - notGreenSince) / 60_000)),
+          notGreenSince === null
+            ? null
+            : Math.max(0, Math.floor((sweptAt - notGreenSince) / 60_000)),
       })),
   };
 }

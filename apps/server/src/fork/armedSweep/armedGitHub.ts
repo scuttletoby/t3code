@@ -159,7 +159,9 @@ export function pullOf(raw: unknown): ArmedPull | null {
 
 function labelsOf(raw: unknown): ReadonlyArray<string> {
   const nodes = isRecord(raw) && Array.isArray(raw.nodes) ? raw.nodes : [];
-  return nodes.flatMap((node) => (isRecord(node) && typeof node.name === "string" ? [node.name] : []));
+  return nodes.flatMap((node) =>
+    isRecord(node) && typeof node.name === "string" ? [node.name] : [],
+  );
 }
 
 const messageOf = (error: unknown) =>

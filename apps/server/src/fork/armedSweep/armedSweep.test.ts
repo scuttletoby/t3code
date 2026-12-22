@@ -323,20 +323,18 @@ describe("ArmedSweep", () => {
     }),
   );
 
-  it.effect(
-    "the merge conveyor's blocked label wakes the writer once, auto-merge on or not",
-    () =>
-      Effect.gen(function* () {
-        const w = makeWorld();
-        w.links = [{ repository: "acme/app", number: 1, threadId: CHILD, projectId: PROJECT }];
-        w.open = [{ number: 1, armed: false, labels: ["fork:merge-blocked"] }];
-        const first = yield* sweepAt(w, T0);
-        expect(w.sent.map((wake) => wake.threadId)).toEqual([CHILD]);
-        expect(w.sent[0]!.text).toContain("blocked, labelled fork:merge-blocked");
-        expect(first?.pullRequests).toMatchObject([{ state: "blocked", wake: "sent" }]);
-        yield* sweepAt(w, T0 + 5 * MIN);
-        expect(w.sent).toHaveLength(1);
-      }),
+  it.effect("the merge conveyor's blocked label wakes the writer once, auto-merge on or not", () =>
+    Effect.gen(function* () {
+      const w = makeWorld();
+      w.links = [{ repository: "acme/app", number: 1, threadId: CHILD, projectId: PROJECT }];
+      w.open = [{ number: 1, armed: false, labels: ["fork:merge-blocked"] }];
+      const first = yield* sweepAt(w, T0);
+      expect(w.sent.map((wake) => wake.threadId)).toEqual([CHILD]);
+      expect(w.sent[0]!.text).toContain("blocked, labelled fork:merge-blocked");
+      expect(first?.pullRequests).toMatchObject([{ state: "blocked", wake: "sent" }]);
+      yield* sweepAt(w, T0 + 5 * MIN);
+      expect(w.sent).toHaveLength(1);
+    }),
   );
 
   it.effect("an archived owner hands over to the project's orchestrator", () =>

@@ -109,10 +109,7 @@ export interface SweepReport {
 }
 
 /** A row of `wait_list`, with the project and thread it is listed under. */
-export interface ArmedRow extends Omit<
-  WaitArmedPullRequest,
-  "notGreenSince" | "notGreenMinutes"
-> {
+export interface ArmedRow extends Omit<WaitArmedPullRequest, "notGreenSince" | "notGreenMinutes"> {
   readonly notGreenSince: number | null;
   readonly projectId: ProjectId | null;
 }

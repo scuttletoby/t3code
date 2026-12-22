@@ -4,13 +4,7 @@
  * the queue config at the default branch), then comments, reviews and files of the green heads
  * only (by id). Pure: build the requests, read the answers.
  */
-import {
-  LABELS_MAX,
-  NODES_MAX,
-  PULL_FIELDS,
-  pullOf,
-  type SearchCursor,
-} from "./armedGitHub.ts";
+import { LABELS_MAX, NODES_MAX, PULL_FIELDS, pullOf, type SearchCursor } from "./armedGitHub.ts";
 import type { RawPost } from "../reviewRules/lensStartRun.ts";
 import type { FailedRun, StepPull } from "./prSteps.ts";
 
