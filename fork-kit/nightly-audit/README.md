@@ -37,11 +37,22 @@ Per project, once a night, inside the project's window (UTC, from its config):
    report's findings become a writer's brief. The brief fills in the header's `reviewer:` from the launch setting: a
    model cannot see its own effort, and when asked for it, it guesses.
 
-4. **Findings become work**, as each lens reports:
-   - a blocker or major: a fix writer for that report (`<lens item>-fix`), through the slot filler; it lands through
-     the fast lane like any change;
+4. **Findings become work**, once every seat of a group reported:
+   - blockers or majors: one fix writer for the group (`na-<project>-<night>-<group>-fix`, the group's new minors
+     with them), through the slot filler at `writer.fixPriority` (default 8: before other queued work); it lands
+     through the fast lane like any change. A finding two reports name (whitespace and case aside) is one finding;
    - a `decision:` line: one issue labelled `status:needs-owner-decision` (the only thing that reaches the owner);
-   - minors of otherwise clean reports: one writer for all of them at the end of the night.
+   - minors of otherwise clean groups: one writer for all of them at the end of the night (`writer.priority`).
+
+   **Every report is read**, each tick, not only the first per seat: a second report of an item (a stand-in ran
+   first, a late reviewer) or an edited one, also once its group is done and after its night ended. Its findings not
+   given to work yet become one more job (`...-fix-2`, `-3`; its brief names the earlier jobs); minors alone after
+   the night ended get a writer of their own at `writer.priority`. Ended nights are watched with one call per tick
+   (the repository's issue comments by update time, since the last tick); a late read is noted on the night's issue
+   and reopens it when it makes work. A comment of the lenses' login that names an item but cannot be read is shown
+   on the issue once per version, never skipped silently. The night reads its issue before it can finish, so it never
+   closes over a posted report.
+
 5. **End of the night** (suites done and every lens reported, also after the window): the markers move, the report
    issue gets a summary, and a clean night closes its issue and the earlier open ones.
 
@@ -68,6 +79,11 @@ Finished nights are kept in `nights/<night>.json`, briefs in `briefs/`, one line
   again by its time when its id was lost. Nothing is queued, filed or dispatched twice.
 - **Stops half-way**: the markers move only at the end of a night, so a stopped run, a red or cancelled suite or a
   missing report never advances them. The next step goes on from the saved state.
+- **Late and edited reports**: each read report is recorded by URL and version (`read`, `all`, `given`, `jobs` in its
+  group), so a run again makes nothing twice and a stop between reading and queueing queues the same job id next
+  time. The watch of ended nights starts at the first run of this code (`commentsSince` in `state.json`): reports
+  posted before it are not read again, so one handled by hand never gets a second job. A group recorded before this
+  code counts its first report per seat as read and, when done, its findings as given.
 - **A missed night**: the next night supersedes the open one (a comment on its issue) and covers what is left: units
   already reported are kept in a ledger and never reviewed twice, the markers still point where they were. Lenses it
   already queued still run: the next night keeps those groups with their item ids (the slot filler's daytime gate
@@ -101,7 +117,7 @@ Read at the target commit; no file means the project is off. See [project.exampl
 | `areas`, `areaDepth`                               | `{"name": [globs]}`, else folders this deep: how lens groups fold past `maxGroups` units                   |
 | `lensPrompt`                                       | a path in the project the lenses also apply                                                                |
 | `labels`                                           | labels every issue the night opens also gets (report and decision issues): the project's required ones     |
-| `lens`, `writer`                                   | `{"priority": n}`; writer also `capacityMb`                                                                |
+| `lens`, `writer`                                   | `{"priority": n}`; writer also `capacityMb` and `fixPriority` (blocker/major fixes, default 8)             |
 | `auditFrom`                                        | a full commit SHA: every change after it is audited; set it earlier to have a night review older merges    |
 | `upstream`, `upstreamBranch`                       | the `owner/name` a fork follows (branch `main`): commits reachable from it are upstream's, never audited   |
 | `maxGroups`, `groupLines`, `maxAttempts`, `branch` | see above                                                                                                  |

@@ -7,6 +7,6 @@
   "criticalPaths": ["migrations/**", "deploy/**"],
   "ignorePaths": ["docs/**"],
   "areas": { "server": ["server/**"], "app": ["app/**"] },
-  "writer": { "priority": 5, "capacityMb": 1536 },
+  "writer": { "priority": 5, "fixPriority": 8, "capacityMb": 1536 },
   "lens": { "priority": 3 }
 }
