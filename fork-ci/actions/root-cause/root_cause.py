@@ -486,6 +486,9 @@ def cli(argv=None, env=None, gh=None, out=print):
     elif status == 'lacking':
         out(f'::{level}::root-cause: #{a.pr} is a bug fix and its body lacks: {", ".join(lacks)}'
             ' (a Cause part with file:line, a Regression test part naming the changed test file)')
+    elif status == 'ok':   # an annotation, so a review lens can read the result off the head's checks
+        out(f'::notice::root-cause: #{a.pr} is a bug fix ({", ".join(f"#{n} {escape(w)}" for n, w in bugs)}) and its '
+            'body has every part')
     out(f'root-cause: #{a.pr} {status}' + (f' ({", ".join(f"#{n} {escape(w)}" for n, w in bugs)})' if bugs else ''))
     result = proof(gh, a, env, status, tests, commits) if a.prove == 'true' else None
     if result:
@@ -504,7 +507,10 @@ def cli(argv=None, env=None, gh=None, out=print):
 def log_proof(pr, result, out):
     """The proof only warns, in either mode: whether it may block a merge is the owner's later decision."""
     kind, why = result['proof'], escape(result.get('reason') or '')
-    if kind == 'passes-on-base':
+    if kind == 'fails-on-base':
+        out(f'::notice::root-cause: #{pr} regression test {PROOF_TEXT[kind]}'
+            + (' (load error: check that it fails for the cause)' if result.get('load_error') else ''))
+    elif kind == 'passes-on-base':
         out(f'::warning::root-cause: #{pr} regression test {PROOF_TEXT[kind]}')
     elif kind == 'could-not-run':
         out(f'::warning::root-cause: #{pr} regression test {PROOF_TEXT[kind]}: {why}')

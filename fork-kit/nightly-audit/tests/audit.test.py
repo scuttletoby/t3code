@@ -48,6 +48,7 @@ class FakeGitHub:
         self.config, self.head, self.now = config, None, None
         self.issues, self.comments, self.labels, self.runs = [], {}, set(), []
         self.run_details, self.calls = True, []
+        self.checks, self.notes = {}, {}    # a PR head's check runs, a check run's annotations
         self.files = {'.github/gate.json': {'review': {'rules': [  # the merge gate's rules: db/** needs two reviewers
             {'name': 'db', 'weight': 'critical', 'paths': ['db/**'], 'except_rules': ['db-notes']},
             {'name': 'db-notes', 'weight': 'light', 'paths': ['db/**/*.md']},
@@ -118,6 +119,12 @@ class FakeGitHub:
             run = self.run_for(parts[2], self.head)
             run['inputs'] = body['inputs']
             return {'workflow_run_id': run['id']} if self.run_details else {}
+        if parts[0] == 'pulls':
+            return {'number': int(parts[1]), 'head': {'sha': f'head-of-{parts[1]}'}}
+        if parts[0] == 'commits' and parts[2] == 'check-runs':
+            return {'check_runs': self.checks.get(parts[1], [])}
+        if parts[0] == 'check-runs':
+            return self.notes.get(int(parts[1]), [])
         if parts[:2] == ['actions', 'runs']:
             return next(r for r in self.runs if r['id'] == int(parts[2]))
         raise AssertionError(f'unexpected call {method} {path}')
@@ -198,8 +205,15 @@ class Night(unittest.TestCase):
         head = self.commit('docs/x.md', 'Docs (#3)')
         self.gh.run_for('deploy.yml', head, 'success', event='push')
         self.gh.config['labels'] = ['type:ops', 'prio:medium', 'nightly-audit']     # the project's required labels
+        self.gh.checks['head-of-1'] = [   # the first PR is a bug fix: CI's root-cause check annotated its head
+            {'id': 9, 'name': 'Root cause (report)', 'status': 'completed', 'conclusion': 'skipped'},
+            {'id': 8, 'name': 'Root cause (report)', 'status': 'completed', 'conclusion': 'success',
+             'output': {'annotations_count': 1}}]
+        self.gh.notes[8] = [{'annotation_level': 'notice',
+                             'message': 'root-cause: #1 is a bug fix (#4 bug) and its body has every part'}]
         for _ in range(2):          # run again: the same night, the same issue, items and dispatch
             self.tick()
+        self.assertEqual(sum(path.endswith('head-of-1/check-runs?per_page=100') for _, path in self.gh.calls), 1)
         self.assertEqual(self.gh.issues[0]['labels'], ['nightly-audit', 'type:ops', 'prio:medium'])
         lens = ['na-demo-20261219-pr1-a', 'na-demo-20261219-pr2-a', 'na-demo-20261219-pr2-b', 'na-demo-20261219-pr5-a']
         self.assertEqual(self.queued(), lens)
@@ -213,6 +227,11 @@ class Night(unittest.TestCase):
             briefs = f.read(), g.read()     # the header names the launch; a reviewer cannot see its effort
         self.assertIn('reviewer: claude-opus-5-5 high (launch setting)', briefs[0])
         self.assertIn('reviewer: <your model id>, effort set by the audit-second job kind', briefs[1])
+        self.assertIn('## Root cause (bug fixes)', briefs[0])
+        self.assertIn('  notice: root-cause: #1 is a bug fix (#4 bug) and its body has every part', briefs[0])
+        self.assertIn('\ncause: <the root-cause answers, by PR>\n', briefs[0])
+        self.assertNotIn('Root cause', briefs[1], 'PR #2 is no known bug fix')
+        self.assertNotIn('cause:', briefs[1])
         self.assertEqual(len(self.gh.issues), 1)
         dispatched = [r for r in self.gh.runs if r['wf'] == 'ci.yml']
         self.assertEqual([r['inputs'] for r in dispatched], [{'ref': head}])

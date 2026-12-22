@@ -175,9 +175,10 @@ class WhatABugFixBodyMustSay(unittest.TestCase):
                      '### Regression tests:\n- `src/cache.test.ts` (shorter path)\n',
                      'Fixes #5\r\nCause: x at a.py:3\r\nRegression test: cache.test.ts\r\n'):
             with self.subTest(body=body):
-                code, out, _, summary = self.check(body)
+                code, out, lines, summary = self.check(body)
                 self.assertEqual((code, out['status'], out['missing']), (0, 'ok', '[]'))
                 self.assertIn('every part', summary)
+                self.assertIn('::notice::root-cause: #7 is a bug fix (#5 type:bug) and its body has every part', lines)
 
     def test_each_missing_part_is_named(self):
         cases = {
@@ -489,6 +490,8 @@ class ProveTheTestFailsOnBase(unittest.TestCase):
         self.assertEqual((code, out['tests'], out['proof'], out['load-error']),
                          (0, '["test_lib.py"]', 'fails-on-base', 'false'))
         self.assertIn('it proves the fix', summary)
+        self.assertTrue(any(line.startswith('::notice::root-cause: #7 regression test fails on the merge base')
+                            for line in lines), 'a review lens reads the result off the annotations')
         self.assertEqual(git(self.checkout, 'status', '--porcelain'), '')
         self.assertEqual(read(os.path.join(self.checkout, 'lib.py')), 'VALUE = 2\n')
 
