@@ -180,7 +180,7 @@ once-per-head record.
 
 The update pause barrier ([#886](https://github.com/scuttletoby/t3code/issues/886)): a program on this
 machine raises it before an update stops T3, waits until every thread is at a safe point, and lifts it
-after. Nothing in T3 or the kits raises it yet. There is no setting: only a loopback caller with no
+after. Nothing in T3 or the kits raises it yet (golive will, #886 step B5). There is no setting: only a loopback caller with no
 proxy or browser headers that sends the home's token gets an answer (anyone else a plain `404`, a
 local caller without the token `401`). The token is `secrets/update-barrier-token.bin` in the state
 folder (mode 0600, made at the first start), sent base64url-encoded as `Authorization: Bearer <token>`.
@@ -195,12 +195,21 @@ folder (mode 0600, made at the first start), sent base64url-encoded as `Authoriz
   gate and every thread at a safe point: no tool call or background work of its own session running,
   no approval or question open, no turn starting. A turn between model outputs, a delegated child (it
   is judged on its own thread) and a thread wait are safe points. `503` when thread state cannot be read.
-- `POST /api/fork/update-barrier/lift` opens the gate again (`{state: "lifted"}`, or `"none"` with no
-  barrier up). An automatic update's own hold, if one is on, stays.
+  While raised, each read also records the threads' live runs in the barrier (the runs a stop would cut).
+- `POST /api/fork/update-barrier/lift` opens the gate again, or answers `"none"` with no barrier up. An
+  automatic update's own hold, if one is on, stays. The answer is the resume check:
+  `{state: "lifted", heldRuns, runs: [{threadId, runId, outcome, why?}]}`. `heldRuns` were saved while
+  work was held and start now. Each recorded run reads `continues` (its restart continuation starts
+  now), `running` (no stop cut it), `ended` (it finished by itself) or `not-continued` with a reason.
 
-A restart with the barrier up reads its marker as an automatic update's hold: work saved while it was
-up starts once after the new build is committed, and the barrier is gone. Keeping it up over the
-restart is the next step.
+**A restart behind the barrier.** A server that starts while the marker holds the barrier boots behind
+it: restart continuations, held work and new work all wait at the gate until the lift, then start
+once. A second restart, or a rollback to a build with this rule, boots behind it again. A build
+without it reads the marker as a plain update hold, so its continuations start at once. A lift that
+dies half-way leaves a plain update hold: the next start begins the held work once, after the update
+commits. A missing, unreadable or invalid marker boots open. So does one older than 2 hours. A barrier
+nobody lifts lifts itself 2 hours after it was raised, in the running server or at the next start, and
+logs a warning.
 
 ## Machine facts on `t3_environment_read`
 
