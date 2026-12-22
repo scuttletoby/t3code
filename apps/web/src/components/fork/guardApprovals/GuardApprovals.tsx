@@ -36,7 +36,7 @@ export interface GuardApprovalRow {
 }
 
 /** A row's key: request ids are only unique on their own machine. */
-export const guardApprovalRowKey = (row: Pick<GuardApprovalRow, "approval" | "environmentId">) =>
+const guardApprovalRowKey = (row: Pick<GuardApprovalRow, "approval" | "environmentId">) =>
   `${row.environmentId}\u0000${row.approval.id}`;
 
 export interface GuardApprovalsState {

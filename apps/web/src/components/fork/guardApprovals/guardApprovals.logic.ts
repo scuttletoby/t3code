@@ -45,7 +45,7 @@ export function guardApprovalsProblem(read: GuardApprovals | null | undefined): 
  * before, or too old), `"unwoken"` when it is decided but its thread was not told (another tap may
  * send that), `"open"` when nothing was decided.
  */
-export type TapEnd = "done" | "gone" | "unwoken" | "open";
+type TapEnd = "done" | "gone" | "unwoken" | "open";
 
 /** How a tap ended, and one line for it. */
 export function tapEnd(
