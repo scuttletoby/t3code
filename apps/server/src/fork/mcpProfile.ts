@@ -128,7 +128,7 @@ export const MCP_T3_NARROW_GROUP_TOOLS: Readonly<
     thread: ["t3_thread_search", "t3_submit_output"],
     project: ["t3_project_list", "t3_project_read"],
     environment: ["t3_environment_read", "t3_mcp_servers_read"],
-    waits: ["t3_thread_roles", "task_list", "wait_list", "lane_board"],
+    waits: ["t3_thread_roles", "task_list", "wait_list", "lane_board", "state_now"],
     pullRequests: [
       "list_thread_pull_requests",
       "pull_request_list",

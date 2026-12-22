@@ -141,7 +141,8 @@ import {
   isHandoffSend,
   withoutQueued,
 } from "./handoffFacts.ts";
-import { handoffMessageText, threadScheduledTasks } from "./handoffMessage.ts";
+import { handoffMessageText } from "./handoffMessage.ts";
+import { readStateLists } from "../orchestratorState.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import * as ThreadQueueGate from "../threadQueueGate.ts";
 import { relayShowsFinish } from "./handoffRelayView.ts";
@@ -196,9 +197,6 @@ const HANDOFF_REARM_LOOKBACK = Duration.hours(1);
 const HANDOFF_REARM_NOTES_LOOKBACK = Duration.hours(24);
 /** An older one, up to this, gets no late run but a notice, once. */
 const HANDOFF_REARM_NOTICE_LOOKBACK = Duration.days(7);
-
-/** The open-waits and scheduled-tasks reads for the handoff message; a slower read says unread. */
-export const HANDOFF_LISTS_READ_LIMIT = Duration.seconds(2);
 
 /** A handoff refused a slot asks again after this (or at the thread's next event). */
 export const HANDOFF_SLOT_RETRY = Duration.seconds(5);
@@ -1531,37 +1529,12 @@ export const make = Effect.gen(function* () {
               },
             );
             // The thread's open waits and scheduled tasks, so the new session sets no second wake.
-            // Unread (no service, a store problem, or slower than the limit) says so in part 1; the
-            // reads may stop, as the send around them may not.
-            const unread = () => Effect.succeed("unread" as const);
-            const boundedRead = <A, E>(read: Effect.Effect<A, E>) =>
-              read.pipe(
-                Effect.interruptible,
-                Effect.timeoutOrElse({ duration: HANDOFF_LISTS_READ_LIMIT, orElse: unread }),
-                Effect.orElseSucceed(() => "unread" as const),
-              );
-            const openWaits = Option.isNone(waits)
-              ? ("unread" as const)
-              : yield* boundedRead(
-                  waits.value
-                    .list({ threadId, projectId: read.records.thread.projectId, scope: "thread" })
-                    .pipe(
-                      Effect.map((result) =>
-                        !result.enabled
-                          ? ("off" as const)
-                          : result.storeError === undefined
-                            ? result.waits
-                            : ("unread" as const),
-                      ),
-                    ),
-                );
-            const scheduledTasks = Option.isNone(scheduled)
-              ? ("unread" as const)
-              : yield* boundedRead(
-                  scheduled.value
-                    .list()
-                    .pipe(Effect.map((result) => threadScheduledTasks(result.tasks, threadId))),
-                );
+            const lists = yield* readStateLists({
+              waits,
+              scheduled,
+              threadId,
+              projectId: read.records.thread.projectId,
+            });
             return handoffMessageText({
               records: {
                 ...read.records,
@@ -1582,8 +1555,8 @@ export const make = Effect.gen(function* () {
               command,
               agent,
               newerMessages: read.newerMessages,
-              waits: openWaits,
-              scheduledTasks,
+              waits: lists.waits,
+              scheduledTasks: lists.scheduledTasks,
             });
           }),
           attachments: [],

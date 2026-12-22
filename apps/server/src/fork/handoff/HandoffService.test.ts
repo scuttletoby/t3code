@@ -96,6 +96,7 @@ import {
   HANDOFF_RULES,
   handoffNewerRules,
 } from "./handoffMessage.ts";
+import { STATE_LISTS_READ_LIMIT } from "../orchestratorState.ts";
 import { HANDOFF_NOT_SENT_TITLE } from "./handoffDispatch.ts";
 import { HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import { RELAY_COMPLETION_HOLD_MS } from "./handoffShell.ts";
@@ -4092,7 +4093,7 @@ describe("HandoffService, agent source", () => {
         });
         const turnEnd = yield* Effect.forkChild(turnEnds(emit));
         yield* Deferred.await(asked);
-        yield* TestClock.adjust(HandoffService.HANDOFF_LISTS_READ_LIMIT);
+        yield* TestClock.adjust(STATE_LISTS_READ_LIMIT);
         yield* Fiber.join(turnEnd);
         const text = messages(sent)[0]?.text ?? "";
         expect(text).toContain("Open waits: unread; check wait_list before setting one.");

@@ -1,0 +1,5 @@
+- Change: The T3 tool `state_now` gives an agent its own thread's live state from T3 (open child tasks, open waits, scheduled tasks, watched and unwatched linked pull requests), in the same lines as part 1 of a handoff message.
+- Why: An orchestrator kept that state by hand in a file, or made four list calls; one read of what T3 already knows cannot go stale.
+- Setting: none
+- Default: always
+- PR: [#851](https://github.com/scuttletoby/t3code/issues/851)
