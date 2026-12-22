@@ -81,7 +81,7 @@ export const LEDGER_FILE = "supervisor-ledger.json";
 /** The owner's events (level 3), for the machine's alert channel (fork-kit/heartbeat). */
 export const ALERTS_FILE = "supervisor-alerts.json";
 /** Written each tick, also while off: fork-kit/heartbeat tells the owner when it stops. */
-export const HEARTBEAT_FILE = "supervisor-heartbeat.json";
+const HEARTBEAT_FILE = "supervisor-heartbeat.json";
 /** The oldest owner events in the alerts file: fork-kit/heartbeat reads at most 64 KiB of it. */
 const MAX_ALERTS = 40;
 /** The heartbeat's promise: a tick at most this many intervals apart (a slow tick is no stop). */
