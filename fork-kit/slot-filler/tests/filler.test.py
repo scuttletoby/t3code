@@ -5880,6 +5880,39 @@ class AnyMachine(Base):
         self.assertFalse(any(f'removed a half-written marker {iid}.json ' in l or l.endswith(f'marker {iid}.json')
                              for l in self.log_lines()))
 
+    def test_a_start_that_times_out_holds_back_only_its_machine(self):
+        # 12-22 (#2549): starts on one slow linked machine timed out, each ended the run (four runs exited 1), and
+        # for 14 minutes nothing else started anywhere. Now that item and that machine wait; the rest go on.
+        self.cfg['machines']['north']['maxWriters'] = 2
+        self.item('w-north', priority=5, machines=['north'])
+        self.item('w-north2', priority=4, machines=['north'])
+        self.item('w-local', machines=['local'])
+        real, asked = self.w.api.start, []
+
+        def start(body):
+            if ((body.get('task') or {}).get('target') or {}).get('environmentId') == 'env-north':
+                asked.append((body['task']['title'], body['requestId']))
+                if len(asked) <= 2:
+                    raise sf.ApiError('POST /api/fork/delegate: timed out', transient=True, timeout=True)
+            return real(body)
+        self.w.api.start = start
+        self.assertEqual(self.run_filler(), 0)
+        self.assertEqual(self.started_ids(), ['w-local'])
+        self.assertEqual(self.inflight(), ['w-north.json'])            # may have started there: pinned to north
+        self.assertEqual(asked, [('Task w-north', asked[0][1])])        # nothing else asked on north this run
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=1)
+        self.assertEqual(self.run_filler(), 0)                          # timed out again: still no failed unit
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=2)
+        self.assertEqual(self.run_filler(), 0)                          # north answers again
+        self.assertEqual(asked[:3], [('Task w-north', asked[0][1])] * 3)   # the same request id, never elsewhere
+        self.assertEqual(self.started_ids(), ['w-local', 'w-north', 'w-north2'])
+        self.w.api.down = True                                          # this T3 itself does not answer: stops
+        self.item('w-more', machines=['local'])
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=3)
+        self.run_filler()
+        self.w.now = lambda: NOW + datetime.timedelta(minutes=4)
+        self.assertEqual(self.run_filler(), 1)
+
     def test_the_idle_alarm_points_below_only_when_a_repeat_is_shown(self):
         # One repeat is always kept room for after the idle line, before the stopped markers. When even that does
         # not fit, the alarm says the repeats were cut and where they are named, never "below".
