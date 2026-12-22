@@ -9,17 +9,24 @@ import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { ServerProvider, ServerProviderUsageLimits } from "@t3tools/contracts";
+import {
+  DEFAULT_SERVER_SETTINGS,
+  type ServerProvider,
+  type ServerProviderUsageLimits,
+} from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../../config.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import {
   DEFAULT_PACING,
   type InstancePace,
+  make as makePacer,
   paceInstance,
   UsagePacer,
 } from "../../usage/UsagePacer.ts";
@@ -225,7 +232,7 @@ describe("usage-pace.json", () => {
     kind: "weekly" as const,
     label: "Weekly",
     usedPercent,
-    resetsAt: new Date(NOW_MS + 5.25 * DAY_MS).toISOString(),
+    resetsAt: DateTime.formatIso(DateTime.makeUnsafe(NOW_MS + 5.25 * DAY_MS)),
     windowDurationMins: 7 * 24 * 60,
   });
   const claude = (checkedAt: string, usedPercent: number) =>
@@ -269,24 +276,36 @@ describe("usage-pace.json", () => {
   });
 
   it.effect("rewrites the file at each new usage read and not at another provider change", () => {
-    let paced = 0;
-    const pacer = Layer.mock(UsagePacer)({
-      paceAll: Effect.sync(() => {
-        paced += 1;
-        return [];
-      }),
-    });
-    const read = claude("2026-11-27T11:00:00.000Z", 10);
+    const read = claude("2026-11-27T11:58:00.000Z", 10);
     const statusOnly = { ...read, status: "warning" } as ServerProvider;
-    const nextRead = claude("2026-11-27T11:05:00.000Z", 12);
+    const nextRead = claude("2026-11-27T11:59:00.000Z", 12);
+    // The real pacer, with no history: it reads the snapshot the stream is at.
+    let current: ReadonlyArray<ServerProvider> = [];
+    let paced = 0;
+    const pacer = Layer.succeed(
+      UsagePacer,
+      makePacer({
+        getProviders: Effect.sync(() => {
+          paced += 1;
+          return current;
+        }),
+        readings: () => Effect.succeed([]),
+        getSettings: Effect.succeed(DEFAULT_SERVER_SETTINGS),
+      }),
+    );
+    const snapshots = Stream.make([read], [statusOnly], [nextRead]).pipe(
+      Stream.tap((providers) => Effect.sync(() => (current = providers))),
+    );
     return Effect.gen(function* () {
+      yield* TestClock.setTime(NOW_MS);
       const config = yield* ServerConfig.ServerConfig;
-      yield* writeOnUsageReads(Stream.make([read], [statusOnly], [nextRead]));
+      yield* writeOnUsageReads(snapshots);
       expect(paced).toBe(2);
       const written = JSON.parse(
         NodeFS.readFileSync(NodePath.join(config.stateDir, USAGE_PACE_FILE), "utf8"),
       );
-      expect(written).toMatchObject({ version: 1, accounts: [] });
+      expect(written.accounts).toHaveLength(1);
+      expect(written.accounts[0].windows[0].usedPercent).toBe(12);
     }).pipe(
       Effect.provide(
         Layer.mergeAll(

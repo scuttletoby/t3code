@@ -125,17 +125,17 @@ export const writeOnUsageReads = Effect.fn("fork.usagePaceFile.writeOnUsageReads
   const pacer = yield* UsagePacer;
   const filePath = path.join(config.stateDir, USAGE_PACE_FILE);
   let written: string | undefined;
-  const write = (providers: ReadonlyArray<ServerProvider>) =>
-    Effect.gen(function* () {
+  const write = Effect.fn("fork.usagePaceFile.write")(
+    function* (providers: ReadonlyArray<ServerProvider>) {
       const paces = yield* pacer.paceAll;
       const nowMs = yield* Clock.currentTimeMillis;
       const json = yield* encodeFile(paceFileContents(providers, paces, nowMs));
       yield* writeFileStringAtomically({ filePath, contents: `${json}\n` });
-    }).pipe(
-      Effect.catchCause((cause) =>
-        Effect.logWarning("usage pace file: write failed", { filePath, cause }),
-      ),
-    );
+    },
+    Effect.catchCause((cause) =>
+      Effect.logWarning("usage pace file: write failed", { filePath, cause }),
+    ),
+  );
   yield* Stream.runForEach(snapshots, (providers) => {
     const stamps = usageStamps(providers);
     if (stamps === written) return Effect.void;
