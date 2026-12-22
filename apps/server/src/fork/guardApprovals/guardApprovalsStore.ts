@@ -552,6 +552,8 @@ export interface GuardApprovalsStore {
   readonly writeLedger: (entry: GuardLedgerEntry) => Effect.Effect<"written" | "already", string>;
   /** Best effort: a mark that is not written means one more wake at worst, never a lost one. */
   readonly markWoken: (id: string, threadId: string | null, at: number) => Effect.Effect<void>;
+  /** Removes a request's file (one that is gone is fine); its ledger entry and decision stay. */
+  readonly removeRequest: (id: string) => Effect.Effect<void>;
   /** Ids in the ledger, for the start's sweep. */
   readonly ledgerIds: Effect.Effect<ReadonlyArray<string>>;
   /** Makes the folders (0700) and removes files of this contract older than 7 days. */
@@ -573,6 +575,7 @@ const NO_STORE: GuardApprovalsStore = {
   ledger: () => Effect.succeed({ type: "none" }),
   writeLedger: () => Effect.fail("This server keeps no guard approvals."),
   markWoken: () => Effect.void,
+  removeRequest: () => Effect.void,
   ledgerIds: Effect.succeed([]),
   tidy: () => Effect.void,
 };
@@ -932,6 +935,21 @@ export const makeGuardApprovalsStore: Effect.Effect<GuardApprovalsStore> = Effec
       ),
   );
 
+  const removeRequest = (id: string) =>
+    Effect.try({
+      try: () => {
+        // unlink never follows a symlink; the folders are checked as before any write.
+        if (foldersIssue() === null) NodeFS.unlinkSync(NodePath.join(requestsDir, `${id}.json`));
+      },
+      catch: codeOf,
+    }).pipe(
+      Effect.catch((code) =>
+        code === "ENOENT"
+          ? Effect.void
+          : Effect.logWarning("guard approvals: a request could not be removed", { id, code }),
+      ),
+    );
+
   const ledgerIds = Effect.sync(() => {
     const listing = listFolder(ledgerDir);
     return listing.ok ? listing.files.slice(0, SCAN_MAX).map((each) => each.id) : [];
@@ -978,6 +996,7 @@ export const makeGuardApprovalsStore: Effect.Effect<GuardApprovalsStore> = Effec
     ledger,
     writeLedger,
     markWoken,
+    removeRequest,
     ledgerIds,
     tidy,
   };

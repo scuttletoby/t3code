@@ -16,34 +16,27 @@ import { ShieldAlertIcon } from "lucide-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
+import { toastManager } from "~/components/ui/toast";
 import { useEnvironments } from "~/state/environments";
 import { buildThreadRouteParams } from "~/threadRoutes";
 
+import { ComposerBanner } from "../../chat/ComposerBanner";
 import { decideGuardApproval, readGuardApprovals } from "./guardApprovalsApi";
-import {
-  commandSize,
-  decideAnswerText,
-  guardApprovalsProblem,
-  shownParts,
-} from "./guardApprovals.logic";
+import { commandSize, guardApprovalsProblem, shownParts, tapEnd } from "./guardApprovals.logic";
 
 /** How often the list is read again while it shows. */
 const READ_EVERY_MS = 30_000;
 
-/** A request, and what a tap here did with it (kept after its machine stops listing it). */
+/** An open request, or a decided one whose thread could not be told (`unwoken`). */
 export interface GuardApprovalRow {
   readonly approval: GuardApproval;
   /** The machine that keeps it: a tap is sent there. */
   readonly environmentId: EnvironmentId;
-  readonly result: {
-    readonly decision: GuardApprovalDecision;
-    readonly text: string;
-    readonly retry: boolean;
-  } | null;
+  readonly unwoken: { readonly decision: GuardApprovalDecision; readonly text: string } | null;
 }
 
 /** A row's key: request ids are only unique on their own machine. */
-export const guardApprovalRowKey = (row: Pick<GuardApprovalRow, "approval" | "environmentId">) =>
+const guardApprovalRowKey = (row: Pick<GuardApprovalRow, "approval" | "environmentId">) =>
   `${row.environmentId}\u0000${row.approval.id}`;
 
 export interface GuardApprovalsState {
@@ -55,6 +48,8 @@ export interface GuardApprovalsState {
     row: Pick<GuardApprovalRow, "approval" | "environmentId">,
     decision: GuardApprovalDecision,
   ) => Promise<void>;
+  /** Hides a row whose thread could not be told; its decision stands. */
+  readonly dismiss: (row: Pick<GuardApprovalRow, "approval" | "environmentId">) => void;
   readonly refresh: () => void;
 }
 
@@ -70,7 +65,11 @@ export function useGuardApprovals(
 ): GuardApprovalsState {
   const { environments } = useEnvironments();
   const [reads, setReads] = useState<ReadonlyMap<EnvironmentId, MachineRead>>(() => new Map());
-  const [decided, setDecided] = useState<ReadonlyMap<string, GuardApprovalRow>>(() => new Map());
+  // Requests decided here, by key: hidden (`null`) whatever a read sent before the tap still
+  // lists, or shown while their thread could not be told.
+  const [decided, setDecided] = useState<ReadonlyMap<string, GuardApprovalRow | null>>(
+    () => new Map(),
+  );
   const [pressing, setPressing] = useState<ReadonlySet<string>>(() => new Set());
   const controller = useRef<AbortController | null>(null);
   const machines = environmentIds.join("\u0000");
@@ -103,16 +102,26 @@ export function useGuardApprovals(
   const decide: GuardApprovalsState["decide"] = async ({ approval, environmentId }, decision) => {
     const key = guardApprovalRowKey({ approval, environmentId });
     setPressing((current) => new Set(current).add(key));
-    const result = await decideGuardApproval(environmentId, approval, decision).then(
-      decideAnswerText,
+    const { end, text } = await decideGuardApproval(environmentId, approval, decision).then(
+      (answer) => tapEnd(answer, decision),
       (error) => ({
+        end: "open" as const,
         text: `Not sent: ${error instanceof Error ? error.message : String(error)}`,
-        retry: true,
       }),
     );
-    setDecided((current) =>
-      new Map(current).set(key, { approval, environmentId, result: { decision, ...result } }),
-    );
+    if (end !== "open") {
+      const unwoken = end === "unwoken" ? { decision, text } : null;
+      setDecided((current) =>
+        new Map(current).set(key, unwoken && { approval, environmentId, unwoken }),
+      );
+    }
+    if (end === "open" || end === "gone") {
+      toastManager.add({
+        type: end === "open" ? "error" : "info",
+        title: end === "open" ? "The tap did not go through" : "This request was closed already",
+        description: text,
+      });
+    }
     setPressing((current) => {
       const next = new Set(current);
       next.delete(key);
@@ -131,19 +140,17 @@ export function useGuardApprovals(
     if (read === "not_run") continue;
     if (read?.state === "read") {
       for (const approval of read.approvals)
-        pending.push({ approval, environmentId, result: null });
+        pending.push({ approval, environmentId, unwoken: null });
     }
     const problem = guardApprovalsProblem(read);
     if (problem !== null) {
       problems.push(environmentIds.length > 1 ? `${labelOf(environmentId)}: ${problem}` : problem);
     }
   }
-  const pendingKeys = new Set(pending.map(guardApprovalRowKey));
   const rows: ReadonlyArray<GuardApprovalRow> = [
-    ...pending.map((row) => decided.get(guardApprovalRowKey(row)) ?? row),
-    ...Array.from(decided.values()).filter(
-      (row) =>
-        environmentIds.includes(row.environmentId) && !pendingKeys.has(guardApprovalRowKey(row)),
+    ...pending.filter((row) => !decided.has(guardApprovalRowKey(row))),
+    ...Array.from(decided.values()).flatMap((row) =>
+      row !== null && environmentIds.includes(row.environmentId) ? [row] : [],
     ),
   ];
   return {
@@ -151,6 +158,7 @@ export function useGuardApprovals(
     problem: problems.length === 0 ? null : problems.join("\n"),
     pressing,
     decide,
+    dismiss: (row) => setDecided((current) => new Map(current).set(guardApprovalRowKey(row), null)),
     refresh: () => readOnce(),
   };
 }
@@ -198,96 +206,104 @@ function Shown({ text }: { readonly text: string }) {
   );
 }
 
-/**
- * One request: the exact command, where, why, whose, and the two buttons (or what a tap did).
- * Approve works only while the whole command shows; a long one is folded until opened.
- */
-export function GuardApprovalCard({
+type RowActions = Pick<GuardApprovalsState, "decide" | "dismiss"> & {
+  readonly row: GuardApprovalRow;
+  readonly pressing: boolean;
+};
+
+/** What an override allows, on one line. */
+const overrideTitle = (approval: GuardApproval) =>
+  approval.title ?? approval.toolName ?? "this start";
+
+/** Approve and Decline, or what is left to do when the thread could not be told. */
+function RowButtons({
   row,
   pressing,
   decide,
-}: {
-  readonly row: GuardApprovalRow;
-  readonly pressing: boolean;
-  readonly decide: GuardApprovalsState["decide"];
+  dismiss,
+  size,
+  approveLabel,
+  canApprove = true,
+}: RowActions & {
+  readonly size: "xs" | "sm";
+  readonly approveLabel: string;
+  readonly canApprove?: boolean;
 }) {
-  const { approval, result } = row;
-  const [opened, setOpened] = useState(false);
-  if (approval.kind === "override") {
-    const taskTitle = approval.title ?? approval.toolName ?? "Start";
-    return (
-      <div className="flex min-w-0 flex-col gap-1.5">
-        <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 text-xs">
-          <span className="font-mono font-medium text-foreground">{approval.guard}</span>
-          <span className="font-medium text-foreground break-words">
-            <Shown text={taskTitle} />
-          </span>
-        </div>
-        {approval.reason === "" ? null : (
-          <p className="text-xs break-words text-muted-foreground">
-            <Shown text={approval.reason} />
-          </p>
-        )}
-        <div className="flex flex-wrap items-center gap-2">
-          {result === null ? (
-            <>
-              <Button size="sm" disabled={pressing} onClick={() => void decide(row, "approve")}>
-                Allow once
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                disabled={pressing}
-                onClick={() => void decide(row, "decline")}
-              >
-                Decline
-              </Button>
-            </>
-          ) : (
-            <>
-              <p className="text-xs" role="status">
-                {result.text}
-              </p>
-              {result.retry ? (
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={pressing}
-                  onClick={() => void decide(row, result.decision)}
-                >
-                  Try again
-                </Button>
-              ) : null}
-            </>
-          )}
-          <Button size="xs" variant="ghost" onClick={() => setOpened((prev) => !prev)}>
-            {opened ? "Hide details" : "Details"}
-          </Button>
-        </div>
-        {opened ? (
-          <div className="flex flex-col gap-1">
-            <p className="text-xs break-all text-muted-foreground">
-              Thread{" "}
-              <ThreadLink
-                environmentId={row.environmentId}
-                threadId={approval.threadId}
-                title={approval.threadTitle}
-              />
-              {approval.toolName ? (
-                <>
-                  {" "}
-                  · tool <span className="font-mono">{approval.toolName}</span>
-                </>
-              ) : null}
-            </p>
-            <pre className="max-h-48 overflow-auto rounded-md bg-muted px-2 py-1.5 font-mono text-xs break-all whitespace-pre-wrap">
-              <Shown text={approval.command} />
-            </pre>
-          </div>
+  const { unwoken } = row;
+  return unwoken === null ? (
+    <>
+      <Button
+        size={size}
+        disabled={pressing || !canApprove}
+        onClick={() => void decide(row, "approve")}
+      >
+        {approveLabel}
+      </Button>
+      <Button
+        size={size}
+        variant="outline"
+        disabled={pressing}
+        onClick={() => void decide(row, "decline")}
+      >
+        Decline
+      </Button>
+    </>
+  ) : (
+    <>
+      <Button
+        size={size}
+        variant="outline"
+        disabled={pressing}
+        onClick={() => void decide(row, unwoken.decision)}
+      >
+        Try again
+      </Button>
+      <Button size={size} variant="ghost" onClick={() => dismiss(row)}>
+        Dismiss
+      </Button>
+    </>
+  );
+}
+
+/** An override's reason, thread and exact tool call. */
+function OverrideDetails({ row }: { readonly row: GuardApprovalRow }) {
+  const { approval } = row;
+  return (
+    <div className="flex min-w-0 flex-col gap-1">
+      {approval.reason === "" ? null : (
+        <p className="text-xs break-words text-muted-foreground">
+          <Shown text={approval.reason} />
+        </p>
+      )}
+      <p className="text-xs break-all text-muted-foreground">
+        Thread{" "}
+        <ThreadLink
+          environmentId={row.environmentId}
+          threadId={approval.threadId}
+          title={approval.threadTitle}
+        />
+        {approval.toolName ? (
+          <>
+            {" "}
+            · tool <span className="font-mono">{approval.toolName}</span>
+          </>
         ) : null}
-      </div>
-    );
-  }
+      </p>
+      <pre className="rounded-md bg-muted px-2 py-1.5 font-mono text-xs break-all whitespace-pre-wrap">
+        <Shown text={approval.command} />
+      </pre>
+    </div>
+  );
+}
+
+/**
+ * One command request: the exact command, where, why, whose, and its buttons. Approve works only
+ * while the whole command shows; a long one is folded until opened.
+ */
+function CommandCard(props: RowActions) {
+  const { row } = props;
+  const { approval, unwoken } = row;
+  const [opened, setOpened] = useState(false);
   const size = commandSize(approval.command);
   const whole = !size.long || opened;
   return (
@@ -350,71 +366,113 @@ export function GuardApprovalCard({
           </>
         )}
       </p>
-      {result === null ? (
+      {unwoken === null ? (
         <div className="flex gap-2">
-          <Button
-            size="sm"
-            disabled={pressing || !whole}
-            onClick={() => void decide(row, "approve")}
-          >
-            Approve once
-          </Button>
-          <Button
-            size="sm"
-            variant="outline"
-            disabled={pressing}
-            onClick={() => void decide(row, "decline")}
-          >
-            Decline
-          </Button>
+          <RowButtons {...props} size="sm" approveLabel="Approve once" canApprove={whole} />
         </div>
-      ) : (
-        <div className="flex items-center gap-2">
-          <p className="text-xs" role="status">
-            {result.text}
-          </p>
-          {result.retry ? (
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={pressing}
-              onClick={() => void decide(row, result.decision)}
-            >
-              Try again
-            </Button>
-          ) : null}
-        </div>
-      )}
+      ) : null}
     </div>
+  );
+}
+
+/** More than fits on any line; the whole text is in the details. */
+const LINE_MAX = 300;
+
+/** One request on one line; what does not fit opens under it. */
+function GuardApprovalLine({ startOpen = false, ...props }: RowActions & { startOpen?: boolean }) {
+  const { approval, unwoken } = props.row;
+  const [opened, setOpened] = useState(startOpen);
+  const isOverride = approval.kind === "override";
+  const title = isOverride ? overrideTitle(approval) : approval.command;
+  return (
+    <li className="flex min-w-0 flex-col gap-1">
+      <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+        {/* On a phone the buttons go under the line, so what they allow can still be read. */}
+        <p
+          className="min-w-0 flex-1 basis-48 truncate text-xs text-muted-foreground"
+          role={unwoken === null ? undefined : "status"}
+        >
+          <span className="font-mono">{approval.guard}</span>{" "}
+          <span className="font-medium text-foreground">
+            <Shown text={title.slice(0, LINE_MAX)} />
+          </span>{" "}
+          {unwoken === null ? <Shown text={approval.reason} /> : unwoken.text}
+        </p>
+        {/* A command is approved only where all of it shows: in its card, under the line. */}
+        <div className="flex items-center gap-1.5">
+          {isOverride || unwoken !== null ? (
+            <RowButtons {...props} size="xs" approveLabel="Allow once" />
+          ) : null}
+          <Button
+            size="xs"
+            variant="ghost"
+            aria-expanded={opened}
+            onClick={() => setOpened((current) => !current)}
+          >
+            {opened ? "Hide" : isOverride ? "Details" : "Review"}
+          </Button>
+        </div>
+      </div>
+      {opened ? (
+        isOverride ? (
+          <OverrideDetails row={props.row} />
+        ) : (
+          <CommandCard {...props} />
+        )
+      ) : null}
+    </li>
+  );
+}
+
+/** Every request on a line of its own, in one low block that scrolls (issue 2404). */
+export function GuardApprovalLines({
+  rows,
+  approvals: { pressing, decide, dismiss },
+}: {
+  readonly rows: ReadonlyArray<GuardApprovalRow>;
+  readonly approvals: GuardApprovalsState;
+}) {
+  return (
+    <ComposerBanner.Scroll className="max-h-[min(9rem,25dvh)]">
+      <ul aria-label="Requests from agent guards" className="flex flex-col gap-1 ps-8 sm:ps-7">
+        {rows.map((row) => (
+          <GuardApprovalLine
+            key={guardApprovalRowKey(row)}
+            row={row}
+            pressing={pressing.has(guardApprovalRowKey(row))}
+            decide={decide}
+            dismiss={dismiss}
+          />
+        ))}
+      </ul>
+    </ComposerBanner.Scroll>
   );
 }
 
 /** The "Waiting on you" page's section. */
 export function GuardApprovalsSection({ approvals }: { readonly approvals: GuardApprovalsState }) {
-  const { rows, problem, pressing, decide } = approvals;
+  const { rows, problem, pressing, decide, dismiss } = approvals;
   if (rows.length === 0 && problem === null) return null;
   return (
     <section aria-label="Commands a guard refused" className="flex flex-col gap-1">
       {rows.length > 0 ? (
-        <h2 className="px-3 text-xs font-medium text-muted-foreground">
+        <h2 className="flex items-center gap-1.5 px-3 text-xs font-medium text-muted-foreground">
+          <ShieldAlertIcon className="size-4 shrink-0 text-warning" aria-hidden />
           Commands a guard refused: approve once or decline
         </h2>
       ) : null}
-      {rows.map((row) => (
-        <div
-          key={guardApprovalRowKey(row)}
-          className="flex items-start gap-3 rounded-md px-3 py-2 hover:bg-accent/40"
-        >
-          <ShieldAlertIcon className="mt-0.5 size-4 shrink-0 text-warning" aria-hidden />
-          <div className="min-w-0 flex-1">
-            <GuardApprovalCard
-              row={row}
-              pressing={pressing.has(guardApprovalRowKey(row))}
-              decide={decide}
-            />
-          </div>
-        </div>
-      ))}
+      <ul className="flex flex-col gap-2 px-3">
+        {rows.map((row) => (
+          <GuardApprovalLine
+            key={guardApprovalRowKey(row)}
+            row={row}
+            pressing={pressing.has(guardApprovalRowKey(row))}
+            decide={decide}
+            dismiss={dismiss}
+            startOpen
+          />
+        ))}
+      </ul>
       {problem ? (
         <p className="px-3 py-1 text-xs whitespace-pre-line text-muted-foreground">{problem}</p>
       ) : null}
