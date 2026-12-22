@@ -73,6 +73,17 @@ class Host:
             return None, '', f'{argv[0]}: {e.strerror}'
         return r.returncode, r.stdout, r.stderr
 
+    def follow(self, argv):
+        """The lines a long-running program prints, as they come (the failed-login follower's journalctl); the
+        program is stopped when the reader stops."""
+        p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=None, env=ENV, cwd='/',
+                             text=True, errors='replace')
+        try:
+            yield from p.stdout
+        finally:
+            p.kill()
+            p.wait()
+
     def user(self, name):
         try:
             return pwd.getpwnam(name)

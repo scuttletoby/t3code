@@ -3,7 +3,8 @@
 decide() is the whole policy and is pure (a test hands in the clock, the state and the facts):
 
 - outside the quiet window, or with no restart pending (/run/reboot-required): nothing;
-- role live: never a restart; one alert per window ("restart pending on a live machine");
+- role live: never a restart; one alert when a restart first becomes pending in this boot (at once: the tick
+  reads /run/reboot-required every 5 minutes anyway), then one per window from the next one on;
 - dev, personal: one look at the idle facts every retryMinutes while the window lasts. Idle: restart (the reason
   goes to the journal first, and the state file says when and why). Busy: the reasons go to the journal;
 - a window that ended with the restart still pending after a busy look: one alert, "restart pending";
@@ -98,6 +99,14 @@ def decide(now, s, state, pending, booted, look, boot='', apt_problem=None):
             st['aptAlertAt'] = iso(now)
     else:
         st.pop('aptAlertAt', None)
+    live = s['role'] not in settings_mod.RESTARTS
+    if live and pending and st.get('liveBoot') != boot:
+        acts.append(('alert', 'live-restart-pending', live_text(pending, now, s)))
+        w = window.current(now, s) or window.following(now, s)
+        st.update(liveBoot=boot, liveSkip=w.id)        # that window's reminder would only say it again
+    elif not pending:
+        st.pop('liveBoot', None)
+        st.pop('liveSkip', None)
     # a restart asked for that did not come: same boot, 10 minutes on
     asked = parse(st.get('restartAt'))
     if (asked and st.get('restartBoot') == boot and now >= asked + MISSED_AFTER
@@ -124,10 +133,8 @@ def decide(now, s, state, pending, booted, look, boot='', apt_problem=None):
         st.update(window=w.id, windowEnd=iso(w.end), alerted=[], noted=[])
     alerted, noted = list(st.get('alerted') or []), list(st.get('noted') or [])
     if s['role'] not in settings_mod.RESTARTS:
-        if 'live' not in alerted:
-            acts.append(('alert', 'live-restart-pending',
-                         f'{pending.text(now)}. Role {s["role"]}: this machine never restarts by itself; '
-                         'restart it in a planned window.'))
+        if 'live' not in alerted and st.get('liveSkip') != w.id:
+            acts.append(('alert', 'live-restart-pending', live_text(pending, now, s)))
             st['alerted'] = alerted + ['live']
         return acts, st
     if booted >= w.start or st.get('restartWindow') == w.id:
@@ -150,6 +157,11 @@ def decide(now, s, state, pending, booted, look, boot='', apt_problem=None):
     st.update(restartWindow=w.id, restartAt=iso(now), restartWhy=why, restartBoot=boot)
     acts.append(('restart', why))
     return acts, st
+
+
+def live_text(pending, now, s):
+    return (f'{pending.text(now)}. Role {s["role"]}: this machine never restarts by itself; restart it in a planned '
+            'window.')
 
 
 def decide_booted(now, s, state, booted):
@@ -254,41 +266,42 @@ class Machine:
             self.alert_left -= max(self.monotonic() - start, 0)
         return None if code == 0 else (err.strip() or f'exit {code}')[:300]
 
-    # state
+    # state: state.json (tick, booted, baseline), logins.json (the failed-login follower, its only writer)
 
-    def state_path(self):
-        return self.p(f'{STATE_DIR}/state.json')
+    def state_path(self, name='state'):
+        return self.p(f'{STATE_DIR}/{name}.json')
 
-    def read_state(self):
+    def read_state(self, name='state'):
         try:
-            with open(self.state_path(), encoding='utf-8') as f:
+            with open(self.state_path(name), encoding='utf-8') as f:
                 data = json.load(f)
         except FileNotFoundError:
             return {}
         except (OSError, ValueError) as e:
-            self.log('warning', f'state file {STATE_DIR}/state.json cannot be read ({e}): starting from empty state')
+            self.log('warning', f'state file {STATE_DIR}/{name}.json cannot be read ({e}): starting from empty state')
             return {}
         if not isinstance(data, dict) or data.get('v') != STATE_VERSION:
-            self.log('warning', f'state file {STATE_DIR}/state.json is of another version: starting from empty state')
+            self.log('warning', f'state file {STATE_DIR}/{name}.json is of another version: starting from empty state')
             return {}
         return data
 
-    def write_state(self, st):
+    def write_state(self, st, name='state'):
         folder = self.p(STATE_DIR)
         os.makedirs(folder, mode=0o755, exist_ok=True)
-        tmp = os.path.join(folder, f'.state.{os.getpid()}.tmp')
+        tmp = os.path.join(folder, f'.{name}.{os.getpid()}.tmp')
         with open(tmp, 'w', encoding='utf-8') as f:
             json.dump(dict(st, v=STATE_VERSION), f, indent=1, sort_keys=True)
             f.write('\n')
             f.flush()
             os.fsync(f.fileno())
-        os.replace(tmp, self.state_path())
+        os.replace(tmp, self.state_path(name))
 
     @contextlib.contextmanager
-    def lock(self):
-        """One tick or boot look at a time; a second one finds it held and does nothing (None)."""
+    def lock(self, name='lock'):
+        """One tick or boot look at a time (one follower: 'logins.lock'); a second one finds it held and does
+        nothing (False)."""
         os.makedirs(self.p(STATE_DIR), mode=0o755, exist_ok=True)
-        fd = os.open(self.p(f'{STATE_DIR}/lock'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fd = os.open(self.p(f'{STATE_DIR}/{name}'), os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -345,8 +358,9 @@ def send_alert(m, s, event, text):
     return err
 
 
-def tick(m, read_settings, look):
-    """One tick: 0, or 1 when something failed (the machine file, an alert, the restart)."""
+def tick(m, read_settings, look, watch=None):
+    """One tick: 0, or 1 when something failed (the machine file, an alert, the restart, the watch). `watch(s,
+    state, now)` -> (actions, state): baseline.watch, the findings alerted when first seen."""
     with m.lock() as mine:
         if not mine:
             m.log('info', 'another update-policy run holds the lock: nothing to do')
@@ -369,9 +383,15 @@ def tick(m, read_settings, look):
         apt_problem = aptconf.restart_problem(aptconf.dump(m.host))
         acts, st = decide(now, s, state, pending, m.booted(), lambda: look(s), m.boot_id(), apt_problem)
         st.pop('configNoteAt', None)
+        broke = 0
+        try:
+            wacts, st = watch(s, st, now) if watch else ([], st)
+        except Exception as e:      # noqa: BLE001 - the restart policy must not depend on the watch
+            wacts, broke = [('log', 'err', f'the watch (disk, ports, backups) broke: {type(e).__name__}: {e}')], 1
+        acts = acts + wacts
         if acts or st != state:
-            return run_actions(m, s, acts, st)
-        return 0
+            return run_actions(m, s, acts, st) or broke
+        return broke
 
 
 def booted(m, read_settings):

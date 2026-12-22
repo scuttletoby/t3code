@@ -451,8 +451,10 @@
       "diskPercent": 90,
       "diskPaths": ["/"],
       "pendingDays": 3,
-      "sshUsers": ["root", "example-agent"]
+      "sshUsers": ["root", "example-agent"],
+      "backups": [{ "path": "/var/lib/example-backup/last-ok", "maxHours": 26 }]
     },
+    "logins": { "failures": 10, "minutes": 10 },
     "exposure": {
       "enabled": true,
       "epssMin": 0.1,

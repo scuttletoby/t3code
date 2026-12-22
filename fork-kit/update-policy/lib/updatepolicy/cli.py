@@ -10,13 +10,15 @@
                             (update-policy-exposure.service runs it as an unprivileged user; --cache DIR)
   update-policy exposure-alert   sends the last exposure report through the alert command (as root, after it)
   update-policy test-alert  sends one test alert and says which channel took it; exit 0 sent, 1 none or it failed
+  update-policy logins      follows sshd's journal and alerts a spike of failed logins as it happens
+                            (update-policy-logins.service runs it, as root)
 
 The facts of the machine (role, quiet hour, time zone, alert command, ...) are in the "update-policy" section of
 /etc/fork-kit/machine.json. Run it as root: it reads every user's cgroups, containers and sockets.
 """
 import argparse, datetime, json, os, sys
 
-from updatepolicy import baseline, exposure, idle, settings, tick, window
+from updatepolicy import baseline, exposure, idle, logins, settings, tick, window
 
 LEVELS = {'err': 3, 'warning': 4, 'notice': 5, 'info': 6}
 EXIT_IDLE, EXIT_BUSY = 0, 75
@@ -103,6 +105,7 @@ def main(argv, host=None, read_settings=None):
     e2 = sub.add_parser('exposure-alert')
     e2.add_argument('--cache', default=exposure.CACHE)
     sub.add_parser('test-alert')
+    sub.add_parser('logins')
     d = sub.add_parser('docker-ps')
     d.add_argument('socket')
     a = ap.parse_args(argv)
@@ -120,7 +123,10 @@ def main(argv, host=None, read_settings=None):
     if a.cmd == 'exposure-alert':
         return exposure.alert(m, read_settings, a.cache)
     if a.cmd == 'tick':
-        return tick.tick(m, read_settings, lambda s: idle.look(host, s))
+        return tick.tick(m, read_settings, lambda s: idle.look(host, s),
+                         lambda s, st, now: baseline.watch(host, s, st, now))
+    if a.cmd == 'logins':
+        return logins.run(m, read_settings)
     if a.cmd == 'booted':
         return tick.booted(m, read_settings)
     if a.cmd == 'baseline':
