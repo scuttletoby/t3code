@@ -108,8 +108,8 @@ class Plan(Project):
         code, out, _ = self.plan(changes(('M', 'src/app.ts')))
         self.assertIn('weight: normal\n', out)
         self.assertIn('lenses: code (one read-only agent)\n', out)
-        # the 2026-11-28 eval (eval/README.md): medium found every confirmed bug high found on normal code
-        self.assertIn('  code: prompt .github/lenses/code.md; runner claude-opus-5-5 medium\n', out)
+        # a Claude child runs at high, never medium (owner, #2468)
+        self.assertIn('  code: prompt .github/lenses/code.md; runner claude-opus-5-5 high\n', out)
 
     def test_runners_by_weight_and_by_lens(self):
         """A lens's own runner wins over its weight's, and the weight's over `runner`; a weight not listed takes
@@ -133,24 +133,22 @@ class Plan(Project):
         self.assertIn('  code: prompt .github/lenses/code.md; runner m-n high\n', out)
 
     def test_a_file_that_names_only_light_keeps_critical_lenses_on_high(self):
-        """A file's `weight_runners` without `critical` never drops a critical change's lenses to `runner`
-        (medium): the default's critical entry stays unless the file names critical itself."""
+        """A file's `weight_runners` without `critical` never drops a critical change's lenses to `runner`:
+        the default's critical entry stays unless the file names critical itself."""
         self.config()
-        self.put('.github/review-kit.json', {'version': 1,
-                                             'weight_runners': {'light': {'model': 'claude-opus-5-5',
-                                                                          'effort': 'medium'}}})
+        self.put('.github/review-kit.json', {'version': 1, 'runner': {'model': 'm-n', 'effort': 'high'},
+                                             'weight_runners': {'light': {'model': 'm-l', 'effort': 'high'}}})
         out = self.plan(changes(('M', 'src/storage/wallet.ts'), ('M', 'src/app.ts')))[1]
         for lens in ('data-1', 'data-2'):
             self.assertIn(f'  {lens}: prompt .github/lenses/data.md; runner claude-opus-5-5 high\n', out)
         self.assertIn('  code: prompt .github/lenses/code.md; runner claude-opus-5-5 high\n', out)
         out = self.plan(changes(('M', 'src/app.ts')))[1]
-        self.assertIn('  code: prompt .github/lenses/code.md; runner claude-opus-5-5 medium\n', out)
-        # Lowering critical is an explicit entry.
+        self.assertIn('  code: prompt .github/lenses/code.md; runner m-n high\n', out)
+        # Changing critical is an explicit entry.
         self.put('.github/review-kit.json', {'version': 1,
-                                             'weight_runners': {'critical': {'model': 'claude-opus-5-5',
-                                                                             'effort': 'medium'}}})
+                                             'weight_runners': {'critical': {'model': 'm-c', 'effort': 'high'}}})
         out = self.plan(changes(('M', 'src/storage/wallet.ts')))[1]
-        self.assertIn('  data-1: prompt .github/lenses/data.md; runner claude-opus-5-5 medium\n', out)
+        self.assertIn('  data-1: prompt .github/lenses/data.md; runner m-c high\n', out)
 
     def test_ordered_tier_runners_and_fallback_in_plan(self):
         """An ordered list in `weight_runners.<weight>` assigns lenses in order and cycles, showing optional
@@ -499,14 +497,13 @@ class States(Project):
         self.config()
         out = self.plan(changes(('M', 'src/app.ts')))[1]
         self.assertIn('no .github/review-kit.json: the kit defaults apply', out)
-        self.assertIn('runner claude-opus-5-5 medium', out)
-        self.assertNotIn('runner claude-opus-5-5 high', out)
+        self.assertIn('runner claude-opus-5-5 high', out)
 
     def test_no_review_block_runs_its_one_lens_as_normal_code(self):
         self.config(review=None)
         out = self.plan(changes(('M', 'src/storage/wallet.ts')))[1]
         self.assertIn('weight: normal\n', out)
-        self.assertIn('runner claude-opus-5-5 medium\n', out)
+        self.assertIn('runner claude-opus-5-5 high\n', out)
 
     def test_an_empty_settings_file(self):
         self.put('.github/review-kit.json', '')
@@ -627,7 +624,7 @@ MUTATIONS = {
                            "            out[name] = tier",
                            "        elif False:\n"
                            "            out[name] = tier",
-                           (Plan, 'test_a_critical_path_needs_two_independent_lenses')),
+                           (Plan, 'test_runners_by_weight_and_by_lens')),
     'ordered tier runner list': ("        elif isinstance(tier, list):\n"
                                  "            out[name] = tier[slot % len(tier)]\n"
                                  "            slot += 1",

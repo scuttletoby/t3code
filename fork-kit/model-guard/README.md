@@ -355,7 +355,7 @@ machine file), so an agent cannot widen its own policy.
 ## Paste-ready install: the fork's start rows, in advise mode
 
 The short way through "Turn it on" below, with the fork's start rows (#126): Opus 5.5, Opus 5.6 and Fable 5.2, each at
-`medium`, `high` or `xhigh` (default `high`), plus Gemini 4 Neon (`antigravity`, `high`, default `high`, effort
+`high` or `xhigh` (default `high`; never `medium`, owner 2026-12-20, #2468), plus Gemini 4 Neon (`antigravity`, `high`, default `high`, effort
 option id `thought_level`). Run it as root on the agent host. Fill in the two lines at the top first:
 `FORK` is the fork's `owner/repo` on GitHub, `T3_HOME` is the folder T3 keeps its state in on this machine.
 
@@ -372,7 +372,7 @@ umask 022 && mkdir -p /etc/fork-kit
     {
       "driver": "claudeAgent",
       "model": "claude-opus-5-5",
-      "efforts": ["medium", "high", "xhigh"],
+      "efforts": ["high", "xhigh"],
       "defaultEffort": "high",
       "aliases": ["opus"],
       "useFor": "most work: building, routine work, review lenses"
@@ -380,14 +380,14 @@ umask 022 && mkdir -p /etc/fork-kit
     {
       "driver": "claudeAgent",
       "model": "claude-opus-5-6",
-      "efforts": ["medium", "high", "xhigh"],
+      "efforts": ["high", "xhigh"],
       "defaultEffort": "high",
       "useFor": "most work: building, routine work, review lenses"
     },
     {
       "driver": "claudeAgent",
       "model": "claude-fable-5-2",
-      "efforts": ["medium", "high", "xhigh"],
+      "efforts": ["high", "xhigh"],
       "defaultEffort": "high",
       "aliases": ["fable"],
       "useFor": "creative solutions and direction checks: design options, stuck audits, root causes others missed; it costs more, so not routine work"

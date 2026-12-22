@@ -255,9 +255,8 @@ class Applier:
             task += f'- line {ln["line"]} ({", ".join(ln["refs"])}): {ln["text"][:200]}\n'
         brief = self._brief(iid, {}, task)       # no PR here: the repository's writer header does not apply
         item = {'id': iid, 'title': f'tidy {a["name"]}', 'kind': 'writer', 'brief': brief,
-                'repo': ctx['repo'], 'priority': w.get('priority', 5) - 1, 'parentThreadId': w['parentThreadId'],
-                'effort': 'medium'}
-        for k in ('model', 'account'):
+                'repo': ctx['repo'], 'priority': w.get('priority', 5) - 1, 'parentThreadId': w['parentThreadId']}
+        for k in ('model', 'effort', 'account'):
             if w.get(k) is not None:
                 item[k] = w[k]
         if self.filler.get('localMachine'):

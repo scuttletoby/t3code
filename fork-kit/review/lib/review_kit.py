@@ -49,10 +49,9 @@ STATE_QUESTION = 'What happens when this runs again, stops half-way, or meets ex
 DEFAULTS = {
     'version': SETTINGS_VERSION,
     'queue_config': '.github/pr-queue.json',
-    # The 2026-11-28 eval (eval/README.md): Opus 5.5 medium found every confirmed bug high found on normal code, at
-    # about two thirds of the cost; on critical code it is not shown to be at parity (one extra miss each for two
-    # bugs), so critical lenses keep high. A file's `weight_runners` merges per weight over this one.
-    'runner': {'model': 'claude-opus-5-5', 'effort': 'medium'},
+    # Owner rule (2026-12-20, #2468): a Claude child runs at high, never medium, over the 2026-11-28 eval
+    # (eval/README.md). A file's `weight_runners` merges per weight over this one.
+    'runner': {'model': 'claude-opus-5-5', 'effort': 'high'},
     'weight_runners': {'critical': {'model': 'claude-opus-5-5', 'effort': 'high'}},
     'lens_runners': {},
     'audit_runner': {'model': 'claude-fable-5-2', 'effort': 'high'},

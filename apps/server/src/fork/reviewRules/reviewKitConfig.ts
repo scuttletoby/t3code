@@ -65,7 +65,7 @@ export interface ReviewKitConfig {
   readonly explicitLensRunners: boolean;
 }
 
-const DEFAULT_RUNNER: ReviewKitRunner = { model: "claude-opus-5-5", effort: "medium" };
+const DEFAULT_RUNNER: ReviewKitRunner = { model: "claude-opus-5-5", effort: "high" };
 const DEFAULT_CRITICAL_RUNNER: ReviewKitRunner = { model: "claude-opus-5-5", effort: "high" };
 const DEFAULT_AUDIT_RUNNER: ReviewKitRunner = { model: "claude-fable-5-2", effort: "high" };
 const DEFAULT_FORBIDDEN_EFFORTS: ReadonlyArray<string> = ["low", "max"];
