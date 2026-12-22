@@ -1,7 +1,8 @@
 /**
- * Fork (supervisor step 4, issue 1627): the dry run sends nothing. A key is "would send" once the
- * judge gave it on two ticks in a row and the thread to wake is not running a turn whose end reads
- * its results anyway. The rows go to a state file, so a reader never waits on a tick.
+ * Fork (supervisor steps 4-5, issue 1627): the rows of a tick. A key is "would send" once the judge
+ * gave it on two ticks in a row and the thread to wake is not running a turn whose end reads its
+ * results anyway; the ladder (ladder.ts) tells it. The rows go to a state file, so a reader never
+ * waits on a tick.
  */
 import {
   type ForkSupervisorDryRun,
@@ -100,6 +101,7 @@ export function makeDryLedger() {
         ...(event.notify === undefined ? {} : { notify: event.notify }),
         evidence: event.evidence,
         key: event.key,
+        ...(event.task === undefined ? {} : { task: event.task }),
         ticks,
         wouldSend: ticks >= SEND_AFTER_TICKS && held === undefined,
         ...(held === undefined ? {} : { held }),

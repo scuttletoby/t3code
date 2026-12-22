@@ -187,5 +187,22 @@ class Episodes(unittest.TestCase):
         self.assertEqual(judge.sent(state, 'other-key', True), state)
 
 
+class OwnerEvents(unittest.TestCase):
+    """The supervisor's owner events: each key sent once, tried at most MAX_TRIES times, forgotten once handled."""
+
+    def test_each_key_once_retried_on_failure_and_forgotten_once_gone(self):
+        a, b = {'key': 'a', 'text': 'A'}, {'key': 'b', 'text': 'B'}
+        told, to_send = judge.owner_step({}, [a])
+        self.assertEqual(to_send, [('a', 'A')])
+        for _ in range(judge.MAX_TRIES):
+            told = judge.owner_sent(told, 'a', False)
+        self.assertEqual(judge.owner_step(told, [a])[1], [])
+        told, to_send = judge.owner_step(judge.owner_sent({}, 'a', True), [a, b])
+        self.assertEqual(to_send, [('b', 'B')])
+        told, to_send = judge.owner_step(told, [b])
+        self.assertEqual(set(told), set())
+        self.assertEqual(to_send, [('b', 'B')])
+
+
 if __name__ == '__main__':
     unittest.main()

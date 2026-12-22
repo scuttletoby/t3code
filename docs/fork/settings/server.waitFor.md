@@ -40,6 +40,19 @@ result unread from the last day is checked once, also when upstream had reserved
 Upstream's wake can land just before the reminder, so the message says the result _may_ not have
 arrived.
 
+The same switch turns on the supervisor (issue 1627). Every minute it judges the wait graph from the
+server's records, and tells each event it sees on two ticks in a row once per level: first the thread
+to wake (a task's parent, a wait's holder); when that thread's next turn ends and the event is still
+there, or the thread is gone, stopped, dead or silent, the thread a person reads for it; then the
+owner, as a step on "Waiting on you" and a line in `supervisor-alerts.json` that the heartbeat kit
+(`fork-kit/heartbeat`) pushes through the machine's alert channel. An event is handled when it is gone
+on a tick that read every source; its step then leaves the list, and marking the step done also ends
+it. Each event is told once, also across restarts (`supervisor-ledger.json`); a send cut off by a stop
+is sent again with the same ids, so it lands once. Its message about an undelivered report counts for
+the reminder above, so the parent is not reminded of that task again. A message held for a free agent
+slot waits, as the reminder's does. `wait_list` shows each event, the level it reached and the threads
+told.
+
 The server makes a thread in a linked environment before it records the task here, so a server that
 stops in between leaves a thread there that no task here follows. At start (a few minutes after,
 and again every ten minutes while an environment does not answer fully or a parent cannot be read,

@@ -153,6 +153,20 @@ def _epoch(text):
     return None if when.tzinfo is None else when.timestamp()
 
 
+def owner_alerts(path):
+    """None when absent (a T3 from before the supervisor told anyone); {'bad': why}; or the owner events, a list of
+    {'key', 'text'} (README.md, The owner's events)."""
+    value, why = _json_object(path)
+    if value is None:
+        return None if why == 'absent' else {'bad': why}
+    alerts = value.get('alerts')
+    if value.get('version') != 1 or not isinstance(alerts, list) or not all(
+            isinstance(alert, dict) and isinstance(alert.get('key'), str) and isinstance(alert.get('text'), str)
+            for alert in alerts):
+        return {'bad': f'{path} is not a list of owner events this kit knows (version 1, alerts with key and text)'}
+    return [{'key': alert['key'], 'text': alert['text']} for alert in alerts]
+
+
 def heartbeat_file(path):
     """None when absent; {'bad': why}; or {'writtenAt': epoch, 'intervalSeconds': n} (README.md, The heartbeat
     file)."""

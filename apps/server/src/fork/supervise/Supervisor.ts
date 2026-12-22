@@ -1,10 +1,10 @@
 /**
- * Fork (supervisor step 4, issue 1627): each tick reads the records, samples progress, judges and
- * writes what step 5 would send to the dry run file. DRY RUN: it sends nothing, wakes nobody and
- * changes nothing. A source that cannot be read is named in `unread`; nothing is guessed for it.
- * The one thing it takes from its own file is the measured gaps, once, at its first tick.
+ * Fork (supervisor steps 4-5, issue 1627): each tick reads the records, samples progress, judges,
+ * and tells each event up the ladder (ladder.ts): the thread to wake, the thread a person reads for
+ * it, then the owner. A source that cannot be read is named in `unread`; nothing is guessed for it.
+ * From its own files it takes the measured gaps and the ledger of told keys, once, at its first tick.
  */
-import { ProjectId, RunId, ThreadId } from "@t3tools/contracts";
+import { type ForkSupervisorRow, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
@@ -13,9 +13,12 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../../config.ts";
+import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
@@ -23,12 +26,17 @@ import * as PeerLinks from "../../peer/PeerLinks.ts";
 import * as PullRequestService from "../../pullRequest/PullRequestService.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import * as SlotGate from "../../slots/SlotGate.ts";
+import * as WaitDelivery from "../../waits/WaitDelivery.ts";
 import { WAIT_STORE_FILE } from "../../waits/WaitStore.ts";
 import * as WaitStore from "../../waits/WaitStore.ts";
 import * as WorkAdmission from "../../workAdmission.ts";
 import * as HeadLedger from "../budgets/headLedger.ts";
-import { REMINDER_MAX_AGE_MS } from "../delegatedResults/delegatedResults.ts";
+import { REMINDER_MAX_AGE_MS, supervisorReportIds } from "../delegatedResults/delegatedResults.ts";
 import * as DelegatedResultsStore from "../delegatedResults/DelegatedResultsStore.ts";
+import { makeNeedsYouStore } from "../needsYou/needsYouStore.ts";
+import { type RecordStepResult, recordStep, settleStep } from "../needsYou/needsYouSteps.ts";
+import * as PromptIndex from "../promptIndex.ts";
 import {
   DRY_RUN_FILE,
   encodeDryRun,
@@ -37,6 +45,19 @@ import {
   TICK_INTERVAL_MS,
 } from "./dryRun.ts";
 import { judgeSupervision } from "./judge.ts";
+import {
+  afterSend,
+  LadderLedgerFile,
+  type LedgerEntry,
+  messageIds,
+  messageText,
+  type SendOutcome,
+  stepLadder,
+  stepText,
+  stepThread,
+  overdue,
+  type ThreadNow,
+} from "./ladder.ts";
 import { awakeTick, makeProgressBook, type ProgressReading, readScopeCounters } from "./sampler.ts";
 import {
   buildSnapshot,
@@ -55,6 +76,47 @@ import {
 const RUNS_PER_THREAD = 40;
 const CGROUP_ROOT = "/sys/fs/cgroup";
 
+/** In the server's state directory: the keys told and how far up each went. */
+export const LEDGER_FILE = "supervisor-ledger.json";
+/** The owner's events (level 3), for the machine's alert channel (fork-kit/heartbeat). */
+export const ALERTS_FILE = "supervisor-alerts.json";
+/** Written each tick, also while off: fork-kit/heartbeat tells the owner when it stops. */
+const HEARTBEAT_FILE = "supervisor-heartbeat.json";
+/** The oldest owner events in the alerts file: fork-kit/heartbeat reads at most 64 KiB of it. */
+const MAX_ALERTS = 40;
+/** The heartbeat's promise: a tick at most this many intervals apart (a slow tick is no stop). */
+const HEARTBEAT_INTERVALS = 3;
+
+const decodeLedger = Schema.decodeUnknownEffect(Schema.fromJsonString(LadderLedgerFile));
+const encodeLedger = Schema.encodeEffect(Schema.fromJsonString(LadderLedgerFile));
+/** fork-kit/heartbeat/README.md, "The supervisor's heartbeat file". */
+const encodeHeartbeat = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      version: Schema.Literal(1),
+      writtenAt: Schema.String,
+      intervalSeconds: Schema.Number,
+    }),
+  ),
+);
+/** fork-kit/heartbeat/README.md, "The owner's events". */
+const encodeAlerts = Schema.encodeEffect(
+  Schema.fromJsonString(
+    Schema.Struct({
+      version: Schema.Literal(1),
+      alerts: Schema.Array(
+        Schema.Struct({ key: Schema.String, text: Schema.String, since: Schema.String }),
+      ),
+    }),
+  ),
+);
+
+/** Not told: the told thread was not read on this tick, so nothing is known about its runs. */
+const sendLater: SendOutcome = { type: "later" };
+
+const stepIdOf = (key: string) =>
+  `step_${messageIds(key, 3).messageId.split(":")[1]!.slice(0, 16)}`;
+
 export const make = Effect.fn("Supervisor.make")(function* (
   options: { readonly interval: Duration.Input } = { interval: Duration.millis(TICK_INTERVAL_MS) },
 ) {
@@ -70,21 +132,143 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const agentScope = yield* AgentScope;
   const headLedger = yield* HeadLedger.HeadLedger;
   const pullRequestService = yield* PullRequestService.PullRequestService;
+  const promptIndex = yield* Effect.serviceOption(PromptIndex.PromptIndexService);
+  // The server's one gate (`SlotGate.layer` memoizes): a wake of an idle thread takes a slot.
+  const delivery = yield* WaitDelivery.make(yield* Effect.serviceOption(SlotGate.SlotGate));
+  const steps = yield* makeNeedsYouStore;
   // Its own reader of the wait service's file: read only, never repaired or written here.
   const waitStore = yield* WaitStore.make({
     filePath: path.join(config.stateDir, WAIT_STORE_FILE),
   });
   const filePath = path.join(config.stateDir, DRY_RUN_FILE);
+  const ledgerPath = path.join(config.stateDir, LEDGER_FILE);
+  const alertsPath = path.join(config.stateDir, ALERTS_FILE);
+  const heartbeatPath = path.join(config.stateDir, HEARTBEAT_FILE);
   const intervalMs = Duration.toMillis(Duration.fromInputUnsafe(options.interval));
   const book = makeProgressBook();
-  const ledger = makeDryLedger();
+  const rowLedger = makeDryLedger();
   /** A run that ended keeps its final message: read once. */
   const finals = new Map<string, boolean>();
   let seeded = false;
+  /** The ledger of told keys: read once; undefined until then. */
+  let ledger: ReadonlyArray<LedgerEntry> | undefined;
+  /** Level 3 steps refused (too many open): logged once per key and process. */
+  const refusedSteps = new Set<string>();
   let tick = 0;
   let clocks: { readonly wall: number; readonly mono: number } | undefined;
 
   const quiet = <A>(fallback: A) => Effect.orElseSucceed(() => fallback);
+
+  const writeFile = (target: string, contents: string) =>
+    writeFileStringAtomically({ filePath: target, contents }).pipe(
+      Effect.provideService(FileSystem.FileSystem, fs),
+      Effect.provideService(Path.Path, path),
+    );
+
+  /** None without a file; one that is there but unreadable fails, so it is never written over. */
+  const readLedger = Effect.gen(function* () {
+    const text = yield* fs.readFileString(ledgerPath).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.undefined,
+      ),
+    );
+    if (text === undefined) return [];
+    return (yield* decodeLedger(text)).entries;
+  });
+
+  const saveLedger = (entries: ReadonlyArray<LedgerEntry>) =>
+    encodeLedger({ version: 1, entries }).pipe(
+      Effect.flatMap((text) => writeFile(ledgerPath, `${text}\n`)),
+    );
+
+  /** The thread a person reads for `id`, when it is another live thread here. */
+  const above = (id: string) =>
+    Option.isNone(promptIndex)
+      ? Effect.succeed(null)
+      : promptIndex.value.reader.readingOf(ThreadId.make(id)).pipe(
+          Effect.map((reading) =>
+            reading.type === "thread" &&
+            reading.environmentId === promptIndex.value.reader.here &&
+            reading.threadId !== id
+              ? (reading.threadId as string)
+              : null,
+          ),
+          quiet(null),
+        );
+
+  const send = Effect.fn("Supervisor.send")(function* (entry: LedgerEntry, now: ThreadNow) {
+    const to = entry.told.at(-1)!;
+    if (now.kind === "unread") return sendLater;
+    const result = yield* delivery.deliver({
+      threadId: ThreadId.make(to),
+      ...(entry.level === 1 && entry.task !== undefined
+        ? supervisorReportIds(ThreadId.make(to), NodeId.make(entry.task), entry.key)
+        : messageIds(entry.key, entry.level)),
+      text: messageText(entry),
+    });
+    switch (result.type) {
+      case "delivered":
+        return {
+          type: "delivered",
+          seenRun: now.kind === "live" ? (now.run?.id ?? null) : null,
+        } satisfies SendOutcome;
+      case "retry":
+      case "waitsForSlot":
+        return sendLater;
+      default:
+        yield* Effect.logWarning("supervisor: a thread could not be told", {
+          key: entry.key,
+          threadId: to,
+          result: result.type,
+        });
+        return { type: "refused" } satisfies SendOutcome;
+    }
+  });
+
+  /** Lists a level 3 entry on "Waiting on you"; a refused or failed record is tried next tick. */
+  const list = Effect.fn("Supervisor.list")(function* (entry: LedgerEntry, now: number) {
+    const threadId = stepThread(entry);
+    if (threadId === null) return { ...entry, state: "listed" } satisfies LedgerEntry;
+    const text = stepText(entry);
+    const result = yield* steps
+      .update<RecordStepResult>((records) => {
+        const recorded = recordStep(records, {
+          threadId,
+          ...text,
+          now,
+          newId: stepIdOf(entry.key),
+        });
+        return recorded.type === "recorded"
+          ? { records: recorded.records, answer: recorded }
+          : { records: null, answer: recorded };
+      })
+      .pipe(Effect.catch((reason) => Effect.succeed({ type: "refused", reason } as const)));
+    if (result.type === "refused") {
+      if (!refusedSteps.has(entry.key)) {
+        refusedSteps.add(entry.key);
+        yield* Effect.logWarning("supervisor: an event could not be listed on Waiting on you", {
+          key: entry.key,
+          reason: result.reason,
+        });
+      }
+      return entry;
+    }
+    return { ...entry, state: "listed", step: result.record.id } satisfies LedgerEntry;
+  });
+
+  /** A handled event's step leaves "Waiting on you"; one a person settled stays as it is. */
+  const unlist = (entry: LedgerEntry, now: number) => {
+    const threadId = stepThread(entry);
+    if (entry.step === undefined || threadId === null) return Effect.void;
+    const id = entry.step;
+    return steps
+      .update((records) => {
+        const settled = settleStep(records, { id, by: { kind: "thread", threadId }, now });
+        return { records: settled.type === "settled" ? settled.records : null, answer: undefined };
+      })
+      .pipe(Effect.ignore);
+  };
 
   // Unreadable: no claim that it is dead.
   const liveSession = Effect.fn("Supervisor.liveSession")(function* (threadId: ThreadId) {
@@ -123,6 +307,15 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const tickOnce = Effect.fn("Supervisor.tick")(function* () {
     // Counted while the setting is off too, so the ledger sees that ticks are missing.
     tick += 1;
+    const beat = yield* Clock.currentTimeMillis;
+    yield* encodeHeartbeat({
+      version: 1,
+      writtenAt: DateTime.formatIso(DateTime.makeUnsafe(beat)),
+      intervalSeconds: Math.ceil((intervalMs * HEARTBEAT_INTERVALS) / 1000),
+    }).pipe(
+      Effect.flatMap((text) => writeFile(heartbeatPath, `${text}\n`)),
+      Effect.ignore,
+    );
     const enabled = yield* settings.getSettings.pipe(
       Effect.map((current) => current.waitFor.enabled),
       quiet(false),
@@ -134,6 +327,8 @@ export const make = Effect.fn("Supervisor.make")(function* (
       );
       seeded = true;
     }
+    if (ledger === undefined) ledger = yield* readLedger;
+    const entries = ledger;
     const wall = yield* Clock.currentTimeMillis;
     const mono = performance.now();
     const awake =
@@ -245,6 +440,8 @@ export const make = Effect.fn("Supervisor.make")(function* (
       ...(pullRequests ?? [])
         .filter((entry) => entry.watch !== undefined)
         .map((entry) => entry.thread),
+      // The threads told: the ladder reads whether their turn ended.
+      ...entries.flatMap((entry) => entry.told.slice(-1)),
     ]);
 
     const shells: SourceThread[] = [];
@@ -428,7 +625,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
       ...snapshot.waits.map((wait) => [`wait:${wait.id}`, wait.waiter] as const),
       ...snapshot.prWatches.map((watch) => [`watch:${watch.id}`, watch.watcher] as const),
     ]);
-    const dry = ledger.update(judged.events, {
+    const dry = rowLedger.update(judged.events, {
       tick,
       tickedAt: wall,
       running: new Set(
@@ -440,11 +637,98 @@ export const make = Effect.fn("Supervisor.make")(function* (
       unread,
       silence: book.silence(),
     });
-    const contents = yield* encodeDryRun(dry);
-    yield* writeFileStringAtomically({ filePath, contents: `${contents}\n` }).pipe(
-      Effect.provideService(FileSystem.FileSystem, fs),
-      Effect.provideService(Path.Path, path),
+
+    // The ladder: a told thread as this tick read it, and the thread a person reads for it.
+    const threadsNow = new Map(snapshot.threads.map((record) => [record.id, record]));
+    const newestRun = new Map(snapshot.runs.map((entry) => [entry.thread, entry]));
+    const threadNow = (id: string): ThreadNow => {
+      if (unreadThreads.has(id)) return { kind: "unread" };
+      const record = threadsNow.get(id);
+      if (record === undefined || record.status !== "open") return { kind: "gone" };
+      const newestOne = newestRun.get(id);
+      const state = judged.states.get(id)?.kind;
+      return {
+        kind: "live",
+        run:
+          newestOne === undefined
+            ? null
+            : { id: newestOne.id, running: newestOne.status === "running" },
+        stuck: state === "dead" || state === "silent",
+      };
+    };
+    const known = new Set(entries.map((entry) => entry.key));
+    const climbFrom = new Set([
+      ...entries
+        .filter(
+          (entry) =>
+            entry.level === 1 &&
+            (entry.state === "refused" ||
+              (entry.state === "sent" && overdue(entry, threadNow(entry.told.at(-1)!)))),
+        )
+        .flatMap((entry) => entry.told.slice(-1)),
+      ...dry.rows
+        .filter((row) => row.wouldSend && row.notify === undefined && !known.has(row.key))
+        .flatMap((row) => row.threads.slice(0, 1)),
+    ]);
+    const aboveOf = new Map<string, string | null>();
+    for (const id of climbFrom) aboveOf.set(id, yield* above(id));
+    const openSteps = yield* steps.read.pipe(
+      Effect.map((read) =>
+        read.ok
+          ? new Set(read.records.filter((step) => step.state === "open").map((step) => step.id))
+          : null,
+      ),
     );
+    const stepped = stepLadder(entries, {
+      now: wall,
+      rows: dry.rows,
+      complete: unread.length === 0,
+      thread: threadNow,
+      above: (id) => aboveOf.get(id) ?? null,
+      openSteps,
+    });
+    // The sends are in the file before they go: a restart sends them again with the same ids.
+    yield* saveLedger(stepped);
+    ledger = stepped;
+    const acted = yield* Effect.forEach(stepped, (entry) =>
+      Effect.gen(function* () {
+        if (entry.state === "sending") {
+          const to = entry.told.at(-1)!;
+          return afterSend(entry, yield* send(entry, threadNow(to)), wall);
+        }
+        if (entry.state === "listing") return yield* list(entry, wall);
+        if (entry.state === "cleared" && entry.step !== undefined && openSteps?.has(entry.step)) {
+          yield* unlist(entry, wall);
+        }
+        return entry;
+      }),
+    );
+    yield* saveLedger(acted);
+    ledger = acted;
+
+    const owed = acted
+      .filter((entry) => entry.state === "listing" || entry.state === "listed")
+      .toSorted((a, b) => a.at - b.at)
+      .slice(0, MAX_ALERTS);
+    const alerts = owed.map((entry) => {
+      const text = stepText(entry);
+      return {
+        key: entry.key,
+        text: `${text.step} ${text.why}`,
+        since: DateTime.formatIso(DateTime.makeUnsafe(entry.at)),
+      };
+    });
+    yield* writeFile(alertsPath, `${yield* encodeAlerts({ version: 1, alerts })}\n`);
+
+    const toldOf = new Map(acted.map((entry) => [entry.key, entry]));
+    const rows = dry.rows.map((row): ForkSupervisorRow => {
+      const entry = toldOf.get(row.key);
+      return entry === undefined || entry.state === "sending" || entry.state === "refused"
+        ? row
+        : { ...row, level: entry.level, told: entry.told };
+    });
+    const contents = yield* encodeDryRun({ ...dry, dryRun: false, rows });
+    yield* writeFile(filePath, `${contents}\n`);
   });
 
   const run = () =>
@@ -472,6 +756,13 @@ export const layer = Layer.effectDiscard(
 ).pipe(
   // The head ledger is shared with the armed sweep and the child PR watch: layers memoize by reference.
   Layer.provide(
-    Layer.mergeAll(DelegatedResultsStore.layer, ProjectionStore.layer, HeadLedger.layer),
+    Layer.mergeAll(
+      DelegatedResultsStore.layer,
+      ProjectionStore.layer,
+      HeadLedger.layer,
+      SlotGate.layer,
+      CommandReceiptStore.layerFromApplicationReceipts,
+      PromptIndex.layer,
+    ),
   ),
 );
