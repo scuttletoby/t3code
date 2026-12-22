@@ -196,6 +196,7 @@ describe("the shared vectors", () => {
   });
 
   // Each with its own time bound: the server's test timeout is 120 s, so a slow but not hanging path would pass it.
+  // The bound is this thread's CPU time, not elapsed time, which a busy runner stretches.
   it("every linear-time vector, in its time", () => {
     assert.isAtLeast(V.linear.length, 17);
     const fns: Record<string, (body: string) => unknown> = {
@@ -208,11 +209,10 @@ describe("the shared vectors", () => {
     for (const v of V.linear) {
       const body = (v.parts as Array<[string, number]>).map(([text, n]) => text.repeat(n)).join("");
       assert.property(fns, v.fn, v.name);
-      // oxlint-disable-next-line t3code/no-wall-clock-in-tests -- a linear-time bound, as the gate's own test has
-      const t = performance.now();
+      const t = process.threadCpuUsage();
       const got = fns[v.fn]!(body);
-      // oxlint-disable-next-line t3code/no-wall-clock-in-tests -- the same bound
-      assert.isBelow(performance.now() - t, v.ms, v.name);
+      const { user, system } = process.threadCpuUsage(t);
+      assert.isBelow((user + system) / 1000, v.ms, v.name);
       assert.deepStrictEqual(got, v.expect, v.name);
     }
   });
