@@ -25,6 +25,17 @@ LAUNCHER_SERVES = True
 
 LIVE, TARGET = '0.1.9', '0.1.10-nightly.20261114.4682.fork.1'
 
+
+def _memory_folder(path='/dev/shm'):
+    """A memory filesystem the fake machine can live on (it runs programs from its home), or None. A run journals
+    every line with an fsync and a pre-copy syncs its whole disk: on a shared disk each waited for every other job's
+    writes, seconds under load, so a test's time followed the machine's disk load, not the kit."""
+    try:
+        st = os.statvfs(path)
+    except OSError:
+        return None
+    return path if os.access(path, os.W_OK | os.X_OK) and not st.f_flag & os.ST_NOEXEC else None
+
 # The kit's holder (#530) as FakeAdapter.run_detached starts it: a real process, `hold --home <home>` at the end of
 # its command line as the real unit's, so the kit finds it in /proc/locks the same way. Machine.close stops them.
 HOLDER = (f'import sys; sys.path[:0] = {[os.path.join(KIT, "lib"), COMMON]!r}\n'
@@ -89,7 +100,7 @@ TCP_HEAD = '  sl  local_address rem_address   st tx_queue rx_queue tr tm->when r
 
 class Machine:
     def __init__(self):
-        self.root = os.path.realpath(tempfile.mkdtemp(prefix='golive-test-'))
+        self.root = os.path.realpath(tempfile.mkdtemp(prefix='golive-test-', dir=_memory_folder()))
         os.chmod(self.root, 0o700)
         self.home = self.path('home')
         self.stage = self.path('stage')
