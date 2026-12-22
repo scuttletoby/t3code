@@ -6993,9 +6993,12 @@ class FastGh:
     App's, or the one a rule pins a check to; 'app' in fail: that read fails); can_bypass: what a ruleset says of the
     token. A base run has its workflow's event and branch ('event', 'branch'; default a push to main). merge_fails:
     {n: (stderr, merged)} the REST merge of PR n fails with (merged: GitHub merged it, the answer was lost); 'view' in
-    fail: reading a PR back fails."""
+    fail: reading a PR back fails. labelled: {n: [(login, label)]} the labeled events of PR n, oldest first ('events' in
+    fail: that read fails); writers: the logins with write access; unindexed: issue numbers search does not find yet."""
     def __init__(self, prs, files=None, base=None, issues=(), refuse_admin=False, fail=(), rules=(REQUIRED_RULE,),
-                 protection=None, recheck=None, runs=None, app_runs=(), can_bypass='always', merge_fails=None):
+                 protection=None, recheck=None, runs=None, app_runs=(), can_bypass='always', merge_fails=None,
+                 labelled=None, writers=('owner',), unindexed=()):
+        self.labelled, self.writers, self.unindexed = labelled or {}, set(writers), set(unindexed)
         self.prs = {p['number']: p for p in prs}
         self.files, self.base, self.issues = files or {}, base or {}, list(issues)
         self.refuse_admin, self.fail, self.writes, self.comments = refuse_admin, set(fail), [], {}
@@ -7058,8 +7061,19 @@ class FastGh:
             return ok(json.dumps({'check_runs': runs}))
         if a[0] == 'api' and a[1].endswith('/status'):
             return ok(json.dumps({'statuses': []}))
-        if a[:2] == ['issue', 'list']:
-            return failed() if 'issues' in self.fail else ok(json.dumps(self.issues))
+        if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/issues/(\d+)/events\?per_page=100', url)):
+            return failed() if 'events' in self.fail else ok(''.join(
+                json.dumps({'a': who, 'l': label}) + '\n' for who, label in self.labelled.get(int(m[1]), [])))
+        if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/collaborators/([^/]+)/permission', url)):
+            return ok(('write' if urllib.parse.unquote(m[1]) in self.writers else 'read') + '\n')
+        if a[:2] == ['issue', 'list']:   # GitHub's order: the newest first
+            if 'issues' in self.fail:
+                return failed()
+            got = sorted(self.issues, key=lambda i: -i['number'])
+            if '--search' in a:
+                phrase = re.search(r'"(.*)"', a[a.index('--search') + 1])[1]
+                got = [i for i in got if phrase in i['title'] and i['number'] not in self.unindexed]
+            return ok(json.dumps(got[:int(a[a.index('--limit') + 1])]))
         self.writes.append(a)
         if a[:2] == ['label', 'create']:
             return failed('label already exists')
@@ -7236,6 +7250,42 @@ class FastLane(unittest.TestCase):
         self.assertEqual(gh.kinds(), [('label', 'create', '', False), ('issue', 'reopen', '', False),
                                       ('pr', 'merge', '1', True)])
         self.assertEqual([(i['number'], i['state']) for i in gh.issues], [(900, 'OPEN')])
+
+    def test_a_follow_up_issue_is_found_among_any_number_and_right_after_it_was_made(self):
+        # More than a page of labelled issues: the PR's old closed one is found by title and opened again; one made a
+        # moment ago that search does not list yet is found among the newest.
+        title = Q.fast_lane.issue_title('test', 1)
+        others = [{'number': k, 'title': Q.fast_lane.issue_title('test', 1000 + k), 'state': 'CLOSED'}
+                  for k in range(2, 1200)]
+        for name, mine, unindexed, reopened in (('old', 1, (), True), ('just made', 5000, (5000,), False)):
+            with self.subTest(name):
+                gh = FastGh([self.pr(1, {'test': 'FAILURE'})], files={1: ['src/a.py']}, unindexed=unindexed,
+                            issues=[{'number': mine, 'title': title, 'state': 'CLOSED' if reopened else 'OPEN'},
+                                    *others])
+                out = self.sweep(gh)
+                self.assertEqual(gh.kinds(), [('label', 'create', '', False)] + [('issue', 'reopen', '', False)] *
+                                 reopened + [('pr', 'comment', '1', False), ('pr', 'merge', '1', True)], out)
+                self.assertIn(f'#{mine}', gh.comments[1][0])
+
+    def test_a_label_readies_only_a_same_repository_pr_and_only_from_a_writer(self):
+        # Anyone with triage can label, and a fork's head can change after the label (auto-merge turns itself off
+        # then, a label does not): the newest time the label was put on counts, and only a writer's.
+        cfg = config.parse(json.dumps({**FAST_RAW, 'fast': {'ready': 'label:Merge'}}))
+        on = {'labels': [{'name': 'merge'}]}
+        gh = FastGh([self.pr(1, **on), self.pr(2, **on), self.pr(3, **on), self.pr(4, **on, isCrossRepository=True),
+                     self.pr(5), self.pr(6, **on), self.pr(7, **on)],
+                    labelled={1: [('owner', 'Merge')], 2: [('triager', 'merge')],
+                              3: [('owner', 'merge'), ('triager', 'other'), ('triager', 'merge')],
+                              4: [('owner', 'merge')], 5: [('owner', 'merge')], 6: [('owner', 'merge')],
+                              7: [('triager', 'merge'), ('owner', 'merge')]},
+                    writers=('owner', 'triager-not'))
+        out = self.sweep(gh, cfg)
+        self.assertEqual(gh.kinds(), [('pr', 'merge', '1', False), ('pr', 'merge', '6', False),
+                                      ('pr', 'merge', '7', False)], out)
+        self.assertIn('skip #2: the Merge label was put on by triager, who has no write access', out)
+        gh = FastGh([self.pr(1, **on)], labelled={1: [('owner', 'merge')]}, fail=('events',))
+        out = self.sweep(gh, cfg)   # a failed read readies nothing
+        self.assertEqual(gh.kinds(), [], out)
 
     def test_a_red_with_no_evidence_is_told_and_waits(self):
         gh = FastGh([self.pr(1, {'review-check': 'FAILURE'})], files={1: ['docs/x.md']},
