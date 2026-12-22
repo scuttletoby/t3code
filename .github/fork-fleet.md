@@ -1089,6 +1089,15 @@ building and signing there, and why the rule is this narrow.
    shard), only the first unfinished Mac job and the jobs after it are re-run
    (`actions/jobs/<id>/rerun`): that red is a person's to look at, never retried
    only because the Mac's job failed too.
+5. GitHub's own hosted runners can be missing too (#2573: on 2026-12-22 GitHub
+   took no `macos-26` runner for 17 of 28 hosted macOS jobs and ended each after
+   15 minutes). A job with no runner, no step that ran and GitHub's annotation
+   "The job was not acquired by Runner" ran none of our code, so the rescue
+   re-runs the run's failed jobs once, push runs included: only a first attempt
+   started by a trusted actor, only when no other job failed, and only when no
+   newer push run exists (that one carries the commits; an old run re-run behind
+   it would hold up the next). Otherwise, and when the re-run is not taken
+   either, the rescue writes an error that says GitHub had no runner.
 
 **Signing.** Unchanged. `fork-codesign.cjs` makes a temporary keychain for the
 job and restores the search list afterwards; the job's `HOME` is inside its
