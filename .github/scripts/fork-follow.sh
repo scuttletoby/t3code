@@ -316,7 +316,9 @@ take_prepared() {
   cp -R "$here/." .github/scripts/. "$logs/series-scripts/"
   here="$logs/series-scripts" tools="$logs/series-scripts"
   return_to="$main_head"
-  git checkout -q --detach "$prepared" > "$logs/prepared.log" 2>&1 \
+  # Through git_retry: the checkout fetches the files the prefetch above did not (all of them when nothing was missing),
+  # as many as a whole tree's checkout, so with its longer tries.
+  GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600 git_retry checkout -q --detach "$prepared" > "$logs/prepared.log" 2>&1 \
     || fail "Could not check out the prepared series $SERIES_REF:" "$(quoted "$(tail -n 20 "$logs/prepared.log")")" "" "Nothing was moved."
   if ((${#picks[@]})); then
     as_fork cherry-pick --allow-empty "${picks[@]}" > "$logs/prepared.log" 2>&1 \
