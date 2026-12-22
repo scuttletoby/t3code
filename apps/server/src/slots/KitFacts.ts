@@ -47,7 +47,7 @@ export interface KitReading {
   readonly tier: string;
 }
 
-export const NO_KIT: KitReading = { costs: {}, tier: "none" };
+const NO_KIT: KitReading = { costs: {}, tier: "none" };
 
 export class KitFacts extends Context.Service<
   KitFacts,
