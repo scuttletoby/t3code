@@ -45,7 +45,7 @@ const WORK_ITEMS: ReadonlyArray<OrchestrationV2TurnItem["type"]> = [
 ];
 
 /** Upstream's own arm and resume ids (or a legacy arm with none); any other is a person's choice. */
-export const armedAutomatically = (requestId: string | undefined) =>
+const armedAutomatically = (requestId: string | undefined) =>
   requestId === undefined ||
   requestId.startsWith("limit-arm:") ||
   requestId.startsWith("limit-resume:");
@@ -53,7 +53,7 @@ export const armedAutomatically = (requestId: string | undefined) =>
 type ChainRun = Pick<OrchestrationV2Run, "id" | "completedAt" | "usageLimitContinuationOfRunId">;
 
 /** `runId` and the automatic resumes before it, newest first, back to the run they continue. */
-export function resumeChain(runs: ReadonlyArray<ChainRun>, runId: RunId): ReadonlyArray<ChainRun> {
+function resumeChain(runs: ReadonlyArray<ChainRun>, runId: RunId): ReadonlyArray<ChainRun> {
   const byId = new Map(runs.map((run) => [run.id, run]));
   const chain: Array<ChainRun> = [];
   let run = byId.get(runId);
@@ -68,7 +68,7 @@ export function resumeChain(runs: ReadonlyArray<ChainRun>, runId: RunId): Readon
 }
 
 /** When the child last did real work: the stop of the newest run in `chain` that worked, or of its first run. */
-export function lastWorkStop(
+function lastWorkStop(
   chain: ReadonlyArray<ChainRun>,
   worked: ReadonlySet<RunId>,
 ): DateTime.Utc | null {
@@ -77,7 +77,7 @@ export function lastWorkStop(
 }
 
 /** The spent window of the account that holds the resume, with its later reset; null: room. */
-export function spentUntil(
+function spentUntil(
   provider: ServerProvider | undefined,
   model: string,
   nowMs: number,
@@ -91,7 +91,7 @@ export function spentUntil(
 const iso = (at: DateTime.Utc) => DateTime.formatIso(at);
 
 /** The notice to the parent; `prompt` is the task's brief, cut to its start. */
-export function oldChildNotice(input: {
+function oldChildNotice(input: {
   readonly childThreadId: ThreadId;
   readonly taskId: string;
   readonly title: string;
@@ -113,7 +113,7 @@ export function oldChildNotice(input: {
   };
 }
 
-export interface HoldDeps {
+interface HoldDeps {
   readonly maxAge: Effect.Effect<Duration.Duration, ServerSettingsError>;
   readonly providers: Effect.Effect<ReadonlyArray<ServerProvider>>;
 }
@@ -123,7 +123,7 @@ export interface HoldDeps {
  * resume returns what a refused slot does. A check that cannot read its records holds too, and
  * logs once; upstream asks again next tick.
  */
-export const holdLimitResumes = (
+const holdLimitResumes = (
   threads: ThreadManagement.ThreadManagementService["Service"],
   deps: HoldDeps,
 ): ThreadManagement.ThreadManagementService["Service"] => {
