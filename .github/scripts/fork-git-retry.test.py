@@ -305,8 +305,9 @@ class Helper(unittest.TestCase):
         self.assertEqual(stdins, ["a\nb\n", "a\nb\n"])
 
     def test_a_checkout_cut_off_leaves_no_lock_for_the_next_try(self):
-        """A checkout cut off half-way leaves index.lock: the next try removes it when no process has it open, and
-        checks out; one a process holds stays (that try fails on it, at once)."""
+        """A checkout cut off half-way leaves index.lock: the next try removes it when lsof says no process has it open,
+        and checks out; one a process holds stays (that try fails on it, at once), and so does any lock when there is no
+        lsof to ask (macOS has no /proc to look in instead)."""
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="fork-git-retry-lock."))
         try:
             subprocess.run([REAL_GIT, "init", "-q", str(tmp / "repo")], check=True)
@@ -323,21 +324,24 @@ fi
 exec {REAL_GIT} "$@"
 """)
             (bin_dir / "git").chmod(0o755)
-            # A holder named git (for the pgrep fallback) that keeps the lock open (for lsof).
-            shutil.copy(shutil.which("sleep"), tmp / "git")
+            # A PATH with all the helper and the stand-in git run, but no lsof.
+            no_lsof = tmp / "no-lsof"
+            no_lsof.mkdir()
+            for tool in ("cat", "grep", "rm", "sleep", "timeout"):
+                (no_lsof / tool).symlink_to(shutil.which(tool))
 
-            def run(hold):
+            def run(hold, path=os.environ["PATH"]):
                 (tmp / "tries").unlink(missing_ok=True)
                 holder = None
                 if hold:
                     (tmp / "repo/.git/index.lock").touch()
                     with open(tmp / "repo/.git/index.lock") as lock:
-                        holder = subprocess.Popen([str(tmp / "git"), "30"], stdin=lock)
+                        holder = subprocess.Popen(["sleep", "30"], stdin=lock)
                 try:
-                    p = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c",
+                    p = subprocess.run([shutil.which("bash"), "--noprofile", "--norc", "-eo", "pipefail", "-c",
                                         f'. "{HELPER}"; git_retry checkout -q -f x'], cwd=tmp / "repo",
                                        capture_output=True, text=True, timeout=60,
-                                       env={"PATH": f"{bin_dir}:{os.environ['PATH']}", "GIT_RETRY_WAITS": "0 0 0",
+                                       env={"PATH": f"{bin_dir}:{path}", "GIT_RETRY_WAITS": "0 0 0",
                                             "GIT_RETRY_TRY": "1"})
                 finally:
                     if holder:
@@ -354,22 +358,46 @@ exec {REAL_GIT} "$@"
             self.assertEqual((p.returncode, tries), (128, 2), p.stderr)
             self.assertNotIn("removing", p.stderr)
             self.assertTrue((tmp / "repo/.git/index.lock").exists())
+            (tmp / "repo/.git/index.lock").unlink()
+            p, tries = run(False, str(no_lsof))
+            self.assertEqual((p.returncode, tries), (128, 2), p.stderr)
+            self.assertIn("::warning::git_retry: .git/index.lock stays: with no lsof", p.stderr)
+            self.assertTrue((tmp / "repo/.git/index.lock").exists())
         finally:
             shutil.rmtree(tmp)
 
     def test_default_bounds_fit_every_checkout(self):
-        """The defaults: waits 5, 10, 20 s, 90 s a try, 150 s in all. With the 5 s kill grace, the checkout's worst case
-        stays inside a bounded checkout step and leaves at least 2 minutes of every job's timeout to its other steps."""
+        """The defaults: waits 5, 10, 20 s, 90 s a try, 150 s in all. Each git_retry call of a step (a checkout step's
+        fetch and the checkout after it both) may take its total (its own GIT_RETRY_TOTAL, else 150 s) plus the 5 s kill
+        grace. Their sum along the longest way through the step (an `if` block that ends in `exit 0` is a way of its
+        own) stays inside the step's timeout and leaves at least 2 minutes of the job's timeout to its other steps."""
         self.assertIn('${GIT_RETRY_WAITS:-5 10 20}', FUNCTION)
         self.assertIn('${GIT_RETRY_TRY:-90}', FUNCTION)
         self.assertIn('${GIT_RETRY_TOTAL:-150}', FUNCTION)
-        worst = 150 + 5
+        call = re.compile(r"(?:GIT_RETRY_TOTAL=(\d+)\s+(?:\w+=\S+\s+)*)?git_retry\s+(?:fetch|checkout|-c)\b")
+        opens, closes = re.compile(r"(?:^|[;&|]\s*|\b(?:then|else|do)\s+)if\b"), re.compile(r"(?:^|[;&|]\s*)fi\b")
         for path in sorted(WORKFLOWS.glob("fork-*.y*ml")):
             for job_id, job in (yaml.safe_load(path.read_text()).get("jobs") or {}).items():
                 for step in job.get("steps") or []:
-                    if "git_retry fetch" not in str(step.get("run", "")) or "GIT_RETRY_TOTAL=" in str(step["run"]):
+                    ways, done, block, depth = [], 0, None, 0
+                    for line in code_lines(str(step.get("run", ""))):
+                        cost = 0 if line.startswith("echo") else sum(int(m[1] or 150) + 5 for m in call.finditer(line))
+                        if block is None and opens.match(line) and re.search(r"\bthen\b", line):
+                            block = [0, False]
+                        if block is None:
+                            done += cost
+                            continue
+                        block[0] += cost
+                        block[1] |= line == "exit 0"
+                        depth += len(opens.findall(line)) * bool(re.search(r"\bthen\b", line)) - len(closes.findall(line))
+                        if depth == 0:
+                            ways += [done + block[0]] if block[1] else []
+                            done += 0 if block[1] else block[0]
+                            block = None
+                    worst = max(ways + [done])
+                    if not worst:
                         continue
-                    with self.subTest(f"{path.name}/{job_id}"):
+                    with self.subTest(f"{path.name}/{job_id}/{step.get('name')}", worst=worst):
                         if "timeout-minutes" in step:
                             self.assertLess(worst, step["timeout-minutes"] * 60)
                         self.assertLessEqual(worst + 120, job["timeout-minutes"] * 60)
