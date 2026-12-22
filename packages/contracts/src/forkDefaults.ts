@@ -305,6 +305,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
   },
   {
     scope: "server",
+    key: "limitResumeChildMaxAge",
+    default: 86_400_000,
+    off: false,
+    reason:
+      "On by default: a delegated child that stopped on a usage limit more than 24 hours before its reset asks its parent to resume or cancel it instead of resuming by itself; its work may have been done another way since. Threads a person started resume as upstream. 0 resumes every child as upstream.",
+    decidedIn: "#2542",
+  },
+  {
+    scope: "server",
     key: "lanes",
     default: { enabled: false },
     fields: true,

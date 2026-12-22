@@ -1,7 +1,8 @@
 /**
  * Fork: the server's save check and sparse-write helper for fork settings. A refused save fails
  * with `ServerSettingsError` (`normalize`), its cause a `ForkSettingsWriteError`. `keepSparse`
- * preserves reload semantics for `handoff` and `agentSlots` without overwriting managed defaults.
+ * preserves reload semantics for `handoff`, `agentSlots` and top-level intervals without
+ * overwriting managed defaults.
  */
 import { ServerSettings, ServerSettingsError } from "@t3tools/contracts";
 import {
@@ -71,6 +72,10 @@ export const keepSparse = Effect.fn("ForkSettingsWrite.keepSparse")(function* (
   readStored: Effect.Effect<unknown, ServerSettingsError>,
 ) {
   if (!isRecord(stripped)) return;
+  // Upstream's strip diffs a Duration it does not list as atomic field by field, which no longer
+  // encodes: every top-level interval that differs from its default is written whole.
+  for (const [key, value] of Object.entries(settings))
+    if (Duration.isDuration(value) && key in stripped) stripped[key] = value;
   const effective =
     managed.keepStored === undefined
       ? stripped
@@ -140,8 +145,8 @@ export const withCheck =
 /**
  * The top-level Duration values of test settings overrides, kept whole. Upstream's test settings
  * deep-merge overrides into the defaults, and that merge spreads a Duration into a plain object
- * that no longer decodes; upstream lifts its own Duration settings out first, and the fork's
- * (headlessUsageRefreshInterval) comes back whole through this.
+ * that no longer decodes; upstream lifts its own Duration settings out first, and the fork's come
+ * back whole through this. A save's atomic keys take the defaults' Durations through it too.
  */
 export const wholeDurations = (overrides: object): Record<string, Duration.Duration> =>
   Object.fromEntries(Object.entries(overrides).filter(([, value]) => Duration.isDuration(value)));

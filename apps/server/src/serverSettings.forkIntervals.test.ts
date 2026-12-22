@@ -107,9 +107,12 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
         "providerHealthRefreshInterval",
         "backgroundActivity.overrides.hostPowerMonitorIdleInterval",
         "headlessUsageRefreshInterval",
+        "limitResumeChildMaxAge",
       ]) {
         assert.include(paths.map(pathName), known);
       }
+      // A file with no such field yet reads it at its default, 24 hours.
+      assert.strictEqual(millisAt(decodeFile("{}"), ["limitResumeChildMaxAge"]), 86_400_000);
       // No default is the value set below, so each check sees a change.
       for (const path of paths)
         assert.notStrictEqual(millisAt(DEFAULT_SERVER_SETTINGS, path), SET_MILLIS);
@@ -181,6 +184,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
     "enableAgentBrowserAccess": false,
     "automaticGitFetchInterval": null,
     "headlessUsageRefreshInterval": "10m",
+    "limitResumeChildMaxAge": "1d",
     "backgroundActivity": {
       "profile": "custom",
       "overrides": {
@@ -206,6 +210,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           );
           for (const path of [
             ["headlessUsageRefreshInterval"],
+            ["limitResumeChildMaxAge"],
             ["backgroundActivity", "overrides", "hostPowerMonitorActiveInterval"],
             ["backgroundActivity", "overrides", "hostPowerMonitorIdleInterval"],
           ]) {
@@ -226,6 +231,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
           const file = JSON.parse(text) as unknown;
           assert.notInclude(text, "null");
           assert.isUndefined(getPath(file, ["headlessUsageRefreshInterval"]));
+          assert.isUndefined(getPath(file, ["limitResumeChildMaxAge"]));
           assert.isUndefined(
             getPath(file, ["backgroundActivity", "overrides", "hostPowerMonitorIdleInterval"]),
           );

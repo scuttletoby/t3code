@@ -12,6 +12,7 @@ import {
   ThreadId,
 } from "@t3tools/contracts";
 import * as DateTime from "effect/DateTime";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -23,6 +24,7 @@ import * as TestClock from "effect/testing/TestClock";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
+import { ProviderRegistry } from "../provider/ProviderRegistry.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as UsageLimitRecoveryWorker from "../orchestration-v2/UsageLimitRecoveryWorker.ts";
@@ -31,6 +33,7 @@ import * as Scheduler from "../scheduling/Scheduler.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as WaitWorker from "../waits/WaitWorker.ts";
+import * as LimitResumeHold from "./limitResumeHold.ts";
 import * as LimitResumeSlot from "./limitResumeSlot.ts";
 
 const INSTANCE = ProviderInstanceId.make("codex");
@@ -287,5 +290,278 @@ describe("usage-limit resumes take an agent slot", () => {
       expect(firstInPipe).toContain("Layer.provide(WaitWorker.limitResumeSlot)");
       expect(runtime.split("UsageLimitRecoveryWorker.layer")).toHaveLength(2);
     }).pipe(Effect.provide(NodeServices.layer)),
+  );
+});
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+const PARENT = ThreadId.make("thread:parent");
+
+/** One server's records for the checks of limitResumeHold.ts; dispatch stores a command id once, as the engine does. */
+interface World {
+  readonly candidates: Array<Candidate>;
+  readonly records: Map<string, { thread: unknown; runs: unknown[]; turnItems: unknown[] }>;
+  /** Every command the engine stored, once per id. */
+  readonly stored: Array<OrchestrationV2ServerCommand>;
+  /** Every dispatch asked, repeats too. */
+  readonly asked: Array<string>;
+  providers: Array<unknown>;
+  /** Id prefixes whose next dispatch fails (a stop between two sends). */
+  readonly failNext: Set<string>;
+}
+
+/** A thread stopped `stoppedAgoMs` before the reset; a child of `PARENT` when `delegated`. */
+const stopped = (world: World, name: string, stoppedAgoMs: number, delegated: boolean) => {
+  const base = armed(name);
+  const failedAt = DateTime.makeUnsafe(RESET_MS - stoppedAgoMs);
+  const candidate = {
+    ...base,
+    latestRunCompletedAt: failedAt,
+    updatedAt: failedAt,
+    limitRecovery: { ...base.limitRecovery!, requestId: `limit-arm:${name}` },
+  } as Candidate;
+  world.candidates.push(candidate);
+  world.records.set(candidate.id, {
+    thread: {
+      id: candidate.id,
+      title: `Task ${name}`,
+      creationSource: delegated ? "mcp" : "web",
+      lineage: delegated
+        ? { relationshipToParent: "subagent", parentThreadId: PARENT }
+        : { relationshipToParent: null, parentThreadId: null },
+      providerInstanceId: INSTANCE,
+      modelSelection: { instanceId: INSTANCE, model: "gpt-5" },
+      get limitRecovery() {
+        return candidate.limitRecovery;
+      },
+    },
+    runs: [{ id: candidate.latestRunId, completedAt: failedAt }],
+    turnItems: [],
+  });
+  return candidate;
+};
+
+const makeWorld = (): World => ({
+  candidates: [],
+  records: new Map([
+    [
+      PARENT,
+      {
+        thread: { id: PARENT, archivedAt: null, deletedAt: null },
+        runs: [],
+        turnItems: [],
+        subagents: [{ id: "task:1", title: null, prompt: "Install the jar on the server." }],
+      } as never,
+    ],
+  ]),
+  stored: [],
+  asked: [],
+  providers: [],
+  failNext: new Set(),
+});
+
+/** Upstream's worker through both fork wrappers (as WaitWorker.limitResumeSlot) over `world`. */
+const heldWorker = (world: World, gate: Layer.Layer<SlotGate.SlotGate>, maxAge = DAY_MS) =>
+  UsageLimitRecoveryWorker.layer.pipe(
+    Layer.provide(LimitResumeHold.layerOver.pipe(Layer.provide(LimitResumeSlot.layerOver))),
+    Layer.provide(
+      Layer.mergeAll(
+        Scheduler.layer,
+        gate,
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getLimitRecoveryCandidates: () => Effect.sync(() => [...world.candidates]),
+          getLimitRecoveryWakeAt: () => Effect.succeed(null),
+        }),
+        Layer.mock(ThreadManagement.ThreadManagementService)({
+          getThreadShell: (threadId) =>
+            Effect.sync(() => {
+              const record = world.records.get(threadId);
+              return record === undefined
+                ? null
+                : ({
+                    modelSelection: { instanceId: INSTANCE },
+                    ...(record.thread as object),
+                  } as never);
+            }),
+          getThreadRecords: ((
+            threadId: ThreadId,
+            _fields: unknown,
+            filter?: { turnItemRunIds?: unknown[] },
+          ) =>
+            Effect.sync(() => {
+              const record = world.records.get(threadId)!;
+              return {
+                ...record,
+                turnItems: record.turnItems.filter((item) =>
+                  (filter?.turnItemRunIds ?? []).includes((item as { runId: unknown }).runId),
+                ),
+              };
+            })) as never,
+          dispatch: (command) =>
+            Effect.suspend(() => {
+              world.asked.push(command.commandId);
+              const failing = [...world.failNext].find((prefix) =>
+                command.commandId.startsWith(prefix),
+              );
+              if (failing !== undefined) {
+                world.failNext.delete(failing);
+                return Effect.fail("stopped" as never);
+              }
+              if (!world.stored.some((one) => one.commandId === command.commandId)) {
+                world.stored.push(command);
+                const candidate = world.candidates.find((one) => one.id === threadOf(command));
+                if (command.type === "thread.metadata.update" && candidate !== undefined)
+                  (candidate as { limitRecovery: unknown }).limitRecovery = {
+                    ...candidate.limitRecovery,
+                    autoResume: command.limitRecovery?.autoResume,
+                    requestId: command.commandId,
+                  };
+                if (command.type === "message.dispatch" && candidate !== undefined)
+                  world.candidates.splice(world.candidates.indexOf(candidate), 1);
+              }
+              return Effect.succeed({ sequence: world.stored.length, storedEvents: [] });
+            }),
+        }),
+        Layer.mock(Orchestrator.OrchestratorV2)({ streamDomainEvents: Stream.never }),
+        Layer.mock(ProviderRegistry)({ getProviders: Effect.sync(() => world.providers as never) }),
+        Layer.mock(ServerSettings.ServerSettingsService)({
+          getSettings: Effect.succeed({
+            autoResumeLimitedThreads: true,
+            snoozeLimitedThreads: false,
+            limitResumeChildMaxAge: Duration.millis(maxAge),
+          } as never),
+          streamChanges: Stream.never,
+        }),
+      ),
+    ),
+  );
+
+const resumesOf = (world: World) =>
+  world.stored
+    .filter((one) => one.type === "message.dispatch" && one.threadId !== PARENT)
+    .map(threadOf);
+const noticesOf = (world: World) =>
+  world.stored.filter((one) => one.type === "message.dispatch" && one.threadId === PARENT);
+
+describe("usage-limit resumes of old delegated children and spent accounts (#2542)", () => {
+  it.effect(
+    "an old child asks its parent once, also after a restart; recent and person's threads resume",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(RESET_MS);
+        const world = makeWorld();
+        const old = stopped(world, "old", 5 * DAY_MS, true);
+        stopped(world, "recent", 60 * 60 * 1000, true);
+        stopped(world, "person", 5 * DAY_MS, false);
+        // The server stops between the parent's notice and switching the child's resume off.
+        world.failNext.add("fork-limit-old-child-off:");
+        const gate = countingGate(5);
+        yield* TestClock.adjust("0 seconds").pipe(Effect.provide(heldWorker(world, gate.layer)));
+        expect(resumesOf(world)).toEqual(["thread:recent", "thread:person"]);
+        expect(noticesOf(world)).toHaveLength(1);
+        expect(old.limitRecovery?.autoResume).toBe(true);
+        // A new server sends the notice again with its one id (stored once) and switches it off.
+        yield* TestClock.adjust("5 seconds").pipe(Effect.provide(heldWorker(world, gate.layer)));
+        expect(world.asked.filter((id) => id.startsWith("fork-limit-old-child:"))).toHaveLength(2);
+        expect(old.limitRecovery?.autoResume).toBe(false);
+        // Later ticks and the next reset ask nothing more and never resume it.
+        yield* TestClock.adjust("1 minute").pipe(
+          Effect.andThen(TestClock.adjust(Duration.days(7))),
+          Effect.provide(heldWorker(world, gate.layer)),
+        );
+        const notices = noticesOf(world);
+        expect(notices).toHaveLength(1);
+        expect(resumesOf(world)).toEqual(["thread:recent", "thread:person"]);
+        const notice = notices[0] as Extract<
+          OrchestrationV2ServerCommand,
+          { type: "message.dispatch" }
+        >;
+        expect(notice.notification?.source).toEqual({
+          kind: "delegated_task",
+          taskIds: ["task:1"],
+        });
+        expect(notice.text).toContain("Install the jar on the server.");
+        expect(notice.text).toContain(
+          DateTime.formatIso(DateTime.makeUnsafe(RESET_MS - 5 * DAY_MS)),
+        );
+        // The held resume asked for no slot.
+        expect(gate.state.asks.map((ask) => ask.intoThreadId)).not.toContain(old.id);
+      }),
+  );
+
+  it.effect(
+    "age counts from the last real work, not from an automatic resume that did nothing",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(RESET_MS);
+        const world = makeWorld();
+        for (const [name, worked] of [
+          ["idle", false],
+          ["busy", true],
+        ] as const) {
+          const child = stopped(world, name, 2 * 60 * 60 * 1000, true);
+          const record = world.records.get(child.id)!;
+          const first = RunId.make(`run:${name}:first`);
+          // The first run stopped 3 days ago; the latest is upstream's resume of it, 2 hours ago.
+          record.runs.unshift({
+            id: first,
+            completedAt: DateTime.makeUnsafe(RESET_MS - 3 * DAY_MS),
+          });
+          (
+            record.runs[1] as { usageLimitContinuationOfRunId?: RunId }
+          ).usageLimitContinuationOfRunId = first;
+          if (worked)
+            record.turnItems.push({ type: "assistant_message", runId: child.latestRunId });
+        }
+        yield* TestClock.adjust("0 seconds").pipe(
+          Effect.provide(heldWorker(world, countingGate(5).layer)),
+        );
+        expect(resumesOf(world)).toEqual(["thread:busy"]);
+        expect(noticesOf(world)).toHaveLength(1);
+      }),
+  );
+
+  it.effect(
+    "a resume waits while its account reads spent until a later reset, then resumes once",
+    () =>
+      Effect.gen(function* () {
+        yield* TestClock.setTime(RESET_MS);
+        const world = makeWorld();
+        stopped(world, "spent", 60 * 60 * 1000, false);
+        const reading = (usedPercent: number) => [
+          {
+            instanceId: INSTANCE,
+            driver: "codex",
+            usageLimits: {
+              checkedAt: DateTime.formatIso(DateTime.makeUnsafe(RESET_MS)),
+              windows: [
+                {
+                  id: "primary",
+                  kind: "weekly",
+                  label: "Weekly",
+                  usedPercent,
+                  resetsAt: DateTime.formatIso(DateTime.makeUnsafe(RESET_MS + 4 * DAY_MS)),
+                  windowDurationMins: 10080,
+                },
+              ],
+            },
+          },
+        ];
+        world.providers = reading(100);
+        const gate = countingGate(5);
+        const logs: Array<string> = [];
+        yield* Effect.gen(function* () {
+          yield* TestClock.adjust("0 seconds");
+          yield* TestClock.adjust("1 minute");
+          expect(resumesOf(world)).toEqual([]);
+          expect(gate.state.asks).toEqual([]);
+          expect(logs.filter((log) => log.includes("account still reads spent"))).toHaveLength(1);
+          world.providers = reading(3);
+          yield* TestClock.adjust("5 seconds");
+          yield* TestClock.adjust("1 minute");
+          expect(resumesOf(world)).toEqual(["thread:spent"]);
+        }).pipe(
+          Effect.provide(heldWorker(world, gate.layer).pipe(Layer.provideMerge(infoLogs(logs)))),
+        );
+      }),
   );
 });
