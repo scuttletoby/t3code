@@ -20,31 +20,40 @@ One sweep (FastLane.sweep), oldest pull request first:
 The evidence for "not caused by this change" (config `unrelated`), each enough on its own:
   - `paths`: the check is mapped to paths and the pull request changes none of them (the complete file list) and
     none of the `shared` paths (required with `paths`: the workflow files at least, which can break any check);
-  - `base_red`: on the newest base commit (at most BASE_DEPTH back) that has a run of the check from the same
-    workflow, run for a push to (or the schedule of) the base branch, that run finished red. A run still going there
-    decides nothing; a commit status or a run of no workflow never counts.
+  - `base_red` (red_as_on_base): every red run of the check is a job failure on a known tested base, the base's
+    newest finished run of it from that base up (same workflow, a push or schedule run of the base branch) failed,
+    and the PR's failed steps and failing tests (failure annotations) all fail there too. A run still going or
+    queued there decides nothing; a commit status or a run of no workflow never counts.
   `never` lists checks that are never bypassed (a secret scan); head_check (the lens gate) never is either. A read
   that fails decides nothing.
 The admin merge skips every branch rule, so the bypass first reads the base branch's rules (rulesets and classic
 protection) and refuses when GitHub requires anything the queue does not judge: a required check that is not in
 required_checks, a review the PR does not have (reviewDecision APPROVED), a requested change, any other rule kind or
-setting (signatures, deployments, ...), classic protection that binds admins, or a ruleset the token may not bypass. A cross-repository pull request is never bypassed. Right before the admin merge the
+setting (signatures, deployments, ...), classic protection that binds admins, or a ruleset the token may bypass
+other than for pull requests only. A cross-repository pull request is never bypassed. Right before the admin merge the
 pull request is read again: same head, still ready, the same red checks and nothing else red or running. Before
-the bypass a required check the rules pin to one App counts only that App's runs, and any run of a required check
-that still goes (an older one too) waits.
+the bypass a required check the rules pin to one App counts only that App's runs (one in fast.workflows only that
+workflow file's), and any run of a required check that still goes (an older one too) waits.
+A run whose event names open pull requests judges only those (sweep_scope), unless the run before it did not succeed.
 State question: run again = every pull request judged anew from GitHub (a merged one is gone from the list; an issue
 with the same title is reused, the PR comment is said once per head). Stopped half-way: issues filed but no merge =
 the next run finds them and merges; merged but no comment = nothing lost but the comment (the issue names the PR).
 Old or empty state: nothing is kept between runs but GitHub itself; a plan an older (train) run left in STATE is
 finished first (pr_queue.Queue.main).
 """
-import json, re, urllib.parse
+import json, os, re, urllib.parse
 
 import lens
 import review_glob
 
 BASE_EVENTS = ('push', 'schedule')   # the runs of a base commit that are the base's own result (base_red)
 BASE_DEPTH = 5   # base commits read back for the newest finished result of a check (base_red)
+JOB_RE = re.compile(r'/actions/runs/\d+/job/(\d+)')
+EXIT_RE = re.compile(r'Process completed with exit code \d+\.')   # the runner's annotation of any failed step
+ANNOTATIONS_CUT = 10   # GitHub keeps at most 10 error annotations of a step: with that many, a failure may be missing
+ACTIONS_APP = 15368   # GitHub Actions' App id: the App of every workflow's check run (fast.workflows)
+# Events that name the pull requests they can change (sweep_scope): a run on one of them sweeps only those.
+SCOPED_EVENTS = ('pull_request_target', 'workflow_run', 'check_suite', 'status')
 RED = ('FAILURE', 'ERROR', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED')
 FIELDS = ('number,title,isDraft,autoMergeRequest,mergeStateStatus,createdAt,statusCheckRollup,headRefOid,'
           'baseRefName,labels,author,url,isCrossRepository,reviewDecision')
@@ -85,7 +94,7 @@ class FastLane:
     def __init__(self, q):
         self.q, self.cfg, self.fast, self.repo = q, q.cfg, q.cfg.fast, q.repo
         self.base_cache, self.rules_cache, self.wf_cache, self.label_ready = {}, {}, {}, False
-        self.labellers, self.writers = {}, {}
+        self.labellers, self.writers, self.failure_cache = {}, {}, {}
 
     # --- which pull requests ----------------------------------------------------------------------------------------
     def ready(self, p):
@@ -170,20 +179,22 @@ class FastLane:
 
     def as_ruled(self, p):
         """p with the rollup the base's rules count: for a required check they pin to one App (a ruleset's
-        integration_id, a classic rule's app_id), only that App's runs, read by app id (GitHub's rollup names no App,
+        integration_id, a classic rule's app_id), only that App's runs, and for one in fast.workflows only the runs of
+        that workflow file, read by app id (GitHub's rollup names no App nor workflow file,
         so a job or a commit status of that name from anyone else would count by name; the plain merge has GitHub's
         rules behind it, the admin merge has not). None when a read failed (printed). Rules that cannot be read pin
         nothing here: rules_problem refuses the bypass then."""
         got = self.rules(p.get('baseRefName') or '')
-        pins = {} if isinstance(got, str) else got[3]
+        pins, paths = {} if isinstance(got, str) else got[3], self.fast.workflows or {}
         rollup, n, head = list(p.get('statusCheckRollup') or []), p.get('number'), p.get('headRefOid') or ''
-        for name, app in sorted(pins.items()):
+        for name in sorted(set(pins) | set(paths)):
             if name not in self.cfg.required_checks or (name == self.cfg.head_check and self.cfg.head_check_app):
                 continue   # not judged by the queue (rules_problem), or gate_rollup read it by its App already
-            mine = self.q.app_runs(head, name, app, n)
+            mine = self.q.app_runs(head, name, pins.get(name, ACTIONS_APP), n)
             if mine is None:
                 return None
-            try:
+            try:   # fast.workflows: a pull request can add a workflow with a job of any name
+                mine = [c for c in mine if name not in paths or self.suite_run(c).get('path') == paths[name]]
                 for c in mine:
                     c['workflowName'] = self.workflow_of(c, None) or ''
             except LookupError:
@@ -250,8 +261,9 @@ class FastLane:
             can = (r.stdout or '').strip() if r.returncode == 0 else None
             if can is None:
                 return f'ruleset {rid} of {base} could not be read: {r.stderr.strip()[:150]}'
-            if can not in ('always', 'pull_requests_only'):
-                other.add(f'ruleset {rid} (the queue\'s token may not bypass it: {can or "not said"})')
+            if can != 'pull_requests_only':   # `always` lets the token push to the base past every rule
+                other.add(f'ruleset {rid} (the queue\'s token must bypass it for pull requests only, not '
+                          f'{can or "not said"})')
         r = self.q.gh_write('api', f'repos/{self.repo}/branches/{b}/protection')
         if r.returncode != 0:
             if 'Branch not protected' in (r.stdout or '') + (r.stderr or ''):
@@ -294,12 +306,13 @@ class FastLane:
             return None
         return names
 
-    def base_result(self, base, check, workflow):
-        """(conclusion, link, sha) of `check`'s run on the newest commit of base branch `base` (at most BASE_DEPTH
-        back) that has a run of it from workflow `workflow` (check runs only: a commit status can be posted by anyone
-        with write access), or None: none, still running there, or a read failed. Read once per run, check and
-        workflow."""
-        key = (base, check, workflow)
+    def base_result(self, base, check, workflow, tested):
+        """(conclusion, link, sha, job id) of `check`'s run on the newest commit of base branch `base`, from commit
+        `tested` (the base the pull request's run tested) up to at most BASE_DEPTH back from the tip, that has a run of
+        it from workflow `workflow` (check runs only: a commit status can be posted by anyone with write access), or
+        None: none, still running or queued there (a fix may be on its way), `tested` not that near the tip, or a read
+        failed. Read once per run, check, workflow and tested base."""
+        key = (base, check, workflow, tested)
         if not workflow:   # a run of no workflow (an App's): which branch it ran for cannot be told
             return None
         if key in self.base_cache:
@@ -308,7 +321,10 @@ class FastLane:
         r = self.q.gh('api', f'repos/{self.repo}/commits?sha={urllib.parse.quote(base, safe="")}&per_page={BASE_DEPTH}',
                       '--jq', '.[].sha')
         shas = [s for s in r.stdout.split() if re.fullmatch(r'[0-9a-f]{40}', s)] if r.returncode == 0 else []
-        for sha in shas:
+        if tested not in shas:
+            print(f'{base}: the base {check} tested ({tested[:12]}) is not among its newest {BASE_DEPTH} commits')
+            return None
+        for sha in shas[:shas.index(tested) + 1]:
             q = urllib.parse.urlencode({'check_name': check, 'filter': 'latest', 'per_page': 100})
             runs = self.q.gh('api', f'repos/{self.repo}/commits/{sha}/check-runs?{q}')
             try:
@@ -317,26 +333,38 @@ class FastLane:
             except (ValueError, KeyError, TypeError, LookupError):
                 print(f'{base} {sha[:12]}: the runs of {check} could not be read: a failed read decides nothing')
                 return None
-            if not found:
-                continue
-            if any(c.get('status') != 'completed' for c in found):
-                return None   # a fix may be running there: unsure
-            c = max(found, key=lambda c: c.get('completed_at') or '')
-            self.base_cache[key] = ((c.get('conclusion') or '').upper(), c.get('html_url'), sha)
-            return self.base_cache[key]
+            going = self.base_going(base, sha, workflow) if not found else any(c.get('status') != 'completed'
+                                                                               for c in found)
+            if going:
+                return None   # a fix may be running or queued there: unsure
+            if found:
+                c = max(found, key=lambda c: c.get('completed_at') or '')
+                self.base_cache[key] = ((c.get('conclusion') or '').upper(), c.get('html_url'), sha, c.get('id'))
+                return self.base_cache[key]
         return None
 
-    def workflow_of(self, run, base):
-        """The workflow name of a check run (through its check suite); '' for a run of no workflow. With `base`: None
-        unless that workflow run ran for a push to (or on the schedule of) branch `base`: a commit of the base's history
-        may be a merged pull request's head, whose own (pull_request) runs are that pull request's result, not the
-        base's. LookupError when it could not be read."""
+    def base_going(self, base, sha, workflow):
+        """Whether a run of `workflow` for base commit `sha` has not finished (queued: no check run yet), or that could
+        not be read."""
+        r = self.q.gh('api', f'repos/{self.repo}/actions/runs?head_sha={sha}&per_page=100', '--jq',
+                      '[.workflow_runs[] | {name, event, head_branch, status}]')
+        try:
+            runs = json.loads(r.stdout) if r.returncode == 0 else None
+            return not isinstance(runs, list) or len(runs) >= 100 or any(
+                x['name'] == workflow and x['event'] in BASE_EVENTS and x['head_branch'] == base
+                and x['status'] != 'completed' for x in runs)
+        except (ValueError, KeyError, TypeError):
+            return True
+
+    def suite_run(self, run):
+        """{name, event, head_branch, path} of the workflow run of a check run (through its check suite); {} for a run
+        of no workflow. LookupError when it could not be read."""
         suite = (run.get('check_suite') or {}).get('id')
         if not suite:
-            return '' if base is None else None
+            return {}
         if suite not in self.wf_cache:
             r = self.q.gh('api', f'repos/{self.repo}/actions/runs?check_suite_id={suite}', '--jq',
-                          '[.workflow_runs[] | {name, event, head_branch}]')
+                          '[.workflow_runs[] | {name, event, head_branch, path}]')
             try:
                 runs = json.loads(r.stdout) if r.returncode == 0 else None
                 if not isinstance(runs, list) or not all(isinstance(x, dict) for x in runs):
@@ -344,10 +372,66 @@ class FastLane:
             except ValueError:
                 raise LookupError(suite) from None
             self.wf_cache[suite] = runs[0] if runs else {}
-        got = self.wf_cache[suite]
+        return self.wf_cache[suite]
+
+    def workflow_of(self, run, base):
+        """The workflow name of a check run; '' for a run of no workflow. With `base`: None unless that workflow run ran
+        for a push to (or on the schedule of) branch `base`: a commit of the base's history may be a merged pull
+        request's head, whose own (pull_request) runs are that pull request's result, not the base's. LookupError when
+        it could not be read."""
+        got = self.suite_run(run)
+        if not got:
+            return '' if base is None else None
         if base is not None and (got.get('event') not in BASE_EVENTS or got.get('head_branch') != base):
             return None
         return got.get('name') or ''
+
+    def failures(self, job):
+        """(failed step names, failure annotations but the runner's exit code: (path, title, message)) of Actions job
+        `job`, or None when they could not be read whole. Read once per run and job."""
+        if job not in self.failure_cache:
+            steps = self.q.gh('api', f'repos/{self.repo}/actions/jobs/{job}', '--jq',
+                              '[.steps[] | select(.conclusion == "failure") | .name]')
+            notes = self.q.gh('api', f'repos/{self.repo}/check-runs/{job}/annotations?per_page=100')
+            try:
+                failed = json.loads(steps.stdout) if steps.returncode == 0 else None
+                got = json.loads(notes.stdout) if notes.returncode == 0 else None
+                tests = {(a.get('path') or '', a.get('title') or '', a.get('message') or '') for a in got
+                         if a.get('annotation_level') == 'failure' and not EXIT_RE.fullmatch(a.get('message') or '')}
+                whole = all(isinstance(x, str) for x in failed) and len(tests) < ANNOTATIONS_CUT
+                self.failure_cache[job] = (frozenset(failed), frozenset(tests)) if whole else None
+            except (ValueError, TypeError, AttributeError):
+                self.failure_cache[job] = None
+        return self.failure_cache[job]
+
+    def red_as_on_base(self, p, check):
+        """(True, evidence) when every red run of `check` on p's head failed as its base does: a job failure, the base's
+        newest finished run of it from the same workflow (on the base the run tested or newer) failed too, and the run's
+        failed steps and its failing tests (failure annotations) are among the base run's. Else (False, why not)."""
+        base, how = p.get('baseRefName') or '', []
+        for c in [c for c in p.get('statusCheckRollup') or [] if (c.get('name') or c.get('context')) == check
+                  and (c.get('conclusion') or c.get('state') or '').upper() in RED]:
+            if c.get('__typename') != 'CheckRun' or (c.get('conclusion') or '').upper() != 'FAILURE':
+                return False, f'{check} ended {(c.get("conclusion") or c.get("state") or "").lower()}, not as a failure'
+            job = JOB_RE.search(c.get('detailsUrl') or '')
+            tested = self.q.tested_base(c)
+            if not job or not tested:
+                return False, f'the base commit its {check} run tested is unknown (the tested-base action\'s note)'
+            got = self.base_result(base, check, c.get('workflowName') or '', tested)
+            if not got or got[0] != 'FAILURE':
+                return False, (f'{check} did not fail on {base} at {tested[:12]} or newer'
+                               + (f' ({got[0].lower()} at {got[2][:12]})' if got else ''))
+            mine, theirs = self.failures(int(job[1])), self.failures(got[3])
+            if mine is None or theirs is None:
+                return False, f'the failed steps or tests of {check} could not be read whole'
+            if not mine[0] or not mine[1]:
+                return False, f'{check} names no failed step or no failing test (an error annotation)'
+            if not (mine[0] <= theirs[0] and mine[1] <= theirs[1]):
+                return False, f'{check} fails in steps or tests that do not fail on {base} ({got[2][:12]})'
+            how.append(f'commit {got[2][:12]}: {got[1] or "no link"}')
+        if not how:
+            return False, f'no red run of {check} to compare'
+        return True, (f'{check} failed on {base} too, in the same steps and tests ({"; ".join(sorted(set(how)))})')
 
     def unrelated(self, p, check, files):
         """(True, evidence) when the change did not cause `check`'s red, else (False, why not). Fail closed."""
@@ -361,12 +445,8 @@ class FastLane:
                 and not any(review_glob.matches_any(u.shared, f) for f in files):
             return True, (f'{check} tests only {", ".join(globs)} (fast.unrelated.paths), and this pull request '
                           f'changes none of them, nor {", ".join(u.shared) or "a shared path"} ({len(files)} files)')
-        item = self.q.red_checks(p).get(check) or {}
-        if u.base_red and item.get('__typename') == 'CheckRun':
-            base = p.get('baseRefName') or ''
-            got = self.base_result(base, check, item.get('workflowName') or '') if base else None
-            if got and got[0] in RED:
-                return True, f'{check} failed on {base} too (commit {got[2][:12]}: {got[1] or "no link"})'
+        if u.base_red:
+            return self.red_as_on_base(p, check)
         return False, 'no evidence that this change did not cause it'
 
     # --- writes -----------------------------------------------------------------------------------------------------
@@ -531,7 +611,44 @@ class FastLane:
         return False
 
     # --- the sweep --------------------------------------------------------------------------------------------------
-    def sweep(self, dry=False):
+    def sweep_scope(self, prs, env):
+        """{numbers} of the open pull requests this run's event names (SCOPED_EVENTS: the pull request, or the head
+        commit a run or a status is for), or None: sweep them all. All of them when the event names none of them (a
+        base commit's run can be another one's base_red evidence), or when this run may stand for others: the
+        concurrency group keeps one run waiting and cancels the one it replaces, whose event this run then never
+        sees, so only a run whose previous run (by number, of the same workflow) ended in success sweeps less."""
+        name = env.get('GITHUB_EVENT_NAME')
+        if name not in SCOPED_EVENTS:
+            return None
+        try:
+            with open(env.get('GITHUB_EVENT_PATH') or '') as f:
+                event = json.load(f)
+            if name == 'pull_request_target':
+                named = {p.get('number') for p in prs if p.get('number') == event['pull_request']['number']}
+            else:
+                sha = (event[name]['head_sha'] if name != 'status' else event['sha']).lower()
+                named = {p.get('number') for p in prs if (p.get('headRefOid') or '').lower() == sha}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return None
+        return named if named and self.after_success(env) else None
+
+    def after_success(self, env):
+        """Whether the run before this one (its workflow's run number less one) completed in success."""
+        run = env.get('GITHUB_RUN_ID') or ''
+        if not run.isdigit():
+            return False
+        r = self.q.gh('api', f'repos/{self.repo}/actions/runs/{run}', '--jq', '[.workflow_id, .run_number, .created_at]')
+        try:
+            wid, number, created = json.loads(r.stdout)
+            q = urllib.parse.urlencode({'per_page': 10, 'created': f'<={created}'})
+            r = self.q.gh('api', f'repos/{self.repo}/actions/workflows/{int(wid)}/runs?{q}', '--jq',
+                          '.workflow_runs[] | [.run_number, .status, .conclusion] | tojson')
+            runs = [json.loads(x) for x in r.stdout.splitlines() if x.strip()] if r.returncode == 0 else []
+            return [int(number) - 1, 'completed', 'success'] in runs
+        except (ValueError, TypeError):
+            return False
+
+    def sweep(self, dry=False, env=None):
         self.q.dry = dry   # as Queue.run: only a real run writes the NOTES cache (rejudge's job notes and marks)
         r = self.q.gh('pr', 'list', '--repo', self.repo, '--state', 'open', '--limit', str(self.cfg.list_limit),
                       '--json', FIELDS)
@@ -547,6 +664,10 @@ class FastLane:
                   'oldest ones may be missing. Raise list_limit (at most 100) or close old PRs')
         elif not dry:   # every open PR is listed: rejudge's records of heads none has any more go (prune_records)
             self.q.prune_records(prs)
+        scope = self.sweep_scope(prs, os.environ if env is None else env)
+        if scope is not None:
+            print(f'fast lane: the event names #{", #".join(map(str, sorted(scope)))}: only those are judged')
+            prs = [p for p in prs if p.get('number') in scope]
         # README.md, "Config changes": a head check judged under an older config is judged again before any merge
         verdicts, rollups = self.q.rejudge_all(prs, lambda p: self.ready(p)[0], dry)
         merged = 0

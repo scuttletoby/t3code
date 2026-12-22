@@ -64,8 +64,8 @@ minor: <a small thing>; <another>
   kit's `check` does, and so does every lens prompt the kit writes.
 - **Round markers:** a re-read after a fix may add `r2`, `r3` to the lens name (`lens: data-1 r2`, also `data-1-r2` or `data-1_r2`), or `re-check`,
   which names no round number. The gate counts fix rounds from the different changes lenses read (SKILL.md, "How
-  the gate counts rounds"); a numbered marker higher than the reads says a read was deleted, and then every read
-  counts and the marker if higher. A marker is not part of the lens's name (`data-1 r2` and `data-1 re-check` are lens
+  the gate counts rounds"); a numbered marker sets a floor at its place in the comments' chronological order, so a
+  later clean read never counts below a marker seen before it, and a fix after a marked finding counts past it. A marker is not part of the lens's name (`data-1 r2` and `data-1 re-check` are lens
   `data-1`). The count only plans rounds: the gate never holds a head for it (owner 12-13). A later report of the same
   lens with `blocker: none` and `major: none` clears that lens's older report; another lens's report never does.
 - **A recap of an earlier round** must not look like an open finding: `round 1, fixed: <what>`, never

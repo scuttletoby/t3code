@@ -115,9 +115,11 @@ class FastRules:
     hold_labels: tuple = ()
     authors: tuple = ()           # () = every author
     unrelated: object = None      # Unrelated, or None: no owner bypass, a red required check always waits
+    workflows: dict = None        # {check: workflow file path}: only that workflow's runs of the check count
 
 
-FAST_KEYS = {'ready', 'hold_labels', 'authors', 'unrelated'}
+FAST_KEYS = {'ready', 'hold_labels', 'authors', 'unrelated', 'workflows'}
+WORKFLOW_PATH = re.compile(r'\.github/workflows/[\w.-]+\.ya?ml')
 UNRELATED_KEYS = {'issue_label', 'paths', 'shared', 'base_red', 'never'}
 
 
@@ -138,6 +140,10 @@ def _fast(v):
     for key in ('hold_labels', 'authors'):
         if key in v and not (_names(v[key]) and all(len(x) <= 50 for x in v[key])):
             bad.append(f'fast.{key} must be a list of distinct names')
+    w = v.get('workflows', {})
+    if not (isinstance(w, dict) and all(_text(k) and isinstance(f, str) and WORKFLOW_PATH.fullmatch(f)
+                                        for k, f in w.items())):
+        bad.append('fast.workflows must map check names to workflow file paths (".github/workflows/<file>.yml")')
     u = v.get('unrelated')
     if u is not None:
         if not isinstance(u, dict):
@@ -181,7 +187,7 @@ def _fast_rules(v):
                       shared=tuple(u.get('shared', ())),
                       base_red=u.get('base_red', False), never=frozenset(u.get('never', ())))
     return FastRules(ready=v.get('ready', 'auto-merge'), hold_labels=tuple(v.get('hold_labels', ())),
-                     authors=tuple(v.get('authors', ())), unrelated=u)
+                     authors=tuple(v.get('authors', ())), unrelated=u, workflows=dict(v.get('workflows', {})))
 
 
 # key: (required, check, what a valid value is)
@@ -270,6 +276,10 @@ def parse(text, where='config'):
                             + ', '.join(sorted(named - set(raw['required_checks']))))
         elif raw.get('head_check') in set(u.get('paths', {})):
             problems.append('fast.unrelated.paths maps head_check: the lens gate is never bypassed')
+    w = (raw.get('fast') or {}).get('workflows') if isinstance(raw.get('fast'), dict) else None
+    if not problems and isinstance(w, dict) and set(w) - set(raw['required_checks']):
+        problems.append('fast.workflows names a check that is not one of required_checks: '
+                        + ', '.join(sorted(set(w) - set(raw['required_checks']))))
     if not problems and 'head_check_app' in raw and 'head_check' not in raw:
         problems.append('head_check_app without head_check: there is no check for the App to post')
     if not problems and 'head_check_dispatch' in raw and 'head_check_app' not in raw:
