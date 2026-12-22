@@ -274,6 +274,17 @@ All report only, and none needs root. Options as in each script's header.
   a run that stops half-way leaves nothing and the next one reads again. What GitHub does not give (over 1000
   search results, over 100 label events on one pull request) is left out and reported (`queue-wait.partial`). A
   GitHub error fails the check. Never fixes.
+- **efficiency-done**: efficiency work (issues with one of `labels`, required) closed in the last `days` (30) is done
+  only when it is merged, runs on this machine and is enforced. Each one closed as completed needs: the event that
+  closed it a merged pull request's or a commit's (else `efficiency-done.not-merged`, error); a line `Enforced by:
+  <path>` in the issue, a comment or the closing pull request's description, naming a file on the project's
+  origin/HEAD (else `efficiency-done.not-enforced`, error); and every kit the merge changed (`fork-kit/<kit>/`,
+  `fork-kit/common/` counting as every kit) that is installed here on a release that has the merge (its `current`
+  link in `<etc>/<kit>/installed.tsv`; `kitEtc` maps a folder to its etc name where they differ, e.g. `{"cleaner":
+  "fork-cleaner"}`), else `efficiency-done.not-installed` (warn). Each machine's gardener checks its own installs,
+  so list it on every machine. A change to no kit is counted in `efficiency-done.summary` (info), not checked here;
+  one closed as not planned is `efficiency-done.not-planned` (info). What the clone cannot tell is
+  `efficiency-done.unknown` (warn). One GraphQL search; nothing kept between runs. Never fixes.
 - **flakes**: tests that failed and then passed on a re-run of the same commit, in the project's own repository's
   GitHub Actions runs of the last `days` (2, today included, from today's UTC date; `workflows`: only these workflow
   files, e.g. `["fork-tests.yml"]`). A run whose last attempt passed after an earlier one failed was red on its commit
