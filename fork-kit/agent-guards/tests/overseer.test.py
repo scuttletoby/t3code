@@ -335,6 +335,39 @@ ROWS = [
                                                                      'ToolSearch', 'wait_for')),
     ("another server's Task is not a sub-agent", [], pre('mcp__other__Task'), 'passed', '', {}),
 ]
+
+
+def codex(event, turn=PROMPT):
+    """The event as Codex sends it: its turn is turn_id, there is no prompt_id."""
+    return dict({k: v for k, v in event.items() if k != 'prompt_id'}, turn_id=turn)
+
+
+# Codex and Antigravity (issue 1510 S4): provider-hooks runs the guard with PROVIDER_HOOKS set, and the role comes
+# from T3's overseer-threads.json, by the Codex session id or by the thread id in the hook's env
+O_THREAD = 'thread:orchestrator'
+CODEX_ROLE = {'name': 'codex', 'file': {'threads': {O_THREAD: 'orchestrator'}, 'sessions': {SID: O_THREAD}}}
+AGY_ROLE = {'name': 'antigravity', 'file': {'threads': {O_THREAD: 'orchestrator'}, 'sessions': {}},
+            'thread': O_THREAD}
+ROWS += [
+    ('codex overseer, by its session: a build is refused', [], codex(bash('vp run build')), 'refused',
+     'builds or tests', {'provider': CODEX_ROLE, 'marker': False}),
+    ('codex thread without a role: a build passes', [], codex(bash('vp run build')), 'passed', '',
+     {'provider': dict(CODEX_ROLE, file={'threads': {}, 'sessions': {}}), 'marker': False}),
+    ('codex overseer: no overseer-threads.json, the guard stays out', [], codex(bash('vp run build')), 'passed', '',
+     {'provider': dict(CODEX_ROLE, file=None), 'marker': False}),
+    ('codex overseer: a sub-agent passes', [], dict(codex(bash('vp run build')), agent_id='a1'), 'passed', '',
+     {'provider': CODEX_ROLE, 'marker': False}),
+    ('antigravity overseer, by the thread in its env: a build is refused', [],
+     dict(bash('vp run build'), prompt_id=None), 'refused', 'builds or tests', {'provider': AGY_ROLE, 'marker': False}),
+    # the timeout is Claude Code's input: the other CLIs keep their own, nothing is cut or refused for it
+    ('codex overseer: no Bash timeout cap', [], codex(bash('ls')), 'passed', '',
+     {'provider': CODEX_ROLE, 'marker': False}),
+    ("codex overseer: its turn_id is the turn, so the wall limit holds", [], codex(pre('Read', file_path='/repo/a.ts')),
+     'refused', 'over the overseer limit of 600 s', {'provider': CODEX_ROLE, 'marker': False, **LONG_TURN}),
+    ('antigravity overseer: no turn id, so no turn limits', [],
+     dict(pre('Read', file_path='/repo/a.ts'), prompt_id=None), 'passed', '',
+     {'provider': AGY_ROLE, 'marker': False, **LONG_TURN}),
+]
 # what a locked overseer needs to reply, hand work on and end its turn
 ROWS += [(f'past the budget: {tool}', BUDGET_SPENT, pre(tool, **more), 'passed', '', {}) for tool, more in (
     ('Agent', {'run_in_background': True}), *((f'mcp__t3-code__{t}', {}) for t in (
@@ -366,6 +399,8 @@ class Table(unittest.TestCase):
             machine = fx.machine_file(tmp, text='{"version": 1, "agent-guards": ')
         else:
             section = {'logOnly': False, 'stateDir': state, 'editDirs': [own],
+                       **({'t3ServerState': os.path.join(tmp, 't3', 'server-runtime.json')}
+                          if opts.get('provider') else {}),
                        'refuseCommands': [{'match': r'guest-run\b', 'why': 'runs a VM guest script'}],
                        **{k: [state if x == '{state}' else x for x in v] if k == 'editDirs' else v
                           for k, v in opts.get('settings', {}).items()}}
@@ -386,7 +421,18 @@ class Table(unittest.TestCase):
             os.makedirs(os.path.join(tmp, 'bare', 'bin'))
             hook = shutil.copy(os.path.join(fx.BIN, 'overseer-guard'), os.path.join(tmp, 'bare', 'bin'))
         env = dict(os.environ, HOME=home)
-        env.pop('T3CODE_THREAD_ROLE', None)
+        for name in ('T3CODE_THREAD_ROLE', 'PROVIDER_HOOKS', 'T3CODE_THREAD_ID'):
+            env.pop(name, None)
+        provider = opts.get('provider')
+        if provider:      # T3's server state folder: server-runtime.json and overseer-threads.json beside it
+            server = os.path.join(tmp, 't3', 'server-runtime.json')
+            os.makedirs(os.path.dirname(server))
+            if provider['file'] is not None:
+                with open(os.path.join(tmp, 't3', 'overseer-threads.json'), 'w') as f:
+                    json.dump(dict(provider['file'], version=1, pid=1), f)
+            env['PROVIDER_HOOKS'] = provider['name']
+            if provider.get('thread'):
+                env['T3CODE_THREAD_ID'] = provider['thread']
         if opts.get('marker', True):
             env['T3CODE_THREAD_ROLE'] = 'overseer'
         def run(event):
