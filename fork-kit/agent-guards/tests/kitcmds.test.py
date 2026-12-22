@@ -442,7 +442,9 @@ REPO_TOP = os.path.dirname(os.path.dirname(KIT))
 FORK_CHECK_FILES = ('.github/workflows/fork-checks.yml', '.github/scripts/fork-schema-check.cjs',
                     '.github/scripts/fork-upstream-files-check.cjs', '.github/scripts/fork-seam-check.cjs',
                     '.github/scripts/fork-test-names-check.cjs',   # the upstream-files check requires it
-                    '.github/scripts/fork-follow-config.cjs')      # the seam check requires it
+                    '.github/scripts/fork-follow-config.cjs',      # the seam check requires it
+                    '.github/scripts/fork-matrix-budget-check.cjs',
+                    '.github/scripts/fork-ci-cache-keys.cjs')      # the matrix budget check requires it
 with open(os.path.join(REPO_TOP, FORK_CHECK_FILES[0])) as _f:   # the upstream-files check's list, as CI has it
     UPSTREAM_FILES = next(ln.split(':', 1)[1].strip() for ln in _f if ln.strip().startswith('UPSTREAM_FILES:'))
 ORCHESTRATOR = UPSTREAM_FILES.split()[0]   # one file it guards
@@ -495,7 +497,10 @@ class Precheck(Base):
         return self.run_cmd('fork-precheck', *args, cwd=os.path.join(self.repo, 'src'), env=env, machine=machine)
 
     def words(self, name):
-        return [c[2:] for c in self.calls(name)]
+        """Each call's words, without the flags that write vitest's report to the run folder (#2387: the test of
+        the run folder checks them)."""
+        return [[w for w in c[2:] if not (w in ('--reporter=default', '--reporter=json')
+                                          or w.startswith('--outputFile.json='))] for c in self.calls(name)]
 
     def test_fmt_and_lint_get_the_changed_files_and_the_touched_tests_run_after_the_capacity_check(self):
         self.capacity()
@@ -512,6 +517,46 @@ class Precheck(Base):
         self.assertIn('note: uncommitted changes are not in the fork checks', r.stdout)
         self.assertNotIn('FAILED', r.stdout + r.stderr)
         self.assertNotIn('No database schema changes', r.stdout + r.stderr, 'a passing check prints nothing')
+
+    def test_a_failure_keeps_the_run_folder_and_prints_what_reruns_only_the_failed(self):
+        """#2387: fix in place and rerun only what failed. The run folder is kept with rerun.sh (vitest's report
+        narrows its run to the failed files; a failed fork check reruns the base's script copied there); a run
+        where nothing failed leaves no folder."""
+        self.capacity()
+        self.commit({'src/b.test.ts': 't\n'})
+        write(os.path.join(self.repo, 'src/b.ts'), 'b2\n')
+        self.fake('vp', 'if sys.argv[1:3] == ["test", "run"] and os.environ.get("FAKE_TEST_FAIL"):\n'
+                        '    out = [a.split("=", 1)[1] for a in sys.argv if a.startswith("--outputFile.json=")][0]\n'
+                        '    json.dump({"testResults": [{"name": os.path.join(os.getcwd(), f), "status": s} for f, s in '
+                        '(("src/a.test.ts", "failed"), ("src/b.test.ts", "passed"))]}, open(out, "w"))\n'
+                        '    sys.exit(1)')
+        write(os.path.join(self.repo, '.github/fork-seams.json'), json.dumps({'files': {}, 'forkFiles': []}))
+        git('commit', '-q', '-am', 'a seam the check refuses', cwd=self.repo)
+        runs = os.path.join(self.tmp, '.local/state/fork-precheck/runs')
+        r = self.precheck(env={'FAKE_TEST_FAIL': '1'})
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.calls('vp')[-1][2:8], ['test', 'run', 'src/a.test.ts', 'src/b.test.ts',   # both ran
+                                                     '--reporter=default', '--reporter=json'])
+        kept = os.listdir(runs)
+        self.assertEqual(len(kept), 1)
+        folder = os.path.join(runs, kept[0])
+        self.assertIn(f'kept the run folder {folder}', r.stdout)
+        with open(os.path.join(folder, 'rerun.sh')) as f:
+            lines = f.read().splitlines()[4:]
+        self.assertEqual(len(lines), 2, lines)
+        seam, test = lines
+        self.assertIn(os.path.join(folder, 'fork-checks', '.github/scripts/fork-seam-check.cjs'), seam)
+        self.assertTrue(test.endswith('vp test run src/a.test.ts'), test)    # only the failed file
+        for line in lines:
+            self.assertIn(f'  {line}', r.stdout)
+        self.assertTrue(any(n.endswith('-seam-check.log') for n in os.listdir(folder)))
+        code = subprocess.run(['sh', '-c', seam], cwd=self.repo, env=self.env, capture_output=True).returncode
+        self.assertNotEqual(code, 0, 'the kept command reruns the failed check')
+        git('reset', '-q', '--hard', 'HEAD~1', cwd=self.repo)
+        r = self.precheck()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(os.listdir(runs), kept, 'a run where nothing failed leaves no folder')
+        self.assertNotIn('kept the run folder', r.stdout)
 
     def test_capacity_not_ok_runs_fmt_and_lint_and_no_test(self):
         self.capacity()
@@ -676,9 +721,11 @@ class Precheck(Base):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         head, main = git('rev-parse', 'HEAD', cwd=self.repo), git('rev-parse', 'origin/main', cwd=self.repo)
         self.assertEqual([c[2:] for c in self.calls() if c[0].endswith('.cjs')], [
-            [mb, head], ['--config-ref', main, mb, head, UPSTREAM_FILES], ['--config-ref', main, mb, head]])
+            [mb, head], ['--config-ref', main, mb, head, UPSTREAM_FILES], ['--config-ref', main, mb, head],
+            [mb, head]])
         self.assertEqual([c[0] for c in self.calls() if c[0].endswith('.cjs')],
-                         ['fork-schema-check.cjs', 'fork-upstream-files-check.cjs', 'fork-seam-check.cjs'])
+                         ['fork-schema-check.cjs', 'fork-upstream-files-check.cjs', 'fork-seam-check.cjs',
+                          'fork-matrix-budget-check.cjs'])
         self.assertTrue(all(c[1] == self.repo for c in self.calls() if c[0].endswith('.cjs')))
 
     def test_a_slow_fork_check_is_never_silent_and_never_cut_off(self):
@@ -969,7 +1016,7 @@ class Precheck(Base):
         cmds, problem = kitcmds.fork_check_commands(
             REPO_TOP, 'HEAD', {'DEFAULT_SHA': 'd', 'BASE_SHA': 'b', 'HEAD_SHA': 'h'}, self.tmp)
         self.assertIsNone(problem, 'this repository\'s own workflow still reads')
-        self.assertEqual([n for n, _ in cmds], ['schema', 'upstream-files', 'seam'])
+        self.assertEqual([n for n, _ in cmds], ['schema', 'upstream-files', 'seam', 'matrix-budget'])
 
     def test_a_dash_run_step_is_read(self):
         def extra_step():

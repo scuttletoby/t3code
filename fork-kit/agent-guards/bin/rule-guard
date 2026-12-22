@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -IB
-"""Claude Code PreToolUse hook (Bash, Monitor; Read and Grep for secretRead): refuse a command that breaks one of the
+"""Claude Code PreToolUse hook (Bash, Monitor; Read and Grep for secretRead; the child start tools for loadGate): refuse a command that breaks one of the
 written rules that cost a lot when broken once (#1220). Part of fork-kit/agent-guards (README.md there: install,
 settings entry, the machine file's "agent-guards" section, part "ruleGuard").
 
@@ -141,6 +141,11 @@ written with an unquoted heredoc each happened once). One pattern each, every re
   mvMode    (#2389) `mv TMP FILE` where TMP is written by a redirect earlier in the same call and FILE is executable:
             the new file has TMP's mode, so FILE loses its executable bit (and git records a mode change). A
             `chmod` of TMP before the mv passes.
+  loadGate  (#2387) a brief that gates its work on a load condition of its own ("only when the load average is
+            under 2", "wait until the machine is idle", "if 8 GB is free"): work is gated on the capacity check only.
+            Read in the text of each start: the Agent tool's prompt, delegate_task's task, t3_thread_launch's message,
+            create_threads' prompts and schedule_task's prompt. The rule is fork-kit/common/load_gate.py, which the
+            slot filler's item check uses too; a code span or a fenced block is a quote and passes.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before the
@@ -187,7 +192,7 @@ NAME = 'rule-guard'
 # ruleGuard.directMergeRepos are still taken and do nothing, so a machine file that lists them stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
-         'sedLink', 'sedVar', 'mvMode')
+         'sedLink', 'sedVar', 'mvMode', 'loadGate')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -2989,6 +2994,36 @@ def decide_create(tool, tool_input, cwd=None):
     return duplicate_reason(repo, title, body) if isinstance(title, str) and isinstance(body, str) else None
 
 
+# loadGate (#2387): the tools that start a child (or schedule one), and the field of each that holds its brief
+START_TOOL = re.compile(r'^(?:Agent|Task|mcp__.+__(delegate_task|t3_thread_launch|create_threads|schedule_task))$')
+START_TEXT = {'delegate_task': 'task', 't3_thread_launch': 'message'}   # else prompt
+
+
+def _load_gate():
+    """common/load_gate.py: in the installed kit beside bin/, in a checkout at fork-kit/common."""
+    kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    common = os.path.join(kit, 'common')
+    sys.path.insert(0, common if os.path.isdir(common) else os.path.join(os.path.dirname(kit), 'common'))
+    import load_gate
+    return load_gate
+
+
+def decide_start(tool, tool_input):
+    """loadGate: the refusal reason for a child start whose brief gates on a load condition, or None."""
+    m = START_TOOL.match(tool)
+    if 'loadGate' in OFF or not m or not isinstance(tool_input, dict):
+        return None
+    kind = m.group(1)
+    briefs = ([t.get('prompt') for t in tool_input.get('threads') or [] if isinstance(t, dict)]
+              if kind == 'create_threads' else [tool_input.get(START_TEXT.get(kind, 'prompt'))])
+    rule = _load_gate()
+    for text in briefs:
+        phrase = rule.found(text)
+        if phrase:
+            return f'Refused by {NAME}: ' + rule.refusal(f'this {kind or tool} brief', phrase)
+    return None
+
+
 def decide_tool(tool, tool_input):
     """The refusal reason for a Read or Grep tool call (#870), or None: Read of a secrets or key file, or Grep
     printing lines (output_mode content) of one named by its path or glob."""
@@ -3272,6 +3307,8 @@ def main(argv=None):
             why = decide(command, cwd) if isinstance(command, str) else None
         elif event.get('tool_name') in FILE_TOOLS:
             why = decide_tool(event['tool_name'], event.get('tool_input'))
+        elif isinstance(event.get('tool_name'), str) and START_TOOL.match(event['tool_name']):
+            why = decide_start(event['tool_name'], event.get('tool_input'))
         elif isinstance(event.get('tool_name'), str):
             why = decide_create(event['tool_name'], event.get('tool_input'), cwd)
         if not why:

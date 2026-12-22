@@ -58,6 +58,7 @@ class Entries(unittest.TestCase):
                                  ('PreToolUse', 'Bash|Monitor', [600]),   # leak-guard: a big push is read whole
                                  ('PreToolUse', 'Bash|Monitor|Read|Grep', [60]),   # rule-guard (#1220, #870)
                                  ('PreToolUse', issuedup.TOOL_MATCHER, [60]),   # rule-guard (#1769)
+                                 ('PreToolUse', wiring.LOAD_GATE_MATCHER, [60]),   # rule-guard (loadGate, #2387)
                                  ('PreToolUse', 'Bash|Monitor', [60]),   # issues-named-guard (#2484)
                                  ('PreToolUse', wiring.PR_BODY_MATCHER, [60]),
                                  ('PreToolUse', wiring.REVIEW_START_MATCHER, [60]),   # review-guard (owner 12-19)

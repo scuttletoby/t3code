@@ -43,6 +43,7 @@
     ".github/scripts/fork-reusable-permissions.test.py",
     ".github/scripts/fork-schema-check.test.cjs",
     ".github/scripts/fork-seam-check.test.cjs",
+    ".github/scripts/fork-matrix-budget-check.test.cjs",
     ".github/scripts/fork-server-shards.test.cjs",
     ".github/scripts/fork-temp-files.test.sh",
     ".github/scripts/fork-secret-scan.test.sh",
@@ -745,6 +746,11 @@
       "test": ".github/scripts/fork-seam-check.test.cjs",
       "reads": [".github/**", "docs/fork/seams/**"],
       "why": "its script, the seam list and the workflows that run it; it checks repositories it makes"
+    },
+    {
+      "test": ".github/scripts/fork-matrix-budget-check.test.cjs",
+      "reads": [".github/**"],
+      "why": "its script, the YAML reader it shares, the budget and the fork workflows it reads"
     },
     {
       "test": ".github/scripts/fork-server-shards.test.cjs",

@@ -317,6 +317,10 @@ COMPARE_SPEC = {
 IDLE_SPEC = {
     'folders': (list, (), None),                        # each an IDLE_FOLDER_SPEC
 }
+# Idle folders every machine has, after the machine file's (#2387): the run folders fork-precheck (agent-guards) keeps
+# after a failure, so a fix can rerun only what failed; without this they would grow without end. One that clashes
+# with the machine file (in a must-keep path, another rule's folder) is left out: a built-in entry only keeps more.
+IDLE_BUILT_IN = ({'root': '~/.local/state/fork-precheck/runs', 'names': ['run-*'], 'days': 7},)
 IDLE_FOLDER_SPEC = {
     'root': (str, machine_file.REQUIRED, _root_glob),   # the folders, * and ? within one part; their direct entries
     'names': (list, ('*',), _name_globs),               # name patterns of the entries looked at (never a hidden one)
@@ -668,6 +672,10 @@ class Config:
             raise machine_file.MachineFileError(f'{where}.daily.outDir: {daily["outDir"]} is the home folder or holds it')
 
         self.idle_folders = self._idle(values['idle'], f'{where}.idle')
+        try:
+            self.idle_folders += self._idle({'folders': list(IDLE_BUILT_IN)}, 'built-in idle', self.idle_folders)
+        except machine_file.MachineFileError:   # it clashes with the machine file: left out (it may only keep more)
+            pass
         self.idle_roots = frozenset(root for folder in self.idle_folders for root in folder.roots)
 
         # The archive is written only while the rule is on: then it may not be where the cleaner deletes or
@@ -685,14 +693,14 @@ class Config:
                     raise machine_file.MachineFileError(f'{where}.{key}: {text} is inside {root}, a folder '
                                                         'the cleaner deletes from')
 
-    def _idle(self, section, where):
+    def _idle(self, section, where, prior=()):
         """The folders of the idle rule, each pattern matched now. A folder it matches is never the home folder or
         above it, never in or holding a must-keep path or name, never another rule's folder or one holding it, and
         never in or holding another folder of this rule (the cleaner's own files and compress-cold and dedupe are
-        kept apart from it with every rule's folders, below)."""
+        kept apart from it with every rule's folders, below). `prior`: this rule's folders read before these."""
         values = machine_file.fields(section, IDLE_SPEC, where)
         others = set(self.roots()) | ({self.scratch_root} if self.scratch_enabled else set())
-        folders, seen = [], []
+        folders, seen = [], sorted({root for folder in prior for root in folder.roots})
         for i, entry in enumerate(values['folders']):
             at = f'{where}.folders[{i}]'
             v = machine_file.fields(entry, IDLE_FOLDER_SPEC, at)
