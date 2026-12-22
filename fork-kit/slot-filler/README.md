@@ -607,7 +607,10 @@ queue folder) every waiting item that can never start, marked with `retiredReaso
 - an item in `held/` (outside the focus) or in a parked folder (`retire.dirs`: folders where people hold items by
   hand; nothing starts from them) whose `readyWhen` PR, or a lens-watch file's `pr`, is closed or merged that way;
   in a parked folder also one older than `retire.afterDays`, except a standing `repeat` item. These PR states come
-  from one `gh pr list --state closed` per repository, kept 15 minutes in `state/closed-prs.json`.
+  from one `gh pr list --state closed` per repository, kept 15 minutes in `state/closed-prs.json`;
+- a nightly audit lens of a night the audit replaced, which the open night does not keep, once a later night covers
+  every change it was to read (`common/daytime_review.py`, `replaced`). Its parent is not told: nothing is left to do.
+  One whose changes no later night covers stays, and its parent is told which.
 
 A moved head is not retired (it may come back): its parent is told, as before. To queue a retired item again, move it
 back with another `readyWhen`. The move is safe to repeat: the copy is written first, then the source goes; a run that
@@ -717,6 +720,8 @@ PR past `fixRed.maxRuns`, once per red head; and an item that can never start (s
 parent, unless autostep queued it and is on (its next sweep cancels it). The item stays queued. When that parent is
 settled or gone, the config's `parentThreadId` gets it. The request ids T3 took are in `stateDir/told.json`, so a
 message is never sent again; one T3 did not take is logged once ("NOT delivered to ...") and tried again each run.
+An item a ready check refuses (a daytime review, a lens of a closed PR, a round past the cap) is told the same way, but
+all of one run's new refusals reach a parent as one message: how many, the item ids, and each reason once.
 
 ## Wake (`run --if-due`)
 
@@ -947,11 +952,13 @@ checkout:
 - `nightlyAuditStateDir` (optional, default `~/.local/state/nightly-audit`): the nightly audit's `stateDir`. Before
   every other check, an item that is a review (kind `lens`, role `review`, or a title that is a review round of a
   pull request or a fix of review findings) starts only when its id, title or brief names an item of the audit's
-  open night (`na-<project>-<yyyymmdd>-...`; the audit's `state.json` decides, not the clock) or carries the owner's
+  open night (`na-<project>-<yyyymmdd>-...`, or a replaced night's lens the open night keeps; the audit's
+  `state.json` decides, not the clock) or carries the owner's
   own request (`[owner-asked-review] "<the owner's words>" (owner <date>)`): daytime pull requests merge on green
   with no review (owner 12-19; the rule is `fork-kit/common/daytime_review.py`, shared with agent-guards'
   `review-guard`). Any other such item is held, not deleted: its parent is told once, and it starts by itself if a
-  night opens that names it. No setting turns this off. A filler without `common/daytime_review.py` holds every
+  night opens that names it ([Retired](#retired): a replaced night's lens goes aside
+  instead). No setting turns this off. A filler without `common/daytime_review.py` holds every
   `lens` and `review` item and says so.
 - `roleProfiles` (optional): `{"<kind>": "<MCP profile name>"}`. Each child of that kind starts with that profile
   (`narrowMcpProfile` of delegate_task; T3 refuses one wider than the parent's, so it can only take tools away). Set

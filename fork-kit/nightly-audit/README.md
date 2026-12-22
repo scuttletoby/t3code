@@ -64,8 +64,9 @@ Finished nights are kept in `nights/<night>.json`, briefs in `briefs/`, one line
   missing report never advances them. The next step goes on from the saved state.
 - **A missed night**: the next night supersedes the open one (a comment on its issue) and covers what is left: units
   already reported are kept in a ledger and never reviewed twice, the markers still point where they were. Lenses it
-  already queued still run: the next night keeps those groups with their item ids and reads their reports on the old
-  issue. A group superseded a second time is queued afresh (its lens may never report).
+  already queued still run: the next night keeps those groups with their item ids (the slot filler's daytime gate
+  lets an item the open night keeps start) and reads their reports on the old issue. A group superseded a second time
+  is queued afresh; the slot filler moves the old night's unstarted lens aside once a later night covers its changes.
 - **Old or empty state**: no state, no last audited commit, a marker the branch no longer contains (history
   rewritten) or a state file that cannot be read (set aside as `state.json.unreadable-<time>`): a full baseline over
   the commits since `baselineSince` (default: the last `baselineDays`, 2), never less review.
