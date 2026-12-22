@@ -28,6 +28,7 @@ import { ServerSettingsService } from "../serverSettings.ts";
 import { LaneStore } from "../fork/lanes/LaneStore.ts";
 import { LANE_TOOLS } from "../fork/lanes/laneToolsVisibility.ts";
 import { HOST_READ_TOOLS } from "../hostTools/hostReadTools.ts";
+import { CODEX_SAFE_POINT_TOOL } from "../fork/codexSafePoint.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import budget from "./forkAgentContextBudget.json" with { type: "json" };
 import { BackgroundPolicy } from "../background/BackgroundPolicy.ts";
@@ -77,10 +78,15 @@ it.effect("fork tool context matches the fork's committed budget", () =>
     // the T3 tool rule leaves them out of tools/list (hostToolsVisibility.ts), so they are counted apart.
     const host = mcp.tools.filter(({ tool }) => HOST_READ_TOOLS.has(tool.name));
     expect(host.map(({ tool }) => tool.name).toSorted()).toEqual([...HOST_READ_TOOLS].toSorted());
+    // Codex's update barrier hook is never listed (mcpT3ToolRule.ts), so no model sees it.
+    expect(mcp.tools.some(({ tool }) => tool.name === CODEX_SAFE_POINT_TOOL)).toBe(true);
     const measured = {
       mcpToolListJsonBytes: bytesOf(
         mcp.tools.filter(
-          ({ tool }) => !LANE_TOOLS.has(tool.name) && !HOST_READ_TOOLS.has(tool.name),
+          ({ tool }) =>
+            !LANE_TOOLS.has(tool.name) &&
+            !HOST_READ_TOOLS.has(tool.name) &&
+            tool.name !== CODEX_SAFE_POINT_TOOL,
         ),
       ),
       laneToolsJsonBytesWhenLanesOn: bytesOf(lanes),

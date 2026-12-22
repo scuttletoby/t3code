@@ -57,6 +57,7 @@ import {
 } from "./reviewRules/ciRerunKnownFailing.ts";
 import { Waits } from "../waits/WaitWorker.ts";
 import { makeOverseerWaitCheck } from "./overseerProviders.ts";
+import { CODEX_SAFE_POINT_TOOL } from "./codexSafePoint.ts";
 import {
   LANE_TOOLS,
   LANE_TOOLS_OFF,
@@ -228,6 +229,7 @@ const refused = new Map<string, { readonly set: T3ToolSet; readonly until: numbe
 
 /** True when the set lets the thread see and call the T3 tool `name`; no fixed set: the ungrouped. */
 const searchable = (threadId: string, name: string) =>
+  name !== CODEX_SAFE_POINT_TOOL &&
   t3ToolAllowed(
     t3ToolSetFor(threadId) ?? refused.get(threadId)?.set ?? refusedT3ToolSet(NO_SET_YET),
     name,
@@ -306,6 +308,9 @@ const makeVisible = Effect.gen(function* () {
     if (method === "tools/call" && unsafeHandoffImport(target, payload)) {
       return yield* new HandoffIdRefused({ message: HANDOFF_ID_REFUSED });
     }
+    // Fork (update barrier, issue 886 B6): Codex's safe-point hook, never listed, and kept by every
+    // profile, as a refusal would let the held call start.
+    if (target === CODEX_SAFE_POINT_TOOL) return method === "tools/call";
     const thread = callerThread(
       yield* Effect.serviceOption(McpInvocationContext.McpInvocationContext),
     );

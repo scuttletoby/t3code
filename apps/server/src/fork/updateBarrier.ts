@@ -27,6 +27,7 @@ import {
 } from "../workAdmission.ts";
 import { isLocalProbeRequest } from "./activityProbe.ts";
 import { heldAtUpdateBarrier, registerUpdateBarrierWait } from "./cleanPauseGate.ts";
+import { codexHasSafePoint } from "./codexSafePoint.ts";
 
 export const UPDATE_BARRIER_PATH = "/api/fork/update-barrier";
 export const UPDATE_BARRIER_RAISE_PATH = `${UPDATE_BARRIER_PATH}/raise`;
@@ -96,15 +97,28 @@ const survivesStop = (item: TurnItem) => {
   );
 };
 
+type BarrierProviderThread = BarrierProjection["providerThreads"][number];
+
 /**
- * Why a stop now would cut this thread's work, or null when it is at a safe point: no tool call or
- * background work running, no approval or question open, no turn starting. A turn between model
- * outputs is at a safe point: the restart continues it in the same session. So is a Claude call
- * held before it starts (`heldNativeIds`: its tool use id, and its sub-agent's agent id).
+ * A provider session whose next tool call waits at the barrier before it starts: Claude's
+ * PreToolUse hook (cleanPauseGate.ts), and Codex's on a thread this server loaded with it
+ * (codexSafePoint.ts). Antigravity and the other providers have none T3 can give a session.
+ */
+export const holdsAtSafePoint = (providerThread: BarrierProviderThread) =>
+  providerThread.driver === "claudeAgent" ||
+  (providerThread.driver === "codex" &&
+    typeof providerThread.nativeThreadRef?.nativeId === "string" &&
+    codexHasSafePoint(providerThread.nativeThreadRef.nativeId));
+
+/**
+ * Why a stop now would cut this thread's work, or null at a safe point: nothing running, asked or
+ * starting, and a live turn between model outputs whose next call `holds` (the restart continues
+ * it), or a call held before it starts (`heldNativeIds`). With no such hold, only an ended turn is.
  */
 export function whyNotPaused(
   projection: BarrierProjection,
   heldNativeIds: ReadonlySet<string> = new Set(),
+  holds: (providerThread: BarrierProviderThread) => boolean = holdsAtSafePoint,
 ): { readonly why: string; readonly since: string | null } | null {
   const runs = projection.runs.filter((run) => run.status !== "rolled_back");
   const starting = runs.find((run) => run.status === "preparing" || run.status === "starting");
@@ -144,7 +158,23 @@ export function whyNotPaused(
     ),
   );
   const count = working.length + roster.length;
-  if (count === 0) return null;
+  if (count === 0) {
+    const unheld = runs
+      .filter((run) => liveRunIds.has(String(run.id)))
+      .map((run) => ({
+        run,
+        providerThread: projection.providerThreads.find(
+          (candidate) => candidate.id === run.providerThreadId,
+        ),
+      }))
+      .find(({ providerThread }) => providerThread === undefined || !holds(providerThread));
+    if (unheld === undefined) return null;
+    const provider = unheld.providerThread?.driver ?? "its provider";
+    return {
+      why: `turn running: ${provider} has no safe-point hook, so it pauses only when its turn ends`,
+      since: iso(unheld.run.startedAt ?? unheld.run.requestedAt),
+    };
+  }
   const more = count > 1 ? ` (+${count - 1} more)` : "";
   const first = working[0];
   if (first !== undefined) {
@@ -390,7 +420,7 @@ export const layer = Layer.effect(
   }),
 );
 
-/** Claude tool calls wait at their safe point while the barrier is up (cleanPauseGate.ts). */
+/** Claude and Codex tool calls wait at their safe point while the barrier is up (cleanPauseGate.ts). */
 export const layerSafePoint = Layer.effectDiscard(
   Effect.gen(function* () {
     const gate = yield* WorkAdmission;

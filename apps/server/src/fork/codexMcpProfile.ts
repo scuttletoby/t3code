@@ -7,6 +7,7 @@ import { MCP_BUILTIN_TOOLS_NONE, MCP_PROFILE_ALL, ThreadId } from "@t3tools/cont
 import type * as CodexClient from "effect-codex-app-server/client";
 import * as CodexError from "effect-codex-app-server/errors";
 import type * as CodexSchema from "effect-codex-app-server/schema";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -34,6 +35,7 @@ import {
 } from "./mcpT3ToolSets.ts";
 import { GUARD_APPROVALS_ENV, guardApprovalsDir } from "./guardApprovals/guardApprovalsStore.ts";
 import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
+import { codexHasSafePoint, codexSafePointConfig, noteCodexSafePoint } from "./codexSafePoint.ts";
 import { noteCodexSession } from "./overseerCodexSessions.ts";
 import { overseerSessionNote, roleByPointer } from "./overseerThreads.ts";
 
@@ -244,6 +246,8 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     known.set(child, threadId);
     children.add(child);
     carried.set(child, carriedBy(parent));
+    // Its copy of the parent's config holds the parent's safe-point hook (issue 886).
+    if (codexHasSafePoint(parent)) noteCodexSafePoint(child);
   };
   /** Adopts the Codex thread when Codex says it is a sub-agent of a thread T3 knows. */
   const adoptByRead = (nativeId: string) =>
@@ -332,11 +336,19 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
           : Effect.void,
       ),
     );
-    // Beside the thread id T3 put in the env: the guard approvals folder (issue 1824).
-    const set =
-      fromConfig === undefined || guardApprovalsDir === null
-        ? off
-        : { ...off, [GUARD_APPROVALS_KEY]: guardApprovalsDir };
+    // Beside the thread id T3 put in the env: the guard approvals folder (issue 1824) and the
+    // update barrier's safe point on T3's own server (issue 886).
+    const safePoint =
+      fromConfig === undefined
+        ? undefined
+        : codexSafePointConfig(config, yield* HostProcess.Platform);
+    const set = {
+      ...off,
+      ...(fromConfig === undefined || guardApprovalsDir === null
+        ? {}
+        : { [GUARD_APPROVALS_KEY]: guardApprovalsDir }),
+      ...safePoint,
+    };
     const response = yield* send(
       method,
       Object.keys(set).length === 0 ? params : { ...request, config: { ...config, ...set } },
@@ -346,6 +358,7 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     if (loaded !== undefined) {
       known.set(loaded, threadId);
       carried.set(loaded, carriedHere);
+      if (safePoint !== undefined) noteCodexSafePoint(loaded);
       noteCodexSession(loaded, threadId); // overseer threads file (issue 1510 S4)
     }
     return response;
