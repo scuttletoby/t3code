@@ -3,12 +3,23 @@
  * The same account hashes the same on every machine; no e-mail or fingerprint leaves the machine;
  * a source that cannot be read gives nothing, and a server with no source reports no usage.
  */
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the test reads the file the server wrote.
+import * as NodeFS from "node:fs";
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- the test reads the file the server wrote.
+import * as NodePath from "node:path";
+
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import type { ServerProvider, ServerProviderUsageLimits } from "@t3tools/contracts";
 import { describe, expect, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
+import * as Layer from "effect/Layer";
+import * as Stream from "effect/Stream";
 
+import * as ServerConfig from "../../config.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
+import { DEFAULT_PACING, type InstancePace, paceInstance, UsagePacer } from "../../usage/UsagePacer.ts";
 import { mergeFleet } from "./fleetMerge.ts";
+import { paceFileContents, USAGE_PACE_FILE, writeOnUsageReads } from "./usagePace.ts";
 import {
   accountKey,
   type FleetUsageSource,
@@ -198,4 +209,88 @@ describe("usage snapshot", () => {
       });
     }),
   );
+});
+
+describe("usage-pace.json", () => {
+  const NOW_MS = Date.parse("2026-11-27T12:00:00.000Z");
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  /** A weekly window with a quarter of it gone. */
+  const weekly = (usedPercent: number) => ({
+    id: "seven_day",
+    kind: "weekly" as const,
+    label: "Weekly",
+    usedPercent,
+    resetsAt: new Date(NOW_MS + 5.25 * DAY_MS).toISOString(),
+    windowDurationMins: 7 * 24 * 60,
+  });
+  const claude = (checkedAt: string, usedPercent: number) =>
+    ({
+      instanceId: "claude-main",
+      driver: "claudeAgent",
+      enabled: true,
+      installed: true,
+      status: "ready",
+      checkedAt,
+      auth: { status: "authenticated", email: "someone@example.test" },
+      usageLimits: { checkedAt, windows: [weekly(usedPercent)] },
+    }) as unknown as ServerProvider;
+  const paceOf = (provider: ServerProvider): InstancePace =>
+    paceInstance({
+      instanceId: provider.instanceId,
+      provider,
+      history: [],
+      pacing: DEFAULT_PACING,
+      nowMs: NOW_MS,
+      staleAfterMs: 30 * 60 * 1000,
+    });
+
+  it("gives a read of 50% used with a quarter of the window gone as 25 points ahead", () => {
+    const provider = claude("2026-11-27T11:59:00.000Z", 50);
+    const file = paceFileContents([provider], [paceOf(provider)], NOW_MS);
+    expect(file.accounts).toHaveLength(1);
+    expect(file.accounts[0]).toMatchObject({
+      key: accountKey({ identity: "claudeAgent:someone@example.test", local: "claude-main" }),
+      driver: "claudeAgent",
+      standing: "ahead",
+      checkedAt: "2026-11-27T11:59:00.000Z",
+    });
+    const [window] = file.accounts[0]!.windows;
+    expect(window).toMatchObject({ id: "seven_day", verdict: "ahead", usedPercent: 50 });
+    expect(window!.elapsedPercent).toBeCloseTo(25, 9);
+    expect(window!.aheadPoints).toBeCloseTo(25, 9);
+    const text = JSON.stringify(file);
+    expect(text).not.toContain("someone@example.test");
+    expect(text).not.toContain("claude-main");
+  });
+
+  it.effect("rewrites the file at each new usage read and not at another provider change", () => {
+    let paced = 0;
+    const pacer = Layer.mock(UsagePacer)({
+      paceAll: Effect.sync(() => {
+        paced += 1;
+        return [];
+      }),
+    });
+    const read = claude("2026-11-27T11:00:00.000Z", 10);
+    const statusOnly = { ...read, status: "warning" } as ServerProvider;
+    const nextRead = claude("2026-11-27T11:05:00.000Z", 12);
+    return Effect.gen(function* () {
+      const config = yield* ServerConfig.ServerConfig;
+      yield* writeOnUsageReads(Stream.make([read], [statusOnly], [nextRead]));
+      expect(paced).toBe(2);
+      const written = JSON.parse(
+        NodeFS.readFileSync(NodePath.join(config.stateDir, USAGE_PACE_FILE), "utf8"),
+      );
+      expect(written).toMatchObject({ version: 1, accounts: [] });
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          pacer,
+          ServerConfig.layerTest(process.cwd(), { prefix: "t3-usage-pace-" }).pipe(
+            Layer.provideMerge(NodeServices.layer),
+          ),
+        ),
+      ),
+    );
+  });
 });
