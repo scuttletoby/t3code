@@ -2898,29 +2898,95 @@ class Checkouts(Check):
         self.assertEqual(self.head(), before)
         self.assertFalse(os.path.exists(ran))
 
-    def test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case(self):
-        """On a case-insensitive file system build/.gitattributes bears on Build/x.bin: folder names are matched
-        without case, here too (matching too much only holds more back). Listed by a folder inside the checkout too:
-        ls-files runs from the top folder, as from sub/ it would print ../build/.gitattributes."""
+    def held_back(self, ran):
+        """The check with fix on finds the checkout behind for the filter evil, and nothing moved or ran."""
+        before = self.head()
+        found = self.check(fix=True, maxBehindCommits=0)
+        self.assertEqual(self.ids(found), ['checkouts.behind'])
+        self.assertIn('filter evil', found[0]['fix'])
+        self.assertEqual(self.head(), before)
+        self.assertFalse(os.path.exists(ran))
+
+    def evil_filter(self):
         ran = os.path.join(self.tmp, 'ran')
         self.git(self.co, 'config', 'filter.evil.smudge', self.script('evil', f'echo evil >> {ran}\ncat\n'))
-        self.ignore_locally('build/', 'sub/')
+        return ran
+
+    def commit_path(self, repo, path, text=''):
+        """A commit adding path (str or bytes) exactly as named, not through the file system: a name that differs
+        from another only in case, or one that is not UTF-8, which a case-insensitive or UTF-8-only disk changes."""
+        blob = subprocess.run(['git', '-C', repo, 'hash-object', '-w', '--stdin'], input=text.encode(), check=True,
+                              capture_output=True, env=GIT_ENV).stdout.decode().strip()
+        subprocess.run([b'git', b'-C', os.fsencode(repo), b'update-index', b'--add', b'--cacheinfo',
+                        b'100644,' + blob.encode() + b',' + os.fsencode(path)], check=True, env=GIT_ENV)
+        subprocess.run(['git', '-C', repo, 'commit', '-q', '-m', 'path'], check=True, env=GIT_ENV)
+
+    def test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case(self):
+        """On a case-insensitive file system build/.gitattributes bears on Build/x.bin: folder names are matched
+        without case, here too (matching too much only holds more back)."""
+        ran = self.evil_filter()
+        self.ignore_locally('build/')
         os.makedirs(os.path.join(self.co, 'build'))
-        os.makedirs(os.path.join(self.co, 'sub'))
         with open(os.path.join(self.co, 'build', '.gitattributes'), 'w') as f:
             f.write('*.bin filter=evil\n')
-        os.makedirs(os.path.join(self.seed, 'Build'))
-        self.commit(self.seed, 'Build/x.bin')
+        self.commit_path(self.seed, 'Build/x.bin')
         self.git(self.seed, 'push', '-q', 'origin', 'main')
-        before = self.head()
-        for listed in ('top', 'sub'):
-            with self.subTest(listed_by=listed):
-                path = self.co if listed == 'top' else os.path.join(self.co, 'sub')
-                found = self.check(fix=True, maxBehindCommits=0, entry={'path': path, 'fix': True})
-                self.assertEqual(self.ids(found), ['checkouts.behind'])
-                self.assertIn('filter evil', found[0]['fix'])
-                self.assertEqual(self.head(), before)
-                self.assertFalse(os.path.exists(ran))
+        self.held_back(ran)
+
+    def test_an_ignored_gitattributes_whose_own_folder_differs_only_in_case_counts(self):
+        """The other way round: an ignored Build/.gitattributes bears on build/x.bin."""
+        ran = self.evil_filter()
+        self.ignore_locally('Build/')
+        os.makedirs(os.path.join(self.co, 'Build'))
+        with open(os.path.join(self.co, 'Build', '.gitattributes'), 'w') as f:
+            f.write('*.bin filter=evil\n')
+        self.commit_path(self.seed, 'build/x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.held_back(ran)
+
+    def test_an_ignored_top_gitattributes_in_other_capitals_counts_every_filter(self):
+        """.GitAttributes in the top folder: a case-insensitive file system opens it for .gitattributes."""
+        ran = self.evil_filter()
+        self.ignore_locally('.GitAttributes')
+        with open(os.path.join(self.co, '.GitAttributes'), 'w') as f:
+            f.write('*.bin filter=evil\n')
+        self.commit(self.seed, 'x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.held_back(ran)
+
+    def test_a_tracked_gitattributes_in_other_capitals_counts_every_filter(self):
+        """A committed .GitAttributes: check-attr --source reads .gitattributes only, the merge's checkout finds no
+        .gitattributes in the new index and opens the working tree's, which a case-insensitive disk resolves to it."""
+        self.commit_path(self.seed, '.GitAttributes', '*.bin filter=evil\n')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.git(self.co, 'pull', '-q', '--ff-only')
+        ran = self.evil_filter()
+        self.commit(self.seed, 'x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.held_back(ran)
+
+    def test_a_tracked_gitattributes_whose_folder_differs_only_in_case_counts_every_filter(self):
+        """A committed build/.gitattributes and an incoming Build/x.bin: check-attr reads Build/.gitattributes,
+        which the new index lacks, so the checkout opens the working tree's, build/.gitattributes on such a disk."""
+        self.commit_path(self.seed, 'build/.gitattributes', '*.bin filter=evil\n')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.git(self.co, 'pull', '-q', '--ff-only')
+        ran = self.evil_filter()
+        self.commit_path(self.seed, 'Build/x.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.held_back(ran)
+
+    def test_a_path_that_is_not_utf8_never_crashes_the_check(self):
+        """git writes paths as bytes: an incoming b\\xff.bin is read and handed back to check-attr as it was, and
+        a git error naming it is shown with the byte escaped."""
+        self.git(self.co, 'config', 'filter.demo.smudge', 'cat')
+        self.attributes(self.seed, top='*.dat filter=demo\n')
+        self.commit_path(self.seed, b'b\xff.bin')
+        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.fake_git('merge', "    printf 'error: unable to create file b\\377.bin\\n' >&2\n    exit 1")
+        found = self.check(fix=True)
+        self.assertEqual(self.ids(found), ['checkouts.fix-failed'])
+        self.assertIn('b\\xff.bin', found[0]['text'])
 
     def test_an_ignored_nested_repository_with_a_gitattributes_counts_every_filter(self):
         """ls-files does not go into an ignored nested repository: it lists vendor/ (its trailing slash makes vendor
@@ -2990,25 +3056,38 @@ class Checkouts(Check):
         self.assertEqual(self.ids(self.check(fix=True)), ['checkouts.fast-forwarded'])
         self.assertFalse(os.path.exists(ran))
 
-    def test_a_checkout_listed_by_a_folder_inside_it_reads_the_attributes_from_the_top(self):
-        """check-attr takes its paths from where it runs: from sub/, data/x.dat would be sub/data/x.dat, which the
-        top .gitattributes' `data/*.dat` does not name."""
-        ran = os.path.join(self.tmp, 'ran')
-        self.attributes(self.seed, top='data/*.dat filter=demo\n')
+    def test_a_listed_folder_that_is_no_checkout_of_its_own_is_never_read_as_the_one_around_it(self):
+        """A plain folder inside a checkout (ignored there, so the checkout stays clean), a folder the checkout
+        tracks, or a link to one: git would read the checkout around it, and the fix would fast-forward that."""
+        self.ignore_locally('plain/')
+        os.makedirs(os.path.join(self.co, 'plain'))
         os.makedirs(os.path.join(self.seed, 'sub'))
         self.commit(self.seed, 'sub/keep')
         self.git(self.seed, 'push', '-q', 'origin', 'main')
-        self.git(self.co, 'pull', '-q', '--ff-only')                 # before the checkout has the filter
-        self.git(self.co, 'config', 'filter.demo.smudge', self.script('smudge', f'echo smudge >> {ran}\ncat\n'))
-        os.makedirs(os.path.join(self.seed, 'data'))
-        self.commit(self.seed, 'data/x.dat')
-        self.git(self.seed, 'push', '-q', 'origin', 'main')
+        self.git(self.co, 'pull', '-q', '--ff-only')
+        self.upstream(1)
+        link = os.path.join(self.tmp, 'link')
+        os.symlink(os.path.join(self.co, 'plain'), link)
         before = self.head()
-        found = self.check(fix=True, maxBehindCommits=0, entry={'path': os.path.join(self.co, 'sub'), 'fix': True})
-        self.assertEqual(self.ids(found), ['checkouts.behind'])
-        self.assertIn('filter demo', found[0]['fix'])
+        for path in (os.path.join(self.co, 'plain'), os.path.join(self.co, 'sub'), link):
+            with self.subTest(path=os.path.relpath(path, self.tmp)):
+                found = self.check(fix=True, maxBehindCommits=0, entry={'path': path, 'fix': True})
+                self.assertEqual(self.ids(found), ['checkouts.not-a-repo'])
+                self.assertEqual(self.head(), before)
+
+    def test_a_checkout_whose_git_folder_goes_mid_run_never_reaches_the_repository_around_it(self):
+        """A checkout inside another (an ignored inner/, both from one remote) whose .git is removed while the run
+        is on it (`git worktree remove`, a cleanup): no later git command reads the checkout around it."""
+        inner = os.path.join(self.co, 'inner')
+        self.ignore_locally('inner/')
+        subprocess.run(['git', 'clone', '-q', self.origin, inner], check=True, capture_output=True, env=GIT_ENV)
+        self.upstream(1)
+        self.git(self.co, 'fetch', '-q')
+        before = self.head()
+        self.fake_git('status', f'    rm -rf {inner}/.git')
+        found = self.check(fix=True, maxBehindCommits=0, entry={'path': inner, 'fix': True})
+        self.assertEqual(self.ids(found), ['checkouts.unreadable'])
         self.assertEqual(self.head(), before)
-        self.assertFalse(os.path.exists(ran))
 
     def test_a_callers_protocol_list_never_allows_ext(self):
         """GIT_ALLOW_PROTOCOL replaces git's own rules: kept as a limit, but its ext (a remote URL that runs a
@@ -3513,30 +3592,52 @@ MUTATIONS = {
         'checks/checkouts', "if not (e.code == 129 and 'unknown option' in str(e) and 'source' in str(e)):",
         'if False:', 'Checkouts.test_check_attr_failing_for_another_reason_is_no_fast_forward'),
     "checkouts: an ignored .gitattributes counts every filter": (
-        'checks/checkouts', "    if ignored_attributes(top, written):\n        return sorted(drivers)\n", '',
+        'checks/checkouts', "    if unread_attributes(top, written, target):\n        return sorted(drivers)\n", '',
         'Checkouts.test_an_ignored_gitattributes_the_checkout_would_read_counts_every_filter'),
     "checkouts: ignored .gitattributes files below the top folder are listed": (
         'checks/checkouts', ", ':(glob,icase,top)**/.gitattributes')", ')',
         'Checkouts.test_an_ignored_gitattributes_in_a_folder_above_a_written_file_counts_every_filter'),
     "checkouts: every folder above a written file counts": (
-        'checks/checkouts', '        while d and d not in folders:', '        while False:',
+        'checks/checkouts', "            d = os.path.dirname(d)\n", "            break\n",
         'Checkouts.test_an_ignored_gitattributes_in_a_folder_above_a_written_file_counts_every_filter'),
     "checkouts: an ignored .gitattributes above no written file does not count": (
-        'checks/checkouts', 'if p and os.path.dirname(p).casefold() in folders}', 'if p}',
-        'Checkouts.test_an_ignored_gitattributes_above_no_written_file_holds_nothing_back'),
+        'checks/checkouts', "if p and os.path.join(os.path.dirname(p), '.gitattributes').casefold() in above}",
+        'if p}', 'Checkouts.test_an_ignored_gitattributes_above_no_written_file_holds_nothing_back'),
     "checkouts: folders above a written file are matched without case": (
-        'checks/checkouts', '        d = os.path.dirname(p).casefold()\n', '        d = os.path.dirname(p)\n',
+        'checks/checkouts', "above.setdefault(name.casefold(), set()).add(name)",
+        "above.setdefault(name, set()).add(name)",
         'Checkouts.test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case'),
-    "checkouts: ignored .gitattributes files are listed from the top folder": (
-        'checks/checkouts', "    if ignored_attributes(top, written):", "    if ignored_attributes(folder, written):",
-        'Checkouts.test_an_ignored_gitattributes_counts_for_a_written_file_whose_folder_differs_only_in_case'),
+    "checkouts: an ignored .gitattributes' own folder is matched without case": (
+        'checks/checkouts', "os.path.join(os.path.dirname(p), '.gitattributes').casefold() in above}",
+        "os.path.join(os.path.dirname(p), '.gitattributes') in above}",
+        'Checkouts.test_an_ignored_gitattributes_whose_own_folder_differs_only_in_case_counts'),
+    "checkouts: ignored .gitattributes files are listed in any capitals": (
+        'checks/checkouts', "':(glob,icase,top).gitattributes', ':(glob,icase,top)**/.gitattributes'",
+        "':(glob,top).gitattributes', ':(glob,top)**/.gitattributes'",
+        'Checkouts.test_an_ignored_top_gitattributes_in_other_capitals_counts_every_filter'),
+    "checkouts: a committed .gitattributes in other capitals counts": (
+        'checks/checkouts', "and above.get(p.casefold(), set()) - {p}}", "and above.get(p, set()) - {p}}",
+        'Checkouts.test_a_tracked_gitattributes_in_other_capitals_counts_every_filter'),
+    "checkouts: a committed .gitattributes in a folder of other capitals counts": (
+        'checks/checkouts', "    found |= {p for p in out.split('\\0')", "    found |= {p for p in ()",
+        'Checkouts.test_a_tracked_gitattributes_whose_folder_differs_only_in_case_counts_every_filter'),
+    "checkouts: a path that is not UTF-8 is read as bytes": (
+        'checks/checkouts', "                             errors='surrogateescape', env=",
+        "                             env=",
+        'Checkouts.test_a_path_that_is_not_utf8_never_crashes_the_check'),
+    "checkouts: a git message that is not UTF-8 is shown escaped": (
+        'checks/checkouts', "first = first.encode('utf-8', 'surrogateescape').decode('utf-8', 'backslashreplace')",
+        "first = first", 'Checkouts.test_a_path_that_is_not_utf8_never_crashes_the_check'),
+    "checkouts: a listed folder must be the checkout's top folder": (
+        'checks/checkouts', "own = code == 0 and bool(gitdir) and os.path.samefile(top, folder)",
+        "own = code == 0 and bool(gitdir)",
+        'Checkouts.test_a_listed_folder_that_is_no_checkout_of_its_own_is_never_read_as_the_one_around_it'),
+    "checkouts: git never looks above the checkout": (
+        'checks/checkouts', "env=dict(env, GIT_CEILING_DIRECTORIES=os.path.dirname(repo)))", "env=env)",
+        'Checkouts.test_a_checkout_whose_git_folder_goes_mid_run_never_reaches_the_repository_around_it'),
     "checkouts: the merge goes to the commit that was checked": (
         'checks/checkouts', "'--quiet', target, timeout=RUN_TIMEOUT)", "'--quiet', ref, timeout=RUN_TIMEOUT)",
         'Checkouts.test_the_fast_forward_goes_to_the_commit_the_filters_were_checked_for'),
-    "checkouts: the attributes are read from the top folder": (
-        'checks/checkouts', "_, out = git(top, 'check-attr', '-z', '--stdin', '--source',",
-        "_, out = git(folder, 'check-attr', '-z', '--stdin', '--source',",
-        'Checkouts.test_a_checkout_listed_by_a_folder_inside_it_reads_the_attributes_from_the_top'),
     'install-drift: no prefix option': (
         'checks/install-drift', "prefix = os.environ.get('GARDENER_TEST_PREFIX', '')",
         "prefix = opt.get('prefix') or os.environ.get('GARDENER_TEST_PREFIX', '')",

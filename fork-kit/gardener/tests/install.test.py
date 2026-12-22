@@ -14,6 +14,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common', 'tests'))
 import install_fixture as fx  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import gardener_fixture as gf  # noqa: E402
+sys.path.insert(0, os.path.join(KIT, 'lib'))
+from gardener import config  # noqa: E402
 
 SHA1, SHA2 = fx.SHA1, fx.SHA2
 UNITS = ('/etc/systemd/user/gardener.service', '/etc/systemd/user/gardener.timer',
@@ -212,12 +214,10 @@ class GeneralChecks(unittest.TestCase):
     def test_every_installed_check_can_be_named_in_a_machine_file(self):
         """The general checks a machine file may name (config.GENERAL_CHECKS) are exactly the ones the installer
         copies and the kit ships in checks/: a shipped check missing from the list (cleaner-daily was) is installed
-        but no machine can turn it on."""
-        sys.path.insert(0, os.path.join(KIT, 'lib'))
-        from gardener import config
+        but no machine can turn it on. A hidden file in checks/ (a Mac's .DS_Store) is no check."""
         with open(os.path.join(KIT, 'sbin', 'gardener-install')) as f:
             installed = sorted(set(re.findall(r"'checks/([a-z0-9._-]+)'", f.read())))
-        shipped = sorted(os.listdir(os.path.join(KIT, 'checks')))
+        shipped = sorted(n for n in os.listdir(os.path.join(KIT, 'checks')) if not n.startswith('.'))
         self.assertEqual(sorted(config.GENERAL_CHECKS), shipped)
         self.assertEqual(installed, shipped)
 
