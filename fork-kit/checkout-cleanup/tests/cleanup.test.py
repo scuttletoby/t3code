@@ -80,12 +80,15 @@ class Case(unittest.TestCase):
         self.git(repo, 'add', '-A')
         self.git(repo, 'commit', '-q', '-m', name)
 
-    def clone(self, name='one'):
+    def clone(self, name='one', thread=True):
+        """A clone in the root; `thread`: with a T3 thread that worked in it and has ended."""
         path = os.path.join(self.root, name)
         self.git(self.top, 'clone', '-q', self.url(), path)
+        if thread:
+            self.thread(path, self.now - 3 * DAY)
         return path
 
-    def worktree(self, name='tree', branch='work'):
+    def worktree(self, name='tree', branch='work', thread=True):
         """A pushed worktree in the root, of a main repository outside it."""
         main = self.at('home', 'main')
         if not os.path.isdir(main):
@@ -94,7 +97,26 @@ class Case(unittest.TestCase):
         self.git(main, 'worktree', 'add', '-q', '-b', branch, path)
         self.commit(path, f'{branch}.txt')
         self.git(path, 'push', '-q', 'origin', branch)
+        if thread:
+            self.thread(path, self.now - 3 * DAY)
         return path
+
+    def github(self, path, pulls):
+        """Its origin as written is a GitHub repository (git still reaches the test's own), and `pulls` is what a
+        fake gh says GitHub has for its branch."""
+        self.git(path, 'config', 'remote.origin.url', 'https://github.com/o/r.git')
+        self.git(path, 'config', f'url.{self.url()}.insteadOf', 'https://github.com/o/r.git')
+        answer = self.write(self.at('pulls.json'), json.dumps(pulls))
+        gh = self.write(self.at('gh'), f'#!/bin/sh\necho "$@" >> "{self.at("gh.log")}"\ncat "{answer}"\n')
+        os.chmod(gh, 0o755)
+        self.section['githubCommand'] = [gh]
+
+    def event(self, really=True, **named):
+        """An event's run: its exit code and its lines as one text."""
+        self.lines = []
+        pick = tool.picker(set(named.get('thread', ())), named.get('path', ()), set(named.get('branch', ())))
+        code = tool.Run(self.settings(), really, self.lines.append, self.now).whole(pick)
+        return code, '\n'.join(self.lines)
 
     def thread(self, folder, ended=None, run='completed', ran=None, key=None, **extra):
         payload = {'worktreePath': folder, 'lineage': {}, **extra}
@@ -254,7 +276,8 @@ class Deletes(Case):
         with mock.patch.object(tool.shutil, 'rmtree', side_effect=fake_rmtree_err(FileNotFoundError('gone'))):
             tool.remove_tree(target)
 
-        # An unfixable delete error fails closed (exit 1, FAILED) and a rerun reports the leftover deleting dir.
+        # An unfixable delete error fails closed (exit 1, FAILED); a rerun tries to finish it, and names it while it
+        # still fails.
         self.clone('stranded')
         with mock.patch.object(tool, 'remove_tree', side_effect=PermissionError('stuck')):
             code, text = self.run_tool()
@@ -262,7 +285,10 @@ class Deletes(Case):
         self.assertEqual(code, 1, text)
         self.assertIn('FAILED', text)
         self.assertTrue(os.path.isdir(half))
-        self.kept(half, 'half deleted', code=1)
+        with mock.patch.object(tool, 'remove_tree', side_effect=PermissionError('stuck')):
+            self.kept(half, 'FAILED to finish the delete', code=1)
+        self.assertEqual(self.run_tool()[0], 0)
+        self.assertFalse(os.path.exists(half))
 
     def test_worktree_admin_junction_is_not_deleted_or_followed(self):
         # Run.delete must check is_link(os.lstat(admin)) so Windows junctions are not deleted or followed (#2089).
@@ -300,6 +326,27 @@ class Deletes(Case):
         with mock.patch.object(tool, 'remove_tree', side_effect=remove_and_drop_admin):
             code, text = self.run_tool()
         self.assertEqual((code, os.path.exists(path2)), (0, False), text)
+
+
+    def test_an_old_days_setting_is_read_and_waits_no_more(self):
+        self.section['days'] = 2
+        self.thread(self.clone(), self.now - 60)          # its last thread ended a minute ago
+        code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+
+
+class Events(Case):
+    def test_an_event_judges_only_what_it_names_and_again_finds_nothing(self):
+        mine, other = self.clone('mine'), self.clone('other')
+        key = self.thread(mine, self.now - 60)
+        code, text = self.event(thread=[key])
+        self.assertEqual((code, os.listdir(self.root)), (0, ['other']), text)
+        self.assertEqual(self.event(thread=[key]), (0, 'total: deleted 0, kept 0'))
+        self.worktree()
+        code, text = self.event(branch=['work'])
+        self.assertEqual((code, os.listdir(self.root)), (0, ['other']), text)
+        code, text = self.event(path=[os.path.join(other, 'src')])
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
 
 
 class Keeps(Case):
@@ -360,20 +407,28 @@ class Keeps(Case):
         self.kept(wt, 'stash entries made on work')
         self.assertFalse(os.path.exists(other))
 
-    def test_a_file_changed_less_than_two_days_ago_when_no_thread_is_known(self):
-        path = self.clone()
-        self.kept(path, 'a file in it changed under 2 days ago', now=time.time() + 1.9 * DAY)
-        file = os.path.join(path, 'a.txt')
-        os.utime(file, (self.now - DAY, self.now - DAY))
-        self.kept(path, 'a file in it changed under 2 days ago')
-        os.utime(file, (0, 0))
-        os.utime(os.path.join(path, '.git', 'index'), (self.now - DAY, self.now - DAY))
-        self.kept(path, 'a file in it changed under 2 days ago')
+    def test_no_thread_known_it_goes_only_when_github_says_its_pull_request_ended(self):
+        path = self.clone(thread=False)
+        self.kept(path, 'no T3 thread knows it, and it has no branch with an origin on GitHub')
+        head = self.git(path, 'rev-parse', 'HEAD')
+        self.github(path, [])
+        self.kept(path, 'no ended pull request of its branch has its HEAD')
+        self.github(path, [{'number': 7, 'state': 'closed', 'head': {'sha': head}},
+                           {'number': 8, 'state': 'open', 'head': {'sha': head}}])
+        self.kept(path, 'an open pull request has its branch (#8)')
+        self.github(path, [{'number': 7, 'state': 'closed', 'head': {'sha': '0' * 40}}])
+        self.kept(path, 'no ended pull request of its branch has its HEAD')
+        self.github(path, [{'number': 7, 'state': 'closed', 'head': {'sha': head}}])
+        code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+        self.assertIn('pull request #7 ended', text)
+        with open(self.at('gh.log'), encoding='utf-8') as f:
+            self.assertIn('repos/o/r/pulls -f state=all -f head=o:main', f.read())
 
     def test_a_thread_decides_when_it_is_known(self):
-        ago = {'live': None, 'one day': self.now - DAY, 'three days': self.now - 3 * DAY}
+        ago = {'live': None, 'one minute': self.now - 60, 'three days': self.now - 3 * DAY}
         for name, ended in ago.items():
-            self.thread(self.clone(name), ended)
+            self.thread(self.clone(name, thread=False), ended)
         self.thread(self.clone('works'), self.now - 3 * DAY, run='running')
         self.thread(self.clone('ran late'), self.now - 3 * DAY, ran=self.now - DAY)
         self.thread(os.path.dirname(self.clone('scratch/clone')))       # a clone in a live thread's scratch folder
@@ -392,9 +447,8 @@ class Keeps(Case):
         code, text = self.run_tool()
         self.assertTrue(os.path.isdir(nested_proj), text)
         self.assertEqual(sorted(os.listdir(self.root)),
-                         ['live', 'one day', 'proj', 'ran late', 'scheduled', 'scratch', 'sub-active', 'sub-pinned',
-                          'works'], text)
-        self.assertEqual((code, text.count('has not ended'), text.count('ended under 2')), (0, 6, 2), text)
+                         ['live', 'proj', 'scheduled', 'scratch', 'sub-active', 'sub-pinned', 'works'], text)
+        self.assertEqual((code, text.count('has not ended')), (0, 6), text)
 
     def test_v1_database_checks_settlement_and_live_runs(self):
         # Legacy V1 projection_threads must check settled_override, unsettled_at and active sessions/turns (#2082).
@@ -451,7 +505,7 @@ class Keeps(Case):
         # Missing statev2.sqlite with stale state.sqlite left behind must fail closed (Unreadable, exit 1).
         del self.section['t3Databases']
         os.unlink(self.database)
-        third = self.clone('v2-missing')
+        third = self.clone('v2-missing', thread=False)
         self.kept(third, 'no T3 database', code=1)
 
     def test_a_clone_others_need(self):
@@ -521,20 +575,34 @@ class Roots(Case):
 
 
 class Stops(Case):
-    def test_a_half_deleted_checkout_is_named_and_never_judged_again(self):
-        path = self.clone()
+    def test_a_delete_stopped_half_way_is_finished_or_put_back_by_the_next_run(self):
+        path, half = self.clone(), os.path.join(self.root, tool.DELETING + 'one')
 
         def power_cut(gone):
             os.unlink(os.path.join(gone, 'a.txt'))
             raise KeyboardInterrupt
         with mock.patch.object(tool, 'remove_tree', power_cut), self.assertRaises(KeyboardInterrupt):
             self.run_tool()
-        half = os.path.join(self.root, tool.DELETING + 'one')
-        self.assertFalse(os.path.exists(path))
-        self.git(half, 'checkout', '-q', '.')       # even when it looks clean again
+        self.assertEqual(os.listdir(self.root), [tool.DELETING + 'one'])     # looked at again, removal under way
+        code, text = self.event(thread=['nothing'])        # any later run, an event's for another thread too
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+        self.assertIn(f'finished the delete an earlier run stopped in: {path}', text)
+        self.assertEqual(os.listdir(self.at('home', '.local', 'state', 'fork-kit', 'checkout-cleanup', 'deleting')), [])
+        # Stopped right after the rename: the next run looks again, and a change seen there puts it back.
+        path = self.clone('two')
+        with mock.patch.object(tool.Run, 'finish_one', side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            self.run_tool()
+        half = os.path.join(self.root, tool.DELETING + 'two')
+        self.write(os.path.join(half, 'late.txt'), 'mine')
+        code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, ['two']), text)
+        self.assertIn('put back', text)
+        # A half-deleted folder with no journal (an older run's) is named for a person and never judged.
+        os.rename(path, half)
         self.kept(half, 'half deleted', code=1)
 
-    def test_a_change_during_the_check_puts_the_checkout_back(self):
+    def test_a_change_or_a_new_thread_during_the_check_puts_the_checkout_back(self):
         path, judge = self.clone(), tool.Run.judge
 
         def change(run, checkout, borrowed):
@@ -543,11 +611,28 @@ class Stops(Case):
         with mock.patch.object(tool.Run, 'judge', change):
             self.kept(path, 'uncommitted or untracked')
         self.assertEqual(os.listdir(self.root), ['one'])
+        os.unlink(os.path.join(path, 'late.txt'))
 
-    def test_a_second_run_at_the_same_time_is_refused(self):
-        name = self.at('lock')
-        with tool.lock(name), self.assertRaises(tool.Refused):
-            tool.lock(name)
+        def taken(run, checkout, borrowed):
+            judge(run, checkout, borrowed)
+            self.thread(path)                   # a new thread takes the folder
+        with mock.patch.object(tool.Run, 'judge', taken):
+            self.kept(path, 'its thread has not ended')
+        self.assertEqual(os.listdir(self.root), ['one'])
+
+    def test_a_second_run_waits_for_the_first(self):
+        import threading
+        name, got = self.at('lock'), threading.Event()
+
+        def second():
+            with tool.lock(name):
+                got.set()
+        with tool.lock(name):
+            waiting = threading.Thread(target=second)
+            waiting.start()
+            self.assertFalse(got.wait(0.3))
+        waiting.join()
+        self.assertTrue(got.is_set())
 
     def test_a_worktree_whose_repository_is_gone_or_that_was_copied_is_named(self):
         path = self.worktree()
