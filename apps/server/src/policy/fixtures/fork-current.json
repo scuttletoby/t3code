@@ -125,6 +125,12 @@
       },
       "locked": true
     },
+    "orchestratorState": {
+      "value": {
+        "sources": []
+      },
+      "locked": true
+    },
     "placement": {
       "value": {
         "mode": "off",
