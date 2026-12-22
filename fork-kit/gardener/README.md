@@ -393,10 +393,12 @@ All report only, and none needs root. Options as in each script's header.
   the checkout's committed attributes, never a hand edit hidden by skip-worktree, and by any configured filter when
   the update adds, changes or deletes a `.gitattributes`; any other failure to read them is `unreadable`, not
   fast-forwarded; an ignored `.gitattributes` in the working tree, in the top folder or above a file the update
-  writes, also counts every configured filter, since the checkout reads it where the new index has none). The
-  attributes are read from the checkout's top folder (an entry may name a folder inside it), never from a
-  configured `attr.tree`, and the merge goes to the very commit they were checked for. A fast-forward the run's
-  time cuts half-way is `fix-stopped`, naming the checkout and its `index.lock`.
+  writes, also counts every configured filter, since the checkout reads it where the new index has none, as does
+  a committed one whose name differs only in case, `.GitAttributes`, which a case-insensitive disk opens instead).
+  The attributes are never read from a configured `attr.tree`, and the merge goes to the very commit they were
+  checked for. An entry names a checkout's top folder: a plain folder, or one inside another checkout, is
+  `not-a-repo`, and git never reads the repository around it (a ceiling at the checkout's parent, every command).
+  A fast-forward the run's time cuts half-way is `fix-stopped`, naming the checkout and its `index.lock`.
   A caller's `GIT_ALLOW_PROTOCOL` stays a limit, without `ext`. Running twice is safe: the second run fetches again
   and finds only what is left. `where` is the checkout folder, a machine path, so the issue only counts them.
 - **reservations**: the memory reservations of the [heavy](../heavy/README.md) kit's `t3-capacity` gate
