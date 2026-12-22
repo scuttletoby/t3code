@@ -1147,6 +1147,18 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(len(lines), hq.WAITS_KEEP_LINES)
         self.assertIn('gradle', lines[-1])
 
+    def test_a_wait_log_line_waits_for_a_held_lock_on_the_real_clock(self):
+        """bin/heavy builds its Queue with no sleep: a waits.lock another heavy holds is waited out in real time,
+        then the line is written anyway (not a TypeError that kills the job)."""
+        hq = self.hq()
+        os.makedirs(self.host.state)
+        fd = os.open(os.path.join(self.host.state, 'waits.lock'), os.O_RDWR | os.O_CREAT, 0o600)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        hq.Queue(self.host.box, self.cfg, out=self.lines.append).log('gradle', 1, 0, 'admitted')
+        self.assertEqual([e['outcome'] for e in self.host.log()], ['admitted'])
+        self.assertEqual(self.lines, [])
+
     def test_queue_status_has_the_free_v1_memory_and_queue_fields(self):
         self.other('a', 1000, 'admitted')
         self.other('b', 4000)

@@ -907,7 +907,7 @@ class Queue:
                     except BlockingIOError:
                         if self.monotonic() >= wait_until:
                             break
-                        self.sleep(0.02)
+                        (self.sleep or time.sleep)(0.02)
                 fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
                 try:
                     os.write(fd, line.encode())
