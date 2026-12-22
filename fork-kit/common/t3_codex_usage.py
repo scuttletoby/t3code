@@ -64,6 +64,11 @@ def _pacing_entry(cfg, meter):
     return entry
 
 
+def pacing_on(cfg, meter):
+    """True when the `pacing` or `usagePacing` config paces `meter`."""
+    return _pacing_entry(cfg, meter) is not None
+
+
 def _burn_first_window_kinds(entry):
     """Match T3's burnFirstWindowKinds: none without burnFirst, all kinds without a list,
     exact listed kinds when a list is given (an empty list means even pace for every window)."""

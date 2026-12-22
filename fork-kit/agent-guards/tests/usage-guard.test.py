@@ -806,6 +806,82 @@ runpy.run_path(sys.argv[1], run_name="__main__")
             self.assertEqual(r_ceil.returncode, 2)
             self.assertNotIn('Allow this once?', r_ceil.stderr)
 
+    def test_pace_mode(self):
+        """#2388: with `pacing` set, a start whose account is ahead of its weekly pace counts as reserve mode (only
+        important or read-only work starts), with no reserve line needed. Behind pace, a reset week, pacing off for
+        the account: full speed. A stale reading that is not ahead is usage unknown. The refusal does not route to
+        another account that is ahead of its own pace."""
+        with tempfile.TemporaryDirectory() as folder:
+            caches = Path(folder) / 'caches'
+            caches.mkdir()
+            cfg, log = Path(folder) / 'guard.json', Path(folder) / 'state' / 'reserve.jsonl'
+            policy = Path(folder) / 'model-policy.json'
+            policy.write_text(json.dumps({'mode': 'enforce', 'allow': [
+                {'driver': 'claudeAgent', 'model': 'claude-opus-5-5', 'defaultEffort': 'high'}]}))
+            at = lambda m: (NOW + datetime.timedelta(minutes=m)).isoformat()  # noqa: E731
+            half_week = 7 * 24 * 60 // 2       # the week is half gone: the even pace is 50%
+            base = {'cacheDir': str(caches), 'maxAgeMinutes': 90, 'modelPolicyFile': str(policy),
+                    'inheritByConfigDir': {str(Path(folder) / 'claude'): 'claudeAgent'},
+                    'reserve': {'log': str(log)}, 'pacing': {'enabled': True}}
+
+            def reading(used, age=5, resets=half_week):
+                return {'usageLimits': {'checkedAt': at(-age), 'windows': [
+                    {'id': 'seven_day', 'kind': 'weekly', 'label': 'Weekly', 'usedPercent': used,
+                     'resetsAt': at(resets), 'windowDurationMins': 10080},
+                    {'id': 'seven_day_fable', 'kind': 'weekly', 'label': 'Fable', 'usedPercent': 99,
+                     'resetsAt': at(resets), 'windowDurationMins': 10080}]}}
+
+            def run(tool, inp, readings, conf=base):
+                for p in caches.glob('*.json'):
+                    p.unlink()
+                for name, body in readings.items():
+                    (caches / f'{name}.json').write_text(json.dumps(body))
+                cfg.write_text(json.dumps(conf))
+                env = {k: v for k, v in os.environ.items() if k not in ('CLAUDE_PROJECT_DIR', 'USAGE_GUARD_MODEL_POLICY')}
+                env.update(HOME=folder, CLAUDE_CONFIG_DIR=str(Path(folder) / 'claude'), USAGE_GUARD_CONFIG=str(cfg))
+                return subprocess.run(
+                    [sys.executable, '-I', '-B', '-c', RUN_GUARD, str(GUARD), NOW.isoformat()],
+                    input=json.dumps({'tool_name': tool, 'tool_input': inp, 'session_id': 's9'}),
+                    capture_output=True, text=True, env=env)
+
+            plain = {'description': 'tidy docs', 'prompt': 'Tidy the docs.'}
+            red = {'description': 'fix main', 'prompt': 'Fix it.\n[important:red-main] main CI red since run 12345678'}
+            delegate = 'mcp__t3-code__delegate_task'
+            to_claude = dict(plain, target={'providerInstanceId': 'claudeAgent'})
+            no_pacing = {k: v for k, v in base.items() if k != 'pacing'}
+            account_off = dict(base, pacing={'enabled': True, 'accounts': {'claudeAgent': {'enabled': False}}})
+            for label, tool, inp, readings, conf, refused in (
+                ('ahead: a native child waits', 'Agent', plain, {'claudeAgent': reading(70)}, base,
+                 'pace mode: claudeAgent is ahead of usage pace (Weekly 70% used, pace 50%)'),
+                ('ahead: a T3 child waits', delegate, to_claude, {'claudeAgent': reading(70)}, base, 'pace mode'),
+                ('ahead: important work starts', 'Agent', red, {'claudeAgent': reading(70)}, base, None),
+                ('ahead: read-only work starts', 'Agent', dict(plain, subagent_type='Explore'),
+                 {'claudeAgent': reading(70)}, base, None),
+                ('within the band', 'Agent', plain, {'claudeAgent': reading(54)}, base, None),
+                ('behind pace', 'Agent', plain, {'claudeAgent': reading(30)}, base, None),
+                ('pacing not set', 'Agent', plain, {'claudeAgent': reading(70)}, no_pacing, None),
+                ('pacing off for the account', 'Agent', plain, {'claudeAgent': reading(70)}, account_off, None),
+                ('the week reset', 'Agent', plain, {'claudeAgent': reading(70, resets=-10)}, base, None),
+                ('stale and ahead', 'Agent', plain, {'claudeAgent': reading(70, age=300)}, base, 'ahead of usage pace'),
+                ('stale, not ahead: unknown', 'Agent', plain, {'claudeAgent': reading(30, age=300)}, base,
+                 'usage unknown'),
+                ('no reading: unknown', 'Agent', plain, {}, base, 'usage unknown'),
+                ('routes only to an account within pace', delegate, to_claude,
+                 {'claudeAgent': reading(70), 'claudeAgent_b': reading(60), 'claudeAgent_c': reading(20)}, base,
+                 'use claudeAgent_c claude-opus-5-5 high: 80% left'),
+            ):
+                with self.subTest(case=label):
+                    r = run(tool, inp, readings, conf)
+                    self.assertEqual(r.returncode, 2 if refused else 0, r.stderr)
+                    if refused:
+                        self.assertIn(refused, r.stderr)
+                        self.assertNotIn('claudeAgent_b', r.stderr)
+                        r_again = run(tool, inp, readings, conf)
+                        self.assertEqual((r_again.returncode, r_again.stderr), (r.returncode, r.stderr))
+            logged = [json.loads(ln) for ln in log.read_text().splitlines()]
+            self.assertTrue(any(e['started'] and e['kind'] == 'red-main' for e in logged))
+            self.assertTrue(any(not e['started'] and 'ahead of usage pace' in (e.get('pace') or '') for e in logged))
+
 
 if __name__ == '__main__':
     unittest.main()

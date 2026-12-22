@@ -2,7 +2,7 @@
 """usage-guard: PreToolUse hook. Refuses starting a child agent (delegate_task, t3_thread_launch,
 create_threads) if the target Claude or Codex account cannot start, and, in usage reserve mode (common/usage_reserve.py),
 refuses any non-important child start (the native Agent tool included) whose target account is at or above its reserve
-line, unless it runs in a project the reserve exempts (reserve.exemptProjects). Starts on another provider whose
+line, or ahead of its weekly pace when `pacing` is set (pace mode, #2388), unless it runs in a project the reserve exempts (reserve.exemptProjects). Starts on another provider whose
 account is below its reserve line or has no reserve configured are not held back; unknown target providers fail closed
 to the parent's account.
 Config: ~/.config/usage-guard/config.json (account map, threshold, reserve). Exit 2 = refuse."""
@@ -109,14 +109,14 @@ def reserve_gate(cfg, ev, tool, targets, now, unreadable=None, raw_inp=None, ove
             r = None
             st = {"on": True, "account": "usage-guard config", "left": None, "why": bad}
             gated = [(inp if isinstance(inp, dict) else {}, st) for inp in targets]
-        elif not r or not r.get("usedPercentByAccount"):
-            return
         else:
             gated = []
             for raw in targets:
                 inp = raw if isinstance(raw, dict) else {}
                 accts = reserve_accounts_for(cfg, r, inp, native)
-                st = usage_reserve.state(cfg, now, accounts=accts)
+                st = usage_reserve.state(cfg, now, accounts=accts) if r.get("usedPercentByAccount") else None
+                if not (st and st["on"]):
+                    st = pace_state(cfg, r, accts, now) or st
                 if st and st["on"]:
                     gated.append((inp, st))
             if not gated:
@@ -151,6 +151,7 @@ def reserve_gate(cfg, ev, tool, targets, now, unreadable=None, raw_inp=None, ove
     for inp, st, kind, reason in decided:
         title = inp.get("description") or inp.get("title") or ""
         usage_reserve.log(r, {"tool": tool, "account": st["account"], "left": st["left"], "unknown": st["why"],
+                              "pace": st.get("pace"),
                               "started": started, "kind": kind, "reason": str(reason)[:300],
                               "title": str(title)[:120], "session": ev.get("session_id"), "cwd": ev.get("cwd")}, now)
     for inp, st, kind, reason in decided:
@@ -158,6 +159,64 @@ def reserve_gate(cfg, ev, tool, targets, now, unreadable=None, raw_inp=None, ove
             route = (routing_advice(cfg, ev, tool, inp, now, refused_account=st["account"])
                      if isinstance(cfg, dict) and st["account"] != "usage-guard config" else None)
             refuse(usage_reserve.refusal(st, r, reason, next_step=route) + (ov_note or ""))
+
+
+def pace_state(cfg, r, accounts, now):
+    """Pace mode (#2388): the first of `accounts` that `pacing` paces and that is not within its pace this week, as a
+    reserve-gate state (only important or read-only work starts), else None."""
+    for acct in accounts:
+        if not t3_codex_usage.pacing_on(cfg, acct):
+            continue
+        verdict, left, msg = pace_verdict(cfg, r, acct, None, now)
+        if verdict != "within":
+            return {"on": True, "account": acct, "left": left, "why": msg if verdict == "unknown" else None,
+                    "pace": msg}
+    return None
+
+
+def pace_verdict(cfg, r, acct, lim, now):
+    """("within" | "ahead" | "unknown", percent left, why) for one paced account: T3's UsagePacer math
+    (common/t3_codex_usage.py) over the windows reserve mode reads (the week). `lim`: its usageLimits, else read
+    from the cache. A window whose reset passed is a new week at 0%. Ahead holds on a stale reading too, as usage
+    only grows; anything else on a stale reading is unknown."""
+    if lim is None:
+        cache_dir = cfg.get("cacheDir") or "~/.t3/caches"
+        try:
+            with open(os.path.join(os.path.expanduser(cache_dir), acct + ".json"), encoding="utf-8") as f:
+                lim = json.load(f).get("usageLimits")
+        except Exception as e:  # noqa: BLE001 - any unreadable reading is unknown
+            return "unknown", None, f"no usage reading ({type(e).__name__})"
+    windows = lim.get("windows") if isinstance(lim, dict) else None
+    if not isinstance(windows, list):
+        return "unknown", None, "no usage reading (no windows)"
+    matched, expected = usage_reserve.match_windows(r or {}, acct, windows)
+    if not matched:
+        return "unknown", None, f"usage reading has no {expected} window"
+    live = []
+    for w in matched:
+        reset = _parse_time(w.get("resetsAt")) if w.get("resetsAt") is not None else None
+        if w.get("resetsAt") is not None and reset is None:
+            return "unknown", None, f"corrupt usage reading (window {w.get('id')} resetsAt)"
+        if reset is None or reset > now:
+            live.append(w)
+    if not live:
+        return "within", 100.0, None
+    msg = t3_codex_usage.pace_windows_problem(cfg, acct, live, now)
+    if msg and ("ahead of usage pace" in msg or "over usage reserve" in msg):
+        used = [w.get("usedPercent") for w in live if _finite_number(w.get("usedPercent"))]
+        return "ahead", (max(0.0, 100.0 - max(used)) if used else None), msg
+    if msg:
+        return "unknown", None, msg
+    checked = _parse_time(lim.get("checkedAt"))
+    if checked is None:
+        return "unknown", None, "usage reading has no checkedAt"
+    age = (now - checked).total_seconds() / 60
+    max_age = cfg.get("maxAgeMinutes", usage_reserve.DEFAULT_MAX_AGE_MINUTES)
+    if not _finite_number(max_age) or max_age < 0:
+        max_age = usage_reserve.DEFAULT_MAX_AGE_MINUTES
+    if age < -usage_reserve.FUTURE_SKEW_S / 60 or age > max_age:
+        return "unknown", None, f"usage reading is {age:.0f} min old (limit {max_age:g}), not known to be within pace"
+    return "within", None, None
 
 
 def exempt_entry(r, ev, tool, inp):
@@ -592,6 +651,13 @@ def _eval_candidate(cfg, r, exempt_ent, inst, driver, model, raw, now):
             if any(tok in pace_why for tok in ("unknown", "expired", "corrupt")):
                 return "unknown", None, None
             return "blocked", None, (min(active_resets) if active_resets else None)
+
+    if driver == "claudeAgent" and t3_codex_usage.pacing_on(cfg, inst):
+        verdict, _, _ = pace_verdict(cfg, r, inst, lim, now)
+        if verdict == "ahead":
+            return "blocked", None, (min(active_resets) if active_resets else None)
+        if verdict == "unknown":
+            return "unknown", None, None
 
     if res_line is not None and not res_ids:
         return "unknown", None, None
