@@ -65,7 +65,7 @@ class FakeT3Server:
                         ans = {'approved': False, 'reason': 'used', 'id': entry['id']}
                 else:
                     entry['used'] = True
-                    entry['usedBy'] = body.get('toolUseId') or '<consumed>'
+                    entry['usedBy'] = body.get('toolUseId') or None
                     ans = {
                         'approved': True,
                         'id': entry['id'],
@@ -214,6 +214,17 @@ class GuardOverrideTests(unittest.TestCase):
             )
             self.assertNotEqual(st2, 'pass')
             self.assertEqual(rogue.requests_seen, [])
+
+            # Without the machine file's pin the rogue server is not asked either: no override at all.
+            for machine in ({'version': 1}, {'version': 1, 'guard-override': {'log': self.log_path}}):
+                self._write_machine(machine)
+                st3, _, _ = guard_override.check_or_request(
+                    'usage-guard', 'mcp__t3-code__delegate_task', self.tool_input, 'at 96%',
+                    {'cwd': self.tmp.name}, self.env, machine_path=self.machine, owner_uid=os.getuid(),
+                )
+                self.assertEqual(st3, 'unavailable')
+                self.assertIsNotNone(guard_override.pin_problem(self.machine, os.getuid()))
+            self.assertEqual(rogue.requests_seen, [])
         finally:
             rogue.close()
 
@@ -278,7 +289,7 @@ class GuardEnvTests(unittest.TestCase):
     """guard_env.py (issue #2407): no guard suite can reach the T3 an agent runs it in."""
 
     # argv: the folder of guard_env.py, then the attempt. Each attempt swallows the error, as a guard under test may.
-    RUN = """import os, subprocess, sys
+    RUN = """import json, os, subprocess, sys
 live = dict(os.environ)
 sys.path[:0] = [sys.argv[1], os.path.dirname(sys.argv[1])]
 import guard_env, guard_override
@@ -316,7 +327,9 @@ except BaseException as e:
 
     def test_a_way_to_the_live_t3_fails_the_run(self):
         for what, code in (
-            ('the live environment put back', 'refuse(live)'),
+            ('the live environment put back', 'guard_override.check_or_request("model-guard", "Agent", {}, "why", {}, '
+             'live, server_url_override="http://127.0.0.1:%d" % json.load(open(live["T3CODE_HOME"] + '
+             '"/userdata/server-runtime.json"))["port"])'),
             ('a file in the live approvals folder',
              'guard_override._file_request(live["T3CODE_HOME"] + "/userdata/guard-approvals", "g", "t", "x", "x", "x", '
              '"x", "/", "x", 0)'),

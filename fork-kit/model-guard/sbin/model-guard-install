@@ -364,6 +364,9 @@ def _install(a, done):
     for path, kind, want in rows:
         say(f'  {path}  {kind}  {want}')
     say(f'the hook now runs in every Claude Code session on this machine ({drop_in}); run model-guard --self-check')
+    problem = guard.guard_override and guard.guard_override.pin_problem(machine_path(), ROOT_UID)
+    if problem:
+        say(f'note: {problem}')
     return 0
 
 

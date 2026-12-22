@@ -35,6 +35,7 @@ _common = os.path.join(_kit, 'common')
 sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'),
                 os.path.join(_kit, 'lib')]
 try:
+    import guard_override  # noqa: E402
     import kit_install  # noqa: E402
     import machine_file  # noqa: E402
     from agent_guards import config as guard_config, wiring  # noqa: E402
@@ -153,6 +154,9 @@ class AgentGuardsInstaller(kit_install.Installer):
                 self.say(f'wrote {wiring.DROP_IN}: every new Claude Code session runs the hooks '
                          '(sessions already running keep the hooks they started with)')
             self.say('managed settings env: ' + (' '.join(f'{k}={v}' for k, v in env.items()) or 'none'))
+            problem = guard_override.pin_problem(self.p(machine_file.default_path()), self.ROOT_UID)
+            if problem:
+                self.say(f'note: usage-guard {problem}')
         else:
             self.settings_off(plan)
 

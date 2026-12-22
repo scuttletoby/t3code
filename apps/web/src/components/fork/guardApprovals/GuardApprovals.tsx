@@ -265,14 +265,18 @@ function RowButtons({
   );
 }
 
-/** An override's reason, thread and exact tool call. */
-function OverrideDetails({ row }: { readonly row: GuardApprovalRow }) {
-  const { approval } = row;
+/**
+ * An override's exact tool call, thread and stated reason, and its buttons: like a command, it is
+ * allowed only where all of what it lets run shows.
+ */
+function OverrideDetails(props: RowActions) {
+  const { row } = props;
+  const { approval, unwoken } = row;
   return (
     <div className="flex min-w-0 flex-col gap-1">
       {approval.reason === "" ? null : (
         <p className="text-xs break-words text-muted-foreground">
-          <Shown text={approval.reason} />
+          Reason given in the agent's session (not checked): <Shown text={approval.reason} />
         </p>
       )}
       <p className="text-xs break-all text-muted-foreground">
@@ -292,6 +296,11 @@ function OverrideDetails({ row }: { readonly row: GuardApprovalRow }) {
       <pre className="rounded-md bg-muted px-2 py-1.5 font-mono text-xs break-all whitespace-pre-wrap">
         <Shown text={approval.command} />
       </pre>
+      {unwoken === null ? (
+        <div className="flex gap-2">
+          <RowButtons {...props} size="sm" approveLabel="Allow once" />
+        </div>
+      ) : null}
     </div>
   );
 }
@@ -396,30 +405,22 @@ function GuardApprovalLine({ startOpen = false, ...props }: RowActions & { start
           <span className="font-medium text-foreground">
             <Shown text={title.slice(0, LINE_MAX)} />
           </span>{" "}
-          {unwoken === null ? <Shown text={approval.reason} /> : unwoken.text}
+          {unwoken !== null ? unwoken.text : isOverride ? null : <Shown text={approval.reason} />}
         </p>
-        {/* A command is approved only where all of it shows: in its card, under the line. */}
+        {/* A request is approved only where all it allows shows: in its card, under the line. */}
         <div className="flex items-center gap-1.5">
-          {isOverride || unwoken !== null ? (
-            <RowButtons {...props} size="xs" approveLabel="Allow once" />
-          ) : null}
+          {unwoken !== null ? <RowButtons {...props} size="xs" approveLabel="Allow once" /> : null}
           <Button
             size="xs"
             variant="ghost"
             aria-expanded={opened}
             onClick={() => setOpened((current) => !current)}
           >
-            {opened ? "Hide" : isOverride ? "Details" : "Review"}
+            {opened ? "Hide" : "Review"}
           </Button>
         </div>
       </div>
-      {opened ? (
-        isOverride ? (
-          <OverrideDetails row={props.row} />
-        ) : (
-          <CommandCard {...props} />
-        )
-      ) : null}
+      {opened ? isOverride ? <OverrideDetails {...props} /> : <CommandCard {...props} /> : null}
     </li>
   );
 }
