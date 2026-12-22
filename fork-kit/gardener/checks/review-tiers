@@ -45,8 +45,9 @@ Options (the repository is always the project's own "repo": the report masks and
                 option's own "lenses" entries still apply: the project wrote them
   nightlyAuditConfig  path in the repository of the nightly audit config (default .github/nightly-audit.json), or
                 false / "" to ignore the nightly audit. When that file is present at `base` (and its branch matches
-                `branch`), pull requests covered by the nightly audit (already audited up to markers.lastAudited or
-                reported in its ledger, queued/deferred/kept in an open night, or merged after its watermark while the
+                `branch`), pull requests covered by the nightly audit (already audited in coveredFrom..lastAudited or
+                reported in its ledger and archived nights, queued/deferred/kept in an open night, or merged after its
+                watermark while the
                 audit is active) are settled as one `review-tiers.nightly-audit` note instead of daytime warnings;
                 missing/unreadable state warns (`review-tiers.audit-state-missing`) and falls back to pull-request
                 lenses; a stale audit warns (`review-tiers.audit-stale`) and stops counting pending pull requests
@@ -792,6 +793,7 @@ def find_audit_state(spec, repo):
                 errors += 1
                 continue
             if isinstance(st, dict) and isinstance(st.get('repo'), str) and st['repo'].lower() == target:
+                st['_archived'] = archived_units(os.path.dirname(cand))
                 return st, None
         return None, (f'no state file for {repo} in the nightly-audit state folder'
                       + (f' ({errors} unreadable)' if errors else ''))
@@ -806,7 +808,27 @@ def find_audit_state(spec, repo):
         return None, 'state file is not a JSON object'
     if not isinstance(st.get('repo'), str) or st['repo'].lower() != target:
         return None, f'state file is for {st.get("repo")!r}, not {repo}'
+    st['_archived'] = archived_units(os.path.dirname(path))
     return st, None
+
+
+def archived_units(folder):
+    """[(unit key, unit)] of the lens groups the archived nights (`nights/*.json` beside state.json) finished."""
+    out, nights = [], os.path.join(folder, 'nights')
+    try:
+        names = sorted(os.listdir(nights))
+    except OSError:
+        return out
+    for name in names:
+        try:
+            with open(os.path.join(nights, name), encoding='utf-8') as f:
+                night = json.load(f)
+            units = night.get('units') if isinstance(night.get('units'), dict) else {}
+            out.extend((k, units.get(k)) for g in night.get('groups') or [] if isinstance(g, dict) and g.get('done')
+                       for k in g.get('units') or [] if isinstance(k, str))
+        except (OSError, ValueError, AttributeError, TypeError):
+            continue                    # an unreadable night counts nothing as audited
+    return out
 
 
 def git_pr_numbers(root, rev_range):
@@ -860,11 +882,20 @@ def audit_coverage(root, ref, st, audit_cfg, today, max_age):
             if n is not None:
                 audited.add(n)
 
+    for k, u in st.get('_archived') or ():
+        n = unit_pr_number(k, u)
+        if n is not None:
+            audited.add(n)
+
     markers = st.get('markers') if isinstance(st.get('markers'), dict) else {}
     last_audited = markers.get('lastAudited') if isinstance(markers.get('lastAudited'), str) else None
     last_audited_on_ref = git_is_ancestor(root, last_audited, ref)
-    if last_audited_on_ref:
-        audited |= git_pr_numbers(root, last_audited)
+    # only coveredFrom..lastAudited was read by lenses: merges before the audit's first night were not
+    covered = st.get('coveredFrom') if isinstance(st.get('coveredFrom'), str) else None
+    if not (last_audited_on_ref and git_is_ancestor(root, covered, last_audited)):
+        covered = None
+    if covered:
+        audited |= git_pr_numbers(root, f'{covered}..{last_audited}')
 
     cur = st.get('current') if isinstance(st.get('current'), dict) else None
     cur_open = bool(cur and cur.get('state') == 'open')
@@ -902,8 +933,8 @@ def audit_coverage(root, ref, st, audit_cfg, today, max_age):
             pending_since = last_night
 
     return {'audited': audited, 'queued': queued, 'pending': pending, 'pendingSince': pending_since,
-            'lastAudited': last_audited, 'lastAuditedOnRef': last_audited_on_ref, 'watermark': watermark,
-            'lastNight': last_night, 'stale': stale, 'ignorePaths': audit_cfg['ignorePaths']}
+            'lastAudited': last_audited, 'lastAuditedOnRef': last_audited_on_ref, 'coveredFrom': covered,
+            'watermark': watermark, 'lastNight': last_night, 'stale': stale, 'ignorePaths': audit_cfg['ignorePaths']}
 
 
 def audit_covered_how(num, f, cov, root, ref):
@@ -920,7 +951,8 @@ def audit_covered_how(num, f, cov, root, ref):
         return 'pending'
     mc = f.get('mergeCommit') or ''
     if mc:
-        if cov['lastAuditedOnRef'] and git_is_ancestor(root, mc, cov['lastAudited']):
+        if cov['coveredFrom'] and git_is_ancestor(root, mc, cov['lastAudited']) \
+                and not git_is_ancestor(root, mc, cov['coveredFrom']):
             return 'audited'
         if not cov['stale'] and cov['watermark'] and git_is_ancestor(root, mc, ref) \
                 and not git_is_ancestor(root, mc, cov['watermark']):
