@@ -30,6 +30,7 @@ import * as ElectronMenu from "./electron/ElectronMenu.ts";
 import * as ElectronPowerMonitor from "./electron/ElectronPowerMonitor.ts";
 import * as ElectronProtocol from "./electron/ElectronProtocol.ts";
 import * as ElectronSafeStorage from "./electron/ElectronSafeStorage.ts";
+import * as ForkMacSafeStorage from "./electron/forkMacSafeStorage.ts"; // Fork: macOS safe-storage key file
 import * as ElectronShell from "./electron/ElectronShell.ts";
 import * as ElectronTheme from "./electron/ElectronTheme.ts";
 import * as ElectronUpdater from "./electron/ElectronUpdater.ts";
@@ -140,6 +141,7 @@ const layerElectron = Layer.mergeAll(
   ElectronPowerMonitor.layer,
   ElectronProtocol.layer,
   ElectronSafeStorage.layer,
+  ForkMacSafeStorage.layer, // Fork: after upstream's safe storage, so it replaces it on macOS
   ElectronShell.layer,
   ElectronTheme.layer,
   ElectronUpdater.layer,

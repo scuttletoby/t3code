@@ -13,6 +13,14 @@
     "workflow": "fork-release.yml"
   },
   "criticalFrom": ".github/fork-pr-queue.json",
+  "criticalPaths": [
+    "apps/desktop/src/electron/forkMacSafeStorage.ts",
+    "apps/server/src/fork/antigravityUsage/antigravityLimits.ts",
+    "fork-kit/caretaker/bin/caretaker-user-install",
+    "fork-kit/claude-login/**",
+    "fork-kit/desk/sbin/desk-install",
+    "fork-kit/pc-agents/sbin/pc-agents"
+  ],
   "upstream": "pingdotgg/t3code",
   "ignorePaths": ["docs/fork/ci-tests/**"],
   "writer": {

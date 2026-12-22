@@ -1,12 +1,16 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
+import * as ElectronSafeStorage from "./ElectronSafeStorage.ts";
 import * as ForkMacSafeStorage from "./forkMacSafeStorage.ts";
 
 // The keychain item password and a ciphertext Chromium's macOS os_crypt makes from it, computed
@@ -268,6 +272,50 @@ describe("ForkMacSafeStorage", () => {
 
         assert.isFalse(yield* Effect.promise(() => keychainApi.isAsyncEncryptionAvailable()));
         assert.isFalse(keychainApi.isEncryptionAvailable());
+      }),
+    ),
+  );
+
+  it.effect("listed after upstream's layer, it replaces upstream's service on macOS only", () =>
+    withKeyDirectory(({ keyDirectory, keyFilePath }) =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        yield* fileSystem.makeDirectory(keyDirectory, { recursive: true });
+        yield* fileSystem.writeFileString(keyFilePath, KEYCHAIN_PASSWORD);
+        const keychainApi = electronKeychainApi();
+        const forkLayer = ForkMacSafeStorage.layerWith({
+          appName: () => "t3code",
+          userDataPath: () => keyDirectory,
+          safeStorage: () => keychainApi,
+        });
+        const noKeychain = ChildProcessSpawner.make(() =>
+          Effect.die("the keychain must not be asked"),
+        );
+        const decryptOn = (platform: NodeJS.Platform) =>
+          Effect.gen(function* () {
+            const safeStorage = yield* ElectronSafeStorage.ElectronSafeStorage;
+            return yield* safeStorage.decryptString(KEYCHAIN_BUILD_CIPHERTEXT);
+          }).pipe(
+            Effect.provide(
+              Layer.mergeAll(ElectronSafeStorage.layer, forkLayer).pipe(
+                Layer.provide(
+                  Layer.mergeAll(
+                    Layer.succeed(HostProcess.Platform, platform),
+                    Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, noKeychain),
+                  ),
+                ),
+                Layer.provide(NodeServices.layer),
+              ),
+            ),
+          );
+
+        assert.equal(yield* decryptOn("darwin"), KEYCHAIN_BUILD_PLAINTEXT);
+        // Upstream's service calls Electron itself, which a test process does not have.
+        for (const platform of ["linux", "win32"] as const) {
+          const upstream = yield* Effect.flip(decryptOn(platform));
+          assert.equal(upstream._tag, "ElectronSafeStorageDecryptError");
+        }
+        assert.isTrue(keychainApi.isEncryptionAvailable());
       }),
     ),
   );
