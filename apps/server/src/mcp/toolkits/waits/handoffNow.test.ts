@@ -2,10 +2,16 @@
  * Fork (handoff, issue 877): the `handoff_now` tool as the server registers it, over a stand-in
  * handoff service. The service's own rules are tested in fork/handoff/HandoffService.test.ts; these
  * tests show the tool asks for the calling thread only, says each answer plainly, and answers off on
- * a server without the service.
+ * a server without the service. Also `state_now` (issue 851), which reads the handoff's part 1 now.
  */
 import { assert, describe, expect, it } from "@effect/vitest";
-import { EnvironmentId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  type OrchestrationV2ThreadShell,
+  ProviderInstanceId,
+  ThreadId,
+} from "@t3tools/contracts";
+import type { WaitListResult } from "@t3tools/contracts/waitFor";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import { McpSchema, McpServer } from "effect/ai";
@@ -19,6 +25,7 @@ import { Playtest } from "../../../playtest/PlaytestLayer.ts";
 import { ProjectService } from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
+import { ScheduledTaskService } from "../../../scheduledTasks/ScheduledTaskService.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
 import * as McpHttpServer from "../../McpHttpServer.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -57,8 +64,19 @@ const client = McpSchema.McpServerClient.of({
   getClient: Effect.die("unused"),
 });
 
+/** What `state_now` reads: the caller's shell and tasks, its waits list and scheduled tasks. */
+interface ThreadState {
+  readonly pullRequests?: OrchestrationV2ThreadShell["pullRequests"];
+  readonly subagents?: ReadonlyArray<unknown>;
+  readonly waits?: WaitListResult;
+  readonly scheduled?: Layer.Layer<ScheduledTaskService>;
+}
+
 /** The fork's tools as the server registers them; `handoff` is the service behind them, if any. */
-const toolsLayer = (handoff: Layer.Layer<never> | Layer.Layer<HandoffService>) =>
+const toolsLayer = (
+  handoff: Layer.Layer<never> | Layer.Layer<HandoffService>,
+  state: ThreadState = {},
+) =>
   McpHttpServer.layerForkTools.pipe(
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provideMerge(
@@ -66,10 +84,29 @@ const toolsLayer = (handoff: Layer.Layer<never> | Layer.Layer<HandoffService>) =
         ServerSettingsService.layerTest({}),
         Layer.mock(ThreadManagement.ThreadManagementService)({
           getThreadShell: (threadId) =>
-            Effect.sync(() => McpToolAccessTestkit.liveThreadShell(threadId)),
+            Effect.sync(() => ({
+              ...McpToolAccessTestkit.liveThreadShell(threadId),
+              ...(state.pullRequests === undefined ? {} : { pullRequests: state.pullRequests }),
+            })),
+          getThreadRecords: (threadId, fields) =>
+            Effect.sync(() => {
+              expect([threadId, fields]).toEqual([THREAD, ["subagents"]]);
+              return { subagents: state.subagents ?? [] } as never;
+            }),
         }),
+        Layer.mock(Waits)({
+          list: (input) =>
+            Effect.sync(() => {
+              expect(input).toEqual({
+                threadId: THREAD,
+                projectId: McpToolAccessTestkit.liveThreadShell(THREAD).projectId,
+                scope: "thread",
+              });
+              return state.waits ?? { enabled: true, waits: [], checks: [] };
+            }),
+        }),
+        state.scheduled ?? Layer.empty,
         // The other fork tools' services; these tests never call them.
-        Layer.mock(Waits)({}),
         Layer.mock(RemoteDelegation.RemoteDelegation)({}),
         Layer.mock(PeerForwarding.PeerForwarding)({}),
         Layer.mock(Playtest)({ filePath: "unused" }),
@@ -93,11 +130,14 @@ const service = (answer: HandoffRequestAnswer, asked: Array<string>) =>
       }),
   });
 
-const call = (scope: McpInvocationContext.McpInvocationScope = scopeOf()) =>
+const call = (
+  scope: McpInvocationContext.McpInvocationScope = scopeOf(),
+  name: "handoff_now" | "state_now" = "handoff_now",
+) =>
   Effect.gen(function* () {
     const server = yield* McpServer.McpServer;
     return yield* server
-      .callTool({ name: "handoff_now", arguments: {} })
+      .callTool({ name, arguments: {} })
       .pipe(
         Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         Effect.provideService(McpSchema.McpServerClient, client),
@@ -163,5 +203,75 @@ describe("handoff_now tool", () => {
       assert.include(String(outside.message), "not found");
       expect(asked).toEqual([]);
     }),
+  );
+});
+
+describe("state_now tool", () => {
+  const stateOf = (state: ThreadState) =>
+    call(scopeOf(), "state_now").pipe(
+      Effect.map((result) => {
+        assert.notStrictEqual(result.isError, true, JSON.stringify(result.content));
+        return (result.structuredContent as { readonly state: string }).state;
+      }),
+      Effect.provide(toolsLayer(Layer.empty, state)),
+    );
+
+  it.effect("lists the calling thread's open child, wait, watched PR and unwatched PR", () =>
+    Effect.gen(function* () {
+      const state = yield* stateOf({
+        subagents: [
+          {
+            id: "task-1",
+            threadId: THREAD,
+            origin: "app_owned",
+            status: "running",
+            title: "Build the thing",
+            prompt: "Build the thing in full",
+            childThreadId: "child-thread",
+          },
+        ],
+        waits: {
+          enabled: true,
+          waits: [{ waitId: "wait-1", kind: "pr", target: "#7", state: "waiting" }],
+        } as unknown as WaitListResult,
+        pullRequests: [
+          { number: 7, url: "https://example.test/pull/7", watch: { failedChecks: [] } },
+          { number: 9, url: "https://example.test/pull/9" },
+        ] as unknown as OrchestrationV2ThreadShell["pullRequests"],
+        scheduled: Layer.mock(ScheduledTaskService)({
+          list: () => Effect.succeed({ tasks: [] } as never),
+        }),
+      });
+      expect(state).toBe(
+        [
+          "Open child tasks (their results arrive here as messages):",
+          "- Build the thing (task task-1, thread child-thread, running)",
+          "Open waits (their wakes arrive here):",
+          "- wait-1: pr #7 (waiting)",
+          "Scheduled tasks for this thread: none.",
+          "Watched PRs (their wakes arrive here):",
+          "- #7 https://example.test/pull/7: checks pending",
+          "Linked PRs not watched (no wake comes here for them):",
+          "- #9 https://example.test/pull/9",
+        ].join("\n"),
+      );
+    }),
+  );
+
+  it.effect(
+    "says none for an empty list, off for waits switched off, unread where it cannot read",
+    () =>
+      Effect.gen(function* () {
+        const state = yield* stateOf({ waits: { enabled: false, waits: [], checks: [] } });
+        expect(state).toBe(
+          [
+            "Open child tasks: none.",
+            "Open waits: off on this server (wait_for is not available).",
+            "Scheduled tasks: unread; check list_scheduled_tasks before setting one.",
+            "Watched PRs: none.",
+            "Linked PRs not watched: none.",
+          ].join("\n"),
+        );
+      }),
   );
 });

@@ -30,6 +30,7 @@ import {
 import { callingThread as threadOfCaller } from "./callingThread.ts";
 import { handoffNowCall } from "./handoffNow.ts";
 import { playtestCall } from "./playtest.ts";
+import { stateNowCall } from "./stateNow.ts";
 import { listTasks } from "./taskList.ts";
 import { WaitsToolkit } from "./tools.ts";
 
@@ -134,6 +135,7 @@ const handlers = {
   lane_claim: McpToolAccess.actsAsCaller((input) => laneClaimCall(input)),
   lane_release: McpToolAccess.actsAsCaller((input) => laneReleaseCall(input)),
   handoff_now: McpToolAccess.actsAsCaller(() => handoffNowCall()),
+  state_now: McpToolAccess.readsAsCaller(() => stateNowCall()),
   needs_you_step: McpToolAccess.actsAsCaller((input) => needsYouStepCall(input)),
   owner_device: McpToolAccess.reads(() => ownerDeviceCall()),
   // Fork (host tools): the agent machine checks its hostTools setting before it forwards
