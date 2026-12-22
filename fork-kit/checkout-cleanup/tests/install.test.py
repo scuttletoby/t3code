@@ -73,7 +73,7 @@ class Install(unittest.TestCase):
 
     def test_a_job_that_cannot_start_leaves_what_was_there(self):
         """A masked user manager (pc-agents: "Failed to connect to bus"): the start fails. A fresh home keeps nothing
-        of this run; over an earlier install every file is as it was and its job is not stopped."""
+        of this run; over an earlier install every file is as it was and its job is not stopped; a link stays a link."""
         def files():
             return {os.path.relpath(os.path.join(d, n), self.home): self.read(os.path.relpath(d, self.home), n)
                     for d, _, names in os.walk(self.home) for n in names}
@@ -99,6 +99,13 @@ class Install(unittest.TestCase):
                 else:
                     self.assertEqual(self.calls[-1][1], 'bootstrap')   # the earlier job, loaded again
                 shutil.rmtree(self.home)
+        # a link of the user's where a unit goes (dotfiles; its target gone) is a link again, not deleted
+        service = os.path.join(self.home, '.config', 'systemd', 'user', 'fork-checkout-cleanup.service')
+        os.makedirs(os.path.dirname(service))
+        os.symlink('/nowhere/unit', service)
+        with self.assertRaisesRegex(tool.Refused, 'nothing changed'), contextlib.redirect_stdout(io.StringIO()):
+            tool.install(None, self.home, 'linux', no_start, '/bin')
+        self.assertEqual(os.readlink(service), '/nowhere/unit')
 
     def test_tilde_config_and_darwin_job_without_getuid(self):
         with mock.patch.dict(os.environ, {'HOME': self.home}), contextlib.redirect_stdout(io.StringIO()):
