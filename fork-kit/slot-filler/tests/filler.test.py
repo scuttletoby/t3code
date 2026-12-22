@@ -999,7 +999,6 @@ class Caps(Base):
         self.assertEqual(self.started_ids(), ['mine-runs', 'theirs-runs'])
         self.item('mine-held', folder=os.path.join(self.q, 'held'), parentThreadId='thread-sub')
         self.item('theirs-held', folder=os.path.join(self.q, 'held'))
-        os.makedirs(os.path.join(self.state, 'inflight'))
         for iid, parent in (('mine-sent', 'thread-sub'), ('theirs-sent', 'thread-orch')):
             sf.write_json(os.path.join(self.state, 'inflight', iid + '.json'),
                           {'machine': 'north', 'requestId': 'r-' + iid, 'parentThreadId': parent, 'item': {'id': iid}})
@@ -1010,12 +1009,12 @@ class Caps(Base):
             self.assertEqual(sf.parent_status(self.cfg, 'thread-sub', self.w, out), 0)
             return out.getvalue()
 
+        free = ('"waitsFor" is free text ({!r}): the filler cannot check it, so the item never starts; put the '
+                'condition in readyWhen/waitsFor as data: [{{"type":"pr-merged","pr":<n>}}, ...]; kept')
         self.assertEqual(text().splitlines(), [
             'starting mine-sent on north: the start is sent, with no clear answer yet',
-            'queued mine-text: refused mine-text.json: "waitsFor" is free text (\'after #12\'); put the condition in '
-            'readyWhen/waitsFor as data ({"type": "pr-merged", "pr": <n>}) or remove it; kept',
-            'backlog mine-later: refused backlog/mine-later.json: "waitsFor" is free text (\'#13 merged\'); put the '
-            'condition in readyWhen/waitsFor as data ({"type": "pr-merged", "pr": <n>}) or remove it; kept',
+            'queued mine-text: refused mine-text.json: ' + free.format('after #12'),
+            'backlog mine-later: refused backlog/mine-later.json: ' + free.format('#13 merged'),
             'held mine-held: outside the focus',
             'started mine-runs: task task-1 on local (running)',
         ])
