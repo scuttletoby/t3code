@@ -95,6 +95,33 @@ class Guard(unittest.TestCase):
         self.assertEqual((r.returncode, reads), (0, 0), r.stderr)
         self.assertIn('no clone of o/r here', json.loads(r.stdout)['systemMessage'])
 
+    def test_a_blob_less_clone_fetches_the_checks_files_in_one_round_trip(self):
+        """#2556 S3: a blob-less clone lacks the check's files at origin/main until it reads them. `git archive` fetched
+        each one in turn, a round trip each, so the first body of such a clone outran the time limit and was not
+        checked. Here each round trip takes a second, as to GitHub."""
+        server, partial = os.path.join(self.tmp, 'server.git'), os.path.join(self.tmp, 'partial')
+        git(self.tmp, 'clone', '-q', '--bare', self.clone, server)
+        git(server, 'update-ref', 'refs/heads/main', 'refs/heads/work')
+        git(server, 'config', 'uploadpack.allowFilter', 'true')
+        git(server, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+        trips, slow = os.path.join(self.tmp, 'round-trips'), os.path.join(self.tmp, 'slow-upload-pack')
+        with open(slow, 'w') as f:
+            f.write(f'#!/bin/sh\necho x >> {trips}\nsleep 1\nexec git upload-pack "$@"\n')
+        os.chmod(slow, 0o755)
+        git(self.tmp, 'clone', '-q', '--no-checkout', '--filter=blob:none', f'file://{server}', partial)
+        git(partial, 'config', 'remote.origin.uploadpack', slow)
+        git(partial, 'config', 'remote.origin.url', 'https://github.com/o/r.git')
+        git(partial, 'config', f'url.file://{server}.insteadOf', 'https://github.com/o/r.git')
+        self.clone = partial
+        for run in ('first', 'again'):
+            with self.subTest(run):
+                open(trips, 'w').close()
+                r, reads = self.run_bash(f"gh pr create --title t --body '{BAD}'")
+                self.assertEqual((r.returncode, reads), (2, 1), r.stderr + r.stdout)
+                self.assertIn('it has no step S9', r.stderr)
+                with open(trips) as f:
+                    self.assertEqual(len(f.readlines()), 1 if run == 'first' else 0)
+
     def test_another_repository_or_a_body_left_alone_is_not_checked(self):
         for command in (f"gh pr create -R other/repo --title t --body '{BAD}'", 'gh pr edit 7 --add-label x',
                         'gh pr view 7', f"gh pr create --web --body '{BAD}'"):
