@@ -79,9 +79,15 @@ assumed.
   settings and this file. If only the database is a link to another folder, the files SQLite keeps beside
   the real one are refused too. Project worktrees T3 keeps in that home are refused with it.
 
-The policy is one for every linked machine; it cannot name a link yet. Each answered call is a line in
-the computer's T3 server log: the tool, the path, the answer (never the content), the link, and the
-linked machine's thread as that machine names it.
+The policy is one for every linked machine; it cannot name a link yet. Each call the computer answers
+under its policy is two lines in its activity log, `host-tools/activity.jsonl` in its state folder: one
+before the read (the tool, the path, the link, and the linked machine's thread as that machine names it)
+and one after (the answer, the real path, the bytes or entries; never the content). Each line holds the
+hash of the line before (`prev`), also across a rotated file (`.1` is the newest of four kept, each up to
+8 MB), so a cut or an edit shows. A line that cannot be written refuses the call, also after the read:
+no call runs unlogged. A start line with no end line is a call that stopped half-way; a half-written last
+line is ended, and the next line says `afterHalfLine`. Host tools cannot read the log (it is in T3's own
+folder).
 
 The computer reads the file on every call, so an edit counts at once. It answers only a call that came
 over a link; on the agent machine a call without `environmentId` is refused. Reading works on Linux

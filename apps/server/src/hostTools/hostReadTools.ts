@@ -6,6 +6,7 @@
 //   `hostTools` setting (that computer on, the calling thread's project allowed);
 // - the computer (`hostReadToolCall`): only a call that came over a link, and only while the computer's own read policy
 //   file exists and reads; then the reader core (hostRead.ts) resolves, decides and reads.
+import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
@@ -17,6 +18,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
@@ -25,6 +27,7 @@ import * as ServerConfig from "../config.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { loadCaller } from "../mcp/threadAccess.ts";
 import * as ServerSettings from "../serverSettings.ts";
+import { appendHostActivity, HOST_ACTIVITY_LOG_FILE } from "./hostActivityLog.ts";
 import {
   type HostPathFs,
   type HostPathKeys,
@@ -185,6 +188,8 @@ export interface HostReadMachine {
   /** The policy file's text, or undefined when there is none. */
   readonly policyText: () => Promise<string | undefined>;
   readonly policyPath: string;
+  /** The computer's activity log (hostActivityLog.ts): a line before and after each call it answers. */
+  readonly activityLogPath: string;
 }
 
 const nodeMachine = (
@@ -211,6 +216,7 @@ const nodeMachine = (
     pathFs: nodeHostPathFs,
     readFs: makeNodeHostReadFs(nodeHostPathFs, platform, arch),
     policyPath,
+    activityLogPath: NodePath.join(config.stateDir, HOST_ACTIVITY_LOG_FILE),
     policyText: () =>
       NodeFSP.readFile(policyPath, "utf8").catch((error: unknown) => {
         if ((error as { code?: unknown } | null)?.code === "ENOENT") return undefined;
@@ -373,19 +379,50 @@ export const hostReadToolCall = Effect.fn("hostTools.call")(function* (
     );
   const setup = yield* Effect.promise(() => hostReadSetup(here));
   if ("off" in setup) return yield* denied(`Host tools are off on this computer: ${setup.off}.`);
-  const result = yield* Effect.promise(() =>
-    hostRead(request, { fs: here.readFs, policy: setup.policy, context: setup.context }),
-  );
-  // The computer's own record of what a linked machine asked and got; never the content.
-  yield* Effect.logInfo("host tools: answered a linked machine", {
-    tool,
+  // The computer's own record of what a linked machine asked and got, never the content: a line before the read and
+  // one after. A line that cannot be written refuses the call, also after the read (its answer is not sent).
+  const call = NodeCrypto.randomUUID();
+  const logged = Effect.fn("hostTools.activityLine")(function* (
+    phase: "start" | "end",
+    fields: Readonly<Record<string, unknown>>,
+  ) {
+    const at = DateTime.formatIso(yield* DateTime.now);
+    const entry = { at, phase, call, tool, ...fields };
+    yield* Effect.tryPromise({
+      try: () => appendHostActivity(here.activityLogPath, entry),
+      catch: (error) =>
+        denied(
+          `Host tools refused "${tool}" on this computer: its activity log ${here.activityLogPath} cannot be written (${String(error)}), and no call runs unlogged.`,
+        ),
+    }).pipe(
+      Effect.tapError((failure) =>
+        Effect.logWarning("host tools: refused a call, its activity log line failed", {
+          tool,
+          reason: failure.message,
+        }),
+      ),
+    );
+  });
+  yield* logged("start", {
     path: request.path.slice(0, 1024),
-    answer: result.ok ? "ok" : result.kind,
+    ...(request.op === "read" && request.offset !== undefined ? { offset: request.offset } : {}),
+    ...(request.op === "list" && request.after !== undefined
+      ? { after: request.after.slice(0, 1024) }
+      : {}),
     link: scope.client.sessionId,
     linkLabel: scope.client.label,
     // As the linked machine says: which of its threads asked.
     senderEnvironmentId: scope.client.senderThread?.environmentId,
     senderThreadId: scope.client.senderThread?.threadId,
+  });
+  const result = yield* Effect.promise(() =>
+    hostRead(request, { fs: here.readFs, policy: setup.policy, context: setup.context }),
+  );
+  yield* logged("end", {
+    answer: result.ok ? "ok" : result.kind,
+    ...(result.ok ? { real: result.real.slice(0, 1024) } : {}),
+    ...(result.ok && result.op === "read" ? { bytes: result.bytes.byteLength } : {}),
+    ...(result.ok && result.op === "list" ? { entries: result.entries.length } : {}),
   });
   return result;
 });
