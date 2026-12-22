@@ -54,6 +54,9 @@ FINDINGS_FIX = re.compile(
     r'(?i)\bfix(?:es|ing)?\b[^\n]{0,40}\b(?:findings?|lens(?:es)?)\b(?![-_/.]\w)'
     r'|\b(?:findings?|lens|review)\s+fix(?:es)?\b|\bfix[- ]round\b|\br\d+\s+fix(?:es)?\b')
 OPENING = 400   # characters of a prompt read for its title-like opening
+# usage-guard's open-pr kind (usage_reserve.DEFAULT_KINDS), taken from here so a line written from it is no review
+# start to review_shape (#2500): a daytime fix round or review of a PR is a review, not open-PR work
+OPEN_PR_WORK = 'finishes an already-open PR (CI fix, rebase, merge); name it as PR #n'
 
 
 def _texts(value, out=None):
