@@ -30,6 +30,7 @@ import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultRemi
 import * as FactsCommands from "./factsCommand.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
 import * as FleetUsage from "./fleetUsage/fleetUsage.ts";
+import * as UsagePaceFile from "./fleetUsage/usagePace.ts";
 import * as ForkFeatures from "./forkFeatures.ts";
 import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
@@ -81,13 +82,16 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
 ) => HoldWorkConnect.layer(cloudLinkLayer).pipe(Layer.provideMerge(reachabilityLayer));
 
 /**
- * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer and history, slot gate, usage
- * refresher, handoff, run records, result reminder, finished children's session stop, parked
+ * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer, history and pace file, slot
+ * gate, usage refresher, handoff, run records, result reminder, finished children's session stop, parked
  * person steers, `threadRoles` (save check, sender note, the assistant's keeper), `factsCommand`
  * runs, shared runs read, fleet usage round, orchestrator effort notice and thread starters.
  */
 export const layerRuntimeServices = Layer.mergeAll(
-  UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer)),
+  // usage-pace.json in the state folder at each usage read, for the gardener (issue 871).
+  UsagePaceFile.layer.pipe(
+    Layer.provideMerge(UsagePacer.layer.pipe(Layer.provideMerge(UsageReadingsHistory.layer))),
+  ),
   // The one slot gate; its count is also written beside server-runtime.json for the agent-slots
   // hook (agentSlotsCountFile.ts, fork issue 849).
   AgentSlotsCountFile.layer.pipe(Layer.provideMerge(SlotGate.layer)),
