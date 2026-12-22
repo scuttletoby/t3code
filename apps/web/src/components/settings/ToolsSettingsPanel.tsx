@@ -36,6 +36,7 @@ import { mcpFailuresByEnvironmentAtom } from "../../state/presentation";
 import { McpSessionSignIn } from "../chat/McpSignInAction";
 import { useMcpSignInDialog } from "../chat/McpSignInDialog";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import * as ForkMcpRows from "../fork/mcpFailureRows/ForkMcpFailureRows"; // Fork: issue 2101
 import { ManagedControl } from "../ManagedPolicy";
 import { McpServerIcon } from "../McpServerIcon";
 import {
@@ -128,6 +129,7 @@ function ToolsSections({ environmentId }: { readonly environmentId: EnvironmentI
             (member) => member.environmentId === environmentId && member.id === projectId,
           ),
       ) ?? [];
+  ForkMcpRows.onePerServer(failures); // Fork: one row per agent-config server (issue 2101)
   const rememberedApprovals =
     settings?.codexMcpToolApprovals.filter(
       ({ projectId }) =>
@@ -230,6 +232,7 @@ function ToolsSections({ environmentId }: { readonly environmentId: EnvironmentI
                           {checkout?.label ?? projectId}
                         </span>
                       ) : null}
+                      {ForkMcpRows.projects(failures, checkouts, name, instanceId, definedBy)}
                     </span>
                   }
                   description={

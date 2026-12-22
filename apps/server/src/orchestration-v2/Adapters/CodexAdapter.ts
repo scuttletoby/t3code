@@ -144,6 +144,7 @@ import {
   resolveAttachmentPathById,
 } from "../../attachmentStore.ts";
 import * as CodexMcpProfile from "../../fork/codexMcpProfile.ts"; // Fork: MCP profiles
+import * as McpStartupRemoved from "../../fork/mcpStartupRemoved.ts"; // Fork: issue 2101
 import * as RoleQuestionSeat from "../../fork/roleQuestionSeat.ts"; // Fork: role-thread questions
 import * as PortScanner from "../../preview/PortScanner.ts";
 import * as WindowsProcessEnvironment from "../../process/windowsProcessEnvironment.ts";
@@ -2727,6 +2728,7 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
               }),
             ),
             Effect.map((response) => codexMcpServerNames(response.config)),
+            Effect.tap(McpStartupRemoved.dropUnlisted(mcpSessions, adapterOptions.instanceId)),
             Effect.catch(() =>
               Effect.logDebug("Codex config read failed.").pipe(
                 Effect.as(NO_CODEX_MCP_SERVER_NAMES),

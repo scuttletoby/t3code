@@ -12,6 +12,7 @@ import { use, useState, useSyncExternalStore } from "react";
 import { formatBytes } from "../../lib/formatBytes";
 import { environmentHostPressureAtom, environmentPresentations } from "../../state/presentation";
 import { serverEnvironment } from "../../state/server";
+import * as ForkFleet from "../fork/fleetLoad/ForkFleetMachineLoad"; // Fork: fleet machine load (issue 1531)
 import { HiddenThreadContext } from "./backgroundThread";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { UsageRow, type UsageTone } from "./ThreadDetailsUsage";
@@ -169,6 +170,8 @@ export function ThreadDetailsMachineLoad({
   // stay hidden until a sample newer than the one held when the connection dropped arrives.
   const sample = result._tag === "Success" ? result.value : null;
   const [staleSample, setStaleSample] = useState<typeof sample>(null);
+  const fleet = ForkFleet.useFleetLoad(pollingActive, environmentId); // Fork: issue 1531
+  if (fleet) return <ForkFleet.Card {...fleet} DiskTooltip={DiskTooltip} />;
   if (!connected && sample !== null && sample !== staleSample) setStaleSample(sample);
   if (!connected || sample === null || sample === staleSample) return null;
   const snapshot = sample;
