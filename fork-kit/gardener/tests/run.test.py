@@ -275,10 +275,10 @@ class Checks(gf.Temp):
         hang = self.script('hang', f'''
             import subprocess, sys, time
             sys.stdin.read()
-            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(600)'])
+            child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])
             open({pidfile!r}, 'w').write(str(child.pid))
             print('{{"id": "half", "severity": "info", "text": "printed before it hung"}}', flush=True)
-            time.sleep(600)
+            time.sleep(30)          # bounded: with the hang guard broken, the test fails instead of waiting
         ''')
         start = time.monotonic()
         with mock.patch.object(runner, 'STALL_SECONDS', 1), mock.patch.object(runner, 'POLL', 0.1):
@@ -977,14 +977,14 @@ class Config(gf.Temp):
 
     def test_check_lists_projects_without_running_anything(self):
         self.write_machine(self.project([{'name': 'worktrees', 'fix': True},
-                                         {'path': self.finding_script('demo', GOOD)}],
+                                         {'path': self.finding_script('demo', GOOD), 'timeoutSeconds': 120}],
                                         model={'endpoint': 'http://127.0.0.1:9/v1', 'model': 'local'},
                                         thread='thread-gardener'))      # old key: still loads, nothing reads it
         code, out = self.run_cli('check')
         self.assertEqual(code, 0, out)
         self.assertIn('example: report to example-owner/app, any time of day, model local', out)
-        self.assertIn('worktrees: worktrees (fix), timeout 300 s', out)
-        self.assertIn('demo: ', out)
+        self.assertIn('worktrees: worktrees (fix)\n', out)              # no cap unless its entry sets one
+        self.assertRegex(out, r'demo: .*, timeout 120 s')
         self.assertFalse(os.path.exists(self.state_dir))
 
     def test_an_unknown_project_is_refused(self):

@@ -738,7 +738,8 @@ class Worktrees(Check):
         self.env = dict(self.env, HOME=home)
         found = {f['id']: f for f in self.run_check('worktrees', {'repos': ['~/my repo']})}
         fix = found['branches.merged']['fix']
-        self.assertTrue(fix.startswith("git -C ~/'my repo' branch -d plain"), fix)
+        self.assertTrue(fix.startswith("git -C ~/'my repo' merge-base --is-ancestor refs/heads/plain main && "
+                                       "git -C ~/'my repo' branch -D plain"), fix)
         self.assertEqual(shlex.split(fix)[2], '~/my repo')
 
     def test_fix_hints_quote_names(self):
@@ -752,10 +753,12 @@ class Worktrees(Check):
         self.merged('plain')
         found = {f['id']: f for f in self.run_check('worktrees')}
         self.assertEqual(shlex.split(found['worktrees.merged']['fix']),
-                         ['git', '-C', self.root, 'worktree', 'remove', os.path.join(trees, 'x'), '&&', 'git', '-C',
-                          self.root, 'branch', '-d', name])
+                         ['git', '-C', self.root, 'merge-base', '--is-ancestor', f'refs/heads/{name}', 'main', '&&',
+                          'git', '-C', self.root, 'worktree', 'remove', os.path.join(trees, 'x'), '&&', 'git', '-C',
+                          self.root, 'branch', '-D', name])
         self.assertEqual(shlex.split(found['branches.merged']['fix']),
-                         ['git', '-C', self.root, 'branch', '-d', 'plain'])
+                         ['git', '-C', self.root, 'merge-base', '--is-ancestor', 'refs/heads/plain', 'main', '&&',
+                          'git', '-C', self.root, 'branch', '-D', 'plain'])
 
     def test_missing_and_not_a_repo(self):
         os.makedirs(os.path.join(self.tmp, 'plain'))
@@ -1525,12 +1528,12 @@ class ReviewTiers(Check):
         self.git(self.root, 'add', '-A')
         self.git(self.root, 'commit', '-q', '--allow-empty', '-m', 'files')
 
-    def fake_gh(self, pages, remaining=4000, fail_page=None, fail_first=(), contents=None, files=None):
+    def fake_gh(self, pages, remaining=4000, fail_page=None, fail_first=(), contents=None, pr_paths=None):
         """pages: lists of pull request nodes, one per search page. fail_page: that page fails (1 = the first).
         fail_first: pages of these sizes get a GraphQL error. A query with an "updated" range (a resumed search) gets
         only the nodes in it, paged again at the same size (the search is newest first, like GitHub's).
         contents: the repository's files on its default branch, {path: text, or an HTTP status it fails with, or
-        "offline"}; a path not in it is a 404. Default: TIERS_PATH holds TIERS. files: {pull request number: all its
+        "offline"}; a path not in it is a 404. Default: TIERS_PATH holds TIERS. pr_paths: {pull request number: all its
         paths}, served 100 a page to the files query; a pull request not in it gets a GraphQL error."""
         data = os.path.join(self.tmp, 'gh-pages.json')
         with open(data, 'w') as f:
@@ -1540,7 +1543,7 @@ class ReviewTiers(Check):
             json.dump({TIERS_PATH: json.dumps(TIERS)} if contents is None else contents, f)
         pr_files = os.path.join(self.tmp, 'gh-pr-files.json')
         with open(pr_files, 'w') as f:
-            json.dump({str(k): v for k, v in (files or {}).items()}, f)
+            json.dump({str(k): v for k, v in (pr_paths or {}).items()}, f)
         return self.script('gh', f"""
             import json, re, sys, urllib.parse
             a = sys.argv[1:]
@@ -1702,15 +1705,15 @@ class ReviewTiers(Check):
         """#2076: the gate reads every file, so the check pages them too: 250 doc files are tier 0, not the top
         tier. Paged once: the next run reads them from the cache."""
         docs = [f'docs/f{i}.md' for i in range(250)]
-        gh = self.fake_gh([[pr(1, docs[:100], files_total=250), pr(2, ['docs/a.md'] * 100 + ['mods/chat/C.java'],
-                                                                  files_total=101)]],
-                          files={1: docs, 2: ['docs/a.md'] * 100 + ['mods/chat/C.java']})
+        mixed = [f'docs/g{i}.md' for i in range(100)] + ['mods/chat/C.java']
+        gh = self.fake_gh([[pr(1, docs[:100], files_total=250), pr(2, mixed[:100], files_total=101)]],
+                          pr_paths={1: docs, 2: mixed})
         got = self.by_pr(self.check(gh))
-        self.assertEqual(sorted(got), ['#2'])                     # 1 is tier 0; 2's last file is tier 2
-        self.assertIn('tier 2 asks', got['#2']['text'])
+        self.assertEqual(sorted(got), ['#2'])                     # 1 is tier 0; 2's 101st file is tier 2
+        self.assertIn('(tier 2)', got['#2']['text'])
         self.assertNotIn('100 files', got['#2']['text'])
         pages = [c for c in self.calls() if c[:2] == ['api', 'graphql'] and any(x.startswith('number=') for x in c)]
-        self.assertEqual(len(pages), 4)                           # 3 pages of #1, 1 of #2
+        self.assertEqual(len(pages), 5)                           # 3 pages of #1, 2 of #2
         os.remove(self.log)
         self.assertEqual(sorted(self.by_pr(self.check(gh))), ['#2'])
         self.assertFalse([c for c in self.calls() if any(x.startswith('number=') for x in c)])
