@@ -65,6 +65,7 @@ it.effect("an unreadable file is never read as no steps, and a change leaves it 
       NodeFS.mkdirSync(config.stateDir, { recursive: true });
       const store = yield* makeNeedsYouStore;
       for (const [text, issue] of [
+        ["", "it is not JSON"],
         ["{not json", "it is not JSON"],
         ['{"steps": []}', "it has no version"],
         ['{"version": 2, "steps": []}', "its version is not 1, the one this T3 Code reads"],
@@ -80,6 +81,26 @@ it.effect("an unreadable file is never read as no steps, and a change leaves it 
       }
     }),
   ),
+);
+
+it.effect(
+  "steps the removed child-ask guess recorded show nowhere and go with the next change",
+  () =>
+    withConfig(
+      Effect.gen(function* () {
+        const config = yield* ServerConfig.ServerConfig;
+        const file = NodePath.join(config.stateDir, NEEDS_YOU_STEPS_FILE);
+        NodeFS.mkdirSync(config.stateDir, { recursive: true });
+        const guessed = { ...STEP, id: "step_child_task-1", step: "A delegated task asks you: x" };
+        const settled = { ...guessed, id: "step_child_task-2", state: "done", settledAt: 2 };
+        NodeFS.writeFileSync(file, JSON.stringify({ version: 1, steps: [guessed, STEP, settled] }));
+        const store = yield* makeNeedsYouStore;
+        assert.deepStrictEqual(yield* store.read, { ok: true, records: [STEP] });
+        assert.deepStrictEqual(yield* store.read, { ok: true, records: [STEP] });
+        yield* store.update((records) => ({ records, answer: null }));
+        assert.deepStrictEqual(JSON.parse(NodeFS.readFileSync(file, "utf8")).steps, [STEP]);
+      }),
+    ),
 );
 
 it.effect("without the server's config nothing is listed and nothing reads as recorded", () =>

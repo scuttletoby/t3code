@@ -49,31 +49,48 @@ export function PromptMirrorMachineName({
   return useEnvironment(environmentId)?.label.trim() || environmentId;
 }
 
-export function PromptMirrorAnswer({ answer }: { readonly answer: AnswerHere }) {
+export function PromptMirrorAnswer({
+  answer,
+  opensThread = false,
+}: {
+  readonly answer: AnswerHere;
+  /** A step's card also opens the thread that recorded it (not when that is the thread shown). */
+  readonly opensThread?: boolean;
+}) {
   if (answer.kind === "approval") return <ApprovalAnswer answer={answer} />;
-  if (answer.kind === "question") return <OpenThreadAnswer answer={answer} />;
-  if (answer.kind === "step") return <StepDoneAnswer answer={answer} />;
+  if (answer.kind === "question") {
+    return (
+      <div>
+        <OpenThreadButton answer={answer} size="sm" />
+      </div>
+    );
+  }
+  if (answer.kind === "step") return <StepDoneAnswer answer={answer} opensThread={opensThread} />;
   return <CardAnswer answer={answer} kind={answer.kind} />;
 }
 
-/** A question: its answer form is the asking thread's composer, so the button opens that thread. */
-function OpenThreadAnswer({ answer }: { readonly answer: AnswerHere }) {
+/** Opens the asking thread: a question's form is its composer, a step shows there as recorded. */
+function OpenThreadButton({
+  answer,
+  size,
+}: {
+  readonly answer: AnswerHere;
+  readonly size: "sm" | "xs";
+}) {
   const navigate = useNavigate();
   return (
-    <div>
-      <Button
-        size="sm"
-        variant="outline"
-        onClick={() =>
-          void navigate({
-            to: "/$environmentId/$threadId",
-            params: buildThreadRouteParams(answer.threadRef),
-          })
-        }
-      >
-        Open its thread
-      </Button>
-    </div>
+    <Button
+      size={size}
+      variant="outline"
+      onClick={() =>
+        void navigate({
+          to: "/$environmentId/$threadId",
+          params: buildThreadRouteParams(answer.threadRef),
+        })
+      }
+    >
+      Open its thread
+    </Button>
   );
 }
 
@@ -81,14 +98,21 @@ function OpenThreadAnswer({ answer }: { readonly answer: AnswerHere }) {
  * A step only a person at that machine can take: its Done, sent to the machine that keeps the step
  * (any connected one: fork issue 2269). The card goes on the mirror's next read.
  */
-function StepDoneAnswer({ answer }: { readonly answer: AnswerHere }) {
+function StepDoneAnswer({
+  answer,
+  opensThread,
+}: {
+  readonly answer: AnswerHere;
+  readonly opensThread: boolean;
+}) {
   const [state, setState] = useState<"idle" | "saving" | "saved">("idle");
   const [error, setError] = useState<string | null>(null);
   return (
-    <div className="flex flex-col gap-2 text-xs">
-      <div>
+    <div className="flex flex-col gap-1 text-xs">
+      <div className="flex flex-wrap gap-1.5">
+        {opensThread ? <OpenThreadButton answer={answer} size="xs" /> : null}
         <Button
-          size="sm"
+          size="xs"
           variant="outline"
           disabled={state !== "idle"}
           onClick={() => {
@@ -107,7 +131,7 @@ function StepDoneAnswer({ answer }: { readonly answer: AnswerHere }) {
             );
           }}
         >
-          {state === "saved" ? "Done" : "Mark done"}
+          {state === "saved" ? "Marked done" : "Mark step done"}
         </Button>
       </div>
       {error !== null ? (

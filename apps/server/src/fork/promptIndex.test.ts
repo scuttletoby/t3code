@@ -255,13 +255,16 @@ describe("the prompt index", () => {
         const world = makeWorld();
         world.questions = {};
         world.secrets = {};
-        world.steps = [step("step:disk", SUBAGENT)];
+        // A step's whole text shows on its card, with its reason.
+        const long = "Allow the disk access prompt for the backup helper. ".repeat(4).trim();
+        world.steps = [{ ...step("step:disk", SUBAGENT), step: long }];
         const { reader: index } = yield* reader(world);
         const { index: entries } = yield* index.read;
         expect(orchestratorCards(entries)).toEqual([[null, SUBAGENT, "step:disk", "open"]]);
         expect(entries[0]!.entry).toMatchObject({
           kind: "step",
-          label: "Allow the disk access prompt",
+          label: long,
+          why: "the backup reads the photos folder",
         });
         // A task card for the child covers its other prompts, never its step (it shows none).
         const covered = PromptIndex.cardsFor(
@@ -429,12 +432,10 @@ describe("the prompt index", () => {
       expect(yield* forPeer(EnvironmentId.make("environment-other"), BOX_SESSION, false)).toEqual(
         [],
       );
-      // A build that reads steps asks for them: its step comes after the other prompts.
-      expect((yield* forPeer(BOX, BOX_SESSION, true))?.map((prompt) => prompt.kind)).toEqual([
-        "question",
-        "pairing",
-        "step",
-      ]);
+      // A build that reads steps asks for them: its step, with its reason, after the other prompts.
+      const withSteps = yield* forPeer(BOX, BOX_SESSION, true);
+      expect(withSteps?.map((prompt) => prompt.kind)).toEqual(["question", "pairing", "step"]);
+      expect(withSteps?.at(-1)?.why).toBe("the backup reads the photos folder");
       delete SHELLS[delegated];
     }),
   );
