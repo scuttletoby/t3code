@@ -75,7 +75,7 @@ import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
-import load_gate, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
+import hosted_jobs, load_gate, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
 try:   # the owner's fast day: a daytime review start is refused (common/daytime_review.py, owner 12-19)
     import daytime_review  # noqa: E402
 except ImportError as _e:   # a missing module holds every review item (never starts one unchecked); writers run
@@ -123,7 +123,7 @@ PATH_SPACES = 8
 MAX_INLINE = 100_000
 AGE_RE = re.compile(r'is \d+ min old')
 PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
-NO_COUNT = 'could not count its runs'
+NO_COUNT = 'could not count its hosted jobs'
 NO_COUNT_RE = re.compile(NO_COUNT + r' \(.*\)')
 
 
@@ -209,14 +209,18 @@ BATCH_CHARS = 80_000    # the longest brief of a lens batch (MAX_INLINE less roo
 ISSUE_REF_RE = re.compile(r'\b(?:clos(?:e|es|ed|ing)|fix(?:es|ed)?|resolv(?:e|es|ed)|part of|issues?|refs?)\b[:\s]*'
                           r'((?:#\d+\b(?:\s*(?:,|and|&)\s*)?)+)', re.I)
 RERUNS = 3             # extra passes in one run when queue items arrive while it runs
-# The run cap (#1858): a writer starts only while the item's repository started fewer Actions runs (every workflow,
-# every event: GitHub blocked the whole fork's Actions for its compute) than these, as its pushes start CI runs. One
-# held maxHoldMinutes starts anyway, one such writer every PAST_CAP_MINUTES. The same names and defaults as schedule-kick's heads;
-# catch-up-rebase reads the same config object.
+# The run cap (#1858, #2438): a writer starts only while the item's repository started fewer GitHub-hosted jobs (every
+# workflow, every event; self-hosted and skipped jobs do not count: common/hosted_jobs.py) than these, as its pushes
+# start CI runs: GitHub blocked the whole fork's Actions for its hosted compute. One held maxHoldMinutes starts anyway,
+# one such writer every PAST_CAP_MINUTES (also while the jobs cannot be counted). The same names and defaults as
+# schedule-kick's heads; catch-up-rebase reads the same config object. maxRunsPer10Minutes and maxRunsPerHour (the
+# run counts before #2438) are no longer read: a config that still has them loads.
 PAST_CAP_MINUTES = 5
-RUN_CAP = {'maxRunsPer10Minutes': 20, 'maxRunsPerHour': 100, 'maxHoldMinutes': 30}
-RUN_CAP_MOST = {'maxRunsPer10Minutes': 100, 'maxRunsPerHour': 100,    # one runs-list page: more could not be read
-                'maxHoldMinutes': 24 * 60}
+RUN_CAP = {'maxHostedJobsPer10Minutes': hosted_jobs.JOBS_PER_10_MINUTES, 'maxHostedJobsPerHour': hosted_jobs.JOBS_PER_HOUR,
+           'hostedJobsPerWriter': hosted_jobs.JOBS_PER_RUN, 'maxHoldMinutes': 30}
+RUN_CAP_MOST = {'maxHostedJobsPer10Minutes': hosted_jobs.MOST_JOBS, 'maxHostedJobsPerHour': hosted_jobs.MOST_JOBS,
+                'hostedJobsPerWriter': hosted_jobs.MOST_JOBS_PER_RUN, 'maxHoldMinutes': 24 * 60}
+RUN_CAP_GONE = ('maxRunsPer10Minutes', 'maxRunsPerHour')
 CAPS_TTL_S = 6 * 3600   # how long a machine's measured GitHub token scopes are kept
 CAPS_RETRY_S = 600      # ... and how soon they are asked again when gh did not say
 PARENT_KEYS = ('parentThreadId', 'parentEnvironmentId')   # whom an item's child reports to (else the config's)
@@ -1315,7 +1319,8 @@ def load_config(path):
                           'MCP profile from T3\'s Settings (each child of that kind starts with it: narrowMcpProfile)')
     rc = c.get('runCap')
     if rc is not None and not (isinstance(rc, dict) and all(
-            k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k] for k, v in rc.items())):
+            k in RUN_CAP_GONE or k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k]
+            for k, v in rc.items())):
         raise ConfigError(f'config {path}: "runCap" must map ' + ', '.join(
             f'"{k}" (1 to {most})' for k, most in RUN_CAP_MOST.items()) + ' to whole numbers; each may be left out')
     load_areas(path, c)
@@ -1892,8 +1897,8 @@ class Filler:
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
-        self.run_rooms = {}     # repo -> [writer starts the run cap still allows, runs in 10 minutes, in the hour,
-        #                         writers started in 10 minutes], or why the count failed; one call a pass (run_room)
+        self.run_rooms = {}     # repo -> [hosted jobs the run cap still allows, hosted jobs in 10 minutes, in the
+        #                         hour, writers started in 10 minutes], or why the count failed; one count a pass (run_room)
         self.uncounted = []     # (machines with room, why): ready writers held by a failed count (the idle alarm)
         self.run_cap_path = os.path.join(self.state, 'run-cap.json')
         self.holds, self.past_cap = self.read_run_cap()   # item id -> when the run cap first held it; the last writer
@@ -4751,7 +4756,7 @@ class Filler:
 
     def add_pending(self, name, it):
         """After a start: its cost counts there now, and this machine is read again before the next start here. A
-        writer also takes one of its repository's run-cap room for this pass."""
+        writer also takes hostedJobsPerWriter of its repository's run-cap room for this pass."""
         self.pending.append((name, it, it.get('id')))
         room = self.run_rooms.get(self.item_repo(it)) if it.get('kind') == 'writer' else None
         if isinstance(room, list):
@@ -4759,17 +4764,19 @@ class Filler:
                 cap = self.run_cap()
                 self.past_cap = {'id': it['id'], 'at': iso(self.w.now())}
                 self.log(f'start of {it["id"]} sent although the run cap is reached ({self.item_repo(it)}: '
-                         f'{room[1]} runs in the last 10 minutes, at most {cap["maxRunsPer10Minutes"]}; {room[2]} in the last hour, at '
-                         f'most {cap["maxRunsPerHour"]}; {room[3]} writers started in the last 10 minutes): it was held '
-                         f'{self.held_minutes(it["id"])} minutes (after {cap["maxHoldMinutes"]} one every '
-                         f'{PAST_CAP_MINUTES} minutes goes anyway)')
-            room[0] -= 1
+                         f'{self.run_cap_counts(room)}): it was held {self.held_minutes(it["id"])} minutes (after '
+                         f'{cap["maxHoldMinutes"]} one every {PAST_CAP_MINUTES} minutes goes anyway)')
+            room[0] -= self.run_cap()['hostedJobsPerWriter']
+        elif isinstance(room, str) and self.overdue(it['id']):
+            self.past_cap = {'id': it['id'], 'at': iso(self.w.now())}
+            self.log(f'start of {it["id"]} sent although its repository\'s hosted jobs could not be counted '
+                     f'({self.item_repo(it)}: {room}): it was held {self.held_minutes(it["id"])} minutes')
         for n in self.host_mates(name):
             if not self.cfg['machines'][n].get('environmentId'):
                 self.readings.pop(n, None)
 
     def run_cap(self):
-        return dict(RUN_CAP, **(self.cfg.get('runCap') or {}))
+        return dict(RUN_CAP, **{k: v for k, v in (self.cfg.get('runCap') or {}).items() if k in RUN_CAP})
 
     def read_run_cap(self):
         """({item id: when the run cap first held it}, the last writer started past it) from run-cap.json. A missing or
@@ -4813,43 +4820,42 @@ class Filler:
         at = parse_time(self.past_cap.get('at'))
         return at is not None and 0 <= (self.w.now() - at).total_seconds() < PAST_CAP_MINUTES * 60
 
-    def run_room(self, repo):
-        """[room, runs created in the last 10 minutes, in the last hour, writers started in the last 10 minutes] for
-        `repo`, the runs of every workflow and event from one runs-list call a pass; or why they could not be counted (a
-        str). room: how many more writers may start. A writer pushes minutes after its start, so each one started in
-        the last 10 minutes takes one too (from started/), else passes 15 s apart would each get the full room."""
+    def run_cap_counts(self, room):
+        cap = self.run_cap()
+        return (f'{room[1]} hosted jobs in the last 10 minutes, at most {cap["maxHostedJobsPer10Minutes"]}; {room[2]} '
+                f'in the last hour, at most {cap["maxHostedJobsPerHour"]}; {room[3]} writers started in the last 10 '
+                f'minutes, {cap["hostedJobsPerWriter"]} jobs each')
+
+    def run_room(self, repo, save=True):
+        """[room, hosted jobs started in the last 10 minutes, in the last hour, writers started in the last 10 minutes]
+        for `repo` (common/hosted_jobs.py: the jobs GitHub-hosted runners took, of every workflow and event; its cache
+        in the state folder answers a count younger than 2 minutes with no call); or why they could not be counted (a
+        str: writers wait, the longest hold still goes). room: how many more hosted jobs the caps leave. A writer pushes
+        minutes after its start, so each one started in the last 10 minutes takes hostedJobsPerWriter too (from
+        started/), else passes 15 s apart would each get the full room. save=False (status): the cache is only read."""
         if repo not in self.run_rooms:
             now, cap = self.w.now(), self.run_cap()
-            query = urllib.parse.urlencode({'created': f'>={iso(now - datetime.timedelta(hours=1))}',
-                                            'per_page': 100})
             try:
-                got = self.w.gh(['api', f'repos/{repo}/actions/runs?{query}', '--jq',
-                                 '{total: .total_count, created: [.workflow_runs[].created_at]}'])
-            except Exception as e:  # noqa: BLE001 - GitHub down, or a repo gh cannot read: writers wait (fail closed)
+                recent, hour = hosted_jobs.count(lambda path: self.w.gh(['api', path]), repo, now,
+                                                 os.path.join(self.state, hosted_jobs.cache_name(repo)), save=save)
+            except hosted_jobs.CountError as e:     # GitHub down, or a repo gh cannot read: writers wait (fail closed)
                 self.run_rooms[repo] = f'{NO_COUNT} ({" ".join(str(e).split())[:160]})'
                 return self.run_rooms[repo]
-            times = got.get('created') if isinstance(got, dict) else None
-            times = [parse_time(t) for t in times] if isinstance(times, list) else [None]
-            if None in times:
-                self.run_rooms[repo] = f'{NO_COUNT} (an answer without their created times)'
-                return self.run_rooms[repo]
-            total = got.get('total')
-            hour = total if type(total) is int and total >= len(times) else len(times)
             since = now - datetime.timedelta(minutes=10)
-            recent = sum(t >= since for t in times)
             begun = [parse_time(rec.get('startedAt'))
                      for rec in (self.recs if self.recs is not None else self.started_records()).values()
                      if rec.get('kind') == 'writer' and self.item_repo(rec) == repo]
             begun = sum(t is not None and since <= t <= now for t in begun)
-            self.run_rooms[repo] = [min(cap['maxRunsPer10Minutes'] - recent, cap['maxRunsPerHour'] - hour) - begun,
-                                    recent, hour, begun]
+            self.run_rooms[repo] = [min(cap['maxHostedJobsPer10Minutes'] - recent, cap['maxHostedJobsPerHour'] - hour)
+                                    - begun * cap['hostedJobsPerWriter'], recent, hour, begun]
         return self.run_rooms[repo]
 
     def run_cap_hold(self, it):
         """Why a writer item waits for its repository's run cap this pass, else None. Its words stay the same while
         the counts move, so a held item logs once. A hold starts its clock (self.holds), room ends it. One held
-        maxHoldMinutes goes although there is no room, one every PAST_CAP_MINUTES (fill brings the longest held first); a
-        failed count lets nobody through, but the clock runs on."""
+        maxHoldMinutes goes although there is no room, one every PAST_CAP_MINUTES (fill brings the longest held first),
+        also while the jobs cannot be counted (#2438: a count that keeps failing must not hold writers for good, nor
+        open the cap: the others wait)."""
         repo = self.item_repo(it)
         if it['kind'] != 'writer' or not repo:
             return None
@@ -4858,15 +4864,15 @@ class Filler:
             self.holds.pop(it['id'], None)
             return None
         self.holds.setdefault(it['id'], self.w.now())
-        if isinstance(room, str):
-            return f'the run cap holds writer starts: {repo}: {room}'
         if self.overdue(it['id']) and not self.past_cap_lately():
             return None
+        if isinstance(room, str):
+            return f'the run cap holds writer starts: {repo}: {room}'
         cap = self.run_cap()
-        if room[1] >= cap['maxRunsPer10Minutes']:
-            why = f'{repo} started {cap["maxRunsPer10Minutes"]} or more runs in the last 10 minutes'
-        elif room[2] >= cap['maxRunsPerHour']:
-            why = f'{repo} started {cap["maxRunsPerHour"]} or more runs in the last hour'
+        if room[1] >= cap['maxHostedJobsPer10Minutes']:
+            why = f'{repo} started {cap["maxHostedJobsPer10Minutes"]} or more hosted jobs in the last 10 minutes'
+        elif room[2] >= cap['maxHostedJobsPerHour']:
+            why = f'{repo} started {cap["maxHostedJobsPerHour"]} or more hosted jobs in the last hour'
         else:
             why = f'the writers started in the last 10 minutes take the room {repo} has left'
         return f'the run cap holds writer starts: {why}'
@@ -7460,16 +7466,17 @@ def status(cfg, world=None, out=None):
         print(f'T3: no answer ({e})', file=out)
         rc = 1
     repo, cap = cfg.get('repo'), f.run_cap()
-    room = f.run_room(repo) if repo else 'no "repo" in the config: nothing counted'
+    room = f.run_room(repo, save=False) if repo else 'no "repo" in the config: nothing counted'
     print(f'run cap: {repo}: {room}: writers wait' if isinstance(room, str) else
-          f'run cap: {repo} started {room[1]} runs in the last 10 minutes (at most {cap["maxRunsPer10Minutes"]}) and '
-          f'{room[2]} in the last hour (at most {cap["maxRunsPerHour"]}), {room[3]} writers started in the last 10 '
-          f'minutes: writers {"start" if room[0] > 0 else "wait"}', file=out)
+          f'run cap: {repo} started {room[1]} hosted jobs in the last 10 minutes (at most '
+          f'{cap["maxHostedJobsPer10Minutes"]}) and {room[2]} in the last hour (at most {cap["maxHostedJobsPerHour"]}), '
+          f'{room[3]} writers started in the last 10 minutes ({cap["hostedJobsPerWriter"]} jobs each): writers '
+          f'{"start" if room[0] > 0 else "wait"}', file=out)
     if f.holds:
         oldest = min(f.holds, key=lambda i: (f.holds[i], i))
         print(f'run cap: holds {len(f.holds)} writer(s) (last run), the oldest {oldest} for {f.held_minutes(oldest)} '
               f'minutes; after {cap["maxHoldMinutes"]} minutes one every {PAST_CAP_MINUTES} minutes starts anyway, the '
-              'oldest first, unless the runs cannot be counted', file=out)
+              'oldest first', file=out)
     if f.past_cap:
         print(f'run cap: last start sent although the cap was reached: {f.past_cap["id"]} at {f.past_cap["at"]}',
               file=out)

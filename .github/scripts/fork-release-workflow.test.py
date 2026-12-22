@@ -305,7 +305,7 @@ check("preflight's schema step: the whole fork since its upstream release, no if
               for name, j in jobs.items() if name in ("build_bundle", "publish")),
       f"schema steps {schema}, meta {meta}: {step}")
 
-# Releases follow main on push (event-driven, no schedule), cancel superseded push runs, serialize
+# Releases follow main on push (event-driven, no schedule), queue push runs (never cancel a building one), serialize
 # publishes across all triggers, run light checks on push (full tests stay on workflow_call and
 # workflow_dispatch), and skip build/publish when preflight sees the commit is already released.
 on_block = wf.get(True, wf.get("on")) or {}
@@ -314,8 +314,10 @@ check("triggers on push to main, with no schedule",
       f"on={on_block}")
 wf_conc = wf.get("concurrency") or {}
 pub_conc = jobs["publish"].get("concurrency") or {}
-check("workflow concurrency cancels superseded push runs; publish serializes in its own group",
-      wf_conc.get("cancel-in-progress") == "${{ github.event_name == 'push' }}"
+# #2438: a push never cancels a running release (it threw away its hosted jobs and starved releases in a burst of
+# merges); GitHub keeps one pending run per group, the newest, which starts no job until the running one ends.
+check("workflow concurrency queues push runs (never cancels one that builds); publish serializes in its own group",
+      wf_conc.get("cancel-in-progress") is False
       and bool(wf_conc.get("group"))
       and pub_conc.get("group") == "fork-release-publish"
       and pub_conc.get("cancel-in-progress") is False

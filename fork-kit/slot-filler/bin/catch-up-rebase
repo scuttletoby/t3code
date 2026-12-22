@@ -71,10 +71,10 @@ A timer runs it every few minutes. Each run (one at a time: a flock; a second ru
       guessed: with no email, nothing is committed (an error, below). None of the caller's GIT_* variables reaches
       git (every one is unset; git sees only the ones the tool sets; the push authenticates with the credential
       helpers of the host's config). CI runs again on the push, so a timer run asks the run cap first (RUN_CAP,
-      #1858): before its first push, two small runs-list calls count the runs the repository started (every
-      workflow, every event) in the last 10 minutes and the last hour. It pushes only while both stay under
-      `runCap.maxRunsPer10Minutes` (20) and `runCap.maxRunsPerHour` (100), each push of its own counted as
-      RUNS_PER_PUSH runs. The other PRs are held for a later run, the one held longest first. A PR held
+      #1858, #2438): before its first push, it counts the GitHub-hosted jobs the repository started (every
+      workflow, every event; common/hosted_jobs.py) in the last 10 minutes and the last hour. It pushes only while
+      both stay under `runCap.maxHostedJobsPer10Minutes` (80) and `runCap.maxHostedJobsPerHour` (320), each push of
+      its own counted as `runCap.hostedJobsPerWriter` (10) jobs. The other PRs are held for a later run, the one held longest first. A PR held
       `runCap.maxHoldMinutes` (30) is pushed although the cap is reached, one such PR a run and only when the run
       pushed nothing else. A failed count holds like a reached cap, with the same longest hold. `--pr` never asks
       the cap (a merge waits for it); its runs show in the next count. Its replay is never
@@ -173,6 +173,11 @@ Config: the `catchUp` block of the slot filler's config (README.md). Tests: test
 import argparse, contextlib, datetime, fcntl, importlib.machinery, importlib.util, json, os, re, shutil, subprocess
 import sys, tempfile, types, urllib.parse
 
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
+import hosted_jobs  # noqa: E402
+
 NO_TOKEN = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN']
 # Git ignores the host's global and system config (hooks, url rewrites, signing, log.showSignature) and replace refs;
 # Tool.user_cfg() hands it the only global settings it uses (credential helpers, the committer's name and email).
@@ -191,12 +196,16 @@ _SLOT_FILLER = None
 SKIPPED = 3   # --pr: nothing done for the PR (left alone, not conflicting, busy, retry, already handled)
 COMMENT_TRIES = 5   # a "## Rebase" comment that fails this many times is given up (logged)
 LIST_LIMIT = 300    # gh pr list --limit: a full page may miss open PRs, so none counts as closed then
-# The run cap (#1858): a timer run pushes only while the repository has started fewer runs than these, counted over
-# every workflow and event (GitHub blocked the whole fork's Actions for its compute, not one workflow's). The names,
-# defaults and bounds are those of schedule-kick's `heads` (#1909); a PR held maxHoldMinutes is pushed anyway.
-RUN_CAP = {'maxRunsPer10Minutes': 20, 'maxRunsPerHour': 100, 'maxHoldMinutes': 30}
-RUN_CAP_MOST = {'maxRunsPer10Minutes': 100, 'maxRunsPerHour': 100, 'maxHoldMinutes': 24 * 60}
-RUNS_PER_PUSH = 5    # what one push adds to the counts of its own run: a push to a PR starts 4 to 5 runs here
+# The run cap (#1858, #2438): a timer run pushes only while the repository has started fewer GitHub-hosted jobs than
+# these (every workflow and event; self-hosted and skipped jobs do not count: common/hosted_jobs.py), as GitHub blocked
+# the whole fork's Actions for its hosted compute. The names, defaults and bounds are the slot filler's (the same
+# `runCap` object); a PR held maxHoldMinutes is pushed anyway. Each push of its own counts as hostedJobsPerWriter jobs
+# (a push to a PR starts a Fork tests run). maxRunsPer10Minutes and maxRunsPerHour are no longer read.
+RUN_CAP = {'maxHostedJobsPer10Minutes': hosted_jobs.JOBS_PER_10_MINUTES, 'maxHostedJobsPerHour': hosted_jobs.JOBS_PER_HOUR,
+           'hostedJobsPerWriter': hosted_jobs.JOBS_PER_RUN, 'maxHoldMinutes': 30}
+RUN_CAP_MOST = {'maxHostedJobsPer10Minutes': hosted_jobs.MOST_JOBS, 'maxHostedJobsPerHour': hosted_jobs.MOST_JOBS,
+                'hostedJobsPerWriter': hosted_jobs.MOST_JOBS_PER_RUN, 'maxHoldMinutes': 24 * 60}
+RUN_CAP_GONE = ('maxRunsPer10Minutes', 'maxRunsPerHour')
 DEFAULTS = {'tagPrefix': 'fork-follow/pre-', 'landingTagPrefix': 'backup/main-pre-', 'branch': 'main',
             'maxAgeHours': 24, 'pendingHours': 6, 'skipLabels': ['do-not-touch'], 'comment': True, 'priority': 6,
             'protectedBranches': ['main'], 'networkRuns': 6}
@@ -309,7 +318,8 @@ def load_config(path):
         raise Refused('config: catchUp is not an object')
     rc = cfg.get('runCap')
     if rc is not None and not (isinstance(rc, dict) and all(
-            k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k] for k, v in rc.items())):
+            k in RUN_CAP_GONE or k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k]
+            for k, v in rc.items())):
         raise Refused('config: "runCap" may hold only whole numbers: ' +
                       ', '.join(f'"{k}" (1 to {most})' for k, most in RUN_CAP_MOST.items()))
     cu = {**DEFAULTS, **cu}
@@ -367,9 +377,9 @@ class Tool:
         self._blocked_logged = set()
         self._briefs = {}
         self._user_cfg = None
-        self.cap = {**RUN_CAP, **(cfg.get('runCap') or {})}
-        self._runs = None   # the repository's [runs in the last 10 minutes, in the last hour], or why not counted
-        self._pushes = 0    # this run's pushes: RUNS_PER_PUSH runs each on top of _runs
+        self.cap = {**RUN_CAP, **{k: v for k, v in (cfg.get('runCap') or {}).items() if k in RUN_CAP}}
+        self._runs = None   # the repository's [hosted jobs in the last 10 minutes, in the last hour], or why not counted
+        self._pushes = 0    # this run's pushes: hostedJobsPerWriter jobs each on top of _runs
         self.only_pr = None
         self._held = {}     # PR number -> since when the run cap holds it, for the PRs held in this run
         self.last_log = ''
@@ -1159,33 +1169,27 @@ class Tool:
                     return 'retry'
             return act()
 
-    def run_count(self, minutes):
-        """GitHub's total_count of the repository's runs (every workflow, every event) created in the last `minutes`."""
-        query = urllib.parse.urlencode({'created': f'>={iso(self.now - datetime.timedelta(minutes=minutes))}',
-                                        'per_page': 1})
-        total = self.gh(['api', f'repos/{self.repo}/actions/runs?{query}', '--jq', '.total_count'])
-        if type(total) is not int or total < 0:
-            raise RuntimeError('an answer without total_count')
-        return total
-
     def run_cap_reached(self):
-        """Whether the cap leaves no room for a push now. Counted once a run, at its first push; a failed count is
-        no room."""
+        """Whether the cap leaves no room for a push now. Counted once a run, at its first push (common/hosted_jobs.py,
+        its cache beside the state, which the slot filler shares); a failed count is no room."""
         if self._runs is None:
             try:
-                self._runs = [self.run_count(m) for m in (10, 60)]
-            except (RuntimeError, ValueError) as e:
+                self._runs = list(hosted_jobs.count(lambda path: self.gh(['api', path]), self.repo, self.now,
+                                                    None if self.dry else
+                                                    os.path.join(self.state_dir, hosted_jobs.cache_name(self.repo))))
+            except hosted_jobs.CountError as e:
                 self._runs = ' '.join(str(e).split())[:200]
         return isinstance(self._runs, str) or any(
-            got + self._pushes * RUNS_PER_PUSH >= self.cap[key]
-            for got, key in zip(self._runs, ('maxRunsPer10Minutes', 'maxRunsPerHour')))
+            got + self._pushes * self.cap['hostedJobsPerWriter'] >= self.cap[key]
+            for got, key in zip(self._runs, ('maxHostedJobsPer10Minutes', 'maxHostedJobsPerHour')))
 
     def run_cap_text(self):
         if isinstance(self._runs, str):
-            return f'(its runs could not be counted: {self._runs})'
-        own = f'; plus {self._pushes} push(es) of this run, {RUNS_PER_PUSH} runs each' if self._pushes else ''
-        return (f'({self._runs[0]} runs in the last 10 minutes, at most {self.cap["maxRunsPer10Minutes"]}; '
-                f'{self._runs[1]} in the last hour, at most {self.cap["maxRunsPerHour"]}{own})')
+            return f'(its hosted jobs could not be counted: {self._runs})'
+        own = (f'; plus {self._pushes} push(es) of this run, {self.cap["hostedJobsPerWriter"]} jobs each'
+               if self._pushes else '')
+        return (f'({self._runs[0]} hosted jobs in the last 10 minutes, at most {self.cap["maxHostedJobsPer10Minutes"]}; '
+                f'{self._runs[1]} in the last hour, at most {self.cap["maxHostedJobsPerHour"]}{own})')
 
     def held_since(self, st, n):
         """When the run cap first held PR n (`held` in the state), else None. Unreadable or in the future: now."""
@@ -1807,8 +1811,8 @@ class Tool:
         """`--status`: what the state file says, no lock and no GitHub call."""
         st = self.read_state() or {}
         cap = self.cap
-        print(f'run cap: a run pushes while {self.repo} started fewer than {cap["maxRunsPer10Minutes"]} runs in '
-              f'10 minutes and {cap["maxRunsPerHour"]} in an hour; a PR is held at most {cap["maxHoldMinutes"]} min')
+        print(f'run cap: a run pushes while {self.repo} started fewer than {cap["maxHostedJobsPer10Minutes"]} hosted '
+              f'jobs in 10 minutes and {cap["maxHostedJobsPerHour"]} in an hour; a PR is held at most {cap["maxHoldMinutes"]} min')
         rec = st.get('runCap')
         print(f'held: {rec.get("line")} (run of {rec.get("at")})' if isinstance(rec, dict) else 'held: none (last run)')
         pending = sorted(n for n, t in st.get('tags', {}).items() if t.get('state') == 'pending')

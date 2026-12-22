@@ -14,14 +14,16 @@ ran is enough here) needs nothing. One without:
    run: it tests the run's own commit, where its checks land), at most maxPerPass a pass, the heads due longest
    first (due in the same pass: the pull requests updated last first). The head is recorded as sent before the call,
    so it is sent once.
-4. the run cap (#1858) comes last: before the first dispatch of a pass, two small runs-list calls count the runs the
-   repository started (every workflow, every event) in the last 10 minutes and the last hour (one count a repository
-   a tick: a second entry of it goes on with the first one's dispatches added). A pass dispatches only while both
-   stay under the entry's caps (maxRunsPer10Minutes, maxRunsPerHour); the other due heads are held for a later pass
-   (nothing recorded), so a burst of heads without a run (Actions turned back on after a block) cannot start a burst
-   of runs. The pass says how many are held and for how long the oldest is. A head held maxHoldMinutes is sent
-   although the cap is reached, one such head a pass, so a repository that stays busy cannot hold a head without
-   end. A failed count is an error about the whole entry: nothing is sent, it waits.
+4. the run cap (#1858, #2438) comes last: before the first dispatch of a pass, common/hosted_jobs.py counts the
+   GitHub-hosted jobs the repository started (every workflow, every event; self-hosted and skipped jobs do not count)
+   in the last 10 minutes and the last hour (one count a repository a tick, its cache in the state folder: a second
+   entry of it goes on with the first one's dispatches added, hostedJobsPerRun jobs each). A pass dispatches only
+   while both stay under the entry's caps (maxHostedJobsPer10Minutes, maxHostedJobsPerHour); the other due heads are
+   held for a later pass (nothing recorded), so a burst of heads without a run (Actions turned back on after a block)
+   cannot start a burst of runs. The pass says how many are held and for how long the oldest is. A head held
+   maxHoldMinutes is sent although the cap is reached, one such head a pass, so a repository that stays busy cannot
+   hold a head without end. A failed count is an error about the whole entry (it waits as for any error) and holds
+   like a reached cap, with the same longest hold: a count that keeps failing never holds a head for good.
 
 A sent head whose run does not show within LOST_MINUTES is reported once ("lost", also through the alert channel)
 and not sent again: something else is wrong (a dispatch GitHub took and dropped, or a pass stopped between
@@ -59,7 +61,9 @@ A head that has a run in any state counts as done: a run cancelled by hand, lost
 never sent again here (fork-ci-rerun and the watch and sweep handle those), and a head run whose fork-checks run is
 also missing fails in fork_ci_result and is not sent again either. Every head gets a run, not a result.
 """
-import datetime, re
+import datetime, os, re
+
+import hosted_jobs
 
 from .github import ACTIONS_BLOCKED, ApiError, actions_blocked, iso
 
@@ -77,13 +81,15 @@ ALERT_EVERY = datetime.timedelta(hours=1)           # a block alert that failed 
 QUIET_MINUTES = 30              # a head waits this long and no run of any kind was created: one alert (0 = off)
 MAX_QUIET_MINUTES = 24 * 60
 HEAD_TRIES = 3                  # a 422 about one commit (not PERMANENT, not ENTRY_WIDE): tries before it is refused
-# The run cap (#1858): a pass dispatches only while the repository has started fewer runs than these, counted over
-# every workflow and event (GitHub blocked the whole fork's Actions for its compute, not one workflow's).
-# The defaults leave a busy but normal hour alone (in this fork's two busiest days 9 of 10 ticks saw at most 23 runs in
-# 10 minutes and 110 in the hour, half of them at most 10 and 74) and stop a burst (52 in 10 minutes, 145 in an hour).
-RUNS_PER_10_MINUTES = 20
-RUNS_PER_HOUR = 100
-MAX_RUNS = 100                  # the most one runs-list page holds (github.LIST_LIMIT): gh-as cannot count further
+# The run cap (#1858, #2438): a pass dispatches only while the repository has started fewer GitHub-hosted jobs than
+# these, counted over every workflow and event (GitHub blocked the whole fork's Actions for its hosted compute, not one
+# workflow's). The defaults and why: common/hosted_jobs.py, shared with the slot filler.
+JOBS_PER_10_MINUTES = hosted_jobs.JOBS_PER_10_MINUTES
+JOBS_PER_HOUR = hosted_jobs.JOBS_PER_HOUR
+JOBS_PER_RUN = hosted_jobs.JOBS_PER_RUN     # what one dispatch is taken to add before GitHub shows its jobs
+MAX_JOBS = hosted_jobs.MOST_JOBS
+MAX_JOBS_PER_RUN = hosted_jobs.MOST_JOBS_PER_RUN
+RUNS_PAGE = 30                  # runs a page: one row is 12 to 16 KB, and an answer is read up to github.MAX_REPLY
 HOLD_MINUTES = 30               # a head held by the run cap this long is sent anyway (one such head a pass)
 MAX_HOLD_MINUTES = 24 * 60
 # The dispatch refusals that cannot change for that commit: its workflow file has no `head` input, or no
@@ -224,23 +230,30 @@ def head_only(e):
     return e.status == 422 and not e.rate_limited and not any(p.search(str(e)) for p in ENTRY_WIDE)
 
 
-def run_count(entry, api, now, counts):
-    """[last 10 minutes, last hour]: the runs the repository started (every workflow, every event), from two small
-    runs-list calls the first time a tick asks; the caller adds its own dispatches to it."""
+def run_count(entry, api, now, counts, cache_dir=None):
+    """[last 10 minutes, last hour]: the GitHub-hosted jobs the repository started (every workflow, every event;
+    common/hosted_jobs.py, cached in cache_dir), counted the first time a tick asks; the caller adds its own dispatches
+    to it. hosted_jobs.CountError when they cannot all be read."""
     key = entry.repo.lower()
     if key not in counts:
-        counts[key] = [api.runs_created(entry.repo, now - datetime.timedelta(minutes=m)) for m in (10, 60)]
+        cache = os.path.join(cache_dir, hosted_jobs.cache_name(entry.repo)) if cache_dir else None
+        counts[key] = list(hosted_jobs.count(lambda path: api.get_json(entry.repo, path), entry.repo, now, cache,
+                                             page=RUNS_PAGE))
     return counts[key]
 
 
+def _rate_limited(e):
+    return bool(getattr(e.__cause__, 'rate_limited', False))
+
+
 def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, save=lambda: None,
-              limited=lambda e: None, alert=lambda text: True, budget_low=lambda: False, counts=None):
+              limited=lambda e: None, alert=lambda text: True, budget_low=lambda: False, counts=None, cache_dir=None):
     """(result, message) for one heads entry; state['heads'][key] updated in place. save() writes the state (called
     before each dispatch, so a head is recorded as sent before it is sent); limited(e) on a rate-limit refusal (kick.py
     pauses the tick and returns the pause's end; the entry reports `paused`, not an error); alert(text) for a head
     that is lost or refused (once each), true when the message went out; budget_low() true stops the dispatches of
     this pass (the REST budget; kick.py then pauses); `counts` is the tick's own dict of run counts, shared by the
-    entries of one repository (run_count)."""
+    entries of one repository (run_count); `cache_dir` holds the hosted-job count's cache (None: none)."""
     b = _bucket(state, entry.key)
     refusals = []               # the rate-limit refusals of this pass: a pause, not an error
 
@@ -326,22 +339,23 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
             continue
         if runs is None:
             try:
-                runs = run_count(entry, api, now, {} if counts is None else counts)
+                runs = run_count(entry, api, now, {} if counts is None else counts, cache_dir)
                 found = tuple(runs)
-            except ApiError as e:
+            except hosted_jobs.CountError as e:
                 entry_error = True          # the wait of earlier errors is kept, as after any failed call
-                if e.rate_limited:
-                    refused(e, 'run count')
+                if _rate_limited(e):
+                    refused(e.__cause__, 'hosted job count')
                     break
                 fail(state, entry.key, now, str(e), backoff, most)
-                errors.append(f'run count: {e}')
-                break
-        if runs[0] >= entry.runs_per_10 or runs[1] >= entry.runs_per_hour:
+                errors.append(f'hosted job count: {e}')
+                runs, found = False, None   # held like a reached cap: the longest hold still goes (#2438)
+        if runs is False or runs[0] >= entry.jobs_per_10 or runs[1] >= entry.jobs_per_hour:
             if tried or now - since < entry.max_hold:
                 held.append(since)
                 continue
             over = f'{h.what} {h.sha[:12]}'     # held long enough: the one head this pass sends past the cap
-        runs[:] = runs[0] + 1, runs[1] + 1
+        if runs:
+            runs[:] = runs[0] + entry.jobs_per_run, runs[1] + entry.jobs_per_run
         tried += 1
         b['sent'][h.sha] = {'at': iso(now), 'branch': h.branch, 'result': 'dispatched'}
         save()
@@ -415,8 +429,9 @@ def reconcile(entry, api, state, now, parse_time, waiting_until, backoff, most, 
     if waiting:
         parts.append(f'{waiting} without a run waiting (grace or {entry.per_pass} a pass)')
     if held or over:
-        cap = (f'({found[0]} runs in the last 10 minutes, at most {entry.runs_per_10}; {found[1]} in the last hour, '
-               f'at most {entry.runs_per_hour})')
+        cap = ('(its hosted jobs could not be counted)' if found is None else
+               f'({found[0]} hosted jobs in the last 10 minutes, at most {entry.jobs_per_10}; {found[1]} in the last '
+               f'hour, at most {entry.jobs_per_hour})')
         most_held = int(entry.max_hold.total_seconds() // 60)
         if over:
             parts.append(f'{over} tried although the run cap is reached {cap}: it was held {most_held} minutes or more')

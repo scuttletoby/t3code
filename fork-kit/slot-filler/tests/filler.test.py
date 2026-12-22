@@ -6,7 +6,7 @@ broken queue files. No network, no GitHub, no T3: a fake world (the route, gh, t
 RedCheck breaks each rule in a copy of bin/slot-filler and shows its test then fails.
 """
 import datetime, fcntl, importlib.machinery, io, importlib.util, json, os, re, shutil, subprocess, sys, tempfile, threading, time
-import unittest, urllib.parse
+import unittest, urllib.parse, zlib
 from unittest.mock import patch
 
 # RedCheck loads a copied filler outside its normal kit directory.
@@ -36,6 +36,7 @@ def load():
 
 
 sf = load()
+sf.hosted_jobs.COUNT_TTL_S = 0     # every pass counts again here (common/tests/hosted_jobs.test.py tests the cache)
 
 
 class Crash(Exception):
@@ -190,7 +191,8 @@ class FakeWorld:
         self.probe_answer = None                # the push probe's answer (True, False, None: unknown)
         self.probes = []                        # the machine of every push probe
         self.refs = []                          # GitHub's recovery/* branches (matching-refs rows)
-        self.runs = []                          # created times of the repository's Actions runs (the run cap)
+        self.runs = []                          # created times of the repository's Actions runs (the run cap: one
+        #                                         hosted job each)
         self.runs_down = False                  # gh cannot list the runs (a str: its error text)
 
     def fingerprint(self):
@@ -240,15 +242,25 @@ class FakeWorld:
             raise RuntimeError('gh: could not connect')
         if len(args) > 1 and '/git/matching-refs/heads/recovery/' in args[1]:
             return list(self.refs)
-        if len(args) > 1 and '/actions/runs?' in args[1]:
-            if self.runs_down:
-                raise RuntimeError(self.runs_down if isinstance(self.runs_down, str) else 'gh: HTTP 502')
-            query = urllib.parse.parse_qs(args[1].split('?', 1)[1])
-            since = query['created'][0].removeprefix('>=')
+        if len(args) > 1 and '/actions/runs' in args[1]:
+            # the run cap (common/hosted_jobs.py): each run has one finished hosted job, started when it was created
+            path, query = args[1].split('?', 1)
+            query = urllib.parse.parse_qs(query)
             size = query.get('per_page', [''])[0]
             size = min(int(size), 100) if size.isdigit() else 30    # GitHub ignores a value that is no number
-            got = sorted((t for t in self.runs if t >= since), reverse=True)
-            return {'total': len(got), 'created': got[:size]}
+            page = int(query.get('page', ['1'])[0])
+            ids = {zlib.crc32(f'{n} {t}'.encode()): t for n, t in enumerate(self.runs)}   # a new list: new runs
+            if path.endswith('/jobs'):
+                return {'total_count': 1, 'jobs': [{'status': 'completed', 'conclusion': 'success',
+                                                    'runner_group_name': 'GitHub Actions',
+                                                    'started_at': ids[int(path.split('/')[-2])]}]}
+            if self.runs_down:
+                raise RuntimeError(self.runs_down if isinstance(self.runs_down, str) else 'gh: HTTP 502')
+            since = query['created'][0].removeprefix('>=')
+            got = sorted(((t, n) for n, t in ids.items() if t >= since), reverse=True)
+            return {'total_count': len(got), 'workflow_runs': [
+                {'id': n, 'created_at': t, 'status': 'completed', 'run_attempt': 1}
+                for t, n in got[(page - 1) * size:page * size]]}
         if args[:2] == ['api', 'graphql']:     # the filler's pick-time read: PR state, head, draft, labels per repo
             query, data, errors = args[args.index('-f') + 1], {}, []
             parts = re.split(r'(r\d+): repository\(owner: "([^"]+)", name: "([^"]+)"\)', query)
@@ -610,19 +622,20 @@ class Caps(Base):
         self.assertEqual(self.w.api.notified, [])
         self.assertTrue(any('started w1 on north' in l for l in self.log_lines()), self.log_lines())
 
-    def test_the_run_cap_holds_writer_starts_while_the_repository_started_enough_runs(self):
-        # #1858: the runs of every workflow of the item's repository; a lens pushes nothing and never waits for it
+    def test_the_run_cap_holds_writer_starts_while_the_repository_started_enough_hosted_jobs(self):
+        # #1858, #2438: the hosted jobs of every workflow of the item's repository; a lens pushes nothing and never
+        # waits for it
         def ago(minutes):
             return sf.iso(NOW - datetime.timedelta(minutes=minutes))
         for runs, cap, started, why in (
                 ([], None, ['l1', 'w1', 'w2'], None),         # an empty runs list is full room
-                ([ago(1)] * 19 + [ago(30)] * 80, None, ['l1', 'w1'],
+                ([ago(1)] * 71 + [ago(30)] * 100, None, ['l1', 'w1'],   # w1 takes 10 of the 9 left
                  'the writers started in the last 10 minutes take the room example/app has left'),
-                ([ago(9)] * 20, None, ['l1'], 'example/app started 20 or more runs in the last 10 minutes'),
-                ([ago(30)] * 100 + [ago(61)] * 9, None, ['l1'],
-                 'example/app started 100 or more runs in the last hour'),
-                ([ago(1)] * 5, {'maxRunsPer10Minutes': 5}, ['l1'],
-                 'example/app started 5 or more runs in the last 10 minutes')):
+                ([ago(9)] * 80, None, ['l1'], 'example/app started 80 or more hosted jobs in the last 10 minutes'),
+                ([ago(30)] * 320 + [ago(61)] * 9, None, ['l1'],
+                 'example/app started 320 or more hosted jobs in the last hour'),
+                ([ago(1)] * 5, {'maxHostedJobsPer10Minutes': 5}, ['l1'],
+                 'example/app started 5 or more hosted jobs in the last 10 minutes')):
             with self.subTest(runs=len(runs), cap=cap):
                 self.setUp()
                 self.w.runs = runs
@@ -639,13 +652,13 @@ class Caps(Base):
                                     held)
                 else:
                     self.assertEqual(held, [])
-                counts = [c for c in self.w.gh_calls if '/actions/runs?' in c[1]]
+                counts = [c for c in self.w.gh_calls if '/actions/runs?' in c[1] and c[1].endswith('&page=1')]
                 self.assertEqual(len(counts), 1)          # one count a pass, only once a writer is ready
                 self.assertTrue(counts[0][1].startswith('repos/example/app/actions/runs?'))
 
     def test_a_10_minute_cap_above_30_holds_writer_starts(self):
         # 30 is GitHub's page size when per_page is not a number: the cap needs the full page of 100 (#1858)
-        self.cfg['runCap'] = {'maxRunsPer10Minutes': 40}
+        self.cfg['runCap'] = {'maxHostedJobsPer10Minutes': 40}
         self.w.runs = [sf.iso(NOW - datetime.timedelta(minutes=1))] * 52
         self.item('w1')
         self.run_filler()
@@ -655,7 +668,7 @@ class Caps(Base):
         # they push minutes later: a pass 15 s after the last one gets no fresh room (#1858)
         def count():
             return len([c for c in self.w.gh_calls if '/actions/runs?' in c[1]])
-        self.cfg['runCap'] = {'maxRunsPer10Minutes': 1}
+        self.cfg['runCap'] = {'maxHostedJobsPer10Minutes': 10}
         self.item('w1', priority=1)
         self.item('w2')
         self.run_filler()
@@ -670,7 +683,7 @@ class Caps(Base):
         self.run_filler()
         self.assertEqual(count(), 3)                      # no machine has a writer slot: GitHub is not asked
 
-    def busy(self, minutes, runs=20):
+    def busy(self, minutes, runs=80):
         """The clock at NOW + minutes, with the 10-minute cap reached then."""
         now = NOW + datetime.timedelta(minutes=minutes)
         self.w.now = lambda: now
@@ -699,15 +712,19 @@ class Caps(Base):
         self.busy(29)
         before = self.snapshot()
         self.run_filler()
-        self.assertEqual((self.started_ids(), self.snapshot()), ([], before))     # still held: nothing written
+        cache = os.path.join(self.state, sf.hosted_jobs.cache_name('example/app'))   # the count's own cache moves
+        self.assertEqual((self.started_ids(), {p: v for p, v in self.snapshot().items() if p != cache}),
+                         ([], {p: v for p, v in before.items() if p != cache}))     # still held: nothing else written
         self.assertIn('run cap: holds 3 writer(s) (last run), the oldest w1 for 29 minutes; after 30 minutes one '
                       'every 5 minutes starts anyway', self.status())
         self.busy(31)                                     # all three are due, the longest held goes first
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1'])
-        self.assertTrue(any('start of w1 sent although the run cap is reached (example/app: 20 runs in the last 10 '
-                            'minutes, at most 20; 20 in the last hour, at most 100; 0 writers started in the last 10 '
-                            'minutes): it was held 31 minutes' in l for l in self.log_lines()))
+        # each busy() pass's runs stay counted for the hour (finished runs come from the count's cache)
+        self.assertTrue(any('start of w1 sent although the run cap is reached (example/app: 160 hosted jobs in the last '
+                            '10 minutes, at most 80; 320 in the last hour, at most 320; 0 writers started in the last '
+                            '10 minutes, 10 jobs each): it was held 31 minutes' in l for l in self.log_lines()),
+                        [l for l in self.log_lines() if 'start of w1' in l])
         self.assertEqual(sorted(self.held()), ['w2', 'w3'])
         self.assertIn('run cap: last start sent although the cap was reached: w1 at 2026-11-21T12:31:00Z\n',
                       self.status())
@@ -739,7 +756,7 @@ class Caps(Base):
         self.run_filler()
         self.assertEqual(sorted(self.held()), ['w1', 'w2'])
         os.unlink(path)
-        self.busy(1, runs=0)                              # room, but T3 refuses the start: no longer held by the cap
+        self.busy(11, runs=0)                             # room, but T3 refuses the start: no longer held by the cap
         self.w.api.refuse = {None: ('usage_pacing_hold', 'wait'), 'env-north': ('usage_pacing_hold', 'wait')}
         self.run_filler()
         self.assertEqual((self.started_ids(), self.held()), ([], {}))
@@ -758,16 +775,23 @@ class Caps(Base):
                 self.run_filler()
                 self.assertEqual(self.started_ids(), ['w1'])
 
-    def test_a_failed_count_lets_no_long_held_writer_through_but_its_clock_runs_on(self):
+    def test_a_failed_count_holds_writers_but_the_longest_held_still_goes(self):
+        # #2438: a count that keeps failing neither holds writers for good nor opens the cap
         self.w.runs_down = True
         self.item('w1')
+        self.item('w2')
         self.run_filler()
-        self.busy(45)
+        self.busy(29)
         self.run_filler()
-        self.assertEqual((self.started_ids(), self.held()), ([], {'w1': '2026-11-21T12:00:00Z'}))
-        self.w.runs_down = False                          # GitHub answers again, the cap is reached: it goes at once
+        self.assertEqual((self.started_ids(), sorted(self.held())), ([], ['w1', 'w2']))
+        self.busy(31)
         self.run_filler()
-        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.started_ids(), ['w1'])     # one, the others wait: the cap is not open
+        self.assertTrue(any("start of w1 sent although its repository's hosted jobs could not be counted" in l
+                            for l in self.log_lines()), self.log_lines())
+        self.busy(36)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1', 'w2'])
 
     def test_a_failed_run_count_holds_writer_starts(self):
         self.w.runs_down = True
@@ -776,15 +800,16 @@ class Caps(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1'])
         self.assertTrue(any(l.endswith('waiting w1: the run cap holds writer starts: example/app: could not count '
-                                       'its runs (gh: HTTP 502)') for l in self.log_lines()))
+                                       'its hosted jobs (runs of example/app: gh: HTTP 502)') for l in self.log_lines()),
+                        self.log_lines())
         before = self.log_lines()
         self.w.runs_down = 'gh: HTTP 403\n(request id 7F:21)'    # another error text: the same hold, not logged again
         self.run_filler()
         self.assertEqual(self.log_lines(), before)
         out = io.StringIO()
         sf.status(self.cfg, self.w, out)
-        self.assertIn('run cap: example/app: could not count its runs (gh: HTTP 403 (request id 7F:21)): writers wait\n',
-                      out.getvalue())
+        self.assertIn('run cap: example/app: could not count its hosted jobs (runs of example/app: gh: HTTP 403 (request '
+                      'id 7F:21)): writers wait\n', out.getvalue())
 
     def test_the_start_asks_for_the_model_effort_parent_and_machine(self):
         self.item('w1', machines=['north'], role='worker', isolation='worktree')
@@ -2903,8 +2928,9 @@ class BrokenQueueFiles(Base):
                     {'parents': [dict(lib, ciCheck=' ')]},
                     {'parents': [lib, dict(lib, id='thread-lib2', ciCheck='build')]},         # one repo, two names
                     {'parents': [dict(lib, repo='Example/App')]},                      # not the config's own name
-                    {'runCap': 5}, {'runCap': {'maxRunsPerHour': 0}}, {'runCap': {'maxRunsPer10Minutes': 101}},
-                    {'runCap': {'maxRunsPerHour': '40'}}, {'runCap': {'perHour': 40}},
+                    {'runCap': 5}, {'runCap': {'maxHostedJobsPerHour': 0}},
+                    {'runCap': {'maxHostedJobsPer10Minutes': 5001}}, {'runCap': {'hostedJobsPerWriter': 501}},
+                    {'runCap': {'maxHostedJobsPerHour': '40'}}, {'runCap': {'perHour': 40}},
                     {'runCap': {'maxHoldMinutes': 0}}, {'runCap': {'maxHoldMinutes': 1441}},
                     {'runCap': {'maxHoldMinutes': True}}):
             with self.subTest(bad=bad):
@@ -4598,8 +4624,8 @@ class IdleAlarm(Base):
         text = out.getvalue()
         self.assertIn('local: 0/3 agents, 0/2 writers live (T3); 3 agent / 2 writer slots free', text)
         self.assertIn('queue: 0 item(s); backlog: 0 item(s)', text)
-        self.assertIn('run cap: example/app started 0 runs in the last 10 minutes (at most 20) and 0 in the last hour '
-                      '(at most 100), 0 writers started in the last 10 minutes: writers start', text)
+        self.assertIn('run cap: example/app started 0 hosted jobs in the last 10 minutes (at most 80) and 0 in the last '
+                      'hour (at most 320), 0 writers started in the last 10 minutes (10 jobs each): writers start', text)
         self.assertIn('idle: local 3/3 agents (2/2 writers) free since 2026-11-21T12:00:00Z, 3/3 runs with nothing '
                       'ready for it; last alarm 2026-11-21T12:02:00Z', text)
         self.assertEqual(self.snapshot(), before)           # status writes nothing
@@ -4619,7 +4645,8 @@ class IdleAlarm(Base):
         self.assertNotEqual(self.w.api.notified[1][1], self.w.api.notified[0][1])
         text = self.w.api.notified[1][2]
         self.assertIn('free since 2026-11-21T12:03:00Z; the run cap holds writer starts: example/app: could not count '
-                      'its runs (gh: HTTP 502): check that gh can read its Actions; nothing else ready', text)
+                      'its hosted jobs (runs of example/app: gh: HTTP 502): check that gh can read its Actions; '
+                      'nothing else ready', text)
         self.assertNotIn('queue+backlog empty', text)
         before = self.snapshot()
         self.runs(2, start=19)                              # the same streak: nothing sent, nothing written
@@ -4629,7 +4656,7 @@ class IdleAlarm(Base):
         self.assertIn('3/3 runs with only writers whose runs could not be counted ready for it', out.getvalue())
         self.w.runs_down = False                            # a count that works, but holds: work, so no alarm
         self.cfg['runCap'] = {'maxHoldMinutes': 1440}
-        self.w.runs = [sf.iso(NOW + datetime.timedelta(minutes=m)) for m in range(21, 61) for _ in range(3)]
+        self.w.runs = [sf.iso(NOW + datetime.timedelta(minutes=m)) for m in range(21, 61) for _ in range(9)]
         self.w.now = lambda: NOW + datetime.timedelta(minutes=60)
         for _ in range(4):
             self.run_filler()
@@ -6706,19 +6733,22 @@ MUTATIONS = {
     'run cap: the writer held longest goes first': (
         "if self.overdue(x[0]['id']) else (1, 0)", "if False else (1, 0)",
         'Caps.test_the_writer_held_longest_goes_before_a_higher_priority'),
-    'run cap: a failed count lets no long-held writer through': (
-        "        if isinstance(room, str):\n            return f'the run cap holds writer starts: {repo}: {room}'",
-        "        if isinstance(room, str):\n            return None if self.overdue(it['id']) else f'{NO_COUNT}'",
-        'Caps.test_a_failed_count_lets_no_long_held_writer_through_but_its_clock_runs_on'),
+    'run cap: a failed count still lets the longest held through, one at a time': (
+        "        if self.overdue(it['id']) and not self.past_cap_lately():\n            return None\n"
+        "        if isinstance(room, str):\n            return f'the run cap holds writer starts: {repo}: {room}'\n",
+        "        if isinstance(room, str):\n            return f'the run cap holds writer starts: {repo}: {room}'\n"
+        "        if self.overdue(it['id']) and not self.past_cap_lately():\n            return None\n",
+        'Caps.test_a_failed_count_holds_writers_but_the_longest_held_still_goes'),
+    'run cap: one past a failed count every 5 minutes': (
+        "        elif isinstance(room, str) and self.overdue(it['id']):\n            self.past_cap = ",
+        "        elif isinstance(room, str) and self.overdue(it['id']):\n            _ = ",
+        'Caps.test_a_failed_count_holds_writers_but_the_longest_held_still_goes'),
     'run cap: room ends a hold': (
         "            self.holds.pop(it['id'], None)\n", "",
         'Caps.test_a_hold_ends_when_there_is_room_or_the_item_is_gone'),
     'run cap: a writer started in the last 10 minutes takes room': (
-        "cap['maxRunsPerHour'] - hour) - begun,", "cap['maxRunsPerHour'] - hour),",
+        "- begun * cap['hostedJobsPerWriter'], recent", "- 0, recent",
         'Caps.test_the_run_cap_counts_the_writers_started_in_the_last_10_minutes'),
-    'run cap: the runs list is read as a full page of 100': (
-        "'per_page': 100})", "'per_page': RUN_CAP_MOST})",
-        'Caps.test_a_10_minute_cap_above_30_holds_writer_starts'),
     'run cap: a writer held by a failed count is no work for the idle alarm': (
         "if why and isinstance(self.run_rooms[self.item_repo(it)], str) else [])", "if False else [])",
         'IdleAlarm.test_the_alarm_says_that_a_failed_run_count_holds_the_ready_writers'),
@@ -8570,6 +8600,7 @@ class ModelTiers(Base):
             self.assertTrue(os.path.exists(os.path.join(self.q, held + '.json')), held)
 
     def test_mid_start_crash_and_recovery_preserves_chosen_target(self):
+        self.cfg['runCap'] = {'hostedJobsPerWriter': 1}  # a dozen writers start within 10 minutes here
         self.cfg['modelTiers'] = {
             'writer': [
                 {'provider': 'claude', 'model': 'claude-opus-5-5', 'effort': 'high', 'family': 'claude'},
