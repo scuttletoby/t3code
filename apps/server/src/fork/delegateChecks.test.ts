@@ -35,6 +35,7 @@ import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import type { InstancePace } from "../usage/UsagePacer.ts";
+import { makeWorkAdmissionGate, memoryDrainStore, WorkAdmission } from "../workAdmission.ts";
 import * as UsagePacer from "../usage/UsagePacer.ts";
 import * as DelegateChecks from "./delegateChecks.ts";
 import * as PacingExemption from "./pacingExemption.ts";
@@ -214,6 +215,30 @@ describe("fork delegation checks: runs again", () => {
       yield* hold.started(ThreadId.make("thread:seam-child"));
       yield* hold.release;
     }).pipe(Effect.scoped, Effect.provide(untouched)),
+  );
+
+  // Issue 884: `slots_full` before anything is read, so placement sends a worktree child elsewhere.
+  it.effect("a drained machine refuses a new delegation at seat 1; a retry still passes", () =>
+    Effect.gen(function* () {
+      const gate = yield* makeWorkAdmissionGate({ drainStore: yield* memoryDrainStore });
+      yield* gate.startDrain({ by: "owner", trigger: "owner" });
+      const checks = yield* DelegateChecks.make(host);
+      const seat = (isRetry: boolean) =>
+        checks
+          .beforeWorkspace({
+            isRetry,
+            parent,
+            requested: undefined,
+            runtimeMode: undefined,
+            cwd: "/work/project",
+            target,
+          })
+          .pipe(Effect.provideService(WorkAdmission, gate));
+      const refused = yield* Effect.flip(seat(false));
+      assert.strictEqual(refused.code, "slots_full");
+      assert.include(refused.message, "is draining");
+      assert.deepStrictEqual(yield* seat(true), { target });
+    }).pipe(Effect.provide(untouched)),
   );
 
   const reads = { count: 0 };

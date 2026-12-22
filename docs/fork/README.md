@@ -211,6 +211,35 @@ commits. A missing, unreadable or invalid marker boots open. So does one older t
 nobody lifts lifts itself 2 hours after it was raised, in the running server or at the next start, and
 logs a warning.
 
+## Machine drain route (`/api/fork/machine-drain`)
+
+Drain this machine before it goes away ([#884](https://github.com/scuttletoby/t3code/issues/884) S3).
+Callers and answers follow the update barrier's rules above, with its own token,
+`secrets/machine-drain-token.bin`. Nothing in T3 or the kits calls it yet: the desktop's sleep and
+wake, a drain button, moving the drained threads (S4) and CI runners (S5) come later.
+
+- `POST /api/fork/machine-drain/start` `{by, trigger?}` drains it. `trigger` is `owner` (the
+  default) or `sleep`. The work gate closes as under the barrier, and the drain is kept in
+  `runtime/machine-drain.json`. This machine's placement facts then say it is not available, the
+  drain's reason first, so other machines' placement and the full-machine spill pass it over. A new
+  `delegate_task` or `t3_thread_launch` here, or one a linked machine sends, is refused `slots_full`,
+  so a worktree child goes to a linked machine with room and a sender tries the next machine. A
+  message into a thread, `create_threads`, a scheduled run or a continuation waits at the gate.
+  Draining again keeps the first drain, except that an owner's drain takes over a sleep's.
+  `409` when some work does not go through the gate or the file cannot be written.
+- `GET /api/fork/machine-drain` answers `{draining, drain, drained, startingWork, notPaused}`, read as
+  the barrier's status: `drained` is true once nothing starts through the gate and every thread is at
+  a safe point, so the machine may go.
+- `POST /api/fork/machine-drain/end` `{onlyTrigger?}` undrains it: the file goes first, then the gate
+  opens unless an update hold or the barrier still holds it, and work an update held starts. A wake
+  sends `{"onlyTrigger": "sleep"}`, which leaves an owner's drain on (`state: "none"` with that
+  drain). `409` when the file cannot be removed: the machine stays drained.
+
+**State.** A drain has no time limit. A restart boots drained, as long as the file is there:
+continuations and held work start at the undrain. A file that cannot be read boots drained too,
+since one was written only for a drain. A machine that drops while drained stays drained when it
+comes back. Its parents get the machine-lost notice as before (P10).
+
 ## Machine facts on `t3_environment_read`
 
 Placement design row P3 ("facts out"). `t3_environment_read` returns two optional fields beside

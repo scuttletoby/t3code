@@ -1,0 +1,5 @@
+- Change: Machine drain: a local program with the home's token drains this machine (`/api/fork/machine-drain`): its facts say it is not available, new agent starts here are refused `slots_full` (placement sends them elsewhere), every other new turn, launch and scheduled run waits, and the status says which threads are not yet at a safe point. It has no time limit and survives a restart; a wake ends only a drain its sleep started. Nothing calls it yet.
+- Why: A machine that goes away (shutdown, a closed lid) should stop taking work and leave its running turns at a safe point first (#884 S3).
+- Setting: none
+- Default: always (answers only a local caller with the token)
+- PR: [#2583](https://github.com/scuttletoby/t3code/pull/2583)
