@@ -195,7 +195,7 @@ const settingsFileInstanceIds = (raw: string): Option.Option<ReadonlyArray<strin
  * signed out. Owners are the registry's instances and every id the settings file names, so a file
  * the server could not decode (it then runs on defaults) deletes nothing.
  */
-export const removeUnownedHomes = Effect.fn("ForkCodexHome.removeUnownedHomes")(function* () {
+const removeUnownedHomes = Effect.fn("ForkCodexHome.removeUnownedHomes")(function* () {
   const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
   const owners = new Set<string>([
     ...(yield* registry.listInstances).map((instance) => instance.instanceId),
