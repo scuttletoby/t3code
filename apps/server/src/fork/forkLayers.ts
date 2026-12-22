@@ -25,6 +25,7 @@ import * as PrSteps from "./armedSweep/prStepsRoute.ts";
 import * as AssistantKeeper from "./assistantKeeper.ts";
 import * as AssistantSenderRole from "./assistantSenderRole.ts";
 import * as ChildPullRequestWatch from "./childPullRequestWatch.ts";
+import * as ForkCodexHome from "./codexInstanceHome.ts";
 import * as DelegatedOrphanScan from "./delegatedResults/DelegatedOrphanScan.ts";
 import * as DelegatedResultReminder from "./delegatedResults/DelegatedResultReminder.ts";
 import * as FactsCommands from "./factsCommand.ts";
@@ -137,6 +138,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   OrchestratorEffortNotice.layer,
   // Which thread started a launched, created, forked or scheduled thread (fork issue 808).
   ThreadStarters.layer,
+  // A removed Codex provider's sign-in folder is deleted, and old ones no provider owns (issue 2256).
+  ForkCodexHome.removedProviderHomesLayer,
 );
 
 /**

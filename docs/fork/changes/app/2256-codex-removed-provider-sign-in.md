@@ -1,0 +1,5 @@
+- Change: a removed Codex provider's sign-in folder (`providers/codex/<id>` in the state folder, with its auth.json) is deleted, and at start any such folder no provider owns; a settings file the server cannot read deletes nothing.
+- Why: the folder kept a live refresh token after its provider was gone, and a new provider with the same id started signed in as the old account.
+- Setting: none
+- Default: always
+- PR: [#2497](https://github.com/scuttletoby/t3code/pull/2497)

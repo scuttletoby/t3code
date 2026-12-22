@@ -4,9 +4,15 @@
  * files hold one-line hooks only (seam entries under docs/fork/seams/).
  */
 import { type CodexSettings, ProviderDriverKind, ProviderInstanceId } from "@t3tools/contracts";
+import { fromLenientJson } from "@t3tools/shared/schemaJson";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
+import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import {
@@ -15,6 +21,7 @@ import {
   resolveCodexHomeLayout,
 } from "../provider/Drivers/CodexHomeLayout.ts";
 import { ProviderDriverError } from "../provider/Errors.ts";
+import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as KeptShadowHomes from "./codexKeptShadowHomes.ts";
 
 const DRIVER_KIND = ProviderDriverKind.make("codex");
@@ -168,3 +175,75 @@ export function codexCheckFailureMessage(cause: unknown): string {
   }
   return plain;
 }
+
+const decodeSettingsJson = Schema.decodeUnknownExit(fromLenientJson(Schema.Unknown));
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  value !== null && typeof value === "object" && !Array.isArray(value);
+
+/** The instance ids the settings file names; none when it is missing or does not parse. */
+const settingsFileInstanceIds = (raw: string): Option.Option<ReadonlyArray<string>> => {
+  const parsed = decodeSettingsJson(raw);
+  if (Exit.isFailure(parsed) || !isRecord(parsed.value)) return Option.none();
+  const stored = parsed.value.providerInstances;
+  if (stored === undefined) return Option.some([]);
+  return isRecord(stored) ? Option.some(Object.keys(stored)) : Option.none();
+};
+
+/**
+ * Deletes each `<stateDir>/providers/codex/<id>` (a provider's shadow home and its auth.json) that
+ * no provider owns, so no sign-in outlives its provider and a later one with the same id starts
+ * signed out. Owners are the registry's instances and every id the settings file names, so a file
+ * the server could not decode (it then runs on defaults) deletes nothing.
+ */
+const removeUnownedHomes = Effect.fn("ForkCodexHome.removeUnownedHomes")(function* () {
+  const registry = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
+  const owners = new Set<string>([
+    ...(yield* registry.listInstances).map((instance) => instance.instanceId),
+    ...(yield* registry.listUnavailable).map((provider) => provider.instanceId),
+  ]);
+  const { stateDir, settingsPath } = yield* ServerConfig.ServerConfig;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const root = path.join(stateDir, "providers", "codex");
+  const folders = yield* fs.readDirectory(root).pipe(Effect.orElseSucceed(() => []));
+  if (folders.every((name) => owners.has(name))) return;
+  const named = yield* fs.readFileString(settingsPath).pipe(
+    Effect.map(settingsFileInstanceIds),
+    Effect.orElseSucceed(() => Option.none<ReadonlyArray<string>>()),
+  );
+  if (Option.isNone(named)) return;
+  for (const id of named.value) owners.add(id);
+  for (const name of folders) {
+    const folder = path.join(root, name);
+    if (owners.has(name) || path.dirname(folder) !== root || path.basename(folder) !== name) {
+      continue;
+    }
+    // Removes the links in a shadow home, never what they point to (the shared Codex home).
+    yield* fs.remove(folder, { recursive: true }).pipe(
+      Effect.andThen(
+        Effect.logInfo("Removed the Codex sign-in folder of a removed provider.", {
+          instanceId: name,
+        }),
+      ),
+      Effect.catch((cause) =>
+        Effect.logWarning("Could not remove the Codex sign-in folder of a removed provider.", {
+          instanceId: name,
+          cause: cause.message,
+        }),
+      ),
+    );
+  }
+});
+
+/** At start (old state) and after each provider change, once removed instances have stopped. */
+export const removedProviderHomesLayer = Layer.effectDiscard(
+  Effect.gen(function* () {
+    const changes = yield* (yield* ProviderInstanceRegistry.ProviderInstanceRegistry)
+      .subscribeChanges;
+    yield* removeUnownedHomes();
+    yield* Stream.fromSubscription(changes).pipe(
+      Stream.runForEach(() => removeUnownedHomes()),
+      Effect.forkScoped,
+    );
+  }),
+);
