@@ -10,7 +10,7 @@ and one area's work is one unit: one pull request for its issues, one lens run f
 areas](#focus-and-areas)). Part of fork issue #870 ("orchestrator logic as software, not prose").
 
 Uses the Python 3 standard library. Run `bin/slot-filler` from the kit checkout, or keep
-`common/t3_codex_usage.py`, `common/usage_reserve.py` and `common/t3_api.py` (T3's route client, shared with
+`common/t3_codex_usage.py`, `common/usage_reserve.py`, `common/load_gate.py` and `common/t3_api.py` (T3's route client, shared with
 [unit-watch](../unit-watch/README.md)) inside the kit next to `bin/` when copying it out.
 Run its tests with `python3 -I -B fork-kit/slot-filler/tests/filler.test.py`.
 
