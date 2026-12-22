@@ -222,16 +222,20 @@ terminal included; `--here` runs it in the calling process and is refused inside
    the stopped home is walked again; a pre-copied file stays only if its inode, size, mtime, ctime and mode are
    what the pre-copy saw before and after reading it, and its ctime is at least 2 s older than the pre-copy's start
    (a write in the same clock tick as the read cannot hide), and the copy's file is as the pre-copy left it (same
-   inode, size, mtime, ctime and mode: nothing removed or changed it while it waited); everything else the pre-copy
-   holds is removed (files
-   first, folders with `rmdir`, never a recursive delete) and copied again from the stopped home, each file hashed
-   and fsynced. The database and its WAL, written by T3 up to the stop, are always copied here. The step's facts
-   count what was copied at the stop (`copiedAtStop`, `bytesAtStop`).
-7. **Read-back**: of the files copied at the stop, both the copy and the source are read from disk again; every
-   SHA256 must match (the pre-copy read back the rest, and step 6 saw that neither side changed). One thing the
+   inode, size, mtime, ctime and mode: nothing removed or changed it while it waited). A pre-copied file that
+   changed (the database and its WAL, written by T3 up to the stop, always do) is read once more and only its
+   changed 4 MiB parts are written into the pre-copied file, which is then cut to its new length and fsynced: the
+   stop grows with what T3 wrote since the pre-copy, not with the database's size (#2198). Everything else the
+   pre-copy holds is removed (files first, folders with `rmdir`, never a recursive delete) and copied again from
+   the stopped home, each file hashed and fsynced. The step's facts count what was copied at the stop
+   (`copiedAtStop`: files, `bytesAtStop`: bytes written).
+7. **Read-back**: of a file copied whole at the stop, both the copy and the source are read from disk again; of a
+   pre-copied file, the parts written into the copy are read from disk again (the source was read once, from
+   disk, in step 6). Every SHA256 must match (the pre-copy read back the rest, and step 6 saw that neither side
+   changed). One thing the
    metadata cannot see: a write through a shared writable mmap changes a file's bytes without its mtime or ctime
-   until writeback. T3's data files are not written that way (SQLite writes with `write()`, the database is always
-   copied at the stop, and `-shm` is left out).
+   until writeback. T3's data files are not written that way (SQLite writes with `write()`, the database is read
+   again at the stop whenever T3 wrote it, and `-shm` is left out).
 8. **Manifest**, written LAST (temp file, fsync, rename): every entry with its size, mode and SHA256.
 9. **Start** the same build again, **verify** a new server of the same version runs for the home, then the
    **post hooks**. These run however steps 5-8 ended. The start comes before its journal line, so a full disk
@@ -383,7 +387,7 @@ migrate plus ready, rounded up. Then, each a journalled step (first the `pre-cop
    build and the time limit: the guard reads them.
 4. `cold-copy`, `read-back`, `manifest`: as `copy` does, while T3 is stopped, into a NEW folder
    `<backupDir>/t3-switch-<time>-<old>` (an existing one refuses), plus `extra/`: `runtime/service-state.json` and
-   the unit file; every file copied at the stop read back on both sides. The manifest is written last.
+   the unit file; what was written at the stop read back as `copy` step 7 says. The manifest is written last.
    `t3-golive back` lists these copies beside `t3-copy-*`.
 5. `old-preflight`: the OLD build's `__service-preflight` on the copy's database must say `ready`.
 6. `install-target`: the staged runtime is copied into `runtime/versions/.golive-install-<target>`, checked
@@ -521,7 +525,7 @@ between. _Run again:_ the live build answers 0. _Empty state:_ nothing to read b
 
 Every `copy` and every `switch` writes a whole cold copy of `userdata/` into `backupDir` (a T3 home of 12-14 GB
 makes copies of that size), and `rehearse` leaves its clone in `<backupDir>/t3-rehearsal/`. So that the disk does
-not fill, a switch whose verify passed keeps the newest `keepCopies` (default 2) known-good copies and removes the
+not fill, a switch whose verify passed keeps the newest `keepCopies` (default 1) known-good copies and removes the
 rest, as its last steps, after its post hooks (#1628). Nothing else removes a copy: `copy`, `back`, `rehearse`,
 `settle` and a switch that failed, went back, was refused or was asked to stop (SIGINT, SIGTERM, SIGHUP) prune
 nothing.
@@ -538,7 +542,8 @@ nothing.
 - **Marked first**: a copy is renamed `.removing-<name>`, then removed. A `.removing-*` folder is no copy to `back`,
   `rehearse` or the count, even with its manifest still in it. `status` lists it; the next prune finishes it first.
 - **`*.tar.zst` archives** (hand copies from before the kit) go once `keepCopies` known-good copies are counted, and
-  only those older than the oldest of them.
+  only those older than the oldest of them (by file time). That is every `*.tar.zst` file right in `backupDir`,
+  whatever its name: keep other archives elsewhere.
 - **`t3-rehearsal/`** goes through rehearse's own guard and removal (its mark, no mount, no link, no server on it;
   the mark goes last). The next rehearsal makes it again.
 - **Journal**: each removal is its own `prune` step: `{path, bytes, kind}` before, `removed` or `error` after.
@@ -548,12 +553,13 @@ nothing.
 | Runs again with nothing older than the kept copies                                                   | Nothing removed, no `prune` step                                                                                                                                          |
 | Stopped half-way (killed, machine down) mid-removal                                                  | A `.removing-*` folder is left, never counted; the run needs `settle` as any stopped switch; the guard puts nothing back (verified); the next verified switch finishes it |
 | A removal fails (permission, busy)                                                                   | Journalled (`error`) and said; the switch still ends ok; the folder is whole or `.removing-*`                                                                             |
+| The journal cannot be written during the prune (a full disk)                                         | The prune stops and says so; the switch is verified and ends ok; what is left goes at the next verified switch                                                            |
 | Old folders from older kits (a manifest whose run this journal does not hold, a journal moved aside) | Never counted; removed only when older than `keepCopies` known-good copies                                                                                                |
 | An old copy whose copy run never verified                                                            | Never counted; removed only when older than the kept known-good copies                                                                                                    |
 | `.tar.zst` archives                                                                                  | Kept until `keepCopies` known-good copies are counted, and while newer than the oldest of them                                                                            |
 | Empty or missing `backupDir`                                                                         | Nothing to do                                                                                                                                                             |
 | Fewer than `keepCopies` known-good copies                                                            | Nothing removed but `.removing-*` and `t3-rehearsal/`                                                                                                                     |
-| `keepCopies` missing, or 0, negative, a fraction, text                                               | Missing: 2. Out of range or the wrong type: every command refuses with the machine file named                                                                             |
+| `keepCopies` missing, or 0, negative, a fraction, text                                               | Missing: 1. Out of range or the wrong type: every command refuses with the machine file named                                                                             |
 | A restore stopped half-way (its record names a copy)                                                 | Nothing removed                                                                                                                                                           |
 | The journal or the mount list cannot be read                                                         | Nothing removed                                                                                                                                                           |
 
@@ -1097,7 +1103,7 @@ outside the T3 home (check writes nothing there). `freeFloorMb` is optional (def
 kit's quiet command: thread ids, see [Quiet command](#quiet-command)), `preHooks` and `postHooks` (optional
 lists of absolute paths, run with no arguments; each must be safe to run twice), `quietWaitSeconds` (default
 7200, at least 60: two samples 60 s apart) and `stopLimitSeconds` (default 1800). For `switch`:
-`rehearsalMaxAgeHours` (default 72) and `keepCopies` (default 2, at least 1: the known-good copies a verified
+`rehearsalMaxAgeHours` (default 72) and `keepCopies` (default 1, at least 1: the known-good copies a verified
 switch keeps; 0, a negative number, a fraction, text or `true` is refused by name, never clamped). An unknown key, a
 missing key, a wrong type or a newer `version` is refused by name (the shared loader, `fork-kit/common`).
 

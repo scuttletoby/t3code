@@ -873,6 +873,14 @@ def _report(cfg, adapter, add, notes, runs):
 def _rerun_hint(runs):
     """What status says about a back or switch left half-way: what it left and what the next back does."""
     chain = _chain(runs)
+    if chain[-1]['command'] == 'switch' and any(
+            (s['step'], s['phase']) == ('verify', 'done') and _d(s['data']).get('result') == 'verified'
+            for s in chain[-1]['steps']):
+        hooks = any((s['step'], s['phase']) == ('post-hooks', 'done') for s in chain[-1]['steps'])
+        return (f'the switch verified t3 {_facts(chain[-1], "version")}, so nothing is put back; it stopped after '
+                'that (in its prune of old copies, which the next verified switch finishes'
+                + (')' if hooks else ', or before its post hooks: background jobs may stay paused until they run)')
+                + f'. Then settle: {journal.SETTLE_HINT}')
     named = [r for r in chain if _facts(r, 'way')]
     if not named:
         return ('no way back was begun: take a way back (`t3-golive back` lists the possible ones), or put the home '
