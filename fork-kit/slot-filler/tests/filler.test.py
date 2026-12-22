@@ -423,9 +423,9 @@ class DispatchCheck(Base):
         self.run_filler()
         self.run_filler()
         self.assertEqual(self.started_ids(), [])
-        self.assertEqual(len(self.told()), 2, self.told())   # once each, not every run
-        self.assertIn('PR #5 is merged: a lens never reads a merged or closed pull request', self.told()[0])
-        self.assertIn('PR #6 is closed', self.told()[1])
+        self.assertEqual(len(self.told()), 1, self.told())   # one message for both, not every run
+        self.assertIn('lens-5: PR #5 is merged: a lens never reads a merged or closed pull request', self.told()[0])
+        self.assertIn('lens-6: PR #6 is closed', self.told()[0])
 
     def test_a_writer_waiting_for_a_merge_is_no_retro_lens(self):   # its readyWhen PR is not one it is for
         self.w.prs = {5: dict(green(), state='MERGED')}
@@ -455,8 +455,8 @@ class DispatchCheck(Base):
         self.item('lens-r2', kind='lens', pr=5, round=2)
         self.run_filler()
         self.assertEqual(self.started_ids(), ['lens-r2'])
-        self.assertEqual(sorted(t.split(':')[0] for t in self.told()),
-                         ['[slot filler] not starting fix-r3', '[slot filler] not starting lens-r3'])
+        self.assertEqual([t.split('\n')[0] for t in self.told()],
+                         ['[slot filler] not starting 2 items: fix-r3, lens-r3.'])
         self.assertIn('round 3, past the round cap 2', self.told()[0])
         self.cfg['dispatchCheck'] = {'roundCap': 2, 'repos': {'example/app': {'roundCap': 3}}}   # its own rounds.max
         self.run_filler()
@@ -515,6 +515,38 @@ class DaytimeReview(Base):
         self.assertIn('not starting lens-5: Daytime PRs merge on green with no review; reviews run in the nightly '
                       'audit', told[0])
         self.assertTrue(os.path.exists(os.path.join(self.q, 'lens-5.json')))   # held, not deleted
+
+    def test_a_replaced_nights_lens_goes_aside_once_covered_and_refusals_reach_a_parent_once(self):
+        self.w.prs = {5: green()}
+        self.cfg['nightlyAuditStateDir'] = os.path.join(self.tmp, 'nightly')
+        group = lambda key, units, items, **x: dict(key=key, units=units, items=items, queued=True, **x)  # noqa: E731
+        self.write('nightly/app/nights/2026-11-19.json', json.dumps({'night': '2026-11-19', 'state': 'superseded',
+            'groups': [group('g', ['pr5'], ['na-app-20261119-g-a']), group('h', ['pr6'], ['na-app-20261119-h-a']),
+                       group('k', ['pr7'], ['na-app-20261119-k-a'])]}))
+        self.write('nightly/app/state.json', json.dumps({'units': {}, 'current': {
+            'night': '2026-11-21', 'state': 'open',
+            'groups': [group('g', ['pr5'], ['na-app-20261121-g-a']),                  # pr5 queued afresh
+                       group('k', ['pr7'], ['na-app-20261119-k-a'], kept=True)]}}))   # k kept: it starts
+        for iid in ('na-app-20261119-g-a', 'na-app-20261119-h-a', 'na-app-20261119-k-a', 'lens-5', 'lens-6'):
+            self.item(iid, kind='lens', pr=5, role='review')
+        self.item('na-app-20261119-h-a-fix', pr=5, title='Nightly audit fix app h: fix the lens findings')
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['na-app-20261119-h-a-fix', 'na-app-20261119-k-a'])
+        with open(os.path.join(self.tmp, 'retired', 'na-app-20261119-g-a.json')) as f:   # aside, not deleted
+            self.assertEqual(json.load(f)['retiredReason'],
+                             'night 2026-11-19 was replaced by 2026-11-21, which covers its changes')
+        told = [text for _, _, text in self.w.api.notified]   # one message for three; the covered one is no news
+        self.assertEqual(len(told), 1, told)
+        self.assertTrue(told[0].startswith('[slot filler] not starting 3 items: lens-5, lens-6, na-app-20261119-h-a.'),
+                        told[0])
+        self.assertIn('night 2026-11-19 was replaced by 2026-11-21, which does not cover pr6', told[0])
+        self.assertNotIn('keep it for the night', told[0])
+        self.item('lens-7', kind='lens', pr=5, role='review')
+        self.run_filler()
+        told = [text for _, _, text in self.w.api.notified]   # a later run tells only what is new
+        self.assertEqual(len(told), 2, told)
+        self.assertTrue(told[1].startswith('[slot filler] not starting lens-7: '), told)
 
 
 class SlotCounting(Base):
