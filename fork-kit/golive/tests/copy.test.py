@@ -732,6 +732,21 @@ class Copy(CopyBase):
         self.assertEqual(self.calls(), [])
         self.assertEqual(self.last_run()['end']['result'], 'refused')
 
+    def test_a_home_with_no_database_is_refused_as_nothing_to_protect(self):
+        fx.kill(self.m.server)
+        self.m.server = None
+        shutil.rmtree(self.m.path('home/runtime'))
+        userdata = self.m.path('home/userdata')
+        for name in os.listdir(userdata):
+            if name.startswith('statev2.sqlite') or name == 'server-runtime.json':
+                os.remove(os.path.join(userdata, name))
+        self.m.service(LoadState='not-found', ActiveState='inactive', UnitFileState='', FragmentPath='', MainPID=0)
+        with self.assertRaises(journal.Refused) as e:
+            self.copy()
+        self.assertIn('use the normal installer', str(e.exception))
+        self.assertEqual(self.calls(), [])
+        self.assertEqual(self.last_run()['end']['result'], 'refused')
+
 
 class PreCopy(CopyBase):
     """The copy taken while T3 runs, and the final pass in the stop window that makes it the stopped home's."""
