@@ -29,7 +29,7 @@ try:
 except ImportError:      # Windows: only `worktrees` and `report` run there (no lock, no config)
     fcntl = None
 
-from . import apply as applymod, docs, mainred, prune, report, rules, snapshot
+from . import apply as applymod, docs, mainred, onrelease, prune, report, rules, snapshot
 from .gh import Gh, GhError
 from .work import Work
 
@@ -111,6 +111,11 @@ def load_config(path):
             for k in ('threadId', 'fixLabel'):
                 if mr.get(k) is not None and (not isinstance(mr[k], str) or not mr[k]):
                     raise ConfigError(f'{r["name"]}: mainRed.{k} must be text')
+        if r.get('onRelease') is not None:
+            try:
+                onrelease.check_config(r['name'], r['onRelease'])
+            except ValueError as e:
+                raise ConfigError(str(e))
         repos.append(r)
     if not repos:
         raise ConfigError('"repos" is empty')
@@ -311,6 +316,8 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
                'leave': rs['leave']}
         ctxs[name] = ctx
         actions = []
+        if r.get('onRelease'):
+            findings[name] += onrelease.check(gh, r, rs, write, errors[name])
         try:
             default, prs, mark = snapshot.open_prs(gh, repo)
             open_by_repo[repo.lower()] = prs
