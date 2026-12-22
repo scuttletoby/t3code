@@ -39,7 +39,7 @@ One JSON file ([search.example.json](search.example.json)); commands run in its 
 | `format`        | `"t3-search/1"`                                                                                                             |
 | `seed`, `count` | the search's seed (0 to 2³²−1) and how many variants                                                                        |
 | `params`        | name → `{"values": [...]}` (text, numbers, true/false) or `{"min", "max", "step" (optional)}`                               |
-| `generator`     | `{"command": [program, args...], "version": "..."}`; `timeoutSeconds` optional                                              |
+| `generator`     | `{"command": [program, args...], "version": "..."}`; `timeoutSeconds` optional; `steps` for a [rehearsal](#rehearsals)      |
 | `evaluators`    | a list of `{"id", "command", "version"}`; `kind` `simulator` (default) or `product`; `stage` `all` (default) or `finalists` |
 | `rank`          | the evaluator whose `score` ranks the variants (default: the first); it must run on all of them                             |
 | `features`      | the names of the numbers the rank evaluator reports to tell variants apart                                                  |
@@ -56,6 +56,11 @@ values, or `count` 0) is an honest empty result: no command runs and the page sa
 **Versions.** Change a command's `version` whenever its results can change. A new generator version makes every
 variant again (and scores it again); a new evaluator version scores again without generating.
 
+**Tools.** Every program a spec runs (each command's first word, `run.via`'s and each command's optional `needs`: a
+list of the programs a wrapper script calls, such as `["blender"]`) is found before anything runs. A missing one stops
+the run with exit 2, naming the command and the program, and writes no record: installing it later needs no
+`--retry-failed`.
+
 **Capacity.** With `"via": ["heavy", "--kind", "search", "--mb", "1024"]` every command waits in heavy's memory queue
 and runs in its capped slice ([heavy](../heavy/README.md)); `jobs` is how many may wait or run at once.
 
@@ -63,14 +68,17 @@ and runs in its capped slice ([heavy](../heavy/README.md)); `jobs` is how many m
 
 Each command gets one JSON object on stdin, and the same in environment variables:
 
-| stdin      | environment       | Meaning                                                          |
-| ---------- | ----------------- | ---------------------------------------------------------------- |
-| `variant`  | `SEARCH_VARIANT`  | the variant's key (16 hex digits from its seed and parameters)   |
-| `seed`     | `SEARCH_SEED`     | the variant's own seed                                           |
-| `params`   | `SEARCH_PARAMS`   | its parameters (JSON)                                            |
-| `dir`      | `SEARCH_DIR`      | the generator's output folder (the generator writes here)        |
-| `evalDir`  | `SEARCH_EVAL_DIR` | evaluators only: a folder of the evaluator's own (views go here) |
-| `handmade` | `SEARCH_HANDMADE` | a handmade entry's id (empty for a variant)                      |
+| stdin      | environment       | Meaning                                                           |
+| ---------- | ----------------- | ----------------------------------------------------------------- |
+| `variant`  | `SEARCH_VARIANT`  | the variant's key (16 hex digits from its seed and parameters)    |
+| `seed`     | `SEARCH_SEED`     | the variant's own seed                                            |
+| `params`   | `SEARCH_PARAMS`   | its parameters (JSON)                                             |
+| `dir`      | `SEARCH_DIR`      | the generator's output folder (the generator writes here)         |
+| `evalDir`  | `SEARCH_EVAL_DIR` | evaluators only: a folder of the evaluator's own (views go here)  |
+| `handmade` | `SEARCH_HANDMADE` | a handmade entry's id (empty for a variant)                       |
+| `step`     | `SEARCH_STEP`     | rehearsals, generator only: this step's number (1 to `steps`)     |
+| `steps`    | `SEARCH_STEPS`    | rehearsals: how many steps the variant has                        |
+| `prevDir`  | `SEARCH_PREV_DIR` | rehearsals, generator only: the step before's folder (empty at 1) |
 
 `index` and `evaluator` (the evaluator's id) are on stdin too. For a handmade entry `variant` is `handmade-<id>`, and
 `index` and `seed` are null (empty in the environment) and `params` is `{}`. A command fails with a non-zero exit; its last stderr
@@ -90,6 +98,35 @@ gives `score`, `pass` or both. `approaches` are optional: the ways a person meet
 point, a learner type), each with a score and optionally a PNG view relative to `evalDir`. A
 [view-coverage](../view-coverage/README.md) run makes such views: its states are approaches and its weakest state is
 the worst.
+
+## Scene adapters
+
+A scene (an OpenUSD stage, a Blender file) is made and looked at by project commands like any other design: the
+generator writes the scene into `dir` (a `.usda` file is text, so it needs no library), and an evaluator renders its
+approaches with the project's own tool into `evalDir` as PNG views. The kit itself depends on neither tool.
+
+```json
+"generator": { "command": ["./adapter/make-stage.py"], "version": "2" },
+"evaluators": [
+  { "id": "walk", "command": ["blender", "-b", "--python", "adapter/walk.py", "--"], "version": "4" },
+  { "id": "render", "stage": "finalists", "command": ["./adapter/usd-views.sh"], "needs": ["usdrecord"], "version": "1" }
+]
+```
+
+On a machine without Blender or OpenUSD the run stops before it starts, naming what is missing (see **Tools**).
+
+## Rehearsals
+
+A design that only shows itself over time (a season, a town growing, a longer history) is one variant with
+`"steps": N` on the generator. The generator is called once per step: step `k` writes `out/step-<k>/` (its `dir`) and
+reads the step before from `prevDir`. Evaluators run once all steps are done, with `dir` the variant's `out/` (every
+step's folder) and `steps`.
+
+The variant's record is rewritten after each step that ended. A run stopped in step 7 resumes at step 7 (its
+half-written folder made again), not at step 1; a step that failed is the variant's error ("generator step 7 of 12")
+and, with `--retry-failed`, the next run resumes there. A larger `steps` keeps the steps done and runs only the new
+ones; a smaller one drops the later step folders. Either scores the variant again. A new generator version, or adding
+or removing `steps`, makes every variant again.
 
 ## Finalists
 
@@ -143,7 +180,8 @@ had any, and a results folder made before handmade entries existed is reused as 
 `DIR/search.json` is the whole result for a script or an agent (no times in it: a rerun with the same inputs writes
 the same bytes); `DIR/search.html` is one self-contained page for T3's HTML preview or any browser.
 
-Work is kept under `DIR/variants/<key>/` (handmade entries: `DIR/handmade/<id>/`): the generator's `out/`,
+Work is kept under `DIR/variants/<key>/` (handmade entries: `DIR/handmade/<id>/`): the generator's `out/` (a
+rehearsal's `out/step-<k>/`),
 `generated.json`, and per evaluator `eval-<id>/` and `eval-<id>.json`. A record is written (to a temporary name, then renamed) only after its command ended, so a run stopped
 half-way leaves no record that is later trusted, and the next run does only the missing or stale variants. A run first
 removes the previous `search.json` and `search.html`, so a stopped run leaves no report a reader could take for it.
