@@ -42,7 +42,10 @@ def run_tests(path, command, files, env):
     """(exit code, output) of the command with {files} replaced by the quoted file names; its whole process group is
     killed when it runs over TIMEOUT."""
     line = command.replace('{files}', ' '.join(shlex.quote(f) for f in files))
-    p = subprocess.Popen(['bash', '-c', line], cwd=path, env={k: v for k, v in env.items() if not HIDDEN_ENV.search(k)},
+    # No bytecode: a .pyc from the head run has the same size and mtime second as a one-character fix taken out,
+    # so Python would run the head's code again on the base.
+    env = {**{k: v for k, v in env.items() if not HIDDEN_ENV.search(k)}, 'PYTHONDONTWRITEBYTECODE': '1'}
+    p = subprocess.Popen(['bash', '-c', line], cwd=path, env=env,
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                          errors='replace', start_new_session=True)
     try:

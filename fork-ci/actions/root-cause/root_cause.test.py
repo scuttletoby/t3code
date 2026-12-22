@@ -545,6 +545,8 @@ class ProveTheTestFailsOnBase(unittest.TestCase):
         gh = FakeGh('Fixes #5', {5: bug()})
         self.assertEqual(run(gh, '--mode', 'require', '--prove', 'true', '--command', 'python3 x.py')[0], 1)
         self.assertEqual(gh.calls, [])
+        _, out, _, _ = run(FakeGh('Fixes #5', {5: bug()}), '--prove', 'true', '--command', 'python3 {files}')
+        self.assertEqual((out['status'], out['proof']), ('lacking', 'skipped'))
 
 
 if __name__ == '__main__':
