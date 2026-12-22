@@ -28,6 +28,7 @@ import { asPlaced } from "./placedWorktree.ts";
 import * as PlacementAdvice from "./placementAdvice.ts";
 import { makePlacementPicks, pickKey } from "./placementPicks.ts";
 import { readPlacementForThisOs } from "./placementRead.ts";
+import { refuseOverseerWait } from "./overseerProviders.ts";
 
 type Scope = McpInvocationContext.McpInvocationScope;
 type DelegateTask = (
@@ -118,6 +119,8 @@ export const delegate = Effect.fn("PlacementEnforce.delegate")(function* (
   input: OrchestratorMcpDelegateTaskInput,
   delegateTask: DelegateTask,
 ): Effect.fn.Return<OrchestratorMcpDelegateTaskResult | undefined, OrchestratorMcpFailure> {
+  // An overseer thread on Codex or Antigravity never waits on its child (issue 1510 S4).
+  yield* refuseOverseerWait(scope.thread, "delegate_task", input);
   if (input.target?.environmentId !== undefined || input.target?.projectId !== undefined) {
     return undefined;
   }

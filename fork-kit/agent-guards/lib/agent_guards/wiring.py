@@ -59,6 +59,9 @@ HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'memory-index-guard', '
 CLOSED = {'actions-disable-guard', 'leak-guard', 'usage-guard'}   # a missing or failed hook refuses
 # a gated hook runs only in a session whose environment carries its marker (overseer-guard: T3's server sets it)
 GATES = {'overseer-guard': ('T3CODE_THREAD_ROLE', 'overseer')}
+# set by fork-kit/provider-hooks when Codex or Antigravity runs a hook: a gated hook then runs and looks up the role
+# itself (overseer-guard: T3's overseer-threads.json), since those CLIs carry no per-thread marker on their process
+PROVIDER_ENV = 'PROVIDER_HOOKS'
 FAST = 'agent-guards-fast'                       # the fast path (bin/agent-guards-fast), linked beside the hooks
 FAST_HOOKS = ('actions-disable-guard', 'capacity-pipe-guard', 'leak-guard', 'memory-index-guard',
               'rule-guard')   # run on every Bash call
@@ -122,7 +125,8 @@ def command(hook, bin_dir=BIN, python='/usr/bin/python3'):
     path = f'{bin_dir}/{hook}'
     gate = GATES.get(hook)
     # a gated hook: nothing to do (exit 0, no Python) unless the session carries its marker
-    only = f'[ "${gate[0]}" = {gate[1]} ] || exit 0; ' if gate else ''
+    # (or when provider-hooks runs it for Codex or Antigravity: the hook then finds the role itself)
+    only = f'[ "${gate[0]}" = {gate[1]} ] || [ -n "${PROVIDER_ENV}" ] || exit 0; ' if gate else ''
     # f: the fast path when it is there and not empty (an older install, a missing or empty file: the hook as before)
     fast, run = ((f'f={bin_dir}/{FAST}; [ -r "$f" ] && [ -s "$f" ] || f=; ', f'{python} -IBS ${{f:+"$f"}} "$g"')
                  if hook in FAST_HOOKS else ('', f'{python} -IB "$g"'))
