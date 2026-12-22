@@ -29,6 +29,7 @@ import * as DesktopBackendPool from "../backend/DesktopBackendPool.ts";
 import * as DesktopHomeOwner from "../backend/DesktopHomeOwner.ts";
 import * as DesktopLocalEnvironmentAuth from "../backend/DesktopLocalEnvironmentAuth.ts";
 import * as DesktopEnvironment from "./DesktopEnvironment.ts";
+import * as ForkDesktopBackendPort from "./forkDesktopBackendPort.ts";
 import * as DesktopLegacyLocalStorage from "./DesktopLegacyLocalStorage.ts";
 import * as DesktopLifecycle from "./DesktopLifecycle.ts";
 import * as DesktopLinuxUrlHandler from "./DesktopLinuxUrlHandler.ts";
@@ -101,6 +102,8 @@ const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(functio
     } as const;
   }
 
+  const forkStoredPort = yield* ForkDesktopBackendPort.storedSelection();
+  if (Option.isSome(forkStoredPort)) return forkStoredPort.value;
   const net = yield* NetService.NetService;
   for (let port = DEFAULT_DESKTOP_BACKEND_PORT; port <= MAX_TCP_PORT; port += 1) {
     let availableOnEveryHost = true;
@@ -113,6 +116,7 @@ const resolveDesktopBackendPort = Effect.fn("resolveDesktopBackendPort")(functio
     }
 
     if (availableOnEveryHost) {
+      yield* ForkDesktopBackendPort.remember(port);
       return {
         port,
         selectedByScan: true,
