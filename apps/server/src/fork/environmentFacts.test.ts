@@ -33,6 +33,7 @@ import * as ThreadCommandExecutor from "../orchestration-v2/ThreadCommandExecuto
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as Settings from "../serverSettings.ts";
+import type { KitReading } from "../slots/KitFacts.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as EnvironmentFacts from "./environmentFacts.ts";
 import { type FactsCommandResult, FactsCommands } from "./factsCommand.ts";
@@ -72,7 +73,7 @@ interface World {
   /** This server's `factsCommand` runs; `"missing"`: no runner here. Default: never asked. */
   readonly facts?: ((factsCommand: string) => Effect.Effect<FactsCommandResult>) | "missing";
   /** The slot gate's last read of the host kit's learned agent costs. Default: none yet. */
-  readonly kitCosts?: Readonly<Record<string, number>>;
+  readonly kit?: KitReading;
 }
 
 const settingsGoneAfterFirstRead = () => {
@@ -123,7 +124,7 @@ const layerWorld = (world: World) =>
       ? Layer.empty
       : Layer.mock(SlotGate.SlotGate)({
           usage: world.usage ?? Effect.succeed(usageOf(1)),
-          kitCosts: Effect.succeed(world.kitCosts ?? {}),
+          kitReading: Effect.succeed(world.kit ?? { costs: {}, tier: "unknown" }),
         }),
     world.facts === "missing"
       ? Layer.empty
@@ -166,6 +167,7 @@ const readFacts = (world: World) =>
       readonly placement?: Record<string, unknown>;
       readonly fileLinks?: unknown;
       readonly agentCostMb?: unknown;
+      readonly capacityTier?: unknown;
     };
     // The host's own key is checked once, below; the other facts are compared without it.
     const { hostKey, ...placement } = result.placement ?? {};
@@ -178,13 +180,18 @@ const readFacts = (world: World) =>
     ),
   );
 
-it.effect("this machine's read carries hostResources, placement and its kit's agent costs", () =>
+it.effect("this machine's read carries hostResources, placement and its kit's costs and tier", () =>
   Effect.gen(function* () {
     yield* TestClock.setTime(1_800_000_000_000);
-    const result = yield* readFacts({ kitCosts: { "agent-writer": 2048, "agent-light": 384 } });
+    const result = yield* readFacts({
+      kit: { costs: { "agent-writer": 2048, "agent-light": 384 }, tier: "full" },
+    });
     expect(result.agentCostMb).toEqual({ "agent-writer": 2048, "agent-light": 384 });
-    // No kit, or none read yet: left out, never an empty object.
-    expect((yield* readFacts({})).agentCostMb).toBeUndefined();
+    expect(result.capacityTier).toBe("full");
+    // No kit, or none read yet: no costs, never an empty object; the tier says which.
+    const unread = yield* readFacts({});
+    expect(unread.agentCostMb).toBeUndefined();
+    expect(unread.capacityTier).toBe("unknown");
     expect(result.hostResources).toEqual(host);
     // The same on every server of this host, and no host name in it.
     expect(result.hostKey).toMatch(/^[0-9a-f]{16}$/u);

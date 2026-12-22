@@ -713,6 +713,12 @@ describe("a machine's memory from its t3_environment_read answer", () => {
     expect(
       FillerDelegate.memoryOf("e", answer({ ...bytes, agentCostMb: { "agent-light": -1 } })),
     ).toEqual({ environmentId: "e", availableMb: 2048 });
+    // Its capacity gate's tier, as it says it (the filler sends no writer where it cannot pass).
+    expect(FillerDelegate.memoryOf("e", answer({ ...bytes, capacityTier: "none" }))).toEqual({
+      environmentId: "e",
+      availableMb: 2048,
+      capacityTier: "none",
+    });
     expect(FillerDelegate.memoryOf("e", answer({ placement: { labels: [] } }))).toEqual({
       environmentId: "e",
       error: "no memory in its answer",
