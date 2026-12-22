@@ -34,6 +34,7 @@ import { mcpFailuresByEnvironmentAtom } from "../../state/presentation";
 import { McpSessionSignIn } from "../chat/McpSignInAction";
 import { useMcpSignInDialog } from "../chat/McpSignInDialog";
 import { ProviderInstanceIcon } from "../chat/ProviderInstanceIcon";
+import * as ForkMcpRows from "../fork/mcpFailureRows/ForkMcpFailureRows"; // Fork: issue 2101
 import { ManagedControl } from "../ManagedPolicy";
 import { McpServerIcon } from "../McpServerIcon";
 import {
@@ -128,10 +129,13 @@ function ToolsSections({ environmentId }: { readonly environmentId: EnvironmentI
   const projects = projectScoped
     ? scope.members.filter((member) => member.environmentId === environmentId)
     : [];
-  const failures = mcpFailuresInScope(
-    useAtomValue(mcpFailuresByEnvironmentAtom),
-    environmentId,
-    projectScoped ? projects.map((project) => project.id) : null,
+  // Fork: one row per agent-config server (issue 2101)
+  const failures = ForkMcpRows.onePerServer(
+    mcpFailuresInScope(
+      useAtomValue(mcpFailuresByEnvironmentAtom),
+      environmentId,
+      projectScoped ? projects.map((project) => project.id) : null,
+    ),
   );
   const rememberedApprovals =
     settings?.codexMcpToolApprovals.filter(
@@ -205,6 +209,7 @@ function ToolsSections({ environmentId }: { readonly environmentId: EnvironmentI
                         {checkout?.label ?? projectId}
                       </span>
                     ) : null}
+                    {ForkMcpRows.projects(failures, checkouts, name, failure.instanceId, definedBy)}
                   </span>
                 }
                 description={
