@@ -214,6 +214,19 @@ class Reads(unittest.TestCase):
         tight = dict(DEFAULTS, maxSleepSeconds=10)
         self.assertIsNotNone(G.verdict('sleep 30 && ls out/', tight))
 
+    def test_a_long_sleep_before_an_action_is_a_time_gate_also_in_the_background(self):
+        """#2387: `sleep N && cmd` gates an action on a guessed time; the background hid it from the wait check."""
+        for cmd in ('sleep 600 && gh pr merge 5 --squash', 'sleep 1800; ./deploy.sh',
+                    "bash -c 'sleep 900 && vp run build'", 'sleep 100; sleep 100; make'):
+            with self.subTest(cmd):
+                self.assertIsNotNone(G.verdict(cmd, DEFAULTS))
+                found = G.verdict(cmd, DEFAULTS, background=True)
+                self.assertEqual(found and found[2], 'gate')
+                self.assertIn('guessed', G.reason(*found, DEFAULTS))
+        for cmd in ('sleep 60 && ./deploy.sh', 'sleep 200', 'for i in 1 2; do ./x && break; sleep 200; done'):
+            with self.subTest(cmd):
+                self.assertIsNone(G.verdict(cmd, DEFAULTS, background=True))
+
     def test_broken_or_deep_text_never_crashes(self):
         for cmd in ('while', 'do done; ;; ((', 'for i in; do', 'sleep', 'sleep x; gh run view',
                     '$(' * 200 + 'sleep 1', 'bash -c ' * 30 + 'ls', 'x' * 200000):

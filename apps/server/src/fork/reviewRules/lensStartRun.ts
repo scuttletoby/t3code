@@ -152,6 +152,13 @@ export interface LensStartWorld {
   readonly start: (child: LensStartChild) => Effect.Effect<StartAnswer>;
   /** The head's failed checks, each check's newest run (a red head's known-flake read); absent: never read. */
   readonly readRedChecks?: (head: string) => Effect.Effect<ReadonlyArray<RedCheck>, LensReadError>;
+  /** One REST read of the pull request's state and commits (ci_rerun's check); null: GitHub does not know it. */
+  readonly readPullRefs?: (
+    number: number,
+  ) => Effect.Effect<
+    { readonly open: boolean; readonly base: string; readonly head: string } | null,
+    LensReadError
+  >;
   /** An issue's state; null: GitHub does not know the number. */
   readonly readIssue?: (number: number) => Effect.Effect<IssueState | null, LensReadError>;
   /** Registers the wait on the head's CI checks that starts the lenses (lens_start {afterCi}). */
