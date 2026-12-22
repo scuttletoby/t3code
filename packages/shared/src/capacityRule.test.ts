@@ -27,8 +27,8 @@ describe("capacity files", () => {
 
   it("refuses an old rule file without a key the build needs", () => {
     const old: Record<string, unknown> = clone(ruleJson);
-    delete old.writers;
-    expect(parseCapacityRule(old)).toEqual({ ok: false, errors: ["rule.writers: missing"] });
+    delete old.growthRoom;
+    expect(parseCapacityRule(old)).toEqual({ ok: false, errors: ["rule.growthRoom: missing"] });
   });
 
   it("refuses a rule file from a newer build, by its format and by an unknown key", () => {
@@ -54,13 +54,13 @@ describe("capacity files", () => {
 
   it("refuses kinds the rule names but does not have", () => {
     const bad = clone(ruleJson) as Record<string, any>;
-    bad.writers.kind = "job-build";
+    bad.unknownKinds.other = "job-build";
     bad.unknownKinds.job = "job-missing";
     expect(parseCapacityRule(bad)).toEqual({
       ok: false,
       errors: [
         'rule.unknownKinds.job: "job-missing" is not a job kind',
-        'rule.writers.kind: "job-build" is not a agent kind',
+        'rule.unknownKinds.other: "job-build" is not a agent kind',
       ],
     });
   });
@@ -248,7 +248,8 @@ describe("capacity rule", () => {
 
   it("learns the swap trend on the first read: the calm wait starts there, ends on a known trend", () => {
     // Full swap of old cold pages (300 of 4096 MB free), nothing stalling: never a signal by itself.
-    const coldSwap = facts({ swap: { totalMb: 4096, freeMb: 300 } });
+    // No PSI on this machine: the swap trend counts only there.
+    const coldSwap = facts({ swap: { totalMb: 4096, freeMb: 300 }, psi: null });
     const first = capacityDecision(CAPACITY_RULE, {
       facts: coldSwap,
       ask: { kind: "agent-light" },
@@ -283,14 +284,14 @@ describe("capacity rule", () => {
     // second one at least `elevatedConfirmSeconds` later, still filling.
     const fallMb = CAPACITY_RULE.pressure.swapFillingMb + 1;
     const filling = capacityDecision(CAPACITY_RULE, {
-      facts: facts({ swap: { totalMb: 4096, freeMb: 300 - fallMb } }),
+      facts: facts({ swap: { totalMb: 4096, freeMb: 300 - fallMb }, psi: null }),
       ask: { kind: "agent-light" },
       previous: third.pressure,
       nowMs: 70_000,
     });
     expect(filling.pressure).toMatchObject({ level: "ok", elevatedSeenMs: 70_000 });
     const stillFilling = capacityDecision(CAPACITY_RULE, {
-      facts: facts({ swap: { totalMb: 4096, freeMb: 300 - 2 * fallMb } }),
+      facts: facts({ swap: { totalMb: 4096, freeMb: 300 - 2 * fallMb }, psi: null }),
       ask: { kind: "agent-light" },
       previous: filling.pressure,
       nowMs: 70_000 + CAPACITY_RULE.pressure.elevatedConfirmSeconds * 1000,

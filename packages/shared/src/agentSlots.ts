@@ -34,7 +34,7 @@ export interface CapacityRefusal {
   readonly reason: string;
   /**
    * Free MB and the agent's cost (budget); agents counted and the ceiling (ceiling), or the floor
-   * (unreadable); writers counted (writers); else agents counted.
+   * (unreadable); else agents counted.
    */
   readonly used: number;
   readonly max: number;
@@ -459,8 +459,6 @@ export function capacityRefusalReason(
       return `only ${used} MB of memory is free for new work on ${where}, and this agent needs ${max} MB`;
     case "ceiling":
       return `${used} agents are running or starting on ${where}, and the limit is ${max} now`;
-    case "writers":
-      return `${used} writing agents are running or starting on ${where}, as many as its build room allows`;
     case "starting":
       return `the slot gate on ${where} started a short while ago and waits for about a minute of calm memory readings`;
     case "unreadable":
