@@ -932,6 +932,16 @@ class Script(unittest.TestCase):
         self.assertTrue(os.path.isfile(os.path.join(KIT, 'bootstrap.sh')))
         self.assertIn('/opt/fork-fleet/desk-install check', src)
 
+    def test_the_linux_desktop_guide_names_every_package_it_installs(self):
+        """#929 item 10: a Linux desktop (not WSL) has no starter, so its owner installs by hand what this script's
+        $Packages installs in the distro; the README's Linux section must name each one."""
+        packages = re.search(r"for p in ([a-z0-9. -]+); do dpkg -s", text().decode('ascii')).group(1).split()
+        readme = slurp(os.path.join(KIT, 'README.md'))
+        section = readme[readme.index('## A Linux desktop (not WSL)'):]
+        section = section[:section.index('\n## ', 1)]
+        for p in packages:
+            self.assertRegex(section, r'(?<![\w-])' + re.escape(p) + r'(?![\w-])', p)
+
 
 if __name__ == '__main__':
     unittest.main()
