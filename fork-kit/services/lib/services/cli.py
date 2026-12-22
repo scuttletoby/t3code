@@ -220,13 +220,14 @@ def install_one(cfg, project):
             say(f'wrote {path}')
             reload[(s.scope, s.user)] = reload.get((s.scope, s.user), []) + [s]
     for s in svcs:      # written by a run stopped before its reload, or edited since: systemd still has the old one
-        if (s.scope, s.user) not in reload:
+        if s not in reload.get((s.scope, s.user), []):
             try:
                 p = show(cfg, s.scope, s.user, units.unit_name(s.project, s.name))
+                stale = p.get('NeedDaemonReload') == 'yes' or p.get('LoadState') != 'loaded'
             except Failed:
-                continue
-            if p.get('NeedDaemonReload') == 'yes' or p.get('LoadState') != 'loaded':
-                reload[(s.scope, s.user)] = [s]
+                stale = True            # unknown: the reload below says why it cannot reach that manager
+            if stale:
+                reload[(s.scope, s.user)] = reload.get((s.scope, s.user), []) + [s]
     for (scope, user), changed in sorted(reload.items()):
         systemctl(cfg, scope, user, 'daemon-reload')
         say(f'reloaded the {scope} manager' + (f' of {user}' if scope == 'user' else ''))
@@ -278,7 +279,8 @@ def control(cfg, verb, project, name):
         raise Failed(f'{project}/{name}: not installed: run `fork-services install {project}` as root first')
     svc, user = declared.get(key), there[key]['user']
     if verb == 'start' and svc is None:
-        raise Failed(f'{project}/{name} is no longer declared: not started (uninstall removes it)')
+        raise Failed(f'{project}/{name}: not started: ' + (problems[0] if project in unreadable else
+                                                            'no longer declared (uninstall removes it)'))
     args = {'start': ('enable', '--now'), 'stop': ('disable', '--now'), 'restart': ('restart',)}[verb]
     systemctl(cfg, key[0], user, *args, '--', units.unit_name(project, name))
     say(f'{project}/{name}: {verb} done')
