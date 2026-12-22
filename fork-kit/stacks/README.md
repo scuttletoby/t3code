@@ -5,8 +5,8 @@ stack a lease on a block of host ports that no other stack on the host has, one 
 hold), a teardown that leaves no container, volume or network behind, and a list that marks stale stacks. It names no
 project: the caller passes the stack's name, compose file and port offsets; the host's facts live in the machine file.
 
-Part of [#994](https://github.com/scuttletoby/t3code/issues/994) (S3a). Busy counting for idle restarts (S4), the
-reaper (S6) and placement, GPU and previews (S7) come later.
+Part of [#994](https://github.com/scuttletoby/t3code/issues/994) (S3a, S4). The reaper (S6) and placement, GPU and
+previews (S7) come later.
 
 Used from a checkout of the fork for now: `python3 -I -B fork-kit/stacks/bin/stacks ...`, a link to it, or
 `import stacks` with `fork-kit/stacks/lib` on the path. No installer yet.
@@ -21,6 +21,7 @@ with st.hold(name, owner):                  # StackBusy at once, naming the hold
     st.teardown(name)                       # containers, volumes and networks gone; the lease stays
     st.release(name)                        # teardown, then the lease gone
 st.list()                                   # every stack and orphan: lease, containers, busy, heldBy, stale
+st.in_use()                                 # [(name, why)] of held or running stacks: the host is busy
 ```
 
 `Stacks(..., owner_alive=fn)` marks a stack stale when `fn(owner)` is `False`. `host_lock(what)` runs one step at a
@@ -36,9 +37,23 @@ stacks acquire NAME --port web=0 --port db=3 [--owner O]   # prints the lease
 stacks teardown NAME [--stop-seconds N]
 stacks release NAME [--stop-seconds N]
 stacks hold NAME [--owner O] -- COMMAND ...               # stacks commands COMMAND runs act under the hold
+stacks busy [--json]                                     # is a stack held or running here? (free/v1)
 ```
 
 Exit codes: `0` done, `2` refused or failed (the reason on stderr), `75` busy (another command holds the stack).
+
+## Busy for idle restarts
+
+`stacks busy` answers by [free/v1](../common/FREE.md): exit `75` and a reason naming the stacks while one is held
+(leased or not) or leased with all its containers running; `0` otherwise. A stale stack (nothing runs, a stopped
+container, an orphan) is free. A damaged lease is busy, as whether it runs cannot be told; so is anything it cannot
+read (a state root or lock folder it cannot list, a machine file it refuses, a Docker that fails): `cannot tell: ...`.
+A host with no state root yet, or with no `stacks` section (or no machine file), runs no stacks and is free. Docker is
+asked only about leases nobody holds, so a host without stacks never wakes it.
+
+[stacks-busy](../common/free/stacks-busy) is the free script for it: name a root-owned copy in update-policy's
+`busyScripts` (or a desk's `freeCommand`). It asks the Docker its caller reaches (as root: the system one); stacks on
+a rootless Docker are not seen as running there, so list that user in update-policy's `containerUsers` too.
 
 ## The machine file
 
