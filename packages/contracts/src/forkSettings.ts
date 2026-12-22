@@ -63,6 +63,11 @@ import { ThreadRolesFromSettingsFile, ThreadRolesPatch } from "./threadRoles.ts"
 import { AssistantSettingsFromSettingsFile, AssistantSettingsPatch } from "./assistant.ts";
 import { ArmedSweepSettingsFromSettingsFile, ArmedSweepSettingsPatch } from "./forkArmedSweep.ts";
 import {
+  DEFAULT_ORCHESTRATOR_STATE_SETTINGS,
+  OrchestratorStateSettingsFromSettingsFile,
+  OrchestratorStateSettingsPatch,
+} from "./forkOrchestratorState.ts";
+import {
   StopFinishedChildrenSettingsFromSettingsFile,
   StopFinishedChildrenSettingsPatch,
 } from "./stopFinishedChildren.ts";
@@ -109,6 +114,7 @@ export * from "./forkIssuesConfig.ts";
 export * from "./forkMcpProfileFacts.ts";
 export * from "./forkNeedsYouSteps.ts";
 export * from "./forkOwnerQuestionList.ts";
+export * from "./forkOrchestratorState.ts";
 export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
 export * from "./forkRemovedProviderInstances.ts";
@@ -225,6 +231,10 @@ export const ForkServerSettingsFields = {
   stopFinishedChildren: StopFinishedChildrenSettingsFromSettingsFile,
   /** A pull request a delegated child links is watched for its parent (issue 851); off. */
   childPullRequestWatch: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** Commands whose output state_now and the handoff add under their names (issue 851); none. A bad value reads as none. */
+  orchestratorState: OrchestratorStateSettingsFromSettingsFile.pipe(
+    Schema.withDecodingDefault(Effect.succeed(DEFAULT_ORCHESTRATOR_STATE_SETTINGS)),
+  ),
   /** A delegated task's usage-limit stop is reported to its parent once per account and window (issue 881); off. */
   limitReportOnce: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   /** Lanes under a project's orchestrator (issue 1156); off. A bad value reads as off, a bad lane drops alone. */
@@ -310,6 +320,8 @@ export const ForkServerSettingsPatchFields = {
   /** Strict: a save refuses a bad value or an unknown field. */
   stopFinishedChildren: Schema.optionalKey(StopFinishedChildrenSettingsPatch),
   childPullRequestWatch: Schema.optionalKey(Schema.Boolean),
+  /** Strict: a save refuses a bad source, a name listed twice or an unknown field. */
+  orchestratorState: Schema.optionalKey(OrchestratorStateSettingsPatch),
   limitReportOnce: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses a bad lane name or definition; `null` removes one lane. */
   lanes: Schema.optionalKey(LanesSettingsPatch),
@@ -397,6 +409,8 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   assistant: "merge-fields",
   stopFinishedChildren: "merge-fields",
   childPullRequestWatch: "replace",
+  // One list: a save replaces it whole, so the strict check sees the value that is saved.
+  orchestratorState: "replace",
   limitReportOnce: "replace",
   // One lane per entry, so two saves for different lanes keep both.
   lanes: { fields: { enabled: "replace", definitions: { replaceEntries: {} } } },

@@ -152,6 +152,7 @@ import {
 import * as RecoveryCancels from "./recoveryCancels.ts";
 import { handoffMessageText } from "./handoffMessage.ts";
 import { readStateLists } from "../orchestratorState.ts";
+import { OrchestratorStateSources } from "../orchestratorStateSources.ts";
 import { HANDOFF_SETTLE_CHECK_MS, HANDOFF_SETTLE_MS } from "./handoffQuiet.ts";
 import * as ThreadQueueGate from "../threadQueueGate.ts";
 import { relayShowsFinish } from "./handoffRelayView.ts";
@@ -348,6 +349,8 @@ export const make = Effect.gen(function* () {
   const endWork = yield* makeEndBackgroundWork;
   const waits = yield* Effect.serviceOption(Waits);
   const scheduled = yield* Effect.serviceOption(ScheduledTaskService.ScheduledTaskService);
+  // The `orchestratorState` sources, run again for each handoff (none: no lines).
+  const stateSources = yield* Effect.serviceOption(OrchestratorStateSources);
   // One per waiting thread; any event of that thread completes it, so the wait reads again.
   const wakes = new Map<ThreadId, Deferred.Deferred<void>>();
   // Completed by a request or run change of any thread (a child's request shows on its parent), so
@@ -1541,12 +1544,14 @@ export const make = Effect.gen(function* () {
               },
             );
             // The thread's open waits and scheduled tasks, so the new session sets no second wake.
-            const lists = yield* readStateLists({
-              waits,
-              scheduled,
-              threadId,
-              projectId: read.records.thread.projectId,
-            });
+            const ids = { threadId, projectId: read.records.thread.projectId };
+            const [lists, sourceLines] = yield* Effect.all(
+              [
+                readStateLists({ waits, scheduled, ...ids }),
+                Option.isNone(stateSources) ? Effect.succeed([]) : stateSources.value.lines(ids),
+              ],
+              { concurrency: "unbounded" },
+            );
             return handoffMessageText({
               records: {
                 ...read.records,
@@ -1569,6 +1574,7 @@ export const make = Effect.gen(function* () {
               newerMessages: read.newerMessages,
               waits: lists.waits,
               scheduledTasks: lists.scheduledTasks,
+              stateSources: sourceLines,
             });
           }),
           attachments: [],
