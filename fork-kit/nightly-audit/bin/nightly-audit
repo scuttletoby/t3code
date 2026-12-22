@@ -859,6 +859,10 @@ class Audit:
             if g.get('queued'):
                 continue
             ids = self.item_ids(p, cur, g)
+            for k in g['units']:
+                u = cur['units'][k]
+                if u['pr'] and 'cause' not in u:     # read once: a re-queued brief gets the same text
+                    u['cause'] = self.cause_notes(p, u['pr'])
             for seat, iid in enumerate(ids):
                 brief = self.lens_brief(p, cur, g, iid, seat)
                 path = os.path.join(self.state_dir, p['name'], 'briefs', f'{iid}.md')
@@ -876,6 +880,34 @@ class Audit:
             g['queued'] = True
             g['items'] = ids
             self.save(p, st)
+
+    def cause_notes(self, p, pr):
+        """CI's root-cause annotations about merged PR `pr` on its head ({'notes': [[level, message]]}), or
+        {'error': why}. fork-ci/actions/root-cause annotates only a bug fix, so no notes: no known bug fix. Of each
+        check, only its newest run that ran counts. The same rule as fork-kit/review/lens-packet's cause_notes."""
+        repo = p['repo']
+        try:
+            head = ((self.gh.api(f'repos/{repo}/pulls/{pr}') or {}).get('head') or {}).get('sha')
+            if not head:
+                return {'error': f'PR #{pr} names no head commit'}
+            runs = (self.gh.api(f'repos/{repo}/commits/{head}/check-runs?per_page=100') or {}).get('check_runs') or []
+            newest = {}
+            for r in sorted(runs, key=lambda r: -r['id']):
+                if r.get('status') == 'completed' and r.get('conclusion') not in ('skipped', 'cancelled'):
+                    newest.setdefault(r.get('name'), r)
+            about, notes = re.compile(rf'^root-cause: (?:could not read )?#{pr}\b'), []
+            for r in sorted(newest.values(), key=lambda r: -r['id']):
+                if (r.get('output') or {}).get('annotations_count'):
+                    for a in self.gh.api(f'repos/{repo}/check-runs/{r["id"]}/annotations?per_page=100') or []:
+                        note = [a.get('annotation_level') or '', (a.get('message') or '').strip()]
+                        if about.match(note[1]) and note not in notes:
+                            notes.append(note)
+            return {'notes': notes}
+        except RateLimited:
+            raise
+        except Problem as e:
+            self.log(p['name'], f'WARN: the root-cause notes of PR #{pr} were not read: {e}')
+            return {'error': str(e)[:300]}
 
     def add_item(self, p, item):
         if self.dry:
@@ -918,6 +950,24 @@ class Audit:
                 out.append(f'  - {f}')
             if len(u['files']) > 15:
                 out.append(f'  - ... and {len(u["files"]) - 15} more')
+        cause = [(cur['units'][k]['pr'], cur['units'][k].get('cause') or {}) for k in g['units']]
+        cause = [(pr, c) for pr, c in cause if c.get('notes') or c.get('error')]
+        if cause:
+            out += ['', '## Root cause (bug fixes)', '',
+                    'CI\'s root-cause check (fork-ci/actions/root-cause) annotated these PRs as bug fixes, or could '
+                    'not be read. It already checked that each body names a Cause (file:line) and a Regression test, and '
+                    'ran that test with the fix taken out: do not check or run that again.', '']
+            for pr, c in cause:
+                out += [f'- PR #{pr}:' + (f' its notes were not read ({c["error"]}): read the head\'s `root-cause` '
+                                          'check annotations yourself' if c.get('error') else ''), '']
+                if c.get('notes'):
+                    out += ['  ```', *[f'  {level}: {m}' for level, m in c['notes']], '  ```', '']
+            out += ['For each, answer with file:line on the `cause:` line (one PR after another, split by "; "): does '
+                    'the change remove the cause or only hide the symptom; where else does the same pattern occur '
+                    '(name the search; each place fixed, named in an open issue, or neither); does the proof show the '
+                    'test fails for the cause (no proof or `load error`: judge the test as read). A fix that only '
+                    'hides the symptom is a major; each other place neither fixed nor named in an open issue is a '
+                    f'minor. The rules: {SKILL_URL}#root-cause.']
         out += ['', '## How', '',
                 '- Read the surrounding code, not only the diff, at the commit above.',
                 f'- Follow the fork review skill ({SKILL_URL}): the state question, the lens prompt, root causes.']
@@ -931,7 +981,9 @@ class Audit:
                 '--body-file FILE`) and never edit it. Its lines, in this order:', '', '```',
                 f'lens: nightly-{"ab"[seat]} · reviewer: {self.reviewer(cfg, seat)} · read at: {cur["target"]}',
                 f'item: {iid}', 'covered: <what you read>', 'checks: <what you ran or tried>',
-                'state: <the answer to the state question>', 'blocker: none', 'major: none', 'minor: none',
+                'state: <the answer to the state question>',
+                *(['cause: <the root-cause answers, by PR>'] if cause else []), 'blocker: none', 'major: none',
+                'minor: none',
                 'decision: none', '```', '',
                 'The reviewer field is the launch setting: copy it as given' + (', with your model id in place of '
                 '`<your model id>`' if seat else '') + '. Your effort was set at launch and you cannot see it, so '

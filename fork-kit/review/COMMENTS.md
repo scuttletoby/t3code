@@ -62,6 +62,8 @@ minor: <a small thing>; <another>
   half-way, or meets existing, old or empty state?"). What counts as one is the gate's rule
   (`review_judge.has_state_line`); the gate parses the config's `state_line` setting but does not enforce it yet; the
   kit's `check` does, and so does every lens prompt the kit writes.
+- **Cause line (bug fixes):** `cause:` and the lens's root-cause answers (SKILL.md, "Root cause"). The gate does not
+  read it: a finding it names goes on its own `major:` or `minor:` line too.
 - **Round markers:** a re-read after a fix may add `r2`, `r3` to the lens name (`lens: data-1 r2`, also `data-1-r2` or `data-1_r2`), or `re-check`,
   which names no round number. The gate counts fix rounds from the different changes lenses read (SKILL.md, "How
   the gate counts rounds"); a numbered marker sets a floor at its place in the comments' chronological order, so a
@@ -130,6 +132,21 @@ The gate reads: `lens merge-path, read, clean, state`
 **State:** a second run finds the queue entry and does nothing
 **Blocker:** none
 **Major:** none
+```
+
+A bug fix's report: the `cause:` line answers the root-cause questions; the place it leaves open is a minor.
+
+The gate reads: `lens code, read, clean, state`
+
+```text
+lens: code · reviewer: lens agent · read at: 0123456789abcdef0123456789abcdef01234567
+covered: the diff of src/cache.ts and its test
+checks: searched rg "key\(" for the same key
+state: runs again: the same key; an old cache entry without the branch is read as a miss
+cause: removes the cause (src/cache.ts:42); same pattern: src/index.ts:17 neither; proof: fails-on-base
+blocker: none
+major: none
+minor: src/index.ts:17 builds its key without the branch too -> add it, or open an issue
 ```
 
 A report with an explicit safe verdict.

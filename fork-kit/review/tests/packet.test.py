@@ -80,6 +80,21 @@ def sections(text):
     return found
 
 
+def runs_key(head):
+    return f'api repos/{SLUG}/commits/{head}/check-runs?per_page=100'
+
+
+def checks(*runs):
+    """The head's check runs, as the checks API lists them: (id, name, conclusion, annotation count)."""
+    return {'out': json.dumps({'total_count': len(runs), 'check_runs': [
+        {'id': i, 'name': n, 'status': 'completed', 'conclusion': c, 'output': {'annotations_count': k}}
+        for i, n, c, k in runs]})}
+
+
+def notes(*items):
+    return {'out': json.dumps([{'annotation_level': level, 'message': m} for level, m in items])}
+
+
 SECTIONS = ['## Pull request', '## Linked issues', '## Changed files (5)', '## Diff',
             '## Around each change (the head, 30 lines before and after)', '## Lens prompt: .github/fork-lens-code.md',
             '## Earlier lens comments on this pull request']
@@ -155,6 +170,7 @@ class Packet(unittest.TestCase):
                                    'base': {'sha': base or self.base, 'ref': 'main'}})}
 
     def packet(self, *extra, lens='code', slug=True, script=SCRIPT, out=None):
+        self.answers.setdefault(runs_key(self.git('rev-parse', 'HEAD')), checks())   # no check has run yet
         with open(self.map, 'w') as f:
             json.dump(self.answers, f)
         out = out or os.path.join(self.dir, 'packet.md')
@@ -305,6 +321,44 @@ class Packet(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIsNone(text)
         self.assertIn('fetch origin main', r.stderr)
+
+    def test_a_bug_fix_gets_the_root_cause_questions_with_what_ci_found(self):
+        self.answers[runs_key(self.head)] = checks(
+            (30, 'Root cause (report)', 'skipped', 0),     # a later label event that did not run it
+            (21, 'Root cause (proof)', 'success', 1), (20, 'Root cause (report)', 'success', 1),
+            (10, 'Root cause (report)', 'success', 1),     # an older body: a later run judged it again
+            (15, 'Lint', 'success', 1))
+        self.answers[f'api repos/{SLUG}/check-runs/20/annotations?per_page=100'] = notes(
+            ('notice', 'root-cause: #7 is a bug fix (#3 bug) and its body has every part'))
+        self.answers[f'api repos/{SLUG}/check-runs/21/annotations?per_page=100'] = notes(
+            ('notice', 'root-cause: #7 is a bug fix (#3 bug) and its body has every part'),
+            ('notice', 'root-cause: #7 regression test fails on the merge base with the fix taken out'))
+        self.answers[f'api repos/{SLUG}/check-runs/15/annotations?per_page=100'] = notes(('warning', 'Node 20 is old'))
+        r, text = self.packet()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sections(text), SECTIONS[:2] + ['## Root cause (a bug fix)'] + SECTIONS[2:])
+        part = text.split('## Root cause (a bug fix)')[1].split('\n## ')[0]
+        self.assertEqual(part.count('is a bug fix (#3 bug)'), 1, 'one note per message')
+        self.assertIn('notice: root-cause: #7 regression test fails on the merge base', part)
+        self.assertNotIn('No proof result', part)
+        self.assertNotIn('Node 20', part)
+        self.assertIn('one `cause:` line', part)
+        self.assertIn('Where else does the same pattern occur?', part)
+        with open(self.log) as f:
+            self.assertNotIn('check-runs/10/', f.read(), 'the older run of the report is not read')
+
+    def test_a_bug_fix_without_a_proof_says_so_and_unreadable_checks_are_a_gap(self):
+        self.answers[runs_key(self.head)] = checks((20, 'Root cause (report)', 'success', 1))
+        self.answers[f'api repos/{SLUG}/check-runs/20/annotations?per_page=100'] = notes(
+            ('warning', 'root-cause: #7 is a bug fix and its body lacks: regression test'))
+        r, text = self.packet()
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('No proof result on this head', text)
+        self.answers[runs_key(self.head)] = {'code': 1, 'err': 'HTTP 502'}
+        r, text = self.packet()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('- root-cause notes: gh could not read the check runs of', text)
+        self.assertIn('## Root cause\n', text)
 
     def test_an_unreadable_issue_is_a_listed_gap_and_ends_red(self):
         self.answers[ISSUE_KEY] = {'code': 1, 'err': 'HTTP 404: Not Found'}

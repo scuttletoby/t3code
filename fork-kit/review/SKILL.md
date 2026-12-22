@@ -205,6 +205,21 @@ Every changed file must be in some lens's `covered:` in its final state; a fix r
 
 **Issues:** is the text of every issue this pull request names still true after it? If not, that is a finding.
 
+### Root cause
+
+On a bug fix every lens of the change also answers, on a `cause:` line after `state:`, with file:line: does the change
+remove the cause or only hide the symptom (one case of it); where else does the same pattern occur (name the search;
+each place fixed here, named in an open issue, or neither); and does the proof show the regression test fails for the
+cause. A fix that only hides the symptom is a major; each other place neither fixed nor named in an open issue is a
+minor (fix it, or open the issue). No extra lens runs: the questions ride in the lenses the rules pick.
+
+What makes a change a bug fix, and the body's Cause and Regression test parts, are CI's to check
+([root-cause](../../fork-ci/actions/root-cause/README.md)): it annotates the head of every bug fix with what it found
+and whether the named test fails with the fix taken out. The lens packet (and the nightly audit's lens brief) show
+those notes with the questions; a lens does not check or run them again. No note (a project without the action, CI
+not done, a head from before it) means no known bug fix and no `cause:` line. The proof only reports; whether it may
+ever hold a merge is the owner's decision.
+
 ### Lens prompt
 
 A lens with no prompt file of its own (the fallback lens `review`) uses this text, filled in:
