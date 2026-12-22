@@ -27,6 +27,8 @@ SKILL_URL = 'https://github.com/scuttletoby/t3code/blob/main/fork-kit/review/SKI
 LABEL = 'nightly-audit'
 DECISION_LABEL = 'status:needs-owner-decision'
 LENS_MODEL, LENS_EFFORT = 'claude-opus-5-5', 'high'     # the first lens seat's launch (model policy: never low)
+FIX_PRIORITY = 8        # a fix of a blocker or major starts before other queued work; minors and reds keep `priority`
+ITEM_LINE = re.compile(r'^item:\s*(na-[A-Za-z0-9_.-]+)', re.I)
 
 
 class Problem(Exception):
@@ -414,6 +416,21 @@ def parse_report(body, item_id, target):
     return out
 
 
+def fold(text):
+    """A finding as compared with another: whitespace and case do not make it a new one."""
+    return ' '.join(str(text).split()).lower()
+
+
+def report_items(body):
+    """The item ids a comment's `item:` lines name, in order (a report names one)."""
+    out = []
+    for x in (body or '').replace('\r', '').split('\n'):
+        m = ITEM_LINE.match(re.sub(r'[`*]', '', x).strip().lstrip('-').strip())
+        if m and m.group(1) not in out:
+            out.append(m.group(1))
+    return out
+
+
 class Audit:
     def __init__(self, host, gh=None, now=None, out=sys.stdout, dry=False):
         self.host, self.now, self.out, self.dry = host, now or now_utc(), out, dry
@@ -512,10 +529,9 @@ class Audit:
             if cur is not None:
                 self.supersede(p, st, cur, night)
             cur = self.start(p, st, night)
-            if cur is None:
-                return
         if cur is not None and cur['state'] == 'open':
             self.advance(p, st, cur)
+        self.late(p, st)
 
     def start(self, p, st, night):
         head = self.head(p, p.get('branch', 'main'))
@@ -933,35 +949,84 @@ class Audit:
         return f'<your model id>, effort set by the {cfg["secondSeatJobKind"]} job kind (launch setting)'
 
     def collect(self, p, st, cur):
-        waiting = {iid: g for g in cur['groups'] if g.get('queued') and not g.get('done') for iid in g['items']}
-        if not waiting or not cur['issue']:     # issue 0: a plan, which makes no issue
+        """Reads every report on the issues of the night's queued groups, each tick, also once a group is done: a
+        second report of an item (a stand-in ran first, a late reviewer, an edit) is read like the first. The night
+        finishes in the same step only after this read, so it never closes over a posted report."""
+        groups = [g for g in cur['groups'] if g.get('queued')]
+        if not groups or not cur['issue']:      # issue 0: a plan, which makes no issue
             return
         authors, comments = self.report_authors(p), {}
-        for g in {id(g): g for g in waiting.values()}.values():
+        for g in groups:
             issue = g.get('issue') or cur['issue']
             if issue not in comments:
-                comments[issue] = self.comments(p, issue)
-            reports = g.setdefault('reports', {})
-            for iid in g['items']:
-                if iid in reports:
-                    continue
-                for c in comments[issue]:
-                    # only the lenses' own login: anyone who can comment could otherwise mark a group clean first,
-                    # or write the findings a fix writer with push rights acts on
-                    if (c.get('user') or {}).get('login') not in authors:
-                        continue
-                    r = parse_report(c.get('body') or '', iid, g.get('target') or cur['target'])
-                    if r:
-                        r['url'] = c.get('html_url')
-                        reports[iid] = r
-                        self.log(p['name'], f'report {iid}: ' + ', '.join(f'{len(r[k])} {k}' for k in REPORT_KEYS))
-                        break
-            if all(i in reports for i in g['items']):
-                self.work_from(p, st, cur, g)
-                g['done'] = True
-                for k in g['units']:
-                    st['units'][k] = {'reported': True, 'night': cur['night']}
-                self.save(p, st)
+                # only the lenses' own login: anyone who can comment could otherwise mark a group clean first, or
+                # write the findings a fix writer with push rights acts on
+                comments[issue] = [c for c in self.comments(p, issue) if (c.get('user') or {}).get('login') in authors]
+            self.reads(cur, g)
+            for c in comments[issue]:
+                self.read(p, cur, g, c)
+            self.settle(p, st, cur, g)
+
+    def reads(self, rec, g):
+        """The group's record of the reports read: `read` (comment URL -> the version read), `all` (every report),
+        `given` (the findings already in a job, the night's minors or a decision issue), `jobs` (its fix writers). A
+        group from before this record keeps its first report per seat: those count as read in any version, and a
+        finished group's findings as given (its work was queued then)."""
+        if 'read' in g:
+            return g
+        first = [dict(r, item=iid) for iid, r in sorted((g.get('reports') or {}).items())]
+        g['reports'] = g.get('reports') or {}
+        g['read'] = {r['url']: None for r in first if r.get('url')}
+        g['all'] = first
+        done = bool(g.get('done'))
+        g['given'] = sorted({fold(f) for r in first for k in REPORT_KEYS for f in r.get(k) or []}) if done else []
+        g['jobs'] = [w for w in rec.get('work') or [] if any(w.startswith(i + '-') for i in g.get('items') or [])] \
+            if done else []
+        return g
+
+    def read(self, p, rec, g, c):
+        """Reads comment `c` (by a lens login) as a report of one of the group's items. True when it is a report
+        not read before, or a new version of one (an edit: it replaces the old version; what was given stays given).
+        A comment that names one of the items but is no readable report is shown on the issue once per version."""
+        url, version, body = c.get('html_url'), c.get('updated_at'), c.get('body') or ''
+        if url in g['read'] and g['read'][url] in (None, version):
+            return False
+        for iid in g['items']:
+            r = parse_report(body, iid, g.get('target') or rec['target'])
+            if r:
+                r.update(url=url, item=iid)
+                edited = url in g['read']
+                g['reports'].setdefault(iid, r)     # its first report: the seat counts as reported
+                g['all'] = [x for x in g['all'] if x.get('url') != url] + [r]
+                g['read'][url] = version
+                self.log(p['name'], f'report {iid}{" (edited)" if edited else ""}: '
+                         + ', '.join(f'{len(r[k])} {k}' for k in REPORT_KEYS) + f' {url}')
+                return True
+        named = [i for i in report_items(body) if i in g['items']]
+        shown = g.setdefault('unreadable', {})
+        if named and (url not in shown or shown[url] != version):
+            shown[url] = version
+            iid = named[0]
+            self.log(p['name'], f'unreadable report for {iid}: {url}')
+            if not self.dry:
+                self.gh.api(f'repos/{p["repo"]}/issues/{g.get("issue") or rec["issue"]}/comments', 'POST', {'body': (
+                    f'Not read: {url} names `{iid}` but is no report the audit can read. A report starts '
+                    f'`lens: nightly-{iid[-1]} · reviewer: ... · read at: {g.get("target") or rec["target"]}` and has '
+                    'a `blocker:` and a `major:` line. Post it again as a new comment in that shape.')})
+        return False
+
+    def settle(self, p, st, rec, g):
+        """Work from the group's reports. The open night waits until every seat reported, then marks the group done
+        (its units reported); after that, and for an ended night's group, only findings not given yet make work."""
+        is_open = rec is st.get('current') and rec.get('state') == 'open'
+        if is_open and not g.get('done') and not all(i in g['reports'] for i in g['items']):
+            return
+        self.work_from(p, st, rec, g)
+        if is_open and not g.get('done'):
+            g['done'] = True
+            for k in g['units']:
+                st['units'][k] = {'reported': True, 'night': rec['night']}
+        self.save(p, st)
 
     def comments(self, p, issue):
         out, page = [], 1
@@ -991,29 +1056,141 @@ class Audit:
                 self.authors = {login}
         return self.authors
 
-    def work_from(self, p, st, cur, g):
-        """Findings become work: one fix writer per report with a blocker or major (its minors too), one decision
-        issue per report with a decision line, minors of clean reports into the night's minors writer."""
-        for iid, r in sorted(g['reports'].items()):
-            if r['blocker'] or r['major']:
-                wid = f'{iid}-fix'
-                self.queue_writer(p, st, cur, wid, f'Nightly audit fix {p["name"]} {g["key"]}',
-                                  self.fix_brief(p, cur, g, iid, r))
-            elif r['minor'] and not any(x['item'] == iid for x in cur['minors']):
-                cur['minors'].append({'item': iid, 'url': r.get('url'), 'minor': r['minor']})
-            if r['decision'] and iid not in cur['decisions']:
-                self.decision_issue(p, cur, g, iid, r)
-                cur['decisions'].append(iid)
+    # --- reports that come after their group or their night ---
+    def late(self, p, st):
+        """Reads the reports posted or edited since the last tick on the items of ended nights (and of the open
+        night, on another issue than the one it reads), with one call: the repository's issue comments by update
+        time. The watch starts at the first run of this code: a report from before it is never read again, so an
+        older one handled by hand gets no second job."""
+        since, start = st.get('commentsSince'), stamp(self.now - datetime.timedelta(minutes=1))
+        folder = os.path.join(self.state_dir, p['name'], 'nights')
+        nights = sorted(n for n in os.listdir(folder) if n.endswith('.json')) if os.path.isdir(folder) else []
+        if not since or not (nights or st.get('current')):
+            if not self.dry:                        # nothing recorded yet, or the first run: the watch starts now
+                st['commentsSince'] = start
+                self.save(p, st)
+            return
+        got, page, until = [], 1, start
+        while True:
+            batch = self.gh.api(f'repos/{p["repo"]}/issues/comments?since={since}&sort=updated&direction=asc'
+                                f'&per_page=100&page={page}') or []
+            got += batch
+            if len(batch) < 100:
+                break
+            if page >= 10:                          # a long stop: the next tick goes on from the last one read
+                until = batch[-1].get('updated_at') or since
+                break
+            page += 1
+        authors, prefix = self.report_authors(p), f'na-{p["name"]}-'
+        found = [(c, [i for i in report_items(c.get('body')) if i.startswith(prefix)]) for c in got
+                 if (c.get('user') or {}).get('login') in authors]
+        found = [(c, ids) for c, ids in found if ids]
+        owners = self.item_owners(p, st, nights) if found else {}
+        touched = {}
+        for c, ids in found:
+            issue = str(c.get('issue_url') or '').rsplit('/', 1)[-1]
+            for iid in ids:
+                if iid not in owners:
+                    continue
+                rec, g = owners[iid]
+                if rec is st.get('current') and issue == str(g.get('issue') or rec['issue']):
+                    break                           # the open night reads its own issue
+                self.reads(rec, g)
+                if self.read(p, rec, g, c):     # an unreadable one is shown by read itself
+                    touched[id(g)] = (rec, g, touched.get(id(g), (None, None, []))[2] + [c.get('html_url')])
+                break
+        for rec, g, urls in touched.values():
+            before = list(g['jobs'])
+            self.settle(p, st, rec, g)
+            if rec is st.get('current'):
+                continue
+            jobs = [w for w in g['jobs'] if w not in before]
+            if not self.dry:
+                issue = g.get('issue') or rec['issue']
+                self.gh.api(f'repos/{p["repo"]}/issues/{issue}/comments', 'POST', {'body': (
+                    f'Read after night {rec["night"]} ended: {", ".join(urls)}. New work: '
+                    + (', '.join(jobs) if jobs else 'none (its findings were already given to work)') + '.')})
+                if jobs:
+                    self.gh.api(f'repos/{p["repo"]}/issues/{issue}', 'PATCH', {'state': 'open'})
+            self.archive(p, st, rec)
+            self.log(p['name'], f'night {rec["night"]} {g["key"]}: late report(s) read, new work: '
+                                f'{", ".join(jobs) or "none"}')
+        if not self.dry:
+            st['commentsSince'] = until
             self.save(p, st)
 
-    def queue_writer(self, p, st, cur, wid, title, brief):
+    def item_owners(self, p, st, nights):
+        """item id -> (night record, group) of the latest record that lists it: the open night, else the latest
+        ended night (a group a replaced night kept lives on in the later one). An unreadable record is skipped."""
+        out = {}
+        recs = []
+        for name in nights:
+            try:
+                with open(os.path.join(self.state_dir, p['name'], 'nights', name)) as f:
+                    rec = json.load(f)
+                if isinstance(rec, dict) and rec.get('night') and rec.get('state') in ('done', 'superseded'):
+                    recs.append(rec)
+            except (OSError, ValueError):
+                self.log(p['name'], f'night record {name} unreadable: its late reports are not read')
+        cur = st.get('current')
+        for rec in recs + ([cur] if cur else []):
+            rec.setdefault('work', [])
+            rec.setdefault('minors', [])
+            rec.setdefault('decisions', [])
+            for g in rec.get('groups') or []:
+                if isinstance(g, dict) and g.get('queued') and g.get('items'):
+                    for iid in g['items']:
+                        out[iid] = (rec, g)
+        return out
+
+    def work_from(self, p, st, rec, g):
+        """The findings of every report read for the group become work once; one named again (by the same report or
+        another reviewer's) is not new. New blockers or majors: one fix writer for the group (the new minors with
+        them) at the fix priority, also when another job already took the earlier findings. New minors alone: the
+        night's minors writer while the night is open, else a writer of their own at the writer priority. New
+        decision lines: one decision issue per report. Writes nothing when nothing is new (a run again)."""
+        given, new = set(g['given']), {k: [] for k in REPORT_KEYS}
+        for r in g['all']:
+            for k in REPORT_KEYS:
+                for f in r.get(k) or []:
+                    if fold(f) not in given:
+                        given.add(fold(f))
+                        new[k].append((r, f))
+        if not any(new.values()):
+            return
+        is_open = rec is st.get('current') and rec.get('state') == 'open'
+        bad = new['blocker'] or new['major']
+        if bad or (new['minor'] and not is_open):
+            base = g['items'][0][:-2]               # a kept group keeps the ids of the night that queued it
+            wid = f'{base}-fix' + (f'-{len(g["jobs"]) + 1}' if g['jobs'] else '')
+            w = rec['config']['writer']
+            self.queue_writer(p, st, rec, wid, f'Nightly audit {"fix" if bad else "minors"} {p["name"]} {g["key"]}',
+                              self.fix_brief(p, rec, g, new),
+                              w.get('fixPriority', FIX_PRIORITY) if bad else w.get('priority', 5))
+            if wid not in g['jobs']:
+                g['jobs'].append(wid)
+        elif new['minor']:
+            for r in [x for x in g['all'] if any(y is x for y, _ in new['minor'])]:
+                rec['minors'].append({'item': r['item'], 'url': r.get('url'),
+                                      'minor': [f for y, f in new['minor'] if y is r]})
+        for r in [x for x in g['all'] if any(y is x for y, _ in new['decision'])]:
+            token = r['item'] if g['reports'].get(r['item'], {}).get('url') == r.get('url') else \
+                f'{r["item"]} {hashlib.sha256(str(r.get("url")).encode()).hexdigest()[:8]}'
+            self.decision_issue(p, rec, g, token, r, [f for y, f in new['decision'] if y is r])
+            if token not in rec['decisions']:
+                rec['decisions'].append(token)
+        g['given'] = sorted(given)
+        self.save(p, st)
+
+    def queue_writer(self, p, st, cur, wid, title, brief, priority=None):
         if wid in cur['work']:
             return
         path = os.path.join(self.state_dir, p['name'], 'briefs', f'{wid}.md')
         if not self.dry:
             write_text(path, brief)
         w = cur['config']['writer']
-        item = {'id': wid, 'title': title[:120], 'kind': 'writer', 'brief': path, 'priority': w.get('priority', 5),
+        item = {'id': wid, 'title': title[:120], 'kind': 'writer', 'brief': path,
+                'priority': w.get('priority', 5) if priority is None else priority,
                 'model': 'claude-opus-5-5', 'effort': 'high'}
         if w.get('capacityMb'):
             item['capacityMb'] = w['capacityMb']
@@ -1042,20 +1219,26 @@ class Audit:
                 f'- Something only the owner can decide: an issue labelled `{DECISION_LABEL}`, recommendation first.',
                 '- Final result: PR URL, head SHA, checks state.']
 
-    def fix_brief(self, p, cur, g, iid, r):
+    def fix_brief(self, p, cur, g, new):
+        urls = list(dict.fromkeys(r.get('url') for k in ('blocker', 'major', 'minor') for r, _ in new[k]))
         out = [f'# Nightly audit fix: {p["repo"]}, {g["key"]}', '',
-               f'A nightly audit lens found problems in changes merged to `{cur["config"]["branch"]}`. Report: '
-               f'{r.get("url")} (issue #{g.get("issue") or cur["issue"]}, lens item `{iid}`).', '',
+               f'Nightly audit lenses found problems in changes merged to `{cur["config"]["branch"]}` (issue '
+               f'#{g.get("issue") or cur["issue"]}, group `{g["key"]}`). Report(s): {", ".join(map(str, urls))}.', '',
                '## Findings (as reported)', '']
         for k in ('blocker', 'major', 'minor'):
-            out.append(f'- {k}: {r["raw"].get(k, "none")}')
+            out += [f'- {k}: {f} ({r["item"]})' for r, f in new[k]]
+        out += ['', 'Two reviewers may name one problem in other words: check, and fix it once.']
+        if g['jobs']:
+            out += [f'Earlier findings of this group went to {", ".join(g["jobs"])} (their briefs and pull requests): '
+                    'do not redo them; a finding above that one of them already fixed needs no second change (say so '
+                    'in your pull request).']
         out += ['', '## The changes', '']
         for k in g['units']:
             u = cur['units'][k]
             out.append(f'- {"PR #" + str(u["pr"]) if u["pr"] else "commit " + u["sha"][:12]} "{u["subject"]}" ({u["sha"]})')
         return '\n'.join(out + [''] + self.writer_rules(p, cur, g.get('issue'))) + '\n'
 
-    def decision_issue(self, p, cur, g, iid, r):
+    def decision_issue(self, p, cur, g, iid, r, decisions):
         token = f'<!-- nightly-audit-decision: {iid} -->'
         for i in self.gh.api(f'repos/{p["repo"]}/issues?labels={LABEL}&state=all&per_page=100') or []:
             if token in (i.get('body') or ''):
@@ -1064,10 +1247,10 @@ class Audit:
             return
         self.ensure_label(p, DECISION_LABEL, 'Needs a decision from the owner')
         body = '\n'.join([token, f'The nightly audit (issue #{g.get("issue") or cur["issue"]}, {r.get("url")}) found '
-                                 'something that needs a decision:', '', *[f'- {d}' for d in r['decision']], '',
+                                 'something that needs a decision:', '', *[f'- {d}' for d in decisions], '',
                           'Recommendation and detail: the lens report linked above.'])
         got = self.gh.api(f'repos/{p["repo"]}/issues', 'POST',
-                          {'title': f'Nightly audit: {r["decision"][0][:80]}', 'body': body,
+                          {'title': f'Nightly audit: {decisions[0][:80]}', 'body': body,
                            'labels': self.labels(cur, LABEL, DECISION_LABEL)})
         self.log(p['name'], f'decision issue #{got["number"]} from {iid}')
 
