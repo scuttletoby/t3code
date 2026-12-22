@@ -81,3 +81,6 @@ docs/fork/changes/
 # The fork's own issues config (its labels section): the owner-questions action and the labels kit read it; the
 # `tooling_tests` job tests it.
 .t3code/issues.json
+
+# The fork's brief templates: the slot filler renders them; the `tooling_tests` job tests them (filler.test.py).
+.t3code/briefs/

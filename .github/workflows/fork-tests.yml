@@ -661,6 +661,7 @@ jobs:
       # fork-ci/: the composite actions and their tests. fork-kit/: host kits and their tests.
       # docs/fork/: the fork's pages, which some tests read.
       # .t3code/issues.json: the fork's own issues config, whose labels section the labels kit's test loads.
+      # .t3code/briefs/: the brief templates the slot filler renders, which its test renders (filler.test.py).
       # .gitleaks.toml, .gitleaksignore: the secret scan's settings, which the tooling job's scan tests read; here so
       # fork-tooling-select.test.py's trace of those tests finds them on disk (it traces them in this checkout).
       # apps/, packages/: only the T3 source files the kits' contract tests pin
@@ -688,6 +689,7 @@ jobs:
             /.github/
             /.gitleaks.toml
             /.gitleaksignore
+            /.t3code/briefs/
             /.t3code/issues.json
             /docs/fork/
             /fork-ci/
@@ -893,6 +895,7 @@ jobs:
             /.github/
             /.gitleaks.toml
             /.gitleaksignore
+            /.t3code/briefs/
             /.t3code/issues.json
             /docs/fork/
             /fork-ci/

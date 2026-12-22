@@ -15,6 +15,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
 THIS = os.path.abspath(__file__)
 KIT = os.path.dirname(os.path.dirname(THIS))
 BIN = os.environ.get('SLOT_FILLER_BIN') or os.path.join(KIT, 'bin', 'slot-filler')
+# The repository's own brief templates (.t3code/briefs/), each with sample vars for its test.
+REPO_TEMPLATES = os.path.join(os.path.dirname(os.path.dirname(KIT)), '.t3code', 'briefs')
+TEMPLATE_SAMPLES = {'writer': {'task': 'Retry the login', 'issues': '#1 S2'},
+                    'design': {'task': 'Merge by auto-merge', 'issues': '#2 S7'},
+                    'lens': {'pr': 3, 'head': 'a' * 40, 'lens': 'code'}}
 UTC = datetime.timezone.utc
 NOW = datetime.datetime(2026, 11, 21, 12, 0, 0, tzinfo=UTC)
 HEAD = 'a1b2c3d4e5f60718293a4b5c6d7e8f9012345678'
@@ -3122,6 +3127,42 @@ class AddItem(Base):
                 self.assertEqual(out, '')
         self.assertEqual(self.queue_names(), [])
 
+    def test_a_template_item_is_checked_against_its_template_at_add(self):
+        it = {'id': 't1', 'title': 'Task t1', 'kind': 'writer', 'template': 'writer', 'vars': {'issues': '#1'}}
+        self.cfg['briefTemplates'] = os.path.join(self.tmp, 'tpl')
+        rc, _, err = self.add(it)
+        self.assertEqual(rc, 3)
+        self.assertIn(os.path.join(self.tmp, 'tpl', 'writer.md'), err)    # no template folder: the path it reads
+        self.write('tpl/writer.md', 'Fix {issues}.\n')
+        cases = (
+            (dict(it, vars={}), 'template writer needs vars: issues'),
+            (dict(it, vars={'issues': '#1', 'pr': 5}), 'template writer does not use vars: pr'),
+            (dict(it, vars={'issues': ['#1']}), '"vars" must map names to text or whole numbers'),
+            (dict(it, template='design'), 'no template design'),
+            (dict(it, brief=self.write('briefs/t1.md', 'Brief.\n')), 'give "brief" or "template", not both'),
+        )
+        for bad, why in cases:
+            with self.subTest(why=why):
+                rc, out, err = self.add(bad)
+                self.assertEqual((rc, out), (3, ''), err)
+                self.assertIn(why, err)
+        self.assertEqual(self.queue_names(), [])
+        self.assertEqual(self.add(it)[0], 0)
+        self.assertEqual(sf.read_json(os.path.join(self.q, 't1.json')), it)
+
+    def test_the_repo_templates_render_with_their_sample_vars(self):
+        self.cfg['briefTemplates'] = REPO_TEMPLATES
+        self.assertEqual(sorted(n[:-3] for n in os.listdir(REPO_TEMPLATES) if n.endswith('.md')),
+                         sorted(TEMPLATE_SAMPLES))
+        f = sf.Filler(self.cfg, self.w)
+        for name, given in TEMPLATE_SAMPLES.items():
+            with self.subTest(template=name):
+                it, why = f.check_item({'id': name, 'title': name, 'kind': 'lens' if name == 'lens' else 'writer',
+                                        'template': name, 'vars': given}, name)
+                self.assertIsNone(why)            # a {field} without a sample var (or a sample it lacks) is refused
+                with open(it['brief']) as fh:
+                    self.assertIsNone(sf.TEMPLATE_FIELD_RE.search(fh.read()))
+
     def test_a_kind_no_allowed_machine_takes_is_refused(self):
         self.cfg['machines']['local']['kinds'] = ['lens', 'other']
         self.cfg['machines']['north']['kinds'] = ['writer']
@@ -5959,6 +6000,22 @@ class AnyMachine(Base):
         self.run_filler()
         self.assertTrue(any('refused l2 on north:' in l for l in self.log_lines()))
         self.assertTrue(os.path.exists(os.path.join(self.q, 'l2.json')))
+
+    def test_a_template_item_gets_the_preamble_of_the_machine_it_starts_on_and_the_same_body(self):
+        self.cfg['briefTemplates'] = os.path.dirname(self.write('tpl/writer.md', 'Fix {issues}.\nShell ${HOME} stays.\n'))
+        self.cfg['machines']['local']['inlinePreamble'] = {'default': self.write('pre/local.md', 'LOCAL FACTS.\n')}
+        self.cfg['machines']['north']['inlinePreamble'] = {'default': self.write('pre/north.md', 'NORTH FACTS.\n')}
+        for iid, machine in (('t1', 'local'), ('t2', 'north')):
+            self.write(f'queue/{iid}.json', json.dumps({'id': iid, 'title': f'Task {iid}', 'kind': 'writer',
+                                                        'template': 'writer', 'vars': {'issues': '#991 S2'},
+                                                        'machines': [machine]}))
+        self.run_filler()
+        tasks = {b['task']['title']: b['task']['task'] for b in self.w.api.starts}
+        body = 'Fix #991 S2.\nShell ${HOME} stays.'
+        self.assertIn('LOCAL FACTS.\n\n' + body, tasks['Task t1'])     # the server's own machine too
+        self.assertIn('NORTH FACTS.\n\n' + body, tasks['Task t2'])
+        self.assertNotIn('LOCAL FACTS', tasks['Task t2'])
+        self.assertNotIn(os.path.join(self.q, 'briefs'), tasks['Task t1'])   # no file to read: the text is there
 
     def test_the_idle_alarm_uses_the_machine_accounts(self):
         self.cfg['machines']['local']['maxAgents'] = 0
