@@ -493,5 +493,147 @@ class Table(unittest.TestCase):
         self.assertEqual(runpy.run_path(os.path.join(fx.BIN, 'overseer-guard'))['DEFAULTS'], spec)
 
 
+# #2386 rules 3 and 4, judged at Stop on the transcript: transcript rows as Claude Code writes them
+def said(*blocks):
+    return {'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+        {'type': 'text', 'text': b} if isinstance(b, str) else b for b in blocks]}}
+
+
+def called(name='Bash', **tool_input):
+    return {'type': 'tool_use', 'id': 'toolu_1', 'name': name, 'input': tool_input}
+
+
+def result(text):
+    return {'type': 'user', 'message': {'role': 'user', 'content': [
+        {'type': 'tool_result', 'tool_use_id': 'toolu_1', 'content': text}]}}
+
+
+def asked(text, **more):
+    return dict({'type': 'user', 'message': {'role': 'user', 'content': text}}, **more)
+
+
+ANSWER = 'Done. ' + 'The fix is merged, the checks are green and the gardener picked it up. ' * 6
+POSTED = 'Filed the follow-up: https://github.com/o/r/issues/77'
+COMMENT = 'Posted the state on #50: https://github.com/o/r/issues/50#issuecomment-123456'
+FEEDBACK = asked('Stop hook feedback:\n[bg-guard]: a background command runs')
+# (name, transcript rows, Stop event keys, settings, want: passed | blocked | logged, what the reason says)
+REPLY_ROWS = [
+    # rule 3: no tools after the answer
+    ('3: the answer, then a tool call', [asked('status?'), said(ANSWER, called('Write', file_path='/x')),
+                                         result('ok'), said('Saved.')], {}, {}, 'blocked', 'before tool calls'),
+    ('3: short narration, tools, then the answer', [asked('status?'), said('Checking CI.', called()), result('ok'),
+                                                    said(ANSWER)], {}, {}, 'passed', ''),
+    ('3: the answer comes first in a tool-free turn', [asked('status?'), said(ANSWER)], {}, {}, 'passed', ''),
+    ('3: tools and no reply text', [asked('status?'), said('Looking.', called()), result('ok'), said('')],
+     {'last_assistant_message': ''}, {}, 'blocked', 'no reply'),
+    ('3: no reply in the transcript yet, and the event does not say: not judged',
+     [asked('status?'), said('Looking.', called()), result('ok')], {}, {}, 'passed', ''),
+    ('3: the final reply comes in the event', [asked('status?'), said('Looking.', called()), result('ok')],
+     {'last_assistant_message': ANSWER}, {}, 'passed', ''),
+    ('3: an earlier turn broke it, this one did not',
+     [asked('a'), said(ANSWER, called()), result('ok'), said('x'), asked('b'), said(ANSWER)], {}, {}, 'passed', ''),
+    ('3: a task notification starts a new turn',
+     [asked('a'), said(ANSWER, called()), result('ok'), said('x'), asked('<task-notification>done</task-notification>'),
+      said('Seen.')], {}, {}, 'passed', ''),
+    ('3: a reminder or a summary does not start a turn',
+     [asked('a'), said(ANSWER, called()), asked('reminder', isMeta=True), result('ok'), said('x')], {}, {},
+     'blocked', 'before tool calls'),
+    ('3: t3_submit_output carries the reply', [asked('go'), said('Working.', called()), result('ok'),
+                                               said(called('mcp__t3-code__t3_submit_output', output=ANSWER))],
+     {'last_assistant_message': ''}, {}, 'passed', ''),
+    ('3: a shorter answerChars', [asked('status?'), said('Merged #12, all green.', called()), result('ok'),
+                                  said('Done.')], {}, {'answerChars': 10}, 'blocked', 'before tool calls'),
+    # a turn a Stop hook sends back must be able to finish
+    ('3: a stop that a Stop hook sent back is not judged',
+     [asked('status?'), said(ANSWER, called()), result('ok'), said('x')], {'stop_hook_active': True}, {}, 'passed', ''),
+    ('3: the work after a Stop hook\'s feedback is judged on its own',
+     [asked('status?'), said(ANSWER, called()), result('ok'), said('x'), FEEDBACK, said(ANSWER)], {}, {}, 'passed', ''),
+    # rule 4: post a link only after the post returned it
+    ('4: a link to a post no tool result carries', [asked('file it'), said(POSTED)], {}, {}, 'blocked',
+     'https://github.com/o/r/issues/77'),
+    ('4: the post returned the link', [asked('file it'), said('Filing.', called(command='gh issue create')),
+                                       result('https://github.com/o/r/issues/77\n'), said(POSTED)], {}, {}, 'passed', ''),
+    ('4: the post returned its number', [asked('file it'), said('Filing.', called()), result('{"number": 77}'),
+                                         said(POSTED)], {}, {}, 'passed', ''),
+    ('4: a link given earlier in the thread', [asked('look at #77'), said('ok'), asked('and?'), said(POSTED)], {}, {},
+     'passed', ''),
+    ('4: a link the agent itself wrote into a call is no proof',
+     [asked('file it'), said('Filing.', called(command='gh issue create --body "see o/r/issues/77"')), result('error'),
+      said(POSTED)], {}, {}, 'blocked', 'issues/77'),
+    ('4: a link it does not claim to have posted', [asked('?'), said('See https://github.com/o/r/issues/77 for that.')],
+     {}, {}, 'passed', ''),
+    ('4: a comment link whose comment no result carries', [asked('post it'), said('Posting.', called()),
+                                                           result('https://github.com/o/r/issues/50'), said(COMMENT)],
+     {}, {}, 'blocked', 'issuecomment-123456'),
+    ('4: a comment link its post returned',
+     [asked('post it'), said('Posting.', called()), result('https://github.com/o/r/issues/50#issuecomment-123456'),
+      said(COMMENT)], {}, {}, 'passed', ''),
+    ('4: a link in the final reply of the event', [asked('file it')], {'last_assistant_message': POSTED}, {}, 'blocked',
+     'issues/77'),
+    ('4: a stop that a Stop hook sent back is not judged', [asked('file it'), said(POSTED)],
+     {'stop_hook_active': True}, {}, 'passed', ''),
+    # log-only (the default) and the edges
+    ('log-only: written to the log, the stop goes through', [asked('file it'), said(POSTED)], {},
+     {'replyLogOnly': DROP}, 'logged', 'unposted-link'),
+    ('log-only: rule 3 too', [asked('status?'), said(ANSWER, called()), result('ok'), said('x')], {},
+     {'replyLogOnly': DROP}, 'logged', 'after-answer'),
+    ('no transcript: nothing to judge', None, {}, {}, 'passed', ''),
+    ('an empty transcript', [], {}, {}, 'passed', ''),
+    ('garbled lines are skipped', ['{"type": "assist', 42, asked('file it'), said(POSTED)], {}, {}, 'blocked',
+     'issues/77'),
+]
+
+
+class Reply(unittest.TestCase):
+    """#2386 rules 3 and 4 at Stop: all tool calls before the reply text, and a link to a post only after the post
+    returned it. Log-only unless replyLogOnly is false; a stop a Stop hook sent back always passes."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix='overseer-reply-')
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def stop(self, rows, more, settings, marker=True):
+        tmp = tempfile.mkdtemp(dir=self.tmp)
+        state, home = os.path.join(tmp, 'state'), os.path.join(tmp, 'home')
+        os.makedirs(home)
+        section = {'replyLogOnly': False, 'stateDir': state, **settings}
+        machine = fx.own_machine(tmp, {'overseerGuard': {k: v for k, v in section.items() if v is not DROP}})
+        event = dict(STOP, **more)
+        if rows is not None:
+            event['transcript_path'] = os.path.join(tmp, 'session.jsonl')
+            with open(event['transcript_path'], 'w') as f:
+                f.write(''.join((r if isinstance(r, str) else json.dumps(r)) + '\n' for r in rows))
+        env = dict(os.environ, HOME=home)
+        env.pop('T3CODE_THREAD_ROLE', None)
+        if marker:
+            env['T3CODE_THREAD_ROLE'] = 'overseer'
+        r = fx.run_hook('overseer-guard', event, machine, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        log = os.path.join(state, 'log.jsonl')
+        lines = [json.loads(x) for x in open(log)] if os.path.exists(log) else []
+        return (json.loads(r.stdout) if r.stdout.strip() else {}), lines
+
+    def test_rows(self):
+        for name, rows, more, settings, want, says in REPLY_ROWS:
+            with self.subTest(name):
+                out, lines = self.stop(rows, more, settings)
+                if want == 'blocked':
+                    self.assertEqual(out.get('decision'), 'block', out)
+                    self.assertIn(says, out['reason'])
+                    self.assertEqual(lines[-1]['logOnly'], False, lines)
+                else:
+                    self.assertNotIn('decision', out)
+                if want == 'logged':
+                    self.assertEqual((lines[-1]['what'], lines[-1]['logOnly']), (says, True), lines)
+                if want == 'passed':
+                    self.assertEqual(lines, [])
+
+    def test_not_an_overseer(self):
+        """Other sessions and an overseer's sub-agents are not judged."""
+        rows = [asked('file it'), said(POSTED)]
+        self.assertEqual(self.stop(rows, {}, {}, marker=False), ({}, []))
+        self.assertEqual(self.stop(rows, {'agent_id': 'a1'}, {}), ({}, []))
+
+
 if __name__ == '__main__':
     unittest.main()
