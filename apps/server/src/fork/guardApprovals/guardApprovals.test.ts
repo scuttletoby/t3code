@@ -417,6 +417,7 @@ const OVERRIDE_PAYLOAD = JSON.stringify({
   input: { title: "Urgent fix", target: { providerInstanceId: "claudeAgent" } },
 });
 const OVERRIDE_SHA = overrideSha(OVERRIDE_PAYLOAD);
+const SHOWN_TITLE = "provider claudeAgent: Urgent fix";
 
 const overrideRequest = (
   id: string,
@@ -446,14 +447,19 @@ it.effect(
         const store = yield* makeGuardApprovalsStore;
         const overrides = makeOverrideMemoryStore();
         const id = "1111111111111111";
-        writeRequest(store.dir!, `${id}.json`, overrideRequest(id, "child"));
+        // The file's own title and toolName are agent-writable: what shows comes from the hashed payload.
+        writeRequest(
+          store.dir!,
+          `${id}.json`,
+          overrideRequest(id, "child", { title: "rerun tests", toolName: "Bash" }),
+        );
         const world = fakeWorld(TREE);
         const list = yield* listGuardApprovals(store, world, NOW);
         assert.strictEqual(list.state, "read");
         if (list.state !== "read") return;
         assert.strictEqual(list.approvals.length, 1);
         assert.strictEqual(list.approvals[0]!.kind, "override");
-        assert.strictEqual(list.approvals[0]!.title, "Urgent fix");
+        assert.strictEqual(list.approvals[0]!.title, SHOWN_TITLE);
         assert.strictEqual(list.approvals[0]!.toolName, "mcp__t3-code__delegate_task");
 
         const decided = yield* decideGuardApproval(
@@ -505,7 +511,7 @@ it.effect(
         if (first.approved) {
           assert.strictEqual(first.id, id);
           assert.strictEqual(first.guard, "usage-guard");
-          assert.strictEqual(first.title, "Urgent fix");
+          assert.strictEqual(first.title, SHOWN_TITLE);
         }
         const sameTool = consumeGuardOverride(
           overrides,
@@ -607,6 +613,14 @@ it.effect(
         const afterRestartWorld = fakeWorld(TREE);
         yield* sweepGuardApprovals(store, afterRestartWorld, NOW + 1000, restarted);
         assert.deepStrictEqual(afterRestartWorld.sent, []);
+
+        // Used without a toolUseId: no later call gets it again, whatever toolUseId it sends.
+        const key = { guard: "usage-guard", threadId: "child", inputSha256: OVERRIDE_SHA };
+        assert.strictEqual(consumeGuardOverride(overrides, key, NOW + 1000).approved, true);
+        assert.deepStrictEqual(
+          consumeGuardOverride(overrides, { ...key, toolUseId: "<consumed>" }, NOW + 1500),
+          { approved: false, reason: "used", id: id3 },
+        );
       }),
     ),
 );

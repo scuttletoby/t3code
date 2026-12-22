@@ -41,7 +41,8 @@ export function useGuardApprovalItems(
           : open === 1
             ? "Allow this once?"
             : `Allow these once? ${open} requests`,
-      description: "Allow once lets the thread retry that exact call once.",
+      description:
+        "Review a request to see its exact call; Allow once lets the thread retry it once.",
       children: createElement(GuardApprovalLines, { rows: shown, approvals }),
     },
   ];
