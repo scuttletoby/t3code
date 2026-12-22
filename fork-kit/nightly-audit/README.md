@@ -52,6 +52,7 @@ Per project, once a night, inside the project's window (UTC, from its config):
    and reopens it when it makes work. A comment of the lenses' login that names an item but cannot be read is shown
    on the issue once per version, never skipped silently. The night reads its issue before it can finish, so it never
    closes over a posted report.
+
 5. **End of the night** (suites done and every lens reported, also after the window): the markers move, the report
    issue gets a summary, and a clean night closes its issue and the earlier open ones.
 
