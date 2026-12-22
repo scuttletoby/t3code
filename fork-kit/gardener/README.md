@@ -274,6 +274,17 @@ All report only, and none needs root. Options as in each script's header.
   a run that stops half-way leaves nothing and the next one reads again. What GitHub does not give (over 1000
   search results, over 100 label events on one pull request) is left out and reported (`queue-wait.partial`). A
   GitHub error fails the check. Never fixes.
+- **usage-pace**: each account's usage against its pace, from the `usage-pace.json` this machine's T3 server writes
+  whole (atomically) in its state folder at each new usage read (`file`, default
+  `$T3CODE_HOME/userdata/usage-pace.json`, else `~/.t3/userdata/usage-pace.json`): per account (a hashed id, as the
+  server's `t3_environment_read` names it) and window the used %, the share of the window gone and the pacer's
+  verdict. A window the server judges ahead by more than `aheadPoints` (20) points is a warning
+  (`usage-pace.ahead`, one per account). An account with no read yet, or one whose usage cannot be read, is
+  `usage-pace.no-data` (info), never on pace; one whose every window has reset since its last read is
+  `usage-pace.stale` (info). `usage-pace.summary` (info) counts them. No file is `usage-pace.no-file` (info: no
+  server here, one older than the file, or no read since it started); a torn, empty or other-version file is
+  `usage-pace.unreadable` (warn) and nothing of it is read. It reads that one file: no request, nothing kept between
+  runs. Never fixes.
 - **efficiency-done**: efficiency work (issues with one of `labels`, required) closed in the last `days` (30) is done
   only when it is merged, runs on this machine and is enforced. Each one closed as completed needs: the event that
   closed it a merged pull request's or a commit's (else `efficiency-done.not-merged`, error); a line `Enforced by:
