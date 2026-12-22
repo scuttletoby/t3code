@@ -2,4 +2,4 @@
 - Why: About eight watchers each kept their own ledger and none could say which running thing is stuck or tell anyone when its parent did not react.
 - Setting: `server.waitFor`
 - Default: on (with `server.waitFor`)
-- PR: [#1999](https://github.com/scuttletoby/t3code/pull/1999), step 5 in this branch's PR
+- PR: [#1999](https://github.com/scuttletoby/t3code/pull/1999), [#2550](https://github.com/scuttletoby/t3code/pull/2550)
