@@ -376,6 +376,11 @@ class Night(unittest.TestCase):
             if s.get('alertIssue'):         # the title the suite's own alert opens its issue with
                 self.assertIn(f'--title "{s["alertIssue"]}"', wf)
         read(os.path.join('.github', 'workflows', cfg['deployed']['workflow']))
+        brief = app.lens_brief({'name': 'demo', 'repo': REPO}, {'config': cfg, 'night': '20261219', 'target': head,
+                                                                 'issue': 1, 'units': {}}, {'key': 'g', 'units': [],
+                                                                                            'critical': False}, 'i', 0)
+        self.assertIn(f'`{cfg["lensPrompt"]}`', brief)   # the fit lens (#2389) rides on every lens, no extra run
+        read(cfg['lensPrompt'])
 
     def test_an_unpinned_suite_reuses_a_run_of_the_target(self):
         self.unpinned()

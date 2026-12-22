@@ -23,6 +23,7 @@
   ],
   "upstream": "pingdotgg/t3code",
   "ignorePaths": ["docs/fork/ci-tests/**"],
+  "lensPrompt": ".github/fork-lens-fit.md",
   "writer": {
     "priority": 5,
     "capacityMb": 1536
