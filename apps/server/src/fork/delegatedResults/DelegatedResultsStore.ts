@@ -26,6 +26,15 @@ export interface SupervisedTaskRow {
   readonly prompt: string | null;
 }
 
+/** What a task's report is checked against (fork issue 810). */
+export interface TaskReportRow {
+  readonly prompt: string | null;
+  /** A linked child's report: the task's stored result text. */
+  readonly result: string | null;
+  readonly startedAt: string | null;
+  readonly completedAt: string | null;
+}
+
 export interface RemoteChildKey {
   readonly environmentId: EnvironmentId;
   readonly threadId: ThreadId;
@@ -69,6 +78,8 @@ export class DelegatedResultsStore extends Context.Service<
     readonly supervisedTasks: (
       sinceIso: string,
     ) => Effect.Effect<ReadonlyArray<SupervisedTaskRow> | null>;
+    /** Fork (issue 810): one task's whole prompt, result and times; null: no row or unreadable now. */
+    readonly taskReport: (taskId: string) => Effect.Effect<TaskReportRow | null>;
   }
 >()("t3/fork/delegatedResults/DelegatedResultsStore") {}
 
@@ -240,12 +251,46 @@ const make = Effect.gen(function* () {
       ),
     );
 
+  const taskReport: DelegatedResultsStore["Service"]["taskReport"] = (taskId) =>
+    sql<{
+      readonly prompt: unknown;
+      readonly result: unknown;
+      readonly started_at: string | null;
+      readonly completed_at: string | null;
+    }>`
+      SELECT
+        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.prompt') END AS prompt,
+        CASE WHEN json_valid(payload_json) THEN json_extract(payload_json, '$.result') END AS result,
+        started_at,
+        completed_at
+      FROM orchestration_v2_projection_subagents
+      WHERE subagent_id = ${taskId}
+    `.pipe(
+      Effect.map(([row]) =>
+        row === undefined
+          ? null
+          : {
+              prompt: typeof row.prompt === "string" ? row.prompt : null,
+              result: typeof row.result === "string" ? row.result : null,
+              startedAt: row.started_at,
+              completedAt: row.completed_at,
+            },
+      ),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("supervisor: a delegated task's report cannot be read", {
+          taskId,
+          cause,
+        }).pipe(Effect.as(null)),
+      ),
+    );
+
   return DelegatedResultsStore.of({
     parentsWithUnreadResults,
     remoteChildrenOf,
     sentIds,
     messageTexts,
     supervisedTasks,
+    taskReport,
   });
 });
 

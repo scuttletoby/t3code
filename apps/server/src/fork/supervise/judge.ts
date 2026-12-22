@@ -111,6 +111,13 @@ export interface OtherTarget {
   readonly state: "open" | "done" | "failed";
 }
 
+/** A task's run whose report does not match the records (fork issue 810), in plain words. */
+export interface ReportCheckRecord {
+  readonly task: string;
+  readonly run: string;
+  readonly mismatches: ReadonlyArray<string>;
+}
+
 /** The parent holds the result of this run of this task. */
 export interface ReceiptRecord {
   readonly task: string;
@@ -157,6 +164,8 @@ export interface SupervisorSnapshot {
   readonly waitsUnread?: boolean;
   /** Threads that exist but could not be read: a missing record of one proves nothing. */
   readonly unreadThreads?: ReadonlySet<string>;
+  /** Reports checked against the records, with at least one mismatch. */
+  readonly reports?: ReadonlyArray<ReportCheckRecord>;
 }
 
 export type SubjectState =
@@ -180,7 +189,8 @@ export type SupervisorEventKind =
   | "wait_orphaned"
   | "wait_cycle"
   | "checks_cancelled"
-  | "task_looping";
+  | "task_looping"
+  | "report_mismatch";
 
 export interface SupervisorEvent {
   readonly kind: SupervisorEventKind;
@@ -615,6 +625,24 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
       loop.head,
       `PR ${pr.id} of ${owner.id} is going round in circles: ${loop.why} Fix the cause by hand or change the approach; to let it go on, comment "${LOOP_GO_ON} ${loop.head}" on the PR.`,
       task.parent,
+    );
+  }
+
+  // A report that does not match the records: the task's parent is told once per run. Only the
+  // task's newest run is its report; also after the parent took it.
+  for (const report of snapshot.reports ?? []) {
+    const task = tasks.get(report.task);
+    if (task === undefined || report.mismatches.length === 0) continue;
+    if (taskOf.get(task.child) !== task && typeof task.firstRun !== "string") continue;
+    const run = runFor(task);
+    if (run === undefined || run.id !== report.run || run.status === "running") continue;
+    emit(
+      "report_mismatch",
+      `thread:${task.child}`,
+      run.id,
+      `The report of run ${run.id} (task ${task.id}) does not match the records: ${report.mismatches.join("; ")}.`,
+      task.parent,
+      task.id,
     );
   }
 

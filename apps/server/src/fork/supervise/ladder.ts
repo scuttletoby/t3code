@@ -111,6 +111,7 @@ const ACTIONS: Record<ForkSupervisorRow["kind"], string> = {
   wait_cycle: "End one of the waits (wait_cancel) so the others can end.",
   checks_cancelled: "Run the cancelled checks again, or push again.",
   task_looping: "Stop the fix rounds and change the approach.",
+  report_mismatch: "Read the records it names yourself, and act on them, not on the report.",
 };
 
 /** The text of a level 1 or 2 message. */
