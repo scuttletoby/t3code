@@ -7,7 +7,8 @@ Active only in a session whose Claude process carries T3CODE_THREAD_ROLE=oversee
 thread holds a role as its process opens, and a command does not change it for the hooks (Claude Code's own settings
 files might, so a Bash command that writes one is refused). The settings entry exits at once without it, so other
 sessions pay one `[` test. A sub-agent's calls (agent_id) pass and are not counted.
-Codex and Antigravity (fork-kit/provider-hooks runs this guard there with PROVIDER_HOOKS set; PreToolUse only): Codex
+Codex and Antigravity (fork-kit/provider-hooks runs this guard there with PROVIDER_HOOKS set; PreToolUse, and
+SessionStart on Antigravity, where the guard gives the role note T3 wrote in overseer-threads.json): Codex
 runs every thread in one shared process, so no marker can be on it. There the guard is active when T3's
 overseer-threads.json (beside server-runtime.json, from t3ServerState) names the call's thread: by T3CODE_THREAD_ID in
 the hook's env, else by the Codex session id. The same rules apply, with three differences: Codex's turn_id is the
@@ -1058,21 +1059,37 @@ def stop_reply(settings, event):
         f'{why[0].upper()}{why[1:]}. {REPLY_FIX[what_]}' for what_, why in found)}
 
 
-def provider_overseer(settings, event):
-    """True when provider-hooks runs this guard (Codex, Antigravity) for a thread that T3's overseer-threads.json
-    names: by the thread id in the hook's env, else by the provider's session id. Anything unreadable: False (the guard
-    fails open; the file is T3's, written only while it runs)."""
+def provider_role(settings, event):
+    """(role, T3's overseer-threads.json) when provider-hooks runs this guard (Codex, Antigravity) for a thread that
+    file names: by the thread id in the hook's env, else by the provider's session id. Anything unreadable: None (the
+    guard fails open; the file is T3's, written only while it runs)."""
     if not os.environ.get(PROVIDER_ENV) or not settings.get('t3ServerState'):
-        return False
+        return None
     try:
         with open(os.path.join(os.path.dirname(settings['t3ServerState']), ROLE_FILE), encoding='utf-8') as f:
             data = json.load(f)
         threads, sessions = data.get('threads'), data.get('sessions')
         thread = os.environ.get(THREAD_ENV) or (sessions.get(event.get('session_id')) if isinstance(sessions, dict)
                                                  else None)
-        return isinstance(threads, dict) and isinstance(thread, str) and thread in threads
+        role = threads.get(thread) if isinstance(threads, dict) and isinstance(thread, str) else None
+        return (role, data) if isinstance(role, str) else None
     except (OSError, ValueError, AttributeError, TypeError):
-        return False
+        return None
+
+
+def provider_overseer(settings, event):
+    return provider_role(settings, event) is not None
+
+
+def session_note(settings, event):
+    """SessionStart from provider-hooks (Antigravity): the role note T3 wrote for the thread's role, as Claude's
+    session gets it from T3 with its first prompt. An older file without notes, or no role: nothing."""
+    found = provider_role(settings, event)
+    notes = found[1].get('notes') if found else None
+    note = notes.get(found[0]) if isinstance(notes, dict) else None
+    if isinstance(note, str) and note:
+        print(json.dumps({'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': note}}))
+    return 0
 
 
 def main(argv=None):
@@ -1089,6 +1106,11 @@ def main(argv=None):
     except BaseException:   # noqa: BLE001
         event = {}
     name = event.get('hook_event_name')
+    if name == 'SessionStart' and os.environ.get(PROVIDER_ENV):
+        try:
+            return session_note(settings, event)
+        except BaseException:   # noqa: BLE001 - a note never stops a session from starting
+            return 0
     provider = name == 'PreToolUse' and not event.get('agent_id') and provider_overseer(settings, event)
     if provider and event.get('prompt_id') is None and isinstance(event.get('turn_id'), str):
         event['prompt_id'] = event['turn_id']             # Codex names its turn so

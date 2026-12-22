@@ -212,6 +212,41 @@ class ProviderHooks(unittest.TestCase):
         step = {'toolCall': {'id': 't3', 'name': 'write_to_file', 'args': {'TargetFile': '/x'}}, 'cwd': '/'}
         self.assertEqual(r.agy(len(pre) - 1, step), {'decision': 'deny', 'reason': 'refused for antigravity'})
 
+    def test_a_session_start_that_reads_the_provider_is_carried_to_antigravity_only(self):
+        # overseer-guard's role note (issue 1510): Antigravity runs it at SessionStart and gets the context it adds as
+        # a system message; Codex is not given it (T3's server adds it to each Codex turn). Another SessionStart entry
+        # (facts-hook's) stays Claude-only
+        r = self.r
+        note = {'hookSpecificOutput': {'hookEventName': 'SessionStart', 'additionalContext': 'the note'}}
+        cmd = (f'[ -n "$PROVIDER_HOOKS" ] || exit 0; cat > {r.bin}/start.json; '
+               f'[ "$PROVIDER_HOOKS" = antigravity ] && echo {json.dumps(json.dumps(note))}')
+        r.write('/etc/claude-code/managed-settings.d/overseer.json', json.dumps({'hooks': {'SessionStart': [
+            {'hooks': [{'type': 'command', 'command': cmd, 'timeout': 60}]},
+            {'hooks': [{'type': 'command', 'command': 'true'}]}]}}))
+        res = r.run('apply')
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn('(SessionStart, Antigravity only)', res.stdout)
+        self.assertIn('left out overseer.json None (SessionStart): SessionStart: only a catch-all', res.stdout)
+        req = tomllib.loads(r.read('/etc/codex/requirements.toml'))
+        self.assertNotIn('SessionStart', req['hooks'])
+        self.assertEqual(len(os.listdir(r.p('/usr/local/libexec/provider-hooks/codex'))), len(req['hooks']['PreToolUse']))
+        agy = json.loads(r.read('/etc/fork-kit/provider-hooks/antigravity-hooks.json'))['fork-guards']
+        start = agy['SessionStart']
+        self.assertEqual(len(start), 1)
+        index = int(start[0]['command'].rsplit(' ', 1)[1])
+        begin = {'conversationId': 'c1', 'cwd': '/', 'hookEventName': 'SessionStart'}
+        self.assertEqual(r.agy(index, begin), {'injectSteps': [{'systemMessage': {'systemMessage': 'the note'}}]})
+        with open(os.path.join(r.bin, 'start.json')) as fh:
+            self.assertEqual(json.load(fh), {'session_id': 'c1', 'cwd': '/', 'hook_event_name': 'SessionStart',
+                                             'source': 'startup'})
+        # nothing to add, or a guard that fails: {} (a session start is never refused)
+        os.unlink(r.p('/etc/claude-code/managed-settings.d/overseer.json'))
+        r.write('/etc/claude-code/managed-settings.d/overseer.json', json.dumps({'hooks': {'SessionStart': [
+            {'hooks': [{'type': 'command', 'command': '[ -n "$PROVIDER_HOOKS" ] && exit 1'}]}]}}))
+        r.run('apply')
+        self.assertEqual(r.agy(index, begin), {})
+        self.assertEqual(r.run('check').returncode, 0)
+
     def test_antigravity_answers(self):
         r = self.r
         r.run('apply')
