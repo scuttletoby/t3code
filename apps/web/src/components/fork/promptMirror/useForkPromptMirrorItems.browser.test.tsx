@@ -1,9 +1,16 @@
 // The prompt mirror's banners in upstream's banner stack: shown, gone once answered, none for a
 // draft or a failed read, and left to upstream's card only while this app is connected to the
 // task's machine and upstream shows it. The server read, connections, shell and run stop are stubs.
-import type { MirrorEntry, PromptMirror, ScopedThreadRef } from "@t3tools/contracts";
+import type {
+  GuardApproval,
+  GuardApprovalDecideAnswer,
+  MirrorEntry,
+  PromptMirror,
+  ScopedThreadRef,
+} from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 import { describe, expect, it, vi } from "vite-plus/test";
+import { page } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../../test/render";
@@ -19,6 +26,10 @@ const state = vi.hoisted(() => ({
   /** The parent itself waits on the owner (its shell). */
   parentAsks: false,
   runStop: null as { readonly state: string } | null,
+  /** What the machine lists of the requests its guards filed, and what a tap there answers. */
+  guards: [] as ReadonlyArray<GuardApproval>,
+  guardAnswer: null as GuardApprovalDecideAnswer | null,
+  decide: vi.fn(),
 }));
 
 vi.mock(import("../../../state/entities"), async (original) => ({
@@ -65,6 +76,14 @@ vi.mock(import("./promptMirrorApi"), () => ({
     );
   }) as never,
 }));
+vi.mock(import("../guardApprovals/guardApprovalsApi"), () => ({
+  readGuardApprovals: () =>
+    Promise.resolve({ state: "read" as const, approvals: state.guards, more: 0, skipped: [] }),
+  decideGuardApproval: ((_: unknown, shown: GuardApproval, decision: string) => {
+    state.decide(shown.id, decision);
+    return Promise.resolve(state.guardAnswer);
+  }) as never,
+}));
 
 const { useForkPromptMirrorItems } = await import("./useForkPromptMirrorItems");
 
@@ -104,6 +123,7 @@ function resetStubs() {
   state.connected = [];
   state.parentAsks = false;
   state.runStop = null;
+  state.guards = [];
 }
 
 function Banners({ threadRef }: { readonly threadRef: ScopedThreadRef | null }) {
@@ -223,5 +243,77 @@ describe("prompt mirror banners", () => {
     expect(draft.container.textContent).not.toContain("waits on");
     expect(none.container.textContent).not.toContain("waits on");
     expect(state.read).not.toHaveBeenCalled();
+  });
+});
+
+// Issue 2404: guard requests share this stack (`useGuardApprovalItems`).
+describe("guard requests above the composer", () => {
+  const guardRequest = (n: number): GuardApproval => ({
+    id: `${n}`.repeat(16),
+    guard: "model-guard",
+    kind: "override",
+    title: `Start task ${n}`,
+    toolName: "mcp__t3-code__delegate_task",
+    command: `{"input":{"title":"Start task ${n}"}}`,
+    cwd: "/work/repo",
+    reason: `model ${n} is not on the list, and this reason is much longer than one line has room for`,
+    scripts: [],
+    commandSha256: "0".repeat(64),
+    createdAt: 1,
+    threadId: "thread-child",
+    threadTitle: "Child",
+    topThreadId: "thread-parent",
+    topThreadTitle: "Root",
+  });
+
+  it("a decided request goes at once, also while the machine still lists it", async () => {
+    resetStubs();
+    state.mirror = { threadId: "thread-parent", entries: [] } as unknown as PromptMirror;
+    state.guards = [guardRequest(1), guardRequest(2), guardRequest(3)];
+    const woken = { type: "woken", threadId: "thread-child", top: false, held: false } as const;
+    await using screen = await render(<Banners threadRef={REF} />, { router: false });
+
+    state.guardAnswer = { state: "decided", decision: "approved", wake: woken };
+    const line = (n: number) => screen.getByRole("listitem").filter({ hasText: `Start task ${n}` });
+    await line(1).getByRole("button", { name: "Allow once" }).click();
+    await expect.element(line(1)).not.toBeInTheDocument();
+
+    state.guardAnswer = { state: "decided", decision: "declined", wake: woken };
+    await line(2).getByRole("button", { name: "Decline" }).click();
+    await expect.element(line(2)).not.toBeInTheDocument();
+
+    // Decided, but its thread was not told: one line stays to send that again, or to put away.
+    const failed = { type: "failed", message: "The thread could not be woken." } as const;
+    state.guardAnswer = { state: "decided", decision: "approved", wake: failed };
+    await line(3).getByRole("button", { name: "Allow once" }).click();
+    state.guardAnswer = { state: "already", decision: "approved", wake: woken };
+    await line(3).getByRole("button", { name: "Try again" }).click();
+    await expect.element(screen.getByRole("alert")).not.toBeInTheDocument();
+    expect(state.decide.mock.calls.map(([id, decision]) => [id[0], decision])).toEqual([
+      ["1", "approve"],
+      ["2", "decline"],
+      ["3", "approve"],
+      ["3", "approve"],
+    ]);
+  });
+
+  it("five requests are one low block on a small window, also with their details open", async () => {
+    resetStubs();
+    await page.viewport(1024, 600);
+    state.mirror = { threadId: "thread-parent", entries: [] } as unknown as PromptMirror;
+    state.guards = [1, 2, 3, 4, 5].map(guardRequest);
+    await using screen = await render(<Banners threadRef={REF} />, { router: false });
+    const block = screen.getByRole("alert");
+    await expect.element(screen.getByText("Allow these once? 5 requests")).toBeVisible();
+    const height = () => block.element().getBoundingClientRect().height;
+    const lines = screen.getByRole("listitem").elements();
+    expect(lines.map((each) => each.getBoundingClientRect().height < 40)).toEqual(
+      Array.from({ length: 5 }, () => true),
+    );
+    expect(height()).toBeLessThan(window.innerHeight / 3);
+
+    await screen.getByRole("button", { name: "Details" }).first().click();
+    await expect.element(screen.getByText('{"input":{"title":"Start task 1"}}')).toBeVisible();
+    expect(height()).toBeLessThan(window.innerHeight / 3);
   });
 });

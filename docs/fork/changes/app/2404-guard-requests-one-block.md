@@ -1,0 +1,5 @@
+- Change: Requests from agent guards ("Allow this once?") share one low block above the composer: one line per request, a count, details on demand, and it scrolls instead of growing. A request leaves the screen as soon as it is allowed or declined; the approval itself still works once, until it is used or expires. The server removes request files that are decided, used up or expired, at its start and every five minutes.
+- Why: Decided cards stayed on screen, piled up and hid the conversation, and their files stayed for a week.
+- Setting: none
+- Default: always
+- PR: [#2404](https://github.com/scuttletoby/t3code/issues/2404)

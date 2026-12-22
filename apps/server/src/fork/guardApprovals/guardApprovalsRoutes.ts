@@ -17,6 +17,7 @@ import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as Schedule from "effect/Schedule";
 import * as Schema from "effect/Schema";
 import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 
@@ -25,6 +26,7 @@ import { forkParked } from "../../serverActivation.ts";
 import type * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import { isLocalProbeRequest } from "../activityProbe.ts";
 import {
+  cleanGuardRequests,
   consumeGuardOverride,
   decideGuardApproval,
   type GuardApprovalsWorld,
@@ -39,6 +41,9 @@ import {
   type OverrideMemoryStore,
 } from "./guardApprovalsStore.ts";
 import * as OwnerViews from "../ownerViews/ownerViewsRpc.ts";
+
+/** An override lives 15 minutes, so its file is gone at most this long after. */
+const CLEAN_EVERY = "5 minutes";
 
 const noStore = { headers: { "cache-control": "no-store" } };
 const decodeDecideBody = Schema.decodeUnknownOption(GuardApprovalDecideInput);
@@ -194,6 +199,16 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
       ),
     );
   }
+  // Requests nobody answered or used go while the server runs, not only at its start.
+  yield* forkParked(
+    Clock.currentTimeMillis.pipe(
+      Effect.flatMap((now) => cleanGuardRequests(store, now, overrides)),
+      Effect.catchCause((cause) =>
+        Effect.logWarning("guard approvals: old requests could not be removed", { cause }),
+      ),
+      Effect.repeat(Schedule.spaced(CLEAN_EVERY)),
+    ),
+  );
   // The same list and tap for fork.ownerRead / fork.ownerAct (fork issue 2269), with this store
   // and the filler's wake.
   yield* OwnerViews.register({

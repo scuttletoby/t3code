@@ -3,7 +3,12 @@
  * Fork (issue 1824): what the page and the top thread's banner show of the commands agent guards
  * refused. Pure, so it is tested without the page.
  */
-import type { GuardApproval, GuardApprovalDecideAnswer, GuardApprovals } from "@t3tools/contracts";
+import type {
+  GuardApproval,
+  GuardApprovalDecideAnswer,
+  GuardApprovalDecision,
+  GuardApprovals,
+} from "@t3tools/contracts";
 
 /**
  * The banner's requests in this thread: for commands, those whose top orchestrator thread it is;
@@ -35,42 +40,38 @@ export function guardApprovalsProblem(read: GuardApprovals | null | undefined): 
   return shown.length === 0 ? null : shown.join("\n");
 }
 
-/** One line for what a tap did. `retry`: the wake failed, so another tap may send it. */
-export function decideAnswerText(answer: GuardApprovalDecideAnswer): {
-  readonly text: string;
-  readonly retry: boolean;
-} {
+/**
+ * What a tap left: `"done"` as asked, `"gone"` with something else to say (decided the other way
+ * before, or too old), `"unwoken"` when it is decided but its thread was not told (another tap may
+ * send that), `"open"` when nothing was decided.
+ */
+type TapEnd = "done" | "gone" | "unwoken" | "open";
+
+/** How a tap ended, and one line for it. */
+export function tapEnd(
+  answer: GuardApprovalDecideAnswer,
+  asked: GuardApprovalDecision,
+): { readonly end: TapEnd; readonly text: string } {
   switch (answer.state) {
     case "unknown":
-      return { text: "This request is gone or too old: nothing was decided.", retry: false };
+      return { end: "gone", text: "This request is gone or too old: nothing was decided." };
     case "unreadable":
-      return { text: `Not decided: ${answer.issue}`, retry: false };
+      return { end: "open", text: `Not decided: ${answer.issue}` };
     case "changed":
       return {
+        end: "open",
         text: "The request changed since it was shown: nothing was decided. Read it again.",
-        retry: false,
       };
     case "decided":
     case "already": {
       const verb = answer.decision === "approved" ? "Approved" : "Declined";
-      const head = answer.state === "already" ? `${verb} earlier` : verb;
-      const wake = answer.wake;
-      switch (wake.type) {
-        case "woken":
-          return {
-            text: `${head}. ${wake.top ? "Its thread is gone, so its top thread was" : "The thread was"} ${wake.held ? "told (it gets the message when an agent slot frees)" : "woken"}.`,
-            retry: false,
-          };
-        case "nobody":
-          return {
-            text: `${head}. Its thread and top thread are gone: nobody was woken.`,
-            retry: false,
-          };
-        case "failed":
-          return { text: `${head}. ${wake.message}`, retry: true };
-        case "earlier":
-          return { text: `${head}. Its thread was told then.`, retry: false };
+      if (answer.wake.type === "failed") {
+        return { end: "unwoken", text: `${verb}. ${answer.wake.message}` };
       }
+      const same = (answer.decision === "approved") === (asked === "approve");
+      return same
+        ? { end: "done", text: `${verb}.` }
+        : { end: "gone", text: `${verb} earlier: that decision stands.` };
     }
   }
 }
