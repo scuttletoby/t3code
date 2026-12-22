@@ -19,6 +19,7 @@ import {
   HANDOFF_LOUD_SUFFIX,
   HANDOFF_MESSAGE_PREFIX,
   HANDOFF_RETRY_SUFFIX,
+  HANDOFF_RESEND_MARK,
   HANDOFF_WRITE_PREFIX,
   parseHandoffMessageId,
   parseHandoffWrite,
@@ -120,10 +121,11 @@ export const quietHandoffRunOrSql = (sql: SqlClient.SqlClient, alias: string) =>
   const stripWriteSuffix = (value: typeof rest, suffix: string) =>
     sql`(CASE WHEN ${startsWith(HANDOFF_WRITE_PREFIX)} AND ${endsWith(value, suffix)}
       THEN substr(${value}, 1, length(${value}) - ${suffix.length}) ELSE ${value} END)`;
-  // The source run's id: `rest` without a write turn's `:fallback` and `:account` (a loud id never reads quiet).
+  // The source run's id: `rest` without a write turn's `:fallback`, `:account` and `:resend` (a
+  // loud id never reads quiet).
   const source = stripWriteSuffix(
-    stripWriteSuffix(rest, HANDOFF_FALLBACK_SUFFIX),
-    HANDOFF_ACCOUNT_SUFFIX,
+    stripWriteSuffix(stripWriteSuffix(rest, HANDOFF_FALLBACK_SUFFIX), HANDOFF_ACCOUNT_SUFFIX),
+    HANDOFF_RESEND_MARK,
   );
   return sql`COALESCE((CASE
     WHEN (${run}.status = 'completed' OR (${run}.status = 'failed' AND ${startsWith(HANDOFF_WRITE_PREFIX)} AND ${endsWith(rest, HANDOFF_FALLBACK_SUFFIX)}))

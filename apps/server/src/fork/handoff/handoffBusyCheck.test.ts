@@ -193,11 +193,12 @@ it.effect(
         );
       const service = yield* read("./HandoffService.ts");
       const sends = service.match(/type: "message\.dispatch"/g)?.length ?? 0;
-      // The first send, its one retry and the `agent` source's write turn, each the first
-      // argument of `dispatchHandoff` (a size handoff passes its `holds` after it).
+      // The first send, its one retry, the `agent` source's write turn and that turn's send again
+      // after a restart, each the first argument of `dispatchHandoff` (a size handoff passes its
+      // `holds` after it).
       const handoffSends =
         service.match(/dispatchHandoff\(\s*\{\s*type: "message\.dispatch"/g)?.length ?? 0;
-      assert.equal(handoffSends, 3);
+      assert.equal(handoffSends, 4);
       // The one other send is no handoff: the clean pause's resume goes on in the same session, so
       // it must not end that session's background work or write "Handoff not sent".
       const pauseResumes =
