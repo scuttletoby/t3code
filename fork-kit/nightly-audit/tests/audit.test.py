@@ -558,6 +558,36 @@ class Night(unittest.TestCase):
         self.assertEqual(sorted(self.state()['current']['units']), ['pr5'])
         self.assertIsNone(self.state()['current']['gap'])
 
+    def test_a_rebased_history_reviews_only_changed_patches_and_never_upstreams_commits(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        self.commit('db/s.sql', 'Change the schema (#2)')
+        self.tick()
+        for item in self.queued():
+            self.report(item)
+        self.gh.finish_runs('success')
+        self.tick('2026-12-19T01:15:00Z')
+        self.assertEqual(self.state()['coveredFrom'], self.start)
+        # the fork follows upstream by a rebase: pr1 keeps its patch, pr2 is resolved anew, pr3 is new
+        self.git('checkout', '-q', '-b', 'up', self.start)
+        self.commit('lib/u.py', 'Upstream change (#900)')
+        self.git('rebase', '-q', 'up', 'main')
+        self.git('reset', '-q', '--hard', 'HEAD~1')
+        os.makedirs(os.path.join(self.git_dir, 'db'))
+        with open(os.path.join(self.git_dir, 'db', 's.sql'), 'w') as f:
+            f.write('resolved again\n')
+        self.commit('db/s.sql', 'Change the schema (#2)')
+        self.commit('app/c.py', 'New (#3)')
+        self.gh.config.update(upstream='o/upstream', upstreamBranch='up')
+        with open(self.host) as f:
+            host = json.load(f)
+        host['projects'][0]['upstreamRemote'] = self.git_dir
+        na.write_json(self.host, host)
+        out = self.tick('2026-12-20T01:05:00Z')
+        self.assertIn('2 reviewed patch(es) are not read again', out)
+        cur = self.state()['current']
+        self.assertEqual((sorted(cur['units']), cur['baseline']), (['pr2', 'pr3'], False))
+        self.assertEqual(cur['coveredFrom'], self.start)
+
     def test_no_marker_and_no_audit_start_stops_loudly(self):
         del self.gh.config['auditFrom']
         self.commit('app/a.py', 'Add app (#1)')

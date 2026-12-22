@@ -1289,8 +1289,10 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
 - **pack-backups, it runs again:** the newest stay, each packed one is an archive now, and an archive is never
   looked at again; `keep` counts the folders of each prefix only.
 - **checkpoints, it runs again / stops half-way / old or empty state:** pruned refs are gone so a second run is a
-  no-op. Deletion uses one atomic `git update-ref --no-deref -z --stdin` compare-and-swap transaction followed by
-  `git gc --prune=1.hour.ago`; stopping mid-run leaves either the old refs or the pruned refs intact. Missing or empty
+  no-op. Deletion uses one atomic `git update-ref --no-deref -z --stdin` compare-and-swap transaction followed by a
+  plain `git gc`, so git's own `gc.pruneExpire` (2 weeks) still holds every unreachable object: the checkpoints' space
+  comes back at a later gc, and a deleted branch or dropped stash in the repository stays recoverable. Stopping
+  mid-run leaves either the old refs or the pruned refs intact. Missing or empty
   T3 databases prune nothing (refs whose scope or thread is not in any local database are always kept); unreadable or
   corrupt databases fail closed (exit 1, nothing deleted). Live threads keep `ordinal/0`, every checkpoint of their
   active provider thread and its parent baseline, any unrecorded/newer baseline, run-fork ancestry, and in-flight
