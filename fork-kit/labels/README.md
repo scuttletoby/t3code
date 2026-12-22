@@ -6,15 +6,15 @@ says which groups an issue must have in the `labels` section of its `.t3code/iss
 [owner-questions](../../fork-ci/actions/owner-questions/README.md) action already reads. Like the review kit it installs
 nothing: run it from a checkout of the fork.
 
-| Command   | What                                                                                                           |
-| --------- | -------------------------------------------------------------------------------------------------------------- |
-| `sync`    | creates the missing labels and fixes colour, description and the name's case; never deletes; lists the rest    |
-| `relabel` | applies a reviewed list of label changes (and retitles) to open issues, checking each result against the rules |
-| `status`  | `size:big` on an issue with sub-issues, `status:blocked` from GitHub's "blocked by" links                      |
-| `claim`   | claims an open issue for an agent run: `status:in-progress` and one claim comment                              |
-| `release` | takes a claim off                                                                                              |
-| `stale`   | releases claims older than `--hours` (24) that no open pull request mentions                                   |
-| `check`   | prints the config's labels and groups (no GitHub access)                                                       |
+| Command   | What                                                                                                             |
+| --------- | ---------------------------------------------------------------------------------------------------------------- |
+| `sync`    | creates the missing labels and fixes colour, description and the name's case; never deletes; lists the rest      |
+| `relabel` | applies a reviewed list of label changes (and retitles) to open issues, checking each result against the rules   |
+| `status`  | `size:big` on an issue with sub-issues, `status:blocked` from GitHub's "blocked by" links, `status:needs-labels` |
+| `claim`   | claims an open issue for an agent run: `status:in-progress` and one claim comment                                |
+| `release` | takes a claim off                                                                                                |
+| `stale`   | releases claims older than `--hours` (24) that no open pull request mentions                                     |
+| `check`   | prints the config's labels and groups (no GitHub access)                                                         |
 
 `sync`, `relabel`, `status` and `stale` are dry runs unless `--apply`. Both read the repository in one bulk read (all pages) and
 compare before they write, so a second run changes nothing and a run stopped half-way is finished by the next one.
@@ -120,6 +120,10 @@ open issues, then per issue:
 - **"blocked by" links** put `status:blocked` on while one of the blocking issues is open, and take it off once every
   one is closed. The list of blockers is read only for an issue whose summary shows links or that has the label
   already. A `status:blocked` with no links behind it (waiting on an outside fix) was a person's and stays.
+- **required groups** (the config's `labels.required`): `status:needs-labels` goes on while one of them has no label
+  (counted after the changes above, so `size:big` from sub-issues fills the size group), also on an issue a person
+  filed on github.com, and comes off once each group has one. With no required groups it is neither put on nor taken
+  off (another lint may own it there).
 
 It refuses, before any write, to put on a label the repository lacks (run `sync --apply` first). Pull requests are
 not touched. The [issue-labels](../../fork-ci/actions/issue-labels/README.md) action runs it (and `stale`) from a

@@ -33,7 +33,7 @@ MachineFileError = machine_file.MachineFileError
 
 CHECKS_DIR = os.path.join(_kit, 'checks')
 GENERAL_CHECKS = ('align', 'checkouts', 'ci-cost', 'cleaner-daily', 'context-budget', 'disk', 'efficiency-done',
-                  'facts', 'flakes', 'install-drift', 'machine-tools', 'queue-wait', 'reservations', 'review-tiers',
+                  'facts', 'flakes', 'install-drift', 'label-hygiene', 'machine-tools', 'queue-wait', 'reservations', 'review-tiers',
                   'tool-turns', 'units', 'workflows-off', 'worktrees')
 NAME_RE = re.compile(r'^[a-z0-9][a-z0-9._-]{0,63}$')
 REPO_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9-]{0,38}/[A-Za-z0-9._-]{1,100}$')

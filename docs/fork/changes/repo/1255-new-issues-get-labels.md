@@ -1,4 +1,4 @@
-- Change: agent-guards kit: `rule-guard` refuses `gh issue create` for a repository in its config when a label of a required group is missing, and lists the labels to pick from; the fork's own alert scripts label the issues they open.
+- Change: agent-guards kit: `rule-guard` refuses `gh issue create`, and T3's own `create_issue` tool, for a repository in its config when a label of a required group is missing, and lists the labels to pick from; the fork's own alert scripts label the issues they open.
 - Why: every issue was labelled once by hand, but nothing checked a new one, so a week later 44 of 122 open issues had no label.
 - Setting: the machine file's `agent-guards.ruleGuard.issueLabels`
 - Default: off (no repository); the alert scripts always label
