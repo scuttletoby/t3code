@@ -24,6 +24,7 @@ KITS = {
     'unit-watch': os.path.join(fx.FORK_KIT, 'unit-watch', 'sbin', 'unit-watch-install'),
     'playtest-web': os.path.join(fx.FORK_KIT, 'playtest-web', 'sbin', 'playtest-web-install'),
     'schedule-kick': os.path.join(fx.FORK_KIT, 'schedule-kick', 'sbin', 'schedule-kick-install'),
+    'services': os.path.join(fx.FORK_KIT, 'services', 'sbin', 'fork-services-install'),
     'turn-end-guard': os.path.join(fx.FORK_KIT, 'turn-end-guard', 'sbin', 'turn-end-guard-install'),
     'update-policy': os.path.join(fx.FORK_KIT, 'update-policy', 'sbin', 'update-policy-install'),
 }
@@ -669,6 +670,10 @@ class PlaytestWeb(Contract, fx.FakeHost):
 
 class ScheduleKick(Contract, fx.FakeHost):
     KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'schedule-kick'), KITS['schedule-kick']
+
+
+class Services(Contract, fx.FakeHost):
+    KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'services'), KITS['services']
 
 
 class TurnEndGuard(Contract, fx.FakeHost):
