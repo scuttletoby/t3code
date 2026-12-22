@@ -39,7 +39,8 @@ export const make = Effect.fn("OrchestratorStateSources.make")(function* (
     readonly projectId: ProjectId;
   }) {
     const read = yield* settings.getSettings.pipe(Effect.option);
-    if (read._tag === "None") return ["State sources: unread; the server's settings cannot be read."];
+    if (read._tag === "None")
+      return ["State sources: unread; the server's settings cannot be read."];
     return yield* Effect.forEach(
       read.value.orchestratorState.sources,
       (source) =>
@@ -47,7 +48,9 @@ export const make = Effect.fn("OrchestratorStateSources.make")(function* (
           .run({ command: source.command, threadId: input.threadId, projectId: input.projectId })
           .pipe(
             Effect.map((result) =>
-              result.ok ? `${source.name}:\n${result.text}` : `${source.name}: failed (${result.reason}).`,
+              result.ok
+                ? `${source.name}:\n${result.text}`
+                : `${source.name}: failed (${result.reason}).`,
             ),
           ),
       { concurrency: "unbounded" },
