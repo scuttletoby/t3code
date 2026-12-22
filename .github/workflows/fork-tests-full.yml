@@ -27,10 +27,13 @@ jobs:
     if: ${{ github.repository_id == '1455037189' }}
     # A called workflow's job may not ask for more than this grants, even a skipped one, or GitHub refuses the whole
     # run at start-up: fork-tests.yml's fleet_watch asks for actions: write, its changes job for actions: read and
-    # pull-requests: read (a head run's pull request lookup). Test: fork-reusable-permissions.test.py.
+    # pull-requests: read (a head run's pull request lookup), its main_red jobs for checks: read and issues: write
+    # (a push to main only, skipped here). Test: fork-reusable-permissions.test.py.
     permissions:
       actions: write
+      checks: read
       contents: read
+      issues: write
       pull-requests: read
     uses: ./.github/workflows/fork-tests.yml
     with:

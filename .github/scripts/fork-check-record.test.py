@@ -25,8 +25,10 @@ REPO = 'scuttletoby/t3code'
 # The parts no app job reads the fork-owned paths of (.github/fork-owned-paths.txt); every other part reads every path.
 APP_PARTS = {'build', 'test', 'test_web', 'test_server', 'mobile_native'}
 # Jobs that are no part: the outside refusal, the gates, the fleet's watcher, the result jobs and this job itself.
-# timings: a split release run's timing refresh, which tests nothing.
-NOT_PARTS = {'outside_pr', 'changes', 'fleet_watch', 'fork_ci_result', 'fork_full_result', 'check_record', 'timings'}
+# timings: a split release run's timing refresh, which tests nothing. main_red and main_red_issue: after a red push
+# run of main only, they name its culprit merge (#862 S6).
+NOT_PARTS = {'outside_pr', 'changes', 'fleet_watch', 'fork_ci_result', 'fork_full_result', 'check_record', 'timings',
+             'main_red', 'main_red_issue'}
 GIT_ENV = {**os.environ, 'GIT_AUTHOR_NAME': 't', 'GIT_AUTHOR_EMAIL': 't@t', 'GIT_COMMITTER_NAME': 't',
            'GIT_COMMITTER_EMAIL': 't@t', 'GIT_CONFIG_GLOBAL': os.devnull, 'GIT_CONFIG_NOSYSTEM': '1'}
 CREATED = '2026-12-13T10:00:00Z'

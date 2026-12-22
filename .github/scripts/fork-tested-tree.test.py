@@ -530,6 +530,8 @@ GATES = {'sha': '', 'typecheck': 'true', 'build': 'true', 'desktop_launch': 'tru
          'fleet_watch': 'false', 'tested_main': '', 'probe_seconds': '40', 'tested_tree': 'a' * 40, 'warmed_by': '',
          'warmed_by_url': '', 'tooling': 'all', 'tooling_tests': 'true', 'secret_tests': 'true', 'tier': 'full'}
 SUITE = ['workflows', 'tooling_tests', 'lint', 'build', 'test', 'test_web', 'test_server']
+# Fork tests' red-main jobs (#862 S6): after fork_ci_result on a push of main, never part of a suite.
+MAIN_RED = {'main_red', 'main_red_issue'}
 
 
 def needs(gates=None, **results):
@@ -747,7 +749,7 @@ class Wiring(unittest.TestCase):
         # The jobs a full suite need not pass are exactly the ones that never skip for warm caches, plus the macOS
         # lint (judged by its result) and fleet_watch (off when `route` did not run). check_record and timings (a
         # split release run's timing refresh, after every shard passed) test nothing.
-        never = set(self.jobs) - skipping - {'changes', 'fork_ci_result', 'fork_full_result'}
+        never = set(self.jobs) - skipping - {'changes', 'fork_ci_result', 'fork_full_result'} - MAIN_RED
         self.assertEqual(never, {'outside_pr', 'fleet_watch', 'secrets', 'check_record', 'timings'})
 
     def test_the_full_suite_step_knows_every_changes_output(self):
@@ -760,8 +762,9 @@ class Wiring(unittest.TestCase):
         m = re.search(r'^NOT_SUITE = (\{.*?\})$', src, re.M | re.S)
         self.assertEqual(eval(m[1]), {'outside_pr', 'fleet_watch', 'secrets', 'mobile_native_static_analysis',
                                       'check_record', 'timings'})
-        # fork_full_result follows fork_ci_result (#1858): no test of the tree, so not in its `needs`.
-        self.assertEqual(set(self.jobs) - eval(m[1]) - {'changes', 'fork_ci_result', 'fork_full_result'}, set(SUITE))
+        # fork_full_result follows fork_ci_result (#1858), and so do the red-main jobs (#862 S6): not in its `needs`.
+        self.assertEqual(set(self.jobs) - eval(m[1]) - {'changes', 'fork_ci_result', 'fork_full_result'} - MAIN_RED,
+                         set(SUITE))
 
     def test_the_mark_steps_end_the_result_job_and_run_only_after_every_check(self):
         steps = self.jobs['fork_ci_result']['steps']

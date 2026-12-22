@@ -1,0 +1,5 @@
+- Change: when a push to main turns its post-merge check red, Fork tests runs only the failing test files on the merges since the last verified main commit, names the first red merge, and runs the files once more on it: red again files one `Main red: <test file> since #<PR>` issue (found again by its title), green files a `Main flake: <test file>` issue unless the known-flakes list has it; the next verified push closes the open Main red issues. A red run with no failing test file names no merge.
+- Why: a clash of two green pull requests turned main red with nobody told which merge did it or whether it was a flake, so the fix waited hours (#2268 and #2310).
+- Setting: none
+- Default: always
+- PR: [#862](https://github.com/scuttletoby/t3code/issues/862)

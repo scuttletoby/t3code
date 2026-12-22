@@ -52,6 +52,7 @@
     ".github/scripts/fork-test-shards.test.cjs",
     ".github/scripts/fork-test-timings.test.cjs",
     ".github/scripts/fork-tested-tree.test.py",
+    ".github/scripts/fork-main-red.test.py",
     ".github/scripts/fork-tests-drift.test.cjs",
     ".github/scripts/fork-typecheck-failures.test.py",
     ".github/scripts/fork-upstream-files-check.test.cjs",
@@ -832,6 +833,16 @@
       "test": ".github/scripts/fork-check-record.test.py",
       "reads": [".github/**", "fork-ci/actions/check-record/**", "fork-ci/actions/git-clean/**"],
       "why": "the check record config and job, fork-owned-paths.cjs and its list, and the action it wires (its checks of every tracked path read only their names)"
+    },
+    {
+      "test": ".github/scripts/fork-main-red.test.py",
+      "reads": [
+        ".github/scripts/fork-main-red.py",
+        ".github/scripts/fork-tested-tree.py",
+        ".github/workflows/fork-tests.yml",
+        ".github/fork-known-flakes.json"
+      ],
+      "why": "the red-main culprit search, its issues and its jobs' wiring"
     },
     {
       "test": ".github/scripts/fork-tested-tree.test.py",

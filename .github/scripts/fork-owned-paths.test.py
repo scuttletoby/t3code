@@ -448,8 +448,10 @@ check("workflow: the macOS lint rule passes the script's gates through, with no 
 # but `timings`: it runs on a split release run only (refreshing the timing tables) and tests nothing.
 RUNS = {"outside_pr", "changes", "fleet_watch", "workflows", "tooling_tests", "secrets", "lint",
         "check_record", "fork_ci_result", "fork_full_result"}
+# The red-main jobs (#862 S6) run after a red push run of main only, and test no pull request.
 RELEASE_ONLY = {"timings"}
-app_jobs = sorted(set(jobs) - RUNS - RELEASE_ONLY)
+PUSH_ONLY = {"main_red", "main_red_issue"}
+app_jobs = sorted(set(jobs) - RUNS - RELEASE_ONLY - PUSH_ONLY)
 check("workflow: the app jobs are the ones this switch is for",
       {"build", "test", "test_web", "test_server", "mobile_native_static_analysis"} <= set(app_jobs),
       ", ".join(app_jobs))
