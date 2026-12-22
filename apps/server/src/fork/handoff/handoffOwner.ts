@@ -4,6 +4,7 @@
  * act on it. Every other command passes through; `IdleCompactionService.ts` stays upstream's.
  */
 import {
+  type HandoffSettings,
   type ModelSelection,
   type OrchestrationV2ServerCommand,
   type ProjectId,
@@ -63,10 +64,9 @@ export type HandoffModelSkipped = {
 };
 
 /**
- * Why the setting's model would put the thread where every turn is refused (the turn check's rule,
- * mcpProfileTurnCheck.ts), or null. A model on the thread's own provider, an instance that is not
- * registered (`handoffInstanceBlocked` says so) or a profile that cannot be worked out (refused on
- * every provider alike) is not passed over.
+ * Why the setting's model would put the thread where every turn is refused (mcpProfileTurnCheck.ts),
+ * or null. Not passed over: the thread's own provider, an unregistered instance (blocked anyway) or
+ * a profile that cannot be worked out (refused on every provider alike).
  */
 const settingModelSkipped = Effect.fn("HandoffOwner.settingModelSkipped")(function* (
   thread: LineageThread & { readonly modelSelection: ModelSelection },
@@ -87,15 +87,15 @@ const settingModelSkipped = Effect.fn("HandoffOwner.settingModelSkipped")(functi
   const resolved = yield* profileFor(thread).pipe(Effect.orElseSucceed(() => null));
   if (resolved === null) return null;
   const reason = mcpProfileDriverRefusal(resolved, driver, setting.instanceId);
-  return reason === null ? null : ({ instanceId: setting.instanceId, reason } as HandoffModelSkipped);
+  return reason === null
+    ? null
+    : ({ instanceId: setting.instanceId, reason } as HandoffModelSkipped);
 });
 
 /**
  * One source for the wrapper and the service: a thread's handoff settings and mode, and whether the
- * handoff can run. Its instance (`modelSelection`, else the thread's, as `send` sends) must be on for
- * the project (upstream's rule) and registered (upstream's lookup, where a send to it fails). A
- * `modelSelection` whose provider cannot run the thread's MCP profile is dropped from the settings
- * (`modelSkipped` says why), so the new session stays on the thread's own model.
+ * handoff can run (its instance on for the project and registered). A `modelSelection` whose provider
+ * cannot run the thread's MCP profile is dropped (`modelSkipped`): the thread's own model is used.
  */
 export const threadHandoff = Effect.fn("HandoffOwner.threadHandoff")(function* (
   current: Pick<
@@ -113,7 +113,7 @@ export const threadHandoff = Effect.fn("HandoffOwner.threadHandoff")(function* (
     profileFor,
   );
   const { modelSelection: _skipped, ...withoutModel } = resolved.settings;
-  const settings = modelSkipped === null ? resolved.settings : withoutModel;
+  const settings: HandoffSettings = modelSkipped === null ? resolved.settings : withoutModel;
   const instanceId = (settings.modelSelection ?? thread.modelSelection).instanceId;
   return {
     ...resolved,
