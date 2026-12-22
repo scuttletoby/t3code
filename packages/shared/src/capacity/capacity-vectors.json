@@ -21,7 +21,7 @@
       ]
     },
     "idle-agents-16gb": {
-      "//": "#1811, the laptop reading: 6 writers that learned a 1976 MB peak and wait at 200 MB each, read after the 600 s settle time. Its vectors pass a learned 1024 MB build too, so the writers cap stays 8 (4 builds by cores) down to 4468 MB available (idle room 4468 + 1200 - 1572 = 4096).",
+      "//": "#1811, the laptop reading: 6 writers that learned a 1976 MB peak and wait at 200 MB each (their runSeconds is not read since #882 S7). Its vectors pass a learned 1024 MB build too.",
       "totalMb": 15720,
       "availableMb": 9128,
       "cpuCores": 12,
@@ -38,7 +38,7 @@
       ]
     },
     "idle-light-agents-16gb": {
-      "//": "20 light agents that settled at 200 MB each, on the server's full tier (agent ceiling min(3 x 12 cores, 64) = 36).",
+      "//": "20 light agents that sit at 200 MB each, on the server's full tier (agent ceiling min(3 x 12 cores, 64) = 36).",
       "totalMb": 15720,
       "availableMb": 11000,
       "cpuCores": 12,
@@ -182,7 +182,7 @@
   "vectors": [
     {
       "name": "measured host: one light agent",
-      "why": "Design section 3 worked example; the design rounds the margin to 1208, the rule rounds it up to 1209.",
+      "why": "Design section 3 worked example, with #882 S7's owed: each light agent owes its usual 352 MB less its demand (682 for the seven under it) and three of them (ceil(8 / 3)) their last 32 MB to the 384 cost: owed 778, free 7977 - 1209 - 778 - 1715 = 4275. The design rounds the margin to 1208, the rule rounds it up to 1209.",
       "facts": "measured-host-now",
       "ask": {
         "kind": "agent-light"
@@ -191,16 +191,16 @@
         "admit": true,
         "reason": "fits",
         "level": "ok",
-        "freeMb": 4147,
+        "freeMb": 4275,
         "marginMb": 1209,
-        "owedMb": 906,
+        "owedMb": 778,
         "reservedMb": 1715,
         "costMb": 384
       }
     },
     {
-      "name": "measured host: today's ceiling of 10 agents",
-      "why": "8 agents alive, the default ceiling stops the third new one.",
+      "name": "measured host: memory, not a count, stops a fan-out of light agents",
+      "why": "8 light agents alive (owed 778). Each new one owes its usual 352 MB from second zero and one in three its last 32: the 11th sees 7977 - 1209 - 1715 - (682 + 10 x 352 + 6 x 32) = 659 MB free for its 384, the 12th 275. The old fixed ceiling of 10 stopped the third.",
       "facts": "measured-host-now",
       "fill": [
         {
@@ -209,13 +209,13 @@
         }
       ],
       "expect": {
-        "admitted": [2],
-        "stoppedBy": ["ceiling"]
+        "admitted": [11],
+        "stoppedBy": ["budget"]
       }
     },
     {
       "name": "incident fan-out of 24 light agents",
-      "why": "A 24-run fan-out filled swap: each new agent counts at 384 MB from second zero; with the ceiling lifted 10 of 24 fit (4147/384), the rest wait.",
+      "why": "A 24-run fan-out filled swap: each new agent counts its usual 352 MB from second zero (one in three its whole 384): 11 of 24 fit, the rest wait (as above, with the ceiling lifted).",
       "facts": "measured-host-now",
       "fill": [
         {
@@ -228,8 +228,7 @@
         "job": 16
       },
       "expect": {
-        "admitted": [10],
-        "stoppedBy": ["budget"]
+        "admitted": [11]
       }
     },
     {
@@ -248,8 +247,8 @@
       }
     },
     {
-      "name": "measured host: 1 build then 5 light agents",
-      "why": "4147-2048=2099 MB holds 5 more light agents.",
+      "name": "measured host: 1 build then 6 light agents",
+      "why": "The build fits the 4275 free and owes all its 2048 MB; beside it the sixth light agent sees 7977 - 1209 - 1715 - (2048 + 682 + 5 x 352 + 5 x 32) = 403 MB free for its 384, the seventh 51.",
       "facts": "measured-host-now",
       "fill": [
         {
@@ -266,8 +265,7 @@
         "job": 16
       },
       "expect": {
-        "admitted": [1, 5],
-        "stoppedBy": [null, "budget"]
+        "admitted": [1, 6]
       }
     },
     {
@@ -298,8 +296,8 @@
       }
     },
     {
-      "name": "total grows to 18 GB: writers follow job room",
-      "why": "Idle room 14326+2627-1844-1715=13394 MB holds 6 builds, cores 4, so at most 2x4=8 writers.",
+      "name": "total grows to 18 GB: writers follow memory, not build room",
+      "why": "Margin 1844, 14326 - 1844 - 1715 = 10767 MB after it and the reservation. Each writer owes its usual 384 and one in three its last 384: before the 12th, 10767 - (682 + 11 x 384 + 7 x 384) = 3173 MB are free, so all 12 start. The old writers cap (2 per build that fits) stopped at 8.",
       "facts": "measured-host-now",
       "patch": {
         "totalMb": 18432,
@@ -316,8 +314,8 @@
         "job": 16
       },
       "expect": {
-        "admitted": [8],
-        "stoppedBy": ["writers"]
+        "admitted": [12],
+        "stoppedBy": [null]
       }
     },
     {
@@ -349,7 +347,7 @@
     },
     {
       "name": "total shrinks to 10 GB: light agents",
-      "why": "2489/384 = 6 light agents.",
+      "why": "Margin 1024: the seventh light agent sees 6134 - 1024 - 1715 - (682 + 6 x 352 + 5 x 32) = 441 MB free for its 384, the eighth 89.",
       "facts": "measured-host-now",
       "patch": {
         "totalMb": 10240,
@@ -366,13 +364,12 @@
         "job": 16
       },
       "expect": {
-        "admitted": [6],
-        "stoppedBy": ["budget"]
+        "admitted": [7]
       }
     },
     {
       "name": "incident: 18 build agents and a test server at once",
-      "why": "18 build-running agents plus a test server filled swap. Writers stop at 8 (idle room 9391 holds 4 builds), then 2 builds fit, the 4608 MB server does not. Beside the first build: 9391 - 2048 - 8x384 (usual use) - 2x384 (two that grow) = 3503, then 1455. All 8 writers at 768 and both builds are 10240, under the 10600 available.",
+      "why": "18 build-running agents plus a test server filled swap. Writers start on memory alone: each owes its usual 384 and one in three its last 384, so the 17th sees 9391 - (16 x 384 + 6 x 384) = 943 MB free for its 768, the 18th 559. The first build passes in the room the first job keeps (10600 - 1209 - 2 x 768 = 7855); a second build and the 4608 MB server wait (their memory, not a count, holds them).",
       "facts": "host-12gb-idle",
       "fill": [
         {
@@ -390,8 +387,8 @@
         }
       ],
       "expect": {
-        "admitted": [8, 2, 0],
-        "stoppedBy": ["writers", "budget", "budget"]
+        "admitted": [17, 1, 0],
+        "stoppedBy": ["budget", "budget", "budget"]
       }
     },
     {
@@ -413,18 +410,18 @@
       "name": "incident: two CI runs and an agent build, builds that learned 6 cores",
       "why": "The protection against the load-90 incident: builds that learned 6 cores (600 centi-cores, inside 400% of 250). The first uses 600 of the 1080 job centi-cores; the second would make 1200 > 1080, so it and the third wait for cores. The job floor (1) is already met.",
       "facts": "host-12gb-idle",
-      "learned": {
-        "job-build": {
-          "mb": 2048,
-          "centiCores": 600
-        }
-      },
       "fill": [
         {
           "kind": "job-build",
           "count": 3
         }
       ],
+      "learned": {
+        "job-build": {
+          "mb": 2048,
+          "centiCores": 600
+        }
+      },
       "expect": {
         "admitted": [1],
         "stoppedBy": ["cores"]
@@ -545,14 +542,14 @@
           "fullAvg10Pct": 0
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": 0
       },
       "nowMs": 70000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "calmSinceMs": null
@@ -582,7 +579,7 @@
     },
     {
       "name": "finding: per-box caps add up past RAM; one budget does not",
-      "why": "Every kind is charged to one budget: 8 writers (3072 of usual use, 768 for two that grow), 2 builds, 1 test run; 8704 of 9391 MB.",
+      "why": "Every kind is charged to one budget (9391 MB after the margin): 10 writers owe 10 x 384 of usual use and 4 x 384 for one in three that grow (5376); one build of 2048 fits the 4015 left, a second does not (1967), two tests of 768 do, and the 1536 MB server finds 431.",
       "facts": "host-12gb-idle",
       "fill": [
         {
@@ -604,13 +601,13 @@
         }
       ],
       "expect": {
-        "admitted": [8, 2, 1, 0],
-        "stoppedBy": ["writers", "budget", "budget", "budget"]
+        "admitted": [10, 1, 2, 0],
+        "stoppedBy": [null, "budget", "budget", "budget"]
       }
     },
     {
       "name": "8 GB laptop, basic tier: wider margin",
-      "why": "No per-piece caps: margin 1024x1.5=1536, free 4064: 10 light agents.",
+      "why": "No per-piece caps: margin 1024 x 1.5 = 1536, 4064 MB after it. The 11th light agent sees 4064 - (10 x 352 + 4 x 32) = 416 MB free for its 384, the 12th 64.",
       "facts": "laptop-8gb-basic",
       "fill": [
         {
@@ -623,13 +620,13 @@
         "job": 16
       },
       "expect": {
-        "admitted": [10],
+        "admitted": [11],
         "stoppedBy": ["budget"]
       }
     },
     {
-      "name": "8 GB laptop: writers follow job room",
-      "why": "Idle room 4064 holds 1 build, so writers stop at the minimum of 2; then 1 build.",
+      "name": "8 GB laptop: writers and a build share one budget",
+      "why": "Margin 1536 (no per-piece caps), 4064 MB after it. All 5 writers start (the fifth sees 4064 - (4 x 384 + 2 x 384) = 1760 free); the first build passes the floor (5600 - 2688 - 2048 = 864, above the severe line 768), a second waits.",
       "facts": "laptop-8gb-basic",
       "fill": [
         {
@@ -642,8 +639,8 @@
         }
       ],
       "expect": {
-        "admitted": [2, 1],
-        "stoppedBy": ["writers", "budget"]
+        "admitted": [5, 1],
+        "stoppedBy": [null, "budget"]
       }
     },
     {
@@ -757,7 +754,7 @@
     },
     {
       "name": "reservation larger than the machine, agents above the floor",
-      "why": "free 7977-1209-906-20000 = -14138.",
+      "why": "free 7977 - 1209 - 778 - 20000 = -14010.",
       "facts": "measured-host-now",
       "patch": {
         "reservations": [
@@ -773,13 +770,13 @@
       "expect": {
         "admit": false,
         "reason": "budget",
-        "freeMb": -14138,
+        "freeMb": -14010,
         "reservedMb": 20000
       }
     },
     {
       "name": "reservation partly used",
-      "why": "Held 1715, holder uses 700: 1015 still reserved.",
+      "why": "Held 1715, holder uses 700: 1015 still reserved; free 7977 - 1209 - 778 - 1015 = 4975.",
       "facts": "measured-host-now",
       "patch": {
         "reservations": [
@@ -795,12 +792,12 @@
       "expect": {
         "admit": true,
         "reservedMb": 1015,
-        "freeMb": 4847
+        "freeMb": 4975
       }
     },
     {
       "name": "reservation with unknown or broken use holds it all",
-      "why": "useMb null, negative or larger than the machine counts as 0 used; a negative reservation holds nothing.",
+      "why": "useMb null, negative or larger than the machine counts as 0 used; a negative reservation holds nothing: 3 x 1715 = 5145 held, free 7977 - 1209 - 778 - 5145 = 845.",
       "facts": "measured-host-now",
       "patch": {
         "reservations": [
@@ -828,12 +825,12 @@
       "expect": {
         "admit": true,
         "reservedMb": 5145,
-        "freeMb": 717
+        "freeMb": 845
       }
     },
     {
       "name": "owed growth larger than available",
-      "why": "6 writers and 2 builds just admitted owe 8704 MB, more than the 7977 available: free -3651, nothing starts.",
+      "why": "6 writers and 2 builds just admitted (no demand read): the builds owe 2 x 2048, the writers 6 x 384 of usual use and two growths of 384: 7168 MB beside the 7977 available, free -2115, nothing starts.",
       "facts": "measured-host-now",
       "patch": {
         "pieces": [
@@ -878,8 +875,8 @@
         "admit": false,
         "reason": "budget",
         "level": "ok",
-        "owedMb": 8704,
-        "freeMb": -3651
+        "owedMb": 7168,
+        "freeMb": -2115
       }
     },
     {
@@ -1284,12 +1281,12 @@
       "patch": {
         "availableMb": null
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "severe",
         "calmSinceMs": null
-      },
-      "ask": {
-        "kind": "agent-light"
       },
       "expect": {
         "admit": false,
@@ -1301,7 +1298,7 @@
     },
     {
       "name": "available zero is a reading",
-      "why": "0 MB available is real: severe.",
+      "why": "0 MB available is real: severe (free 0 - 1209 - 778 - 1715 = -3702).",
       "facts": "measured-host-now",
       "patch": {
         "availableMb": 0
@@ -1313,12 +1310,12 @@
         "admit": false,
         "reason": "severe",
         "level": "severe",
-        "freeMb": -3830
+        "freeMb": -3702
       }
     },
     {
       "name": "demand in bytes is not trusted",
-      "why": "A demand larger than the machine counts as 0: the piece owes in full (906+209).",
+      "why": "A demand larger than the machine counts as 0: that agent owes its usual 352 in full (owed 987, not 778).",
       "facts": "measured-host-now",
       "patch": {
         "pieces": [
@@ -1361,8 +1358,8 @@
       },
       "expect": {
         "admit": true,
-        "owedMb": 1115,
-        "freeMb": 3938
+        "owedMb": 987,
+        "freeMb": 4066
       }
     },
     {
@@ -1417,7 +1414,7 @@
     },
     {
       "name": "fractional available rounds down",
-      "why": "7977.9 counts as 7977: free 7977-1209-906-1715=4147, as with 7977.",
+      "why": "7977.9 counts as 7977: free 7977 - 1209 - 778 - 1715 = 4275, as with 7977.",
       "facts": "measured-host-now",
       "patch": {
         "availableMb": 7977.9
@@ -1426,12 +1423,12 @@
         "kind": "agent-light"
       },
       "expect": {
-        "freeMb": 4147
+        "freeMb": 4275
       }
     },
     {
       "name": "margin exact at 10%",
-      "why": "12080 MB total: margin 1208 exactly.",
+      "why": "12080 MB total: margin 1208 exactly (free 7977 - 1208 - 778 - 1715 = 4276).",
       "facts": "measured-host-now",
       "patch": {
         "totalMb": 12080
@@ -1441,7 +1438,7 @@
       },
       "expect": {
         "marginMb": 1208,
-        "freeMb": 4148
+        "freeMb": 4276
       }
     },
     {
@@ -1460,7 +1457,7 @@
     },
     {
       "name": "fractional demand rounds down",
-      "why": "A demand of 209.9 counts as 209: owed stays 906.",
+      "why": "A demand of 209.9 counts as 209: owed stays 778.",
       "facts": "measured-host-now",
       "patch": {
         "pieces": [
@@ -1502,12 +1499,12 @@
         "kind": "agent-light"
       },
       "expect": {
-        "owedMb": 906
+        "owedMb": 778
       }
     },
     {
       "name": "no swap widens the margin",
-      "why": "Margin 1209 x1.5 = 1812.45, rounded up to 1813.",
+      "why": "Margin 1209 x1.5 = 1812.45, rounded up to 1813; free 7977 - 1813 - 778 - 1715 = 3671.",
       "facts": "measured-host-now",
       "patch": {
         "swap": null
@@ -1517,12 +1514,12 @@
       },
       "expect": {
         "marginMb": 1813,
-        "freeMb": 3543
+        "freeMb": 3671
       }
     },
     {
       "name": "no per-piece caps widens the margin",
-      "why": "Margin 1209 x1.5 = 1812.45, rounded up to 1813; free 7977-1813-906-1715=3543.",
+      "why": "Margin 1209 x1.5 = 1812.45, rounded up to 1813; free 7977 - 1813 - 778 - 1715 = 3671.",
       "facts": "measured-host-now",
       "patch": {
         "pieceCaps": false
@@ -1532,7 +1529,7 @@
       },
       "expect": {
         "marginMb": 1813,
-        "freeMb": 3543
+        "freeMb": 3671
       }
     },
     {
@@ -1555,7 +1552,7 @@
     },
     {
       "name": "elevated by memory stall with free memory",
-      "why": "PSI some 12%: no new piece above the floors, though 4147 MB are free.",
+      "why": "PSI some 12%: no new piece above the floors, though 4275 MB are free.",
       "facts": "measured-host-now",
       "patch": {
         "psi": {
@@ -1570,7 +1567,7 @@
         "admit": false,
         "reason": "elevated",
         "level": "elevated",
-        "freeMb": 4147
+        "freeMb": 4275
       }
     },
     {
@@ -1632,20 +1629,17 @@
     },
     {
       "name": "elevated by swap nearly full",
-      "why": "600 of 4096 MB swap free is under 15%, and it fell from 800 MB at the last read: by 200 MB, more than swapFillingMb (64), so swap is filling. The read before (25 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
+      "why": "No PSI on this machine (the swap trend counts only there). 600 of 4096 MB swap free is under 15%, and it fell from 800 MB at the last read: by 200 MB, more than swapFillingMb (64), so swap is filling. The read before (25 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
       "facts": "measured-host-now",
       "patch": {
         "swap": {
           "totalMb": 4096,
           "freeMb": 600
-        }
+        },
+        "psi": null
       },
       "ask": {
         "kind": "agent-light"
-      },
-      "expect": {
-        "level": "elevated",
-        "reason": "elevated"
       },
       "previous": {
         "level": "ok",
@@ -1653,17 +1647,25 @@
         "swapFreeMb": 800,
         "elevatedSeenMs": 975000
       },
-      "nowMs": 1000000
+      "nowMs": 1000000,
+      "expect": {
+        "level": "elevated",
+        "reason": "elevated"
+      }
     },
     {
       "name": "full swap of cold pages is not a signal",
-      "why": "600 of 4096 MB swap free (under 15%) but 600 MB at the last read too: nothing is being pushed out, so not elevated, and calm: the 60 s wait since 1000000 ms has passed, so ok.",
+      "why": "No PSI on this machine (the swap trend counts only there). 600 of 4096 MB swap free (under 15%) but 600 MB at the last read too: nothing is being pushed out, so not elevated, and calm: the 60 s wait since 1000000 ms has passed, so ok.",
       "facts": "measured-host-now",
       "patch": {
         "swap": {
           "totalMb": 4096,
           "freeMb": 600
-        }
+        },
+        "psi": null
+      },
+      "ask": {
+        "kind": "agent-light"
       },
       "previous": {
         "level": "elevated",
@@ -1671,9 +1673,6 @@
         "swapFreeMb": 600
       },
       "nowMs": 1060000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "ok",
         "calmSinceMs": null,
@@ -1682,7 +1681,7 @@
     },
     {
       "name": "cold swap nearly full with plenty available stays ok",
-      "why": "A real reading: 768 of 8191 MB swap free (under 15%) on a 31932 MB machine with 19121 MB available and calm PSI. Swap free is 768 MB at the last read too: nothing is being pushed out, so swap fullness alone is no signal. Available is far above the margin, so the level stays ok and the writer fits.",
+      "why": "No PSI on this machine (the swap trend counts only there). A real reading: 768 of 8191 MB swap free (under 15%) on a 31932 MB machine with 19121 MB available and calm PSI. Swap free is 768 MB at the last read too: nothing is being pushed out, so swap fullness alone is no signal. Available is far above the margin, so the level stays ok and the writer fits.",
       "facts": "measured-host-now",
       "patch": {
         "totalMb": 31932,
@@ -1690,7 +1689,11 @@
         "swap": {
           "totalMb": 8191,
           "freeMb": 768
-        }
+        },
+        "psi": null
+      },
+      "ask": {
+        "kind": "agent-writer"
       },
       "previous": {
         "level": "ok",
@@ -1698,9 +1701,6 @@
         "swapFreeMb": 768
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-writer"
-      },
       "expect": {
         "admit": true,
         "reason": "fits",
@@ -1709,7 +1709,7 @@
     },
     {
       "name": "cold swap nearly full and filling is one elevated sample, never severe",
-      "why": "The same reading, but swap free fell from 900 to 768 MB since the last read: by 132 MB, more than swapFillingMb (64), while under 15% free, so this read is elevated. The read before was not elevated (no elevatedSeenMs), so one sample stays ok and keeps when it saw it. Swap never makes a read severe; the writer fits.",
+      "why": "No PSI on this machine (the swap trend counts only there). The same reading, but swap free fell from 900 to 768 MB since the last read: by 132 MB, more than swapFillingMb (64), while under 15% free, so this read is elevated. The read before was not elevated (no elevatedSeenMs), so one sample stays ok and keeps when it saw it. Swap never makes a read severe; the writer fits.",
       "facts": "measured-host-now",
       "patch": {
         "totalMb": 31932,
@@ -1717,7 +1717,11 @@
         "swap": {
           "totalMb": 8191,
           "freeMb": 768
-        }
+        },
+        "psi": null
+      },
+      "ask": {
+        "kind": "agent-writer"
       },
       "previous": {
         "level": "ok",
@@ -1725,9 +1729,6 @@
         "swapFreeMb": 900
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-writer"
-      },
       "expect": {
         "admit": true,
         "reason": "fits",
@@ -1737,16 +1738,19 @@
     },
     {
       "name": "swap trend not known yet keeps the wait but never ends it",
-      "why": "Previous state without a swap read (a restart): the swap trend is unknown. The read is otherwise calm, so the 60 s wait (since 1000000) goes on, but it ends only on a read that can see whether swap is filling: still elevated at 60 s.",
+      "why": "No PSI on this machine (the swap trend counts only there). Previous state without a swap read (a restart): the swap trend is unknown. The read is otherwise calm, so the 60 s wait (since 1000000) goes on, but it ends only on a read that can see whether swap is filling: still elevated at 60 s.",
       "facts": "measured-host-now",
+      "patch": {
+        "psi": null
+      },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": 1000000
       },
       "nowMs": 1060000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "calmSinceMs": 1000000
@@ -1754,17 +1758,20 @@
     },
     {
       "name": "swap filling is never calm",
-      "why": "Swap free 2150 MB, 2300 MB at the last read: it fell by 150 MB, more than swapFillingMb (64). Above 15% free, so not elevated by swap, but not calm: the wait starts over.",
+      "why": "No PSI on this machine (the swap trend counts only there). Swap free 2150 MB, 2300 MB at the last read: it fell by 150 MB, more than swapFillingMb (64). Above 15% free, so not elevated by swap, but not calm: the wait starts over.",
       "facts": "measured-host-now",
+      "patch": {
+        "psi": null
+      },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": 1000000,
         "swapFreeMb": 2300
       },
       "nowMs": 1060000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "calmSinceMs": null
@@ -1772,17 +1779,20 @@
     },
     {
       "name": "swap shrinking by the filling limit is not filling",
-      "why": "Swap free 2150 MB, 2214 MB at the last read: it fell by exactly swapFillingMb (64), which is not more than it, so calm and ok after the 60 s wait.",
+      "why": "No PSI on this machine (the swap trend counts only there). Swap free 2150 MB, 2214 MB at the last read: it fell by exactly swapFillingMb (64), which is not more than it, so calm and ok after the 60 s wait.",
       "facts": "measured-host-now",
+      "patch": {
+        "psi": null
+      },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": 1000000,
         "swapFreeMb": 2214
       },
       "nowMs": 1060000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "ok",
         "admit": true
@@ -1936,15 +1946,15 @@
       "name": "elevated to ok waits: calm starts",
       "why": "Calm readings after elevated start the 60 s wait. Swap free is 2150 MB as at the last read: not filling.",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": null,
         "swapFreeMb": 2150
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "calmSinceMs": 1000000,
@@ -1955,15 +1965,15 @@
       "name": "elevated to ok waits: 59.999 s",
       "why": "Calm since 1000000 ms, now 1059999: 59.999 s is under the 60 s wait, so still elevated and the calm start is kept.",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": 1000000,
         "swapFreeMb": 2150
       },
       "nowMs": 1059999,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "calmSinceMs": 1000000
@@ -1973,15 +1983,15 @@
       "name": "elevated to ok after 60 s",
       "why": "Calm since 1000000 ms, now 1060000: 60 s of calm readings, so ok again and the calm start is cleared.",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": 1000000,
         "swapFreeMb": 2150
       },
       "nowMs": 1060000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "ok",
         "calmSinceMs": null,
@@ -1998,14 +2008,14 @@
           "fullAvg10Pct": 0
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": 1000000
       },
       "nowMs": 1090000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "calmSinceMs": null
@@ -2015,14 +2025,14 @@
       "name": "severe steps down after 120 s",
       "why": "No severe reading since 1000000 ms, now 1120000: 120 s, so one step down to elevated (not to ok).",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "severe",
         "calmSinceMs": 1000000
       },
       "nowMs": 1120000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "calmSinceMs": null
@@ -2032,14 +2042,14 @@
       "name": "severe waits 119.999 s",
       "why": "119.999 s is under the 120 s wait: still severe.",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "severe",
         "calmSinceMs": 1000000
       },
       "nowMs": 1119999,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "severe",
         "calmSinceMs": 1000000
@@ -2052,14 +2062,14 @@
       "patch": {
         "availableMb": 500
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "severe",
         "calmSinceMs": 1000000
       },
       "nowMs": 1500000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "severe",
         "calmSinceMs": null
@@ -2075,14 +2085,14 @@
           "fullAvg10Pct": 2
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "admit": true,
         "reason": "fits",
@@ -2100,15 +2110,15 @@
           "fullAvg10Pct": 2
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
         "elevatedSeenMs": 975000
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "reason": "elevated",
@@ -2125,15 +2135,15 @@
           "fullAvg10Pct": 2
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
         "elevatedSeenMs": 976000
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "admit": true,
         "level": "ok",
@@ -2150,15 +2160,15 @@
           "fullAvg10Pct": 2
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
         "elevatedSeenMs": 900000
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "calmSinceMs": null
@@ -2168,15 +2178,15 @@
       "name": "a read that is not elevated inside the same sample keeps the row",
       "why": "No stall and swap not filling: this read is not elevated. But it is 10 s after the first elevated read (elevatedSeenMs 990000), under pressure.elevatedConfirmSeconds (25): the same sample, so the row stays and a later elevated read still confirms. The level stays ok; the ask fits.",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
         "elevatedSeenMs": 990000
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "admit": true,
         "reason": "fits",
@@ -2189,15 +2199,15 @@
       "why": "An elevated read was seen, then this one is not: the next elevated read starts the row again.",
       "facts": "measured-host-now",
       "patch": {},
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
         "elevatedSeenMs": 900000
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "ok",
         "elevatedSeenMs": null
@@ -2213,14 +2223,14 @@
           "fullAvg10Pct": 0
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "admit": false,
         "reason": "elevated",
@@ -2238,14 +2248,14 @@
           "fullAvg10Pct": 10
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "admit": false,
         "reason": "severe",
@@ -2263,15 +2273,15 @@
           "fullAvg10Pct": 2
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null,
         "elevatedSeenMs": 2000000
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "elevatedSeenMs": null
@@ -2287,12 +2297,12 @@
           "fullAvg10Pct": 2
         }
       },
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "ok",
         "calmSinceMs": null
-      },
-      "ask": {
-        "kind": "agent-light"
       },
       "expect": {
         "level": "elevated",
@@ -2303,15 +2313,15 @@
       "name": "clock went back restarts the wait",
       "why": "Now (1000000) is before the calm start (2000000): the clock went back, so the wait restarts from now.",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": 2000000,
         "swapFreeMb": 2150
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated",
         "calmSinceMs": 1000000
@@ -2321,12 +2331,12 @@
       "name": "no clock never steps down",
       "why": "Without nowMs the rule cannot know how long it was calm: it stays elevated.",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-light"
+      },
       "previous": {
         "level": "elevated",
         "calmSinceMs": null
-      },
-      "ask": {
-        "kind": "agent-light"
       },
       "expect": {
         "level": "elevated",
@@ -2337,11 +2347,11 @@
       "name": "no previous state takes the raw level",
       "why": "First read or restart.",
       "facts": "measured-host-now",
-      "previous": null,
-      "nowMs": 1000000,
       "ask": {
         "kind": "agent-light"
       },
+      "previous": null,
+      "nowMs": 1000000,
       "expect": {
         "level": "ok",
         "admit": true
@@ -2391,8 +2401,8 @@
       }
     },
     {
-      "name": "one type-check at a time",
-      "why": "A type-check is already running and the kind allows 1 at once: refused by the kind limit.",
+      "name": "a second type-check waits for memory, not for a count",
+      "why": "No kind limit since #882 S7: a type-check runs at 3000 of its 3072 MB and owes 72; beside the agents (778) free is 7977 - 1209 - 850 - 1715 = 4203, so a second 3072 MB type-check fits.",
       "facts": "measured-host-now",
       "patch": {
         "pieces": [
@@ -2438,8 +2448,64 @@
         "kind": "job-typecheck"
       },
       "expect": {
+        "admit": true,
+        "reason": "fits",
+        "owedMb": 850,
+        "freeMb": 4203
+      }
+    },
+    {
+      "name": "a second type-check beside less memory waits",
+      "why": "6000 available: free 6000 - 1209 - 850 - 1715 = 2226, under 3072, and one job runs (no floor): it waits.",
+      "facts": "measured-host-now",
+      "patch": {
+        "availableMb": 6000,
+        "pieces": [
+          {
+            "kind": "agent-light",
+            "demandMb": 209
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 230
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 250
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 260
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 270
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 285
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 278
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 845
+          },
+          {
+            "kind": "job-typecheck",
+            "demandMb": 3000
+          }
+        ]
+      },
+      "ask": {
+        "kind": "job-typecheck"
+      },
+      "expect": {
         "admit": false,
-        "reason": "kind-limit"
+        "reason": "budget",
+        "freeMb": 2226
       }
     },
     {
@@ -2458,13 +2524,13 @@
           }
         ]
       },
+      "ask": {
+        "kind": "agent-writer"
+      },
       "learned": {
         "agent-writer": {
           "mb": 99999
         }
-      },
-      "ask": {
-        "kind": "agent-writer"
       },
       "expect": {
         "admit": false,
@@ -2491,13 +2557,13 @@
           }
         ]
       },
+      "ask": {
+        "kind": "agent-writer"
+      },
       "learned": {
         "agent-writer": {
           "mb": 99999
         }
-      },
-      "ask": {
-        "kind": "agent-writer"
       },
       "expect": {
         "admit": false,
@@ -2511,13 +2577,13 @@
       "name": "learned cost is clamped down to half",
       "why": "A learned 10 MB writer counts as at least 50% of 768 = 384 MB.",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-writer"
+      },
       "learned": {
         "agent-writer": {
           "mb": 10
         }
-      },
-      "ask": {
-        "kind": "agent-writer"
       },
       "expect": {
         "costMb": 384
@@ -2527,13 +2593,13 @@
       "name": "broken learned cost is the start cost",
       "why": "A negative learned cost is broken: the 768 MB start cost.",
       "facts": "measured-host-now",
+      "ask": {
+        "kind": "agent-writer"
+      },
       "learned": {
         "agent-writer": {
           "mb": -5
         }
-      },
-      "ask": {
-        "kind": "agent-writer"
       },
       "expect": {
         "costMb": 768
@@ -2690,13 +2756,13 @@
       "name": "agreement: learned cost true is the start cost",
       "why": "A boolean learned cost is broken: the 768 MB start cost (a lax evaluator clamps 1 up to 384).",
       "facts": "host-12gb-idle",
+      "ask": {
+        "kind": "agent-writer"
+      },
       "learned": {
         "agent-writer": {
           "mb": true
         }
-      },
-      "ask": {
-        "kind": "agent-writer"
       },
       "expect": {
         "costMb": 768
@@ -2736,13 +2802,13 @@
       "name": "a bad learned cost cannot lock the floor",
       "why": "On a small machine the learned 3072 does not fit, but the floor counts the 768 start cost.",
       "facts": "small-2gb",
+      "ask": {
+        "kind": "agent-writer"
+      },
       "learned": {
         "agent-writer": {
           "mb": 99999
         }
-      },
-      "ask": {
-        "kind": "agent-writer"
       },
       "expect": {
         "admit": true,
@@ -2754,18 +2820,18 @@
       "name": "learned cores change the core check",
       "why": "Builds that learned 1 core: 10 fit the cores, memory stops them at 4.",
       "facts": "host-12gb-idle",
-      "learned": {
-        "job-build": {
-          "mb": 2048,
-          "centiCores": 100
-        }
-      },
       "fill": [
         {
           "kind": "job-build",
           "count": 10
         }
       ],
+      "learned": {
+        "job-build": {
+          "mb": 2048,
+          "centiCores": 100
+        }
+      },
       "ceilings": {
         "agent": 64,
         "job": 16
@@ -2776,8 +2842,8 @@
       }
     },
     {
-      "name": "job ceiling",
-      "why": "Today's 4 jobs.",
+      "name": "job ceiling: a machine's own safety stop still holds",
+      "why": "A machine that sets its own job ceiling of 4 (heavy.capacity.ceilings): the fifth test waits however much memory and how many cores are free.",
       "facts": "host-12gb-idle",
       "fill": [
         {
@@ -2785,9 +2851,279 @@
           "count": 6
         }
       ],
+      "ceilings": {
+        "agent": 24,
+        "job": 4
+      },
       "expect": {
         "admitted": [4],
         "stoppedBy": ["ceiling"]
+      }
+    },
+    {
+      "name": "ceilings are a safety stop, not a limit",
+      "why": "A 64 GB machine with room for all 30 light agents (margin 6554, 30 x 352 + 10 x 32 = 10880 owed at most): the shipped ceiling of 24 stops the 25th. It is a safety stop for a broken reading (a machine may set its own), not what decides.",
+      "facts": {
+        "totalMb": 65536,
+        "availableMb": 60000,
+        "cpuCores": 32,
+        "pieceCaps": true,
+        "swap": {
+          "totalMb": 4096,
+          "freeMb": 4096
+        },
+        "psi": {
+          "someAvg10Pct": 0,
+          "fullAvg10Pct": 0
+        },
+        "pieces": []
+      },
+      "fill": [
+        {
+          "kind": "agent-light",
+          "count": 30
+        }
+      ],
+      "expect": {
+        "admitted": [24],
+        "stoppedBy": ["ceiling"]
+      }
+    },
+    {
+      "name": "the shipped job ceiling of 8 stops the ninth job",
+      "why": "The same 64 GB machine with 32 cores: tests fit by memory (8 x 768) and by cores (8 x 170 of 2880); the shipped job ceiling of 8, a safety stop, holds the ninth.",
+      "facts": {
+        "totalMb": 65536,
+        "availableMb": 60000,
+        "cpuCores": 32,
+        "pieceCaps": true,
+        "swap": {
+          "totalMb": 4096,
+          "freeMb": 4096
+        },
+        "psi": {
+          "someAvg10Pct": 0,
+          "fullAvg10Pct": 0
+        },
+        "pieces": []
+      },
+      "fill": [
+        {
+          "kind": "job-test",
+          "count": 10
+        }
+      ],
+      "expect": {
+        "admitted": [8],
+        "stoppedBy": ["ceiling"]
+      }
+    },
+    {
+      "name": "12-22: a fifth writer beside 15 GB available, no writers cap",
+      "why": "Measured 12-22 (32 GB, 16 cores, swap full of idle pages, PSI under 1 %): a light agent and 4 writers, writers learned 1664 MB, builds 6144. Before #882 S7 the writers cap (2 per build that fits the idle machine: 2 x 2) refused a fifth writer. Now: margin 3194; usual use 32 + 128 + 160 + 224 = 544 (the writer at 1696 owes nothing) and two rests of 1280: owed 3104, free 14908 - 3194 - 3104 = 8610, so it fits.",
+      "facts": {
+        "totalMb": 31932,
+        "availableMb": 14908,
+        "cpuCores": 16,
+        "pieceCaps": true,
+        "swap": {
+          "totalMb": 8191,
+          "freeMb": 0
+        },
+        "psi": {
+          "someAvg10Pct": 0.66,
+          "fullAvg10Pct": 0.26
+        },
+        "pieces": [
+          {
+            "kind": "agent-light",
+            "demandMb": 320
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 1696
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 256
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 224
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 160
+          }
+        ]
+      },
+      "ask": {
+        "kind": "agent-writer"
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 1664
+        },
+        "job-build": { "mb": 6144 }
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "level": "ok",
+        "marginMb": 3194,
+        "owedMb": 3104,
+        "freeMb": 8610,
+        "costMb": 1664
+      }
+    },
+    {
+      "name": "12-22: free swap falling beside PSI is no signal",
+      "why": "Measured 12-22: swap 771 of 8191 MB free had fallen from 905 since the last read (a swapped process exited and the kernel refilled its slots), PSI some 0.47 %, full 0.28 %. Where PSI is read, it decides: not elevated, and the elevated read before is no longer pending.",
+      "facts": {
+        "totalMb": 31932,
+        "availableMb": 14908,
+        "cpuCores": 16,
+        "pieceCaps": true,
+        "swap": {
+          "totalMb": 8191,
+          "freeMb": 771
+        },
+        "psi": {
+          "someAvg10Pct": 0.47,
+          "fullAvg10Pct": 0.28
+        },
+        "pieces": [
+          {
+            "kind": "agent-light",
+            "demandMb": 320
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 1696
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 256
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 224
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 160
+          }
+        ]
+      },
+      "ask": {
+        "kind": "agent-writer"
+      },
+      "previous": {
+        "level": "ok",
+        "calmSinceMs": null,
+        "swapFreeMb": 905,
+        "elevatedSeenMs": 975000
+      },
+      "nowMs": 1000000,
+      "learned": {
+        "agent-writer": {
+          "mb": 1664
+        }
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "level": "ok",
+        "elevatedSeenMs": null
+      }
+    },
+    {
+      "name": "#2188: one cgroup at its own limit holds the machine's PSI up",
+      "why": "Machine PSI some 12 % (elevated alone), but a cgroup at its own memory.high stalls 11.5 % itself: the rest of the machine waits 0.5 %, full 0: ok.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 12,
+          "fullAvg10Pct": 1.5
+        },
+        "capPsi": {
+          "someAvg10Pct": 11.5,
+          "fullAvg10Pct": 1.5
+        }
+      },
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "level": "ok"
+      }
+    },
+    {
+      "name": "#2188: what the cgroup does not explain still counts",
+      "why": "20 - 8 = 12 % some is left once the capped cgroup's stall is taken off: still elevated (10).",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 20,
+          "fullAvg10Pct": 1
+        },
+        "capPsi": {
+          "someAvg10Pct": 8,
+          "fullAvg10Pct": 0.5
+        }
+      },
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "admit": false,
+        "reason": "elevated",
+        "level": "elevated"
+      }
+    },
+    {
+      "name": "#2188: the cgroup's stall is never taken off the severe line",
+      "why": "Machine full avg10 12 % is severe whoever stalls: the discount is for the elevated and calm lines only.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 40,
+          "fullAvg10Pct": 12
+        },
+        "capPsi": {
+          "someAvg10Pct": 40,
+          "fullAvg10Pct": 12
+        }
+      },
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "admit": false,
+        "reason": "severe",
+        "level": "severe"
+      }
+    },
+    {
+      "name": "#2188: a broken cap reading is no discount",
+      "why": "capPsi that cannot be read takes nothing off (never calmer than the machine): some 12 % is elevated, and 8 agents are past the floor.",
+      "facts": "measured-host-now",
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 12,
+          "fullAvg10Pct": 1.5
+        },
+        "capPsi": "unreadable"
+      },
+      "ask": {
+        "kind": "agent-light"
+      },
+      "expect": {
+        "admit": false,
+        "reason": "elevated",
+        "level": "elevated"
       }
     },
     {
@@ -2795,8 +3131,8 @@
       "why": "2.78 cores are 278 centi-cores, 90% of them 250: one default job (250 centi-cores) fits exactly, a second would need 500. The job floor is 0 here, so it does not admit the second either.",
       "facts": "host-12gb-idle",
       "patch": { "cpuCores": 2.78 },
-      "floors": { "agent": 2, "job": 0 },
       "fill": [{ "kind": "job-default", "count": 3 }],
+      "floors": { "agent": 2, "job": 0 },
       "expect": { "admitted": [1], "stoppedBy": ["cores"] }
     },
     {
@@ -2804,8 +3140,8 @@
       "why": "1.12 cores are 112 centi-cores, 90% of them 100: one server (100 centi-cores) fits exactly, a second would need 200.",
       "facts": "host-12gb-idle",
       "patch": { "cpuCores": 1.12 },
-      "floors": { "agent": 2, "job": 0 },
       "fill": [{ "kind": "job-server", "count": 3 }],
+      "floors": { "agent": 2, "job": 0 },
       "expect": { "admitted": [1], "stoppedBy": ["cores"] }
     },
     {
@@ -2813,8 +3149,8 @@
       "why": "0.34 cores are 34 centi-cores, 90% of them 30: a typecheck (30 centi-cores) fits exactly. Margin 1209, so 4281 MB available leave 3072 MB free: its whole start cost. One more centi-core or MB and it waits (job floor 0 here).",
       "facts": "host-12gb-idle",
       "patch": { "cpuCores": 0.34, "availableMb": 4281 },
-      "floors": { "agent": 2, "job": 0 },
       "ask": { "kind": "job-typecheck" },
+      "floors": { "agent": 2, "job": 0 },
       "expect": { "admit": true, "reason": "fits", "freeMb": 3072, "costMb": 3072 }
     },
     {
@@ -2822,9 +3158,9 @@
       "why": "Margin 1209: calm needs 1813.5 MB available, so 1813 MB is not calm (though above the elevated line, the margin): after elevated the 60 s wait does not start.",
       "facts": "host-12gb-idle",
       "patch": { "availableMb": 1813 },
+      "ask": { "kind": "agent-light" },
       "previous": { "level": "elevated", "calmSinceMs": null },
       "nowMs": 1000000,
-      "ask": { "kind": "agent-light" },
       "expect": { "level": "elevated", "calmSinceMs": null }
     },
     {
@@ -2875,9 +3211,9 @@
       "name": "#800: a learned cost above the declared size wins",
       "why": "The build kind learned 6000 MB; the piece declared 3000: the cost is the larger, 6000. Free 10600 - 1209 - 6000 = 3391.",
       "facts": "host-12gb-idle",
-      "learned": { "job-build": { "mb": 6000 } },
       "patch": { "pieces": [{ "kind": "job-build", "demandMb": 0, "declaredMb": 3000 }] },
       "ask": { "kind": "agent-light" },
+      "learned": { "job-build": { "mb": 6000 } },
       "expect": { "owedMb": 6000, "freeMb": 3391 }
     },
     {
@@ -3023,13 +3359,17 @@
     },
     {
       "name": "#800 both ways: filling swap exactly at the elevated share",
-      "why": "Swap 600 of 4000 MB free is 15%, not under pressure.elevated.swapFreeBelowPercent (15); it fell 100 MB (filling): still ok. The read before was elevated (elevatedSeenMs 25 s earlier): this one is not, so the row ends and nothing is kept.",
+      "why": "No PSI on this machine (the swap trend counts only there). Swap 600 of 4000 MB free is 15%, not under pressure.elevated.swapFreeBelowPercent (15); it fell 100 MB (filling): still ok. The read before was elevated (elevatedSeenMs 25 s earlier): this one is not, so the row ends and nothing is kept.",
       "facts": "host-12gb-idle",
       "patch": {
         "swap": {
           "totalMb": 4000,
           "freeMb": 600
-        }
+        },
+        "psi": null
+      },
+      "ask": {
+        "kind": "agent-light"
       },
       "previous": {
         "level": "ok",
@@ -3038,9 +3378,6 @@
         "elevatedSeenMs": 975000
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "ok",
         "elevatedSeenMs": null
@@ -3067,9 +3404,9 @@
       "why": "Elevated, calm since 0, now 1000 s: some avg10 5 is not under pressure.calm.psiSomeAvg10Pct (5), so not calm: elevated, the wait ends.",
       "facts": "host-12gb-idle",
       "patch": { "psi": { "someAvg10Pct": 5, "fullAvg10Pct": 0 } },
+      "ask": { "kind": "agent-light" },
       "previous": { "level": "elevated", "calmSinceMs": 0, "swapFreeMb": 4096 },
       "nowMs": 1000000,
-      "ask": { "kind": "agent-light" },
       "expect": { "level": "elevated", "calmSinceMs": null }
     },
     {
@@ -3077,9 +3414,9 @@
       "why": "Elevated, calm since 0, now 1000 s (past elevatedClearSeconds 60): some avg10 4.5 is under the calm 5, swap not filling (4096 to 4096): ok.",
       "facts": "host-12gb-idle",
       "patch": { "psi": { "someAvg10Pct": 4.5, "fullAvg10Pct": 0 } },
+      "ask": { "kind": "agent-light" },
       "previous": { "level": "elevated", "calmSinceMs": 0, "swapFreeMb": 4096 },
       "nowMs": 1000000,
-      "ask": { "kind": "agent-light" },
       "expect": { "level": "ok" }
     },
     {
@@ -3087,9 +3424,9 @@
       "why": "Elevated, calm since 0: full avg10 1 is not under pressure.calm.psiFullAvg10Pct (1): not calm, elevated (and under the elevated line 2).",
       "facts": "host-12gb-idle",
       "patch": { "psi": { "someAvg10Pct": 0, "fullAvg10Pct": 1 } },
+      "ask": { "kind": "agent-light" },
       "previous": { "level": "elevated", "calmSinceMs": 0, "swapFreeMb": 4096 },
       "nowMs": 1000000,
-      "ask": { "kind": "agent-light" },
       "expect": { "level": "elevated", "calmSinceMs": null }
     },
     {
@@ -3097,20 +3434,24 @@
       "why": "Total 12000: margin 1200; available 1800 is 150% of it, at pressure.calm.availableAtLeastMarginPercent (150): calm, so after 1000 s it steps down to ok.",
       "facts": "host-12gb-idle",
       "patch": { "totalMb": 12000, "availableMb": 1800 },
+      "ask": { "kind": "agent-light" },
       "previous": { "level": "elevated", "calmSinceMs": 0, "swapFreeMb": 4096 },
       "nowMs": 1000000,
-      "ask": { "kind": "agent-light" },
       "expect": { "level": "ok" }
     },
     {
       "name": "#800 both ways: swap that fell one MB more than swapFillingMb is filling",
-      "why": "Swap 100 of 4000 free (2.5%, under 15%) fell from 165: by 65 MB, more than pressure.swapFillingMb (64): filling, elevated. The read before (25 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
+      "why": "No PSI on this machine (the swap trend counts only there). Swap 100 of 4000 free (2.5%, under 15%) fell from 165: by 65 MB, more than pressure.swapFillingMb (64): filling, elevated. The read before (25 s earlier, elevatedConfirmSeconds) was elevated too: the second in a row.",
       "facts": "host-12gb-idle",
       "patch": {
         "swap": {
           "totalMb": 4000,
           "freeMb": 100
-        }
+        },
+        "psi": null
+      },
+      "ask": {
+        "kind": "agent-light"
       },
       "previous": {
         "level": "ok",
@@ -3119,26 +3460,23 @@
         "elevatedSeenMs": 975000
       },
       "nowMs": 1000000,
-      "ask": {
-        "kind": "agent-light"
-      },
       "expect": {
         "level": "elevated"
       }
     },
     {
       "name": "#1762: what many agents owe together does not keep the only job out",
-      "why": "Margin 1190. Owed 5 x (1408 - 268) + 250 + 251 = 6201, free 7703 - 1190 - 6201 = 312. Above the severe line it does not fit (7703 - 6201 - 2304 is below 0), but no job runs and 2304 <= 7703 - 1190 - 2 x 1140 = 4233.",
+      "why": "Margin 1190. Each agent owes its usual use (5 writers 384 - 268, the light ones 352 - 134 and 352 - 133: 1017) and three (ceil(7 / 3)) their rest to the learned 1408 (3 x 1024): owed 4089, free 7703 - 1190 - 4089 = 2424, so the 2304 MB job fits. Every agent at its learned peak would owe 6201 and leave 312.",
       "facts": "owing-agents-12gb",
-      "learned": { "agent-writer": { "mb": 1408 } },
       "ask": { "kind": "job-test", "declaredMb": 2304 },
+      "learned": { "agent-writer": { "mb": 1408 } },
       "expect": {
         "admit": true,
-        "reason": "floor",
+        "reason": "fits",
         "level": "ok",
         "marginMb": 1190,
-        "owedMb": 6201,
-        "freeMb": 312,
+        "owedMb": 4089,
+        "freeMb": 2424,
         "costMb": 2304
       }
     },
@@ -3146,48 +3484,146 @@
       "name": "#1762: the next job also leaves what the first owes and what every agent usually uses",
       "why": "The first job starts as above; it then owes its own 2304. Beside it: 7703 - 1190 - 2304 - 697 (usual use: 5 x 116 + 58 + 59) - 2 x 1024 = 1464, under 2048.",
       "facts": "owing-agents-12gb",
-      "learned": { "agent-writer": { "mb": 1408 } },
       "fill": [
         { "kind": "job-test", "count": 1, "declaredMb": 2304 },
         { "kind": "job-test", "count": 1, "declaredMb": 2048 }
       ],
+      "learned": { "agent-writer": { "mb": 1408 } },
       "expect": { "admitted": [1, 0], "stoppedBy": [null, "budget"] }
     },
     {
-      "name": "#1762: the two largest debts stay, wherever they are in the list",
-      "why": "Debts 408, 1308, 8, 1208 and 1008: owed 3940, free 5000 - 1190 - 3940 = -130. 5000 - 1190 - 1308 - 1208 = 1294.",
+      "name": "#1762: the largest rests count, wherever they are in the list",
+      "why": "Writers at 1000, 100, 1400, 200 and 400 MB of a learned 1408: usual use lacks 284 + 184 = 468, and of the rests (408, 1024, 8, 1024, 1008) the two largest count (max(2, ceil(5 / 3))): owed 2516, free 5000 - 1190 - 2516 = 1294: a 1294 MB job fits.",
       "facts": "owing-agents-12gb",
       "patch": {
         "availableMb": 5000,
         "pieces": [
-          { "kind": "agent-writer", "demandMb": 1000 },
-          { "kind": "agent-writer", "demandMb": 100 },
-          { "kind": "agent-writer", "demandMb": 1400 },
-          { "kind": "agent-writer", "demandMb": 200 },
-          { "kind": "agent-writer", "demandMb": 400 }
+          {
+            "kind": "agent-writer",
+            "demandMb": 1000
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 100
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 1400
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 200
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 400
+          }
         ]
       },
-      "learned": { "agent-writer": { "mb": 1408 } },
-      "ask": { "kind": "job-test", "declaredMb": 1294 },
-      "expect": { "admit": true, "reason": "floor", "owedMb": 3940, "freeMb": -130 }
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 1294
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 1408
+        }
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "owedMb": 2516,
+        "freeMb": 1294
+      }
     },
     {
-      "name": "#1762: a job one MB larger than that is refused",
-      "why": "1295 > 1294.",
+      "name": "#1762: the only job may pass the budget down to the severe line",
+      "why": "1889 > 1294 free, but no job runs: the floor admits it while 5000 - 2516 - 1889 = 595 stays at the severe line (1190 x 50%).",
       "facts": "owing-agents-12gb",
       "patch": {
         "availableMb": 5000,
         "pieces": [
-          { "kind": "agent-writer", "demandMb": 1000 },
-          { "kind": "agent-writer", "demandMb": 100 },
-          { "kind": "agent-writer", "demandMb": 1400 },
-          { "kind": "agent-writer", "demandMb": 200 },
-          { "kind": "agent-writer", "demandMb": 400 }
+          {
+            "kind": "agent-writer",
+            "demandMb": 1000
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 100
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 1400
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 200
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 400
+          }
         ]
       },
-      "learned": { "agent-writer": { "mb": 1408 } },
-      "ask": { "kind": "job-test", "declaredMb": 1295 },
-      "expect": { "admit": false, "reason": "budget", "level": "ok", "freeMb": -130 }
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 1889
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 1408
+        }
+      },
+      "expect": {
+        "admit": true,
+        "reason": "floor",
+        "freeMb": 1294
+      }
+    },
+    {
+      "name": "#1762: one MB past the severe line is refused",
+      "why": "5000 - 2516 - 1890 = 594 is under the severe line, and the room the first job keeps (5000 - 1190 - 1308 - 1208 = 1294, the two largest debts) is under 1890: refused.",
+      "facts": "owing-agents-12gb",
+      "patch": {
+        "availableMb": 5000,
+        "pieces": [
+          {
+            "kind": "agent-writer",
+            "demandMb": 1000
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 100
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 1400
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 200
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 400
+          }
+        ]
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 1890
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 1408
+        }
+      },
+      "expect": {
+        "admit": false,
+        "reason": "budget",
+        "level": "ok",
+        "freeMb": 1294
+      }
     },
     {
       "name": "#1762: two agents keep their whole debt",
@@ -3200,230 +3636,410 @@
           { "kind": "agent-writer", "demandMb": 200 }
         ]
       },
-      "learned": { "agent-writer": { "mb": 1408 } },
       "ask": { "kind": "job-test", "declaredMb": 1536 },
+      "learned": { "agent-writer": { "mb": 1408 } },
       "expect": { "admit": false, "reason": "budget", "freeMb": 294 }
     },
     {
       "name": "#1762: a reservation still holds",
-      "why": "1930 MB reserved: 4233 - 1930 = 2303, under 2304.",
+      "why": "1930 MB reserved: a 3020 MB job is past the severe line (7703 - 4089 - 3020 = 594, under 595), and the room the first job keeps is 7703 - 1190 - 1930 - 2 x 1140 = 2303, under 3020; without the reservation it would be 4233.",
       "facts": "owing-agents-12gb",
       "patch": { "reservations": [{ "mb": 1930, "useMb": 0 }] },
+      "ask": { "kind": "job-test", "declaredMb": 3020 },
       "learned": { "agent-writer": { "mb": 1408 } },
-      "ask": { "kind": "job-test", "declaredMb": 2304 },
-      "expect": { "admit": false, "reason": "budget", "freeMb": -1618, "reservedMb": 1930 }
+      "expect": { "admit": false, "reason": "budget", "freeMb": 494, "reservedMb": 1930 }
     },
     {
       "name": "#1762: a reservation is left whole for the first job, whatever pieces in it owe",
-      "why": "2500 reserved, 804 used, 1500 owed by pieces in it: 196 for the free budget, 1696 for the first job. 7703 - 1190 - 1696 - 2 x 1140 = 2537.",
+      "why": "1500 reserved, 300 used, 1000 owed by pieces in it at their full cost: 200 held beside them (free 7703 - 1190 - 4089 - 200 = 2224). The job is past the severe line (7703 - 4089 - 3033 = 581), but no job runs: the first job keeps the reservation's unused 1200 whole, whatever pieces in it owe, and two whole debts: 7703 - 1190 - 1200 - 2 x 1140 = 3033.",
       "facts": "owing-agents-12gb",
-      "patch": { "reservations": [{ "mb": 2500, "useMb": 804, "owedMb": 1500 }] },
+      "patch": { "reservations": [{ "mb": 1500, "useMb": 300, "owedMb": 1000 }] },
+      "ask": { "kind": "job-test", "declaredMb": 3033 },
       "learned": { "agent-writer": { "mb": 1408 } },
-      "ask": { "kind": "job-test", "declaredMb": 2537 },
-      "expect": { "admit": true, "reason": "floor", "freeMb": 116, "reservedMb": 196 }
+      "expect": { "admit": true, "reason": "floor", "freeMb": 2224, "reservedMb": 200 }
     },
     {
       "name": "#1762: a job that needs one MB of that reservation is refused",
-      "why": "2538 > 2537. A broken owedMb takes nothing off the second reservation.",
+      "why": "Two reservations (1400 with 300 used and 1000 owed, 100 with a broken owedMb, which takes nothing off it) leave 1100 + 100 = 1200 unused: 3034 > 3033, refused.",
       "facts": "owing-agents-12gb",
       "patch": {
         "reservations": [
-          { "mb": 2400, "useMb": 804, "owedMb": 1500 },
+          { "mb": 1400, "useMb": 300, "owedMb": 1000 },
           { "mb": 100, "useMb": 0, "owedMb": -5 }
         ]
       },
+      "ask": { "kind": "job-test", "declaredMb": 3034 },
       "learned": { "agent-writer": { "mb": 1408 } },
-      "ask": { "kind": "job-test", "declaredMb": 2538 },
-      "expect": { "admit": false, "reason": "budget", "freeMb": 116, "reservedMb": 196 }
+      "expect": { "admit": false, "reason": "budget", "freeMb": 2224, "reservedMb": 200 }
     },
     {
-      "name": "#1762: at level elevated every debt counts",
-      "why": "Some avg10 60, full avg10 9 is elevated, not severe; above the severe line it does not fit, as in the first case.",
+      "name": "#1762: at level elevated the only job still passes the floor above the severe line",
+      "why": "Some avg10 60, full avg10 9 is elevated, not severe. The floor passes the elevated brake while the machine stays above the severe line: 7703 - 4089 - 2304 = 1310, over 595.",
       "facts": "owing-agents-12gb",
-      "patch": { "psi": { "someAvg10Pct": 60, "fullAvg10Pct": 9 } },
-      "learned": { "agent-writer": { "mb": 1408 } },
-      "ask": { "kind": "job-test", "declaredMb": 2304 },
-      "expect": { "admit": false, "reason": "elevated", "level": "elevated" }
+      "patch": {
+        "psi": {
+          "someAvg10Pct": 60,
+          "fullAvg10Pct": 9
+        }
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2304
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 1408
+        }
+      },
+      "expect": {
+        "admit": true,
+        "reason": "floor",
+        "level": "elevated"
+      }
     },
     {
-      "name": "#1762: a job whose cores do not fit gets no such room",
-      "why": "1 core: the limit is 90 hundredths, the job needs 170.",
+      "name": "#1762: on one core the only job still passes the floor",
+      "why": "1 core: the job limit is 90 hundredths and the job needs 170, but it is the only job and the machine stays above the severe line (7703 - 4089 - 2304 = 1310, over 595): the floor admits it.",
       "facts": "owing-agents-12gb",
-      "patch": { "cpuCores": 1 },
-      "learned": { "agent-writer": { "mb": 1408 } },
-      "ask": { "kind": "job-test", "declaredMb": 2304 },
-      "expect": { "admit": false, "reason": "cores", "level": "ok" }
+      "patch": {
+        "cpuCores": 1
+      },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2304
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 1408
+        }
+      },
+      "expect": {
+        "admit": true,
+        "reason": "floor",
+        "level": "ok"
+      }
     },
     {
-      "name": "#1762: an agent beside agents of no known age gets no such room",
-      "why": "Its agents carry no run time, so none has settled and each keeps its whole debt: the light agent needs 384, more than the 312 free, and 7 agents are past the agents' floor.",
+      "name": "#1762: an agent's age does not change what it owes",
+      "why": "No run times: since #882 S7 age does not count; owed 4089 (usual use 1017, three rests of 1024), and the 2424 MB free hold the 384 MB light agent.",
       "facts": "owing-agents-12gb",
-      "learned": { "agent-writer": { "mb": 1408 } },
-      "ask": { "kind": "agent-light" },
-      "expect": { "admit": false, "reason": "budget", "freeMb": 312 }
+      "ask": {
+        "kind": "agent-light"
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 1408
+        }
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "freeMb": 2424
+      }
     },
     {
       "name": "#1811: idle agents at a learned 2 GB peak do not keep the next agent out",
-      "why": "The laptop reading: margin 1572, owed 6 x (1976 - 200) = 10656, free 9128 - 1572 - 10656 = -3100, under the 1976 a writer learned. Writers cap: idle room 9128 + 1200 - 1572 = 8756 holds 8 builds of 1024, 4 by cores: 8 writers. The agents settled, so the agent leaves each one's usual use (6 x (384 - 200) = 1104) and max(2, ceil(6 / 3)) = 2 that grow in full (2 x 1592): 9128 - 1572 - 4288 = 3268.",
+      "why": "The laptop reading: margin 1572. Each writer owes its usual 384 - 200 = 184 (1104) and two (max(2, ceil(6 / 3))) their rest to the learned 1976 (2 x 1592): owed 4288, free 9128 - 1572 - 4288 = 3268, above the 1976 a writer costs. At their peaks all six would owe 10656.",
       "facts": "idle-agents-16gb",
-      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
       "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
       "expect": {
         "admit": true,
         "reason": "fits",
         "level": "ok",
         "marginMb": 1572,
-        "owedMb": 10656,
-        "freeMb": -3100,
+        "owedMb": 4288,
+        "freeMb": 3268,
         "costMb": 1976
       }
     },
     {
       "name": "#1811: the same agent at the last MB that holds it",
-      "why": "1976 + 1572 + 4288 = 7836 available: exactly room for it.",
+      "why": "1976 + 1572 + 4288 = 7836 available: free 1976, exactly its cost.",
       "facts": "idle-agents-16gb",
       "patch": { "availableMb": 7836 },
-      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
       "ask": { "kind": "agent-writer" },
-      "expect": { "admit": true, "reason": "fits", "freeMb": -4392 }
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "expect": { "admit": true, "reason": "fits", "freeMb": 1976 }
     },
     {
       "name": "#1811: one MB less memory and the agent waits",
-      "why": "7835 available: 7835 - 1572 - 4288 = 1975, under 1976.",
+      "why": "7835 available: free 7835 - 1572 - 4288 = 1975, under 1976.",
       "facts": "idle-agents-16gb",
       "patch": { "availableMb": 7835 },
-      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
       "ask": { "kind": "agent-writer" },
-      "expect": { "admit": false, "reason": "budget", "level": "ok", "freeMb": -4393 }
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "expect": { "admit": false, "reason": "budget", "level": "ok", "freeMb": 1975 }
     },
     {
       "name": "#1811: real low memory still refuses",
       "why": "5000 available: 5000 - 1572 - 4288 = -860, no room for the 1976 MB writer.",
       "facts": "idle-agents-16gb",
       "patch": { "availableMb": 5000 },
-      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
       "ask": { "kind": "agent-writer" },
-      "expect": { "admit": false, "reason": "budget", "freeMb": -7228 }
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "expect": { "admit": false, "reason": "budget", "freeMb": -860 }
     },
     {
-      "name": "#1811: agents not measured yet keep their whole debt beside an agent start",
-      "why": "The same 6 writers just started (no demand read): each owes its whole 1976, 11856 together; free 9128 - 1572 - 11856 = -4300 and the room beside them is no larger.",
+      "name": "#1811: agents not measured yet owe their usual use and two growths, not their whole debt",
+      "why": "The same 6 writers just started (no demand read, so 0): each owes its usual 384 (2304) and two their rest to 1976 (2 x 1592): owed 5488, free 9128 - 1572 - 5488 = 2068, room for one more 1976 MB writer. Before #882 S7 each owed all 1976 (11856).",
       "facts": "idle-agents-16gb",
       "patch": {
         "pieces": [
-          { "kind": "agent-writer", "demandMb": null },
-          { "kind": "agent-writer", "demandMb": null },
-          { "kind": "agent-writer", "demandMb": null },
-          { "kind": "agent-writer", "demandMb": null },
-          { "kind": "agent-writer", "demandMb": null },
-          { "kind": "agent-writer", "demandMb": null }
+          {
+            "kind": "agent-writer",
+            "demandMb": null
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": null
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": null
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": null
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": null
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": null
+          }
         ]
       },
-      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
-      "ask": { "kind": "agent-writer" },
-      "expect": { "admit": false, "reason": "budget", "owedMb": 11856, "freeMb": -4300 }
+      "ask": {
+        "kind": "agent-writer"
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 1976
+        },
+        "job-build": { "mb": 1024 }
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "owedMb": 5488,
+        "freeMb": 2068
+      }
     },
     {
       "name": "#1811: at level elevated every debt counts for an agent too",
       "why": "Some avg10 60, full avg10 9 is elevated, not severe: the room is for a refusal by the budget only.",
       "facts": "idle-agents-16gb",
       "patch": { "psi": { "someAvg10Pct": 60, "fullAvg10Pct": 9 } },
-      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
       "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
       "expect": { "admit": false, "reason": "elevated", "level": "elevated" }
     },
     {
-      "name": "#1811: a reading taken before the agent settled is not its usual use",
-      "why": "599 s, one under the settle time: each writer keeps its whole 1776 (10656 together), 9128 - 1572 - 10656 = -3100. The server passes no run time for an agent it could not read: the same.",
+      "name": "#1811: an agent's run time does not change what it owes",
+      "why": "599 s, one under the old settle time: since #882 S7 age does not count, the same 4288 owed and 3268 free as above (the server passes no run time for an agent it could not read: the same).",
       "facts": "idle-agents-16gb",
       "patch": {
         "pieces": [
-          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
-          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
-          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
-          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
-          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 },
-          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 599 }
+          {
+            "kind": "agent-writer",
+            "demandMb": 200,
+            "runSeconds": 599
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 200,
+            "runSeconds": 599
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 200,
+            "runSeconds": 599
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 200,
+            "runSeconds": 599
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 200,
+            "runSeconds": 599
+          },
+          {
+            "kind": "agent-writer",
+            "demandMb": 200,
+            "runSeconds": 599
+          }
         ]
       },
-      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
-      "ask": { "kind": "agent-writer" },
-      "expect": { "admit": false, "reason": "budget", "owedMb": 10656, "freeMb": -3100 }
+      "ask": {
+        "kind": "agent-writer"
+      },
+      "learned": {
+        "agent-writer": {
+          "mb": 1976
+        },
+        "job-build": { "mb": 1024 }
+      },
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "owedMb": 4288,
+        "freeMb": 3268
+      }
     },
     {
-      "name": "#1811: a second fan-out wave read at boot memory stops near 10",
-      "why": "The incident fan-out let 10 of 24 in. Read 20 s later at 120 MB each they have not settled: each still owes 384 - 120 = 264, so 6777 - 1209 - (906 + 2640) - 1715 = 307 holds no more: 10 in all, not 23.",
+      "name": "#1811: a second fan-out wave read at boot memory stops after one more",
+      "why": "10 light agents read 20 s after their start at 120 MB each owe their usual 352 - 120 = 232 each and six of all 18 (ceil(18 / 3)) their last 32: 6777 - 1209 - 1715 - (682 + 10 x 232 + 6 x 32) = 659 holds one more 384 MB light agent, then 6777 - 1209 - 1715 - (682 + 2320 + 352 + 7 x 32) = 275 holds none.",
       "facts": "measured-host-now",
       "patch": {
         "availableMb": 6777,
         "pieces": [
-          { "kind": "agent-light", "demandMb": 209 },
-          { "kind": "agent-light", "demandMb": 230 },
-          { "kind": "agent-light", "demandMb": 250 },
-          { "kind": "agent-light", "demandMb": 260 },
-          { "kind": "agent-light", "demandMb": 270 },
-          { "kind": "agent-light", "demandMb": 285 },
-          { "kind": "agent-light", "demandMb": 278 },
-          { "kind": "agent-light", "demandMb": 845 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 },
-          { "kind": "agent-light", "demandMb": 120, "runSeconds": 20 }
+          {
+            "kind": "agent-light",
+            "demandMb": 209
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 230
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 250
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 260
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 270
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 285
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 278
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 845
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          },
+          {
+            "kind": "agent-light",
+            "demandMb": 120,
+            "runSeconds": 20
+          }
         ]
       },
-      "fill": [{ "kind": "agent-light", "count": 14 }],
-      "ceilings": { "agent": 64, "job": 16 },
-      "expect": { "admitted": [0], "stoppedBy": ["budget"] }
+      "fill": [
+        {
+          "kind": "agent-light",
+          "count": 14
+        }
+      ],
+      "ceilings": {
+        "agent": 64,
+        "job": 16
+      },
+      "expect": {
+        "admitted": [1],
+        "stoppedBy": ["budget"]
+      }
     },
     {
       "name": "#1811: settled idle light agents keep one whole growth per three agents",
       "why": "Each owes 1024 - 200 = 824, free 11000 - 1572 - 16480 < 0. Settled above their usual 192 MB, an agent start leaves max(2, ceil(n / 3)) whole growths: n = 20 keeps 7 x 824 = 5768 and 11000 - 1572 - 5768 = 3660 holds a 1024 MB light agent; n = 21 keeps 5768 + 1024 (the new one, unread), 2636 holds a second; n = 22 keeps 8 x 824 + 2048 = 8640, 788 is too little. A fixed two growths let 7 in.",
       "facts": "idle-light-agents-16gb",
-      "learned": { "agent-light": { "mb": 1024 } },
       "fill": [{ "kind": "agent-light", "count": 16 }],
+      "learned": { "agent-light": { "mb": 1024 } },
       "ceilings": { "agent": 36, "job": 4 },
       "expect": { "admitted": [2], "stoppedBy": ["budget"] }
     },
     {
       "name": "agents that grow: a 3072 MB job fits beside a running one",
-      "why": "free 7282 - 1190 - 3296 = 2796 counts every agent at its peak. The job leaves 1594 for the build, 422 of usual use (5 x 384 - 1498) and 2 x 256 for two writers that grow: 3564.",
+      "why": "Margin 1190. The running build owes 2048 - 454 = 1594, the writers their usual use (5 x 384 - 1498 = 422) and two their rest to 640 (2 x 256): owed 2528, free 7282 - 1190 - 2528 = 3564, so a 3072 MB job fits.",
       "facts": "growing-agents-12gb",
+      "ask": {
+        "kind": "job-default"
+      },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
-      },
-      "ask": {
-        "kind": "job-default"
       },
       "expect": {
         "admit": true,
         "reason": "fits",
         "level": "ok",
         "marginMb": 1190,
-        "owedMb": 3296,
-        "freeMb": 2796,
+        "owedMb": 2528,
+        "freeMb": 3564,
         "costMb": 3072
       }
     },
     {
       "name": "agents that grow: at most that much",
-      "why": "The largest job: 7282 - 1190 - 1594 - 422 - 512 = 3564.",
+      "why": "The largest job: free 3564.",
       "facts": "growing-agents-12gb",
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 3564
+      },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
-      },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 3564
       },
       "expect": {
         "admit": true,
@@ -3435,14 +4051,14 @@
       "name": "agents that grow: one MB more is refused",
       "why": "3565 > 3564.",
       "facts": "growing-agents-12gb",
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 3565
+      },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
-      },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 3565
       },
       "expect": {
         "admit": false,
@@ -3452,32 +4068,27 @@
     },
     {
       "name": "agents that grow: the cost the highest run sets keeps it out",
-      "why": "At 1024 MB a writer: owed 5216, free 876, and two that grow need 2 x 640: 6092 - 1594 - 422 - 1280 = 2796, under 3072.",
+      "why": "At 1024 MB a writer: two rests of 640, owed 1594 + 422 + 1280 = 3296, free 2796, under 3072.",
       "facts": "growing-agents-12gb",
+      "ask": {
+        "kind": "job-default"
+      },
       "learned": {
         "agent-writer": {
           "mb": 1024
         }
       },
-      "ask": {
-        "kind": "job-default"
-      },
       "expect": {
         "admit": false,
         "reason": "budget",
-        "owedMb": 5216,
-        "freeMb": 876
+        "owedMb": 3296,
+        "freeMb": 2796
       }
     },
     {
       "name": "agents that grow: the job after it waits",
       "why": "3564 - 3072 = 492, under 768.",
       "facts": "growing-agents-12gb",
-      "learned": {
-        "agent-writer": {
-          "mb": 640
-        }
-      },
       "fill": [
         {
           "kind": "job-default",
@@ -3488,6 +4099,11 @@
           "count": 1
         }
       ],
+      "learned": {
+        "agent-writer": {
+          "mb": 640
+        }
+      },
       "expect": {
         "admitted": [1, 0],
         "stoppedBy": [null, "budget"]
@@ -3526,13 +4142,13 @@
           }
         ]
       },
+      "ask": {
+        "kind": "job-default"
+      },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
-      },
-      "ask": {
-        "kind": "job-default"
       },
       "expect": {
         "admit": false,
@@ -3543,8 +4159,8 @@
       }
     },
     {
-      "name": "agents that grow: a reservation beside a running job is left whole",
-      "why": "400 reserved, 100 used, 300 owed by pieces in it: 3564 - 300 = 3264.",
+      "name": "agents that grow: a reservation holds what its pieces do not owe",
+      "why": "400 reserved, 100 used, 300 owed by pieces in it at their full cost: nothing more is held, so the whole 3564 is free (the pieces in it owe their likely growth like any piece).",
       "facts": "growing-agents-12gb",
       "patch": {
         "reservations": [
@@ -3555,14 +4171,14 @@
           }
         ]
       },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 3564
+      },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
-      },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 3264
       },
       "expect": {
         "admit": true,
@@ -3571,8 +4187,8 @@
       }
     },
     {
-      "name": "agents that grow: a job that needs one MB of that reservation is refused",
-      "why": "3265 > 3264.",
+      "name": "agents that grow: one MB more beside that reservation is refused",
+      "why": "3565 > 3564.",
       "facts": "growing-agents-12gb",
       "patch": {
         "reservations": [
@@ -3583,14 +4199,14 @@
           }
         ]
       },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 3565
+      },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
-      },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 3265
       },
       "expect": {
         "admit": false,
@@ -3600,7 +4216,7 @@
     },
     {
       "name": "agents that grow: without a job floor, fresh agents keep their usual use while no job runs",
-      "why": "No floor is an ask that never counts as a job (heavy facts --mb alone), so the next asker sees no job either. 8 writers at 50 MB: 7000 - 1190 - 8 x 334 - 2 x 256 = 2626.",
+      "why": "No floor is an ask that never counts as a job (heavy facts --mb alone). 8 writers at 50 MB: usual use 8 x 334 and three (ceil(8 / 3)) rests of 256: 7000 - 1190 - 2672 - 768 = 2370.",
       "facts": "growing-agents-12gb",
       "patch": {
         "availableMb": 7000,
@@ -3639,28 +4255,28 @@
           }
         ]
       },
-      "floors": {
-        "agent": 2,
-        "job": 0
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2370
       },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
       },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 2626
+      "floors": {
+        "agent": 2,
+        "job": 0
       },
       "expect": {
         "admit": true,
         "reason": "fits",
-        "freeMb": 1090
+        "freeMb": 2370
       }
     },
     {
       "name": "agents that grow: without a job floor, one MB more is refused",
-      "why": "2627 > 2626. With the first job's room it would be 7000 - 1190 - 2 x 590 = 4630.",
+      "why": "2371 > 2370. With the floor, the only job may go down to the severe line: 7000 - 3440 - 595 = 2965, or to the room the first job keeps (below).",
       "facts": "growing-agents-12gb",
       "patch": {
         "availableMb": 7000,
@@ -3699,18 +4315,18 @@
           }
         ]
       },
-      "floors": {
-        "agent": 2,
-        "job": 0
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2371
       },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
       },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 2627
+      "floors": {
+        "agent": 2,
+        "job": 0
       },
       "expect": {
         "admit": false,
@@ -3720,7 +4336,7 @@
     },
     {
       "name": "agents that grow: without a job floor, the same beside a job that owes nothing",
-      "why": "The running job has grown to its 768 MB: 2626 again.",
+      "why": "The running job has grown to its 768 MB and owes nothing: 2370 again.",
       "facts": "growing-agents-12gb",
       "patch": {
         "availableMb": 7000,
@@ -3763,18 +4379,18 @@
           }
         ]
       },
-      "floors": {
-        "agent": 2,
-        "job": 0
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2370
       },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
       },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 2626
+      "floors": {
+        "agent": 2,
+        "job": 0
       },
       "expect": {
         "admit": true,
@@ -3783,7 +4399,7 @@
     },
     {
       "name": "agents that grow: without a job floor, one MB more beside that job is refused",
-      "why": "2627 > 2626.",
+      "why": "2371 > 2370.",
       "facts": "growing-agents-12gb",
       "patch": {
         "availableMb": 7000,
@@ -3826,18 +4442,18 @@
           }
         ]
       },
-      "floors": {
-        "agent": 2,
-        "job": 0
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 2371
       },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
       },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 2627
+      "floors": {
+        "agent": 2,
+        "job": 0
       },
       "expect": {
         "admit": false,
@@ -3846,7 +4462,7 @@
     },
     {
       "name": "agents that grow: with the floor the first job keeps its room",
-      "why": "One job may start, and then it counts: 7000 - 1190 - 2 x 590 = 4630.",
+      "why": "One job may start while none runs, leaving room for two whole debts only: 7000 - 1190 - 2 x 590 = 4630 (free, which counts what all agents likely grow, is 2370).",
       "facts": "growing-agents-12gb",
       "patch": {
         "availableMb": 7000,
@@ -3885,24 +4501,24 @@
           }
         ]
       },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 4630
+      },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
       },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 4630
-      },
       "expect": {
         "admit": true,
         "reason": "floor",
-        "freeMb": 1090
+        "freeMb": 2370
       }
     },
     {
       "name": "agents that grow: a second reading, 9 writers and a test job",
-      "why": "The job owes 2048 - 404 = 1644, usual use lacks 1246 (the writer at 454 MB lacks none), two grow by 256: 5876 - 1190 - 1644 - 1246 - 512 = 1284.",
+      "why": "The job owes 2048 - 404 = 1644, usual use lacks 1246 (the writer at 454 MB lacks none), three (ceil(9 / 3)) grow by 256: 5876 - 1190 - 1644 - 1246 - 768 = 1028.",
       "facts": "growing-agents-12gb",
       "patch": {
         "availableMb": 5876,
@@ -3954,26 +4570,26 @@
           }
         ]
       },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 1028
+      },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
-      },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 1284
       },
       "expect": {
         "admit": true,
         "reason": "fits",
         "marginMb": 1190,
-        "owedMb": 5124,
-        "freeMb": -438
+        "owedMb": 3658,
+        "freeMb": 1028
       }
     },
     {
       "name": "agents that grow: a second reading, one MB more is refused",
-      "why": "1285 > 1284.",
+      "why": "1029 > 1028.",
       "facts": "growing-agents-12gb",
       "patch": {
         "availableMb": 5876,
@@ -4025,14 +4641,14 @@
           }
         ]
       },
+      "ask": {
+        "kind": "job-test",
+        "declaredMb": 1029
+      },
       "learned": {
         "agent-writer": {
           "mb": 640
         }
-      },
-      "ask": {
-        "kind": "job-test",
-        "declaredMb": 1285
       },
       "expect": {
         "admit": false,

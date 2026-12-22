@@ -8,7 +8,7 @@
         "group": "=agent|=job",
         "startMb": "uint",
         "startCentiCores": "uint",
-        "maxAtOnce?": "uint",
+        "usualMb?": "uint",
         "plusDeclared?": "bool",
         "declaredFallbackMb?": "uint"
       }
@@ -26,14 +26,6 @@
         "unknownKinds": { "object": { "jobPrefix": "string", "job": "string", "other": "string" } },
         "learnedBounds": { "object": { "minPercent": "uint", "maxPercent": "uint" } },
         "jobCoresPercent": "uint",
-        "writers": {
-          "object": {
-            "kind": "string",
-            "buildKind": "string",
-            "perBuildThatFits": "uint",
-            "min": "uint"
-          }
-        },
         "floors": "@perGroup",
         "ceilings": "@perGroup",
         "pressure": {
@@ -65,18 +57,21 @@
         "growthRoom": {
           "object": {
             "keptGrowths": "uint",
-            "agentsPerKeptGrowth": "uint",
-            "agentSettledSeconds": "uint"
+            "agentsPerKeptGrowth": "uint"
           }
         },
         "cpu?": {
-          "object": { "pressureSomeAvg10Pct": "@nonneg", "loadPerCorePercent": "uint" }
+          "object": {
+            "pressureSomeAvg10Pct": "@nonneg",
+            "pressureSomeAvg60Pct?": "@nonneg",
+            "loadPerCorePercent": "uint"
+          }
         }
       }
     },
     "perGroup": { "object": { "agent": "uint", "job": "uint" } },
     "level": "=ok|=elevated|=severe",
-    "reason": "=fits|=floor|=unreadable|=ceiling|=severe|=elevated|=kind-limit|=writers|=cores|=budget",
+    "reason": "=fits|=floor|=unreadable|=ceiling|=severe|=elevated|=cores|=budget",
     "facts": {
       "object": {
         "totalMb?": "any",
@@ -86,6 +81,7 @@
         "swap?": "any",
         "psi?": "any",
         "boxPsi?": "any",
+        "capPsi?": "any",
         "osLevel?": "any",
         "pieces?": "any",
         "reservations?": "any"
@@ -100,6 +96,7 @@
         "swap?": "any",
         "psi?": "any",
         "boxPsi?": "any",
+        "capPsi?": "any",
         "osLevel?": "any",
         "pieces?": "any",
         "reservations?": "any"

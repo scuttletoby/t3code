@@ -67,6 +67,11 @@ export interface PressureReadings {
   readonly psi: CapacityPsi | null | "unreadable";
   /** The PSI of the box (cgroup, slice) the asked piece goes into. */
   readonly boxPsi: CapacityPsi | null | "unreadable";
+  /**
+   * The PSI of a cgroup that sits at its own memory limit: its own reclaim holds the
+   * machine's some/full up while the rest is calm. `null`: none read (no discount).
+   */
+  readonly capPsi?: CapacityPsi | null;
   readonly osLevel: CapacityLevel | null | "unreadable";
 }
 
@@ -79,10 +84,22 @@ export function readPsi(value: unknown): CapacityPsi | null | "unreadable" {
   return valid(someAvg10Pct) && valid(fullAvg10Pct) ? { someAvg10Pct, fullAvg10Pct } : "unreadable";
 }
 
+/** The machine's PSI less the stall of a cgroup at its own limit (never below 0). */
+function withoutCap(
+  psi: CapacityPsi | null | "unreadable",
+  cap: CapacityPsi | null | undefined,
+): CapacityPsi | null | "unreadable" {
+  if (typeof psi !== "object" || psi === null || cap === null || cap === undefined) return psi;
+  return {
+    someAvg10Pct: Math.max(0, psi.someAvg10Pct - cap.someAvg10Pct),
+    fullAvg10Pct: Math.max(0, psi.fullAvg10Pct - cap.fullAvg10Pct),
+  };
+}
+
 /**
- * The level of one read. PSI is the worse of machine and box; anything unreadable is elevated. Swap
- * counts by trend, not level: nearly full and filling is elevated, filling is never calm. With no
- * previous swap read the trend is unknown (`trendKnown: false`; see `nextPressure`). `unread`: a part
+ * The level of one read: the worse PSI of machine (less a cgroup at its own limit, `capPsi`, but
+ * not for the severe line) and box. Swap counts by trend only where there is no PSI: nearly full
+ * and filling is elevated, filling never calm, no previous read an unknown trend. `unread`: a part
  * could not be read (elevated at once, see `nextPressure`).
  */
 export function rawLevel(
@@ -101,6 +118,9 @@ export function rawLevel(
   const psiReads = [readings.psi, readings.boxPsi].filter(
     (psi): psi is CapacityPsi => typeof psi === "object" && psi !== null,
   );
+  const softReads = [withoutCap(readings.psi, readings.capPsi), readings.boxPsi].filter(
+    (psi): psi is CapacityPsi => typeof psi === "object" && psi !== null,
+  );
   const psiUnreadable = readings.psi === "unreadable" || readings.boxPsi === "unreadable";
   const available100 = readings.availableMb * 100;
   if (
@@ -110,7 +130,7 @@ export function rawLevel(
   ) {
     return { level: "severe", calm: false, trendKnown: true, unread: false };
   }
-  const swapRead = typeof swap === "object" && swap !== null ? swap : null;
+  const swapRead = typeof swap === "object" && swap !== null && readings.psi === null ? swap : null;
   const trendKnown = swapRead === null || isFiniteNumber(previousSwapFreeMb);
   const filling =
     swapRead !== null &&
@@ -121,7 +141,7 @@ export function rawLevel(
   }
   if (
     osLevel === "elevated" ||
-    psiReads.some(
+    softReads.some(
       (psi) =>
         psi.someAvg10Pct >= elevated.psiSomeAvg10Pct ||
         psi.fullAvg10Pct >= elevated.psiFullAvg10Pct,
@@ -134,7 +154,7 @@ export function rawLevel(
     return { level: "elevated", calm: false, trendKnown: true, unread: false };
   }
   const quiet =
-    psiReads.every(
+    softReads.every(
       (psi) => psi.someAvg10Pct < calm.psiSomeAvg10Pct && psi.fullAvg10Pct < calm.psiFullAvg10Pct,
     ) &&
     available100 >= marginMb * calm.availableAtLeastMarginPercent &&
