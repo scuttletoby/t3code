@@ -240,6 +240,15 @@
         }
       ]
     },
+    "issuesNamed": {
+      "repos": [
+        {
+          "repo": "example-owner/repo",
+          "config": ".github/fork-issue-state.json",
+          "branch": "main"
+        }
+      ]
+    },
     "budgetedFiles": {
       "stateDir": "~/.local/state/budgeted-files",
       "minIntervalSeconds": 120,
