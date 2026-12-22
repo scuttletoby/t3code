@@ -1407,6 +1407,11 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
   not read PSI there. earlyoom stays the last guard.
 - Memory pressure (this machine's capacity-rule level, or the level a linked T3 reports) at `elevated` or `severe`
   starts nothing there this run.
+- The capacity gate (#2459): a writer, or an item with `capacityMb`, goes to a linked machine only when its reading's
+  `capacityTier` (its T3's facts: its kit's tier) is `full` or `machine`. Elsewhere (`basic`, `none`: no kit read
+  there, e.g. a Mac; `unknown`: no answer yet) it waits ("`<machine>`'s capacity gate cannot pass (its kit's tier:
+  ...)"), as its tests would wait there on a t3-capacity that never says OK. Other items go as before. A T3 too old
+  to say (no `capacityTier`) is placed as before. This machine's gate is its `capacity` rule (below).
 
 The item goes to the machine with the most memory left after its start (ties: the item's or the config's order),
 the machine is read again after each start here, and the run goes on until no ready item fits. A machine whose
