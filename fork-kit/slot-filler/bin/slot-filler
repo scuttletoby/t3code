@@ -433,6 +433,21 @@ def names_pr(item, iid, n, brief_text=''):
     return re.search(rf'(#|/pull/|\bPR\s+#?){n}(?![0-9])', brief_text) is not None
 
 
+def works_on_pr(item, iid, n, branch=None, text=''):
+    """Whether a queue item or started record works on PR n itself (it may push to its branch): its `pr` field, a
+    fix or rebase id for it (`w-fix-<n>`, `fix-red-<n>-<head>`, `rebase-<n>-...`, also `.r<n>` retries or
+    `retryOf`), or a line of its brief (`text`) that pushes to the PR's head branch. A PR its title or brief only
+    mentions is not (an install job's "include #7", fork #2549); names_pr is that wider test."""
+    if item.get('pr') == n:
+        return True
+    if any(re.search(rf'(^|-)(fix|rebase)(-red)?-{n}(-|$)', x) for x in item_id_variants(iid, item)):
+        return True
+    b = re.escape(branch) if isinstance(branch, str) and branch else None
+    return b is not None and any(
+        re.search(r'\bpush', line, re.I) and re.search(rf'(?:(?<=refs/heads/)|(?<![\w./-])){b}(?![\w/-])', line)
+        for line in text.splitlines())
+
+
 def title_names_pr(title, n, repo=None, known=()):
     """Whether a child's title names PR n: `#<n>`, `PR <n>` or `pull/<n>`. With `repo`, an `owner/name#<n>` of
     another known repository (`known`) names none of repo's."""
@@ -1896,6 +1911,7 @@ class Filler:
         self.keep_latency = False   # a run sets it: each pass's linked read times go to latency_file (status reads)
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.full_why = {}      # machine -> why not even a light start fits there this pass
+        self.slow = {}          # machine -> why: a start there got no answer in time; nothing more is asked there
         self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
         self.run_rooms = {}     # repo -> [hosted jobs the run cap still allows, hosted jobs in 10 minutes, in the
         #                         hour, writers started in 10 minutes], or why the count failed; one count a pass (run_room)
@@ -6093,7 +6109,18 @@ class Filler:
             if kept is None:
                 intent['prompt'] = body['task']['task']
             write_json(mk, intent)
-        ans = self.w.api.start(body)
+        try:
+            ans = self.w.api.start(body)
+        except ApiError as e:
+            if not e.timeout:
+                raise
+            # T3 took it but the start there gave no answer in time: it may have started. The marker stays, and
+            # that machine is asked nothing more this run; the other machines and items go on (#2549).
+            self.slow[machine] = f'{machine} gave no answer in time for {it["id"]}; asked again next run'
+            self.note(f'inflight/{it["id"]}', f'no answer in time for {it["id"]} on {machine} ({e}); it may have '
+                      f'started there: asking again next run with request {rid}, no other machine meanwhile, and '
+                      f'nothing else on {machine} this run')
+            return 'unknown'
         if ans.get('state') == 'started' and ans.get('taskId'):
             self.finish(intent, ans)
             return 'started'
@@ -6404,6 +6431,8 @@ class Filler:
                     self.forget_request(iid)
                     self.log(f'finished {iid}: it was started and recorded before a stop')
                     continue
+            if machine in self.slow:
+                continue        # its start there got no answer in time this run: asked again next run
             if not os.path.exists(src):
                 self.reconcile_gone(path, intent)
                 continue
@@ -6722,7 +6751,7 @@ class Filler:
 
         waits = lambda it: self.waiting_work(it, wanted)  # noqa: E731
         for at, (it, at_mtime, key, src, keep) in enumerate(items):
-            if machines <= full | set(self.offline):
+            if machines <= full | set(self.offline) | set(self.slow):
                 q_real = os.path.realpath(self.q)
                 for rem_it, _, _, rem_src, _ in items[at:]:
                     if not rem_it.get('backlog'):
@@ -6805,6 +6834,9 @@ class Filler:
                     continue
                 if name in full:      # the same words every pass, so a quiet run writes nothing new
                     reasons.append(self.full_why.get(name, f'{name} full'))
+                    continue
+                if name in self.slow:
+                    reasons.append(self.slow[name])
                     continue
                 if self.isolation_on(it, name) == 'worktree' and not self.worktree_ok(name):
                     reasons.append(f'{name} has no worktree isolation' + (
@@ -7372,9 +7404,11 @@ def run_once(cfg, world=None, if_due=False):
         except OSError:
             return 0   # another run is going
         world = world or World(cfg)
+        slow = {}     # a machine whose start got no answer in time is not asked again by a rerun of this run
         for n in range(RERUNS + 1):
             f = Filler(cfg, world)
             f.keep_latency = True
+            f.slow = slow
             if n == 0:
                 if if_due and not f.due():
                     return 0
