@@ -65,7 +65,10 @@ sh bootstrap.sh --repo OWNER/REPO --sha RELEASE_SHA --release-fleet-config   # b
 ```
 
 The jobs need `python3-yaml` on the desktop (workflow reads in `job-changed` and the fork's tests); the Windows
-starter installs it, on a plain Linux desktop install it yourself. `check` has a `pyyaml` line for it.
+starter installs it, on a plain Linux desktop install it yourself. `check` has a `pyyaml` line for it. The rest
+the project's jobs need (this fork's: [fork-fleet.md](../../.github/fork-fleet.md), "What jobs need on the host")
+neither the kit nor the Windows starter installs: install it on the desktop (in the distro on WSL2) before the
+pool takes a job, or those jobs fail there.
 
 `--fleet-config` is the project's fleet config (its pools); without it the release's own is used. It must be in a
 folder only root (or you) can write; a link is followed, and the folders of both the link and the file it names are
@@ -107,6 +110,30 @@ a fix made right after another new copy waits for that doubled wait, up to 24 ho
 too). `/var/lib/fork-fleet/seeds/.torn.json` names it and the host's reason (jobs can read that file
 too); a run without the host's list leaves it as it is and exits 0, so a host that stays down shows in `check` only
 as seeds that age out.
+
+## A Linux desktop (not WSL)
+
+The same install, as root on the desktop itself. What the Windows starter does inside its distro is yours to do:
+
+- **The system.** systemd as PID 1, kernel 5.8 or newer, `/sys/fs/cgroup` cgroup2 only, not in a container: the
+  `linux` walls ask for these and more, install fails naming the wall that refuses, and `check` lists every wall.
+- **The fleet's packages.** On Debian or Ubuntu: `apt-get install python3 python3-yaml nftables iproute2 curl
+  ca-certificates openssh-client tar` (the starter's list); elsewhere the same tools.
+- **The jobs' packages.** As above: the project's list, by hand.
+- **Its networks.** `netBase` (default `10.204`, a /16) must be a range this machine does not use: `ip -4 route`
+  shows its LAN, Docker bridges, VPN and libvirt networks.
+- **Its firewall.** The kit brings its own nft table and, where Docker runs, its two rules in Docker's
+  `DOCKER-USER` chain. Another firewall that drops forwarded traffic, such as ufw once enabled (its
+  `DEFAULT_FORWARD_POLICY` is `DROP`) or firewalld (on by default on Fedora), drops the runners' traffic too, and
+  jobs fail at their first download. Prove it after the install and after every firewall change with `check-net`,
+  run on the desktop (the link never carries it), as in the runbook's host step 6: the URL line must say ok. When
+  it does not, let that firewall forward traffic from and to the runners' links (`ffh-*`). That opens nothing more
+  to jobs: the kit's own table rejects their private and this machine's addresses first, a reject is final in
+  nftables, and `check-net`'s HOST:PORT lines prove it.
+- **Sleep.** While the desktop sleeps or is off its pool is down and `route` sends its jobs elsewhere. A job that
+  was running loses its runner; in `auto` mode the sweep re-runs that run on GitHub-hosted runners, as for any
+  lost runner.
+- **Boot.** The kit's units start at boot, with nobody logged in: there is nothing like the starter's logon task.
 
 ## Windows (WSL2)
 
