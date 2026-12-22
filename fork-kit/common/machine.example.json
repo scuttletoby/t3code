@@ -335,7 +335,8 @@
       "passTools": [],
       "editDirs": ["~/.local/state/example-orch"],
       "refuseCommands": [{ "match": "guest-run\\b", "why": "runs a VM guest script" }],
-      "stateDir": "~/.local/state/overseer-guard"
+      "stateDir": "~/.local/state/overseer-guard",
+      "t3ServerState": "/srv/example/t3-home/userdata/server-runtime.json"
     },
     "readSize": { "enabled": true, "maxChars": 20000 },
     "reviewGuard": {

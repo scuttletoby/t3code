@@ -36,7 +36,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
     "overseerGuard":  {"logOnly": true, "callCapSeconds": 30, "turnBudgetSeconds": 120, "turnWallSeconds": 600,
                        "passTools": [], "editDirs": ["~/.local/state/example-orch"],
                        "refuseCommands": [{"match": "guest-run\\b", "why": "runs a VM guest script"}],
-                       "stateDir": "~/.local/state/overseer-guard"},
+                       "stateDir": "~/.local/state/overseer-guard", "t3ServerState": ""},
     "ruleGuard":      {"off": [], "upstreamRepos": ["upstream-owner/repo"], "t3Names": ["t3"],
                        "t3Binaries": ["/opt/t3/bin/t3"], "issueLabels": {"owner/name": ["type:", "size:"]},
                        "issueDuplicates": ["owner/name"],
@@ -483,6 +483,7 @@ SPEC = {
         'editDirs': (list, [], _paths),
         'refuseCommands': (list, [], _command_rows),
         'stateDir': (str, '~/.local/state/overseer-guard', _path),
+        't3ServerState': (str, '', _path),   # Codex/Antigravity: overseer-threads.json beside it names the threads
     },
     'batchNudge': {
         'enabled': (bool, True, None),

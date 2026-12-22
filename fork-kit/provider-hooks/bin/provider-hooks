@@ -36,6 +36,9 @@ NAME = re.compile(r'[^a-z0-9]+')
 # Antigravity tool names (lowercased step types) whose call is a shell command line, and its MCP call
 AGY_SHELL = ('run_command', 'shell_exec')
 AGY_MCP = 'mcp.*'
+# set for every carried guard: which CLI runs it. A catch-all entry whose command reads it (overseer-guard's) is
+# carried for every tool: that guard reads the other CLIs' tool names itself
+PROVIDER_ENV = 'PROVIDER_HOOKS'
 REASON_MAX = 4000
 
 DEFAULTS = {
@@ -113,7 +116,8 @@ def choose(groups):
     A group is carried when its tools exist in Codex and Antigravity under a faithful mapping:
     - a plain list naming Bash (Monitor, Read, Grep... are Claude-only and dropped from the list);
     - a regex starting with ^mcp__ (MCP tool names are mcp__server__tool in Codex; agy-hook maps Antigravity's).
-    Everything else stays Claude-only: catch-alls (they expect Claude's tool set), and regexes naming other
+    - a catch-all whose commands read $PROVIDER_HOOKS (they handle the other CLIs' tools: overseer-guard).
+    Everything else stays Claude-only: other catch-alls (they expect Claude's tool set), and regexes naming other
     Claude tools (Agent/Task: Codex's spawn_agent input is not Claude's)."""
     carried, left, seen = [], [], {}
     for file, g in groups:
@@ -125,9 +129,11 @@ def choose(groups):
             left.append((what, 'no command hook'))
             continue
         if not isinstance(matcher, str) or matcher in ('', '*'):
-            left.append((what, 'catch-all: its commands expect Claude Code tool names'))
-            continue
-        if PLAIN.match(matcher):
+            if not all(f'${PROVIDER_ENV}' in h['command'] for h in hooks):
+                left.append((what, 'catch-all: its commands expect Claude Code tool names'))
+                continue
+            kind, codex_matcher = 'all', '.*'
+        elif PLAIN.match(matcher):
             if 'Bash' not in matcher.split('|'):
                 left.append((what, 'names only Claude Code tools (file tools differ in Codex and Antigravity)'))
                 continue
@@ -175,7 +181,8 @@ def render_codex(carried, p):
 
 def render_script(c):
     return (f'#!/bin/sh\n# provider-hooks: from {DEFAULTS["source"]}/{c["file"]} (matcher {c["matcher"]}); '
-            'do not edit (rewritten on every apply)\n' + c['command'].rstrip('\n') + '\n')
+            f'do not edit (rewritten on every apply)\n{PROVIDER_ENV}=codex; export {PROVIDER_ENV}\n'
+            + c['command'].rstrip('\n') + '\n')
 
 
 def render_agy(carried, p):
@@ -185,7 +192,7 @@ def render_agy(carried, p):
     for i, c in enumerate(carried):
         cmd = ' '.join([DEFAULTS['python'], '-IB', p(DEFAULTS['tool']), 'agy-hook',
                         p(DEFAULTS['agyDir'] + '/antigravity-plan.json'), str(i)])
-        groups.append({'matcher': '|'.join(AGY_SHELL) if c['kind'] == 'bash' else AGY_MCP,
+        groups.append({'matcher': {'bash': '|'.join(AGY_SHELL), 'all': '.*'}.get(c['kind'], AGY_MCP),
                        'hooks': [{'type': 'command', 'command': cmd, 'timeout': c['timeout'] + 5}]})
     hooks = {'fork-guards': {'PreToolUse': groups}} if groups else {}
     return json.dumps(plan, indent=2) + '\n', json.dumps(hooks, indent=2) + '\n'
@@ -435,12 +442,13 @@ def agy_hook(plan_path, index):
             return answer({})
         if 'command' not in claude['tool_input']:
             return failed('command line unreadable')
-    elif not re.search(g['matcher'], claude['tool_name']):
+    elif g['kind'] != 'all' and not re.search(g['matcher'], claude['tool_name']):
         return answer({})
     cwd = claude['cwd'] if claude['cwd'] and os.path.isdir(claude['cwd']) else '/'
     try:
         r = subprocess.run(['/bin/sh', '-c', g['command']], input=json.dumps(claude), capture_output=True,
-                           text=True, cwd=cwd, timeout=g['timeout'])
+                           text=True, cwd=cwd, timeout=g['timeout'],
+                           env=dict(os.environ, **{PROVIDER_ENV: 'antigravity'}))
     except subprocess.TimeoutExpired:
         return failed(f'no answer within {g["timeout"]} s')
     except OSError as exc:

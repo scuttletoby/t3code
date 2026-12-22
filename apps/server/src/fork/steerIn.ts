@@ -26,6 +26,7 @@ import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterReg
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import { forkParked } from "../serverActivation.ts";
 import { isHandoffSend } from "./handoff/handoffFacts.ts";
+import { refuseOverseerWait } from "./overseerProviders.ts";
 
 /**
  * The `next` of a wait a person's steer ended, when upstream's own read promised the completion
@@ -344,6 +345,12 @@ export const threadWait = Effect.fn("SteerIn.threadWait")(function* <
   E,
   R,
 >(input: I, wait: (input: I) => Effect.Effect<A, E, R>) {
+  // An overseer thread on Codex or Antigravity never blocks on a wait (issue 1510 S4).
+  yield* refuseOverseerWait(
+    (yield* McpInvocationContext.McpInvocationContext).thread,
+    "t3_thread_wait",
+    input,
+  );
   const threadId = yield* callerThreadId;
   if (threadId === undefined) return yield* wait(input);
   const threads = yield* ThreadManagement.ThreadManagementService;

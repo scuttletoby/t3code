@@ -32,6 +32,7 @@ import {
 } from "./mcpT3ToolSets.ts";
 import { GUARD_APPROVALS_ENV, guardApprovalsDir } from "./guardApprovals/guardApprovalsStore.ts";
 import { CurrentTurnMcpProfile } from "./mcpTurnProfile.ts";
+import { noteCodexSession } from "./overseerCodexSessions.ts";
 
 type Client = CodexClient.CodexAppServerClient["Service"];
 type Send = (
@@ -337,6 +338,7 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
     if (loaded !== undefined) {
       known.set(loaded, threadId);
       carried.set(loaded, carriedHere);
+      noteCodexSession(loaded, threadId); // overseer threads file (issue 1510 S4)
     }
     return response;
   });
