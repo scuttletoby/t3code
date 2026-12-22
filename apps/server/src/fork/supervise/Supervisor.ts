@@ -353,16 +353,16 @@ export const make = Effect.fn("Supervisor.make")(function* (
       })
       .pipe(
         Effect.map(
-          ({ messages }) =>
-            messages.findLast((message) => message.text.trim() !== "")?.text ?? "",
+          ({ messages }) => messages.findLast((message) => message.text.trim() !== "")?.text ?? "",
         ),
       );
 
   /** The PR the report names, as the forge shows it now; a PR it does not have is not found. */
   const readPullRequest = Effect.fn("Supervisor.readPullRequest")(function* (
     projectId: string,
-    pr: { readonly host: string; readonly repository: string; readonly number: number },
+    named: { readonly host: string; readonly repository: string; readonly number: number },
   ) {
+    const pr = { host: named.host, repository: named.repository, number: named.number };
     const summary = yield* pullRequestService
       .summary({ projectId: ProjectId.make(projectId), ...pr }, { bypassCache: true })
       .pipe(
@@ -397,15 +397,14 @@ export const make = Effect.fn("Supervisor.make")(function* (
     const ref = { projectId: owner, tracker, host, scope, key };
     const detail =
       resolved.value.issue ??
-      (yield* issues
-        .detail(ref)
-        .pipe(
-          Effect.catchIf(
-            (error) => error._tag === "IssueOperationError" && error.reason === "not-found",
-            () => Effect.succeed(null),
-          ),
-        ));
+      (yield* issues.detail(ref).pipe(
+        Effect.catchIf(
+          (error) => error._tag === "IssueOperationError" && error.reason === "not-found",
+          () => Effect.succeed(null),
+        ),
+      ));
     if (detail === null) return { facts: { found: false } satisfies CommentFacts, login: null };
+    if (detail.commentsUnavailable === true) return undefined;
     const named = (entry: { readonly id: string; readonly url: string | null }) =>
       entry.id === comment.id || entry.url?.endsWith(`#issuecomment-${comment.id}`) === true;
     let page = { comments: detail.comments, nextCursor: detail.commentsCursor };
@@ -424,7 +423,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
       if (page.nextCursor === null) {
         return { facts: { found: false } satisfies CommentFacts, login: detail.viewer };
       }
-      if (read === COMMENT_PAGES || detail.commentsUnavailable === true) return undefined;
+      if (read === COMMENT_PAGES) return undefined;
       page = yield* issues.comments({ ...ref, cursor: page.nextCursor });
     }
   });
@@ -433,59 +432,65 @@ export const make = Effect.fn("Supervisor.make")(function* (
    * A task's report and the records it names, read once per run end. Undefined: a read failed,
    * so it is read again on the next tick.
    */
-  const checkedReport = Effect.fn("Supervisor.checkedReport")(function* (input: {
-    readonly task: string;
-    readonly run: string;
-    /** The child thread here; null for a linked child, whose report is the task's result. */
-    readonly thread: string | null;
-    readonly endedAt: number | null;
-    readonly projectId: string | undefined;
-  }) {
-    const cacheKey = `${input.task}\n${input.run}`;
-    if (reportsRead.has(cacheKey)) return reportsRead.get(cacheKey)!;
-    const since = reportCheckSince;
-    if (since === undefined) return undefined;
-    const skip = () => {
-      reportsRead.set(cacheKey, null);
-      return null;
-    };
-    // A run that ended before reports were checked is never judged by the check.
-    const before = (endedAt: number | null) => endedAt === null || endedAt < since;
-    if (input.thread !== null && before(input.endedAt)) return skip();
-    const row = yield* tasksStore.taskReport(input.task);
-    if (row === null) return undefined;
-    if (input.thread === null && before(row.completedAt === null ? null : Date.parse(row.completedAt))) {
-      return skip();
-    }
-    const report =
-      input.thread === null ? (row.result ?? "") : yield* runReport(input.thread, input.run);
-    const claims = parseReport(report);
-    const projectId = input.projectId;
-    if (report.trim() === "" || projectId === undefined) return skip();
-    const pr = claims.pr === undefined ? undefined : yield* readPullRequest(projectId, claims.pr);
-    const comments = new Map<string, CommentFacts>();
-    let login: string | null = null;
-    for (const comment of claims.comments) {
-      const read = yield* readComment(projectId, comment);
-      if (read === undefined) continue;
-      comments.set(comment.id, read.facts);
-      login ??= read.login;
-    }
-    const checked: SourceReport = {
-      task: input.task,
-      run: input.run,
-      report,
-      brief: row.prompt,
-      records: {
-        ...(pr === undefined ? {} : { pr }),
-        comments,
-        login,
-        startedAt: row.startedAt,
-      },
-    };
-    reportsRead.set(cacheKey, checked);
-    return checked;
-  }, Effect.orElseSucceed(() => undefined));
+  const checkedReport = Effect.fn("Supervisor.checkedReport")(
+    function* (input: {
+      readonly task: string;
+      readonly run: string;
+      /** The child thread here; null for a linked child, whose report is the task's result. */
+      readonly thread: string | null;
+      readonly endedAt: number | null;
+      readonly projectId: string | undefined;
+    }) {
+      const cacheKey = `${input.task}\n${input.run}`;
+      if (reportsRead.has(cacheKey)) return reportsRead.get(cacheKey)!;
+      const since = reportCheckSince;
+      if (since === undefined) return undefined;
+      const skip = () => {
+        reportsRead.set(cacheKey, null);
+        return null;
+      };
+      // A run that ended before reports were checked is never judged by the check.
+      const before = (endedAt: number | null) => endedAt === null || endedAt < since;
+      if (input.thread !== null && before(input.endedAt)) return skip();
+      const row = yield* tasksStore.taskReport(input.task);
+      if (row === null) return undefined;
+      if (
+        input.thread === null &&
+        before(row.completedAt === null ? null : Date.parse(row.completedAt))
+      ) {
+        return skip();
+      }
+      const report =
+        input.thread === null ? (row.result ?? "") : yield* runReport(input.thread, input.run);
+      const claims = parseReport(report);
+      const projectId = input.projectId;
+      if (report.trim() === "" || projectId === undefined) return skip();
+      const pr = claims.pr === undefined ? undefined : yield* readPullRequest(projectId, claims.pr);
+      const comments = new Map<string, CommentFacts>();
+      let login: string | null = null;
+      for (const comment of claims.comments) {
+        const read = yield* readComment(projectId, comment);
+        if (read === undefined) continue;
+        comments.set(comment.id, read.facts);
+        login ??= read.login;
+      }
+      const checked: SourceReport = {
+        task: input.task,
+        run: input.run,
+        report,
+        brief: row.prompt,
+        records: {
+          ...(pr === undefined ? {} : { pr }),
+          comments,
+          login,
+          startedAt: row.startedAt,
+        },
+      };
+      reportsRead.set(cacheKey, checked);
+      return checked;
+    },
+    Effect.orElseSucceed(() => undefined),
+  );
 
   const tickOnce = Effect.fn("Supervisor.tick")(function* () {
     // Counted while the setting is off too, so the ledger sees that ticks are missing.

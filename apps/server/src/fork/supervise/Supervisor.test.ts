@@ -283,41 +283,41 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
   );
 
   it.effect(
-    "a report naming a PR head the forge does not show: one held row, from one read per run",
+    "a report naming a PR head the forge does not show: one held row, one read per run, none for a run before the check",
     () => {
       const state = threadsState();
       state.report = `Done.\nPR https://github.com/o/r/pull/7, head ${sha("a")}, checks and reviews pending`;
       state.heads.push(sha("b"), sha("a"));
       return Effect.gen(function* () {
-        const { read } = yield* files;
+        const { fs, read, reportCheck } = yield* files;
+        const mismatch = Effect.map(read, (run) =>
+          run.rows.find((row) => row.kind === "report_mismatch"),
+        );
+        // The run ended at 01:00: before a check that started at 02:00 it is never judged.
+        const since = (at: string) => JSON.stringify({ version: 1, since: Date.parse(at) });
+        yield* fs.writeFileString(reportCheck, since("2026-12-22T02:00:00.000Z"));
+        yield* (yield* Supervisor.make()).tick();
+        assert.isUndefined(yield* mismatch);
+        assert.deepStrictEqual(state.heads, [sha("b"), sha("a")]);
+
+        yield* fs.writeFileString(reportCheck, since("2026-12-22T00:00:00.000Z"));
         const supervisor = yield* Supervisor.make();
         yield* supervisor.tick();
         yield* supervisor.tick();
-        const mismatch = (yield* read).rows.find((row) => row.kind === "report_mismatch");
+        const row = yield* mismatch;
         assert.deepStrictEqual(
-          mismatch && { key: mismatch.key, wouldSend: mismatch.wouldSend, notify: mismatch.notify },
-          { key: "report_mismatch:thread:c:c-r1", wouldSend: false, notify: P },
+          row && { key: row.key, wouldSend: row.wouldSend, notify: row.notify },
+          {
+            key: "report_mismatch:thread:c:c-r1",
+            wouldSend: false,
+            notify: P,
+          },
         );
-        assert.include(mismatch!.evidence, `PR o/r#7 head is ${sha("b")}`);
+        assert.include(row!.evidence, `PR o/r#7 head is ${sha("b")}`);
         assert.deepStrictEqual(state.heads, [sha("a")]);
       }).pipe(Effect.provide(world(new Set(), undefined, state)));
     },
   );
-
-  it.effect("checks no report of a run that ended before reports were checked", () => {
-    const state = threadsState();
-    state.report = `PR https://github.com/o/r/pull/7, head ${sha("a")}, checks and reviews pending`;
-    state.heads.push(sha("b"));
-    return Effect.gen(function* () {
-      const { fs, read, reportCheck } = yield* files;
-      const since = Date.parse("2026-12-22T02:00:00.000Z");
-      yield* fs.writeFileString(reportCheck, JSON.stringify({ version: 1, since }));
-      const supervisor = yield* Supervisor.make();
-      yield* supervisor.tick();
-      assert.deepStrictEqual(rows(yield* read), [{ key: REPORT, ticks: 1, wouldSend: false }]);
-      assert.deepStrictEqual(state.heads, [sha("b")]);
-    }).pipe(Effect.provide(world(new Set(), undefined, state)));
-  });
 
   it.effect(
     "tells the parent once: a restart, also one stopped mid-delivery, sends nothing again",
