@@ -245,12 +245,12 @@ others still run.
 The daily baseline check is the reminder; these say it when it starts. Each goes through the alert channel with an
 event of its own, so the channel's command can route them (to a phone, say).
 
-| Event            | When                                                                                     | Seen by                 |
-| ---------------- | ---------------------------------------------------------------------------------------- | ----------------------- |
-| `login-failures` | `logins.failures` ssh connections fail within `logins.minutes`; at most one an hour      | the journal, at once    |
-| `new-port`       | a listener outside `baseline.ports` (no list: no check)                                  | the tick, every 5 min   |
-| `disk-full`      | a disk of `diskPaths` fuller than `diskPercent` (one alert while it fills)               | the tick, every 5 min   |
-| `backup-missed`  | a stamp of `baseline.backups` older than `maxHours`, or missing                          | the tick, every 5 min   |
+| Event            | When                                                                                | Seen by               |
+| ---------------- | ----------------------------------------------------------------------------------- | --------------------- |
+| `login-failures` | `logins.failures` ssh connections fail within `logins.minutes`; at most one an hour | the journal, at once  |
+| `new-port`       | a listener outside `baseline.ports` (no list: no check)                             | the tick, every 5 min |
+| `disk-full`      | a disk of `diskPaths` fuller than `diskPercent` (one alert while it fills)          | the tick, every 5 min |
+| `backup-missed`  | a stamp of `baseline.backups` older than `maxHours`, or missing                     | the tick, every 5 min |
 
 **Failed logins** come as events: `update-policy-logins.service` follows sshd's journal (`journalctl --follow`,
 `sshd`, `sshd-session` and `sshd-auth`, as root). A failed connection is one sshd process that logs a failed method,
@@ -422,7 +422,11 @@ section a `kits` entry, so its hourly root timer installs each new release and j
 the one before back when that fails):
 
 ```json
-{ "dir": "update-policy", "args": ["--kit", "update-policy", "--timer"], "selfCheck": ["update-policy-install", "self-check"] }
+{
+  "dir": "update-policy",
+  "args": ["--kit", "update-policy", "--timer"],
+  "selfCheck": ["update-policy-install", "self-check"]
+}
 ```
 
 ## Turn it off
