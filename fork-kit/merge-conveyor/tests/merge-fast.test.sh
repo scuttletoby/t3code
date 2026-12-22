@@ -374,8 +374,8 @@ jq -s . <(pr 1 green MERGEABLE) >"$FAKE/prs.json"; use_config "$FORK_CFG"; CFG="
 ok "config: missing or unreadable = nothing read or merged, exit 1" "$(fast) $(wc -l <"$FAKE/calls.log") $(grep -c 'merge-conveyor config' "$T/s/conveyor.log")" "rc=1 0 1"
 
 # 8. One pass reads each thing once (#2229 follow-up, API savings): the PR list's rows serve every PR (no `pr view` but
-#    the re-reads right before a merge call and the merge read-back), main's tip once per round, main's jobs once,
-#    each job once. 80, 81: red as on main after their rerun (bypass); 82: a night-only step (bypass at once); 83:
+#    the re-reads right before a merge call or a head run's dispatch, and the merge read-back), main's tip once until a
+#    merge moves it, main's jobs once, each job once. 80, 81: red as on main after their rerun (bypass); 82: a night-only step (bypass at once); 83:
 #    judged related before (left red); 84, 85: conflicting; 86: a cheap head (its head run).
 setup reads; mkdir -p "$FAKE/jobs"; echo on >"$T/s/merge-fast-bypass"
 jq -nc '{jobs:[{name:"Tests / Test 1",conclusion:"failure",steps:[{name:"Run tests",conclusion:"failure"}],html_url:"https://x/main/1"}]}' >"$FAKE/mainjobs.json"
@@ -389,7 +389,7 @@ fast >/dev/null
 calls(){ grep -cE "$1" "$FAKE/calls.log"; }
 ok "reads: one pass reads each PR, main's tip, main's jobs and each job once" \
   "merged=$(tr '\n' ' ' <"$FAKE/merge_calls")lists=$(calls '^pr list') views=$(calls '^pr view') tips=$(calls "commits/$BASE") mainruns=$(calls "workflows/$NIGHTWF/runs") mainjobs=$(calls 'runs/900/jobs') job8201=$(calls 'actions/jobs/8201 ')" \
-  "merged=80 head80 admin 81 head81 admin 82 head82 admin lists=2 views=9 tips=2 mainruns=1 mainjobs=1 job8201=1"
+  "merged=80 head80 admin 81 head81 admin 82 head82 admin lists=2 views=10 tips=1 mainruns=1 mainjobs=1 job8201=1"
 
 # 5e. Parse-whole (12-18: the conveyor failed twice on a live edit): the script is one { ...; exit; } group.
 pw=yes   # line 2 opens the group, the last line closes it (exit status only: no script text is handed on)

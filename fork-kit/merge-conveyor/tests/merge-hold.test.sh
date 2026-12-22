@@ -5,6 +5,7 @@ set -u
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 ROOT=$(mktemp -d "${TMPDIR:-/tmp}/merge-hold-test.XXXXXX"); trap 'rm -rf "${ROOT:?}"' EXIT
 pass=0; fail=0
+export MH_REPO=scuttletoby/t3code MH_WORKFLOW=fork-follow.yml   # the fork's config: repository, workflows.movesBase
 setup(){
   T="$ROOT/$1"; mkdir -p "$T/bin" "$T/s"; export FAKE="$T/fake"; mkdir -p "$FAKE"; : >"$FAKE/calls.log"
   cat >"$T/bin/gh" <<'GH'
@@ -26,7 +27,7 @@ GH
 check(){ if "${@:2}" >/dev/null 2>&1; then echo "ok   $1"; pass=$((pass+1)); else echo "FAIL $1"; fail=$((fail+1)); fi; }
 has(){ echo "$1" | grep -qE -- "$2"; }
 nogrep(){ ! grep -q -- "$1" "$2"; }
-held(){ ( MH_DIR="$T/s"; . "$T/s/merge-hold-lib.sh"; merge_held ); }
+held(){ ( MH_DIR="${MH_DIR-$T/s}"; . "$T/s/merge-hold-lib.sh"; merge_held ); }
 ORIG_PATH=$PATH
 
 echo "1. not held: fork-follow idle, no hold file"
@@ -36,7 +37,7 @@ check "two API calls (in_progress, queued)" [ "$(wc -l <"$FAKE/calls.log")" = 2 
 
 echo "2. fork-follow in_progress"
 setup running; echo 1 >"$FAKE/follow_in_progress"; r=$(held); rc=$?
-check "held (returns 0), the run named" [ "$rc:$r" = "0:fork-follow.yml run 46085595929 is in_progress (it moves main)" ]
+check "held (returns 0), the run named" [ "$rc:$r" = "0:fork-follow.yml run 46085595929 is in_progress (it moves the base branch)" ]
 check "one API call (in_progress answered)" [ "$(wc -l <"$FAKE/calls.log")" = 1 ]
 
 echo "3. fork-follow queued"
@@ -45,11 +46,17 @@ check "held on queued" has "$r" '^fork-follow.yml run 46085595929 is queued'
 
 echo "4. API error: fail closed"
 setup apierr; touch "$FAKE/follow_fail"; r=$(held); rc=$?
-check "held (returns 0), the error said" [ "$rc:$r" = "0:fork-follow runs not readable (gh api status=in_progress failed): holding to be safe" ]
+check "held (returns 0), the error said" [ "$rc:$r" = "0:fork-follow.yml runs not readable (gh api status=in_progress failed): holding to be safe" ]
 
 echo "5. API answers nonsense: fail closed"
 setup garbage; touch "$FAKE/follow_garbage"; r=$(held)
-check "held on nonsense" has "$r" "^fork-follow runs not readable \(status=in_progress answered 'oops'\)"
+check "held on nonsense" has "$r" "^fork-follow.yml runs not readable \(status=in_progress answered 'oops'\)"
+
+echo "5b. a setting missing: fail closed, nothing asked"
+setup nosetting; r=$(MH_WORKFLOW= held); rc=$?
+check "held (returns 0) without MH_WORKFLOW, no API call" [ "$rc:$r:$(wc -l <"$FAKE/calls.log")" = "0:MH_WORKFLOW runs not readable (gh api status=in_progress failed): holding to be safe:0" ]
+r=$(MH_DIR= held); rc=$?
+check "held (returns 0) without MH_DIR" [ "$rc:$r" = "0:MH_DIR not set (the hold file's folder): holding to be safe" ]
 
 echo "6. hold file with a reason (by hand)"
 setup file; printf 'owner: moving main by hand\nback at 10:00Z\n' >"$T/s/merge-hold"; r=$(held)
