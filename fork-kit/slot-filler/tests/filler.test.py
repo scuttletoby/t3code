@@ -3190,6 +3190,26 @@ class AddItem(Base):
         self.assertEqual(self.add(it)[0], 0)
         self.assertEqual(sf.read_json(os.path.join(self.q, 't1.json')), it)
 
+    def test_a_brief_that_gates_on_a_load_condition_is_refused(self):
+        """#2387: work is gated on the capacity check only (common/load_gate.py, which rule-guard uses for
+        delegate_task too): a brief file, a prompt or a rendered template with a load condition of its own."""
+        gate = 'Run the suite only when the load average is under 2.'
+        self.cfg['briefTemplates'] = os.path.join(self.tmp, 'tpl')
+        self.write('tpl/writer.md', 'Fix {issues}. {when}\n')
+        cases = (dict(self.spec('g1'), brief=self.write('briefs/g1.md', f'Fix #1.\n\n{gate}\n')),
+                 self.spec('g2', prompt=f'Fix #2. {gate}'),
+                 {'id': 'g3', 'title': 'Task g3', 'kind': 'writer', 'template': 'writer',
+                  'vars': {'issues': '#3', 'when': gate}})
+        for it in cases:
+            with self.subTest(id=it['id']):
+                rc, out, err = self.add(it)
+                self.assertEqual((rc, out), (3, ''), err)
+                self.assertIn('Gate work only on the capacity check', err)
+                self.assertIn('only when the load average', err)
+        self.assertEqual(self.queue_names(), [])
+        ok = dict(self.spec('g4'), brief=self.write('briefs/g4.md', 'Run `t3-capacity 3072 && vp test run a.test.ts`.\n'))
+        self.assertEqual(self.add(ok)[0], 0)
+
     def test_the_repo_templates_render_with_their_sample_vars(self):
         self.cfg['briefTemplates'] = REPO_TEMPLATES
         self.assertEqual(sorted(n[:-3] for n in os.listdir(REPO_TEMPLATES) if n.endswith('.md')),

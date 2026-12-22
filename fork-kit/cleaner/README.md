@@ -523,6 +523,12 @@ of the machine file says:
   a restart) takes no place among the newest: the engine keeps it as half deleted, and one that holds such a path
   is kept as `half deleted` too.
 
+**Built in (#2387).** After the machine file's entries, one entry every machine has: `~/.local/state/fork-precheck/runs`,
+names `run-*`, 7 days. fork-precheck keeps a run folder there after a failure (the commands that rerun only what failed),
+and nothing else would remove them. Every refusal holds for it as for the machine file's entries; one that clashes with
+the machine file (in a must-keep path, another rule's folder or an entry's) is left out, never an error: it may only
+keep more.
+
 The first entry whose root and names take an entry is the one that counts. Every refusal of the guard holds for each
 entry (`KEEP`, credential names such as `forwarding.secret`, in use by a process or a systemd unit). A `KEEP` file in the root
 or in a folder above it keeps all of it, as for compress-cold.

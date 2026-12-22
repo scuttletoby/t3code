@@ -1758,6 +1758,37 @@ class Hook(unittest.TestCase):
         r = self.run_it("grep -rn 'process.env' src")
         self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
 
+    def test_a_child_start_whose_brief_gates_on_a_load_condition_is_refused(self):
+        """loadGate (#2387): work is gated on the capacity check only. Each start tool, as Claude Code runs the hook
+        (fast.test.py: through agent-guards-fast, whose fast check must send a start to the hook)."""
+        def start(tool, tool_input, machine=fx.NO_MACHINE):
+            return fx.run_hook('rule-guard', {'hook_event_name': 'PreToolUse', 'tool_name': tool,
+                                              'tool_input': tool_input, 'session_id': 'rule-guard-test',
+                                              'cwd': '/tmp'}, machine)
+        for gate in ('Run the suite only when the load average is under 2.', 'Wait until the machine is idle.',
+                     'Build it only if at least 8 GB is free.', 'If free memory is below 4 GB, wait.'):
+            for tool, ti in (('mcp__t3-code__delegate_task', {'title': 't', 'task': gate}),
+                             ('Agent', {'description': 'd', 'prompt': gate}),
+                             ('mcp__t3-code__t3_thread_launch', {'title': 't', 'message': gate}),
+                             ('mcp__t3-code__schedule_task', {'schedule': {'type': 'interval', 'everyMs': 60000},
+                                                              'prompt': gate}),
+                             ('mcp__t3-code__create_threads', {'threads': [{'title': 'a', 'prompt': 'Fix it.'},
+                                                                           {'title': 'b', 'prompt': gate}]})):
+                with self.subTest(gate=gate, tool=tool):
+                    r = start(tool, ti)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertIn('Refused by rule-guard: Gate work only on the capacity check', r.stderr)
+        for text in ('Run `t3-capacity 3072 && vp test run a.test.ts` first; on NOT OK do lighter work.',
+                     'If the parent is idle, wake it. When the page load is slow, profile it.',
+                     'Fix the reader: it skips a start `only when the load average is under 2`.'):
+            with self.subTest(text=text):
+                r = start('mcp__t3-code__delegate_task', {'title': 't', 'task': text})
+                self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
+        with tempfile.TemporaryDirectory() as d:
+            r = start('Agent', {'prompt': 'Wait until the machine is idle.'},
+                      fx.machine_file(d, {'ruleGuard': {'off': ['loadGate']}}))
+            self.assertEqual((r.returncode, r.stderr), (0, ''))
+
     def test_broken_input_fails_open(self):
         for raw in ('', '{', '[]', '"x"'):
             with self.subTest(raw=raw):
