@@ -2,6 +2,9 @@
 
 `merge-fast.sh` is the fast lane of the merge conveyor. Each run merges every green pull request that has the ready
 label. A red one is re-run once, and it merges with the owner bypass when every failure is unrelated to the change.
+A ready one that can merge only after main's newest commits (GitHub refused it as behind, or its head run cannot run
+on its old workflow file) gets GitHub's update branch, a clean merge of main, and no label; one that can merge as it is
+is never updated.
 Its rules are written at the top of [`merge-fast.sh`](merge-fast.sh).
 [`merge-hold-lib.sh`](merge-hold-lib.sh) is the hold check that it shares with the conveyor's other scripts, and
 [`newest-checks.jq`](newest-checks.jq) reads the newest run of each check.
@@ -51,7 +54,8 @@ them, every check holds.
 
 The scripts read GitHub through `gh`. Each round reads the pull request list once, then judges every pull request
 from its row. A pull request is only read again right before a merge call, or before a head run is dispatched (a
-head run is the full suite, so it is worth one light read to never start one on a head that moved). The base
+head run is the full suite, so it is worth one light read to never start one on a head that moved), and once after
+GitHub refused a merge (whether it is behind). The base
 branch's tip is read once until a merge moves it. The base branch's jobs and each failed job are read once per run.
 
 ## Tests

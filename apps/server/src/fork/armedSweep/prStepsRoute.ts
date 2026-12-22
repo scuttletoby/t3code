@@ -26,6 +26,7 @@ import { sweptRepoOf } from "../reviewRules/lensRepo.ts";
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- the own-change key must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
 
+import { blockAnswer, noteStepsAsked } from "./armedRows.ts";
 import {
   DEFAULT_LABELS,
   DEFAULT_REVIEWERS,
@@ -162,6 +163,8 @@ export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
   auth: Auth,
   world: StepsWorld,
   repositories: Effect.Effect<ReadonlyArray<string>>,
+  /** The armed sweep is on: it wakes the writer of a blocked or conflicting pull request. */
+  sweepOn: Effect.Effect<boolean> = Effect.succeed(false),
 ) {
   const one = yield* Semaphore.make(1);
   const cache = new Map<string, { readonly at: number; readonly answer: StepsAnswer }>();
@@ -217,7 +220,27 @@ export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
     }
     const { at, steps, cut } = answer.success;
     const sweptAt = DateTime.formatIso(DateTime.makeUnsafe(at));
-    return json(200, { state: "ok", contract: STEPS_CONTRACT, sweptAt, cut, steps });
+    const now = yield* Clock.currentTimeMillis;
+    const on = yield* sweepOn;
+    noteStepsAsked(input.repository, now);
+    // One answerer per block (issue 880 S4): asked per request, so a cached sweep reads the newest report.
+    const answered = steps.map(({ block, ...row }) => {
+      if (block === undefined) return row;
+      const blocked = blockAnswer(
+        { repository: input.repository, number: row.number, head: row.head, ...block },
+        on,
+        now,
+      );
+      return {
+        ...row,
+        answer: blocked,
+        step:
+          row.step.type === "rebase" && blocked.by !== "filler"
+            ? { type: "wait" as const, why: blocked.why }
+            : row.step,
+      };
+    });
+    return json(200, { state: "ok", contract: STEPS_CONTRACT, sweptAt, cut, steps: answered });
   });
 });
 
@@ -401,7 +424,12 @@ const projectRepositories = Effect.gen(function* () {
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const auth = yield* EnvironmentAuth.EnvironmentAuth;
-    const handler = yield* makeHandler(auth, yield* liveWorld, yield* projectRepositories);
+    const settings = yield* ServerSettingsService;
+    const sweepOn = settings.getSettings.pipe(
+      Effect.map((current) => current.armedSweep.mode === "on"),
+      Effect.orElseSucceed(() => false),
+    );
+    const handler = yield* makeHandler(auth, yield* liveWorld, yield* projectRepositories, sweepOn);
     return HttpRouter.add("POST", PR_STEPS_PATH, handler);
   }),
 );
