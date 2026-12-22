@@ -204,6 +204,8 @@ const harness = (state: {
   projectProviderInstances?: Record<string, { readonly enabled: boolean }> | undefined;
   /** Instance ids upstream's registry does not have (removed); read at each lookup. */
   missing?: Set<string>;
+  /** Each registered instance's driver, by id (none: Claude). */
+  drivers?: Readonly<Record<string, ProviderDriverKind>>;
   /** The server's role pointers (none: no roles). */
   threadRoles?: ServerSettingsValue["threadRoles"];
   assistant?: ServerSettingsValue["assistant"];
@@ -561,7 +563,7 @@ const harness = (state: {
                 } as unknown as ServerSettingsValue["projectSettingsOverrides"]),
         })),
       }),
-      adapterRegistry(() => state.missing ?? new Set()),
+      adapterRegistry(() => state.missing ?? new Set(), state.drivers),
       Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
         get: () =>
           Effect.succeedSome({
@@ -3145,6 +3147,35 @@ describe("HandoffService: a handoff that cannot run (#608)", () => {
       // One that cannot run reads the queue only, as with handoff off.
       if (!entry.runs) expect(reads.count).toBe(1);
     }),
+  );
+
+  it.effect(
+    "the setting's model is on a provider that cannot run the assistant's MCP profile: the new session stays on the thread's model (#879)",
+    () =>
+      Effect.gen(function* () {
+        const neon = ProviderInstanceId.make("antigravity");
+        const data = big();
+        const state = {
+          data,
+          settings: {
+            ...on,
+            modelSelection: { instanceId: neon, model: "gemini-4-neon" },
+          } as Partial<HandoffSettings>,
+          providerInstances: {
+            [neon]: { driver: ProviderDriverKind.make("antigravity"), enabled: true },
+          } as ServerSettingsValue["providerInstances"],
+          drivers: { [neon]: ProviderDriverKind.make("antigravity") },
+          threadRoles: { assistant: data.thread.id, orchestrators: {} },
+          assistant: { enabled: true } as ServerSettingsValue["assistant"],
+        };
+        const { sent, emit } = yield* harness(state);
+        yield* emit(runUpdated(data.runs[0]!), "readThread", 1);
+        yield* settle;
+        yield* emit(null, "handOffWhenDue", 1);
+        expect(messages(sent).map((one) => one.modelSelection)).toEqual([
+          data.thread.modelSelection,
+        ]);
+      }),
   );
 
   it.effect(
