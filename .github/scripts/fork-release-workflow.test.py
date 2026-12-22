@@ -323,6 +323,17 @@ check("workflow concurrency queues push runs (never cancels one that builds); pu
       and pub_conc.get("cancel-in-progress") is False
       and pub_conc.get("group") != wf_conc.get("group"),
       f"workflow={wf_conc}, publish={pub_conc}")
+# #2520: no other setting may bring the cancel back. A job's own group that cancels in progress stops that job of
+# the running release on the next push (the run then ends red with nothing published), and a `queue` key keeps more
+# than the newest pending run, so a burst of merges would build every commit in turn instead of only the newest.
+# A job's concurrency given as a plain string is a group only, which never cancels.
+job_cancels = sorted(name for name, job in jobs.items() if isinstance(job.get("concurrency"), dict)
+                     and job["concurrency"].get("cancel-in-progress", False) is not False)
+queued = sorted(["workflow"] if "queue" in wf_conc else []) + sorted(
+    name for name, job in jobs.items() if isinstance(job.get("concurrency"), dict) and "queue" in job["concurrency"])
+check("no job has a concurrency group that cancels in progress, and no group keeps more than the newest pending run",
+      not job_cancels and not queued,
+      f"cancelling jobs {job_cancels}, queue keys {queued}, workflow={wf_conc}")
 check("preflight checks out inputs.ref or github.sha on push",
       (pre[0].get("env") or {}).get("REF") == "${{ inputs.ref || github.sha }}",
       str((pre[0].get("env") or {}).get("REF")))
