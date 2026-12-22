@@ -6,7 +6,10 @@ import * as Layer from "effect/Layer";
 
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import type { ClaudeMcpProfilePlan, LineageThread } from "./claudeMcpProfile.ts";
+import * as McpT3ToolRule from "./mcpT3ToolRule.ts";
+import * as T3ToolSets from "./mcpT3ToolSets.ts";
 import { overseerThreadsContents, refuseOverseerWait } from "./overseerProviders.ts";
 import {
   keepOpenedRole,
@@ -398,6 +401,7 @@ describe("overseer threads on other providers (issue 1510 S4)", () => {
       pid: 42,
       threads: { [ME]: "orchestrator" },
       sessions: { "codex-me": ME },
+      notes: { orchestrator: overseerSessionNote("orchestrator") },
     });
     assert.deepStrictEqual(overseerThreadsContents(null, sessions, 42).threads, {});
   });
@@ -432,5 +436,54 @@ describe("overseer threads on other providers (issue 1510 S4)", () => {
       );
       assert.strictEqual(exit._tag === "Failure", refused);
     }),
+  );
+
+  // Is a watch held until the merge refused at T3's MCP server for a role thread on Codex, while
+  // a watch until the checks, a Claude thread (its hook decides) and a thread without a role pass?
+  it.effect.each([
+    { name: "codex orchestrator, until merged: refused", driver: "codex", me: ME, until: "merged" },
+    { name: "codex orchestrator, until checks", driver: "codex", me: ME, until: "checks" },
+    { name: "claude orchestrator, until merged", driver: "claudeAgent", me: ME, until: "merged" },
+    {
+      name: "codex thread without a role, until merged",
+      driver: "codex",
+      me: HELPER,
+      until: "merged",
+    },
+  ])("watch_pull_request at the MCP rule: $name", ({ name, driver, me, until }) =>
+    Effect.gen(function* () {
+      T3ToolSets.__testing.clear();
+      const all: T3ToolSets.T3ToolSet = { _tag: "Groups", name: "all", groups: "all" };
+      T3ToolSets.fixT3ToolSet(me, all, T3ToolSets.nextT3ToolSetTurn());
+      const visible = yield* McpT3ToolRule.__testing.makeVisible;
+      const exit = yield* visible({
+        method: "tools/call",
+        target: "watch_pull_request",
+        payload: { name: "watch_pull_request", arguments: { number: 7, until } },
+      } as never).pipe(
+        Effect.provideService(McpInvocationContext.McpInvocationContext, {
+          thread: {
+            threadId: me,
+            providerSessionId: "s",
+            providerInstanceId: ProviderInstanceId.make(`instance-${driver}`),
+          },
+        } as never),
+        Effect.exit,
+      );
+      const refused = name.endsWith("refused");
+      assert.strictEqual(exit._tag === "Failure", refused);
+      if (exit._tag === "Failure") assert.include(String(exit.cause), 'until: "checks"');
+    }).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          ServerSettingsService.layerTest({
+            threadRoles: { assistant: null, orchestrators: { [PROJECT]: ME } },
+          }),
+          Layer.succeed(ProviderInstanceRegistry.ProviderInstanceRegistry, {
+            getInstance: () => Effect.succeed({ driverKind: driver } as never),
+          } as never),
+        ),
+      ),
+    ),
   );
 });

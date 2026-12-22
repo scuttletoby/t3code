@@ -3,12 +3,7 @@
  * (Codex shares one app-server) and no SDK hooks: `overseer-threads.json` names their role threads
  * and Codex sessions for agent-guards' overseer-guard, and T3's blocking waits are refused here.
  */
-import {
-  OrchestratorMcpFailure,
-  type ServerSettings,
-  type ThreadId,
-  type ThreadRoles,
-} from "@t3tools/contracts";
+import { OrchestratorMcpFailure, type ServerSettings, type ThreadId } from "@t3tools/contracts";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,7 +18,7 @@ import type * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import { codexSessions } from "./overseerCodexSessions.ts";
-import { overseerWaitRefusal } from "./overseerThreads.ts";
+import { overseerSessionNote, overseerWaitRefusal, roleByPointer } from "./overseerThreads.ts";
 import type { RoleQuestionRole } from "./roleQuestion.ts";
 
 /** The file's name, in the folder of the server's server-runtime.json. */
@@ -35,30 +30,19 @@ const OVERSEER_THREADS_INTERVAL = Duration.seconds(2);
 /** The provider whose sessions carry their role on the process and refuse waits in a hook. */
 const CLAUDE_DRIVER = "claudeAgent";
 
-/**
- * The role `threadId` holds by the pointers in `roles`, or `null`. Read by the pointer alone: the
- * file and the MCP check have only the thread id. A pointer to an archived or deleted thread names
- * a thread that runs no session, so it changes nothing.
- */
-function roleByPointer(
-  roles: ThreadRoles | null | undefined,
-  threadId: ThreadId,
-  assistantEnabled: boolean,
-): RoleQuestionRole | null {
-  if (roles == null) return null;
-  if (assistantEnabled && roles.assistant === threadId) return "assistant";
-  return Object.values(roles.orchestrators ?? {}).includes(threadId) ? "orchestrator" : null;
-}
-
 const Contents = Schema.Struct({
   version: Schema.Literal(1),
   pid: Schema.Number,
   threads: Schema.Record(Schema.String, Schema.Literals(["assistant", "orchestrator"])),
   sessions: Schema.Record(Schema.String, Schema.String),
+  notes: Schema.Record(Schema.String, Schema.String),
 });
 const encodeContents = Schema.encodeEffect(Schema.fromJsonString(Contents));
 
-/** What the file holds: the role threads now, and the Codex sessions of those threads. */
+/**
+ * What the file holds: the role threads now, the Codex sessions of those threads, and the note a
+ * session of each role held gets at its start (overseer-guard gives it on Antigravity).
+ */
 export function overseerThreadsContents(
   settings: Pick<ServerSettings, "threadRoles" | "assistant"> | null,
   sessions: ReadonlyMap<string, ThreadId>,
@@ -77,7 +61,9 @@ export function overseerThreadsContents(
   for (const [session, threadId] of sessions) {
     if (Object.hasOwn(threads, threadId)) kept[session] = threadId;
   }
-  return { version: 1 as const, pid, threads, sessions: kept };
+  const notes: Record<string, string> = {};
+  for (const role of Object.values(threads)) notes[role] = overseerSessionNote(role);
+  return { version: 1 as const, pid, threads, sessions: kept, notes };
 }
 
 /**
@@ -116,25 +102,35 @@ export const layer = Layer.effectDiscard(
 );
 
 /**
- * Refuses a blocking T3 call (`tool`: no server prefix) from a role thread on any provider but
- * Claude (its session hook refuses them and can tell its sub-agents apart). Without the services
- * (a test), nothing is refused.
+ * The check of a T3 call (`tool`: no server prefix) from a role thread on any provider but Claude
+ * (its session hook refuses them and can tell its sub-agents apart): the refusal, or `null`. The
+ * services are read where this is made; without them (a test), nothing is refused.
  */
+export const makeOverseerWaitCheck = Effect.gen(function* () {
+  const registry = yield* Effect.serviceOption(ProviderInstanceRegistry.ProviderInstanceRegistry);
+  const settings = yield* Effect.serviceOption(ServerSettingsService.ServerSettingsService);
+  return Effect.fnUntraced(function* (
+    caller: McpInvocationContext.McpThreadCaller | undefined,
+    tool: string,
+    input: unknown,
+  ) {
+    if (caller === undefined || Option.isNone(registry) || Option.isNone(settings)) return null;
+    const instance = yield* registry.value.getInstance(caller.providerInstanceId);
+    if (instance?.driverKind === CLAUDE_DRIVER) return null;
+    const now = yield* settings.value.getSettings.pipe(Effect.orElseSucceed(() => null));
+    if (now === null) return null;
+    const role = roleByPointer(now.threadRoles, caller.threadId, now.assistant.enabled);
+    return role === null ? null : overseerWaitRefusal(role, tool, input);
+  });
+});
+
+/** {@link makeOverseerWaitCheck} at a T3 tool's own handler: the refusal fails the call. */
 export const refuseOverseerWait = Effect.fn("fork.overseerProviders.refuseWait")(function* (
   caller: McpInvocationContext.McpThreadCaller | undefined,
   tool: string,
   input: unknown,
 ) {
-  if (caller === undefined) return;
-  const registry = yield* Effect.serviceOption(ProviderInstanceRegistry.ProviderInstanceRegistry);
-  const settings = yield* Effect.serviceOption(ServerSettingsService.ServerSettingsService);
-  if (Option.isNone(registry) || Option.isNone(settings)) return;
-  const instance = yield* registry.value.getInstance(caller.providerInstanceId);
-  if (instance?.driverKind === CLAUDE_DRIVER) return;
-  const now = yield* settings.value.getSettings.pipe(Effect.orElseSucceed(() => null));
-  if (now === null) return;
-  const role = roleByPointer(now.threadRoles, caller.threadId, now.assistant.enabled);
-  const refusal = role === null ? null : overseerWaitRefusal(role, tool, input);
+  const refusal = yield* (yield* makeOverseerWaitCheck)(caller, tool, input);
   if (refusal === null) return;
   return yield* new OrchestratorMcpFailure({ code: "capability_denied", message: refusal });
 });

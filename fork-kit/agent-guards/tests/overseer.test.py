@@ -487,6 +487,23 @@ class Table(unittest.TestCase):
                     self.assertEqual(spec['permissionDecision'], 'allow')
                     self.assertEqual(spec['updatedInput'], dict(call['tool_input'], timeout=int(says)))
 
+    def test_session_start_note(self):
+        """Antigravity (issue 1510): SessionStart gives the note T3 wrote for the thread's role; a thread without one,
+        an older overseer-threads.json without notes, or a Claude session (its note comes from T3): nothing."""
+        start = {'hook_event_name': 'SessionStart', 'session_id': SID, 'cwd': '/'}
+        noted = dict(AGY_ROLE, file=dict(AGY_ROLE['file'], notes={'orchestrator': 'the note'}))
+        for name, opts, want in (
+                ('antigravity role thread', {'provider': noted, 'marker': False}, 'the note'),
+                ('antigravity thread without a role', {'provider': dict(noted, thread='thread:other'),
+                                                       'marker': False}, None),
+                ('an older file without notes', {'provider': AGY_ROLE, 'marker': False}, None),
+                ('claude overseer', {}, None)):
+            with self.subTest(name):
+                r, _ = self.run_row([], start, opts)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                out = json.loads(r.stdout) if r.stdout.strip() else {}
+                self.assertEqual((out.get('hookSpecificOutput') or {}).get('additionalContext'), want)
+
     def test_same_defaults(self):
         """The hook's own defaults (for a lib that cannot load) are the config's."""
         spec = {k: v[1] for k, v in config.SPEC['overseerGuard'].items()}

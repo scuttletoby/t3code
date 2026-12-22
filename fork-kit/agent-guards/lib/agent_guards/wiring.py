@@ -123,6 +123,7 @@ ENTRIES = (
     ('UserPromptSubmit', None, ['agent-slots', 'overseer-guard']),
     ('Stop', None, ['agent-slots', 'bg-guard', 'overseer-guard']),
     ('SessionStart', None, ['facts-hook', 'budgeted-files-guard']),
+    ('SessionStart', None, ['overseer-guard']),   # its own entry: provider-hooks carries it (Antigravity's role note)
     ('PreCompact', None, ['facts-hook']),
 )
 
