@@ -39,7 +39,13 @@ TAG = re.compile(r'ci/v([1-9][0-9]*)')
 WORKFLOW = re.compile(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml')
 APP_SLUG = re.compile(r'[a-z0-9][a-z0-9-]*')
 RUNNER_LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}')
-POLICY = ('review', 'capacity', 'models')
+# Each policy's default file and the starter apply writes when it is missing; the project owns it from then on.
+POLICY = {
+    'review': ('.github/review-kit.json', {'version': 1}),
+    'capacity': ('.t3code/capacity-kinds.json', {'version': 1, 'kinds': {
+        'review': {'fallbackMb': 1024, 'agent': True, 'measured': False}, 'test-run': {'fallbackMb': 2048}}}),
+    'models': ('.t3code/model-policy.json', {'version': 1, 'mode': 'off', 'allow': []}),
+}
 # A workflow line that holds the fork CI pin outside a `uses:` step (an env value such as `KIT_TREE: "<sha>:<path>"`):
 # a full sha and a `# ci/vN` comment.
 USES_LINE = re.compile(r'^[ \t]*(?:-[ \t]+)?uses[ \t]*:')
@@ -115,8 +121,10 @@ def parse_index(raw):
         raise TemplateError(f'workflow must not be {SECRET_SCAN} (the generated secret scan)')
     policies = raw.get('policies', {})
     _keys('policies', policies, POLICY)
-    for path in policies.values():
-        relative_path(path)
+    written = {INDEX, STARTER, PIN_WORKFLOW, PIN_FILE, SECRET_SCAN, workflow}
+    for key, path in policies.items():
+        if relative_path(path) in written or list(policies.values()).count(path) > 1:
+            raise TemplateError(f'policies.{key}: {path} is another policy\'s or a file fork-adopt writes')
     checks = raw.get('requiredChecks', ['CI'])
     if (not isinstance(checks, list) or not checks or any(not isinstance(check, str) or not check.strip()
                                                         for check in checks) or len(set(checks)) != len(checks)):
@@ -401,10 +409,13 @@ def setup_plan(root, index):
         files[PIN_WORKFLOW] = pin_workflow(index['forkCi'], runs_on(index))
     if index.get('secretScan', True):
         files[SECRET_SCAN] = secret_scan_workflow(index['forkCi'])
-    for key, name in index.get('policies', {}).items():
-        if not location(root, name).is_file():
-            raise TemplateError(f'policies.{key}: {name} does not exist')
     create, conflicts = {}, []
+    for key, name in index.get('policies', {}).items():
+        path = location(root, name)
+        if not path.exists():
+            create[name] = file_text(POLICY[key][1])
+        elif not path.is_file():
+            raise TemplateError(f'policies.{key}: {name} is not a file')
     for name, value in files.items():
         path = location(root, name)
         if not path.exists():
@@ -964,7 +975,8 @@ def main(argv=None, gh=gh_run):
             for name, body, refs in workflow_pins(root, fork):
                 if any(match[2] != sha for match in refs.finditer(body)):
                     raise TemplateError(f'{name} pins a different release. Import its tag with --pin-tag first.')
-            index = {'version': 1, 'repository': repo, 'forkCi': {'repo': fork, 'tag': tag, 'sha': sha}}
+            index = {'version': 1, 'repository': repo, 'forkCi': {'repo': fork, 'tag': tag, 'sha': sha},
+                     'policies': {key: name for key, (name, _) in POLICY.items()}}
             if a.workflow:
                 index['workflow'] = a.workflow
                 if a.required_check:
