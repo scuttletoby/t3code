@@ -74,11 +74,27 @@ class PullRequestText(unittest.TestCase):
 
     def test_a_line_that_is_not_one_form_to_its_end_is_unclear(self):
         for body in ('Part of #5: done S1-S3', 'Part of #5: done S1, not S2', 'Part of #5, #6: done S1', 'Part of #5: done `S1`',
-                     'Part of #5: done S1, S2 is next', 'Part of #5: done S1,\nS2', 'Part of #5: done S1 (`S2` stays open)',
-                     'Part of #5: nothing finished but S2', 'Part of #5 (row 2)', 'Part of #6: done S1; Part of #5: done S2',
+                     'Part of #5: done S1, S2 is next', 'Part of #5: done S1,\nS2',
+                     'Part of #5: nothing finished but S2', 'Part of #6: done S1; Part of #5: done S2',
                      '- [x] Part of #5: done S1', 'Fixes #4, #5 is still open', 'Fixes #4 and #5', 'Fixes #5 on Linux',
                      'Fixes #5\nand #13 is another bug', 'Part of #5: done S1\n    Part of #5: done S2',
                      'Fixes #5\nPart of #5: done S1', 'Part of #5: done S1\nPart of #5: nothing finished'):
+            with self.subTest(body):
+                self.assertTrue(said(body)[4])
+
+    def test_words_after_a_form_are_a_comment(self):
+        for body, want in {
+            'Fixes #5 (already on main: a1b2c3)': (True, [], [], False, False),
+            'Part of #5: done S2, S3 (the gates); open: S4, S5': (False, [2, 3], [], False, False),
+            'Part of #5: done S2. S3 stays open': (False, [2], [], False, False),
+            'Part of #5: nothing finished (the guard needs it)': (False, [], [], True, False),
+            'Part of #5 (row 2). Left: S1': (False, [], [], False, False),
+            '- **Part of #5:** done S1 — see the plan': (False, [1], [], False, False),
+        }.items():
+            self.assertEqual(said(body), want, body)
+        self.assertEqual(it.claims('Part of #5: done S2. S3 stays open', REPO)[0][5].text, 'S3 stays open')
+        for body in ('Part of #5: done S2 in code', 'Part of #5: done S2 (new: x)', 'Fixes #5 (and fixes #6)',
+                     'Part of #5: done S1 (see `a new: b`)', 'Part of #5: done S1. Part of #6: done S2'):
             with self.subTest(body):
                 self.assertTrue(said(body)[4])
 
@@ -138,7 +154,7 @@ class Check(unittest.TestCase):
             self.assertEqual(self.problems(body, one), [], body)
 
     def test_each_problem_is_named(self):
-        plain, waits = issue(body='No block'), issue(labels=[LABEL])
+        waits = issue(labels=[LABEL])
         for body, one, want in (
                 ('Text', issue(), 'does not say'), ('Fixes #6', issue(), '#6 is no issue'),
                 ('Part of #5', issue(), 'open steps: S2 The check; S3 The job'),
@@ -147,7 +163,7 @@ class Check(unittest.TestCase):
                 ('Part of #5: done S2\n\nnew: x', issue(), 'directly below'),
                 ('No issue: a typo\n\nDoes not fix #5 yet', issue(), 'GitHub itself may close #5'),
                 ('Part of #5: done S2\n> Fixes #5', issue(), 'GitHub itself may close #5'),
-                ('Part of #5: done S1', plain, 'no state block'), ('Part of #5: done S2', issue(body=BODY + BODY), 'cannot be read'),
+                ('Part of #5: done S2', issue(body=BODY + BODY), 'cannot be read'),
                 ('Fixes #5: done S2', issue(), 'on a line of its own'), ('Fixes #5\nnew: x', issue(), 'would be lost'),
                 ('Fixes #5', waits, LABEL),
                 ('Part of #5: nothing finished; new: x', issue(state='CLOSED', reason='NOT_PLANNED'), 'it is closed')):
@@ -165,6 +181,13 @@ class Check(unittest.TestCase):
                 ('Part of #5: nothing finished', issue(), 'nothing'), ('Fixes #5', issue(body='No block'), 'closes it'),
                 ('Part of #5', issue(body='No block'), 'a comment says what was done')):
             self.assertEqual(st.judge(100, body, REPO, {5: one}, LABEL), ([], [f'#5: {want}']), body)
+
+    def test_done_steps_of_an_issue_without_a_block_are_words(self):
+        plain = issue(body='No block')
+        self.assertEqual(st.judge(100, 'Part of #5: done S1', REPO, {5: plain}, LABEL),
+                         ([], ['#5: a comment says what was done']))
+        self.assertEqual(planned(plain, pull(101, 'Part of #5: done S1 (the parser)')).notes,
+                         {101: '#101 is merged: done S1, (the parser).'})
 
     def test_open_issues_that_name_a_changed_file(self):
         issues = [issue(1, 'see `a/b.py:3`'), issue(2, 'a/b.pyc, x/a/b.py, a/b.py.txt'), issue(3, 'a/b.py'),
