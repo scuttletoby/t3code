@@ -29,7 +29,7 @@ version; a missing or unreadable state file is an empty one (everything is read 
 lock), and a run again with nothing changed reads only the heads.
 """
 import base64, datetime, fcntl, json, os, re, shutil, subprocess, sys, tarfile, tempfile, time
-import urllib.error, urllib.request
+import urllib.request
 
 _kit = os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
 _common = os.path.join(_kit, 'common')
@@ -39,6 +39,7 @@ import machine_file  # noqa: E402
 
 SECTION = 'fork-align'
 MACHINE_PATH = None   # tests only
+GITHUB = 'https://github.com/'   # tests only
 OWNER_UID = 0         # tests only
 REQ = machine_file.REQUIRED
 MachineFileError = machine_file.MachineFileError
@@ -324,43 +325,58 @@ class Env:
         except OSError as e:
             raise Unreadable(f'{url}: {e}') from None
 
-    def archive(self, repo, sha, path):
-        """The release archive of `sha` (codeload answers directly: a redirect is refused) into `path`, whole or not
-        at all. A 429 with a Retry-After of up to 5 minutes is waited out once."""
-        url = f'https://codeload.github.com/{repo}/tar.gz/{sha}'
-        for first in (True, False):
-            self.step(f'download {sha[:12]}', 900)
-            try:
-                with _NO_REDIRECT.open(url, timeout=120) as resp, open(path + '.part', 'wb') as f:
-                    shutil.copyfileobj(resp, f)
-                os.replace(path + '.part', path)
-                return
-            except urllib.error.HTTPError as e:
-                wait = (e.headers.get('Retry-After') or '').strip()
-                if not (first and e.code == 429 and wait.isdigit() and int(wait) <= 300):
-                    raise Unreadable(f'{url}: {e}') from None
-                print(f'fork-align: {url}: 429, waiting {wait}s as GitHub asks', file=sys.stderr, flush=True)
-                self.step('wait for GitHub', int(wait))
-                _sleep(int(wait))
-            except OSError as e:
-                raise Unreadable(f'{url}: {e}') from None
+    def archive(self, repo, sha, path, mirror):
+        """The archive of release `sha` into `path`, whole or not at all, written by git from `mirror`: a bare copy of
+        `repo` that only root can change, which gets just that one commit (only what changed since the copy's last
+        commit crosses the network, and git checks each object it gets against its hash). One large anonymous
+        codeload download per release was refused with 429 (#2543). A copy git cannot read is made again."""
+        g = [self.git, '--git-dir', mirror]
+        r = self.run([*g, 'rev-parse', '--is-bare-repository'], timeout=60) if os.path.isdir(mirror) else None
+        if not r or r.returncode or r.stdout.strip() != 'true':
+            new = mirror + '.new'                 # a stop half-way leaves .new, never a half-made mirror
+            shutil.rmtree(new, ignore_errors=True)
+            r = self.run([self.git, 'init', '--quiet', '--bare', new], timeout=60)
+            if not r.returncode:                  # git's own upkeep inside this unit, not left running after it
+                r = self.run([self.git, '--git-dir', new, 'config', 'gc.autoDetach', 'false'], timeout=60)
+            if r.returncode:
+                raise Unreadable(f'git init {new}: {(r.stderr or "failed").strip()[-200:]}')
+            os.chmod(new, 0o700)
+            shutil.rmtree(mirror, ignore_errors=True)
+            os.rename(new, mirror)
+        # the ref is written only once the fetch is whole (git checks every object it needs is there)
+        if self.run([*g, 'rev-parse', '--verify', '--quiet', f'refs/releases/{sha}^{{commit}}'],
+                    timeout=60).returncode:
+            self.step(f'fetch {sha[:12]}', 1800)
+            r = self.run([*g, 'fetch', '--quiet', '--depth=1', '--no-tags', f'{GITHUB}{repo}',
+                          f'+{sha}:refs/releases/{sha}'], timeout=1800)
+            if r.returncode:
+                if self.run([*g, 'fsck', '--connectivity-only', '--no-dangling'], timeout=600).returncode:
+                    shutil.rmtree(mirror, ignore_errors=True)    # damaged: the next run makes it again
+                raise Unreadable(f'git fetch {repo} {sha[:12]}: {(r.stderr or "failed").strip()[-200:]}')
+        r = self.run([*g, 'archive', '--format=tar.gz', f'--prefix={repo.split("/")[1]}-{sha}/',
+                      '-o', path + '.part', sha], timeout=900)
+        if r.returncode:
+            shutil.rmtree(mirror, ignore_errors=True)            # the commit is there but unreadable: damaged
+            raise Unreadable(f'git archive {sha[:12]}: {(r.stderr or "failed").strip()[-200:]}')
+        os.replace(path + '.part', path)
 
-
-class _Refuse(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, *args, **kwargs):
-        return None
-
-
-_NO_REDIRECT = urllib.request.build_opener(_Refuse)
+    def keep(self, mirror, shas):
+        """Only `shas` stay named in the mirror; git's own upkeep drops the rest in time."""
+        r = self.run([self.git, '--git-dir', mirror, 'for-each-ref', '--format=%(refname)', 'refs/releases/'],
+                     timeout=60)
+        for ref in r.stdout.split() if not r.returncode else []:
+            if ref.rsplit('/', 1)[1] not in shas:
+                self.run([self.git, '--git-dir', mirror, 'update-ref', '-d', ref], timeout=60)
 
 
 class Releases:
-    """The release archives one `kits --apply` run needs, each downloaded once and shared by every kit's bootstrap
+    """The release archives one `kits --apply` run needs, each made once and shared by every kit's bootstrap
     (--archive), in a folder only root can change (the bootstraps refuse any other). The folder is emptied at the
-    start and end of each run, so a copy from a run that stopped half-way is never used."""
+    start and end of each run, so a copy from a run that stopped half-way is never used. The git mirror they are
+    made from is kept between runs."""
 
-    def __init__(self, env, repo, folder):
-        self.env, self.repo, self.folder = env, repo, folder
+    def __init__(self, env, repo, folder, mirror):
+        self.env, self.repo, self.folder, self.mirror = env, repo, folder, mirror
         self.files, self.scripts = {}, {}
 
     def __enter__(self):                        # entered after the run's lock: one run at a time uses the folder
@@ -369,17 +385,17 @@ class Releases:
         return self
 
     def get(self, sha):
-        """The archive of release `sha`, downloaded and read through once: a cut or broken download is Unreadable."""
+        """The archive of release `sha`, made and read through once: a cut or broken one is Unreadable."""
         if sha not in self.files:
             path = os.path.join(self.folder, f'{sha}.tar.gz')
-            self.env.archive(self.repo, sha, path)
+            self.env.archive(self.repo, sha, path, self.mirror)
             try:
                 with tarfile.open(path, 'r:gz') as t:
                     top = {m.name.split('/')[0] for m in t.getmembers()}
             except (OSError, EOFError, tarfile.TarError) as e:
-                raise Unreadable(f'the download of release {sha[:12]} is broken: {e}') from None
+                raise Unreadable(f'the archive of release {sha[:12]} is broken: {e}') from None
             if len(top) != 1:
-                raise Unreadable(f'the download of release {sha[:12]} does not have one top folder')
+                raise Unreadable(f'the archive of release {sha[:12]} does not have one top folder')
             self.files[sha] = path, top.pop()
         return self.files[sha][0]
 
@@ -399,6 +415,8 @@ class Releases:
 
     def __exit__(self, *exc):
         shutil.rmtree(self.folder, ignore_errors=True)
+        if self.files:
+            self.env.keep(self.mirror, set(self.files))
 
 
 # ---- reading ---------------------------------------------------------------------------------------------------
@@ -765,7 +783,8 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
                                     'sha': (have.get(k['dir']) or {}).get('sha', '')} for k in cfg['kits']}}
     latest = latest_release(env, cfg['source'])
     with Lock(os.path.join(os.path.dirname(path), 'kits.lock'), 'kits --apply', latest['sha']) as lock, \
-            Releases(env, cfg['source'], os.path.join(os.path.dirname(path), 'releases')) as releases:
+            Releases(env, cfg['source'], os.path.join(os.path.dirname(path), 'releases'),
+                     os.path.join(os.path.dirname(path), 'mirror.git')) as releases:
         env.step = lock.step
         state = read_state(path)
         kits = state.setdefault('kits', {})
@@ -789,7 +808,7 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
             if rec.get('result') in ('failed', 'rolled-back') and rec.get('sha') == latest['sha']:
                 continue                          # not again until a newer release
             prev = have['sha'] if have else ''
-            releases.get(latest['sha'])          # a failed download stops the run and records nothing: next run again
+            releases.get(latest['sha'])          # a failed fetch stops the run and records nothing: next run again
             ok, err = install_kit(env, cfg, k, latest['sha'], releases)
             if ok:
                 kits[name] = {'result': 'installed', 'sha': latest['sha'], 'from': prev, 'at': now.isoformat()}
@@ -807,7 +826,7 @@ def apply_kits(cfg, env=None, now=None, prefix='', dry_run=False):
 
 
 def install_kit(env, cfg, kit, sha, releases):
-    """The kit's own bootstrap at release `sha`, from the run's one download of it, then its self-check.
+    """The kit's own bootstrap at release `sha`, from the run's one archive of it, then its self-check.
     (ok, error)."""
     tmp = tempfile.mkdtemp(prefix='fork-align-kit-')
     try:
