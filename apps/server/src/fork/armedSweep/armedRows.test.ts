@@ -29,6 +29,8 @@ const row = (
   threadId,
   projectId,
   wake: "sent",
+  writer: true,
+  wokenAt: null,
 });
 
 describe("armedRowsFor", () => {
