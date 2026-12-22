@@ -247,6 +247,14 @@ per workstream, that each queue their own work and get their own children's resu
   `catchUp.writer.parentThreadId`, lens items to their watch file's `parentThreadId` (each: else the config's).
 - **Ids:** the queue is one folder and the id is the file name, so ids must be unique across parents: start each
   with the workstream's short name (`rev-`, `ops-`).
+- **One parent's items: `slot-filler status --parent <thread id>`** prints only that parent's items, one line each:
+  `starting` or `stopped` (a start sent without a clear answer, or stopped until a person deletes its marker),
+  `queued` and `backlog` with why each waits at the last run (the line `notes.json` keeps; "nothing noted at the last
+  run" when none), `held` (outside the focus), and `started` for its started items T3 lists live, with task, machine
+  and status (one line `started: unread (T3: ...)` when T3 does not answer). Nothing for it: "nothing queued, held or
+  started for this thread". Read-only, no lock, exit 0. `--parent` with no id reads `T3CODE_THREAD_ID`, which T3
+  gives the commands of its `orchestratorState` setting: with `["slot-filler", "status", "--parent"]` there,
+  `state_now` and each handoff show the reading thread's items (docs/fork/settings/server.orchestratorState.md).
 
 ## Adding an item: `slot-filler add`
 
