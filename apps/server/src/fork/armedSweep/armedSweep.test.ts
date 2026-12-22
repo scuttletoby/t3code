@@ -44,6 +44,7 @@ interface FakePull {
   readonly armed?: boolean;
   readonly head?: string;
   readonly mergeable?: "MERGEABLE" | "CONFLICTING" | "UNKNOWN";
+  readonly labels?: ReadonlyArray<string>;
   /** Check runs: conclusion, or null while running. */
   readonly checks?: ReadonlyArray<{
     name: string;
@@ -69,6 +70,10 @@ const nodeOf = (pull: FakePull) => ({
   mergeable: pull.mergeable ?? "MERGEABLE",
   repository: { nameWithOwner: repositoryOf(pull) },
   autoMergeRequest: pull.armed === false ? null : { enabledAt: "2026-11-27T00:00:00Z" },
+  labels: {
+    totalCount: pull.labels?.length ?? 0,
+    nodes: (pull.labels ?? []).map((name) => ({ name })),
+  },
   commits: {
     nodes: [
       {
@@ -304,13 +309,31 @@ describe("ArmedSweep", () => {
     }),
   );
 
-  it.effect("a delegated child's link wakes the top-level thread above it", () =>
+  it.effect("the writer is woken: a delegated child's link wins over its parent's", () =>
+    Effect.gen(function* () {
+      const w = makeWorld();
+      // The parent thread is updated last, so its link is listed first.
+      w.links = [
+        { repository: "acme/app", number: 1, threadId: OWNER, projectId: PROJECT },
+        { repository: "acme/app", number: 1, threadId: CHILD, projectId: PROJECT },
+      ];
+      w.open = [red(1)];
+      yield* sweepAt(w, T0);
+      expect(w.sent.map((wake) => wake.threadId)).toEqual([CHILD]);
+    }),
+  );
+
+  it.effect("the merge conveyor's blocked label wakes the writer once, auto-merge on or not", () =>
     Effect.gen(function* () {
       const w = makeWorld();
       w.links = [{ repository: "acme/app", number: 1, threadId: CHILD, projectId: PROJECT }];
-      w.open = [red(1)];
-      yield* sweepAt(w, T0);
-      expect(w.sent.map((wake) => wake.threadId)).toEqual([OWNER]);
+      w.open = [{ number: 1, armed: false, labels: ["fork:merge-blocked"] }];
+      const first = yield* sweepAt(w, T0);
+      expect(w.sent.map((wake) => wake.threadId)).toEqual([CHILD]);
+      expect(w.sent[0]!.text).toContain("blocked, labelled fork:merge-blocked");
+      expect(first?.pullRequests).toMatchObject([{ state: "blocked", wake: "sent" }]);
+      yield* sweepAt(w, T0 + 5 * MIN);
+      expect(w.sent).toHaveLength(1);
     }),
   );
 

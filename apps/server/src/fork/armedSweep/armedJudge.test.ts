@@ -8,6 +8,7 @@ import { describe, expect, it } from "@effect/vitest";
 import {
   type ArmedCheck,
   type ArmedPull,
+  BLOCKED_LABEL,
   DISARM_GRACE_MS,
   judgePull,
   latestChecks,
@@ -30,6 +31,7 @@ const pull = (overrides: Partial<ArmedPull> = {}): ArmedPull => ({
   head: "a".repeat(40),
   mergeable: "mergeable",
   checks: [{ name: "test", state: "success", completedAt: NOW - 5 * MIN }],
+  labels: [],
   ...overrides,
 });
 
@@ -45,6 +47,7 @@ const tracked = (overrides: Partial<Tracked> = {}): Tracked => ({
   failedAt: null,
   rerunSince: null,
   missingSince: null,
+  armedSeen: true,
   pushes: [],
   ...overrides,
 });
@@ -215,6 +218,13 @@ const rows: ReadonlyArray<Row> = [
     forgotten: true,
   },
   {
+    name: "followed for its blocked label only: the label gone and never armed, forgotten without a word",
+    pull: pull({ armed: false }),
+    previous: tracked({ armedSeen: false, offSince: null }),
+    verdict: "drop",
+    forgotten: true,
+  },
+  {
     name: "merged: forgotten without a word",
     pull: pull({ state: "merged" }),
     previous: tracked({ notGreenSince: NOW - 60 * MIN }),
@@ -292,6 +302,26 @@ describe("judgePull", () => {
       reason: "red",
       detail: "failing: lint, test",
     });
+  });
+
+  it("the merge conveyor's blocked label wakes at once, armed or not, saying what blocks it", () => {
+    const judged = judgePull({
+      pull: pull({
+        armed: false,
+        mergeable: "conflicting",
+        checks: [failed("test", 1)],
+        labels: [BLOCKED_LABEL],
+      }),
+      previous: undefined,
+      nowMs: NOW,
+      settings,
+    });
+    expect(judged.verdict).toEqual({
+      type: "wake",
+      reason: "blocked",
+      detail: `labelled ${BLOCKED_LABEL}: conflict with its base; failing: test`,
+    });
+    expect(judged.next).toMatchObject({ notGreenSince: NOW, armedSeen: false });
   });
 
   it("a check red on 3 pushes in a row goes round in circles; a green head starts again", () => {
