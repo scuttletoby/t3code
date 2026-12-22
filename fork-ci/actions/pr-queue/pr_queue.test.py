@@ -3484,18 +3484,18 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
         self.assertEqual((code, f.armed, len(f.comments)), (0, None, 1), out)
         self.assertIn('is not exactly the change read', f.comments[0])
 
+    def git(self, *a, binary=False, **kw):   # as Queue.git and head_check's Checkout.git: text is universal newlines
+        return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=not binary, capture_output=True,
+                              env={**os.environ, **GIT_ENV}, **kw)
+
     def test_the_rebase_search_stops_at_the_callers_limit(self):   # head-check's --time-limit (minor 3)
-        def run(*a):
-            return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=True, capture_output=True,
-                                  env={**os.environ, **GIT_ENV})
+        run = self.git
         m2 = self.w.git(self.w.remote, 'rev-parse', 'refs/heads/main')
         self.assertTrue(Q.rebased(run, m2, self.up2, self.read))
         self.assertIsNone(Q.rebased(run, m2, self.up2, self.read, until=time.monotonic() - 1))
 
     def test_a_rebased_head_that_silently_reverts_a_base_commit_stays_off(self):   # #2088
-        def run(*a, **kw):
-            return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=True, capture_output=True,
-                                  env={**os.environ, **GIT_ENV}, **kw)
+        run = self.git
         w = self.w
         # Whole-file silent revert: B0 has auth=OLD, P fixes auth=FIXED, read reverts auth=OLD & edits docs.
         # B0..read touches only docs; main lands B1 (auth=FIXED); head on B1 reverts auth=OLD & edits docs.
@@ -3527,10 +3527,8 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
         self.assertNotEqual(b1_h, p_h)
         self.assertIsNone(Q.rebased(run, b1_h, head_h, read_h))
 
-    def test_silent_revert_edge_cases_fail_closed(self):   # #2088 lens findings 1, 2, 5, A, B
-        def run(*a, **kw):
-            return subprocess.run(['git', '--git-dir', self.w.remote, *a], text=True, capture_output=True,
-                                  env={**os.environ, **GIT_ENV}, **kw)
+    def test_silent_revert_edge_cases_fail_closed(self):   # #2088 lens findings 1, 2, 5, A, B; #2334
+        run = self.git
 
         def make_commit(entries, parents=(), msg='c'):
             """Commit directly in remote bare repo from {name: (mode, bytes_or_commit_sha)}."""
@@ -3543,13 +3541,16 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
                                        input=payload, capture_output=True, env={**os.environ, **GIT_ENV})
                     self.assertEqual(r.returncode, 0, r.stderr)
                     kind, oid = 'blob', r.stdout.decode().strip()
-                tree_lines.append(f'{mode} {kind} {oid}\t{name}\n')
-            r = run('mktree', input=''.join(tree_lines))
+                tree_lines.append(f'{mode} {kind} {oid}\t{name}\0')
+            r = run('mktree', '-z', input=''.join(tree_lines))
             self.assertEqual(r.returncode, 0, r.stderr)
             tree = r.stdout.strip()
             r = run('commit-tree', tree, *sum((['-p', p] for p in parents), []), '-m', msg)
             self.assertEqual(r.returncode, 0, r.stderr)
             return r.stdout.strip()
+
+        q = make_queue(self.w.dir)
+        queue_git = lambda *a, **kw: q.git(*a, repo=self.w.remote, **kw)   # the queue's own git call
 
         def check_rejected(name, f_b0, f_start, f_read):
             with self.subTest(name):
@@ -3560,6 +3561,7 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
                 head = make_commit(f_read, [b1], 'rebased head')
                 self.assertNotEqual(b1, p)
                 self.assertIsNone(Q.rebased(run, b1, head, read))
+                self.assertIsNone(Q.rebased(queue_git, b1, head, read))
 
         t = lambda s: ('100644', s.encode())
         # 1a: pure deletion at edit boundary (and variant that also edits the adjacent line)
@@ -3650,6 +3652,27 @@ class ARebasedHeadKeepsAutoMergeOn(Base):
             {'auth*': t(base_f), 'auth_other.ts': t(base_f)},
             {'auth*': t(fixed_f), 'auth_other.ts': t(base_f)},
             {'auth*': t(read_f), 'auth_other.ts': t(fixed_f)},
+        )
+        # #2334: a lone CR in a line read as text (universal newlines) became a line break: a hunk header (or a path)
+        # written into a file's content then counted as git's own. Read as bytes, a CR is part of its line.
+        check_rejected(
+            '#2334 a bare CR hunk header in a changed line',
+            {'auth.ts': t(base_f)},
+            {'auth.ts': t(fixed_f)},
+            {'auth.ts': t('checkAuth = false\n' + lines(20) + 'comment = new\r@@ -1,1 +1,1 @@\n')},
+        )
+        check_rejected(
+            '#2334 a bare CR path that reads as another path',
+            {'auth\na': t('OLD\n'), 'auth\ra': t('x\n')},
+            {'auth\na': t('FIXED\n'), 'auth\ra': t('x\n')},
+            {'auth\na': t('OLD\n'), 'auth\ra': t('y\n')},
+        )
+        # #2334: read deletes start's new line together with an edit of the line next to it (one hunk, fewer lines)
+        check_rejected(
+            '#2334 a line start added, deleted with an adjacent edit',
+            {'a.ts': t('const x = 1\n// TODO\n')},
+            {'a.ts': t('const x = 1\nif (!isAdmin()) throw;\n')},
+            {'a.ts': t('const x = 2\n')},
         )
         # 5: repeated-line deletion where start modified a line is fail-closed (documented limit)
         check_rejected(
