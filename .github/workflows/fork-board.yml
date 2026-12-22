@@ -6,8 +6,8 @@ name: Fork board
 # Priority and Area from their labels, issues closed and pull requests merged in the last 7 days (Fork issue state's own
 # window) get a card in Done, a pull request closed unmerged leaves the board. It reads the state as it is now, so a run
 # again, a dropped run or one stopped half-way end in the same board (fork-ci/actions/board-sync/README.md).
-# Not on issue or pull request events: pr-guard (fork-contracts.test.py) lets no workflow here start on them, nor on the
-# end of a workflow they start. BOARD_TOKEN is a secret of the environment `board` (deployment branches: main only), a
+# Not on issue or pull request events: pr-guard (fork-contracts.test.py) lets no workflow here start on pull request
+# events, nor on the end of a workflow they or an issue event start. BOARD_TOKEN is a secret of the environment `board` (deployment branches: main only), a
 # classic token with the project and repo scopes; without it the board is skipped with a warning.
 # workflow_dispatch: the same by hand, with a longer window (30: the last month's finished work).
 on:
