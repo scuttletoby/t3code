@@ -19,6 +19,7 @@ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import { liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import * as FillerParentRun from "./fillerParentRun.ts";
 
 const threadId = ThreadId.make("thread:woken");
 const otherThreadId = ThreadId.make("thread:other");
@@ -208,4 +209,18 @@ it.effect("a stopped call stops waiting", () => {
     expect(readsWhenStopped).toBeGreaterThan(0);
     expect(captureAt.read).toBe(readsWhenStopped);
   }).pipe(Effect.provide(server([true], [queued], captureAt)));
+});
+
+// The slot filler's start is no turn of the parent: a queue that waits for minutes (a busy thread,
+// a usage limit) must not hold it. It is refused at once, and the filler wakes the parent itself.
+it.effect("a slot filler start does not wait for the parent's queued run", () => {
+  const captureAt = { read: 0 };
+  return call("acts_as_caller", scope("codex")).pipe(
+    Effect.provideService(FillerParentRun.FillerStart, true),
+    Effect.map((outcome) => {
+      expect(outcome).toBe("parent_not_active");
+      expect(captureAt.read).toBe(0);
+    }),
+    Effect.provide(server([false], [queued, started], captureAt)),
+  );
 });
