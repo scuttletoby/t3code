@@ -2,4 +2,4 @@
 - Why: A delegated agent should start on a merged, installed checkout and know which tests were red before its change.
 - Setting: none
 - Default: off until run by hand or from a project's worktree setup script
-- PR: [#1076](https://github.com/scuttletoby/t3code/pull/1076)
+- PR: [#1076](https://github.com/scuttletoby/t3code/pull/1076), [#2474](https://github.com/scuttletoby/t3code/pull/2474)
