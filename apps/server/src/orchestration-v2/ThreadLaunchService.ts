@@ -2191,6 +2191,8 @@ const make = Effect.gen(function* () {
 
   const childWorktreeRepositories: ThreadLaunchService["Service"]["childWorktreeRepositories"] =
     Effect.fn("ThreadLaunchService.childWorktreeRepositories")(function* (input) {
+      // launch() turns a Scratch worktree request into a root launch.
+      if (yield* managedFolders.isScratchProject(input.projectId)) return undefined;
       const parentFolder =
         input.parentWorktreePath === null
           ? null
