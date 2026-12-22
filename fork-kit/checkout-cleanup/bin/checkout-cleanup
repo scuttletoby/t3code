@@ -19,7 +19,7 @@ read as a checkout again, and the next run finishes it (or puts it back) from th
 Exit 0 done; 1 something needs a person (a delete that failed, a half-deleted folder with no journal, an answer that
 could not be read); 2 refused, nothing deleted (bad settings, run as root).
 """
-import argparse, datetime, fnmatch, glob, hashlib, json, os, re, shutil, socket, sqlite3, stat, subprocess, sys, time
+import argparse, datetime, errno, fnmatch, glob, hashlib, json, os, re, shutil, socket, sqlite3, stat, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
@@ -1002,8 +1002,9 @@ def lock(path):
                 try:
                     msvcrt.locking(f.fileno(), msvcrt.LK_LOCK, 1)   # tries for 10 seconds, then raises: ask again
                     break
-                except OSError:
-                    continue
+                except OSError as ex:
+                    if ex.errno not in (getattr(errno, 'EDEADLOCK', errno.EDEADLK), errno.EACCES):
+                        raise
         else:
             import fcntl
             fcntl.flock(f, fcntl.LOCK_EX)
