@@ -82,8 +82,8 @@ export const holdWorkCloudLink = <E, R, ROut2, E2, R2>(
 ) => HoldWorkConnect.layer(cloudLinkLayer).pipe(Layer.provideMerge(reachabilityLayer));
 
 /**
- * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer, history and pace file, slot gate, usage
- * refresher, handoff, run records, result reminder, finished children's session stop, parked
+ * In server.ts's `layerRuntimeCoreDependenciesBase`: usage pacer, history and pace file, slot
+ * gate, usage refresher, handoff, run records, result reminder, finished children's session stop, parked
  * person steers, `threadRoles` (save check, sender note, the assistant's keeper), `factsCommand`
  * runs, shared runs read, fleet usage round, orchestrator effort notice and thread starters.
  */

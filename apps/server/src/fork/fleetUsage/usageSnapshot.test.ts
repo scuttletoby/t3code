@@ -3,9 +3,9 @@
  * The same account hashes the same on every machine; no e-mail or fingerprint leaves the machine;
  * a source that cannot be read gives nothing, and a server with no source reports no usage.
  */
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- the test reads the file the server wrote.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- reads the file the server wrote.
 import * as NodeFS from "node:fs";
-// oxlint-disable-next-line effecttsgo/node-builtin-import -- the test reads the file the server wrote.
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- reads the file the server wrote.
 import * as NodePath from "node:path";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -17,7 +17,12 @@ import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../../config.ts";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
-import { DEFAULT_PACING, type InstancePace, paceInstance, UsagePacer } from "../../usage/UsagePacer.ts";
+import {
+  DEFAULT_PACING,
+  type InstancePace,
+  paceInstance,
+  UsagePacer,
+} from "../../usage/UsagePacer.ts";
 import { mergeFleet } from "./fleetMerge.ts";
 import { paceFileContents, USAGE_PACE_FILE, writeOnUsageReads } from "./usagePace.ts";
 import {
