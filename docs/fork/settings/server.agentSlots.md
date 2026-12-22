@@ -115,7 +115,9 @@ These routes start a new agent run and go through the same gate, with the same c
   reset does not start every failed thread at once. Refused, nothing is sent: the thread stays
   failed and armed, and upstream's recovery worker asks again on its next tick (every 5 s; logged
   once per resume). An armed resume has no time limit, a restart finds it from the stored thread,
-  and its id is fixed per failed run and reset, so it is sent once. The fork's early resume on the next
+  and its id is fixed per failed run and reset, so it is sent once. Before it asks, a resume may be
+  held by [`limitResumeChildMaxAge`](server.limitResumeChildMaxAge.md) (an old delegated child, or
+  an account that still reads spent), which takes no slot. The fork's early resume on the next
   account in the account order ([`accountOrder`](server.accountOrder.md)) takes a slot on that
   account the same way, asked again once a minute.
 - One line, oldest first ([#738](https://github.com/scuttletoby/t3code/issues/738)): every

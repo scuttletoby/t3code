@@ -134,6 +134,7 @@ export * from "./usagePacing.ts";
 
 /** How often usage limits refresh while no client watches; 0 turns it off. */
 const DEFAULT_HEADLESS_USAGE_REFRESH_INTERVAL = Duration.minutes(10);
+const DEFAULT_LIMIT_RESUME_CHILD_MAX_AGE = Duration.hours(24);
 
 /** `roleQuestionsWait` read leniently: anything but `false` waits (upstream's behaviour). */
 const RoleQuestionsWaitFromSettingsFile = Schema.Unknown.pipe(
@@ -237,6 +238,12 @@ export const ForkServerSettingsFields = {
   ),
   /** A delegated task's usage-limit stop is reported to its parent once per account and window (issue 881); off. */
   limitReportOnce: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
+  /** A delegated child stopped on a usage limit longer ago than this asks its parent instead of resuming (issue 2542); 0 resumes all. */
+  limitResumeChildMaxAge: Schema.DurationFromMillis.pipe(
+    Schema.withDecodingDefault(
+      Effect.succeed(Duration.toMillis(DEFAULT_LIMIT_RESUME_CHILD_MAX_AGE)),
+    ),
+  ),
   /** Lanes under a project's orchestrator (issue 1156); off. A bad value reads as off, a bad lane drops alone. */
   lanes: LanesSettingsFromSettingsFile,
   /** The armed pull request sweep (issue 880); off. A bad value reads as off. */
@@ -323,6 +330,7 @@ export const ForkServerSettingsPatchFields = {
   /** Strict: a save refuses a bad source, a name listed twice or an unknown field. */
   orchestratorState: Schema.optionalKey(OrchestratorStateSettingsPatch),
   limitReportOnce: Schema.optionalKey(Schema.Boolean),
+  limitResumeChildMaxAge: Schema.optionalKey(Schema.DurationFromMillis),
   /** Strict: a save refuses a bad lane name or definition; `null` removes one lane. */
   lanes: Schema.optionalKey(LanesSettingsPatch),
   /** Strict: a save refuses a bad value, an unknown field or an interval below 60 seconds. */
@@ -412,6 +420,7 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   // One list: a save replaces it whole, so the strict check sees the value that is saved.
   orchestratorState: "replace",
   limitReportOnce: "replace",
+  limitResumeChildMaxAge: "replace",
   // One lane per entry, so two saves for different lanes keep both.
   lanes: { fields: { enabled: "replace", definitions: { replaceEntries: {} } } },
   armedSweep: "merge-fields",

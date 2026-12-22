@@ -3,12 +3,7 @@
  * an agent slot. Refused, nothing is sent: the thread stays failed and armed (no time limit), the
  * worker asks again next tick (5 s), a restart finds it again, and its fixed id sends it once.
  */
-import type {
-  CommandId,
-  OrchestrationV2ServerCommand,
-  ProviderInstanceId,
-  ThreadId,
-} from "@t3tools/contracts";
+import type { CommandId, ProviderInstanceId, ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -16,12 +11,7 @@ import * as Option from "effect/Option";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { admitSend, reasonHere } from "./agentSlotRoutes.ts";
-
-/** Upstream's resume of a run that failed on a usage limit. */
-const isLimitResume = (
-  command: OrchestrationV2ServerCommand,
-): command is Extract<OrchestrationV2ServerCommand, { readonly type: "message.dispatch" }> =>
-  command.type === "message.dispatch" && command.usageLimitContinuationOfRunId !== undefined;
+import * as LimitResumeHold from "./limitResumeHold.ts";
 
 /**
  * Upstream's thread management, except that a usage-limit resume asks `gate` for a slot first
@@ -50,7 +40,7 @@ export const gateLimitResumes = <E>(
   return {
     ...threads,
     dispatch: (command) => {
-      if (!isLimitResume(command)) return threads.dispatch(command);
+      if (!LimitResumeHold.isLimitResume(command)) return threads.dispatch(command);
       return Effect.gen(function* () {
         const instanceId = yield* instanceOf(command.threadId).pipe(
           Effect.orElseSucceed(() => "unreadable" as const),
@@ -96,6 +86,10 @@ export const layerOver = Layer.effect(
 /**
  * {@link layerOver} for upstream's usage-limit recovery worker (runtimeLayer.ts, first in its
  * pipe, as `WaitWorker.limitResumeSlot`), over the server's one gate (`SlotGate.layer`: layers
- * memoize by reference).
+ * memoize by reference). The checks of limitResumeHold.ts come first, so a held resume asks for
+ * no slot.
  */
-export const layer = layerOver.pipe(Layer.provide(SlotGate.layer));
+export const layer = LimitResumeHold.layerOver.pipe(
+  Layer.provide(layerOver),
+  Layer.provide(SlotGate.layer),
+);

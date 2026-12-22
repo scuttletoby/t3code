@@ -65,6 +65,7 @@ describe("fork setting defaults", () => {
       "server.headlessUsageRefreshInterval",
       "server.antigravityUsageLimits",
       "server.assistant",
+      "server.limitResumeChildMaxAge",
       "client.ownerQuestionsPage",
     ]);
   });
