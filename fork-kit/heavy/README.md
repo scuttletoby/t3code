@@ -1154,6 +1154,7 @@ limit options. A user's own unit in `~/.config/systemd/user/` wins over the one 
 | `/etc/heavy/installed.tsv`                                 | every installed path with its link target or hash (`--self-check`)        |
 | `/etc/systemd/user/<slice>`                                | only with limit options: the slice unit                                   |
 | `/etc/systemd/user/heavy-sweep.{service,timer}`            | only with `--sweep-timer`: the leftover sweep (each user enables it)      |
+| `/etc/systemd/user.conf.d/heavy-core-limit.conf`           | only with `--core-limit`: the core dump cap of every user's manager       |
 | `/etc/fork-kit/machine.json`                               | written by the owner, never the kit: sweep and queue settings             |
 | `~/.local/state/heavy-sweep/`                              | each user's sweep log, last report and lock                               |
 | `/run/user/<uid>/heavy-queue/<slice>/`                     | the memory queue: its lock and one ticket per queued job (tmpfs)          |
@@ -1175,10 +1176,11 @@ sha=$(git ls-remote https://github.com/FORK_OWNER/FORK refs/heads/ci-release | c
 ```
 
 It prints the sha, the hash of the download and every installed path. Add `--slice NAME`, `--grace SECONDS`, or
-`--memory-high 5G --memory-max 6G --swap-max 1G --cpu-weight 40` to have it write the slice unit (then each user
-runs `systemctl --user daemon-reload`). Or add `--memory-auto` instead of `--memory-high`/`--memory-max` to have
-the installer work both out from the machine (below). Add `--sweep-timer` to install the leftover sweep's user units (each user
-then runs `systemctl --user daemon-reload && systemctl --user enable --now heavy-sweep.timer`; `--no-sweep-timer`
+`--memory-high 5G --memory-max 6G --swap-max 1G --cpu-weight 40` to have it write the slice unit (then each user runs
+`systemctl --user daemon-reload`). Or add `--memory-auto` instead of `--memory-high`/`--memory-max` to have the
+installer work both out from the machine (below). Add `--core-limit 1G` to cap every user's core dumps ([Core dump
+cap](#core-dump-cap---core-limit-size)). Add `--sweep-timer` to install the leftover sweep's user units (each user then
+runs `systemctl --user daemon-reload && systemctl --user enable --now heavy-sweep.timer`; `--no-sweep-timer`
 removes them again). Upgrade: the same line again. Remove:
 `/usr/local/sbin/heavy-install uninstall` (puts an old plain `/usr/local/bin/heavy` and `/usr/local/bin/t3-capacity`
 back). Check: `heavy --self-check` (as the user: config, slice and files, and a warning when `t3-capacity` on the
@@ -1267,18 +1269,42 @@ picked, so a fresh install needs no sizes:
 - **Not seen:** a container's memory limit. t3-capacity counts the smaller of `MemTotal` and the container's cgroup
   limit; this reads `MemTotal` only, so inside a container with a lower limit give `--memory-max` instead.
 
+## Core dump cap (`--core-limit SIZE`)
+
+One crash of a big program (a game editor, a browser) can write a core dump of several GB. On Ubuntu `apport`
+writes it to `/var/lib/apport/coredump` whenever the program's soft core limit allows, and keeps the newest five
+per user for days; on a btrfs root the snapshots hold it longer still. systemd gives every program soft limit 0
+but hard limit unlimited, so any program, script or library that raises its own soft limit (`ulimit -c
+unlimited`, `setrlimit`) gets an unlimited dump.
+
+`--core-limit SIZE` (bytes, or a number with `K`, `M` or `G`; `0` allows none) writes
+`/etc/systemd/user.conf.d/heavy-core-limit.conf` with `DefaultLimitCORE=0:SIZE`: every program a user's systemd
+manager starts keeps soft limit 0 and can raise it to SIZE at most. A dump that would be bigger is not kept
+(apport stops writing at the limit and deletes the part). Later runs keep the setting; `--no-core-limit` removes the
+file; uninstall removes it too.
+
+- **When it applies:** each user runs `systemctl --user daemon-reload` (the manager reads its `user.conf.d` again on
+  a reload). A program started after that gets the cap; a service that already runs (T3, a runner) gets it at its
+  next start, and the programs it starts from then on with it.
+- **Not covered:** a unit that sets its own `LimitCORE=` (rootless Docker's unit sets `infinity`: apport ignores
+  crashes in a container's own mount namespace), login sessions outside the user's manager (`ssh`: PAM's
+  `limits.conf`), and system services (`DefaultLimitCORE=` in `/etc/systemd/system.conf.d/`).
+- **Someone else's file** at that path is refused before anything is written; without the option it is left alone.
+- **Rollback:** an installer from before the cap keeps the file it does not know (and its uninstall leaves it);
+  rolling forward reads the SIZE back from the file.
+
 ## Runs again, stops half-way, old or empty state
 
 - **Runs again:** every step checks what is there and only fixes what differs; a second run changes nothing.
-- **Stops half-way:** the steps run in this order: check, folders, copy, self-test, slice unit, config, switch,
-  links, sweep units, record. A version folder is copied to a temporary name and renamed; a half-copied or changed
-  one is made again. The old `/usr/local/bin/heavy` and `/usr/local/bin/t3-capacity` keep working until the links
-  step, which copies each to its kept folder before its link replaces it in one rename. The sweep's units are
+- **Stops half-way:** the steps run in this order: check, folders, copy, self-test, slice unit, config, switch, links,
+  sweep units, core limit, record. A version folder is copied to a temporary name and renamed; a half-copied or
+  changed one is made again. The old `/usr/local/bin/heavy` and `/usr/local/bin/t3-capacity` keep working until the
+  links step, which copies each to its kept folder before its link replaces it in one rename. The sweep's units are
   written only after that, so a timer never runs before the release it needs is in use. Running the same line again
-  finishes the job, and removes a temporary link (`<path>.new-link`) a stopped run left. Uninstall puts each kept
-  copy back over the kit's link in one rename (never a moment without the command), then removes what a stopped run
-  left: a `.restore` copy, a `.new-link`, a half-kept `heavy-kept/*.tmp`, and `heavy-kept/` once it is empty or its
-  copy is back.
+  finishes the job, and removes a temporary link (`<path>.new-link`) a stopped run left. Uninstall puts each kept copy
+  back over the kit's link in one rename (never a moment without the command), then removes what a stopped run left: a
+  `.restore` copy, a `.new-link`, a half-kept `heavy-kept/*.tmp`, and `heavy-kept/` once it is empty or its copy is
+  back.
 - **Rollback:** the timer's service runs `/usr/local/libexec/heavy/current/lib/heavy_sweep.py` (the sweep of the
   release in use, never an older `heavy` without the `sweep` verb), and only when that file exists. Before going
   back to a release without the sweep, run the newer installer with `--no-sweep-timer`; if you did not, the
