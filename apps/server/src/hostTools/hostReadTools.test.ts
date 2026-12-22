@@ -34,6 +34,7 @@ import { ProjectService } from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import { Waits } from "../waits/WaitWorker.ts";
+import { activityLineHash, appendHostActivity, HOST_ACTIVITY_LOG_FILE } from "./hostActivityLog.ts";
 import { HOST_READ_POLICY_FILE, hostReadSetup, type HostReadMachine } from "./hostReadTools.ts";
 import { nodeHostPathFs, resolveHostPath } from "./hostPath.ts";
 import { decide, isSecretPath } from "./hostPolicy.ts";
@@ -230,6 +231,88 @@ describe("host read tools: the computer reads a linked call under its own read p
   );
 });
 
+/** The computer's activity log as lines, each parsed. */
+const logLines = (file: string) =>
+  NodeFS.readFileSync(file, "utf8")
+    .split("\n")
+    .filter((line) => line !== "");
+
+describe("host read tools: the computer's activity log, no log no action", () => {
+  const withPolicy = Effect.gen(function* () {
+    const { root } = files();
+    const config = yield* ServerConfig.ServerConfig;
+    const policyFile = NodePath.join(config.stateDir, HOST_READ_POLICY_FILE);
+    NodeFS.mkdirSync(NodePath.dirname(policyFile), { recursive: true });
+    NodeFS.writeFileSync(policyFile, JSON.stringify({ reach: [root] }));
+    return { root, log: NodePath.join(config.stateDir, HOST_ACTIVITY_LOG_FILE) };
+  });
+
+  it.effect(
+    "a call is a line before and one after, chained, with the caller and never the content",
+    () =>
+      Effect.gen(function* () {
+        const { root, log } = yield* withPolicy;
+        const read = yield* callTool(linkedScope, "host_read", {
+          path: NodePath.join(root, "notes.txt"),
+        });
+        expect(read.structuredContent).toMatchObject({ ok: true });
+        const lines = logLines(log);
+        expect(lines).toHaveLength(2);
+        const [start, end] = lines.map((line) => JSON.parse(line) as Record<string, unknown>);
+        expect(start).toMatchObject({
+          phase: "start",
+          tool: "host_read",
+          path: NodePath.join(root, "notes.txt"),
+          link: "link-1",
+          prev: null,
+        });
+        expect(end).toMatchObject({ phase: "end", call: start!.call, answer: "ok", bytes: 18 });
+        expect(end!.prev).toBe(activityLineHash(lines[0]!));
+        expect(NodeFS.readFileSync(log, "utf8")).not.toContain("hello from the pc");
+      }).pipe(Effect.provide(toolsLayer({}, []))),
+  );
+
+  it.effect("an activity log that cannot be written: the call is refused and nothing is read", () =>
+    Effect.gen(function* () {
+      const { root, log } = yield* withPolicy;
+      NodeFS.mkdirSync(log, { recursive: true });
+      const read = yield* callTool(linkedScope, "host_read", {
+        path: NodePath.join(root, "notes.txt"),
+      });
+      expect(read.isError).toBe(true);
+      expect(text(read)).toContain("activity log");
+      expect(JSON.stringify(read)).not.toContain("hello from the pc");
+    }).pipe(Effect.provide(toolsLayer({}, []))),
+  );
+
+  it("runs again on an old log: the chain goes on, a half-written last line is ended first", async () => {
+    const { root } = files();
+    const log = NodePath.join(root, "host-tools", "activity.jsonl");
+    NodeFS.mkdirSync(NodePath.dirname(log));
+    const old = JSON.stringify({ phase: "start", prev: null });
+    NodeFS.writeFileSync(log, `${old}\n{"phase":"en`);
+    await appendHostActivity(log, { phase: "start" });
+    const lines = logLines(log);
+    expect(lines).toHaveLength(3);
+    expect(JSON.parse(lines[2]!)).toEqual({
+      phase: "start",
+      afterHalfLine: true,
+      prev: activityLineHash('{"phase":"en'),
+    });
+  });
+
+  it("a full log is rotated: the newest older files are kept, the chain goes across", async () => {
+    const { root } = files();
+    const log = NodePath.join(root, "activity.jsonl");
+    for (let n = 0; n < 5; n++) await appendHostActivity(log, { n }, { maxBytes: 40, keep: 2 });
+    expect(NodeFS.existsSync(`${log}.3`)).toBe(false);
+    const older = logLines(`${log}.1`);
+    const [first] = logLines(log);
+    expect(JSON.parse(first!)).toMatchObject({ n: 4, prev: activityLineHash(older.at(-1)!) });
+    expect(JSON.parse(logLines(`${log}.2`)[0]!)).toMatchObject({ n: 2 });
+  });
+});
+
 const machine = (policy: string | undefined): HostReadMachine => ({
   platform: "linux",
   home: NodeFS.realpathSync(NodeOS.homedir()),
@@ -240,6 +323,7 @@ const machine = (policy: string | undefined): HostReadMachine => ({
   readFs: makeNodeHostReadFs(nodeHostPathFs, "linux", "x64"),
   policyPath: "/state/host-tools/read-policy.json",
   policyText: () => Promise.resolve(policy),
+  activityLogPath: "/state/host-tools/activity.jsonl",
 });
 
 describe("host read tools: T3's own folder is never read, whatever the policy reaches", () => {
