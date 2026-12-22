@@ -577,7 +577,7 @@ class Install(unittest.TestCase):
                 self.write_old('/usr/local/bin/heavy', OLD_WRAPPER)
                 self.write_old('/usr/local/bin/t3-capacity', OLD_CAPACITY)
                 code, _, _ = self.install('--memory-high', '5G', '--sweep-timer', '--replace-t3-capacity',
-                                          stop_after=step)
+                                          '--core-limit', '1G', stop_after=step)
                 self.assertEqual(code, f'stopped after {step} (test)')
                 # until the links step, the old wrapper and the old t3-capacity are what runs
                 if self.m.STEPS.index(step) < self.m.STEPS.index('links'):
@@ -591,6 +591,8 @@ class Install(unittest.TestCase):
                 code, _, err = self.install('--memory-high', '5G', '--sweep-timer', '--replace-t3-capacity')
                 self.assertEqual(code, 0, err)
                 self.assertTrue(os.path.isfile(self.path('/etc/systemd/user/heavy-sweep.timer')))
+                if self.m.STEPS.index(step) >= self.m.STEPS.index('config'):   # the config holds the cap since then
+                    self.assertEqual(self.m.core_limit_written(), '1G')
                 self.assertEqual(self.run_main('self-check')[0], 0)
                 self.assertEqual(len(os.listdir(self.path('/usr/local/libexec/heavy/replaced'))), 1)
                 self.assertEqual(len(os.listdir(self.path('/usr/local/libexec/heavy-kept'))), 1)
@@ -978,6 +980,50 @@ class Install(unittest.TestCase):
         self.assertEqual(self.run_main('uninstall')[0], 0)
         with open(self.path('/etc/systemd/user/heavy-sweep.timer')) as f:
             self.assertEqual(f.read(), '[Timer]\nOnCalendar=daily\n')
+
+    def test_core_limit_written_kept_changed_and_removed(self):
+        dropin = self.path('/etc/systemd/user.conf.d/heavy-core-limit.conf')
+        code, out, err = self.install('--core-limit', '1G')
+        self.assertEqual(code, 0, err)
+        with open(dropin) as f:
+            self.assertIn('\n[Manager]\nDefaultLimitCORE=0:1G\n', f.read())
+        self.assertIn('systemctl --user daemon-reload', out)
+        self.assertEqual(self.run_main('self-check')[0], 0)
+        before = self.snapshot()
+        self.assertEqual(self.install()[0], 0)                      # again, without the option: kept as it is
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(self.install('--core-limit', '0', sha=SHA2)[0], 0)
+        self.assertEqual(self.m.core_limit_written(), '0')
+        self.assertEqual(self.install('--core-limit', 'infinity')[0], 1)   # no cap is not a cap
+        self.assertEqual(self.m.core_limit_written(), '0')
+        # a rollback with an installer from before the cap: config without the key, the drop-in kept
+        cfg = {k: v for k, v in self.config().items() if k != 'core_limit'}
+        with open(self.path('/etc/heavy/config.json'), 'w') as f:
+            json.dump(cfg, f)
+        self.assertEqual(self.install()[0], 0)
+        self.assertEqual(self.config()['core_limit'], '0')
+        # removed, and a run that stopped before the removal removes it the next time
+        self.assertEqual(self.install('--no-core-limit', stop_after='config')[0], 'stopped after config (test)')
+        self.assertTrue(os.path.exists(dropin))
+        self.assertEqual(self.install()[0], 0)
+        self.assertFalse(os.path.exists(dropin))
+        self.assertEqual(self.run_main('self-check')[0], 0)
+        self.assertEqual(self.install('--core-limit', '512M')[0], 0)
+        self.assertEqual(self.run_main('uninstall')[0], 0)
+        self.assertFalse(os.path.exists(dropin))
+
+    def test_core_limit_someone_else_wrote_is_refused_and_kept(self):
+        os.makedirs(self.path('/etc/systemd/user.conf.d'))
+        with open(self.path('/etc/systemd/user.conf.d/heavy-core-limit.conf'), 'w') as f:
+            f.write('[Manager]\nDefaultLimitCORE=infinity\n')
+        code, _, err = self.install('--core-limit', '1G')
+        self.assertEqual(code, 1)
+        self.assertIn('was not written by this kit', err)
+        self.assertFalse(os.path.exists(self.path('/etc/heavy')))
+        self.assertEqual(self.install()[0], 0)                      # without the option it is left alone
+        self.assertEqual(self.run_main('uninstall')[0], 0)
+        with open(self.path('/etc/systemd/user.conf.d/heavy-core-limit.conf')) as f:
+            self.assertEqual(f.read(), '[Manager]\nDefaultLimitCORE=infinity\n')
 
     def test_not_root_is_refused(self):
         self.m.ROOT_UID = os.geteuid() + 1
