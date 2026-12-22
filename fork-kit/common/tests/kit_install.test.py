@@ -692,8 +692,8 @@ class Bootstrap(fx.FakeHost):
 
     def test_the_kit_is_one_it_knows(self):
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1), 'fork-kit-bootstrap: --kit must be one of: '
-                         'agent-guards ci-lane claude-login cleaner clock gardener golive heartbeat playtest-web '
-                         'schedule-kick turn-end-guard unit-watch update-policy')
+                         'agent-guards ci-lane claude-login cleaner clock delegate-prepare gardener golive heartbeat '
+                         'playtest-web schedule-kick turn-end-guard unit-watch update-policy')
         self.assertIn('--kit must be one of', self.refused('--kit', '../heavy', '--repo', 'a/b', '--sha', SHA1))
         self.assertEqual(self.refused('--repo', 'a/b', '--sha', SHA1, '--kit'),
                          'fork-kit-bootstrap: --kit needs a value')
@@ -701,8 +701,9 @@ class Bootstrap(fx.FakeHost):
     def test_only_the_kit_options_are_passed_on(self):
         """Nothing reaches the installer unchecked: a second --source would install a folder the release check
         never saw."""
-        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'clock', 'gardener', 'golive', 'heartbeat',
-                    'playtest-web', 'schedule-kick', 'turn-end-guard', 'unit-watch', 'update-policy'):
+        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'clock', 'delegate-prepare', 'gardener',
+                    'golive', 'heartbeat', 'playtest-web', 'schedule-kick', 'turn-end-guard', 'unit-watch',
+                    'update-policy'):
             for extra in (['--source', '/elsewhere'], ['--x']):
                 with self.subTest(kit=kit, extra=extra):
                     err = self.refused('--kit', kit, '--repo', 'a/b', '--sha', SHA1, *extra)
@@ -712,7 +713,7 @@ class Bootstrap(fx.FakeHost):
         self.assertIn('--sha must be the full 40-character release commit',
                       self.refused('--kit', 'cleaner', '--repo', 'a/b', '--sha', SHA1, '--timer', '--sha', 'abc'))
         for timer in ('--timer', '--no-timer'):                  # an option of one kit only
-            for kit in ('golive', 'playtest-web'):
+            for kit in ('delegate-prepare', 'golive', 'playtest-web'):
                 self.assertEqual(self.refused(timer, '--kit', kit, '--repo', 'a/b', '--sha', SHA1),
                                  f'fork-kit-bootstrap: {timer} is not an option of --kit {kit}')
         for kit, opt in (('agent-guards', '--timer'), ('agent-guards', '--no-timer'), ('cleaner', '--settings'),
@@ -724,8 +725,8 @@ class Bootstrap(fx.FakeHost):
                 self.assertEqual(self.refused('--kit', kit, opt, '--repo', 'a/b', '--sha', SHA1),
                                  f'fork-kit-bootstrap: {opt} is not an option of --kit {kit}')
         # --force: update-policy's only
-        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'clock', 'gardener', 'golive', 'heartbeat',
-                    'playtest-web', 'schedule-kick', 'turn-end-guard', 'unit-watch'):
+        for kit in ('agent-guards', 'ci-lane', 'claude-login', 'cleaner', 'clock', 'delegate-prepare', 'gardener',
+                    'golive', 'heartbeat', 'playtest-web', 'schedule-kick', 'turn-end-guard', 'unit-watch'):
             with self.subTest(kit=kit, opt='--force'):
                 self.assertEqual(self.refused('--kit', kit, '--force', '--repo', 'a/b', '--sha', SHA1),
                                  f'fork-kit-bootstrap: --force is not an option of --kit {kit}')

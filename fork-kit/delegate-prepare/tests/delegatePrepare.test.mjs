@@ -1,24 +1,56 @@
-// oxlint-disable effecttsgo/node-builtin-import -- tests the plain node prepare script against real git checkouts.
-/** Fork: the prepare before a delegated agent starts, on real git repositories. */
+// delegate-prepare: the prepare before an agent starts, on real git repositories (node --test).
+import * as NodeAssert from "node:assert/strict";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
-
-import { T3ProjectFileScript } from "@t3tools/contracts";
-import * as HostProcess from "@t3tools/shared/HostProcess";
-import { afterAll, assert, beforeAll, describe, it, vi } from "@effect/vitest";
-import { Schema } from "effect";
+import * as NodeTest from "node:test";
 
 import {
-  type PrepareOptions,
   parsePrepareConfig,
   RESULT_JSON_FILE,
   RESULT_TEXT_FILE,
   runPrepare,
   shellQuote,
-} from "./delegatePrepare.ts";
-import { parsePrepareArgs } from "./prepareCli.ts";
+} from "../lib/delegatePrepare.mjs";
+import { parsePrepareArgs } from "../lib/prepareCli.mjs";
+
+const { after: afterAll, before: beforeAll, describe, it } = NodeTest;
+const KIT = NodePath.join(import.meta.dirname, "..");
+const CLI = NodePath.join(KIT, "bin", "t3-prepare");
+const has = (whole, part) => whole.includes(part);
+const assert = {
+  strictEqual: NodeAssert.strictEqual,
+  deepStrictEqual: NodeAssert.deepStrictEqual,
+  throws: NodeAssert.throws,
+  isTrue: (value, message) => NodeAssert.strictEqual(value, true, message),
+  isFalse: (value, message) => NodeAssert.strictEqual(value, false, message),
+  isDefined: (value, message) => NodeAssert.notStrictEqual(value, undefined, message),
+  include: (whole, part, message) =>
+    NodeAssert.ok(
+      has(whole, part),
+      message ?? `${JSON.stringify(whole)} lacks ${JSON.stringify(part)}`,
+    ),
+  notInclude: (whole, part, message) =>
+    NodeAssert.ok(
+      !has(whole, part),
+      message ?? `${JSON.stringify(whole)} has ${JSON.stringify(part)}`,
+    ),
+};
+/** Runs `check` until it stops throwing, at most `timeout` ms: a killed process can be listed a moment longer. */
+// oxlint-disable t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests, t3code/no-polling-loop-in-tests -- a killed grandchild process: nothing to await but its /proc entry.
+const waitFor = async (check, timeout) => {
+  const end = Date.now() + timeout;
+  for (;;) {
+    try {
+      return check();
+    } catch (error) {
+      if (Date.now() > end) throw error;
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  }
+};
+// oxlint-enable t3code/no-real-time-wait-in-tests, t3code/no-wall-clock-in-tests, t3code/no-polling-loop-in-tests
 
 const IDENTITY = {
   GIT_AUTHOR_NAME: "Test Writer",
@@ -26,7 +58,7 @@ const IDENTITY = {
   GIT_COMMITTER_NAME: "Test Writer",
   GIT_COMMITTER_EMAIL: "writer@example.invalid",
 };
-const saved: Record<string, string | undefined> = {};
+const saved = {};
 let root = "";
 
 beforeAll(() => {
@@ -44,16 +76,16 @@ afterAll(() => {
   NodeFS.rmSync(root, { recursive: true, force: true });
 });
 
-const git = (cwd: string, ...args: Array<string>) => {
+const git = (cwd, ...args) => {
   const run = NodeChildProcess.spawnSync("git", args, { cwd, encoding: "utf8" });
   if (run.status !== 0) throw new Error(`git ${args.join(" ")}: ${run.stderr}`);
   return run.stdout.trim();
 };
-const write = (dir: string, file: string, text: string) => {
+const write = (dir, file, text) => {
   NodeFS.mkdirSync(NodePath.dirname(NodePath.join(dir, file)), { recursive: true });
   NodeFS.writeFileSync(NodePath.join(dir, file), text);
 };
-const commit = (dir: string, files: Record<string, string>, message: string) => {
+const commit = (dir, files, message) => {
   for (const [file, text] of Object.entries(files)) write(dir, file, text);
   git(dir, "add", "-A");
   git(dir, "commit", "--quiet", "-m", message);
@@ -69,11 +101,12 @@ console.log("ok " + files.length);
 `;
 const INSTALL_OK = `node -e "require('node:fs').writeFileSync('installed.txt', 'yes')"`;
 
-const WINDOWS = HostProcess.Platform.defaultValue() === "win32";
+// oxlint-disable-next-line t3code/no-global-process-runtime -- A plain node script, no Effect runtime.
+const WINDOWS = NodeOS.platform() === "win32";
 
 let counter = 0;
 /** An origin with main (its config, if any) and a work clone on a feature branch. */
-const setup = (config: object | string | null) => {
+const setup = (config) => {
   const name = `case${++counter}`;
   const origin = NodePath.join(root, `${name}-origin.git`);
   const seed = NodePath.join(root, `${name}-seed`);
@@ -81,7 +114,7 @@ const setup = (config: object | string | null) => {
   git(root, "init", "--quiet", "--bare", "--initial-branch=main", origin);
   git(root, "clone", "--quiet", origin, seed);
   git(seed, "symbolic-ref", "HEAD", "refs/heads/main");
-  const files: Record<string, string> = {
+  const files = {
     "check.cjs": CHECK_SCRIPT,
     "src/a.txt": "a\n",
     "src/shared.txt": "base\n",
@@ -100,16 +133,15 @@ const setup = (config: object | string | null) => {
   git(seed, "push", "--quiet", "origin", "main");
   return { origin, seed, work, gitDir: git(work, "rev-parse", "--absolute-git-dir") };
 };
-const prepare = (options: PrepareOptions) => runPrepare({ log: () => {}, ...options });
-const readResult = (gitDir: string) =>
+const prepare = (options) => runPrepare({ log: () => {}, ...options });
+const readResult = (gitDir) =>
   JSON.parse(NodeFS.readFileSync(NodePath.join(gitDir, RESULT_JSON_FILE), "utf8"));
 const CONFIG = { install: [INSTALL_OK], baseline: "node check.cjs {files}" };
 const LOCK = "t3-prepare.lock";
-const decodeScript = Schema.decodeUnknownSync(T3ProjectFileScript);
-const clonePath = (name: string) => NodePath.join(root, "clones", `${name}${counter}`);
-const readPid = (file: string) => Number.parseInt(NodeFS.readFileSync(file, "utf8"), 10);
+const clonePath = (name) => NodePath.join(root, "clones", `${name}${counter}`);
+const readPid = (file) => Number.parseInt(NodeFS.readFileSync(file, "utf8"), 10);
 /** Gone or a zombie: nothing of it runs any more (Linux and Windows). */
-const isGone = (pid: number) => {
+const isGone = (pid) => {
   try {
     if (WINDOWS) return !process.kill(pid, 0);
     return NodeFS.readFileSync(`/proc/${pid}/stat`, "utf8").split(") ")[1]?.startsWith("Z") ?? true;
@@ -117,7 +149,7 @@ const isGone = (pid: number) => {
     return true;
   }
 };
-const killQuietly = (pid: number) => {
+const killQuietly = (pid) => {
   try {
     process.kill(pid, "SIGKILL");
   } catch {
@@ -205,7 +237,7 @@ describe("runPrepare", () => {
     // Missing only when a busy machine had not started it in time.
     if (NodeFS.existsSync(pidFile)) {
       const pid = readPid(pidFile);
-      await vi.waitFor(() => assert.isTrue(isGone(pid)), 10_000);
+      await waitFor(() => assert.isTrue(isGone(pid)), 10_000);
     }
   });
 
@@ -529,7 +561,7 @@ describe("runPrepare", () => {
       for (const [key, value] of [
         ["GIT_TEMPLATE_DIR", before.template],
         ["T3_TEST_RACE", before.race],
-      ] as const) {
+      ]) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;
       }
@@ -588,8 +620,9 @@ describe("runPrepare", () => {
   });
 
   // quarantine: #1838 cmd.exe exits 1 for a program it cannot find, as red tests do.
-  it.skipIf(WINDOWS)(
+  it(
     "reports a baseline command that cannot run as a failure, not as red tests",
+    { skip: WINDOWS },
     async () => {
       const { work } = setup({ baseline: "t3-no-such-test-runner {files}" });
       const outcome = await prepare({ dir: work });
@@ -601,8 +634,9 @@ describe("runPrepare", () => {
   );
 
   // quarantine: #1838 Windows has no signals: a killed command only exits.
-  it.skipIf(WINDOWS)(
+  it(
     "reports a baseline killed by a signal as a failure with no result, not as red tests",
+    { skip: WINDOWS },
     async () => {
       const { work } = setup({ baseline: "kill -9 $$" });
       const outcome = await prepare({ dir: work });
@@ -638,14 +672,15 @@ describe("runPrepare", () => {
 describe("docs/fork/delegate-prepare.md", () => {
   it("shows a setup script that holds the agent until the prepare is done", () => {
     const docs = NodeFS.readFileSync(
-      NodePath.join(import.meta.dirname, "../../../../../docs/fork/delegate-prepare.md"),
+      NodePath.join(KIT, "../../docs/fork/delegate-prepare.md"),
       "utf8",
     );
     const block = [...docs.matchAll(/```json\n([\s\S]*?)```/g)]
       .map((match) => match[1] ?? "")
       .find((text) => text.includes("runOnWorktreeCreate"));
     assert.isDefined(block, "the docs show the setup script entry");
-    const script = decodeScript(JSON.parse(block ?? "{}"));
+    const script = JSON.parse(block ?? "{}");
+    assert.strictEqual(script.command, "t3-prepare", "the kit's command, found on PATH");
     assert.strictEqual(script.runOnWorktreeCreate, true);
     assert.strictEqual(script.async, false, "upstream's default (true) starts the agent at once");
   });
@@ -672,7 +707,7 @@ describe("parsePrepareConfig", () => {
   });
 });
 
-describe("prepareCli", () => {
+describe("t3-prepare", () => {
   it("parses its arguments", () => {
     const args = parsePrepareArgs(
       ["--dir", "sub", "--paths", "a.ts", "b.ts", "--branch", "x", "--json"],
@@ -688,45 +723,75 @@ describe("prepareCli", () => {
 
   it("runs under plain node and exits by the outcome", () => {
     const { work } = setup({ install: [`node -e "process.exit(1)"`] });
-    const cli = NodePath.join(import.meta.dirname, "prepareCli.ts");
-    const failed = NodeChildProcess.spawnSync(process.execPath, [cli, "--json"], {
+    const failed = NodeChildProcess.spawnSync(process.execPath, [CLI, "--json"], {
       cwd: work,
       encoding: "utf8",
     });
     assert.strictEqual(failed.status, 1, failed.stderr);
     assert.strictEqual(JSON.parse(failed.stdout).failure.step, "install");
-    const usage = NodeChildProcess.spawnSync(process.execPath, [cli, "--nope"], {
+    const usage = NodeChildProcess.spawnSync(process.execPath, [CLI, "--nope"], {
       encoding: "utf8",
     });
     assert.strictEqual(usage.status, 2);
   });
 
+  // quarantine: #1838 Windows runs no shebang through a link on PATH.
+  it(
+    "runs as the installed command, a link on PATH to a copy with no fork checkout around it",
+    { skip: WINDOWS },
+    () => {
+      const { work, gitDir } = setup(CONFIG);
+      const version = NodePath.join(root, `libexec${counter}`, "versions", "a1");
+      for (const part of ["bin", "lib"]) {
+        NodeFS.cpSync(NodePath.join(KIT, part), NodePath.join(version, part), { recursive: true });
+      }
+      const onPath = NodePath.join(root, `bin${counter}`);
+      NodeFS.mkdirSync(onPath);
+      NodeFS.symlinkSync(
+        NodePath.join(version, "bin", "t3-prepare"),
+        NodePath.join(onPath, "t3-prepare"),
+      );
+      const run = (...args) =>
+        NodeChildProcess.spawnSync("t3-prepare", args, {
+          cwd: root,
+          encoding: "utf8",
+          env: { ...process.env, PATH: `${onPath}${NodePath.delimiter}${process.env.PATH}` },
+        });
+      const help = run("--help");
+      assert.strictEqual(help.status, 0, help.stderr);
+      assert.include(help.stdout, "t3-prepare [--dir <checkout>]");
+      const prepared = run("--dir", work);
+      assert.strictEqual(prepared.status, 0, prepared.stderr);
+      assert.include(prepared.stdout, "Prepared before you started");
+      assert.strictEqual(readResult(gitDir).status, "prepared");
+      assert.isTrue(NodeFS.existsSync(NodePath.join(work, "installed.txt")));
+    },
+  );
+
   // quarantine: #1838 on Windows SIGTERM ends the prepare at once, with no time to write a result.
-  it.skipIf(WINDOWS)(
+  it(
     "stops its command and writes a final result when it is stopped itself",
+    { skip: WINDOWS },
     async () => {
       const { work, gitDir } = setup({
         install: [
           `node -e "require('node:fs').writeFileSync('install.pid', String(process.pid)); console.log(['install', 'started'].join(' ')); setTimeout(() => {}, 300000)"`,
         ],
       });
-      const cli = NodePath.join(import.meta.dirname, "prepareCli.ts");
-      const child = NodeChildProcess.spawn(process.execPath, [cli], {
+      const child = NodeChildProcess.spawn(process.execPath, [CLI], {
         cwd: work,
         stdio: ["ignore", "ignore", "pipe"],
       });
       // The CLI sends command output to stderr: the install's own line marks it running (built
       // at run time, so the echoed command line does not match it).
-      const started = new Promise<void>((resolve) => {
+      const started = new Promise((resolve) => {
         let seen = "";
-        child.stderr.on("data", (chunk: Buffer) => {
+        child.stderr.on("data", (chunk) => {
           seen += chunk.toString("utf8");
           if (seen.includes("install started")) resolve();
         });
       });
-      const exited = new Promise<number | null>((resolve) =>
-        child.on("exit", (code) => resolve(code)),
-      );
+      const exited = new Promise((resolve) => child.on("exit", (code) => resolve(code)));
       const pidFile = NodePath.join(work, "install.pid");
       let installPid = 0;
       try {
@@ -740,9 +805,9 @@ describe("prepareCli", () => {
         assert.include(result.failure.message, "stopped by SIGTERM");
         // Its group was sent SIGKILL before the CLI wrote the result and exited. On a busy machine
         // the process can still be listed for a moment after that.
-        await vi.waitFor(
+        await waitFor(
           () => assert.isTrue(isGone(installPid), "the install was stopped with the prepare"),
-          { timeout: 5_000 },
+          5_000,
         );
         assert.isFalse(NodeFS.existsSync(NodePath.join(gitDir, LOCK)), "the lock is released");
       } finally {

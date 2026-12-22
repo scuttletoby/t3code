@@ -509,6 +509,57 @@ class Command(unittest.TestCase):
         self.assertIn('  - Example GPU', text)
         self.assertNotIn('Remote rule.', text)
 
+    SUMMARY = 'Prepared before you started\n\n- Baseline tests: RED before any change (exit 1)\n'
+
+    def prepared(self, status, pid=None):
+        """A linked worktree (as T3 makes them) and its main checkout, with a t3-prepare result for the worktree's
+        HEAD in the worktree's git folder."""
+        self.main, self.wt = os.path.join(self.tmp, 'main'), os.path.join(self.tmp, 'wt')
+        os.makedirs(self.main)
+        git('init', '-q', '-b', 'main', cwd=self.main)
+        self.commit('x', self.main)
+        git('worktree', 'add', '-q', '-b', 'work', self.wt, cwd=self.main)
+        os.makedirs(os.path.join(self.wt, 'sub'))
+        self.result(status, pid)
+
+    def commit(self, message, cwd):
+        git('-c', 'user.name=t', '-c', 'user.email=t@example.invalid', 'commit', '-q', '--allow-empty', '-m', message,
+            cwd=cwd)
+
+    def result(self, status, pid=None):
+        rev = lambda arg: subprocess.run(['git', 'rev-parse', arg], cwd=self.wt, capture_output=True, text=True,
+                                         check=True).stdout.strip()
+        write(os.path.join(rev('--absolute-git-dir'), 't3-prepare.md'), self.SUMMARY)
+        write(os.path.join(rev('--absolute-git-dir'), 't3-prepare.json'),
+              json.dumps({'version': 1, 'status': status, 'pid': pid or os.getpid(), 'head': rev('HEAD')}))
+
+    def context(self, cwd):
+        r = fx.run_hook(HOOK, {'hook_event_name': 'SessionStart', 'cwd': cwd}, self.machine, env=self.env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)['hookSpecificOutput']['additionalContext'] if r.stdout else ''
+
+    def test_the_hook_shows_the_prepare_summary_of_a_checkout_prepared_at_its_head(self):
+        self.configure(dirs=[])                         # no state table: the summary alone
+        self.prepared('prepared')
+        self.assertEqual(self.context(os.path.join(self.wt, 'sub')), self.SUMMARY.rstrip())
+        self.assertEqual(self.context(self.main), '', "the main checkout's git folder has no result")
+
+    def test_a_prepare_result_for_another_commit_is_one_line_naming_it(self):
+        self.prepared('prepared')
+        self.commit('y', self.wt)
+        text = self.context(self.wt)
+        self.assertIn('  - Example GPU', text)
+        self.assertRegex(text, r'The prepare result is for [0-9a-f]{10}, not HEAD \([0-9a-f]{10}\): .*t3-prepare\.md')
+        self.assertNotIn('Prepared before you started', text)
+
+    def test_a_running_prepare_is_named_and_one_whose_process_is_gone_says_run_it_again(self):
+        self.prepared('running')
+        self.assertIn(f'A prepare of this checkout is running (pid {os.getpid()})', self.context(self.wt))
+        gone = subprocess.Popen(['true'])
+        gone.wait()
+        self.result('running', gone.pid)
+        self.assertIn('The prepare was stopped: run `t3-prepare` again', self.context(self.wt))
+
     def test_the_hook_is_quiet_with_nothing_to_show(self):
         for event in ('Stop', 'UserPromptSubmit'):
             self.assertEqual(self.hook(event).stdout, '')

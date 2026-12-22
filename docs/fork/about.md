@@ -230,7 +230,8 @@ Linked environments are upstream's (Settings → Labs). The fork makes work acro
   ([run-records.md](run-records.md)). Always on.
 - Delegate prepare: a script merges the base, installs and runs the baseline tests of the touched
   files before a delegated agent starts, by the project's `.t3code/prepare.json`
-  ([delegate-prepare.md](delegate-prepare.md)). Run by hand or as a project's worktree setup script.
+  ([delegate-prepare.md](delegate-prepare.md)). The `t3-prepare` host kit command, run by hand or as
+  a project's worktree setup script.
 - A project's repositories for issues: a committed `.t3code/issues.json` with
   `{ "repositories": ["owner/repo"] }` narrows the repositories T3 guesses from git remotes (which,
   in a fork checkout, include its upstream) to the named ones: only they are listed and writable.

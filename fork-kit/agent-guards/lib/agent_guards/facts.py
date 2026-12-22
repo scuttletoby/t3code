@@ -20,7 +20,7 @@ a glob. FACTS_DIRS (paths joined by ":") replaces both lists, for a test or a on
 tables (this project's projects/<name>/ and the shared folders). Read only: nothing here writes.
 Plain Python 3 standard library.
 """
-import datetime, hashlib, os, re, stat, subprocess, time
+import datetime, hashlib, json, os, re, stat, subprocess, time
 
 from .config import _NAME_RE as NAME_RE   # one rule for a project's folder name
 
@@ -597,3 +597,77 @@ def compact_text(found, projects, chars=4000):
                       'them, not their rows; `facts <words>` reads the rows again after compaction. A thing whose '
                       'state changed in this conversation and whose row was not edited yet: say "row NOT YET '
                       'UPDATED" with the new state.'] + extra)[:chars]
+
+
+PREPARE_JSON, PREPARE_TEXT = 't3-prepare.json', 't3-prepare.md'   # t3-prepare's result (fork-kit/delegate-prepare)
+PREPARE_CHARS = 3000
+
+
+def git_dir(cwd):
+    """The git folder of the checkout `cwd` is in, read from `.git` (a folder, or a linked worktree's `gitdir:`
+    file), with no git run; None outside a checkout."""
+    try:
+        d = os.path.realpath(cwd)
+        while True:
+            dot = os.path.join(d, '.git')
+            if os.path.isdir(dot):
+                return dot
+            if os.path.isfile(dot):
+                data, _cut, problem = read_regular(dot, 4096)
+                line = (data or b'').decode('utf-8', 'replace').strip()
+                return os.path.join(d, line[len('gitdir: '):]) if not problem and line.startswith('gitdir: ') \
+                    else None
+            if os.path.dirname(d) == d:
+                return None
+            d = os.path.dirname(d)
+    except (OSError, ValueError):
+        return None
+
+
+def _gone(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except OSError:      # EPERM: it lives, as another user
+        return False
+    return False
+
+
+def prepare_text(cwd, timeout=2):
+    """The session-start part for a checkout t3-prepare prepared: its summary when the result is for HEAD, else one
+    line (an older HEAD, a prepare still running or stopped half-way); '' with no result or no checkout. git is
+    asked only when a result is there, once."""
+    gd = cwd and git_dir(cwd)
+    if not gd:
+        return ''
+    path = os.path.join(gd, PREPARE_JSON)
+    data, _cut, problem = read_regular(path, 1 << 20)
+    if problem:
+        return ''
+    try:
+        result = json.loads(data)
+        status, pid, head = result['status'], result.get('pid'), result.get('head')
+    except (ValueError, TypeError, KeyError):
+        return ''
+    text_path = os.path.join(gd, PREPARE_TEXT)
+    if status == 'running':
+        if isinstance(pid, int) and pid > 0 and not _gone(pid):
+            return f'A prepare of this checkout is running (pid {pid}); its result goes to {text_path}.'
+        return f'The prepare was stopped: run `t3-prepare` again ({path} says running, its pid {pid} is gone).'
+    if head is not None:        # None: it failed before it had a branch, which its summary says
+        try:
+            r = subprocess.run([GIT, '-C', cwd, 'rev-parse', 'HEAD'], capture_output=True, text=True,
+                               timeout=timeout, stdin=subprocess.DEVNULL)
+            now = r.stdout.strip() if r.returncode == 0 else ''
+        except (OSError, subprocess.SubprocessError, ValueError):
+            now = ''
+        if not now:
+            return ''
+        if head != now:
+            return f'The prepare result is for {str(head)[:10]}, not HEAD ({now[:10]}): {text_path}.'
+    data, cut, problem = read_regular(text_path, PREPARE_CHARS)
+    if problem:
+        return ''
+    text = data.decode('utf-8', 'replace').rstrip()
+    return text + (f'\n... (cut: the whole result is in {text_path})' if cut else '')

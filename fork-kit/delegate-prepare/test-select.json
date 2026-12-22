@@ -1,0 +1,18 @@
+{
+  "tests": [
+    "fork-kit/delegate-prepare/tests/delegatePrepare.test.mjs",
+    "fork-kit/delegate-prepare/tests/install.test.py"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/delegate-prepare/tests/delegatePrepare.test.mjs",
+      "reads": ["fork-kit/delegate-prepare/**", "docs/fork/delegate-prepare.md"],
+      "why": "its own folder and the docs page whose setup script entry it checks"
+    },
+    {
+      "test": "fork-kit/delegate-prepare/tests/install.test.py",
+      "reads": ["fork-kit/delegate-prepare/**", "fork-kit/common/**"],
+      "why": "its own folder and the shared installer and its test fixture"
+    }
+  ]
+}
