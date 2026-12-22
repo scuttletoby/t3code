@@ -26,10 +26,14 @@ differ. Resolve the differences in your template or keep your existing CI by nam
 `.t3code/project.json`; delete the temporary input template after committing the index. `project check` validates the
 index offline and names each file whose fork CI sha or tag is not the index's (workflow pins, the scheduled workflow's
 checkout, `.github/fork-ci.json`, the `pinFiles` below), with both values; with `--template` it validates that file
-only. `project plan` checks the checkout. The index's optional `policies` map can point at the project's
-existing `review`, `capacity`, and `models` config files. Their consumers and defaults are the same
-[review kit](../review/README.md), [capacity kit](../heavy/README.md), and [model routing](../slot-filler/README.md)
-as before. Private host settings and credentials stay outside the project index.
+only. `project plan` checks the checkout. The index's `policies` map names the project's `review`, `capacity` and
+`models` config files; `project init` names `.github/review-kit.json`, `.t3code/capacity-kinds.json` and
+`.t3code/model-policy.json`, so point a key at the project's own file instead if it has one, or drop the key.
+`project apply` writes a starter for each named file that is missing and never changes one that exists: the
+[review kit](../review/README.md)'s defaults (`{"version": 1}`), a [heavy](../heavy/README.md) kinds file with a
+`review` and a `test-run` kind, and a [model-guard](../model-guard/README.md) policy with `"mode": "off"` and no rows.
+The model policy is read from a root-owned machine path, so copy it there once its rows are filled in. Two keys cannot
+name one file, nor a file fork-adopt writes. Private host settings and credentials stay outside the project index.
 
 The optional `precheck` key names the commands `fork-precheck` ([agent-guards](../agent-guards/COMMANDS.md)) runs in
 place of vp's: `"precheck": {"lint": [["npm", "run", "lint"], ["npx", "tsc", "--noEmit"]], "test": [["npm", "test"]]}`.
