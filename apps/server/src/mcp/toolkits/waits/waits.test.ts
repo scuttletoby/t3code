@@ -383,6 +383,29 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
     }),
   );
 
+  it.effect("signal_send meets the caller's parent's wait; with no parent it needs a thread", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const { filePath } = yield* workspace;
+      const asParent = scopeOf({
+        thread: {
+          threadId: PARENT,
+          providerSessionId: "waits-session",
+          providerInstanceId: ProviderInstanceId.make("codex"),
+        },
+      });
+      yield* Effect.gen(function* () {
+        const waiting = succeeded(
+          yield* call("wait_for", { kind: "signal", signal: { name: "ready" } }, asParent),
+        );
+        const sent = succeeded(yield* call("signal_send", { name: "ready" }));
+        assert.deepStrictEqual(sent, { state: "met", threadId: PARENT, waitId: waiting.waitId });
+        const orphan = failed(yield* call("signal_send", { name: "ready" }, asParent));
+        assert.strictEqual(orphan.code, "invalid_request");
+      }).pipe(Effect.provide(toolsLayer({ filePath, settings: ON })));
+    }),
+  );
+
   it.effect("the same wait twice is one wait, also after a restart", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);
