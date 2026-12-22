@@ -732,11 +732,11 @@ runpy.run_path(sys.argv[1], run_name="__main__")
                 'reserve': {'usedPercentByAccount': {'claudeAgent': 80}, 'log': str(root / 'reserve.jsonl')},
             }))
 
-            def write_usage(pct):
+            def write_usage(pct, age_minutes=0):
                 resets = (NOW + datetime.timedelta(hours=5)).isoformat()
                 (caches / 'claudeAgent.json').write_text(json.dumps({
                     'usageLimits': {
-                        'checkedAt': NOW.isoformat(),
+                        'checkedAt': (NOW - datetime.timedelta(minutes=age_minutes)).isoformat(),
                         'windows': [{'id': 'seven_day', 'label': 'Weekly', 'usedPercent': pct, 'resetsAt': resets}],
                     },
                 }))
@@ -805,6 +805,31 @@ runpy.run_path(sys.argv[1], run_name="__main__")
             r_ceil = run_call(delegate, inp, 'tu_6')
             self.assertEqual(r_ceil.returncode, 2)
             self.assertNotIn('Allow this once?', r_ceil.stderr)
+
+            # A stale reading (the account may be at 100% by now) is refused, and the approval is not spent.
+            write_usage(96, age_minutes=120)
+            approvals[('usage-guard', 'thread-override', sha)] = {
+                'id': 'eeeeeeeeeeeeeeee', 'guard': 'usage-guard', 'title': 'Urgent fix',
+                'expired': False, 'used': False,
+            }
+            r_stale = run_call(delegate, inp, 'tu_7')
+            self.assertEqual(r_stale.returncode, 2)
+            self.assertIn('min old', r_stale.stderr)
+            self.assertFalse(approvals[('usage-guard', 'thread-override', sha)]['used'])
+
+            # One click is not spent when another start of the same call is refused outright.
+            write_usage(96)
+            create = 'mcp__t3-code__create_threads'
+            both = {'threads': [inp, {'title': 'Codex', 'target': {'driverKind': 'codex'}}]}
+            both_sha = guard_override.input_sha256(guard_override.canonical_payload(create, both))
+            approvals[('usage-guard', 'thread-override', both_sha)] = {
+                'id': 'ffffffffffffffff', 'guard': 'usage-guard', 'title': 'Urgent fix',
+                'expired': False, 'used': False,
+            }
+            r_both = run_call(create, both, 'tu_8')
+            self.assertEqual(r_both.returncode, 2)
+            self.assertIn('providerInstanceId', r_both.stderr)
+            self.assertFalse(approvals[('usage-guard', 'thread-override', both_sha)]['used'])
 
     def test_pace_mode(self):
         """#2388: with `pacing` set, a start whose account is ahead of its weekly pace counts as reserve mode (only
