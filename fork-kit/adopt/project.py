@@ -39,8 +39,7 @@ TAG = re.compile(r'ci/v([1-9][0-9]*)')
 WORKFLOW = re.compile(r'\.github/workflows/[A-Za-z0-9_.-]+\.ya?ml')
 APP_SLUG = re.compile(r'[a-z0-9][a-z0-9-]*')
 RUNNER_LABEL = re.compile(r'[A-Za-z0-9][A-Za-z0-9_.-]{0,99}')
-# Each policy's default file and the starter written when the file is missing; the project edits it from there.
-# Review: the review kit's defaults. Capacity: heavy's kinds file. Models: model-guard's policy, off until rows are added.
+# Each policy's default file and the starter apply writes when it is missing; the project owns it from then on.
 POLICY = {
     'review': ('.github/review-kit.json', {'version': 1}),
     'capacity': ('.t3code/capacity-kinds.json', {'version': 1, 'kinds': {
