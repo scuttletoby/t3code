@@ -10,12 +10,12 @@ import {
   EnvironmentId,
   type OrchestrationV2ThreadShell,
   ProviderInstanceId,
+  type ServerSettingsError,
   ThreadId,
 } from "@t3tools/contracts";
 import type { WaitListResult } from "@t3tools/contracts/waitFor";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import { McpSchema, McpServer } from "effect/ai";
 
 import { HandoffService, type HandoffRequestAnswer } from "../../../fork/handoff/HandoffService.ts";
@@ -78,7 +78,8 @@ interface ThreadState {
   readonly subagents?: ReadonlyArray<unknown>;
   readonly waits?: WaitListResult;
   readonly scheduled?: Layer.Layer<ScheduledTaskService>;
-  readonly sources?: Layer.Layer<OrchestratorStateSources>;
+  /** Its settings come from a test settings layer, which may fail as the real one does. */
+  readonly sources?: Layer.Layer<OrchestratorStateSources, ServerSettingsError>;
 }
 
 /** The fork's tools as the server registers them; `handoff` is the service behind them, if any. */
@@ -283,9 +284,9 @@ describe("state_now tool", () => {
           }),
           Layer.mock(ProjectStore.ProjectStoreV2)({
             get: () =>
-              Effect.succeed(
-                Option.some({ workspaceRoot: process.cwd() } as unknown as ProjectStore.ProjectRow),
-              ),
+              Effect.succeedSome({
+                workspaceRoot: process.cwd(),
+              } as unknown as ProjectStore.ProjectRow),
           }),
           ProcessRunner.layer.pipe(Layer.provideMerge(NodeServices.layer)),
         ),

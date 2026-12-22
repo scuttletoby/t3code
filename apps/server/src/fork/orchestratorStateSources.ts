@@ -1,9 +1,6 @@
 /**
- * Fork (issue 851): the `orchestratorState.sources` commands. Each read of a thread's state
- * (`state_now`, part 1 of the handoff) runs them all again on the handoff command's runner (project
- * folder, the thread's id, a small environment, an output cap), each with its own time limit. A
- * source's output goes under its name; one that fails or is too slow is a `failed` line, and the
- * others still show. No sources set: no lines.
+ * Fork (issue 851): `orchestratorState.sources`, run again at each read of a thread's state on the
+ * handoff command's runner, each with its own limit. A failing or slow one is one `failed` line.
  */
 import type { ProjectId, ThreadId } from "@t3tools/contracts";
 import * as Context from "effect/Context";
