@@ -18,6 +18,7 @@ import * as Path from "effect/Path";
 import * as Schema from "effect/Schema";
 
 import { ServerConfig } from "../../config.ts";
+import * as IssueService from "../../issue/IssueService.ts";
 import * as CommandReceiptStore from "../../orchestration-v2/CommandReceiptStore.ts";
 import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
@@ -58,6 +59,7 @@ import {
   overdue,
   type ThreadNow,
 } from "./ladder.ts";
+import { type CommentFacts, parseReport, type PullRequestFacts } from "./reportCheck.ts";
 import { awakeTick, makeProgressBook, type ProgressReading, readScopeCounters } from "./sampler.ts";
 import {
   buildSnapshot,
@@ -66,6 +68,7 @@ import {
   runStatus,
   type SourceLink,
   type SourcePullRequest,
+  type SourceReport,
   type SourceRun,
   type SourceThread,
   type SourceWait,
@@ -82,11 +85,23 @@ export const LEDGER_FILE = "supervisor-ledger.json";
 export const ALERTS_FILE = "supervisor-alerts.json";
 /** Written each tick, also while off: fork-kit/heartbeat tells the owner when it stops. */
 const HEARTBEAT_FILE = "supervisor-heartbeat.json";
+/**
+ * Since when reports are checked (fork issue 810): written at the first tick that checks, so runs
+ * that ended before the check existed are never judged by it.
+ */
+export const REPORT_CHECK_FILE = "supervisor-report-check.json";
+/** Pages of older comments read to find a named one; one not found by then is not called missing. */
+const COMMENT_PAGES = 10;
 /** The oldest owner events in the alerts file: fork-kit/heartbeat reads at most 64 KiB of it. */
 const MAX_ALERTS = 40;
 /** The heartbeat's promise: a tick at most this many intervals apart (a slow tick is no stop). */
 const HEARTBEAT_INTERVALS = 3;
 
+const ReportCheckSince = Schema.fromJsonString(
+  Schema.Struct({ version: Schema.Literal(1), since: Schema.Number }),
+);
+const decodeReportCheckSince = Schema.decodeUnknownEffect(ReportCheckSince);
+const encodeReportCheckSince = Schema.encodeEffect(ReportCheckSince);
 const decodeLedger = Schema.decodeUnknownEffect(Schema.fromJsonString(LadderLedgerFile));
 const encodeLedger = Schema.encodeEffect(Schema.fromJsonString(LadderLedgerFile));
 /** fork-kit/heartbeat/README.md, "The supervisor's heartbeat file". */
@@ -132,6 +147,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const agentScope = yield* AgentScope;
   const headLedger = yield* HeadLedger.HeadLedger;
   const pullRequestService = yield* PullRequestService.PullRequestService;
+  const issues = yield* IssueService.IssueService;
   const promptIndex = yield* Effect.serviceOption(PromptIndex.PromptIndexService);
   // The server's one gate (`SlotGate.layer` memoizes): a wake of an idle thread takes a slot.
   const delivery = yield* WaitDelivery.make(yield* Effect.serviceOption(SlotGate.SlotGate));
@@ -144,12 +160,20 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const ledgerPath = path.join(config.stateDir, LEDGER_FILE);
   const alertsPath = path.join(config.stateDir, ALERTS_FILE);
   const heartbeatPath = path.join(config.stateDir, HEARTBEAT_FILE);
+  const reportCheckPath = path.join(config.stateDir, REPORT_CHECK_FILE);
   const intervalMs = Duration.toMillis(Duration.fromInputUnsafe(options.interval));
   const book = makeProgressBook();
   const rowLedger = makeDryLedger();
   /** A run that ended keeps its final message: read once. */
   const finals = new Map<string, boolean>();
   let seeded = false;
+  /** Since when reports are checked (ms); undefined until its file was read. */
+  let reportCheckSince: number | undefined;
+  /**
+   * Each checked report by task and run, read once after the run ended; null: nothing to check.
+   * A read that failed is not kept, so the next tick reads it again.
+   */
+  const reportsRead = new Map<string, SourceReport | null>();
   /** The ledger of told keys: read once; undefined until then. */
   let ledger: ReadonlyArray<LedgerEntry> | undefined;
   /** Level 3 steps refused (too many open): logged once per key and process. */
@@ -304,6 +328,170 @@ export const make = Effect.fn("Supervisor.make")(function* (
             quiet(true),
           );
 
+  /** None without a file, then written; one that is there but unreadable fails, never written over. */
+  const readReportCheckSince = Effect.fn("Supervisor.readReportCheckSince")(function* (
+    now: number,
+  ) {
+    const text = yield* fs.readFileString(reportCheckPath).pipe(
+      Effect.catchIf(
+        (error) => error.reason._tag === "NotFound",
+        () => Effect.undefined,
+      ),
+    );
+    if (text !== undefined) return (yield* decodeReportCheckSince(text)).since;
+    const contents = yield* encodeReportCheckSince({ version: 1, since: now });
+    yield* writeFile(reportCheckPath, `${contents}\n`);
+    return now;
+  });
+
+  /** The text of the run's last assistant message. */
+  const runReport = (thread: string, run: string) =>
+    threads
+      .getThreadRecords(ThreadId.make(thread), ["messages"], {
+        messageRunIds: [RunId.make(run)],
+        messageRoles: ["assistant"],
+      })
+      .pipe(
+        Effect.map(
+          ({ messages }) => messages.findLast((message) => message.text.trim() !== "")?.text ?? "",
+        ),
+      );
+
+  /** The PR the report names, as the forge shows it now; a PR it does not have is not found. */
+  const readPullRequest = Effect.fn("Supervisor.readPullRequest")(function* (
+    projectId: string,
+    named: { readonly host: string; readonly repository: string; readonly number: number },
+  ) {
+    const pr = { host: named.host, repository: named.repository, number: named.number };
+    const summary = yield* pullRequestService
+      .summary({ projectId: ProjectId.make(projectId), ...pr }, { bypassCache: true })
+      .pipe(
+        Effect.catchIf(
+          (error) => error._tag === "PullRequestOperationError" && error.reason === "not-found",
+          () => Effect.succeed(null),
+        ),
+      );
+    if (summary === null) return { found: false } satisfies PullRequestFacts;
+    const pushes = yield* headLedger.pushes(pr);
+    return {
+      found: true,
+      head: summary.headSha ?? null,
+      checks: summary.checksState ?? null,
+      earlierHeads: pushes.map((push) => push.head),
+    } satisfies PullRequestFacts;
+  });
+
+  /**
+   * A comment the report names by URL, and the login this machine reads it as. A URL no tracker
+   * here reads, or a comment beyond the pages read, gives no facts.
+   */
+  const readComment = Effect.fn("Supervisor.readComment")(function* (
+    projectId: string,
+    comment: { readonly id: string; readonly url: string },
+  ) {
+    // GitHub keeps a pull request's conversation as its issue's comments.
+    const issueUrl = comment.url.split("#")[0]!.replace(/\/pull\/(\d+)/u, "/issues/$1");
+    const resolved = yield* Effect.option(issues.resolveUrl(issueUrl, ProjectId.make(projectId)));
+    if (Option.isNone(resolved)) return undefined;
+    const { projectId: owner, tracker, host, scope, key } = resolved.value;
+    const ref = { projectId: owner, tracker, host, scope, key };
+    const detail =
+      resolved.value.issue ??
+      (yield* issues.detail(ref).pipe(
+        Effect.catchIf(
+          (error) => error._tag === "IssueOperationError" && error.reason === "not-found",
+          () => Effect.succeed(null),
+        ),
+      ));
+    if (detail === null) return { facts: { found: false } satisfies CommentFacts, login: null };
+    if (detail.commentsUnavailable === true) return undefined;
+    const named = (entry: { readonly id: string; readonly url: string | null }) =>
+      entry.id === comment.id || entry.url?.endsWith(`#issuecomment-${comment.id}`) === true;
+    let page = { comments: detail.comments, nextCursor: detail.commentsCursor };
+    for (let read = 0; ; read += 1) {
+      const found = page.comments.find(named);
+      if (found !== undefined) {
+        return {
+          facts: {
+            found: true,
+            author: found.author?.login ?? null,
+            createdAt: found.createdAt,
+          } satisfies CommentFacts,
+          login: detail.viewer,
+        };
+      }
+      if (page.nextCursor === null) {
+        return { facts: { found: false } satisfies CommentFacts, login: detail.viewer };
+      }
+      if (read === COMMENT_PAGES) return undefined;
+      page = yield* issues.comments({ ...ref, cursor: page.nextCursor });
+    }
+  });
+
+  /**
+   * A task's report and the records it names, read once per run end. Undefined: a read failed,
+   * so it is read again on the next tick.
+   */
+  const checkedReport = Effect.fn("Supervisor.checkedReport")(
+    function* (input: {
+      readonly task: string;
+      readonly run: string;
+      /** The child thread here; null for a linked child, whose report is the task's result. */
+      readonly thread: string | null;
+      readonly endedAt: number | null;
+      readonly projectId: string | undefined;
+    }) {
+      const cacheKey = `${input.task}\n${input.run}`;
+      if (reportsRead.has(cacheKey)) return reportsRead.get(cacheKey)!;
+      const since = reportCheckSince;
+      if (since === undefined) return undefined;
+      const skip = () => {
+        reportsRead.set(cacheKey, null);
+        return null;
+      };
+      // A run that ended before reports were checked is never judged by the check.
+      const before = (endedAt: number | null) => endedAt === null || endedAt < since;
+      if (input.thread !== null && before(input.endedAt)) return skip();
+      const row = yield* tasksStore.taskReport(input.task);
+      if (row === null) return undefined;
+      if (
+        input.thread === null &&
+        before(row.completedAt === null ? null : Date.parse(row.completedAt))
+      ) {
+        return skip();
+      }
+      const report =
+        input.thread === null ? (row.result ?? "") : yield* runReport(input.thread, input.run);
+      const claims = parseReport(report);
+      const projectId = input.projectId;
+      if (report.trim() === "" || projectId === undefined) return skip();
+      const pr = claims.pr === undefined ? undefined : yield* readPullRequest(projectId, claims.pr);
+      const comments = new Map<string, CommentFacts>();
+      let login: string | null = null;
+      for (const comment of claims.comments) {
+        const read = yield* readComment(projectId, comment);
+        if (read === undefined) continue;
+        comments.set(comment.id, read.facts);
+        login ??= read.login;
+      }
+      const checked: SourceReport = {
+        task: input.task,
+        run: input.run,
+        report,
+        brief: row.prompt,
+        records: {
+          ...(pr === undefined ? {} : { pr }),
+          comments,
+          login,
+          startedAt: row.startedAt,
+        },
+      };
+      reportsRead.set(cacheKey, checked);
+      return checked;
+    },
+    Effect.orElseSucceed(() => undefined),
+  );
+
   const tickOnce = Effect.fn("Supervisor.tick")(function* () {
     // Counted while the setting is off too, so the ledger sees that ticks are missing.
     tick += 1;
@@ -447,6 +635,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
     const shells: SourceThread[] = [];
     const unreadThreads = new Set<string>();
     const runs: Array<Omit<SourceRun, "finalMessage">> = [];
+    const runEnds = new Map<string, number | null>();
     yield* Effect.forEach(
       [...ids].toSorted(),
       (id) =>
@@ -472,6 +661,10 @@ export const make = Effect.fn("Supervisor.make")(function* (
             stopped: shell.status === "interrupted",
           });
           for (const run of records.runs) {
+            runEnds.set(
+              run.id,
+              run.completedAt == null ? null : DateTime.toEpochMillis(run.completedAt),
+            );
             runs.push({
               id: run.id,
               thread: id,
@@ -503,6 +696,52 @@ export const make = Effect.fn("Supervisor.make")(function* (
           Effect.map((found) => ({ ...run, finalMessage: found })),
         ),
       { concurrency: 4 },
+    );
+
+    // Reports checked against the records (fork issue 810): each task's newest ended run with a
+    // report, or a linked child's stored result.
+    if (reportCheckSince === undefined) {
+      reportCheckSince = yield* readReportCheckSince(wall).pipe(quiet(undefined));
+    }
+    const projectOfThread = new Map(shells.map((shell) => [shell.id, shell.projectId]));
+    const withReport = new Set(fullRuns.filter((run) => run.finalMessage).map((run) => run.id));
+    const reportCandidates = [
+      ...tasks.flatMap((task) =>
+        task.child === null
+          ? []
+          : fullRuns
+              .filter(
+                (run) =>
+                  run.thread === task.child &&
+                  withReport.has(run.id) &&
+                  (run.task === null || run.task === task.id),
+              )
+              .map((run) => ({
+                task: task.id,
+                run: run.id,
+                thread: run.thread,
+                endedAt: runEnds.get(run.id) ?? null,
+                projectId: projectOfThread.get(run.thread),
+              })),
+      ),
+      ...tasks.flatMap((task) =>
+        task.child !== null || task.remote === undefined || !task.result
+          ? []
+          : [
+              {
+                task: task.id,
+                run: task.remote.runId ?? `${task.id}#remote`,
+                thread: null,
+                endedAt: null,
+                projectId: projectOfThread.get(task.parent),
+              },
+            ],
+      ),
+    ];
+    const checkedKeys = new Set(reportCandidates.map((entry) => `${entry.task}\n${entry.run}`));
+    for (const key of reportsRead.keys()) if (!checkedKeys.has(key)) reportsRead.delete(key);
+    const reports = (yield* Effect.forEach(reportCandidates, checkedReport)).flatMap((entry) =>
+      entry == null ? [] : [entry],
     );
 
     const live = new Set<string>();
@@ -584,6 +823,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
       samples: book.samples(),
       silenceTicks: book.silenceTicks(),
       unreadThreads,
+      reports,
     };
     let { snapshot, projectOf } = buildSnapshot(sourceInput);
     let judged = judgeSupervision(snapshot);
