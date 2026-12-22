@@ -681,7 +681,8 @@ SystemCallArchitectures=native
 def cleanup_files(c):
     """checkout-cleanup's units (checkoutCleanup): the release's copy run daily as the agent, under T3's own walls
     (only the agent's home writable, the agent's network namespace and firewall), reading the agent's own settings
-    file. Only while T3 runs (Requisite=), and stopped with it (PartOf=): a walls check that stops T3 stops it too."""
+    file. Only while T3 runs (Requisite=), and stopped with it: a walls check that stops T3 stops it too. Not PartOf=,
+    which also passes on T3's restarts (setup, an update) and would cut a run mid-delete."""
     if not c['checkoutCleanup']:
         return {}
     walls = '\n'.join(sandbox(c))
@@ -691,7 +692,7 @@ def cleanup_files(c):
 Description=checkout-cleanup: the agent's finished checkouts deleted (pc-agents kit)
 Requisite={UNIT}
 After={UNIT}
-PartOf={UNIT}
+StopPropagatedFrom={UNIT}
 
 [Service]
 Type=oneshot
