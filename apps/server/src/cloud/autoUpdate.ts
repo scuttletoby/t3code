@@ -164,9 +164,10 @@ export function activityReason(activity: AutoUpdateActivity): string | null {
   return busy.length === 0 ? null : busy.join(", ");
 }
 
-/** One thread's work, from the same projection startup recovery reads, and counted with the
- * background-work rule the thread list and idle compaction use (every provider's tasks and turn
- * items). Pull request watches are left out: they survive a restart. */
+/** One thread's work, from the same projection startup recovery reads. Background work is the larger
+ * of the thread list's pending count and the work open on any provider thread (openBackgroundWork),
+ * so a build an older provider session still runs after the turn settled is counted. Pull request
+ * watches are left out: they survive a restart. */
 export function threadActivity(
   projection: Pick<
     ProjectionStore.ProjectionRuntimeRecoveryState,
@@ -186,13 +187,16 @@ export function threadActivity(
     queuedRuns: runs.filter((run) => run.status === "queued" && run.queueHeld !== true).length,
     pendingRequests: projection.runtimeRequests.filter((request) => request.status === "pending")
       .length,
-    backgroundTasks: derivePendingBackgroundWork({
-      latestRun: latestUnheldRun(runs),
-      runs,
-      providerThreads: projection.providerThreads,
-      turnItems: projection.turnItems,
-      activeProviderThreadId: projection.thread.activeProviderThreadId,
-    }).length,
+    backgroundTasks: Math.max(
+      derivePendingBackgroundWork({
+        latestRun: latestUnheldRun(runs),
+        runs,
+        providerThreads: projection.providerThreads,
+        turnItems: projection.turnItems,
+        activeProviderThreadId: projection.thread.activeProviderThreadId,
+      }).length,
+      openBackgroundWork(projection),
+    ),
   };
 }
 
@@ -200,9 +204,9 @@ type ThreadProjection = Parameters<typeof threadActivity>[0];
 
 /**
  * Background work a thread has open now, whatever its turns are doing: the provider's task roster and
- * the command, subagent and tool items still running. Unlike `backgroundTasks` it does not wait for
- * the latest turn to settle, so a build started from a turn that is still running or queued counts;
- * a command the running turn waits on counts too (a stop would kill it as well).
+ * the command, subagent and tool items still running. Unlike the thread list's pending count it does
+ * not wait for the latest turn to settle, so a build started from a turn that is still running or
+ * queued counts; a command the running turn waits on counts too (a stop would kill it as well).
  */
 function openBackgroundWork(projection: ThreadProjection): number {
   const open = new Set<string>();
@@ -234,9 +238,9 @@ export interface BusyThread {
   readonly pendingRequests: number;
   readonly backgroundTasks: number;
   /**
-   * Background work open now even while a turn runs or is queued (openBackgroundWork). Not part of the
-   * counts: a reader that leaves an always-on thread's turns out still counts this thread when it is
-   * above 0. Older builds of this fork do not send it.
+   * Background work open now even while a turn runs or is queued (openBackgroundWork); `backgroundTasks`
+   * is never below it. A reader that leaves an always-on thread's turns out still counts this thread
+   * when it is above 0. Older builds of this fork do not send it.
    */
   readonly openBackgroundTasks: number;
 }

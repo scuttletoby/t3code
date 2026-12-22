@@ -263,22 +263,33 @@ describe("busyThread", () => {
       turnItems: options.turnItems ?? [build],
     });
 
-  it("reports open background work while a turn runs or is queued, where the pending count waits", () => {
+  it("counts open background work whatever the turn does and whichever provider thread runs it", () => {
     expect(entry(["running"])).toEqual({
       threadId: "thread-a",
       activeRuns: 1,
       queuedRuns: 0,
       pendingRequests: 0,
-      backgroundTasks: 0,
+      backgroundTasks: 1,
       // The roster task and its turn item are one task.
       openBackgroundTasks: 1,
     });
     expect(entry(["completed", "queued"])).toMatchObject({
       queuedRuns: 1,
-      backgroundTasks: 0,
+      backgroundTasks: 1,
       openBackgroundTasks: 1,
     });
-    expect(entry(["completed"])).toMatchObject({ backgroundTasks: 1, openBackgroundTasks: 1 });
+    expect(entry(["completed"], { activeProviderThreadId: "pt-1" })).toMatchObject({
+      backgroundTasks: 1,
+      openBackgroundTasks: 1,
+    });
+    // Settled, with the build in an older provider session while a newer one is active.
+    expect(
+      entry(["completed"], {
+        activeProviderThreadId: "pt-2",
+        providerThreads: [...roster, { id: "pt-2", pendingBackgroundTasks: [] }] as never,
+        turnItems: [],
+      }),
+    ).toMatchObject({ backgroundTasks: 1, openBackgroundTasks: 1 });
     // After a provider hand-off or a scheduled fresh run the old provider thread keeps its session and
     // its build running while a new provider thread is active: the build still counts.
     expect(
@@ -959,20 +970,28 @@ describe("makeActivityCounter", () => {
   const runs: Record<string, ReadonlyArray<string>> = {
     "thread-a": ["running", "queued"],
     "thread-b": ["completed"],
+    // Settled; the build it started runs on in an older provider session.
+    "thread-c": ["completed"],
   };
   const projections = (threadIds: ReadonlyArray<string>, fail = false) => ({
     getRecoveryThreadIds: () =>
       fail ? Effect.fail("projection store unreadable") : Effect.succeed(threadIds as never),
     getRuntimeRecoveryProjection: (threadId: string) =>
       Effect.succeed({
-        thread: { activeProviderThreadId: null },
+        thread: { activeProviderThreadId: threadId === "thread-c" ? "pt-new" : null },
         runs: (runs[threadId] ?? []).map((status, ordinal) => ({
           id: `${threadId}-${ordinal}`,
           ordinal,
           status,
         })),
         runtimeRequests: threadId === "thread-b" ? [{ status: "pending" }] : [],
-        providerThreads: [],
+        providerThreads:
+          threadId === "thread-c"
+            ? [
+                { id: "pt-old", pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command" }] },
+                { id: "pt-new", pendingBackgroundTasks: [] },
+              ]
+            : [],
         turnItems: [],
       } as never),
   });
@@ -1012,6 +1031,7 @@ describe("makeActivityCounter", () => {
             activeRuns: 1,
             queuedRuns: 1,
             pendingRequests: 1,
+            backgroundTasks: 1,
             terminalCommands: 1,
           };
           expect(yield* yield* makeActivityCounter(input)).toEqual(total);
@@ -1033,6 +1053,14 @@ describe("makeActivityCounter", () => {
                 pendingRequests: 1,
                 backgroundTasks: 0,
                 openBackgroundTasks: 0,
+              },
+              {
+                threadId: "thread-c",
+                activeRuns: 0,
+                queuedRuns: 0,
+                pendingRequests: 0,
+                backgroundTasks: 1,
+                openBackgroundTasks: 1,
               },
             ],
           });

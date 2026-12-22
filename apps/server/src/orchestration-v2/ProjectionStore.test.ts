@@ -10175,6 +10175,7 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       const runningThreadId = ThreadId.make("thread:recovery-candidates:running");
       const memberThreadId = ThreadId.make("thread:recovery-candidates:member");
       const childThreadId = ThreadId.make("thread:recovery-candidates:child");
+      const oldSessionBuildThreadId = ThreadId.make("thread:recovery-candidates:old-session-build");
       const rolledBackThreadId = yield* addRolledBackRecoveryCandidate("recovery-candidates");
       const orphanedThreadId = yield* addOrphanedRecoveryCandidate("recovery-candidates");
       const projectId = ProjectId.make("project:recovery-candidates");
@@ -10206,7 +10207,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
         deletedAt: null,
       });
 
-      for (const threadId of [settledThreadId, runningThreadId, memberThreadId, childThreadId]) {
+      for (const threadId of [
+        settledThreadId,
+        runningThreadId,
+        memberThreadId,
+        childThreadId,
+        oldSessionBuildThreadId,
+      ]) {
         yield* projectionStore.apply({
           id: EventId.make(`event:recovery-candidates:${threadId}:created`),
           type: "thread.created",
@@ -10215,6 +10222,34 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
           payload: makeThread(threadId),
         });
       }
+      // No run is open, but an older provider session still runs a build (the busy count reads it).
+      const oldSessionProviderThreadId = ProviderThreadId.make(
+        "provider-thread:recovery-candidates:old-session",
+      );
+      yield* projectionStore.apply({
+        id: EventId.make("event:recovery-candidates:old-session-build"),
+        type: "provider-thread.updated",
+        threadId: oldSessionBuildThreadId,
+        occurredAt: now,
+        payload: {
+          id: oldSessionProviderThreadId,
+          appThreadId: oldSessionBuildThreadId,
+          driver,
+          providerInstanceId,
+          providerSessionId: null,
+          ownerNodeId: null,
+          nativeThreadRef: null,
+          nativeConversationHeadRef: null,
+          lastRunOrdinal: null,
+          handoffIds: [],
+          forkedFrom: null,
+          status: "idle",
+          firstRunOrdinal: 1,
+          pendingBackgroundTasks: [{ kind: "command", taskId: "bg-old-session", awaited: true }],
+          createdAt: now,
+          updatedAt: now,
+        },
+      });
 
       const runId = RunId.make("run:recovery-candidates:running");
       const rootNodeId = NodeId.make("node:recovery-candidates:running");
@@ -10326,6 +10361,13 @@ it.layer(layerTest)("ProjectionStoreV2", (it) => {
       assert.include(recoveryThreadIds, orphanedThreadId);
       assert.include(recoveryThreadIds, memberThreadId);
       assert.include(recoveryThreadIds, childThreadId);
+      assert.include(recoveryThreadIds, oldSessionBuildThreadId);
+      assert.deepEqual(
+        (yield* projectionStore.getRuntimeRecoveryProjection(
+          oldSessionBuildThreadId,
+        )).providerThreads.map((providerThread) => providerThread.id),
+        [oldSessionProviderThreadId],
+      );
       assert.notInclude(recoveryThreadIds, settledThreadId);
       assert.notInclude(recoveryThreadIds, rolledBackThreadId);
       const memberRecovery = yield* projectionStore.getRuntimeRecoveryProjection(memberThreadId);

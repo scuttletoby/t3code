@@ -45,8 +45,9 @@ the home. A quiet check wraps it in a script with no arguments, for example
 
 The answer's `activity.busyThreads` lists the threads that hold work (thread id, its four counts,
 and `openBackgroundTasks`; same probe version: the fields were added, none changed).
-`backgroundTasks` waits for the thread's latest turn to settle; `openBackgroundTasks` does not: it
-is the background work open now, even while a turn runs or is queued, and is not part of the sums.
+`openBackgroundTasks` is the background work open now on any of the thread's provider sessions, even
+while a turn runs or is queued; `backgroundTasks` is never below it, so a build an older session still
+runs after the turn settled keeps the thread busy and listed.
 With `--always-on-threads <id,id>` the reader leaves those threads' running, queued and waiting
 turns and pending requests out, for an orchestrator that is always on and would otherwise keep T3
 busy for ever, but only for a thread whose `openBackgroundTasks` is 0; every terminal command still
