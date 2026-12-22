@@ -4,7 +4,7 @@ and meets old or empty state.
 
   python3 -I -B fork-kit/gardener/tests/align.test.py
 """
-import base64, datetime, json, os, shutil, subprocess, sys, tempfile, unittest
+import base64, contextlib, datetime, fcntl, io, json, os, shutil, subprocess, sys, tempfile, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -301,9 +301,10 @@ class State(Base):
 
     def test_one_run_at_a_time(self):
         self.app(tag='ci/v8')
-        with align.Lock(os.path.join(self.tmp, 'state', 'lock')):
-            with self.assertRaises(align.Unreadable):
+        with align.Lock(os.path.join(self.tmp, 'state', 'lock'), 'tick', SHA[8]):
+            with self.assertRaises(align.Busy):
                 self.tick()
+        self.assertEqual(self.tick()['repos'][0]['status'], 'current')
 
     def test_an_unreadable_repository_is_a_finding_not_a_stop(self):
         self.cfg['repos'].append({'repo': OTHER, 'bump': True})
@@ -345,7 +346,7 @@ class Kits(Base):
         s = align.apply_kits(self.cfg, self.env, NOW)
         self.assertEqual({k: v['result'] for k, v in s['kits'].items()}, {'gardener': 'installed',
                                                                             'heavy': 'installed'})
-        self.assertEqual([c[1][-1] for c in self.boots()], [SHA[8], SHA[8]])
+        self.assertEqual([c[1][c[1].index('--sha') + 1] for c in self.boots()], [SHA[8], SHA[8]])
         self.assertNotIn('--kit', self.boots()[0][1])              # heavy first: the kit that runs this code last
         self.assertEqual(self.current('gardener'), SHA[8])
         self.env.calls.clear()
@@ -373,6 +374,59 @@ class Kits(Base):
         self.env.boot[('gardener', SHA[9])] = 0
         s = align.apply_kits(self.cfg, self.env, NOW + datetime.timedelta(hours=2))
         self.assertEqual(s['kits']['gardener']['result'], 'installed')
+
+    def test_the_release_goes_before_a_kits_own_options(self):
+        self.cfg['kits'][1]['args'] = ['--replace-t3-capacity']   # heavy's bootstrap refuses --sha after its options
+        self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
+        align.apply_kits(self.cfg, self.env, NOW)
+        self.assertEqual(self.boots()[0][1][2:], ('--repo', SRC, '--sha', SHA[8], '--replace-t3-capacity'))
+
+    def test_an_unmanaged_kit_behind_says_it_needs_setup_first(self):
+        self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
+        align.apply_kits(self.cfg, self.env, NOW)
+        align.run(self.cfg, self.env, now=NOW)
+        fix = [f for f in self.findings() if f['id'] == 'align.kit-behind'][0]['fix']
+        self.assertIn('"kits"', fix)
+        self.assertTrue(fix.startswith('set it up first'), fix)
+
+    def kits_lock(self, target):
+        return align.Lock(os.path.join(os.path.dirname(self.cfg['kitsState']), 'kits.lock'), 'kits --apply', target)
+
+    def test_a_run_in_progress_for_the_same_release_is_skipped_not_failed(self):
+        out = io.StringIO()
+        with self.kits_lock(SHA[8]), mock.patch.object(align, 'load', return_value=self.cfg), \
+                mock.patch.object(align, 'Env', return_value=self.env), \
+                mock.patch.object(align.os, 'geteuid', return_value=0), contextlib.redirect_stdout(out):
+            self.assertEqual(align.main(['kits', '--apply']), 0)
+        self.assertIn('skipped, run in progress', out.getvalue())
+        self.assertEqual(self.boots(), [])
+
+    def test_a_run_in_progress_for_another_release_is_waited_for(self):
+        self.env.boot = {('gardener', SHA[8]): 0, ('heavy', SHA[8]): 0}
+        holder = self.kits_lock(SHA[7]).__enter__()
+        err = io.StringIO()
+        with mock.patch.object(align, '_sleep', lambda s: holder.__exit__(None, None, None)), \
+                contextlib.redirect_stderr(err):
+            s = align.apply_kits(self.cfg, self.env, NOW)
+        self.assertIn(f'waiting for pid {os.getpid()} (fork-align kits --apply {SHA[7][:12]}', err.getvalue())
+        self.assertEqual(s['kits']['heavy']['result'], 'installed')
+
+    def test_a_holder_past_its_bound_or_not_a_fork_align_run_is_an_error(self):
+        t = [1_000_000.0]
+        with mock.patch.object(align, '_clock', lambda: t[0]), \
+                mock.patch.object(align, '_sleep', lambda s: t.__setitem__(0, t[0] + s)), \
+                contextlib.redirect_stderr(io.StringIO()):
+            with self.kits_lock(SHA[7]):
+                with self.assertRaisesRegex(align.Unreadable, 'stuck'):
+                    align.apply_kits(self.cfg, self.env, NOW)
+            fd = os.open(os.path.join(os.path.dirname(self.cfg['kitsState']), 'kits.lock'), os.O_RDWR)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                with self.assertRaisesRegex(align.Unreadable, 'not a fork-align run'):
+                    align.apply_kits(self.cfg, self.env, NOW)
+            finally:
+                os.close(fd)
+        self.assertEqual(self.boots(), [])
 
     def test_a_release_that_is_not_the_release_branch_tip_installs_nothing(self):
         self.env.tip = SHA[7]

@@ -455,6 +455,23 @@ class Install(Base):
                 self.assertEqual(self.quiet(install.self_check_main), 1)
 
 
+    def test_self_check_finds_a_key_or_app_file_changed(self):
+        """The check fork-align runs after an upgrade or a rollback: it must see the keys and app files too."""
+        changes = [(lambda: os.chmod(self.host.path(f'{c.KEYS}/demo.pem'), 0o644), 'demo.pem'),
+                   (lambda: os.chmod(self.host.path(f'{c.APPS}/demo.json'), 0o666), 'demo.json')]
+        for change, want in changes:
+            with self.subTest(want=want):
+                self.tearDown()
+                self.setUp()
+                self.install()
+                self.add_key()
+                self.install(sha=SHA_B)
+                self.install(sha=SHA_A)      # a rollback, then the check that judges it
+                self.assertEqual(install.self_check(), [])
+                change()
+                problems = install.self_check()
+                self.assertTrue(any(want in p for p in problems), problems)
+
     def test_git_credential_puts_the_app_helper_first_and_keeps_the_users_own(self):
         gitconfig = self.host.path('/home/agent/.gitconfig')
         with open(gitconfig, 'w') as f:   # what gh auth setup-git writes
