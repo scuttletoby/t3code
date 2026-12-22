@@ -5,7 +5,9 @@ both sides back (SHA256 must match), writes the manifest LAST, starts the same b
 The copy is made in two passes so T3 is stopped only for what changed (fork: a home of a million small files kept
 T3 down for half an hour): the pre-copy (precopy()) copies everything while T3 still runs, without a sync per file,
 then syncs the folder once and reads the copy back; after the stop the final pass (finish_copy()) walks the stopped
-home again and copies only what is not provably the same as what the pre-copy read (see _same_since).
+home again and copies only what is not provably the same as what the pre-copy read (see _same_since). A file the
+pre-copy holds is read once more and only its changed BLOCKs are written into it (fork #2198: SQLite checkpoints the
+WAL into the database at the stop, so a whole copy of the database would make the stop grow with its size).
 
 A copy folder without a finished manifest is incomplete and is never used (incomplete_copies lists them; the kit
 deletes no data). A copy never goes over an old one, and restore() keeps a copy of every file it replaces under a
@@ -49,6 +51,7 @@ QUIET_GAP, STOP_WAIT, START_WAIT, POLL = 60, 120, 180, 1.0  # seconds; tests mak
 GUARD_WAIT = 30  # seconds for the guard to say it waits, before T3 may stop
 GUARD_LOG = 'guard.log'
 HOOK_TIMEOUT, QUIET_TIMEOUT, CHUNK = 120, 30, 8 << 20
+BLOCK = 4 << 20  # the part of a pre-copied file the stop window compares, and writes again when it changed
 DEFAULT_RESTORE = (live.DATABASE, 'settings.json')
 # Exact top-level files a rollback restores and a rehearsal reads: statev2.sqlite (with -wal/-journal) and
 # settings.json. Providers, attachments, render tests, legacy state.sqlite and caches are neither restored by a
@@ -92,6 +95,27 @@ def _hash(path, deadline=None, drop_cache=False):
             _in_time(deadline)
             h.update(chunk)
     return h.hexdigest()
+
+
+def _hash_blocks(path):
+    """(SHA256 of a file, [SHA256 digest of each BLOCK]), read from disk (the page cache dropped first)."""
+    h, blocks = hashlib.sha256(), []
+    with open(path, 'rb') as f:
+        if hasattr(os, 'posix_fadvise'):
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        for block in iter(lambda: f.read(BLOCK), b''):
+            h.update(block)
+            blocks.append(hashlib.sha256(block).digest())
+    return h.hexdigest(), blocks
+
+
+def _hash_chunk(path, offset, length):
+    """SHA256 digest of length bytes at offset in a file, read from disk (the page cache dropped first)."""
+    with open(path, 'rb') as f:
+        if hasattr(os, 'posix_fadvise'):
+            os.posix_fadvise(f.fileno(), offset, length, os.POSIX_FADV_DONTNEED)
+        f.seek(offset)
+        return hashlib.sha256(f.read(length)).digest()
 
 
 def _in_time(deadline):
@@ -233,6 +257,38 @@ def _copy_file(src, dst, deadline, mode):
     finally:
         os.close(fd)
     return size, digest
+
+
+def _patch_file(src, dst, deadline, mode, blocks, copy_sig):
+    """The stop window's copy of a file the pre-copy holds: src is read once, from disk, and each BLOCK whose digest
+    is not the one in blocks (the pre-copy's read-back of dst) is written into dst in place; dst is then cut to src's
+    length, given mode and fsynced. copy_sig: dst as the pre-copy left it (never another file at that name). Returns
+    (bytes, sha256 of what was read, [(offset, length, digest)] of what was written)."""
+    h, size, written = hashlib.sha256(), 0, []
+    with open(src, 'rb') as f:
+        if hasattr(os, 'posix_fadvise'):
+            os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_DONTNEED)
+        fd = os.open(dst, os.O_WRONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            if _sig(os.fstat(fd))[:2] != copy_sig[:2]:
+                raise RuntimeError(f'{dst} is not the file the pre-copy wrote any more')
+            for i, block in enumerate(iter(lambda: f.read(BLOCK), b'')):
+                _in_time(deadline)
+                h.update(block)
+                digest = hashlib.sha256(block).digest()
+                if i >= len(blocks) or blocks[i] != digest:
+                    view, at = memoryview(block), size
+                    while view:
+                        n = os.pwrite(fd, view, at)
+                        view, at = view[n:], at + n
+                    written.append((size, len(block), digest))
+                size += len(block)
+            os.ftruncate(fd, size)
+            os.fchmod(fd, mode)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return size, h.hexdigest(), written
 
 
 def _raise(error):
@@ -439,9 +495,10 @@ def _precopy_file(src, dst):
 def precopy(run, home, dest, made, rollout_copy=False):
     """The pre-copy (in a step, while T3 runs): every planned entry of the live home into the new folder
     dest/userdata, one sync of the folder at the end, then every copied file read back from disk. Returns what it
-    holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled, copy _sig)}: settled when the file
-    did not change while it was read and its ctime is older than the pre-copy's start by RACY_NS (_same_since); copy
-    _sig is the copy's file as this left it (finish_copy checks that nothing changed it since). What T3
+    holds, {path: ('dir',) | ('link', target) | ('file', sha256, _sig, settled, copy _sig, blocks)}: settled when
+    the file did not change while it was read and its ctime is older than the pre-copy's start by RACY_NS
+    (_same_since); copy _sig is the copy's file as this left it (finish_copy checks that nothing changed it since);
+    blocks the digest of each BLOCK of the copy's file as read back (finish_copy writes only the others). What T3
     removes or replaces while this runs is left out or taken as it was: finish_copy() puts it right after the stop.
     dest is new (never over an old copy): once this made it, it is appended to made (dropped_if_unused's list), so
     only a folder this run made is ever removed. A pre-copy that fails leaves it for the caller to remove (drop)."""
@@ -477,11 +534,11 @@ def precopy(run, home, dest, made, rollout_copy=False):
     _syncfs(dest)
     for rel, h in held.items():
         if h[0] == 'file':
-            got = _hash(os.path.join(out, rel), drop_cache=True)
+            got, blocks = _hash_blocks(os.path.join(out, rel))
             if got != h[1]:
                 raise RuntimeError(f'pre-copy read-back: {os.path.join(out, rel)} has sha256 {got}, the pre-copy '
                                    f'read {h[1]}')
-            held[rel] = h + (_sig(os.lstat(os.path.join(out, rel))),)
+            held[rel] = h + (_sig(os.lstat(os.path.join(out, rel))), blocks)
     return held
 
 
@@ -510,19 +567,22 @@ def _still_there(path, held):
 def finish_copy(run, home, dest, deadline, held):
     """The final pass (in the step "cold-copy", T3 stopped, within the stop limit): walks the stopped home and makes
     dest/userdata exactly its plan. What the pre-copy (held) holds that is the same (_same_since) stays, with the
-    sha256 the pre-copy read and read back; the rest is removed (deepest first) and what the home has is copied as
+    sha256 the pre-copy read and read back. A file still a file, whose copy is as the pre-copy left it, gets only
+    its changed BLOCKs (_patch_file); the rest is removed (deepest first) and what the home has is copied as
     copy_userdata does, one fsync each. Returns (entries, total, left_out, fresh): fresh are the files copied
-    now, the only ones the stop window's read-back must read (both sides). Only the folders whose entries changed
-    now are synced again (the pre-copy synced the rest)."""
+    now, the only ones the stop window's read-back must read: a whole copy both sides, a patched file
+    ('rewritten': [(offset, length, digest)], 'size') the parts written into the copy; their 'bytes' are the bytes
+    written now. Only the folders whose entries changed now are synced again (the pre-copy synced the rest)."""
     run.require_step('cold copy')
     userdata, out = os.path.join(home, 'userdata'), os.path.join(dest, 'userdata')
     sigs = {}
     entries, total, left_out = plan(userdata, sigs=sigs)
     planned = {e['path']: e for e in entries}
-    stale = {rel for rel, h in held.items()
-             if not (_same_since(h, planned.get(rel), sigs) and _still_there(os.path.join(out, rel), h))}
+    there = {rel for rel, h in held.items() if _still_there(os.path.join(out, rel), h)}
+    stale = {rel for rel, h in held.items() if not (rel in there and _same_since(h, planned.get(rel), sigs))}
+    patch = {rel for rel in stale & there if held[rel][0] == 'file' == (planned.get(rel) or {}).get('kind')}
     touched = set()
-    for rel in sorted(stale, key=lambda r: r.count('/'), reverse=True):  # a folder's entries before the folder
+    for rel in sorted(stale - patch, key=lambda r: r.count('/'), reverse=True):  # a folder's entries first
         _in_time(deadline)
         path = os.path.join(out, rel)
         try:
@@ -542,6 +602,13 @@ def finish_copy(run, home, dest, deadline, held):
             continue
         _in_time(deadline)
         src, dst = os.path.join(userdata, rel), os.path.join(out, rel)
+        if rel in patch:
+            size, e['sha256'], rewritten = _patch_file(src, dst, deadline, e['mode'], held[rel][5], held[rel][4])
+            if size != e['bytes']:
+                raise RuntimeError(f'{src} changed size while T3 was stopped ({e["bytes"]} -> {size} bytes)')
+            fresh.append({'path': rel, 'kind': 'file', 'sha256': e['sha256'], 'size': size, 'rewritten': rewritten,
+                          'bytes': sum(n for _, n, _ in rewritten)})
+            continue
         if e['kind'] == 'dir':
             os.mkdir(dst, 0o700)
         elif e['kind'] == 'link':
@@ -637,9 +704,21 @@ def drop_left_pre_copies(run, backup_dir, state_dir):
 
 
 def read_back(home, dest, entries, deadline):
-    """Read both sides from disk again: the copy and the source must both match the hash taken while copying."""
+    """Read from disk again what the stop window copied (finish_copy's fresh): a file copied whole, both sides must
+    match the hash taken while copying; a patched file, each part written into the copy must match the digest of
+    what was read (the home was read once, and the pre-copy read back the copy's other parts)."""
     for e in entries:
         if e['kind'] != 'file':
+            continue
+        if 'rewritten' in e:
+            path = os.path.join(dest, 'userdata', e['path'])
+            if os.stat(path).st_size != e['size']:
+                raise RuntimeError(f'read-back: {path} is not {e["size"]} bytes long')
+            for offset, length, digest in e['rewritten']:
+                _in_time(deadline)
+                if _hash_chunk(path, offset, length) != digest:
+                    raise RuntimeError(f'read-back: {path} differs at bytes {offset}..{offset + length} from what '
+                                       'the copy read')
             continue
         for side in (os.path.join(dest, 'userdata', e['path']), os.path.join(home, 'userdata', e['path'])):
             got = _hash(side, deadline, drop_cache=True)

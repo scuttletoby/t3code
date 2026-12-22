@@ -15,7 +15,7 @@ failed, went back, was stopped or noted a stop signal prunes nothing. Read first
 - A copy is first renamed to `.removing-<name>` (it is then no copy to `back`, `rehearse` or this count), then
   removed. A removal stopped half-way leaves a `.removing-*` folder that the next prune finishes first.
 - `*.tar.zst` archives (hand copies from before the kit) go once `keepCopies` known-good copies are counted, and only
-  those older than the oldest of them.
+  those older than the oldest of them: every `*.tar.zst` file right in `backupDir`, whatever its name.
 - `t3-rehearsal/` (the next rehearsal makes it again) goes only through rehearse's own guard and removal (its mark,
   no mount, no link, no server on it; the mark goes last).
 
@@ -238,8 +238,8 @@ def _remove_folder(cfg, path, kind, points):
     return path
 
 
-def _execute(run, cfg, p, say, stopped=lambda: False, throwaway=False, quiet_empty=False):
-    removed = []
+def _execute(run, cfg, p, say, stopped=lambda: False, throwaway=False, quiet_empty=False, removed=None):
+    removed = [] if removed is None else removed
     for path, kind in p['remove']:
         if stopped():
             say('old copies: a stop was asked: the rest is left for the next prune')
@@ -280,7 +280,13 @@ def after_switch(run, cfg, dest, say, stopped=lambda: False):
     if p['why']:
         say(f'old copies: not pruned: {p["why"]}; nothing was removed')
         return []
-    return _execute(run, cfg, p, say, stopped=stopped, throwaway=False, quiet_empty=False)
+    removed = []
+    try:
+        _execute(run, cfg, p, say, stopped=stopped, throwaway=False, quiet_empty=False, removed=removed)
+    except Exception as e:  # the journal cannot be written (a full disk on the state folder): nothing is lost
+        say(f'old copies: pruning stopped ({type(e).__name__}: {e}); the switch is verified, and what is left goes at '
+            'the next verified switch')
+    return removed
 
 
 def before_copy(run, cfg, say=print, keep=()):

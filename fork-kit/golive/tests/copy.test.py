@@ -491,17 +491,17 @@ class Copy(CopyBase):
         self.assertIsNotNone(journal.unfinished(self.m.state))
 
     def test_the_first_error_is_kept_when_the_restart_fails_too(self):
-        real = coldcopy._copy_file
+        real = coldcopy._patch_file  # the stop's copy of a pre-copied file
 
-        def disk_full(src, dst, deadline, mode):
+        def disk_full(src, dst, *args):
             if src.endswith('settings.json'):
                 raise OSError(errno.ENOSPC, 'No space left on device')
-            return real(src, dst, deadline, mode)
+            return real(src, dst, *args)
 
         def start_fails():
             raise osadapter.AdapterError('systemctl --user start exited 1')
         self.adapter.on['start'] = start_fails
-        with mock.patch.object(coldcopy, '_copy_file', disk_full):
+        with mock.patch.object(coldcopy, '_patch_file', disk_full):
             with self.assertRaises(OSError) as e:
                 self.copy(owner_says_go=True)
         self.assertEqual(e.exception.errno, errno.ENOSPC)
@@ -609,13 +609,13 @@ class Copy(CopyBase):
         # r1 data-safety C: a copy killed or failed half-way left a folder that was never used, named or counted.
         # r2: three copies, so each needs its own second (CI ran two in one second: "already exists").
         self.distinct_stamps()
-        real = coldcopy._copy_file
+        real = coldcopy._patch_file  # the stop's copy of a pre-copied file
 
-        def disk_full(src, dst, deadline, mode):
+        def disk_full(src, dst, *args):
             if src.endswith('settings.json'):
                 raise OSError(errno.ENOSPC, 'No space left on device')
-            return real(src, dst, deadline, mode)
-        with mock.patch.object(coldcopy, '_copy_file', disk_full), self.assertRaises(OSError):
+            return real(src, dst, *args)
+        with mock.patch.object(coldcopy, '_patch_file', disk_full), self.assertRaises(OSError):
             self.copy(owner_says_go=True)
         journal.settle(self.m.state, 'test: looked at the home')
         [half] = [os.path.join(self.m.backups, n) for n in self.copies()]
@@ -631,14 +631,14 @@ class Copy(CopyBase):
         self.assertEqual(len(coldcopy.incomplete_copies(self.m.backups)), 1)
 
     def test_a_copy_that_fails_half_way_has_no_manifest_and_t3_runs_again(self):
-        real = coldcopy._copy_file
+        real = coldcopy._patch_file  # the stop's copy of a pre-copied file
 
-        def disk_full(src, dst, deadline, mode):
+        def disk_full(src, dst, *args):
             if src.endswith('settings.json'):
                 raise OSError(errno.ENOSPC, 'No space left on device')
-            return real(src, dst, deadline, mode)
+            return real(src, dst, *args)
         old_pid = self.m.server.pid
-        with mock.patch.object(coldcopy, '_copy_file', disk_full):
+        with mock.patch.object(coldcopy, '_patch_file', disk_full):
             with self.assertRaises(OSError):
                 self.copy()
         [name] = self.copies()
@@ -657,20 +657,24 @@ class Copy(CopyBase):
             self.copy()
 
     def test_a_read_back_that_differs_writes_no_manifest(self):
-        real, seen, stopped = coldcopy._hash, [], []
+        # #2198: at the stop the home is read once; the read-back reads again what was written into the copy
+        real, seen = coldcopy._hash_chunk, []
 
-        def flipped(path, deadline=None, drop_cache=False):  # in the stop window (the pre-copy reads back too)
+        def flipped(path, offset, length):
             seen.append(path)
-            return '0' * 64 if stopped and path.endswith('statev2.sqlite-wal') else real(path, deadline, drop_cache)
-        self.adapter.on['stop'] = lambda: stopped.append(True)
-        with mock.patch.object(coldcopy, '_hash', flipped):
+            return b'0' * 32 if path.endswith('statev2.sqlite-wal') else real(path, offset, length)
+
+        def t3_writes():
+            with open(self.m.path('home/userdata/statev2.sqlite-wal'), 'ab') as f:
+                f.write(b'last frame')
+        self.adapter.on['stop'] = t3_writes
+        with mock.patch.object(coldcopy, '_hash_chunk', flipped):
             with self.assertRaises(RuntimeError) as e:
                 self.copy()
         self.assertIn('read-back', str(e.exception))
         dest = os.path.join(self.m.backups, self.copies()[0])
         self.assertFalse(os.path.exists(os.path.join(dest, 'manifest.json')))
-        self.assertTrue(any(p.startswith(dest) for p in seen) and any(p.startswith(self.m.home) for p in seen),
-                        'both sides are read back')
+        self.assertTrue(seen and all(p.startswith(dest) for p in seen), seen)
         self.assertTrue(self.adapter.service()['active'])
 
     def test_too_long_a_stop_gives_up_and_starts_t3_again(self):
@@ -733,14 +737,20 @@ class PreCopy(CopyBase):
     """The copy taken while T3 runs, and the final pass in the stop window that makes it the stopped home's."""
 
     def stop_window_copies(self):
-        """The userdata paths copied in the stop window (the pre-copy copies with _precopy_file)."""
-        got, real = [], coldcopy._copy_file
+        """The userdata paths copied in the stop window, whole or into the pre-copied file (the pre-copy copies with
+        _precopy_file)."""
+        got, real, real_patch = [], coldcopy._copy_file, coldcopy._patch_file
         def copy_file(src, dst, deadline, mode):
             got.append(os.path.relpath(src, self.m.path('home/userdata')))
             return real(src, dst, deadline, mode)
-        patcher = mock.patch.object(coldcopy, '_copy_file', copy_file)
-        patcher.start()
-        self.addCleanup(patcher.stop)
+
+        def patch_file(src, dst, *args):
+            got.append(os.path.relpath(src, self.m.path('home/userdata')))
+            return real_patch(src, dst, *args)
+        for name, fake in (('_copy_file', copy_file), ('_patch_file', patch_file)):
+            patcher = mock.patch.object(coldcopy, name, fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
         return got
 
     def assert_the_copy_is_the_stopped_home(self, dest):
@@ -769,6 +779,28 @@ class PreCopy(CopyBase):
         self.assertEqual(self.steps(run)[:2], [('pre-copy', 'started'), ('pre-copy', 'done')])
         [cold] = [s['data'] for s in run['steps'] if s['step'] == 'cold-copy' and s['phase'] == 'done']
         self.assertEqual(cold['copiedAtStop'], 2)
+
+    def test_at_the_stop_only_the_changed_chunks_of_a_pre_copied_file_are_written_into_it(self):
+        # #2198: the stop's checkpoint always changes the database; its size must not decide how long T3 is down
+        db, wal = self.m.path('home/userdata/statev2.sqlite'), self.m.path('home/userdata/statev2.sqlite-wal')
+        self.m.write('home/userdata/statev2.sqlite', bytes(range(256)) * 64)  # four chunks of 4 KiB
+        inode = []
+
+        def t3_checkpoints():  # a page in the third chunk and one more page; the WAL cut short
+            with open(db, 'r+b') as f:
+                f.seek(2 * 4096 + 100)
+                f.write(b'changed')
+                f.seek(0, os.SEEK_END)
+                f.write(b'n' * 1000)
+            os.truncate(wal, 100)
+            inode.append(os.stat(os.path.join(self.m.backups, self.copies()[0], 'userdata/statev2.sqlite')).st_ino)
+        self.adapter.on = {'stop': t3_checkpoints}
+        with mock.patch.object(coldcopy, 'BLOCK', 4096):
+            result = self.copy()
+        self.assert_the_copy_is_the_stopped_home(result['copy'])
+        [cold] = [s['data'] for s in self.last_run()['steps'] if s['step'] == 'cold-copy' and s['phase'] == 'done']
+        self.assertEqual(cold['bytesAtStop'], 4096 + 1000 + 100)
+        self.assertEqual(os.stat(os.path.join(result['copy'], 'userdata/statev2.sqlite')).st_ino, inode[0])
 
     def test_a_file_changed_less_than_two_seconds_before_the_pre_copy_is_copied_again_at_the_stop(self):
         # Its ctime may not move on a write in the same clock tick as the pre-copy's read: never trusted.
@@ -1005,12 +1037,12 @@ class Guard(CopyBase):
 
     def test_a_copy_killed_mid_copy_has_no_manifest_and_the_guard_starts_t3(self):
         run = self.killed('''
-real = coldcopy._copy_file
-def copy_file(src, dst, deadline, mode):
+real = coldcopy._patch_file
+def patch_file(src, dst, *args):
     if src.endswith('settings.json'):
         kill()
-    return real(src, dst, deadline, mode)
-coldcopy._copy_file = copy_file''')
+    return real(src, dst, *args)
+coldcopy._patch_file = patch_file''')
         self.assertEqual(self.steps(run)[-1], ('cold-copy', 'started'))
         [name] = self.copies()
         with self.assertRaises(coldcopy.Incomplete):
