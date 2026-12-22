@@ -2,4 +2,4 @@
 - Why: An update should stop T3 only once every run is at a safe point, instead of waiting for a quiet time (#886).
 - Setting: none
 - Default: always (answers only a local caller with the token)
-- PR: [#886](https://github.com/scuttletoby/t3code/issues/886)
+- PR: [#2505](https://github.com/scuttletoby/t3code/pull/2505)
