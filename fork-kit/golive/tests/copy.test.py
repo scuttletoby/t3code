@@ -265,6 +265,23 @@ class Copy(CopyBase):
             with mock.patch.object(coldcopy, '_btrfs_fsid', return_value=None):
                 self.assertNotEqual(coldcopy._device(src_dir), coldcopy._device(dst_dir))
                 self.assertFalse(coldcopy.supports_reflink(src_dir, dst_dir))
+            # A folder golive cannot open (a root-only database backup folder) is asked through the folder above
+            # it on its st_dev; where none opens, a reserve configured for it is counted, never skipped.
+            locked = os.path.join(dst_dir, 'db-backups')
+            os.makedirs(locked, exist_ok=True)
+            reserve = os.path.join(self.m.root, 'db-backup.json')
+            with open(reserve, 'w') as f:
+                json.dump({'backup_dir': locked, 'min_free_gb': 1}, f)
+
+            def fsid_unless_locked(p):
+                if os.path.realpath(p) == os.path.realpath(locked):
+                    raise PermissionError(13, 'Permission denied', p)
+                return same_uuid
+            with mock.patch.object(coldcopy, '_btrfs_fsid', side_effect=fsid_unless_locked):
+                self.assertEqual(coldcopy._device(locked), coldcopy._device(src_dir))
+                self.assertEqual(coldcopy._reserve_from_config(reserve, 1 << 40, coldcopy._device(src_dir))[0], 1 << 30)
+            with mock.patch.object(coldcopy, '_btrfs_fsid', side_effect=PermissionError(13, 'Permission denied')):
+                self.assertEqual(coldcopy._reserve_from_config(reserve, 1 << 40, ('btrfs', same_uuid))[0], 1 << 30)
 
     def test_the_report_runs_only_before_t3_stops_never_during_the_stop(self):
         # Fork #180: the copy's report (inside its check) has ended before the stop step starts, and none runs

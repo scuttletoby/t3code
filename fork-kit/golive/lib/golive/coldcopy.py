@@ -1494,13 +1494,11 @@ def _existing(path):
 
 
 def _btrfs_fsid(path):
-    """16-byte btrfs filesystem UUID for `path` on Linux, or None when not on btrfs (or non-Linux)."""
+    """16-byte btrfs filesystem UUID for `path` on Linux, or None when not on btrfs (or non-Linux). OSError when
+    `path` cannot be opened."""
     if not sys.platform.startswith('linux'):
         return None
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-    except OSError:
-        return None
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
     try:
         buf = bytearray(1024)
         fcntl.ioctl(fd, _BTRFS_IOC_FS_INFO, buf)
@@ -1514,11 +1512,20 @@ def _btrfs_fsid(path):
 def _device(path):
     """Filesystem identity for `path`. On Linux btrfs every subvolume gets its own anonymous st_dev even though
     nested and sibling subvolumes share one filesystem (one free-space pool and cross-subvolume FICLONE support),
-    so identify btrfs filesystems by their UUID."""
-    fsid = _btrfs_fsid(path)
-    if fsid is not None:
-        return ('btrfs', fsid)
-    return os.stat(path).st_dev
+    so identify btrfs filesystems by their UUID. A folder golive cannot open (a root-only database backup folder,
+    say) is asked through the nearest folder above it with its st_dev (the same subvolume, so the same filesystem);
+    OSError when there is none, so a caller counts what it cannot place."""
+    dev = os.stat(path).st_dev
+    while True:
+        try:
+            fsid = _btrfs_fsid(path)
+            break
+        except OSError:
+            up = os.path.dirname(path)
+            if up == path or os.stat(up).st_dev != dev:
+                raise
+            path = up
+    return ('btrfs', fsid) if fsid is not None else dev
 
 
 def _free_bytes(path):
