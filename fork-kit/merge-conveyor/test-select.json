@@ -1,0 +1,13 @@
+{
+  "tests": [
+    "fork-kit/merge-conveyor/tests/merge-fast.test.sh",
+    "fork-kit/merge-conveyor/tests/merge-hold.test.sh"
+  ],
+  "inputs": [
+    {
+      "test": "fork-kit/merge-conveyor/**",
+      "reads": [".github/merge-conveyor.json", "fork-kit/merge-conveyor/**"],
+      "why": "its own folder (the scripts, the check program and their tests) and the fork's conveyor config, which every test run reads"
+    }
+  ]
+}

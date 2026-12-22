@@ -55,6 +55,7 @@
           ".github/fork-upstream.json",
           ".github/fork-upstream-files-approvals.json",
           ".github/fork-windows-tests-upstream.json",
+          ".github/merge-conveyor.json",
           ".github/nightly-audit.json",
           ".github/scripts/fork-light-lane.py",
           ".github/scripts/fork-light-lane.sh",
@@ -68,6 +69,7 @@
           "fork-ci/**",
           "fork-kit/*/test-select.json",
           "fork-kit/gh-apps/**",
+          "fork-kit/merge-conveyor/**",
           "fork-kit/review/**"
         ],
         "lenses": ["merge-path", "state"]
