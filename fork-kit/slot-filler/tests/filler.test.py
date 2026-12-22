@@ -4734,7 +4734,7 @@ class Autostep(Base):
         self.assertEqual(self.w.api.steps_calls, [])
         self.assertEqual(self.ids(), [])
 
-    def test_a_green_head_without_a_lens_queues_one_opus_medium_lens(self):
+    def test_a_green_head_without_a_lens_queues_one_opus_high_lens(self):
         self.w.api.steps = [row(7, LENS1)]
         self.cfg['autostep']['parentThreadId'] = 'thread-reviews'     # its items report to that thread
         self.w.api.own = {'thread-reviews': []}
@@ -4747,7 +4747,7 @@ class Autostep(Base):
         self.assertEqual(self.ids(), [iid])
         it = self.record(iid)
         self.assertEqual((it['kind'], it['role'], it['model'], it['effort']), ('lens', 'review', 'claude-opus-5-5',
-                                                                               'medium'))
+                                                                               'high'))
         self.assertEqual((it['parentThreadId'], len(self.w.api.own['thread-reviews'])), ('thread-reviews', 1))
         self.assertIn(iid, self.started_ids())   # started in the same run
         b = self.brief(iid)
@@ -4756,13 +4756,16 @@ class Autostep(Base):
         self.assertIn('Lens rules.', b)   # inlined: a child on another machine cannot read this file
 
     def test_a_critical_change_gets_opus_high_and_neon_high_on_every_lens(self):
+        # normal's opus differs, so a critical lens that took normal's entry by its tag shows
+        self.cfg['autostep']['reviewers'] = {'normal': [{'tag': 'opus', 'model': 'claude-opus-5-6', 'effort': 'high'}]}
         self.w.api.steps = [row(7, critical(['state', 'code']))]
         self.run_filler()
         self.assertEqual(self.ids(), sorted(f'auto-7-{H7}-lens-r1-{lens}-{tag}' for lens in ('state', 'code')
                                             for tag in ('opus', 'neon')))
         neon = self.record(f'auto-7-{H7}-lens-r1-state-neon')
         self.assertEqual((neon['account'], neon['model'], neon['effort']), ('antigravity', 'gemini-4-neon', 'high'))
-        self.assertEqual(self.record(f'auto-7-{H7}-lens-r1-state-opus')['effort'], 'high')
+        opus = self.record(f'auto-7-{H7}-lens-r1-state-opus')
+        self.assertEqual((opus['model'], opus['effort']), ('claude-opus-5-5', 'high'))
 
     def test_a_red_head_queues_a_fix_writer_with_the_failed_log(self):
         self.w.logs['99'] = '\x1b[31mError: boom in thing.test.ts\x1b[0m\nall fine here\n'
@@ -8722,6 +8725,18 @@ class ModelTiers(Base):
         self.assertEqual(self.run_filler(), 0)
         self.assertIn('ok-plain-2', self.started_ids())
         self.assertNotIn('tier-blocked', self.started_ids())
+
+    def test_default_review_and_mechanical_tiers_start_claude_at_high(self):
+        """Owner rule (#2468): a Claude child runs at high, never medium, on the default tiers too."""
+        self.w.prs[42] = green()   # a lens starts only on an open pull request
+        self.item('rev-42', kind='lens', jobKind='normal-review', pr=42)
+        self.item('mech-1', kind='writer', jobKind='mechanical')
+        self.run_filler()
+        for iid in ('rev-42', 'mech-1'):
+            with open(os.path.join(self.q, 'started', iid + '.json'), encoding='utf-8') as f:
+                chosen = json.load(f)['chosenModel']
+            self.assertEqual((chosen['model'], chosen['options']),
+                             ('claude-opus-5-5', [{'id': 'effort', 'value': 'high'}]), iid)
 
     def test_started_record_ledger_and_record_finding(self):
         self.cfg['modelTiers'] = {

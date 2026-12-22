@@ -158,21 +158,21 @@ umask 022 && mkdir -p /etc/t3code
           {
             "driver": "claudeAgent",
             "model": "claude-opus-5-5",
-            "efforts": ["medium", "high", "xhigh"],
+            "efforts": ["high", "xhigh"],
             "defaultEffort": "high",
             "useFor": "most work: building, routine work, review lenses"
           },
           {
             "driver": "claudeAgent",
             "model": "claude-opus-5-6",
-            "efforts": ["medium", "high", "xhigh"],
+            "efforts": ["high", "xhigh"],
             "defaultEffort": "high",
             "useFor": "most work: building, routine work, review lenses"
           },
           {
             "driver": "claudeAgent",
             "model": "claude-fable-5-2",
-            "efforts": ["medium", "high", "xhigh"],
+            "efforts": ["high", "xhigh"],
             "defaultEffort": "high",
             "useFor": "creative solutions and direction checks: design options, stuck audits, root causes others missed; it costs more, so not routine work"
           },

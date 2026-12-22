@@ -451,6 +451,18 @@ class Apply(unittest.TestCase):
         self.assertNotIn('usage', why)
         self.assertNotIn('unrecognized', why)
 
+    def test_a_tidy_writer_runs_at_the_writers_effort_never_a_fixed_medium(self):
+        """#2468: a tidy writer takes the configured writer's effort, as a PR writer does; without one the slot
+        filler's default (high) applies."""
+        added = []
+        ap = apply.Applier(self.w, self.j, True, {'command': ['filler']}, self.tmp, now=lambda: NOW)
+        ap._add = lambda iid, item: added.append(item) or ('ok', 'queued')
+        a = {'type': 'queue.doc', 'name': 'HANDOFF.md', 'path': 'docs/HANDOFF.md', 'fileKey': 'handoff',
+             'digest': 'abcdef1234', 'lines': [{'line': 3, 'refs': ['#7'], 'text': 'working on #7'}]}
+        for writer, effort in (({'parentThreadId': 't1'}, None), ({'parentThreadId': 't1', 'effort': 'xhigh'}, 'xhigh')):
+            self.assertEqual(ap._queue_doc(a, self.ctx(cfg=rcfg(writer=writer)))[0], 'done')
+            self.assertEqual(added[-1].get('effort'), effort)
+
     def test_queue_cancel_moves_the_file_marked_once(self):
         q = os.path.join(self.tmp, 'queue')
         os.makedirs(q)

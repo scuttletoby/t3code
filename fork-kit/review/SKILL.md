@@ -25,7 +25,7 @@ weight any changed path hits decides. The tiers, with their defaults (the gate's
 | Tier     | Typical paths                                                                                                 | Lenses (default)                                                                                |
 | -------- | ------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
 | critical | stored data, migrations, deploy, security, the merge path, anything that can lose, duplicate or lock out data | at least **2 independent** lenses, each Opus 5.5 high, + one attack test or end-to-end scenario |
-| normal   | other code                                                                                                    | at least **1** lens, Opus 5.5 medium                                                            |
+| normal   | other code                                                                                                    | at least **1** lens, Opus 5.5 high                                                              |
 | light    | docs and other paths the rules mark light (never a protected path, below)                                     | **0**: CI only                                                                                  |
 
 **Always critical** (the gate's built-in protected paths, whatever rule they fall under): the queue config file, every
@@ -242,8 +242,8 @@ Runners are kit settings, not rules: `weight_runners` (default `critical`: `clau
 lens of a change of that tier, its code lens too — either one runner or an ordered list of runners cycled across the
 tier's lenses in rule order (for example a second model family on critical code, each entry optionally naming `driver`,
 `effort_option` and a `fallback` runner used immediately when the primary is out of usage or its login is broken),
-`runner` (default `claude-opus-5-5`, effort `medium`) for every
-other lens (medium matched high on normal code in the 2026-11-28 eval, not on critical code), `lens_runners` for a
+`runner` (default `claude-opus-5-5`, effort `high`) for every
+other lens (a Claude child runs at high, never medium: owner, #2468), `lens_runners` for a
 lens that needs another (a project may give its critical twin lenses `xhigh`; it may also raise the effort for authors
 and fixes of critical code, which no kit key sets), `audit_runner` (default `claude-fable-5-2`, effort `high`) for the
 stuck-PR audit and design options, and `forbidden_efforts` (default `low` and `max`: the highest effort cost about 3x

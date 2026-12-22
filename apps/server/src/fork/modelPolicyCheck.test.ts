@@ -126,8 +126,8 @@ describe("the answer for a pick, per policy state", () => {
     assert.deepStrictEqual(Object.keys(fable), ["note"]);
     assert.include("note" in fable ? fable.note : "", `${FABLE} is for creative solutions`);
     assert.include(
-      "note" in answer(policy("enforce"), claude(OPUS, "medium"))
-        ? (answer(policy("enforce"), claude(OPUS, "medium")) as { note: string }).note
+      "note" in answer(policy("enforce"), claude(OPUS, "high"))
+        ? (answer(policy("enforce"), claude(OPUS, "high")) as { note: string }).note
         : "",
       "most work",
     );
@@ -141,6 +141,7 @@ describe("the answer for a pick, per policy state", () => {
       [{ ...claude(OPUS, "high"), driver: "codex" }, `${OPUS} (codex) is in no row`],
       // Efforts outside the row, none named, ultracode the row does not list.
       [claude(OPUS, "low"), `${OPUS} does not allow effort low`],
+      [claude(OPUS, "medium"), `${OPUS} does not allow effort medium`],
       [claude(FABLE, "max"), `${FABLE} does not allow effort max`],
       [claude(OPUS), `${OPUS} needs an effort from its row, and the pick names none`],
       [claude(OPUS, "ultracode"), `${OPUS} does not allow effort ultracode`],
@@ -151,7 +152,7 @@ describe("the answer for a pick, per policy state", () => {
       assert.include(text, `Model policy refused this pick: ${why}.`);
       assert.include(
         text,
-        `Allowed: claudeAgent ${OPUS} (efforts medium, high, xhigh; default high); claudeAgent claude-opus-5-6 (efforts medium, high, xhigh; default high); claudeAgent ${FABLE} (efforts medium, high, xhigh; default high); antigravity ${NEON} (efforts high; default high).`,
+        `Allowed: claudeAgent ${OPUS} (efforts high, xhigh; default high); claudeAgent claude-opus-5-6 (efforts high, xhigh; default high); claudeAgent ${FABLE} (efforts high, xhigh; default high); antigravity ${NEON} (efforts high; default high).`,
       );
       assert.include(text, "Name one of these models in target.model");
     }
