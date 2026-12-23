@@ -1093,6 +1093,14 @@ def release_mode(value):
     return got
 
 
+def vars_read_at(env, now):
+    """When the run read its `vars` (the heartbeat route judges): FLEET_VARS_AT, preflight's start in this attempt,
+    else now. GitHub reads them when the run starts, and route runs minutes later, after preflight: measured from now,
+    a heartbeat written a minute before the run looked stale (run 51406532688: 193 s)."""
+    raw = env.get('FLEET_VARS_AT') or ''
+    return int(raw) if raw.isdigit() and 0 < int(raw) <= now else now
+
+
 def route_release(cfg, env, event, now=time.time, nonce=None, release_check=release_commit_refused):
     """{release job: runs-on labels} for the jobs that go to the release pool, {} for all GitHub-hosted. Only for a
     trusted run (`refused`: a manual run of the release workflow on a trusted branch by a trusted actor, or a push to
@@ -1119,7 +1127,7 @@ def route_release(cfg, env, event, now=time.time, nonce=None, release_check=rele
             'rescue re-runs route, which may then send the jobs to the release pool')
         return {}
     pool = rel['pool']
-    free, why = beacon_free(cfg, pool, env, now())
+    free, why = beacon_free(cfg, pool, env, vars_read_at(env, now()))
     if why or free < 1:
         say(f'GitHub-hosted: pool {pool["name"]}: ' + (why or 'no free slot'))
         return {}
