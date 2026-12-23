@@ -149,6 +149,15 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             Read in the text of each start: the Agent tool's prompt, delegate_task's task, t3_thread_launch's message,
             create_threads' prompts and schedule_task's prompt. The rule is fork-kit/common/load_gate.py, which the
             slot filler's item check uses too; a code span or a fenced block is a quote and passes.
+  dbVolume  (#2646) `docker run|create` (also `docker container run|create`) of a MariaDB or MySQL image (`mariadb`,
+            `mysql`, `mysql/mysql-server`, any registry or tag) whose /var/lib/mysql becomes an anonymous volume: no
+            mount there, `-v /var/lib/mysql`, or `--mount type=volume` without a source. The image declares the
+            volume, so the data lands on disk, `docker rm -f` without `-v` leaves it behind and disk snapshots hold
+            it for days (one machine: 46 such volumes, 16.8 GB). Passes: `--tmpfs /var/lib/mysql[:opts]`, `--mount
+            type=tmpfs`, a named volume or a host folder there, `--volumes-from`, a client run from the image (a
+            command after the image other than the server, `--entrypoint`, `--version`/`--help`), and a mount or an
+            image in a variable (not known). The reason gives the same command with a tmpfs there, a small redo log
+            and `docker rm -fv` at the end.
 
 How it reads a command (the shell reader of capacity-pipe-guard, collecting instead of stopping): quotes,
 backslashes, comments, `&& || ; & |` and newlines; wrappers (sudo, env, timeout, nice, ...) and NAME=value before the
@@ -181,7 +190,9 @@ one, `git show`/`git diff` of one, `sed 'r FILE'`, awk's getline, openssl `-in` 
 unitFreeze, `kill -STOP PID` / `pkill -STOP` of a runner's processes (no unit is named), a unit that sits in a shared
 slice by its own name (list it), `systemctl stop`, `set-property`, units piped in through xargs, and a relative
 cgroup.freeze path after a `cd` it cannot follow; for issueFiling, a GraphQL `createIssue` (it names a node id, not a
-repo), `gh issue transfer` and curl to the issues API.
+repo), `gh issue transfer` and curl to the issues API; for dbVolume, `docker compose` (its file names the volumes),
+podman and nerdctl, an image built FROM mariadb under another name, the docker API, and a docker flag newer than
+DOCKER_RUN_BOOL that takes no value (the image is then not seen).
 
 ruleGuard.off names rules to turn off. A broken ruleGuard part keeps the built-in defaults and says so on every call.
 Fail open: on its own failure (broken input, a bug) it writes one line to stderr and exits 1, which Claude Code shows
@@ -195,7 +206,7 @@ NAME = 'rule-guard'
 # ruleGuard.directMergeRepos are still taken and do nothing, so a machine file that lists them stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
-         'sedLink', 'sedVar', 'mvMode', 'loadGate')
+         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -2689,6 +2700,135 @@ def mv_mode_reason(args, cmd, ctx):
             'keeps its mode).')
 
 
+# dbVolume (#2646): docker's global flags that take a value, the run/create flags that take none (every other flag
+# does), the short ones of each, and the MariaDB/MySQL images whose data folder the image declares as a VOLUME
+DOCKER_GLOBAL_VALUE = {'-H', '--host', '-c', '--context', '--config', '-l', '--log-level', '--tlscacert', '--tlscert',
+                       '--tlskey'}
+DOCKER_RUN_BOOL = {'--detach', '--interactive', '--tty', '--rm', '--privileged', '--publish-all', '--init',
+                   '--read-only', '--no-healthcheck', '--oom-kill-disable', '--disable-content-trust', '--quiet',
+                   '--help', '--sig-proxy', '--use-api-socket'}
+DOCKER_RUN_SHORT_BOOL = set('ditPq')
+DB_IMAGE = re.compile(r'^(?:[^/]+[.:][^/]*/)?(?:library/|mysql/)?(?:mariadb|mysql|mysql-server)(?::[\w.-]+)?'
+                      r'(?:@sha256:[0-9a-f]+)?$')
+DB_DATA = '/var/lib/mysql'
+DB_SERVERS = {'mariadbd', 'mysqld', 'docker-entrypoint.sh'}
+DB_CLIENT_FLAGS = {'--version', '-V', '--help', '-?', '--verbose'}
+
+
+def docker_run_parts(args):
+    """(index of `run|create`, flags [(flag, value, word indexes)], image index) of the words after `docker` when
+    they are `run`, `create`, `container run|create`; None for another command or when the image cannot be found."""
+    i = 0
+    while i < len(args) and args[i].startswith('-'):
+        i += 2 if args[i] in DOCKER_GLOBAL_VALUE else 1
+    if args[i:i + 1] == ['container']:
+        i += 1
+    if i >= len(args) or args[i] not in ('run', 'create'):
+        return None
+    verb, i, flags = i, i + 1, []
+    while i < len(args):
+        w = args[i]
+        if w == '--':
+            i += 1
+            break
+        if not w.startswith('-') or w == '-':
+            break
+        if w.startswith('--'):
+            flag, eq, value = w.partition('=')
+            if eq or flag in DOCKER_RUN_BOOL:
+                flags.append((flag, value if eq else None, (i,)))
+                i += 1
+            else:
+                flags.append((flag, args[i + 1] if i + 1 < len(args) else None, (i, i + 1)))
+                i += 2
+            continue
+        j = 1   # a group of short flags: `-dit`, `-e X=1`, `-eX=1`, `-v=/x`
+        while j < len(w) and w[j] in DOCKER_RUN_SHORT_BOOL:
+            flags.append(('-' + w[j], None, (i,)))
+            j += 1
+        if j >= len(w):
+            i += 1
+        elif j + 1 < len(w):
+            flags.append(('-' + w[j], w[j + 1:].removeprefix('='), (i,)))
+            i += 1
+        else:
+            flags.append(('-' + w[j], args[i + 1] if i + 1 < len(args) else None, (i, i + 1)))
+            i += 2
+    return (verb, flags, i) if i < len(args) else None
+
+
+def db_data_mount(flag, value):
+    """For one run flag: 'anon' (an anonymous volume at /var/lib/mysql), 'ok' (something else there), None (not
+    there), or 'unknown' (a mount whose text cannot be known)."""
+    if flag not in ('-v', '--volume', '--mount', '--tmpfs', '--volumes-from'):
+        return None
+    if flag == '--volumes-from':
+        return 'ok'   # the other container's volumes: chosen on purpose
+    if value is None:
+        return 'unknown'
+    if flag == '--tmpfs':
+        dest = value.split(':')[0]
+        return 'unknown' if HID in dest else 'ok' if dest.rstrip('/') == DB_DATA else None
+    if flag in ('-v', '--volume'):
+        parts = value.split(':')
+        dest = parts[1] if len(parts) > 1 else parts[0]
+        if HID in dest:
+            return 'unknown'
+        if dest.rstrip('/') != DB_DATA:
+            return None
+        return 'anon' if len(parts) == 1 or parts[0] == '' else 'ok'
+    keys = {}
+    for part in value.split(','):
+        k, _, v = part.partition('=')
+        keys[k.strip().lower()] = v.strip().strip('"\'')
+    dest = keys.get('destination', keys.get('dst', keys.get('target')))
+    if dest is None or HID in dest:
+        return 'unknown' if HID in value else None
+    if dest.rstrip('/') != DB_DATA:
+        return None
+    kind = keys.get('type', 'volume')
+    return 'anon' if kind == 'volume' and not (keys.get('source') or keys.get('src')) else 'ok'
+
+
+def db_volume_reason(args, raws):
+    """dbVolume (#2646): `docker run|create` of a MariaDB/MySQL server whose /var/lib/mysql is an anonymous volume
+    (args: the words after `docker`; raws: their source text)."""
+    parts = docker_run_parts(args)
+    if parts is None:
+        return None
+    verb, flags, at = parts
+    image = args[at]
+    if HID in image or not DB_IMAGE.match(image.lower()):
+        return None
+    rest = args[at + 1:]
+    if rest and not rest[0].startswith('-') and base(rest[0]) not in DB_SERVERS:
+        return None   # a client from the image: `mariadb-dump ..`, `mysql -h ..`, `bash`
+    if any(w in DB_CLIENT_FLAGS for w in rest):
+        return None
+    drop = set()
+    for flag, value, where in flags:
+        if flag == '--entrypoint' and value is not None and base(value) not in DB_SERVERS:
+            return None
+        kind = db_data_mount(flag, value)
+        if kind in ('ok', 'unknown'):
+            return None
+        if kind == 'anon':
+            drop.update(where)
+    raw = raws if len(raws) == len(args) else args
+    server = 1 if rest and not rest[0].startswith('-') else 0   # `mariadbd`: its flags come after it
+    fixed = (['docker', *raw[:verb + 1], '--tmpfs', f'{DB_DATA}:size=192m']
+             + [w for j, w in enumerate(raw[verb + 1:at + 1 + server], verb + 1) if j not in drop]
+             + ([] if any(w.startswith('--innodb-log-file-size') for w in rest) else ['--innodb-log-file-size=16M'])
+             + list(raw[at + 1 + server:]))
+    name = next((v for f, v, _ in flags if f == '--name' and v and HID not in v), 'NAME')
+    return (f'Refused by {NAME}: `docker {args[verb]}` of `{image}` keeps its data in an anonymous volume at {DB_DATA} '
+            '(the image declares it). It lands on disk, `docker rm -f` without `-v` leaves it behind, and disk '
+            'snapshots hold it for days after (one machine had 46 such volumes, 16.8 GB). For a throw-away '
+            'database keep the data in memory, with a small redo log (the default one alone takes 96 MB):\n  '
+            + ' '.join(fixed) + f'\nand remove it with `docker rm -fv {name}` at the end. To keep the data on purpose, '
+            f'mount a named volume or a host folder there (`-v NAME:{DB_DATA}`).')
+
+
 def braces(word):
     """The words the shell's brace expansion makes of `word` (`{.env,x}`, `*.{env,ts}`), at most MAX_BRACES; a
     word without a `{a,b}` is itself."""
@@ -3110,6 +3250,10 @@ def reasons(cmd, ctx, depth=0):
             return why
     if name == 'sed' and 'sedVar' not in OFF:
         why = ctx.run(sed_var_reason, ws[k + 1:], raws[k + 1:], cmd)
+        if why:
+            return why
+    if name == 'docker' and 'dbVolume' not in OFF:   # also on another machine: the volume lands on its disk
+        why = ctx.run(db_volume_reason, ws[k + 1:], raws[k + 1:])
         if why:
             return why
     if cmd.remote:   # runs on another machine: its T3 binary, its load and its files are not this machine's
