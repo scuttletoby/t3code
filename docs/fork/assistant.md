@@ -28,10 +28,10 @@ Settings shows which thread it is, with **Open**.
 
 **It is always there.** While the switch is on:
 
-- The thread sits at the top of the sidebar under the heading Assistant, with the assistant's
-  animated mascot (a white circle with rosy cheeks and dark pill eyes that blinks, bobs, and looks
-  up while thinking; still under reduced motion), also with the calm view off; with
-  calm on it is the first role row, as before. Its row names no project and shows no provider logo:
+- Its face is at the bottom right of every thread and opens it there
+  ([In the corner of every thread](#in-the-corner-of-every-thread)).
+- The thread sits at the top of the sidebar under the heading Assistant, with the same face, also
+  with the calm view off; with calm on it is the first role row, as before. Its row names no project and shows no provider logo:
   with both, it read as a "No project" folder holding a working thread
   ([#1597](https://github.com/scuttletoby/t3code/issues/1597)). While it is snoozed, it is drawn as
   the one-line row, which still starts with the "No project" icon. The row's hover card still names
@@ -54,6 +54,42 @@ comes back (unarchived and unsettled if needed), or a new one if it was deleted.
 
 Only you can do this: `assistant`, `threadRoles` and `mcpThreadProfiles` are person-only, so no
 agent's tool can switch it, name a thread the assistant or give it a profile.
+
+## In the corner of every thread
+
+Web and desktop ([#2614](https://github.com/scuttletoby/t3code/issues/2614)). A white face with two
+eyes sits at the bottom right of every thread, on the same spot in every view. A click opens the
+assistant's thread in a panel beside or over the thread on screen; **Close**, the face, Esc or a
+click on the dimmed part closes it. It is the same thread as in the sidebar: one history, one draft.
+
+- **Closed, only the face shows.** A blue ring with a number: new messages. An amber ring with a
+  number: it waits for an answer. Flat eyes and a moving arc: it works. No text; the button's name
+  says it to a screen reader.
+- **One bottom line.** The panel ends where the thread's message box ends, and its last row is the
+  assistant's message box with a seat for the face. Both boxes grow upward. Beside an open right
+  panel the panel's content (code, preview, files) ends at the top line of that box, so the face
+  covers nothing.
+- **Where it opens:** in the free room right of the thread's text, over the details card; over the
+  right panel's column when that is open; else over the thread. **Bigger** opens it over the thread
+  at full size, and this device remembers that. Over something wide the rest is dimmed and out of
+  reach. The thread's text never moves or wraps again.
+- **It moves as one box** from that bottom line, 300 ms up and 260 ms back, at once under reduced
+  motion. The edges and the times are at the top of `assistantPanel.css`.
+- **Esc closes the panel first.** It does not stop a running turn while the panel is open. An open
+  menu, dialog, find bar or dictation takes Esc before the panel.
+- **Opening a file, the right panel or the details card yourself** closes the assistant and shows it.
+  T3 or an agent opening the right panel by itself changes nothing while the assistant is open.
+- **Another thread:** a panel beside the text stays open; one that lies over the thread closes.
+- **Reload:** starts closed. The draft (the thread's own) and the size are kept; other windows and
+  devices open and close their own panel, and opening it anywhere clears the new-message ring
+  everywhere, as opening the thread does.
+- **Its server is not reachable:** the face stays; the panel shows what this device kept of the
+  thread, or that it could not load, and a message waits as in any thread.
+- **No face** while the assistant is off or not made yet, on its own thread page, in side chats, in a
+  thread's own window, and while the right panel is a sheet over a narrow window.
+
+The panel stays mounted from its first open on, and marks nothing as read while it is closed. The
+code is `apps/web/src/components/fork/assistantPanel/`; the chat view mounts it in one place.
 
 ## One assistant for all devices
 

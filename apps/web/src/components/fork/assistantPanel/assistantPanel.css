@@ -1,0 +1,383 @@
+/*
+ * Fork (assistant panel, #2614). Placed over the workspace box (ChatView's setWorkspaceLayoutElement)
+ * and sized in rem, so it grows with the interface font as the details card does. The box carries
+ * data-fork-assistant-view always, and data-fork-assistant-covers while the panel is open. No rule
+ * here may change the width or place of the thread's text.
+ */
+
+/* Where things end and how they move: change it here, nothing else repeats these. */
+[data-fork-assistant-view] {
+  /* As the details card's own, which does not grow with the font: the panel covers all of it. */
+  --fork-assistant-edge: 12px;
+  --fork-assistant-top: calc(var(--workspace-topbar-height) + 0.25rem);
+  /* The bottom line of the thread's message box, which the panel shares. */
+  --fork-assistant-panel-bottom: 1.25rem;
+  /* The top line of that box with one line in it: the code panel's content ends there. */
+  --fork-assistant-code-bottom: 8.25rem;
+  --fork-assistant-face-size: 3.25rem;
+  --fork-assistant-face-right: 1.125rem;
+  --fork-assistant-face-bottom: 1.625rem;
+  /* What the last row keeps free for the face, from the panel's right edge. */
+  --fork-assistant-face-seat: 4.5625rem;
+  /* How far an open terminal drawer lifts that line (ForkAssistantCorner). */
+  --fork-assistant-drawer: 0px;
+  --fork-assistant-motion: 300ms cubic-bezier(0.33, 0.3, 0.3, 1);
+  --fork-assistant-motion-close: 260ms cubic-bezier(0.33, 0.3, 0.3, 1);
+}
+
+[data-fork-assistant-corner] {
+  position: absolute;
+  inset: 0;
+  /* Over the floating preview (48), under the window's own panel buttons (50). */
+  z-index: 49;
+  pointer-events: none;
+}
+
+[data-fork-assistant-corner] > * {
+  pointer-events: auto;
+}
+
+/* ---- the face ---- */
+
+[data-fork-assistant-button] {
+  position: absolute;
+  inset-inline-end: var(--fork-assistant-face-right);
+  bottom: calc(var(--fork-assistant-face-bottom) + var(--fork-assistant-drawer));
+  width: var(--fork-assistant-face-size);
+  height: var(--fork-assistant-face-size);
+  border-radius: 9999px;
+  line-height: 0;
+  cursor: pointer;
+}
+
+[data-fork-assistant-button]:is(:hover, :focus-visible) {
+  outline: 2px solid color-mix(in srgb, var(--foreground) 34%, transparent);
+  outline-offset: 3px;
+}
+
+[data-fork-assistant-count] {
+  position: absolute;
+  inset-block-start: -0.3125rem;
+  inset-inline-end: -0.3125rem;
+  min-width: 1.25rem;
+  height: 1.25rem;
+  padding-inline: 0.25rem;
+  border-radius: 9999px;
+  font-size: 0.75rem;
+  line-height: 1.25rem;
+  font-weight: 600;
+  text-align: center;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  box-shadow: 0 0 0 3px var(--background);
+}
+
+[data-fork-assistant-count="question"] {
+  background: var(--warning);
+  color: #2b1a00;
+}
+
+/* ---- the panel ---- */
+
+/*
+ * Three boxes, so that opening uncovers the panel and moves nothing in it. The window stands where the
+ * open panel is and cuts off what sticks out; the moving box rises in it; the content moves exactly
+ * against the moving box, so it stands still. --x is how far the left edge still has to slide
+ * (useAssistantPanelMotion). `clip`, not `hidden`: focus must not scroll these boxes.
+ */
+[data-fork-assistant-window] {
+  position: absolute;
+  inset-block: var(--fork-assistant-top)
+    calc(var(--fork-assistant-panel-bottom) + var(--fork-assistant-drawer));
+  right: var(--fork-assistant-edge);
+  overflow: clip;
+  border-radius: 1rem;
+  visibility: hidden;
+  transition: visibility 0s 260ms;
+}
+
+[data-fork-assistant-moving] {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  border-radius: 1rem;
+  background: var(--card);
+  color: var(--card-foreground);
+  transform: translate(var(--x, 0px), calc(100% + 1px));
+  transition: transform var(--fork-assistant-motion-close);
+}
+
+[data-fork-assistant-content] {
+  position: absolute;
+  inset-block: 0;
+  right: 0;
+  display: flex;
+  flex-direction: column;
+  padding: 1px;
+  transform: translate(calc(-1 * var(--x, 0px)), calc(-100% - 1px));
+  transition: inherit;
+}
+
+[data-open="true"] > [data-fork-assistant-window] {
+  visibility: visible;
+  transition-delay: 0s;
+}
+
+[data-open="true"] > [data-fork-assistant-window] [data-fork-assistant-moving] {
+  transform: translate(var(--x, 0px), 0);
+  transition: transform var(--fork-assistant-motion);
+}
+
+[data-open="true"] > [data-fork-assistant-window] [data-fork-assistant-content] {
+  transform: translate(calc(-1 * var(--x, 0px)), 0);
+}
+
+/* The top edge and the sides go with the moving box, the bottom edge stands still. */
+[data-fork-assistant-moving]::after,
+[data-fork-assistant-content]::after {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  inset: 0 0 1rem;
+  border: 1px solid var(--border);
+  border-bottom: 0;
+  border-start-start-radius: 1rem;
+  border-start-end-radius: 1rem;
+  pointer-events: none;
+}
+
+[data-fork-assistant-content]::after {
+  inset: auto 0 0;
+  height: 1rem;
+  border-bottom: 1px solid var(--border);
+  border-top: 0;
+  border-radius: 0 0 1rem 1rem;
+}
+
+/* While the width slides, the moving box's right side is outside the window. */
+[data-sliding] [data-fork-assistant-content]::before {
+  content: "";
+  position: absolute;
+  z-index: 2;
+  inset: 1rem 0 1rem auto;
+  border-inline-end: 1px solid var(--border);
+}
+
+/* The window's own size changed, or the panel's place: no movement. */
+[data-still] [data-fork-assistant-window] *,
+[data-still="all"] > [data-fork-assistant-dim] {
+  transition: none !important;
+}
+
+[data-fork-assistant-header] {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.125rem;
+  height: 2.875rem;
+  padding-inline: 1rem 0.5625rem;
+  border-bottom: 1px solid var(--border);
+}
+
+[data-fork-assistant-header] > h2 {
+  flex: 1;
+  font-size: 0.875rem;
+  font-weight: 600;
+}
+
+[data-fork-assistant-header] > button {
+  height: 1.875rem;
+  padding-inline: 0.5625rem;
+  border-radius: 0.5rem;
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+  cursor: pointer;
+}
+
+[data-fork-assistant-header] > button:hover {
+  color: var(--foreground);
+}
+
+[data-fork-assistant-header] > [data-fork-assistant-close] {
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+[data-fork-assistant-body] {
+  position: relative;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+}
+
+/* What scrolls out fades under the header. */
+[data-fork-assistant-body]::before {
+  content: "";
+  position: absolute;
+  inset: 0 0 auto;
+  z-index: 1;
+  height: 0.875rem;
+  background: linear-gradient(var(--card), transparent);
+  pointer-events: none;
+}
+
+/* The chat view paints the page's background; in here the panel is the page. */
+[data-fork-assistant-body] {
+  --background: var(--card);
+  --color-background: var(--card);
+}
+
+/* A column this narrow has no room for the page's margins; wide, the text keeps a readable lane. */
+[data-fork-assistant-body] .chat-composer-lane,
+[data-fork-assistant-body] [data-chat-canvas] .messages-timeline-scroll {
+  --fork-assistant-lane: calc((100% - 45rem) / 2);
+}
+
+[data-fork-assistant-body] .chat-composer-lane {
+  padding-inline: max(0.4375rem, var(--fork-assistant-lane))
+    max(calc(var(--fork-assistant-face-seat) - 1px), var(--fork-assistant-lane));
+}
+
+[data-fork-assistant-body] [data-chat-canvas] .messages-timeline-scroll {
+  padding-inline: calc(max(1rem, var(--fork-assistant-lane)) - var(--chat-timeline-gutter, 0px));
+}
+
+/* Upstream ends with 1.25rem of air for a window's edge; this ends 7 px from the panel's. */
+[data-fork-assistant-body] [data-chat-composer-overlay] {
+  bottom: -0.8125rem;
+}
+
+/* No room for the strip of turns beside a wide panel's text, and the drawing has none. */
+[data-fork-assistant-body] [data-testid="timeline-minimap"] {
+  display: none;
+}
+
+/* The message box. A question or an approval keeps its own form. */
+[data-fork-assistant-body] [data-chat-composer-main-surface] {
+  border-radius: 0.75rem;
+}
+
+[data-fork-assistant-body]
+  [data-chat-composer-surface]:has(> [data-chat-composer-body] [data-testid="composer-editor"]) {
+  position: relative;
+  border-radius: calc(0.75rem - 1px);
+  background: color-mix(in srgb, var(--foreground) 8%, transparent);
+
+  > [data-chat-composer-body] {
+    padding: 0.75rem 0.8125rem 0.375rem;
+  }
+
+  /* Up to 300 px of text, then it scrolls. */
+  [data-testid="composer-editor"] {
+    min-height: 0;
+    max-height: 18.75rem;
+  }
+
+  > [data-chat-composer-footer] {
+    padding: 0 0.375rem 0.375rem 0.5rem;
+  }
+
+  [data-chat-composer-controls="footer"] {
+    display: none;
+  }
+}
+
+/* One row while there is one line to write: paper clip, text, send (useMessageBoxRows). */
+[data-fork-assistant-body]:not([data-tall])
+  [data-chat-composer-surface]:has(> [data-chat-composer-body] [data-testid="composer-editor"]) {
+  display: flex;
+  align-items: flex-end;
+  min-height: 2.875rem;
+
+  > [data-chat-composer-body] {
+    flex: 1;
+    min-width: 0;
+    padding: 0.71875rem 0.25rem 0.71875rem 2.5rem;
+  }
+
+  /* The placeholder, drawn over the empty editor. */
+  > [data-chat-composer-body] .row-start-1.pointer-events-none {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  > [data-chat-composer-footer] {
+    flex: none;
+    padding-inline-start: 0;
+  }
+
+  > [data-chat-composer-footer] > :first-child:not([data-chat-composer-actions]) {
+    position: absolute;
+    inset-inline-start: 0.5rem;
+    bottom: 0.5625rem;
+    margin: 0;
+  }
+}
+
+/* ---- the dim layer: what it covers stays where it is, only darker ---- */
+
+[data-fork-assistant-dim] {
+  position: absolute;
+  inset: var(--workspace-topbar-height) 0 0;
+  background: color-mix(in srgb, var(--background) 66%, transparent);
+  opacity: 0;
+  transition: opacity var(--fork-assistant-motion-close);
+}
+
+[data-fork-assistant-corner] > [data-fork-assistant-dim="false"] {
+  pointer-events: none;
+}
+
+[data-fork-assistant-dim="true"] {
+  opacity: 1;
+  cursor: pointer;
+}
+
+[data-open="true"] > [data-fork-assistant-dim] {
+  transition: opacity var(--fork-assistant-motion);
+}
+
+/* ---- the thread and its panels ---- */
+
+/* The code panel's content leaves the face its row; the panel itself goes on to the window's edge. */
+:is([data-fork-assistant-view="code"], [data-fork-assistant-view="max"])
+  > [data-preview-panel-mode="inline"]
+  > :last-child {
+  height: calc(100% - var(--fork-assistant-code-bottom));
+  border-bottom: 1px solid var(--border);
+}
+
+/* No side column: the message box ends before the face. The text above it keeps its width. */
+[data-fork-assistant-view="narrow"]
+  > [data-chat-column]
+  [data-chat-composer-overlay]:not(.inset-0)
+  > .chat-composer-lane {
+  padding-inline-end: calc(
+    env(safe-area-inset-right) + var(--fork-assistant-face-right) +
+      var(--fork-assistant-face-size) + 1.75rem
+  );
+}
+
+/* Find in the thread stays in reach beside the panel in the side column. */
+[data-fork-assistant-covers="nothing"] > [data-chat-column] [data-thread-find-bar] {
+  right: calc(var(--fork-assistant-width) + 2 * var(--fork-assistant-edge));
+}
+
+/* No floating preview over the open assistant: parked as its own code parks one, so it keeps running. */
+[data-fork-assistant-open]
+  :is([data-preview-mini-player], [data-preview-viewport][style*="z-index: 48"]) {
+  z-index: -1 !important;
+  opacity: 0.01 !important;
+  pointer-events: none !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-fork-assistant-window],
+  [data-fork-assistant-window] :is([data-fork-assistant-moving], [data-fork-assistant-content]),
+  [data-fork-assistant-corner] > [data-fork-assistant-dim] {
+    transition: none !important;
+  }
+}

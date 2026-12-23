@@ -70,6 +70,7 @@ import { MessagesTimeline } from "../../chat/MessagesTimeline";
 import { forkThreadRolesAtom } from "../calmSidebar/threadRolesAtom";
 import { ComposerHandleContext } from "../../../composerHandleContext";
 import { useForkQuickReplySend } from "./quickReplies";
+import { AssistantPanelRowsContext } from "./useForkAssistantLook";
 
 type TimelineProps = ComponentProps<typeof MessagesTimeline>;
 type Entry = TimelineProps["timelineEntries"][number];
@@ -292,6 +293,8 @@ function RolesHandle() {
 interface Layout {
   readonly width?: number;
   readonly lane?: { readonly offset: number; readonly width: number };
+  /** The corner panel's timeline, with its first new message. */
+  readonly panelNewFrom?: string;
   readonly isWorking?: boolean;
   readonly entries?: ReadonlyArray<Entry>;
 }
@@ -341,7 +344,11 @@ async function renderTimeline(
     <>
       <RolesHandle />
       <QuickReplyHost threadKey={props.routeThreadKey}>
-        <MessagesTimeline {...props} timelineEntries={timelineEntries} />
+        <AssistantPanelRowsContext
+          value={layout.panelNewFrom === undefined ? null : { newFrom: layout.panelNewFrom }}
+        >
+          <MessagesTimeline {...props} timelineEntries={timelineEntries} />
+        </AssistantPanelRowsContext>
       </QuickReplyHost>
     </>,
     { container },
@@ -408,7 +415,7 @@ const SETTLED_LINES = [
   "Check the opening hours",
 ] as const;
 
-/** Where a mascot avatar starts on screen: the mounted mascot element when present, else `::before`. */
+/** Where a row's face starts on screen: the mounted one when present, else `::before`. */
 function faceLeft(element: HTMLElement): number {
   const rowAvatar = element.parentElement?.querySelector<HTMLElement>(
     ":scope > [data-fork-assistant-avatar]",
@@ -461,18 +468,18 @@ function looksLikeBubble(element: HTMLElement): boolean {
   const rowAvatar = element.parentElement?.querySelector<HTMLElement>(
     ":scope > [data-fork-assistant-avatar]",
   );
-  const hasRowMascot =
+  const hasRowFace =
     rowAvatar !== null &&
     rowAvatar !== undefined &&
     Math.abs(rowAvatar.getBoundingClientRect().width - 30) <= 1 &&
-    rowAvatar.querySelector("[data-fork-mascot]") !== null;
+    rowAvatar.querySelector("[data-fork-assistant-face]") !== null;
   const face = getComputedStyle(element, "::before");
   const hasPseudoFace = face.content === '""' && face.width === "30px";
   return (
     style.borderTopLeftRadius !== "0px" &&
     style.backgroundColor !== "rgba(0, 0, 0, 0)" &&
     style.marginInlineStart === "40px" &&
-    (hasRowMascot || hasPseudoFace)
+    (hasRowFace || hasPseudoFace)
   );
 }
 const lookRoot = (container: HTMLElement) => container.querySelector("[data-fork-look]");
@@ -654,29 +661,42 @@ describe("assistant texting look", () => {
     expect(lookRoot(screen.container)).toBeNull();
   });
 
-  it("renders the animated neutral mascot (no blue primary) beside assistant messages", async () => {
+  it("draws the one white face beside assistant messages only, without blue", async () => {
     const id = thread("assistant");
     await using screen = await renderTimeline(id, id, true);
     const root = lookRoot(screen.container) as HTMLElement;
-    expect(root).not.toBeNull();
     // Neutral charcoal primary inside the assistant timeline, never upstream's blue.
     expect(getComputedStyle(root).getPropertyValue("--primary").trim()).toBe("#18181b");
-    const mascots = screen.container.querySelectorAll<HTMLElement>(
-      `${ASSISTANT_ROW} [data-fork-mascot]`,
-    );
-    expect(mascots.length).toBeGreaterThan(0);
-    const latestMascot = mascots[mascots.length - 1]!;
-    expect(latestMascot.dataset.mood).toBe("idle");
-    // Neutral white body, rosy cheeks, dark pill eyes (styled via CSS, never blue).
-    const body = latestMascot.querySelector<SVGElement>('[data-fork-mascot-part="body"]')!;
-    const eyes = latestMascot.querySelector<SVGElement>('[data-fork-mascot-part="eyes"]')!;
-    expect(getComputedStyle(body).fill).toBe("rgb(255, 255, 255)");
-    expect(getComputedStyle(eyes).fill).toBe("rgb(17, 17, 17)");
-    // No mascot avatar on user messages.
-    expect(screen.container.querySelector(`${USER_ROW} [data-fork-mascot]`)).toBeNull();
+    const face = screen.container.querySelector<SVGElement>(
+      `${ASSISTANT_ROW} [data-fork-assistant-face]`,
+    )!;
+    expect(face.dataset.forkAssistantFace).toBe("quiet");
+    expect(getComputedStyle(face.querySelector("circle")!).fill).toBe("rgb(255, 255, 255)");
+    expect(screen.container.querySelector(`${USER_ROW} [data-fork-assistant-face]`)).toBeNull();
   });
 
-  it("shows the thinking mascot and chat bubble while working, and folds completed tool activity quietly", async () => {
+  it("in the corner panel the chat is upstream's plain one, with the New line above the first new message", async () => {
+    const id = thread("assistant");
+    const entries = [
+      message("ask", "user", "Is it done?"),
+      message("seen", "assistant", "Not yet."),
+      message("fresh", "assistant", "Now it is.\n\n```replies\nShow me\n```"),
+    ];
+    await using screen = await renderTimeline(id, id, true, { entries, panelNewFrom: "fresh" });
+    await expect.element(screen.getByRole("button", { name: "Show me" })).toBeVisible();
+    expect((lookRoot(screen.container) as HTMLElement).dataset.forkLook).toBe("panel");
+    expect(screen.container.querySelector("[data-fork-assistant-avatar]")).toBeNull();
+    const line = screen.getByRole("separator", { name: "New" });
+    await expect.element(line).toBeVisible();
+    const row = line.element().closest("[data-timeline-row-kind]")!;
+    expect(row.textContent).toContain("Now it is.");
+    const text = screen.getByText("Now it is.").element();
+    expect(line.element().getBoundingClientRect().bottom).toBeLessThanOrEqual(
+      text.getBoundingClientRect().top,
+    );
+  });
+
+  it("shows the working face and chat bubble while working, and folds completed tool activity quietly", async () => {
     const id = thread("assistant");
     const runId = RunId.make("run-tools");
     const entries: Entry[] = [
@@ -722,7 +742,7 @@ describe("assistant texting look", () => {
     });
     expect(getComputedStyle(fold).borderBottomWidth).toBe("0px");
     expect(getComputedStyle(fold).marginInlineStart).toBe("40px");
-    // Active turn's thinking row renders as a chat bubble with the animated thinking mascot.
+    // Active turn's thinking row renders as a chat bubble with the working face.
     const thinking = await vi.waitFor(() => {
       const el = screen.container.querySelector<HTMLElement>(
         '[data-timeline-row-kind="thinking"] > div',
@@ -734,84 +754,5 @@ describe("assistant texting look", () => {
     expect(getComputedStyle(thinking).backgroundColor).not.toBe("rgba(0, 0, 0, 0)");
     expect(getComputedStyle(thinking, "::before").content).toBe('""');
     expect(getComputedStyle(thinking, "::before").width).toBe("30px");
-  });
-
-  it("switches a streaming reply's mascot from thinking to happy when the reply lands", async () => {
-    const id = thread("assistant");
-    const streamingEntries: Entry[] = [
-      message("ask-stream", "user", "Hi there"),
-      {
-        id: "entry-stream",
-        kind: "message",
-        createdAt: CREATED_AT,
-        message: {
-          id: MessageId.make("stream-reply"),
-          role: "assistant",
-          text: "Working on it",
-          runId: null,
-          createdAt: CREATED_AT,
-          updatedAt: CREATED_AT,
-          streaming: true,
-        },
-      },
-    ];
-    const finishedEntries: Entry[] = [
-      streamingEntries[0]!,
-      {
-        id: "entry-stream",
-        kind: "message",
-        createdAt: CREATED_AT,
-        message: {
-          id: MessageId.make("stream-reply"),
-          role: "assistant",
-          text: "All set!",
-          runId: null,
-          createdAt: CREATED_AT,
-          updatedAt: CREATED_AT,
-          streaming: false,
-        },
-      },
-    ];
-    const screen = await renderTimeline(id, id, true, { entries: streamingEntries });
-    await using _screen = screen;
-    await expect.element(screen.getByText("Working on it")).toBeVisible();
-    const mascot = () =>
-      screen.container.querySelector<HTMLElement>(`${ASSISTANT_ROW} [data-fork-mascot]`);
-    await vi.waitFor(() => expect(mascot()?.dataset.mood).toBe("thinking"));
-    const props = {
-      isWorking: false,
-      listRef: createRef<LegendListRef | null>(),
-      latestRun: null,
-      turnDiffSummaries: [],
-      runs: [],
-      routeThreadKey: `${ENV}:${id}`,
-      onOpenThread: () => {},
-      onForkFromRun: async () => {},
-      supportsConversationRollback: false,
-      onRevertToTurnCount: () => {},
-      isRevertingCheckpoint: false,
-      onImageExpand: () => {},
-      activeThreadEnvironmentId: EnvironmentId.make(ENV),
-      markdownCwd: undefined,
-      resolvedTheme: "light" as const,
-      timestampFormat: "locale" as const,
-      workspaceRoot: undefined,
-      anchorMessageId: null,
-      onAnchorReady: () => {},
-      onAnchorSizeChanged: () => {},
-      contentInsetEndAdjustment: 0,
-      emptyPlaceholderInset: 0,
-      liveFollowEnabled: true,
-      onIsAtEndChange: () => {},
-    };
-    await screen.rerender(
-      <>
-        <RolesHandle />
-        <QuickReplyHost threadKey={props.routeThreadKey}>
-          <MessagesTimeline {...props} timelineEntries={finishedEntries} />
-        </QuickReplyHost>
-      </>,
-    );
-    await vi.waitFor(() => expect(mascot()?.dataset.mood).toBe("happy"));
   });
 });

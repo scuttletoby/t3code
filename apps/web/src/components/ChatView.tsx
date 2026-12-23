@@ -432,6 +432,8 @@ import { useForkNoEffortItems } from "./fork/modelPolicy/useForkNoEffortItems"; 
 import { useForkHandoffWaitingItems } from "./fork/handoff/useForkHandoffWaitingItems"; // Fork (HO5)
 import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirrorItems"; // Fork (prompt mirror)
 import { useForkSendWhenReady } from "./fork/sendWhenReady/useForkSendWhenReady"; // Fork (send when ready)
+import { ForkAssistantCorner } from "./fork/assistantPanel/ForkAssistantCorner"; // Fork (assistant panel)
+import { useForkAssistantPanel } from "./fork/assistantPanel/useForkAssistantPanel"; // Fork (assistant panel)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
@@ -2557,6 +2559,15 @@ export default function ChatView(props: ChatViewProps) {
       )
     : linkedThreadPullRequestKey;
   const activeRunningTurnId = activeRuntime?.activeRunId ?? null;
+  const forkAssistantPanel = useForkAssistantPanel({
+    threadRef: embedded || poppedOut ? null : activeThreadRef, // Fork (assistant panel)
+    composerRef, // Fork (assistant panel)
+    canvasStore: chatCanvasStore, // Fork (assistant panel)
+    preview: canvasPreview, // Fork (assistant panel)
+    rightPanelOpen, // Fork (assistant panel)
+    rightPanelMaximized, // Fork (assistant panel)
+    rightPanelSheet: shouldUsePlanSidebarSheet, // Fork (assistant panel)
+  }); // Fork (assistant panel)
   useProactivePanels({
     threadRef: isServerThread && !embedded ? activeThreadRef : null,
     enabled: settings.proactivePanelsEnabled && !shouldUsePlanSidebarSheet && !embedded,
@@ -2579,6 +2590,7 @@ export default function ChatView(props: ChatViewProps) {
     activeSubagentsKey: proactiveSubagents.activeKey,
     hasActiveSubagents,
     onDiffPanelOpen,
+    ...forkAssistantPanel.proactive, // Fork (assistant panel)
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- consumes a pending maximize request from the right panel store once the panel can maximize
   useEffect(() => {
@@ -5011,6 +5023,7 @@ export default function ChatView(props: ChatViewProps) {
           {rightPanelContent}
         </ChatRightPanel>
       ) : null}
+      <ForkAssistantCorner {...forkAssistantPanel.corner} />
 
       <RevertConfirmHost
         threadKey={routeThreadKey}

@@ -40,24 +40,19 @@
     "followUpBehavior: settings.followUpBehavior, // Fork (send when ready)",
     "}); // Fork (send when ready)",
     "{...forkSendProps}",
-    "...forkPromptMirrorItems, // Fork (prompt mirror)"
-  ],
-  "announced": {
-    "since": "2026-12-23",
-    "added": [
-      "import { ForkAssistantCorner } from \"./fork/assistantPanel/ForkAssistantCorner\"; // Fork (assistant panel)",
-      "import { useForkAssistantPanel } from \"./fork/assistantPanel/useForkAssistantPanel\"; // Fork (assistant panel)",
-      "const forkAssistantPanel = useForkAssistantPanel({",
-      "threadRef: embedded || poppedOut ? null : activeThreadRef, // Fork (assistant panel)",
-      "composerRef, // Fork (assistant panel)",
-      "canvasStore: chatCanvasStore, // Fork (assistant panel)",
-      "preview: canvasPreview, // Fork (assistant panel)",
-      "rightPanelOpen, // Fork (assistant panel)",
-      "rightPanelMaximized, // Fork (assistant panel)",
-      "rightPanelSheet: shouldUsePlanSidebarSheet, // Fork (assistant panel)",
-      "}); // Fork (assistant panel)",
-      "...forkAssistantPanel.proactive, // Fork (assistant panel)",
-      "<ForkAssistantCorner {...forkAssistantPanel.corner} />"
-    ]
-  }
+    "...forkPromptMirrorItems, // Fork (prompt mirror)",
+    "import { ForkAssistantCorner } from \"./fork/assistantPanel/ForkAssistantCorner\"; // Fork (assistant panel)",
+    "import { useForkAssistantPanel } from \"./fork/assistantPanel/useForkAssistantPanel\"; // Fork (assistant panel)",
+    "const forkAssistantPanel = useForkAssistantPanel({",
+    "threadRef: embedded || poppedOut ? null : activeThreadRef, // Fork (assistant panel)",
+    "composerRef, // Fork (assistant panel)",
+    "canvasStore: chatCanvasStore, // Fork (assistant panel)",
+    "preview: canvasPreview, // Fork (assistant panel)",
+    "rightPanelOpen, // Fork (assistant panel)",
+    "rightPanelMaximized, // Fork (assistant panel)",
+    "rightPanelSheet: shouldUsePlanSidebarSheet, // Fork (assistant panel)",
+    "}); // Fork (assistant panel)",
+    "...forkAssistantPanel.proactive, // Fork (assistant panel)",
+    "<ForkAssistantCorner {...forkAssistantPanel.corner} />"
+  ]
 }
