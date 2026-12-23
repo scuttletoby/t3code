@@ -57,7 +57,7 @@
   "growthRoom": {
     "//": "What live agents are still likely to grow, counted in owed: the largest rests of max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) of them (README.md beside this file, \"The rule\").",
     "keptGrowths": 2,
-    "agentsPerKeptGrowth": 3
+    "agentsPerKeptGrowth": 6
   },
   "cpu": {
     "//": "The CPU brake for one more start of any kind (README.md beside this file, \"CPU brake\"). Read only by the host kit's evaluator for now, not by the TypeScript one; optional, absent = no brake.",
