@@ -15,7 +15,7 @@ into runtime/versions/<old>/ (a fresh .install-complete, so upstream's 1 h grace
 Upstream never looks in stateDir, so no update removes a kept runtime, and the kit never deletes one: a damaged
 one is set aside (<version>.bad-<time>) when keep() runs again.
 """
-import datetime, hashlib, json, os, shutil, stat
+import ctypes, datetime, hashlib, json, os, shutil, stat
 
 from golive.config import EXACT_VERSION
 
@@ -85,17 +85,37 @@ def _entries(top):
 
 
 def _copy_file(src, dst, mode):
-    """Copies src to dst; returns (size, sha256) of the bytes it wrote."""
+    """Copies src to dst; returns (size, sha256) of the bytes it wrote. Not synced here: _copy_tree syncs the whole
+    copy once, before any caller renames it into place."""
     h, size = hashlib.sha256(), 0
     with open(src, 'rb') as a, open(dst, 'wb') as b:
         for chunk in iter(lambda: a.read(1024 * 1024), b''):
             h.update(chunk)
             size += len(chunk)
             b.write(chunk)
-        b.flush()
-        os.fsync(b.fileno())
     os.chmod(dst, mode)
     return size, h.hexdigest()
+
+
+def _syncfs(path):
+    """One sync of the filesystem that holds path (syncfs(2)): a copy's files and folders reach the disk in one go,
+    not one fsync each (a runtime has thousands of files; on a busy rotating disk each fsync waits for a journal
+    commit), and a write-back error is reported (Linux 5.8 and later), as an fsync would."""
+    call = getattr(ctypes.CDLL(None, use_errno=True), 'syncfs', None)
+    if call is None:  # no syncfs(2) (macOS): every file and folder under path, one fsync each
+        for top, _, files in os.walk(path):
+            for name in files:
+                if not os.path.islink(os.path.join(top, name)):
+                    _fsync_dir(os.path.join(top, name))
+            _fsync_dir(top)
+        return
+    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        if call(fd) != 0:
+            code = ctypes.get_errno()
+            raise OSError(code, os.strerror(code), path)
+    finally:
+        os.close(fd)
 
 
 def _copy_tree(src, dst, entries, verify=False):
@@ -116,6 +136,7 @@ def _copy_tree(src, dst, entries, verify=False):
     for e in entries:  # folders last: a folder without write bit would stop the copy into it
         if e['kind'] == 'dir':
             os.chmod(os.path.join(dst, e['path']), e['mode'])
+    _syncfs(dst)  # every caller renames dst into place only after this: a crash never leaves a final name on unsynced data
 
 
 def _fsync_dir(path):
