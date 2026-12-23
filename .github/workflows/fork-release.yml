@@ -390,7 +390,9 @@ jobs:
   release_watch:
     name: Release pool watch
     needs: [route]
-    if: needs.route.outputs.watch == 'true'
+    # Route's own attempt only: a re-run of failed jobs sends no job to the Mac, and a watch would wait show_up_seconds
+    # for them while holding the release's concurrency group.
+    if: needs.route.outputs.watch == 'true' && needs.route.outputs.attempt == github.run_attempt
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     permissions:
