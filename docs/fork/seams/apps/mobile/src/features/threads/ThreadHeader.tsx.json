@@ -1,0 +1,13 @@
+{
+  "why": "The assistant's face at the right end of every thread's top bar on the phone, which opens the assistant (#2614; fork/assistantFace/forkThreadHeader.tsx): one import, one hook call and one props spread after upstream's own. Without a shown assistant the spread is empty and the bar is upstream's.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-23",
+    "added": [
+      "import { useForkHeaderFace } from \"../../fork/assistantFace/forkThreadHeader\"; // Fork (assistant)",
+      "// Fork (assistant): its face at the end of the bar, and the room it takes from the title.",
+      "const forkFace = useForkHeaderFace(props.thread, titleMenu, panes.contentPaneWidth);",
+      "{...forkFace} // Fork (assistant)"
+    ]
+  }
+}
