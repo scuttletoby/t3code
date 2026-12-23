@@ -2,7 +2,7 @@
  * Fork (supervisor steps 4-5): the tick over the server's records and its own files. The state
  * question: a restart keeps the measured gaps and the told keys (also one stopped mid-delivery), an
  * unreadable source gives no row and is named, the setting off in between starts the count again,
- * and a thread to tell that is gone sends the event up to the owner.
+ * and a card for work an agent can handle, also one already up from before a restart, is withdrawn.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
@@ -26,7 +26,8 @@ import { WAIT_STORE_FILE } from "../../waits/WaitStore.ts";
 import * as HeadLedger from "../budgets/headLedger.ts";
 import * as PromptIndex from "../promptIndex.ts";
 import * as DelegatedResultsStore from "../delegatedResults/DelegatedResultsStore.ts";
-import { NEEDS_YOU_STEPS_FILE } from "../needsYou/needsYouStore.ts";
+import { makeNeedsYouStore, NEEDS_YOU_STEPS_FILE } from "../needsYou/needsYouStore.ts";
+import { recordStep } from "../needsYou/needsYouSteps.ts";
 import { DRY_RUN_FILE, encodeDryRun, readDryRun } from "./dryRun.ts";
 import * as Supervisor from "./Supervisor.ts";
 
@@ -54,6 +55,8 @@ interface Threads {
   /** The child's report, and the head of PR o/r#7 each forge read gives. */
   report: string;
   readonly heads: Array<string>;
+  /** The parent read the child with `t3_thread_read` after its run ended. */
+  readByParent: boolean;
 }
 const threadsState = (): Threads => ({
   sent: [],
@@ -62,6 +65,7 @@ const threadsState = (): Threads => ({
   runs: new Map(),
   report: "Done.",
   heads: [],
+  readByParent: false,
 });
 
 /**
@@ -128,14 +132,33 @@ const world = (
         Effect.succeed(
           fields.includes("messages")
             ? { messages: [{ text: state.report }] }
-            : {
-                runs: [`${threadId}-r1`, ...(state.runs.get(threadId) ?? [])].map((id) => ({
-                  id,
-                  status: "completed",
-                  completedAt: DateTime.makeUnsafe("2026-12-22T01:00:00.000Z"),
-                  delegatedTaskId: threadId === C ? "t" : null,
-                })),
-              },
+            : fields.includes("providerThreads")
+              ? { providerThreads: [] }
+              : fields.includes("turnItems")
+                ? {
+                    turnItems:
+                      threadId === P && state.readByParent
+                        ? [
+                            {
+                              type: "dynamic_tool",
+                              status: "completed",
+                              toolName: "mcp__t3-code__t3_thread_read",
+                              input: { threadId: C },
+                              completedAt: DateTime.makeUnsafe("2026-12-22T02:00:00.000Z"),
+                              updatedAt: DateTime.makeUnsafe("2026-12-22T02:00:00.000Z"),
+                            },
+                          ]
+                        : [],
+                  }
+                : {
+                    runs: [`${threadId}-r1`, ...(state.runs.get(threadId) ?? [])].map((id) => ({
+                      id,
+                      status: "completed",
+                      startedAt: DateTime.makeUnsafe("2026-12-22T00:30:00.000Z"),
+                      completedAt: DateTime.makeUnsafe("2026-12-22T01:00:00.000Z"),
+                      delegatedTaskId: threadId === C ? "t" : null,
+                    })),
+                  },
         )) as never,
     }),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
@@ -161,8 +184,17 @@ const world = (
       pollsChecks: () => false,
       activity: () =>
         Effect.succeed({ author: { login: "writer" }, comments: [...(comments ?? [])] } as never),
-      summary: () =>
-        Effect.sync(() => ({ headSha: state.heads.shift(), checksState: "pending" }) as never),
+      invalidate: () => Effect.void,
+      detail: () =>
+        Effect.sync(
+          () =>
+            ({
+              state: "open",
+              headSha: state.heads.shift(),
+              mergeability: "mergeable",
+              checks: [{ name: "ci", status: "pending" }],
+            }) as never,
+        ),
     }),
     Layer.mock(IssueService.IssueService)({}),
     HeadLedger.layerMemory,
@@ -350,38 +382,69 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
   );
 
   it.effect(
-    "a parent that is gone: the event goes up to the owner, and leaves once handled",
+    "work an agent can handle is no card: none for a gone parent, and one already up is withdrawn after a restart",
     () => {
       const state = threadsState();
       state.archived.add(P);
       return Effect.gen(function* () {
-        const { fs, read, steps, alerts } = yield* files;
+        const { fs, steps, alerts, ledger } = yield* files;
+        // A card from before: listed for the owner, its step open on "Waiting on you".
+        const store = yield* makeNeedsYouStore;
+        yield* store.update((records) => {
+          const recorded = recordStep(records, {
+            threadId: C,
+            step: "Supervisor: Run c-r1 completed with a stored final message.",
+            why: "report_undelivered thread:c; told p, and it is still so.",
+            now: 0,
+            newId: "step_old",
+          });
+          return { records: recorded.type === "recorded" ? recorded.records : null, answer: 0 };
+        });
+        const entry = {
+          key: REPORT,
+          kind: "report_undelivered",
+          subject: "thread:c",
+          evidence: "Run c-r1 completed with a stored final message.",
+          threads: [C, P],
+          task: "t",
+          level: 3,
+          state: "listed",
+          told: [P],
+          step: "step_old",
+          at: 0,
+        };
+        yield* fs.writeFileString(ledger, JSON.stringify({ version: 1, entries: [entry] }));
         const supervisor = yield* Supervisor.make();
         yield* supervisor.tick();
         yield* supervisor.tick();
         yield* supervisor.tick();
         assert.deepStrictEqual(state.sent, []);
-        assert.deepStrictEqual(ladder(yield* read), [{ key: REPORT, level: 3, told: [P] }]);
-        const open = JSON.parse(yield* fs.readFileString(steps)).steps;
-        assert.deepStrictEqual(
-          open.map((step: { threadId: string; state: string }) => [step.threadId, step.state]),
-          [[C, "open"]],
-        );
-        assert.deepStrictEqual(
-          JSON.parse(yield* fs.readFileString(alerts)).alerts.map(
-            (alert: { key: string }) => alert.key,
-          ),
-          [REPORT],
-        );
-        state.delivered = true;
-        yield* supervisor.tick();
         assert.deepStrictEqual(
           JSON.parse(yield* fs.readFileString(steps)).steps.map(
-            (step: { state: string }) => step.state,
+            (step: { id: string; state: string }) => [step.id, step.state],
           ),
-          ["withdrawn"],
+          [["step_old", "withdrawn"]],
         );
         assert.deepStrictEqual(JSON.parse(yield* fs.readFileString(alerts)).alerts, []);
+      }).pipe(Effect.provide(world(new Set(), undefined, state)));
+    },
+  );
+
+  it.effect(
+    "a parent that read the child's result with t3_thread_read holds its receipt: the alarm goes",
+    () => {
+      const state = threadsState();
+      return Effect.gen(function* () {
+        const { read } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        yield* supervisor.tick();
+        yield* supervisor.tick();
+        assert.deepStrictEqual(ladder(yield* read), [{ key: REPORT, level: 1, told: [P] }]);
+        state.readByParent = true;
+        state.runs.set(P, ["p-r2"]);
+        yield* supervisor.tick();
+        assert.deepStrictEqual(ladder(yield* read), []);
+        assert.strictEqual(state.sent.length, 1);
       }).pipe(Effect.provide(world(new Set(), undefined, state)));
     },
   );
