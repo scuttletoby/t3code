@@ -19,6 +19,9 @@ pool's runners are started through that session.
       the verb's time (fork-fleet-desk-wire.py, "Time"): exit 75, the verb may or may not have run.
   The same forced command asked anything that starts with `seed` (SSH_ORIGINAL_COMMAND; `seeds`, `seed NAME`): a
   desktop's warm caches, never a session (fork-fleet-desk-seed.py; its lock DIR/POOL.seed.lock).
+  Asked `kit`: the main commit this host's fleet files come from (SOURCE beside this file, written by the runbook's
+  install step), one line, never a session; no such file: exit 1. The Mac's desk agent follows it. A session ends
+  (once no request is in flight) when SOURCE changes, so the desktop dials again and learns of the host's upgrade.
 DIR is /run/fork-fleet-desk, made at boot by systemd-tmpfiles (runbook): owned by the desk-link user, its group the
 socket group (who may connect: the dispatcher's user, or root), mode 0710 or 0750. The socket is 0660 in that group,
 and serve lets in only root, its own user and members of that group (SO_PEERCRED); launch connects only through the
@@ -41,6 +44,7 @@ USER = 'fleet-desk'          # the desk-link user's default name: the same as fo
 INSTALLED = '/opt/fork-fleet/fork-fleet-desk.py'
 FORCED = f'/usr/bin/python3 -I {INSTALLED} serve'   # + POOL: the forced command, the same as fork-fleet-desk-key.py's SERVE
 TMPFILES = f'd {DIR} 0710 {USER} {USER} -'  # the runbook's tmpfiles.d line (default user and socket group)
+SOURCE = os.path.join(HERE, 'SOURCE')   # the commit the installed fleet files come from (runbook, step 3)
 HELLO = 30        # seconds the agent has for its hello
 PING, DEAD = 15, 45
 CLIENT = 5        # seconds a socket client has to send its request, and to take its answer
@@ -89,6 +93,16 @@ def peer(sock):
     return struct.unpack('iII', sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize('iII')))
 
 
+def read_source(path=None):
+    """SOURCE's commit (40 hex), or None."""
+    try:
+        with open(path or SOURCE, encoding='ascii', errors='replace') as f:
+            text = f.read(100).strip()
+    except OSError:
+        return None
+    return text if len(text) == 40 and all(c in '0123456789abcdef' for c in text) else None
+
+
 def pool_ok(pool):
     if not wire.POOL.fullmatch(pool):
         raise Refused(f'not a pool name: {pool[:40]!r}', 2)
@@ -133,6 +147,7 @@ class Session:
         self.waiting = {}   # client socket: (bytes so far, deadline)
         self.next_id, self.pings = 1, 0
         self.accept_error = None
+        self.source = read_source()
 
     def say(self, msg):
         print(f'fork-fleet-desk serve {self.pool}: {msg}', file=self.log, flush=True)
@@ -236,6 +251,9 @@ class Session:
                 raise Refused(f'no word from the desktop in {self.dead} s')
             # also when only the agent talks (answers spaced under PING s): its side counts frames FROM serve
             if t - self.heard > self.ping * (self.pings + 1) or t - self.sent > self.ping:
+                if not self.pending and read_source() != self.source:
+                    raise Refused("this host's fleet files changed (SOURCE): the session ends for the desktop to "
+                                  'follow them')
                 self.pings += 1
                 self.send({'v': wire.VERSION, 'ping': self.pings})
             for client, (_, deadline) in list(self.waiting.items()):
@@ -430,6 +448,13 @@ def main(argv=None, env=os.environ):
     try:
         if len(argv) == 2 and argv[0] == 'serve' and env.get('SSH_ORIGINAL_COMMAND', '').startswith('seed'):
             return seed_side(argv[1], env['SSH_ORIGINAL_COMMAND'], env)   # every seed* command; it refuses the rest
+        if len(argv) == 2 and argv[0] == 'serve' and env.get('SSH_ORIGINAL_COMMAND', '') == 'kit':
+            pool_ok(argv[1])
+            got = read_source()
+            if got is None:
+                raise Refused(f'{SOURCE}: no commit (install the fleet files as .github/fork-fleet.md step 3 says)')
+            print(got)
+            return 0
         if len(argv) == 2 and argv[0] == 'serve':
             for sig in (signal.SIGTERM, signal.SIGHUP):
                 signal.signal(sig, lambda *_: sys.exit(1))   # through serve's finally: the socket goes, clients learn

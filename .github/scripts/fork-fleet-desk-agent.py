@@ -39,11 +39,17 @@ On macOS (the release pool, .github/fork-fleet.md "The release pool") the agent 
 not root: the files default to ~/.fork-fleet (desk.conf, desk-key, desk-known_hosts, run/, and the kit in kit/), and
 the launcher is KIT_LAUNCHER_MAC beside WALLS, which is that same file: its `check` is the walls check. Each verb runs
 as `python3 -I LAUNCH VERB ARGS`. Time counts a sleep through CLOCK_MONOTONIC (macOS's counts it; time.monotonic does not).
+The Mac's kit follows the always-on host (follow_host): ~/.fork-fleet/kit is a link to kits/SHA, and before each
+dial (start, wake, a dropped link) the agent asks the host which main commit its fleet files come from (`ssh ... kit`,
+answered by the same forced command; serve ends its session when those files change, so a host upgrade is the event).
+Another commit, on main (fork-fleet.py's release_commit_refused): its Mac kit files are fetched from that commit,
+checked, made kits/SHA, the link is switched in one step, and the agent exits 0 for launchd to start the new kit. The
+kit before stays (a runner started by it keeps its hook); older ones go. No answer, or any doubt: the kit stays.
 Standard library only (macOS's own /usr/bin/python3, 3.9, runs it). Linux (and WSL2) or macOS; another OS is refused
 by the walls.
 """
-import argparse, fcntl, importlib.util, os, pwd, queue, random, re, select, signal, stat, subprocess, sys, threading
-import time
+import argparse, fcntl, importlib.util, json, os, pwd, queue, random, re, select, shutil, signal, stat, subprocess, sys
+import tempfile, threading, time, urllib.request
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -80,6 +86,16 @@ CONNECT, DEAD = 15, 45   # ssh's connect time; no frame in DEAD s (serve pings e
 TERM_BEFORE, KILL_BEFORE = 3, 1   # seconds before a verb's limit: SIGTERM to its process group, then SIGKILL
 MAX_VERBS = 8
 OUT_MAX = 64   # frames waiting to be sent (at most MAX_FRAME bytes each): more, and the session ends
+KIT_FILES = (('fork-fleet-desk-agent.py', 'scripts/fork-fleet-desk-agent.py', 0o644),   # the Mac kit: name, source, mode
+             ('fork-fleet-desk-wire.py', 'scripts/fork-fleet-desk-wire.py', 0o644),
+             ('fork-fleet-launch-mac.py', 'scripts/fork-fleet-launch-mac.py', 0o644),
+             ('fork-fleet-hook.sh', 'scripts/fork-fleet-hook.sh', 0o755),
+             ('fork-fleet.py', 'scripts/fork-fleet.py', 0o644), ('fork-fleet.json', 'fork-fleet.json', 0o644),
+             ('fork-fleet-desk-agent.plist', 'scripts/fork-fleet-desk-agent.plist', 0o644),
+             ('fork-fleet-refresh.plist', 'scripts/fork-fleet-refresh.plist', 0o644))
+SHA = re.compile(r'[0-9a-f]{40}')
+REPO = re.compile(r'[A-Za-z0-9-]{1,39}/[A-Za-z0-9._-]{1,100}')
+KIT_ASK = 45   # seconds the host has to say its commit
 SLEPT = 10   # BOOTTIME ran this many seconds ahead of MONOTONIC, or the wall clock ahead of BOOTTIME: the desktop slept
 ERR_PIECE = 4096   # bytes of ssh's stderr read at a time (one endless line from the host stays small)
 SSH_EXIT = 2   # seconds ssh has to exit on its own after its stdout ends (it passes on serve's exit code, e.g. 76)
@@ -407,6 +423,91 @@ class Session:
             whole = piece.endswith(b'\n')
 
 
+def host_source(conf, run=subprocess.run):
+    """The main commit the always-on host's fleet files come from (its SOURCE), or None: ssh's `kit`, which the same
+    forced command answers. An older host runs serve instead; with no stdin it ends at once and says no commit."""
+    argv = ssh_argv(conf)[:-2] + ['kit']
+    try:
+        got = run(argv, stdin=subprocess.DEVNULL, capture_output=True, env=ENV, timeout=KIT_ASK, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    text = got.stdout[:100].decode('ascii', 'replace').strip()
+    return text if got.returncode == 0 and SHA.fullmatch(text) else None
+
+
+def fetch_url(url):
+    req = urllib.request.Request(url, headers={'User-Agent': 'fork-fleet-desk-agent'})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r.read(4 * 1024 * 1024)
+
+
+def kit_module(kit):
+    spec = importlib.util.spec_from_file_location('fork_fleet_kit', os.path.join(kit, 'fork-fleet.py'))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def follow_host(conf, log, link=None, ask=host_source, fetch=fetch_url, refused=None):
+    """macOS: the kit link follows the host's commit (module doc). True: the link now leads to a new kit."""
+    link = link or os.path.join(_MINE, 'kit')   # macOS only: _MINE is ~/.fork-fleet
+
+    def say(msg):
+        print(f'fork-fleet-desk-agent {conf["POOL"]}: {msg}', file=log, flush=True)
+    try:
+        want = ask(conf)
+        if want is None:
+            return False
+        if not os.path.islink(link):
+            say(f'{link} is a folder, not a link to kits/SHA: it cannot follow the host ({want[:12]}); install it as '
+                '.github/fork-fleet.md, The release pool, says')
+            return False
+        here = os.path.realpath(link)
+        if os.path.basename(here) == want:
+            return False
+        with open(os.path.join(here, 'fork-fleet.json')) as f:
+            cfg = json.load(f)
+        repo = cfg.get('repository')
+        if not (isinstance(repo, str) and REPO.fullmatch(repo)):
+            say(f'the kit names no repository: it stays at {os.path.basename(here)[:12]}')
+            return False
+        why = (refused or kit_module(here).release_commit_refused)(cfg, want)
+        if why:
+            say(f'the host runs fleet files of {want[:12]}; not taken: {why}')
+            return False
+        kits = os.path.join(os.path.dirname(link), 'kits')
+        os.makedirs(kits, 0o755, exist_ok=True)
+        new = os.path.join(kits, want)
+        if not os.path.isdir(new):   # kits/SHA appears only whole (a rename); a stop half-way leaves a .new- folder
+            tmp = tempfile.mkdtemp(prefix='.new-', dir=kits)
+            for name, src, mode in KIT_FILES:
+                data = fetch(f'https://raw.githubusercontent.com/{repo}/{want}/.github/{src}')
+                if name.endswith('.py'):
+                    compile(data, name, 'exec')
+                elif name.endswith('.json'):
+                    json.loads(data)
+                with open(os.path.join(tmp, name), 'wb') as f:
+                    f.write(data)
+                os.chmod(os.path.join(tmp, name), mode)
+            with open(os.path.join(tmp, 'SOURCE'), 'w') as f:
+                f.write(want + '\n')
+            os.chmod(tmp, 0o755)
+            os.rename(tmp, new)
+        swap = link + '.new'
+        if os.path.lexists(swap):
+            os.unlink(swap)
+        os.symlink(os.path.join('kits', want), swap)
+        os.replace(swap, link)   # one step: the link leads to the old kit or the new one, never to nothing
+        for name in os.listdir(kits):   # the kit before stays (a runner it started keeps its hook)
+            if name not in (want, os.path.basename(here)):
+                shutil.rmtree(os.path.join(kits, name), ignore_errors=True)
+        say(f'kit {os.path.basename(here)[:12]} -> {want[:12]} (the host\'s): starting on it')
+        return True
+    except Exception as e:   # any doubt: the kit stays, the link is dialled as before
+        say(f'the kit stays: following the host failed ({e.__class__.__name__}: {str(e)[:200]})')
+        return False
+
+
 def wait(seconds, stopping, now=boottime, gap=slept_for):
     """Waits `seconds` of BOOTTIME; returns early on a stop, or True when the desktop slept meanwhile: BOOTTIME ran
     ahead of MONOTONIC, or the wall clock ahead of BOOTTIME (WSL2, see Clock), by more than SLEPT s."""
@@ -426,7 +527,7 @@ def delay(tries, linked, code):
     return min(MAX, BASE * 2 ** tries) * random.uniform(0.5, 1.0)
 
 
-def run(conf, log=sys.stderr, stopping=None, session=Session):
+def run(conf, log=sys.stderr, stopping=None, session=Session, follow=None):
     stopping = stopping or threading.Event()
     try:
         os.makedirs(conf['RUN_DIR'], 0o700, exist_ok=True)
@@ -439,8 +540,11 @@ def run(conf, log=sys.stderr, stopping=None, session=Session):
     except OSError:
         print('fork-fleet-desk-agent: another desk agent runs on this desktop: one per desktop', file=log)
         return 1
+    follow = (follow_host if DARWIN else None) if follow is None else follow
     tries = 0
     while not stopping.is_set():
+        if follow and follow(conf, log):
+            break   # a new kit: exit 0, launchd starts it (KeepAlive)
         began = boottime()
         linked, code = session(conf, log, stopping).run()
         if stopping.is_set():

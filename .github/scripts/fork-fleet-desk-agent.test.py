@@ -646,10 +646,130 @@ class MacLauncher(unittest.TestCase):
                            fetch=lambda url: json.dumps(rec).encode() if 'api.github' in url else b'other')
         self.assertEqual(self.L.template_version(self.template), (2, 330, 0))   # the template stays
 
+    def test_refresh_unpacks_links_that_stay_inside_and_refuses_the_rest(self):
+        """actions/runner 2.33x has externals/node24/bin/corepack -> ../lib/node_modules/corepack/dist/corepack.js: a
+        link that goes up but stays inside. The old check refused every `..`, so the Mac never got a template."""
+        import tarfile
+
+        def tarball(*members):
+            path = os.path.join(self.tmp, f'r{len(os.listdir(self.tmp))}.tar.gz')
+            with tarfile.open(path, 'w:gz') as t:
+                for name, link in members:
+                    info = tarfile.TarInfo(name)
+                    if link is None:
+                        info.size = 2
+                        t.addfile(info, io.BytesIO(b'x\n'))
+                    else:
+                        info.type, info.linkname = tarfile.SYMTYPE, link
+                        t.addfile(info)
+            return path
+        into = os.path.join(self.tmp, 'into')
+        os.mkdir(into)
+        self.L.unpack(tarball(('run.sh', None), ('externals/node24/lib/node_modules/corepack/dist/corepack.js', None),
+                              ('externals/node24/bin/corepack', '../lib/node_modules/corepack/dist/corepack.js')), into)
+        with open(os.path.join(into, 'externals/node24/bin/corepack')) as f:
+            self.assertEqual(f.read(), 'x\n')
+        for bad in ((('up', '../../x'),), (('abs', '/etc/passwd'),), (('a/b', '../..'),),
+                    (('a', '.'), ('a/x', None)),                     # written through a link
+                    (('a', 'b/..'), ('a/y', '../../etc'))):
+            with self.subTest(bad), self.assertRaises(self.L.Refused):
+                self.L.unpack(tarball(*bad), into)
+
     def test_the_kit_check_refuses_off_macos(self):
         with self.assertRaises(self.L.Refused):
             self.L.check(HERE, self.template)
 
+
+
+class KitFollow(unittest.TestCase):
+    """The Mac's kit follows the always-on host's commit (follow_host): ~/.fork-fleet/kit links kits/SHA."""
+    OLD, NEW, NEWER = 'a' * 40, 'b' * 40, 'c' * 40
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.kits, self.link = os.path.join(self.tmp, 'kits'), os.path.join(self.tmp, 'kit')
+        os.makedirs(os.path.join(self.kits, self.OLD))
+        with open(os.path.join(self.kits, self.OLD, 'fork-fleet.json'), 'w') as f:
+            f.write('{"repository": "scuttletoby/t3code"}')
+        os.symlink(os.path.join('kits', self.OLD), self.link)
+        self.urls, self.log = [], io.StringIO()
+
+    def tearDown(self):
+        subprocess.run(['rm', '-rf', '--', self.tmp], check=True)
+
+    def fetch(self, url):
+        self.urls.append(url)
+        if url.endswith('.py'):
+            return b'# a kit file\n'
+        return b'{"repository": "scuttletoby/t3code"}' if url.endswith('.json') else b'x\n'
+
+    def follow(self, want, fetch=None, refused=lambda cfg, sha: None):
+        return A.follow_host({'POOL': 'mac'}, self.log, self.link, ask=lambda conf: want, fetch=fetch or self.fetch,
+                             refused=refused)
+
+    def at(self):
+        return os.path.basename(os.path.realpath(self.link))
+
+    def test_a_new_commit_on_main_becomes_the_kit_in_one_step_and_the_one_before_stays(self):
+        self.assertTrue(self.follow(self.NEW))
+        self.assertEqual(self.at(), self.NEW)
+        kit = os.path.join(self.kits, self.NEW)
+        self.assertEqual(sorted(os.listdir(kit)), sorted([n for n, _, _ in A.KIT_FILES] + ['SOURCE']))
+        with open(os.path.join(kit, 'SOURCE')) as f:
+            self.assertEqual(f.read(), self.NEW + '\n')
+        self.assertEqual(os.stat(os.path.join(kit, 'fork-fleet-hook.sh')).st_mode & 0o777, 0o755)
+        self.assertIn(f'https://raw.githubusercontent.com/scuttletoby/t3code/{self.NEW}/.github/scripts/fork-fleet.py',
+                      self.urls)
+        self.assertTrue(os.path.isdir(os.path.join(self.kits, self.OLD)))   # a runner it started keeps its hook
+        self.assertFalse(self.follow(self.NEW))   # runs again: nothing to do
+        self.assertTrue(self.follow(self.NEWER))
+        self.assertEqual(sorted(os.listdir(self.kits)), [self.NEW, self.NEWER])   # older ones go
+
+    def test_any_doubt_keeps_the_kit(self):
+        def broken(url):
+            if 'launch-mac' in url:
+                raise OSError('network gone')
+            return self.fetch(url)
+        self.assertFalse(self.follow(None))                                          # an older host: no answer
+        self.assertFalse(self.follow(self.NEW, refused=lambda cfg, sha: 'not on main'))
+        self.assertFalse(self.follow(self.NEW, fetch=broken))                        # stopped half-way
+        self.assertFalse(self.follow(self.NEW, fetch=lambda url: b'def (' if url.endswith('.py') else b'{}'))
+        self.assertEqual(self.at(), self.OLD)
+        self.assertFalse(os.path.exists(os.path.join(self.kits, self.NEW)))
+        self.assertTrue(self.follow(self.NEW))   # later the whole kit comes, and the half one is cleared away
+        self.assertEqual(sorted(os.listdir(self.kits)), [self.OLD, self.NEW])
+        self.assertIn('not on main', self.log.getvalue())
+
+    def test_a_kit_folder_that_is_no_link_is_left_alone(self):
+        os.unlink(self.link)
+        os.rename(os.path.join(self.kits, self.OLD), self.link)
+        self.assertFalse(self.follow(self.NEW))
+        self.assertTrue(os.path.isdir(self.link) and not os.path.islink(self.link))
+        self.assertIn('not a link', self.log.getvalue())
+
+    def test_the_host_is_asked_with_kit_and_only_a_commit_counts(self):
+        conf = {**A.DEFAULTS, 'POOL': 'mac', 'HOST': 'host.example', 'PORT': '22'}
+        seen = []
+
+        def run(out, code=0, exc=None):
+            def f(argv, **kw):
+                seen.append(argv)
+                if exc:
+                    raise exc
+                return subprocess.CompletedProcess(argv, code, out, b'')
+            return f
+        self.assertEqual(A.host_source(conf, run(self.NEW.encode() + b'\n')), self.NEW)
+        self.assertEqual(seen[0][-3:], ['--', 'host.example', 'kit'])
+        self.assertIsNone(A.host_source(conf, run(self.NEW.encode(), code=1)))
+        self.assertIsNone(A.host_source(conf, run(b'serve: no hello\n')))
+        self.assertIsNone(A.host_source(conf, run(b'', exc=subprocess.TimeoutExpired('ssh', 1))))
+
+    def test_a_new_kit_ends_the_agent_before_it_dials(self):
+        conf = {'POOL': 'mac', 'RUN_DIR': os.path.join(self.tmp, 'run')}
+        dialled = []
+        self.assertEqual(A.run(conf, log=io.StringIO(), session=lambda *a: dialled.append(a),
+                               follow=lambda conf, log: True), 0)
+        self.assertEqual(dialled, [])
 
 if __name__ == '__main__':
     unittest.main()
