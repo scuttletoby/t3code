@@ -165,6 +165,9 @@ const HOSTED = " && runner.environment == 'github-hosted'";
 const FORK_CLAUSE = {
   "Restore Vite+": [[HOSTED, ""]],
   "Save Vite+": [[HOSTED, ""]],
+  // Fork: a restored Vite+ is used only when its vp runs ("Check cached Vite+"); else setup-vp installs.
+  "Use cached Vite+": [[" && steps.vp_check.outputs.usable == 'true'", ""]],
+  "Setup Vite+": [[" || steps.vp_check.outputs.usable != 'true'", ""]],
   "Restore pnpm store": [[" && steps.node_modules_cache.outputs.cache-hit != 'true'", ""]],
   "Save lockfile verification": [[HOSTED, ""]],
   "Save pnpm store": [
@@ -222,6 +225,44 @@ test("the copy, like upstream's, caches Vite+ before it installs or runs project
     copySteps.every((s) => !(s.uses ?? "").startsWith("actions/cache@")),
     "restore and save are separate",
   );
+});
+
+test("a restored Vite+ whose vp does not run is removed and setup-vp installs, not a failed job", () => {
+  const check = byName("Check cached Vite+");
+  assert.equal(check.if, "steps.vp_cache.outputs.cache-hit == 'true'");
+  assert.ok(index("Check cached Vite+") < index("Use cached Vite+"));
+  const run = (vp) => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "vp-check-"));
+    try {
+      const bin = path.join(home, ".vite-plus", "bin");
+      if (vp === "dangling") {
+        fs.mkdirSync(bin, { recursive: true });
+        fs.symlinkSync("/nonexistent-hosted-home/.vite-plus/current/bin/vp", path.join(bin, "vp"));
+      } else if (vp === "works") {
+        fs.mkdirSync(bin, { recursive: true });
+        fs.writeFileSync(path.join(bin, "vp"), '#!/bin/sh\n[ "$*" = "env use 26.14.0" ]\n', {
+          mode: 0o755,
+        });
+      }
+      const output = path.join(home, "output");
+      fs.writeFileSync(output, "");
+      const got = spawnSync("bash", ["-e", "-c", check.run], {
+        env: { PATH: process.env.PATH, HOME: home, GITHUB_OUTPUT: output, NODE_VERSION: "26.14.0" },
+        encoding: "utf8",
+      });
+      return {
+        status: got.status,
+        usable: /^usable=true$/m.test(fs.readFileSync(output, "utf8")),
+        kept: fs.existsSync(path.join(home, ".vite-plus")),
+      };
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  };
+  // The hosted entry's links into another home; an entry restored outside $HOME (no ~/.vite-plus at all).
+  assert.deepEqual(run("dangling"), { status: 0, usable: false, kept: false });
+  assert.deepEqual(run("none"), { status: 0, usable: false, kept: false });
+  assert.deepEqual(run("works"), { status: 0, usable: true, kept: true });
 });
 
 test("node_modules is restored on its exact key only (no entry from another lockfile)", () => {
