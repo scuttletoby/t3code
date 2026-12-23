@@ -25,7 +25,10 @@ machine without swap), and then the optional admitCommand
 exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it
 by the jobs behind it until it is admitted; the pass limit still holds for it). Waiting jobs go in order of
 arrival. A job that does not fit lets later jobs pass. Once it has waited passLimitSeconds, nothing passes it while
-that helps it: while a queued job runs whose end would make room for it. A job that cannot fit even with every
+that helps it: while a queued job runs whose end would make room for it. Every slice's jobs share the machine's
+memory: a job the capacity rule (or the admit command) refused that has waited past passLimitSeconds is not passed
+by a job of another slice, nor by a job without --kind, while a queued job runs in any slice (#2624). A job that
+cannot fit even with every
 queued job ended (memory outside the queue is short) does not hold the others. A job larger than the whole budget
 runs alone: when it is first, nothing else is admitted, the slice is near empty (used <= headroomMb) and the
 machine has the whole budget free.
@@ -505,36 +508,52 @@ class Queue:
 
     def tickets(self):
         """Live tickets in order; tickets nobody holds any more are deleted on the way."""
+        return live_tickets(self.box.queue_dir, prune=True)
+
+    def other_slices(self, own=False):
+        """#2624: [(slice, ticket)] of the live tickets in this user's other slices' queues (own: this one's too),
+        read only, without their locks: a ticket read half-written is not counted. Every slice's jobs share the
+        machine's memory (the capacity rule's one budget), so a pass limit kept per slice let jobs of one slice pass
+        a job that waited for that memory in another one for ever."""
         d = self.box.queue_dir
+        parent, mine = os.path.dirname(d), os.path.basename(d)
+        try:
+            names = sorted(os.listdir(parent))
+        except OSError:
+            return []
         out = []
-        for name in os.listdir(d):
-            if not TICKET_RE.match(name):
+        for name in names:
+            if name == mine and not own:
                 continue
-            path = os.path.join(d, name)
+            path = os.path.join(parent, name)
             try:
-                fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-            except FileNotFoundError:
-                continue
-            except OSError:          # a link or worse: not a ticket of ours
-                _unlink(path)
-                continue
-            try:
-                try:
-                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
-                except OSError as e:
-                    if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
-                        raise
-                else:                # nobody holds it: its process is gone
-                    _unlink(path)
+                st = os.lstat(path)
+                if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
                     continue
-                if not stat.S_ISREG(os.fstat(fd).st_mode):
-                    continue
-                raw = os.read(fd, 65536)
-            finally:
-                os.close(fd)
-            out.append(_parse(name, raw))
-        out.sort(key=lambda t: t.seq)
+                found = live_tickets(path, prune=False)
+            except OSError:
+                continue
+            out += [(name, t) for t in found if t.note is None]
         return out
+
+    def held_across(self, my_wait, admitted=(), own=False):
+        """#2624: why a job that has waited my_wait seconds must not start, or None: a job in another slice (own: in
+        any slice) waited longer than it and past passLimitSeconds, and the machine's capacity rule or admit command
+        refused it on its last look (hookNo; one its own slice's room holds is not held by others' jobs). As in the
+        slice (decide: holding_helps), only while that helps it: while a queued job runs in some slice (admitted,
+        and those of the other slices), whose end makes room. With none running the capacity rule's floor admits
+        it (the first job always starts), so the hold never outlasts the jobs that run."""
+        found = self.other_slices(own)
+        if not (any(True for _ in admitted) or any(t.state != 'waiting' for _, t in found)):
+            return None
+        limit = self.cfg['passLimitSeconds']
+        for name, t in found:
+            if t.state == 'waiting' and t.data.get('hookNo') is True:
+                waited = self.waited(t)
+                if waited >= limit and waited > my_wait:
+                    return (f'{t.kind} ({t.mb} MB) in {name} has waited past the pass limit for the machine\'s '
+                            f'memory; nothing passes it')
+        return None
 
     def create(self, kind, mb, scope, cmd, step=None):
         live = self.tickets()
@@ -678,6 +697,9 @@ class Queue:
             if self.waited(t) >= cfg['passLimitSeconds'] and holding_helps(t, shares):
                 return False, f'{t.kind} ({t.mb} MB) has waited past the pass limit; nothing passes it', fig
         fig['roomMb'] = int((room - shares) // MB)
+        across = self.held_across(self.waited(me), admitted)
+        if across:
+            return False, across, fig
         if class_full(me):
             c, spec = class_of(cfg, me.kind)
             return False, (f'class {c}: {taken[c]} of maxJobs {spec["maxJobs"]} jobs run or go first; it waits for '
@@ -1057,10 +1079,19 @@ def capacity_wait(check, limit, poll_s, out=say, monotonic=time.monotonic, sleep
                     raise GaveUp(f'gave up after waiting {_dur(monotonic() - start)} for capacity: {e}') from None
                 finally:
                     lock.sigs = None
-            try:
-                ok, why = check()
-            except Exception as e:
-                ok, why = False, f'{e.__class__.__name__}: {e}'
+            across = None
+            if lock is not None:        # #2624: nor does a job without --kind pass one that waited past the limit
+                try:
+                    across = lock.held_across(monotonic() - start, own=True)
+                except Exception:
+                    across = None
+            if across:
+                ok, why = False, across
+            else:
+                try:
+                    ok, why = check()
+                except Exception as e:
+                    ok, why = False, f'{e.__class__.__name__}: {e}'
             waited = monotonic() - start
             if ok is True:
                 if waited >= 1 and last is not None:    # only after an answer that was not free (#981): a slow
@@ -1121,6 +1152,42 @@ def _unlink(path):
         os.unlink(path)
     except FileNotFoundError:
         pass
+
+
+def live_tickets(d, prune):
+    """The live tickets in queue folder d, in order. prune: delete the ones nobody holds any more (only under that
+    folder's lock); else read only."""
+    out = []
+    for name in os.listdir(d):
+        if not TICKET_RE.match(name):
+            continue
+        path = os.path.join(d, name)
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        except OSError:          # a link or worse: not a ticket of ours
+            if prune:
+                _unlink(path)
+            continue
+        try:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            except OSError as e:
+                if e.errno not in (errno.EWOULDBLOCK, errno.EAGAIN):
+                    raise
+            else:                # nobody holds it: its process is gone
+                if prune:
+                    _unlink(path)
+                continue
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                continue
+            raw = os.read(fd, 65536)
+        finally:
+            os.close(fd)
+        out.append(_parse(name, raw))
+    out.sort(key=lambda t: t.seq)
+    return out
 
 
 def _parse(name, raw):
