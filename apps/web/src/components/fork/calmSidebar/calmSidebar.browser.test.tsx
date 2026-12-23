@@ -105,7 +105,7 @@ describe("calm sidebar top rows", () => {
       enabled: true,
       searching: false,
     });
-    if (view.kind === "off") throw new Error("expected the calm view");
+    if (view.kind !== "calm") throw new Error("expected the calm view");
     const onToggle = vi.fn();
     await using screen = await render(
       <ul>
@@ -113,8 +113,9 @@ describe("calm sidebar top rows", () => {
       </ul>,
     );
     const text = screen.container.textContent ?? "";
-    expect(text.indexOf("Assistant")).toBeLessThan(text.indexOf("Thread helper"));
-    expect(text.indexOf("Thread helper")).toBeLessThan(text.indexOf("Orchestrator"));
+    // The assistant has the corner of the page, not a row.
+    expect(text).not.toContain("Assistant");
+    expect(text).not.toContain("Thread helper");
     expect(text.indexOf("Orchestrator")).toBeLessThan(text.indexOf("Thread lead"));
     // A role row is drawn as its own section, so its row actions (unpin here) stay right.
     await expect.element(screen.getByTestId("row-lead")).toHaveTextContent("Thread lead (pinned)");
@@ -246,7 +247,7 @@ describe("the sidebar's calm hook", () => {
     await expect.element(screen.getByTestId("input")).toHaveTextContent("done");
     expect(screen.getByTestId("input").element().textContent).toBe("done");
     // The role rows go to upstream's list data too, in drawn order with their sections.
-    expect(screen.getByTestId("top").element().textContent).toBe("helper:active,lead:active");
+    expect(screen.getByTestId("top").element().textContent).toBe("lead:active");
     await userEvent.click(screen.getByRole("button", { name: /Other threads/ }));
     await expect.element(screen.getByTestId("input")).toHaveTextContent("worker,done");
     localStorage.removeItem(CALM_OTHER_EXPANDED_KEY);

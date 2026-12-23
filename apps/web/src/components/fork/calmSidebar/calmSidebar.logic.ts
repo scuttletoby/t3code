@@ -24,13 +24,13 @@ export type CalmSidebarView =
   /** Upstream's list: calm is off with no assistant kept, a search runs, or there are no threads. */
   | { readonly kind: "off" }
   /**
-   * Calm is off, but a server keeps an assistant (`assistant.enabled`): its thread alone is
-   * drawn on top; the rest is upstream's list.
+   * A server keeps an assistant (`assistant.enabled`) and calm is off or has no orchestrator to put
+   * on top: upstream's list without its thread, which has its place in the corner of every page
+   * (fork/assistantPanel).
    */
   | {
       readonly kind: "assistant";
       readonly roleRows: ReadonlyArray<CalmRoleRow<EnvironmentThreadShell>>;
-      readonly now: string;
     }
   /** Calm is on, but no listed thread holds a role: the whole list, and a hint. */
   | { readonly kind: "no-roles" }
@@ -57,8 +57,8 @@ function inFoldedShelf(thread: EnvironmentThreadShell, now: string): boolean {
 }
 
 /**
- * Adds any kept assistant (which lives in Scratch) excluded only by a project scope, so calm-on
- * keeps the assistant on top under any project scope just as calm-off does.
+ * Adds any kept assistant (which lives in Scratch) excluded only by a project scope: it holds a role
+ * in every scope, so calm folds the scope's threads as it does without one.
  */
 export function includeKeptAssistants(
   scopedVisible: ReadonlyArray<EnvironmentThreadShell>,
@@ -98,15 +98,15 @@ function rolesForCalm(
 
 /**
  * The calm view of `visible`, the threads the sidebar lists (with calm on: scope applied plus any
- * kept assistant, no archived or child rows; off: every listed thread, so the kept assistant shows
- * in any scope). `roles` are the resolved roles of every server.
+ * kept assistant, no archived or child rows; off: every listed thread, so the kept assistant is
+ * found in any scope). `roles` are the resolved roles of every server.
  */
 export function calmSidebarView(input: {
   readonly visible: ReadonlyArray<EnvironmentThreadShell>;
   readonly roles: ReadonlyMap<EnvironmentId, ResolvedThreadRoles>;
   readonly enabled: boolean;
   readonly searching: boolean;
-  /** The servers whose assistant is on (`assistant.enabled`); off hides the assistant row in both views. */
+  /** The servers whose assistant is on (`assistant.enabled`); off leaves its thread an ordinary row. */
   readonly assistantOn?: ReadonlySet<EnvironmentId>;
   /** For "snoozed now"; the clock by default. */
   readonly now?: string;
@@ -119,6 +119,10 @@ export function calmSidebarView(input: {
     input.enabled,
   );
   if (partition.kind !== "calm") return { kind: partition.kind };
+  // Only an assistant, which has no row: with nothing on top, folding the rest would empty the list.
+  if (!partition.roleRows.some((row) => row.role === "orchestrator")) {
+    return keptAssistantView(input);
+  }
   const now = input.now ?? new Date().toISOString();
   const folded = partition.otherThreads.filter((thread) => !inFoldedShelf(thread, now));
   return {
@@ -131,7 +135,7 @@ export function calmSidebarView(input: {
   };
 }
 
-/** Calm off: the kept assistants' threads on top, or upstream's list when there is none. */
+/** No calm rows: the kept assistants' threads left out, or upstream's list when there is none. */
 function keptAssistantView(input: Parameters<typeof calmSidebarView>[0]): CalmSidebarView {
   const on = input.assistantOn;
   if (on === undefined || on.size === 0) return { kind: "off" };
@@ -142,7 +146,7 @@ function keptAssistantView(input: Parameters<typeof calmSidebarView>[0]): CalmSi
       : [],
   );
   if (roleRows.length === 0) return { kind: "off" };
-  return { kind: "assistant", roleRows, now: input.now ?? new Date().toISOString() };
+  return { kind: "assistant", roleRows };
 }
 
 /** The list section a role row is drawn as: its own state, so its row actions stay right. */
@@ -151,7 +155,6 @@ export type CalmRowSection = "pinned" | "active" | "snoozed" | "settled";
 /** A role row as the sidebar draws it and its list holds it. */
 export interface CalmListRow {
   readonly thread: EnvironmentThreadShell;
-  readonly role: "assistant" | "orchestrator";
   readonly section: CalmRowSection;
 }
 
@@ -166,25 +169,18 @@ function calmRowSection(thread: EnvironmentThreadShell, now: string): CalmRowSec
   return section === "working" ? "active" : section;
 }
 
-/** The role rows in the order they are drawn: the assistant, then the orchestrators. */
+/** The role rows as they are drawn: the orchestrators. The assistant is in the corner, not here. */
 export function calmListRows(view: CalmSidebarView): ReadonlyArray<CalmListRow> {
-  if (view.kind !== "calm" && view.kind !== "assistant") return [];
-  const rows = view.roleRows.map((row) => ({
-    thread: row.thread,
-    role: row.role,
-    section: calmRowSection(row.thread, view.now),
-  }));
-  return [
-    ...rows.filter((row) => row.role === "assistant"),
-    ...rows.filter((row) => row.role === "orchestrator"),
-  ];
+  if (view.kind !== "calm") return [];
+  return view.roleRows
+    .filter((row) => row.role === "orchestrator")
+    .map((row) => ({ thread: row.thread, section: calmRowSection(row.thread, view.now) }));
 }
 
 /**
- * The thread keys the sidebar's own list leaves out: the role rows (drawn on top), the
- * sub-orchestrators and gardeners and, while the group is closed, the folded threads but the open
- * one
- * (`routeRowThreadKey`).
+ * The thread keys the sidebar's own list leaves out: the role rows (drawn on top, or the assistant
+ * in its corner), the sub-orchestrators and gardeners and, while the group is closed, the folded
+ * threads but the open one (`routeRowThreadKey`).
  */
 export function calmHiddenKeys(
   view: CalmSidebarView,

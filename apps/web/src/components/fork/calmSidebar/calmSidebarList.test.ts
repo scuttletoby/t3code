@@ -59,34 +59,23 @@ const calmRows = (visible: ReadonlyArray<EnvironmentThreadShell>) =>
   );
 
 describe("role rows as drawn", () => {
-  it("the assistant comes first, then the orchestrators in list order, whatever the list order", () => {
+  it("the orchestrators in list order; the assistant is in the corner, not here", () => {
     const rows = calmRows([
       shell("site-lead", site),
       shell("worker", game),
       shell("helper", site),
       shell("game-lead", game),
     ]);
-    expect(rows.map((row) => [row.thread.id, row.role])).toEqual([
-      ["helper", "assistant"],
-      ["site-lead", "orchestrator"],
-      ["game-lead", "orchestrator"],
-    ]);
+    expect(rows.map((row) => row.thread.id)).toEqual(["site-lead", "game-lead"]);
   });
 
   it("each row's section is its own state, by upstream's rule: snoozed before settled before pinned", () => {
-    const rows = calmRows([
-      shell("helper", site, { pinnedAt: NOW }),
-      shell("game-lead", game, {
-        settledOverride: "settled",
-        snoozedUntil: "2026-11-28T00:00:00.000Z",
-      }),
-      shell("site-lead", site, { settledOverride: "settled" }),
-    ]);
-    expect(rows.map((row) => [row.thread.id, row.section])).toEqual([
-      ["helper", "pinned"],
-      ["game-lead", "snoozed"],
-      ["site-lead", "settled"],
-    ]);
+    const section = (changes: Record<string, unknown>) =>
+      calmRows([shell("game-lead", game, { pinnedAt: NOW, ...changes })]).map((row) => row.section);
+    const snoozedUntil = "2026-11-28T00:00:00.000Z";
+    expect(section({})).toEqual(["pinned"]);
+    expect(section({ settledOverride: "settled" })).toEqual(["settled"]);
+    expect(section({ settledOverride: "settled", snoozedUntil })).toEqual(["snoozed"]);
   });
 
   it("calm off, no role held or a search running: no role rows", () => {
@@ -103,10 +92,9 @@ describe("role rows as drawn", () => {
 });
 
 describe("role rows in upstream's list data", () => {
-  const helper = shell("helper", site);
   const lead = shell("game-lead", game, { settledOverride: "settled" });
   const siteLead = shell("site-lead", site, { snoozedUntil: "2026-11-28T00:00:00.000Z" });
-  const top: Top = calmRows([helper, lead, siteLead]);
+  const top: Top = calmRows([lead, siteLead]);
   const otherSettled = shell("old", game, { settledOverride: "settled" });
   const otherSnoozed = shell("later", game, { snoozedUntil: "2026-11-28T00:00:00.000Z" });
 
@@ -120,23 +108,20 @@ describe("role rows in upstream's list data", () => {
   });
 
   it("role rows lead the order in drawn order, and each gets its own section", () => {
-    expect(topThreads(top).map((thread) => thread.id)).toEqual([
-      "helper",
-      "game-lead",
-      "site-lead",
-    ]);
+    expect(topThreads(top).map((thread) => thread.id)).toEqual(["game-lead", "site-lead"]);
     const sections = new Map<string, SidebarSection>([["kept", "active"]]);
     setTopSections(sections, top);
     expect(Object.fromEntries(sections)).toEqual({
       kept: "active",
-      [calmThreadKey(helper)]: "active",
       [calmThreadKey(lead)]: "settled",
       [calmThreadKey(siteLead)]: "snoozed",
     });
   });
 
   it("no parked role row: upstream's own settled and snoozed sets stand", () => {
-    expect(parkedKeys(calmRows([helper]), [otherSettled], [otherSnoozed])).toEqual({});
+    expect(
+      parkedKeys(calmRows([shell("game-lead", game)]), [otherSettled], [otherSnoozed]),
+    ).toEqual({});
   });
 
   it("parked role rows join upstream's settled and snoozed sets, which keep their own rows", () => {
@@ -153,9 +138,8 @@ describe("role rows in upstream's list data", () => {
 });
 
 describe("role rows a drag can pick up", () => {
-  const helper = shell("helper", site);
   const lead = shell("game-lead", game, { settledOverride: "settled" });
-  const top: Top = calmRows([helper, lead]);
+  const top: Top = calmRows([lead]);
   const away = EnvironmentId.make("away");
   const awayLead = { ...shell("site-lead", site), environmentId: away } as EnvironmentThreadShell;
   const config = { environment: { capabilities: {} } } as unknown as Pick<
@@ -176,17 +160,13 @@ describe("role rows a drag can pick up", () => {
       serverConfigs: new Map([[local, config]]),
       connectedEnvironmentIds: [local],
     });
-    expect([...(keys.draggableThreadKeys ?? [])]).toEqual([
-      "worker-key",
-      calmThreadKey(helper),
-      calmThreadKey(lead),
-    ]);
+    expect([...(keys.draggableThreadKeys ?? [])]).toEqual(["worker-key", calmThreadKey(lead)]);
     // Upstream's own set is not changed in place (its partition may be cached).
     expect([...upstream.draggableThreadKeys]).toEqual(["worker-key"]);
   });
 
   it("a role row whose machine is not connected or has no config stays put, as upstream's rows do", () => {
-    const rows: Top = [...top, { thread: awayLead, role: "orchestrator", section: "active" }];
+    const rows: Top = [...top, { thread: awayLead, section: "active" }];
     const connectedOnly = dragKeys(upstream, {
       forkTop: rows,
       serverConfigs: new Map([[local, config]]),
