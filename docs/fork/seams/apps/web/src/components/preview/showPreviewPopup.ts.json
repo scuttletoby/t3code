@@ -1,0 +1,11 @@
+{
+  "why": "A popup of a page an agent drives opens the right panel through the same call as a person's click, and a person opening the right panel closes the assistant (assistant panel, #2614): one line says it was the page (fork/assistantPanel/assistantPanelStore.ts).",
+  "added": [],
+  "announced": {
+    "since": "2026-12-23",
+    "added": [
+      "import { markPageOpenedPanel } from \"~/components/fork/assistantPanel/assistantPanelStore\"; // Fork (assistant panel)",
+      "markPageOpenedPanel(threadRef); // Fork (assistant panel)"
+    ]
+  }
+}
