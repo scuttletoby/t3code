@@ -1,6 +1,6 @@
 /**
  * Fork (assistant icon badge): the app-icon count is 1 while the assistant role's thread has the
- * assistant card's badge (calmHome.logic.ts), else 0. Pure rules over atoms and a backend passed
+ * assistant's face says it is new or a question (assistantThreadMood.ts), else 0. Pure rules over atoms and a backend passed
  * in; installForkAssistantIconBadge.ts wires the phone's own. Docs: docs/fork/README.md.
  */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/shell";
@@ -12,7 +12,7 @@ import { type ResolvedThreadRoles, threadRole } from "@t3tools/client-runtime/st
 import type { EnvironmentId, ScopedThreadRef } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
 
-import { assistantCardBadge } from "../calmSidebar/calmHome.logic";
+import { assistantThreadMood } from "../assistantFace/assistantThreadMood";
 
 /**
  * The count the icon should show; null: no thread holds the assistant role, so leave it; undefined:
@@ -22,7 +22,7 @@ import { assistantCardBadge } from "../calmSidebar/calmHome.logic";
 export type AssistantIconCount = 0 | 1 | null | undefined;
 
 /**
- * Over every connected server's assistant: 1 when any has the card's badge. Else not known yet
+ * Over every connected server's assistant: 1 when any has a ring on its face. Else not known yet
  * while any enabled server's roles have not loaded; else null while none points at a thread that
  * can hold the role (missing, archived or a child thread counts as none), else 0.
  */
@@ -43,7 +43,8 @@ export function createAssistantIconCountAtom(input: {
       if (roles.assistant === null) continue;
       const thread = get(input.threadShellAtom({ environmentId, threadId: roles.assistant }));
       if (thread === null || threadRole(thread, roles) !== "assistant") continue;
-      if (assistantCardBadge(thread) !== null) return 1;
+      const mood = assistantThreadMood(thread);
+      if (mood === "question" || mood === "new") return 1;
       count = 0;
     }
     const catalog = get(input.catalogValueAtom);

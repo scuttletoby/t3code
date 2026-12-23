@@ -5,9 +5,9 @@
  */
 import "./assistantFace.css";
 
-import { cn } from "~/lib/utils";
+import type { AssistantFaceMood } from "@t3tools/client-runtime/state/thread-roles";
 
-export type AssistantFaceMood = "quiet" | "new" | "working" | "question";
+import { cn } from "~/lib/utils";
 
 export function AssistantFaceIcon(props: {
   readonly mood?: AssistantFaceMood;

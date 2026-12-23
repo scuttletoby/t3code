@@ -4,18 +4,13 @@
     "import { useForkCalmHome } from \"../../fork/calmSidebar/useForkCalmHome\"; // Fork (calm sidebar)",
     "// Fork (calm sidebar): role rows on top, other threads folded (fork/calmSidebar).",
     "const forkCalm = useForkCalmHome(props, scopedProjectGroup, selectedThreadKey, now);",
-    "{...forkCalm.listProps(threadListItems, renderItem)}"
-  ],
-  "announced": {
-    "since": "2026-12-23",
-    "added": [
-      "import { useForkHomeFace } from \"../../fork/assistantFace/useForkHomeFace\"; // Fork (assistant)",
-      "// Fork (assistant): its face over the list, which ends above it (fork/assistantFace).",
-      "const forkFace = useForkHomeFace(noticeClearance, selectedThreadKey, selectionMode);",
-      "forkFace.clearance, // Fork (assistant)",
-      "{forkFace.face /* Fork (assistant) */}",
-      "{forkFace.face /* Fork (assistant) */}",
-      "{forkFace.face /* Fork (assistant) */}"
-    ]
-  }
+    "{...forkCalm.listProps(threadListItems, renderItem)}",
+    "import { useForkHomeFace } from \"../../fork/assistantFace/useForkHomeFace\"; // Fork (assistant)",
+    "// Fork (assistant): its face over the list, which ends above it (fork/assistantFace).",
+    "const forkFace = useForkHomeFace(noticeClearance, selectedThreadKey, selectionMode);",
+    "forkFace.clearance, // Fork (assistant)",
+    "{forkFace.face /* Fork (assistant) */}",
+    "{forkFace.face /* Fork (assistant) */}",
+    "{forkFace.face /* Fork (assistant) */}"
+  ]
 }

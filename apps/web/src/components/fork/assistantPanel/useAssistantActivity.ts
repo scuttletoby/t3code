@@ -2,6 +2,12 @@
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import { derivePendingThreadRequests } from "@t3tools/client-runtime/state/thread-requests";
+import {
+  type AssistantFaceMood,
+  assistantMood,
+  type UnseenReplies,
+  unseenReplies,
+} from "@t3tools/client-runtime/state/thread-roles";
 import { hasUnseenCompletion } from "@t3tools/client-runtime/state/thread-status";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 
@@ -11,9 +17,7 @@ import {
   useThreadProjection,
 } from "../../../state/entities";
 import { useUiStateStore } from "../../../uiStateStore";
-import type { AssistantFaceMood } from "../assistantLook/AssistantFaceIcon";
 import { resolveThreadLastVisitedAt } from "../../Sidebar.logic";
-import { assistantMood, type UnseenReplies, unseenReplies } from "./assistantPanel.logic";
 
 export function useAssistantActivity(threadRef: ScopedThreadRef): {
   readonly mood: AssistantFaceMood;

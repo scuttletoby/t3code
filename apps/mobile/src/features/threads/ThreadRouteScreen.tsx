@@ -153,6 +153,7 @@ import {
   type ThreadUnavailableReason,
 } from "./thread-route-hydration";
 import { ThreadHeader } from "./ThreadHeader";
+import { useForkAssistantSubtitle } from "../../fork/assistantFace/forkThreadHeader"; // Fork (assistant)
 import { resumeThread } from "@t3tools/client-runtime/state/resume-thread";
 import {
   useAndroidWorkspaceBack,
@@ -712,11 +713,13 @@ function ThreadRouteHeader(
     : null;
   const subtitle =
     statusLabel ?? [projectTitle, environmentLabel, originLabel].filter(Boolean).join(" · ");
+  const forkSubtitle = useForkAssistantSubtitle(props); // Fork (assistant)
   return (
     <ThreadHeader
       {...headerProps}
       subtitle={subtitle}
       subtitleAccent={statusLabel !== null && statusAccent}
+      {...forkSubtitle} // Fork (assistant)
     />
   );
 }

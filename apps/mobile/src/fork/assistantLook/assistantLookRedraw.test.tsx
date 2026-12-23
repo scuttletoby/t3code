@@ -125,6 +125,9 @@ vi.mock("react-native", () => ({
       props.children,
     ),
 }));
+vi.mock("../assistantFace/AssistantFace", () => ({
+  AssistantFace: () => createElement("i", { "data-face": "" }),
+}));
 vi.mock("../../components/PierreEntryIcon", () => ({ PierreEntryIcon: () => null }));
 vi.mock("../../components/ui/AppText", () => ({
   AppText: ({ children }: { children?: ReactNode }) => createElement("span", null, children),
@@ -495,7 +498,7 @@ describe("assistant look on rows already drawn", () => {
     return {
       // The face's backdrop is the bubble's only element with this class.
       bubbles: () => container.querySelectorAll(".bg-user-bubble").length,
-      faces: () => container.querySelectorAll(".bg-primary").length,
+      faces: () => container.querySelectorAll("[data-face]").length,
       frameWidth: () =>
         Number(container.querySelector("[data-frame-width]")?.getAttribute("data-frame-width")),
     };

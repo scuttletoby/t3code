@@ -20,6 +20,7 @@ import { View } from "react-native";
 
 import { htmlRenderRowHeight } from "../../features/threads/HtmlRenderWebView";
 import type { ThreadFeedRow } from "../../features/threads/pending-thread-feed";
+import { AssistantFace } from "../assistantFace/AssistantFace";
 import {
   CARD_INDENT,
   cardColumnWidth,
@@ -76,30 +77,13 @@ export function useLook(environmentId: EnvironmentId, threadId: ThreadId): Look 
   return enabled && isAssistant ? ON_LOOK : OFF_LOOK;
 }
 
-const FACE = {
-  position: "absolute",
-  top: 0,
-  left: -(FACE_SIZE + FACE_GAP),
-  width: FACE_SIZE,
-  height: FACE_SIZE,
-  borderRadius: FACE_SIZE / 2,
-  gap: FACE_SIZE * 0.2,
-  paddingBottom: FACE_SIZE * 0.12,
-} as const;
-const EYE_SIZE = 4;
-const EYE = { width: EYE_SIZE, height: EYE_SIZE, borderRadius: EYE_SIZE / 2 } as const;
+const FACE_PLACE = { position: "absolute", top: 0, left: -(FACE_SIZE + FACE_GAP) } as const;
 
-/** The assistant's face: a circle with two eyes, no animation, in the margin left of its row. */
-function FaceCircle() {
+/** The assistant's one face, standing still, in the margin left of its row. */
+function RowFace() {
   return (
-    <View
-      pointerEvents="none"
-      accessible={false}
-      className="flex-row items-center justify-center bg-primary"
-      style={FACE}
-    >
-      <View className="bg-primary-foreground" style={EYE} />
-      <View className="bg-primary-foreground" style={EYE} />
+    <View pointerEvents="none" style={FACE_PLACE}>
+      <AssistantFace size={FACE_SIZE} />
     </View>
   );
 }
@@ -118,7 +102,7 @@ export function Face(props: { readonly look: Look }) {
         accessible={false}
         className="absolute inset-0 rounded-2xl rounded-tl-md bg-user-bubble"
       />
-      <FaceCircle />
+      <RowFace />
     </>
   );
 }
@@ -133,7 +117,7 @@ const BESIDE_FACE = { position: "relative", marginLeft: CARD_INDENT } as const;
 export function BesideFace(props: { readonly row: ReactNode }) {
   return (
     <View style={BESIDE_FACE}>
-      <FaceCircle />
+      <RowFace />
       {props.row}
     </View>
   );
