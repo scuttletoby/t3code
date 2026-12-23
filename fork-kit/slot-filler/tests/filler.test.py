@@ -3605,6 +3605,51 @@ class ItemCapacity(Base):
         self.assertEqual(self.started_ids(), ['w1'])
         self.assertEqual(self.w.ran[-1], ['cap', '3072'])
 
+    def frees_after(self, calls, *keys):
+        """The capacity commands `keys` say OK from the (calls+1)th command on: memory comes free mid-pass."""
+        real = self.w.run
+
+        def run(args):
+            out = real(args)
+            if len(self.w.ran) == calls:
+                self.w.capacity.update({k: (0, 'available=5000MB swapfree=4000MB\nOK\n') for k in keys})
+            return out
+        return patch.object(self.w, 'run', run)
+
+    def test_a_later_item_asking_as_much_never_takes_memory_an_earlier_one_was_refused(self):
+        # #2695, one pass: priority 100 (3072 MB) and 99 (1536 MB) refused NOT OK, then memory came free and the
+        # priority 30 writer (3072 MB) took the slot 11 s later
+        self.w.capacity[('cap', '3072')] = (1, 'NOT OK\n')
+        self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
+        self.item('fleet', capacityMb=3072, priority=100)
+        self.item('body', capacityMb=1536, priority=99)
+        self.item('sweep', capacityMb=3072, priority=30)
+        with self.frees_after(2, ('cap', '3072'), ('cap', '1536')):
+            self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertEqual(self.w.ran, [['cap', '3072'], ['cap', '1536']])     # sweep is not asked
+        self.assertTrue(any('waiting sweep:' in l and 'local keeps its memory for body (refused 1536 MB there this '
+                            'pass)' in l for l in self.log_lines()), self.log_lines())
+        self.run_filler()                                         # the next pass asks in priority order again:
+        self.assertEqual(self.started_ids(), ['body', 'fleet'])   # local's two writer slots
+
+    def test_a_smaller_item_starts_while_the_refused_mb_do_not_fit_and_waits_when_they_come_free(self):
+        self.w.capacity[('cap', '3072')] = (1, 'NOT OK\n')
+        self.w.capacity[('cap',)] = (0, 'available=1500MB swapfree=1100MB\nOK\n')
+        self.item('big', capacityMb=3072, priority=2)
+        self.item('l1', kind='lens', priority=1)
+        self.item('l2', kind='lens', priority=1)
+        self.item('w9', capacityMb=1536)                          # 1536 < 3072: asked as before, and starts
+        with self.frees_after(4, ('cap', '3072')):                # big, l1 and its look at 3072, l2
+            self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])              # 3072 still did not fit when l1 asked
+        lines = self.log_lines()
+        self.assertTrue(any('waiting l2:' in l and 'local has 3072 MB again for big, which goes first next pass' in l
+                            for l in lines), lines)
+        self.assertTrue(any('waiting w9:' in l and 'local has 3072 MB again for big' in l for l in lines), lines)
+        self.run_filler()
+        self.assertIn('big', self.started_ids())
+
     def test_an_item_without_capacity_mb_is_checked_with_the_kind_number_as_before(self):
         self.w.capacity[('cap', '3072')] = (1, 'NOT OK\n')
         self.item('w0')
@@ -7074,6 +7119,12 @@ MUTATIONS = {
     'add --check takes no lock': (
         "    if check:\n        return add_locked(", "    if False:\n        return add_locked(",
         'AddItem.test_check_writes_nothing'),
+    'a later item asking as much is not asked after an earlier refusal there': (
+        "        if bar and need is not None and need >= bar[0]:\n", "        if False:\n",
+        'ItemCapacity.test_a_later_item_asking_as_much_never_takes_memory_an_earlier_one_was_refused'),
+    'a smaller item waits when the refused MB come free': (
+        "        if bar and not self.capacity(name, bar[2], bar[0]):\n", "        if False:\n",
+        'ItemCapacity.test_a_smaller_item_starts_while_the_refused_mb_do_not_fit_and_waits_when_they_come_free'),
     'an item asks for its own capacityMb': (
         "            command[-1] = str(max(mb, int(command[-1])))\n", "            pass\n",
         'ItemCapacity.test_an_item_with_capacity_mb_waits_while_that_number_is_refused_and_starts_when_it_passes'),
