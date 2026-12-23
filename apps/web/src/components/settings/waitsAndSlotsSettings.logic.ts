@@ -122,6 +122,15 @@ export const WAIT_FOR_NUMBER_FIELDS: ReadonlyArray<NumberFieldSpec<NumberKey<Wai
     min: 1,
     step: 1,
   },
+  {
+    key: "keepCacheWarmPings",
+    title: "Keep a waiting child's cache warm",
+    description:
+      "An idle delegated child with an open wait gets a one-line turn before its Claude prompt cache expires, so its wake does not rebuild the cache. At most this many in a row; 0 turns it off.",
+    unit: "turns",
+    min: 0,
+    step: 1,
+  },
 ];
 
 /** The `agentSlots` numbers besides the per-account map. */
