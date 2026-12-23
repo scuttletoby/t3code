@@ -475,8 +475,8 @@ def refused(cfg, env, event):
         return f'repository {env.get("GITHUB_REPOSITORY")!r}, not {repo}'
     ref = env.get('GITHUB_WORKFLOW_REF') or ''
     # The release workflow (CONFIG["release"]["workflow"]) is trusted only as a manual run of, or a push to, a
-    # trusted branch of this repository (#2573 option 2: a push run's re-run may take the owner's Mac when GitHub had
-    # no runner). Its workflow_call from the upstream sync (fork-follow.yml) carries the caller's workflow ref, so it
+    # trusted branch of this repository (a push run may take the owner's Mac, at its first attempt or at the rescue's
+    # re-run from route when GitHub had no runner). Its workflow_call from the upstream sync (fork-follow.yml) carries the caller's workflow ref, so it
     # is never trusted here: the sync's release stays GitHub-hosted (owner decision 2026-11-12).
     release = release_workflow(cfg)
     is_release = bool(release) and ref.startswith(f'{repo}/{release}@')
@@ -1105,11 +1105,11 @@ def route_release(cfg, env, event, now=time.time, nonce=None, release_check=rele
     """{release job: runs-on labels} for the jobs that go to the release pool, {} for all GitHub-hosted. Only for a
     trusted run (`refused`: a manual run of the release workflow on a trusted branch by a trusted actor, or a push to
     one) in auto, and only when the pool's dispatcher reported a free slot within beacon_fresh_seconds: the owner's Mac
-    is awake, on power, with its lid open and memory free (its launcher's `fits`). A push run's first attempt is always
-    GitHub-hosted (hosted first, #2573 option 2): only a later attempt that runs route again (the rescue's re-run of
-    route when GitHub had no hosted runner, rescue_hosted, or a person's) may use the pool. Each label ends with
-    -a<this attempt>, so a re-run of failed jobs (which does not re-run route) never asks for it: its jobs take the
-    hosted runner instead."""
+    is awake, on power, with its lid open and memory free (its launcher's `fits`). That holds for a push run's first
+    attempt too (Mac first, owner decision 2026-12-23): no release waits ~15 minutes for GitHub to give up on a hosted
+    macOS runner. Each label ends with -a<this attempt>, so a re-run of failed jobs (which does not re-run route, as
+    the rescue's way back from a Mac that slept, stalled or failed) never asks for it: its jobs take the hosted runner
+    instead."""
     rel = cfg.get('release')
     if not rel:
         return {}
@@ -1122,10 +1122,6 @@ def route_release(cfg, env, event, now=time.time, nonce=None, release_check=rele
             'the release pool)')
         return {}
     attempt = int(env.get('GITHUB_RUN_ATTEMPT') or 1)
-    if env.get('GITHUB_EVENT_NAME') == 'push' and attempt < 2:
-        say('GitHub-hosted: a push run tries GitHub-hosted first; when GitHub has no runner for a macOS job, the '
-            'rescue re-runs route, which may then send the jobs to the release pool')
-        return {}
     pool = rel['pool']
     free, why = beacon_free(cfg, pool, env, vars_read_at(env, now()))
     if why or free < 1:
@@ -1388,8 +1384,8 @@ def newer_push_run(cfg, gh, run):
 def pool_rerun(cfg, env, run, every, lost, now):
     """(the run's route job, None) when a release run that GitHub lost for want of a hosted runner should be re-run
     from its route, so that route may give its macOS jobs the release pool (the owner's Mac, #2573 option 2); else
-    (None, why it is re-run GitHub-hosted). Only a push run (a manual run already asked for the Mac in its route, and
-    its re-run by github-actions is never trusted), only when every lost job is a hosted macOS job and no macOS job of
+    (None, why it is re-run GitHub-hosted). Only a push run, whose first route found the Mac busy or away (a manual
+    run's re-run by github-actions is never trusted), only when every lost job is a hosted macOS job and no macOS job of
     the run succeeded (re-running route re-runs every job after it: the build, then its check), only in auto, and only
     when the pool's dispatcher reports a free slot now. route itself decides again at attempt 2 (trust, heartbeat,
     the commit), so a Mac that went away since gives GitHub-hosted, as before."""
@@ -1419,8 +1415,8 @@ def rescue_hosted(cfg, env, gh, run, every, lost, now=time.time):
     """A release run that GitHub ended because no hosted runner took a job (#2573): its failed jobs are re-run once,
     unless it is not the first trusted attempt, another job failed on its own (our code ran there: never re-run past
     a red), or a newer push run carries its commits. A push run whose lost jobs are macOS jobs is re-run from its
-    route instead when the release pool has a free slot (pool_rerun): GitHub-hosted first, the owner's Mac when
-    GitHub had none. Whatever is decided, the log says GitHub had no runner."""
+    route instead when the release pool has a free slot (pool_rerun): its first attempt went GitHub-hosted because the
+    Mac was busy or away, and GitHub then had no runner either. Whatever is decided, the log says GitHub had no runner."""
     names = ', '.join(str(j.get('name')) for j in lost)
     head = f'run {run["id"]}: GitHub had no hosted runner for {names} (it ended the job, no step ran)'
     why = hosted_refused(cfg, run)
@@ -1470,8 +1466,8 @@ def rescue_release(cfg, env, gh, now=time.time):
     dependents; the pool's jobs are a chain, the check needs the build): a red of the release's own is left to a
     person, never retried here only because the Mac's job also failed.
 
-    A run with nothing of the pool to rescue (a push run's first attempt never uses the pool) whose GitHub-hosted job
-    no runner took goes to rescue_hosted (#2573); a push run's re-run from there may use the pool (pool_rerun)."""
+    A run with nothing of the pool to rescue (route sent it GitHub-hosted) whose GitHub-hosted job no runner took
+    goes to rescue_hosted (#2573); a push run's re-run from there may use the pool (pool_rerun)."""
     rel = cfg.get('release')
     if not rel:
         say('no release pool in the config: nothing to rescue')

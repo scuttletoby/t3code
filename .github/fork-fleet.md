@@ -1033,8 +1033,8 @@ clocks that disagree, a run that stopped half-way) is in the script's header.
 ## The release pool (the owner's Mac builds the release's macOS jobs)
 
 `fork-release.yml` builds its macOS arm64 app and checks its signatures on the
-owner's Mac when the Mac is free (a manual run; a push run only when GitHub had
-no hosted macOS runner, step 6), and on GitHub-hosted `macos-26` otherwise. The
+owner's Mac when the Mac is free (a manual run or a push run, from its first
+attempt), and on GitHub-hosted `macos-26` otherwise. The
 Linux and Windows builds stay GitHub-hosted: they need `sudo apt` (Linux) or a
 Windows host (no Windows pool exists), and hosted minutes are free on a public
 repository. The macOS job is the one that waits: GitHub's macOS queue once held
@@ -1053,8 +1053,8 @@ one: `workflow_mismatch`).
 trusted branch (`main`), whose workflow ref is that same file on that branch, in
 this repository, started and triggered by a trusted actor; a push the upstream
 sync made (its tag, as for fork-tests) is refused. One re-run by
-`github-actions` is trusted too: attempt 2 of such a push run, which is the
-rescue's re-run from `route` (step 5 below). It builds the same pushed commit
+`github-actions` is trusted too: attempt 2 of such a push run, the rescue's
+re-run (step 4: failed jobs, GitHub-hosted; step 6: from `route`). It builds the same pushed commit
 from the same workflow file; who asked for the re-run changes nothing that runs.
 Everything else is refused: the upstream sync's release (a `workflow_call`: the
 workflow ref is `fork-follow.yml`), a pull request, a run of another branch or a
@@ -1075,9 +1075,10 @@ building and signing there, and why the rule is this narrow.
 **Flow.**
 
 1. `route` (hosted, beside `build_bundle`) runs `fork-fleet.py route-release`.
-   A push run's first attempt is always GitHub-hosted (GitHub-hosted first).
-   With the setting `auto`, a trusted run (a manual run, or a push run's later
-   attempt) and a fresh heartbeat with a free slot, it gives each macOS job the
+   With the setting `auto`, a trusted run (a manual run or a push run, from its
+   first attempt: owner decision 2026-12-23, so no release waits about 15
+   minutes for GitHub to give up on a hosted macOS runner) and a fresh
+   heartbeat with a free slot, it gives each macOS job the
    labels `[fleet-mac-t3code,
    fleet-mac-t3code-JOB-NONCE-aATTEMPT]`; otherwise nothing, and the jobs use
    `vars.FORK_MACOS_RUNNER || macos-26` as before. A `route` that fails gives
@@ -1107,23 +1108,22 @@ building and signing there, and why the rule is this narrow.
    newer push run exists (that one carries the commits; an old run re-run behind
    it would hold up the next). Otherwise, and when the re-run is not taken
    either, the rescue writes an error that says GitHub had no runner.
-6. The owner's Mac closes that gap for push runs (#2573 option 2, owner
-   decision 2026-12-22). When the lost jobs of a push run are all hosted macOS
-   jobs, no macOS job of the run succeeded, the setting is `auto` and the Mac's
-   heartbeat reports a free slot, the rescue re-runs the run's `Route macOS
-   jobs` job (`actions/jobs/<id>/rerun`, which re-runs every job that needs it:
-   the macOS build, its check, `release_watch`, then assemble and publish)
-   instead of its failed jobs. That is attempt 2, so `route` decides again (the
-   trust rule, the heartbeat, the commit on `main`) and gives the Mac's labels,
-   or nothing when the Mac went away meanwhile (GitHub-hosted, as before).
-   Mac asleep, off or busy later: the watch cancels after `stuck_seconds`, and
-   the rescue re-runs the failed jobs GitHub-hosted (attempt 3, which nothing
-   trusts or rescues again). A manual run already asked for the Mac in its own
-   route, so a manual run that GitHub lost is re-run GitHub-hosted. Every
-   other case is step 5's. Why the rescue and not `route` at attempt 1: `route`
-   runs before anyone knows whether GitHub has a runner; a hosted job is ended
-   only after about 15 minutes with GitHub's annotation, and only the rescue
-   sees that.
+6. The way back for a push run. Its first attempt goes to the Mac when the Mac
+   is free (step 1); a Mac that sleeps, stalls or fails there ends in step 3's
+   cancel or a failed job, and step 4 re-runs the failed jobs GitHub-hosted
+   (attempt 2: `route` does not run again, so its labels are not theirs). A
+   hosted failure of that attempt 2 is a person's: step 5 re-runs only a first
+   attempt. When the first `route` found the Mac busy or away and GitHub then
+   lost the hosted macOS jobs, the Mac can still close that gap (#2573 option
+   2): when the lost jobs are all hosted macOS jobs, no macOS job of the run
+   succeeded, the setting is `auto` and the heartbeat reports a free slot, the
+   rescue re-runs the run's `Route macOS jobs` job (`actions/jobs/<id>/rerun`,
+   which re-runs every job that needs it: the macOS build, its check,
+   `release_watch`, then assemble and publish) instead of its failed jobs. That
+   is attempt 2, so `route` decides again (the trust rule, the heartbeat, the
+   commit on `main`), and a Mac that fails it then is rescued once more,
+   GitHub-hosted (attempt 3, which nothing trusts or rescues again). A manual
+   run that GitHub lost is re-run GitHub-hosted (step 5).
 
    Only macOS. The Linux build needs `sudo apt` and a GitHub-hosted image, and
    fleet runners have no sudo (`vm`, `pc`: Linux one-job runners in their own
