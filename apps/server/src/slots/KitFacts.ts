@@ -1,10 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- lstat, readlink and owner ids, path by path, which FileSystem does not give.
 /**
- * Fork (dynamic slots D8): the slot gate asks the host kit's `heavy facts` (free/v1, FREE.md), which
- * sees heavy's jobs, reservations and other users' work. Linux: root's install; macOS: this
- * user's own (`heavy-install install-user`, the kit's "macos" tier). Its path is judged part by
- * part as `free_contract.py` judges a free script (root's or this user's, no one else may change
- * it).
+ * Fork (dynamic slots D8): the slot gate asks the host kit's `heavy facts` (free/v1, FREE.md):
+ * root's install on Linux, this user's own on macOS. Its path is judged part by part as
+ * `free_contract.py` judges a free script (root's or this user's, no one else may change it).
  */
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
