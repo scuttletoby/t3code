@@ -127,6 +127,7 @@ BASELINE = {
     'pendingDays': (int, 3, _between(1, 60)),
     'sshUsers': (list, ['root'], _users),
     'backups': (list, [], _backups),
+    'subvolumes': (list, [], _paths),
 }
 
 LOGINS = {
