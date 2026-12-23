@@ -219,15 +219,24 @@ export function deriveThreadQueueWorkflowState(
     projection.providerTurns.some(
       (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
     );
-  // Odd state, such as a turn end that did not reach the run: the server closes it on Send now.
-  const activeAttemptStatus =
-    !hasSteerableProviderTurn && activeRun?.status === "running" && activeRun.activeAttemptId
-      ? projection.attempts.find((attempt) => attempt.id === activeRun.activeAttemptId)?.status
-      : undefined;
+  // Odd state, such as a turn end that did not reach the run: its attempt or its provider turn
+  // already ended. The server closes the run on Send now.
+  const endedAttemptId =
+    !hasSteerableProviderTurn && activeRun?.status === "running" ? activeRun.activeAttemptId : null;
   const promoteEndsFinishedRun =
-    activeAttemptStatus !== undefined &&
-    activeAttemptStatus !== "pending" &&
-    activeAttemptStatus !== "running";
+    endedAttemptId != null &&
+    (projection.attempts.some(
+      (attempt) =>
+        attempt.id === endedAttemptId &&
+        attempt.status !== "pending" &&
+        attempt.status !== "running",
+    ) ||
+      projection.providerTurns.some(
+        (turn) =>
+          turn.runAttemptId === endedAttemptId &&
+          turn.status !== "pending" &&
+          turn.status !== "running",
+      ));
   const stopRequested = runStopRequested(projection, activeRun?.id) && !promoteSkipsCompaction;
   const queuedRuns = copySorted(
     getUserQueuedThreadRuns(projection),

@@ -13991,19 +13991,23 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     }
     // A run whose attempt already ended has no turn left to take a steer, and nothing would end
     // it: a parked steer would wait forever. Sending now closes it and starts this message.
+    // The command's read keeps live attempts only, so the ended one is read by its id.
     const targetAttempt =
-      target?.status === "running" && target.activeAttemptId !== null
-        ? projection.attempts.find((attempt) => attempt.id === target.activeAttemptId)
+      command.unattended !== true &&
+      target?.status === "running" &&
+      target.activeAttemptId !== null &&
+      !projection.providerTurns.some(
+        (turn) => turn.runAttemptId === target.activeAttemptId && turn.status === "running",
+      )
+        ? (yield* loadProjectionForCommand(command, ["attempts"], {
+            attemptIds: [target.activeAttemptId],
+          })).attempts[0]
         : undefined;
     if (
-      command.unattended !== true &&
       target !== undefined &&
       targetAttempt !== undefined &&
       targetAttempt.status !== "pending" &&
-      targetAttempt.status !== "running" &&
-      !projection.providerTurns.some(
-        (turn) => turn.runAttemptId === targetAttempt.id && turn.status === "running",
-      )
+      targetAttempt.status !== "running"
     ) {
       yield* emitEvent({
         type: "run.updated",

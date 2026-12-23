@@ -3708,6 +3708,32 @@ it.effect("sending a queued message closes a running run whose attempt already e
       creationSource: "web",
     });
     const providerThreadId = ProviderThreadId.make("provider-thread:ended-attempt");
+    yield* projections.apply({
+      id: EventId.make("event:ended-attempt:provider-thread"),
+      type: "provider-thread.updated",
+      threadId,
+      driver,
+      providerInstanceId: instanceId,
+      occurredAt: now,
+      payload: {
+        id: providerThreadId,
+        appThreadId: threadId,
+        ownerNodeId: null,
+        driver,
+        providerInstanceId: instanceId,
+        providerSessionId: null,
+        nativeThreadRef: null,
+        nativeConversationHeadRef: null,
+        status: "idle",
+        firstRunOrdinal: 1,
+        lastRunOrdinal: 1,
+        handoffIds: [],
+        forkedFrom: null,
+        createdAt: now,
+        updatedAt: now,
+        pendingBackgroundTasks: [],
+      },
+    });
     const dispatch = (name: string) =>
       orchestrator.dispatch({
         type: "message.dispatch",
