@@ -2399,10 +2399,11 @@ class AgentCosts(Case):
     def unit(i, tag='writer', agent='claude'):
         return f't3code-{agent}-{tag}-{i:08x}.scope'
 
-    def finish(self, i, demand_mb, tag='writer', agent='claude', peak_mb=None, reads=(NOW, LATER), folder=None):
+    def finish(self, i, demand_mb, tag='writer', agent='claude', peak_mb=None, reads=(NOW, LATER), folder=None,
+               unit=None):
         """One agent scope that lived with demand_mb and ended; the reads (at `reads`) see it live, then gone.
-        folder: the working folder the agent runs in (its project), else none can be read."""
-        unit = self.unit(i, tag, agent)
+        folder: the working folder the agent runs in (its project), else none can be read. unit: another unit name."""
+        unit = unit or self.unit(i, tag, agent)
         self.m.agent(None, demand_mb, unit=unit, peak_mb=peak_mb, pids=self.started_in(folder) if folder else ())
         for at in reads:
             self.facts('--kind', WRITER, '--fresh', now=at)
@@ -2469,6 +2470,35 @@ class AgentCosts(Case):
             json.dump(data, f)
         d = self.facts('--kind', WRITER, '--fresh', now=LATER)[1]
         self.assertEqual(d['memory']['owedMb'], 6 * (usual - 250) + kept * (machine - usual))
+
+    def test_untagged_agents_learn_their_own_cost_apart_from_the_tagged_writers(self):
+        """#1816: two orchestrator threads (untagged scopes) of a project whose writers run builds were charged that
+        project's writer cost while they used ~250 MB, and held both kept growths (5376 MB). Untagged agents learn
+        their own runs, in a file of their own; once their project has 10, they owe what those give. The tagged
+        writers' cost never moves for them, and until then they owe the writer cost as before."""
+        fork = os.path.join(self.tmp, 'fork')
+        untagged = 't3code-claude-{:08x}.scope'.format
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 2500, folder=fork)                       # tagged writers that run builds
+        writer, usual = learned_mb([2528] * 10, WRITER), cr.usual_mb(RULE, WRITER)
+
+        def owed_of_two():
+            units = [untagged(900 + n) for n in range(2)]
+            for u in units:
+                self.m.agent(None, 250, unit=u, pids=self.started_in(fork))
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+            for u in units:
+                shutil.rmtree(self.m.root + f'{AGENTS}/{u}')
+            return d['memory']['owedMb']
+        self.assertEqual(owed_of_two(), 2 * (usual - 250) + 2 * (writer - usual), 'too few runs: as before')
+        for i in range(RUNS_TO_LOWER):
+            self.finish(100 + i, 250, folder=fork, unit=untagged(100 + i))
+        self.assertEqual(self.runs()[WRITER], [2528] * 10, 'never in the tagged writers\' runs')
+        with open(os.path.join(os.path.dirname(self.state()), 'agent-runs-untagged.json')) as f:
+            self.assertEqual(len([r for r in json.load(f)['runs'][WRITER] if r['mb'] == 256]), 10)
+        self.assertEqual(owed_of_two(), 2 * (usual - 250), 'they owe their own use: no kept growth for them')
+        with open(os.path.join(os.path.dirname(self.state()), 'agent-growth.jsonl')) as f:
+            self.assertEqual(json.loads(f.readlines()[-1])['untagged'], 2)
 
     def test_a_kit_before_v4_beside_this_one_never_drops_projects_and_the_learned_costs_carry_over(self):
         # 12-23: after an update, heavy jobs started before it and a test of an old version ran `heavy facts` of a

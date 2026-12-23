@@ -867,7 +867,13 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   for an agent's own scope whose slot its gate started with a kind (`delegate_task`'s role), which are the runs
   the server learns from; `packages/shared/src/capacity/agent-units.json` is the one list of agent names and tags
   both read. A live tagged scope owes its own kind's cost whatever is asked (a light agent the learned light cost); a terminal, the
-  preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
+  preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run of a kind.
+  **Untagged agents (#1816):** an agent's own scope without a kind (`t3code-claude-<8 hex>.scope`: an orchestrator,
+  the assistant, a thread a person started) keeps its runs in `agent-runs-untagged.json` (the same format and rule,
+  a file of its own, so no kit ever mixes them into the tagged writers' cost). Once its project has 10 such runs in
+  the window, an untagged agent there owes what they give; until then its project's writer cost, as before (one
+  measured case: two orchestrator threads charged 3072 MB each, the learned cost of the project's writers that run
+  tests and builds, while they used about 250 MB, held both kept growths, 5376 MB). A scope that is surely gone becomes one finished run of its kind, and writers and light agents
   are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
   than 30 s (read once, a failed start) counts only when it used more than its kind's cost, and never lowers it. Each kind costs what T3's own agent learning
   gives for its runs (the p95 of the runs that ended in the last 24 hours: the top 5 % left out, at least one run,
@@ -878,9 +884,11 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   `peakS`, the seconds from its first reading to the reading that saw its peak (#1816: how long agents take to reach
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. **Growth at once (#1816 item 6):** a reading also writes,
-  at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "agentsMb",
-  "availableMb"}`, the live agents, the tagged ones, how far each tagged one is above its kind's usual use (largest
-  first, at most 8), the demand of T3's agents slice and the machine's MemAvailable (2 MB, then it moves to `.1`). A run's peak has no duration, so the runs cannot show how many agents are above their
+  at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "untagged",
+  "otherGrowMb", "agentsMb", "availableMb"}`, the live agents, the tagged ones, how far each tagged one is above its
+  kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
+  growth was not seen), the demand of T3's agents slice and the machine's MemAvailable. What agents start outside
+  their scope (Docker containers, `systemd-run` units) is in none of these (2 MB, then it moves to `.1`). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
   follow. Neither learning nor the rule reads it. **Per project (#882):** each run also
   keeps its agent's `project`, an opaque key (a hash, never a path) of the working folder of the scope's first
