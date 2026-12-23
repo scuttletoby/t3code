@@ -8,8 +8,8 @@
                         [--core-limit SIZE | --no-core-limit]
   heavy-install uninstall
   heavy-install self-check
-  heavy-install install --user --source KIT_FOLDER --sha RELEASE_SHA     (macOS: this user's own copy, no root)
-  heavy-install uninstall --user | self-check --user
+  heavy-install install-user --source KIT_FOLDER --sha RELEASE_SHA     (macOS: this user's own copy, no root)
+  heavy-install uninstall-user | self-check-user
 
 install copies bin/heavy, sbin/heavy-install, sbin/t3-capacity-pack, sbin/heavy-pack, lib/, systemd/, README.md and
 fork-kit/common/machine_file.py (and alert.py) of one release into /usr/local/libexec/heavy/versions/<sha>/ (with
@@ -34,7 +34,7 @@ import tempfile
 
 PREFIX = ''          # tests only: every fixed path below is read under this folder
 ROOT_UID = 0         # tests only: who must run the installer and own the installed files
-PLATFORM = sys.platform   # tests only: --user installs on macOS alone
+PLATFORM = sys.platform   # tests only: install-user runs on macOS alone
 
 ETC = '/etc/heavy'
 CONFIG = ETC + '/config.json'
@@ -190,7 +190,7 @@ def read_manifest(folder):
 
 
 def tree_problems(folder, owner=None):
-    """What differs between a version folder and its manifest, or is not root-owned (owner: that user's, --user),
+    """What differs between a version folder and its manifest, or is not root-owned (owner: that user's, install-user),
     or others may write."""
     owner = ROOT_UID if owner is None else owner
     try:
@@ -253,7 +253,7 @@ def copy_tool(source, sha, versions=None, owner=None):
 
 
 def self_test(dest, owner=None):
-    """The copied version folder DEST is whole and its commands start from it; [] when they do. owner: --user's
+    """The copied version folder DEST is whole and its commands start from it; [] when they do. owner: install-user's
     (no systemd there: heavy facts and t3-capacity only)."""
     problems = tree_problems(dest, owner)
     tools = (('heavy', ['--help']), ('heavy', ['sweep', '--help']), ('heavy', ['queue', '--help']),
@@ -723,13 +723,13 @@ def self_check():
     return 0 if not problems else 1
 
 
-USER_BASE = ('.local', 'libexec', 'heavy')     # --user: below this user's home
+USER_BASE = ('.local', 'libexec', 'heavy')     # install-user: below this user's home
 USER_BIN = ('.local', 'bin')
 USER_TOOLS = ('heavy', 't3-capacity')
 
 
 def user_paths():
-    """--user's folders and links ({'base', 'versions', 'current', 'links': {link: target}}), below $HOME."""
+    """install-user's folders and links ({'base', 'versions', 'current', 'links': {link: target}}), below $HOME."""
     home = os.path.realpath(os.path.expanduser('~'))
     base = os.path.join(home, *USER_BASE)
     current = os.path.join(base, 'current')
@@ -738,11 +738,11 @@ def user_paths():
 
 
 def user_refusal():
-    """Why --user cannot run here, or None: macOS only (Linux has systemd: the root install), never as root."""
+    """Why install-user cannot run here, or None: macOS only (Linux has systemd: the root install), never as root."""
     if PLATFORM != 'darwin':
-        return 'install --user is for macOS; on Linux install as root (README, Install)'
+        return 'install-user is for macOS; on Linux install as root (README, Install)'
     if os.geteuid() == 0:
-        return 'install --user is for the user who runs T3, not root'
+        return 'install-user is for the user who runs T3, not root'
     return None
 
 
@@ -788,7 +788,7 @@ def install_user(a, stop_after=None):
 def uninstall_user():
     why = user_refusal()
     if why:
-        raise Refused(why.replace('install --user', 'uninstall --user'))
+        raise Refused(why.replace('install-user', 'uninstall-user'))
     paths = user_paths()
     for link, target in paths['links'].items():
         if os.path.islink(link) and os.readlink(link) == target:
@@ -812,7 +812,7 @@ def self_check_user():
             problems.append(f'{link}: not the kit\'s link to {target}')
     for prob in problems:
         print(f'PROBLEM: {prob}')
-    print(f'self-check --user: {len(paths["links"]) + 1} installed paths, '
+    print(f'self-check-user: {len(paths["links"]) + 1} installed paths, '
           + ('OK' if not problems else f'{len(problems)} problems'))
     return 0 if not problems else 1
 
@@ -831,23 +831,27 @@ def main(argv, stop_after=None):
     i.add_argument('--sweep-timer', dest='sweep_timer', action='store_true', default=None)
     i.add_argument('--no-sweep-timer', dest='sweep_timer', action='store_false')
     i.add_argument('--replace-t3-capacity', action='store_true')
-    i.add_argument('--user', action='store_true')
     core = i.add_mutually_exclusive_group()
     core.add_argument('--core-limit')
     core.add_argument('--no-core-limit', action='store_true')
-    sub.add_parser('uninstall').add_argument('--user', action='store_true')
-    sub.add_parser('self-check').add_argument('--user', action='store_true')
+    sub.add_parser('uninstall')
+    sub.add_parser('self-check')
+    # macOS (no root, no systemd): commands of their own, so `install` keeps the root install's options alone (the
+    # bootstrap passes every one of them on)
+    u = sub.add_parser('install-user')
+    u.add_argument('--source', required=True)
+    u.add_argument('--sha', required=True)
+    sub.add_parser('uninstall-user')
+    sub.add_parser('self-check-user')
     a = ap.parse_args(argv)
     os.umask(0o022)
     try:
-        if a.user:
-            if a.cmd == 'install':
-                if any(getattr(a, k) not in (None, False) for k in ('slice', 'grace', 'memory_auto', 'sweep_timer',
-                                                                    'replace_t3_capacity', 'core_limit',
-                                                                    'no_core_limit', *LIMITS)):
-                    raise Refused('install --user takes --source and --sha only (no systemd there)')
-                return install_user(a, stop_after)
-            return uninstall_user() if a.cmd == 'uninstall' else self_check_user()
+        if a.cmd == 'install-user':
+            return install_user(a, stop_after)
+        if a.cmd == 'uninstall-user':
+            return uninstall_user()
+        if a.cmd == 'self-check-user':
+            return self_check_user()
         if a.cmd == 'install':
             return install(a, stop_after)
         if a.cmd == 'uninstall':

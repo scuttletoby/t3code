@@ -1035,7 +1035,7 @@ class Install(FakeHost):
 
 
 class UserInstall(FakeHost):
-    """install --user (macOS): this user's own copy below $HOME, no root and no systemd."""
+    """install-user (macOS): this user's own copy below $HOME, no root and no systemd."""
 
     def setUp(self):
         super().setUp()
@@ -1049,7 +1049,7 @@ class UserInstall(FakeHost):
         self.bin = os.path.join(self.home, '.local', 'bin')
 
     def user(self, cmd='install', sha=SHA1, stop_after=None):
-        argv = [cmd, '--user'] + (['--source', KIT, '--sha', sha] if cmd == 'install' else [])
+        argv = [cmd + '-user'] + (['--source', KIT, '--sha', sha] if cmd == 'install' else [])
         return self.run_main(*argv, stop_after=stop_after)
 
     def in_use(self):
