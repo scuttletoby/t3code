@@ -1,0 +1,12 @@
+{
+  "why": "\"Waiting for you\" under the assistant's title on the phone while a question or an approval waits (#2614; fork/assistantFace/forkThreadHeader.tsx): one import, one hook call and one props spread. In every other thread, and while the connection has something to say there, the spread is empty.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-23",
+    "added": [
+      "import { useForkAssistantSubtitle } from \"../../fork/assistantFace/forkThreadHeader\"; // Fork (assistant)",
+      "const forkSubtitle = useForkAssistantSubtitle(props); // Fork (assistant)",
+      "{...forkSubtitle} // Fork (assistant)"
+    ]
+  }
+}
