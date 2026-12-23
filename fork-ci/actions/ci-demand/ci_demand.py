@@ -6,7 +6,8 @@ started -> completed time, all attempts), runs per workflow file, queue wait (jo
 per runner label set, and the share of completed runs that ended cancelled or failed.
 
   python3 -I ci_demand.py (--repo OWNER/REPO | --config FILE) (--days N | --since DAY --until DAY | --run ID...)
-                          --cache DIR [--max-requests N] [--reserve N] [--max-skipped-runs N] [--json]
+                          --cache DIR [--max-requests N] [--reserve N] [--max-share PCT] [--max-wait S]
+                          [--max-skipped-runs N] [--json]
 
 A re-run's attempts count on the day the run was created (a re-run of a run created before the range is not
 counted), and queue wait includes time a job waits for an environment approval, not only for a runner.
@@ -17,8 +18,12 @@ it was created before that day's list can be saved) and its jobs. --config reads
 of the project.
 It only ever sends GET requests (`gh api -X GET`): it never writes to GitHub. Rate limit: it stops before
 X-RateLimit-Remaining falls below --reserve (default 20% of X-RateLimit-Limit, so a workflow token's 1000
-an hour works too) and after --max-requests requests; on 403/429 it waits Retry-After or
-the reset time when that is short (MAX_WAIT), else it stops. An isolated 5xx on one run's jobs page after retries skips
+an hour works too), once it sent --max-share percent of X-RateLimit-Limit in one rate-limit window (default
+MAX_SHARE: the limit is shared by every caller of the token, so one run of this never takes a large part of the
+hour), and after --max-requests requests. Each of these is read from the answers' own headers (never from
+GET /rate_limit, which can be wrong). The reserve and the share wait for the window's reset (X-RateLimit-Reset) and
+go on when that is at most --max-wait seconds away (default MAX_WAIT), else they stop; on 403/429 it waits
+Retry-After or the reset time the same way, else it stops. An isolated 5xx on one run's jobs page after retries skips
 that run so the rest can finish (counted in runs_without_jobs, exit 3); MAX_JOB_ERRORS consecutive live
 failures, a failure past --max-skipped-runs skipped runs (default MAX_SKIPPED_RUNS) or every run failing
 still aborts (exit 2). A stop prints what it has, marked INCOMPLETE (exit 3):
@@ -42,7 +47,8 @@ missing or of the wrong type too), 3 incomplete (budget or isolated run 5xx).
 """
 import argparse, contextlib, datetime as dt, hashlib, json, math, os, re, subprocess, sys, time
 
-MAX_WAIT = 120          # seconds: a longer rate-limit wait stops the run (INCOMPLETE) instead
+MAX_WAIT = 120          # default --max-wait, seconds: a longer rate-limit wait stops the run (INCOMPLETE) instead
+MAX_SHARE = 10          # default --max-share: at most this share of X-RateLimit-Limit in one rate-limit window
 LIST_MAX_AGE = 12 * 3600
 PART_AGE = 3600
 PAGE = 100
@@ -88,10 +94,12 @@ def parse_include(out):
 class Api:
     """GET-only `gh api` with a request cap, a rate-limit reserve, back-off and a page cache."""
 
-    def __init__(self, cache, max_requests, reserve, gh='gh'):
+    def __init__(self, cache, max_requests, reserve, gh='gh', max_share=MAX_SHARE, max_wait=MAX_WAIT):
         self.cache, self.max_requests, self.reserve, self.gh = cache, max_requests, reserve, gh
+        self.max_share, self.max_wait = max_share, max_wait
         self.requests = self.hits = 0
         self.stop = self.save_failed = self.cleanup_failed = None
+        self.window, self.spent, self.resume_at = None, 0, None   # this rate-limit window's reset, own answers in it
         os.makedirs(cache, mode=0o700, exist_ok=True)   # pages of a private repository: kept private
         getuid = getattr(os, 'getuid', None)   # None on Windows: no owner or mode bits to check there
         if getuid is not None:
@@ -163,6 +171,9 @@ class Api:
         for attempt in range(RETRIES + 1):
             if self.requests >= self.max_requests:
                 raise Budget(f'--max-requests {self.max_requests} reached')
+            if self.resume_at is not None:   # the reserve or the share was reached: the window has reset now
+                sleep(max(self.resume_at - now(), 1))
+                self.resume_at = None
             self.requests += 1
             r = subprocess.run([self.gh, 'api', '-X', 'GET', '--include', endpoint], capture_output=True, text=True,
                                encoding='utf-8', errors='replace')   # not the locale's code page (Windows)
@@ -175,9 +186,7 @@ class Api:
             status, h, body = got
             remaining = int(h['x-ratelimit-remaining']) if h.get('x-ratelimit-remaining', '').isdigit() else None
             if status == 200:
-                reserve = self.reserve_for(h)
-                if remaining is not None and remaining < reserve:
-                    self.stop = f'rate limit: {remaining} left, reserve {reserve}'
+                self.pace(h, remaining)
                 try:
                     doc = json.loads(body)
                 except (ValueError, RecursionError):
@@ -193,7 +202,7 @@ class Api:
                     wait = int(h['x-ratelimit-reset']) - int(now()) + 1
                 else:
                     wait = 60   # GitHub's advice for a secondary limit without Retry-After
-                if wait > MAX_WAIT or attempt == RETRIES:
+                if wait > self.max_wait or attempt == RETRIES:
                     raise Budget(f'rate limited ({status}), wait {wait}s')
                 sleep(max(wait, 1))
                 continue
@@ -207,6 +216,32 @@ class Api:
                     continue
             raise ApiError(f'{endpoint}: HTTP {status} {shown(body[:200])}', status=status)
         raise ApiError(f'{endpoint}: gave up')   # not reached
+
+    def pace(self, h, remaining):
+        """After an answer: the reserve or this run's share of the window reached means wait for the window's reset
+        before the next request (when that is at most --max-wait away), else stop. The share counts this run's answers
+        in the window the answer names (X-RateLimit-Reset); a new window starts it again. A window already below the
+        reserve at this run's first answer in it stops the run: waiting would only meet the next busy window."""
+        reset = int(h['x-ratelimit-reset']) if h.get('x-ratelimit-reset', '').isdigit() else None
+        if reset != self.window:
+            self.window, self.spent = reset, 0
+        self.spent += 1
+        reserve = self.reserve_for(h)
+        limit = int(h['x-ratelimit-limit']) if h.get('x-ratelimit-limit', '').isdigit() else None
+        share = limit * self.max_share // 100 if limit and reset is not None and self.max_share < 100 else None
+        if remaining is not None and remaining < reserve:
+            why = f'rate limit: {remaining} left, reserve {reserve}'
+        elif share is not None and self.spent >= max(share, 1):
+            why = f'rate limit: {self.spent} sent in this window, share {self.max_share}% of {limit}'
+        else:
+            return
+        wait = reset - int(now()) + 1 if reset is not None else None
+        # Below the reserve on its first answer of a window, the others are using the window: no waiting for the next.
+        others = remaining is not None and remaining < reserve and self.spent == 1
+        if wait is not None and 0 < wait <= self.max_wait and not others:
+            self.resume_at = reset + 1
+        else:
+            self.stop = why
 
     def reserve_for(self, headers):
         """--reserve, or by default RESERVE_PCT of the answer's limit (a workflow token has only 1000 an hour)."""
@@ -519,6 +554,10 @@ def main(argv=None):
     ap.add_argument('--max-requests', type=int, default=2000)
     ap.add_argument('--reserve', type=int, help=f'leave this much of the rate limit to others '
                     f'(default {RESERVE_PCT}%% of X-RateLimit-Limit)')
+    ap.add_argument('--max-share', type=int, default=MAX_SHARE,
+                    help='send at most this percent of X-RateLimit-Limit in one rate-limit window (100: no cap)')
+    ap.add_argument('--max-wait', type=int, default=MAX_WAIT,
+                    help='wait at most this many seconds for a rate-limit window to reset, else stop (INCOMPLETE)')
     ap.add_argument('--max-skipped-runs', type=int, default=MAX_SKIPPED_RUNS,
                     help='skip at most this many runs failing with a server error in one call; one more aborts (exit 2)')
     ap.add_argument('--json', action='store_true')
@@ -526,13 +565,17 @@ def main(argv=None):
     try:
         if args.max_skipped_runs < 0:
             raise ValueError('--max-skipped-runs must be 0 or more')
+        if not 1 <= args.max_share <= 100:
+            raise ValueError('--max-share must be 1 to 100')
+        if args.max_wait < 0:
+            raise ValueError('--max-wait must be 0 or more')
         repo = repo_of(args)
         since, until = day_range(args, dt.datetime.fromtimestamp(now(), dt.timezone.utc).date())
     except (ValueError, OSError) as e:
         print(f'ci-demand: {shown(e)}', file=sys.stderr)
         return 2
     try:
-        api = Api(args.cache, args.max_requests, args.reserve)
+        api = Api(args.cache, args.max_requests, args.reserve, max_share=args.max_share, max_wait=args.max_wait)
     except (ValueError, OSError) as e:
         print(f'ci-demand: {shown(e)}', file=sys.stderr)
         return 2

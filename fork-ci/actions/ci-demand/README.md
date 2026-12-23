@@ -49,16 +49,24 @@ Two choices to keep in mind when comparing before and after:
 | `--cache DIR`          | required: the caller's folder for saved pages (made 0700 where the OS has modes)                        |
 | `--max-requests N`     | stop after N requests (default 2000)                                                                    |
 | `--reserve N`          | stop once the rate limit has fewer than N left, so other tools keep working (default 20% of the limit)  |
+| `--max-share PCT`      | send at most PCT% of the limit in one rate-limit window, as the token is shared (default 10; 100: none) |
+| `--max-wait S`         | wait at most S seconds for a rate-limit window to reset; a longer wait stops the run (default 120)      |
 | `--max-skipped-runs N` | skip at most N runs whose jobs page fails with a server error in one call; one more aborts (default 10) |
 
 ## What it guarantees
 
 - **Read-only.** Every request is `gh api -X GET --include <endpoint>`: no field, body or method that could write.
 - **Rate limit.** One runs-list query per day (a day over the API's 1000-run cap is split in halves), then one jobs
-  page per run that was not skipped. It stops at `--max-requests` or `--reserve`. A 403/429 waits `Retry-After`,
-  the reset time (when it is at most 2 minutes away) or 60 s for a secondary limit; a longer wait stops the run.
-  The default reserve is 20% of the token's hourly limit: 1000 of a user's 5000, 200 of a workflow `GITHUB_TOKEN`'s
-  1000, so it also runs inside a workflow.
+  page per run that was not skipped, so a busy day costs one request per run. It stops at `--max-requests`. The
+  reserve and the share are read from each answer's own `X-RateLimit-*` headers (never from `GET /rate_limit`,
+  which can be wrong): once fewer than `--reserve` are left, or once this run sent `--max-share` percent of the
+  limit in the current window (`X-RateLimit-Reset` names it), it waits for that window's reset when it is at most
+  `--max-wait` away and goes on, else it stops (`INCOMPLETE`; run it again and it goes on from its cache). A window
+  already below the reserve at the run's first answer in it stops the run: other callers are using it. A 403/429
+  waits `Retry-After`, the reset time (at most `--max-wait`) or 60 s for a secondary limit; a longer wait stops the
+  run. The default reserve is 20% of the token's hourly limit: 1000 of a user's 5000, 200 of a workflow
+  `GITHUB_TOKEN`'s 1000, so it also runs inside a workflow; the default share, 10%, is 500 of 5000 an hour. A
+  nightly job that may take hours passes a long `--max-wait` (3600) so it spreads its reads over the windows.
   Server errors and network trouble are retried three times with back-off. If a single run's jobs page still returns
   HTTP 5xx after retries, that run is skipped (logged on stderr, counted in `runs_without_jobs`, marked `INCOMPLETE`,
   exit 3) so the remaining runs still finish; three consecutive live runs failing with 5xx (a cache hit does not reset
