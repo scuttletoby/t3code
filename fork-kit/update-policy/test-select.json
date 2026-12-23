@@ -3,6 +3,7 @@
     "fork-kit/update-policy/tests/baseline.test.py",
     "fork-kit/update-policy/tests/exposure.test.py",
     "fork-kit/update-policy/tests/idle.test.py",
+    "fork-kit/update-policy/tests/needrestart.test.py",
     "fork-kit/update-policy/tests/install.test.py",
     "fork-kit/update-policy/tests/tick.test.py"
   ],

@@ -21,7 +21,8 @@ UNITS = tuple(f'{UNIT_DIR}/{n}' for n in ('update-policy.service', 'update-polic
                                           'update-policy-boot.service', 'update-policy-exposure.service',
                                           'update-policy-exposure.timer', 'update-policy-logins.service'))
 APT = '/etc/apt/apt.conf.d/zz-update-policy'
-FILES = UNITS + (APT,)
+NEEDRESTART = '/etc/needrestart/conf.d/zz-update-policy.conf'
+FILES = UNITS + (NEEDRESTART, APT)
 FOREIGN = 'Unattended-Upgrade::Automatic-Reboot "true";\n'
 
 
@@ -66,6 +67,8 @@ class Install(fx.FakeHost):
         self.assertIn('enabled and started update-policy.timer, update-policy-baseline.timer', out)
         self.assertIn('\nUnattended-Upgrade::Automatic-Reboot "false";\n', self.read(APT))
         self.assertTrue(self.read(APT).startswith('// update-policy kit: written by update-policy-install.'))
+        self.assertTrue(self.read(NEEDRESTART).startswith('# update-policy kit: written by update-policy-install.'))
+        self.assertIn('blacklist_rc', self.read(NEEDRESTART))     # its effect: tests/needrestart.test.py
         service = self.read(UNITS[0])
         self.assertIn('ExecStart=/usr/bin/python3 -I -B /usr/local/libexec/update-policy/current/bin/update-policy '
                       'tick\n', service)
@@ -85,11 +88,12 @@ class Install(fx.FakeHost):
         self.assertIn('\nRestart=always\n', logins)
         self.assertTrue(self.config()['timer'])
         self.assertEqual(self.run_main('self-check')[0], 0)
-        with open(self.path(APT), 'a') as f:                             # changed by hand: self-check says so
-            f.write('Unattended-Upgrade::Automatic-Reboot "true";\n')
-        self.assertEqual(self.run_main('self-check')[0], 1)
-        self.assertEqual(self.install()[0], 0)                           # run again: put right
-        self.assertEqual(self.run_main('self-check')[0], 0)
+        for path in (APT, NEEDRESTART):
+            with open(self.path(path), 'a') as f:                        # changed by hand: self-check says so
+                f.write('Unattended-Upgrade::Automatic-Reboot "true";\n' if path == APT else '1;\n')
+            self.assertEqual(self.run_main('self-check')[0], 1)
+            self.assertEqual(self.install()[0], 0)                       # run again: put right
+            self.assertEqual(self.run_main('self-check')[0], 0)
 
     def test_the_installed_copy_runs_from_its_own_folder(self):
         """Every module the command imports is in the version folder (SOURCE_FILES): the copy never reads the
@@ -176,6 +180,7 @@ class Install(fx.FakeHost):
                       'update-policy-exposure.timer failed (Failed to '
                       'enable unit: Access denied)', err)
         self.assertFalse(os.path.exists(self.path(APT)))
+        self.assertFalse(os.path.exists(self.path(NEEDRESTART)))
         self.systemctl_error = {}
         self.assertEqual(self.install('--timer')[0], 0)                  # fixed: run again finishes it
         self.assertEqual(self.there(), [True] * len(FILES))
@@ -215,7 +220,7 @@ class Install(fx.FakeHost):
         self.assertEqual(self.run_main('uninstall')[0], 0)              # again: nothing left, still fine
 
     def test_files_someone_else_wrote_are_refused_and_kept(self):
-        for path in (APT, UNITS[1]):
+        for path in (APT, NEEDRESTART, UNITS[1]):
             with self.subTest(path=path):
                 shutil.rmtree(self.root)
                 os.makedirs(os.path.dirname(self.path(path)))
@@ -262,7 +267,7 @@ MUTATIONS = {
         'installer', '        if os.path.islink(real):\n            return False\n', '',
         'test_files_someone_else_wrote_are_refused_and_kept'),
     'no gap: units on before the apt file': (
-        'installer', "        for path, rel in self.files()[:-1]:\n            self.write_from(path, os.path.join(dest, rel))\n",
+        'installer', "        for path, rel in self.unit_files():\n            self.write_from(path, os.path.join(dest, rel))\n",
         "        for path, rel in self.files():\n            self.write_from(path, os.path.join(dest, rel))\n",
         'test_the_units_are_on_before_apt_stops_restarting_and_off_after_it_starts_again'),
     'no gap: units that cannot be enabled stop the install': (
