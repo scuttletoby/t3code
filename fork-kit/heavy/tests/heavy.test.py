@@ -995,6 +995,9 @@ class Heavy(unittest.TestCase):
         env = dict(self.env, HOME=self.dir)
         r = self.heavy('--kind', 'heavy-test', '--mb', '64', '--wait', '60', '--', 'sleep', '4', env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
+        # a kind the capacity rule does not know counts as its unknown job, whose cost no --mb lowers: heavy says so
+        self.assertIn('--kind heavy-test: the capacity rule does not know this kind', r.stderr)
+        self.assertIn('--mb 64 does not lower that', r.stderr)
         state = os.path.join(self.dir, '.local', 'state', 'heavy')
         with open(os.path.join(state, 'waits.log')) as f:
             self.assertIn('"outcome": "admitted"', f.read())
