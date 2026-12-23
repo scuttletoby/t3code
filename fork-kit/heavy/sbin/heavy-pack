@@ -1,0 +1,300 @@
+#!/usr/bin/python3 -IB
+"""heavy-pack: the whole heavy kit of one release as one installer file (#834), for a machine that cannot fetch the
+kit itself: a CI runner in a WSL distro gets the file piped over ssh from a machine where the kit is installed, as
+it gets the one-file t3-capacity (sbin/t3-capacity-pack, the same packing).
+
+  heavy-pack [--sha RELEASE_SHA] OUT
+  heavy-pack -h | --help
+
+OUT: one Python file (mode 0755) that holds every file heavy-install installs (its SOURCE_FILES, read as it reads
+them) and the release sha: the sha given, else the name of this kit's folder when that is one (an installed
+version folder, /usr/local/libexec/heavy/versions/<sha>). The same kit and sha make the same bytes, so a second pack
+gives the file's sha256. Run on the machine as root, the file installs that release with the kit's own
+sbin/heavy-install and checks it (`OUT --help` says how; fork-kit/heavy/README.md, One-file install).
+Exit 0 written, 1 a source file missing or OUT not written, 2 a wrong call (no sha).
+"""
+import os, re, sys
+
+SBIN = os.path.dirname(os.path.realpath(__file__))
+KIT = os.path.dirname(SBIN)
+SHA_RE = re.compile(r'^[0-9a-f]{40}\Z')
+
+# The file OUT is: this stub, then the files. Kept with no import from the kit: it runs where none is.
+STUB = r'''#!/usr/bin/python3 -IB
+"""The heavy kit, release %(sha)s, as one file (made by fork-kit/heavy/sbin/heavy-pack, #834).
+
+  FILE install [heavy-install install options]   as root: check this machine, then install this release
+  FILE check [--user NAME]...                    is this release the one in use, whole; can NAME run heavy jobs
+  FILE sha                                       the release this file holds
+
+install refuses, one line each, on a machine heavy cannot run on: not root; systemd not PID 1 (heavy runs each job
+in a systemd user scope); no cgroup v2 with the memory controller (heavy caps its slice there); no systemctl or
+systemd-run. Then it unpacks the kit into a new temporary folder (umask 022), runs that kit's own
+`sbin/heavy-install install --source <folder> --sha <release>` with the options given (--memory-auto,
+--sweep-timer, --core-limit SIZE, --replace-t3-capacity: heavy-install's own; a plain t3-capacity already at
+/usr/local/bin is left alone without --replace-t3-capacity), and removes the folder. Safe to run again; stopped
+half-way, the release in use stays as it was (heavy-install switches it last) and the next run finishes. Running
+jobs keep their own release's folder: no install removes one.
+
+check reads only (safe while jobs run): exit 0 when the release in use is this file's and its folder holds exactly
+this file's bytes (else DRIFT), the installed heavy-install self-check passes, the machine checks above pass and,
+per --user NAME (as root), the user whose jobs run under heavy: its systemd user manager runs, the memory
+controller is delegated to it, and `heavy --self-check` (the slice is loaded and capped) and `heavy queue --json`
+(the machine file's heavy section is valid; none at all means the defaults) answer as that user. That user's own
+umask does not matter (heavy makes its folders 0700). Exit 1 on a problem, 2 on a wrong call."""
+import base64, io, os, pwd, shutil, signal, subprocess, sys, tempfile, zipfile
+
+SHA = %(sha)r
+HASH = %(hash)r
+EXECUTABLE = %(executable)r
+FILES = %(files)r
+PREFIX = ''          # tests only: every fixed path below is read under this folder
+ROOT_UID = 0         # tests only: who must run install
+CURRENT = '/usr/local/libexec/heavy/current'
+HEAVY = '/usr/local/bin/heavy'
+SYSTEMD = '/run/systemd/system'
+CGROUP = '/sys/fs/cgroup'
+TOOL_DIRS = ('/usr/local/sbin', '/usr/local/bin', '/usr/sbin', '/usr/bin', '/sbin', '/bin')
+
+
+def p(path):
+    return PREFIX + path
+
+
+def packed():
+    """{name: bytes} of the kit files in this file."""
+    with zipfile.ZipFile(io.BytesIO(base64.b64decode(FILES))) as z:
+        return {name: z.read(name) for name in z.namelist()}
+
+
+def tool(name):
+    for d in TOOL_DIRS:
+        if os.access(p(f'{d}/{name}'), os.X_OK):
+            return f'{d}/{name}'
+    return None
+
+
+def machine_problems():
+    """What this machine lacks for heavy, one line each ([]: nothing)."""
+    out = []
+    if not os.path.isdir(p(SYSTEMD)):
+        out.append(f'systemd is not PID 1 ({SYSTEMD} is missing): heavy runs each job in a systemd user scope. '
+                   f'In WSL: [boot] systemd=true in /etc/wsl.conf, then `wsl --terminate <distro>` in Windows')
+    try:
+        with open(p(f'{CGROUP}/cgroup.controllers'), encoding='utf-8') as f:
+            controllers = f.read().split()
+    except OSError:
+        out.append(f'no cgroup v2 at {CGROUP} (a v1 or hybrid layout): heavy caps its slice through cgroup v2. In '
+                   f'WSL: kernelCommandLine = cgroup_no_v1=all under [wsl2] in Windows\' .wslconfig, then '
+                   f'`wsl --shutdown`')
+    else:
+        if 'memory' not in controllers:
+            out.append(f'cgroup v2 has no memory controller ({CGROUP}/cgroup.controllers: '
+                       f'{" ".join(controllers) or "empty"}): heavy caps its slice with it')
+    for name in ('systemctl', 'systemd-run'):
+        if not tool(name):
+            out.append(f'no {name} in {":".join(TOOL_DIRS)}: heavy needs systemd\'s own tools')
+    return out
+
+
+def run_install(kit, argv):
+    """The unpacked kit's own heavy-install, for this release; its exit code."""
+    r = subprocess.run([sys.executable, '-I', '-B', os.path.join(kit, 'sbin', 'heavy-install'), 'install',
+                        '--source', kit, '--sha', SHA, *argv], stdin=subprocess.DEVNULL)
+    return r.returncode if r.returncode >= 0 else 1
+
+
+def install(argv):
+    for a in argv:
+        if a.split('=', 1)[0] in ('--source', '--sha'):
+            print(f'heavy-kit: {a}: this file gives the source and the release itself', file=sys.stderr)
+            return 2
+    problems = ([] if os.geteuid() == ROOT_UID else ['not root: run it as root (it writes /etc/heavy and '
+                                                     '/usr/local)']) + machine_problems()
+    for line in problems:
+        print(f'heavy-kit: refused: {line}', file=sys.stderr)
+    if problems:
+        return 1
+    for s in (signal.SIGTERM, signal.SIGHUP):           # stopped: remove the unpacked folder too
+        if signal.getsignal(s) != signal.SIG_IGN:
+            signal.signal(s, lambda number, _frame: sys.exit(128 + number))
+    tmp = None
+    old_mask = os.umask(0o022)
+    try:
+        tmp = tempfile.mkdtemp(prefix='heavy-kit-')
+        for name, data in packed().items():
+            path = os.path.join(tmp, name)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'xb') as f:
+                f.write(data)
+            os.chmod(path, 0o755 if name in EXECUTABLE else 0o644)
+        return run_install(tmp, argv)
+    finally:
+        os.umask(old_mask)
+        if tmp:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+def drift():
+    """[] when the release in use is this file's and its folder holds this file's bytes; else what differs."""
+    try:
+        target = os.readlink(p(CURRENT))
+    except OSError:
+        return [f'no heavy kit is installed ({CURRENT} is not a link): run `install` with this file']
+    if os.path.basename(target) != SHA:
+        return [f'DRIFT: the release in use is {os.path.basename(target)}, this file holds {SHA}: run `install` '
+                f'with this file (or check with the file of the release meant to be in use)']
+    differ = []
+    for name, data in sorted(packed().items()):
+        try:
+            with open(os.path.join(p(target), name), 'rb') as f:
+                same = f.read() == data
+        except OSError:
+            same = False
+        if not same:
+            differ.append(name)
+    if differ:
+        return [f'DRIFT: {target} differs from this file in {", ".join(differ[:5])}'
+                + (f' and {len(differ) - 5} more' if len(differ) > 5 else '') + ': run `install` again']
+    return []
+
+
+def installed_self_check():
+    """[] when the installed heavy-install's self-check passes (links, config, manifest); else its problems."""
+    r = subprocess.run([sys.executable, '-I', '-B', p(CURRENT + '/sbin/heavy-install'), 'self-check'],
+                       capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    if r.returncode == 0:
+        return []
+    lines = [ln for ln in (r.stdout + r.stderr).splitlines() if ln.startswith('PROBLEM')] or \
+        [(r.stdout + r.stderr).strip()[-300:] or f'exit {r.returncode}']
+    return [f'heavy-install self-check: {ln}' for ln in lines[:10]]
+
+
+def as_user(pw, args):
+    """The command that runs the installed heavy with args as the user pw, in that user's own manager."""
+    uid = pw.pw_uid
+    return [tool('runuser') or 'runuser', '-u', pw.pw_name, '--', '/usr/bin/env', '-i', f'HOME={pw.pw_dir}',
+            f'USER={pw.pw_name}', f'LOGNAME={pw.pw_name}', 'PATH=/usr/local/bin:/usr/bin:/bin',
+            f'XDG_RUNTIME_DIR=/run/user/{uid}', f'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/{uid}/bus',
+            HEAVY, *args]
+
+
+def run_as(pw, args):
+    """(exit code, output) of heavy with args as the user pw."""
+    r = subprocess.run(as_user(pw, args), capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+    return r.returncode, (r.stdout + r.stderr).strip()
+
+
+def user_problems(name):
+    """What keeps the user name from running heavy jobs, one line each ([]: nothing)."""
+    try:
+        pw = pwd.getpwnam(name)
+    except KeyError:
+        return [f'--user {name}: no such user']
+    uid = pw.pw_uid
+    if not os.path.exists(p(f'/run/user/{uid}/systemd/private')):
+        return [f'{name}: its systemd user manager is not running (no /run/user/{uid}/systemd/private), and heavy '
+                f'starts every job there: `loginctl enable-linger {name}` starts it at boot (or start '
+                f'user@{uid}.service)']
+    service = f'{CGROUP}/user.slice/user-{uid}.slice/user@{uid}.service'
+    try:
+        with open(p(f'{service}/cgroup.controllers'), encoding='utf-8') as f:
+            controllers = f.read().split()
+    except OSError:
+        controllers = []
+    if 'memory' not in controllers:
+        return [f'{name}: the memory controller is not delegated to its manager ({service}/cgroup.controllers '
+                f'lacks it), so heavy cannot cap its slice: a drop-in for user@.service with `Delegate=cpu cpuset io '
+                f'memory pids`, then restart user@{uid}.service']
+    out = []
+    for args in (['--self-check'], ['queue', '--json']):
+        try:
+            code, text = run_as(pw, args)
+        except (OSError, subprocess.SubprocessError) as e:
+            code, text = 'not run', f'{e.__class__.__name__}: {e}'
+        if code != 0:
+            out.append(f'{name}: `heavy {" ".join(args)}` exited {code}: '
+                       + ' | '.join(text.splitlines()[-3:])[-400:])
+    return out
+
+
+def check(users):
+    if users and os.geteuid() != ROOT_UID:
+        print('PROBLEM: --user needs root (it runs heavy as that user)')
+        return 1
+    problems = drift()
+    if not problems:
+        problems += installed_self_check()
+    problems += machine_problems()
+    for name in users:
+        problems += user_problems(name)
+    for line in problems:
+        print(f'PROBLEM: {line}')
+    print(f'check: release {SHA}: ' + ('OK' if not problems else f'{len(problems)} problems'))
+    return 0 if not problems else 1
+
+
+def main(argv):
+    if argv in (['-h'], ['--help']) or not argv:
+        print(__doc__.strip())
+        return 0 if argv else 2
+    cmd, rest = argv[0], argv[1:]
+    if cmd == 'sha' and not rest:
+        print(SHA)
+        return 0
+    if cmd == 'install':
+        return install(rest)
+    if cmd == 'check':
+        users = []
+        while rest[:1] == ['--user'] and len(rest) >= 2:
+            users.append(rest[1])
+            rest = rest[2:]
+        if not rest:
+            return check(users)
+    print(f'heavy-kit: wrong call {" ".join(argv)!r} (--help says how)', file=sys.stderr)
+    return 2
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
+'''
+
+
+def packer():
+    """sbin/t3-capacity-pack of this kit: its pack() and write() (one way to pack)."""
+    lib = os.path.join(KIT, 'lib')
+    sys.path[:] = [lib] + [p for p in sys.path if p != lib]
+    if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != lib:
+        sys.modules.pop('kit_load', None)   # another kit copy's (a test's copy, in one process): this kit's own
+    import kit_load
+    return kit_load.load('t3_capacity_pack', 'sbin/t3-capacity-pack', __file__)
+
+
+def main(argv):
+    if argv in (['-h'], ['--help']):
+        print(__doc__.strip())
+        return 0
+    sha = None
+    if argv[:1] == ['--sha'] and len(argv) >= 2:
+        sha, argv = argv[1], argv[2:]
+    if len(argv) != 1 or argv[0].startswith('-'):
+        print('usage: heavy-pack [--sha RELEASE_SHA] OUT  (heavy-pack --help says more)', file=sys.stderr)
+        return 2
+    if sha is None and SHA_RE.match(os.path.basename(KIT)):
+        sha = os.path.basename(KIT)
+    if not sha or not SHA_RE.match(sha):
+        print(f'heavy-pack: {"no --sha given and " if sha is None else ""}'
+              f'{KIT if sha is None else repr(sha)} is not a release sha (40 hex digits): give --sha', file=sys.stderr)
+        return 2
+    out = argv[0]
+    try:
+        pk = packer()
+        pk.write(out, pk.pack(KIT, ('',), STUB, sha=sha))
+    except OSError as e:
+        print(f'heavy-pack: {out} not written ({e.__class__.__name__}: {e})', file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))
