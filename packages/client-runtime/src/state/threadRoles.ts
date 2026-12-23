@@ -529,8 +529,6 @@ export function setRolePatch(
   ) as ServerSettingsPatch;
 }
 
-export {
-  type AssistantHomeServer,
-  type AssistantHomeView,
-  assistantHomeView,
-} from "./assistantHome.ts";
+export { type AssistantHomeServer, type AssistantHomeView } from "./assistantHome.ts";
+export * from "./threadRolesAssistantFace.ts";
+export { createAssistantHomeAtom } from "./threadRolesAssistantHome.ts";

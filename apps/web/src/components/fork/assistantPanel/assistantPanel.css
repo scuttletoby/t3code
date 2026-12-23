@@ -41,6 +41,15 @@
   }
 }
 
+/* On a phone the thread list is a sheet and the face lies over its corner: the list ends above it. */
+@media (width < 48rem) {
+  body:has([data-fork-assistant-button])
+    [data-sidebar="sidebar"][data-mobile="true"]
+    [data-sidebar="group"]:has([data-testid="sidebar-settled-header"]) {
+    padding-bottom: calc(var(--sidebar-content-inset) + 2.25rem);
+  }
+}
+
 [data-fork-assistant-corner] {
   position: absolute;
   inset: 0;

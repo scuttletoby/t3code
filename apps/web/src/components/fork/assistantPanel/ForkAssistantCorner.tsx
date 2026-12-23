@@ -7,6 +7,7 @@
 import "./assistantPanel.css";
 
 import { scopedThreadKey } from "@t3tools/client-runtime/environment";
+import { assistantFaceLabel } from "@t3tools/client-runtime/state/thread-roles";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
 import { type CSSProperties, type RefObject, use, useRef, useState } from "react";
@@ -15,7 +16,7 @@ import type { ComposerHandleRef } from "../../../composerHandleContext";
 import { buildThreadRouteParams } from "../../../threadRoutes";
 import { BackgroundThreadContext } from "../../chat/backgroundThread";
 import { AssistantFaceIcon } from "../assistantLook/AssistantFaceIcon";
-import { type AssistantPlacement, assistantFaceLabel } from "./assistantPanel.logic";
+import type { AssistantPlacement } from "./assistantPanel.logic";
 import AssistantPanelBody from "./AssistantPanelBody";
 import { AssistantPanelFrame } from "./AssistantPanelFrame";
 import { useAssistantPanelStore } from "./assistantPanelStore";

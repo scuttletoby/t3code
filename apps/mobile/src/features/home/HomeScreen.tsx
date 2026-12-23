@@ -138,6 +138,7 @@ import {
   type BulkThreadListHandlers,
 } from "../threads/ThreadListSelectionBar";
 import { useForkCalmHome } from "../../fork/calmSidebar/useForkCalmHome"; // Fork (calm sidebar)
+import { useForkHomeFace } from "../../fork/assistantFace/useForkHomeFace"; // Fork (assistant)
 
 interface HomeScreenProps {
   /** Whether this list is the one on screen; see `useHomeRouteVisible`. */
@@ -615,7 +616,10 @@ export function HomeScreen(props: HomeScreenProps) {
       (props.projects.some((project) => project.pinnedAt != null && project.archivedAt == null) ||
         scopedProjectGroup !== null ||
         (threadListLayout.projectFolders?.length ?? 0) > 0));
+  // Fork (assistant): its face over the list, which ends above it (fork/assistantFace).
+  const forkFace = useForkHomeFace(noticeClearance, selectedThreadKey, selectionMode);
   const listPaddingBottom = Math.max(
+    forkFace.clearance, // Fork (assistant)
     noticeClearance,
     Platform.OS === "ios"
       ? iosBottomClearance
@@ -994,6 +998,7 @@ export function HomeScreen(props: HomeScreenProps) {
           </View>
         </ScreenContent>
         {bottomNotice}
+        {forkFace.face /* Fork (assistant) */}
       </View>
     );
   }
@@ -1087,6 +1092,7 @@ export function HomeScreen(props: HomeScreenProps) {
           </View>
         </ScreenContent>
         {bottomNotice}
+        {forkFace.face /* Fork (assistant) */}
       </View>
     );
   }
@@ -1178,6 +1184,7 @@ export function HomeScreen(props: HomeScreenProps) {
         </View>
       </ScreenContent>
       {bottomNotice}
+      {forkFace.face /* Fork (assistant) */}
     </View>
   );
 }
