@@ -61,8 +61,10 @@ def _sha(text):
 
 
 class Stacks:
-    def __init__(self, root, prefix, port_base, block, max_stacks, docker=None, free=port_free, owner_alive=None):
+    def __init__(self, root, prefix, port_base, block, max_stacks, docker=None, free=port_free, owner_alive=None,
+                 optional=()):
         self.root, self.prefix = Path(root), prefix
+        self.optional = frozenset(optional)  # services that come and go (a helper per run): never make a stack stale
         self.port_base, self.block, self.max = int(port_base), int(block), int(max_stacks)
         self.docker = docker or Docker()
         self.free = free
@@ -331,6 +333,7 @@ class Stacks:
             return 'damaged lease'
         if self.owner_alive and lease.get('owner') and self.owner_alive(lease['owner']) is False:
             return f'owner {lease["owner"]} has ended'
+        containers = [c for c in containers if c['service'] not in self.optional]
         if not containers:
             return 'leased, but nothing runs'
         stopped = sorted(c['service'] or c['name'] for c in containers if c['state'] != 'running')
