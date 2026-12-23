@@ -1186,6 +1186,38 @@ def kind_learned(rule, learned, raw_kind, rule_kind):
     return {rule_kind: own} if isinstance(own, dict) else {}
 
 
+def step_costs(hq, rule, steps):
+    """{raw kind: {step: MB}}: what a job of a step that has learned its peak is charged (#2650), for every such step
+    in peaks.json (steps: heavy_queue.read_steps). Whether a step counts is the queue's own rule (heavy_queue.step_runs,
+    the one its reservation uses); its MB is its own highest peak x 1.15 the way a kind's is (_learned_mb): the rule
+    kind's start value its floor, learnedBounds.maxPercent of it its cap. A step that has not learned, a kind the rule
+    charges by its declared size (plusDeclared), a history that cannot be read, or an older queue module without
+    step_runs: no entry, so the job is charged its kind's value as before (the safe side)."""
+    out = {}
+    if not isinstance(steps, dict) or not hasattr(hq, 'step_runs'):
+        return out
+    top = rule['learnedBounds']['maxPercent']
+    for kind, mine in steps.items():
+        spec = rule['kinds'][ticket_kind(rule, kind)]
+        if spec.get('plusDeclared') or not isinstance(mine, dict):
+            continue
+        for step in mine:
+            runs = hq.step_runs(steps, kind, step)
+            if runs:
+                out.setdefault(kind, {})[step] = _learned_mb(hq, runs, spec['startMb'], top)
+    return out
+
+
+def step_learned(rule, costs, raw_kind, step):
+    """The learned cost map of one job or ask of `raw_kind` whose step has learned its peak ({rule kind: {'mb': its
+    step's charge}}, step_costs), used instead of the kind's (kind_learned) so a small step is not charged its kind's
+    biggest job (#2650); None without a step or for a step that counts nothing (the kind's value, as before)."""
+    mb = ((costs or {}).get(raw_kind) or {}).get(step) if isinstance(step, str) and isinstance(raw_kind, str) else None
+    if not (cr.is_num(mb) and mb > 0):
+        return None
+    return {ticket_kind(rule, raw_kind): {'mb': mb}}
+
+
 def debt(rule, learned, piece, total_mb):
     """What a piece still owes the rule: its cost less its demand (capacity_rule.decision's owed part for it)."""
     learned = None if piece.get('unlearned') is True else learned
@@ -1876,6 +1908,8 @@ def read_machine(rule, where, carry, now):
     heavy_box = manager + heavy_rel
     learned_notes = []
     learned = where['learned'](learned_notes)
+    # a running job whose step has learned is charged that step's peak, the way its own ask was (#2650)
+    by_step = where['stepCosts'](learned_notes) if where.get('stepCosts') else {}
     unknown_job = rule['unknownKinds']['job']
     unknown_job_mb = None if rule['kinds'][unknown_job].get('plusDeclared') else \
         cr.cost_of(rule, unknown_job, kind_learned(rule, learned, unknown_job, unknown_job), None)['mb']
@@ -1896,7 +1930,8 @@ def read_machine(rule, where, carry, now):
         rk = ticket_kind(rule, t['kind'])
         decl = t.get('mb')
         if not rule['kinds'][rk].get('plusDeclared'):
-            decl = cr.cost_of(rule, rk, kind_learned(rule, learned, t['kind'], rk), decl)['mb']
+            fl = step_learned(rule, by_step, t['kind'], t.get('step')) or kind_learned(rule, learned, t['kind'], rk)
+            decl = cr.cost_of(rule, rk, fl, decl)['mb']
         piece = {'kind': rk, 'demandMb': demand, 'declaredMb': decl}
         if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
             piece['scope'] = scope              # its caller's own job when it asks from inside it (own_job)
@@ -2254,9 +2289,10 @@ def own_job_room(facts, d, held_mb):
     return max(0, min(held_mb, math.floor(facts['availableMb']) - d['marginMb'] - d['reservedMb']))
 
 
-def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None):
+def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None, step_cost=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job);
-    project: the project of the agent the caller runs in (own_agent_project), whose cost a new agent is charged."""
+    project: the project of the agent the caller runs in (own_agent_project), whose cost a new agent is charged.
+    step_cost: the learned cost map of the asked job's step (step_learned, `--step`), which replaces its kind's."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
     raw_kind = kind
     kind = ask_kind(rule, raw_kind) if raw_kind else (rule['unknownKinds']['job'] if need_mb is None else None)
@@ -2267,6 +2303,8 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
         ask['declaredMb'] = need_mb
     facts_group, agent_costs, by_project = per_project(rule, facts_for(readings, group, cwds, job), learned)
     ask_learned = kind_learned(rule, learned, raw_kind or ask_rk, ask_rk)
+    if raw_kind and isinstance(step_cost, dict) and set(step_cost) == {ask_rk} == {ticket_kind(rule, raw_kind)}:
+        ask_learned = step_cost             # a job kind's step that has learned: its own peak, not the kind's (#2650)
     eval_rule = rule
     if (ask_rk in ask_learned and not rule['kinds'][ask_rk].get('plusDeclared')
             and any(cr.capacity_kind(rule, p['kind']) == ask_rk for p in facts_group['pieces'])):
@@ -2365,12 +2403,14 @@ def options(argv):
         key, eq, value = rest.pop(0).partition('=')
         if key == '--fresh' and not eq and key not in opts:
             opts[key] = True
-        elif key in ('--kind', '--mb') and key not in opts and (eq or rest):
+        elif key in ('--kind', '--mb', '--step') and key not in opts and (eq or rest):
             opts[key] = value if eq else rest.pop(0)
         else:
             return None
     if not KIND_RE.match(opts.get('--kind', 'x')) or not re.match(r'^[0-9]{1,7}\Z', opts.get('--mb', '0')):
         return None
+    if '--step' in opts and '--kind' not in opts:
+        return None                         # a step is one of a kind's (its name: heavy_queue.STEP_RE, facts_main)
     return opts
 
 
@@ -2920,12 +2960,14 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         except (OSError, ValueError) as e:
             print(f'heavy facts: the capacity rule cannot be read: {e}', file=sys.stderr)
             return 1
-        print('usage: heavy facts [--kind KIND] [--mb MB] [--fresh]\n  one free/v1 object: may one more piece of '
-              'work start? exit 0 free, 75 busy, other not available')
+        print('usage: heavy facts [--kind KIND [--step KEY]] [--mb MB] [--fresh]\n  one free/v1 object: may one '
+              'more piece of work start? exit 0 free, 75 busy, other not available')
         return 0
     opts = options(argv)
+    if opts is not None and '--step' in opts and not hq.STEP_RE.match(opts['--step']):
+        opts = None
     if opts is None:
-        print('usage: heavy facts [--kind KIND] [--mb MB] [--fresh]', file=sys.stderr)
+        print('usage: heavy facts [--kind KIND [--step KEY]] [--mb MB] [--fresh]', file=sys.stderr)
         return 2
     try:
         rule = cr.shipped_rule()
@@ -2947,7 +2989,10 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                 if not spec.get('plusDeclared'):
                     out[q] = {'mb': _learned_mb(hq, runs, spec['startMb'], top)}
             return out
-        where = {'slice': slice_name, 'learned': learned, 'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE),
+        def step_cost_map(notes):
+            return step_costs(hq, rule, hq.read_steps(state_dir, out=notes.append))
+        where = {'slice': slice_name, 'learned': learned, 'stepCosts': step_cost_map,
+                 'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE),
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
                  'reserveDir': reserve_dir()}
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
@@ -2996,8 +3041,14 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         if caps:
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
+        step_cost = None
+        if '--step' in opts:        # #2650: the asked job's step, read now (its own charge is never a cached one)
+            step_notes = []
+            step_cost = step_learned(rule, step_cost_map(step_notes), opts['--kind'], opts['--step'])
+            if step_notes:
+                readings = dict(readings, notes=list(readings['notes']) + step_notes)
         asked = (opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None, (os.getcwd(),), job,
-                 own_agent_project())
+                 own_agent_project(), step_cost)
         box = os.environ.get(BOX_ENV)           # #1711: per call too, like the caps (the cache is the machine's); set
         code, out = answer(rule, readings, *asked) if box is None else \
             answer_in_box(rule, readings, box, *asked)                          # but empty is no slice's name: busy
@@ -3008,14 +3059,14 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
     return code
 
 
-def ask(heavy, kind=None, mb=None, timeout=ANSWER_SECONDS, fresh=False):
+def ask(heavy, kind=None, mb=None, timeout=ANSWER_SECONDS, fresh=False, step=None):
     """For the callers (t3-capacity, agent-slots, heavy's own start, #866): run `heavy facts`, at most `timeout`
     seconds, and judge the answer with free/v1's one reader. (verdict 'free', 'busy' or 'unavailable', reason, the
     object or None). fresh: read the machine now, not the 5 s cache (heavy's start: a job admitted a second ago must
-    count)."""
+    count). step: the asked job's step (#2650; with kind only): one that has learned is charged its own peak."""
     fc = load('free_contract', 'common/free_contract.py')
-    argv = [heavy, 'facts'] + (['--kind', kind] if kind else []) + (['--mb', str(mb)] if mb is not None else []) + \
-        (['--fresh'] if fresh else [])
+    argv = [heavy, 'facts'] + (['--kind', kind] if kind else []) + (['--step', step] if kind and step else []) + \
+        (['--mb', str(mb)] if mb is not None else []) + (['--fresh'] if fresh else [])
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                              start_new_session=True)
@@ -3060,12 +3111,12 @@ def read_at(d):
         return None
 
 
-def checked(heavy, kind=None, mb=None, fresh=False, timeout=ANSWER_SECONDS):
+def checked(heavy, kind=None, mb=None, fresh=False, timeout=ANSWER_SECONDS, step=None):
     """The one capacity check of t3-capacity and of heavy's own start (#866): ask(), then hold() for the same
     question, so a NOT OK holds HOLD_SECONDS for each of them alike (#861), and each waits in the same line for its
     turn (this process's caller_id()). (verdict, why, the object or None); a note of the hold goes into the object's
     notes."""
-    verdict, why, d = ask(heavy, kind, mb, timeout, fresh)
+    verdict, why, d = ask(heavy, kind, mb, timeout, fresh, step)
     d_ok = isinstance(d, dict)
     own = [r.get('name') for r in (d.get('reservations') if d_ok and isinstance(d.get('reservations'), list) else ())
            if isinstance(r, dict) and r.get('own') is True]

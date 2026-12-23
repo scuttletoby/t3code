@@ -503,8 +503,8 @@ class QueueTests(unittest.TestCase):
         at the pressure level `level`."""
         calls = []
 
-        def capacity(kind, mb):
-            calls.append((kind, mb))
+        def capacity(kind, mb, step=None):
+            calls.append((kind, mb) if step is None else (kind, mb, step))
             answer = answers[min(len(calls), len(answers)) - 1]
             if isinstance(answer, Exception):
                 raise answer
@@ -517,9 +517,10 @@ class QueueTests(unittest.TestCase):
         q, calls = self.checked([(False, 'job-build: budget (900 MB free, 3072 MB needed, level ok)'),
                                  (False, 'heavy facts gave no answer within 5 s'), (True, 'free')])
         self.other('ahead', 100)                    # another waiter: its share is kept, this one still fits
-        t = q.enter('build', 3072, 's.scope', 'x', 600)
+        t = q.enter('build', 3072, 's.scope', 'x', 600, step='app:jar')
         self.assertEqual(t.state, 'admitted')
-        self.assertEqual(calls, [('build', 3072)] * 3, 'asked with the kind and the reservation, on each look')
+        self.assertEqual(calls, [('build', 3072, 'app:jar')] * 3,
+                         'asked with the kind, the reservation and the step (#2650: its charge), on each look')
         self.assertIn('the capacity check says not now (job-build: budget (900 MB free', self.lines[0])
         self.hq().release(q, t)
 
@@ -597,7 +598,7 @@ class QueueTests(unittest.TestCase):
         """The same rule for the queue's "admitted after waiting" line: only after a look that said not now."""
         hq = self.hq()
 
-        def slow_capacity(kind, mb):
+        def slow_capacity(kind, mb, step=None):
             self.clock.t += 1.5
             return True, 'free', 'ok'
         q = hq.Queue(self.host.box, self.cfg, now=self.clock.now, sleep=self.clock.sleep,
@@ -2079,7 +2080,7 @@ MUTATIONS = {
                                         'test_a_waiter_the_admit_command_refuses_keeps_no_room_for_itself'),
     'a learned value can be admitted': ('if cap_mb is not None and mb > cap_mb:', 'if False:',
                                         'test_one_leaky_run_does_not_lock_its_kind_out'),
-    'a step learns only from a run that exited 0': ('if any(ok for _mb, ok in own):', 'if own:',
+    'a step learns only from a run that exited 0': ('if any(ok for _mb, ok in own) else None', 'if own else None',
                                                      'test_a_step_lowers_its_reservation_only_after_a_run_that_ended_by_itself'),
     'a stopped run never lowers its step': ('ok = not stopped and ', 'ok = ',
                                             'test_a_step_lowers_its_reservation_only_after_a_run_that_ended_by_itself'),

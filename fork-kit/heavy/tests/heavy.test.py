@@ -10,7 +10,7 @@ temporary folder in the command line, scopes by those processes.
 """
 # How CI runs it (.github/scripts/fork-ci-tests.cjs, which records what it ran; fork-ci-result checks that):
 # fork-ci: run with HEAVY_REAL_TESTS=1
-import inspect, json, os, pwd, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
+import functools, inspect, json, os, pwd, re, secrets, shlex, shutil, signal, subprocess, sys, tempfile, threading, time, unittest
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FAKE_TOOLS = os.path.join(KIT, 'tests', 'fake_tools.py')
@@ -1347,7 +1347,7 @@ class Parts(unittest.TestCase):
             slow = name == 'no answer in time'
             with self.subTest(name), mock.patch.dict(os.environ, HEAVY_TESTING='1', HEAVY_CHECK_HEAVY=self.level_fake(
                     name.replace(' ', '-'), level, code, sleep=5 if slow else 0)), \
-                    mock.patch.object(hf.ask, '__defaults__', (None, None, 0.5 if slow else hf.ANSWER_SECONDS, False)):
+                    mock.patch.object(hf, 'ask', functools.partial(hf.ask, timeout=0.5 if slow else hf.ANSWER_SECONDS)):
                 got, why = self.mod.machine_level()
                 self.assertEqual(got, want, why)
                 if slow:
