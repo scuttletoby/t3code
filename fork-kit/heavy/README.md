@@ -161,7 +161,10 @@ its scope as a job).
   as set.
   Kinds and start values are project facts: they live in the project's config, which passes them as
   `--kind`/`--mb`; without `--mb` the shared rule's figure holds, so a light job does not hold 3072 MB (which
-  `heavy facts` and `t3-capacity` count as its floor).
+  `heavy facts` and `t3-capacity` count as its floor). `heavy facts` and `t3-capacity` count a job at least at its
+  capacity-rule kind's start cost, whatever its `--mb` (`--mb` only raises it), and a kind the rule does not know (nor a dotted `A.B` of one) as
+  `unknownKinds.job`, 3072 MB, on purpose (unknown kinds fail closed). `heavy` says so in one line when `--mb` is below
+  that floor; a project that measured a light job names its kind after a known one (`test.pitest`, not `pitest`).
 - **Dotted sub-kinds (`A.B`):** a queue kind may have dot-separated segments (lower-case letters, digits, `_`, `-`,
   each segment starting with a letter or digit, at most 40 chars; leading/trailing dots and empty segments are
   refused). It keeps its own peak history in `peaks.json` (and `measured.jsonl` / `waits.log`) under its full name
@@ -798,7 +801,16 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   older `agent-runs.json` have no time, so they count as old (its live scopes are kept). Each run also keeps
   `peakS`, the seconds from its first reading to the reading that saw its peak (#1816: how long agents take to reach
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
-  scope a kit before it followed keeps none unless its peak rises again. Two
+  scope a kit before it followed keeps none unless its peak rises again. **Per project (#882):** each run also
+  keeps its agent's `project`, an opaque key (a hash, never a path) of the working folder of the scope's first
+  process (the agent; T3 starts it in its thread's folder), a git worktree counted as its main checkout. A project with at least 10 runs in
+  the window costs what its own runs give (the same rule); any other project, an agent whose folder cannot be read
+  and a run of a kit before this one cost the machine-wide value as before, never one learned from fewer runs. Each
+  live agent then owes its own project's cost, so the growth room (one in three) holds the largest growths of the
+  agents really alive, each by its own project, and a new agent costs its caller's project's (the agent scope
+  `t3-capacity` or `heavy facts` runs in), else the machine-wide one. The file stays v3: a kit before this reads
+  every run as before and drops the keys when it writes, after which projects start over from the machine-wide
+  cost. Two
   readers at once record a run once: under the file lock a scope that is no longer followed is followed again
   only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
   scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents cost

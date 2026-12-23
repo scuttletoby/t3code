@@ -113,7 +113,7 @@ def main(argv):
         # trimmed reservations list)
         print(f'available={avail}MB swapfree={m["swapFreeMb"]}MB load={c["load1"]}/{c["cores"]}cores '
               f'agents={q["agents"]} jobs={q["running"]} waiting={q["waiting"]} reserved={m["owedMb"]}MB '
-              f'need={need if need is not None else m["costMb"]}MB free={m["freeMb"]}MB level={d["level"]} '
+              f'need={m["costMb"]}MB free={m["freeMb"]}MB level={d["level"]} '
               f'tier={d["tier"]} {disk}')
         lines = []
         if d['reservations']:
@@ -140,7 +140,7 @@ def short_line(verdict, why, d, need, disk):
     if d is None:
         return f'NOT OK: {why} (not free; available=0MB swapfree=0MB need={need or 0}MB {disk})'
     m = d['memory']
-    nums = (f'free={m["freeMb"]}MB need={need if need is not None else m["costMb"]}MB '
+    nums = (f'free={m["freeMb"]}MB need={m["costMb"]}MB '
             f'available={max(0, (m["availableMb"] or 0) - (m["holdMb"] or 0))}MB'
             + (f' held={m["holdMb"]}MB' if m['holdMb'] else '') + f' swapfree={m["swapFreeMb"]}MB {disk}'
             + (f' notes={len(d["notes"])}' if d['notes'] else '') + named(d))

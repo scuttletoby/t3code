@@ -2334,13 +2334,92 @@ class AgentCosts(Case):
     def unit(i, tag='writer', agent='claude'):
         return f't3code-{agent}-{tag}-{i:08x}.scope'
 
-    def finish(self, i, demand_mb, tag='writer', agent='claude', peak_mb=None, reads=(NOW, LATER)):
-        """One agent scope that lived with demand_mb and ended; the reads (at `reads`) see it live, then gone."""
+    def finish(self, i, demand_mb, tag='writer', agent='claude', peak_mb=None, reads=(NOW, LATER), folder=None):
+        """One agent scope that lived with demand_mb and ended; the reads (at `reads`) see it live, then gone.
+        folder: the working folder the agent runs in (its project), else none can be read."""
         unit = self.unit(i, tag, agent)
-        self.m.agent(None, demand_mb, unit=unit, peak_mb=peak_mb)
+        self.m.agent(None, demand_mb, unit=unit, peak_mb=peak_mb, pids=self.started_in(folder) if folder else ())
         for at in reads:
             self.facts('--kind', WRITER, '--fresh', now=at)
         shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
+
+    def started_in(self, folder):
+        """An agent process started in `folder` and one tool process it started later in another folder: (pids)."""
+        pids = []
+        for where, tick in ((folder, 100), (os.path.join(self.tmp, 'elsewhere'), 200)):
+            self.pid = getattr(self, 'pid', 70000) + 1
+            pid = self.pid
+            self.m.process(pid, where, 10)
+            self.m.write(f'/proc/{pid}/stat', f'{pid} (a b) S ' + ' '.join(['0'] * 18) + f' {tick} 0\n')
+            pids.append(pid)
+        return pids
+
+    def worktree(self, main, name):
+        """A git worktree of the checkout `main` (its .git a file that links to main's .git/worktrees/<name>)."""
+        gitdir, folder = os.path.join(main, '.git', 'worktrees', name), os.path.join(self.tmp, 'wt', name)
+        os.makedirs(gitdir)
+        os.makedirs(folder)
+        with open(os.path.join(gitdir, 'commondir'), 'w') as f:
+            f.write('../..\n')
+        with open(os.path.join(folder, '.git'), 'w') as f:
+            f.write(f'gitdir: {gitdir}\n')
+        return folder
+
+    def test_each_project_learns_its_own_agent_cost_and_any_other_uses_the_machine_wide_one(self):
+        # 12-22: agents of one project ran type checks in their own scopes (3.4-3.7 GB, three at once) and every
+        # agent on the machine, of any project, was charged that growth (#882)
+        big, small, few = (os.path.join(self.tmp, n) for n in ('big', 'small', 'few'))
+        os.makedirs(os.path.join(small, '.git'))
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 1500, folder=big)
+            self.finish(100 + i, 300, folder=self.worktree(small, f'w{i}'))     # every worktree is its checkout
+        for i in range(RUNS_TO_LOWER + 2):
+            self.finish(200 + i, 2500, folder=os.path.join(self.tmp, 'huge'))
+        for i in range(3):
+            self.finish(300 + i, 100, folder=few)
+        keys = {run.get('project') for run in self.file()['runs'][WRITER]}
+        self.assertEqual(len(keys), 4)
+        self.assertTrue(all(hf.PROJECT_RE.match(k) for k in keys), 'a key, never a path')
+        machine = learned_mb([1504] * 10 + [320] * 10 + [2528] * 12 + [128] * 3, WRITER)
+        own_big, own_small = learned_mb([1504] * 10, WRITER), learned_mb([320] * 10, WRITER)
+        self.assertLess(own_small, own_big)
+        self.assertLess(own_big, machine)
+        usual, kept = cr.usual_mb(RULE, WRITER), RULE['growthRoom']['keptGrowths']
+        for i, folder in enumerate((big, small, small, small)):
+            self.m.agent(None, 250, unit=self.unit(400 + i), pids=self.started_in(folder))
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['costMb'], machine, 'a caller of no project: the machine-wide cost')
+        self.assertEqual(d['memory']['owedMb'], 4 * (usual - 250) + (own_big - usual) + (own_small - usual),
+                         'each live agent owes growth to its own project cost: the largest two shares')
+        # a project with too few runs, an agent whose project cannot be read: the machine-wide cost, never lower
+        self.m.agent(None, 250, unit=self.unit(410), pids=self.started_in(few))
+        self.m.agent(None, 250, unit=self.unit(411))
+        d = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual(d['memory']['owedMb'], 6 * (usual - 250) + kept * (machine - usual))
+        # a run kept by a kit before projects (v3, no project) counts machine-wide only
+        data = self.file()
+        for run in data['runs'][WRITER]:
+            run.pop('project', None)
+        with open(self.state(), 'w') as f:
+            json.dump(data, f)
+        d = self.facts('--kind', WRITER, '--fresh', now=LATER)[1]
+        self.assertEqual(d['memory']['owedMb'], 6 * (usual - 250) + kept * (machine - usual))
+
+    def test_a_new_agent_costs_its_callers_project_cost(self):
+        small = os.path.join(self.tmp, 'small')
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 300, folder=small)
+        for i in range(RUNS_TO_LOWER):
+            self.finish(100 + i, 2000, folder=os.path.join(self.tmp, 'big'))
+        own, machine = learned_mb([320] * 10, WRITER), learned_mb([320] * 10 + [2016] * 10, WRITER)
+        self.assertLess(own, machine)
+        unit = self.unit(500)
+        self.m.agent(None, 250, unit=unit, pids=self.started_in(small))
+        self.assertEqual(self.facts('--kind', WRITER, '--fresh')[1]['memory']['costMb'], machine)
+        self.m.write('/proc/self/cgroup', f'0::{AGENTS[len("/sys/fs/cgroup"):]}/{unit}\n')    # asked from inside it
+        self.assertEqual(self.facts('--kind', WRITER, '--fresh')[1]['memory']['costMb'], own)
+        self.assertEqual(self.facts('--kind', WRITER, '--mb', str(own + 100), '--fresh')[1]['memory']['costMb'],
+                         own + 100, 'an asked size is still a floor')
 
     @staticmethod
     def live(mb, kind=WRITER, first=NOW_S, last=NOW_S, peak=NOW_S):
@@ -2832,6 +2911,9 @@ class T3Capacity(Case):
         self.assertIn('/dev/null', p.stderr)
         self.assertIn('exit status is kept', p.stderr)
         self.assertIn('need=3072MB', self.cli([T3CAP, '--long'])[1].splitlines()[0])
+        # #882: with a kind, MB is only a floor of its cost: need= is the cost the rule used, not the smaller MB asked
+        self.assertIn(f'need={BUILD_MB}MB', self.cli([T3CAP, '--kind', 'job-build', '1000'])[1])
+        self.assertIn(f'need={BUILD_MB}MB', self.cli([T3CAP, '--long', '--kind', 'job-build', '1000'])[1])
         code, out, _ = self.cli([T3CAP, '--long', '--kind', WRITER])
         self.assertEqual((code, out.splitlines()[-1]), (0, 'OK'))
         for bad in (['x'], ['1', '2'], ['--kind']):
@@ -4449,8 +4531,8 @@ class RedCheck(Case):
         return len(result.failures) + len(result.errors)
 
     def test_without_the_agent_scope_count_the_agent_test_fails(self):
-        mod = self.broken("                pieces.append({'kind': kind, 'demandMb': demand})\n",
-                          '                pass\n')
+        mod = self.broken("                pieces.append(dict({'kind': kind, 'demandMb': demand}, **({'project': project} "
+                          "if project else {})))\n", '                pass\n')
         self.assertGreater(self.failing(Ledger, 'test_agent_scopes_count_as_writers', mod), 0)
         self.assertEqual(self.failing(Ledger, 'test_agent_scopes_count_as_writers', hf), 0)
 

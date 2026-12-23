@@ -1226,6 +1226,9 @@ def run(argv, cfg, job=None):
             mb, how = queue.reservation(job['kind'], start_mb(job, hq), step=step)
             if ', capped at ' in how:       # a learned cost the queue clipped: say so, a job may need --mb
                 say(f'--kind {job["kind"]} reserves {mb} MB: {how}')
+            note = kind_note(job)
+            if note:
+                say(note)
             # admitted: INT/TERM/HUP stay blocked from here until run_scope takes them, so one that comes just after
             # the admission is no traceback; one that came already stops heavy here, before the command starts
             ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
@@ -1561,6 +1564,14 @@ def start_mb(job, hq):
         return facts_module().job_start_mb(job['kind'], hq.DEFAULT_MB)[0]
     except Exception:       # this kit's facts cannot load (a partial kit, a broken file): today's flat start value
         return hq.DEFAULT_MB
+
+
+def kind_note(job):
+    """lib/heavy_facts.py mb_floor_note for a --kind job: the line saying its --mb does not count, or None."""
+    try:
+        return facts_module().mb_floor_note(job['kind'], job.get('mb'))
+    except Exception:       # this kit's facts cannot load: nothing to say
+        return None
 
 
 _FACTS = []
