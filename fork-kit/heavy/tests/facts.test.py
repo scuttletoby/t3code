@@ -4432,6 +4432,24 @@ class MacOS(Case):
             self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values())), (75, False, 'basic', {0}),
                              f'{tool}: {answer!r}')
 
+    def test_heavy_facts_starts_on_a_c_library_without_sigtimedwait(self):
+        # #2656: heavy_signals bound libc sigtimedwait at load, and macOS has none: every heavy command died there
+        shim = ('import ctypes, runpy, sys\n'
+                'class NoSigtimedwait(ctypes.CDLL):\n'
+                '    def __getattr__(self, name):\n'
+                '        if name == "sigtimedwait":\n'
+                '            raise AttributeError(name)\n'
+                '        return super().__getattr__(name)\n'
+                'ctypes.CDLL = NoSigtimedwait\n'
+                'sys.argv = sys.argv[1:]\n'
+                'runpy.run_path(sys.argv[0], run_name="__main__")\n')
+        code, out, err = self.cli([sys.executable, '-I', '-B', '-c', shim, HEAVY, 'facts', '--help'])
+        self.assertEqual((code, err), (0, ''))
+        self.assertTrue(out.startswith('usage: heavy facts'), out)
+        code, out, err = self.cli([sys.executable, '-I', '-B', '-c', shim, HEAVY, 'facts', '--kind', WRITER])
+        self.assertIn(code, (0, 75), err)
+        self.assertEqual(json.loads(out)['v'], 1)
+
 
 class Folders(Case):
     """A reservation's folder matches itself and what is below it, written with or without a trailing '/', never a
