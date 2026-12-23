@@ -103,7 +103,9 @@ function failedRead(
         ? "later"
         : `after ${DateTime.formatIso(DateTime.makeUnsafe(retryAt))}, when it lifts`;
     return {
-      ...transient(`The host is limiting reads of ${name} (rate limit); it is read again ${when}.`),
+      type: "failed",
+      message: `The host is limiting reads of ${name} (rate limit); it is read again ${when}.`,
+      permanent: false,
       rateLimited: retryAt === undefined ? {} : { retryAt },
     };
   }
