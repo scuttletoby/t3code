@@ -290,6 +290,28 @@ describe("enforce: the fallback to the fixed ceilings", () => {
     expect(steady.events).toContain("recover");
     // No swap at all is not full.
     expect(step(lifted, read(1_000, { swap: null })).state.on).toBe(false);
+    // With the machine's PSI read, swap that refills after a process ended trips nothing;
+    // PSI unreadable keeps the swap trend.
+    const psi = { someAvg10Pct: 0.5, fullAvg10Pct: 0 };
+    const withPsi = step(lifted, read(1_000, { ...nearlyFull(400), psi })).state;
+    expect(step(withPsi, read(2_000, { ...nearlyFull(200), psi })).state.on).toBe(false);
+    const unread = step(lifted, read(1_000, { ...nearlyFull(400), psi: "unreadable" })).state;
+    expect(step(unread, read(2_000, { ...nearlyFull(200), psi: "unreadable" })).event).toBe("trip");
+  });
+
+  it("a kill at a container's own cap beside the agents' path trips nothing", () => {
+    const box = "/system.slice/docker-a.scope";
+    const besideOoms = (oom: number, kills: number) => ({ [box]: { oom, kills } });
+    const before = step(withSlice, read(1_000, { besideOoms: besideOoms(0, 0) })).state;
+    // The container hit its own cap: one OOM event there, one kill there, one in the kernel's count.
+    const capKill = step(before, read(2_000, { oomKills: 4, besideOoms: besideOoms(3, 1) }));
+    expect(capKill).toMatchObject({ state: { on: false, oomKills: 4 }, event: null });
+    // A machine-wide kill beside a cap event that killed nothing is still a kill.
+    const machine = step(capKill.state, read(3_000, { oomKills: 5, besideOoms: besideOoms(4, 1) }));
+    expect(machine).toMatchObject({ state: { on: true }, event: "trip" });
+    // Unread beside counts tell nothing apart: the kill counts, and the next read is a new baseline.
+    const unread = step(before, read(2_000, { oomKills: 4, besideOoms: null }));
+    expect(unread).toMatchObject({ state: { on: true, besideOoms: {} }, event: "trip" });
   });
 
   it("kills about 11 minutes apart keep their raise", () => {
