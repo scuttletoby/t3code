@@ -12,7 +12,7 @@ import {
 import type { ReactNode } from "react";
 
 import { Badge } from "../../ui/badge";
-import { AssistantFace } from "./AssistantFace";
+import { AssistantFaceIcon } from "../assistantLook/AssistantFaceIcon";
 import { assistantRow } from "./assistantRow";
 import { CollapsibleSectionHeader } from "../../ui/collapsible-section-header";
 import {
@@ -61,11 +61,12 @@ export function CalmSidebarTop(props: {
     <>
       {assistants.length > 0 ? (
         <RoleHeading>
-          <AssistantFace
+          <AssistantFaceIcon
+            testId="fork-assistant-face"
             mood={
               assistants.some((row) => threadRuntimeIsActive(row.thread.runtime))
-                ? "thinking"
-                : "idle"
+                ? "working"
+                : "quiet"
             }
           />
           Assistant

@@ -1,0 +1,31 @@
+/* Fork (assistant): the face, white with dark eyes in light and dark. */
+[data-fork-assistant-face] [data-face="skin"] {
+  fill: #fff;
+  stroke: rgb(0 0 0 / 16%);
+}
+
+[data-fork-assistant-face] [data-face="eye"] {
+  fill: #18181b;
+}
+
+[data-fork-assistant-face="working"] [data-face="eye"] {
+  stroke: #18181b;
+}
+
+/* The working arc round it. Twelve steps a turn, so an idle window repaints little. */
+[data-fork-assistant-face="working"] [data-fork-assistant-ring] {
+  transform-origin: 24px 24px;
+  animation: fork-assistant-arc 2s steps(12) infinite;
+}
+
+@keyframes fork-assistant-arc {
+  to {
+    transform: rotate(1turn);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-fork-assistant-face="working"] [data-fork-assistant-ring] {
+    animation: none;
+  }
+}

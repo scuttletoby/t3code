@@ -2,7 +2,7 @@
  * Fork (calm sidebar): the role badge in the thread header, "Assistant", "Orchestrator" or
  * "Sub-orchestrator", for a thread that holds a role now (the same rule as the sidebar's role
  * rows). Shown whether the calm view is on or off: the role is the server's, the view only this
- * device's. The Assistant badge uses a neutral pill with the animated mascot instead of blue.
+ * device's. The Assistant badge uses a neutral pill with its face instead of blue.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
@@ -13,7 +13,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { useThreadShell } from "../../../state/entities";
 import { Badge } from "../../ui/badge";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";
-import { AssistantMascot, useMascotMood } from "../assistantLook/AssistantMascot";
+import { AssistantFaceIcon } from "../assistantLook/AssistantFaceIcon";
 import { forkThreadRolesAtom } from "./threadRolesAtom";
 
 const TEXT = {
@@ -42,7 +42,6 @@ export function ForkThreadRoleBadge(props: { readonly threadRef: ScopedThreadRef
     thread === null ? null : threadRole(thread, roles.get(props.threadRef.environmentId));
   const assistantWorking =
     thread !== null && role === "assistant" && threadRuntimeIsActive(thread.runtime);
-  const assistantMood = useMascotMood(assistantWorking);
 
   if (role === null || role === "child" || role === "plain") return null;
   if (role === "assistant") {
@@ -52,7 +51,7 @@ export function ForkThreadRoleBadge(props: { readonly threadRef: ScopedThreadRef
           render={<Badge variant="outline" size="sm" data-testid="fork-thread-role-badge" />}
         >
           <span className="inline-flex items-center gap-1.5">
-            <AssistantMascot mood={assistantMood} className="size-4 shrink-0" />
+            <AssistantFaceIcon mood={assistantWorking ? "working" : "quiet"} />
             <span>{TEXT.assistant.label}</span>
           </span>
         </TooltipTrigger>
