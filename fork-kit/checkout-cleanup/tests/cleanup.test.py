@@ -3,7 +3,10 @@ temporary home. The "GitHub" of these tests is a bare repository behind an ssh c
 
   python3 -I -B fork-kit/checkout-cleanup/tests/cleanup.test.py
 """
-import contextlib, io, json, os, shutil, sqlite3, subprocess, sys, tempfile, time, unittest
+# The subvolume test needs a btrfs disk and an unprivileged user (root would pass the delete's permission check either
+# way); CI's runners have neither, so it skips there and runs on btrfs hosts:
+# fork-ci: may skip Deletes.test_a_worktree_that_is_a_btrfs_subvolume_goes_and_its_subvolume_root_stays
+import contextlib, fcntl, io, json, os, shutil, sqlite3, struct, subprocess, sys, tempfile, time, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from unittest import mock
@@ -20,6 +23,19 @@ def load():
 
 
 tool = load()
+
+
+def subvolume(path):
+    """A new empty btrfs subvolume at `path`, as a tool that keeps its worktrees out of snapshots makes them
+    (BTRFS_IOC_SUBVOL_CREATE, no root needed); False on a disk that is not btrfs."""
+    parent = os.open(os.path.dirname(path), os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.ioctl(parent, 0x5000940E, bytearray(struct.pack('q4088s', 0, os.path.basename(path).encode())))
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(parent)
 
 
 def stamp(when):
@@ -328,6 +344,31 @@ class Deletes(Case):
         self.assertEqual((code, os.path.exists(path2)), (0, False), text)
 
 
+    def test_a_tool_folder_that_ignores_its_own_files_counts_as_made_again(self):
+        # `vp config` writes .vite-hooks/_ with a .gitignore of `*`: git then lists each file in it, not the folder.
+        path = self.clone()
+        self.write(os.path.join(path, '.gitignore'), 'node_modules\n')
+        self.git(path, 'commit', '-q', '-am', 'no _ in the ignore list')
+        self.git(path, 'push', '-q', 'origin', 'HEAD:main')
+        self.write(os.path.join(path, '.vite-hooks', '_', '.gitignore'), '*')
+        self.write(os.path.join(path, '.vite-hooks', '_', 'pre-commit'), 'x')
+        self.assertIn('!! .vite-hooks/_/pre-commit', self.git(path, 'status', '--porcelain', '--ignored=matching'))
+        code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+
+    def test_a_worktree_that_is_a_btrfs_subvolume_goes_and_its_subvolume_root_stays(self):
+        os.rmdir(self.root)                 # the root a subvolume too
+        if not subvolume(self.root):
+            self.skipTest(f'{self.top} is not on btrfs: no subvolume can be made here')
+        self.assertTrue(subvolume(os.path.join(self.root, 'tree')))
+        path = self.worktree()              # git fills the empty subvolume
+        self.assertEqual((os.stat(self.root).st_ino, os.stat(path).st_ino), (256, 256))
+        code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+        self.assertIn(f'deleted {path}', text)
+        self.assertEqual(os.stat(self.root).st_ino, 256)
+        self.assertEqual(self.run_tool(), (0, 'total: deleted 0, kept 0'))
+
     def test_an_old_days_setting_is_read_and_waits_no_more(self):
         self.section['days'] = 2
         self.thread(self.clone(), self.now - 60)          # its last thread ended a minute ago
@@ -553,6 +594,24 @@ class Roots(Case):
             with self.subTest(path), self.assertRaisesRegex(tool.Keep, why):
                 run.delete(tool.Checkout(path, self.root))
         self.assertTrue(os.path.isfile(os.path.join(outside, 'a.txt')))
+
+    def test_match_takes_only_those_names_and_never_widens_a_root(self):
+        main, mine = self.clone('main'), self.clone('wt-1')
+        self.section['roots'] = [{'path': '~/agents', 'depth': 1, 'match': ['WT-*', 'wt-2*']}]   # case counts
+        self.assertEqual(self.run_tool(), (0, 'total: deleted 0, kept 0'))
+        self.section['roots'][0]['match'].append('wt-*')
+        code, text = self.run_tool()
+        self.assertEqual((code, sorted(os.listdir(self.root))), (0, ['main']), text)
+        self.assertIn(f'deleted {mine}', text)
+        with self.assertRaisesRegex(tool.Keep, 'matches no "match" pattern'):
+            tool.Run(self.settings(), True, print, self.now).delete(tool.Checkout(main, self.root))
+        # Empty, blank, a path, not a list, a misspelled key: the whole run is refused, nothing is deleted.
+        for bad in ({'match': []}, {'match': ['']}, {'match': ['~/agents/wt-*']}, {'match': 'wt-*'},
+                    {'match': None}, {'matches': ['wt-*']}):
+            self.section['roots'] = [{'path': '~/agents', **bad}]
+            with self.subTest(bad), self.assertRaises(tool.Refused):
+                self.settings()
+        self.assertTrue(os.path.isfile(os.path.join(main, 'a.txt')))
 
     def test_a_root_that_holds_the_home_folder_or_is_not_absolute_is_refused(self):
         for path in ('/', '~', self.top, 'agents'):
