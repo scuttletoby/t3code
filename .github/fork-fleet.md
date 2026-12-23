@@ -1196,6 +1196,16 @@ host's upgrade is the event, and a start, a wake or a dropped link asks again.
 The LaunchAgents' plists are not re-applied: a change to them needs step 4
 again.
 
+**Kept between jobs.** A job's copy goes when it ends; only `~/.fork-fleet/shared`
+(`FORK_FLEET_SHARED`) stays, and only release-pool jobs reach it. It holds the pnpm
+store (`fork-setup-ci-deps`: packages are downloaded once, never restored from
+a cache; past 8 GB a job starts a new one) and the macOS build the check takes
+(`fork-release-handoff.sh` keeps it with its SHA-256 sums for its run attempt;
+`verify_mac_signature` moves it out, checks the sums, and downloads the
+artifact when it is not there or not whole; assemble still compares the
+published files with the checked ones). A hand-off no check took goes after a
+day. Nothing else of a job stays: no `node_modules`, no other build output.
+
 **Free.** `fits` says no on battery, with less than the job's memory to spare
 (free, inactive and speculative pages, less 2 GB for the owner) or under 20 GB of
 free disk. A running job keeps the Mac awake on AC (`caffeinate -i -s`); a
