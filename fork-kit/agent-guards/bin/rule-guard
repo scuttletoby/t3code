@@ -20,8 +20,11 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             Also through xargs and `find -exec`. One stash list serves every worktree of a clone, and a shared
             worktree holds other agents' edits: a stash hides them, a pop takes someone else's.
   t3Cli     a T3 CLI (ruleGuard.t3Names, default `t3`; also through npx, bunx, pnpm dlx|exec, npm exec, bun x, vp
-            exec) that is not one of ruleGuard.t3Binaries (the running server's own binary, by its real path; none
-            set: every one is refused). Another version opens the live database. `--version` and `--help` alone pass.
+            exec) that is not the running server's own binary, by its real path: the one this machine's T3 home
+            (`$T3CODE_HOME`, else ~/.t3) names as its boot service's build (`runtime/service-state.json`
+            activeVersion, which every update moves); a home with no boot service: one of ruleGuard.t3Binaries;
+            neither: every one is refused. Another version opens the live database. `--version` and `--help` alone
+            pass.
             Also in a shell script file the command runs, one level deep (#2499: `bash FILE`, `sh -e FILE`, `source
             FILE`, `. FILE`, `./FILE` with a shell first line or none, `sh < FILE`, `cat FILE | sh`; not over 1 MB,
             not a binary): only this rule judges a script's commands.
@@ -3230,25 +3233,53 @@ def t3_reason(cmd, ws, k):
     args = ws[p + 1:]
     if (args and all(a in T3_HARMLESS for a in args)) or own_t3(ws[p], runner, cmd.cwd):
         return None
-    have = ', '.join(SETTINGS['t3Binaries'])
+    have = ', '.join(server_t3s())
     where = f' (in the script {cmd.script} this command runs)' if cmd.script else ''
     return (f'Refused by {NAME}: `{ws[p]}`{where} is a T3 CLI that is not the running server\'s. A T3 CLI of '
             'another version opens the live database and can change it under the server. '
             + (f'Run the server\'s own binary ({have}) by that path.' if have else
-               'No server binary is set for this machine (ruleGuard.t3Binaries), so every T3 CLI run is '
-               'refused: use the T3 tools of the session instead, or ask the owner.')
+               'This machine\'s T3 home names no boot service build (runtime/service-state.json) and no server '
+               'binary is set (ruleGuard.t3Binaries), so every T3 CLI run is refused: use the T3 tools of the '
+               'session instead, or ask the owner.')
             + ' `--version` and `--help` alone pass.')
 
 
+T3_VERSION = re.compile(r'[0-9]+\.[0-9]+\.[0-9]+[0-9A-Za-z.+-]*')   # one path segment, never `..`
+
+
+def service_t3():
+    """The binary this machine's T3 home runs as its boot service: <home>/runtime/versions/<activeVersion>/t3, from
+    upstream's runtime/service-state.json, which every update (in-app, `t3 update`, golive) moves to the new build;
+    the home is the one a T3 CLI opens ($T3CODE_HOME, which T3 gives its agents, else ~/.t3). None without one."""
+    home = os.environ.get('T3CODE_HOME') or os.path.expanduser('~/.t3')
+    try:
+        with open(os.path.join(home, 'runtime', 'service-state.json'), encoding='utf-8') as f:
+            active = json.loads(f.read(65536)).get('activeVersion')
+    except (OSError, ValueError, AttributeError):
+        return None
+    if not isinstance(active, str) or not T3_VERSION.fullmatch(active) or '..' in active:
+        return None
+    return os.path.join(home, 'runtime', 'versions', active, 't3')
+
+
+def server_t3s():
+    """The running server's own T3 binary: the T3 home's service build alone when it names one (an old entry of
+    ruleGuard.t3Binaries never keeps an old build allowed after an update), else ruleGuard.t3Binaries."""
+    found = service_t3()
+    return [found] if found else list(SETTINGS['t3Binaries'])
+
+
 def own_t3(word, runner, cwd):
-    """Whether `word` is one of ruleGuard.t3Binaries, by its real path (never through a package runner)."""
-    if runner or not SETTINGS['t3Binaries']:
+    """Whether `word` is the running server's own binary (server_t3s), by its real path (never through a package
+    runner)."""
+    allowed = [] if runner else server_t3s()
+    if not allowed:
         return False
     path = os.path.join(cwd or '/', os.path.expanduser(word)) if '/' in word else shutil.which(word)
     if not path:
         return False
     real = os.path.realpath(path)
-    return any(real == os.path.realpath(os.path.expanduser(b)) for b in SETTINGS['t3Binaries'])
+    return any(real == os.path.realpath(os.path.expanduser(b)) for b in allowed)
 
 
 def ci_skip_reason(marker):
