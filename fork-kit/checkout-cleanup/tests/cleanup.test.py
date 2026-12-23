@@ -344,6 +344,18 @@ class Deletes(Case):
         self.assertEqual((code, os.path.exists(path2)), (0, False), text)
 
 
+    def test_a_tool_folder_that_ignores_its_own_files_counts_as_made_again(self):
+        # `vp config` writes .vite-hooks/_ with a .gitignore of `*`: git then lists each file in it, not the folder.
+        path = self.clone()
+        self.write(os.path.join(path, '.gitignore'), 'node_modules\n')
+        self.git(path, 'commit', '-q', '-am', 'no _ in the ignore list')
+        self.git(path, 'push', '-q', 'origin', 'HEAD:main')
+        self.write(os.path.join(path, '.vite-hooks', '_', '.gitignore'), '*')
+        self.write(os.path.join(path, '.vite-hooks', '_', 'pre-commit'), 'x')
+        self.assertIn('!! .vite-hooks/_/pre-commit', self.git(path, 'status', '--porcelain', '--ignored=matching'))
+        code, text = self.run_tool()
+        self.assertEqual((code, os.listdir(self.root)), (0, []), text)
+
     def test_a_worktree_that_is_a_btrfs_subvolume_goes_and_its_subvolume_root_stays(self):
         os.rmdir(self.root)                 # the root a subvolume too
         if not subvolume(self.root):
