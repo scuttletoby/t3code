@@ -2,8 +2,9 @@ name: Fork release
 
 # Builds this fork's release `v<upstream>.fork.<n>` (nightly) or `v<upstream>-fork.<n>` (stable):
 # the Linux x64 server archive, and the desktop apps (Linux x64, Windows x64, macOS arm64), with
-# SHA256SUMS over all of them, on GitHub-hosted runners (a manual run on main: the macOS jobs on
-# the owner's Mac when it is free, see the `route` job) and unsigned (macOS: ad hoc) unless signing
+# SHA256SUMS over all of them, on GitHub-hosted runners (a manual run on main, or a push run's
+# re-run when GitHub had no macOS runner: the macOS jobs on the owner's Mac when it is free, see
+# the `route` job) and unsigned (macOS: ad hoc) unless signing
 # secrets exist. <upstream> is the newest upstream tag of the channel (variable FORK_FOLLOW_CHANNEL,
 # default nightly) the commit contains; <n> counts the fork's earlier builds of it. Both names read
 # as the app's stable track, so the builds use the stable feed and branding.
@@ -267,14 +268,16 @@ jobs:
       app_only: true
 
   # Where the macOS build and its signature check run (.github/fork-fleet.md, "The release pool"): the
-  # owner's Mac when this is a manual run on main by the owner (the upstream sync's release, a
-  # workflow_call, never is) that builds a commit on main (not another branch or a pull request's
-  # head: the ref input), and the Mac's dispatcher reported a free slot (awake, on power, lid open,
-  # memory free) within 3 minutes; GitHub-hosted otherwise, and always with the repository variable
-  # FORK_RELEASE_RUNNERS=github. The script comes from this workflow's own commit. Each label ends
-  # with -a<this attempt>, so a re-run of failed jobs (route does not run again) takes the hosted
-  # runner. A job that waits 3 minutes for the Mac's runner cancels the run (release_watch), and
-  # fork-fleet.yml's rescue then re-runs the Mac's jobs GitHub-hosted.
+  # owner's Mac when this is a manual run on main by the owner, or a later attempt of a push to main
+  # (fork-fleet.yml's rescue re-runs this job when GitHub had no hosted macOS runner; a push run's
+  # first attempt is always GitHub-hosted), that builds a commit on main (not another branch or a
+  # pull request's head: the ref input), and the Mac's dispatcher reported a free slot (awake, on
+  # power, lid open, memory free) within 3 minutes; GitHub-hosted otherwise, and always with the
+  # repository variable FORK_RELEASE_RUNNERS=github. The upstream sync's release (a workflow_call)
+  # and pull requests never use the Mac. The script comes from this workflow's own commit. Each
+  # label ends with -a<this attempt>, so a re-run of failed jobs (route does not run again) takes
+  # the hosted runner. A job that waits 3 minutes for the Mac's runner cancels the run
+  # (release_watch), and fork-fleet.yml's rescue then re-runs the Mac's jobs GitHub-hosted.
   route:
     name: Route macOS jobs
     needs: [preflight]
