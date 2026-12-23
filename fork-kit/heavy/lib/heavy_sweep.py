@@ -39,6 +39,7 @@ import pwd, shutil, subprocess, sys, tempfile, time
 
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LABEL = 'fork-kit.heavy.owner'
+GUARD_PREFIX = 'scope-guard-'      # bin/heavy runs a job's guard in its own unit scope-guard-<the job's scope>
 KEEP_PREFIX = 'heavy-keep-'        # heavy names a scope kept with HEAVY_KEEP=1 heavy-keep-*.scope: never stopped
 DEFAULT_REPORT = '~/.local/state/heavy-sweep'
 LOG_MAX = 1 << 20
@@ -928,6 +929,8 @@ class Sweep:
                 continue                     # a session leader or multiplexer, or the heavy of a live scope
             if p.unit in live_scopes or (is_heavy_scope(p.unit) and p.unit not in kept_scopes):
                 continue                     # a live heavy scope, or a dead one stopped as a whole above
+            if p.unit.startswith(GUARD_PREFIX) and p.unit.endswith('.scope'):
+                continue                     # a heavy's guard (#2624): it ends with its heavy, after its clean-up
             if any(fnmatch.fnmatchcase(p.unit, g) for g in cfg['knownUnits']):
                 continue
             u = info.get(p.unit, {})
