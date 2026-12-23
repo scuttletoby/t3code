@@ -8,8 +8,8 @@ The state question, one test each: a waiter that dies, a job that crashes holdin
 reboot (empty folders), old-format or garbled tickets, two callers at the same instant. RedCheck breaks each
 admission and clean-up rule in a copy of lib/heavy_queue.py and shows the test for that rule fails.
 """
-import contextlib, fcntl, importlib.machinery, importlib.util, io, json, math, os, shutil, signal, subprocess, sys
-import tempfile, threading, time, types, unittest
+import contextlib, ctypes, errno, fcntl, importlib.machinery, importlib.util, io, json, math, os, shutil, signal
+import subprocess, sys, tempfile, threading, time, types, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1810,6 +1810,27 @@ class WaitSignal(unittest.TestCase):
                 # kill(2) from this process: SI_USER (0) and this pid, so heavy's pass-on rule reads the real siginfo
                 self.assertEqual(self.wait_in_child(mod.wait_signal, 10.0, lambda pid: os.kill(pid, signal.SIGUSR1)),
                                  repr((int(signal.SIGUSR1), 0, os.getpid())))
+
+    def test_a_c_library_without_sigtimedwait_loads_and_only_a_wait_fails(self):
+        """#2656: macOS's C library has no sigtimedwait. Binding it at load killed every heavy command there (`heavy
+        facts --help` too); the kit loads, and a wait fails with ENOSYS, never a weaker wait in its place."""
+        with mock.patch.object(ctypes, 'CDLL', NoSigtimedwait):
+            for name, path in (('heavy', HEAVY), ('queue', QUEUE)):
+                with self.subTest(copy=name):
+                    mod = load_module(f'heavy_{name}_nowait', path)
+                    with self.assertRaises(OSError) as cm:
+                        mod.wait_signal([signal.SIGUSR1], 0)
+                    self.assertEqual(cm.exception.errno, errno.ENOSYS)
+                    self.assertIn('sigtimedwait', str(cm.exception))
+
+
+class NoSigtimedwait(ctypes.CDLL):
+    """A C library without sigtimedwait, as macOS's."""
+
+    def __getattr__(self, name):
+        if name == 'sigtimedwait':
+            raise AttributeError(name)
+        return super().__getattr__(name)
 
 
 class CommandLine(unittest.TestCase):
