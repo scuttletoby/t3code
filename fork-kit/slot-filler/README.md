@@ -139,6 +139,11 @@ without printing it).
   rule (...) does not end in an MB number to replace"); a machine with no capacity rule checks nothing, for this
   item as for every other. A bad value (0, a negative or fractional number, a string) refuses the item when it is
   read (logged once, kept). Items without it are checked with the kind's rule as before.
+  Within one pass a machine's capacity refusal binds the items after it (#2695): one asking as many MB or more is
+  not asked there ("`<machine>` keeps its memory for `<id>`"), so memory that comes free mid-pass is not taken by
+  a lower item; a smaller one is asked, and waits too when the refused MB now fit ("`<machine>` has `<MB>` MB
+  again for `<id>`, which goes first next pass"). A big item can still lose memory to smaller ones while its own
+  does not fit when asked: it is asked first every pass, and memory is not kept idle for it.
 - `head` (optional, with `pr`): the full 40-character sha of the PR's head the item was made for (the caretaker's
   and catch-up-rebase's writers set it). Right before such an item starts, the filler reads its PR again: one
   GraphQL call through `gh` (so the gh cache) reads the PRs of every such item waiting to start, at most 50 per call;
