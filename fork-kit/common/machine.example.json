@@ -474,7 +474,8 @@
       "diskPaths": ["/"],
       "pendingDays": 3,
       "sshUsers": ["root", "example-agent"],
-      "backups": [{ "path": "/var/lib/example-backup/last-ok", "maxHours": 26 }]
+      "backups": [{ "path": "/var/lib/example-backup/last-ok", "maxHours": 26 }],
+      "subvolumes": ["/home/example-agent/agent-work"]
     },
     "logins": { "failures": 10, "minutes": 10 },
     "exposure": {
