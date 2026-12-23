@@ -1,0 +1,5 @@
+- Change: The assistant in the corner of every thread, web and desktop: its face at the bottom right opens its thread in a panel in the free room beside the text, over the code panel's column, or over the dimmed thread. Closed, only a ring and a number say it has news or a question. Nothing under it moves, closes or wraps again; Esc closes it before it stops a turn. One face everywhere: the old animated mascot in the sidebar heading, the badge and the chat bubbles is gone.
+- Why: Asking the assistant something meant leaving the thread you were in.
+- Setting: none of its own (`server.assistant`)
+- Default: on, but nothing changes until a thread holds the assistant role (`server.assistant`, off)
+- PR: [#2614](https://github.com/scuttletoby/t3code/issues/2614)

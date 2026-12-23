@@ -1,9 +1,10 @@
 /**
- * Fork (assistant look): renders the animated mascot avatar beside assistant bubbles and quick
- * reply buttons for a finished assistant reply's closing `replies` fence, until the owner writes
- * after it; off while a turn runs or waits on an approval or a question; nothing outside the
- * assistant look. The look's CSS hides the fence (assistantLook.css).
+ * Fork (assistant look): the face beside the assistant's bubbles on its own page, the "New" line in
+ * the corner panel, and in both the quick reply buttons for a finished reply's closing `replies`
+ * fence, until the owner writes after it; off while a turn runs or waits on an approval or a
+ * question; nothing outside the assistant look. The look's CSS hides the fence (assistantLook.css).
  */
+/* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
 import { parseScopedThreadKey } from "@t3tools/client-runtime/environment";
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
@@ -15,9 +16,9 @@ import { environmentThreadShells } from "../../../state/threads";
 import type { ChatMessage } from "../../../types";
 import { TimelineRowCtx } from "../../chat/timelineRowContext";
 import { Button } from "../../ui/button";
-import { AssistantMascot, useMascotMood } from "./AssistantMascot";
+import { AssistantFaceIcon } from "./AssistantFaceIcon";
 import { parseQuickReplies, pressQuickReply } from "./quickReplies";
-import { useForkAssistantLook } from "./useForkAssistantLook";
+import { AssistantPanelRowsContext, useForkAssistantLook } from "./useForkAssistantLook";
 
 /** Whether a press could not be a plain next message now: a turn runs, or one waits on the owner. */
 const threadBusyAtom = Atom.family((threadKey: string) =>
@@ -51,30 +52,35 @@ export function ForkQuickReplies({ message }: { readonly message: ChatMessage })
 function AssistantMessageExtras({ message }: { readonly message: ChatMessage }) {
   const threadKey = use(TimelineRowCtx).routeThreadKey;
   const look = useForkAssistantLook(threadKey);
-  if (look !== "assistant") return null;
-  return <AssistantLookRowContent message={message} threadKey={threadKey} />;
+  const newFrom = use(AssistantPanelRowsContext)?.newFrom ?? null;
+  if (look === undefined) return null;
+  return (
+    <>
+      {look === "panel" ? (
+        newFrom === message.id ? (
+          <div data-fork-assistant-new="" role="separator" aria-label="New">
+            New
+          </div>
+        ) : null
+      ) : (
+        <span data-fork-assistant-avatar="">
+          <AssistantFaceIcon mood={message.streaming ? "working" : "quiet"} className="size-full" />
+        </span>
+      )}
+      <MessageQuickReplies message={message} threadKey={threadKey} />
+    </>
+  );
 }
 
-function AssistantLookRowContent(props: {
-  readonly message: ChatMessage;
-  readonly threadKey: string;
-}) {
+function MessageQuickReplies(props: { readonly message: ChatMessage; readonly threadKey: string }) {
   const { message, threadKey } = props;
   const latestUserMessageAt = useAtomValue(latestUserMessageAtAtom(threadKey));
   const isLatestTurnReply =
     latestUserMessageAt === null || message.createdAt >= latestUserMessageAt;
-  const mood = useMascotMood(message.streaming, isLatestTurnReply ? "idle" : "still");
   const replies = message.streaming ? null : parseQuickReplies(message.text);
-  const showReplies = replies !== null && isLatestTurnReply;
-
-  return (
-    <>
-      <span data-fork-assistant-avatar="">
-        <AssistantMascot mood={mood} className="size-full" />
-      </span>
-      {showReplies ? <QuickReplyButtons threadKey={threadKey} replies={replies} /> : null}
-    </>
-  );
+  return replies !== null && isLatestTurnReply ? (
+    <QuickReplyButtons threadKey={threadKey} replies={replies} />
+  ) : null;
 }
 
 function QuickReplyButtons(props: {

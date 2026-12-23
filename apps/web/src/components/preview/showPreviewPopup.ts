@@ -3,6 +3,7 @@ import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { browserMiniPlayerSource, usePreviewMiniPlayerStore } from "~/previewMiniPlayerStore";
 import { whenPreviewTabKnown } from "~/previewStateStore";
 import { startPanelOpen, useRightPanelStore } from "~/rightPanelStore";
+import { markPageOpenedPanel } from "~/components/fork/assistantPanel/assistantPanelStore"; // Fork (assistant panel)
 
 export function showPreviewPopup(
   threadRef: ScopedThreadRef,
@@ -14,6 +15,7 @@ export function showPreviewPopup(
     if (from === "floating") {
       usePreviewMiniPlayerStore.getState().open(threadRef, browserMiniPlayerSource(popupTabId));
     } else {
+      markPageOpenedPanel(threadRef); // Fork (assistant panel)
       openPanel(() => useRightPanelStore.getState().openBrowser(threadRef, popupTabId));
     }
   });

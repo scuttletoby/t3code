@@ -13,6 +13,7 @@ import { useOwnerWindow } from "../../lib/ownerWindow";
 import { useUiStateStore } from "../../uiStateStore";
 import { environmentThreadShells, threadEnvironment } from "../../state/threads";
 import { threadOpens } from "~/state/threadOpens";
+import { forkSeenShells } from "../fork/assistantPanel/closedPanelThread"; // Fork (assistant panel)
 
 // A thread pop-out is viewed through its own window, so each window has its own tracker.
 const threadVisitTrackers = new WeakMap<Window, ReturnType<typeof createThreadVisitTracker>>();
@@ -56,6 +57,7 @@ function threadVisitTrackerFor(view: Window) {
       get.addFinalizer(subscribeDocumentActivity(() => get.setSelf(isViewed()), view));
       return isViewed();
     }).pipe(Atom.withLabel("document-viewed")),
+    ...forkSeenShells(wakeAwareVisitShell), // Fork (assistant panel)
   });
   threadVisitTrackers.set(view, tracker);
   return tracker;
