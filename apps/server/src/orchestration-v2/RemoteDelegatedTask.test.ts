@@ -55,6 +55,8 @@ const layerOffers = Layer.effect(
   Offers,
   Ref.make<ReadonlyArray<ProviderContinuationRequests.ProviderContinuationRequest>>([]),
 );
+/** Runs once inside the next message count read, which a completion plans with after reading its run. */
+let duringCompletionPlan: Effect.Effect<void> | undefined;
 const layerDatabase = SqlitePersistence.layerMemory;
 const layerTest = Layer.mergeAll(
   layerDatabase,
@@ -65,6 +67,16 @@ const layerTest = Layer.mergeAll(
     {
       databaseLayer: layerDatabase,
       runEffectWorker: false,
+      wrapProjectionStore: (store) => ({
+        ...store,
+        getMessageCount: (threadId) => {
+          const hook = duringCompletionPlan;
+          duringCompletionPlan = undefined;
+          return hook === undefined
+            ? store.getMessageCount(threadId)
+            : Effect.andThen(hook, store.getMessageCount(threadId));
+        },
+      }),
       continuationRequests: Layer.effect(
         ProviderContinuationRequests.ProviderContinuationRequests,
         Offers.pipe(
@@ -319,6 +331,68 @@ it.layer(layerTest)("a delegated task in a linked environment", (it) => {
       assert.equal(archived.subagents[0]?.result, task?.result);
       assert.equal(archived.subagents[0]?.completionDelivery?.state, "disposed");
       assert.isNull(archived.runs[0]?.delegatedCompletion?.delivery);
+    }),
+  );
+
+  it.effect("keeps its parent's turn end that lands while the result is recorded", () =>
+    Effect.gen(function* () {
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      const sink = yield* EventSink.EventSinkV2;
+      const parent = yield* seedLiveThread("turn-ends");
+      const recorded = yield* orchestrator.dispatch({
+        type: "delegated_task.remote.request",
+        commandId: CommandId.make("command:remote-delegate:turn-ends"),
+        parentThreadId: parent.threadId,
+        parentRunId: parent.runId,
+        parentNodeId: parent.rootNodeId,
+        task: "Run the proof build there.",
+        driver: ProviderDriverKind.make("remote"),
+        modelSelection,
+        remoteChild: { ...remoteChild, threadId: ThreadId.make("thread:on-the-box:turn-ends") },
+        completionWake: "always",
+      });
+      const taskEvent = recorded.storedEvents.find(
+        (stored) => stored.event.type === "subagent.updated",
+      );
+      const taskId =
+        taskEvent?.event.type === "subagent.updated" ? taskEvent.event.payload.id : undefined;
+      assert.isDefined(taskId);
+      const run = (yield* orchestrator.getThreadProjection(parent.threadId)).runs.find(
+        (candidate) => candidate.id === parent.runId,
+      )!;
+      // The parent's turn ends after the result's command read the run, before it commits:
+      // the turn end does not wait for the thread lock, so it lands in between.
+      const endedAt = yield* DateTime.now;
+      duringCompletionPlan = sink
+        .write({
+          events: [
+            {
+              id: EventId.make("event:turn-ends:run-completed"),
+              type: "run.updated",
+              threadId: parent.threadId,
+              runId: parent.runId,
+              occurredAt: endedAt,
+              payload: { ...run, status: "completed", completedAt: endedAt },
+            },
+          ],
+        })
+        .pipe(Effect.asVoid, Effect.orDie);
+      yield* orchestrator.dispatch({
+        type: "delegated_task.remote.complete",
+        commandId: CommandId.make("command:remote-complete:turn-ends"),
+        parentThreadId: parent.threadId,
+        taskId: taskId!,
+        status: "completed",
+        result: "Signed and notarized.",
+      });
+      assert.isUndefined(duringCompletionPlan);
+      const ended = (yield* orchestrator.getThreadProjection(parent.threadId)).runs.find(
+        (candidate) => candidate.id === parent.runId,
+      );
+      // The run stays ended, so the queue goes on; the result is still claimed for delivery.
+      assert.equal(ended?.status, "completed");
+      assert.isNotNull(ended?.completedAt);
+      assert.deepEqual(ended?.delegatedCompletion?.delivery?.taskIds, [taskId]);
     }),
   );
 });
