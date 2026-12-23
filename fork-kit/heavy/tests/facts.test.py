@@ -2805,8 +2805,9 @@ class AgentCosts(Case):
 class FirstJob(Case):
     def test_the_first_queued_job_starts_past_what_many_agents_owe_and_the_next_waits_for_its_end(self):
         """#1762's second reading, through the queue's own gate and the capacity rule: no job runs, three jobs wait. The 7
-        agents owe 4108 MB (#882 S7: usual use 5 x 116 + 2 x 228, three growths of 1024), where their whole debts were
-        6220 MB of the 7703 available."""
+        agents owe 3084 MB (#882 S7: usual use 5 x 116 + 2 x 228, max(2, ceil(7 / 6)) = two growths of 1024), where
+        their whole debts were 6220 MB of the 7703 available: free 7703 - 1190 - 3084 = 3429, which the first job's 2304
+        leaves too small for either other."""
         self.m.write('/proc/meminfo', self.m.meminfo(11900, 7703, swap_free=2610))
         state = os.path.join(self.m.home, '.local', 'state', 'heavy')
         os.makedirs(state)
@@ -2833,7 +2834,7 @@ class FirstJob(Case):
             for t in (second, third):
                 self.addCleanup(hq.close, t)
             self.assertEqual(q.look(first)[:2], (True, 'fits'))
-            self.assertEqual(answers, [(1190, 4108, 2405)])
+            self.assertEqual(answers, [(1190, 3084, 3429)])
             first.data['state'] = 'admitted'                    # as Queue.enter does
             q.write(first)
             for t in (second, third):
