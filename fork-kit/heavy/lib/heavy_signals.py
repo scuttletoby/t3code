@@ -4,8 +4,9 @@ CPython 3.12 signal.sigtimedwait returns a siginfo built from uninitialised memo
 its deadline (the process stopped and continued: SIGSTOP/SIGCONT, a cgroup freeze and thaw; skyrpg #2647), and that
 garbage can name any signal. So heavy calls libc sigtimedwait itself, with a zeroed siginfo that is read only when
 the call returned a signal, and runs its own EINTR and deadline loop. A siginfo that does not name the signal the call
-returned, or names none of the wanted ones, still counts as a timeout. Linux only (heavy needs systemd); plain Python 3
-standard library.
+returned, or names none of the wanted ones, still counts as a timeout. The wait is Linux only (heavy needs systemd);
+a C library without sigtimedwait (macOS) still loads this module, so commands that never wait (`heavy facts`,
+t3-capacity) work there, and wait_signal fails with OSError ENOSYS. Plain Python 3 standard library.
 """
 import collections, ctypes, errno, os, time
 
@@ -28,8 +29,10 @@ class _SigInfoT(ctypes.Structure):
 _SigSetT = ctypes.c_ubyte * 128       # glibc's sigset_t (1024 bits); filled by sigemptyset/sigaddset
 
 _libc = ctypes.CDLL(None, use_errno=True)
-_libc.sigtimedwait.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SigInfoT), ctypes.POINTER(_Timespec)]
-_libc.sigtimedwait.restype = ctypes.c_int
+_sigtimedwait = getattr(_libc, 'sigtimedwait', None)
+if _sigtimedwait is not None:
+    _sigtimedwait.argtypes = [ctypes.c_void_p, ctypes.POINTER(_SigInfoT), ctypes.POINTER(_Timespec)]
+    _sigtimedwait.restype = ctypes.c_int
 
 
 def _sigset(wanted):
@@ -45,6 +48,8 @@ def wait_signal(wanted, timeout=None, monotonic=time.monotonic):
     """The SigInfo of one of the blocked signals `wanted` that came within `timeout` seconds (None: no limit), else
     None. An EINTR (a Python handler's signal, a stop and continue) waits again for the rest of the time; Python's
     handlers run first, as signal.sigtimedwait does."""
+    if _sigtimedwait is None:
+        raise OSError(errno.ENOSYS, 'this C library has no sigtimedwait: heavy waits for signals on Linux only')
     wanted = [int(s) for s in wanted]
     sigset = _sigset(wanted)
     deadline = None if timeout is None else monotonic() + max(0.0, timeout)
@@ -54,7 +59,7 @@ def wait_signal(wanted, timeout=None, monotonic=time.monotonic):
             left = max(0.0, deadline - monotonic())
             ts = _Timespec(int(left), int((left - int(left)) * 1e9))
         info = _SigInfoT()
-        got = _libc.sigtimedwait(ctypes.byref(sigset), ctypes.byref(info), None if ts is None else ctypes.byref(ts))
+        got = _sigtimedwait(ctypes.byref(sigset), ctypes.byref(info), None if ts is None else ctypes.byref(ts))
         if got > 0:
             if got != info.si_signo or got not in wanted:
                 return None
