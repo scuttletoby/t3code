@@ -67,6 +67,7 @@ import * as SteerIn from "./steerIn.ts";
 import * as TaskBudget from "./budgets/taskBudget.ts";
 import * as Supervisor from "./supervise/Supervisor.ts";
 import * as StopFinishedChildren from "./stopFinishedChildren.ts";
+import * as CacheKeepWarm from "./cacheKeepWarm.ts";
 import * as ThreadRoleTargets from "./threadRoleTargetsLayer.ts";
 import * as ThreadStarters from "./threadStarters.ts";
 import * as MachineDrain from "./machineDrain.ts";
@@ -122,6 +123,8 @@ export const layerRuntimeServices = Layer.mergeAll(
   RunRecorder.layer.pipe(Layer.provideMerge(LaneStore.layer)),
   DelegatedResultReminder.layer,
   StopFinishedChildren.layer,
+  // An idle delegated child with an open wait gets a one-line turn before its prompt cache expires.
+  CacheKeepWarm.layer,
   // A person's steer parked for an earlier run joins the thread's next steerable turn (issue 1499).
   SteerIn.layer,
   // A delegated task past its `[run-budget: tokens=N]` is stopped, its parent told why (issue 860).
