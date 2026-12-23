@@ -3,6 +3,7 @@
 // seam line in build-desktop-artifact.ts that picks it only for unsigned builds.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeFS from "node:fs";
+import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeURL from "node:url";
 
@@ -73,7 +74,12 @@ it("signs with the fork certificate from a temporary keychain only when both sec
   const visible = (result: NodeChildProcess.SpawnSyncReturns<string>) =>
     result.stderr + result.stdout.replace(/^call .*$/gm, "");
 
-  const signed = runHook({ app: appPath, identity: "-" }, secrets);
+  // A fleet job's HOME is a fresh folder: the search list needs its Library/Preferences.
+  const home = NodeFS.mkdtempSync(NodePath.join(NodeOS.tmpdir(), "fork-codesign-home-"));
+  const signed = runHook({ app: appPath, identity: "-" }, { ...secrets, HOME: home });
+  const preferences = NodeFS.existsSync(NodePath.join(home, "Library", "Preferences"));
+  NodeFS.rmSync(home, { recursive: true, force: true });
+  assert.isTrue(preferences);
   assert.equal(signed.status, 0, signed.stderr);
   assert.include(signed.stdout, "done");
   const made = calls(signed.stdout);

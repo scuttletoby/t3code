@@ -102,7 +102,10 @@ function signWithCertificate(app, { p12, password }) {
       ],
       { stdio: "ignore" },
     );
-    // codesign finds no identity in a keychain outside the search list, even with --keychain.
+    // codesign finds no identity in a keychain outside the search list, even with --keychain. The
+    // list lives in $HOME/Library/Preferences, and without that folder (a fleet job's fresh HOME)
+    // `list-keychains -s` saves nothing and still exits 0.
+    fs.mkdirSync(path.join(os.homedir(), "Library", "Preferences"), { recursive: true });
     const others = userKeychains().filter((entry) => entry !== keychain);
     security(["list-keychains", "-d", "user", "-s", keychain, ...others]);
     listed = true;
