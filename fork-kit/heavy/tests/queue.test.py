@@ -201,10 +201,10 @@ class QueueTests(unittest.TestCase):
         return hq.Queue(self.host.box, settings, now=self.clock.now, sleep=self.clock.sleep,
                         monotonic=self.clock.monotonic, out=self.lines.append)
 
-    def other(self, kind='other', mb=1000, state='waiting', since=None, scope=None):
+    def other(self, kind='other', mb=1000, state='waiting', since=None, scope=None, origin=None):
         """A ticket held by this test (a second open file: to the queue it is another live job)."""
         with self.q:
-            t = self.q.create(kind, mb, scope or f'heavy-{kind}-0.scope', kind)
+            t = self.q.create(kind, mb, scope or f'heavy-{kind}-0.scope', kind, origin=origin)
             t.data['state'] = state
             if since is not None:
                 t.data['since'] = t.data['sinceMono'] = since
@@ -219,10 +219,10 @@ class QueueTests(unittest.TestCase):
         with q:
             return q.tickets()
 
-    def decide(self, mb, keep=True, look=False, **cfg):
+    def decide(self, mb, keep=True, look=False, origin=None, **cfg):
         """The queue's rule for a new waiter of mb; look: one whole look (with low swap, the machine's level too)."""
         q = self.queue(**cfg) if cfg else self.q
-        me = self.other('me', mb)
+        me = self.other('me', mb, origin=origin)
         with q:
             answer = q.look(me) if look else q.decide(me, q.tickets(), self.host.box.facts(q.cfg))
         if not keep:
@@ -319,6 +319,47 @@ class QueueTests(unittest.TestCase):
         ok, why, _ = self.decide(1000)
         self.assertFalse(ok)                        # big2 has waited 10 min: nothing passes it any more
         self.assertIn('pass limit', why)
+
+    def test_a_ci_job_passes_waiting_agent_jobs_that_fit_or_are_past_their_pass_limit(self):
+        # #2673: a CI job goes before agents' own jobs: it takes no room after one that fits and waits (the agent's
+        # share is not kept for it), and an agent job past its pass limit (600 s) no longer holds it while it fits
+        self.other('agent', 3000)                                   # waiting, ahead, fits
+        self.assertFalse(self.decide(3000)[0], 'an agent behind it: arrival order, as before')
+        ok, why, fig = self.decide(3000, origin='ci')
+        self.assertTrue(ok, why)
+        self.assertEqual(fig['position'], 1)
+        self.assertFalse(self.decide(3000, origin='ci', ciFirstSeconds=0)[0], 'ciFirstSeconds 0: arrival only')
+
+    def test_a_ci_job_is_not_held_by_an_agent_job_past_its_pass_limit_until_the_bound(self):
+        self.other('running', 1000, 'admitted', scope='heavy-run.scope')
+        self.host.set_scope('heavy-run.scope', 1000)
+        self.host.set_slice(used_mb=1000)
+        self.host.set_avail(4000)                   # once running ends: 4000 + 1000 - 1024 = 3976 >= 3500
+        big = self.other('big', 3500, since=self.clock.now() - 601)
+        ok, why, _ = self.decide(512)
+        self.assertFalse(ok)                        # an agent behind it: held, as before
+        self.assertIn('pass limit', why)
+        self.assertTrue(self.decide(512, origin='ci')[0], 'a CI job passes it')
+        # an agent job always gets in under steady CI load: once it has waited ciFirstSeconds it goes in the first
+        # rank by its arrival, and its pass limit holds CI jobs too until the running job's end makes its room
+        big.data['since'] = big.data['sinceMono'] = self.clock.now() - self.cfg['ciFirstSeconds']
+        with self.q:
+            self.q.write(big)
+        ok, why, _ = self.decide(512, origin='ci')
+        self.assertFalse(ok)
+        self.assertIn('big (3500 MB) has waited past the pass limit', why)
+
+    def test_only_a_ci_ticket_says_so(self):
+        # #2673: the mark is a ticket's origin 'ci'; any other origin, or none (an older kit's ticket), is not CI.
+        # The wait log names each job's origin, so CI jobs' waits can be counted apart.
+        for origin, want in (('ci', 'ci'), ('agent', None), (None, None)):
+            t = self.other(f'o{origin}', 100, origin=origin)
+            self.assertEqual(t.data.get('origin'), want)
+            self.assertEqual(self.q.first(t), want == 'ci')
+        for origin, logged in (('ci', 'ci'), (None, 'other')):
+            t = self.q.enter('gradle', 100, 'heavy-gradle-1.scope', 'gradlew', 60, origin=origin)
+            self.hq().release(self.q, t)
+            self.assertEqual(self.host.log()[-1]['origin'], logged)
 
     def test_a_job_larger_than_the_budget_runs_alone(self):
         ok, why, _ = self.decide(6000)
@@ -1984,7 +2025,7 @@ class CommandLine(unittest.TestCase):
                 got.append(('reservation', kind, mb, step))
                 return 384, 'learned for this step'
 
-            def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None):
+            def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, origin=None):
                 got.append(('enter', kind, mb, step))
                 raise Stop()
         self.heavy.queue_for = lambda *a, capacity=None: FakeQueue()
@@ -2065,6 +2106,11 @@ MUTATIONS = {
                                        'test_a_missing_meminfo_figure_is_never_a_silent_admit'),
     'earlier jobs keep their share': ('shares += need(t)       # its share', 'shares += 0  #',
                                       'test_first_come_first_served'),
+    'CI first': ('ahead = [t for t in waiting if self.rank(t) < self.rank(me)]',
+                 'ahead = [t for t in waiting if t.seq < me.seq]',
+                 'test_a_ci_job_passes_waiting_agent_jobs_that_fit_or_are_past_their_pass_limit'),
+    'an agent job gets in under steady CI load': ("or self.waited(t) >= limit", "or False",
+                                                  'test_a_ci_job_is_not_held_by_an_agent_job_past_its_pass_limit_until_the_bound'),
     'the pass limit': ("if self.waited(t) >= cfg['passLimitSeconds'] and holding_helps(t, shares):", 'if False:',
                        'test_a_small_job_passes_a_big_one_until_the_pass_limit'),
     'holding only while it helps': ('            return need(t) <= room_after\n', '            return True\n',
