@@ -170,6 +170,10 @@ const FORK_CLAUSE = {
   "Setup Vite+": [[" || steps.vp_check.outputs.usable != 'true'", ""]],
   "Restore pnpm store": [[" && steps.node_modules_cache.outputs.cache-hit != 'true'", ""]],
   "Save lockfile verification": [[HOSTED, ""]],
+  // Fork: the install runs again when it stalls (install.cjs).
+  "Install dependencies": [
+    ['node "$GITHUB_ACTION_PATH/install.cjs" $INSTALL_ARGS', "vp install $INSTALL_ARGS"],
+  ],
   "Save pnpm store": [
     [
       "\n        steps.node_modules_cache.outputs.cache-hit != 'true' &&\n        runner.environment == 'github-hosted' &&",
@@ -658,4 +662,57 @@ test("a signing or attesting workflow must turn the copy's node_modules cache of
     2,
   );
   assert.equal((release.match(/^ +cache-node-modules: "false"$/gm) ?? []).length, 2);
+});
+
+// install.cjs: a fake `vp` that counts its runs in `dir`. `script` is its body for every run.
+const installer = require(path.join(ACTION_DIR, "install.cjs"));
+const fakeVp = (script) => {
+  const dir = tmp();
+  const command = path.join(dir, "vp");
+  fs.writeFileSync(
+    command,
+    `#!/bin/sh\nn=$(($(cat "${dir}/runs" 2>/dev/null || echo 0) + 1))\necho "$n" > "${dir}/runs"\n${script}\n`,
+  );
+  fs.chmodSync(command, 0o755);
+  return { command, runs: () => Number(fs.readFileSync(path.join(dir, "runs"), "utf8")) };
+};
+// oxlint-disable-next-line t3code/no-global-process-runtime -- a test of a CI script, with no Effect runtime.
+const posix = { skip: process.platform === "win32" && "the fake vp is a shell script" };
+
+test("an install that stalls is stopped with all it started and runs again", posix, async () => {
+  // The first run leaves a child holding the output open, as pnpm leaves its pnpmfile host: only a stop of the
+  // whole process group lets the attempt end.
+  const vp = fakeVp('echo progress\nif [ "$n" = 1 ]; then sleep 600 & wait; fi\necho done');
+  assert.equal(
+    await installer.run({ command: vp.command, args: [], stallMs: 1_000, attempts: 3 }),
+    0,
+  );
+  assert.equal(vp.runs(), 2);
+});
+
+test("an install that fails is not run again, and its exit code is the step's", posix, async () => {
+  const vp = fakeVp("echo broken lockfile >&2\nexit 3");
+  assert.equal(
+    await installer.run({ command: vp.command, args: [], stallMs: 5_000, attempts: 3 }),
+    3,
+  );
+  assert.equal(vp.runs(), 1);
+});
+
+test("an install that stalls in every attempt fails after the last", posix, async () => {
+  const vp = fakeVp("sleep 600 & wait");
+  assert.equal(
+    await installer.run({ command: vp.command, args: [], stallMs: 1_000, attempts: 2 }),
+    1,
+  );
+  assert.equal(vp.runs(), 2);
+});
+
+test("an install that keeps printing is never stopped, however long it takes", posix, async () => {
+  const vp = fakeVp("for i in 1 2 3 4 5 6 7 8; do echo progress $i; sleep 0.1; done");
+  assert.equal(
+    await installer.run({ command: vp.command, args: [], stallMs: 400, attempts: 1 }),
+    0,
+  );
+  assert.equal(vp.runs(), 1);
 });

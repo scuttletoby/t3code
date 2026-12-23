@@ -3,8 +3,8 @@
 # keep theirs. It is upstream's action plus one thing: a cache of the installed node_modules folders,
 # so a job whose lockfile and toolchain match a saved install restores ~0.75 GB of node_modules
 # instead of the ~1.2 GB pnpm store, and `vp install` only checks it (about 2 s, no downloads)
-# instead of linking every package (about 9 s). Steps marked "Fork:" are the fork's; the rest is
-# upstream's text.
+# instead of linking every package (about 9 s). And an install that stalls is run again (install.cjs).
+# Steps marked "Fork:" are the fork's; the rest is upstream's text.
 #
 # Upstream rule (enforced by .github/scripts/fork-setup-copy-check.cjs in Fork tests): the line
 # below is the git blob id of upstream's action.yml this copy follows. When an upstream sync changes
@@ -213,7 +213,8 @@ runs:
       env:
         INSTALL_ARGS: ${{ inputs.install-args }}
       # Unquoted so each filter is its own argument.
-      run: vp install $INSTALL_ARGS
+      # Fork: install.cjs runs `vp install` again when it stalls (it says why).
+      run: node "$GITHUB_ACTION_PATH/install.cjs" $INSTALL_ARGS
 
     # Fork: on GitHub-hosted runners only. A fleet job's path to the record is its own copy's, and the
     # path is part of the entry's version, so no other job could restore what it saved.
