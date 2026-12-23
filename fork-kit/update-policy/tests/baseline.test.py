@@ -217,6 +217,36 @@ class Baseline(fx.HostCase):
         with self.assertRaisesRegex(fx.settings.MachineFileError, 'absolute path'):
             fx.make_settings(baseline={'backups': [{'path': 'last-ok', 'maxHours': 26}]})
 
+    def test_a_folder_that_should_be_a_subvolume_of_its_own_and_is_not_is_drift(self):
+        """skyrpg#3104: work folders kept out of the hourly snapshots are subvolumes of their own. One that is missing,
+        a plain folder (never converted, or a tool deleted the subvolume and made the folder again) or not a folder
+        lands in the snapshots; a conversion that stopped half-way leaves .new or .old beside it."""
+        for d in ('/home/u/work', '/home/u/plain', '/home/u/half', '/home/u/half.old'):
+            os.makedirs(self.root + d)
+        self.write('/home/u/file')
+        real = os.lstat
+        own = {self.root + '/home/u/work': 1, self.root + '/home/u/half': 1, self.root + '/home/u/plain': 0}
+
+        def lstat(path):        # no btrfs here: a subvolume root has inode 256 and a device number of its own
+            st = real(path)
+            if path not in own:
+                return st
+            return os.stat_result((st.st_mode, 256, st.st_dev + own[path]) + tuple(st)[3:])
+        folders = ['/home/u/work', '/home/u/plain', '/home/u/half', '/home/u/gone', '/home/u/file']
+        with mock.patch.object(baseline.os, 'lstat', side_effect=lstat):
+            self.assertEqual(self.drift(baseline={'subvolumes': folders}), [
+                '/home/u/plain is a plain folder, not a btrfs subvolume of its own: what is in it is in the snapshots '
+                'of the one it sits in',
+                '/home/u/half.old is beside /home/u/half: a conversion stopped half-way (compare, then remove it)',
+                '/home/u/gone does not exist (it should be a btrfs subvolume of its own)',
+                '/home/u/file is not a folder (it should be a btrfs subvolume of its own)'])
+            self.assertEqual(self.drift(baseline={'subvolumes': ['/home/u/work']}), [])
+        self.assertEqual(self.drift(baseline={"subvolumes": ["/home/u/work"]}), [       # unmocked: a plain folder
+            '/home/u/work is a plain folder, not a btrfs subvolume of its own: what is in it is in the snapshots of '
+            'the one it sits in'])
+        with self.assertRaisesRegex(fx.settings.MachineFileError, 'absolute path'):
+            fx.make_settings(baseline={'subvolumes': ['work']})
+
     def watch(self, s, state):
         acts, st = baseline.watch(self.host, s, state, self.now)
         return [a[1:] for a in acts], st
@@ -380,6 +410,12 @@ MUTATIONS = {
     'the failed-login watch must run': (
         'baseline', "    if word not in ('active', 'activating', 'reloading'):", "    if False:",
         'Baseline.test_the_failed_login_watch_not_running_or_its_alert_failing_is_drift'),
+    'a plain folder is not a subvolume': (
+        'baseline', "st.st_ino != SUBVOL_INO or st.st_dev == up.st_dev", "st.st_ino != SUBVOL_INO",
+        'Baseline.test_a_folder_that_should_be_a_subvolume_of_its_own_and_is_not_is_drift'),
+    'a half-finished conversion is drift': (
+        'baseline', "LEFTOVERS = ('.new', '.old')", "LEFTOVERS = ()",
+        'Baseline.test_a_folder_that_should_be_a_subvolume_of_its_own_and_is_not_is_drift'),
     'facts it cannot read are drift': (
         'baseline', "        return out + [cfg]", "        return out",
         'Baseline.test_facts_it_cannot_read_are_drift'),
