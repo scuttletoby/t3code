@@ -684,7 +684,8 @@ class Wiring(unittest.TestCase):
         names = [x.get('name') for x in self.jobs['changes']['steps']]
         self.assertLess(names.index('Main caches warm'), names.index('Release run checks everything'))
         self.assertEqual(step('changes', 'Release run checks everything')['if'],
-                         "inputs.ref != '' || steps.warm.outputs.warm == 'true' || steps.verify.outputs.mode == 'all'")
+                         "inputs.ref != '' && steps.resolve.outputs.pr != 'true' || steps.warm.outputs.warm == 'true' "
+                         "|| steps.verify.outputs.mode == 'all'")
         # Only a GitHub-hosted job saves a cache (fork-ci-cache-keys.cjs hostedSaves): a push never routes.
         self.assertEqual(step('changes', 'Route')['if'], "inputs.ref == '' && github.event_name != 'push'")
 

@@ -336,6 +336,17 @@ class Merge(unittest.TestCase):
         code, out, gh = self.run_merge(head, ['code'], routes=full(head))
         self.assertEqual((code, len(gh.merges())), (review_merge.MERGED, 1), out)
 
+    def test_a_check_name_with_a_space_ampersand_or_hash_is_read_whole(self):
+        # #1858 (the #2024 merge-path lens): unencoded, `&` and `#` cut the query and the check is never found.
+        name, calls = 'fork full & result #2', []
+
+        def gh(*a, stdin=None):
+            calls.append(a)
+            return answer(0, json.dumps({'total_count': 1, 'check_runs': [ci_run(3, name=name)]}))
+        run, why = review_merge.newest_run(REPO, 'a' * 40, name, gh)
+        self.assertEqual((run and run['id'], why), (3, None))
+        self.assertIn('check_name=fork%20full%20%26%20result%20%232&filter=all', calls[0][-1])
+
     # --- a missing or unreadable tier holds ---------------------------------------------------------------------------
     def test_a_base_tip_without_the_config_holds(self):   # no review rules: no tier, so no merge
         def without_config(**changed):

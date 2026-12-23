@@ -101,7 +101,9 @@ function main(env = process.env, log = console.error) {
     return ["fork_only=false"];
   };
   try {
-    const event = env.GITHUB_EVENT_NAME || "unknown";
+    // FORK_OWNED_EVENT: a head run of a pull request (fork-tests.yml `resolve`) checked out its merge commit and
+    // is judged as that pull request's run.
+    const event = env.FORK_OWNED_EVENT || env.GITHUB_EVENT_NAME || "unknown";
     // A push to main's post-merge check: the change since the last verified commit. The detector
     // ran with --full there, so this prints the gates for every path, fork-owned or not.
     const base = event === "push" ? env.FORK_OWNED_BASE || "" : "";
