@@ -10,8 +10,9 @@ client settings file without it reads as off. Switch it in **Settings â†’ Fork â
 
 On the web, with it on:
 
-- The role threads come first (after any unsent drafts), under the heading Assistant, then
-  Orchestrator(s), drawn as ordinary rows: their menu, settle, snooze and pin work as anywhere, and
+- The orchestrators come first (after any unsent drafts), under the heading Orchestrator(s), drawn
+  as ordinary rows (the assistant has no row: it is in the corner of every page,
+  [assistant.md](../assistant.md#in-the-corner-of-every-page)): their menu, settle, snooze and pin work as anywhere, and
   so do the jump keys (numbered in the order drawn), shift-click ranges, the bulk-selection menu and
   swipes. A settled or snoozed role thread stays on top, and its menu offers Un-settle or Wake.
   A role row drags out to the composer as thread context, like any row (with the other selected

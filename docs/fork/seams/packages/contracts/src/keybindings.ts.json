@@ -1,8 +1,4 @@
 {
   "why": "The assistant's row could be reached with its thread jump key; out of the list, it gets a command of its own (assistant panel, #2614): one entry in the list of commands. An older app drops a command it does not know, as upstream's own reader does.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-23",
-    "added": ["\"assistant.toggle\", // Fork (assistant panel)"]
-  }
+  "added": ["\"assistant.toggle\", // Fork (assistant panel)"]
 }

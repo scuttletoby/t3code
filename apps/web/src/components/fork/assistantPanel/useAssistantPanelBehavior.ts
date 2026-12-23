@@ -20,10 +20,12 @@ import { resolveShortcutCommand } from "../../../keybindings";
 import { isElementOfAnyWindow, useOwnerWindow } from "../../../lib/ownerWindow";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../../rightPanelStore";
 import { primaryServerKeybindingsAtom } from "../../../state/server";
+import { registerCommands } from "../../../shortcuts/dispatcher";
 import { ESCAPE_LAYER_SELECTOR } from "../../chat/composerFocusRedirect";
 import type { AssistantPlacement } from "./assistantPanel.logic";
 import { personPanelActions, useAssistantPanelStore } from "./assistantPanelStore";
-import { type AssistantHostLayout, CHAT_COLUMN, RIGHT_PANEL } from "./useAssistantPlacement";
+import { CHAT_COLUMN, RIGHT_PANEL } from "./useAssistantPlacement";
+import { PAGE } from "./usePagePlacement";
 
 /** Layers that take Escape before the panel does; the find bar closes with it as well. */
 const DETAILS_CARD = '[data-thread-details-panel="inline"]';
@@ -56,17 +58,20 @@ function markWorkspace(
 export function useAssistantPanelBehavior(input: {
   readonly rootRef: RefObject<HTMLElement | null>;
   readonly assistantRef: ScopedThreadRef;
-  readonly host: AssistantHostLayout;
+  readonly hostRef: ScopedThreadRef;
+  readonly hostKey: string;
+  readonly rightPanelOpen: boolean;
   readonly open: boolean;
   readonly covers: AssistantPlacement["covers"];
   readonly view: AssistantPlacement["view"];
   readonly width: number;
   /** The chat is kept under Settings: it takes no keys and hides no preview. */
   readonly background: boolean;
-  readonly hostComposerRef: ComposerHandleRef;
+  readonly hostComposerRef: ComposerHandleRef | null;
   /** The panel's own composer. */
   readonly composer: ComposerHandleRef;
   readonly openPage: () => void;
+  readonly show: () => void;
 }): {
   readonly close: () => void;
   readonly rememberFocus: (event: FocusEvent<HTMLElement>) => void;
@@ -76,8 +81,9 @@ export function useAssistantPanelBehavior(input: {
     background,
     composer,
     covers,
-    host,
     hostComposerRef,
+    hostKey,
+    hostRef,
     open,
     rootRef,
     view,
@@ -86,7 +92,7 @@ export function useAssistantPanelBehavior(input: {
   const ownerWindow = useOwnerWindow();
   const keybindings = useAtomValue(primaryServerKeybindingsAtom);
   const focusBefore = useRef<HTMLElement | null>(null);
-  const hostKey = scopedThreadKey(host.hostRef);
+  const hostThreadKey = scopedThreadKey(hostRef);
   const assistantKey = scopedThreadKey(assistantRef);
 
   // The thread you picked is what you want to see, unless it shows beside the panel anyway.
@@ -128,6 +134,9 @@ export function useAssistantPanelBehavior(input: {
   useLayoutEffect(() => {
     const box = rootRef.current?.parentElement;
     const next = new Set<Element>();
+    if (box && open && view === "page" && covers === "all") {
+      for (const page of box.parentElement?.querySelectorAll(PAGE) ?? []) next.add(page);
+    }
     const column = box?.querySelector(CHAT_COLUMN);
     if (box && open && covers === "nothing") {
       const card = column?.querySelector(DETAILS_CARD);
@@ -188,7 +197,7 @@ export function useAssistantPanelBehavior(input: {
     if (before?.isConnected && before.closest("[inert]") === null)
       before.focus({ preventScroll: true });
     if (before === null || ownerWindow.document.activeElement !== before) {
-      hostComposerRef.current?.focusAtEnd();
+      hostComposerRef?.current?.focusAtEnd();
     }
   }, [hostComposerRef, open, ownerWindow, rootRef]);
 
@@ -196,29 +205,30 @@ export function useAssistantPanelBehavior(input: {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- listens to the panel store while open: a person's own panel action closes the assistant
   useEffect(() => {
     if (!open) return;
-    const seen = { host: personPanelActions(hostKey), own: personPanelActions(assistantKey) };
-    const surfaces = () => useRightPanelStore.getState().byThreadKey[hostKey]?.surfaces.length ?? 0;
+    const seen = { host: personPanelActions(hostThreadKey), own: personPanelActions(assistantKey) };
+    const surfaces = () =>
+      useRightPanelStore.getState().byThreadKey[hostThreadKey]?.surfaces.length ?? 0;
     let shown = surfaces();
     return useRightPanelStore.subscribe((state) => {
       // A link in an assistant on another server opened its own page's panel: go and look there.
       if (personPanelActions(assistantKey) > seen.own) return openPage();
-      const actions = personPanelActions(hostKey);
+      const actions = personPanelActions(hostThreadKey);
       const now = surfaces();
       const acted = actions > seen.host && now >= shown;
       seen.host = actions;
       shown = now;
-      if (acted && state.byThreadKey[hostKey]?.isOpen === true) close();
+      if (acted && state.byThreadKey[hostThreadKey]?.isOpen === true) close();
     });
-  }, [assistantKey, hostKey, open]);
+  }, [assistantKey, hostThreadKey, open]);
 
   /** Whether the right panel or the details card is open under the assistant. */
   const isCovered = (what: "rightPanel" | "threadPanel") =>
     what === "rightPanel"
-      ? host.rightPanelOpen
+      ? input.rightPanelOpen
       : view === "side" &&
         selectThreadPanelOpen(
           useRightPanelStore.getState().threadPanelVisibilityByThreadKey,
-          host.hostRef,
+          hostRef,
           "inline",
         );
   /** Its button or key while covered means "show me that", not "close it". */
@@ -235,7 +245,7 @@ export function useAssistantPanelBehavior(input: {
     if (event.key === "Escape") {
       if (event.metaKey || event.ctrlKey || event.altKey || event.shiftKey) return;
       const target = isElementOfAnyWindow(event.target) ? event.target : null;
-      const composers = [composer.current, hostComposerRef.current];
+      const composers = [composer.current, hostComposerRef?.current];
       if (
         ownerWindow.document.querySelector(ESCAPE_LAYER_SELECTOR) !== null ||
         target?.closest(OWN_ESCAPE) ||
@@ -272,6 +282,22 @@ export function useAssistantPanelBehavior(input: {
       ownerWindow.removeEventListener("click", click, true);
     };
   }, [listening, ownerWindow]);
+
+  const toggle = useEffectEvent((event: KeyboardEvent) => {
+    if (view === "sheet") return false;
+    event.preventDefault();
+    if (event.repeat) return;
+    if (open) close();
+    else input.show();
+  });
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the assistant's key while its face is on screen
+  useEffect(
+    () =>
+      background
+        ? undefined
+        : registerCommands({ "assistant.toggle": (event) => toggle(event) }, { capture: true }),
+    [background],
+  );
 
   return {
     close,
