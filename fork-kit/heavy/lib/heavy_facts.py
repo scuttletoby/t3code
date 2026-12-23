@@ -1574,6 +1574,10 @@ AGENT_LIVE_MAX = 256                            # live scopes kept at most (more
 AGENT_STEP_MB = 32                              # a live peak is kept rounded up to this: fewer writes, never lower
 AGENT_LOCK_SECONDS = 0.5                        # another caller writing the same readings: skip, never wait long
 AGENT_RUN_SECONDS = 30                          # a run read over less than this only raises a cost (SlotGate.runEnded)
+AGENT_GROWTH_FILE = 'agent-growth.jsonl'        # #1816 item 6: how far the live agents are above their usual use at once
+AGENT_GROWTH_SECONDS = 15                       # at most one line every 15 s (any reading: an even sample of the time)
+AGENT_GROWTH_MAX_BYTES = 1 << 21                # then it moves to .1 (one older file kept: about 8 days in all)
+AGENT_GROWTH_TOP = 8                            # the largest growths a line keeps
 SCOPE_UNIT_RE = re.compile(r'^t3code-(.+)-[0-9a-f]{8}\.scope\Z')
 _AGENT_UNITS = []
 PROJECT_RE = re.compile(r'^[0-9a-f]{16}\Z')     # an agent's project: an opaque key, never a path (agent_project)
@@ -1894,6 +1898,40 @@ def learn_agents(rule, path, seen, notes, now_s=None):
     return costs
 
 
+def record_growth(rule, path, seen, agents, now_s, agents_mb=None, available_mb=None):
+    """#1816 item 6: one line in agent-growth.jsonl, at most every AGENT_GROWTH_SECONDS: how many agents were live
+    (`agents`, every agent piece), how many of them are tagged (`seen`, learn_agents' readings), and the largest
+    `growMb` of the tagged ones: their demand above their kind's usual use (cr.usual_mb), the part owed_of keeps
+    room for in whole growths (max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) of them). That many agents
+    above their usual at once is what tunes agentsPerKeptGrowth; the runs' peaks do not show it (a peak has no
+    duration). agents_mb: the demand of T3's agents slice (all agents, tool children too); available_mb: the
+    machine's MemAvailable: so short dips show next to the agents' growth (None: unknown). Never read by the rule.
+    Never blocks the answer: an error writes nothing this time."""
+    try:
+        try:
+            st = os.stat(path, follow_symlinks=False)
+            if now_s - st.st_mtime < AGENT_GROWTH_SECONDS:
+                return
+            if st.st_size > AGENT_GROWTH_MAX_BYTES:
+                os.replace(path, path + '.1')
+        except FileNotFoundError:
+            pass
+        grow = sorted((max(0, math.ceil(r['mb'] - cr.usual_mb(rule, r['kind']))) for r in seen.values()
+                       if r.get('kind') in rule['kinds']), reverse=True)
+        line = json.dumps({'atS': math.floor(now_s), 'agents': agents, 'tagged': len(grow),
+                           'growMb': [g for g in grow if g > 0][:AGENT_GROWTH_TOP],
+                           'agentsMb': math.ceil(agents_mb) if cr.is_num(agents_mb) else None,
+                           'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None},
+                          separators=(',', ':'))
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(fd, (line + '\n').encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
 def read_machine(rule, where, carry, now):
     """This machine's readings now: what the cache keeps (the same for every caller with these settings)."""
     notes = []
@@ -2012,6 +2050,9 @@ def read_machine(rule, where, carry, now):
                      f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
     if mine and where.get('agentRuns'):         # #882 D5: what this user's agents really use (their own scopes)
         learned = dict(learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes, now.timestamp()))
+        box_mb = scope_demand(host, agent_box) if agent_box else None
+        record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), seen, agents,
+                      now.timestamp(), box_mb if cr.is_num(box_mb) else None, m.get('availableMb'))
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
         rk = ask_kind(rule, kind)
         return cr.cost_of(rule, rk, kind_learned(rule, learned, kind, rk), None)['mb']
