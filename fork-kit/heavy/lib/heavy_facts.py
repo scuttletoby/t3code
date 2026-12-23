@@ -69,7 +69,9 @@ that is surely gone becomes one finished run of its kind, and each agent kind th
 learning gives for its own runs (capacity_rule.learned_agent_mb, the same cases as agent-learning.json): the p95 of the
 runs that ended in the last 24 hours, so an old spike stops pricing agents after a day; the start cost until 10 runs in
 that window (none: the start cost, never an old highest), never above 4x it; a run read over less than 30 s never
-lowers it. A live agent scope owes its
+lowers it. Per project (#882): each run keeps its agent's project (agent_project, an opaque key), and a project
+with 10 runs in the window costs what its own runs give; every other agent, and a new one outside an agent scope,
+costs the machine-wide value (per_project). A live agent scope owes its
 unit's kind (none named: a writer). Other users' agents cost the start cost, never a learned one. A missing, broken,
 older or newer file is no runs (the start cost; a v2 file's runs have no time, so they count as old, while its live
 scopes are kept); a busy file lock skips learning once.
@@ -355,6 +357,31 @@ def job_start_mb(kind, default_mb, rule=None):
     if spec.get('plusDeclared') or not (cr.is_num(spec.get('startMb')) and 64 <= spec['startMb'] <= 1 << 20):
         return default_mb, f'default ({rk} has no start cost of its own)'
     return int(math.ceil(spec['startMb'])), f'{rk} start cost'
+
+
+def mb_floor_note(kind, mb, rule=None):
+    """The line heavy says when a queued job's --mb is below what `heavy facts` and t3-capacity count it at anyway: its
+    capacity-rule kind's start cost is a floor no --mb lowers (--mb only raises a cost), and a kind the rule does not
+    know (nor a dotted name of one) counts as unknownKinds.job, whose floor is the largest (unknown kinds fail closed,
+    kind_learned). None when --mb counts, or the rule cannot be read."""
+    try:
+        rule = rule or cr.shipped_rule()
+        if mb is None:
+            return None
+        known = _dotted_job_kind(rule, kind)
+        rk = known if known is not None else rule['unknownKinds']['job']
+        floor = cr.cost_of(rule, rk, None, None)['mb']
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    if rule['kinds'][rk].get('plusDeclared') or mb >= floor:
+        return None
+    if known is not None:
+        return f'--kind {kind}: counted as {rk}, whose cost is at least {floor} MB: --mb {mb} does not lower it'
+    names = ', '.join(sorted(k[len('job-'):] for k, v in rule['kinds'].items()
+                             if v.get('group') == 'job' and k.startswith('job-') and k != rk))
+    return (f'--kind {kind}: the capacity rule does not know this kind, so it counts the job as {rk} (at least '
+            f'{floor} MB) and --mb {mb} does not lower that; to have --mb count, name the kind after one it knows '
+            f'({names}) as <known>.{kind}')
 
 
 DURATION_RE = re.compile(r'^([0-9]{1,6})([smhd])\Z')
@@ -1462,6 +1489,68 @@ AGENT_LOCK_SECONDS = 0.5                        # another caller writing the sam
 AGENT_RUN_SECONDS = 30                          # a run read over less than this only raises a cost (SlotGate.runEnded)
 SCOPE_UNIT_RE = re.compile(r'^t3code-(.+)-[0-9a-f]{8}\.scope\Z')
 _AGENT_UNITS = []
+PROJECT_RE = re.compile(r'^[0-9a-f]{16}\Z')     # an agent's project: an opaque key, never a path (agent_project)
+
+
+def _start_tick(pid):
+    """When a process started (/proc/<pid>/stat field 22, clock ticks since boot), or None when it cannot be read."""
+    text, _why = _small_text(f'{ROOT}/proc/{pid}/stat')
+    if not text or ')' not in text:
+        return None
+    rest = text.rsplit(')', 1)[1].split()       # the name may hold spaces and brackets: the fields after its end
+    try:
+        return int(rest[19])
+    except (IndexError, ValueError):
+        return None
+
+
+def folder_project(folder):
+    """The project a working folder belongs to, as an opaque key (PROJECT_RE): the folder itself, or for a git
+    worktree (.git is a file) its main checkout, so every worktree of one repository is one project. None when a
+    worktree's link cannot be read: never a guess."""
+    if not isinstance(folder, str) or not folder.startswith('/'):
+        return None
+    main = os.path.normpath(folder)
+    git = os.path.join(main, '.git')
+    if os.path.isfile(git):
+        text, _why = _small_text(git)
+        line = (text or '').strip()
+        if not line.startswith('gitdir:'):
+            return None
+        gitdir = os.path.normpath(os.path.join(main, line[len('gitdir:'):].strip()))
+        common, _why = _small_text(os.path.join(gitdir, 'commondir'))
+        if not common or not common.strip():
+            return None
+        common = os.path.normpath(os.path.join(gitdir, common.strip()))
+        main = os.path.dirname(common) if os.path.basename(common) == '.git' else common
+    return hashlib.sha256(main.encode('utf-8', 'surrogateescape')).hexdigest()[:16]
+
+
+def agent_project(folder):
+    """The project of the agent in a scope folder (/sys/fs/cgroup/...): the working folder of the scope's first
+    process (the agent itself: T3 starts it in its thread's folder; its tools may change theirs), by folder_project.
+    None when no process start or working folder can be read."""
+    started = [(t, pid) for pid in scope_pids(folder) for t in (_start_tick(pid),) if t is not None]
+    if not started:
+        return None
+    try:
+        cwd = os.readlink(f'{ROOT}/proc/{min(started)[1]}/cwd')
+    except OSError:
+        return None
+    return folder_project(cwd)
+
+
+def own_agent_project(uid=None):
+    """The project of the T3 agent scope the caller runs in (its cgroup is that scope: AGENT_SCOPE_RE), else None.
+    From /proc/self/cgroup, as own_job."""
+    uid = os.getuid() if uid is None else uid
+    text, _err = _small_text(ROOT + '/proc/self/cgroup')
+    line = next((x[3:].strip() for x in (text or '').splitlines() if x.startswith('0::')), None)
+    if line is None or rd.cgroup_path(line) != line or not AGENT_SCOPE_RE.match(os.path.basename(line)):
+        return None
+    if not line.startswith(f'{USERS}/user-{uid}.slice/user@{uid}.service/'[len(rd.CGROUP):]):
+        return None
+    return agent_project(rd.CGROUP + line)
 
 
 def agent_units():
@@ -1540,8 +1629,8 @@ def read_agent_runs(rule, path, notes):
         if kind in kinds and isinstance(peaks, list):
             for peak in peaks:
                 peak = peak if isinstance(peak, dict) else {'mb': peak}        # v2's bare MB: no time, no run
-                runs[kind] = cr.record_agent_peak(runs.get(kind, []), peak.get('mb'), peak.get('atMs'),
-                                                  peak.get('peakS'))
+                runs[kind] = record_run(runs.get(kind, []), peak.get('mb'), peak.get('atMs'), peak.get('peakS'),
+                                        peak.get('project'))
     live = {}
     for scope, rec in data['live'].items():
         rec = rec if isinstance(rec, dict) else {}
@@ -1551,10 +1640,42 @@ def read_agent_runs(rule, path, notes):
             first, last, peak = (rec.get(k) if cr.is_num(rec.get(k)) and rec[k] > 0 else None
                                  for k in ('first', 'last', 'peak'))
             live[scope] = {'kind': rec['kind'], 'mb': math.ceil(mb), 'first': first, 'last': last, 'peak': peak}
+            if _is_project(rec.get('project')):
+                live[scope]['project'] = rec['project']
     return {k: r for k, r in runs.items() if r}, live, True
 
 
 MAX_LIVE_MB = 1 << 20
+
+
+def _is_project(value):
+    return isinstance(value, str) and PROJECT_RE.match(value) is not None
+
+
+def record_run(runs, mb, at_ms, peak_s=None, project=None):
+    """cr.record_agent_peak with the kit's own addition: the run keeps its agent's project (agent_project) where
+    that is known. A kit before it reads such a run as any other and writes it back without (v3 either way)."""
+    out = cr.record_agent_peak(runs, mb, at_ms, peak_s)
+    if _is_project(project) and out and (not runs or out[-1] is not runs[-1]):
+        out[-1] = dict(out[-1], project=project)
+    return out
+
+
+def project_costs(rule, runs, now_ms):
+    """{kind: {project: learned MB}}: each project's own learned cost (cr.learned_agent_mb over its own runs), only
+    for a project with at least AGENT_RUNS_TO_LOWER runs in the window. Any other project, one not known and a run of
+    a kit before projects use the machine-wide cost: never one learned from fewer runs."""
+    out = {}
+    for kind, kind_runs in runs.items():
+        mine = {}
+        for run in kind_runs:
+            if _is_project(run.get('project')):
+                mine.setdefault(run['project'], []).append(run)
+        costs = {p: cr.learned_agent_mb(rule, r, kind, now_ms) for p, r in mine.items()
+                 if len(cr.recent_peaks(r, now_ms)) >= cr.AGENT_RUNS_TO_LOWER}
+        if costs:
+            out[kind] = costs
+    return out
 
 
 def _write_agent_runs(path, runs, live):
@@ -1628,6 +1749,9 @@ def learn_agents(rule, path, seen, notes, now_s=None):
                     peak = now_s if step > old.get('mb', 0) else old.get('peak')
                     live[scope] = {'kind': rec['kind'], 'mb': max(old.get('mb', 0), step), 'first': first,
                                    'last': last, 'peak': peak}
+                    project = old.get('project') if _is_project(old.get('project')) else rec.get('project')
+                    if _is_project(project):            # the first project read is kept: one run, one project
+                        live[scope]['project'] = project
                 for scope in sorted(s for s in live if s not in seen and _scope_gone(s)):
                     rec = live.pop(scope)
                     kind, before = rec['kind'], runs.get(rec['kind'], [])
@@ -1636,7 +1760,7 @@ def learn_agents(rule, path, seen, notes, now_s=None):
                     if lasted or cr.short_run_counts(rule, before, kind, rec['mb'], now_s * 1000):
                         peak_s = rec['peak'] - rec['first'] if rec.get('peak') is not None and \
                             rec['first'] is not None and rec['peak'] >= rec['first'] else None
-                        runs[kind] = cr.record_agent_peak(before, rec['mb'], now_s * 1000, peak_s)
+                        runs[kind] = record_run(before, rec['mb'], now_s * 1000, peak_s, rec.get('project'))
                 if len(live) > AGENT_LIVE_MAX:          # only scopes still there can be this many: keep this read's
                     keep = sorted(live, key=lambda s: (s not in seen, s))[:AGENT_LIVE_MAX]
                     notes.append(f'{len(live)} live agent scopes: only {AGENT_LIVE_MAX} are followed')
@@ -1649,7 +1773,11 @@ def learn_agents(rule, path, seen, notes, now_s=None):
                 notes.append(f'{path}: not written ({e.strerror or e}): agent costs not learned this time')
             finally:
                 os.close(lock)
-    return {kind: {'mb': cr.learned_agent_mb(rule, r, kind, now_s * 1000)} for kind, r in runs.items() if r}
+    costs = {kind: {'mb': cr.learned_agent_mb(rule, r, kind, now_s * 1000)} for kind, r in runs.items() if r}
+    for kind, own in project_costs(rule, runs, now_s * 1000).items():
+        if kind in costs:
+            costs[kind]['projects'] = own
+    return costs
 
 
 def read_machine(rule, where, carry, now):
@@ -1729,13 +1857,14 @@ def read_machine(rule, where, carry, now):
                 # any other agent scope (untagged, shared, a terminal) a writer, the safe side
                 unit = agent_unit(os.path.basename(s))
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
-                pieces.append({'kind': kind, 'demandMb': demand})
+                project = agent_project(s)
+                pieces.append(dict({'kind': kind, 'demandMb': demand}, **({'project': project} if project else {})))
                 agents += 1
                 # Learned only from units that name their kind (the gate's runs), from their real use (anon + shmem
                 # + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that read files learns
                 # a writer near the cap. No or an unreadable memory.stat: nothing learned (the cost stays).
                 if unit and unit[1] and cr.is_num(demand) and demand > 0:
-                    seen[s] = {'kind': unit[1], 'mb': demand}
+                    seen[s] = dict({'kind': unit[1], 'mb': demand}, **({'project': project} if project else {}))
     if full:
         more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces),
                                                                   empty, orphaned)
@@ -1987,6 +2116,37 @@ def agent_learned(rule, learned):
             if isinstance(v, dict) and rule['kinds'].get(k, {}).get('group') == 'agent'}
 
 
+def own_agent_cost(rule, learned, kind, project):
+    """What one agent of `kind` in `project` costs: its project's own learned cost (project_costs), else the
+    machine-wide learned one; None when the kind has no learned cost."""
+    own = learned.get(kind) if isinstance(learned, dict) else None
+    if not isinstance(own, dict):
+        return None
+    projects = own.get('projects')
+    mb = projects.get(project) if isinstance(projects, dict) and _is_project(project) else None
+    return cr.cost_of(rule, kind, {kind: {'mb': mb} if cr.is_num(mb) else own}, None)['mb']
+
+
+def per_project(rule, facts, learned):
+    """(facts, agent learned costs, on) for the rule (#882). on: some project has a learned cost of its own; then
+    every live agent piece of a learned kind declares what it costs (own_agent_cost: its project's, else the
+    machine-wide one) and the agent kinds' learned costs are their lowest, so that declared cost stands (a declared
+    size is a floor of the cost): each agent owes, and its growth share is, what agents of its own project grow to.
+    Off: the facts and agent_learned as they are."""
+    agent = agent_learned(rule, learned)
+    if not (any(isinstance(v, dict) and v.get('projects') for v in agent.values())
+            and isinstance(facts.get('pieces'), list)):
+        return facts, agent, False
+    pieces = []
+    for p in facts['pieces']:
+        if isinstance(p, dict) and isinstance(p.get('kind'), str) and p.get('unlearned') is not True:
+            k = cr.capacity_kind(rule, p['kind'])
+            if k in agent:
+                p = dict(p, declaredMb=own_agent_cost(rule, learned, k, p.get('project')))
+        pieces.append(p)
+    return dict(facts, pieces=pieces), {k: {'mb': 1} for k in agent}, True
+
+
 # the rule's reasons an ask inside its own job's held room may pass: memory alone, never a count or the cores (#1694)
 OWN_ROOM_REASONS = ('fits', 'floor', 'budget')
 
@@ -2002,8 +2162,9 @@ def own_job_room(facts, d, held_mb):
     return max(0, min(held_mb, math.floor(facts['availableMb']) - d['marginMb'] - d['reservedMb']))
 
 
-def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
-    """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job)."""
+def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None):
+    """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job);
+    project: the project of the agent the caller runs in (own_agent_project), whose cost a new agent is charged."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
     raw_kind = kind
     kind = ask_kind(rule, raw_kind) if raw_kind else (rule['unknownKinds']['job'] if need_mb is None else None)
@@ -2012,7 +2173,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     ask = {'kind': ask_rk}
     if need_mb is not None:
         ask['declaredMb'] = need_mb
-    facts_group = facts_for(readings, group, cwds, job)
+    facts_group, agent_costs, by_project = per_project(rule, facts_for(readings, group, cwds, job), learned)
     ask_learned = kind_learned(rule, learned, raw_kind or ask_rk, ask_rk)
     eval_rule = rule
     if (ask_rk in ask_learned and not rule['kinds'][ask_rk].get('plusDeclared')
@@ -2022,7 +2183,9 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     # Agent kinds are added back even where the branch above cleared the asked kind: that branch keeps a job kind's
     # learned peak off its live pieces, but a live agent owes its kind's learned cost (as in T3's gate), and an agent
     # ask then costs exactly what it costs with no live piece of its kind (its learned cost, below the start cost too)
-    agent_costs = agent_learned(rule, learned)
+    if by_project and ask_rk in agent_costs:     # a new agent: its caller's project's cost, else the machine-wide one
+        ask['declaredMb'] = cr.cost_of(rule, ask_rk, {ask_rk: {'mb': own_agent_cost(rule, learned, ask_rk, project)}},
+                                       need_mb)['mb']
     if not kind:
         eval_rule, ask, ask_learned = _mb_rule(rule, need_mb, facts_group.get('cpuCores')), {'kind': MB_KIND}, {}
     d = cr.decision(eval_rule, facts_group, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
@@ -2030,7 +2193,8 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
     free_mb, own_room = d['freeMb'], None
     if mine is not None:
         # what the rule owed for it (its cost less its use) is room it still holds: back in freeMb for its own ask
-        with_it = cr.decision(eval_rule, facts_for(readings, group, cwds), ask, agent_costs, carry.get(group), now_ms)
+        with_it = cr.decision(eval_rule, per_project(rule, facts_for(readings, group, cwds), learned)[0], ask,
+                              agent_costs, carry.get(group), now_ms)
         held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
         own_room = own_job_room(readings['facts'], d, held_mb)
         free_mb = free_mb if own_room is None or free_mb is None else max(free_mb, own_room)
@@ -2051,7 +2215,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
         if basic or busy_cpu:
             fits[k] = 0
             continue
-        fg = facts_for(readings, g, cwds, job)
+        fg, fg_agents, _on = per_project(rule, facts_for(readings, g, cwds, job), learned)
         fl = kind_learned(rule, learned, k, k)
         step = {'kind': k, 'count': rule['ceilings'][g]}
         step_rule = rule
@@ -2059,7 +2223,9 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
                 and any(cr.capacity_kind(rule, p['kind']) == k for p in fg['pieces'])):
             step['declaredMb'] = cr.cost_of(rule, k, fl, None)['mb']
             fl = {}
-        fits[k] = cr.fill(step_rule, fg, [step], dict(fl, **agent_costs), carry.get(g), now_ms)['admitted'][0]
+        if _on and k in fg_agents:
+            step['declaredMb'] = own_agent_cost(rule, learned, k, project)
+        fits[k] = cr.fill(step_rule, fg, [step], dict(fl, **fg_agents), carry.get(g), now_ms)['admitted'][0]
     facts, swap = readings['facts'], readings['facts']['swap']
     swap = swap if isinstance(swap, dict) and swap['totalMb'] > 0 else None
     avail = None if facts['availableMb'] is None else math.floor(facts['availableMb'])
@@ -2094,7 +2260,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None):
         if own_room is not None:                     # inside its own heavy job: the room that job still holds
             free_text += f'; own job holds {own_room} MB'
         out['reason'] = f'{kind or f"{need_mb} MB"}: {why}' + \
-            f' ({free_text}, {need_mb if need_mb is not None else d["costMb"]} MB needed, level ' \
+            f' ({free_text}, {d["costMb"]} MB needed, level ' \
             f'{d["level"]}{", machine-wide numbers: no user manager" if readings["tier"] == "machine" else ""})'
     while len(json.dumps(out)) > 4000 and (out['notes'] or out['reservations']):
         (out['notes'] or out['reservations']).pop()
@@ -2738,7 +2904,8 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         if caps:
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
-        asked = (opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None, (os.getcwd(),), job)
+        asked = (opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None, (os.getcwd(),), job,
+                 own_agent_project())
         box = os.environ.get(BOX_ENV)           # #1711: per call too, like the caps (the cache is the machine's); set
         code, out = answer(rule, readings, *asked) if box is None else \
             answer_in_box(rule, readings, box, *asked)                          # but empty is no slice's name: busy
