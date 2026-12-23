@@ -17,7 +17,7 @@ export function AssistantLookRow() {
     <SettingsRow
       {...searchableSetting("assistant-look")}
       devicePreference
-      description="On (default): the assistant's thread feels like texting, with neutral chat bubbles, an animated mascot, and compact folded tool activity. Off: as usual. This device only."
+      description="On (default): the assistant's own page feels like texting, with neutral chat bubbles, its face, and compact folded tool activity. Off: as usual. This device only."
       resetAction={
         enabled !== DEFAULT_CLIENT_SETTINGS.assistantChatView ? (
           <SettingResetButton

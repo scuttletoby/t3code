@@ -1,7 +1,7 @@
 /*
  * Fork (assistant texting look). Applies only inside a timeline whose root has
  * data-fork-look="assistant" (useForkAssistantLook.ts): neutral chat bubbles (user right,
- * assistant left with the animated mascot), cards aligned in the same column beside the mascot,
+ * assistant left with its face), cards aligned in the same column beside the face,
  * thinking/working rows styled as a chat thinking bubble, and tool activity tucked quietly into
  * compact folded pills. Overrides primary/ring tokens inside the timeline so no blue accent leaks
  * in. Respects prefers-reduced-motion.
@@ -23,8 +23,8 @@
   --fork-assistant-activity-bg: rgb(24 24 27 / 4%);
   --fork-assistant-activity-border: rgb(24 24 27 / 8%);
   --fork-assistant-dot: #71717a;
-  --fork-mascot-face-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Ccircle cx='24' cy='24' r='23.75' fill='%23ffffff' stroke='%23000000' stroke-opacity='.12' stroke-width='.5'/%3E%3Cellipse cx='8.9' cy='31.2' rx='3.5' ry='2.1' fill='%23ff8fa3' fill-opacity='.55'/%3E%3Cellipse cx='39.1' cy='31.2' rx='3.5' ry='2.1' fill='%23ff8fa3' fill-opacity='.55'/%3E%3Crect x='13.15' y='16.25' width='6.8' height='15.5' rx='3.4' fill='%23111111'/%3E%3Crect x='28.05' y='16.25' width='6.8' height='15.5' rx='3.4' fill='%23111111'/%3E%3C/svg%3E");
-  --fork-mascot-thinking-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Ccircle cx='24' cy='24' r='23.75' fill='%23ffffff' stroke='%23000000' stroke-opacity='.12' stroke-width='.5'/%3E%3Cellipse cx='8.9' cy='31.2' rx='3.5' ry='2.1' fill='%23ff8fa3' fill-opacity='.55'/%3E%3Cellipse cx='39.1' cy='31.2' rx='3.5' ry='2.1' fill='%23ff8fa3' fill-opacity='.55'/%3E%3Cg transform='translate(-1.5 -1.5)'%3E%3Crect x='13.15' y='16.25' width='6.8' height='15.5' rx='3.4' fill='%23111111'/%3E%3Crect x='28.05' y='16.25' width='6.8' height='15.5' rx='3.4' fill='%23111111'/%3E%3C/g%3E%3C/svg%3E");
+  --fork-assistant-face-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Ccircle cx='24' cy='24' r='23.5' fill='%23fff' stroke='%23000' stroke-opacity='.16'/%3E%3Crect x='15.2' y='17.4' width='5' height='13' rx='2.5' fill='%2318181b'/%3E%3Crect x='27.8' y='17.4' width='5' height='13' rx='2.5' fill='%2318181b'/%3E%3C/svg%3E");
+  --fork-assistant-working-svg: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 48 48'%3E%3Ccircle cx='24' cy='24' r='23.5' fill='%23fff' stroke='%23000' stroke-opacity='.16'/%3E%3Cpath d='M15 24h5M28 24h5' stroke='%2318181b' stroke-width='3.4' stroke-linecap='round'/%3E%3C/svg%3E");
 }
 
 .dark [data-fork-look="assistant"] {
@@ -46,7 +46,7 @@
   --fork-assistant-dot: #a1a1aa;
 }
 
-/* Assistant message row: anchor the live animated mascot in the left avatar column. */
+/* Assistant message row: the face in the left column. */
 [data-fork-look="assistant"] [data-timeline-row-kind="message"][data-message-role="assistant"] {
   position: relative;
 }
@@ -62,7 +62,7 @@
   pointer-events: none;
 }
 
-/* Handoff notes dividers/hidden rows are not chat replies, so hide the mascot there. */
+/* Handoff notes dividers/hidden rows are not chat replies, so they get no face. */
 [data-fork-look="assistant"]
   [data-timeline-row-kind="message"][data-message-role="assistant"]:has(
     [data-fork-handoff-notes-hidden],
@@ -128,8 +128,8 @@
 }
 
 /*
- * Mascot avatar on non-message rows (sent-message, cards, open requests) that do not mount
- * ForkQuickReplies: draws the exact neutral white mascot SVG with rosy cheeks and dark pill eyes.
+ * The face on non-message rows (sent-message, cards, open requests) that do not mount
+ * ForkQuickReplies: the same face as AssistantFaceIcon.tsx, as an image.
  */
 [data-fork-look="assistant"]
   :is(
@@ -152,31 +152,10 @@
   width: 1.875rem;
   height: 1.875rem;
   border-radius: 9999px;
-  background: var(--fork-mascot-face-svg) center / contain no-repeat;
-  filter: drop-shadow(0 1px 1.5px rgb(26 33 53 / 22%));
+  background: var(--fork-assistant-face-svg) center / contain no-repeat;
 }
 
-.dark
-  [data-fork-look="assistant"]
-  :is(
-    [data-timeline-row-kind="sent-message"],
-    [data-timeline-row-kind="html-render"],
-    [data-timeline-row-kind="mcp-app"],
-    [data-timeline-row-kind="proposed-plan"]
-  )
-  > div::before,
-.dark
-  [data-fork-look="assistant"]
-  [data-timeline-row-kind="event"]
-  > :is(
-    [data-v2-item-type="secret_request"],
-    [data-v2-item-type="link_request"],
-    [data-v2-item-type="feedback_request"]
-  ).rounded-xl::before {
-  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 55%));
-}
-
-/* A sent-message or request card's mascot sits in the margin left of it. */
+/* A sent-message or request card's face sits in the margin left of it. */
 [data-fork-look="assistant"] [data-timeline-row-kind="sent-message"] > div::before,
 [data-fork-look="assistant"]
   [data-timeline-row-kind="event"]
@@ -188,7 +167,7 @@
   inset-inline-start: -2.5rem;
 }
 
-/* A card wrapper's column is its own padding, so its mascot starts at the wrapper's edge. */
+/* A card wrapper's column is its own padding, so its face starts at the wrapper's edge. */
 [data-fork-look="assistant"]
   :is(
     [data-timeline-row-kind="html-render"],
@@ -215,7 +194,7 @@
 
 /*
  * Active turn: keep the timer row quiet and borderless, and draw thinking / live-work rows as a
- * chat typing bubble beside the animated thinking mascot (eyes glanced up-left, gentle rock).
+ * chat typing bubble beside the working face (flat eyes).
  */
 [data-fork-look="assistant"] [data-timeline-row-kind="working"] > div {
   border-bottom: 0;
@@ -253,17 +232,7 @@
   width: 1.875rem;
   height: 1.875rem;
   border-radius: 9999px;
-  background: var(--fork-mascot-thinking-svg) center / contain no-repeat;
-  filter: drop-shadow(0 1px 1.5px rgb(26 33 53 / 22%));
-  transform-origin: center;
-  animation: fork-mascot-thinking 1.8s ease-in-out infinite;
-}
-
-.dark
-  [data-fork-look="assistant"]
-  :is([data-timeline-row-kind="thinking"], [data-timeline-row-kind="work-live"])
-  > div::before {
-  filter: drop-shadow(0 1px 2px rgb(0 0 0 / 55%));
+  background: var(--fork-assistant-working-svg) center / contain no-repeat;
 }
 
 [data-fork-look="assistant"] [data-timeline-row-kind="thinking"] > div::after {
@@ -370,15 +339,39 @@
   margin-inline-start: 2.5rem;
 }
 
-[data-fork-look="assistant"] [data-fork-quick-replies] button {
+[data-fork-look] [data-fork-quick-replies] button {
   border-radius: 9999px;
 }
 
-[data-fork-look="assistant"]
+[data-fork-look]
   [data-timeline-row-kind="message"][data-message-role="assistant"]
   .chat-markdown
   > [data-language="replies"]:last-child {
   display: none;
+}
+
+/* The corner panel (assistantPanel/): upstream's plain chat, with one line above what is new. */
+[data-fork-look="panel"] [data-timeline-row-kind="message"]:has(> [data-fork-assistant-new]) {
+  display: flex;
+  flex-direction: column;
+}
+
+[data-fork-assistant-new] {
+  display: flex;
+  order: -1;
+  align-items: center;
+  gap: 0.5rem;
+  margin-block-end: 0.625rem;
+  font-size: 0.6875rem;
+  color: var(--info-foreground);
+}
+
+[data-fork-assistant-new]::before,
+[data-fork-assistant-new]::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border);
 }
 
 @media (prefers-reduced-motion: reduce) {

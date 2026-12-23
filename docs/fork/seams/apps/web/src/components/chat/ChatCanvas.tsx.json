@@ -1,11 +1,7 @@
 {
   "why": "The assistant's face has a row of its own at the bottom of the side column (assistant panel, #2614): one hook, spread last into the canvas context, tells the details card and the floating preview to end above it; the thread's own lane is laid out without it (fork/assistantPanel/useForkFaceRow.ts).",
-  "added": [],
-  "announced": {
-    "since": "2026-12-23",
-    "added": [
-      "import { useForkFaceRow } from \"../fork/assistantPanel/useForkFaceRow\"; // Fork (assistant panel)",
-      "...useForkFaceRow(model, threadRef), // Fork (assistant panel)"
-    ]
-  }
+  "added": [
+    "import { useForkFaceRow } from \"../fork/assistantPanel/useForkFaceRow\"; // Fork (assistant panel)",
+    "...useForkFaceRow(model, threadRef), // Fork (assistant panel)"
+  ]
 }
