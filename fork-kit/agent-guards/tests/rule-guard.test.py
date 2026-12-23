@@ -18,6 +18,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import guards_fixture as fx  # noqa: E402
 
 HOOK = os.path.join(fx.BIN, 'rule-guard')
+# The guard learns the server's binary from the T3 home a T3 CLI opens: an empty one here, never the machine's own.
+os.environ['T3CODE_HOME'] = tempfile.mkdtemp(prefix='rule-guard-t3home-')
 G = fx.load_hook('rule-guard')
 UP, FORK = 'example-up/repo', 'example-fork/repo'
 
@@ -990,6 +992,42 @@ class Configured(unittest.TestCase):
         self.assertIn('T3 CLI', why)
         self.assertIn(self.t3, why)   # names the binary to use
         self.assertIn('T3 CLI', self.g.decide('npx t3 pair', self.tmp))   # a runner never runs the server's own
+
+    def test_the_build_the_t3_home_runs_passes_and_moves_with_an_update(self):
+        """#2556 S2: the home's runtime/service-state.json names the boot service's build, and every update moves it,
+        so the guard follows with no edit of ruleGuard.t3Binaries; while it names one, no other binary passes (not an
+        old t3Binaries entry, not another installed build)."""
+        home = tempfile.mkdtemp(dir=self.tmp)
+        old, new = (os.path.join(home, 'runtime', 'versions', v, 't3') for v in ('0.1.18', '0.1.19-nightly.2.fork.9'))
+        for b in (old, new):
+            os.makedirs(os.path.dirname(b))
+            shutil.copy(self.t3, b)
+        state = os.path.join(home, 'runtime', 'service-state.json')
+
+        def serving(text):
+            with open(state, 'w') as f:
+                f.write(text)
+
+        with mock.patch.dict(os.environ, {'T3CODE_HOME': home}):
+            serving('{"protocol": 4, "activeVersion": "0.1.18"}')
+            self.assertIsNone(self.g.decide(f'{old} pair', self.tmp))
+            why = self.g.decide(f'{new} pair', self.tmp)
+            self.assertIn(old, why)                                         # names the binary to use
+            self.assertIn('T3 CLI', self.g.decide(f'{self.t3} pair', self.tmp))   # t3Binaries: not read now
+            serving('{"protocol": 4, "activeVersion": "0.1.19-nightly.2.fork.9"}')   # an update
+            self.assertIsNone(self.g.decide(f'{new} pair', self.tmp))
+            self.assertIn('T3 CLI', self.g.decide(f'{old} pair', self.tmp))
+            for text in ('', '{"activeVersion": "../../../other"}', '{"activeVersion": 1}', '[]', '{'):
+                with self.subTest(state=text):   # empty or unknown state: t3Binaries, as with no boot service
+                    serving(text)
+                    self.assertIsNone(self.g.decide(f'{self.t3} pair', self.tmp))
+                    self.assertIn('T3 CLI', self.g.decide(f'{new} pair', self.tmp))
+            os.remove(state)
+            self.assertIsNone(self.g.decide(f'{self.t3} pair', self.tmp))
+        with mock.patch.dict(os.environ, {'T3CODE_HOME': home}):
+            serving('{"protocol": 4, "activeVersion": "0.1.18"}')
+            self.assertIsNone(G.decide(f'{old} pair', self.tmp))             # no machine file: the home alone
+            self.assertIn('T3 CLI', G.decide(f'{new} pair', self.tmp))
 
     def test_a_t3_cli_in_a_script_file_the_command_runs_is_judged_too(self):
         """#2499: one level into a shell script the command runs; there only t3Cli applies (a project script's
