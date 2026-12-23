@@ -658,7 +658,8 @@ describe("SlotGate observe mode", () => {
             return yield* statusAfter(2);
           }),
         );
-        assert.strictEqual(status.last?.rule, "refuse");
+        // Never "fits": `enforce` counts against the fixed limit alone once readings failed for
+        // `UNREADABLE_FIXED_MS` (an allow with reason "unreadable"), else it refuses.
         assert.include(["unreadable", "elevated"], status.last?.reason);
         assert.notStrictEqual(status.last?.level, "ok");
       }
@@ -677,8 +678,9 @@ describe("SlotGate observe mode", () => {
         assert.strictEqual(status.last?.pieces, 1);
         owed.push(status.last?.owedMb);
       }
-      // Measured at 300 MB it owes the rest of the writer's 768; gone, it owes all of it.
-      assert.deepStrictEqual(owed, [468, 768]);
+      // Measured at 300 MB it owes the rest of the writer's 768; gone, it still counts, as
+      // `enforce` counts an unread agent: in use at a light start, owing the rest of a writer's.
+      assert.deepStrictEqual(owed, [468, 768 - 384]);
     }),
   );
 
@@ -697,7 +699,66 @@ describe("SlotGate observe mode", () => {
           return yield* statusAfter(2);
         }),
       );
-      assert.deepInclude(status.last, { rule: "allow", reason: "fits", level: "ok", pieces: 1 });
+      assert.deepInclude(status.last, { rule: "allow", level: "ok", pieces: 1 });
+    }),
+  );
+
+  it.effect("logs the decision enforce would make, the host kit's busy too", () =>
+    Effect.gen(function* () {
+      const world = newWorld();
+      const asked: Array<KitFacts.KitAsk> = [];
+      const kit = Layer.succeed(
+        KitFacts.KitFacts,
+        KitFacts.KitFacts.of({
+          ask: (input) =>
+            Effect.sync(() => {
+              asked.push(input);
+              return { type: "busy", reason: "agent-writer: budget" } as const;
+            }),
+          reading: () => Effect.succeed({ costs: {}, tier: "full" }),
+        }),
+      );
+      const [answer, status] = yield* run(
+        world,
+        observe(),
+        Effect.gen(function* () {
+          yield* release(yield* acquire);
+          yield* TestClock.adjust(CALM_WAIT);
+          const answer = yield* acquire;
+          return [answer, yield* statusAfter(2)] as const;
+        }),
+        null,
+        kit,
+      );
+      // Today's answer stands; the log shows that `enforce` would have waited on the kit.
+      assert.strictEqual(answer.type, "allow");
+      assert.deepInclude(status.last, { today: "allow", rule: "refuse", reason: "kit" });
+      assert.deepInclude(asked.at(-1), { kind: "agent-writer" });
+    }),
+  );
+
+  it.effect("agents in their scopes under a cap below the machine: the kit's narrow margin", () =>
+    Effect.gen(function* () {
+      const app = `/sys/fs/cgroup/user.slice/user-${UID}.slice/user@${UID}.service/app.slice`;
+      const margins: Array<number | null> = [];
+      for (const [capped, noScopes] of [
+        [false, false],
+        [true, false],
+        [true, true],
+      ] as const) {
+        const world = newWorld();
+        world.noScopes = noScopes;
+        if (capped) {
+          world.files.set(`${app}/memory.high`, `${12 * 1024 * MB}\n`);
+          world.files.set(`${app}/memory.current`, `${1024 * MB}\n`);
+          world.files.set(`${app}/memory.stat`, "anon 1\ninactive_file 0\n");
+        }
+        const status = yield* run(world, observe(), Effect.andThen(acquire, statusAfter(1)));
+        margins.push(status.last?.marginMb ?? null);
+      }
+      // 16 GB uncapped: 10 % x 1.5 (no piece caps). Capped at 12 GB with scopes: 10 % of 12 GB.
+      // Capped but no scopes of their own (an agent may run outside the box): the wide one.
+      assert.deepStrictEqual(margins, [2458, 1229, 1844]);
     }),
   );
 

@@ -24,6 +24,11 @@ export interface CapacityHost {
   /** As `HostProcess.Platform` (`linux`, `darwin`, `win32`, ...). */
   readonly platform: string;
   readonly readFile: (path: string) => Promise<CapacityFileRead>;
+  /**
+   * The names of the folders in a folder; `null` when it cannot be listed. Absent: the host cannot
+   * list (`readBesideOoms` then tells no kill apart, the stricter answer).
+   */
+  readonly readDir?: (path: string) => Promise<ReadonlyArray<string> | null>;
   /** Standard output, or `null` when the command failed, timed out or does not exist. */
   readonly run: (file: string, args: ReadonlyArray<string>) => Promise<string | null>;
   readonly totalMemBytes: () => number;
@@ -470,6 +475,49 @@ export async function readBoxOomKills(
   return match === null ? null : Number(match[1]);
 }
 
+/** A cgroup's `memory.events`: OOM events at its own or a lower cap (`oom`) and OOM kills below it. */
+export interface CgroupOoms {
+  readonly oom: number;
+  readonly kills: number;
+}
+
+/** Cgroups read beside a box at most (a host with more is read up to this many, the rest not told apart). */
+const BESIDE_MAX = 512;
+
+/**
+ * The `memory.events` OOM counts of every cgroup beside the root-to-`box` path, each for its whole
+ * subtree: a kill at a cap there is no pressure on the box. `null`: not cgroup v2, cannot list or a
+ * bad box; an unlisted level or a missing or broken file is left out (its kills count).
+ */
+export async function readBesideOoms(
+  host: CapacityHost,
+  cgroup: CapacityCgroup,
+  box: string,
+): Promise<Record<string, CgroupOoms> | null> {
+  if (cgroup !== "v2" || host.readDir === undefined) return null;
+  const parts = cgroupPath(box)?.split("/").filter(Boolean);
+  if (parts === undefined) return null;
+  const counts: Record<string, CgroupOoms> = {};
+  let read = 0;
+  for (let depth = 0; depth < parts.length; depth++) {
+    const parent = parts
+      .slice(0, depth)
+      .map((part) => `/${part}`)
+      .join("");
+    const names = await host.readDir(`${CGROUP}${parent}`);
+    for (const name of names ?? []) {
+      const path = cgroupPath(`${parent}/${name}`);
+      if (name === parts[depth] || path === null || read >= BESIDE_MAX) continue;
+      read += 1;
+      const text = await textOf(host, `${CGROUP}${path}/memory.events`);
+      const oom = text === null ? null : /^oom (\d+)$/m.exec(text);
+      const kills = text === null ? null : /^oom_kill (\d+)$/m.exec(text);
+      if (oom && kills) counts[path] = { oom: Number(oom[1]), kills: Number(kills[1]) };
+    }
+  }
+  return counts;
+}
+
 /** One piece's memory from its cgroup (`/a.slice/b.scope`). A missing swap part counts 0 (owes more). */
 export async function readPieceDemand(
   host: CapacityHost,
@@ -536,6 +584,14 @@ export function nodeCapacityHost(platform: string): CapacityHost {
         return { text: await NodeFSP.readFile(path, "utf8") };
       } catch (error) {
         return { error: capacityFileError((error as NodeJS.ErrnoException | undefined)?.code) };
+      }
+    },
+    readDir: async (path) => {
+      try {
+        const entries = await NodeFSP.readdir(path, { withFileTypes: true });
+        return entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name);
+      } catch {
+        return null;
       }
     },
     run: (file, args) =>
