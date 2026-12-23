@@ -22,6 +22,8 @@ export interface CapacityVector {
   readonly learned?: CapacityLearned;
   readonly floors?: CapacityPerGroup;
   readonly ceilings?: CapacityPerGroup;
+  /** Run with the rule's own growth room, not the file's: these vectors hold the shipped value. */
+  readonly shippedGrowthRoom?: boolean;
   readonly expect: Readonly<Record<string, unknown>>;
 }
 
@@ -59,7 +61,8 @@ export function runCapacityVector(
     ...rule,
     floors: vector.floors ?? rule.floors,
     ceilings: vector.ceilings ?? rule.ceilings,
-    growthRoom: file.growthRoom ?? rule.growthRoom,
+    growthRoom:
+      vector.shippedGrowthRoom === true ? rule.growthRoom : (file.growthRoom ?? rule.growthRoom),
   };
   const input = {
     facts: { ...base, ...vector.patch },

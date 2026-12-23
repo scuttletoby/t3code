@@ -2651,7 +2651,7 @@ class AgentCosts(Case):
         self.assertEqual(self.file()['runs'][WRITER][-1], {'mb': 224, 'atMs': LATER_S * 1000})
         self.assertEqual(d['memory']['costMb'], learned_mb([320] + [200] * (RUNS_TO_LOWER - 1) + [224], WRITER))
 
-    def test_agents_above_their_usual_use_at_once_are_recorded_once_a_minute(self):
+    def test_agents_above_their_usual_use_at_once_are_recorded_every_15_seconds(self):
         # #1816 item 6: agentsPerKeptGrowth needs how many agents are above their usual use at the same time, which
         # the runs' peaks cannot show. A reading writes one line every 15 s at most: the live agents, the tagged ones,
         # how far each tagged one is above its kind's usual use (largest first, none at or below it), and beside them
@@ -2659,6 +2659,8 @@ class AgentCosts(Case):
         usual = RULE['kinds'][WRITER]['usualMb']
         for i, demand in enumerate((usual + 500, usual - 100, usual + 40)):
             self.m.agent(None, demand, unit=self.unit(i))
+        box = MANAGER + '/app.slice/app-t3code.slice'                   # T3's whole agents slice: its demand
+        self.m.write(box + '/memory.stat', f'anon {(3 * usual + 440) * MB}\nfile 999999999\nshmem 0\n')
         path = os.path.join(os.path.dirname(self.state()), 'agent-growth.jsonl')
         for at in (NOW, NOW + datetime.timedelta(seconds=10), NOW + datetime.timedelta(seconds=16)):
             self.facts('--kind', WRITER, '--fresh', now=at)
@@ -2669,7 +2671,7 @@ class AgentCosts(Case):
         self.assertEqual([{k: x[k] for k in ('atS', 'agents', 'tagged', 'growMb')} for x in lines],
                          [{'atS': NOW_S + d, 'agents': 3, 'tagged': 3, 'growMb': [500, 40]} for d in (0, 16)])
         for x in lines:
-            self.assertGreaterEqual(x['agentsMb'], 3 * usual + 440)
+            self.assertEqual(x['agentsMb'], 3 * usual + 440)
             self.assertIsInstance(x['availableMb'], int)
 
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
@@ -5136,11 +5138,11 @@ class OwnJob(Case):
         self.inside(self.PLAIN, '/sub')              # a cgroup below it (no nested heavy there) gets nothing
         self.assertEqual(self.facts('--mb', '2048')[0], hf.EXIT_BUSY)
         # past what it holds the rule decides: 7500 - the margin - the others' debts (the 8 agents owe their usual
-        # use and three growths, #882 S7) = 4037
+        # use and max(2, ceil(8 / 6)) = two growths, #882 S7) = 4421
         self.overdrawn(avail=7500)
         self.inside(self.PLAIN)
-        self.assertEqual(self.facts('--mb', '4037')[0], hf.EXIT_FREE)
-        self.assertEqual(self.facts('--mb', '4038')[0], hf.EXIT_BUSY, 'one MB more than the machine has for a job')
+        self.assertEqual(self.facts('--mb', '4421')[0], hf.EXIT_FREE)
+        self.assertEqual(self.facts('--mb', '4422')[0], hf.EXIT_BUSY, 'one MB more than the machine has for a job')
         self.assertGreater(self.cost('job-typecheck'), held)
         self.assertEqual(self.facts('--kind', 'job-typecheck')[0], hf.EXIT_FREE, 'a job-* kind past it: the rule')
 
