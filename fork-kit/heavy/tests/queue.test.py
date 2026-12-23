@@ -786,6 +786,34 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('pass limit', why)
 
+    def test_past_the_pass_limit_no_job_of_another_slice_passes_while_a_job_runs(self):
+        """#2624: the pass limit was kept per slice, but every slice's jobs share the machine's memory: jobs of one
+        slice passed for ever a job the capacity rule refused in another. Now neither a queued job nor a job without
+        --kind of another slice passes it while a queued job runs; with none running it holds nobody."""
+        hq = self.hq()
+        box = hq.Box('ci.slice', SLICE_CG, 5120 * MB, cg_root=self.host.cg_root, meminfo=self.host.meminfo,
+                     queue_root=self.host.queue_root, state_dir=self.host.state)
+        ci = hq.Queue(box, self.cfg, now=self.clock.now, sleep=self.clock.sleep, monotonic=self.clock.monotonic,
+                      out=self.lines.append)
+        with ci:
+            x = ci.create('test', 1920, 'heavy-x-0.scope', 'x')
+            x.data.update(since=self.clock.now() - 601, sinceMono=self.clock.now() - 601, hookNo=True)
+            ci.write(x)
+        self.addCleanup(hq.close, x)
+        self.assertTrue(self.decide(1000, keep=False)[0], 'nothing runs: holding helps nobody')
+        self.other('running', 1000, 'admitted', scope='heavy-run.scope')
+        ok, why, _ = self.decide(1000, keep=False)
+        self.assertFalse(ok)
+        self.assertIn('test (1920 MB) in ci.slice has waited past the pass limit', why)
+        with self.assertRaises(hq.GaveUp) as e:     # a job without --kind: the capacity rule is not even asked
+            hq.capacity_wait(lambda: self.fail('asked'), 3, 2, out=self.lines.append, monotonic=self.clock.monotonic,
+                             sleep=self.clock.sleep, lock=self.q)
+        self.assertIn('in ci.slice has waited past the pass limit', str(e.exception))
+        x.data['hookNo'] = False                   # its own slice's room holds it: no other slice's job does
+        with ci:
+            ci.write(x)
+        self.assertTrue(self.decide(1000, keep=False)[0])
+
     def test_a_real_admit_command_whose_leftover_holds_its_output_is_not_now(self):
         hq = self.hq()
         pid_file = os.path.join(self.host.dir, 'leftover.pid')
@@ -1931,9 +1959,10 @@ MUTATIONS = {
                                     '            pass', 'test_a_class_waiter_ahead_takes_the_last_place'),
     'a full class keeps no room': ('            if class_full(t):\n', '            if False:\n',
                                    'test_a_waiter_whose_class_is_full_keeps_no_room_and_holds_nobody'),
-    'a ticket nobody holds is deleted': ('                else:                # nobody holds it: its process is gone\n'
-                                         '                    _unlink(path)\n                    continue\n',
-                                         '                else:\n                    pass\n',
+    'a ticket nobody holds is deleted': ('            else:                # nobody holds it: its process is gone\n'
+                                         '                if prune:\n                    _unlink(path)\n'
+                                         '                continue\n',
+                                         '            else:\n                pass\n',
                                          'test_a_crashed_job_frees_its_reservation'),
     'owed counts unused reservations': ('owed += max(0, t.mb * MB - used)', 'owed += 0',
                                         'test_admitted_jobs_hold_what_they_have_not_used_yet'),
