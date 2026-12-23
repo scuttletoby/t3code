@@ -15,6 +15,8 @@ const EDGE = 12;
 const SIDE_COLUMN_AIR = 44;
 const MAX_BESIDE_WIDTH = 440;
 const MAX_OVER_WIDTH = 880;
+/** Narrower than this is a phone: a strip of what lies under the panel would only take its room. */
+const PHONE_WIDTH = 480;
 /** What a page without a thread keeps beside the panel to stay in use; under it the panel covers it. */
 const MIN_PAGE_BESIDE = 640;
 
@@ -39,7 +41,9 @@ export interface AssistantPlacement {
 }
 
 const widthOver = (areaWidth: number, scale: number) =>
-  Math.max(0, Math.min(MAX_OVER_WIDTH * scale, areaWidth - EDGE - Math.max(40, areaWidth * 0.12)));
+  areaWidth < PHONE_WIDTH
+    ? Math.max(0, areaWidth - EDGE * 2)
+    : Math.min(MAX_OVER_WIDTH * scale, areaWidth - EDGE - Math.max(40, areaWidth * 0.12));
 
 /** On a page without a thread: beside what you read there, or over all of it. */
 export function resolvePagePlacement(input: {

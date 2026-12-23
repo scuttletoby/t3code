@@ -39,6 +39,11 @@ describe("resolveAssistantPlacement", () => {
       { view: "narrow", covers: "all", width: 551.2, resizable: false },
     ],
     [
+      "a phone: over the thread from edge to edge",
+      { freeRoom: 0, areaWidth: 390 },
+      { view: "narrow", covers: "all", width: 366, resizable: false },
+    ],
+    [
       "over the code panel's column only, inside its edges",
       { rightPanel: "beside", rightPanelWidth: 400, freeRoom: 0 },
       { view: "code", covers: "column", width: 376, resizable: true },

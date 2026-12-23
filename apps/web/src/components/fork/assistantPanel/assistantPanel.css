@@ -37,9 +37,7 @@
  * size (the variables above do not reach the page) and a little air. */
 @media (width < 96rem) {
   [data-slot="sidebar-inset"]:has(~ [data-fork-assistant-page]) .topbar-scroll-fade > :last-child {
-    padding-bottom: calc(
-      var(--fork-assistant-face-bottom) + var(--fork-assistant-face-size) + 0.5rem
-    );
+    padding-bottom: calc(1.625rem + 3.25rem + 0.5rem);
   }
 }
 
@@ -302,9 +300,25 @@
   }
 }
 
+/* On a phone, until you tap it: upstream's own row with the text and send, without the model. */
+[data-fork-assistant-body]
+  [data-chat-composer-surface][data-chat-composer-mobile-collapsed="true"]:has(
+    > [data-chat-composer-body] [data-testid="composer-editor"]
+  ) {
+  > :first-child {
+    padding-block: 0.4375rem;
+  }
+
+  > :has([data-chat-composer-resting-controls]) {
+    display: none;
+  }
+}
+
 /* One row while there is one line to write: paper clip, text, send (useMessageBoxRows). */
 [data-fork-assistant-body]:not([data-tall])
-  [data-chat-composer-surface]:has(> [data-chat-composer-body] [data-testid="composer-editor"]) {
+  [data-chat-composer-surface][data-chat-composer-mobile-collapsed="false"]:has(
+    > [data-chat-composer-body] [data-testid="composer-editor"]
+  ) {
   display: flex;
   align-items: flex-end;
   min-height: 2.875rem;
