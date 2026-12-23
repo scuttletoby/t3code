@@ -1,8 +1,7 @@
 /**
- * Fork (supervisor step 5, issue 1627): the reaction ladder over the ledger of told event keys. Pure.
- * A key climbs: the thread to wake (level 1), the thread a person reads for it (level 2), then the
- * owner, as a "Waiting on you" step and a push (level 3). Each level is told once per key. Handled
- * is a state change: the judge no longer gives the key on a tick that read every source.
+ * Fork (supervisor step 5, issues 1627 and 2683): the reaction ladder over the ledger of told keys. Pure.
+ * A key climbs while the tick still gives it: the thread to wake, the thread a person reads for it,
+ * then the owner ("Waiting on you" and a push) only for a confirmed step only a person can take.
  */
 // oxlint-disable-next-line effecttsgo/node-builtin-import -- the message ids must be a deterministic digest.
 import * as NodeCrypto from "node:crypto";
@@ -40,6 +39,8 @@ const LedgerEntry = Schema.Struct({
   threads: Schema.Array(Schema.String),
   /** A report event's delegated task: its level 1 message is one the reminder reads as told. */
   task: Schema.optionalKey(Schema.String),
+  /** The step only a person can take, in plain words; absent: no card (level 3) for it. */
+  person: Schema.optionalKey(Schema.String),
   level: LadderLevel,
   state: EntryState,
   /** The threads told, in order; at levels 1 and 2 the last is this level's. */
@@ -84,6 +85,8 @@ export interface LadderTick {
   readonly above: (id: string) => string | null;
   /** The ids of the "Waiting on you" steps still open; null: they could not be read. */
   readonly openSteps: ReadonlySet<string> | null;
+  /** Keys whose state could not be read again now (the forge was unreadable): never to the owner. */
+  readonly unconfirmed?: ReadonlySet<string>;
 }
 
 /** Settled entries are kept this long, so a key that comes back is still not told again. */
@@ -123,18 +126,21 @@ export function messageText(entry: LedgerEntry): string {
       : ` ${before.join(", ")} ${before.length === 1 ? "was" : "were"} told and it is still so after ${before.length === 1 ? "its" : "their"} turn.`;
   const next =
     entry.level === 1
-      ? "the thread a person reads for you"
-      : "the owner (Waiting on you, and a push)";
-  return `T3 supervisor (${entry.kind}, ${entry.subject}): ${entry.evidence}${earlier} ${ACTIONS[entry.kind]} If it is still so when this turn ends, it goes to ${next}.`;
+      ? "it goes to the thread a person reads for you, if there is one"
+      : entry.person === undefined
+        ? "it stays in the supervisor's rows (wait_list); nobody else is told"
+        : "it goes to the owner (Waiting on you, and a push)";
+  return `T3 supervisor (${entry.kind}, ${entry.subject}): ${entry.evidence}${earlier} ${ACTIONS[entry.kind]} It is read again first: if it is over by then, nothing more happens. If it is still so when this turn ends, ${next}.`;
 }
 
-/** The step and its reason, as "Waiting on you" lists it and the push says it. */
+/**
+ * The step and its reason, as "Waiting on you" lists it and the push says it: plain words, no
+ * ids. Only an entry with a person's step is listed.
+ */
 export function stepText(entry: LedgerEntry) {
-  const told =
-    entry.told.length === 0 ? "no thread could be told" : `told ${entry.told.join(", ")}`;
   return {
-    step: `Supervisor: ${entry.evidence}`,
-    why: `${entry.kind} ${entry.subject}; ${told}, and it is still so. Mark it done once it is handled.`,
+    step: entry.person ?? `Supervisor: ${entry.evidence}`,
+    why: "The agents were told first and could not mend it. This goes away by itself once it is over.",
   };
 }
 
@@ -142,13 +148,21 @@ export function stepText(entry: LedgerEntry) {
 export const stepThread = (entry: LedgerEntry): string | null =>
   entry.threads[0] ?? entry.told.at(-1) ?? null;
 
-/** The entry one level up: the thread above the last told one, unless it was told already. */
+/** Whether a key may become a card: a person's step, and its state confirmed on this tick. */
+const toOwner = (entry: { readonly key: string; readonly person?: string }, tick: LadderTick) =>
+  entry.person !== undefined && tick.unconfirmed?.has(entry.key) !== true;
+
+/**
+ * The entry one level up: the thread above the last told one, unless it was told already; else
+ * the owner, if a person has a step. With neither it stays where it is.
+ */
 function climb(entry: LedgerEntry, tick: LadderTick, from: string | null): LedgerEntry {
   const up = entry.level === 1 && from !== null ? tick.above(from) : null;
   const { seenRun: _seenRun, ...rest } = entry;
-  return up !== null && !entry.told.includes(up)
-    ? { ...rest, level: 2, state: "sending", told: [...entry.told, up], at: tick.now }
-    : { ...rest, level: 3, state: "listing", at: tick.now };
+  if (up !== null && !entry.told.includes(up)) {
+    return { ...rest, level: 2, state: "sending", told: [...entry.told, up], at: tick.now };
+  }
+  return toOwner(entry, tick) ? { ...rest, level: 3, state: "listing", at: tick.now } : entry;
 }
 
 /** Whether the thread told at this level has had its turn and the key is still given. */
@@ -175,29 +189,46 @@ export function stepLadder(
       if (tick.now - entry.at < KEEP_SETTLED_MS) next.push(entry);
       continue;
     }
-    if (tick.complete && !given.has(entry.key)) {
+    const row = given.get(entry.key);
+    if (tick.complete && row === undefined) {
       next.push({ ...entry, state: "cleared", at: tick.now });
       continue;
     }
-    const told = entry.told.at(-1) ?? null;
-    switch (entry.state) {
+    // The tick's row says whether a person has a step now; a key not read now keeps what it had.
+    const { person: _person, ...bare } = entry;
+    const current: LedgerEntry =
+      row === undefined
+        ? entry
+        : { ...bare, ...(row.person === undefined ? {} : { person: row.person }) };
+    // A card no person can act on (an older one, or one whose step is gone) is withdrawn.
+    if (
+      (current.state === "listing" || current.state === "listed") &&
+      current.person === undefined
+    ) {
+      next.push({ ...current, state: "cleared", at: tick.now });
+      continue;
+    }
+    const told = current.told.at(-1) ?? null;
+    switch (current.state) {
       case "refused":
-        next.push(climb(entry, tick, told));
+        next.push(row === undefined ? current : climb(current, tick, told));
         continue;
       case "sent":
         next.push(
-          told !== null && overdue(entry, tick.thread(told)) ? climb(entry, tick, told) : entry,
+          row !== undefined && told !== null && overdue(current, tick.thread(told))
+            ? climb(current, tick, told)
+            : current,
         );
         continue;
       case "listed":
         next.push(
-          tick.openSteps !== null && entry.step !== undefined && !tick.openSteps.has(entry.step)
-            ? { ...entry, state: "done", at: tick.now }
-            : entry,
+          tick.openSteps !== null && current.step !== undefined && !tick.openSteps.has(current.step)
+            ? { ...current, state: "done", at: tick.now }
+            : current,
         );
         continue;
       default:
-        next.push(entry);
+        next.push(current);
     }
   }
   const known = new Set(entries.map((entry) => entry.key));
@@ -210,20 +241,19 @@ export function stepLadder(
       evidence: row.evidence,
       threads: row.threads,
       ...(row.task === undefined ? {} : { task: row.task }),
+      ...(row.person === undefined ? {} : { person: row.person }),
       at: tick.now,
     };
     if (row.notify !== undefined) {
       next.push({ ...base, level: 1, state: "sending", told: [row.notify] });
       continue;
     }
-    // Nobody below to wake: the thread a person reads for the first thread it names.
+    // Nobody below to wake: the thread a person reads for the first thread it names, else the
+    // owner if a person has a step; else nobody is told (the row stays in the dry run).
     const first = row.threads[0];
     const up = first === undefined ? null : tick.above(first);
-    next.push(
-      up === null
-        ? { ...base, level: 3, state: "listing", told: [] }
-        : { ...base, level: 2, state: "sending", told: [up] },
-    );
+    if (up !== null) next.push({ ...base, level: 2, state: "sending", told: [up] });
+    else if (toOwner(base, tick)) next.push({ ...base, level: 3, state: "listing", told: [] });
   }
   return next.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 }

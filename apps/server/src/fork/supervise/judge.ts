@@ -129,6 +129,8 @@ export interface LinkRecord {
   readonly state: "reachable" | "unreachable" | "expired";
   /** Opaque marker of the last state change: one outage is one episode. */
   readonly since: string;
+  /** The machine's name as the person linked it; absent: not known. */
+  readonly label?: string;
 }
 
 /** One supervisor tick's reading of a run's session; counters only grow. */
@@ -204,6 +206,11 @@ export interface SupervisorEvent {
   readonly key: string;
   /** A report event's delegated task. */
   readonly task?: string;
+  /**
+   * The step only a person can take, in plain words without ids; absent: agents can handle it, so
+   * it never becomes a card for a person.
+   */
+  readonly person?: string;
 }
 
 export interface SupervisorJudgment {
@@ -360,6 +367,18 @@ function runVerdict(label: string, id: string, run: RunRecord | undefined): Verd
       };
 }
 
+/** A lost machine is the one thing here only a person can mend: no agent can switch it on or link it. */
+function machineStep(link: LinkRecord | undefined): string {
+  const name = link?.label?.trim() ? `The machine "${link.label.trim()}"` : "A linked machine";
+  if (link?.state === "expired") {
+    return `${name} runs a task, but its link has expired. Link it again in T3 Code's settings.`;
+  }
+  if (link?.state === "unreachable") {
+    return `${name} runs a task, but cannot be reached. Check that it is switched on and online.`;
+  }
+  return `${name} runs a task, but is no longer linked. Link it again in T3 Code's settings.`;
+}
+
 function plural(count: number, one: string, many: string) {
   return count === 1 ? one : many;
 }
@@ -498,6 +517,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     evidence: string,
     notify?: string,
     task?: string,
+    person?: string,
   ) => {
     const key = `${kind}:${subject}:${episode}`;
     events.push({
@@ -507,6 +527,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
       evidence,
       key,
       ...(task === undefined ? {} : { task }),
+      ...(person === undefined ? {} : { person }),
     });
   };
 
@@ -714,10 +735,15 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
     const link = record.machine === undefined ? undefined : links.get(record.machine);
     const waitsOn = (edgesOf.get(record.id) ?? []).map((edge) => edge.target);
     /** The newest task's parent is told, the task in its key; a thread with no task: the ladder. */
-    const tell = (kind: SupervisorEventKind, episode: string, evidence: string) => {
+    const tell = (
+      kind: SupervisorEventKind,
+      episode: string,
+      evidence: string,
+      person?: string,
+    ) => {
       const task = taskOf.get(record.id);
-      if (task === undefined) emit(kind, subject, episode, evidence);
-      else emit(kind, subject, `${task.id}/${episode}`, evidence, task.parent);
+      if (task === undefined) emit(kind, subject, episode, evidence, undefined, undefined, person);
+      else emit(kind, subject, `${task.id}/${episode}`, evidence, task.parent, undefined, person);
     };
 
     if (run.status === "running" && record.machine !== undefined && link?.state !== "reachable") {
@@ -727,6 +753,7 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
         "child_dead",
         `${record.machine}@${link?.since ?? "missing"}`,
         `Run ${run.id} is open but ${why}.`,
+        machineStep(link),
       );
       continue;
     }
