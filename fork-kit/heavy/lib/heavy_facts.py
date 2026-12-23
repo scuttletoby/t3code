@@ -1258,6 +1258,21 @@ def empty_cgroup(folder):
 CLOCK_TICKS = os.sysconf('SC_CLK_TCK')     # /proc/<pid>/stat start times count these since boot
 
 
+def with_containers(host, where, heavy_box, scope, demand):
+    """#2698: a job's demand with what its labelled containers hold (anon + shmem + swap of each cgroup its heavy
+    noted, where['containers']: lib/heavy_queue.py container_cgroups), which Docker keeps outside its scope. A demand
+    that is not a number (None: owes its whole cost; False: no job) stays as it is; a container that cannot be read
+    adds nothing (the safe side)."""
+    reader = where.get('containers')
+    if reader is None or not cr.is_num(demand):
+        return demand
+    for path in reader(scope, cg(heavy_box + '/' + scope)):
+        mb = rd.read_piece_demand(host, 'v2', path).get('demandMb')
+        if cr.is_num(mb) and mb > 0:
+            demand += mb
+    return demand
+
+
 def scope_demand(host, folder, empty=None):
     """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended or has no process
     left in it (empty_cgroup; the folder is added to `empty`). For scopes found by listing a folder only: a ticket's
@@ -1964,6 +1979,7 @@ def read_machine(rule, where, carry, now):
         if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
             # an admitted job whose scope is not there (yet) owes its whole cost: it is never dropped
             demand = rd.read_piece_demand(host, 'v2', cg(heavy_box + '/' + scope)).get('demandMb')
+            demand = with_containers(host, where, heavy_box, scope, demand)
             owners.update(dict.fromkeys(scope_pids(heavy_box + '/' + scope), len(pieces)))
         rk = ticket_kind(rule, t['kind'])
         decl = t.get('mb')
@@ -1989,7 +2005,7 @@ def read_machine(rule, where, carry, now):
             notes.append(f'{heavy_box} cannot be listed ({e.strerror}): plain heavy jobs not counted')
             full, tier = False, 'basic'
         for n in plain:
-            demand = scope_demand(host, f'{heavy_box}/{n}', empty)
+            demand = with_containers(host, where, heavy_box, n, scope_demand(host, f'{heavy_box}/{n}', empty))
             if demand is not False and heavy_gone(f'{heavy_box}/{n}', manager):
                 orphaned.append(n)      # #2624: its memory is in the machine's reading already; it owes nothing more
             elif demand is not False:
@@ -3036,6 +3052,8 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                  'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE),
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
                  'reserveDir': reserve_dir()}
+        if hasattr(hq, 'container_cgroups'):    # #2698: what each job's labelled containers hold counts as its use
+            where['containers'] = lambda scope, own: hq.container_cgroups(where['queueDir'], scope, own)
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
         settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,

@@ -330,6 +330,19 @@ class Ledger(Case):
         self.assertEqual(d['queue']['running'], 2)
         self.assertEqual(d['memory']['owedMb'], self.cost(build) - 1000 + self.cost(RULE['unknownKinds']['job']))
 
+    def test_a_jobs_labelled_containers_count_as_its_demand(self):
+        """#2698: Docker runs a job's container outside its scope, so its memory was in the machine's reading and
+        in the job's debt too. The cgroups its heavy noted (lib/heavy_queue.py note_containers) count as the job's
+        demand; without a note it owes its cost less its scope, as before."""
+        build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
+        self.m.job('build', BUILD_MB, demand_mb=11)
+        container = MANAGER[len('/sys/fs/cgroup'):] + '/user.slice/docker-' + 'c' * 64 + '.scope'
+        self.m.write('/sys/fs/cgroup' + container + '/memory.stat', f'anon {1000 * MB}\nshmem 0\n')
+        self.assertEqual(self.facts('--kind', build)[1]['memory']['owedMb'], self.cost(build) - 11)
+        with open(os.path.join(self.m.queue, 'heavy.slice', 'c-run-j1.scope.json'), 'w') as f:
+            json.dump({'v': 1, 'scope': 'run-j1.scope', 'pid': os.getpid(), 'cgroups': [container]}, f)
+        self.assertEqual(self.facts('--kind', build, '--fresh')[1]['memory']['owedMb'], self.cost(build) - 1011)
+
     def test_a_heavy_scope_whose_heavy_is_gone_is_no_job_and_the_first_job_still_starts(self):
         """#2624: a cancelled CI job left a plain heavy scope whose heavy (and guard) were gone: counted as a running
         job owing unknownKinds.job's whole cost, it took the first-job floor and ~3 GB from every job of its slice for

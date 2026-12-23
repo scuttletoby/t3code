@@ -218,10 +218,10 @@ its scope as a job).
   `heavy facts` run of its own. Skipped on a machine without swap. budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
   that is not clean cache, plus its swap (cache that can be dropped does not count); owed = for each admitted job,
-  the part of its reservation its scope has not used yet (so a job that has not grown yet still holds its room, and
-  one that has is counted once). Not counted: memory other tools have promised but not used yet, and plain `heavy`
-  jobs before they grow (their real use is in `used`). A machine that has its own check for that sets
-  `admitCommand`.
+  the part of its reservation its scope and its labelled containers have not used yet (so a job that has not grown
+  yet still holds its room, and one that has is counted once; containers: below). Not counted: memory other tools
+  have promised but not used yet, and plain `heavy` jobs before they grow (their real use is in `used`). A machine
+  that has its own check for that sets `admitCommand`.
 - **Capacity rule:** after the queue's own rule says yes, the job must also be free by the machine's capacity rule
   (`heavy facts --kind <kind> --step <step> --mb <reservation> --fresh`; a fresh reading, so a job admitted a second
   ago counts). Not free is not now, as for the admit command (below: the job keeps its place, the jobs behind it keep
@@ -356,6 +356,38 @@ and how much memory each starts with, so a project can drop its own build-slot l
 - The count comes from the live tickets, so a job that dies, is killed or ends with a reboot frees its place at
   the next look, and a rerun counts again from what runs now. Lowering `maxJobs` stops nothing that runs: new jobs
   of the class wait until fewer run. A garbled ticket counts in no class (its memory still counts).
+
+### A job's containers count as its use (#2698)
+
+Docker starts a container in a cgroup of its own (rootless Docker's `user.slice/docker-<id>.scope` under the
+user's manager, rootful Docker's `system.slice/docker-<id>.scope`), never in the job's scope. Its memory is gone
+from the machine's available memory at once, while the job's scope uses a few MB: the job's whole reservation
+counted as "reserved, not yet used" on top, so its memory was counted twice and other jobs waited for room that was
+there (one measured job: 3072 MB reserved, 11 MB shown in use, its container 1.67 GiB).
+
+A container the command labels with `heavy docker-label` (below: the same label heavy removes it by) is the job's.
+While the command runs, its heavy looks up the cgroups of those that run every 10 s, once the scope is noted as
+labelled (a run that labelled nothing never asks Docker), and notes them in
+`/run/user/<uid>/heavy-queue/<slice>/c-<scope>.json`. The queue (owed, `heavy queue`'s `using N MB (M in its
+containers)`), the capacity rule (the job's demand in `heavy facts`) and the job's peak count their memory as the
+job's. Label every container a job starts:
+
+```
+docker run -d --label "$(heavy docker-label)" mariadb:11
+```
+
+| Case                                                                 | What happens                                                                                                    |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| a container without the label, or with another scope's               | not the job's: counted as before (its memory in the machine's reading, the job owes all)                        |
+| a job without containers                                             | no note, no Docker call                                                                                         |
+| a container that outlives its job (`HEAVY_KEEP=1`, a failed removal) | the job's note goes when it ends: the container's memory is in the machine's reading only, counted once         |
+| Docker missing, stopped or slow (5 s per call)                       | no note, or the last one stands (a container that stopped reads as nothing)                                     |
+| the container's pid ended and was reused                             | only a cgroup that names the container's id counts: nothing credited                                            |
+| a noted cgroup that is the job's scope, part of it or above it       | not counted again                                                                                               |
+| containers already running when this version is installed            | a job started by the older heavy writes no note: counted twice until it ends, as before                         |
+| an install stopped half-way, or an older heavy beside this one       | an older reader ignores the notes (counted twice, the safe side); a note is written whole by rename             |
+| heavy killed with `-9`                                               | the note stays while the job's processes hold its ticket; the next note written drops notes whose heavy is gone |
+| a run with containers and a step                                     | its peak includes them; it never lowers its step (no high-water mark covers them)                               |
 
 ### The queue runs again, stops half-way, or meets old or empty state
 
@@ -1063,9 +1095,9 @@ slice's judgement:
 The answer's numbers are those of the judgement that refuses, else of the one with less free memory. A NOT OK holds
 20 s for callers that name the same slice only (`:box=<slice>` in the hold's question).
 
-**Containers outside heavy.** Their memory is counted where it is used: the machine's available memory (and a
-container's own `memory.max`, read as the reader's container cap) already leaves out what every container holds
-now. What a container may still grow into is not: most have no limit, and their cgroups sit in places that differ
+**Containers outside heavy.** A heavy job's labelled containers count as its use (#2698, Memory queue above). Any
+other container's memory is counted where it is used: the machine's available memory (and a container's own
+`memory.max`, read as the reader's container cap) already leaves out what every container holds now. What a container may still grow into is not: most have no limit, and their cgroups sit in places that differ
 by engine (rootful Docker's `system.slice/docker-<id>.scope`, rootless Docker's under its user's manager, Podman's
 `libpod-*`, Kubernetes' `kubepods`), so no cheap and general read gives a budget. To keep room for them, give their
 slice a hold (`heavy.capacity.holds`, below) where it is one fixed cgroup outside the user managers, or a
