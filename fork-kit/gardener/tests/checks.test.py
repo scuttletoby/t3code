@@ -1184,10 +1184,9 @@ class EfficiencyDone(Check):
         self.install('kit-b', self.release(None))
 
     def release(self, source):
-        """A release commit as fork-ci-release.py makes it: the kit paths only, on its own branch (not a descendant
-        of main), naming its main commit on a Fork-CI-Source line (none: an old release that names nothing)."""
-        tree = self.git(self.root, 'rev-parse', f'{source or "HEAD"}:fork-kit')
-        tree = self.git(self.root, 'mktree', input=f'040000 tree {tree}\tfork-kit\n')
+        """A release commit as fork-ci-release.py makes it: on its own branch (not a descendant of main), naming
+        its main commit on a Fork-CI-Source line (none: an old release that names nothing)."""
+        tree = self.git(self.root, 'rev-parse', f'{source or "HEAD"}^{{tree}}')
         body = 'ci/v9: fork-ci from main' + (f' {source}\n\nFork-CI-Source: {source}\n' if source else '\n')
         return self.git(self.root, 'commit-tree', tree, '-m', body)
 
