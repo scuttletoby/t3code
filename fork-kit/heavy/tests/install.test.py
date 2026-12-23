@@ -27,7 +27,7 @@ def load(path=os.path.join(KIT, 'sbin', 'heavy-install')):
     return mod
 
 
-class Install(unittest.TestCase):
+class FakeHost(unittest.TestCase):
     def setUp(self):
         self.umask = os.umask(0o022)
         self.root = os.path.realpath(tempfile.mkdtemp(prefix='heavy-install-test-'))
@@ -99,6 +99,9 @@ class Install(unittest.TestCase):
                                               os.readlink(full) if os.path.islink(full) else None)
         return out
 
+
+
+class Install(FakeHost):
     def test_fresh_install_links_config_record_and_self_check(self):
         code, out, err = self.install()
         self.assertEqual(code, 0, err)
@@ -1029,6 +1032,151 @@ class Install(unittest.TestCase):
         self.m.ROOT_UID = os.geteuid() + 1
         self.assertEqual(self.install()[0], 1)
         self.assertEqual(self.run_main('uninstall')[0], 1)
+
+
+class OneFile(FakeHost):
+    """sbin/heavy-pack (#834): the whole kit of one release as one installer file for a machine that cannot fetch it
+    (a CI runner in a WSL distro). The file runs on the fake host: every fixed path of it and of heavy-install under
+    PREFIX, the current user as root, a fake systemd and cgroup v2."""
+
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.mkdtemp(prefix='heavy-kit-tmp-')    # outside the fake root, so snapshots leave it out
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.whole_machine()
+        self.stop_after = None
+
+    def whole_machine(self):
+        """systemd as PID 1, cgroup v2 with the memory controller, systemd's tools."""
+        for d in ('/run/systemd/system', '/sys/fs/cgroup', '/usr/bin'):
+            os.makedirs(self.path(d), exist_ok=True)
+        self.write_old('/usr/bin/systemctl', b'#!/bin/sh\n')
+        self.write_old('/usr/bin/systemd-run', b'#!/bin/sh\n')
+        self.write_old('/sys/fs/cgroup/cgroup.controllers', b'cpuset cpu io memory pids\n')
+
+    def pack(self, sha=SHA1, kit=KIT):
+        """The one file of kit for sha, loaded as a module on the fake host."""
+        out = os.path.join(self.root, f'heavy-kit-{(sha or "own")[:4]}')
+        r = subprocess.run([sys.executable, '-I', '-B', os.path.join(kit, 'sbin', 'heavy-pack'),
+                            *([] if sha is None else ['--sha', sha]), out], capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        k = load(out)
+        k.PREFIX, k.ROOT_UID = self.root, os.geteuid()
+
+        def run_install(source, argv):      # the unpacked kit's own heavy-install, on the fake host
+            m = load(os.path.join(source, 'sbin', 'heavy-install'))
+            m.PREFIX, m.ROOT_UID = self.root, os.geteuid()
+            return m.main(['install', '--source', source, '--sha', k.SHA, *argv], stop_after=self.stop_after)
+
+        def self_check():
+            code, out, _ = self.run_main('self-check')
+            return [] if code == 0 else [out]
+        k.run_install, k.installed_self_check = run_install, self_check
+        return k, out
+
+    def kit(self, k, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err), mock.patch.object(tempfile, 'tempdir',
+                                                                                                    self.tmp):
+            try:
+                code = k.main(list(argv))
+            except SystemExit as e:
+                code = str(e)
+        self.assertEqual(os.listdir(self.tmp), [])      # the unpacked kit is gone, whatever the end
+        return code, out.getvalue() + err.getvalue()
+
+    def test_install_check_and_again_keeps_a_plain_t3_capacity(self):
+        self.write_old('/usr/local/bin/t3-capacity', OLD_CAPACITY)     # the one-file t3-capacity a runner has now
+        k, _ = self.pack()
+        code, out = self.kit(k, 'check')
+        self.assertEqual(code, 1)
+        self.assertIn('no heavy kit is installed', out)
+        code, out = self.kit(k, 'install', '--memory-max', '6G')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.kit(k, 'check'), (0, f'check: release {SHA1}: OK\n'))
+        self.run_old_capacity()                         # left alone without --replace-t3-capacity
+        before = self.snapshot()
+        self.assertEqual(self.kit(k, 'install')[0], 0)  # runs again: nothing changes
+        self.assertEqual(self.snapshot(), before)
+        # one source: the installed version folder packs the same bytes as the source with its sha
+        _, from_installed = self.pack(None, self.path(f'/usr/local/libexec/heavy/versions/{SHA1}'))
+        with open(from_installed, 'rb') as a, open(self.pack()[1], 'rb') as b:
+            self.assertEqual(a.read(), b.read())
+        self.assertEqual(self.kit(k, 'sha'), (0, SHA1 + '\n'))
+
+    def test_install_refuses_a_machine_heavy_cannot_run_on(self):
+        k, _ = self.pack()
+        cases = {'systemd is not PID 1': lambda: os.rmdir(self.path('/run/systemd/system')),
+                 'no cgroup v2': lambda: os.unlink(self.path('/sys/fs/cgroup/cgroup.controllers')),
+                 'no memory controller': lambda: self.write_old('/sys/fs/cgroup/cgroup.controllers', b'cpu pids\n'),
+                 'no systemd-run': lambda: os.unlink(self.path('/usr/bin/systemd-run')),
+                 'not root': lambda: setattr(k, 'ROOT_UID', os.geteuid() + 1)}
+        for why, make in cases.items():
+            with self.subTest(why=why):
+                make()
+                code, out = self.kit(k, 'install')
+                self.assertEqual(code, 1)
+                self.assertIn(why, out)
+                self.assertFalse(os.path.exists(self.path('/usr/local/libexec/heavy')))     # nothing written
+                self.whole_machine()
+                k.ROOT_UID = os.geteuid()
+        self.assertEqual(self.kit(k, 'install', '--sha', SHA2)[0], 2)
+
+    def test_stopped_half_way_then_a_newer_file_keeps_the_release_in_use(self):
+        old, _ = self.pack(SHA1)
+        new, _ = self.pack(SHA2)
+        self.assertEqual(self.kit(old, 'install')[0], 0)
+        for step in ('copy', 'self-test', 'config'):    # stopped before the switch: the old release stays in use
+            with self.subTest(step=step):
+                self.stop_after = step
+                code, _ = self.kit(new, 'install')
+                self.assertIn(f'stopped after {step}', str(code))
+                self.assertEqual(os.readlink(self.path('/usr/local/libexec/heavy/current')),
+                                 f'/usr/local/libexec/heavy/versions/{SHA1}')
+                code, out = self.kit(new, 'check')
+                self.assertEqual(code, 1)
+                self.assertIn(f'DRIFT: the release in use is {SHA1}', out)
+        self.stop_after = None
+        self.assertEqual(self.kit(new, 'install')[0], 0)
+        self.assertEqual(self.kit(new, 'check')[0], 0)
+        self.assertIn(f'DRIFT: the release in use is {SHA2}', self.kit(old, 'check')[1])   # the older file says so
+        # a job that runs keeps its release's folder: no install removes it
+        self.assertEqual(self.m.tree_problems(self.path(f'/usr/local/libexec/heavy/versions/{SHA1}')), [])
+        with open(self.path(f'/usr/local/libexec/heavy/versions/{SHA2}/lib/heavy_queue.py'), 'a') as f:
+            f.write('# changed by hand\n')
+        code, out = self.kit(new, 'check')
+        self.assertEqual(code, 1)
+        self.assertIn('DRIFT: ', out)
+        self.assertIn('lib/heavy_queue.py', out)
+        self.assertEqual(self.kit(new, 'install')[0], 0)   # made again
+        self.assertEqual(self.kit(new, 'check')[0], 0)
+
+    def test_check_user_says_what_keeps_the_user_from_running_jobs(self):
+        import pwd
+        k, _ = self.pack()
+        self.assertEqual(self.kit(k, 'install')[0], 0)
+        pw = pwd.getpwuid(os.getuid())
+        uid, answers = pw.pw_uid, {}
+        k.run_as = lambda _pw, args: answers.get(args[0], (0, ''))
+        self.assertIn('user manager is not running', self.kit(k, 'check', '--user', pw.pw_name)[1])
+        os.makedirs(self.path(f'/run/user/{uid}/systemd'))
+        self.write_old(f'/run/user/{uid}/systemd/private', b'')
+        self.assertIn('memory controller is not delegated', self.kit(k, 'check', '--user', pw.pw_name)[1])
+        service = f'/sys/fs/cgroup/user.slice/user-{uid}.slice/user@{uid}.service'
+        os.makedirs(self.path(service))
+        self.write_old(f'{service}/cgroup.controllers', b'cpu memory pids\n')
+        self.assertEqual(self.kit(k, 'check', '--user', pw.pw_name)[0], 0)
+        answers['queue'] = (1, 'heavy: /etc/fork-kit/machine.json: not JSON')   # an empty machine file
+        code, out = self.kit(k, 'check', '--user', pw.pw_name)
+        self.assertEqual(code, 1)
+        self.assertIn('`heavy queue --json` exited 1: heavy: /etc/fork-kit/machine.json: not JSON', out)
+        self.assertIn('no such user', self.kit(k, 'check', '--user', 'no-such-user-834')[1])
+        cmd = k.as_user(pw, ['--self-check'])           # in the user's own manager, nothing of root's environment
+        self.assertEqual(cmd[cmd.index('--') + 1:cmd.index('--') + 3], ['/usr/bin/env', '-i'])
+        self.assertIn(f'XDG_RUNTIME_DIR=/run/user/{uid}', cmd)
+        self.assertEqual(cmd[-2:], ['/usr/local/bin/heavy', '--self-check'])
+        k.ROOT_UID = os.geteuid() + 1
+        self.assertIn('--user needs root', self.kit(k, 'check', '--user', pw.pw_name)[1])
 
 
 class Bootstrap(unittest.TestCase):
