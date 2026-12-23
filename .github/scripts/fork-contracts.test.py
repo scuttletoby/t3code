@@ -5058,6 +5058,10 @@ MAY_SKIP = {
     "fork-kit/heavy/tests/install.test.py": [
         "Install.test_a_rollback_with_a_real_older_installer_rolls_t3_capacity_back_too",
         "Install.test_older_installers_install_and_uninstall_keep_the_hosts_t3_capacity"],
+    # Needs a btrfs disk and an unprivileged user (root passes the delete's permission check either way); CI's
+    # hosted runner has no btrfs disk. It runs on btrfs hosts.
+    "fork-kit/checkout-cleanup/tests/cleanup.test.py": [
+        "Deletes.test_a_worktree_that_is_a_btrfs_subvolume_goes_and_its_subvolume_root_stays"],
 }
 check("records: the tests a part run may skip are exactly the pinned ones, each by name (MAY_SKIP)",
       {f: sorted(n) if isinstance(n, list) else n for f, n in DECLARED_SKIPS.items()} == MAY_SKIP,
