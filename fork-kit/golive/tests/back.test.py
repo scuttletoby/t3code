@@ -3,7 +3,7 @@ manager is faked, the T3 home is a temp folder, a stub t3 acts as the fork build
 nightly. Nothing here stops, starts, reads or calls a real T3 or its port.
 python3 -I -B fork-kit/golive/tests/back.test.py
 """
-import hashlib, io, json, os, re, shutil, socket, subprocess, sys, unittest
+import errno, hashlib, io, json, os, re, shutil, socket, subprocess, sys, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -422,10 +422,26 @@ class KeptRuntime(BackBase):
             with self.assertRaises(KeyboardInterrupt):
                 self.keep()
         self.assertIsNone(keptruntime.check(config.load(), fx.LIVE)[0])
-        self.assertIn('kept-runtimes', ' '.join(os.listdir(self.m.state)))
+        self.assertEqual(os.listdir(os.path.join(self.m.state, 'kept-runtimes')), [f'.partial-{fx.LIVE}'])
         journal.settle(self.m.state, 'a test stopped the keep')
         self.keep()
         self.assertIsNotNone(keptruntime.check(config.load(), fx.LIVE)[0])
+        self.assertEqual(os.listdir(os.path.join(self.m.state, 'kept-runtimes')), [fx.LIVE])
+
+    def test_a_keep_is_synced_once_before_its_final_name_and_a_failed_sync_fails_it(self):
+        kept, seen = os.path.join(self.m.state, 'kept-runtimes', fx.LIVE), []
+        files = sum(len(f) for _, _, f in os.walk(self.m.path(f'home/runtime/versions/{fx.LIVE}')))
+
+        def sync(path):  # what is on disk when the one sync runs: every file, no final name yet
+            seen.append((os.path.exists(kept), sum(len(f) for _, _, f in os.walk(path))))
+            raise OSError(errno.EIO, 'Input/output error', path)
+        with mock.patch.object(keptruntime, '_syncfs', sync):
+            with self.assertRaises(OSError):
+                self.keep()
+        self.assertEqual(seen, [(False, files)])  # once for the whole copy, not once per file
+        self.assertIsNone(keptruntime.check(config.load(), fx.LIVE)[0])  # never used
+        journal.settle(self.m.state, 'a test failed the sync')
+        self.keep()  # the next keep removes the unfinished copy and keeps anew
         self.assertEqual(os.listdir(os.path.join(self.m.state, 'kept-runtimes')), [fx.LIVE])
 
     def test_plan_keep_refuses_before_any_step(self):

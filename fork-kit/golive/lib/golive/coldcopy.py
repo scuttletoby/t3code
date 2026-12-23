@@ -20,7 +20,7 @@ again if the run left it stopped, so a killed copy cannot leave T3 down.
 import contextlib, ctypes, datetime, errno, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, \
     tempfile, time
 
-from golive import check as check_mod, handoff, journal, live, osadapter, strays
+from golive import check as check_mod, handoff, journal, keptruntime, live, osadapter, strays
 
 KIT_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), 'bin',
                        't3-golive')
@@ -433,15 +433,9 @@ def copy_userdata(run, home, dest, deadline, skip=frozenset(), inside=False):
 
 
 def _syncfs(path):
-    """One sync of the filesystem that holds path (syncfs(2)): the pre-copy's files and folders reach the disk in one
-    go, not one fsync each, and a write-back error is reported (Linux 5.8 and later), as an fsync would."""
-    fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
-    try:
-        if ctypes.CDLL(None, use_errno=True).syncfs(fd) != 0:
-            code = ctypes.get_errno()
-            raise OSError(code, os.strerror(code), path)
-    finally:
-        os.close(fd)
+    """One sync of the filesystem that holds path (keptruntime._syncfs): the pre-copy's files and folders reach the
+    disk in one go, not one fsync each."""
+    keptruntime._syncfs(path)
 
 
 def _precopy_file(src, dst):
