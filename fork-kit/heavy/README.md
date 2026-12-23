@@ -252,6 +252,18 @@ its scope as a job).
   queued job runs,
   later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
   refused with none running (a 20 s hold of that check is no such refusal), for 30 s at most.
+- **CI first (#2673):** a CI job goes before agents' own jobs. A job is CI only when heavy runs in a CI runner's job
+  (`GITHUB_ACTIONS=true` and a `RUNNER_TRACKING_ID`) **and** its caller is outside every T3 agent scope (an
+  `app-t3code*` slice or a `t3code-*.scope`: a command an agent runs cannot leave its cgroup by setting a variable);
+  its ticket then says `origin: ci`. Every other job (an agent's, a person's, a ticket of an older kit) is not CI.
+  The order is by rank, then arrival: CI jobs, and every other job that has waited `ciFirstSeconds` (30 min), come
+  first; the others after them. So a CI job takes no room after an agent's waiting job, and an agent's job past its
+  pass limit does not hold a CI job that fits; once an agent's job has waited `ciFirstSeconds` it is first by its
+  arrival, and its pass limit holds CI jobs too, so it always gets in under steady CI load. The memory checks do not
+  change. `ciFirstSeconds: 0` is arrival order only. The wait log names each job's `origin` (`ci` or `other`). Why
+  30 min: the waits of the last days were p90 10.5 min, p95 17 min, p99 34 min (all jobs, 2506 admissions); above
+  the 10 min pass limit, so an agent's job between 10 and 30 min does not hold CI, and about where only the 1-2 %
+  slowest waits are today.
 - **Larger than the budget:** such a job runs alone: once it is first, nothing else of the queue runs, the slice
   uses no more than the headroom, and the machine has the whole budget free (MemAvailable - `vmReserveMb`). The
   other checks (pressure, swap, admit command) hold for it too.
@@ -295,6 +307,7 @@ The optional `queue` object in the machine file's `heavy` section; without the f
       "pressureFull10": 5,
       "pressureSome60": 10,
       "passLimitSeconds": 600,
+      "ciFirstSeconds": 1800,
       "pollSeconds": 2,
       "budgetMb": 0,
       "swapFreeMinMb": 1024,
