@@ -180,12 +180,21 @@ jobs:
           path: ${{ runner.temp }}/pnpm-metadata
 
       - name: Setup dependencies
+        if: runner.environment == 'github-hosted'
         uses: ./.github/actions/setup-ci-deps
         with:
           install-args: --filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...
           save-pnpm-store: ${{ inputs.save_pnpm_store }}
         env:
           pnpm_config_cache_dir: ${{ runner.temp }}/pnpm-metadata
+
+      # Fork: on the release pool (a fleet runner) the fork's copy, which restores Vite+ and saves caches on GitHub-hosted runners only (#2663).
+      - name: Setup dependencies on the release pool
+        if: runner.environment != 'github-hosted'
+        uses: ./.github/actions/fork-setup-ci-deps
+        with: # Fork: upstream's install, with no node_modules cache (signed output never comes from a cache).
+          install-args: "--filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts..."
+          cache-node-modules: "false"
 
       # The CLI archive and the staged app install without a lockfile, so they
       # ask the registry about every package and fetch platform packages the
