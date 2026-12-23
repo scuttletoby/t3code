@@ -231,10 +231,32 @@ REFUSED = [
     ('sedVar', 'sed -e "$n d" notes.txt > notes.new'),
     ('sedVar', 'n=$(grep -n x f | cut -d: -f1); sed -ni"" "${n},$((n+2))p" f'),
     ('sedVar', 'sed --in-place --expression="${LINE}d" f'),
+    # #2646: a MariaDB/MySQL whose /var/lib/mysql is an anonymous volume (no mount there, or an anonymous one)
+    ('dbVolume', 'docker run -d --name x -e MARIADB_DATABASE=t mariadb:11.4'),
+    ('dbVolume', 'docker container create mysql:8'),
+    ('dbVolume', 'sudo docker --context c run -dit --rm -eMARIADB_ROOT_PASSWORD=x docker.io/library/mariadb:11 --innodb-buffer-pool-size=32M'),
+    ('dbVolume', 'docker run -d -v /var/lib/mysql mariadb:11'),
+    ('dbVolume', 'docker run -d --mount=type=volume,dst=/var/lib/mysql/ mysql/mysql-server:8.0'),
+    ('dbVolume', 'ssh host docker run -d mariadb mariadbd --skip-name-resolve'),   # the volume lands on that disk
 ]
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
 PASSED = [
+    # #2646: a tmpfs, a named volume or host folder there; a client from the image; other images; only a mention
+    'docker run -d --tmpfs /var/lib/mysql:size=192m mariadb:11 --innodb-log-file-size=16M',
+    'docker run -d --mount type=tmpfs,destination=/var/lib/mysql mariadb:11',
+    'docker run -d -v dbdata:/var/lib/mysql mariadb:11',
+    'docker run -d --mount type=bind,src=/srv/db,dst=/var/lib/mysql mariadb:11',
+    'docker run -d -v "$D:/var/lib/mysql" mariadb:11',              # a source in a variable: not anonymous
+    'docker run -d -v "$V" mariadb:11',                              # not known: passes, as the other rules do
+    'docker run --rm mariadb:11 mariadb-dump -h db -u root game',
+    'docker run --rm -it mariadb:11 mysql -h 10.0.0.1',
+    'docker run --rm mariadb:11 --version',
+    'docker run -d postgres:16',
+    'docker compose up -d db',
+    "git commit -m 'docker run -d mariadb:11'",
+    "cat > notes.md <<'EOF'\ndocker run -d mariadb:11\nEOF",
+    "grep -n 'docker run -d mariadb' notes.md",
     'gh run list -w fork-tests.yml -s in_progress --json databaseId -q ".[].databaseId" | xargs -n1 gh run cancel',
     'gh run list --workflow=.github/workflows/ci.yaml -L1 --json databaseId | jq .; gh run cancel 123',
     'gh run cancel 123',
@@ -431,7 +453,7 @@ class Rules(unittest.TestCase):
         words = {'ciSkip': 'CI-skip marker', 'gitStash': 'git stash', 't3Cli': 'T3 CLI', 'heavy': 'whole',
                  'heredoc': 'unquoted heredoc', 'rmVar': ':?}',
                  'secretRead': 'secret', 'unitFreeze': 'root causes only', 'ciRerun': 'ci_rerun',
-                 'runCancel': 'workflow file', 'sedVar': 'every line'}
+                 'runCancel': 'workflow file', 'sedVar': 'every line', 'dbVolume': '--tmpfs /var/lib/mysql:size=192m'}
         for rule, cmd in REFUSED:
             with self.subTest(cmd=cmd):
                 why = G.decide(cmd, '/tmp')
@@ -466,6 +488,13 @@ class Rules(unittest.TestCase):
                         "cat > msg.txt <<'EOF'\nclean\nEOF\ngit commit -F msg.txt"):
                 with self.subTest(cmd=cmd):
                     self.assertIsNone(G.decide(cmd, d), cmd)
+
+    def test_a_db_refusal_gives_the_command_to_paste(self):
+        """dbVolume (#2646): the same command with the anonymous mount gone, a tmpfs there and a small redo log."""
+        why = G.decide("docker run -d --name t7 -v /var/lib/mysql -e 'P=a b' mariadb:11 --skip-name-resolve", '/tmp')
+        self.assertIn("\n  docker run --tmpfs /var/lib/mysql:size=192m -d --name t7 -e 'P=a b' mariadb:11 "
+                      '--innodb-log-file-size=16M --skip-name-resolve\n', why)
+        self.assertIn('`docker rm -fv t7`', why)
 
     def test_sed_in_place_on_a_symlink_is_refused_unless_it_follows_the_link(self):
         """#2389: sed -i puts a new file in a link's place, so the other repo never gets the edit."""
@@ -592,9 +621,9 @@ class Tools(unittest.TestCase):
 class OldSettings(unittest.TestCase):
     def test_an_old_machine_file_turns_the_rules_off_as_before(self):
         """State question: ruleGuard.off written before this round still turns each new check off."""
-        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar', 'secretRead'}):   # prMerge: removed, still taken
+        with mock.patch.object(G, 'OFF', {'prMerge', 'rmVar', 'secretRead', 'dbVolume'}):   # prMerge: removed, still taken
             for cmd in ('rm --rec "$X"', "trap 'rm -rf $X' EXIT", 'cat .ENV',
-                        'echo "$(<.env)"', 'cp .env /dev/stdout'):
+                        'echo "$(<.env)"', 'cp .env /dev/stdout', 'docker run -d mariadb:11'):
                 with self.subTest(cmd=cmd):
                     self.assertIsNone(G.decide(cmd, '/tmp'))
 
