@@ -3,6 +3,9 @@ temporary home. The "GitHub" of these tests is a bare repository behind an ssh c
 
   python3 -I -B fork-kit/checkout-cleanup/tests/cleanup.test.py
 """
+# The subvolume test needs a btrfs disk and an unprivileged user (root would pass the delete's permission check either
+# way); CI's runners have neither, so it skips there and runs on btrfs hosts:
+# fork-ci: may skip Deletes.test_a_worktree_that_is_a_btrfs_subvolume_goes_and_its_subvolume_root_stays
 import contextlib, fcntl, io, json, os, shutil, sqlite3, struct, subprocess, sys, tempfile, time, unittest
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
