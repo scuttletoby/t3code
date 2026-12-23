@@ -85,7 +85,7 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
 
 ### A calm app
 
-- **Calm sidebar.** Your orchestrators sit on top (on the phone the assistant too); every other thread folds into
+- **Calm sidebar.** Your orchestrators sit on top (the assistant has its own place); every other thread folds into
   **Other threads (N)** with a count of those waiting for you. You see the few threads you steer,
   and still never miss a question. Each device chooses, on web (Settings → Fork → Calm sidebar) and
   phone (Settings → General → Calm view).

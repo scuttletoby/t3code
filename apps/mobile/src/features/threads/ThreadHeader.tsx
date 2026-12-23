@@ -40,6 +40,7 @@ import {
   useThreadGitMenuDefinition,
   type ThreadGitControlsProps,
 } from "./ThreadGitControls";
+import { useForkHeaderFace } from "../../fork/assistantFace/forkThreadHeader"; // Fork (assistant)
 
 export function ThreadHeader(props: {
   readonly thread?: EnvironmentThreadShell;
@@ -171,6 +172,8 @@ export function ThreadHeader(props: {
       ? { ...gitMenu, items: [...props.activityMenu.items, ...gitMenu.items] }
       : (gitMenu ?? props.activityMenu);
   const menus = [threadMenu, terminalMenu].filter((menu): menu is AppBarMenu => menu != null);
+  // Fork (assistant): its face at the end of the bar, and the room it takes from the title.
+  const forkFace = useForkHeaderFace(props.thread, titleMenu, panes.contentPaneWidth);
 
   const bar = (
     <AppBar
@@ -191,6 +194,7 @@ export function ThreadHeader(props: {
       actions={actions}
       menus={menus}
       hideBottomBorder
+      {...forkFace} // Fork (assistant)
     />
   );
   if (!thread || !customFor || customFor !== snoozeKey) return bar;

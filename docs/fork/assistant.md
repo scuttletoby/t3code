@@ -31,8 +31,8 @@ Settings shows which thread it is, with **Open**.
 - On web and desktop its face is at the bottom right of every page and opens it there
   ([In the corner of every page](#in-the-corner-of-every-page)). It has no row in the sidebar, with
   the calm view on or off, wherever a saved pin or list order had put it. A sidebar search and the
-  command menu still find its thread, as a row with the usual menu. On the phone it is in the
-  thread list.
+  command menu still find its thread, as a row with the usual menu. The phone
+  has [its own places](#on-the-phone).
 - It cannot be archived, deleted, settled (manually or automatically) or renamed: the server refuses
   those commands for it from every client, agent and tool (and automatic settlement skips it), with
   a text that says to switch the assistant off first. The thread menu has no Role entry for it, and
@@ -93,6 +93,25 @@ every menu a thread has. Both are one thread: one history, one draft.
 The panel stays mounted from its first open on, and marks nothing as read while it is closed. The
 code is `apps/web/src/components/fork/assistantPanel/`; the chat view mounts it in one place, the
 layout of all pages (`routes/_chat.tsx`) in another.
+
+## On the phone
+
+The phone app (`apps/mobile/src/fork/assistantFace`) shows the same face with the same states: a moving
+ring and flat eyes while it works, a blue ring and a number for new replies, an amber one for a question.
+
+- **On the thread list** it sits at the bottom right, above the tab bar, the New thread button and any
+  notice; the list ends above it. A tap opens the assistant's thread, with the back button to the list.
+  Beside an open thread (a tablet) it is only in that thread's top bar, and while you pick threads it
+  steps aside. The assistant has no row in the list; a search still finds its thread.
+- **In every thread** it is at the right end of the top bar. A tap opens the assistant there, and back
+  returns to the thread. On the assistant's own page it only shows its state, with "Waiting for you"
+  under the title while a question or an approval waits.
+- **Which assistant:** the web's rule ([One assistant for all devices](#one-assistant-for-all-devices)).
+  The other servers' assistants are ordinary rows. Switched off, or before there is one, there is no
+  face and nothing of this shows; its thread is an ordinary row.
+
+These need a new build of the phone app ([phone-build.md](phone-build.md)). In a phone's browser you get
+the web app: the face beside the message box, and a panel over the whole width.
 
 ## One assistant for all devices
 

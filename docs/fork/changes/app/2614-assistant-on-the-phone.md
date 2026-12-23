@@ -1,0 +1,5 @@
+- Change: The phone app shows the assistant by its new face: at the bottom right of the thread list and at the end of every thread's top bar, with the same rings and number as on the web. Its row and card are gone from the list; a search still finds its thread. On its own page, "Waiting for you" stands under the title while a question waits.
+- Why: The assistant looks the same everywhere, and is one tap away from every thread.
+- Setting: none of its own (`server.assistant`)
+- Default: on, but nothing changes until a thread holds the assistant role (`server.assistant`, off)
+- PR: [#2614](https://github.com/scuttletoby/t3code/issues/2614)

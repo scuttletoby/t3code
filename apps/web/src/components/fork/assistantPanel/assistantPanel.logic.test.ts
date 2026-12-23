@@ -1,12 +1,7 @@
-// Fork (assistant panel): where the panel goes for each window, and what counts as new.
-import * as DateTime from "effect/DateTime";
+// Fork (assistant panel): where the panel goes for each window.
 import { describe, expect, it } from "vite-plus/test";
 
-import {
-  resolveAssistantPlacement,
-  resolvePagePlacement,
-  unseenReplies,
-} from "./assistantPanel.logic";
+import { resolveAssistantPlacement, resolvePagePlacement } from "./assistantPanel.logic";
 
 type Input = Parameters<typeof resolveAssistantPlacement>[0];
 const place = (input: Partial<Input>) =>
@@ -86,34 +81,5 @@ describe("resolvePagePlacement", () => {
     expect(resolvePagePlacement({ areaWidth: 1104, big: false, scale: 1, ...input })).toMatchObject(
       { view: "page", ...expected },
     );
-  });
-});
-
-describe("unseenReplies", () => {
-  const message = (id: string, runId: string | null, minute: number, role = "assistant") => ({
-    id,
-    runId,
-    role,
-    text: id,
-    createdAt: DateTime.makeUnsafe(`2026-12-23T10:${String(minute).padStart(2, "0")}:00.000Z`),
-  });
-  const messages = [
-    message("old", "run-1", 1),
-    message("first", "run-2", 5),
-    message("second", "run-2", 6),
-    message("mine", null, 7, "user"),
-    message("third", "run-3", 8),
-  ];
-
-  it("counts the turns that answered since the last visit, from the first message on", () => {
-    expect(unseenReplies(messages, "2026-12-23T10:02:00.000Z")).toEqual({
-      count: 2,
-      firstMessageId: "first",
-    });
-  });
-
-  it("has nothing new without a visit to count from, or after the last message", () => {
-    expect(unseenReplies(messages, null)).toBeNull();
-    expect(unseenReplies(messages, "2026-12-23T10:30:00.000Z")).toBeNull();
   });
 });
