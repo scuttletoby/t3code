@@ -27,6 +27,8 @@ export interface CapacityVector {
 
 export interface CapacityVectorsFile {
   readonly format: "capacity-vectors/1";
+  /** The growth room the file's cases were worked with: replaces the rule's for every vector. */
+  readonly growthRoom?: CapacityRule["growthRoom"];
   readonly factSets: Readonly<Record<string, CapacityFacts>>;
   readonly vectors: ReadonlyArray<CapacityVector>;
 }
@@ -34,7 +36,8 @@ export interface CapacityVectorsFile {
 /**
  * The actual answer to one vector, with the same keys as its `expect` (a caller compares them).
  * Facts: a named fact set or an object, then `patch` replaces whole top-level keys. `floors` and
- * `ceilings` replace the rule's. A vector has exactly one of `ask` and `fill`.
+ * `ceilings` replace the rule's, the file's `growthRoom` the rule's for every vector. A vector has exactly one of
+ * `ask` and `fill`.
  */
 export function runCapacityVector(
   rule: CapacityRule,
@@ -56,6 +59,7 @@ export function runCapacityVector(
     ...rule,
     floors: vector.floors ?? rule.floors,
     ceilings: vector.ceilings ?? rule.ceilings,
+    growthRoom: file.growthRoom ?? rule.growthRoom,
   };
   const input = {
     facts: { ...base, ...vector.patch },

@@ -1,5 +1,6 @@
 {
   "format": "capacity-vectors/1",
+  "growthRoom": { "keptGrowths": 2, "agentsPerKeptGrowth": 3 },
   "//": "Cases every capacity evaluator must answer the same way. Expected values are worked by hand from the rule (each why says how), never copied from an evaluator. Format: README.md beside this file.",
   "factSets": {
     "owing-agents-12gb": {

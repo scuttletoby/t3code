@@ -833,9 +833,9 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   `peakS`, the seconds from its first reading to the reading that saw its peak (#1816: how long agents take to reach
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. **Growth at once (#1816 item 6):** a reading also writes,
-  at most once a minute, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb"}`, the live
-  agents, the tagged ones, and how far each tagged one is above its kind's usual use (largest first, at most 8; 512
-  KB, then it moves to `.1`). A run's peak has no duration, so the runs cannot show how many agents are above their
+  at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "agentsMb",
+  "availableMb"}`, the live agents, the tagged ones, how far each tagged one is above its kind's usual use (largest
+  first, at most 8), the demand of T3's agents slice and the machine's MemAvailable (2 MB, then it moves to `.1`). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
   follow. Neither learning nor the rule reads it. **Per project (#882):** each run also
   keeps its agent's `project`, an opaque key (a hash, never a path) of the working folder of the scope's first

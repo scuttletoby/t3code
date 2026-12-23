@@ -200,7 +200,8 @@ container's. Process-tree demand for macOS and Windows comes with the basic tier
 ```
 
 - Facts: the named set (or the object), then `patch` replaces whole top-level keys.
-- `floors` / `ceilings` replace the rule's for this vector.
+- `floors` / `ceilings` replace the rule's for this vector. The file's `growthRoom` replaces the rule's for every
+  vector: the growth room the cases were worked with, so tuning the shipped one does not change them.
 - `ask: {kind, declaredMb?}` runs one decision. `expect` may hold `admit`, `reason`, `level`, `calmSinceMs`,
   `elevatedSeenMs`, `freeMb`, `marginMb`, `owedMb`, `reservedMb`, `costMb` (`null` for the numbers when unreadable); only the keys
   given are compared.

@@ -552,7 +552,8 @@ def run_vector(rule, vectors, vector):
         facts = vectors['factSets'][facts]
     if ('ask' in vector) == ('fill' in vector):
         raise ValueError(f'{vector["name"]}: needs exactly one of ask and fill')
-    rule = dict(rule, floors=vector.get('floors', rule['floors']), ceilings=vector.get('ceilings', rule['ceilings']))
+    rule = dict(rule, floors=vector.get('floors', rule['floors']), ceilings=vector.get('ceilings', rule['ceilings']),
+                growthRoom=vectors.get('growthRoom', rule['growthRoom']))   # the room the file's cases were worked with
     facts = dict(facts, **vector.get('patch', {}))
     args = (vector.get('learned'), vector.get('previous'), vector.get('nowMs'))
     if 'fill' in vector:

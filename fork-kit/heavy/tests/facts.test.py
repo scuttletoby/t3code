@@ -2653,19 +2653,24 @@ class AgentCosts(Case):
 
     def test_agents_above_their_usual_use_at_once_are_recorded_once_a_minute(self):
         # #1816 item 6: agentsPerKeptGrowth needs how many agents are above their usual use at the same time, which
-        # the runs' peaks cannot show. A reading writes one line a minute at most: the live agents, the tagged ones
-        # and how far each tagged one is above its kind's usual use (largest first, none at or below it)
+        # the runs' peaks cannot show. A reading writes one line every 15 s at most: the live agents, the tagged ones,
+        # how far each tagged one is above its kind's usual use (largest first, none at or below it), and beside them
+        # the agents slice's demand and MemAvailable, so a short dip shows
         usual = RULE['kinds'][WRITER]['usualMb']
         for i, demand in enumerate((usual + 500, usual - 100, usual + 40)):
             self.m.agent(None, demand, unit=self.unit(i))
         path = os.path.join(os.path.dirname(self.state()), 'agent-growth.jsonl')
-        for at in (NOW, NOW + datetime.timedelta(seconds=30), NOW + datetime.timedelta(seconds=61)):
+        for at in (NOW, NOW + datetime.timedelta(seconds=10), NOW + datetime.timedelta(seconds=16)):
             self.facts('--kind', WRITER, '--fresh', now=at)
             if at == NOW:                       # the line's own time: the fake clock, not the file system's
                 os.utime(path, (NOW_S, NOW_S))
         with open(path) as f:
             lines = [json.loads(x) for x in f]
-        self.assertEqual(lines, [{'atS': NOW_S + d, 'agents': 3, 'tagged': 3, 'growMb': [500, 40]} for d in (0, 61)])
+        self.assertEqual([{k: x[k] for k in ('atS', 'agents', 'tagged', 'growMb')} for x in lines],
+                         [{'atS': NOW_S + d, 'agents': 3, 'tagged': 3, 'growMb': [500, 40]} for d in (0, 16)])
+        for x in lines:
+            self.assertGreaterEqual(x['agentsMb'], 3 * usual + 440)
+            self.assertIsInstance(x['availableMb'], int)
 
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
         # memory.stat gone: the scope is not counted at all; unreadable (EACCES) or broken: it owes its full cost.
@@ -2897,16 +2902,16 @@ class FirstJob(Case):
 
     def test_mb_alone_beside_fresh_agents_gets_no_first_job_room(self):
         """MB alone never counts as a job, so with no job running every asker would get the first job's room. 8 fresh
-        writers at the start cost: 7000 - 1190 - 8 x 334 (usual use) - 3 x 384 (ceil(8 / 3) that grow) = 1986; heavy's
+        writers at the start cost: 7000 - 1190 - 8 x 334 (usual use) - 2 x 384 (max(2, ceil(8 / 6)) that grow) = 2370; heavy's
         first job, which then counts, 7000 - 1190 - 2 x 718 = 4374."""
         self.m.write('/proc/meminfo', self.m.meminfo(11900, 7000, swap_free=2610))
         for i in range(8):
             self.m.agent(None, 50, unit=f't3code-claude-writer-{i:08x}.scope')
-        for ask, largest in ((('--kind', 'test'), 4374), ((), 1986)):
+        for ask, largest in ((('--kind', 'test'), 4374), ((), 2370)):
             self.assertEqual([self.facts(*ask, '--mb', str(mb), '--fresh')[0] for mb in (largest, largest + 1)],
                              [hf.EXIT_FREE, hf.EXIT_BUSY], ask)
         self.m.job('test', 768, demand_mb=768)                  # beside a job that owes nothing: the same
-        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('1986', '1987')],
+        self.assertEqual([self.facts('--mb', mb, '--fresh')[0] for mb in ('2370', '2371')],
                          [hf.EXIT_FREE, hf.EXIT_BUSY])
 
     def test_the_first_job_leaves_a_reservation_whole_that_agents_work_in(self):
