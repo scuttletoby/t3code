@@ -322,7 +322,34 @@ export type Judgement =
        * wait's is `not_supported` (no systemd), any other's `invalid`.
        */
       readonly code?: "invalid";
+      /**
+       * The host refused the read for its rate limit (`retryAt`: when it lifts, if it said). Not a
+       * failure of the wait: it does not count toward the error grace, and the wait is judged
+       * again at `retryAt` (`nextJudgeAt`). The deadline still applies.
+       */
+      readonly rateLimited?: { readonly retryAt?: number };
     };
+
+/** A rate-limit pause holds a wait's next judge back at most this long (GitHub's window is an hour). */
+const MAX_RATE_LIMIT_PAUSE_MS = MS_PER_HOUR;
+
+/**
+ * When a wait just judged is judged next: after its interval, or for a rate-limited read when the
+ * host's limit lifts. Never past the deadline (it is judged once more there to time out) and
+ * never more than an hour away, whatever the host said; a reset already past changes nothing.
+ */
+export function nextJudgeAt(input: {
+  readonly now: number;
+  readonly intervalMs: number;
+  readonly deadline: number;
+  readonly judgement: Judgement;
+}): number {
+  const { now, intervalMs, deadline, judgement } = input;
+  const next = now + intervalMs;
+  const retryAt = judgement.type === "failed" ? judgement.rateLimited?.retryAt : undefined;
+  if (retryAt === undefined || !Number.isFinite(retryAt)) return next;
+  return Math.max(next, Math.min(retryAt, deadline, now + MAX_RATE_LIMIT_PAUSE_MS));
+}
 
 function firstLine(text: string): string {
   const line = text.split(/\r?\n/u).find((candidate) => candidate.trim() !== "") ?? "";
@@ -700,6 +727,18 @@ export function nextWaitState(
       if (judgement.type === "failed") {
         if (judgement.permanent) {
           return { record: freeze(wait, "check_error", judgement.message, now) };
+        }
+        // A rate limit is the host answering "later", not a broken read: it ends no wait before its
+        // deadline, and the grace starts again after it (an `errorSince` from before, also from an
+        // older version that counted rate limits, is dropped). `lastError` shows the pause.
+        if (judgement.rateLimited !== undefined) {
+          if (now >= deadline) {
+            return { record: freeze(wait, "timeout", `Last: ${sentence(judgement.message)}`, now) };
+          }
+          const lastError = clipStored(judgement.message);
+          return wait.errorSince === undefined && wait.lastError === lastError
+            ? null
+            : { record: update(wait, { lastError }, ["errorSince"]) };
         }
         const errorSince = wait.errorSince === undefined ? now : Date.parse(wait.errorSince);
         if (now - errorSince >= settings.errorGraceSeconds * MS_PER_SECOND) {

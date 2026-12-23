@@ -43,6 +43,7 @@ import {
   MAX_HAND_OVERS,
   MAX_OPEN_WAITS,
   messageText,
+  nextJudgeAt,
   nextWaitState,
   shouldPruneWait,
   validateWaitSpec,
@@ -497,6 +498,16 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
   let lastProblem: string | null = null;
   /** When each `waiting` wait is judged next; empty after a restart, so all are judged at once. */
   const nextCheckAt = new Map<string, number>();
+  /**
+   * How far ahead a wait's next check was set when a rate limit paused it (longer than its
+   * interval): `isDue` then takes a next check that far ahead as planned, not as a clock set back.
+   */
+  const pausedForMs = new Map<string, number>();
+  const setNextJudge = (id: string, now: number, at: number, interval: number) => {
+    nextCheckAt.set(id, at);
+    if (at - now > interval) pausedForMs.set(id, at - now);
+    else pausedForMs.delete(id);
+  };
   /** Checks that ran past their pass, by wait id; empty after a restart (judged again). */
   const carried = new Map<string, CarriedJudge>();
   /** Check waits: the project their last run ran in, which times them. */
@@ -1049,7 +1060,13 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
             yield* carry(waitId, started);
           } else if (started !== null) {
             // Not checked here: the next sweep judges it, and before the waits it judged last time.
-            nextCheckAt.set(waitId, now + intervalMs(target, projectId, settings));
+            const interval = intervalMs(target, projectId, settings);
+            setNextJudge(
+              waitId,
+              now,
+              nextJudgeAt({ now, intervalMs: interval, deadline: deadline.deadlineAt, judgement }),
+              interval,
+            );
           }
           yield* onChange;
           return waitingResult(record, false);
@@ -1574,7 +1591,18 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
           const wait = loaded.contents.waits.find((candidate) => candidate.id === id);
           // Pruned while it was judged.
           if (wait === undefined) continue;
-          nextCheckAt.set(id, now + intervalMs(targetOf(wait), timingProject(wait), settings));
+          const interval = intervalMs(targetOf(wait), timingProject(wait), settings);
+          setNextJudge(
+            id,
+            now,
+            nextJudgeAt({
+              now,
+              intervalMs: interval,
+              deadline: Date.parse(wait.deadlineAt),
+              judgement,
+            }),
+            interval,
+          );
           judgements.set(id, judgement);
           // Null when it is no longer `waiting` (a cancel came in between) or nothing changed.
           const transition = nextWaitState(
@@ -1678,11 +1706,11 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     const kept = carried.get(wait.id);
     if (kept !== undefined) return kept.answer !== null || monoNow >= kept.entry.lateAt;
     const next = nextCheckAt.get(wait.id);
-    return (
-      next === undefined ||
-      next <= now ||
-      next - now > intervalMs(targetOf(wait), timingProject(wait), settings)
+    const ahead = Math.max(
+      intervalMs(targetOf(wait), timingProject(wait), settings),
+      pausedForMs.get(wait.id) ?? 0,
     );
+    return next === undefined || next <= now || next - now > ahead;
   };
 
   /**
@@ -1758,6 +1786,7 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
             due.push(wait);
         }
         for (const id of nextCheckAt.keys()) if (!waiting.has(id)) nextCheckAt.delete(id);
+        for (const id of pausedForMs.keys()) if (!waiting.has(id)) pausedForMs.delete(id);
         yield* stopEndedRuns;
         return due;
       }),
