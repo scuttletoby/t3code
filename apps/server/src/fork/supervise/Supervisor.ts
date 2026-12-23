@@ -6,6 +6,7 @@
  */
 import { type ForkSupervisorRow, NodeId, ProjectId, RunId, ThreadId } from "@t3tools/contracts";
 import { AgentScope } from "@t3tools/shared/AgentScope";
+import { resolveT3McpToolId } from "@t3tools/shared/t3McpToolPresentation";
 import { writeFileStringAtomically } from "@t3tools/shared/atomicWrite";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
@@ -64,16 +65,21 @@ import { type CommentFacts, parseReport, type PullRequestFacts } from "./reportC
 import { awakeTick, makeProgressBook, type ProgressReading, readScopeCounters } from "./sampler.ts";
 import {
   buildSnapshot,
+  type CurrentPullRequest,
+  currentPullRequest,
   loopGoOnAfter,
   reportRuns,
   runStatus,
+  type SourceInput,
   type SourceLink,
+  type SourceRead,
   type SourcePullRequest,
   type SourceReport,
   type SourceRun,
   type SourceThread,
   type SourceWait,
   taskKind,
+  withCurrent,
 } from "./sources.ts";
 
 /** Runs read per thread: a task's first run is among them while it is open. */
@@ -97,6 +103,16 @@ const COMMENT_PAGES = 10;
 const MAX_ALERTS = 40;
 /** The heartbeat's promise: a tick at most this many intervals apart (a slow tick is no stop). */
 const HEARTBEAT_INTERVALS = 3;
+/**
+ * A pull request an alarm names is read from the forge again when its last read is older than
+ * this: the stored watch can lag a push (issue 2683). An alarm needs two ticks, so the read it is
+ * sent on is at most this old; while it stays, it is read again this often.
+ */
+const CONFIRM_MS = 2 * TICK_INTERVAL_MS;
+/** The alarm kinds about a pull request's current state, read again before they are told. */
+const PULL_REQUEST_KINDS = new Set(["target_failed", "target_gone", "checks_cancelled"]);
+/** The reads by which a parent takes a child's result (the alarm's own text names them). */
+const RESULT_READS = new Set(["t3_thread_read", "task_status"]);
 
 const ReportCheckSince = Schema.fromJsonString(
   Schema.Struct({ version: Schema.Literal(1), since: Schema.Number }),
@@ -179,6 +195,11 @@ export const make = Effect.fn("Supervisor.make")(function* (
   let ledger: ReadonlyArray<LedgerEntry> | undefined;
   /** Level 3 steps refused (too many open): logged once per key and process. */
   const refusedSteps = new Set<string>();
+  /** Each alarmed pull request as the forge showed it, and when; null: the read failed. */
+  const confirmed = new Map<
+    string,
+    { readonly at: number; readonly current: CurrentPullRequest | null }
+  >();
   let tick = 0;
   let clocks: { readonly wall: number; readonly mono: number } | undefined;
 
@@ -314,6 +335,78 @@ export const make = Effect.fn("Supervisor.make")(function* (
     return false;
   }, quiet(true));
 
+  /**
+   * The thread still waits on its own awaited background work (`t3_background_wait`) in a live
+   * session; a dead session's roster is no wait. Unreadable: counted as waiting, so no report is
+   * claimed missing; it is read again next tick.
+   */
+  const awaitsBackground = Effect.fn("Supervisor.awaitsBackground")(function* (threadId: ThreadId) {
+    const records = yield* threads.getThreadRecords(threadId, ["providerThreads"]);
+    for (const entry of records.providerThreads) {
+      if (entry.appThreadId !== threadId || entry.providerSessionId === null) continue;
+      if (!(entry.pendingBackgroundTasks ?? []).some((task) => task.awaited === true)) continue;
+      if (yield* sessions.isLive(entry.providerSessionId)) return true;
+    }
+    return false;
+  }, quiet(true));
+
+  /**
+   * The parent's reads of the child's result (`t3_thread_read` of the child, `task_status` of the
+   * task) in its runs that ended at or after `since` or have not ended. Unreadable: none.
+   */
+  const resultReads = Effect.fn("Supervisor.resultReads")(
+    function* (parent: string, runIds: ReadonlyArray<string>) {
+      if (runIds.length === 0) return [];
+      const { turnItems } = yield* threads.getThreadRecords(ThreadId.make(parent), ["turnItems"], {
+        turnItemRunIds: runIds.map((id) => RunId.make(id)),
+        turnItemTypes: ["dynamic_tool"],
+      });
+      return turnItems.flatMap((item): SourceRead[] => {
+        if (item.type !== "dynamic_tool" || item.status !== "completed") return [];
+        const tool = resolveT3McpToolId(item.toolName);
+        if (tool === null || !RESULT_READS.has(tool)) return [];
+        const raw = item.input as { readonly args?: unknown } | null;
+        const fields = (
+          raw !== null &&
+          typeof raw === "object" &&
+          typeof raw.args === "object" &&
+          raw.args !== null
+            ? raw.args
+            : raw
+        ) as { readonly threadId?: unknown; readonly taskId?: unknown } | null;
+        const at = DateTime.toEpochMillis(item.completedAt ?? item.updatedAt);
+        if (tool === "t3_thread_read" && typeof fields?.threadId === "string") {
+          return [{ reader: parent, thread: fields.threadId, at }];
+        }
+        if (tool === "task_status" && typeof fields?.taskId === "string") {
+          return [{ reader: parent, task: fields.taskId, at }];
+        }
+        return [];
+      });
+    },
+    quiet([] as ReadonlyArray<SourceRead>),
+  );
+
+  /** The pull request as the forge shows it now; null: it could not be read. */
+  const readCurrent = (ref: {
+    readonly projectId: string;
+    readonly host: string;
+    readonly repository: string;
+    readonly number: number;
+  }) => {
+    const reference = {
+      projectId: ProjectId.make(ref.projectId),
+      host: ref.host,
+      repository: ref.repository,
+      number: ref.number,
+    };
+    return pullRequestService.invalidate({ reference }, { notifyReaders: false }).pipe(
+      Effect.andThen(pullRequestService.detail({ ...reference, allowStale: false })),
+      Effect.map((detail): CurrentPullRequest | null => currentPullRequest(detail)),
+      quiet(null),
+    );
+  };
+
   const finalMessage = (thread: string, run: string) =>
     finals.has(run)
       ? Effect.succeed(finals.get(run)!)
@@ -364,20 +457,29 @@ export const make = Effect.fn("Supervisor.make")(function* (
     named: { readonly host: string; readonly repository: string; readonly number: number },
   ) {
     const pr = { host: named.host, repository: named.repository, number: named.number };
-    const summary = yield* pullRequestService
-      .summary({ projectId: ProjectId.make(projectId), ...pr }, { bypassCache: true })
-      .pipe(
-        Effect.catchIf(
-          (error) => error._tag === "PullRequestOperationError" && error.reason === "not-found",
-          () => Effect.succeed(null),
-        ),
-      );
-    if (summary === null) return { found: false } satisfies PullRequestFacts;
+    const reference = { projectId: ProjectId.make(projectId), ...pr };
+    // The detail, not the summary: GitHub's summary read carries no head commit (issue 2683).
+    yield* pullRequestService.invalidate({ reference }, { notifyReaders: false });
+    const detail = yield* pullRequestService.detail({ ...reference, allowStale: false }).pipe(
+      Effect.catchIf(
+        (error) => error._tag === "PullRequestOperationError" && error.reason === "not-found",
+        () => Effect.succeed(null),
+      ),
+    );
+    if (detail === null) return { found: false } satisfies PullRequestFacts;
+    const current = currentPullRequest(detail);
     const pushes = yield* headLedger.pushes(pr);
     return {
       found: true,
-      head: summary.headSha ?? null,
-      checks: summary.checksState ?? null,
+      head: current.headSha,
+      checks:
+        current.failedChecks.length > 0
+          ? "failing"
+          : current.pendingChecks.length > 0 || current.awaitingApproval.length > 0
+            ? "pending"
+            : current.passedChecks.length > 0
+              ? "passing"
+              : null,
       earlierHeads: pushes.map((push) => push.head),
     } satisfies PullRequestFacts;
   });
@@ -671,6 +773,8 @@ export const make = Effect.fn("Supervisor.make")(function* (
               thread: id,
               status: run.status,
               task: run.delegatedTaskId ?? null,
+              started: run.startedAt !== null,
+              endedAt: runEnds.get(run.id) ?? null,
             });
           }
         }),
@@ -768,6 +872,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
         Effect.map((summaries) =>
           summaries.map((summary) => ({
             machine: summary.environmentId,
+            label: summary.label,
             status: summary.status,
             lastReachedAt:
               summary.lastReachedAt === null ? null : DateTime.formatIso(summary.lastReachedAt),
@@ -815,7 +920,26 @@ export const make = Effect.fn("Supervisor.make")(function* (
     );
     book.record(tick, awake, readings);
 
-    const sourceInput = {
+    // A child whose turn ended while it still awaits its own background work has not reported yet.
+    const children = [
+      ...new Set(tasks.flatMap((task) => (task.child === null ? [] : [task.child]))),
+    ].filter((child) => {
+      const last = newest.get(child);
+      return last !== undefined && runStatus(last.status) !== "running";
+    });
+    const backgroundWaits = new Set<string>();
+    yield* Effect.forEach(
+      children.toSorted(),
+      (child) =>
+        awaitsBackground(ThreadId.make(child)).pipe(
+          Effect.tap((waits) =>
+            Effect.sync(() => (waits ? backgroundWaits.add(child) : undefined)),
+          ),
+        ),
+      { concurrency: 4, discard: true },
+    );
+
+    let sourceInput: SourceInput = {
       threads: shells,
       runs: fullRuns,
       tasks,
@@ -827,10 +951,81 @@ export const make = Effect.fn("Supervisor.make")(function* (
       silenceTicks: book.silenceTicks(),
       unreadThreads,
       reports,
+      backgroundWaits,
     };
     let { snapshot, projectOf } = buildSnapshot(sourceInput);
     let judged = judgeSupervision(snapshot);
 
+    // An alarm about a pull request is judged on the forge's current state, read again at most
+    // CONFIRM_MS ago, not only on the stored watch, which can still show a replaced head.
+    const watchedPr = new Map(snapshot.prWatches.map((watch) => [`watch:${watch.id}`, watch.pr]));
+    const waitedPr = new Map<string, string>(
+      snapshot.waits.flatMap((wait) =>
+        wait.target.kind === "pr" ? [[`wait:${wait.id}`, wait.target.id] as const] : [],
+      ),
+    );
+    const prOf = (event: { readonly kind: string; readonly subject: string }) =>
+      !PULL_REQUEST_KINDS.has(event.kind)
+        ? undefined
+        : event.subject.startsWith("pr:")
+          ? event.subject.slice("pr:".length)
+          : (watchedPr.get(event.subject) ?? waitedPr.get(event.subject));
+    const refs = new Map<
+      string,
+      { projectId: string; host: string; repository: string; number: number }
+    >();
+    for (const thread of linked ?? []) {
+      const projectId = projectOfThread.get(thread.id);
+      if (projectId === undefined) continue;
+      for (const link of thread.pullRequests ?? []) {
+        const { host, repository, number } = link;
+        refs.set(`${repository}#${number}`.toLowerCase(), { projectId, host, repository, number });
+      }
+    }
+    for (const [pr, read] of confirmed) if (wall - read.at >= CONFIRM_MS) confirmed.delete(pr);
+    const alarmed = [...new Set(judged.events.flatMap((event) => prOf(event) ?? []))].toSorted();
+    for (const pr of alarmed) {
+      const ref = refs.get(pr);
+      if (confirmed.has(pr) || ref === undefined) continue;
+      confirmed.set(pr, { at: wall, current: yield* readCurrent(ref) });
+    }
+    const current = new Map(
+      [...confirmed].flatMap(([pr, read]) =>
+        read.current === null ? [] : [[pr, read.current] as const],
+      ),
+    );
+
+    // The parents' reads of a child's result since its run ended: the alarm names them as the
+    // way to take it, so they count as a receipt.
+    const owedTasks = judged.events.flatMap((event) =>
+      event.kind === "report_undelivered" || event.kind === "ended_no_report"
+        ? tasks.filter((task) => task.id === event.task && task.child !== null)
+        : [],
+    );
+    const reads: SourceRead[] = [];
+    for (const task of owedTasks) {
+      const ends = runs
+        .filter((run) => run.thread === task.child)
+        .flatMap((run) => (run.endedAt == null ? [] : [run.endedAt]));
+      if (ends.length === 0) continue;
+      const since = Math.min(...ends);
+      const parentRuns = runs
+        .filter(
+          (run) => run.thread === task.parent && (run.endedAt == null || run.endedAt >= since),
+        )
+        .map((run) => run.id);
+      reads.push(...(yield* resultReads(task.parent, parentRuns)));
+    }
+
+    if (current.size > 0 || reads.length > 0) {
+      sourceInput = {
+        ...sourceInput,
+        pullRequests: pullRequests === null ? null : withCurrent(pullRequests, current),
+        reads,
+      };
+      ({ snapshot, projectOf } = buildSnapshot(sourceInput));
+      judged = judgeSupervision(snapshot);
+    }
     // A looping PR: its author's `loop: go on after <head>` comment goes into the ledger, so it is
     // read once and holds across restarts and machines; the tick is judged again with it.
     const goOn = new Map<string, string>();
@@ -858,12 +1053,34 @@ export const make = Effect.fn("Supervisor.make")(function* (
       ({ snapshot, projectOf } = buildSnapshot({
         ...sourceInput,
         pullRequests:
-          pullRequests?.map((entry) =>
+          sourceInput.pullRequests?.map((entry) =>
             goOn.has(entry.pr) ? { ...entry, continuedAfter: goOn.get(entry.pr)! } : entry,
           ) ?? null,
       }));
       judged = judgeSupervision(snapshot);
     }
+    // A pull request the forge could not be read for: its alarm says so and never goes to the
+    // owner on that alone.
+    const unconfirmed = new Set(
+      judged.events.flatMap((event) => {
+        const pr = prOf(event);
+        return pr !== undefined && confirmed.get(pr)?.current === null ? [event.key] : [];
+      }),
+    );
+    if (unconfirmed.size > 0) {
+      judged = {
+        ...judged,
+        events: judged.events.map((event) =>
+          unconfirmed.has(event.key)
+            ? {
+                ...event,
+                evidence: `${event.evidence} Not confirmed: the pull request could not be read from the forge just now.`,
+              }
+            : event,
+        ),
+      };
+    }
+
     const waiterOf = new Map([
       ...snapshot.waits.map((wait) => [`wait:${wait.id}`, wait.waiter] as const),
       ...snapshot.prWatches.map((watch) => [`watch:${watch.id}`, watch.watcher] as const),
@@ -929,6 +1146,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
       thread: threadNow,
       above: (id) => aboveOf.get(id) ?? null,
       openSteps,
+      unconfirmed,
     });
     // The sends are in the file before they go: a restart sends them again with the same ids.
     yield* saveLedger(stepped);
@@ -940,8 +1158,11 @@ export const make = Effect.fn("Supervisor.make")(function* (
           return afterSend(entry, yield* send(entry, threadNow(to)), wall);
         }
         if (entry.state === "listing") return yield* list(entry, wall);
-        if (entry.state === "cleared" && entry.step !== undefined && openSteps?.has(entry.step)) {
-          yield* unlist(entry, wall);
+        // A step recorded just before a stop, while the ledger still said `listing`, has the
+        // key's own id: it is withdrawn too.
+        const step = entry.step ?? stepIdOf(entry.key);
+        if (entry.state === "cleared" && entry.level === 3 && openSteps?.has(step)) {
+          yield* unlist({ ...entry, step }, wall);
         }
         return entry;
       }),

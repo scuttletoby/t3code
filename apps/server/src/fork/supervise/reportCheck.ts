@@ -54,7 +54,7 @@ export type ReportMismatch =
       readonly kind: "head_mismatch";
       readonly pr: string;
       readonly reported: string;
-      readonly head: string | null;
+      readonly head: string;
     }
   | {
       readonly kind: "checks_mismatch";
@@ -144,13 +144,17 @@ export function checkReport(input: {
   if (pr !== undefined && facts !== undefined) {
     const id = `${pr.repository}#${pr.number}`.toLowerCase();
     if (!facts.found) out.push({ kind: "pr_missing", pr: id });
-    else if (names(pr.head, facts.head)) {
-      if (pr.checks === "green" && (facts.checks === "failing" || facts.checks === "pending")) {
-        out.push({ kind: "checks_mismatch", pr: id, head: facts.head!, checks: facts.checks });
+    // A head the read did not show proves nothing against the report: no claim either way.
+    else if (facts.head !== null) {
+      const head = facts.head;
+      if (names(pr.head, head)) {
+        if (pr.checks === "green" && (facts.checks === "failing" || facts.checks === "pending")) {
+          out.push({ kind: "checks_mismatch", pr: id, head, checks: facts.checks });
+        }
+      } else if (!facts.earlierHeads.some((earlier) => names(pr.head, earlier))) {
+        // A head the PR had before was superseded by a later push: no mismatch.
+        out.push({ kind: "head_mismatch", pr: id, reported: pr.head, head });
       }
-    } else if (!facts.earlierHeads.some((head) => names(pr.head, head))) {
-      // A head the PR had before was superseded by a later push: no mismatch.
-      out.push({ kind: "head_mismatch", pr: id, reported: pr.head, head: facts.head });
     }
   }
   for (const item of input.brief === null ? [] : briefItems(input.brief)) {
@@ -181,7 +185,7 @@ export function mismatchText(mismatch: ReportMismatch): string {
     case "pr_missing":
       return `PR ${mismatch.pr} does not exist`;
     case "head_mismatch":
-      return `PR ${mismatch.pr} head is ${mismatch.head ?? "unknown"}, not the reported ${mismatch.reported}, which it never had`;
+      return `PR ${mismatch.pr} head is ${mismatch.head}, not the reported ${mismatch.reported}, which it never had`;
     case "checks_mismatch":
       return `the report says checks passed, but they are ${mismatch.checks} on PR ${mismatch.pr} head ${mismatch.head}`;
     case "item_not_reported":

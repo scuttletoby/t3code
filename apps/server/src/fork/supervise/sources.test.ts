@@ -9,12 +9,14 @@ import { assert, describe, it } from "@effect/vitest";
 import { judgeSupervision } from "./judge.ts";
 import {
   buildSnapshot,
+  currentPullRequest,
   loopGoOnAfter,
   reportRuns,
   type SourceInput,
   type SourcePullRequest,
   type SourceRun,
   type SourceTask,
+  withCurrent,
 } from "./sources.ts";
 
 const input = (parts: Partial<SourceInput>): SourceInput => ({
@@ -192,6 +194,99 @@ describe("supervisor sources", () => {
       }),
       [],
     );
+  });
+
+  it("owes no report for a run cancelled before it started", () => {
+    // Task b's message was queued behind task a's running turn, then taken out of the queue.
+    const parts = {
+      threads: [thread("p"), thread("c")],
+      runs: [
+        run("c-r1", "c", { task: "a", status: "running" }),
+        run("c-r2", "c", { task: "b", status: "cancelled", started: false, finalMessage: false }),
+      ],
+      tasks: [
+        task("a", { status: "running", delivery: null }),
+        task("b", { status: "cancelled", delivery: null }),
+      ],
+      liveSessions: new Set(["c"]),
+    };
+    assert.deepStrictEqual(keys(parts), []);
+    assert.deepStrictEqual(reportRuns(parts.tasks, parts.runs), []);
+  });
+
+  it("has no report due while the child still awaits its own background work", () => {
+    const parts = {
+      threads: [thread("p"), thread("c")],
+      runs: [run("c-r1", "c", { task: "t" })],
+      tasks: [task("t", { status: "running", delivery: "pending" })],
+    };
+    assert.deepStrictEqual(keys(parts), ["report_undelivered:thread:c:t@c-r1"]);
+    assert.deepStrictEqual(keys({ ...parts, backgroundWaits: new Set(["c"]) }), []);
+  });
+
+  it("takes the parent's read of the result after the run ended as its receipt", () => {
+    const parts = {
+      threads: [thread("p"), thread("c")],
+      runs: [run("c-r1", "c", { task: "t", endedAt: 1_000 })],
+      tasks: [task("t", { delivery: "pending" })],
+    };
+    const owed = ["report_undelivered:thread:c:t@c-r1"];
+    // A read before the run ended, or by another thread, is no receipt of it.
+    assert.deepStrictEqual(
+      keys({ ...parts, reads: [{ reader: "p", thread: "c", at: 999 }] }),
+      owed,
+    );
+    assert.deepStrictEqual(
+      keys({ ...parts, reads: [{ reader: "q", thread: "c", at: 1_000 }] }),
+      owed,
+    );
+    assert.deepStrictEqual(
+      keys({ ...parts, reads: [{ reader: "p", thread: "c", at: 1_000 }] }),
+      [],
+    );
+    assert.deepStrictEqual(keys({ ...parts, reads: [{ reader: "p", task: "t", at: 2_000 }] }), []);
+  });
+
+  it("judges an alarmed PR by the head the forge shows now, not the stored watch", () => {
+    const stale: SourcePullRequest = {
+      thread: "w",
+      host: "github.com",
+      pr: "o/r#7",
+      source: "created",
+      state: "open",
+      syncedAt: "2026-12-05T00:00:00.000Z",
+      watch: {
+        headSha: "h1",
+        failedChecks: ["CI / test"],
+        passedChecks: [],
+        passed: false,
+        conflicting: false,
+        checksPending: false,
+      },
+    };
+    const parts = { threads: [thread("w")], runs: [run("w-r1", "w")] };
+    assert.deepStrictEqual(keys({ ...parts, pullRequests: [stale] }), [
+      "target_failed:watch:w:o/r#7:o/r#7@h1:red:CI / test#1",
+    ]);
+    const now = (checks: ReadonlyArray<{ name: string; status: string }>) =>
+      new Map([
+        [
+          "o/r#7",
+          currentPullRequest({ state: "open", headSha: "h2", mergeability: "mergeable", checks }),
+        ],
+      ]);
+    // The fix was pushed: its checks run, or none started yet. Nothing is wrong.
+    for (const checks of [[{ name: "CI / test", status: "pending" }], []]) {
+      assert.deepStrictEqual(
+        keys({ ...parts, pullRequests: withCurrent([stale], now(checks)) }),
+        [],
+      );
+    }
+    // Red on the new head too: an alarm about that head.
+    const red = withCurrent([stale], now([{ name: "CI / test", status: "failure" }]));
+    assert.deepStrictEqual(keys({ ...parts, pullRequests: red }), [
+      "target_failed:watch:w:o/r#7:o/r#7@h2:red:CI / test#1",
+    ]);
   });
 
   it("judges a task on a linked machine by its link, and no machine while the links are unread", () => {

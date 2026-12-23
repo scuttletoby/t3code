@@ -110,6 +110,7 @@ export function makeDryLedger() {
         evidence: event.evidence,
         key: event.key,
         ...(event.task === undefined ? {} : { task: event.task }),
+        ...(event.person === undefined ? {} : { person: event.person }),
         ticks,
         wouldSend: ticks >= SEND_AFTER_TICKS && held === undefined,
         ...(held === undefined ? {} : { held }),
