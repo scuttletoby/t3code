@@ -84,9 +84,15 @@ the kernel's `cgroup.kill` (it also kills a `sudo` or setuid process the command
 kill could not reach: the scope is the job's own). Without `cgroup.kill` (before Linux 5.14) the KILL goes through a
 pidfd too; what is still running then is named, and the leftover sweep looks again.
 
-**The guard.** heavy starts a small helper (named `scope-guard`) in a session of its own, outside the scope, that
-waits for heavy. It is not heavy's child (a double fork), so a kill of heavy's process tree (`pkill -9 -P`, a tool
-that walks children) misses it. The command refuses to start when heavy is already gone. heavy tells the guard
+**The guard.** heavy starts a small helper (named `scope-guard`) in a unit of its own under the systemd user manager
+(`scope-guard-<the job's scope>.scope`), outside the scope and outside heavy's caller's unit, in a session of its own,
+that waits for heavy. Its environment is the caller's without `RUNNER_TRACKING_ID`, so neither a stop of the caller's
+unit (an agent's stop kills what is left after 10 s) nor a CI runner's end-of-job kill of every process with that
+variable takes it down with heavy (#2605, #2624). Where its unit cannot be made it runs in heavy's cgroup as before.
+When heavy's own unit is being stopped, heavy passes the signal on and leaves the scope's stop to the guard at once
+(TERM now, KILL after the grace time), so the caller stops in time. It is not heavy's child (a double fork), so a
+kill of heavy's process tree (`pkill -9 -P`, a tool that walks children) misses it. The command refuses to start
+when heavy is already gone. heavy tells the guard
 "done" after its own clean-up, and ends only once the guard has ended. When heavy goes away without that (`kill -9`,
 a crash, an out-of-memory kill), the guard does heavy's clean-up: it stops the scope and removes its containers, and
 prints `heavy: heavy was killed: stopped 2 leftover processes (sleeper)`. It ignores the signals heavy handles (a
@@ -225,7 +231,11 @@ its scope as a job).
 - **Order:** first come, first served. A job that does not fit lets later jobs that do fit pass until it has waited
   `passLimitSeconds` (10 min, on the monotonic clock); after that nothing passes it while that helps it: while queued
   jobs run (or are about to) whose end would make room for it. A job that would not fit even with every queued job
-  ended (other programs use the memory) does not hold the queue; later jobs keep passing it. While no queued job runs,
+  ended (other programs use the memory) does not hold the queue; later jobs keep passing it. Every slice's jobs share
+  the machine's memory: a job that the capacity check or the admit command refused and that has waited past
+  `passLimitSeconds` is not passed by a job of another slice, nor by a job without `--kind`, while a queued job runs
+  in any of the user's slices (#2624; with none running, the capacity rule's first-job floor admits it). While no
+  queued job runs,
   later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
   refused with none running (a 20 s hold of that check is no such refusal), for 30 s at most.
 - **Larger than the budget:** such a job runs alone: once it is first, nothing else of the queue runs, the slice
@@ -687,7 +697,9 @@ root's `memory.max` and `cpu.max`) come from `lib/capacity_readings.py`, the por
 same `capacity-readings.json` cases. Pieces: heavy's live queue tickets (admitted jobs with their scope's demand;
 waiting ones are counted only; every ticket is a job: of the rule's kind for its name, `build` is `job-build`,
 else of a kind the rule does not know, `unknownKinds.job`, never an agent), heavy's scopes in the slice with no
-live ticket (jobs without `--kind`: each one job of `unknownKinds.job` with its scope's demand, counted once), T3's
+live ticket (jobs without `--kind`: each one job of `unknownKinds.job` with its scope's demand, counted once; one
+whose heavy is gone, each of its processes' parent being in the scope, pid 1 or the user manager, is no job and owes
+nothing: its memory is in the machine's reading, and the leftover sweep stops it; never a `heavy-keep-*` scope), T3's
 agent scopes (every scope right below an
 `app-t3code*.slice` of the user manager, whatever its name, an escaped label too; a `t3code-*.scope` elsewhere
 below the manager counts as well, with a note; no kind label yet, so each counts as a writer), and the same two

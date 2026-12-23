@@ -49,9 +49,13 @@ Docker containers labelled with the scope (heavy docker-label) are removed then 
 
 Nothing is printed when nothing was left. Docker is asked only when heavy docker-label noted the scope (in
 /run/user/<uid>/heavy/labelled), or when that folder is not usable. If heavy itself dies without cleaning up
-(kill -9 of heavy, its process group or its process tree; a crash), its guard (a small process of its own, outside
-the scope, in a session of its own and not heavy's child, named scope-guard) stops the scope and removes those
-containers.
+(kill -9 of heavy, its process group or its process tree, its caller's unit stopped, a CI runner's end-of-job kill;
+a crash), its guard (a small process named scope-guard, in a unit of its own under the systemd user manager,
+scope-guard-<the job's scope>, outside the caller's unit, without the caller's RUNNER_TRACKING_ID, in a session of
+its own and not heavy's child) stops the scope and removes those containers. When heavy's own unit is being
+stopped (an agent's or a service's stop, which kills heavy after its own stop time, often shorter than the grace
+time), heavy passes the signal on and leaves the stop of the scope to the guard at once, so its caller stops in
+time and the job still gets the grace time. A kept scope (HEAVY_KEEP=1) has no guard.
 When heavy itself gets INT, TERM, HUP or QUIT, the command gets the signal too (from heavy when someone sent it
 to heavy alone; a terminal's Ctrl-C reaches both); after the grace time, or at a second signal, the whole scope
 is stopped.
@@ -70,7 +74,7 @@ HEAVY_SLICE and HEAVY_GRACE override single values (HEAVY_SYSTEMCTL: another sys
 folder for the memory queue's state, HEAVY_STATE_DIR: another folder for the measured history, HEAVY_DOCKER:
 another docker; all for tests). Standard library only; Linux with systemd and cgroup v2.
 """
-import hashlib, json, math, os, pwd, re, secrets, signal, stat, subprocess, sys, time
+import hashlib, json, math, os, pwd, re, secrets, select, signal, stat, subprocess, sys, time
 
 CONFIG = '/etc/heavy/config.json'
 INSTALLED = '/etc/heavy/installed.tsv'
@@ -89,6 +93,13 @@ PR_SET_PDEATHSIG = 1
 PR_SET_NAME = 15
 PROBE_NAME = b'grp-sigprobe'   # no 'heavy' in it: `pkill heavy` / `killall heavy` must not signal the probe too
 GUARD_NAME = b'scope-guard'    # the same for the guard: `pkill -9 heavy` must leave it to clean up after heavy
+GUARD_VERB = '--scope-guard'    # heavy's own: the guard, started in a unit of its own (ScopeGuard)
+GUARD_PREFIX = 'scope-guard-'   # its unit: scope-guard-<the job's scope>; never heavy-*, which is a job's
+GUARD_READY_SECONDS = 5         # how long heavy waits for its guard to say it runs in its own unit
+HEAVY_FILE = os.path.realpath(__file__)     # the guard runs this same version, also while the kit is updated
+# A CI runner's end-of-job clean-up kills every process whose environment holds RUNNER_TRACKING_ID (#2624): the
+# guard's environment never has it, so the guard outlives heavy to clean up after it.
+NO_GUARD_ENV = (b'RUNNER_TRACKING_ID',)
 LABEL = 'fork-kit.heavy.owner'  # the container owner label (lib/heavy_sweep.py writes and reads it too)
 DOCKER_SOCKET = '/var/run/docker.sock'
 DOCKER_DIRS = ('/usr/bin', '/bin', '/usr/local/bin')
@@ -674,19 +685,31 @@ def say_containers(why, unit, removed, problem):
 
 
 class ScopeGuard:
-    """heavy's guard: a process in a session of its own, outside the scope, that cleans up when heavy cannot. heavy
-    tells it "done" once heavy itself has cleaned up; when heavy goes away without that (kill -9, a crash), the guard
-    stops the scope (every process in it, double-forked ones too) and removes its containers, as heavy would have.
-    It is not heavy's child (a double fork): a tree kill that walks heavy's children (pkill -9 -P, npm tree-kill)
-    never finds it, and a kill of heavy's process group (kill -9 -PGID) never reaches it. It ignores the signals heavy
-    forwards or handles (a terminal's, a service stop's TERM): it waits for heavy. It holds no open file of heavy's
-    but stderr, and keeps nothing of the scope: a queued job's ticket ends with it."""
+    """heavy's guard: a process outside the scope that cleans up when heavy cannot. heavy tells it "done" once heavy
+    itself has cleaned up; when heavy goes away without that (kill -9, a crash, its caller's unit stopped, a CI
+    runner's end-of-job kill), the guard stops the scope (every process in it, double-forked ones too) and removes
+    its containers, as heavy would have.
+    It runs in a unit of its own under the user manager (#2624, #2605: in heavy's own cgroup a stop of heavy's caller
+    killed it with heavy, before either could stop the job), started with systemd-run --scope by a double-forked
+    child of heavy, without RUNNER_TRACKING_ID in its environment (a CI runner's clean-up kills every process that has
+    it). It is not heavy's child: a tree kill that walks heavy's children (pkill -9 -P, npm tree-kill) never finds
+    it, and a kill of heavy's process group (kill -9 -PGID) never reaches it (a session of its own). It ignores the
+    signals heavy forwards or handles (a terminal's, a service stop's TERM): it waits for heavy. It holds no open
+    file of heavy's but stderr, and keeps nothing of the scope: a queued job's ticket ends with it.
+    When its own unit cannot be made (the exec or systemd-run fails), the guard runs in heavy's cgroup as before
+    (confirm()): it still outlives a kill of heavy alone."""
 
-    def __init__(self, systemctl, docker, unit, grace, marks=()):
+    def __init__(self, systemctl, docker, unit, grace, marks=(), systemd_run=None, env=None):
+        self.args = (systemctl, docker, unit, grace, tuple(marks))
         self.w = self.alive = None
+        self.own_unit = False           # confirm(): the guard said it runs in its own unit
+        self.pending = False            # started in its own unit, not confirmed yet
+        self.start(systemd_run, env)
+
+    def start(self, systemd_run=None, env=None):
         try:
             r, w = os.pipe()                # heavy -> guard: "d", or end of file when heavy is gone
-            alive_r, alive_w = os.pipe()    # guard -> heavy: end of file once the guard has ended
+            alive_r, alive_w = os.pipe()    # guard -> heavy: "r" once in its own unit; end of file once it ended
         except OSError:
             return              # no guard: heavy still cleans up after itself; the sweep is the fallback
         try:
@@ -714,22 +737,14 @@ class ScopeGuard:
                             os.close(fd)
                         except OSError:
                             pass
-                prctl = load_prctl()
-                if prctl is not None:
-                    prctl(PR_SET_NAME, GUARD_NAME, 0, 0, 0)
-                word = b''
-                while True:
-                    try:
-                        word = os.read(r, 1)
-                        break
-                    except InterruptedError:
-                        continue
-                if word != b'd':
-                    self.clean(systemctl, docker, unit, grace, marks)
+                if systemd_run:
+                    guard_exec(systemd_run, env, r, alive_w, self.args)   # returns only when the exec failed
+                else:
+                    guard_wait(r, alive_w, self.args)
             except BaseException:
                 pass
             finally:
-                os._exit(0)
+                os._exit(0)     # after a failed exec: end of file on both pipes, heavy starts it in its own cgroup
         os.close(r)
         os.close(alive_w)
         try:
@@ -737,6 +752,38 @@ class ScopeGuard:
         except OSError:
             pass
         self.w, self.alive = w, alive_r
+        self.pending = bool(systemd_run)
+
+    def confirm(self, timeout=GUARD_READY_SECONDS):
+        """Wait (at most timeout) for the guard to say it runs in its own unit. When it cannot (the exec or
+        systemd-run failed: it ended), start it again in heavy's own cgroup, as before #2624. A guard still starting
+        after the timeout stays: it may yet come up, and an end of file reaches it either way."""
+        if not self.pending:
+            return
+        self.pending = False
+        word = b''
+        end = time.monotonic() + timeout
+        while True:
+            left = end - time.monotonic()
+            if left <= 0:
+                return
+            try:
+                ready, _, _ = select.select([self.alive], [], [], left)
+                if not ready:
+                    return
+                word = os.read(self.alive, 1)
+                break
+            except InterruptedError:
+                continue
+            except OSError:
+                break
+        if word == b'r':
+            self.own_unit = True
+            return
+        os.close(self.alive)
+        os.close(self.w)
+        self.w = self.alive = None
+        self.start()
 
     @staticmethod
     def clean(systemctl, docker, unit, grace, marks=()):
@@ -770,10 +817,90 @@ class ScopeGuard:
         self.alive = None
 
     def abandon(self):
-        """heavy cleaned up nothing (an error on the way): the end of file has the guard do it."""
+        """heavy cleaned up nothing (an error on the way), or hands the stop to the guard: the end of file has the
+        guard do it."""
         if self.w is not None:
             os.close(self.w)
             self.w = None
+
+
+def guard_env(env):
+    """The guard's environment: heavy's caller's (systemctl, Docker and the test settings need it), without
+    RUNNER_TRACKING_ID (NO_GUARD_ENV). /proc/<pid>/environ keeps what a process was started with, so only an exec
+    with this one drops it."""
+    env = dict(caller_environ() if env is None else env)
+    for key in NO_GUARD_ENV:
+        env.pop(key, None)
+    return env
+
+
+def guard_exec(systemd_run, env, r, alive_w, args):
+    """In the guard's double-forked child: become `systemd-run --user --scope --unit=scope-guard-<job scope>` running
+    this heavy's own file (HEAVY_FILE) with GUARD_VERB. Returns only when the exec fails."""
+    systemctl, docker, unit, grace, marks = args
+    data = json.dumps({'r': r, 'w': alive_w, 'systemctl': systemctl, 'docker': docker, 'unit': unit,
+                       'grace': grace, 'marks': list(marks)})
+    try:
+        os.set_inheritable(r, True)
+        os.set_inheritable(alive_w, True)
+        os.execve(systemd_run, [systemd_run, '--user', '--scope', '--quiet', '--collect',
+                                f'--unit={GUARD_PREFIX}{unit}', '--', sys.executable, '-IB', HEAVY_FILE, GUARD_VERB,
+                                data], guard_env(env))
+    except OSError:
+        pass
+
+
+def guard_wait(r, alive_w, args, ready=False):
+    """The guard's wait: for "d" from heavy (nothing to do), else (end of file: heavy is gone, or handed the stop
+    over) stop the scope. ready: say "r" first (it runs in its own unit)."""
+    prctl = load_prctl()
+    if prctl is not None:
+        prctl(PR_SET_NAME, GUARD_NAME, 0, 0, 0)
+    if ready:
+        try:
+            os.write(alive_w, b'r')
+        except OSError:
+            pass
+    word = b''
+    while True:
+        try:
+            word = os.read(r, 1)
+            break
+        except InterruptedError:
+            continue
+    if word != b'd':
+        ScopeGuard.clean(*args)
+
+
+def guard_main(argv):
+    """`heavy --scope-guard JSON`: the guard in its own unit (guard_exec). Not for people."""
+    try:
+        for sig in WATCH + FORWARD:
+            signal.signal(sig, signal.SIG_IGN)
+        signal.pthread_sigmask(signal.SIG_SETMASK, [])
+        a = json.loads(argv[0])
+        args = (a['systemctl'], a['docker'], a['unit'], float(a['grace']), tuple(a['marks']))
+        guard_wait(int(a['r']), int(a['w']), args, ready=True)
+    except BaseException:
+        pass
+    return 0
+
+
+def caller_stopping():
+    """True when the unit heavy runs in (an agent's scope, a service) is being stopped: systemd kills heavy once its
+    stop time (often 10 s) is over, maybe before the grace time, so heavy leaves the scope's stop to its guard (#2605).
+    False whenever that cannot be told."""
+    cg = own_cgroup()
+    unit = cg.rpartition('/')[2]
+    if not unit.endswith(('.scope', '.service')):
+        return False
+    user = f'/user@{os.getuid()}.service/' in cg
+    try:
+        r = subprocess.run([tool('systemctl'), *(['--user'] if user else []), 'show', unit, '-p', 'ActiveState',
+                            '--value'], stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
+    except (Refused, subprocess.SubprocessError, OSError):
+        return False
+    return r.returncode == 0 and r.stdout.strip() == 'deactivating'
 
 
 def signal_waits():
@@ -1164,7 +1291,7 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
     marks = marks_dirs()    # also without Docker: a note `heavy docker-label` leaves is forgotten at the end
     give_marks(env, marks)
     # a kept scope outlives heavy on purpose: no guard for it (the command still dies with heavy)
-    guard = None if keep else ScopeGuard(systemctl, docker, unit, grace, marks)
+    guard = None if keep else ScopeGuard(systemctl, docker, unit, grace, marks, systemd_run, env)
     probe = GroupProbe(list(WATCH + FORWARD))
     try:
         child = subprocess.Popen(cmd, close_fds=False, env=env,
@@ -1178,6 +1305,8 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
     try:
         if started is not None:     # the command runs: heavy's admission ends once its scope can be counted
             started(child)
+        if guard is not None:       # while the command starts: the guard says it runs in its own unit
+            guard.confirm()
         return wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, sampler, docker, guard,
                               marks)
     finally:
@@ -1241,6 +1370,14 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             except OSError:
                 pass
         deadline = time.monotonic() + grace
+        if guard is not None and guard.own_unit and caller_stopping():
+            # #2605: heavy's own unit is being stopped and would be killed before the grace time is over; the guard,
+            # in a unit of its own, stops the scope after it (TERM now, KILL after the grace time), and heavy ends now
+            if sampler is not None:
+                sampler.record_soon()
+            say(f'{signal.Signals(got).name}: its caller is stopping; the guard stops {unit} (grace {grace:g}s)')
+            guard.abandon()
+            return finish(got, got)
 
     if sampler is not None:             # one more look before the leftovers stop; every run teaches the queue,
         sampler.sample()                # failed and killed ones too (the reservation only ever goes up)
@@ -1467,6 +1604,8 @@ def queue_verb(verb, args):
 
 
 def main(argv):
+    if argv[:1] == [GUARD_VERB] and len(argv) == 2:
+        return guard_main(argv[1:])
     if argv[:1] == ['--self-check']:
         return self_check()
     if argv[:1] in (['sweep'], ['leftovers'], ['docker-label']):

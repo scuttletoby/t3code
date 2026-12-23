@@ -256,8 +256,8 @@ class Heavy(unittest.TestCase):
             if not pid.isdigit() or comm(int(pid)) != 'scope-guard':
                 continue
             try:
-                with open(f'/proc/{pid}/cmdline', 'rb') as f:
-                    if self.dir.encode() in f.read():
+                with open(f'/proc/{pid}/cmdline', 'rb') as f, open(f'/proc/{pid}/environ', 'rb') as e:
+                    if self.dir.encode() in f.read() or f'HOME={self.dir}'.encode() in e.read().split(b'\0'):
                         found.append(int(pid))
             except OSError:
                 continue
@@ -571,6 +571,66 @@ class Heavy(unittest.TestCase):
         _, err = p.communicate(timeout=60)
         wait_for(lambda: not self.ours(), what='the guard to stop the scope')
         self.assertRegex(err, r'heavy: heavy was killed: stopped (1 leftover process|2 leftover processes) \(sleeper\)')
+
+    def tracked(self, token):
+        """Pids whose environment holds RUNNER_TRACKING_ID=token: what a CI runner's end-of-job clean-up kills."""
+        found = []
+        for pid in os.listdir('/proc'):
+            try:
+                with open(f'/proc/{pid}/environ', 'rb') as f:
+                    if f'RUNNER_TRACKING_ID={token}'.encode() in f.read().split(b'\0'):
+                        found.append(int(pid))
+            except (OSError, ValueError):
+                continue
+        return found
+
+    def test_the_guard_outlives_a_ci_runners_end_of_job_kill(self):
+        # #2624: a CI runner kills every process with its RUNNER_TRACKING_ID at a job's end: heavy, and the guard
+        # too while it inherited it. A daemon the job started without it (the command itself dies with heavy) ran on
+        # in the job's scope for a day. The guard runs in a unit of its own without it, and stops the scope
+        token = secrets.token_hex(8)
+        p = self.start('sh', '-c', f'(setsid env -u RUNNER_TRACKING_ID {self.sleeper} &); echo up; exec {self.sleeper}',
+                       env=dict(self.env, RUNNER_TRACKING_ID=token))
+        self.assertEqual(read_line(p), 'up\n')
+        wait_for(lambda: [comm(pid) for pid in self.ours()].count('sleeper') == 2, what='the command and its daemon')
+        guard = self.the_guard()
+        tracked = self.tracked(token)
+        self.assertIn(p.pid, tracked)
+        self.assertNotIn(guard, tracked)
+        with open(f'/proc/{guard}/cgroup') as f:
+            self.assertRegex(f.read().strip(), r'/scope-guard-heavy-sh-[0-9a-f]{8}\.scope$')
+        for pid in tracked:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+        _, err = p.communicate(timeout=60)
+        wait_for(lambda: not self.ours(), what='the guard to stop what the runner left')
+        self.assertRegex(err, r'heavy: heavy was killed: stopped (1 leftover process|2 leftover processes) \(sleeper\)')
+        wait_for(lambda: not self.guards(), what='the guard to end')
+
+    def test_a_stop_of_heavys_own_unit_hands_the_job_to_the_guard_in_time(self):
+        # #2605: an agent's unit has 10 s to stop, heavy's grace is 30 s: systemd killed heavy and its guard (in
+        # heavy's cgroup) at 10 s, the unit failed, and a job that ignores TERM ran on. Here 2 s against 4 s: heavy
+        # leaves the stop to its guard at once, its caller stops in time, and the guard ends the job after the grace
+        unit = f't3test-caller-{secrets.token_hex(4)}.scope'
+        p = subprocess.Popen(['systemd-run', '--user', '--scope', '--quiet', f'--unit={unit}', '-p', 'TimeoutStopSec=2',
+                              '--', HEAVY, 'sh', '-c', f'echo up; exec {self.stubborn}'],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, cwd=self.dir,
+                             env=self.isolated(dict(self.env, HEAVY_GRACE='4')), start_new_session=True)
+        self.addCleanup(lambda: p.poll() is None and p.kill())
+        self.addCleanup(subprocess.run, ['systemctl', '--user', 'reset-failed', unit], capture_output=True, timeout=60)
+        self.assertEqual(read_line(p), 'up\n')
+        self.the_guard()
+        started = time.monotonic()
+        subprocess.run(['systemctl', '--user', 'stop', unit], capture_output=True, timeout=60)
+        self.assertLess(time.monotonic() - started, 2, 'the caller waited for its stop time')
+        failed = subprocess.run(['systemctl', '--user', 'is-failed', unit], capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(failed.stdout.strip(), 'failed')
+        _, err = p.communicate(timeout=60)
+        self.assertIn('its caller is stopping; the guard stops heavy-sh-', err)
+        wait_for(lambda: not self.ours(), what='the guard to stop the job after the grace time')
+        wait_for(lambda: not self.guards(), what='the guard to end')
 
     def test_a_kept_heavy_killed_with_9_keeps_its_daemon(self):
         # HEAVY_KEEP=1: the scope outlives heavy on purpose, so it has no guard, and kill -9 of heavy leaves the daemon
