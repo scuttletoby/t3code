@@ -61,7 +61,7 @@ KEPT = {WRAPPER: (REPLACED, 'heavy'), CAPACITY: (KEPT_CAPACITY, 't3-capacity')} 
 
 SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'sbin/t3-capacity-pack', 'README.md', 'lib/heavy_sweep.py',
                 'lib/heavy_queue.py',
-                'lib/heavy_measure.py', 'lib/kit_load.py', 'lib/heavy_signals.py', 'common/machine_file.py',
+                'lib/heavy_measure.py', 'lib/kit_load.py', 'lib/heavy_signals.py', 'lib/heavy_folders.py', 'common/machine_file.py',
                 'common/alert.py',
                 'systemd/heavy-sweep.service',
                 'systemd/heavy-sweep.timer', 'lib/heavy_facts.py', 'lib/capacity_rule.py', 'lib/capacity_readings.py',
