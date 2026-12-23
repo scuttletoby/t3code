@@ -35,13 +35,20 @@ pull request is read again: same head, still ready, the same red checks and noth
 the bypass a required check the rules pin to one App counts only that App's runs (one in fast.workflows only that
 workflow file's), and any run of a required check that still goes (an older one too) waits.
 A run whose event names open pull requests judges only those (sweep_scope), unless the run before it did not succeed.
+GitHub's rate limit (#2654): a green pull request whose rules read, check runs read or merge call between "every check
+passed" and "merged" GitHub refused for its rate limit (the hourly one or a secondary one) is no skip and is told
+nothing. The sweep says in one line which ones wait and until when (the refusal's own Retry-After or X-RateLimit-Reset,
+read by one probe per token and API; never GET /rate_limit, whose count can be wrong), waits in this run until then
+(at most LIMIT_WAIT_MAX: the hour resets by then) and sweeps those pull requests once more. One follow-up only: refused
+again, it says so and the next event judges them. The wait holds the queue job, while the write token, which every
+merge needs, could merge nothing anyway (README.md, "Fast lane").
 State question: run again = every pull request judged anew from GitHub (a merged one is gone from the list; an issue
 with the same title is reused, the PR comment is said once per head). Stopped half-way: issues filed but no merge =
 the next run finds them and merges; merged but no comment = nothing lost but the comment (the issue names the PR).
 Old or empty state: nothing is kept between runs but GitHub itself; a plan an older (train) run left in STATE is
 finished first (pr_queue.Queue.main).
 """
-import json, os, re, urllib.parse
+import json, os, re, time, urllib.parse
 
 import lens
 import review_glob
@@ -59,8 +66,13 @@ FIELDS = ('number,title,isDraft,autoMergeRequest,mergeStateStatus,createdAt,stat
           'baseRefName,labels,author,url,isCrossRepository,reviewDecision')
 RECHECK = 'state,headRefOid,isDraft,autoMergeRequest,mergeStateStatus,statusCheckRollup,labels,author,reviewDecision'
 # A failed merge call that is no refusal: the head or the base moved (HTTP 409, or 405 "Base branch was modified"),
-# GitHub failed, or the call gave no answer (pr_queue.run_gh's "(stuck)").
-NOT_REFUSED_RE = re.compile(r'branch was modified|HTTP (409|5[0-9][0-9])|\(stuck\)', re.I)
+# GitHub failed, the call gave no answer (pr_queue.run_gh's "(stuck)"), or GitHub's rate limit (LIMIT_RE).
+NOT_REFUSED_RE = re.compile(r'branch was modified|HTTP (409|5[0-9][0-9])|\(stuck\)|rate limit|HTTP 429', re.I)
+# GitHub's refusal for its rate limit, the hourly one or a secondary one (gh prints GitHub's message, HTTP 403 or 429)
+LIMIT_RE = re.compile(r'rate limit|HTTP 429', re.I)
+LIMIT_PAUSE = 60   # the wait when no refusal names a later time: a secondary limit, or the limit is over already
+LIMIT_WAIT_MAX = 3660   # the hourly limit resets within the hour; a later time is not waited for (the job's timeout)
+GRAPHQL_PROBE = 'query={viewer{login}}'
 BYPASS_STATES = ('BLOCKED', 'UNSTABLE')   # GitHub refuses a plain merge for a red check; anything else is not ours
 # Rule kinds an admin merge may pass: the checks and the review are judged below, the rest do not stop a merge.
 RULES_OK = {'required_status_checks', 'pull_request', 'deletion', 'non_fast_forward', 'creation',
@@ -84,6 +96,26 @@ def login_of(author):
     return login
 
 
+def now():
+    return time.time()
+
+
+def limit_wait(answer):
+    """Seconds until GitHub takes calls again, from one `gh api -i` answer (its headers come first on stdout): 0 when
+    it was taken, Retry-After or the X-RateLimit-Reset of a used-up limit when it was refused, None when it says
+    neither."""
+    head = (answer.stdout or '').replace('\r', '').split('\n\n', 1)[0].split('\n')
+    status = head[0].split()[1] if head[0].startswith('HTTP/') and len(head[0].split()) > 1 else ''
+    if answer.returncode == 0 and status.startswith('2'):
+        return 0
+    h = {k.strip().lower(): v.strip() for k, _, v in (x.partition(':') for x in head[1:]) if v}
+    if h.get('retry-after', '').isdigit():
+        return int(h['retry-after'])
+    if h.get('x-ratelimit-remaining') == '0' and h.get('x-ratelimit-reset', '').isdigit():
+        return max(0, int(h['x-ratelimit-reset']) - int(now()) + 1)
+    return None
+
+
 def issue_title(check, n):
     return f'CI: required check {check} failed on #{n} without being caused by it'
 
@@ -95,6 +127,21 @@ class FastLane:
         self.q, self.cfg, self.fast, self.repo = q, q.cfg, q.cfg.fast, q.repo
         self.base_cache, self.rules_cache, self.wf_cache, self.label_ready = {}, {}, {}, False
         self.labellers, self.writers, self.failure_cache = {}, {}, {}
+        self.limited_bases = set()   # bases whose rules read GitHub refused for its rate limit (rules_cache keeps it)
+        self.hits = getattr(q, 'limit_hits', None)   # (token, call) of each call GitHub refused for its rate limit
+        if self.hits is None:   # once per queue: every gh call of the run, the queue's own reads too, is counted
+            q.limit_hits = self.hits = []
+            q.gh, q.gh_write = self.counted(q.gh, 'read'), self.counted(q.gh_write, 'write')
+
+    def counted(self, call, token):
+        hits = self.hits
+
+        def gh(*a):
+            r = call(*a)
+            if r.returncode != 0 and LIMIT_RE.search(r.stderr or ''):
+                hits.append((token, ' '.join(map(str, a[:2])), (r.stderr or '').strip()[:150]))
+            return r
+        return gh
 
     # --- which pull requests ----------------------------------------------------------------------------------------
     def ready(self, p):
@@ -174,8 +221,16 @@ class FastLane:
 
     def rules(self, base):
         if base not in self.rules_cache:
+            mark = len(self.hits)
             self.rules_cache[base] = self.read_rules(base)
+            if isinstance(self.rules_cache[base], str) and len(self.hits) > mark:
+                self.limited_bases.add(base)
         return self.rules_cache[base]
+
+    def limited(self, p, mark):
+        """Whether GitHub refused a call of p's judging since `mark` (len(self.hits)) for its rate limit, or its base's
+        rules read."""
+        return len(self.hits) > mark or (p.get('baseRefName') or '') in self.limited_bases
 
     def as_ruled(self, p):
         """p with the rollup the base's rules count: for a required check they pin to one App (a ruleset's
@@ -648,7 +703,9 @@ class FastLane:
         except (ValueError, TypeError):
             return False
 
-    def sweep(self, dry=False, env=None):
+    def sweep(self, dry=False, env=None, only=None):
+        """One sweep; only: the pull requests the rate limit left waiting in this run's sweep before (its one
+        follow-up)."""
         self.q.dry = dry   # as Queue.run: only a real run writes the NOTES cache (rejudge's job notes and marks)
         r = self.q.gh('pr', 'list', '--repo', self.repo, '--state', 'open', '--limit', str(self.cfg.list_limit),
                       '--json', FIELDS)
@@ -664,13 +721,15 @@ class FastLane:
                   'oldest ones may be missing. Raise list_limit (at most 100) or close old PRs')
         elif not dry:   # every open PR is listed: rejudge's records of heads none has any more go (prune_records)
             self.q.prune_records(prs)
-        scope = self.sweep_scope(prs, os.environ if env is None else env)
-        if scope is not None:
+        scope = self.sweep_scope(prs, os.environ if env is None else env) if only is None else set(only)
+        if only is not None:
+            print(f'fast lane: after the rate limit\'s reset, #{", #".join(map(str, sorted(only)))} once more')
+        elif scope is not None:
             print(f'fast lane: the event names #{", #".join(map(str, sorted(scope)))}: only those are judged')
             prs = [p for p in prs if p.get('number') in scope]
         # README.md, "Config changes": a head check judged under an older config is judged again before any merge
         verdicts, rollups = self.q.rejudge_all(prs, lambda p: self.ready(p)[0], dry)
-        merged = 0
+        merged, waits = 0, {}   # waits: {n: the refusal} of the green PRs GitHub's rate limit kept from merging
         for p in sorted(prs, key=lambda p: p.get('createdAt') or ''):
             n, head = p.get('number'), (p.get('headRefOid') or '').lower()
             if p.get('isDraft') or not re.fullmatch(r'[0-9a-f]{40}', head):
@@ -712,14 +771,24 @@ class FastLane:
             if waiting:   # a red one, and others not finished: nothing to bypass yet
                 print(f'#{n}: {", ".join(sorted(reds))} red, still waiting for {", ".join(waiting)}')
                 continue
-            p = self.as_ruled(p)   # any merge may follow (the owner's token may pass the rules): judge what they count
-            if p is None:
+            green, mark = kind == 'green', len(self.hits)
+            ruled = self.as_ruled(p)   # any merge may follow (the owner's token may pass the rules): what they count
+            if ruled is None:
+                if green and self.limited(p, mark):
+                    waits[n] = self.hits[-1][2] if len(self.hits) > mark else 'the rules read'
+                    print(f'#{n}: every check passed, but the rate limit refused reading the runs its rules count')
+                    continue
                 print(f'skip #{n}: the runs its branch rules count could not be read')
                 continue
+            p = ruled
             kind, reds, waiting = self.verdict(p)
             running = self.unfinished_anywhere(p) | set(waiting)
             if kind == 'green' and not running:
                 why = self.rules_problem(p)   # the owner's token may pass the rules: no merge past one not judged here
+                if why and isinstance(self.rules(p.get('baseRefName') or ''), str) and self.limited(p, mark):
+                    waits[n] = why   # a read refused for the rate limit is no skip: tried again after the reset
+                    print(f'#{n}: every check passed, but {why}')
+                    continue
                 if why:
                     print(f'skip #{n}: every check passed, but {why}')
                     if not dry and not isinstance(self.rules(p.get('baseRefName') or ''), str):   # a failed read: next run
@@ -732,6 +801,8 @@ class FastLane:
                 got = None if dry else self.merge(n, head)
                 if got:
                     merged += 1
+                elif got is None and len(self.hits) > mark:   # the merge call refused for the rate limit (merge())
+                    waits[n] = self.hits[-1][2]
                 elif got is False:
                     self.q.tell(n, head, f'merge refused by GitHub (merge state {p.get("mergeStateStatus")})',
                                 'Every required check passed but GitHub refused the merge (the queue\'s log has its '
@@ -771,4 +842,41 @@ class FastLane:
             if not dry and self.bypass(p, reds, judged):
                 merged += 1
         print(f'fast lane: {merged} merged')
+        if waits:
+            return self.after_limit(waits, dry, env, only is not None)
         return 0
+
+    def after_limit(self, waits, dry, env, follow_up):
+        """The green pull requests GitHub's rate limit kept from merging (waits): one line saying which and until when,
+        then one wait in this run until GitHub takes calls again and one more sweep of them (no timer, no event
+        needed). A follow-up that meets the limit again says so and leaves them to the next event: never a loop."""
+        names = '#' + ', #'.join(map(str, sorted(waits)))
+        first = next(iter(waits.values()))[:150]
+        if follow_up:
+            print(f'::warning::fast lane: {names} still wait for GitHub\'s rate limit after the one follow-up '
+                  f'({first}): the next event judges them')
+            return 0
+        if dry:
+            print(f'fast lane: {names} wait for GitHub\'s rate limit ({first}): a real run waits for the reset and '
+                  'judges them once more')
+            return 0
+        wait = self.limit_seconds()
+        if wait > LIMIT_WAIT_MAX:
+            print(f'::warning::fast lane: {names} wait for GitHub\'s rate limit ({first}) for {wait} s, longer than '
+                  f'{LIMIT_WAIT_MAX} s: the next event judges them')
+            return 0
+        until = time.strftime('%Y-%m-%d %H:%M:%SZ', time.gmtime(now() + wait))
+        print(f'fast lane: {names} wait for GitHub\'s rate limit ({first}) until {until}: this run waits {wait} s, '
+              'then judges them once more')
+        self.q.sleep(wait)
+        return FastLane(self.q).sweep(False, env, only=set(waits))
+
+    def limit_seconds(self):
+        """Seconds to wait for every token and API GitHub refused this run for its rate limit: one probe each (a
+        refused call costs nothing), whose answer names when (limit_wait); at least LIMIT_PAUSE."""
+        waits = []
+        for token in sorted({t for t, _, _ in self.hits}):
+            call = self.q.gh if token == 'read' else self.q.gh_write
+            for probe in (('api', '-i', f'repos/{self.repo}'), ('api', '-i', 'graphql', '-f', GRAPHQL_PROBE)):
+                waits.append(limit_wait(call(*probe)))
+        return max([w for w in waits if w] + [LIMIT_PAUSE])

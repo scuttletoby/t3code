@@ -1571,6 +1571,22 @@ issue names the pull request). Old or empty state: the fast lane keeps nothing b
 left in `--state-file` is finished first. The lens gate (`head_check`), when a project keeps one, is a required check
 like any other and is never bypassed.
 
+GitHub's rate limit: the queue's token is a user's, and everything else that works as that user takes from the same
+hourly budget. A green pull request whose rules read, check runs read or merge call GitHub refused for its rate limit
+(the hourly one or a secondary one) is not skipped and not told. The run says in one line which pull requests wait and
+until when, `fast lane: #12 wait for GitHub's rate limit (...) until 2026-12-23 14:05:00Z: this run waits 1830 s, then
+judges them once more`, waits in the same run, then sweeps those pull requests once more and merges them if they are
+still green: no timer, no other event and no hand start. The time comes from the refusal itself (`Retry-After`, or
+`X-RateLimit-Reset` with nothing left), read by one probe per token and API (REST and GraphQL), never from
+`GET /rate_limit`, whose count can be wrong; with no time named (a secondary limit) it waits 60 s, and never more than
+3,660 s (the hour resets by then; a later time is left to the next event). One follow-up only: refused again, it says so
+(`::warning::`) and the next event judges them, so a queue that keeps meeting the limit does not loop. The cost: the
+queue job holds its runner (and the concurrency group, where new events wait as one pending run) while it waits, up to
+an hour; in that hour the write token, which every merge needs, could merge nothing anyway. A real refusal by the
+rules stays a skip. When the follow-up runs, every pull request it names is judged anew: merged or closed is gone,
+a new head, a red check or a rule that now refuses is judged as on any run. A run stopped during the wait (cancelled,
+timed out) has merged nothing in the wait; the next run judges every pull request. Callers change nothing.
+
 Run it on events, never on a timer (see "Use it"): after the CI workflow completes, when a pull request is armed,
 labelled or marked ready, on a commit status, and on a push to the base branch.
 

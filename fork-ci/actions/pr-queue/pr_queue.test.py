@@ -7277,6 +7277,50 @@ class FastLane(unittest.TestCase):
                 else:
                     self.assertNotIn('was refused', out)
 
+    LIMIT_NOW = 1798030000
+    LIMITED = 'gh: API rate limit exceeded for user ID 1. (HTTP 403)'
+
+    def limit_sweep(self, gh, refused, resets=True):
+        """One real sweep where the write token's calls `refused` (a predicate on the call) are refused for GitHub's
+        hourly limit, which resets 1800 s on when the run sleeps (resets) or never. Returns (exit code, out, sleeps)."""
+        sleeps, reset = [], self.LIMIT_NOW + 1800
+        def write(*a):
+            on = not (resets and sleeps)
+            if a[:2] == ('api', '-i'):   # the probe: GitHub's refusal and its headers, or a plain answer
+                return argparse.Namespace(returncode=1, stdout=f'HTTP/2.0 403 Forbidden\r\nX-RateLimit-Remaining: 0\r\n'
+                                          f'X-RateLimit-Reset: {reset}\r\n\r\n{{}}', stderr=self.LIMITED) if on \
+                    else ok('HTTP/2.0 200 OK\r\nX-RateLimit-Remaining: 4999\r\n\r\n{}')
+            return failed(self.LIMITED) if on and refused(a) else gh(*a)
+        with tempfile.TemporaryDirectory() as d, unittest.mock.patch.object(Q.fast_lane, 'now', lambda: self.LIMIT_NOW):
+            q = make_queue(d, cfg=self.CFG, sleeps=sleeps)
+            q.gh, q.gh_write = gh, write
+            code, out = run_quiet(lambda: Q.fast_lane.FastLane(q).sweep(False, {}))
+        return code, out, sleeps
+
+    def test_a_green_pr_the_rate_limit_kept_from_merging_merges_after_the_reset_in_the_same_run(self):
+        # #2654 S1-S4: a call refused for the rate limit between "every check passed" and "merged" is no skip and is
+        # told nothing; the run says until when, waits for the reset the refusal names and merges it, no event needed.
+        # A pull request with a rule that really refuses it stays a skip.
+        for name, refused in (('rules read', lambda a: '/rules/branches/' in ' '.join(a)),
+                              ('merge call', lambda a: a[:3] == ('api', '-X', 'PUT'))):
+            with self.subTest(name):
+                gh = FastGh([self.pr(1), self.pr(2, reviewDecision='CHANGES_REQUESTED')])
+                code, out, sleeps = self.limit_sweep(gh, refused)
+                self.assertEqual(code, 0, out)
+                self.assertEqual(sleeps, [1801], out)
+                self.assertEqual([k for k in gh.kinds() if k[1] == 'merge'], [('pr', 'merge', '1', False)], out)
+                self.assertNotIn(1, gh.comments, out)
+                # one line: which wait (#2 too when the rules could not be read at all) and until when
+                self.assertRegex(out, r"fast lane: #1(, #2)? wait for GitHub's rate limit \(.*\) until 2026-")
+                self.assertNotIn('skip #1', out)
+                self.assertIn('skip #2: every check passed, but a review requests changes', out)
+
+    def test_a_rate_limit_that_lasts_past_the_reset_gets_one_follow_up_never_a_loop(self):
+        gh = FastGh([self.pr(1)])
+        code, out, sleeps = self.limit_sweep(gh, lambda a: a[:3] == ('api', '-X', 'PUT'), resets=False)
+        self.assertEqual((code, sleeps, gh.kinds()), (0, [1801], []), out)
+        self.assertIn("::warning::fast lane: #1 still wait for GitHub's rate limit after the one follow-up", out)
+
     def test_a_conflict_is_told_once_per_head_and_never_merged(self):
         gh = FastGh([self.pr(1, mergeStateStatus='DIRTY')])
         self.sweep(gh)
