@@ -1941,6 +1941,7 @@ class Filler:
         self.keep_latency = False   # a run sets it: each pass's linked read times go to latency_file (status reads)
         self.readings = {}      # machine -> its memory this pass: a dict, None (no reading there) or why it failed
         self.full_why = {}      # machine -> why not even a light start fits there this pass
+        self.mem_bars = {}      # machine -> (MB, item id, kind): the least its capacity gate refused this pass (gate)
         self.slow = {}          # machine -> why: a start there got no answer in time; nothing more is asked there
         self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
         self.run_rooms = {}     # repo -> [hosted jobs the run cap still allows, hosted jobs in 10 minutes, in the
@@ -5208,6 +5209,18 @@ class Filler:
         with neither never passes for it: nothing there says how much it would ask for. A command that takes the MB
         number answers for it: its exit code decides and a `free` rule can only refuse more (#882 S7: the filler
         and t3-capacity give one answer; a `free` rule once passed an 8192 MB item t3-capacity refused)."""
+        rule = self.capacity_rule(name, kind, mb)
+        if rule is None:
+            return None
+        command, free, mb_arg, need, why = rule
+        if why:
+            return why
+        why = self.capacity_check(name, command, free, verdict=mb_arg)
+        return f'waiting for {need} MB on {name}: {why}' if why and mb is not None else why
+
+    def capacity_rule(self, name, kind, mb=None):
+        """What capacity() runs, without running it: (command, free, mbArg, the MB it asks for or None when its
+        rule names none, why it cannot be asked or None), or None when the machine has no rule for the kind."""
         cap = (self.cfg['machines'][name].get('capacity') or {})
         rule = cap.get(kind, cap.get('default'))
         if not rule:
@@ -5225,7 +5238,7 @@ class Filler:
                 free = dict(free, **{k: n})
             if bad:
                 why = f'{name} capacity unreadable ({bad[0]} {json.dumps(bad[1])} is not a whole number of MB)'
-                return f'waiting for {mb} MB on {name}: {why}' if mb is not None else why
+                return command, free, None, None, f'waiting for {mb} MB on {name}: {why}' if mb is not None else why
         mb_arg = rule['mbArg'] is True if 'mbArg' in rule else os.path.basename(command[0]) == 't3-capacity'
         swapped = mb_arg and len(command) > 1 and re.fullmatch(r'[0-9]+', command[-1]) is not None
         asked = []
@@ -5236,10 +5249,31 @@ class Filler:
             free['availableMb'] = max(mb, free['availableMb'])
             asked.append(free['availableMb'])
         if mb is not None and not swapped and not free:
-            return (f'waiting for {mb} MB on {name}: its capacity rule ({" ".join(command)}) does not end in an MB '
-                    'number to replace (a t3-capacity command, or "mbArg": true)')
-        why = self.capacity_check(name, command, free, verdict=mb_arg)
-        return f'waiting for {max(asked)} MB on {name}: {why}' if why and mb is not None else why
+            return command, free, mb_arg, None, (
+                f'waiting for {mb} MB on {name}: its capacity rule ({" ".join(command)}) does not end in an MB '
+                'number to replace (a t3-capacity command, or "mbArg": true)')
+        if not asked:
+            asked = ([int(command[-1])] if swapped else []) + ([free['availableMb']] if free else [])
+        return command, free, mb_arg, max(asked, default=None), None
+
+    def gate(self, name, it):
+        """capacity() for an item in the pass's order (#2695). Once the gate refused an earlier item there for its
+        MB, no later item asking as much or more is asked: memory that comes free goes to the earlier one, first
+        again next pass. A smaller one is asked, and waits too when the refused MB now fit."""
+        kind, mb = it['kind'], it.get('capacityMb')
+        rule = self.capacity_rule(name, kind, mb)
+        need = rule[3] if rule and not rule[4] else None
+        bar = self.mem_bars.get(name)
+        if bar and need is not None and need >= bar[0]:
+            return f'{name} keeps its memory for {bar[1]} (refused {bar[0]} MB there this pass)'
+        why = self.capacity(name, kind, mb)
+        if why:
+            if need is not None and 'capacity unreadable' not in why:   # a refusal for memory, not a broken rule
+                self.mem_bars[name] = (need, it['id'], kind)
+            return why
+        if bar and not self.capacity(name, bar[2], bar[0]):
+            return f'{name} has {bar[0]} MB again for {bar[1]}, which goes first next pass'
+        return None
 
     def capacity_check(self, name, command, free, verdict=False):
         rc, out = self.w.run(command)
@@ -6954,7 +6988,7 @@ class Filler:
                 self.fill_tiered(it, key, src, keep, ranked, counts, full, reasons, backing, backed)
                 continue
             for _, _, name in ranked:
-                r = self.capacity(name, it['kind'], it.get('capacityMb'))
+                r = self.gate(name, it)
                 account = skipped = None
                 if not r:
                     account, skipped = self.pick_account(name, it)
@@ -7054,7 +7088,7 @@ class Filler:
             entry_reasons = []
             for name in list(active):
                 if name not in cap_cache:
-                    cap_cache[name] = self.capacity(name, it['kind'], it.get('capacityMb'))
+                    cap_cache[name] = self.gate(name, it)
                 if cap_cache[name]:
                     entry_reasons.append(cap_cache[name])
                     continue
