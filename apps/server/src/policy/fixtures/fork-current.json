@@ -227,7 +227,8 @@
         "errorGraceSeconds": 900,
         "maxErrorWakesPerSweep": 3,
         "keepEndedHours": 24,
-        "stoppedHandOverHours": 24
+        "stoppedHandOverHours": 24,
+        "keepCacheWarmPings": 8
       },
       "locked": true
     }

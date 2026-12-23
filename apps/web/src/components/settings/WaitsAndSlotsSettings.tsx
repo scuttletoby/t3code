@@ -73,6 +73,7 @@ const ADVANCED_WAIT_FOR_KEYS = new Set<string>([
   "maxErrorWakesPerSweep",
   "keepEndedHours",
   "stoppedHandOverHours",
+  "keepCacheWarmPings",
 ]);
 const ADVANCED_AGENT_SLOTS_KEYS = new Set<string>(["reserveSeconds", "startGraceSeconds"]);
 

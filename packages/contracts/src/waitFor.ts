@@ -66,6 +66,12 @@ export const WaitForSettings = Schema.Struct({
    * stopped, its wake goes to its parent instead.
    */
   stoppedHandOverHours: positiveIntDefault(24),
+  /**
+   * Fork: an idle delegated child with an open wait gets a one-line turn shortly before its
+   * Claude prompt cache expires (1 h), so the wake reads the cache instead of writing the whole
+   * context again; at most this many such turns in a row. 0: never.
+   */
+  keepCacheWarmPings: nonNegativeIntDefault(8),
 });
 export type WaitForSettings = typeof WaitForSettings.Type;
 
@@ -253,6 +259,7 @@ export const WaitForSettingsPatch = Schema.Struct({
   maxErrorWakesPerSweep: PositiveIntPatch,
   keepEndedHours: NonNegativeIntPatch,
   stoppedHandOverHours: PositiveIntPatch,
+  keepCacheWarmPings: NonNegativeIntPatch,
 } satisfies Record<keyof WaitForSettings, unknown>);
 export type WaitForSettingsPatch = typeof WaitForSettingsPatch.Type;
 
