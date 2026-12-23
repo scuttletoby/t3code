@@ -1,5 +1,6 @@
 {
   "format": "capacity-vectors/1",
+  "growthRoom": { "keptGrowths": 2, "agentsPerKeptGrowth": 3 },
   "//": "Cases every capacity evaluator must answer the same way. Expected values are worked by hand from the rule (each why says how), never copied from an evaluator. Format: README.md beside this file.",
   "factSets": {
     "owing-agents-12gb": {
@@ -4654,6 +4655,100 @@
         "admit": false,
         "reason": "budget",
         "level": "ok"
+      }
+    },
+    {
+      "name": "#1816: 6 idle writers keep the shipped growth room",
+      "why": "The shipped growth room (keptGrowths 2, agentsPerKeptGrowth 6). Margin 1572. Each writer owes its usual 384 - 200 = 184 (6 x 184 = 1104) and max(2, ceil(6 / 6)) = 2 their rest to the learned 1976 (2 x 1592): owed 4288, free 9128 - 1572 - 4288 = 3268. Holds keptGrowths: 1 or 3 change it.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "shippedGrowthRoom": true,
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "level": "ok",
+        "marginMb": 1572,
+        "owedMb": 4288,
+        "freeMb": 3268,
+        "costMb": 1976
+      }
+    },
+    {
+      "name": "#1816: 12 idle writers keep the shipped growth room",
+      "why": "The shipped growth room. 12 x 184 = 2208 and max(2, ceil(12 / 6)) = 2 rests of 1592: owed 5392, free 9128 - 1572 - 5392 = 2164, above the 1976 a writer costs. Holds agentsPerKeptGrowth from below: at 5, ceil(12 / 5) = 3.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "shippedGrowthRoom": true,
+      "expect": {
+        "admit": true,
+        "reason": "fits",
+        "level": "ok",
+        "marginMb": 1572,
+        "owedMb": 5392,
+        "freeMb": 2164,
+        "costMb": 1976
+      }
+    },
+    {
+      "name": "#1816: 13 idle writers keep the shipped growth room",
+      "why": "The shipped growth room. 13 x 184 = 2392 and max(2, ceil(13 / 6)) = 3 rests of 1592: owed 7168, free 9128 - 1572 - 7168 = 388, under the 1976 a writer costs; 13 agents are above the floor of 2. Holds agentsPerKeptGrowth from above: at 7, ceil(13 / 7) = 2.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 },
+          { "kind": "agent-writer", "demandMb": 200, "runSeconds": 600 }
+        ]
+      },
+      "ask": { "kind": "agent-writer" },
+      "learned": { "agent-writer": { "mb": 1976 }, "job-build": { "mb": 1024 } },
+      "shippedGrowthRoom": true,
+      "expect": {
+        "admit": false,
+        "reason": "budget",
+        "level": "ok",
+        "marginMb": 1572,
+        "owedMb": 7168,
+        "freeMb": 388,
+        "costMb": 1976
       }
     }
   ]

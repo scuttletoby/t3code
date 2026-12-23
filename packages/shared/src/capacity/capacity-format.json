@@ -126,6 +126,7 @@
         "learned?": "@learned",
         "floors?": "@perGroup",
         "ceilings?": "@perGroup",
+        "shippedGrowthRoom?": "bool",
         "expect": {
           "object": {
             "admit?": "bool",
@@ -147,6 +148,7 @@
     "vectors": {
       "object": {
         "format": "=capacity-vectors/1",
+        "growthRoom?": { "object": { "keptGrowths": "uint", "agentsPerKeptGrowth": "uint" } },
         "factSets": { "map": "@facts" },
         "vectors": { "array": "@vector", "minItems": 1 }
       }
