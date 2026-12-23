@@ -43,6 +43,7 @@ import {
   MAX_HAND_OVERS,
   MAX_OPEN_WAITS,
   messageText,
+  nextJudgeAt,
   nextWaitState,
   shouldPruneWait,
   validateWaitSpec,
@@ -1049,7 +1050,15 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
             yield* carry(waitId, started);
           } else if (started !== null) {
             // Not checked here: the next sweep judges it, and before the waits it judged last time.
-            nextCheckAt.set(waitId, now + intervalMs(target, projectId, settings));
+            nextCheckAt.set(
+              waitId,
+              nextJudgeAt({
+                now,
+                intervalMs: intervalMs(target, projectId, settings),
+                deadline: deadline.deadlineAt,
+                judgement,
+              }),
+            );
           }
           yield* onChange;
           return waitingResult(record, false);
@@ -1574,7 +1583,15 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
           const wait = loaded.contents.waits.find((candidate) => candidate.id === id);
           // Pruned while it was judged.
           if (wait === undefined) continue;
-          nextCheckAt.set(id, now + intervalMs(targetOf(wait), timingProject(wait), settings));
+          nextCheckAt.set(
+            id,
+            nextJudgeAt({
+              now,
+              intervalMs: intervalMs(targetOf(wait), timingProject(wait), settings),
+              deadline: Date.parse(wait.deadlineAt),
+              judgement,
+            }),
+          );
           judgements.set(id, judgement);
           // Null when it is no longer `waiting` (a cancel came in between) or nothing changed.
           const transition = nextWaitState(
