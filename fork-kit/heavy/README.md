@@ -316,7 +316,10 @@ and how much memory each starts with, so a project can drop its own build-slot l
 
 - `kinds` (required): the `--kind` names in the class; a kind is in one class at most. Jobs without `--kind`, and
   kinds in no class, are not counted. A dotted sub-kind (`gradle.app`) is in its longest listed prefix's class
-  (`gradle`) unless it is listed itself.
+  (`gradle`) unless it is listed itself. So a class's `mb` and `maxJobs` hold for the sub-kinds of its kinds too:
+  where sub-kinds ask their own `--mb` (`build.gradle.deploy` below `build.gradle`, a job that only holds a place
+  below `gradle`), leave `mb` out (the class then only counts) or list them in a class of their own, one by one
+  (`gradle.fork-a` is not below a listed `gradle.fork`: its dotted parts are `gradle` and `fork-a`).
 - `maxJobs` (default 0, no count cap): a job of the class starts only while fewer than `maxJobs` jobs of the class
   run or wait ahead of it and fit. Memory still decides too: a class with room left waits when memory is short.
   A waiter whose class is full keeps no room and holds nobody (not even past the pass limit): jobs of other
@@ -1259,6 +1262,41 @@ where a project binds the file stay in that project's own config.
 - **Two callers at once:** one unpacks (it holds a lock on the folder, which the kernel drops when it is killed); the
   other does not wait but uses a folder in `$TMPDIR` for that run.
 
+## One-file install (`sbin/heavy-pack`)
+
+For a machine that cannot fetch the kit itself (a CI runner in a WSL distro that gets its files piped in over ssh),
+`heavy-pack [--sha RELEASE_SHA] OUT` writes the whole kit of one release as one Python file (0755): every file
+heavy-install installs, packed as `t3-capacity-pack` packs (the same code), and the release sha. Without `--sha` the
+sha is the name of the kit's own folder, so on a host with the kit
+`/usr/local/libexec/heavy/current/sbin/heavy-pack OUT` packs the release in use there; the same release packs the
+same bytes, so a second pack gives the file's sha256. The file is the installer, the check and nothing else: it
+runs the kit's own `sbin/heavy-install`, so there is one source and one install path.
+
+```sh
+FILE install --memory-auto [--sweep-timer] [--core-limit SIZE] [--replace-t3-capacity]   # as root
+FILE check --user <job user>          # read-only, safe while jobs run; exit 0 OK, 1 a problem or drift
+FILE sha                              # the release it holds
+```
+
+What the machine needs, each refused or reported in one line with what to do: root for `install` (and for
+`check --user`); systemd as PID 1 (WSL: `[boot] systemd=true`); cgroup v2 with the memory controller (WSL:
+`kernelCommandLine = cgroup_no_v1=all` in `.wslconfig` where the distro mounts v1); `systemctl` and `systemd-run`;
+`python3`. Per user whose jobs run under heavy (`check --user`): its systemd user manager runs (`loginctl
+enable-linger`, or the runner starts `user@<uid>.service`), the memory controller is delegated to it, and as that
+user `heavy --self-check` (the slice is loaded and capped: install with `--memory-auto` or `--memory-max`, then that
+user's manager reloads or starts again) and `heavy queue --json` (the machine file) pass. No umask is needed: the file
+unpacks under 022 and heavy-install sets 022 itself; heavy makes each user's folders 0700 whatever that user's umask.
+The machine file is optional: none, or one with no `heavy` section, means the defaults; one that is not valid (an
+empty file) is named by `check --user` and refuses queued jobs until it is fixed (the kit never writes it).
+
+- **Runs again:** heavy-install's own rerun (nothing changes for the same release). **Stops half-way:** the
+  unpacked folder (in `$TMPDIR`) is removed on any end but SIGKILL; heavy-install switches the release last, so the
+  release in use stays until a whole install, and the next run finishes it.
+- **An older file or kit:** `check` says `DRIFT` when the release in use is not the file's, or its folder's bytes
+  differ from the file's; `install` with the newer file moves it on. A job that runs keeps its release's folder (no
+  install removes one). A plain `/usr/local/bin/t3-capacity` (the one-file pack a runner had) stays as it is unless
+  `--replace-t3-capacity` (heavy-install keeps it and puts it back on uninstall).
+
 ## Memory caps from the machine (`--memory-auto`)
 
 With `--memory-auto` the installer writes the slice's caps from this machine's memory, not from numbers someone
@@ -1404,7 +1442,8 @@ or failing `heavy` scripts. The test-only settings (`HEAVY_FACTS_ROOT`, `T3_CAPA
 environment changes nothing. Its red checks take out of a copy of `lib/heavy_facts.py` the agent-scope count,
 unknown kinds as jobs and the folder's trailing `/`, and show the test for each then fails.
 
-`python3 -I -B fork-kit/heavy/tests/install.test.py` (the installer on a fake host in a temporary folder, no root)
+`python3 -I -B fork-kit/heavy/tests/install.test.py` (the installer, and the one-file install of `heavy-pack`, on a
+fake host in a temporary folder, no root)
 and `python3 -I -B fork-kit/heavy/tests/heavy.test.py` (the wrapper with the real systemd user manager and a slice
 with a memory limit, `HEAVY_TEST_SLICE`, default `heavy.slice`; it skips without one, and fails instead with
 `HEAVY_REAL_TESTS=1`, as in CI). `HEAVY_TEST_BIN=fork-kit/heavy/tests/old-heavy.sh` runs the wrapper tests against

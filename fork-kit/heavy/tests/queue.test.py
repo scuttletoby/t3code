@@ -1532,6 +1532,58 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('class build', why)
 
+    def test_a_class_mb_replaces_its_sub_kinds_mb_and_a_class_without_mb_keeps_each_kinds_own(self):
+        """#834: a class that lists a kind also holds its dotted sub-kinds (gradle.fork-a below gradle,
+        build.gradle.deploy below build.gradle), and the class's mb replaces their own --mb (a holder's tiny learned
+        peaks never lower it). A sub-kind in a class of its own, or a class with no mb, keeps each job's --mb."""
+        hq = self.hq()
+        with_mb = {'gradle': {'kinds': ['gradle'], 'maxJobs': 1, 'mb': 2048}}
+        q = self.queue(classes=with_mb)
+        hq.record_peak(q, 'gradle.fork-a', 2)          # a job that only holds a place
+        self.assertEqual(q.reservation('gradle.fork-a', 3072)[0], 2048)    # the class's mb, not its --mb
+        self.other('gradle.fork-a', 500, 'admitted')
+        ok, why, _ = self.decide_kind('gradle', 500, classes=with_mb)
+        self.assertFalse(ok)                        # and it takes the class's one place
+        self.assertIn('class gradle', why)
+        own = {**with_mb, 'holders': {'kinds': ['gradle.fork-a', 'gradle.fork-b']}}
+        q = self.queue(classes=own)
+        self.assertEqual(q.reservation('gradle.fork-a', 3072)[0], 3072)    # listed itself: its own --mb again
+        self.assertEqual(q.reservation('gradle', 3072)[0], 2048)
+        ok, why, _ = self.decide_kind('gradle', 500, classes=own)
+        self.assertTrue(ok, why)
+        # no mb: the class only counts, every kind of it keeps its own --mb (a sub-kind too)
+        count = {'builds': {'kinds': ['build.gradle', 'build.gradle.deploy'], 'maxJobs': 1}}
+        cfg = hq.settings(self.machine({'version': 1, 'heavy': {'queue': {'classes': count}}}), os.getuid())
+        self.assertEqual(cfg['classes'], count)     # valid as the machine file writes it
+        q = self.queue(classes=count)
+        self.assertEqual([q.reservation(k, mb)[0] for k, mb in (('build.gradle', 2560), ('build.gradle.deploy', 1024),
+                                                                ('gradle', 2048), ('gradle.fork-a', 3072))],
+                         [2560, 1024, 2048, 3072])
+        self.assertEqual(hq.class_of(q.cfg, 'gradle.fork-a'), (None, None))      # in no class: not counted
+        self.other('build.gradle.deploy', 500, 'admitted')
+        ok, why, _ = self.decide_kind('build.gradle', 500, classes=count)
+        self.assertFalse(ok)                        # the two share the one place
+        self.assertIn('class builds', why)
+        ok, why, _ = self.decide_kind('gradle.fork-b', 500, classes=count)
+        self.assertTrue(ok, why)
+
+    def test_a_missing_old_or_empty_machine_file(self):
+        hq = self.hq()
+        none = os.path.join(tempfile.mkdtemp(prefix='heavy-queue-machine-'), 'machine.json')
+        os.chmod(os.path.dirname(none), 0o755)
+        self.addCleanup(shutil.rmtree, os.path.dirname(none), True)
+        for data in (None, {'version': 1}, {'version': 1, 'heavy': {'sweep': {'stop': True}}}):  # missing, old ones
+            with self.subTest(data=data):
+                path = none if data is None else self.machine(data)
+                self.assertEqual(hq.settings(path, os.getuid()), hq.default_settings())
+        empty = self.machine({})
+        with open(empty, 'w'):
+            pass                                    # cut short to nothing: refused, named, one line (no guess)
+        with self.assertRaises(hq.Refused) as e:
+            hq.settings(empty, os.getuid())
+        self.assertIn(empty, str(e.exception))
+        self.assertNotIn('\n', str(e.exception))
+
     def test_bad_classes_are_refused_in_one_line(self):
         hq = self.hq()
         ok = {'build': {'kinds': ['gradle', 'npm-build'], 'maxJobs': 2, 'mb': 6144}, 'test': {'kinds': ['e2e']}}
