@@ -205,6 +205,13 @@ class EveryTestRuns(Fixture):
         self.labels([], auto_merge={'merge_method': 'squash'})
         self.runs_all('auto-merge is on', changed=['fork-kit/alpha/lib/a.py'])
 
+    def test_a_head_run_reads_its_pull_request_from_pr_event_path(self):
+        # #2228: a head run's own event is a dispatch; fork-tests.yml's resolve step writes its pull request there.
+        pr_event = os.path.join(self.tmp, 'head-run-event.json')
+        with open(pr_event, 'w') as f:
+            json.dump({'pull_request': {'auto_merge': {'merge_method': 'squash'}}}, f)
+        self.runs_all('auto-merge is on', changed=['fork-kit/alpha/lib/a.py'], extra={'PR_EVENT_PATH': pr_event})
+
     def test_an_event_without_labels_it_can_read(self):
         with open(self.event, 'w') as f:
             f.write('{"pull_request": 5}')

@@ -46,7 +46,7 @@
 #     and MERGEABLE: fork:merge-ready when it is off and was not taken off (once per head, $FF), then at most ONE head
 #     run per head ($HR): `gh workflow run <workflows.pullRequest> --ref <the PR's branch> -f ref=<head> -f head=true` (12-19:
 #     no label starts a run any more; the head run tests the PR's merge commit and posts fork-full-result on the head,
-#     which makes it GREEN). A head run is the full suite (every job), so at most MF_HEAD_RUNS (2) are sent per conveyor call (failed dispatches do not count), and
+#     which makes it GREEN). A head run runs what the PR's own run would for its change (#2228); still at most MF_HEAD_RUNS (2) are sent per conveyor call against a burst (failed dispatches do not count), and
 #     none while a run of that workflow on the head is unfinished. A finished head run (workflow_dispatch) on the head,
 #     whoever sent it, with the head still CHEAP (no passed fork-full-result): logged once ("ended"), never re-sent
 #     (push, or re-run it by hand). A refusal that cannot change for that commit (its workflow file has no
@@ -262,7 +262,7 @@ add_ready(){ # <n> <head> <what>: put fork:merge-ready on (the merge switch; it 
     log "#$1 fast: $3 at ${2:0:12}: $READY added"
   else log "#$1 fast: could not add $READY at ${2:0:12}: next run"; return 1; fi
 }
-head_run(){ # <n> <head> <what>: at most one full run of $FULLWF at this head (its head run, as schedule-kick's:
+head_run(){ # <n> <head> <what>: at most one head run of $FULLWF at this head (its head run, as schedule-kick's:
   # dispatched on the PR's branch, it tests the PR's merge commit and posts its checks on the head). $HR: "<n> <head>"
   # once GitHub took it; "refused" / "ended" (a finished workflow_dispatch run of it on the head, whoever sent it) /
   # "error", each logged once (header). Non-zero when nothing was sent or recorded (tried again next run).
@@ -278,14 +278,14 @@ head_run(){ # <n> <head> <what>: at most one full run of $FULLWF at this head (i
     return 0
   fi
   grep -qxF "$n $h" "$HR" 2>/dev/null && return 0   # sent, not listed yet
-  [ "$HRN" -lt "$HEADMAX" ] || return 1   # a head run is the full suite: at most MF_HEAD_RUNS per conveyor call
-  # Read now, not from the list: a head run is the full suite, worth one light read to never run it on a moved head.
+  [ "$HRN" -lt "$HEADMAX" ] || return 1   # against a burst: at most MF_HEAD_RUNS per conveyor call
+  # Read now, not from the list: one light read to never run it on a moved head.
   br=$(gh_ pr view "$n" -R "$R" --json headRefName,headRefOid --jq "select(.headRefOid==\"$h\")|.headRefName" 2>/dev/null)
   [ -n "$br" ] || { log "#$n fast: head moved or unreadable before its head run at ${h:0:12}: next run"; return 1; }
   if o=$(gh_ workflow run "$FULLWF" -R "$R" --ref "$br" -f ref="$h" -f head=true 2>&1); then
     HRN=$((HRN + 1))   # only runs GitHub took count: a head that keeps failing never blocks the others
     sed -i "/^$n $h error\$/d" "$HR" 2>/dev/null; echo "$n $h" >>"$HR"
-    log "#$n fast: $3 at ${h:0:12}: head run of $FULLWF dispatched (the full suite runs on the PR's merge commit)"; return 0
+    log "#$n fast: $3 at ${h:0:12}: head run of $FULLWF dispatched (the jobs its change needs run on the PR's merge commit)"; return 0
   fi
   o=$(tr -s '\n' ' ' <<<"$o" | cut -c1-200)
   case "$o" in
