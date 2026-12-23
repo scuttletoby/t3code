@@ -2801,8 +2801,8 @@ class FirstJob(Case):
                      meminfo=self.m.root + '/proc/meminfo', queue_root=self.m.queue, state_dir=state)
         answers = []
 
-        def capacity(kind, mb):
-            code, d = self.facts('--kind', kind, '--mb', str(mb), '--fresh')
+        def capacity(kind, mb, step=None):          # heavy's own check: its ticket's step goes with it (#2650)
+            code, d = self.facts('--kind', kind, *(['--step', step] if step else []), '--mb', str(mb), '--fresh')
             answers.append((d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['freeMb']))
             return code == hf.EXIT_FREE, d.get('reason', 'free'), d.get('level')
         q = hq.Queue(box, hq.machine_file.fields({}, hq.SETTINGS, 'test'), out=lambda m: None, capacity=capacity)
@@ -2931,8 +2931,8 @@ class FirstJob(Case):
         ends = []
         self.addCleanup(lambda: [hq.close(t) for t in ends])
 
-        def capacity(kind, mb):
-            code, d = self.facts('--kind', kind, '--mb', str(mb), '--fresh')
+        def capacity(kind, mb, step=None):          # heavy's own check: its ticket's step goes with it (#2650)
+            code, d = self.facts('--kind', kind, *(['--step', step] if step else []), '--mb', str(mb), '--fresh')
             verdict, held, _ = hf.hold(f'{kind}:{mb}', 'free' if code == hf.EXIT_FREE else 'busy',
                                        now_ms=int(clock[0] * 1000), folder=holds, who=f'{kind}-{mb}')
             return verdict == 'free', held or d.get('reason', 'free'), d.get('level')
