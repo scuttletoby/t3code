@@ -783,6 +783,15 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   - A caller that is not root cannot see another person's working folders, so their reservations hold their whole
     size, and their agents' debts are counted too. That is stricter than a caller with a user manager, never looser.
 
+  macOS (`tier: "macos"`, a note): no cgroups and no PSI, so the system's own tools answer: available memory from
+  `vm_stat` (free, inactive and speculative pages), the OS memory pressure level from
+  `sysctl kern.memorystatus_vm_pressure_level` (normal ok, warn elevated, critical severe), swap not counted (its
+  files grow on demand). This user's T3 agents come from `ps -A -E` (T3 starts each agent with `T3CODE_THREAD_ID`
+  and all it starts inherit it): one writer per thread id, its demand the RSS of its processes added up. Other
+  users' work and reservations cannot be seen there (a single-user Mac has none). When `vm_stat`, the pressure
+  level or `ps` gives no answer (a hang is cut off after 2 s), the tier is Basic: never free. Installed per user,
+  without root ([macOS, per user](#macos-per-user-install-user)); heavy jobs need systemd and do not run there.
+
   Without cgroup v2, or without both a user manager and `user.slice` (Basic), agents and other users' work cannot
   be counted, so the answer is never free and every `fits` is 0 (a note says why). An other user's folder that
   exists but cannot be listed is Basic too. heavy's own check refuses at once where the machine's cgroups make it
@@ -1235,6 +1244,25 @@ To retire it: keep a copy (`mv ~/.local/bin/t3-capacity ~/t3-capacity.wrapper.ba
 `command -v t3-capacity` is `/usr/local/bin/t3-capacity` and that `heavy --self-check` no longer warns, and point
 anything that names the wrapper's path (a slot filler's `command`, a script) at `/usr/local/bin/t3-capacity`. Its
 `reserve.d` stays where it is: lines without `until=` end 7 days after their file was written.
+
+## macOS, per user (`install-user`)
+
+A Mac has no systemd, so it gets `heavy facts` and `t3-capacity` only (the macos tier, Facts above), installed by
+the user who runs T3 there, without root or sudo, from a release commit's tree (`RELEASE_SHA` as above):
+
+```
+sha=RELEASE_SHA; d=$(mktemp -d) && curl -fsSL "https://codeload.github.com/FORK_OWNER/FORK/tar.gz/$sha" | tar -xz -C "$d" && python3 -I -B "$d"/*/fork-kit/heavy/sbin/heavy-install install-user --source "$d"/*/fork-kit/heavy --sha "$sha"; rm -rf "${d:?}"
+```
+
+It copies the release into `~/.local/libexec/heavy/versions/<sha>/` (this user's files, writable by no one else;
+the same manifest and self-test as root's install), switches `~/.local/libexec/heavy/current` to it and links
+`~/.local/bin/heavy` and `~/.local/bin/t3-capacity` to it (put `~/.local/bin` on PATH). A file or link there that
+the kit did not make is refused: move it away first. T3 on macOS reads the kit at
+`~/.local/libexec/heavy/current/bin/heavy` (its `capacityTier`, so a slot filler elsewhere sends writers there).
+Check: `heavy-install self-check-user`. Remove: `heavy-install uninstall-user`. Runs again: the same release is
+kept as it is, a newer one is copied beside it and switched to; a run that stopped half-way leaves a `.tmp-*`
+folder the next run removes, and the old release stays in use until the switch. Old or missing: no kit there is
+tier `none` (no writer goes there); a kit from before this one answers `basic` (never free) on macOS.
 
 ## One file (`sbin/t3-capacity-pack`)
 

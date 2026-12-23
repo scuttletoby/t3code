@@ -7977,7 +7977,7 @@ class Memory(Base):
             self.w.api.mem['env-north']['capacityTier'] = tier
             self.run_filler()
             self.assertEqual(self.started_ids(), ['l1'])
-        self.w.api.mem['env-north']['capacityTier'] = 'full'
+        self.w.api.mem['env-north']['capacityTier'] = 'macos'    # a Mac's kit (vm_stat, its pressure level): it can
         self.run_filler()
         self.assertEqual({i: self.machine_of(i) for i in self.started_ids()}, {'l1': 'north', 'w1': 'north',
                                                                                 'o1': 'north'})
