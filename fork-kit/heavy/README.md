@@ -785,7 +785,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   exists but cannot be listed is Basic too. heavy's own check refuses at once where the machine's cgroups make it
   Basic (Memory queue, above), as no wait would change them.
 
-- **Agent costs are learned:** each reading of the caller's own machine keeps, in `agent-runs.json` (heavy's state
+- **Agent costs are learned:** each reading of the caller's own machine keeps, in `agent-runs-v4.json` (heavy's state
   folder, beside its peaks), the highest demand (anon + shmem + swap from `memory.stat`, never `memory.peak`,
   which counts file cache) of each live agent scope whose unit names its kind: `t3code-claude-writer-<8 hex>.scope` or `...-light-...`. T3 names a unit so only
   for an agent's own scope whose slot its gate started with a kind (`delegate_task`'s role), which are the runs
@@ -808,9 +808,13 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   and a run of a kit before this one cost the machine-wide value as before, never one learned from fewer runs. Each
   live agent then owes its own project's cost, so the growth room (one in three) holds the largest growths of the
   agents really alive, each by its own project, and a new agent costs its caller's project's (the agent scope
-  `t3-capacity` or `heavy facts` runs in), else the machine-wide one. The file stays v3: a kit before this reads
-  every run as before and drops the keys when it writes, after which projects start over from the machine-wide
-  cost. Two
+  `t3-capacity` or `heavy facts` runs in), else the machine-wide one. Since v4 (#2641) the runs live in
+  `agent-runs-v4.json`: a kit before it (a job started before an update, a test of an old version) keeps writing
+  `agent-runs.json` and dropped every key it did not know there, so the projects never lasted while both ran. The
+  first v4 reading starts its file from `agent-runs.json` (read, never changed), so the learned costs carry over; a
+  kit before v4 then learns from its own readings only (its old runs leave its 24 hours, so it falls back to the
+  start cost, never lower). Each kit also keeps the keys of runs and live scopes it does not know (short names with
+  plain values, at most 8 per entry), so a later addition needs no new file. Two
   readers at once record a run once: under the file lock a scope that is no longer followed is followed again
   only while its cgroup is still there. Growth between two readings, or after a scope's last one, is not seen; a
   scope whose `memory.stat` cannot be read teaches nothing, so the cost stays as it was. Other users' agents cost
