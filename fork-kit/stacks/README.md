@@ -24,7 +24,9 @@ st.list()                                   # every stack and orphan: lease, con
 st.in_use()                                 # [(name, why)] of held or running stacks: the host is busy
 ```
 
-`Stacks(..., owner_alive=fn)` marks a stack stale when `fn(owner)` is `False`. `host_lock(what)` runs one step at a
+`Stacks(..., owner_alive=fn)` marks a stack stale when `fn(owner)` is `False`. `Stacks(..., optional=[service])`
+names services that come and go (a helper started per run): stopped or gone, they never make a stack stale, and
+they alone do not count as running. `host_lock(what)` runs one step at a
 time on the host (a memory check and the start after it). `hold(name, owner, token)` and `held_with(name, token)` /
 `join(name, token)` let a command the holder runs act under its hold.
 
