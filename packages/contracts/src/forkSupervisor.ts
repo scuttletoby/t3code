@@ -34,6 +34,8 @@ export const ForkSupervisorRow = Schema.Struct({
   key: Schema.String,
   /** A report event's delegated task. */
   task: Schema.optionalKey(Schema.String),
+  /** The step only a person can take, in plain words; absent: agents can handle it (no card). */
+  person: Schema.optionalKey(Schema.String),
   /** Ticks in a row the judge has given this key, this one included. */
   ticks: NonNegativeInt,
   /** Seen on two ticks in a row and not held: told now, unless it was told before. */
