@@ -114,6 +114,10 @@ describe("calm sidebar view", () => {
     const noRoles = view({ roles: new Map() });
     expect(noRoles).toEqual({ kind: "no-roles" });
     expect(calmHiddenKeys(noRoles, false, null).size).toBe(0);
+    // The assistant alone has no row to put on top: the list stays whole without it, and no hint.
+    const alone = view({ roles: roles("assistant"), assistantOn: new Set([local]) });
+    expect(alone.kind).toBe("assistant");
+    expect([...calmHiddenKeys(alone, false, null)]).toEqual([calmThreadKey(assistant)]);
   });
 
   it("role rows leave the list; the rest fold, snoozed and settled stay in their shelves", () => {
@@ -155,7 +159,7 @@ describe("calm sidebar view", () => {
     if (calm.kind !== "calm") throw new Error("expected the calm view");
     expect(calm.waitingCount).toBe(1);
     expect(calmGroupText(calm)).toEqual({ label: "Other threads (2)", waiting: "1 waiting" });
-    const quiet = view({ visible: [assistant, worker] });
+    const quiet = view({ visible: [gameLead, worker] });
     if (quiet.kind !== "calm") throw new Error("expected the calm view");
     expect(calmGroupText(quiet)).toEqual({ label: "Other threads (1)", waiting: null });
   });
@@ -178,7 +182,7 @@ describe("calm sidebar view", () => {
 
   it("a snooze that has passed folds the thread like any other", () => {
     const woke = shell("woke", site, { snoozedUntil: "2026-11-27T11:00:00.000Z" });
-    const calm = view({ visible: [assistant, woke] });
+    const calm = view({ visible: [gameLead, woke] });
     if (calm.kind !== "calm") throw new Error("expected the calm view");
     expect(calm.folded.map((thread) => thread.id)).toEqual(["woke"]);
   });

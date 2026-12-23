@@ -356,9 +356,9 @@ describe("calm role rows in the sidebar's own order", () => {
       await expect.element(screen.getByText("Thread worker").first()).toBeInTheDocument();
       expect(screen.container.textContent).not.toContain("Assistant");
       expect(screen.container.textContent).not.toContain("Thread assistant");
-      await userEvent.fill(screen.getByRole("searchbox"), "assistant");
+      await userEvent.fill(screen.getByRole("combobox", { name: "Search threads" }), "assistant");
       await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
-      await userEvent.clear(screen.getByRole("searchbox"));
+      await userEvent.clear(screen.getByRole("combobox", { name: "Search threads" }));
     }
   });
 

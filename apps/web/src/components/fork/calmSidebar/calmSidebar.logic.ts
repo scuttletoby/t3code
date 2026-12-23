@@ -24,8 +24,9 @@ export type CalmSidebarView =
   /** Upstream's list: calm is off with no assistant kept, a search runs, or there are no threads. */
   | { readonly kind: "off" }
   /**
-   * Calm is off, but a server keeps an assistant (`assistant.enabled`): upstream's list without its
-   * thread, which has its place in the corner of every page (fork/assistantPanel).
+   * A server keeps an assistant (`assistant.enabled`) and calm is off or has no orchestrator to put
+   * on top: upstream's list without its thread, which has its place in the corner of every page
+   * (fork/assistantPanel).
    */
   | {
       readonly kind: "assistant";
@@ -118,6 +119,10 @@ export function calmSidebarView(input: {
     input.enabled,
   );
   if (partition.kind !== "calm") return { kind: partition.kind };
+  // Only an assistant, which has no row: with nothing on top, folding the rest would empty the list.
+  if (!partition.roleRows.some((row) => row.role === "orchestrator")) {
+    return keptAssistantView(input);
+  }
   const now = input.now ?? new Date().toISOString();
   const folded = partition.otherThreads.filter((thread) => !inFoldedShelf(thread, now));
   return {
@@ -130,7 +135,7 @@ export function calmSidebarView(input: {
   };
 }
 
-/** Calm off: the kept assistants' threads left out, or upstream's list when there is none. */
+/** No calm rows: the kept assistants' threads left out, or upstream's list when there is none. */
 function keptAssistantView(input: Parameters<typeof calmSidebarView>[0]): CalmSidebarView {
   const on = input.assistantOn;
   if (on === undefined || on.size === 0) return { kind: "off" };

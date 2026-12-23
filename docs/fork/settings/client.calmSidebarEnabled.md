@@ -19,6 +19,7 @@ On the web, with it on:
   rows when it is selected). It keeps its place on top, so it does not reorder and dropping it in
   the list does nothing; pin, settle or snooze it from its menu or a swipe.
   An archived or deleted one, a sub-agent or a thread moved to another project holds no role.
+- With no orchestrator there is nothing to put on top, so the list stays as it is.
 - **Other threads (N)** folds every other thread the list would show open (pinned, active,
   working). Its heading counts them and, when any waits for you (an approval, a question, a
   sub-agent's request or a guest message), shows "W waiting". A usage-limit stop is not counted: it
