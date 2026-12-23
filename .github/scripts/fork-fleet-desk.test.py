@@ -226,6 +226,27 @@ class Link(unittest.TestCase):
         self.assertTrue(any('ping' in f for f in agent.got))
         self.assertEqual(self.launch('active')[0], wire.NO_SESSION)
 
+    def test_kit_names_the_hosts_commit_and_a_host_upgrade_ends_the_session(self):
+        """The Mac's kit follows the host: `kit` says SOURCE's commit, and a session ends when SOURCE changes (the
+        host's upgrade), so the desktop dials again and follows it."""
+        src = os.path.join(self.tmp.name, 'SOURCE')
+        with mock.patch.object(desk, 'SOURCE', src), mock.patch('sys.stdout', new_callable=io.StringIO) as out, \
+                mock.patch('sys.stderr', new_callable=io.StringIO):
+            self.assertEqual(desk.main(['serve', POOL], env={'SSH_ORIGINAL_COMMAND': 'kit'}), 1)   # no SOURCE
+            with open(src, 'w') as f:
+                f.write('a' * 40 + '\n')
+            self.assertEqual(desk.main(['serve', POOL], env={'SSH_ORIGINAL_COMMAND': 'kit'}), 0)
+            self.assertEqual(out.getvalue(), 'a' * 40 + '\n')
+            agent = Agent(lambda f: None)
+            t, result, log = self.serve(agent, ping=0.2, dead=5)
+            time.sleep(0.5)
+            self.assertTrue(t.is_alive())   # the same files: the session lives
+            with open(src, 'w') as f:
+                f.write('b' * 40 + '\n')
+            t.join(5)
+        self.assertEqual(result.get('code'), 1)
+        self.assertIn('fleet files changed', log.getvalue())
+
     def test_serve_pings_a_desktop_that_talks_but_hears_nothing(self):
         """The agent drops a link with no frame FROM serve in its DEAD s. Answers spaced under PING s (several verbs in
         flight) used to keep serve quiet, so the agent killed a healthy verb: serve pings whenever it sent nothing."""

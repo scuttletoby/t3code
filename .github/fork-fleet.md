@@ -1137,15 +1137,22 @@ runner copy, so its keychain list and caches go with the copy. The owner's
 login keychain is not used. Notarization uses `xcrun notarytool` from Xcode
 (installed on the Mac).
 
-**Mac setup (once, as the owner, in Terminal).** The kit comes from a checkout
-of `main`; `REPO` below is that checkout.
+**Mac setup (once, as the owner's user, in Terminal; no sudo).** The kit comes
+from one commit of `main` (`SHA`, the one the always-on host's `/opt/fork-fleet/SOURCE`
+names) and lives in `~/.fork-fleet/kits/SHA`, with `~/.fork-fleet/kit` a link to it:
+that layout is what lets it follow the host (Upgrade, below).
 
 ```sh
-# 1. The kit: the desk agent, the wire, the launcher, the gate hook and its config.
-mkdir -p ~/.fork-fleet/kit && chmod 700 ~/.fork-fleet
-cp REPO/.github/scripts/{fork-fleet-desk-agent.py,fork-fleet-desk-wire.py,fork-fleet-launch-mac.py,fork-fleet-hook.sh,fork-fleet.py} \
-   REPO/.github/fork-fleet.json ~/.fork-fleet/kit/
-chmod 755 ~/.fork-fleet/kit/fork-fleet-hook.sh && chmod -R go-w ~/.fork-fleet
+# 1. The kit: the desk agent, the wire, the launcher, the gate hook, its config and the two LaunchAgents.
+SHA=FULL_MAIN_SHA; base=https://raw.githubusercontent.com/scuttletoby/t3code/$SHA/.github
+mkdir -p ~/.fork-fleet/kits/$SHA && chmod 700 ~/.fork-fleet && cd ~/.fork-fleet/kits/$SHA
+for f in scripts/fork-fleet-desk-agent.py scripts/fork-fleet-desk-wire.py scripts/fork-fleet-launch-mac.py \
+         scripts/fork-fleet-hook.sh scripts/fork-fleet.py fork-fleet.json \
+         scripts/fork-fleet-desk-agent.plist scripts/fork-fleet-refresh.plist; do
+  curl -fsSL --proto =https -o "${f#scripts/}" "$base/$f" || break
+done
+echo $SHA > SOURCE && chmod 755 . fork-fleet-hook.sh && chmod -R go-w ~/.fork-fleet && cd ~/.fork-fleet
+ln -sfn kits/$SHA kit
 # 2. The desk key and the always-on host's key (HOST: its Tailscale name).
 ssh-keygen -t ed25519 -N '' -f ~/.fork-fleet/desk-key
 ssh-keyscan -t ed25519 HOST > ~/.fork-fleet/desk-known_hosts
@@ -1155,17 +1162,33 @@ python3 -I ~/.fork-fleet/kit/fork-fleet-launch-mac.py refresh
 python3 -I ~/.fork-fleet/kit/fork-fleet-launch-mac.py check
 python3 -I ~/.fork-fleet/kit/fork-fleet-desk-agent.py check
 # 4. The two LaunchAgents.
-cp REPO/.github/scripts/fork-fleet-desk-agent.plist ~/Library/LaunchAgents/fork-fleet.desk-agent.plist
-cp REPO/.github/scripts/fork-fleet-refresh.plist ~/Library/LaunchAgents/fork-fleet.refresh.plist
+cp ~/.fork-fleet/kit/fork-fleet-desk-agent.plist ~/Library/LaunchAgents/fork-fleet.desk-agent.plist
+cp ~/.fork-fleet/kit/fork-fleet-refresh.plist ~/Library/LaunchAgents/fork-fleet.refresh.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fork-fleet.desk-agent.plist
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/fork-fleet.refresh.plist
 ```
 
-On the always-on host: `desk-key add mac` with the content of
+On the always-on host (as root; its fleet files from step 3 at a `main` that
+has the `release` pool): `desk-key add mac` with the content of
 `~/.fork-fleet/desk-key.pub` (The desk link), and the pool's dispatcher unit
-`t3code-fleet-dispatcher-mac` (`dispatch --pool mac`), as for any desk pool.
-Upgrade: copy the kit again from `main` and `launchctl kickstart -k
-gui/$(id -u)/fork-fleet.desk-agent`.
+`t3code-fleet-dispatcher-mac`: a copy of `t3code-fleet-dispatcher-pc` (The desk
+link) with `--pool mac`, then `systemctl enable --now t3code-fleet-dispatcher-mac`.
+Without that unit nothing writes `FLEET_BEACON_MAC`, and `route-release` and the
+rescue keep every release GitHub-hosted ("no dispatcher has run").
+
+**Upgrade: the Mac follows the host.** Re-installing the host's files (step 3)
+writes a new `SOURCE`; the host's desk session ends once no request is in
+flight, the agent dials again and first asks the host its commit (`ssh ...
+kit`, the same forced command). Another commit that is on `main` (the gate's
+own check, `release_commit_refused`): the agent fetches that commit's kit into
+`kits/SHA` (whole, or not at all: a stop half-way leaves a `.new-` folder that
+the next try clears), switches the `kit` link in one step, keeps the kit before
+(a runner it started keeps its hook), removes older ones and exits; launchd
+starts the new kit. No answer (an older host), a commit not on `main`, a failed
+download: the kit stays and the link is dialled as before. Nothing polls: the
+host's upgrade is the event, and a start, a wake or a dropped link asks again.
+The LaunchAgents' plists are not re-applied: a change to them needs step 4
+again.
 
 **Free.** `fits` says no on battery, with less than the job's memory to spare
 (free, inactive and speculative pages, less 2 GB for the owner) or under 20 GB of

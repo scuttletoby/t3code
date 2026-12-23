@@ -283,16 +283,26 @@ def release_of(record, plat=PLATFORM):
 
 
 def unpack(tarball, into):
-    """Only regular files, folders and links inside `into` (a runner release has nothing else)."""
+    """Only regular files, folders and links inside `into` (a runner release has nothing else). A link may go up
+    (the runner's externals/node24/bin/corepack is ../lib/node_modules/corepack/dist/corepack.js): its target, read
+    from the link's own folder, must stay inside. No member is written through a link (a link `a` -> `b/..` would
+    let `a/x` -> `../..` leave the folder while its own path looks inside). macOS's own python3 (3.9) has no
+    tarfile extraction filter, so this is the filter."""
     with tarfile.open(tarball, 'r:gz') as t:
-        for m in t.getmembers():
-            parts = m.name.split('/')
+        members = t.getmembers()
+        links = {m.name.rstrip('/') for m in members if m.issym()}
+        for m in members:
+            parts = m.name.rstrip('/').split('/')
             if m.name.startswith('/') or '..' in parts or not (m.isfile() or m.isdir() or m.issym()):
                 raise Refused(f'the runner tarball holds {m.name!r}: refused')
-            if m.issym() and (m.linkname.startswith('/') or '..' in m.linkname.split('/')):
-                raise Refused(f'the runner tarball links {m.name!r} out of its folder: refused')
+            if any('/'.join(parts[:i]) in links for i in range(1, len(parts))):
+                raise Refused(f'the runner tarball writes {m.name!r} through a link: refused')
+            if m.issym():
+                target = os.path.normpath(os.path.join(os.path.dirname(m.name.rstrip('/')), m.linkname))
+                if m.linkname.startswith('/') or target == '..' or target.startswith('../'):
+                    raise Refused(f'the runner tarball links {m.name!r} out of its folder: refused')
             m.mode &= 0o755
-        t.extractall(into)
+        t.extractall(into, members)
 
 
 def refresh(root=ROOT, template=TEMPLATE, lock=LOCK, fetch=None):
