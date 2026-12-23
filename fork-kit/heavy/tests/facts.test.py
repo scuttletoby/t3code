@@ -2286,7 +2286,8 @@ class State(Case):
 
 # #882 D5: the server's agent learning, as its docs give it (slotObserve.ts learnedAgentMb), spelled out here so the
 # tests below fail on main on what a writer costs, not on a name main lacks
-RUNS_FILE = 'agent-runs.json'
+RUNS_FILE = 'agent-runs-v4.json'
+LEGACY_RUNS_FILE = 'agent-runs.json'          # a kit before v4 writes this one (#2641)
 RUNS_TO_LOWER, PEAK_RUNS = 10, 200
 LATER = NOW + datetime.timedelta(seconds=30)        # a scope read at NOW and LATER lasted a run (SlotGate.runEnded)
 NOW_S, LATER_S = int(NOW.timestamp()), int(LATER.timestamp())
@@ -2404,6 +2405,53 @@ class AgentCosts(Case):
             json.dump(data, f)
         d = self.facts('--kind', WRITER, '--fresh', now=LATER)[1]
         self.assertEqual(d['memory']['owedMb'], 6 * (usual - 250) + kept * (machine - usual))
+
+    def test_a_kit_before_v4_beside_this_one_never_drops_projects_and_the_learned_costs_carry_over(self):
+        # 12-23: after an update, heavy jobs started before it and a test of an old version ran `heavy facts` of a
+        # kit before projects, which wrote every run back without its project: per-project costs never lasted (#2641)
+        small, legacy = os.path.join(self.tmp, 'small'), os.path.join(os.path.dirname(self.state()), LEGACY_RUNS_FILE)
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 300, folder=small)
+        for i in range(RUNS_TO_LOWER):
+            self.finish(100 + i, 2000, folder=os.path.join(self.tmp, 'big'))
+        own = learned_mb([320] * 10, WRITER)
+        self.facts('--kind', WRITER, '--fresh', now=LATER)        # the last scope's end is read: 20 runs
+        mine = self.file()
+        # an existing v3 file, as the kit before this one left it: its learned costs carry over, it is never changed
+        os.replace(self.state(), legacy)
+        with open(legacy) as f:
+            kept = f.read()
+        unit = self.unit(500)
+        self.m.agent(None, 250, unit=unit, pids=self.started_in(small))
+        self.m.write('/proc/self/cgroup', f'0::{AGENTS[len("/sys/fs/cgroup"):]}/{unit}\n')    # asked from inside it
+        self.assertEqual(self.facts('--kind', WRITER, '--fresh')[1]['memory']['costMb'], own)
+        self.assertEqual(self.file()['runs'], mine['runs'], 'the v4 file starts with the v3 runs, projects kept')
+        with open(legacy) as f:
+            self.assertEqual(f.read(), kept)
+        # the old kit writes its file again, without projects, beside this one (and again later): nothing is lost
+        old = json.loads(kept)
+        for run in old['runs'][WRITER]:
+            run.pop('project')
+        with open(legacy, 'w') as f:
+            json.dump(dict(old, runs={WRITER: old['runs'][WRITER][:3]}), f)
+        self.finish(600, 300, folder=small)
+        self.assertEqual(self.facts('--kind', WRITER, '--fresh', now=LATER)[1]['memory']['costMb'], own)
+        self.assertEqual(len(self.file()['runs'][WRITER]), 2 * RUNS_TO_LOWER + 1)
+        self.assertTrue(all(hf.PROJECT_RE.match(r.get('project', '')) for r in self.file()['runs'][WRITER]))
+        # keys a later kit adds are kept as they are; only plain short ones, so a broken file cannot grow through them
+        data = self.file()
+        later = {'later': 'x', 'n': 2, 'gone': None, 'long': 'y' * 65, 'list': [1], 'x' * 33: 1}
+        data['runs'][WRITER][0].update(later)
+        data['live'][f'{AGENTS}/{unit}'].update(later)
+        with open(self.state(), 'w') as f:
+            json.dump(data, f)
+        self.finish(601, 300, folder=small, reads=(LATER,))
+        data = self.file()
+        for entry in (data['runs'][WRITER][0], data['live'][f'{AGENTS}/{unit}']):
+            self.assertEqual({k: entry.get(k, '-') for k in later}, {'later': 'x', 'n': 2, 'gone': None, 'long': '-',
+                                                                      'list': '-', 'x' * 33: '-'}, entry)
+        self.assertEqual(data['runs'][WRITER][0]['mb'], 320, 'a known key is never taken from the extras')
+        self.assertEqual(data['v'], 4)
 
     def test_a_new_agent_costs_its_callers_project_cost(self):
         small = os.path.join(self.tmp, 'small')
@@ -2567,7 +2615,7 @@ class AgentCosts(Case):
                 spoil(self.m.root + f'{AGENTS}/{unit}/memory.stat')
                 d = self.facts('--kind', WRITER, '--fresh')[1]
                 self.assertEqual(d['memory']['owedMb'], owed)
-                self.assertEqual(self.file(), {'v': 3, 'runs': {}, 'live': {f'{AGENTS}/{unit}': self.live(320)}})
+                self.assertEqual(self.file(), {'v': hf.AGENT_RUNS_VERSION, 'runs': {}, 'live': {f'{AGENTS}/{unit}': self.live(320)}})
                 shutil.rmtree(self.m.root + f'{AGENTS}/{unit}')
                 os.unlink(self.state())
 
@@ -2618,7 +2666,7 @@ class AgentCosts(Case):
         v2 = json.dumps({'v': 2, 'runs': {WRITER: [1] * 20}, 'live': {}})   # runs with no time: old, no runs
         for text, written in (('{broken', True), ('', True), ('[]', True), (v1, True), (v2, True),
                               ('{"v": 3, "runs": [1], "live": {}}', True),
-                              ('{"v": 4, "runs": {}, "live": {}}', False)):
+                              ('{"v": 5, "runs": {}, "live": {}}', False)):
             with open(self.state(), 'w') as f:
                 f.write(text)
             d = self.facts('--kind', WRITER, '--fresh')[1]

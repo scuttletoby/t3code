@@ -62,7 +62,7 @@ version after an update, other settings), nothing can carry, so the level starts
 to ok). Cache files of other settings or versions older than 5 minutes are removed. Learned
 job costs: heavy's peaks (lib/heavy_queue.py reservation(); missing or broken: start). A job owes its kind's cost, or
 heavy's own reservation for it when that is more (its ticket's mb is the piece's declared size, a floor of its cost
-in the rule, #800). Learned agent costs: every reading of this user's own machine keeps, in agent-runs.json beside
+in the rule, #800). Learned agent costs: every reading of this user's own machine keeps, in agent-runs-v4.json beside
 heavy's peaks, the highest demand (anon + shmem + swap) of each live agent scope whose unit names its kind (agent-units.json:
 the units the server's slot gate learns from; a terminal, the preview browser or a shared scope never is); a scope
 that is surely gone becomes one finished run of its kind, and each agent kind then costs what the server's agent
@@ -1479,10 +1479,16 @@ def cgroup_tier(cgroup, uid):
     return 'machine' if os.path.isdir(ROOT + USERS) else 'basic'
 
 
-AGENT_RUNS_FILE = 'agent-runs.json'             # #882 D5: the peaks of this user's finished agent scopes
-AGENT_RUNS_VERSION = 3                          # v3: runs {mb, atMs[, peakS]}; v2: runs bare MB (no time), live by
-#                                                 kind
-#                                                 (v1: one list, any T3 scope)
+AGENT_RUNS_FILE = 'agent-runs-v4.json'          # #882 D5: the peaks of this user's finished agent scopes; its own
+#                                                 file since v4 (#2641): no kit before v4 writes it, so none drops
+#                                                 its runs' projects while both run (jobs started before an update)
+LEGACY_AGENT_RUNS_FILE = 'agent-runs.json'      # v2/v3, which kits before v4 keep writing: read only to start the v4
+#                                                 file, never written
+AGENT_RUNS_VERSION = 4                          # v4: v3 in its own file; v3: runs {mb, atMs[, peakS][, project]}; v2:
+#                                                 runs bare MB (no time), live by kind (v1: one list, any T3 scope)
+RUN_KEYS = ('mb', 'atMs', 'peakS', 'project')                   # what this kit knows of a run
+LIVE_KEYS = ('kind', 'mb', 'first', 'last', 'peak', 'project')  # and of a live scope
+EXTRA_KEYS_MAX = 8                              # keys a later kit added, kept per entry at most (_extras)
 AGENT_LIVE_MAX = 256                            # live scopes kept at most (more: the newest stay, a note)
 AGENT_STEP_MB = 32                              # a live peak is kept rounded up to this: fewer writes, never lower
 AGENT_LOCK_SECONDS = 0.5                        # another caller writing the same readings: skip, never wait long
@@ -1606,12 +1612,19 @@ def read_agent_runs(rule, path, notes):
     another shape or a version before 2: no runs (the start cost; the next write starts it again). Version 2: its runs
     are bare MB with no time, so they count as old (no runs, the start cost), its live scopes are kept. A newer kit's:
     no runs and never written (as the server's agent-peaks.json). Bad entries are dropped: a run goes through
-    record_agent_peak again (a run with no time is none), a kind must be one of the rule's agent kinds."""
+    record_agent_peak again (a run with no time is none), a kind must be one of the rule's agent kinds. Keys a later
+    kit added to a run or a live scope are kept as they are (_extras). No file yet (the first reading after an update
+    to v4): the runs and live scopes of the v3 file beside it (LEGACY_AGENT_RUNS_FILE), read and never changed, so
+    the learned costs carry over; the next write starts the v4 file with them."""
     try:
         with open(path, encoding='utf-8') as f:
             data = cr.loads(f.read(1 << 20))
     except FileNotFoundError:
-        return {}, {}, True
+        legacy = os.path.join(os.path.dirname(path), LEGACY_AGENT_RUNS_FILE)
+        if os.path.basename(path) != AGENT_RUNS_FILE:
+            return {}, {}, True
+        runs, live, _ = read_agent_runs(rule, legacy, [])      # its notes are not this file's
+        return runs, live, True
     except (OSError, ValueError) as e:
         notes.append(f'{path} cannot be read ({e.__class__.__name__}): agents cost their start value; it is '
                      'started again')
@@ -1620,8 +1633,7 @@ def read_agent_runs(rule, path, notes):
     if type(v) is int and v > AGENT_RUNS_VERSION:
         notes.append(f'{path} was written by a newer kit (v{v}): agents cost their start value; not changed')
         return {}, {}, False
-    if v not in (2, AGENT_RUNS_VERSION) or not isinstance(data.get('runs'), dict) \
-            or not isinstance(data.get('live'), dict):
+    if type(v) is not int or v < 2 or not isinstance(data.get('runs'), dict) or not isinstance(data.get('live'), dict):
         return {}, {}, True
     kinds = _agent_kinds(rule)
     runs = {}
@@ -1630,7 +1642,7 @@ def read_agent_runs(rule, path, notes):
             for peak in peaks:
                 peak = peak if isinstance(peak, dict) else {'mb': peak}        # v2's bare MB: no time, no run
                 runs[kind] = record_run(runs.get(kind, []), peak.get('mb'), peak.get('atMs'), peak.get('peakS'),
-                                        peak.get('project'))
+                                        peak.get('project'), _extras(peak, RUN_KEYS))
     live = {}
     for scope, rec in data['live'].items():
         rec = rec if isinstance(rec, dict) else {}
@@ -1639,7 +1651,8 @@ def read_agent_runs(rule, path, notes):
                 and 0 < mb <= MAX_LIVE_MB):
             first, last, peak = (rec.get(k) if cr.is_num(rec.get(k)) and rec[k] > 0 else None
                                  for k in ('first', 'last', 'peak'))
-            live[scope] = {'kind': rec['kind'], 'mb': math.ceil(mb), 'first': first, 'last': last, 'peak': peak}
+            live[scope] = dict(_extras(rec, LIVE_KEYS), kind=rec['kind'], mb=math.ceil(mb), first=first, last=last,
+                               peak=peak)
             if _is_project(rec.get('project')):
                 live[scope]['project'] = rec['project']
     return {k: r for k, r in runs.items() if r}, live, True
@@ -1652,12 +1665,32 @@ def _is_project(value):
     return isinstance(value, str) and PROJECT_RE.match(value) is not None
 
 
-def record_run(runs, mb, at_ms, peak_s=None, project=None):
-    """cr.record_agent_peak with the kit's own addition: the run keeps its agent's project (agent_project) where
-    that is known. A kit before it reads such a run as any other and writes it back without (v3 either way)."""
+def _extras(rec, known):
+    """The keys of a run or live scope (rec) that this kit does not know (`known`): a later kit's additions, kept as
+    they are so a kit never drops what it does not know (#2641: kits before projects wrote every run back without
+    its project). Only a short name with a plain value (a string of at most 64 characters, a number, true, false or
+    null), at most EXTRA_KEYS_MAX of them: a broken or hostile file cannot grow the file through them."""
+    out = {}
+    for key, value in rec.items():
+        if len(out) >= EXTRA_KEYS_MAX:
+            break
+        if key in known or not isinstance(key, str) or not 0 < len(key) <= 32:
+            continue
+        if value is None or isinstance(value, (bool, int)) or (isinstance(value, float) and math.isfinite(value)) \
+                or (isinstance(value, str) and len(value) <= 64):
+            out[key] = value
+    return out
+
+
+def record_run(runs, mb, at_ms, peak_s=None, project=None, extra=None):
+    """cr.record_agent_peak with the kit's own additions: the run keeps its agent's project (agent_project) where
+    that is known, and `extra`, the keys a later kit added (_extras; never in place of a known one)."""
     out = cr.record_agent_peak(runs, mb, at_ms, peak_s)
-    if _is_project(project) and out and (not runs or out[-1] is not runs[-1]):
-        out[-1] = dict(out[-1], project=project)
+    if out and (not runs or out[-1] is not runs[-1]):
+        if _is_project(project):
+            out[-1] = dict(out[-1], project=project)
+        if extra:
+            out[-1] = dict(extra, **out[-1])
     return out
 
 
@@ -1747,8 +1780,8 @@ def learn_agents(rule, path, seen, notes, now_s=None):
                     # It moves only with mb, so it costs no write of its own. An entry from a kit before it has none
                     # until its peak rises again; if it never does, its run keeps no peakS (unknown, never a guess).
                     peak = now_s if step > old.get('mb', 0) else old.get('peak')
-                    live[scope] = {'kind': rec['kind'], 'mb': max(old.get('mb', 0), step), 'first': first,
-                                   'last': last, 'peak': peak}
+                    live[scope] = dict(_extras(old, LIVE_KEYS), kind=rec['kind'], mb=max(old.get('mb', 0), step),
+                                       first=first, last=last, peak=peak)
                     project = old.get('project') if _is_project(old.get('project')) else rec.get('project')
                     if _is_project(project):            # the first project read is kept: one run, one project
                         live[scope]['project'] = project
