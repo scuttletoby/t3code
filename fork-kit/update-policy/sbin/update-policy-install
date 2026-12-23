@@ -5,7 +5,7 @@
   update-policy-install uninstall
   update-policy-install self-check
 
-install copies bin/update-policy, sbin/update-policy-install, lib/updatepolicy/, systemd/, apt/, README.md and
+install copies bin/update-policy, sbin/update-policy-install, lib/updatepolicy/, systemd/, apt/, needrestart/, README.md and
 fork-kit/common/{machine_file,free_contract,kit_install,alert}.py of one release into
 /usr/local/libexec/update-policy/versions/<sha>/ (with MANIFEST.sha256), checks the copy, switches the link `current`
 to it and links /usr/local/bin/update-policy and /usr/local/sbin/update-policy-install to it. With --timer the kit
@@ -14,10 +14,11 @@ units update-policy.{service,timer} (the restart policy, every 5 minutes), updat
 (the daily baseline check), update-policy-exposure.{service,timer} (the daily exposure check) and
 update-policy-boot.service (the look after a boot) and update-policy-logins.service (failed ssh logins, as they
 happen; restarted on each install so it runs the release in use) to /etc/systemd/system/,
-enables and starts them, and only then writes /etc/apt/apt.conf.d/zz-update-policy (unattended-upgrades never
+enables and starts them, and only then writes /etc/needrestart/conf.d/zz-update-policy.conf (needrestart never
+restarts a service whose start job still runs) and /etc/apt/apt.conf.d/zz-update-policy (unattended-upgrades never
 restarts by itself). It then reads apt's effective Automatic-Reboot and fails while it is not false (a file apt reads
-later wins), unless --force. --no-timer undoes it in the other order: the apt file first (unattended-upgrades'
-own setting applies again), then the units are stopped, disabled and removed; uninstall does the same. The choice
+later wins), unless --force. --no-timer undoes it in the other order: the apt and needrestart files first (unattended-upgrades'
+and needrestart's own settings apply again), then the units are stopped, disabled and removed; uninstall does the same. The choice
 is kept in /etc/update-policy/config.json, so a run without either option keeps it. Safe to run again, and to stop
 at any step; one installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
 """
@@ -36,6 +37,9 @@ UNITS = ('update-policy.service', 'update-policy.timer', 'update-policy-baseline
          'update-policy-baseline.timer', 'update-policy-boot.service', 'update-policy-exposure.service',
          'update-policy-exposure.timer', 'update-policy-logins.service')
 APT_FILE = '/etc/apt/apt.conf.d/zz-update-policy'
+# needrestart reads conf.d/*.conf in name order; written even where needrestart is not installed (yet), so a later
+# install of it starts with the guard on
+NEEDRESTART_FILE = '/etc/needrestart/conf.d/zz-update-policy.conf'
 STATE_DIR = '/var/lib/update-policy'
 # the exposure check's cache: systemd's DynamicUser keeps it in private/ and links it
 CACHE_DIRS = ('/var/cache/update-policy-exposure', '/var/cache/private/update-policy-exposure')
@@ -57,7 +61,8 @@ class UpdatePolicyInstaller(kit_install.Installer):
     LINKS = {'/usr/local/bin/update-policy': 'bin/update-policy',
              '/usr/local/sbin/update-policy-install': 'sbin/update-policy-install'}
     SOURCE_FILES = ('bin/update-policy', 'sbin/update-policy-install', 'README.md', 'common/machine_file.py',
-                    'common/free_contract.py', 'common/kit_install.py', 'common/alert.py', 'apt/zz-update-policy') \
+                    'common/free_contract.py', 'common/kit_install.py', 'common/alert.py', 'apt/zz-update-policy',
+                    'needrestart/zz-update-policy.conf') \
         + tuple(f'systemd/{name}' for name in UNITS)
     EXECUTABLE = frozenset({'bin/update-policy', 'sbin/update-policy-install'})
     PACKAGE = 'updatepolicy'
@@ -97,8 +102,16 @@ class UpdatePolicyInstaller(kit_install.Installer):
         return values[-1] if values else ''
 
     def files(self):
-        """[(host path, file of the release)] the timer choice writes: the units, then the apt file."""
-        return [(f'{UNIT_DIR}/{name}', f'systemd/{name}') for name in UNITS] + [(APT_FILE, 'apt/zz-update-policy')]
+        """[(host path, file of the release)] the timer choice writes: the units, then the policy files."""
+        return self.unit_files() + self.policy_files()
+
+    def unit_files(self):
+        return [(f'{UNIT_DIR}/{name}', f'systemd/{name}') for name in UNITS]
+
+    def policy_files(self):
+        """Written once the units are on, removed before they go off: needrestart's, then apt's (the last one
+        written: the install checks its effect right after)."""
+        return [(NEEDRESTART_FILE, 'needrestart/zz-update-policy.conf'), (APT_FILE, 'apt/zz-update-policy')]
 
     def ours_file(self, path):
         """A file this kit wrote (its first line says so), and no link."""
@@ -134,7 +147,7 @@ class UpdatePolicyInstaller(kit_install.Installer):
             if os.path.lexists(self.p(path)) and not self.ours_file(path):
                 raise self.Refused(f'{path} exists and was not written by this kit: remove it and run again, '
                                    'or run with --no-timer to leave it alone')
-        for path, rel in self.files()[:-1]:
+        for path, rel in self.unit_files():
             self.write_from(path, os.path.join(dest, rel))
         for args in (('daemon-reload',), ('enable', '--now') + STARTED, ('enable', 'update-policy-boot.service', LOGINS),
                      ('restart', LOGINS)):
@@ -145,8 +158,8 @@ class UpdatePolicyInstaller(kit_install.Installer):
                                    'apply; fix it and run again')
         self.say(f'enabled and started {", ".join(STARTED)}; enabled update-policy-boot.service; started {LOGINS} '
                  'on this release')
-        path, rel = self.files()[-1]
-        self.write_from(path, os.path.join(dest, rel))
+        for path, rel in self.policy_files():
+            self.write_from(path, os.path.join(dest, rel))
         value = self.apt_reboot()
         if value is None or value not in APT_FALSE:
             why = ('apt\'s settings cannot be read (apt-config dump)' if value is None else
@@ -157,7 +170,8 @@ class UpdatePolicyInstaller(kit_install.Installer):
                 raise self.Refused(f'{why}. Remove that line and run again (or run with --force; the tick then '
                                    'alerts every day)')
             self.say(f'WARNING (--force): {why}')
-        self.say('restarts are the kit\'s now (unattended-upgrades installs updates but never restarts by itself)')
+        self.say('restarts are the kit\'s now (unattended-upgrades installs updates but never restarts by itself; '
+                 'needrestart never restarts a service whose start job still runs)')
 
     def write_from(self, path, source):
         self.ensure_dir(os.path.dirname(path))
@@ -166,13 +180,13 @@ class UpdatePolicyInstaller(kit_install.Installer):
                 self.say(f'wrote {path}')
 
     def take_off(self):
-        """The apt file first (unattended-upgrades' own setting applies again), then the units: stopped, disabled,
-        removed."""
-        path = self.files()[-1][0]
-        if self.ours_file(path):
-            os.unlink(self.p(path))
-            self.say(f'removed {path}')
-        units = [path for path, _ in self.files()[:-1] if self.ours_file(path)]
+        """The apt and needrestart files first (unattended-upgrades' and needrestart's own settings apply again), then
+        the units: stopped, disabled, removed."""
+        for path, _ in reversed(self.policy_files()):
+            if self.ours_file(path):
+                os.unlink(self.p(path))
+                self.say(f'removed {path}')
+        units = [path for path, _ in self.unit_files() if self.ours_file(path)]
         if not units:
             return
         err = self.systemctl('disable', '--now', *ENABLED)
@@ -217,7 +231,8 @@ class UpdatePolicyInstaller(kit_install.Installer):
         self.say('unattended-upgrades\' own Automatic-Reboot setting applies again')
 
     def installed_summary(self, plan):
-        return ', units on and the apt file written (restarts are the kit\'s)' if plan['timer'] else ', no timer'
+        return (', units on and the apt and needrestart files written (restarts are the kit\'s)' if plan['timer']
+                else ', no timer')
 
 
 INSTALLER = UpdatePolicyInstaller()

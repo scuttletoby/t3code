@@ -13,7 +13,8 @@ and containers that do not come back by themselves are cut off. This kit takes r
   backup reach the alert channel when they start, not at the next daily check;
 - a **daily baseline check** compares the machine with the policy and prints (and alerts) only what drifted;
 - a **daily exposure check** (off unless turned on) compares the installed packages with the distribution's
-  security data, CISA's Known Exploited Vulnerabilities list and EPSS, and reports only what needs action.
+  security data, CISA's Known Exploited Vulnerabilities list and EPSS, and reports only what needs action;
+- **needrestart never restarts a job that is still running** ([below](#needrestart)).
 
 Debian or Ubuntu with systemd and cgroup v2 (`/run/reboot-required`, `apt-config`, logind's inhibitor locks);
 without cgroup v2 the machine always counts as busy. Plain Python 3 standard library (3.9 or
@@ -214,6 +215,23 @@ listener on every address (`0.0.0.0`, `::`) needs an entry without one (or `@0.0
 it listens, UDP when it is bound and unconnected. The check sees the host's own network namespace only: a port
 published into a container through DNAT (Docker with `userland-proxy: false`) or a listener inside another
 namespace is not seen.
+
+## needrestart
+
+After each upgrade, unattended-upgrades' apt hook runs `needrestart`, which restarts the services that still use an
+old library or program. A `Type=oneshot` service (a long upload, a backup) is "activating" for as long as its job
+runs: a restart then kills the job, and `systemctl restart` waits until the new run ends, holding apt's and dpkg's
+locks all that time (no package installs, `apt-daily.service` fails after its hour's wait).
+
+With `--timer` the kit writes `/etc/needrestart/conf.d/zz-update-policy.conf`. needrestart reads it as Perl when it
+starts; it asks systemd once which services are activating
+(`systemctl list-units --type=service --state=activating`) and puts each on needrestart's `blacklist_rc`, so they
+are left out of its list in every mode (list-only `needrestart -r l -b` too). No unit names in it: every job that
+runs then. Daemons that run (`active`) are restarted as before. When systemd cannot be asked (no `systemctl`, an
+error, no answer in 30 s) it adds nothing and needrestart keeps its defaults; it never stops needrestart. A job that
+starts after needrestart read its config, or a daemon that is still starting then, is not covered (the daemon keeps
+the old library until its next restart). The file is written where needrestart is not installed too, so a later
+install starts with it.
 
 ## The daily baseline check
 
@@ -420,7 +438,8 @@ update-policy status && update-policy idle; update-policy test-alert; update-pol
    to `/etc/systemd/system/`, runs `systemctl daemon-reload`, enables and starts the three timers, enables the boot
    unit and the follower and restarts the follower, so it runs the release just installed. If that fails, it stops
    there: unattended-upgrades' own restarts still apply;
-2. only then it writes `/etc/apt/apt.conf.d/zz-update-policy`: `Unattended-Upgrade::Automatic-Reboot "false";`.
+2. only then it writes `/etc/needrestart/conf.d/zz-update-policy.conf` ([needrestart](#needrestart)) and
+   `/etc/apt/apt.conf.d/zz-update-policy`: `Unattended-Upgrade::Automatic-Reboot "false";`.
    Its name sorts after the numbered files, so it wins over an `Automatic-Reboot "true"` there
    (`50unattended-upgrades`, a hand-made `99-reboot`); not over a later file (`zzz-local`) or `/etc/apt/apt.conf`,
    which apt reads last. Updates still install as before;
@@ -455,8 +474,9 @@ the one before back when that fails):
   altogether (unattended-upgrades still does not restart by itself); the daily baseline check reports the timer
   `installed but disabled, not enabled`.
 - **Back to unattended-upgrades' own restarts:** the bootstrap with `--no-timer` (or `update-policy-install install
-  --source /usr/local/libexec/update-policy/current --sha CURRENT_SHA --no-timer`). It removes the apt file first,
-  so unattended-upgrades' own `Automatic-Reboot` applies again, then stops, disables and removes the units.
+  --source /usr/local/libexec/update-policy/current --sha CURRENT_SHA --no-timer`). It removes the apt and
+  needrestart files first, so unattended-upgrades' own `Automatic-Reboot` and needrestart's own restarts apply again,
+  then stops, disables and removes the units.
 - **Remove:** `update-policy-install uninstall`: the same, then the code, the state and the exposure cache.
 
 ## Runs again, stops half-way, old or empty state
@@ -473,6 +493,10 @@ the one before back when that fails):
 - **Old, broken or missing state:** read as empty and said in the journal; the worst it costs is one more look or
   one more alert, and a pending restart dated from the file's time once. A restart already made in this window is
   still known from the boot time.
+- **needrestart:** not installed: its file is written anyway and read once it is. An older file of the kit is
+  replaced on the next install; one someone else wrote at that path (even empty) is refused and kept; one changed by
+  hand is drift in `update-policy-install self-check` until the installer runs again. It is read anew at every
+  needrestart run, so nothing is kept from one run to the next.
 - **Existing unattended-upgrades config:** kept as it is; only `Automatic-Reboot` is overridden while `--timer` is
   on, and checked on every tick. The kit never turns updates on or off; the baseline check reports when they are
   off.
@@ -495,4 +519,6 @@ fake cgroups, `/proc`, sockets and programs in a temporary folder, a fixed clock
 recorded cuts of Ubuntu's and Debian's OVAL files and of the KEV list (`tests/fixtures/`) through a fake web. No root,
 no systemd, no network. Each file ends with a red check that breaks each rule in a copy of the code (or the
 installer) and shows its test then fails. What every kit's installer does is tested in
-[kit_install.test.py](../common/tests/kit_install.test.py); `install.test.py` covers this kit's own files.
+[kit_install.test.py](../common/tests/kit_install.test.py); `install.test.py` covers this kit's own files;
+`needrestart.test.py` loads the needrestart file with a copy of needrestart's loader (needs `perl`) and, where
+needrestart is installed, with needrestart itself, both with a fake `systemctl`.
