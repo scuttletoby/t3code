@@ -1262,7 +1262,8 @@ the kit did not make is refused: move it away first. T3 on macOS reads the kit a
 Check: `heavy-install self-check-user`. Remove: `heavy-install uninstall-user`. Runs again: the same release is
 kept as it is, a newer one is copied beside it and switched to; a run that stopped half-way leaves a `.tmp-*`
 folder the next run removes, and the old release stays in use until the switch. Old or missing: no kit there is
-tier `none` (no writer goes there); a kit from before this one answers `basic` (never free) on macOS.
+tier `none` (no writer goes there); an older kit answers `basic` (never free) or, from #2181 until #2656's fix,
+dies on load (T3 reads tier `unknown`): no writer goes there either way until this one replaces it.
 
 ## One file (`sbin/t3-capacity-pack`)
 
