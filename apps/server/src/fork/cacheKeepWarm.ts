@@ -33,11 +33,11 @@ import { admitSend, reasonHere } from "./agentSlotRoutes.ts";
  * Below this a cold re-read costs little more than the turns that would avoid it. A turn costs
  * about a twentieth of the context plus ~1.5k (Opus input units); a rebuild twice the context.
  */
-export const KEEP_WARM_MIN_CONTEXT_TOKENS = 50_000;
+const KEEP_WARM_MIN_CONTEXT_TOKENS = 50_000;
 /** Sent this long before the cache expires: time for the session to resume while it is warm. */
 export const KEEP_WARM_LEAD_MS = 3 * 60_000;
-export const KEEP_WARM_MESSAGE_PREFIX = "keep-warm:";
-export const KEEP_WARM_TEXT =
+const KEEP_WARM_MESSAGE_PREFIX = "keep-warm:";
+const KEEP_WARM_TEXT =
   "[T3 keep-warm] Nothing to do: your wait is still open. T3 sends this only so your prompt cache " +
   "stays warm until the wait wakes you. Use no tools; reply with one word and end your turn.";
 
@@ -85,7 +85,7 @@ export function keepWarmStep(input: {
   return { type: "send" };
 }
 
-export const make = Effect.fn("CacheKeepWarm.make")(function* () {
+const make = Effect.fn("CacheKeepWarm.make")(function* () {
   const orchestrator = yield* Orchestrator.OrchestratorV2;
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const settings = yield* ServerSettings.ServerSettingsService;
