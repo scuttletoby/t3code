@@ -17,12 +17,14 @@ import {
 } from "@t3tools/shared/agentSlots";
 import {
   CAPACITY_RULE,
+  type CapacityDecision,
   type CapacityFacts,
   type CapacityPiece,
 } from "@t3tools/shared/capacityRule";
 import {
   capacityFactsOf,
   nodeCapacityHost,
+  readBesideOoms,
   readBoxOomKills,
   readBoxPsi,
   readMachine,
@@ -77,6 +79,25 @@ const OBSERVE_LOG_MAX_FILES = 2;
 
 const encodeLogLine = Schema.encodeUnknownEffect(Schema.fromJsonString(Schema.Unknown));
 
+/**
+ * What `enforce` is asked beside an observed decision: the pieces as the rule beside it counts them
+ * (the threads that show a run, then the starts' and held slots' kinds; `undefined`: a writer).
+ */
+export interface EnforceAsk {
+  readonly visible: ReadonlySet<string>;
+  readonly running: ReadonlyArray<string>;
+  readonly starting: ReadonlyArray<string | undefined>;
+  readonly kind: string | undefined;
+  readonly today: ReadonlyArray<SlotAnswer>;
+  readonly atMs: number;
+}
+
+/** `enforce`'s answer to each of `today`; `kit`: its rule let it through and the host kit said busy. */
+export interface EnforceAnswer {
+  readonly answers: ReadonlyArray<{ readonly decision: CapacityDecision; readonly kit: boolean }>;
+  readonly readings: SlotReadings;
+}
+
 /** One slot decision, as the gate saw it before it changed its records. */
 export interface SlotObserveInput {
   readonly today: ReadonlyArray<SlotAnswer>;
@@ -101,6 +122,11 @@ export interface SlotObserveInput {
    * `started` and `release` hand on (`started`, `released` here).
    */
   readonly ownStart?: StartingEntry | undefined;
+  /**
+   * The gate's `enforce` answer: its own rule state, fallback, learned costs and
+   * the host kit, on the pieces counted here. Absent: the capacity rule alone (tests of the rule).
+   */
+  readonly enforce?: ((ask: EnforceAsk) => Effect.Effect<EnforceAnswer>) | undefined;
 }
 
 /** systemd nests `a-b-c.slice` as `a.slice/a-b.slice/a-b-c.slice`. */
@@ -183,10 +209,16 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
   /** The machine and each piece; `boxes`: the slices of the pieces whose scope reads live. */
   const readAll = async (pieces: ReadonlyArray<OwnPiece>) => {
     // Agents start under the agents slice's limits and those of every group above it.
-    const machine =
-      agentsBox === null
-        ? await readMachine(host)
-        : await withBoxLimits(host, await readMachine(host), agentsBox);
+    const whole = await readMachine(host);
+    const machine = agentsBox === null ? whole : await withBoxLimits(host, whole, agentsBox);
+    // Each agent runs in its scope under a cap below the machine's memory (the box's or one above
+    // it): the narrower margin, as the kit's full tier. No scopes, no cap read or a cap at
+    // or above the machine's total: the wide margin.
+    const pieceCaps =
+      agentScope.ownScope !== undefined &&
+      typeof whole.totalMb === "number" &&
+      typeof machine.totalMb === "number" &&
+      machine.totalMb < whole.totalMb;
     const read: Array<CapacityPiece> = [];
     const boxes = new Set<string>();
     for (const piece of pieces) {
@@ -207,7 +239,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
     // A box with no live piece of its own passes no box pressure.
     const box = [...boxes].at(-1);
     const boxPsi = box === undefined ? null : await readBoxPsi(host, machine, box);
-    const facts = capacityFactsOf(machine, { pieceCaps: false, pieces: read, boxPsi });
+    const facts = capacityFactsOf(machine, { pieceCaps, pieces: read, boxPsi });
     return { machine, facts, boxes };
   };
   const readFacts = async (pieces: ReadonlyArray<OwnPiece>): Promise<CapacityFacts> =>
@@ -255,7 +287,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
    * (the kernel's, and each agents' slice's: those of the running agents and `knownSlices`) and the
    * tier, within the time limit. `null`: nothing could be read (busy, slow or failed).
    */
-  const enforceRead = Effect.fn("SlotObserver.enforceRead")(function* (
+  const enforceReading = Effect.fn("SlotObserver.enforceReading")(function* (
     threadIds: ReadonlyArray<string>,
     knownSlices: ReadonlyArray<string> = [],
   ) {
@@ -268,6 +300,8 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
         threadIds.map((threadId, index) => [threadId, facts.pieces?.[index]?.demandMb ?? null]),
       );
       const oomKills = await readOomKills();
+      const besideOoms =
+        agentsBox === null ? null : await readBesideOoms(host, machine.cgroup, agentsBox);
       const agentKills: Record<string, number> = {};
       for (const slice of new Set([...boxes, ...knownSlices])) {
         const kills = await readBoxOomKills(host, machine.cgroup, slice);
@@ -286,10 +320,11 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
         demand,
         oomKills,
         agentKills: Object.keys(agentKills).length === 0 ? null : agentKills,
+        besideOoms,
         tier,
       };
     });
-    return read.facts;
+    return read;
   });
 
   const run = Effect.fn("SlotObserver.run")(function* (
@@ -305,6 +340,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
     // A store that could not be read is not an empty one: the pieces are unknown, the notes stay.
     const storeFailed = Option.isSome(heldRead) && heldRead.value === undefined;
     let pieces: ReadonlyArray<OwnPiece> | null = null;
+    let ask: EnforceAsk | null = null;
     if (running !== undefined && Option.isSome(heldRead) && heldRead.value !== undefined) {
       // The starts of before the decision as they are now, read with the runs of now: a child
       // named or a dispatch ended while this waited is seen (else a child that shows its run
@@ -343,31 +379,50 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
         ...starting.map((entry) => ({ scope: undefined, kind: entry.kind })),
         ...held.map(() => ({ scope: undefined })),
       ];
+      ask = {
+        visible: running.visible,
+        running: [...running.visible],
+        starting: [...starting.map((entry) => entry.kind), ...held.map(() => undefined)],
+        kind: input.kind,
+        today: input.today,
+        atMs: input.atMs,
+      };
     }
+    // The decision `enforce` would make on these pieces, where the gate gives it; else the rule's.
+    const answered = ask !== null && input.enforce !== undefined ? yield* input.enforce(ask) : null;
     const read =
-      pieces === null
-        ? {
-            facts: null,
-            readings: (running === undefined || storeFailed ? "failed" : "slow") as SlotReadings,
-          }
-        : yield* readings(pieces);
-    const { decisions, pressure: next } = observeSlotAnswers(CAPACITY_RULE, {
-      facts: read.facts,
-      today: input.today,
-      previous: yield* Ref.get(pressure),
-      nowMs: input.atMs,
-      kind: input.kind,
-    });
-    yield* Ref.set(pressure, next);
+      answered !== null
+        ? { facts: null, readings: answered.readings }
+        : pieces === null
+          ? {
+              facts: null,
+              readings: (running === undefined || storeFailed ? "failed" : "slow") as SlotReadings,
+            }
+          : yield* readings(pieces);
+    let answers = answered?.answers;
+    if (answers === undefined) {
+      const ruled = observeSlotAnswers(CAPACITY_RULE, {
+        facts: read.facts,
+        today: input.today,
+        previous: yield* Ref.get(pressure),
+        nowMs: input.atMs,
+        kind: input.kind,
+      });
+      yield* Ref.set(pressure, ruled.pressure);
+      answers = ruled.decisions.map((decision) => ({ decision, kit: false }));
+    }
     const at = DateTime.formatIso(DateTime.makeUnsafe(input.atMs));
-    for (const [index, decision] of decisions.entries()) {
-      const observation = slotRuleObservation({
+    for (const [index, { decision, kit }] of answers.entries()) {
+      const ruleObservation = slotRuleObservation({
         at,
         today: input.today[index]!,
         decision,
         pieces: pieces === null ? null : pieces.length,
         readings: read.readings,
       });
+      const observation = kit
+        ? { ...ruleObservation, rule: "refuse" as const, reason: "kit" }
+        : ruleObservation;
       if (observeLog !== undefined) {
         yield* encodeLogLine({ ...observation, kind: decision.kind }).pipe(
           Effect.flatMap((line) =>
@@ -435,7 +490,8 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
 
   return {
     observe,
-    enforceRead,
+    /** The reading `enforce` steps on, with how it went (`ok`, `slow`, `busy`, `failed`). */
+    enforceReading,
     /** The gate's `started` with one of the rule's own tokens: the child that start names. */
     started: (token: number, childThreadId: string) =>
       Effect.sync(() => {

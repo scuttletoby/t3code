@@ -76,7 +76,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import * as ActiveRunShells from "./ActiveRunShells.ts";
 import * as AgentPeaksFile from "./AgentPeaksFile.ts";
 import * as KitFacts from "./KitFacts.ts";
-import { makeSlotObserver } from "./SlotObserver.ts";
+import { type EnforceAnswer, type EnforceAsk, makeSlotObserver } from "./SlotObserver.ts";
 
 /** `enforce`: how often the gate reads the machine between asks. */
 const ENFORCE_SAMPLE_INTERVAL = Duration.seconds(30);
@@ -871,17 +871,24 @@ const make = Effect.gen(function* () {
 
   /**
    * One reading of the machine, the running agents' memory and the OOM counters (within
-   * `OBSERVE_READ_TIMEOUT`; unread: `null`), stepped into the rule state. Under the semaphore.
+   * `OBSERVE_READ_TIMEOUT`; unread: `null`), and when it was taken (`monotonicMs`).
    */
-  const readAndStep = Effect.fn("SlotGate.readAndStep")(function* (
-    running: ReadonlyArray<RunningAgent> | undefined,
-    nowMs: number,
+  const readFor = Effect.fn("SlotGate.readFor")(function* (
+    running: ReadonlyArray<{ readonly threadId: string }> | undefined,
   ) {
     const readMs = yield* monotonicMs;
-    const read = yield* observer.enforceRead(
+    const reading = yield* observer.enforceReading(
       (running ?? []).map((agent) => agent.threadId),
       Object.keys(ruleState.fallback.agentKills),
     );
+    return { read: reading.facts, readings: reading.readings, readMs };
+  });
+
+  /** `readFor`'s reading stepped into the rule state. Under the semaphore. */
+  const stepOn = Effect.fn("SlotGate.stepOn")(function* (
+    { read, readMs }: Effect.Success<ReturnType<typeof readFor>>,
+    nowMs: number,
+  ) {
     if (read !== null) {
       tier = read.tier;
       for (const [threadId, demandMb] of read.demand) {
@@ -898,6 +905,7 @@ const make = Effect.gen(function* () {
       facts: read?.facts ?? null,
       oomKills: read === null ? "unreadable" : read.oomKills,
       agentKills: read?.agentKills ?? null,
+      besideOoms: read?.besideOoms ?? null,
       nowMs,
     });
     ruleState = step.state;
@@ -925,6 +933,12 @@ const make = Effect.gen(function* () {
     }
     return { read, step, readMs };
   });
+
+  /** A reading taken and stepped into the rule state. Under the semaphore. */
+  const readAndStep = (
+    running: ReadonlyArray<{ readonly threadId: string }> | undefined,
+    nowMs: number,
+  ) => Effect.flatMap(readFor(running), (reading) => stepOn(reading, nowMs));
 
   /**
    * `enforce`: `limits` with the capacity rule, on a reading taken now. Every agent counted owes its
@@ -1156,7 +1170,7 @@ const make = Effect.gen(function* () {
      */
     caller?: {
       readonly threadId: string | undefined;
-      readonly instanceId: string;
+      readonly instanceId: ProviderInstanceId;
       /** The start's capacity kind (`kindOfRole`); absent: a writer. */
       readonly kind: string | undefined;
       readonly untracked: (result: A) => boolean;
@@ -1181,6 +1195,7 @@ const make = Effect.gen(function* () {
         ? yield* Ref.getAndUpdate(nextToken, (value) => value + 1)
         : null;
     yield* observer.observe({
+      enforce: enforceBeside(caller?.instanceId),
       today: answers(result),
       atMs,
       kind: caller?.kind,
@@ -1283,8 +1298,8 @@ const make = Effect.gen(function* () {
    */
   const kitRefusal = Effect.fn("SlotGate.kitRefusal")(function* (
     kitFacts: KitFacts.KitFacts["Service"],
-    input: SlotAcquireInput,
-    starting: ReadonlyArray<StartingEntry>,
+    input: Pick<SlotAcquireInput, "kind" | "targetInstanceId">,
+    starting: ReadonlyArray<Pick<StartingEntry, "kind">>,
     held: number,
     batch: number,
   ) {
@@ -1326,6 +1341,75 @@ const make = Effect.gen(function* () {
       detail: answer.reason,
     } satisfies Extract<SlotDecision, { readonly type: "refuse" }>;
   });
+
+  /**
+   * `observe`: what `enforce` adds to today's typed limits, on the rule's pieces: its rule on the
+   * same state (level, fallback, OOM kills, learned costs), stepped under the semaphore, then the
+   * host kit for a start both let through.
+   */
+  const enforceBeside =
+    (targetInstanceId: ProviderInstanceId | undefined) =>
+    (ask: EnforceAsk): Effect.Effect<EnforceAnswer> =>
+      // Read first, outside the semaphore: an observation never holds a decision for a reading.
+      Effect.flatMap(readFor(ask.running.map((threadId) => ({ threadId }))), (reading) =>
+        Effect.gen(function* () {
+          const nowMs = yield* Clock.currentTimeMillis;
+          const { read, step } = yield* stepOn(reading, nowMs);
+          const readings = reading.readings;
+          yield* endFinishedRuns(ask.visible);
+          const state = ruleState;
+          const running = ask.running.map((threadId) => ({
+            kind: kinds.get(threadId) ?? WRITER_KIND,
+            demandMb: read?.demand.get(threadId) ?? null,
+          }));
+          const kind = ask.kind ?? WRITER_KIND;
+          const starting = ask.starting.map((entry) => entry ?? WRITER_KIND);
+          const decisions = ask.today.map((today) => {
+            const decision = enforceDecision(CAPACITY_RULE, {
+              facts: read?.facts ?? null,
+              tier,
+              running,
+              starting: [...starting],
+              ask: kind,
+              state,
+              previous: step.previous,
+              settledBefore: step.settledBefore,
+              strictBefore: step.strictBefore,
+              nowMs,
+              peaks: agentPeaks,
+            });
+            if (today === "allow") starting.push(kind);
+            return decision;
+          });
+          return { decisions, readings };
+        }).pipe(semaphore.withPermits(1)),
+      ).pipe(
+        Effect.flatMap(({ decisions, readings }) =>
+          Effect.gen(function* () {
+            const first = decisions[0];
+            const kitBusy =
+              kit !== undefined &&
+              targetInstanceId !== undefined &&
+              first?.admit === true &&
+              ask.today[0] === "allow"
+                ? (yield* kitRefusal(
+                    kit,
+                    { kind: ask.kind, targetInstanceId },
+                    ask.starting.map((entry) => (entry === undefined ? {} : { kind: entry })),
+                    0,
+                    ask.today.length - 1,
+                  )) !== null
+                : false;
+            return {
+              answers: decisions.map((decision, index) => ({
+                decision,
+                kit: index === 0 && kitBusy,
+              })),
+              readings,
+            };
+          }),
+        ),
+      );
 
   /**
    * The decision, under the semaphore, and the caller's held slot it used up (if any). The
@@ -1783,16 +1867,27 @@ const make = Effect.gen(function* () {
    */
   const sample = Effect.gen(function* () {
     const settings = yield* readSettings;
-    if (Option.isNone(settings) || agentSlotsMode(settings.value.agentSlots) !== "enforce") return;
-    const running = yield* readRunning;
-    const nowMs = yield* Clock.currentTimeMillis;
-    yield* readAndStep(running?.running, nowMs);
-    // A count read that failed shows no runs: none is taken for ended on it.
-    if (running !== undefined) yield* endFinishedRuns(running.visible);
-    // A write that failed is tried again (nothing is written when the peaks are on disk).
-    if (Option.isSome(peaksFile)) yield* Queue.offer(wakeWriter, undefined);
+    const mode = Option.isNone(settings) ? "fixed" : agentSlotsMode(settings.value.agentSlots);
+    if (mode === "fixed") return;
+    if (mode === "observe") {
+      // `observe` too: its rule beside the gate is `enforce`'s, so the level and the fallback step
+      // between asks as there. The machine only: the thread list is read at decisions, never on a
+      // timer, and the reading is taken outside the semaphore, so it never holds a decision.
+      const reading = yield* readFor(undefined);
+      const nowMs = yield* Clock.currentTimeMillis;
+      yield* stepOn(reading, nowMs).pipe(semaphore.withPermits(1));
+      return;
+    }
+    yield* Effect.gen(function* () {
+      const running = yield* readRunning;
+      const nowMs = yield* Clock.currentTimeMillis;
+      yield* readAndStep(running?.running, nowMs);
+      // A count read that failed shows no runs: none is taken for ended on it.
+      if (running !== undefined) yield* endFinishedRuns(running.visible);
+      // A write that failed is tried again (nothing is written when the peaks are on disk).
+      if (Option.isSome(peaksFile)) yield* Queue.offer(wakeWriter, undefined);
+    }).pipe(semaphore.withPermits(1));
   }).pipe(
-    semaphore.withPermits(1),
     // A failure or a crash (a defect) of one reading only waits for the next: the timer never ends.
     Effect.catchCause((cause) =>
       Effect.logWarning("agent slots: the 30 s capacity reading failed", { cause }),

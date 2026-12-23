@@ -13,6 +13,7 @@ import {
   readMachine,
   readPieceDemand,
   withBoxLimits,
+  readBesideOoms,
 } from "./capacityReadings.ts";
 import {
   CAPACITY_RULE,
@@ -234,6 +235,41 @@ describe("capacity readings: limits above a box", () => {
       });
       expect((await withBoxLimits(host, await readMachine(host), box)).availableMb).toBeNull();
     }
+  });
+});
+
+describe("capacity readings: OOM counts beside a box", () => {
+  const box = "/user.slice/agents.slice";
+  const events = (oom: number, kills: number) =>
+    `low 0\nhigh 0\nmax 0\noom ${oom}\noom_kill ${kills}\n`;
+  const host = (dirs: Record<string, ReadonlyArray<string> | null>): CapacityHost => ({
+    ...hostOf("linux-v2", {
+      files: {
+        "/sys/fs/cgroup/system.slice/memory.events": events(3, 1),
+        "/sys/fs/cgroup/user.slice/memory.events": events(9, 9),
+        "/sys/fs/cgroup/user.slice/docker-a.scope/memory.events": events(2, 1),
+        "/sys/fs/cgroup/user.slice/agents.slice/memory.events": events(7, 7),
+      },
+    }),
+    readDir: async (path) => dirs[path] ?? null,
+  });
+
+  it("reads each cgroup beside the path at every level, never the path or below the box", async () => {
+    const read = host({
+      "/sys/fs/cgroup": ["system.slice", "user.slice", "init.scope"],
+      "/sys/fs/cgroup/user.slice": ["agents.slice", "docker-a.scope"],
+    });
+    // init.scope has no file: left out (its kills count).
+    expect(await readBesideOoms(read, "v2", box)).toEqual({
+      "/system.slice": { oom: 3, kills: 1 },
+      "/user.slice/docker-a.scope": { oom: 2, kills: 1 },
+    });
+    // A level that cannot be listed is left out; a host that cannot list or no cgroup v2: none.
+    expect(await readBesideOoms(host({ "/sys/fs/cgroup": ["system.slice"] }), "v2", box)).toEqual({
+      "/system.slice": { oom: 3, kills: 1 },
+    });
+    expect(await readBesideOoms(hostOf("linux-v2"), "v2", box)).toBeNull();
+    expect(await readBesideOoms(read, "v1", box)).toBeNull();
   });
 });
 
