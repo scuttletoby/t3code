@@ -7,7 +7,7 @@ Which threads hold a role, for the calm sidebar: the `assistant` thread (or `nul
 settings, not a tag on the thread, so a project has at most one orchestrator and the roles are a
 setting the person changes ([#138](https://github.com/scuttletoby/t3code/issues/138)). The default,
 no roles, changes nothing. The thread header shows a badge, Assistant or Orchestrator, on a thread
-that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts those threads on top.
+that holds a role now; the calm sidebar (`client.calmSidebarEnabled`) puts the orchestrators on top.
 The MCP profile check reads `assistant`: that thread never gets more than the profile `assistant`
 ([assistant.md](../assistant.md)). Agents read the roles with the T3 tool `t3_thread_roles`, each
 marked as in Settings ([assistant.md](../assistant.md#finding-the-orchestrators)); it changes nothing.

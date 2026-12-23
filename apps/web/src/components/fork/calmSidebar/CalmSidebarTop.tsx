@@ -1,19 +1,13 @@
 /**
- * Fork (calm sidebar): the top of the sidebar list in the calm view. Role rows under their role's
+ * Fork (calm sidebar): the top of the sidebar list in the calm view. The orchestrators under their
  * heading (the badge), drawn with the list's own row so they act like every other row, then the
  * "Other threads (N)" group heading with its waiting count. With calm on and no role held: a hint.
- * With calm off, a kept assistant's thread alone. The assistant's heading wears its face.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
-import {
-  type EnvironmentThreadShell,
-  threadRuntimeIsActive,
-} from "@t3tools/client-runtime/state/models";
+import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { ReactNode } from "react";
 
 import { Badge } from "../../ui/badge";
-import { AssistantFaceIcon } from "../assistantLook/AssistantFaceIcon";
-import { assistantRow } from "./assistantRow";
 import { CollapsibleSectionHeader } from "../../ui/collapsible-section-header";
 import {
   calmGroupText,
@@ -37,7 +31,7 @@ function RoleHeading(props: { readonly children: ReactNode }) {
 }
 
 export function CalmSidebarTop(props: {
-  readonly view: Exclude<CalmSidebarView, { kind: "off" }>;
+  readonly view: Exclude<CalmSidebarView, { kind: "off" | "assistant" }>;
   readonly expanded: boolean;
   readonly onToggle: () => void;
   readonly render: (thread: EnvironmentThreadShell, section: CalmRowSection) => ReactNode;
@@ -55,32 +49,10 @@ export function CalmSidebarTop(props: {
       </li>
     );
   }
-  const rows = calmListRows(view);
-  const assistants = rows.filter((row) => row.role === "assistant");
-  const assistantRows = (
-    <>
-      {assistants.length > 0 ? (
-        <RoleHeading>
-          <AssistantFaceIcon
-            testId="fork-assistant-face"
-            mood={
-              assistants.some((row) => threadRuntimeIsActive(row.thread.runtime))
-                ? "working"
-                : "quiet"
-            }
-          />
-          Assistant
-        </RoleHeading>
-      ) : null}
-      {assistants.map((row) => assistantRow(props.render(row.thread, row.section)))}
-    </>
-  );
-  if (view.kind === "assistant") return assistantRows;
-  const orchestrators = rows.filter((row) => row.role === "orchestrator");
+  const orchestrators = calmListRows(view);
   const group = calmGroupText(view);
   return (
     <>
-      {assistantRows}
       {orchestrators.length > 0 ? (
         <RoleHeading>{orchestrators.length === 1 ? "Orchestrator" : "Orchestrators"}</RoleHeading>
       ) : null}

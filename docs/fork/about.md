@@ -44,8 +44,8 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
 
 ### The assistant
 
-- **One thread for everything.** The assistant is one long-lived thread, always at the top of the
-  sidebar, that you talk to across all your projects. It reads your threads and starts and messages
+- **One thread for everything.** The assistant is one long-lived thread, one click away in the
+  corner of every page, that you talk to across all your projects. It reads your threads and starts and messages
   work in any project, so you ask in one place instead of hunting for the right thread. T3 makes and
   keeps it once you switch it on: Settings → Fork → Assistant ([assistant.md](assistant.md)). Claude
   only.
@@ -85,7 +85,7 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
 
 ### A calm app
 
-- **Calm sidebar.** The assistant and your orchestrators sit on top; every other thread folds into
+- **Calm sidebar.** Your orchestrators sit on top (on the phone the assistant too); every other thread folds into
   **Other threads (N)** with a count of those waiting for you. You see the few threads you steer,
   and still never miss a question. Each device chooses, on web (Settings → Fork → Calm sidebar) and
   phone (Settings → General → Calm view).

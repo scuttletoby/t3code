@@ -10,14 +10,16 @@ client settings file without it reads as off. Switch it in **Settings â†’ Fork â
 
 On the web, with it on:
 
-- The role threads come first (after any unsent drafts), under the heading Assistant, then
-  Orchestrator(s), drawn as ordinary rows: their menu, settle, snooze and pin work as anywhere, and
+- The orchestrators come first (after any unsent drafts), under the heading Orchestrator(s), drawn
+  as ordinary rows (the assistant has no row: it is in the corner of every page,
+  [assistant.md](../assistant.md#in-the-corner-of-every-page)): their menu, settle, snooze and pin work as anywhere, and
   so do the jump keys (numbered in the order drawn), shift-click ranges, the bulk-selection menu and
   swipes. A settled or snoozed role thread stays on top, and its menu offers Un-settle or Wake.
   A role row drags out to the composer as thread context, like any row (with the other selected
   rows when it is selected). It keeps its place on top, so it does not reorder and dropping it in
   the list does nothing; pin, settle or snooze it from its menu or a swipe.
   An archived or deleted one, a sub-agent or a thread moved to another project holds no role.
+- With no orchestrator there is nothing to put on top, so the list stays as it is.
 - **Other threads (N)** folds every other thread the list would show open (pinned, active,
   working). Its heading counts them and, when any waits for you (an approval, a question, a
   sub-agent's request or a guest message), shows "W waiting". A usage-limit stop is not counted: it

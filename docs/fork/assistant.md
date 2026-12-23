@@ -28,14 +28,11 @@ Settings shows which thread it is, with **Open**.
 
 **It is always there.** While the switch is on:
 
-- Its face is at the bottom right of every thread and opens it there
-  ([In the corner of every thread](#in-the-corner-of-every-thread)).
-- The thread sits at the top of the sidebar under the heading Assistant, with the same face, also
-  with the calm view off; with calm on it is the first role row, as before. Its row names no project and shows no provider logo:
-  with both, it read as a "No project" folder holding a working thread
-  ([#1597](https://github.com/scuttletoby/t3code/issues/1597)). While it is snoozed, it is drawn as
-  the one-line row, which still starts with the "No project" icon. The row's hover card still names
-  the provider, and a run shows in the time's place, as on every row. A search shows the list as it is.
+- On web and desktop its face is at the bottom right of every page and opens it there
+  ([In the corner of every page](#in-the-corner-of-every-page)). It has no row in the sidebar, with
+  the calm view on or off, wherever a saved pin or list order had put it. A sidebar search and the
+  command menu still find its thread, as a row with the usual menu. On the phone it is in the
+  thread list.
 - It cannot be archived, deleted, settled (manually or automatically) or renamed: the server refuses
   those commands for it from every client, agent and tool (and automatic settlement skips it), with
   a text that says to switch the assistant off first. The thread menu has no Role entry for it, and
@@ -48,19 +45,22 @@ Settings shows which thread it is, with **Open**.
 **Runs for years on a small budget.** It hands off to a fresh session by itself, small and without
 a write turn ([handoff.md](handoff.md#threads-with-a-role)): no per-thread setting is needed.
 
-**Switched off** it is hidden: no row on top, and the thread is an ordinary one again (it can be
-archived, settled or deleted; its pointer and narrow pick stay). Switched on again, the same thread
+**Switched off** there is no face, and the thread is an ordinary row in the list again, at its old
+place (it can be archived, settled or deleted; its pointer and narrow pick stay). Switched on again, the same thread
 comes back (unarchived and unsettled if needed), or a new one if it was deleted.
 
 Only you can do this: `assistant`, `threadRoles` and `mcpThreadProfiles` are person-only, so no
 agent's tool can switch it, name a thread the assistant or give it a profile.
 
-## In the corner of every thread
+## In the corner of every page
 
 Web and desktop ([#2614](https://github.com/scuttletoby/t3code/issues/2614)). A white face with two
-eyes sits at the bottom right of every thread, on the same spot in every view. A click opens the
-assistant's thread in a panel beside or over the thread on screen; **Close**, the face, Esc or a
-click on the dimmed part closes it. It is the same thread as in the sidebar: one history, one draft.
+eyes sits at the bottom right of every thread, a new one too, and of the pages without a thread
+(Issues, Pull requests, Workflows, the first page before there is a project), on the same spot
+everywhere. A click or **Ctrl/Cmd + .** (the command `assistant.toggle`, changeable in Settings →
+Keybindings) opens the assistant's thread in a panel beside or over what is on screen; the same
+again, **Close**, Esc or a click on the dimmed part closes it. **Page** opens its own page, with
+every menu a thread has. Both are one thread: one history, one draft.
 
 - **Closed, only the face shows.** A blue ring with a number: new messages. An amber ring with a
   number: it waits for an answer. Flat eyes and a moving arc: it works. No text; the button's name
@@ -72,7 +72,8 @@ click on the dimmed part closes it. It is the same thread as in the sidebar: one
 - **Where it opens:** in the free room right of the thread's text, over the details card; over the
   right panel's column when that is open; else over the thread. **Bigger** opens it over the thread
   at full size, and this device remembers that. Over something wide the rest is dimmed and out of
-  reach. The thread's text never moves or wraps again.
+  reach. The thread's text never moves or wraps again. On a page without a thread: over its right
+  side while 640 pixels of it stay free, else over the whole page.
 - **It moves as one box** from that bottom line, 300 ms up and 260 ms back, at once under reduced
   motion. The edges and the times are at the top of `assistantPanel.css`.
 - **Esc closes the panel first.** It does not stop a running turn while the panel is open. An open
@@ -86,31 +87,33 @@ click on the dimmed part closes it. It is the same thread as in the sidebar: one
 - **Its server is not reachable:** the face stays; the panel shows what this device kept of the
   thread, or that it could not load, and a message waits as in any thread.
 - **No face** while the assistant is off or not made yet, on its own thread page, in side chats, in a
-  thread's own window, and while the right panel is a sheet over a narrow window.
+  thread's own window, over Settings and Usage (they lie over the whole app), and while the right
+  panel is a sheet over a narrow window.
 
 The panel stays mounted from its first open on, and marks nothing as read while it is closed. The
-code is `apps/web/src/components/fork/assistantPanel/`; the chat view mounts it in one place.
+code is `apps/web/src/components/fork/assistantPanel/`; the chat view mounts it in one place, the
+layout of all pages (`routes/_chat.tsx`) in another.
 
 ## One assistant for all devices
 
 There is one assistant, whatever device you use
 ([#1598](https://github.com/scuttletoby/t3code/issues/1598)). It lives on its **home**
 (`assistant.home`, an environment id; **Settings → Fork → Assistant home**, saved on every server
-this device may change): its turns, scheduled tasks and sub-agents run there. The sidebar shows one
-Assistant row and names no machine. Other devices open the same thread over the link and keep it
+this device may change): its turns, scheduled tasks and sub-agents run there. The corner shows that
+one and names no machine; another server's assistant is an ordinary thread in the list. Other devices open the same thread over the link and keep it
 open, so their local copy (upstream's per-device thread cache) stays fresh and they can still read
 it while the home is off; what came in while a device was offline is missing until it reconnects.
 
 - **Automatic** (no home named, the default): once T3 knows which server is always on (upstream's
-  `alwaysOn`, after two days of uptime history) and exactly one of two or more servers is, the sidebar
+  `alwaysOn`, after two days of uptime history) and exactly one of two or more servers is, the app
   names it the home on every server that names none. Until then nothing is named and each server
-  keeps its own assistant as before; the sidebar shows one of them (the always-on one first, then the
+  keeps its own assistant as before; the corner shows one of them (the always-on one first, then the
   smallest id, the same on every device). A single machine is unchanged.
 - **A server whose home is elsewhere** makes and adopts nothing and retires the assistant it kept:
   the keeper archives that thread (the only archive of it the server lets through), then clears its
   pointer. Nothing is deleted. Named the home again, it adopts and unarchives the same thread.
 - **Servers name different homes** (each picked by hand, say): nothing is named automatically, the
-  sidebar shows the one most servers name (a tie: the always-on one, then the smallest id), and
+  corner shows the one most servers name (a tie: the always-on one, then the smallest id), and
   Settings says to pick one.
 
 ## The profile `assistant`

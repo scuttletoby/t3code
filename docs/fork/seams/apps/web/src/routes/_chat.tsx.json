@@ -1,11 +1,7 @@
 {
   "why": "The assistant's face is on every page with a thread; when the assistant leaves the thread list, the pages without one (no projects yet, Issues, Pull requests, Workflows, a prompt link) need it too (assistant panel, #2614): one import and one element after the page, while no thread is shown and no settings window is open (fork/assistantPanel/ForkAssistantPageCorner.tsx).",
-  "added": [],
-  "announced": {
-    "since": "2026-12-23",
-    "added": [
-      "import { ForkAssistantPageCorner } from \"../components/fork/assistantPanel/ForkAssistantPageCorner\"; // Fork (assistant panel)",
-      "{shownTarget || modalOpen ? null : <ForkAssistantPageCorner />}"
-    ]
-  }
+  "added": [
+    "import { ForkAssistantPageCorner } from \"../components/fork/assistantPanel/ForkAssistantPageCorner\"; // Fork (assistant panel)",
+    "{shownTarget || modalOpen ? null : <ForkAssistantPageCorner />}"
+  ]
 }
