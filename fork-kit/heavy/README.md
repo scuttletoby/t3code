@@ -183,10 +183,14 @@ its scope as a job).
   with only failed or stopped runs (they may have ended before their real peak) or runs without `memory.peak` (an
   older kernel, a `HEAVY_KEEP=1` job), gets the kind's reservation as its first-run default. Those runs still raise a
   step. A step that peaked at 300 MB then reserves 384 MB and starts at once in 970 MB of room, where the shared
-  1536 MB would wait. At most 200 steps per kind are kept (the least recently run go first). Things to know:
+  1536 MB would wait. At most 200 steps per kind are kept (the least recently run go first). The capacity rule
+  charges the job by the same step (#2650, "Capacity rule" below), so it is not charged its kind's largest job
+  there either. Things to know:
   - The derived key is the command line only. The same command in two folders (`pnpm test` in two packages, one
-    build in two worktrees) shares one step, and a value that changes every run (a temporary path, a SHA) makes a
-    new step each run (the kind's value, no learning). Give `--step` in both cases.
+    build in two worktrees) shares one step, and a value that changes every run (a deadline, a temporary path, a
+    SHA) makes a new step each run (the kind's value, no learning: in the queue and in the capacity rule). A caller
+    whose command line changes every run must pass a stable `--step`, the job's name and not its run
+    (`heavy --kind build --step app:jar -- ./gradlew jar --deadline 1767000000`); give `--step` in both cases.
   - The highest of the last 20 runs decides, so a step that is usually small and sometimes big (a cache hit vs a
     cold run) drops to its small value after 20 small runs, and its next big run reserves too little. Give the big
     case its own `--step` (for example `build:cold`).
@@ -219,9 +223,16 @@ its scope as a job).
   jobs before they grow (their real use is in `used`). A machine that has its own check for that sets
   `admitCommand`.
 - **Capacity rule:** after the queue's own rule says yes, the job must also be free by the machine's capacity rule
-  (`heavy facts --kind <kind> --mb <reservation> --fresh`; a fresh reading, so a job admitted a second ago counts).
-  Not free is not now, as for the admit command (below: the job keeps its place, the jobs behind it keep no room
-  for it). `capacityCheck: false` turns it off.
+  (`heavy facts --kind <kind> --step <step> --mb <reservation> --fresh`; a fresh reading, so a job admitted a second
+  ago counts). Not free is not now, as for the admit command (below: the job keeps its place, the jobs behind it keep
+  no room for it). `capacityCheck: false` turns it off. The rule charges a job its kind's start value, raised to the
+  kind's learned peak (the highest of the kind's last 20 runs x 1.15). A job whose step has learned (#2650: the
+  queue's own rule above, one function, `heavy_queue.step_runs`) is charged its step's own highest peak x 1.15
+  instead, never under the kind's start value (the floor the queue may go under, the rule does not), at most
+  `learnedBounds.maxPercent` of it: when it asks, and while it runs (its ticket names its step), so later asks count
+  it the same way. A build kind that one 3458 MB run taught 4096 MB charges its usual 615 MB step the start value
+  again. No step, a step that has not learned, an unreadable `peaks.json`, an older heavy's file (no steps) or ticket
+  (no step): the kind's value, as before. A NOT OK held for a kind and MB (the 20 s hold) holds every step of it.
 - **Admit command (optional):** `admitCommand` is a program and its arguments (`{mb}` becomes the reservation),
   asked after the queue's own rule says yes, under the queue's lock. Exit 0 admits the job; any other exit, or no
   answer within `admitTimeoutSeconds` (its process group is then killed), means not now: the job keeps its place
@@ -346,6 +357,12 @@ and how much memory each starts with, so a project can drop its own build-slot l
   neither used nor changed. Links and other files in the folder are not followed. A `peaks.json` without steps (an
   older heavy's, which also drops them when it writes the file) or with a garbled step: those steps get their
   kind's value again until they run once more, the safe side (never less than before steps were learned).
+- **A step's charge in the capacity rule (#2650) across an install:** a ticket written by an older heavy has no
+  step, and an older heavy asks without `--step`: both are charged their kind's value, as before, until they end.
+  A job queued or running across the install keeps the step in its ticket, so the new `heavy facts` charges it its
+  step as soon as it reads it. `heavy` and `heavy facts` are one program from one release (heavy asks its own
+  file), so a newer heavy never asks an older `heavy facts` with `--step` (which it would refuse: no answer, the
+  job waits). A half-written `peaks.json` is a broken one (above): every job is charged its kind's value.
 - **A step stops half-way:** a run heavy stopped, or one that failed, only ever raises its step; only a run that
   exited 0 can lower it, so a step timeout or a Ctrl-C a few seconds in never teaches a small peak. When heavy
   stops a command that is still running, it writes the peak before it stops the scope, so a heavy that is killed
@@ -695,8 +712,10 @@ the owner as gone).
 
 ## Facts: may one more piece of work start?
 
-`heavy facts [--kind KIND] [--mb MB] [--fresh]` answers with one free/v1 object (`fork-kit/common/FREE.md`): exit
-0 free, 75 busy, anything else not available. It runs the capacity rule (`packages/shared/src/capacity`, installed
+`heavy facts [--kind KIND [--step KEY]] [--mb MB] [--fresh]` answers with one free/v1 object
+(`fork-kit/common/FREE.md`): exit 0 free, 75 busy, anything else not available (`--step` charges the asked job by its
+step, "Capacity rule" above; without `--kind`, or a name outside `--step`'s letters, it is a usage error, exit 2).
+It runs the capacity rule (`packages/shared/src/capacity`, installed
 as `capacity/` next to the kit; `lib/capacity_rule.py` is the kit's evaluator of it and passes the same vectors as
 the TypeScript one) on a ledger read from the kernel. Memory, swap, PSI, cores and container limits (the cgroup
 root's `memory.max` and `cpu.max`) come from `lib/capacity_readings.py`, the port of the shared reader that runs the
