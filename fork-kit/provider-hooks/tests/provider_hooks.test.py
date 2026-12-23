@@ -1,5 +1,5 @@
 """provider-hooks on a stand-in root: what is carried, rerun / stopped run / old and empty state, the
-Antigravity adapter's answers, and install + uninstall. Run: python3 -I -B fork-kit/provider-hooks/tests/provider_hooks.test.py"""
+Antigravity adapter's answers, and enable + disable. Run: python3 -I -B fork-kit/provider-hooks/tests/provider_hooks.test.py"""
 import json
 import os
 import pwd
@@ -351,7 +351,9 @@ class ProviderHooks(unittest.TestCase):
         self.assertEqual(r.agy(0, agy_shell('echo BAD')), {})
         self.assertFalse(os.path.exists(seen))
 
-    def test_install_and_uninstall(self):
+    def test_enable_over_a_hand_install_and_disable(self):
+        """enable (run by the kit installer) names the kit's copy everywhere and removes an older release's hand copy;
+        the retired install and uninstall change nothing."""
         r = self.r
         fake = os.path.join(r.root, 'fakebin')
         os.makedirs(fake)
@@ -359,26 +361,38 @@ class ProviderHooks(unittest.TestCase):
             fh.write(f'#!/bin/sh\necho "$@" >> {r.root}/systemctl.log\n')
         os.chmod(os.path.join(fake, 'systemctl'), 0o755)
         env = dict(os.environ, PATH=fake + ':' + os.environ.get('PATH', '/usr/bin:/bin'))
-        res = r.run('install', env=env)
+        installed = '/usr/local/libexec/provider-hooks/current/bin/provider-hooks'
+        legacy = '/usr/local/libexec/provider-hooks/provider-hooks'
+        with open(TOOL) as fh:
+            r.write(installed, fh.read())
+        r.write(legacy, '#!/usr/bin/env python3\n# an older hand copy\n')
+        self.assertEqual(r.run('install', env=env).returncode, 2)
+        self.assertFalse(os.path.exists(r.p('/etc/codex/requirements.toml')))
+        res = r.run('enable', env=env)
         self.assertEqual(res.returncode, 0, res.stderr)
+        unit = r.read('/etc/systemd/system/provider-hooks.service')
+        self.assertIn(f'-IB {installed} apply', unit)
         self.assertIn('PathChanged=/etc/claude-code/managed-settings.d',
                       r.read('/etc/systemd/system/provider-hooks.path'))
-        self.assertTrue(os.path.exists(r.p('/usr/local/libexec/provider-hooks/provider-hooks')))
+        self.assertFalse(os.path.exists(r.p(legacy)))
         with open(os.path.join(r.root, 'systemctl.log')) as fh:
             self.assertIn('enable --now provider-hooks.path', fh.read())
-        self.assertEqual(r.run('install', env=env).returncode, 0)   # again: no harm
-        # the written Antigravity command runs as is (it names the installed copy)
+        self.assertEqual(r.run('enable', env=env).returncode, 0)   # again: no harm
+        self.assertEqual(r.run('check').returncode, 0)
+        # the written Antigravity command runs as is (it names the kit's copy)
         agy = json.loads(r.read('/etc/fork-kit/provider-hooks/antigravity-hooks.json'))
         cmd = agy['fork-guards']['PreToolUse'][1]['hooks'][0]['command']
+        self.assertIn(r.p(installed), cmd)
         out = subprocess.run(['/bin/sh', '-c', cmd], input=json.dumps(agy_shell('echo BAD')), capture_output=True,
                              text=True)
         self.assertEqual(json.loads(out.stdout)['decision'], 'deny', out.stderr)
-        self.assertEqual(r.run('uninstall', env=env).returncode, 0)
+        self.assertEqual(r.run('disable', env=env).returncode, 0)
         for gone in ('/etc/codex/requirements.toml', '/etc/fork-kit/provider-hooks', '/usr/local/libexec/provider-hooks/codex',
-                     '/etc/systemd/system/provider-hooks.path', '/usr/local/libexec/provider-hooks/provider-hooks'):
+                     '/etc/systemd/system/provider-hooks.path'):
             self.assertFalse(os.path.exists(r.p(gone)), gone)
+        self.assertTrue(os.path.exists(r.p(installed)))       # the kit's copy: the kit installer removes it
         self.assertFalse(os.path.lexists(os.path.join(r.home, '.gemini', 'config', 'hooks.json')))
-        self.assertEqual(r.run('uninstall', env=env).returncode, 0)   # again: nothing left, no error
+        self.assertEqual(r.run('disable', env=env).returncode, 0)   # again: nothing left, no error
 
 
 if __name__ == '__main__':

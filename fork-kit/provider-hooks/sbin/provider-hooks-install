@@ -1,0 +1,98 @@
+#!/usr/bin/python3 -IB
+"""provider-hooks-install: install, uninstall or check the provider-hooks kit, as root
+(fork-kit/provider-hooks/README.md).
+
+  provider-hooks-install install --source KIT_FOLDER --sha RELEASE_SHA
+  provider-hooks-install uninstall
+  provider-hooks-install self-check
+
+install copies bin/provider-hooks, sbin/provider-hooks-install, README.md and fork-kit/common/kit_install.py of one
+release into /usr/local/libexec/provider-hooks/versions/<sha>/ (with MANIFEST.sha256), checks the copy, switches the
+link `current` to it and links /usr/local/bin/provider-hooks and /usr/local/sbin/provider-hooks-install to it. Then
+`provider-hooks enable` writes the systemd path unit (re-apply whenever the Claude managed settings or the machine
+config change), applies (the Codex and Antigravity hook files) and removes the hand copy an older
+`provider-hooks install` made. self-check also runs `provider-hooks check`: a hook file that is missing or stale, or
+one it must not overwrite (a /etc/codex/requirements.toml from someone else), is a problem. uninstall runs
+`provider-hooks disable` (units and every file it wrote) first. Safe to run again, and to stop at any step; one
+installer at a time. The steps every kit shares are in fork-kit/common/kit_install.py.
+"""
+import os, subprocess, sys
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path[:0] = [_common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common')]
+try:
+    import kit_install  # noqa: E402
+except ImportError as e:     # a copy without common/kit_install.py (changed or partly removed by hand)
+    sys.exit(f'provider-hooks-install: cannot load its installer code ({e}): install again with the bootstrap, '
+             'as root (fork-kit/provider-hooks/README.md, Install)')
+
+COMMAND = 'bin/provider-hooks'
+# what `provider-hooks enable` writes that stays the same until the next release (the hook files follow the guard
+# kits, so `provider-hooks check` checks them, not the install record)
+UNITS = ('/etc/systemd/system/provider-hooks.service', '/etc/systemd/system/provider-hooks.path')
+
+
+class ProviderHooksInstaller(kit_install.Installer):
+    PROG = 'provider-hooks-install'
+    PROGRAM = __file__
+    KIT = 'provider-hooks'
+    ETC = '/etc/provider-hooks'
+    LIBEXEC = '/usr/local/libexec/provider-hooks'
+    LINKS = {'/usr/local/bin/provider-hooks': COMMAND,
+             '/usr/local/sbin/provider-hooks-install': 'sbin/provider-hooks-install'}
+    SOURCE_FILES = (COMMAND, 'sbin/provider-hooks-install', 'README.md', 'common/kit_install.py')
+    EXECUTABLE = frozenset({COMMAND, 'sbin/provider-hooks-install'})
+    HELP = (COMMAND, "provider-hooks: run the machine's")
+    KIT_STEPS = ('enable',)
+
+    def installed_tool(self):
+        """The command of the version `current` names, or None. The link's target is a host path: read under PREFIX
+        (tests), never followed onto the real machine."""
+        try:
+            path = self.p(os.readlink(self.p(self.CURRENT)) + '/' + COMMAND)
+        except OSError:
+            return None
+        return path if os.path.isfile(path) else None
+
+    def run_tool(self, tool, *args):
+        root = ['--root', self.PREFIX] if self.PREFIX else []     # tests: a stand-in root
+        r = subprocess.run([sys.executable, '-I', '-B', tool, *root, *args], capture_output=True, text=True,
+                           timeout=600, stdin=subprocess.DEVNULL)
+        return r.returncode, (r.stdout + r.stderr).strip()
+
+    def kit_step(self, step, a, plan, dest):
+        code, out = self.run_tool(os.path.join(dest, COMMAND), 'enable')
+        if code:    # the copy and links stay: self-check names the problem (fork-align reports a failed self-check)
+            self.say(f'warning: provider-hooks enable exited {code}:\n{out[-2000:]}')
+
+    def kit_rows(self, plan):
+        return [(u, 'file', kit_install.sha256_file(self.p(u))) for u in UNITS if os.path.isfile(self.p(u))]
+
+    def kit_uninstall(self):
+        tool = self.installed_tool()
+        if tool:
+            code, out = self.run_tool(tool, 'disable')
+            if code:
+                raise kit_install.Refused(f'provider-hooks disable failed ({code}): {out[-500:]}')
+
+    def self_check(self):
+        code = super().self_check()
+        tool = self.installed_tool()
+        if not tool:
+            return code
+        check, out = self.run_tool(tool, 'check')
+        if check:
+            print(f'PROBLEM: provider-hooks check (exit {check}): the Codex or Antigravity hook files are missing, '
+                  f'stale or someone else\'s:\n{out[-2000:]}')
+        return 1 if code or check else 0
+
+
+INSTALLER = ProviderHooksInstaller()
+
+
+def main(argv, stop_after=None):
+    return INSTALLER.main(argv, stop_after, doc=__doc__)
+
+
+if __name__ == '__main__':
+    sys.exit(main(sys.argv[1:]))

@@ -12,9 +12,28 @@ Python 3 standard library only; Linux (the guard kits are Linux-only). Run as ro
 provider-hooks plan        # what is carried to each provider, what is left out and why; writes nothing
 provider-hooks apply       # write the files below (safe to run again)
 provider-hooks check       # exit 1 when a file is missing or stale, or a problem is left
-provider-hooks install     # copy the tool, add a systemd path unit that re-applies on every change, apply
-provider-hooks uninstall   # remove the units and every file this tool wrote
+provider-hooks enable      # (run by the installer) the systemd path unit that re-applies on every change, then apply
+provider-hooks disable     # (run by the uninstaller) remove the units and every file this tool wrote
 ```
+
+## Install
+
+A kit like the others (`fork-kit/common/kit_install.py`), as root, from a release:
+
+```sh
+sh fork-kit-bootstrap.sh --kit provider-hooks --repo OWNER/FORK --sha RELEASE_SHA   # fork-kit/common/bootstrap.sh
+provider-hooks-install self-check    # the install record, plus `provider-hooks check`
+provider-hooks-install uninstall     # `provider-hooks disable`, then the kit's files
+```
+
+The copy goes to `/usr/local/libexec/provider-hooks/versions/<sha>` (`current` links to it), with
+`/usr/local/bin/provider-hooks` and `/usr/local/sbin/provider-hooks-install`; every written hook runs that copy. The
+install then runs `provider-hooks enable`, which also removes the hand copy
+(`/usr/local/libexec/provider-hooks/provider-hooks`) that `provider-hooks install` of older releases made. List the
+kit in the machine's `fork-align.kits` (`{"dir": "provider-hooks", "args": ["--kit", "provider-hooks"], "selfCheck":
+["provider-hooks-install", "self-check"]}`): the hourly `fork-align kits --apply` then installs it where it is missing,
+keeps it on the latest release, and reports a failed install or self-check; the gardener's install-drift check reads
+its install record (`/etc/provider-hooks/installed.tsv`).
 
 ## What it writes
 
@@ -80,6 +99,8 @@ Left Claude-only, with the reason shown by `plan`:
 
 ## Runs again, stops half-way, old or empty state
 
+- Installed twice, or over an older hand install: the units are rewritten to name the kit's copy, the hook files
+  too, and only then the old hand copy goes, so no hook ever names a missing file.
 - Same source: nothing is written. Every write is a temp file plus rename, and a stopped run's temp file is removed
   by the next run. Scripts are written before the `requirements.toml` that names them, and scripts that are no longer
   named are removed after it.

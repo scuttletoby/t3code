@@ -28,8 +28,9 @@ KITS = {
     'turn-end-guard': os.path.join(fx.FORK_KIT, 'turn-end-guard', 'sbin', 'turn-end-guard-install'),
     'update-policy': os.path.join(fx.FORK_KIT, 'update-policy', 'sbin', 'update-policy-install'),
 }
-# The kits bootstrap.sh must know, stated here only. delegate-prepare is a node kit, so not in the contract's KITS.
-BOOTSTRAP_KITS = sorted([*KITS, 'delegate-prepare'])
+# The kits bootstrap.sh must know, stated here only. delegate-prepare (a node command) and provider-hooks (one file,
+# no lib/ package) are not in the contract's KITS: each tests its own part in its tests/install.test.py.
+BOOTSTRAP_KITS = sorted([*KITS, 'delegate-prepare', 'provider-hooks'])
 
 
 class Contract:

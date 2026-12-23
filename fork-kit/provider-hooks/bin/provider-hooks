@@ -4,9 +4,10 @@
   provider-hooks plan                     what would be carried to each provider, and what is left out and why
   provider-hooks apply  [--quiet]         write the Codex and Antigravity hook files (safe to run again)
   provider-hooks check                    exit 1 when a written file is missing or stale, or a problem is left
-  provider-hooks install                  root, Linux: copy the tool, add a systemd path unit that re-applies
-                                          whenever the Claude managed settings change, then apply
-  provider-hooks uninstall                remove the units and every file this tool wrote
+  provider-hooks enable                   root, Linux (run by provider-hooks-install): add a systemd path unit that
+                                          re-applies whenever the Claude managed settings change, then apply
+  provider-hooks disable                  (run by provider-hooks-install uninstall) remove the units and every
+                                          file this tool wrote
   provider-hooks agy-hook PLAN INDEX      (run by Antigravity) one carried guard, in Antigravity's hook format
   provider-hooks codex-hook SECONDS CLOSED COMMAND
                                           (run by Codex) one carried file guard: each file an apply_patch writes,
@@ -61,7 +62,10 @@ DEFAULTS = {
     'codexRequirements': '/etc/codex/requirements.toml',
     'codexDir': '/usr/local/libexec/provider-hooks/codex',
     'agyDir': '/etc/fork-kit/provider-hooks',
-    'tool': '/usr/local/libexec/provider-hooks/provider-hooks',
+    # the kit's installed copy (provider-hooks-install: <libexec>/current -> versions/<sha>); every written hook names it
+    'tool': '/usr/local/libexec/provider-hooks/current/bin/provider-hooks',
+    # where `provider-hooks install` of releases before the kit installer copied the tool by hand: removed by enable
+    'legacyTool': '/usr/local/libexec/provider-hooks/provider-hooks',
     'python': '/usr/bin/python3',
     'unitDir': '/etc/systemd/system',
 }
@@ -748,13 +752,19 @@ def systemctl(*args):
     return subprocess.run(['systemctl', *args], capture_output=True, text=True)
 
 
-def install(p):
+def remove_legacy(p):
+    """The hand copy an older `provider-hooks install` made (a plain file, never the kit's link or folder)."""
+    legacy = p(DEFAULTS['legacyTool'])
+    if os.path.isfile(legacy) and not os.path.islink(legacy):
+        os.unlink(legacy)
+
+
+def enable(p):
+    """Run by provider-hooks-install from the kit's installed copy (the `current` link already names it): the units,
+    then apply, then the old hand copy goes (every hook names the installed copy by then). Safe to run again."""
     if os.geteuid() != 0 and not p.root:
-        say('install needs root (it writes /etc/codex and system units)')
+        say('enable needs root (it writes /etc/codex and system units)')
         return 2
-    me = os.path.abspath(__file__)
-    with open(me, encoding='utf-8') as fh:
-        write_if_changed(p(DEFAULTS['tool']), fh.read(), 0o755, False)
     fmt = {'python': DEFAULTS['python'], 'tool': DEFAULTS['tool'], 'source': DEFAULTS['source'],
            'machine': DEFAULTS['machineConfig']}
     units = [n for n, t in UNITS.items() if write_if_changed(p(DEFAULTS['unitDir'] + '/' + n), t.format(**fmt),
@@ -762,14 +772,16 @@ def install(p):
     if units:
         systemctl('daemon-reload')
     r = systemctl('enable', '--now', 'provider-hooks.path')
-    if r.returncode != 0:
+    failed = r.returncode != 0
+    if failed:
         say(f'systemctl enable provider-hooks.path failed: {r.stderr.strip()}')
-        return 1
     _, problems = locked(p, lambda: run_apply(p))
-    return 1 if problems else 0
+    remove_legacy(p)
+    return 1 if failed or problems else 0
 
 
-def uninstall(p):
+def disable(p):
+    """Run by provider-hooks-install uninstall: the units and every file apply wrote (the kit removes its copy)."""
     systemctl('disable', '--now', 'provider-hooks.path')
     for n in UNITS:
         try:
@@ -786,10 +798,7 @@ def uninstall(p):
     for d in (DEFAULTS['codexDir'], DEFAULTS['agyDir']):
         if os.path.isdir(p(d)):
             shutil.rmtree(p(d))
-    try:
-        os.unlink(p(DEFAULTS['tool']))
-    except FileNotFoundError:
-        pass
+    remove_legacy(p)
     return 0
 
 
@@ -801,8 +810,10 @@ def main(argv=None):
     a = sub.add_parser('apply')
     a.add_argument('--quiet', action='store_true')
     sub.add_parser('check')
-    sub.add_parser('install')
-    sub.add_parser('uninstall')
+    sub.add_parser('enable')
+    sub.add_parser('disable')
+    for old in ('install', 'uninstall'):   # retired: the kit installer installs the tool (fork-align keeps it current)
+        sub.add_parser(old)
     h = sub.add_parser('agy-hook')
     h.add_argument('plan')
     h.add_argument('index')
@@ -827,9 +838,14 @@ def main(argv=None):
     if args.cmd == 'apply':
         _, problems = locked(p, lambda: run_apply(p, quiet=args.quiet))
         return 1 if problems else 0
-    if args.cmd == 'install':
-        return install(p)
-    return uninstall(p)
+    if args.cmd in ('install', 'uninstall'):
+        say(f'`provider-hooks {args.cmd}` is retired: the kit installer does it, as root. Install or update: '
+            'sh fork-kit-bootstrap.sh --kit provider-hooks --repo OWNER/FORK --sha RELEASE_SHA (or list the kit in '
+            'fork-align kits); remove: provider-hooks-install uninstall (fork-kit/provider-hooks/README.md)')
+        return 2
+    if args.cmd == 'enable':
+        return enable(p)
+    return disable(p)
 
 
 if __name__ == '__main__':

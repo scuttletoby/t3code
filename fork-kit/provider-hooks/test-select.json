@@ -1,10 +1,18 @@
 {
-  "tests": ["fork-kit/provider-hooks/tests/provider_hooks.test.py"],
+  "tests": [
+    "fork-kit/provider-hooks/tests/provider_hooks.test.py",
+    "fork-kit/provider-hooks/tests/install.test.py"
+  ],
   "inputs": [
     {
-      "test": "fork-kit/provider-hooks/**",
+      "test": "fork-kit/provider-hooks/tests/provider_hooks.test.py",
       "reads": ["fork-kit/provider-hooks/**"],
       "why": "its own folder only: the test runs the tool on a stand-in root in a temporary folder"
+    },
+    {
+      "test": "fork-kit/provider-hooks/tests/install.test.py",
+      "reads": ["fork-kit/provider-hooks/**", "fork-kit/common/**"],
+      "why": "its own folder and the shared installer and its test fixture"
     }
   ]
 }
