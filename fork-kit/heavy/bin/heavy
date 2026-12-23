@@ -218,6 +218,22 @@ def own_cgroup():
     return cgroup_of('self')
 
 
+# T3's agents run in an app-t3code* slice or a t3code-*.scope (lib/heavy_facts.py agent_scopes: the same places)
+AGENT_CGROUP_RE = re.compile(r'(^|/)(app-t3code[^/]*\.slice|t3code-[^/]+\.scope)(/|$)')
+
+
+def ci_origin(environ=None, cgroup=None):
+    """'ci' when heavy was started by a CI runner's job (#2673: its jobs go before agents' own in the queue), else
+    None. Both: the runner's job environment (GITHUB_ACTIONS=true and a RUNNER_TRACKING_ID, which the runner sets for
+    each job) and a caller outside every T3 agent scope (its cgroup, which a command an agent runs cannot leave by
+    setting a variable). A cgroup that cannot be read is not CI."""
+    env = os.environ if environ is None else environ
+    cg = own_cgroup() if cgroup is None else cgroup
+    if env.get('GITHUB_ACTIONS') != 'true' or not env.get('RUNNER_TRACKING_ID') or not cg:
+        return None
+    return None if AGENT_CGROUP_RE.search(cg) else 'ci'
+
+
 def heavy_scope_of(cgroup, slice_cg):
     """The scope heavy made that `cgroup` is (a heavy-*.scope right below the slice's cgroup), else None. One rule with
     lib/heavy_facts.py heavy_scope_of (its own job's credit): tests/facts.test.py OneScopeRule checks they agree (the
@@ -1234,7 +1250,7 @@ def run(argv, cfg, job=None):
             # admitted: INT/TERM/HUP stay blocked from here until run_scope takes them, so one that comes just after
             # the admission is no traceback; one that came already stops heavy here, before the command starts
             ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
-                                 step=step, stall_s=job.get('stall'))
+                                 step=step, stall_s=job.get('stall'), origin=ci_origin())
             hq.stopped_already()
         except OSError as e:
             say(f'memory queue: {e}; not running {argv[0]}')
