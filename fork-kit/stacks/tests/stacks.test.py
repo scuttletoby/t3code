@@ -209,6 +209,19 @@ class Stale(Temp):
         self.assertEqual((row['busy'], row['heldBy']['owner'], row['stale']), (True, 'me', None))
 
 
+    def test_an_optional_service_never_makes_a_stack_stale_nor_alone_running(self):
+        st = self.stacks(optional=['helper'])
+        for name in ('a', 'b'):
+            with st.hold(name):
+                st.acquire(name, OFFSETS)
+        self.docker.add('p-a', 'web')
+        self.docker.add('p-a', 'helper', state='exited')
+        self.docker.add('p-b', 'helper')
+        self.assertEqual({r['name']: r['stale'] for r in st.list()}, {'a': None, 'b': 'leased, but nothing runs'})
+        self.assertEqual({r['name']: r['stale'] for r in self.stacks().list()},   # without: as any other service
+                         {'a': 'not running: helper', 'b': None})
+
+
 class WithMachineFile(Temp):
     def setUp(self):
         super().setUp()
@@ -257,7 +270,9 @@ class Cli(WithMachineFile):
         code, _, err = self.run_cli('hold', 'x', '--owner', 'me', '--', sys.executable, '-I', '-B', str(script),
                                     stacks=self.stacks())
         self.assertEqual(code, 0, err)
-        self.assertEqual(self.st.get('x')['ports'], {'web': 50000})
+        # the inner command checks real ports: any free block is right (50000 can be a client's ephemeral port)
+        lease = self.st.get('x')
+        self.assertEqual(lease['ports'], {'web': 50000 + lease['slot'] * 10})
         self.assertFalse(self.st.busy('x'))
 
 
