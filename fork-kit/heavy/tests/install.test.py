@@ -1034,6 +1034,58 @@ class Install(FakeHost):
         self.assertEqual(self.run_main('uninstall')[0], 1)
 
 
+class UserInstall(FakeHost):
+    """install-user (macOS): this user's own copy below $HOME, no root and no systemd."""
+
+    def setUp(self):
+        super().setUp()
+        self.m.PREFIX, self.m.PLATFORM = '', 'darwin'
+        self.home = os.path.join(self.root, 'home')
+        os.makedirs(self.home)
+        patch = mock.patch.dict(os.environ, {'HOME': self.home})
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.base = os.path.join(self.home, '.local', 'libexec', 'heavy')
+        self.bin = os.path.join(self.home, '.local', 'bin')
+
+    def user(self, cmd='install', sha=SHA1, stop_after=None):
+        argv = [cmd + '-user'] + (['--source', KIT, '--sha', sha] if cmd == 'install' else [])
+        return self.run_main(*argv, stop_after=stop_after)
+
+    def in_use(self):
+        return os.readlink(os.path.join(self.base, 'current'))
+
+    def test_a_mac_user_installs_checks_updates_and_removes_its_own_copy(self):
+        os.makedirs(self.bin)
+        with open(os.path.join(self.bin, 't3-capacity'), 'w') as f:      # not the kit's: refused, nothing written
+            f.write('#!/bin/sh\n')
+        self.assertEqual(self.user()[0], 1)
+        self.assertFalse(os.path.exists(self.base))
+        os.unlink(os.path.join(self.bin, 't3-capacity'))
+        code, out, err = self.user()
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.in_use(), os.path.join(self.base, 'versions', SHA1))
+        for tool in ('heavy', 't3-capacity'):
+            self.assertEqual(os.readlink(os.path.join(self.bin, tool)), os.path.join(self.base, 'current', 'bin', tool))
+        self.assertEqual(self.user('self-check')[0], 0)
+        self.assertEqual(self.user()[0], 0)                             # runs again: the same release, kept
+        self.assertEqual(str(self.user(sha=SHA2, stop_after='copy')[0]), 'stopped after copy (test)')
+        self.assertEqual(self.in_use(), os.path.join(self.base, 'versions', SHA1))   # stopped half-way: unchanged
+        self.assertEqual(self.user(sha=SHA2)[0], 0)
+        self.assertEqual(self.in_use(), os.path.join(self.base, 'versions', SHA2))
+        with open(os.path.join(self.in_use(), 'bin', 'heavy'), 'a') as f:   # a changed copy: the check says so
+            f.write('#\n')
+        self.assertEqual(self.user('self-check')[0], 1)
+        self.assertEqual(self.user('uninstall')[0], 0)
+        self.assertEqual((os.path.exists(self.base), os.listdir(self.bin)), (False, []))
+
+    def test_only_on_macos(self):
+        self.m.PLATFORM = 'linux'
+        code, _, err = self.user()
+        self.assertEqual(code, 1)
+        self.assertIn('install as root', err)
+
+
 class OneFile(FakeHost):
     """sbin/heavy-pack (#834): the whole kit of one release as one installer file for a machine that cannot fetch it
     (a CI runner in a WSL distro). The file runs on the fake host: every fixed path of it and of heavy-install under

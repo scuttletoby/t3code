@@ -744,7 +744,10 @@ export interface MachineMemory {
    * That machine's learned memory cost per agent start, by capacity kind (its `agentCostMb`): whole numbers above 0 only. Left out when it gives none (no kit there, an older T3).
    */
   readonly learnedCostMb?: Readonly<Record<string, number>>;
-  /** Its capacity gate's tier (its `capacityTier`): where it is not `full` or `machine`, no writer goes. */
+  /**
+   * Its capacity gate's tier (its `capacityTier`): where it is not `full`, `machine` or `macos`,
+   * no writer goes.
+   */
   readonly capacityTier?: string;
   readonly error?: string;
   /** How long this read over its link took, in whole ms (a failed or timed-out read too): real-link latency. */

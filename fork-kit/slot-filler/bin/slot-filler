@@ -229,9 +229,10 @@ NEEDS = ('workflowPush',)   # what an item can need of a machine beyond memory: 
 LABEL_OS = 'os:'   # + a machine's system: what a linked machine's facts give, and the `needs` entry asking for one
 SYSTEMS = ('linux', 'macos', 'windows')
 OS_NEEDS = tuple(LABEL_OS + x for x in SYSTEMS)   # ... at most one per item: the machine runs that system
-# A linked machine's capacity gate can pass in these tiers of its kit (its facts' capacityTier; heavy's Basic tier and
-# `none`, no kit read there, never say OK; `unknown`: no answer yet, so it cannot say).
-GATE_TIERS = ('full', 'machine')
+# A linked machine's capacity gate can pass in these tiers of its kit (its facts' capacityTier; heavy's GATE_TIERS:
+# `macos` is a Mac's kit judging on vm_stat, the OS pressure level and its T3 agents; heavy's Basic tier, a reading
+# there that failed, and `none`, no kit read there, never say OK; `unknown`: no answer yet, so it cannot say).
+GATE_TIERS = ('full', 'machine', 'macos')
 LABEL_WORKFLOW = 'github-scope:workflow'   # the placement label a linked machine's facts give when its token has it
 LABEL_TOKEN = 'github-token:'   # + that machine's token fingerprint (never the token), the other label it gives
 WORKFLOWS_PATH = '.github/workflows/'

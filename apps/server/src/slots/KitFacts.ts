@@ -1,8 +1,8 @@
 // oxlint-disable effecttsgo/node-builtin-import -- lstat, readlink and owner ids, path by path, which FileSystem does not give.
 /**
- * Fork (dynamic slots D8): the slot gate asks the host kit's `heavy facts` (free/v1, FREE.md), which
- * sees heavy's jobs, reservations and other users' work. Linux only; its path is judged part by part
- * as `free_contract.py` judges a free script (root's or this user's, no one else may change it).
+ * Fork (dynamic slots D8): the slot gate asks the host kit's `heavy facts` (free/v1, FREE.md):
+ * root's install on Linux, this user's own on macOS. Its path is judged part by part as
+ * `free_contract.py` judges a free script (root's or this user's, no one else may change it).
  */
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -19,6 +19,17 @@ import { FREE_MAX_BYTES, judgeFree } from "./freeAnswer.ts";
 
 /** Where the kit's installer keeps the release in use (fork-kit/heavy/README.md, "Files"). */
 const KIT_HEAVY_PATH = "/usr/local/libexec/heavy/current/bin/heavy";
+
+/**
+ * The kit this server asks: root's on Linux, this user's own on macOS (no root there: README,
+ * "macOS, per user"); none elsewhere. A path with nothing there is "no kit" (tier `none`).
+ */
+const kitHeavyPath = (platform: string, home: string): string | null =>
+  platform === "linux"
+    ? KIT_HEAVY_PATH
+    : platform === "darwin" && NodePath.isAbsolute(home)
+      ? NodePath.join(home, ".local", "libexec", "heavy", "current", "bin", "heavy")
+      : null;
 /** heavy's own callers give `heavy facts` this long (fork-kit/heavy/README.md, "Facts"). */
 const KIT_FACTS_TIMEOUT = Duration.seconds(5);
 
@@ -295,13 +306,14 @@ const layerAt = (heavyPath: string, uid: number) =>
     }),
   );
 
-/** The server's: the installed kit on Linux; elsewhere no kit (every ask is `absent`). */
+/** The server's: the installed kit (`kitHeavyPath`); elsewhere no kit (every ask is `absent`). */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
     const platform = yield* HostProcess.Platform;
     const uid = yield* HostProcess.UserId;
-    return platform === "linux" && uid !== undefined
-      ? layerAt(KIT_HEAVY_PATH, uid).pipe(Layer.provide(ProcessRunner.layer))
+    const heavyPath = kitHeavyPath(platform, yield* HostProcess.HomeDirectory);
+    return heavyPath !== null && uid !== undefined
+      ? layerAt(heavyPath, uid).pipe(Layer.provide(ProcessRunner.layer))
       : Layer.succeed(
           KitFacts,
           KitFacts.of({

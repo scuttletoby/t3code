@@ -58,6 +58,23 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       }),
     );
 
+    it.live("macOS: this user's own kit under its home is read; none there is tier none", () =>
+      Effect.gen(function* () {
+        const home = scratch();
+        const reading = KitFacts.KitFacts.use((kit) => kit.reading(["agent-writer"])).pipe(
+          Effect.provide(KitFacts.layer.pipe(Layer.provide(NodeServices.layer))),
+          Effect.provideService(HostProcess.Platform, "darwin"),
+          Effect.provideService(HostProcess.HomeDirectory, home),
+        );
+        assert.deepStrictEqual(yield* reading, { costs: {}, tier: "none" });
+        kitIn(
+          NodePath.join(home, ".local", "libexec", "heavy"),
+          `printf '{"v":1,"free":true,"at":"%s","tier":"macos"}' "$now"`,
+        );
+        assert.strictEqual((yield* reading).tier, "macos");
+      }),
+    );
+
     it.live(
       "learned costs: each kind's memory.costMb, busy or free, a bad or missing one left out; the tier an answer names",
       () =>
