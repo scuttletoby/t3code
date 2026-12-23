@@ -26,7 +26,7 @@ const KIT_HEAVY_PATH = "/usr/local/libexec/heavy/current/bin/heavy";
  * The kit this server asks: root's on Linux, this user's own on macOS (no root there: README,
  * "macOS, per user"); none elsewhere. A path with nothing there is "no kit" (tier `none`).
  */
-export const kitHeavyPath = (platform: string, home: string): string | null =>
+const kitHeavyPath = (platform: string, home: string): string | null =>
   platform === "linux"
     ? KIT_HEAVY_PATH
     : platform === "darwin" && NodePath.isAbsolute(home)
