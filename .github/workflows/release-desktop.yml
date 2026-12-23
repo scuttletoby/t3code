@@ -880,6 +880,11 @@ jobs:
           # Installers, zips and blockmaps are already compressed; deflating them again saves under 0.3%.
           compression-level: 0
 
+      # Fork: the release pool's Mac keeps this build for its own signature check (fork-release-handoff.sh).
+      - name: Keep the build for the Mac's own signature check
+        if: inputs.platform == 'mac' && runner.environment != 'github-hosted'
+        run: bash .github/scripts/fork-release-handoff.sh release-publish
+
       - name: Upload resource monitor
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -448,6 +448,44 @@ check("job graph: push to main publishes despite skipped tests; already_released
       f"push={push_run['publish']} done={push_done['publish']} fail={push_fail['publish']} "
       f"cancel={push_cancel['publish']} disp={disp_pub['publish']}/{disp_nopub['publish']}/{disp_test_fail['publish']} "
       f"call={call_pub['publish']}/{call_nopub['publish']}")
+# The release pool's hand-off (#2696): the build job's keep step and the check's take step, run as written.
+import os, subprocess, tempfile
+keep = next(st for st in desktop["jobs"]["build"]["steps"] if st.get("name") == "Keep the build for the Mac's own signature check")
+take = next(st for st in steps(jobs["verify_mac_signature"]) if st.get("name") == "Take the Mac's own build")
+download = next(st for st in steps(jobs["verify_mac_signature"]) if st.get("name") == "Download macOS builds")
+
+
+def hand_off(tamper=None, attempt="1"):
+    """Keeps a build in attempt 1, then takes it in `attempt`: (taken, the files the check sees)."""
+    with tempfile.TemporaryDirectory() as tmp:
+        build, check_dir, shared = (os.path.join(tmp, d) for d in ("build", "check", "shared"))
+        for d in (check_dir, shared, os.path.join(build, "release-publish")):
+            os.makedirs(d)
+        os.makedirs(os.path.join(build, ".github"))
+        os.symlink(root / ".github/scripts", os.path.join(build, ".github/scripts"))
+        for name in ("T3-Code-1-arm64.zip", "T3-Code-1-arm64.dmg"):
+            pathlib.Path(build, "release-publish", name).write_text(name)
+        env = {**os.environ, "FORK_FLEET_SHARED": shared, "GITHUB_RUN_ID": "7", "GITHUB_RUN_ATTEMPT": "1"}
+        subprocess.run(["bash", "-c", keep["run"]], cwd=build, check=True, capture_output=True,
+                       env={**env, "PATH": os.environ["PATH"]})
+        if tamper:
+            pathlib.Path(shared, "builds", "7-1", tamper).write_text("changed")
+        out = os.path.join(tmp, "out")
+        subprocess.run(["bash", "-c", take["run"]], cwd=check_dir, check=True, capture_output=True,
+                       env={**env, "GITHUB_RUN_ATTEMPT": attempt, "GITHUB_OUTPUT": out})
+        taken = pathlib.Path(out).exists() and "taken=true" in pathlib.Path(out).read_text()
+        seen = sorted(os.listdir(os.path.join(check_dir, "release-assets"))) if taken else []
+        left = os.listdir(os.path.join(shared, "builds"))
+        return taken, seen, left
+
+
+whole, tampered, other = hand_off(), hand_off("T3-Code-1-arm64.dmg"), hand_off(attempt="2")
+check("the Mac's own build reaches its check whole, else the check downloads it (#2696)",
+      keep["run"] == "bash .github/scripts/fork-release-handoff.sh release-publish"
+      and whole == (True, ["T3-Code-1-arm64.dmg", "T3-Code-1-arm64.zip"], [])
+      and tampered == (False, [], []) and other == (False, [], ["7-1"])
+      and download.get("if") == "steps.own.outputs.taken != 'true'",
+      f"whole={whole} tampered={tampered} other attempt={other}")
 follow = yaml.safe_load((root / ".github/workflows/fork-follow.yml").read_text())
 check("fork-follow calls fork-release only on rebase (upstream catch-up, never same-base push race)",
       follow["jobs"]["release"].get("if") == "needs.plan.outputs.action == 'rebase'",

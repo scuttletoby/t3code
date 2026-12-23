@@ -603,6 +603,8 @@ class MacLauncher(unittest.TestCase):
             env = dict(x.split('=', 1) for x in f.read().decode().split('\0') if x)
         copy = os.path.join(self.runs, name)
         self.assertEqual((env['HOME'], env['TMPDIR'], env['FORK_FLEET_RUN']), (f'{copy}/home', f'{copy}/tmp', '7'))
+        self.assertEqual(env['FORK_FLEET_SHARED'], os.path.join(self.tmp, 'shared'))   # outlives the copy
+        self.assertTrue(os.path.isdir(env['FORK_FLEET_SHARED']))
         self.assertEqual(env['ACTIONS_RUNNER_HOOK_JOB_STARTED'], self.L.HOOK)
         with self.assertRaises(FileExistsError):   # a name is made once
             self.L.start(name, START_IN, self.runs, self.template, os.path.join(self.tmp, 'lock'))
