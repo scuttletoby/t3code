@@ -739,6 +739,21 @@ class RateLimit(Case):
         self.assertEqual(self.numbers('--reserve', '100')[0], 0)
         self.assertNotIn(J101, [c[-1] for c in self.calls()[n:]])   # the page that said stop was saved
 
+    def test_share_of_a_window_waits_for_a_near_reset_and_stops_before_a_far_one(self):
+        # A token shared with others (#2625): at most --max-share of the limit per window, read from the answers.
+        small = {'X-Ratelimit-Limit': '20', 'X-Ratelimit-Reset': str(int(NOW) + 3600)}   # 10%: 2 requests
+        self.serve({k: [ok(v, **small)] for k, v in PAGES.items()})
+        code, doc = self.numbers()
+        self.assertEqual((code, self.slept, len(self.calls())), (3, [], 2), self.err)
+        self.assertIn('2 sent in this window, share 10% of 20', doc['incomplete'])
+        # The window resets in 30 s: it waits, and the next window's answers go on to the end.
+        shutil.rmtree(self.cache)
+        near = {**small, 'X-Ratelimit-Reset': str(int(NOW) + 30)}
+        self.serve({k: [ok(v, **(near if k in (DAY1, DAY2) else {}))] for k, v in PAGES.items()})
+        code, doc = self.numbers()
+        self.assertEqual((code, self.slept), (0, [31]), self.err)
+        self.assertEqual(doc['days']['total']['runs_without_jobs'], 0)
+
     def test_default_reserve_follows_the_limit_so_a_workflow_token_works(self):
         token = {'X-Ratelimit-Limit': '1000', 'X-Ratelimit-Remaining': '990'}   # GITHUB_TOKEN: 1000 an hour
         self.serve({k: [ok(v, **token)] for k, v in PAGES.items()})
