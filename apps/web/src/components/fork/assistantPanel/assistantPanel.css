@@ -1,8 +1,8 @@
 /*
- * Fork (assistant panel, #2614). Placed over the workspace box (ChatView's setWorkspaceLayoutElement)
- * and sized in rem, so it grows with the interface font as the details card does. The box carries
- * data-fork-assistant-view always, and data-fork-assistant-covers while the panel is open. No rule
- * here may change the width or place of the thread's text.
+ * Fork (assistant panel, #2614). Placed over the workspace box (ChatView's setWorkspaceLayoutElement),
+ * or over a page without a thread, and sized in rem, so it grows with the interface font as the
+ * details card does. The box carries data-fork-assistant-view always, and data-fork-assistant-covers
+ * while the panel is open. No rule here may change the width or place of the thread's text.
  */
 
 /* Where things end and how they move: change it here, nothing else repeats these. */
@@ -23,6 +23,22 @@
   --fork-assistant-drawer: 0px;
   --fork-assistant-motion: 300ms cubic-bezier(0.33, 0.3, 0.3, 1);
   --fork-assistant-motion-close: 260ms cubic-bezier(0.33, 0.3, 0.3, 1);
+}
+
+/* The box over a page without a thread, as wide as the page (usePagePlacement). */
+[data-fork-assistant-page] {
+  position: fixed;
+  inset-block: 0;
+  z-index: 49;
+  pointer-events: none;
+}
+
+/* Where the face can lie over a page's list, its last row scrolls clear of it: the face's bottom and
+ * size (the variables above do not reach the page) and a little air. */
+@media (width < 96rem) {
+  [data-slot="sidebar-inset"]:has(~ [data-fork-assistant-page]) .topbar-scroll-fade > :last-child {
+    padding-bottom: calc(1.625rem + 3.25rem + 0.5rem);
+  }
 }
 
 [data-fork-assistant-corner] {
@@ -284,9 +300,25 @@
   }
 }
 
+/* On a phone, until you tap it: upstream's own row with the text and send, without the model. */
+[data-fork-assistant-body]
+  [data-chat-composer-surface][data-chat-composer-mobile-collapsed="true"]:has(
+    > [data-chat-composer-body] [data-testid="composer-editor"]
+  ) {
+  > :first-child {
+    padding-block: 0.4375rem;
+  }
+
+  > :has([data-chat-composer-resting-controls]) {
+    display: none;
+  }
+}
+
 /* One row while there is one line to write: paper clip, text, send (useMessageBoxRows). */
 [data-fork-assistant-body]:not([data-tall])
-  [data-chat-composer-surface]:has(> [data-chat-composer-body] [data-testid="composer-editor"]) {
+  [data-chat-composer-surface][data-chat-composer-mobile-collapsed="false"]:has(
+    > [data-chat-composer-body] [data-testid="composer-editor"]
+  ) {
   display: flex;
   align-items: flex-end;
   min-height: 2.875rem;
@@ -325,6 +357,11 @@
   background: color-mix(in srgb, var(--background) 66%, transparent);
   opacity: 0;
   transition: opacity var(--fork-assistant-motion-close);
+}
+
+/* A page has no top bar that stays in use beside the open panel. */
+[data-fork-assistant-page] [data-fork-assistant-dim] {
+  top: 0;
 }
 
 [data-fork-assistant-corner] > [data-fork-assistant-dim="false"] {

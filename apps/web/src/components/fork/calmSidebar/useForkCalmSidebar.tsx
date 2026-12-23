@@ -1,7 +1,7 @@
 /**
  * Fork (calm sidebar): the calm view (calmSidebar.logic.ts), one seam line per part: `sidebarInput`
  * (list input without calm's rows, role rows as `forkTop`; `{}` while off), `topRows` and
- * `dragsOut` (a role row drops only on the composer). Calm off still draws a kept assistant on top.
+ * `dragsOut` (a role row drops only on the composer). Calm off or on, a kept assistant is not in the list.
  */
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { filterVisibleThreadListThreads } from "@t3tools/client-runtime/state/thread-list";
@@ -93,7 +93,7 @@ export function useForkCalmSidebar(input: {
           };
     },
     topRows: (render) =>
-      view.kind === "off"
+      view.kind === "off" || view.kind === "assistant"
         ? []
         : [
             <CalmSidebarTop

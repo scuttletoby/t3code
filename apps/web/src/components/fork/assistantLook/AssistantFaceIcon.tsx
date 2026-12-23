@@ -1,6 +1,6 @@
 /**
- * Fork (assistant): the assistant's one face, wherever it shows: the corner button, the sidebar
- * heading and the thread's badge. White with two pill eyes in light and dark; flat eyes and a moving
+ * Fork (assistant): the assistant's one face, wherever it shows: the corner button, the
+ * thread's badge and its replies. White with two pill eyes in light and dark; flat eyes and a moving
  * arc while it works, a ring when it has something to say.
  */
 import "./assistantFace.css";

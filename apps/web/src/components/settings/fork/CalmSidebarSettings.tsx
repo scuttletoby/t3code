@@ -30,7 +30,7 @@ export function CalmSidebarRow() {
     <SettingsRow
       {...searchableSetting("calm-sidebar")}
       devicePreference
-      description="On: the assistant and each project's orchestrator go on top of the sidebar; other threads fold into Other threads. Off (default): as usual. This device only."
+      description="On: each project's orchestrator goes on top of the sidebar; other threads fold into Other threads. Off (default): as usual. This device only."
       resetAction={
         enabled !== DEFAULT_CLIENT_SETTINGS.calmSidebarEnabled ? (
           <SettingResetButton

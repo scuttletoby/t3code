@@ -1,7 +1,7 @@
 /**
  * Fork (calm sidebar): the web's one atom of resolved thread roles, by environment
  * (client-runtime's `createThreadRolesAtom` over the web's own catalog, settings and thread atoms),
- * and the one assistant the sidebar keeps on top (fork issue 1598: `assistantHomeView`).
+ * and the one assistant every device shows (fork issue 1598: `assistantHomeView`).
  */
 import { enabledEnvironmentIds } from "@t3tools/client-runtime/state/connections";
 import {
@@ -62,8 +62,8 @@ export const forkAssistantHomeAtom = (() => {
 })();
 
 /**
- * The server whose assistant the sidebar keeps on top, as a set (empty: none). One at most: the
- * other servers' assistants are not shown (fork issue 1598).
+ * The server whose assistant has the corner of every page and no row in the sidebar, as a set
+ * (empty: none). One at most: the other servers' assistants are not shown (fork issue 1598).
  */
 export const forkAssistantOnAtom = (() => {
   let previous = NONE;

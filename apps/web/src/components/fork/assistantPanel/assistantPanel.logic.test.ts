@@ -2,7 +2,11 @@
 import * as DateTime from "effect/DateTime";
 import { describe, expect, it } from "vite-plus/test";
 
-import { resolveAssistantPlacement, unseenReplies } from "./assistantPanel.logic";
+import {
+  resolveAssistantPlacement,
+  resolvePagePlacement,
+  unseenReplies,
+} from "./assistantPanel.logic";
 
 type Input = Parameters<typeof resolveAssistantPlacement>[0];
 const place = (input: Partial<Input>) =>
@@ -35,6 +39,11 @@ describe("resolveAssistantPlacement", () => {
       { view: "narrow", covers: "all", width: 551.2, resizable: false },
     ],
     [
+      "a phone: over the thread from edge to edge",
+      { freeRoom: 0, areaWidth: 390 },
+      { view: "narrow", covers: "all", width: 366, resizable: false },
+    ],
+    [
       "over the code panel's column only, inside its edges",
       { rightPanel: "beside", rightPanelWidth: 400, freeRoom: 0 },
       { view: "code", covers: "column", width: 376, resizable: true },
@@ -61,6 +70,22 @@ describe("resolveAssistantPlacement", () => {
     ],
   ])("%s", (_name, input, expected) => {
     expect(place(input)).toEqual(expected);
+  });
+});
+
+describe("resolvePagePlacement", () => {
+  it.each<[string, Partial<Parameters<typeof resolvePagePlacement>[0]>, object]>([
+    ["beside the page while it keeps room", {}, { covers: "nothing", width: 440, resizable: true }],
+    ["big: over the page", { big: true }, { covers: "all", width: 880, resizable: true }],
+    [
+      "one pixel short of room: over the page, with one size",
+      { areaWidth: 1103 },
+      { covers: "all", resizable: false },
+    ],
+  ])("%s", (_name, input, expected) => {
+    expect(resolvePagePlacement({ areaWidth: 1104, big: false, scale: 1, ...input })).toMatchObject(
+      { view: "page", ...expected },
+    );
   });
 });
 
