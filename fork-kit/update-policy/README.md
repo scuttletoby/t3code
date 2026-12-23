@@ -154,7 +154,8 @@ restart is pending; `baseline` reports it).
       "diskPercent": 90,
       "diskPaths": ["/", "/srv"],
       "pendingDays": 3,
-      "backups": [{ "path": "/var/lib/example-backup/last-ok", "maxHours": 26 }]
+      "backups": [{ "path": "/var/lib/example-backup/last-ok", "maxHours": 26 }],
+      "subvolumes": ["/home/agent/agent-work"]
     },
     "logins": { "failures": 10, "minutes": 10 }
   }
@@ -182,6 +183,7 @@ restart is pending; `baseline` reports it).
 | `baseline.pendingDays`    | 3               | a restart pending longer than this is drift                                           |
 | `baseline.sshUsers`       | `["root"]`      | users whose ssh login from outside is checked with `sshd -T -C` (Match blocks)        |
 | `baseline.backups`        | `[]`            | `{"path", "maxHours"}`: a stamp file a backup touches when it ends well, and its age  |
+| `baseline.subvolumes`     | `[]`            | folders that must each be a btrfs subvolume of their own (below)                      |
 | `logins.failures`         | 10              | failed ssh connections (2 to 10000) within `logins.minutes` that make one alert       |
 | `logins.minutes`          | 10              | the window of the failed-login count (1 to 1440)                                      |
 | `exposure.*`              |                 | the exposure check: see its section                                                   |
@@ -234,12 +236,27 @@ nothing else; exit 1 when there is any, and the alert command gets the lines (`d
   checked);
 - no disk of `diskPaths` fuller than `diskPercent`;
 - no backup of `baseline.backups` missed: its stamp file is there and not older than `maxHours`;
+- each folder of `baseline.subvolumes` is a btrfs subvolume of its own (below), and no `<folder>.new` or
+  `<folder>.old` is beside it;
 - `update-policy-logins.service` runs (not only enabled), and its last alert went out;
 - the machine has an alert channel (the `"alert"` section, or `alertCommand`): without one, every alert, this
   check's own included, goes only to the journal.
 
 A fact it cannot read is drift ("cannot read ..."), never a pass; a check that breaks is one such line, and the
 others still run.
+
+**Subvolumes kept out of snapshots.** A btrfs snapshot (btrbk, snapper) takes one subvolume; a subvolume inside it
+is left out. A machine that snapshots `/home` every hour keeps throwaway folders out that way (agent worktrees and
+their `node_modules`): deleting an hourly snapshot full of short-lived files stalls the whole disk. Such a folder
+keeps that only while it is a subvolume: a tool that deletes it (an unprivileged `rm -rf` removes a subvolume on
+current kernels) and makes the folder again puts the next files back in the snapshots, silently.
+`baseline.subvolumes` names them; a folder is one when its inode is 256 and its device number is not its parent's
+(btrfs gives every subvolume its own). Drift: missing, a link or file, a plain folder, or a `<folder>.new` or
+`<folder>.old` beside it (a conversion that stopped half-way). The kit makes and converts nothing: a folder in use
+cannot be swapped under the programs that work in it. Make a new one with `btrfs subvolume create <folder>` as
+its owner; convert a plain one only when nothing uses it (`btrfs subvolume create <folder>.new`,
+`cp -a --reflink=always <folder>/. <folder>.new/`, compare, `mv <folder> <folder>.old`, `mv <folder>.new <folder>`,
+then remove `<folder>.old` after one good run).
 
 ## Alerts as they happen
 
