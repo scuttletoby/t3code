@@ -39,6 +39,15 @@ library only.
 """
 import datetime, errno, fcntl, json, math, os, pwd, re, stat, sys, time
 
+_LIB = os.path.dirname(os.path.realpath(__file__))
+sys.path[:] = [_LIB] + [p for p in sys.path if p != _LIB]
+if os.path.dirname(getattr(sys.modules.get('kit_load'), '__file__', None) or '') != _LIB:
+    sys.modules.pop('kit_load', None)   # another kit copy's (a test's copy, in one process): this kit's own
+import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
+
+# the history's folder, 0700 with the folders above it (lib/heavy_folders.py, #2189)
+private_folders = kit_load.load('heavy_folders', 'lib/heavy_folders.py', __file__).private_folders
+
 VERSION = 1
 MB = 1 << 20
 KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')
@@ -129,7 +138,7 @@ def append(folder, record):
     line = json.dumps(record, sort_keys=True, separators=(',', ':')).encode() + b'\n'
     if len(line) > MAX_LINE:
         raise ValueError('record too long')
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    private_folders(folder)
     path = os.path.join(folder, HISTORY)
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:

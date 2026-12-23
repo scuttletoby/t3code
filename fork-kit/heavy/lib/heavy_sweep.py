@@ -107,6 +107,8 @@ import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
 
 # fork-kit/common/machine_file.py: in the version folder once installed, next to the kit in the repository
 machine_file = kit_load.load('fork_kit_machine_file', 'common/machine_file.py', __file__)
+# its report folder, 0700 with the folders above it (lib/heavy_folders.py, #2189)
+private_folders = kit_load.load('heavy_folders', 'lib/heavy_folders.py', __file__).private_folders
 MachineFileError = machine_file.MachineFileError
 
 
@@ -1214,7 +1216,7 @@ def sweep_main(argv, sweep=None, out=None, err=None):
     act = cfg['stop'] and not dry
     folder = cfg['report']
     try:
-        os.makedirs(folder, mode=0o700, exist_ok=True)
+        private_folders(folder)
         problem = folder_problem(folder, s.uid)
         if problem:
             return refuse(f'the report folder {folder} {problem}; nothing checked or stopped', False, out, err)

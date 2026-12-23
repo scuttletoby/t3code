@@ -1680,7 +1680,7 @@ def project_costs(rule, runs, now_ms):
 
 def _write_agent_runs(path, runs, live):
     folder, base = os.path.dirname(path), os.path.basename(path)
-    os.makedirs(folder, mode=0o700, exist_ok=True)
+    hfold.private_folders(folder)
     for name in os.listdir(folder):               # a writer stopped half-way: its temporary file, once a minute old
         if name.startswith(base + '.') and name.endswith('.tmp'):
             try:
@@ -1712,7 +1712,7 @@ def learn_agents(rule, path, seen, notes, now_s=None):
     now_s = math.floor(time.time() if now_s is None else now_s)
     if writable and (seen or live):
         try:
-            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            hfold.private_folders(os.path.dirname(path))
             lock = os.open(path + '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         except OSError as e:
             lock = None
@@ -3041,3 +3041,4 @@ def load(name, rel):
 
 cr = load('capacity_rule', 'lib/capacity_rule.py')
 rd = load('capacity_readings', 'lib/capacity_readings.py')
+hfold = load('heavy_folders', 'lib/heavy_folders.py')     # its state folders: 0700, parents too (#2189)

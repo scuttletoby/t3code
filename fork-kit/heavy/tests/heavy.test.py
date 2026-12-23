@@ -1097,14 +1097,20 @@ class Heavy(unittest.TestCase):
         self.assertFalse(os.path.exists(ran), 'the command ran without a capacity check')
 
     def test_the_real_capacity_check_answers_within_its_wait(self):
+        # umask 002 (a login umask with a private group): the folders the check makes in a fresh home (its agent
+        # readings in ~/.local/state/heavy) are 0700 with the ones above them, so heavy's own notes folder check never
+        # refuses the ~/.local it made itself (#2189, #2639: os.makedirs gave ~/.local the umask's 775)
         start = time.monotonic()
-        r = self.heavy('--wait', '0', 'true', env=self.real_check(), timeout=30)
+        r = self.heavy('--wait', '0', 'true', env=self.real_check(), timeout=30, umask=0o002)
         self.assertLess(time.monotonic() - start, 20, r.stderr)
         if REQUIRED or r.returncode == 0:           # CI's runner has room for one job; a tester's machine may not
             self.assertEqual((r.returncode, self.heavy_lines(r.stderr)), (0, []), r.stderr)
         else:
             self.assertEqual(r.returncode, 76, r.stderr)
             self.assertIn('gave up', r.stderr)
+        shared = [f'{oct(os.lstat(d).st_mode & 0o777)} {d}' for d, _, _ in os.walk(os.path.join(self.dir, '.local'))
+                  if os.lstat(d).st_mode & 0o022]
+        self.assertEqual(shared, [], r.stderr)
 
     def test_a_busy_capacity_check_gives_up_at_its_wait_and_runs_nothing(self):
         ran = os.path.join(self.dir, 'ran')
