@@ -25,8 +25,8 @@ finishes any delete an earlier run stopped half-way, and waits for a run that is
 
 ## When a checkout goes
 
-A checkout is a folder with a `.git`, at most `depth` levels below a root. It goes only when **all** of this holds;
-every other one is printed with the reason it stays.
+A checkout is a folder with a `.git`, at most `depth` levels below a root, whose name matches one of the root's `match`
+patterns when it has them. It goes only when **all** of this holds; every other one is printed with the reason it stays.
 
 | Must hold         | How it is read                                                                                                                                                                                                                          |
 | ----------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -47,16 +47,16 @@ asked about.
 The `checkout-cleanup` section of the [machine file](../common/README.md), or the same shape in a file given with
 `--config` (Windows needs this: the machine file is not read there). [The example](checkout-cleanup.example.json):
 
-| Key             | Default                                    | Meaning                                                                                                                                      |
-| --------------- | ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| `roots`         | required                                   | `[{ "path", "depth" }]`: the only folders anything is deleted in; `depth` 1 to 5 (2). One that is, or holds, the home folder is refused      |
-| `githubCommand` | `["gh"]`                                   | the program that asks GitHub (`gh api`, with its own login). Missing: a checkout no thread knows stays, a known one is judged by its threads |
-| `days`          | none                                       | an older setting, read and ignored: there is no wait any more                                                                                |
-| `t3Databases`   | `["~/.t3/userdata/statev2.sqlite"]`        | where T3 keeps its threads (read only). Each pattern must find a file, or everything is kept; a machine without T3 says `[]`                 |
-| `regenerable`   | `node_modules`, `dist`, `.venv`, ...       | names of ignored files and folders that may go; setting it replaces the list (`REGENERABLE` in the tool)                                     |
-| `minFreeGB`     | `50`                                       | warn under this much free space                                                                                                              |
-| `diskPaths`     | the home folder's disk; in WSL also `C:`   | the disks to look at. A WSL distro's disk is a file on `C:`, so that is the one that fills up                                                |
-| `stateDir`      | `~/.local/state/fork-kit/checkout-cleanup` | the lock and `cleanup.log`                                                                                                                   |
+| Key             | Default                                    | Meaning                                                                                                                                                                                                                                                                                                                                                                                                                                        |
+| --------------- | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `roots`         | required                                   | `[{ "path", "depth", "match" }]`: the only folders anything is deleted in; `depth` 1 to 5 (2). One that is, or holds, the home folder is refused. `match` (optional): only checkouts whose own folder name fits one of these patterns (`["wt-*"]`, case counts), for a folder that also holds checkouts nobody may delete. An empty list, an empty name or a path is refused, so a slip never widens a root; without `match` every name counts |
+| `githubCommand` | `["gh"]`                                   | the program that asks GitHub (`gh api`, with its own login). Missing: a checkout no thread knows stays, a known one is judged by its threads                                                                                                                                                                                                                                                                                                   |
+| `days`          | none                                       | an older setting, read and ignored: there is no wait any more                                                                                                                                                                                                                                                                                                                                                                                  |
+| `t3Databases`   | `["~/.t3/userdata/statev2.sqlite"]`        | where T3 keeps its threads (read only). Each pattern must find a file, or everything is kept; a machine without T3 says `[]`                                                                                                                                                                                                                                                                                                                   |
+| `regenerable`   | `node_modules`, `dist`, `.venv`, ...       | names of ignored files and folders that may go; setting it replaces the list (`REGENERABLE` in the tool)                                                                                                                                                                                                                                                                                                                                       |
+| `minFreeGB`     | `50`                                       | warn under this much free space                                                                                                                                                                                                                                                                                                                                                                                                                |
+| `diskPaths`     | the home folder's disk; in WSL also `C:`   | the disks to look at. A WSL distro's disk is a file on `C:`, so that is the one that fills up                                                                                                                                                                                                                                                                                                                                                  |
+| `stateDir`      | `~/.local/state/fork-kit/checkout-cleanup` | the lock and `cleanup.log`                                                                                                                                                                                                                                                                                                                                                                                                                     |
 
 The low-disk warning (`low-disk`) and what needs a person (`needs-a-person`) go to the log, and through the machine
 file's [alert channel](../common/README.md#the-alert-channel) when there is one (with `--config`: that file's own
@@ -105,6 +105,11 @@ sparse or compacted.
   with no journal (an older version's) is named and exits 1 until a person deletes it.
 - **a thread takes a checkout during a run:** the look after the rename reads T3 again and puts the folder back.
 - **a root is missing or empty:** named and skipped; the other roots run.
+- **a checkout or a root is a btrfs subvolume** (a folder kept out of snapshots that way): it is renamed and
+  deleted like a plain folder; the kernel lets its owner delete an emptied subvolume. A subvolume or mount further
+  inside a checkout keeps it.
+- **the settings are older or newer than the tool:** settings without `match` work as before. A tool older than `match`
+  refuses settings that have it (unknown key, exit 2, nothing deleted): install the new tool before adding it.
 - **a worktree is broken** (its repository is gone, or it was copied or moved by hand): named and kept, always.
 - **T3's database is missing, unreadable or of an unknown layout:** every checkout stays, exit 1.
 - **a remote gives no answer** (offline, no login, repository gone): its checkouts stay, exit 1.
