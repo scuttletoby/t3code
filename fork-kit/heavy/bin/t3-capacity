@@ -34,7 +34,8 @@ left out of the answer, and what it still holds is free to the ask at level ok (
   line 1   available=<MB>MB swapfree=<MB>MB load=<load>/<n>cores agents=<n> jobs=<n> waiting=<n> reserved=<MB>MB
            need=<MB>MB free=<MB>MB level=<level> tier=<tier> disk=<GB>GB   (available: after the reservations
            that hold back this caller; reserved: what admitted jobs and agents may still grow into, so available -
-           reserved counts each once; tier full, machine (no user manager: machine-wide numbers) or basic (never OK);
+           reserved counts each once; tier full, machine (no user manager: machine-wide numbers), macos (vm_stat and
+           the OS pressure level, T3 agents from ps -E) or basic (never OK);
            disk: free GB on the work filesystem, `disk=<GB>GB<<floor>GB` when under the floor (NOT OK, #982),
            `disk=?` when it cannot be read (NOT OK))
   then     reservations: <name>:<MB>MB(using <MB>,holding <MB>,until <end>) or <name>:own(until <end>) (a

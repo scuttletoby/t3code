@@ -299,10 +299,11 @@ upstream's, for this machine and for a linked one (the read is forwarded there a
   answer, so a slow kit never slows the read. Left out with no kit, or before its first answer.
   Placement never reads it either; the slot filler gets it through the memory route above.
 - `capacityTier` (#2459): the tier of this machine's capacity gate, from the same `heavy facts`
-  answers: `full` or `machine` (t3-capacity can say OK), `basic` (it never does), `none` (no kit
-  read here: a server on macOS or Windows, or no kit installed), `unknown` (no answer yet, or none
-  names a tier). The slot filler sends a writer, or an item with `capacityMb`, only where it is
-  `full` or `machine`: elsewhere its tests would wait on a gate that never opens.
+  answers: `full`, `machine` or `macos` (t3-capacity can say OK; `macos`: the kit installed per user
+  on a Mac, fork-kit/heavy/README.md "macOS, per user"), `basic` (it never does), `none` (no kit
+  read here: a server on Windows, or no kit installed), `unknown` (no answer yet, or none names a
+  tier). The slot filler sends a writer, or an item with `capacityMb`, only where it is `full`,
+  `machine` or `macos`: elsewhere its tests would wait on a gate that never opens.
 
 When the slot gate cannot be read (its count read fails or takes longer than its own limit, the
 gate is not running, or the settings cannot be read), `placement` says `available: false` with a

@@ -79,9 +79,9 @@ export const ResultFields = {
    */
   agentCostMb: Schema.optionalKey(Schema.Record(Schema.String, PositiveInt)),
   /**
-   * The tier of this machine's capacity gate, from the same answers: `full` or `machine` can say
-   * OK, `basic` never does, `none`: no kit read here, `unknown`: not read yet or not said. A slot
-   * filler on another machine sends no writer where its gate cannot pass.
+   * The tier of this machine's capacity gate, from the same answers: `full`, `machine` or `macos`
+   * can say OK, `basic` never does, `none`: no kit read here, `unknown`: not read yet or not said.
+   * A slot filler on another machine sends no writer where its gate cannot pass.
    */
   capacityTier: Schema.optionalKey(Schema.String),
 };

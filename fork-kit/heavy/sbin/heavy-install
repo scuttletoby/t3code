@@ -8,6 +8,8 @@
                         [--core-limit SIZE | --no-core-limit]
   heavy-install uninstall
   heavy-install self-check
+  heavy-install install-user --source KIT_FOLDER --sha RELEASE_SHA     (macOS: this user's own copy, no root)
+  heavy-install uninstall-user | self-check-user
 
 install copies bin/heavy, sbin/heavy-install, sbin/t3-capacity-pack, sbin/heavy-pack, lib/, systemd/, README.md and
 fork-kit/common/machine_file.py (and alert.py) of one release into /usr/local/libexec/heavy/versions/<sha>/ (with
@@ -32,6 +34,7 @@ import tempfile
 
 PREFIX = ''          # tests only: every fixed path below is read under this folder
 ROOT_UID = 0         # tests only: who must run the installer and own the installed files
+PLATFORM = sys.platform   # tests only: install-user runs on macOS alone
 
 ETC = '/etc/heavy'
 CONFIG = ETC + '/config.json'
@@ -186,8 +189,10 @@ def read_manifest(folder):
     return out
 
 
-def tree_problems(folder):
-    """What differs between a version folder and its manifest, or is not root-owned, or others may write."""
+def tree_problems(folder, owner=None):
+    """What differs between a version folder and its manifest, or is not root-owned (owner: that user's, install-user),
+    or others may write."""
+    owner = ROOT_UID if owner is None else owner
     try:
         want = read_manifest(folder)
     except OSError as e:
@@ -197,8 +202,9 @@ def tree_problems(folder):
         for name in dirnames + filenames + ([] if dirpath != folder else ['.']):
             path = os.path.normpath(os.path.join(dirpath, name))
             st = os.lstat(path)
-            if st.st_uid != ROOT_UID or st.st_mode & 0o022 or stat.S_ISLNK(st.st_mode):
-                problems.append(f'{path}: not root-owned, writable by others, or a link')
+            if st.st_uid != owner or st.st_mode & 0o022 or stat.S_ISLNK(st.st_mode):
+                problems.append(f'{path}: not {"root" if owner == ROOT_UID else "this user"}-owned, writable by '
+                                f'others, or a link')
         for name in filenames:
             rel = os.path.relpath(os.path.join(dirpath, name), folder)
             if rel == 'MANIFEST.sha256':
@@ -212,11 +218,11 @@ def tree_problems(folder):
     return problems
 
 
-def copy_tool(source, sha):
-    versions = p(VERSIONS)
+def copy_tool(source, sha, versions=None, owner=None):
+    versions = p(VERSIONS) if versions is None else versions
     dest = os.path.join(versions, sha)
     if os.path.lexists(dest):
-        if os.path.isdir(dest) and not os.path.islink(dest) and not tree_problems(dest) \
+        if os.path.isdir(dest) and not os.path.islink(dest) and not tree_problems(dest, owner) \
                 and set(read_manifest(dest)) == set(SOURCE_FILES):
             return dest
         say(f'versions/{sha} is incomplete or changed: made again')
@@ -246,12 +252,16 @@ def copy_tool(source, sha):
     return dest
 
 
-def self_test(dest):
-    """The copied version folder DEST is whole and its commands start from it; [] when they do."""
-    problems = tree_problems(dest)
-    for tool, args in (('heavy', ['--help']), ('heavy', ['sweep', '--help']), ('heavy', ['queue', '--help']),
-                       ('heavy', ['capacity', '--help']), ('heavy', ['facts', '--help']),
-                       ('t3-capacity', ['--help']), ('agent-slots', ['--help'])):
+def self_test(dest, owner=None):
+    """The copied version folder DEST is whole and its commands start from it; [] when they do. owner: install-user's
+    (no systemd there: heavy facts and t3-capacity only)."""
+    problems = tree_problems(dest, owner)
+    tools = (('heavy', ['--help']), ('heavy', ['sweep', '--help']), ('heavy', ['queue', '--help']),
+             ('heavy', ['capacity', '--help']), ('heavy', ['facts', '--help']),
+             ('t3-capacity', ['--help']), ('agent-slots', ['--help']))
+    if owner is not None:
+        tools = (('heavy', ['facts', '--help']), ('t3-capacity', ['--help']))
+    for tool, args in tools:
         r = subprocess.run([sys.executable, '-I', '-B', os.path.join(dest, 'bin', tool), *args],
                            capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         if r.returncode != 0 or tool not in r.stdout:
@@ -713,6 +723,100 @@ def self_check():
     return 0 if not problems else 1
 
 
+USER_BASE = ('.local', 'libexec', 'heavy')     # install-user: below this user's home
+USER_BIN = ('.local', 'bin')
+USER_TOOLS = ('heavy', 't3-capacity')
+
+
+def user_paths():
+    """install-user's folders and links ({'base', 'versions', 'current', 'links': {link: target}}), below $HOME."""
+    home = os.path.realpath(os.path.expanduser('~'))
+    base = os.path.join(home, *USER_BASE)
+    current = os.path.join(base, 'current')
+    return {'base': base, 'versions': os.path.join(base, 'versions'), 'current': current,
+            'links': {os.path.join(home, *USER_BIN, t): os.path.join(current, 'bin', t) for t in USER_TOOLS}}
+
+
+def user_refusal():
+    """Why install-user cannot run here, or None: macOS only (Linux has systemd: the root install), never as root."""
+    if PLATFORM != 'darwin':
+        return 'install-user is for macOS; on Linux install as root (README, Install)'
+    if os.geteuid() == 0:
+        return 'install-user is for the user who runs T3, not root'
+    return None
+
+
+def install_user(a, stop_after=None):
+    """macOS: this user's own copy of one release (README, "macOS, per user"). The copy is checked against its
+    manifest and started before `current` switches to it, so a refused or stopped run leaves the release in use as it
+    was; links already the kit's are kept, any other file or link at a link's place is refused before anything is
+    written."""
+    def done(step):
+        if step == stop_after:
+            raise SystemExit(f'stopped after {step} (test)')
+
+    why = user_refusal()
+    if why:
+        raise Refused(why)
+    if not SHA_RE.match(a.sha):
+        raise Refused('--sha must be the full 40-character release commit')
+    uid, paths = os.geteuid(), user_paths()
+    for link, target in paths['links'].items():
+        if os.path.lexists(link) and not (os.path.islink(link) and os.readlink(link) == target):
+            raise Refused(f'{link} exists and is not this kit\'s link: move it away and run again')
+    for folder in (paths['base'], paths['versions']):
+        if os.path.lexists(folder) and (os.path.islink(folder) or not os.path.isdir(folder)):
+            raise Refused(f'{folder} exists and is not a folder: remove it by hand and run again')
+        os.makedirs(folder, mode=0o755, exist_ok=True)
+        os.chmod(folder, 0o755)
+    done('folders')
+    dest = copy_tool(os.path.realpath(a.source), a.sha, paths['versions'], uid)
+    done('copy')
+    problems = self_test(dest, uid)
+    if problems:
+        raise Refused('the new copy failed its self-test (the version in use is unchanged):\n  ' + '\n  '.join(problems))
+    done('self-test')
+    switch_link(paths['current'], dest)
+    done('switch')
+    for link, target in paths['links'].items():
+        switch_link(link, target)
+    say(f'installed release {a.sha} for this user: {paths["current"]}; '
+        + ', '.join(sorted(paths['links'])) + ' (put that folder on PATH)')
+    return 0
+
+
+def uninstall_user():
+    why = user_refusal()
+    if why:
+        raise Refused(why.replace('install-user', 'uninstall-user'))
+    paths = user_paths()
+    for link, target in paths['links'].items():
+        if os.path.islink(link) and os.readlink(link) == target:
+            os.unlink(link)
+        for left in (link + '.new-link',):
+            if os.path.islink(left):
+                os.unlink(left)
+    shutil.rmtree(paths['base'], ignore_errors=True)
+    say('uninstalled (this user\'s copy)')
+    return 0
+
+
+def self_check_user():
+    paths, problems = user_paths(), []
+    if not os.path.islink(paths['current']):
+        print(f'PROBLEM: {paths["current"]} is not a link: not installed?')
+        return 1
+    problems += tree_problems(os.readlink(paths['current']), os.geteuid())
+    for link, target in paths['links'].items():
+        if not (os.path.islink(link) and os.readlink(link) == target):
+            problems.append(f'{link}: not the kit\'s link to {target}')
+    for prob in problems:
+        print(f'PROBLEM: {prob}')
+    print(f'self-check-user: {len(paths["links"]) + 1} installed paths, '
+          + ('OK' if not problems else f'{len(problems)} problems'))
+    return 0 if not problems else 1
+
+
 def main(argv, stop_after=None):
     ap = argparse.ArgumentParser(prog='heavy-install', description=__doc__.split('\n\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
@@ -732,9 +836,22 @@ def main(argv, stop_after=None):
     core.add_argument('--no-core-limit', action='store_true')
     sub.add_parser('uninstall')
     sub.add_parser('self-check')
+    # macOS (no root, no systemd): commands of their own, so `install` keeps the root install's options alone (the
+    # bootstrap passes every one of them on)
+    u = sub.add_parser('install-user')
+    u.add_argument('--source', required=True)
+    u.add_argument('--sha', required=True)
+    sub.add_parser('uninstall-user')
+    sub.add_parser('self-check-user')
     a = ap.parse_args(argv)
     os.umask(0o022)
     try:
+        if a.cmd == 'install-user':
+            return install_user(a, stop_after)
+        if a.cmd == 'uninstall-user':
+            return uninstall_user()
+        if a.cmd == 'self-check-user':
+            return self_check_user()
         if a.cmd == 'install':
             return install(a, stop_after)
         if a.cmd == 'uninstall':
