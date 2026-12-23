@@ -1,0 +1,11 @@
+{
+  "why": "The closed assistant panel keeps the assistant's chat mounted, and a chat out of sight reads no messages (assistant panel, #2614): one line spread last into the visit tracker's options gives it no thread there until the panel opens (fork/assistantPanel/closedPanelThread.ts).",
+  "added": [],
+  "announced": {
+    "since": "2026-12-23",
+    "added": [
+      "import { forkSeenShells } from \"../fork/assistantPanel/closedPanelThread\"; // Fork (assistant panel)",
+      "...forkSeenShells(wakeAwareVisitShell), // Fork (assistant panel)"
+    ]
+  }
+}
