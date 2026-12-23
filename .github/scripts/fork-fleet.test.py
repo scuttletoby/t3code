@@ -1282,6 +1282,18 @@ class ReleasePool(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(self.route(**dict({'e': rescued}, **kw))[0], {})
 
+    def test_route_judges_the_heartbeat_when_the_run_read_its_vars(self):
+        """GitHub reads a run's vars when it starts; route runs after preflight. A heartbeat 100 s old when the run
+        started is fresh, though route runs 2 minutes later; without preflight's start of this attempt (a re-run of
+        route alone, which reads the vars anew), or with one that cannot be right, it is judged from now."""
+        at = T0 - 220
+        read = release_env(FLEET_VARS_AT=str(T0 - 120))
+        self.assertEqual(self.route(beat=beacon(1, at=at), e=read)[0], {k: mac_labels(k) for k in RELEASE_KEYS})
+        for name, value in {'no start (a re-run of route alone)': '', 'not a time': 'soon',
+                            'after now': str(T0 + 30), 'a start long ago': str(at - 3600)}.items():
+            with self.subTest(name):
+                self.assertEqual(self.route(beat=beacon(1, at=at), e=release_env(FLEET_VARS_AT=value))[0], {})
+
     def test_route_keeps_everything_hosted_otherwise(self):
         stale = beacon(1, at=T0 - CFG['beacon_fresh_seconds'] - 1)
         cases = {

@@ -124,6 +124,8 @@ jobs:
       upstream: ${{ steps.meta.outputs.upstream }}
       already_released: ${{ steps.meta.outputs.already_released }}
       existing_tag: ${{ steps.meta.outputs.existing_tag }}
+      started: ${{ steps.started.outputs.at }}
+      started_attempt: ${{ github.run_attempt }}
     steps:
       # Plain git, not actions/checkout: upstream's tree has gitlinks under .repos/ and no
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git
@@ -202,6 +204,13 @@ jobs:
           # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
           if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
           git_retry checkout -q -f --detach FETCH_HEAD
+
+      # GitHub reads a run's `vars` when the run starts, and `route` runs only after this job: it
+      # judges the release pool's heartbeat by its age then, not by the minutes this job took.
+      - name: Note the start
+        id: started
+        shell: bash
+        run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
 
       - name: Test the release guards
         shell: bash
@@ -373,6 +382,8 @@ jobs:
         env:
           FLEET_MODE: ${{ vars.FORK_RELEASE_RUNNERS }}
           FLEET_BEACON_MAC: ${{ vars.FLEET_BEACON_MAC }}
+          # When those vars were read: preflight's start in this attempt (a re-run of route alone reads them anew).
+          FLEET_VARS_AT: ${{ needs.preflight.outputs.started_attempt == github.run_attempt && needs.preflight.outputs.started || '' }}
           # The commit the release builds: the Mac takes it only when it is on main (release_commit_refused).
           RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
         run: python3 -I .github/scripts/fork-fleet.py route-release
