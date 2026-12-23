@@ -181,7 +181,8 @@ def newest_run(repo, sha, name, gh):
     """(newest check run named `name` on `sha`, None), (None, None) when there is none, or (None, why) when GitHub
     cannot be read. Only the newest counts: a re-run (a new run id) replaces an older red one."""
     data, why, _ = head_gate.api(
-        gh, f'repos/{repo}/commits/{sha}/check-runs?check_name={name}&filter=all&per_page=100')
+        gh, f'repos/{repo}/commits/{sha}/check-runs?check_name={head_gate.urllib.parse.quote(name, safe="")}'
+            '&filter=all&per_page=100')
     runs = data.get('check_runs') if isinstance(data, dict) else None
     if not isinstance(runs, list) or data.get('total_count') != len(runs):   # over one page: the newest may be missing
         return None, f'could not read the {name} runs of {sha[:12]}: {why or "not one whole page of check runs"}'

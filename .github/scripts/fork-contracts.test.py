@@ -129,6 +129,9 @@ copies that must fail (so a check that stops seeing its problem goes red too):
                .github/fork-light-lane.json (by account id, the list read from a commit the pull request
                cannot change); any other pull request gets every check, every vitest file, every tooling test
                and fork-checks.yml on its own commits; a head run asks the same script.
+  head-run-scope  a head run on a pull request's branch picks what that pull request's run picks for the same
+               change (#2228): the same `changes` steps decide on its merge commit, no release step turns
+               every gate on, and the scope outputs and every job's if: come out the same.
   checks-daily fork-checks.yml's check job skips only on the owner's own push to the owner's own pull request;
                on any other pull_request_target event it runs and its light step decides (the owner's: every
                check skips; any other: they run over that pull request's commits). Called by Fork tests full
@@ -6339,9 +6342,9 @@ for label, mutate in {
 # --- head-run (#1157) -----------------------------------------------------------------------------
 # A head run (workflow_dispatch with head=true, fork-kit/schedule-kick's heads) on a pull request's branch must never be
 # weaker than that pull request's own run, since its fork-ci-result lands on the same head: it tests the pull request's
-# merge commit (whose head parent is the run's commit), scans for secrets as that pull request's run (head_ref) and runs
-# the macOS lint; like it, it skips the checks that run only at night (pr-checks-nightly). On main it is a release run of
-# main's tip.
+# merge commit (whose head parent is the run's commit) and scans for secrets as that pull request's run (head_ref); like
+# it, it skips the checks that run only at night (pr-checks-nightly), and it runs only what that run would
+# (head-run-scope). On main it is a release run of main's tip, the macOS lint too.
 HEAD_RUN_EXPR = "${{ inputs.head == true }}"
 # A push to main skips the scan too: Fork secret scan scans every push itself (fork_ci_result's PUSH_RUN lets it skip).
 SECRETS_IF = ("${{ " + PR_GUARD + " && ((inputs.ref == '' && github.event_name != 'push') || "
@@ -6399,7 +6402,8 @@ def head_run_problems(tests, scan):
 
 
 problems = head_run_problems(real.get("fork-tests.yml", {}), real.get("fork-secret-scan.yml", {}))
-check("head-run: a head run on a pull request branch tests its merge commit, scans as its run and runs the macOS lint",
+check("head-run: a head run on a pull request branch tests its merge commit and scans as its run; on main it runs the "
+      "macOS lint",
       not problems, "; ".join(problems))
 
 
@@ -6431,6 +6435,168 @@ for label, edit in {
                                             ".head.ref == env.BRANCH)", "select(true)")),
 }.items():
     check(f"head-run: {label} fails", bool(_head_run_mutation(edit)))
+
+# --- head-run-scope (#2228) -----------------------------------------------------------------------
+# A head run on a pull request's branch picks what that pull request's own run picks for the same change, no more: the
+# same `changes` steps decide (upstream's detector on the merge commit, the fork-only rule, the vitest and tooling
+# selection, from the same inputs), the release step turns no gate on, and every scope output of `changes` and every
+# job's `if` come out the same. Each run here walks the `changes` steps in order, as Actions does: a step runs when
+# its `if` holds on the outputs of the steps before it, and gives the scenario's outputs (the detector's, the fork-only
+# script's, the tooling script's), or, for the short inline ones (the fork step, the vitest step), runs its script.
+SCOPE_KEYS = ("tier", "typecheck", "build", "desktop_launch", "test", "test_packages", "vitest_changed", "test_web",
+              "test_server", "rust", "release_smoke", "mobile_native", "fork_only", "light", "tooling", "tooling_tests",
+              "secret_tests")
+# A head run's step that does what the pull request run's step does.
+SCOPE_TWIN = {"detect_head": "detect", "resolve": "light"}
+SCOPE_STEPS = {"detect", "typecheck_gate", "fork_only", "fork", "light", "vitest", "tooling", "release", "app_only"}
+# The inputs of the fork-only and tooling scripts (each prints its answer from these and the checked-out change).
+FORK_ONLY_INPUTS = ("FORK_OWNED_BASE",)
+TOOLING_INPUTS = ("VERIFY_BASE", "CHANGED_PATHS", "EVENT_NAME", "BASE_REF", "DEFAULT_BRANCH", "FORK_CI_TOOLING_SELECT")
+ALL_FALSE = {"build": "false", "desktop_launch": "false", "test": "false", "test_packages": "", "test_web": "false",
+             "test_server": "false", "rust": "false", "release_smoke": "false", "mobile_native": "false"}
+
+
+def scope_ctx(kind, base, light):
+    github = {"repository": HOME_REPO, "repository_id": HOME_ID, "repository_owner": HOME_REPO.split("/")[0],
+              "sha": "a" * 40, "run_id": 1, "run_attempt": 1, "event": {"repository": {"default_branch": "main"}}}
+    if kind == "pr":
+        github.update(event_name="pull_request", base_ref=base, ref_name="7/merge", ref="refs/pull/7/merge")
+        github["event"]["pull_request"] = {"number": 7, "head": {"repo": {"full_name": HOME_REPO}, "sha": "a" * 40},
+                                           "user": {"id": 5}}
+        inputs = {}
+    else:
+        github.update(event_name="workflow_dispatch", base_ref="", ref_name="feature", ref="refs/heads/feature")
+        inputs = {"head": True, "ref": "a" * 40, "app_only": False, "split_tests": False}
+    return {"github": github, "inputs": inputs, "vars": {"FORK_CI_TOOLING_SELECT": ""}, "runner": {"temp": "/tmp"},
+            "status": "success", "steps": {}, "scenario": {"base": base, "light": light}}
+
+
+def scope_script(st, ctx):
+    """An inline step's script with its env as `changes` renders it; its GITHUB_OUTPUT lines."""
+    env = {k: rendered(v, ctx) for k, v in (st.get("env") or {}).items()}
+    with tempfile.TemporaryDirectory(prefix="fork-head-run-scope-") as tmp:
+        out = pathlib.Path(tmp, "out")
+        subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", st["run"]], check=True,
+                       capture_output=True, env={"PATH": os.environ["PATH"], "RUNNER_TEMP": tmp,
+                                                 "GITHUB_OUTPUT": str(out), **env})
+        return dict(line.split("=", 1) for line in out.read_text().splitlines() if "=" in line)
+
+
+def scope_run(tests, kind, change, base="main", light="true"):
+    """(the scope steps that ran, `changes`' rendered outputs, each script's rendered inputs, each job's `if`)."""
+    ctx = scope_ctx(kind, base, light)
+    ran, inputs = set(), {}
+    for st in ((tests.get("jobs") or {}).get("changes") or {}).get("steps") or []:
+        sid = st.get("id") or st.get("name")
+        if not gh_eval(expression(st.get("if", "success()")), ctx):
+            continue
+        ran.add(SCOPE_TWIN.get(sid, sid))
+        if sid == "resolve":
+            out = {"sha": "m" * 40, "pr": "true", "pr_base": base, "light": light, "event_path": "/tmp/event.json"}
+        elif sid in ("detect", "detect_head"):
+            out = change["detect"]
+        elif sid == "typecheck_gate":
+            out = {"typecheck": change["detect"].get("typecheck", change["detect"].get("build", ""))}
+        elif sid == "fork_only":
+            env = {k: rendered(v, ctx) for k, v in (st.get("env") or {}).items()}
+            event = env.get("FORK_OWNED_EVENT") or ctx["github"]["event_name"]
+            inputs["fork_only"] = (event, *(env.get(k, "") for k in FORK_ONLY_INPUTS))
+            out = change["fork_only"] if event == "pull_request" else {"fork_only": "false"}
+        elif sid == "light":
+            out = {"light": light}
+        elif sid in ("fork", "vitest"):
+            out = scope_script(st, ctx)
+        elif sid == "tooling":
+            env = {k: rendered(v, ctx) for k, v in (st.get("env") or {}).items()}
+            # The pull request the script reads its auto-merge from: the run's own event, or a head run's file.
+            event_file = bool(env.get("PR_EVENT_PATH")) or ctx["github"]["event_name"] == "pull_request"
+            inputs["tooling"] = (*(env.get(k, "") for k in TOOLING_INPUTS), event_file)
+            out = change["tooling"]
+        elif sid == "release":
+            out = {g: "true" for g in ("typecheck", "build", "desktop_launch", "test", "test_web", "test_server", "rust",
+                                       "release_smoke")}
+            out.update(test_packages="", mobile_native=rendered((st.get("env") or {}).get("HEAD_RUN", ""), ctx))
+        elif sid == "tested":
+            out = {"tested_main": "b" * 40}
+        elif sid == "tree":
+            out = {"tested_tree": "c" * 40}
+        else:
+            out = {}
+        ctx["steps"][sid] = {"outputs": out, "conclusion": "success", "outcome": "success"}
+    outputs = {k: rendered(v, ctx) for k, v in (tests["jobs"]["changes"].get("outputs") or {}).items()}
+    jobs_ctx = {**ctx, "steps": {}, "needs": {"changes": {"outputs": outputs, "result": "success"}}}
+    job_ifs = {}
+    for name, job in (tests.get("jobs") or {}).items():
+        if name == "changes":
+            continue
+        jobs_ctx["needs"].update({n: {"result": "success", "outputs": {}} for n in
+                                  ([job["needs"]] if isinstance(job.get("needs"), str) else job.get("needs") or [])
+                                  if n != "changes"})
+        try:
+            job_ifs[name] = bool(gh_eval(expression(job.get("if", "success()")), jobs_ctx))
+        except ValueError as e:
+            job_ifs[name] = f"cannot be evaluated ({e})"
+    return ran & SCOPE_STEPS, {k: outputs.get(k) for k in SCOPE_KEYS}, inputs, job_ifs
+
+
+SCOPE_CHANGES = {
+    "a docs-only change": {"detect": ALL_FALSE, "fork_only": {"fork_only": "false"},
+                           "tooling": {"tooling": "[]", "tooling_tests": "false", "secret_tests": "false"}},
+    "an app change": {"detect": {**ALL_FALSE, "build": "true", "test": "true", "test_packages": "@t3tools/web",
+                                 "test_web": "true"},
+                      "fork_only": {"fork_only": "false"},
+                      "tooling": {"tooling": "all", "tooling_tests": "true", "secret_tests": "true"}},
+    "a fork-only change": {"detect": {**ALL_FALSE, "build": "true", "test": "true", "mobile_native": "true"},
+                           "fork_only": {"fork_only": "true", **ALL_FALSE, "typecheck": "false"},
+                           "tooling": {"tooling": '["fork-kit/x/tests/a.test.py"]', "tooling_tests": "true",
+                                       "secret_tests": "false"}},
+}
+
+
+def head_run_scope_problems(tests):
+    problems = []
+    for label, change in SCOPE_CHANGES.items():
+        for base, light in (("main", "true"), ("main", "false"), ("feature", "true")):
+            what = f"{label} into {base} ({'the owner' if light == 'true' else 'another author'})"
+            try:
+                pr, head = scope_run(tests, "pr", change, base, light), scope_run(tests, "head", change, base, light)
+            except (ValueError, KeyError, TypeError, subprocess.CalledProcessError) as e:
+                problems.append(f"{what}: cannot be rendered ({type(e).__name__}: {e})")
+                continue
+            for part, (a, b) in zip(("the deciding steps", "the outputs of changes", "the scripts' inputs",
+                                     "the job ifs"), zip(pr, head)):
+                if a != b:
+                    diff = sorted(a ^ b) if isinstance(a, set) else {k: (a.get(k), b.get(k)) for k in set(a) | set(b)
+                                                                    if a.get(k) != b.get(k)}
+                    problems.append(f"{what}: a head run differs from the pull request's run in {part}: {diff}")
+    return problems
+
+
+problems = head_run_scope_problems(real.get("fork-tests.yml", {}))
+check("head-run-scope: a head run on a pull request's branch runs the same steps, gates, tests and jobs as that pull "
+      "request's run of the same change", not problems, "; ".join(problems[:6]))
+
+
+def _scope_step(t, sid):
+    return next(st for st in t["jobs"]["changes"]["steps"] if st.get("id") == sid)
+
+
+for label, edit in {
+    "a head run as a release run again (every gate on)": lambda t: _scope_step(t, "release").__setitem__(
+        "if", "inputs.ref != '' || steps.warm.outputs.warm == 'true' || steps.verify.outputs.mode == 'all'"),
+    "no detector in a head run": lambda t: t["jobs"]["changes"]["steps"].remove(_scope_step(t, "detect_head")),
+    "a head run's tooling selection as a dispatch": lambda t: _scope_step(t, "tooling")["env"].__setitem__(
+        "EVENT_NAME", "${{ github.event_name }}"),
+    "a head run of the owner's pull request running every test file": lambda t: _scope_step(t, "vitest").__setitem__(
+        "if", _scope_step(t, "vitest")["if"].split(" || steps.resolve")[0]),
+}.items():
+    tests_wf = copy.deepcopy(real.get("fork-tests.yml", {}))
+    try:
+        edit(tests_wf)
+        caught = bool(head_run_scope_problems(tests_wf))
+    except Exception as e:
+        caught, label = False, f"{label} (crashed: {e!r})"
+    check(f"head-run-scope: {label} fails", caught)
 
 # --- pr-checks-nightly (owner 12-18) -------------------------------------------------------------
 # The owner's own pull request blocks only on build and typecheck, the tests of the changed code and the secret scan
@@ -7232,10 +7398,11 @@ def vitest_changed(test, packages, since="HEAD^1"):
 # A lockfile, catalog or patch change reaches no test file through imports, so vitest --changed would run none: when
 # the detector runs every package (test on, no package list), a pull request runs every file.
 vitest_step = next((st for st in fork_tests["jobs"]["changes"]["steps"] if st.get("id") == "vitest"), {})
-check("changed tests: the vitest step runs on the owner's pull requests (light-owner) and a push's post-merge range "
-      "only, and its answer is the changes job's vitest_changed",
+check("changed tests: the vitest step runs on the owner's pull requests (light-owner), their head runs (head-run-scope) "
+      "and a push's post-merge range only, and its answer is the changes job's vitest_changed",
       vitest_step.get("if") == ("inputs.ref == '' && (github.event_name == 'pull_request' && " + OWNER_PR_LIGHT
-                                + " || steps.verify.outputs.mode == 'since')")
+                                + " || steps.verify.outputs.mode == 'since')"
+                                + " || steps.resolve.outputs.pr == 'true' && steps.resolve.outputs.light == 'true'")
       and (vitest_step.get("env") or {}).get("SINCE")
       == "${{ steps.verify.outputs.mode == 'since' && steps.verify.outputs.since || 'HEAD^1' }}"
       and fork_tests["jobs"]["changes"]["outputs"].get("vitest_changed") == "${{ steps.vitest.outputs.changed }}",

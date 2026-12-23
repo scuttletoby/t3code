@@ -87,7 +87,7 @@ def write(repo, files):
         p.write_text(text)
 
 
-def run_script(change, event="pull_request", merge=True, base_files=None, list_text=None, push_base=False):
+def run_script(change, event="pull_request", merge=True, base_files=None, list_text=None, push_base=False, env_extra=None):
     """A repository whose base has the real list (or `list_text`) and `base_files`, a branch applying `change`
     ({path: text, or None to delete}), checked out as GitHub's merge commit (or the branch tip when not `merge`).
     `push_base`: FORK_OWNED_BASE is the base commit (a push's post-merge check). Returns (the script's output lines,
@@ -107,7 +107,7 @@ def run_script(change, event="pull_request", merge=True, base_files=None, list_t
             git(repo, "checkout", "-q", "main")
             git(repo, "commit", "-q", "--allow-empty", "-m", "main moved on")
             git(repo, "merge", "-q", "--no-ff", "-m", "merge", "pr")
-        env = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "HOME": tmp}
+        env = {"PATH": os.environ["PATH"], "GITHUB_EVENT_NAME": event, "HOME": tmp, **(env_extra or {})}
         if push_base:
             env["FORK_OWNED_BASE"] = subprocess.run(["git", "rev-parse", "HEAD^1"], cwd=repo, check=True,
                                                     capture_output=True, text=True).stdout.strip()
@@ -141,6 +141,9 @@ check("script: ... and every gate of upstream's detector, each false",
       list(gates) == UPSTREAM_GATES and all(gates[g] in ("false", "") for g in gates)
       and all(gates[g] == "false" for g in gates if g != "test_packages") and len(UPSTREAM_GATES) >= 9,
       f"{gates} vs {UPSTREAM_GATES}")
+# A head run of a pull request (#2228): a dispatch that checked out the merge commit, judged as that pull request's run.
+out, err = run_script({"fork-ci/x.py": "1\n"}, event="workflow_dispatch", env_extra={"FORK_OWNED_EVENT": "pull_request"})
+check("script: a head run of a fork-only pull request (FORK_OWNED_EVENT) is fork-only", fork_only(out), f"{out} {err}")
 out, _ = run_script({"fork-ci/x.py": "1\n"}, base_files={"fork-ci/old name.py": "0\n"})
 check("script: a fork-only change with a space in a path is fork-only", fork_only(out), str(out))
 
@@ -354,12 +357,13 @@ def fork_step(fork_only_out, detect, changed=""):
     """The `fork` step (the macOS lint rule) run as Actions runs it: its env as `changes` evaluates it, `changed`
     as the detector's list of changed paths. Returns its mobile_native output."""
     step = steps["fork"]
-    m = re.fullmatch(r"\$\{\{ steps\.(\w+)\.outputs\.mobile_native \|\| steps\.(\w+)\.outputs\.mobile_native \}\}",
+    m = re.fullmatch(r"\$\{\{ steps\.(\w+)\.outputs\.mobile_native( \|\| steps\.\w+\.outputs\.mobile_native)+ \}\}",
                      step["env"]["DETECTED"])
     if not m:
-        raise AssertionError(f"the fork step's DETECTED is not `a || b`: {step['env']['DETECTED']}")
-    pick = {"fork_only": fork_only_out or {}, "detect": detect or {}}
-    detected = pick[m.group(1)].get("mobile_native") or pick[m.group(2)].get("mobile_native") or ""
+        raise AssertionError(f"the fork step's DETECTED is not `a || b || ...`: {step['env']['DETECTED']}")
+    pick = {"fork_only": fork_only_out or {}, "detect": detect or {}}   # detect_head: a head run's, none here
+    names = re.findall(r"steps\.(\w+)\.outputs", step["env"]["DETECTED"])
+    detected = next((v for v in (pick.get(n, {}).get("mobile_native") for n in names) if v), "")
     with tempfile.TemporaryDirectory(prefix="fork-owned-paths-fork-") as tmp:
         pathlib.Path(tmp, "changed-paths").write_text(changed)
         out = pathlib.Path(tmp, "out")
@@ -419,8 +423,9 @@ check("workflow: the runner routing gets the fork_only step's gates, whenever it
       "else the detector's with the typecheck gate",
       route_gates == "${{ steps.fork_only.outputs.typecheck && toJSON(steps.fork_only.outputs) || steps.typecheck_gate.outputs.gates }}",
       route_gates)
-check("workflow: ... it runs whenever the typecheck gate step does (it holds its fallback)",
-      steps["typecheck_gate"].get("if") == "inputs.ref == ''"
+# The typecheck gate step also runs in a head run on a pull request's branch (#2228), which routes nothing.
+check("workflow: ... the typecheck gate step runs whenever it does (it holds its fallback)",
+      steps["typecheck_gate"].get("if") == "inputs.ref == '' || steps.resolve.outputs.pr == 'true'"
       and steps["route"].get("if", "").startswith("inputs.ref == '' ")
       and order.index("detect") < order.index("typecheck_gate") < order.index("route"), str(order))
 check("workflow: ... which it does exactly when it prints typecheck (with every other gate)",

@@ -66,14 +66,16 @@ name: Fork tests
 #   and test_server (ci.yml checks a superset of them).
 #   A dispatch with `head` true is a head run, sent by the head-runs part of
 #   fork-kit/schedule-kick for a trusted head that has no run (a pull request
-#   branch of this repository, or main; #1157). Dispatched on that branch, it
-#   runs every job a pull request run can (the macOS lint too) on the run's own
-#   commit (github.sha, where its checks land). On a pull request's branch it is
-#   never weaker than that pull request's own run: it tests the pull request's
-#   merge commit (whose head parent must be github.sha), scans for secrets as
-#   that pull request's run does (fork-secret-scan.yml's head_ref) and, like it, skips the
+#   branch of this repository, or main; #1157). Dispatched on that branch, its
+#   checks land on the run's own commit (github.sha). On main it is a release
+#   run of main's tip (every job, the macOS lint too). On a pull request's branch
+#   it is that pull request's run, neither weaker nor dearer: it tests the pull
+#   request's merge commit (whose head parent must be github.sha), runs only the
+#   jobs and tests that run picks for the change (the detector, the fork-only rule
+#   and the vitest and tooling selection on the merge commit, #2228), scans for
+#   secrets as that run does (fork-secret-scan.yml's head_ref) and, like it, skips the
 #   checks that run only at night when the pull request is the owner's (`light`: its author and its head's pusher).
-#   Test: fork-contracts.test.py (head-run).
+#   Test: fork-contracts.test.py (head-run, head-run-scope).
 # - push to main: keeps main's caches current (the `warm` step of `changes`, .github/scripts/fork-tested-tree.py). Pull
 #   requests restore node_modules, the pnpm store, the Vitest module caches and the Cargo cache from main, and only a
 #   run on main saves them there. When main's cache list already holds every key this push would save, every job but
@@ -193,16 +195,16 @@ jobs:
       # push, where each checkout already takes the run's own commit.
       sha: ${{ steps.resolve.outputs.sha }}
       typecheck: ${{ steps.release.outputs.typecheck || steps.fork_only.outputs.typecheck || steps.typecheck_gate.outputs.typecheck }}
-      build: ${{ steps.release.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build }}
-      desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch }}
-      test: ${{ steps.release.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test }}
-      test_packages: ${{ steps.release.outputs.test_packages || steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages }}
+      build: ${{ steps.release.outputs.build || steps.fork_only.outputs.build || steps.detect.outputs.build || steps.detect_head.outputs.build }}
+      desktop_launch: ${{ steps.release.outputs.desktop_launch || steps.fork_only.outputs.desktop_launch || steps.detect.outputs.desktop_launch || steps.detect_head.outputs.desktop_launch }}
+      test: ${{ steps.release.outputs.test || steps.fork_only.outputs.test || steps.detect.outputs.test || steps.detect_head.outputs.test }}
+      test_packages: ${{ steps.release.outputs.test_packages || steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages || steps.detect_head.outputs.test_packages }}
       # The vitest option the Test and Test Web jobs add: --changed=HEAD^1 or nothing (every file). The `vitest` step.
       vitest_changed: ${{ steps.vitest.outputs.changed }}
-      test_web: ${{ steps.release.outputs.test_web || steps.fork_only.outputs.test_web || steps.detect.outputs.test_web }}
-      test_server: ${{ steps.release.outputs.test_server || steps.fork_only.outputs.test_server || steps.detect.outputs.test_server }}
-      rust: ${{ steps.release.outputs.rust || steps.fork_only.outputs.rust || steps.detect.outputs.rust }}
-      release_smoke: ${{ steps.release.outputs.release_smoke || steps.fork_only.outputs.release_smoke || steps.detect.outputs.release_smoke }}
+      test_web: ${{ steps.release.outputs.test_web || steps.fork_only.outputs.test_web || steps.detect.outputs.test_web || steps.detect_head.outputs.test_web }}
+      test_server: ${{ steps.release.outputs.test_server || steps.fork_only.outputs.test_server || steps.detect.outputs.test_server || steps.detect_head.outputs.test_server }}
+      rust: ${{ steps.release.outputs.rust || steps.fork_only.outputs.rust || steps.detect.outputs.rust || steps.detect_head.outputs.rust }}
+      release_smoke: ${{ steps.release.outputs.release_smoke || steps.fork_only.outputs.release_smoke || steps.detect.outputs.release_smoke || steps.detect_head.outputs.release_smoke }}
       # The `fork` step takes the fork_only step's answer (else the detector's) and adds the fork's own rule.
       mobile_native: ${{ steps.release.outputs.mobile_native || steps.fork.outputs.mobile_native }}
       # 'true' only on a pull request whose every changed path is fork-owned (the `fork_only` step); its
@@ -227,7 +229,7 @@ jobs:
       # secret scan's own among them (a pull request: only when the scanner's files change)?
       tooling: ${{ steps.tooling.outputs.tooling || steps.app_only.outputs.tooling || 'all' }}
       tooling_tests: ${{ steps.tooling.outputs.tooling_tests || steps.app_only.outputs.tooling_tests || 'true' }}
-      # (a run without the `tooling` step, a head run among them, runs them: a pull request's own run may not have)
+      # (a run without the `tooling` step, a head run on main among them, runs them: a pull request's own run may not have)
       secret_tests: ${{ steps.tooling.outputs.secret_tests || steps.app_only.outputs.secret_tests || 'true' }}
       # The main commit this run tested (the `tested` step; empty when it tested none, and on a push whose caches were
       # warm, which tests nothing: no `tested main` notice and no fork-full-result). fork_ci_result posts it.
@@ -286,10 +288,125 @@ jobs:
             !/.repos/
           sparse-checkout-cone-mode: false
 
+      # A branch name is resolved once, here: jobs start minutes apart, and a
+      # branch that moves in between would otherwise test two commits in one run.
+      - name: Checkout the commit to test
+        if: inputs.ref != ''
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          ref: ${{ inputs.head && github.sha || inputs.ref }}
+          # The first checkout's detector files too: a head run on a pull request's branch runs the detector, the
+          # fork-only rule and the tooling selection on the merge commit (the `resolve` step checks it out).
+          sparse-checkout: |
+            /.github/fork-server-test-seconds.json
+            /.github/fork-test-seconds.json
+            /.github/fork-web-test-seconds.json
+            /pnpm-workspace.yaml
+            /pnpm-lock.yaml
+            /package.json
+            /native/*/Cargo.lock
+            /.github/scripts/ci-changes.cjs
+            /.github/fork-owned-paths.txt
+            /.github/scripts/fork-owned-paths.cjs
+            /*/package.json
+            /*/*/package.json
+            /apps/mobile-nitro/Modules/*/package.json
+            /.github/scripts/fork-git-retry.sh
+            /.github/fork-ci-tests.txt
+            /.github/fork-test-select.json
+            /fork-kit/*/test-select.json
+            /.github/scripts/fork-tooling-select.py
+            /.github/scripts/fork-light-lane.sh
+            /.github/scripts/fork-light-lane.py
+            /.github/scripts/fork-gh-guard.sh
+            /.github/workflows/fork-tests.yml
+            /fork-ci/actions/test-select/test_select.py
+            /fork-ci/actions/docs-scope/docs_scope.py
+            !/.repos/
+          sparse-checkout-cone-mode: false
+
+      - name: Resolve the commit to test
+        id: resolve
+        if: inputs.ref != ''
+        env:
+          REF: ${{ inputs.ref }}
+          HEAD_RUN: ${{ inputs.head == true }}
+          BRANCH: ${{ github.ref_name }}
+          RUN_SHA: ${{ github.sha }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          OWNER_ID: ${{ github.repository_owner_id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          sha=$(git rev-parse HEAD)
+          if [[ "$HEAD_RUN" == true ]]; then
+            [[ "$sha" == "$REF" ]] || echo "::notice::the branch moved after the dispatch: testing its newer head $sha, where this run's checks land"
+            # A pull request's head: its merge commit, as the pull request's own run tests it.
+            if [[ -z "$DEFAULT_BRANCH" || "$BRANCH" != "$DEFAULT_BRANCH" ]]; then
+              pulls=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
+                --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH)]')
+              numbers=$(jq -r '[.[] | "\(.number)=\(.user.id)=\(.base.ref)"] | join(" ")' <<< "$pulls")
+              read -r -a pairs <<< "$numbers"
+              prs=("${pairs[@]%%=*}")
+              if (( ${#prs[@]} != 1 )); then
+                echo "::error::head run on $BRANCH: ${#prs[@]} open pull requests from this repository have it as their head; a head run tests one pull request's merge commit, so it fails"
+                exit 1
+              fi
+              # Again after a connection error only (fork-git-retry.sh): a missing merge ref fails at once.
+              . .github/scripts/fork-git-retry.sh
+              if ! git_retry fetch -q --no-tags --depth=2 origin "+refs/pull/${prs[0]}/merge:refs/remotes/head-run/merge"; then
+                echo "::error::head run: pull request #${prs[0]} has no merge commit (a conflict?), so nothing a pull request run would test exists; fix the branch and push"
+                exit 1
+              fi
+              merge=$(git rev-parse refs/remotes/head-run/merge)
+              if [[ "$(git rev-parse "$merge^2")" != "$RUN_SHA" ]]; then
+                echo "::error::head run: pull request #${prs[0]}'s merge commit $merge is not for $RUN_SHA (the branch moved, or GitHub has not updated it yet); the newer head gets its own run"
+                exit 1
+              fi
+              sha=$merge
+              # The steps after this one see what the pull request's own run sees: its merge commit checked out (first
+              # parent the base, so HEAD^1..HEAD is its change) and its pull request as the event (the tooling step
+              # reads its auto-merge there). `pr`: the detector, the fork-only rule, the vitest and tooling selection
+              # run as on that run, and the release step does not turn every gate on (#2228).
+              git_retry checkout -q --detach "$merge"
+              jq '{pull_request: .[0]}' <<< "$pulls" > "$RUNNER_TEMP/head-run-event.json"
+              { echo "pr=true"; echo "event_path=$RUNNER_TEMP/head-run-event.json"; } >> "$GITHUB_OUTPUT"
+              IFS='=' read -r _ author_id base <<< "${pairs[0]}"
+              # The branch the pull request merges into: the `tested` step records a main commit only when it is main.
+              echo "pr_base=$base" >> "$GITHUB_OUTPUT"
+              # The owner's light lane (the header; the same script as a pull request run): the bot ids of the base
+              # commit (the merge commit's first parent), the head's pusher from the activity list.
+              bash .github/scripts/fork-light-lane.sh --config-ref "$merge^1" --repo "$GITHUB_REPOSITORY" \
+                --owner-id "$OWNER_ID" --author-id "$author_id" --head-sha "$RUN_SHA" --branch "$BRANCH"
+              echo "Head run of pull request #${prs[0]}: the jobs its change needs, as its own run picks them, test its merge commit \`$sha\` (head \`$RUN_SHA\`)." >> "$GITHUB_STEP_SUMMARY"
+              echo "sha=$sha" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "Testing $sha (from \`$REF\`) in every job."
+          echo "Release run: every job tests \`$sha\` (from \`$REF\`)." >> "$GITHUB_STEP_SUMMARY"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
       - name: Detect affected jobs
         id: detect
         if: inputs.ref == ''
         uses: ./.github/actions/ci-changes
+
+      # A head run on a pull request's branch (the `resolve` step's `pr`, #2228): upstream's detector on the merge commit
+      # that step checked out, as the composite above runs it for a pull_request run (it reads the event's name, so it
+      # cannot take this run: its two commands here). Fails open as it does: a diff it cannot read runs every job.
+      - name: Detect affected jobs of a head run
+        id: detect_head
+        if: steps.resolve.outputs.pr == 'true'
+        run: |
+          set -uo pipefail
+          decide() {
+            node .github/scripts/ci-changes.cjs "$@" | tee -a "$GITHUB_OUTPUT"
+            exit "${PIPESTATUS[0]}"
+          }
+          git diff --name-only --no-renames -z HEAD^1 HEAD > "$RUNNER_TEMP/changed-paths" \
+            || { echo "Could not diff against HEAD^1. Running every job."; decide; }
+          decide --paths "$RUNNER_TEMP/changed-paths"
 
       # The typecheck gate (Build's Typecheck step): the detector's, else its build gate. Upstream's detector has none
       # since its lint pass type checks (upstream #53461); on such a tree Build's Typecheck has no task to run.
@@ -297,9 +414,9 @@ jobs:
       # without it the routing reads a missing typecheck gate as "runs" and gives Build a runner.
       - name: Typecheck gate
         id: typecheck_gate
-        if: inputs.ref == ''
+        if: inputs.ref == '' || steps.resolve.outputs.pr == 'true'
         env:
-          DETECTED: ${{ toJSON(steps.detect.outputs) }}
+          DETECTED: ${{ toJSON(steps.detect_head.outputs.build && steps.detect_head.outputs || steps.detect.outputs) }}
         run: |
           jq -r '"typecheck=\(.typecheck // .build // "")",
             "gates=\((if .build then {typecheck: .build} else {} end) + . | tojson)"' <<< "$DETECTED" >> "$GITHUB_OUTPUT"
@@ -362,20 +479,22 @@ jobs:
       # know). Anything unclear keeps the detector's answer (.github/scripts/fork-owned-paths.cjs).
       # Pull requests into main only (a stacked one compares with its parent; a retarget starts no new run), and a
       # push to main whose post-merge check runs the change since L (FORK_OWNED_BASE): its gates, for every path.
+      # A head run of a pull request into main judges its merge commit as that pull request's run (FORK_OWNED_EVENT).
       - name: Fork-only pull request
         id: fork_only
-        if: inputs.ref == '' && (github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch || steps.verify.outputs.mode == 'since')
+        if: inputs.ref == '' && (github.event_name == 'pull_request' && github.base_ref == github.event.repository.default_branch || steps.verify.outputs.mode == 'since') || steps.resolve.outputs.pr == 'true' && steps.resolve.outputs.pr_base == github.event.repository.default_branch
         env:
           FORK_OWNED_BASE: ${{ steps.verify.outputs.since }}
+          FORK_OWNED_EVENT: ${{ steps.resolve.outputs.pr == 'true' && 'pull_request' || '' }}
         run: node .github/scripts/fork-owned-paths.cjs >> "$GITHUB_OUTPUT"
 
       # The macOS lint (a macOS runner, the dearest kind) runs only when the detector says native mobile source changed;
       # a change to this workflow no longer starts it (fork CI cleanup, #1858). Starts from the fork_only step's answer.
       - name: Fork workflow changes run the macOS lint
         id: fork
-        if: inputs.ref == ''
+        if: inputs.ref == '' || steps.resolve.outputs.pr == 'true'
         env:
-          DETECTED: ${{ steps.fork_only.outputs.mobile_native || steps.detect.outputs.mobile_native }}
+          DETECTED: ${{ steps.fork_only.outputs.mobile_native || steps.detect.outputs.mobile_native || steps.detect_head.outputs.mobile_native }}
         run: echo "mobile_native=$DETECTED" >> "$GITHUB_OUTPUT"
 
       # The owner's light lane (see the header) on a pull request run: the script reads the bot ids from the base commit
@@ -403,13 +522,14 @@ jobs:
       # patch reaches no test file and would run none. When the detector runs every package for a change (test on and
       # no package list: a root file no package owns), the Test and Test Web jobs run every file; otherwise a pull
       # request runs only the files its change can reach, and so does a push to main's post-merge check, from L (the
-      # `verify` step). Release runs skip this step: every file.
+      # `verify` step), and a head run of the owner's pull request, from its merge commit's first parent. Release runs
+      # skip this step: every file.
       - name: Vitest runs changed files only
         id: vitest
-        if: inputs.ref == '' && (github.event_name == 'pull_request' && steps.light.outputs.light == 'true' || steps.verify.outputs.mode == 'since')
+        if: inputs.ref == '' && (github.event_name == 'pull_request' && steps.light.outputs.light == 'true' || steps.verify.outputs.mode == 'since') || steps.resolve.outputs.pr == 'true' && steps.resolve.outputs.light == 'true'
         env:
-          TEST: ${{ steps.fork_only.outputs.test || steps.detect.outputs.test }}
-          PACKAGES: ${{ steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages }}
+          TEST: ${{ steps.fork_only.outputs.test || steps.detect.outputs.test || steps.detect_head.outputs.test }}
+          PACKAGES: ${{ steps.fork_only.outputs.test_packages || steps.detect.outputs.test_packages || steps.detect_head.outputs.test_packages }}
           SINCE: ${{ steps.verify.outputs.mode == 'since' && steps.verify.outputs.since || 'HEAD^1' }}
         run: |
           if [[ "$TEST" == true && -z "$PACKAGES" ]]; then changed=""; else changed="--changed=$SINCE"; fi
@@ -424,93 +544,21 @@ jobs:
       # on when the run starts (GitHub keeps it on after a push and merges on this run's green), or when the
       # repository variable FORK_CI_TOOLING_SELECT is `off`. A tooling test the map does not name runs on every pull
       # request. Never fails: any error means every test. Release runs skip it (every test). A push to main whose
-      # post-merge check runs the change since L chooses from that range (VERIFY_BASE, CHANGED_PATHS).
+      # post-merge check runs the change since L chooses from that range (VERIFY_BASE, CHANGED_PATHS). A head run on a
+      # pull request's branch chooses as that pull request's run (its base, light lane and pull request, from `resolve`).
       - name: Tooling tests to run
         id: tooling
-        if: inputs.ref == ''
+        if: inputs.ref == '' || steps.resolve.outputs.pr == 'true'
         env:
           VERIFY_BASE: ${{ steps.verify.outputs.mode == 'since' && steps.verify.outputs.since || '' }}
           CHANGED_PATHS: ${{ steps.verify.outputs.mode == 'since' && format('{0}/main-verify-paths', runner.temp) || '' }}
-          EVENT_NAME: ${{ github.event_name }}
-          BASE_REF: ${{ github.base_ref }}
+          EVENT_NAME: ${{ steps.resolve.outputs.pr == 'true' && 'pull_request' || github.event_name }}
+          BASE_REF: ${{ steps.resolve.outputs.pr_base || github.base_ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          # Off (every tooling test) on a pull request that is not the owner's (see the header).
-          FORK_CI_TOOLING_SELECT: ${{ github.event_name == 'pull_request' && steps.light.outputs.light != 'true' && 'off' || vars.FORK_CI_TOOLING_SELECT }}
+          PR_EVENT_PATH: ${{ steps.resolve.outputs.event_path }}
+          # Off (every tooling test) on a pull request that is not the owner's (see the header), and on its head runs.
+          FORK_CI_TOOLING_SELECT: ${{ (github.event_name == 'pull_request' && steps.light.outputs.light != 'true' || steps.resolve.outputs.pr == 'true' && steps.resolve.outputs.light != 'true') && 'off' || vars.FORK_CI_TOOLING_SELECT }}
         run: python3 -I .github/scripts/fork-tooling-select.py
-
-      # A branch name is resolved once, here: jobs start minutes apart, and a
-      # branch that moves in between would otherwise test two commits in one run.
-      - name: Checkout the commit to test
-        if: inputs.ref != ''
-        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
-        with:
-          ref: ${{ inputs.head && github.sha || inputs.ref }}
-          sparse-checkout: |
-            /.github/fork-server-test-seconds.json
-            /.github/fork-test-seconds.json
-            /.github/fork-web-test-seconds.json
-            /package.json
-            /.github/scripts/fork-git-retry.sh
-            /.github/fork-ci-tests.txt
-            /.github/scripts/fork-tooling-select.py
-            /.github/scripts/fork-light-lane.sh
-            /.github/scripts/fork-light-lane.py
-            /.github/scripts/fork-gh-guard.sh
-            /fork-ci/actions/test-select/test_select.py
-            /fork-ci/actions/docs-scope/docs_scope.py
-          sparse-checkout-cone-mode: false
-
-      - name: Resolve the commit to test
-        id: resolve
-        if: inputs.ref != ''
-        env:
-          REF: ${{ inputs.ref }}
-          HEAD_RUN: ${{ inputs.head == true }}
-          BRANCH: ${{ github.ref_name }}
-          RUN_SHA: ${{ github.sha }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
-          OWNER_ID: ${{ github.repository_owner_id }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set -euo pipefail
-          sha=$(git rev-parse HEAD)
-          if [[ "$HEAD_RUN" == true ]]; then
-            [[ "$sha" == "$REF" ]] || echo "::notice::the branch moved after the dispatch: testing its newer head $sha, where this run's checks land"
-            # A pull request's head: its merge commit, as the pull request's own run tests it.
-            if [[ -z "$DEFAULT_BRANCH" || "$BRANCH" != "$DEFAULT_BRANCH" ]]; then
-              numbers=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f "head=$GITHUB_REPOSITORY_OWNER:$BRANCH" -f per_page=100 \
-                --jq '[.[] | select(.head.repo.full_name == env.GITHUB_REPOSITORY and .head.ref == env.BRANCH) | "\(.number)=\(.user.id)=\(.base.ref)"] | join(" ")')
-              read -r -a pairs <<< "$numbers"
-              prs=("${pairs[@]%%=*}")
-              if (( ${#prs[@]} != 1 )); then
-                echo "::error::head run on $BRANCH: ${#prs[@]} open pull requests from this repository have it as their head; a head run tests one pull request's merge commit, so it fails"
-                exit 1
-              fi
-              # Again after a connection error only (fork-git-retry.sh): a missing merge ref fails at once.
-              . .github/scripts/fork-git-retry.sh
-              if ! git_retry fetch -q --no-tags --depth=2 origin "+refs/pull/${prs[0]}/merge:refs/remotes/head-run/merge"; then
-                echo "::error::head run: pull request #${prs[0]} has no merge commit (a conflict?), so nothing a pull request run would test exists; fix the branch and push"
-                exit 1
-              fi
-              merge=$(git rev-parse refs/remotes/head-run/merge)
-              if [[ "$(git rev-parse "$merge^2")" != "$RUN_SHA" ]]; then
-                echo "::error::head run: pull request #${prs[0]}'s merge commit $merge is not for $RUN_SHA (the branch moved, or GitHub has not updated it yet); the newer head gets its own run"
-                exit 1
-              fi
-              sha=$merge
-              IFS='=' read -r _ author_id base <<< "${pairs[0]}"
-              # The branch the pull request merges into: the `tested` step records a main commit only when it is main.
-              echo "pr_base=$base" >> "$GITHUB_OUTPUT"
-              # The owner's light lane (the header; the same script as a pull request run): the bot ids of the base
-              # commit (the merge commit's first parent), the head's pusher from the activity list.
-              bash .github/scripts/fork-light-lane.sh --config-ref "$merge^1" --repo "$GITHUB_REPOSITORY" \
-                --owner-id "$OWNER_ID" --author-id "$author_id" --head-sha "$RUN_SHA" --branch "$BRANCH"
-              echo "Head run of pull request #${prs[0]}: every job tests its merge commit \`$sha\` (head \`$RUN_SHA\`)." >> "$GITHUB_STEP_SUMMARY"
-            fi
-          fi
-          echo "Testing $sha (from \`$REF\`) in every job."
-          echo "Release run: every job tests \`$sha\` (from \`$REF\`)." >> "$GITHUB_STEP_SUMMARY"
-          echo "sha=$sha" >> "$GITHUB_OUTPUT"
 
       # A split release run (fork-release.yml passes split_tests, owner 12-18): Test, Test Web and Test Server run
       # several shards each, cut by measured seconds, so the release waits for the longest shard, not for the whole
@@ -553,12 +601,13 @@ jobs:
           if-no-files-found: error
 
       # Release runs test the whole commit. upstream's release.yml has no macOS lint.
-      # A head run also runs the macOS lint, as a pull request run may. A push to main whose caches miss (`warm`)
+      # A head run on main also runs the macOS lint; one on a pull request's branch (`pr`) is no release run: it runs
+      # only what its pull request's run would (the steps above, #2228). A push to main whose caches miss (`warm`)
       # runs every job too, so each saves its caches (no macOS lint: it saves none of main's), and so does one whose
       # post-merge check cannot tell what main last passed (`verify` says all).
       - name: Release run checks everything
         id: release
-        if: inputs.ref != '' || steps.warm.outputs.warm == 'true' || steps.verify.outputs.mode == 'all'
+        if: inputs.ref != '' && steps.resolve.outputs.pr != 'true' || steps.warm.outputs.warm == 'true' || steps.verify.outputs.mode == 'all'
         env:
           HEAD_RUN: ${{ inputs.head == true }}
         run: |
@@ -1373,21 +1422,11 @@ jobs:
           path: ~/.cache/electron
           key: ${{ steps.electron_cache.outputs.cache-primary-key }}
 
-      # Upstream reads a private remote task cache (a secret the fork has not
-      # got). Here vp's local task cache is kept between runs instead: vp
-      # fingerprints each task's inputs, so a restored entry only replays a
-      # task whose inputs are unchanged. A new lockfile starts a fresh cache.
-      # Fork: restore only here; the save below runs on GitHub-hosted runners only, so a fleet job never
-      # writes the shared cache (.github/scripts/fork-ci-cache-keys.cjs, hostedSaves).
-      - name: Cache vp tasks
-        id: vp_tasks
-        if: needs.changes.outputs.typecheck != 'false'
-        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: node_modules/.vite/task-cache
-          key: vp-tasks-v1-typecheck-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}-${{ github.sha }}
-          restore-keys: vp-tasks-v1-typecheck-${{ runner.os }}-${{ hashFiles('pnpm-lock.yaml', 'pnpm-workspace.yaml', 'package.json') }}-
-
+      # Fork: no vp task cache here (#2038). Upstream reads a private remote task cache (a secret the fork has not
+      # got); the fork kept vp's local one between runs, but on this tree vp caches none of Build's tasks (each
+      # build step and the typecheck say "cache disabled"; upstream #53461 moved type checking to Lint's `vp
+      # check`, whose type pass is not cacheable either): the entry was 1 KB and every run saved a new one.
+      # Test Server keeps its task cache (35 MB of test replays).
       # Runs in the background while the build runs, and reports in the last
       # step: neither result hides the other.
       - name: Start typecheck
@@ -1507,13 +1546,6 @@ jobs:
           until test -s "$RUNNER_TEMP/typecheck-status"; do sleep 1; done
           cat "$RUNNER_TEMP/typecheck.log"
           exit "$(cat "$RUNNER_TEMP/typecheck-status")"
-
-      - name: Save vp tasks
-        if: needs.changes.outputs.typecheck != 'false' && steps.vp_tasks.outputs.cache-hit != 'true' && runner.environment == 'github-hosted'
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: node_modules/.vite/task-cache
-          key: ${{ steps.vp_tasks.outputs.cache-primary-key }}
 
       # Last: the numbers since the start step in the log, and as a notice when the job did not succeed.
       - name: Note memory pressure at the end
@@ -2889,7 +2921,7 @@ jobs:
         if: >-
           needs.test.result == 'success' &&
           needs.changes.outputs.test != 'false' &&
-          (github.event_name != 'pull_request' || inputs.ref != '') &&
+          (github.event_name != 'pull_request' || inputs.ref != '') && !(inputs.head && github.ref_name != github.event.repository.default_branch) &&
           needs.changes.outputs.vitest_changed == '' &&
           (needs.changes.outputs.test_packages == '' || contains(needs.changes.outputs.test_packages, '@t3tools/client-runtime'))
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
