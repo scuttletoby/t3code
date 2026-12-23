@@ -329,6 +329,44 @@ class Ledger(Case):
         self.assertEqual(d['queue']['running'], 2)
         self.assertEqual(d['memory']['owedMb'], self.cost(build) - 1000 + self.cost(RULE['unknownKinds']['job']))
 
+    def test_a_heavy_scope_whose_heavy_is_gone_is_no_job_and_the_first_job_still_starts(self):
+        """#2624: a cancelled CI job left a plain heavy scope whose heavy (and guard) were gone: counted as a running
+        job owing unknownKinds.job's whole cost, it took the first-job floor and ~3 GB from every job of its slice for
+        a day. With each process's parent in the scope, pid 1 or the user manager, its heavy is gone: no job, no
+        debt (its memory is in MemAvailable already). A live heavy (a parent outside) and a kept scope still count."""
+        unknown = RULE['unknownKinds']['job']
+
+        def scope(name, procs):
+            folder = f'{MANAGER}/heavy.slice/{name}'
+            self.m.write(folder + '/memory.stat', f'anon {200 * MB}\nshmem 0\n')
+            self.m.write(folder + '/cgroup.events', 'populated 1\nfrozen 0\n')
+            self.m.write(folder + '/cgroup.procs', ''.join(f'{pid}\n' for pid, _ in procs))
+            for pid, ppid in procs:
+                self.m.write(f'/proc/{pid}/stat', f'{pid} (python3 x) S {ppid} {pid} {pid} 0 -1\n')
+        self.m.write(MANAGER + '/init.scope/cgroup.procs', '900\n')
+        scope('heavy-gradle-0a1b2c3d.scope', [(901, 900), (902, 901)])     # reparented to the user manager
+        scope('heavy-sh-0a1b2c3e.scope', [(911, 1)])                       # to pid 1
+        self.m.write(OTHER + '/init.scope/cgroup.procs', '950\n')
+        self.m.write(OTHER + '/heavy.slice/memory.pressure', CALM)
+        folder = OTHER + '/heavy.slice/heavy-x-0a1b2c3f.scope'              # another user's, its heavy gone too
+        self.m.write(folder + '/memory.stat', f'anon {200 * MB}\nshmem 0\n')
+        self.m.write(folder + '/cgroup.procs', '951\n')
+        self.m.write('/proc/951/stat', '951 (x) S 950 951 951 0 -1\n')
+        code, d = self.facts('--kind', unknown, '--fresh')
+        self.assertEqual(d['queue']['running'], 0, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], 0, d['notes'])
+        self.assertTrue(any(n.startswith('3 heavy scope(s) whose heavy is gone') for n in d['notes']), d['notes'])
+        self.assertEqual(code, 0, d)
+        # a live heavy (the parent of its command, outside the scope), a kept scope and a parent that cannot be
+        # read are jobs as before (fail closed)
+        scope('heavy-sh-1a1b2c3d.scope', [(921, 920)])
+        scope('heavy-keep-sh-1a1b2c3e.scope', [(931, 900)])
+        scope('heavy-sh-1a1b2c3f.scope', [(941, 900), (942, 941)])
+        os.remove(f'{self.m.root}/proc/942/stat')
+        d = self.facts('--kind', unknown, '--fresh')[1]
+        self.assertEqual(d['queue']['running'], 3, d['notes'])
+        self.assertEqual(d['memory']['owedMb'], 3 * (self.cost(unknown) - 200), d['notes'])
+
     def test_basic_tier_counts_no_agents_so_it_is_never_free(self):
         self.m.agent('a', 100)
         full = self.facts()[1]

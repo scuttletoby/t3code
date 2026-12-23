@@ -1076,6 +1076,41 @@ def scope_pids(folder):
     return pids
 
 
+KEEP_PREFIX = 'heavy-keep-'     # bin/heavy names a scope kept with HEAVY_KEEP=1 so: a job however its heavy ended
+
+
+def _ppid(pid):
+    """A process's parent pid from /proc/<pid>/stat, or None when it cannot be read (gone, or garbled)."""
+    try:
+        text = _read(f'/proc/{pid}/stat', 4096)
+        return int(text[text.rindex(')') + 2:].split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def heavy_gone(folder, manager):
+    """True when the heavy that started this scope is gone (killed with kill -9, or with its caller's unit), the
+    leftover sweep's own test (lib/heavy_sweep.py find()): the scope has processes, and each one's parent is in the
+    scope too, or pid 1, or the user manager (`manager`: its cgroup folder) the orphans go to. A live heavy is the
+    parent of its command, outside the scope. Anything that cannot be read is a live heavy (fail closed: the scope
+    stays a job), and so is a kept scope (HEAVY_KEEP=1: it outlives its heavy on purpose)."""
+    if os.path.basename(folder).startswith(KEEP_PREFIX):
+        return False
+    pids = scope_pids(folder)
+    if not pids:
+        return False
+    try:
+        orphan = {1} | {int(p) for p in _read(manager + '/init.scope/cgroup.procs', 4096).split()}
+    except (OSError, ValueError):
+        orphan = {1}
+    inside = {int(p) for p in pids if p.isdigit()}
+    for pid in inside:
+        ppid = _ppid(pid)
+        if ppid is None or (ppid not in inside and ppid not in orphan):
+            return False
+    return bool(inside)
+
+
 def _learned_mb(hq, runs, start_mb, max_percent):
     """Learned MB from one kind's peak runs in peaks.json, matching heavy_queue.reservation() without a slice cap.
     Invalid or out-of-range samples are ignored so a corrupt peaks.json entry never crashes heavy facts."""
@@ -1175,12 +1210,13 @@ def scope_demand(host, folder, empty=None):
     return d['demandMb']
 
 
-def other_users(rule, host, uid, heavy_rel, owners, base, empty=None):
+def other_users(rule, host, uid, heavy_rel, owners, base, empty=None, orphaned=None):
     """The other users' heavy jobs and T3 agent scopes, from their user managers' cgroups (readable by every user):
     (pieces, jobs, agents, blind, notes). A folder that exists but cannot be listed is a note and 'blind'. owners gets
     {pid: base + the piece's index} for their processes (count_in_reservations); `empty` the scopes with no process
-    left (scope_demand)."""
+    left (scope_demand); `orphaned` the heavy scopes whose heavy is gone (heavy_gone: their memory only, no job)."""
     pieces, jobs, agents, blind, notes = [], 0, 0, [], []
+    orphaned = [] if orphaned is None else orphaned
     try:
         names = sorted(os.listdir(ROOT + USERS))
     except FileNotFoundError:
@@ -1202,7 +1238,9 @@ def other_users(rule, host, uid, heavy_rel, owners, base, empty=None):
             continue
         for n in scopes:
             demand = scope_demand(host, f'{box}/{n}', empty)
-            if demand is not False:
+            if demand is not False and heavy_gone(f'{box}/{n}', manager):
+                orphaned.append(n)
+            elif demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{box}/{n}'), base + len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand})
                 jobs += 1
@@ -1631,7 +1669,7 @@ def read_machine(rule, where, carry, now):
     unknown_job = rule['unknownKinds']['job']
     unknown_job_mb = None if rule['kinds'][unknown_job].get('plusDeclared') else \
         cr.cost_of(rule, unknown_job, kind_learned(rule, learned, unknown_job, unknown_job), None)['mb']
-    pieces, running, waiting, owners, ticketed, empty = [], 0, 0, {}, set(), []
+    pieces, running, waiting, owners, ticketed, empty, orphaned = [], 0, 0, {}, set(), [], []
     for t in tickets(where['queueDir']):
         if isinstance(t.get('scope'), str):
             ticketed.add(t['scope'])
@@ -1655,7 +1693,10 @@ def read_machine(rule, where, carry, now):
         pieces.append(piece)
     if mine:
         # a plain heavy (no --kind: no ticket) and a kept scope are jobs too: every scope in this user's heavy slice
-        # that no live ticket names is one of the rule's unknownKinds.job, as another user's are (other_users)
+        # that no live ticket names is one of the rule's unknownKinds.job, as another user's are (other_users), while
+        # its heavy runs. One whose heavy is gone (#2624: a cancelled CI job's) is no job: counted as a running job
+        # owing its whole cost it took the slice's first-job floor and about 3 GB for a day; its memory is in the
+        # machine's reading, and the sweep stops it
         try:
             plain = sorted(n for n in os.listdir(ROOT + heavy_box) if SCOPE_RE.match(n) and n not in ticketed)
         except FileNotFoundError:
@@ -1666,7 +1707,9 @@ def read_machine(rule, where, carry, now):
             full, tier = False, 'basic'
         for n in plain:
             demand = scope_demand(host, f'{heavy_box}/{n}', empty)
-            if demand is not False:
+            if demand is not False and heavy_gone(f'{heavy_box}/{n}', manager):
+                orphaned.append(n)      # #2624: its memory is in the machine's reading already; it owes nothing more
+            elif demand is not False:
                 owners.update(dict.fromkeys(scope_pids(f'{heavy_box}/{n}'), len(pieces)))
                 pieces.append({'kind': unknown_job, 'demandMb': demand, 'declaredMb': unknown_job_mb, 'scope': n})
                 running += 1
@@ -1695,7 +1738,7 @@ def read_machine(rule, where, carry, now):
                     seen[s] = {'kind': unit[1], 'mb': demand}
     if full:
         more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces),
-                                                                  empty)
+                                                                  empty, orphaned)
         notes += more_notes
         for p in more:
             if p['kind'] == unknown_job and unknown_job_mb is not None:
@@ -1707,6 +1750,9 @@ def read_machine(rule, where, carry, now):
         if blind:
             full, tier = False, 'basic'
             notes += blind
+    if orphaned:
+        notes.append(f'{len(orphaned)} heavy scope(s) whose heavy is gone counted by the memory they use only (no job, '
+                     f'no debt; heavy sweep stops them), e.g. {orphaned[0][:80]}')
     if empty:
         notes.append(f'{len(empty)} empty scope(s) not counted (no process left: cgroup.events populated 0; '
                      f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
