@@ -19,6 +19,7 @@ PULL = {'number': 7, 'title': 't', 'body': '', 'author': {'__typename': 'User', 
 FAKE_GH = '''#!/bin/sh
 echo "$*" >> "$GH_CALLS"
 [ -n "$GH_DOWN" ] && { echo 'error connecting to api.github.com' >&2; exit 1; }
+case "$*" in *'object(oid:'*) cat "$GH_BLOBS"; exit;; esac
 cat "$GH_ANSWER"
 '''
 BAD = '## Issues\nPart of #5: done S9'
@@ -94,6 +95,44 @@ class Guard(unittest.TestCase):
         r, reads = self.run_bash(f"gh pr create -R o/r --title t --body '{BAD}'")
         self.assertEqual((r.returncode, reads), (0, 0), r.stderr)
         self.assertIn('no clone of o/r here', json.loads(r.stdout)['systemMessage'])
+
+    def test_a_blob_less_clone_reads_the_checks_files_without_a_fetch(self):
+        """#2556 S3: a blob-less clone lacks the check's files at origin/main once main moves on. `git archive` fetched
+        them into the clone first, past its time limit on a slow link (here an upload-pack that takes 11 s), and the
+        body went through unchecked. The exact blobs are read from GitHub instead: no fetch, the body is checked."""
+        server, partial = os.path.join(self.tmp, 'server.git'), os.path.join(self.tmp, 'partial')
+        git(self.tmp, 'clone', '-q', '--bare', self.clone, server)
+        git(server, 'update-ref', 'refs/heads/main', 'refs/heads/work')
+        git(server, 'config', 'uploadpack.allowFilter', 'true')
+        git(server, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+        trips, slow = os.path.join(self.tmp, 'round-trips'), os.path.join(self.tmp, 'slow-upload-pack')
+        with open(slow, 'w') as f:
+            f.write(f'#!/bin/sh\necho x >> {trips}\nsleep 11\nexec git upload-pack "$@"\n')
+        os.chmod(slow, 0o755)
+        git(self.tmp, 'clone', '-q', '--no-checkout', '--filter=blob:none', f'file://{server}', partial)
+        for key, value in (('remote.origin.uploadpack', slow), ('remote.origin.url', 'https://github.com/o/r.git'),
+                           (f'url.file://{server}.insteadOf', 'https://github.com/o/r.git')):
+            git(partial, 'config', key, value)
+        listed = subprocess.run(['git', '-C', server, 'ls-tree', '-r', '--name-only', 'main', '--',
+                                 'fork-ci/actions/issue-state', 'fork-ci/actions/root-cause', '.github/issues.json'],
+                                check=True, capture_output=True, text=True).stdout.split()
+        blobs = {}
+        for i, path in enumerate(sorted(listed)):
+            with open(os.path.join(self.clone, path), encoding='utf-8') as f:
+                blobs[f'f{i}'] = {'text': f.read(), 'isTruncated': False}
+        with open(os.path.join(self.tmp, 'blobs.json'), 'w') as f:
+            json.dump({'data': {'repository': blobs}}, f)
+        self.env['GH_BLOBS'] = os.path.join(self.tmp, 'blobs.json')
+        self.clone = partial
+        open(trips, 'w').close()
+        r, reads = self.run_bash(f"gh pr create --title t --body '{BAD}'")
+        self.assertEqual((r.returncode, reads), (2, 2), r.stderr + r.stdout)
+        self.assertIn('it has no step S9', r.stderr)
+        with open(trips) as f:
+            self.assertEqual(f.read(), '')   # nothing fetched into the clone
+        r, _ = self.run_bash(f"gh pr create --title t --body '{GOOD}'", GH_BLOBS=self.answer)   # no blobs answer
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn('could not be read from GitHub', json.loads(r.stdout)['systemMessage'])
 
     def test_another_repository_or_a_body_left_alone_is_not_checked(self):
         for command in (f"gh pr create -R other/repo --title t --body '{BAD}'", 'gh pr edit 7 --add-label x',

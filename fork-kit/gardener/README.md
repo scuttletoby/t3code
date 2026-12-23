@@ -315,10 +315,11 @@ All report only, and none needs root. Options as in each script's header.
   origin/HEAD (else `efficiency-done.not-enforced`, error); and every kit the merge changed (`fork-kit/<kit>/`,
   `fork-kit/common/` counting as every kit) that is installed here on a release that has the merge (its `current`
   link in `<etc>/<kit>/installed.tsv`; `kitEtc` maps a folder to its etc name where they differ, e.g. `{"cleaner":
-  "fork-cleaner"}`), else `efficiency-done.not-installed` (warn). Each machine's gardener checks its own installs,
+  "fork-cleaner"}`), else `efficiency-done.not-installed` (warn). A release commit does not descend from main: the
+  merge must be in the main commit its `Fork-CI-Source:` line names. Each machine's gardener checks its own installs,
   so list it on every machine. A change to no kit is counted in `efficiency-done.summary` (info), not checked here;
-  one closed as not planned is `efficiency-done.not-planned` (info). What the clone cannot tell is
-  `efficiency-done.unknown` (warn). One GraphQL search; nothing kept between runs. Never fixes.
+  one closed as not planned is `efficiency-done.not-planned` (info). What the clone cannot tell (a commit
+  not in it, a release that names no source) is `efficiency-done.unknown` (warn). One GraphQL search; nothing kept between runs. Never fixes.
 - **flakes**: tests that failed and then passed on a re-run of the same commit, in the project's own repository's
   GitHub Actions runs of the last `days` (2, today included, from today's UTC date; `workflows`: only these workflow
   files, e.g. `["fork-tests.yml"]`). A run whose last attempt passed after an earlier one failed was red on its commit

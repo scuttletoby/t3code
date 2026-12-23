@@ -1168,16 +1168,27 @@ class EfficiencyDone(Check):
         self.git(self.root, 'init', '-q', '-b', 'main')
         self.write('fork-kit/kit-a/tool', 'v1')
         self.write('fork-kit/kit-a/tests/guard.test.py', 'test')
+        self.write('fork-kit/kit-b/tool', 'v1')
         self.write('apps/server/x.ts', 'x')
         self.git(self.root, 'add', '-A')
         self.git(self.root, 'commit', '-q', '-m', 'base')
         self.old = self.git(self.root, 'rev-parse', 'HEAD')
         self.kit_merge = self.commit('fork-kit/kit-a/tool', 'v2')
+        self.kit_b_merge = self.commit('fork-kit/kit-b/tool', 'v2')
         self.app_merge = self.commit('apps/server/x.ts', 'y')
         self.git(self.root, 'update-ref', 'refs/remotes/origin/main', 'HEAD')
         self.prefix = os.path.join(self.tmp, 'host')
         self.env = {'GARDENER_TEST_PREFIX': self.prefix}
-        self.install('kit-a', self.kit_merge)
+        self.release_a = self.release(self.kit_merge)
+        self.install('kit-a', self.release_a)
+        self.install('kit-b', self.release(None))
+
+    def release(self, source):
+        """A release commit as fork-ci-release.py makes it: on its own branch (not a descendant of main), naming
+        its main commit on a Fork-CI-Source line (none: an old release that names nothing)."""
+        tree = self.git(self.root, 'rev-parse', f'{source or "HEAD"}^{{tree}}')
+        body = 'ci/v9: fork-ci from main' + (f' {source}\n\nFork-CI-Source: {source}\n' if source else '\n')
+        return self.git(self.root, 'commit-tree', tree, '-m', body)
 
     def commit(self, rel, text):
         self.write(rel, text)
@@ -1231,6 +1242,7 @@ class EfficiencyDone(Check):
             self.issue(18, None, reason='NOT_PLANNED'),
             self.issue(19, self.pr(29, self.app_merge, body=guard)),                         # no kit changed
             self.issue(20, self.pr(30, 'f' * 40, body=guard)),                               # not in the clone
+            self.issue(21, self.pr(31, self.kit_b_merge, body=guard)),                       # release names no source
         ])
         found = self.run_check('efficiency-done', {'labels': ['area:speed'], 'etc': '/etc'}, gh=gh)
         got = sorted((f['id'], f['where'], f['severity']) for f in found)
@@ -1243,10 +1255,12 @@ class EfficiencyDone(Check):
             ('efficiency-done.not-planned', '#18', 'info'),
             ('efficiency-done.summary', '', 'info'),
             ('efficiency-done.unknown', '#20', 'warn'),
+            ('efficiency-done.unknown', '#21', 'warn'),
         ])
         text = {f['where']: f['text'] for f in found}
         self.assertIn('fork-kit/kit-a/gone.py', text['#15'])
-        self.assertIn(f'kit-a runs release {self.kit_merge[:12]}', text['#16'])
+        self.assertIn(f'kit-a runs release {self.release_a[:12]} (from {self.kit_merge[:12]})', text['#16'])
+        self.assertIn('names no source commit', text['#21'])
         self.assertIn('#26', text['#16'])
         self.assertIn('1 done', text[''])
         self.assertIn('1 changed no kit (#19', text[''])
