@@ -76,8 +76,18 @@ def _strings(value):
     return None if all(isinstance(x, str) and x for x in value) else 'must be a list of strings'
 
 
+def _patterns(value):
+    """`match`: names, never paths. An empty list or an empty name is refused, so no slip can widen a root."""
+    if not value:
+        return 'must name at least one pattern (leave "match" out to take every name)'
+    if not all(isinstance(x, str) and x and not any(c in x for c in '/\\') for x in value):
+        return 'must be a list of folder name patterns such as "wt-*" (no path, no empty name)'
+    return None
+
+
 ROOT_SPEC = {'path': (str, REQUIRED, None),
-             'depth': (int, 2, lambda v: None if 1 <= v <= 5 else 'must be from 1 to 5')}
+             'depth': (int, 2, lambda v: None if 1 <= v <= 5 else 'must be from 1 to 5'),
+             'match': (list, None, _patterns)}
 SPEC = {
     'roots': (list, REQUIRED, lambda v: None if v else 'must name at least one folder'),
     # An older setting (a wait after a thread ended or a file changed). Read and ignored: no wait is kept any more.
@@ -120,6 +130,12 @@ def mounts():
             point = re.sub(r'\\([0-7]{3})', lambda m: chr(int(m.group(1), 8)), fields[4])
             found.append((point, fields[fields.index('-') + 1]))
     return found
+
+
+def named(name, match):
+    """True when a checkout called `name` belongs to a root with these `match` patterns (None: every name).
+    Case counts everywhere: a pattern in the wrong case takes nothing."""
+    return match is None or any(fnmatch.fnmatchcase(name, pattern) for pattern in match)
 
 
 def windows_drive(path, listed):
@@ -169,7 +185,7 @@ class Settings:
                 raise Refused(f'{where}.roots: {path} is or holds the home folder')
             if not WINDOWS and windows_drive(real, listed):
                 raise Refused(f'{where}.roots: {path} is on a Windows drive: run this tool on Windows for it')
-            self.roots.append((real, root['depth']))
+            self.roots.append((real, root['depth'], root['match']))
         self.regenerable, self.min_free, self.github = values['regenerable'], values['minFreeGB'], values['githubCommand']
         self.databases = [expand(p, f'{where}.t3Databases') for p in values['t3Databases']]
         self.state = expand(values['stateDir'], f'{where}.stateDir')
@@ -323,10 +339,16 @@ def git_state(path, kind, git_dir):
 
 
 def made_again(name, regenerable):
+    """True for an ignored file or folder a build makes again: its last parts fit a pattern or, for a pattern of a tool's
+    own folder (one with a `/`, such as `.vite-hooks/_`), a folder it is in does. Git lists such a folder's files one by
+    one when the folder ignores them itself (its own `.gitignore` of `*`). A one-name pattern (`build`) still takes
+    only what git lists as that name, never a file that is merely inside a folder of that name."""
     parts = [p for p in name.strip('/').split('/') if p]
     for pattern in regenerable:
         pat = [p for p in pattern.strip('/').split('/') if p]
-        if pat and len(parts) >= len(pat) and all(fnmatch.fnmatchcase(part, p) for part, p in zip(parts[-len(pat):], pat)):
+        ends = range(len(pat), len(parts) + 1) if len(pat) > 1 else [len(parts)]
+        if pat and any(all(fnmatch.fnmatchcase(part, p) for part, p in zip(parts[end - len(pat):end], pat))
+                       for end in ends):
             return True
     return False
 
@@ -628,7 +650,7 @@ class Run:
         """Every folder with a `.git` below the roots, to each root's depth; never through a link. Folders an
         earlier run stopped deleting are named and left."""
         found = {}
-        for root, depth in self.cfg.roots:
+        for root, depth, match in self.cfg.roots:
             todo = [(root, 0)]
             while todo:
                 folder, level = todo.pop()
@@ -653,7 +675,8 @@ class Run:
                         self.trouble.append(f'half deleted: {entry.path} (an earlier run stopped in it; it passed every '
                                             'check before, look at it and delete it by hand)')
                     elif os.path.lexists(os.path.join(entry.path, '.git')):
-                        found.setdefault(same(entry.path), Checkout(entry.path, root))
+                        if named(entry.name, match):
+                            found.setdefault(same(entry.path), Checkout(entry.path, root))
                     elif level + 1 < depth:
                         todo.append((entry.path, level + 1))
         return [found[key] for key in sorted(found)]
@@ -664,8 +687,12 @@ class Run:
         real = os.path.realpath(path)
         if os.path.normcase(real) != os.path.normcase(os.path.abspath(path)) or is_link(os.lstat(path)):
             raise Keep('reached through a link')
-        if not any(within(same(real), same(root)) and same(real) != same(root) for root, _ in self.cfg.roots):
+        inside = [match for root, _, match in self.cfg.roots
+                  if within(same(real), same(root)) and same(real) != same(root)]
+        if not inside:
             raise Keep('outside the configured roots')
+        if not any(named(os.path.basename(real), match) for match in inside):
+            raise Keep('its name matches no "match" pattern of its root')
         if any(within(other, same(real)) for other in self.cfg.protected):
             raise Keep('holds the home folder, T3 data or this tool')
         if not WINDOWS and os.lstat(path).st_uid != os.getuid():
@@ -819,8 +846,9 @@ class Run:
                 if os.path.basename(gone) != DELETING + os.path.basename(entry['path']) \
                         or os.path.dirname(gone) != os.path.dirname(entry['path']) \
                         or not any(within(same(gone), same(root)) and same(gone) != same(root)
-                                   for root, _ in self.cfg.roots):
-                    raise ValueError('it names a folder outside the configured roots')
+                                   and named(os.path.basename(entry['path']), match)
+                                   for root, _, match in self.cfg.roots):
+                    raise ValueError('it names a folder outside the configured roots or their "match" patterns')
             except (OSError, ValueError) as ex:
                 self.trouble.append(f'a delete journal cannot be used: {record} ({ex}); look at it by hand')
                 continue
