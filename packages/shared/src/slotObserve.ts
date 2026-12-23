@@ -18,6 +18,7 @@ import {
   type PressureState,
 } from "./capacityRule.ts";
 import { isFiniteNumber } from "./capacityFormat.ts";
+import type { CgroupOoms } from "./capacityReadings.ts";
 import agentUnits from "./capacity/agent-units.json" with { type: "json" };
 
 export type SlotAnswer = "allow" | "refuse";
@@ -199,7 +200,11 @@ export function makeAgentUnitKinds() {
   };
 }
 
-/** Swap with less free than this (percent of swap) that is also filling trips the fallback. */
+/**
+ * Swap with less free than this (percent of swap) that is also filling trips the fallback, only
+ * where the machine's memory PSI is not read (as the rule's swap trend): with PSI, swap that
+ * refills after a swapped-out process ended is no pressure, and real pressure shows in the PSI.
+ */
 const SWAP_FULL_FREE_PERCENT = 10;
 /**
  * Whole, calm readings for this long end the fallback; each later calm spell lowers one cost raise
@@ -246,7 +251,9 @@ export const maxRaises = (rule: CapacityRule): number =>
 
 /**
  * The automatic fallback to the fixed ceilings (owner decision: lift at once, fall back after an
- * OOM kill or swap that fills up). Memory only: a restart starts in it (`FALLBACK_START`).
+ * OOM kill or swap that fills up). Memory only: a restart starts in it (`FALLBACK_START`). A kill
+ * at the own cap of a cgroup beside the agents' path (a container at its `memory.max`) is no
+ * machine pressure and does not trip it.
  */
 export interface FallbackState {
   readonly on: boolean;
@@ -260,6 +267,11 @@ export interface FallbackState {
   readonly oomKills: number | null;
   /** The OOM kills of each agents' slice last read (`memory.events`), by cgroup path. */
   readonly agentKills: Readonly<Record<string, number>>;
+  /**
+   * The OOM counts beside the agents' path read with `oomKills` (`readBesideOoms`), by cgroup path;
+   * `{}`: none read then, so the next kill is not told apart.
+   */
+  readonly besideOoms: Readonly<Record<string, CgroupOoms>>;
   /** The swap free of the reading the trend compares with (MB; `SWAP_TREND_MIN_MS`). */
   readonly swapFreeMb: number | null;
   /** When that reading was taken; `null`: none. */
@@ -277,6 +289,7 @@ export const FALLBACK_START: FallbackState = {
   calmCountedMs: null,
   oomKills: null,
   agentKills: {},
+  besideOoms: {},
   swapFreeMb: null,
   swapAtMs: null,
   tripping: false,
@@ -293,15 +306,44 @@ export interface FallbackReading {
    * cannot be told apart from one in a build box.
    */
   readonly agentKills: Readonly<Record<string, number>> | null;
+  /**
+   * The OOM counts of the cgroups beside the agents' path (`readBesideOoms`); `null` or absent: not
+   * read, so every new kill counts.
+   */
+  readonly besideOoms?: Readonly<Record<string, CgroupOoms>> | null;
   readonly swap: CapacityFacts["swap"];
+  /**
+   * The machine's memory PSI (`CapacityFacts.psi`): read, the swap trend trips nothing. `null`
+   * (none), `"unreadable"` or absent: the swap trend counts (the stricter answer).
+   */
+  readonly psi?: CapacityFacts["psi"];
   readonly nowMs: number;
+}
+
+/**
+ * Kills beside the agents' path at a cgroup's own cap since `before`: per cgroup read both times, no
+ * more than its new OOM events and its new kills (an `oom` event without a kill tells nothing). A
+ * machine-wide kill in a cgroup that also hit its own cap in the same span is taken for a cap kill:
+ * the pressure level (PSI, available memory) still sees the machine.
+ */
+function besideCapKills(
+  before: Readonly<Record<string, CgroupOoms>>,
+  now: Readonly<Record<string, CgroupOoms>>,
+): number {
+  let kills = 0;
+  for (const [path, counts] of Object.entries(now)) {
+    const old = before[path];
+    if (old === undefined) continue;
+    kills += Math.max(0, Math.min(counts.oom - old.oom, counts.kills - old.kills));
+  }
+  return kills;
 }
 
 export type FallbackEvent = "trip" | "recover" | "lower" | null;
 
 /**
- * One fallback reading: a new OOM kill or swap nearly full and filling trips it. Only an agent-slice
- * kill raises costs (an untold kill at most `UNTOLD_MAX_RAISES`). Each calm spell (time and readings)
+ * One fallback reading: a new OOM kill (less those at a cap beside the agents' path) or swap nearly
+ * full and filling (without PSI) trips it. Only an agent-slice kill raises costs (an untold kill at most `UNTOLD_MAX_RAISES`). Each calm spell (time and readings)
  * ends it, each later one lowers one raise; an unreadable reading or a clock going back restarts the
  * wait. Swap fills when it fell past `swapFillingMb` since the kept reading (`SWAP_TREND_MIN_MS`).
  */
@@ -312,14 +354,22 @@ export function fallbackStep(
 ): { readonly state: FallbackState; readonly event: FallbackEvent } {
   const { oomKills: kills, swap, nowMs } = reading;
   const oomKills = typeof kills === "number" ? kills : state.oomKills;
-  const killed = typeof kills === "number" && state.oomKills !== null && kills > state.oomKills;
+  // Compared over the same span as the kernel counter: kept while that is unread, dropped (nothing
+  // told apart next time) when only these are unread.
+  const besideOoms = typeof kills === "number" ? (reading.besideOoms ?? {}) : state.besideOoms;
+  const killed =
+    typeof kills === "number" &&
+    state.oomKills !== null &&
+    kills - state.oomKills > besideCapKills(state.besideOoms, reading.besideOoms ?? {});
   const agentKills = reading.agentKills ?? state.agentKills;
   const agentKilled = Object.entries(agentKills).some(([slice, count]) => {
     const before = state.agentKills[slice];
     return before !== undefined && count > before;
   });
   const swapRead = typeof swap === "object" && swap !== null && swap.totalMb > 0 ? swap : null;
+  const psiRead = typeof reading.psi === "object" && reading.psi !== null;
   const swapFull =
+    !psiRead &&
     swapRead !== null &&
     state.swapFreeMb !== null &&
     swapRead.freeMb * 100 < swapRead.totalMb * SWAP_FULL_FREE_PERCENT &&
@@ -335,7 +385,7 @@ export function fallbackStep(
   const keep = keepSwap && !swapFull;
   const swapFreeMb = keep ? state.swapFreeMb : swapRead === null ? null : swapRead.freeMb;
   const swapAtMs = keep ? state.swapAtMs : swapRead === null ? null : nowMs;
-  const base = { oomKills, agentKills, swapFreeMb, swapAtMs };
+  const base = { oomKills, agentKills, besideOoms, swapFreeMb, swapAtMs };
   if (killed || agentKilled || swapFull) {
     const raised = agentKilled
       ? state.raises + 1
@@ -701,7 +751,7 @@ function levelRule(rule: CapacityRule, settled: boolean): CapacityRule {
   };
 }
 
-export interface EnforceReading extends Omit<FallbackReading, "swap"> {
+export interface EnforceReading extends Omit<FallbackReading, "swap" | "psi"> {
   /** The machine as read now (pieces not needed here); `null`: nothing could be read. */
   readonly facts: CapacityFacts | null;
 }
@@ -785,7 +835,9 @@ export function enforceStep(
   const step = fallbackStep(rule, state.fallback, {
     oomKills: reading.oomKills,
     agentKills: reading.agentKills,
+    besideOoms: reading.besideOoms ?? null,
     swap: whole ? reading.facts!.swap : "unreadable",
+    psi: whole ? reading.facts!.psi : "unreadable",
     nowMs: reading.nowMs,
   });
   return {
