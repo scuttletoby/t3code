@@ -19,7 +19,10 @@ const records = (parts: Partial<ReportRecords> = {}): ReportRecords => ({
   startedAt: "2026-12-22T10:00:00Z",
   ...parts,
 });
-const pr = (head: string, extra: { checks?: "passing" | "failing" | "pending" | null } = {}) => ({
+const pr = (
+  head: string | null,
+  extra: { checks?: "passing" | "failing" | "pending" | null } = {},
+) => ({
   found: true as const,
   head,
   checks: extra.checks ?? null,
@@ -38,6 +41,12 @@ const table: ReadonlyArray<{
     report: `Done.\n${line("c".repeat(40))}`,
     records: records({ pr: pr(B) }),
     expected: [`PR o/r#7 head is ${B}, not the reported ${"c".repeat(40)}, which it never had`],
+  },
+  {
+    name: "a head the forge read did not show is no proof against the report",
+    report: `Done.\n${line("c".repeat(40), "green")}`,
+    records: records({ pr: pr(null, { checks: "failing" }) }),
+    expected: [],
   },
   {
     name: "a reported head the PR had before a later push is superseded, not a mismatch",

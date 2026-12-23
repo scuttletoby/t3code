@@ -42,6 +42,35 @@ export interface SourceRun {
   readonly task: string | null;
   /** The run stored a non-empty assistant message; only read for runs a report can be due on. */
   readonly finalMessage: boolean;
+  /**
+   * The run started work; false: it ended still queued (cancelled before it started), so it did
+   * nothing and owes nothing. Absent: started.
+   */
+  readonly started?: boolean;
+  /** When it ended (ms); null or absent: not ended, or not known. */
+  readonly endedAt?: number | null;
+}
+
+/**
+ * A parent read its child: `t3_thread_read` of the child thread, or `task_status` of the task,
+ * finished at `at` (ms). A read after the child's run ended is a receipt of that run.
+ */
+export interface SourceRead {
+  readonly reader: string;
+  readonly thread?: string;
+  readonly task?: string;
+  readonly at: number;
+}
+
+/** A pull request as the forge shows it now, read just before an alarm about it. */
+export interface CurrentPullRequest {
+  readonly state: "open" | "closed" | "merged";
+  readonly headSha: string | null;
+  readonly conflicting: boolean;
+  readonly failedChecks: ReadonlyArray<string>;
+  readonly passedChecks: ReadonlyArray<string>;
+  readonly pendingChecks: ReadonlyArray<string>;
+  readonly awaitingApproval: ReadonlyArray<string>;
 }
 
 /** A delegated task (upstream's subagent row, `isDelegatedTask`). */
@@ -116,6 +145,8 @@ export interface SourceReport {
 
 export interface SourceLink {
   readonly machine: string;
+  /** The name the person gave the link. */
+  readonly label?: string;
   readonly status: "reachable" | "unreachable" | "expired";
   readonly lastReachedAt: string | null;
 }
@@ -137,6 +168,13 @@ export interface SourceInput {
   /** Threads that exist but could not be read on this tick. */
   readonly unreadThreads?: ReadonlySet<string>;
   readonly reports?: ReadonlyArray<SourceReport>;
+  /**
+   * Threads here that still wait on background work of their own (a `t3_background_wait` that is
+   * awaited, on a live session): a run that ended meanwhile is no final report.
+   */
+  readonly backgroundWaits?: ReadonlySet<string>;
+  /** Parents' reads of their children's results. */
+  readonly reads?: ReadonlyArray<SourceRead>;
 }
 
 const ACTIVE_RUN = new Set(["preparing", "queued", "starting", "running", "waiting"]);
@@ -152,6 +190,10 @@ const alwaysReportsChecks = (host: string) => {
   return name === "github.com" || name.endsWith(".ghe.com");
 };
 const NOT_STARTED_TASK = new Set(["idle", "pending"]);
+
+/** A run that ended before it ever started did no work: it is no run of its thread or task. */
+const ranAtAll = (run: Pick<SourceRun, "status" | "started">) =>
+  run.started !== false || ACTIVE_RUN.has(run.status);
 const SETTLED_TASK = new Set(["completed", "failed", "cancelled", "interrupted"]);
 
 export const runStatus = (status: string): RunRecord["status"] =>
@@ -197,7 +239,7 @@ export function reportRuns(
   const out: Array<{ thread: string; run: string }> = [];
   for (const [child, own] of groupBy(tasks, (task) => task.child)) {
     if (child === null) continue;
-    const childRuns = runs.filter((run) => run.thread === child);
+    const childRuns = runs.filter((run) => run.thread === child && ranAtAll(run));
     const firsts = own.map((task) => firstRunOf(task, childRuns));
     const picks = new Set<string>();
     own.forEach((_, index) => {
@@ -246,6 +288,74 @@ export function loopGoOnAfter(activity: {
   return lines.at(-1)?.head;
 }
 
+/** A pull request's forge record as the current read shows it; the read checks of its head. */
+export function currentPullRequest(detail: {
+  readonly state: "open" | "closed" | "merged";
+  readonly headSha?: string | undefined;
+  readonly mergeability: string;
+  readonly checks: ReadonlyArray<{
+    readonly name: string;
+    readonly status: string;
+    readonly placeholder?: boolean | undefined;
+  }>;
+}): CurrentPullRequest {
+  const named = (statuses: ReadonlyArray<string>) =>
+    detail.checks
+      .filter((check) => check.placeholder !== true && statuses.includes(check.status))
+      .map((check) => check.name);
+  return {
+    state: detail.state,
+    headSha: detail.headSha ?? null,
+    conflicting: detail.mergeability === "conflicting",
+    failedChecks: named(["failure"]),
+    passedChecks: named(["success", "skipped", "neutral"]),
+    pendingChecks: named(["pending"]),
+    awaitingApproval: named(["action-required"]),
+  };
+}
+
+/**
+ * The linked pull requests with each one in `current` as the forge shows it now: the stored watch
+ * can still show a head that a push replaced.
+ */
+export function withCurrent(
+  entries: ReadonlyArray<SourcePullRequest>,
+  current: ReadonlyMap<string, CurrentPullRequest>,
+): ReadonlyArray<SourcePullRequest> {
+  return entries.map((entry) => {
+    const now = current.get(entry.pr);
+    if (now === undefined) return entry;
+    const { mergeability: _stored, ...rest } = entry;
+    return {
+      ...rest,
+      state: now.state,
+      ...(now.conflicting ? { mergeability: "conflicting" } : {}),
+      ...(entry.watch === undefined
+        ? {}
+        : {
+            watch: {
+              headSha: now.headSha ?? entry.watch.headSha,
+              failedChecks: now.failedChecks,
+              passedChecks: now.passedChecks,
+              passed:
+                now.failedChecks.length === 0 &&
+                now.pendingChecks.length === 0 &&
+                now.passedChecks.length > 0,
+              conflicting: now.conflicting,
+              // No check yet on the head is not "none will start": the watch's grace time decides that.
+              ...(now.pendingChecks.length > 0 ||
+              now.failedChecks.length > 0 ||
+              now.passedChecks.length > 0 ||
+              now.awaitingApproval.length > 0
+                ? { checksPending: now.pendingChecks.length > 0 }
+                : {}),
+              awaitingApproval: now.awaitingApproval,
+            },
+          }),
+    };
+  });
+}
+
 /** The snapshot, and the project of each thread it names (for the dry run's per-project rows). */
 export function buildSnapshot(input: SourceInput): {
   readonly snapshot: SupervisorSnapshot;
@@ -253,7 +363,8 @@ export function buildSnapshot(input: SourceInput): {
 } {
   const sourcePullRequests = input.pullRequests ?? [];
   const projectOf = new Map(input.threads.map((thread) => [thread.id, thread.projectId]));
-  const runsOf = groupBy(input.runs, (run) => run.thread);
+  const sourceRuns = input.runs.filter(ranAtAll);
+  const runsOf = groupBy(sourceRuns, (run) => run.thread);
   const tasksByChild = groupBy(input.tasks, (task) => task.child ?? task.remote?.threadId ?? "");
 
   const kindOf = new Map<string, string>();
@@ -277,7 +388,7 @@ export function buildSnapshot(input: SourceInput): {
       since: `${newest?.id ?? "none"}:${status}`,
     };
   });
-  const runs: RunRecord[] = input.runs.map((run) => ({
+  const runs: RunRecord[] = sourceRuns.map((run) => ({
     id: run.id,
     thread: run.thread,
     status: runStatus(run.status),
@@ -299,16 +410,29 @@ export function buildSnapshot(input: SourceInput): {
         child,
         ...(firstRun === undefined ? {} : { firstRun }),
       });
+      const window =
+        typeof firstRun === "string"
+          ? taskWindow(firstRun, firsts, childRuns).map((at) => childRuns[at]!)
+          : childRuns.slice(-1);
+      // The parent read the result (as the supervisor's alarm asks) after the run ended.
+      if (task.child !== null) {
+        const read = (input.reads ?? []).filter(
+          (entry) =>
+            entry.reader === task.parent && (entry.thread === child || entry.task === task.id),
+        );
+        for (const run of window) {
+          const ended = run.endedAt;
+          if (runStatus(run.status) === "running" || ended == null) continue;
+          if (read.some((entry) => entry.at >= ended))
+            receipts.push({ task: task.id, run: run.id });
+        }
+      }
       if (task.delivery === null || !SETTLED_DELIVERY.has(task.delivery)) return;
       if (task.child === null) {
         receipts.push({ task: task.id, run: remoteRunId(task) });
         return;
       }
       // A settled delivery covers the runs the task had ended with; a later run is a new report.
-      const window =
-        typeof firstRun === "string"
-          ? taskWindow(firstRun, firsts, childRuns).map((at) => childRuns[at]!)
-          : childRuns.slice(-1);
       if (!SETTLED_TASK.has(task.status)) return;
       for (const run of window) {
         if (runStatus(run.status) !== "running") receipts.push({ task: task.id, run: run.id });
@@ -348,7 +472,14 @@ export function buildSnapshot(input: SourceInput): {
     const link = linkOf.get(machine);
     return link === undefined
       ? []
-      : [{ machine, state: link.status, since: link.lastReachedAt ?? "never" }];
+      : [
+          {
+            machine,
+            state: link.status,
+            since: link.lastReachedAt ?? "never",
+            ...(link.label === undefined ? {} : { label: link.label }),
+          },
+        ];
   });
 
   // PR watches, and one record per PR from the newest read of any thread that links it.
@@ -419,6 +550,12 @@ export function buildSnapshot(input: SourceInput): {
     targets.push({ kind, id: wait.id, state: "open" });
     return { id: wait.id, waiter: wait.threadId, target: { kind, id: wait.id } };
   });
+  // A thread's own awaited background work is a wait it holds: it wakes the thread when it ends.
+  for (const thread of [...(input.backgroundWaits ?? [])].toSorted()) {
+    const id = `background:${thread}`;
+    targets.push({ kind: "shell", id, state: "open" });
+    waits.push({ id, waiter: thread, target: { kind: "shell", id } });
+  }
 
   const reports: ReportCheckRecord[] = (input.reports ?? []).flatMap((entry) => {
     const mismatches = checkReport(entry).map(mismatchText);
