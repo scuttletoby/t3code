@@ -1335,6 +1335,18 @@ class Parts(unittest.TestCase):
         os.chmod(path, 0o755)
         return path
 
+    def test_only_a_ci_runners_job_outside_t3s_agents_is_ci(self):
+        # #2673: CI goes first, so the mark needs both the runner's job environment and a caller outside every T3
+        # agent scope (a command an agent runs cannot leave its cgroup by setting a variable)
+        ci = {'GITHUB_ACTIONS': 'true', 'RUNNER_TRACKING_ID': 'github_0a1b'}
+        runner = '/user.slice/user-1000.slice/user@1000.service/ci.slice/runner-1.service'
+        agent = '/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/app-t3code-agents.slice/' \
+                'app-t3code-agents-ab.slice/t3code-claude-writer-0a1b2c3d.scope'
+        for env, cg, want in ((ci, runner, 'ci'), (ci, agent, None), (ci, runner + '/t3code-x-0a1b2c3d.scope', None),
+                              (dict(ci, GITHUB_ACTIONS='1'), runner, None), ({'GITHUB_ACTIONS': 'true'}, runner, None),
+                              ({'CI': 'true'}, runner, None), (ci, '', None)):
+            self.assertEqual(self.mod.ci_origin(env, cg), want, (env, cg))
+
     def test_the_queues_level_is_the_capacity_rules_answer_and_none_without_one(self):
         # bin/heavy machine_level, the queue's reader of the rule's level while swap is low and capacityCheck is off
         # (through rule_answer, as `heavy queue`): a free or busy (exit 75) answer carries its level; one without a

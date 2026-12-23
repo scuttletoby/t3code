@@ -25,7 +25,9 @@ machine without swap), and then the optional admitCommand
 exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it
 by the jobs behind it until it is admitted; the pass limit still holds for it). Waiting jobs go in order of
 arrival. A job that does not fit lets later jobs pass. Once it has waited passLimitSeconds, nothing passes it while
-that helps it: while a queued job runs whose end would make room for it. Every slice's jobs share the machine's
+that helps it: while a queued job runs whose end would make room for it. CI jobs go first (#2673: ticket origin
+'ci', from bin/heavy ci_origin), and every other job once it has waited ciFirstSeconds; the rest after them, each
+group by arrival. Every slice's jobs share the machine's
 memory: a job the capacity rule (or the admit command) refused that has waited past passLimitSeconds is not passed
 by a job of another slice, nor by a job without --kind, while a queued job runs in any slice (#2624). A job that
 cannot fit even with every
@@ -188,6 +190,7 @@ SETTINGS = {
     'pressureFull10': ((int, float), 5, _at_least(0, 100)),
     'pressureSome60': ((int, float), 10, _at_least(0, 100)),
     'passLimitSeconds': ((int, float), 600, _at_least(0)),
+    'ciFirstSeconds': ((int, float), 1800, _at_least(0)),   # #2673: CI jobs go first for this long; 0: arrival only
     'pollSeconds': ((int, float), 2, _at_least(0.2, 30)),
     'admitCommand': (list, [], _argv),                      # the machine's own check: exit 0 = admit now
     'admitTimeoutSeconds': ((int, float), 20, _at_least(1, 300)),
@@ -538,26 +541,27 @@ class Queue:
             out += [(name, t) for t in found if t.note is None]
         return out
 
-    def held_across(self, my_wait, admitted=(), own=False):
+    def held_across(self, my_wait, admitted=(), own=False, first=False):
         """#2624: why a job that has waited my_wait seconds must not start, or None: a job in another slice (own: in
         any slice) waited longer than it and past passLimitSeconds, and the machine's capacity rule or admit command
         refused it on its last look (hookNo; one its own slice's room holds is not held by others' jobs). As in the
         slice (decide: holding_helps), only while that helps it: while a queued job runs in some slice (admitted,
         and those of the other slices), whose end makes room. With none running the capacity rule's floor admits
-        it (the first job always starts), so the hold never outlasts the jobs that run."""
+        it (the first job always starts), so the hold never outlasts the jobs that run. first (#2673): the job is in
+        the first rank (Queue.first), so only a job of the first rank holds it."""
         found = self.other_slices(own)
         if not (any(True for _ in admitted) or any(t.state != 'waiting' for _, t in found)):
             return None
         limit = self.cfg['passLimitSeconds']
         for name, t in found:
-            if t.state == 'waiting' and t.data.get('hookNo') is True:
+            if t.state == 'waiting' and t.data.get('hookNo') is True and not (first and not self.first(t)):
                 waited = self.waited(t)
                 if waited >= limit and waited > my_wait:
                     return (f'{t.kind} ({t.mb} MB) in {name} has waited past the pass limit for the machine\'s '
                             f'memory; nothing passes it')
         return None
 
-    def create(self, kind, mb, scope, cmd, step=None):
+    def create(self, kind, mb, scope, cmd, step=None, origin=None):
         live = self.tickets()
         seq = max([t.seq for t in live], default=0) + 1
         name = f't-{seq}-{os.getpid()}.json'
@@ -568,6 +572,8 @@ class Queue:
                 'sinceMono': self.monotonic(), 'state': 'waiting', 'admittedAt': None, 'scope': scope, 'cmd': cmd}
         if step is not None:
             data['step'] = step
+        if origin == 'ci':                  # #2673: only a CI caller's ticket says so; any other has no origin
+            data['origin'] = 'ci'
         t = Ticket(name, data, fd)
         self.write(t)
         return t
@@ -591,6 +597,17 @@ class Queue:
 
     def owed(self, admitted):
         return self.use_of(admitted)[0]
+
+    def first(self, t):
+        """#2673: does ticket t go in the first rank (by arrival among them)? A CI job's (origin 'ci', bin/heavy
+        ci_origin), and any other once it has waited ciFirstSeconds (so it always gets in under steady CI load); with
+        ciFirstSeconds 0 every ticket (arrival order only). A ticket without an origin (an agent's, a person's, one
+        an older kit wrote) is not CI."""
+        limit = self.cfg['ciFirstSeconds']
+        return not limit or t.data.get('origin') == 'ci' or self.waited(t) >= limit
+
+    def rank(self, t):
+        return (0 if self.first(t) else 1, t.seq)
 
     def waited(self, t):
         """How long ticket t has waited, on the monotonic clock (a wall clock step does not move the pass limit)."""
@@ -618,7 +635,7 @@ class Queue:
         used_after = max(0, used - admitted_used)
         fig = {'budgetMb': _mb(budget), 'usedMb': _mb(used), 'owedMb': _mb(owed), 'roomMb': int(room // MB),
                'availMb': None if avail is None else _mb(avail)}
-        ahead = [t for t in waiting if t.seq < me.seq]
+        ahead = [t for t in waiting if self.rank(t) < self.rank(me)]    # #2673: CI first, then arrival
         fig['position'], fig['waiting'] = len(ahead) + 1, len(waiting)
         if facts['full10'] > cfg['pressureFull10'] or facts['some60'] > cfg['pressureSome60']:
             return False, (f'the slice is under memory pressure (full avg10 {facts["full10"]:.1f}%, '
@@ -699,7 +716,7 @@ class Queue:
             if self.waited(t) >= cfg['passLimitSeconds'] and holding_helps(t, shares):
                 return False, f'{t.kind} ({t.mb} MB) has waited past the pass limit; nothing passes it', fig
         fig['roomMb'] = int((room - shares) // MB)
-        across = self.held_across(self.waited(me), admitted)
+        across = self.held_across(self.waited(me), admitted, first=self.first(me))
         if across:
             return False, across, fig
         if class_full(me):
@@ -801,13 +818,15 @@ class Queue:
 
     # ----- waiting -----
 
-    def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, alert=None):
+    def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, alert=None,
+              origin=None):
         """Wait until the job fits; returns its held Ticket. Raises GaveUp after wait_s (or after stall_s without
         improvement in queue position or available room by at least STALL_ROOM_MB), Stopped on INT/TERM/HUP.
         The stop signals stay blocked the whole time and are only taken in pause(), so no signal can land between
         taking a lock and keeping its fd. keep_blocked: once admitted they stay blocked (heavy takes them itself,
         so a Ctrl-C just after the admission is no traceback); every other end restores the mask. alert: as in
-        capacity_wait, a wait with no end sends one alert after STUCK_ALERT seconds (outside the lock) and goes on."""
+        capacity_wait, a wait with no end sends one alert after STUCK_ALERT seconds (outside the lock) and goes on.
+        origin: 'ci' for a CI job (bin/heavy ci_origin, #2673: it goes first), else None."""
         sigs = [s for s in STOP_SIGS if signal.getsignal(s) != signal.SIG_IGN]
         old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
         self.sigs = sigs
@@ -820,7 +839,7 @@ class Queue:
         stuck = StuckAlert(wait_s if stall_s is None else min(wait_s, stall_s), self.out, alert)
         try:
             with _Locked(self, lock_deadline):
-                t = self.create(kind, mb, scope, cmd, step)
+                t = self.create(kind, mb, scope, cmd, step, origin)
             last, last_print = None, None
             best_pos = best_room = None
             while True:
@@ -837,7 +856,7 @@ class Queue:
                         self.stop_pending()             # a stop that came while deciding wins over the admission
                         t.data.update(state='admitted', admittedAt=self.now())
                         self.write(t)
-                        self.log(kind, mb, waited, 'admitted')
+                        self.log(kind, mb, waited, 'admitted', origin=origin or 'other')
                         # said only after a look that said not now (#981): a slow first look is no wait, and a
                         # job that waited for nothing prints nothing of the queue's
                         if waited >= 1 and last is not None:
@@ -850,7 +869,7 @@ class Queue:
                         best_room, progress_at = fig['roomMb'], now
                     stalled = now - progress_at
                     if waited >= wait_s:
-                        self.log(kind, mb, waited, 'gave-up')
+                        self.log(kind, mb, waited, 'gave-up', origin=origin or 'other')
                         whole = ''
                         if mb >= fig['budgetMb']:
                             whole = (f' (its reservation {mb} MB is not below the whole budget of {fig["budgetMb"]} '
@@ -858,7 +877,7 @@ class Queue:
                                      f"slice's memory.high)")
                         raise GaveUp(f'gave up after waiting {_dur(waited)} for memory: {kind} {why}{whole}')
                     if stall_s is not None and stalled >= stall_s:
-                        self.log(kind, mb, waited, 'stalled')
+                        self.log(kind, mb, waited, 'stalled', origin=origin or 'other')
                         whole = ''
                         if mb >= fig['budgetMb']:
                             whole = (f' (its reservation {mb} MB is not below the whole budget of {fig["budgetMb"]} '
@@ -883,7 +902,7 @@ class Queue:
             self.sigs = None                            # clean-up below waits without ending on a second signal
             try:
                 with _Locked(self, self.monotonic() + STOP_LOCK_WAIT):
-                    self.log(kind, mb, self.monotonic() - start, 'stopped')
+                    self.log(kind, mb, self.monotonic() - start, 'stopped', origin=origin or 'other')
             except Exception:
                 pass
             release(self, t)
@@ -895,7 +914,7 @@ class Queue:
             waited = now - start
             stalled = now - progress_at
             is_stalled = stall_s is not None and waited < wait_s and stalled >= stall_s
-            self.log(kind, mb, waited, 'stalled' if is_stalled else 'gave-up', prune=False)
+            self.log(kind, mb, waited, 'stalled' if is_stalled else 'gave-up', prune=False, origin=origin or 'other')
             if is_stalled:
                 raise GaveUp(f'gave up after waiting {_dur(waited)} (stalled {_dur(stalled)}): {e}') from None
             raise GaveUp(f'gave up after waiting {_dur(waited)}: {e}') from None
@@ -910,16 +929,18 @@ class Queue:
 
     # ----- wait log -----
 
-    def log(self, kind, mb, waited, outcome, prune=True):
+    def log(self, kind, mb, waited, outcome, prune=True, origin=None):
         """One line per job in the wait log (serialized via waits.lock so unlocked lock-timeout appends never race
-        with pruning)."""
+        with pruning). origin (#2673): 'ci' or 'other', so CI jobs' waits can be told apart (lines of kits before it
+        have none)."""
         d = self.box.state_dir
         try:
             private_folders(d)
             path = os.path.join(d, 'waits.log')
             lock_path = os.path.join(d, 'waits.lock')
-            line = json.dumps({'at': _iso(self.now()), 'kind': kind, 'mb': mb, 'waitedS': round(waited, 1),
-                               'outcome': outcome}, sort_keys=True) + '\n'
+            line = json.dumps(dict({'at': _iso(self.now()), 'kind': kind, 'mb': mb, 'waitedS': round(waited, 1),
+                                    'outcome': outcome}, **({'origin': origin} if origin else {})),
+                              sort_keys=True) + '\n'
             lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
                 locked = False
