@@ -251,8 +251,10 @@ Switch on: **Settings → Fork**, section Limit on running agents, "Limit runnin
 refused.
 
 `mode` says how the gate decides. `"fixed"`: by the numbers above, nothing else. `"observe"`: by the
-same numbers, and a capacity rule (`packages/shared/src/capacity/`) runs beside each decision on live
-memory readings and only records what it would have answered: one log line per decision, the same
+same numbers, and the capacity part of `"enforce"` (below: the rule in `packages/shared/src/capacity/`
+with the same level, fallback, OOM kills, learned costs and host kit, stepped every 30 seconds as in
+`"enforce"`, #2523) runs beside each decision on live memory readings and only records what it would
+have answered (`kit` when the rule lets a start through and the host kit says busy): one log line per decision, the same
 line with its kind in `logs/slot-observe.ndjson` (beside the server trace, which rotates in about
 half an hour; this one keeps about a day at a busy rate and never takes more than 12 MB), and the
 last result with counts under `slotRule` in `wait_list`. It never changes or delays a decision; a
@@ -271,10 +273,16 @@ twice). So where agent memory cannot be read, every agent counts as a writer (76
 are taken as in use): on macOS, Windows and Linux without systemd, and for Codex threads, which
 share one scope, that caps writers at about 2 to 4 on a small machine. It is the strict side, by
 design. The floors (2 agents, 1 job) always start, whatever the readings, unless real readings say
-"severe". The agent ceiling is 3 per core, at most 64, only on Linux with cgroup v2, agents in their
+"severe". The margin is the rule's narrow one (10 % of the memory the agents may use) where every agent
+runs in its own scope under a cap below the machine's memory (T3's agents slice, or a capped account
+above it), as the host kit's full tier; anywhere else the wide one (x 1.5, #2523). The agent ceiling is 3 per core, at most 64, only on Linux with cgroup v2, agents in their
 own scopes and the kernel's OOM counter; anywhere else it stays at 10 agents and 4 jobs. After an
-OOM kill (`oom_kill` in `/proc/vmstat` rises) or with swap under 10% free and filling, the gate
-falls back to at most 10 agents and 4 jobs. Swap is "filling" when its free MB fell by more than the
+OOM kill (`oom_kill` in `/proc/vmstat` rises) or, where the machine has no memory PSI, with swap
+under 10% free and filling, the gate falls back to at most 10 agents and 4 jobs. With PSI read, swap
+that refills after a swapped-out process ended is no pressure (real pressure shows in the PSI). A kill
+at the own cap of a cgroup beside the agents' path (a container at its `memory.max`: its
+`memory.events` counts the `oom` and the kill) trips nothing; a kill on the path (the agents' slice, a
+capped account above it) or one that cannot be told apart still does (#2523). Swap is "filling" when its free MB fell by more than the
 rule's `swapFillingMb` since the reading it compares with: that reading is kept, and replaced by a
 newer one only once it is at least 25 seconds old, so a burst of asks a second apart never hides
 slow filling. Only the kernel's own OOM kills count: a killer that runs as a program (earlyoom,
