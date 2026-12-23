@@ -17,7 +17,9 @@ owner steps, the design and the failure table: .github/fork-fleet.md.
   python3 -I fork-fleet.py route-release   fork-release.yml's `route` job (GitHub-hosted): which release jobs (the
                                      macOS build and its check, CONFIG["release"]) go to the release pool, the owner's
                                      Mac; watch --release bounds their wait, rescue-release (fork-fleet.yml, when a
-                                     release run ends) re-runs what that pool did not finish, GitHub-hosted.
+                                     release run ends) re-runs what that pool did not finish, GitHub-hosted, and
+                                     once a release whose hosted job GitHub never took (a push run's macOS jobs: from
+                                     route, for that pool, when it has a free slot).
   python3 -I fork-fleet.py dispatch  a fleet host's dispatcher, as root, from an installed copy of main's script and
                                      CONFIG: starts a one-job runner for each queued fleet job of a trusted run.
   python3 -I fork-fleet.py gate      every fleet runner's job-started hook, from the same installed copy: a job that
@@ -66,6 +68,11 @@ SEED_MAX_MB = 16384   # a seed's largest max_mb: 16 GiB
 KINDS = ('push', 'draft', 'ready')   # a pool's `takes`: pushes, draft pull requests, pull requests ready for review
 # Events whose code and workflow are this repository's own (a pull request event: only when head and base are too).
 OWN_EVENTS = ('push', 'workflow_dispatch', 'schedule')
+# Who a re-run made with a workflow's GITHUB_TOKEN (the rescue's, the sweep's) names as its triggering actor.
+RESCUER = 'github-actions[bot]'
+# fork-release.yml's route job, by its name: the rescue re-runs it (and so the jobs that need it) to give a push
+# run's macOS jobs the release pool when GitHub had no hosted runner (rescue_hosted; Wiring holds it to the workflow).
+ROUTE_JOB = 'Route macOS jobs'
 # The run's label for one job: <pool label>-<job key>-<16 hex, made by route>-a<attempt, added by the job's runs-on>.
 NONCE = re.compile(r'(?P<key>[a-z0-9_]{1,40}(?:-[0-9]{1,3})?)-[0-9a-f]{16}-a(?P<attempt>[1-9][0-9]{0,4})')
 VERSION = re.compile(r'v?([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})')
@@ -247,7 +254,8 @@ def check_release(cfg):
     if not (isinstance(workflow, str) and WORKFLOW_PATH.fullmatch(workflow)):
         out.append('release.workflow must be a workflow path, .github/workflows/<name>.yml')
     elif workflow in (cfg.get('trusted') or {}).get('workflows', []):
-        out.append('release.workflow is in trusted.workflows: a release run is trusted only as a manual run')
+        out.append('release.workflow is in trusted.workflows: a release run is trusted only by its own rule (a manual '
+                   'run of or a push to a trusted branch)')
     if not (isinstance(rel.get('variable'), str) and VARIABLE.fullmatch(rel['variable'])) \
             or rel.get('variable') == cfg.get('variable'):
         out.append('release.variable must be a repository variable name of its own (not the fork-tests setting)')
@@ -466,30 +474,37 @@ def refused(cfg, env, event):
     if env.get('GITHUB_REPOSITORY') != repo:
         return f'repository {env.get("GITHUB_REPOSITORY")!r}, not {repo}'
     ref = env.get('GITHUB_WORKFLOW_REF') or ''
-    # The release workflow (CONFIG["release"]["workflow"]) is trusted only as a manual run of a branch of this
-    # repository. Its workflow_call from the upstream sync (fork-follow.yml) carries the caller's workflow ref, so it
+    # The release workflow (CONFIG["release"]["workflow"]) is trusted only as a manual run of, or a push to, a
+    # trusted branch of this repository (#2573 option 2: a push run's re-run may take the owner's Mac when GitHub had
+    # no runner). Its workflow_call from the upstream sync (fork-follow.yml) carries the caller's workflow ref, so it
     # is never trusted here: the sync's release stays GitHub-hosted (owner decision 2026-11-12).
     release = release_workflow(cfg)
     is_release = bool(release) and ref.startswith(f'{repo}/{release}@')
     if not is_release and not any(ref.startswith(f'{repo}/{w}@') for w in trusted['workflows']):
         return f'workflow {ref!r} is not one of {trusted["workflows"]}' + (
-            f' or a manual run of {release}' if release else '')
+            f' or a run of {release}' if release else '')
+    kind = env.get('GITHUB_EVENT_NAME')
     for name in ('GITHUB_ACTOR', 'GITHUB_TRIGGERING_ACTOR'):
-        if env.get(name) not in trusted['actors']:
-            return f'{name} is {env.get(name)!r}, not a trusted actor'
+        if env.get(name) in trusted['actors']:
+            continue
+        if (name == 'GITHUB_TRIGGERING_ACTOR' and is_release and kind == 'push' and env.get(name) == RESCUER
+                and str(env.get('GITHUB_RUN_ATTEMPT')) == '2'):
+            continue   # the rescue's one re-run of a trusted push (rescue_hosted): the same pushed commit, attempt 2
+        return f'{name} is {env.get(name)!r}, not a trusted actor'
     if not isinstance(event, dict):
         return 'no event payload'
-    kind = env.get('GITHUB_EVENT_NAME')
     if is_release:
-        if kind != 'workflow_dispatch':
-            return f'a {kind!r} run of the release workflow (only a manual run of it is trusted)'
+        if kind not in ('workflow_dispatch', 'push'):
+            return (f'a {kind!r} run of the release workflow (only a manual run of a trusted branch or a push to one '
+                    'is trusted)')
+        how = 'manual' if kind == 'workflow_dispatch' else 'push'
         branches = [f'refs/heads/{b}' for b in trusted['push_branches']]
         if env.get('GITHUB_REF') not in branches or not any(ref == f'{repo}/{release}@{b}' for b in branches):
-            return (f'a manual release run of {env.get("GITHUB_REF")!r} (workflow {ref!r}), not of a trusted branch '
+            return (f'a {how} release run of {env.get("GITHUB_REF")!r} (workflow {ref!r}), not of a trusted branch '
                     f'({", ".join(trusted["push_branches"])})')
         if (event.get('repository') or {}).get('full_name') != repo:
-            return 'a manual run of another repository'
-        return None
+            return f'a {how} run of another repository'
+        return made_by_the_sync(cfg, env.get('GITHUB_SHA')) if kind == 'push' else None
     if kind == 'push':
         branches = [f'refs/heads/{b}' for b in trusted['push_branches']]
         if env.get('GITHUB_REF') not in branches:
@@ -592,10 +607,13 @@ def release_commit_refused(cfg, sha, run=subprocess.run):
 def release_input_refused(cfg, env, event, check=release_commit_refused):
     """The gate's own check of a release run's commit, or None for any other run: the event's inputs.ref (what the
     release's preflight builds) must name a trusted branch or a commit on one (release_commit_refused). Anything else,
-    a missing input included, refuses."""
+    a missing input included, refuses. A push run builds its pushed commit (preflight: inputs.ref || github.sha),
+    which must be on a trusted branch too."""
     release = release_workflow(cfg)
     if not release or not (env.get('GITHUB_WORKFLOW_REF') or '').startswith(f'{cfg["repository"]}/{release}@'):
         return None
+    if env.get('GITHUB_EVENT_NAME') == 'push':
+        return check(cfg, env.get('GITHUB_SHA'))
     inputs = event.get('inputs') if isinstance(event, dict) else None
     ref = inputs.get('ref') if isinstance(inputs, dict) else None
     if ref in cfg['trusted']['push_branches']:
@@ -629,7 +647,7 @@ def facts_of_run(run):
             'GITHUB_ACTOR': (run.get('actor') or {}).get('login'),
             'GITHUB_TRIGGERING_ACTOR': (run.get('triggering_actor') or {}).get('login'),
             'GITHUB_EVENT_NAME': run.get('event'), 'GITHUB_REF': f'refs/heads/{run.get("head_branch")}',
-            'GITHUB_SHA': run.get('head_sha')}
+            'GITHUB_SHA': run.get('head_sha'), 'GITHUB_RUN_ATTEMPT': str(run.get('run_attempt'))}
 
 
 def run_refused(cfg, gh, run):
@@ -1077,10 +1095,13 @@ def release_mode(value):
 
 def route_release(cfg, env, event, now=time.time, nonce=None, release_check=release_commit_refused):
     """{release job: runs-on labels} for the jobs that go to the release pool, {} for all GitHub-hosted. Only for a
-    trusted run (`refused`: a manual run of the release workflow on a trusted branch by a trusted actor) in auto, and
-    only when the pool's dispatcher reported a free slot within beacon_fresh_seconds: the owner's Mac is awake, on
-    power, with its lid open and memory free (its launcher's `fits`). Each label ends with -a<this attempt>, so a
-    re-run of failed jobs (which does not re-run route) never asks for it: its jobs take the hosted runner instead."""
+    trusted run (`refused`: a manual run of the release workflow on a trusted branch by a trusted actor, or a push to
+    one) in auto, and only when the pool's dispatcher reported a free slot within beacon_fresh_seconds: the owner's Mac
+    is awake, on power, with its lid open and memory free (its launcher's `fits`). A push run's first attempt is always
+    GitHub-hosted (hosted first, #2573 option 2): only a later attempt that runs route again (the rescue's re-run of
+    route when GitHub had no hosted runner, rescue_hosted, or a person's) may use the pool. Each label ends with
+    -a<this attempt>, so a re-run of failed jobs (which does not re-run route) never asks for it: its jobs take the
+    hosted runner instead."""
     rel = cfg.get('release')
     if not rel:
         return {}
@@ -1089,8 +1110,13 @@ def route_release(cfg, env, event, now=time.time, nonce=None, release_check=rele
         return {}
     why = outside(cfg, env, event) or refused(cfg, env, event)
     if why:
-        say(f'::notice::fork-fleet: GitHub-hosted: {command_text(why)} (only a trusted manual release uses the '
-            'release pool)')
+        say(f'::notice::fork-fleet: GitHub-hosted: {command_text(why)} (only a trusted manual or push release uses '
+            'the release pool)')
+        return {}
+    attempt = int(env.get('GITHUB_RUN_ATTEMPT') or 1)
+    if env.get('GITHUB_EVENT_NAME') == 'push' and attempt < 2:
+        say('GitHub-hosted: a push run tries GitHub-hosted first; when GitHub has no runner for a macOS job, the '
+            'rescue re-runs route, which may then send the jobs to the release pool')
         return {}
     pool = rel['pool']
     free, why = beacon_free(cfg, pool, env, now())
@@ -1102,7 +1128,6 @@ def route_release(cfg, env, event, now=time.time, nonce=None, release_check=rele
         say(f'::notice::fork-fleet: GitHub-hosted: {command_text(why)}')
         return {}
     nonce = nonce or secrets.token_hex(8)
-    attempt = int(env.get('GITHUB_RUN_ATTEMPT') or 1)
     out = {j['job']: [pool['label'], f'{pool["label"]}-{j["job"]}-{nonce}-a{attempt}'] for j in rel['jobs']}
     say(f'{", ".join(out)}: pool {pool["name"]} (its dispatcher reports a free slot); GitHub-hosted if no runner '
         f'takes a job within {rel["stuck_seconds"]} s')
@@ -1352,10 +1377,42 @@ def newer_push_run(cfg, gh, run):
     return newest if newest and int(newest['id']) > int(run['id']) else None
 
 
-def rescue_hosted(cfg, env, gh, run, every, lost):
+def pool_rerun(cfg, env, run, every, lost, now):
+    """(the run's route job, None) when a release run that GitHub lost for want of a hosted runner should be re-run
+    from its route, so that route may give its macOS jobs the release pool (the owner's Mac, #2573 option 2); else
+    (None, why it is re-run GitHub-hosted). Only a push run (a manual run already asked for the Mac in its route, and
+    its re-run by github-actions is never trusted), only when every lost job is a hosted macOS job and no macOS job of
+    the run succeeded (re-running route re-runs every job after it: the build, then its check), only in auto, and only
+    when the pool's dispatcher reports a free slot now. route itself decides again at attempt 2 (trust, heartbeat,
+    the commit), so a Mac that went away since gives GitHub-hosted, as before."""
+    rel = cfg['release']
+    if run.get('event') != 'push':
+        return None, 'a manual run asked for the release pool in its own route'
+    if release_mode(env.get('FLEET_MODE')) == 'github':
+        return None, 'the release setting is github'
+
+    def mac(j):
+        names = [x.lower() for x in j.get('labels') or ()]
+        return bool(names) and all(x.startswith('macos') for x in names)
+    if not all(mac(j) for j in lost):
+        return None, 'a job that is not macOS was lost too'
+    if any(mac(j) and j.get('conclusion') == 'success' for j in every):
+        return None, 'a macOS job of the run succeeded'
+    route = [j for j in every if j.get('name') == ROUTE_JOB and j.get('conclusion') == 'success']
+    if len(route) != 1:
+        return None, f'no one successful {ROUTE_JOB!r} job'
+    free, why = beacon_free(cfg, rel['pool'], env, now())
+    if why or free < 1:
+        return None, f'pool {rel["pool"]["name"]}: ' + (why or 'no free slot')
+    return route[0], None
+
+
+def rescue_hosted(cfg, env, gh, run, every, lost, now=time.time):
     """A release run that GitHub ended because no hosted runner took a job (#2573): its failed jobs are re-run once,
     unless it is not the first trusted attempt, another job failed on its own (our code ran there: never re-run past
-    a red), or a newer push run carries its commits. Whatever is decided, the log says GitHub had no runner."""
+    a red), or a newer push run carries its commits. A push run whose lost jobs are macOS jobs is re-run from its
+    route instead when the release pool has a free slot (pool_rerun): GitHub-hosted first, the owner's Mac when
+    GitHub had none. Whatever is decided, the log says GitHub had no runner."""
     names = ', '.join(str(j.get('name')) for j in lost)
     head = f'run {run["id"]}: GitHub had no hosted runner for {names} (it ended the job, no step ran)'
     why = hosted_refused(cfg, run)
@@ -1377,17 +1434,27 @@ def rescue_hosted(cfg, env, gh, run, every, lost):
             f'({newer.get("status")}) carries its commits')
         summary(env, [f'{head}; not re-run: newer push run {newer["id"]} carries its commits'])
         return 0
+    route, hosted = pool_rerun(cfg, env, run, every, lost, now)
+    if route:
+        gh.call(f'actions/jobs/{int(route["id"])}/rerun', method='POST')
+        pool = cfg['release']['pool']['name']
+        say(f'::notice::fork-fleet: {head}: re-run once from {ROUTE_JOB} (attempt 2): pool {pool} reports a free '
+            'slot, so route may send the macOS jobs there; GitHub-hosted if it is gone by then')
+        summary(env, [f'{head}: re-run once from {ROUTE_JOB}, for pool {pool}'])
+        return 0
     gh.call(f'actions/runs/{run["id"]}/rerun-failed-jobs', method='POST')
-    say(f'::notice::fork-fleet: {head}: its failed jobs re-run once, GitHub-hosted')
-    summary(env, [f'{head}: failed jobs re-run once'])
+    say(f'::notice::fork-fleet: {head}: its failed jobs re-run once, GitHub-hosted ({hosted})')
+    summary(env, [f'{head}: failed jobs re-run once, GitHub-hosted ({hosted})'])
     return 0
 
 
-def rescue_release(cfg, env, gh):
+def rescue_release(cfg, env, gh, now=time.time):
     """fork-fleet.yml's rescue job, on each completed release run (workflow_run): a trusted run whose jobs on the
     release pool did not finish has them re-run, GitHub-hosted: the re-run does not re-run route, so its jobs' runs-on
     take the hosted runner (the attempt output is not theirs). The re-run is triggered by github-actions, not a
-    trusted actor, so its own end is left alone: one rescue per run at most.
+    trusted actor, so its own end is left alone: one rescue per run at most. The one exception is a push run's
+    attempt 2, the rescue's re-run from route for the pool (rescue_hosted): `refused` trusts github-actions there, so
+    a Mac that did not finish it is rescued once more, GitHub-hosted (attempt 3, which nothing trusts again).
 
     What is re-run: when every other job that failed was only cancelled (the watch's cancel stops the whole run), the
     run's failed jobs, so the release can finish. When another job failed or timed out on its own (a Tests shard went
@@ -1395,8 +1462,8 @@ def rescue_release(cfg, env, gh):
     dependents; the pool's jobs are a chain, the check needs the build): a red of the release's own is left to a
     person, never retried here only because the Mac's job also failed.
 
-    A run with nothing of the pool to rescue (every push run: it never uses the pool) whose GitHub-hosted job no
-    runner took goes to rescue_hosted (#2573)."""
+    A run with nothing of the pool to rescue (a push run's first attempt never uses the pool) whose GitHub-hosted job
+    no runner took goes to rescue_hosted (#2573); a push run's re-run from there may use the pool (pool_rerun)."""
     rel = cfg.get('release')
     if not rel:
         say('no release pool in the config: nothing to rescue')
@@ -1413,9 +1480,9 @@ def rescue_release(cfg, env, gh):
     if not why:
         lost = unacquired(cfg, gh, every) if run.get('conclusion') != 'cancelled' else []
         if lost:
-            return rescue_hosted(cfg, env, gh, run, every, lost)
+            return rescue_hosted(cfg, env, gh, run, every, lost, now)
         say(f'run {run["id"]}: left alone, not a trusted run: {refusal}' if refusal
-            else f'run {run["id"]}: no job of the release pool to rescue')
+            else f'run {run["id"]}: left alone: no job of the release pool to rescue, and no job GitHub lost')
         return 0
     reds = [j for j in every if not is_fleet(cfg, j) and j.get('conclusion') in FAILED]
     if not reds:
@@ -1920,7 +1987,8 @@ def main(argv=None, env=None):
     sub.add_parser('route-release', help="the release's route job: which release jobs go to the release pool")
     sub.add_parser('rescue-release', help='re-run the failed jobs of release run $RELEASE_RUN_ID GitHub-hosted, when '
                                           'its release-pool jobs did not finish or GitHub had no '
-                                          'hosted runner for a job')
+                                          'hosted runner for a job (a push run\'s macOS jobs: from route, '
+                                          'for the release pool when it has a free slot)')
     sub.add_parser('biggest', help="print the biggest memory_mb of a job POOL holds (a host's per-job cap must cover "
                                    "it)").add_argument('--pool', required=True)
     dis = sub.add_parser('dispatch', allow_abbrev=False)   # --lock (one lock for all pools) is gone: no prefix match

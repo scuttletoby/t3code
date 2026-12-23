@@ -49,7 +49,7 @@
   "release": {
     "_doc": [
       "The release's own jobs on the owner's Mac (fork-fleet.md, The release pool): fork-release.yml's macOS build and its signature check.",
-      "Only a manual run of `workflow` on a trusted branch by a trusted actor, building a commit on that branch, goes there (route-release, the dispatcher and the gate check it; the commit: route-release and the gate); the upstream sync's release (a workflow_call from fork-follow.yml) never does.",
+      "Only a manual run of `workflow` on a trusted branch by a trusted actor, or a later attempt of a trusted actor's push to one (the rescue re-runs its route when GitHub had no hosted runner for its macOS jobs; its first attempt is GitHub-hosted), building a commit on that branch, goes there (route-release, the dispatcher and the gate check it; the commit: route-release and the gate); the upstream sync's release (a workflow_call from fork-follow.yml) and pull requests never do.",
       "`variable`: auto (unset too) or github. route-release sends the jobs to the pool only when its dispatcher reported a free slot within beacon_fresh_seconds (the Mac is awake, on AC power, with memory and disk to spare).",
       "stuck_seconds: a release job that waits this long for the Mac's runner cancels the run (watch --release); fork-fleet.yml's rescue then re-runs the Mac's jobs GitHub-hosted (the run's failed jobs, unless another job failed on its own). show_up_seconds: how long the watch waits for the check job, which GitHub lists only once the build has ended."
     ],
