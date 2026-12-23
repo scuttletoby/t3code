@@ -107,13 +107,14 @@ class Machine:
         for box in (MANAGER + '/app.slice/app-t3code.slice', AGENTS):   # every v2 cgroup has one (PSI on)
             self.write(box + '/memory.pressure', CALM)
 
-    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None, scope=None):
+    def job(self, kind, mb, demand_mb=None, state='admitted', hold=True, raw=None, seq=None, scope=None, step=None):
         seq = seq or len(os.listdir(os.path.join(self.queue, 'heavy.slice'))) + 1
         scope = scope or f'run-j{seq}.scope'
         path = os.path.join(self.queue, 'heavy.slice', f't-{seq}-{os.getpid()}.json')
         with open(path, 'w') as f:
             f.write(raw if raw is not None else json.dumps(
-                {'v': 1, 'kind': kind, 'mb': mb, 'pid': os.getpid(), 'seq': seq, 'state': state, 'scope': scope}))
+                dict({'v': 1, 'kind': kind, 'mb': mb, 'pid': os.getpid(), 'seq': seq, 'state': state, 'scope': scope},
+                     **({'step': step} if step is not None else {}))))
         if demand_mb is not None:
             self.write(f'{MANAGER}/heavy.slice/{scope}/memory.stat', f'anon {demand_mb * MB}\nshmem 0\n')
         if hold:                                    # a live heavy holds its ticket
@@ -1882,6 +1883,56 @@ class State(Case):
                 f.write(text)
             self.assertEqual(self.facts('--fresh')[1]['memory']['owedMb'], start, text)
 
+    def step_history(self, start):
+        """peaks.json: a build kind that one big run taught twice its start value, and its steps (#2650)."""
+        state = os.path.join(self.m.home, '.local', 'state', 'heavy')
+        os.makedirs(state, exist_ok=True)
+        with open(os.path.join(state, 'peaks.json'), 'w') as f:
+            json.dump({'v': 1, 'kinds': {'build': [start * 2, 600, 300]},
+                       'steps': {'build': {'small': {'runs': [[300, 1]], 'at': 1},
+                                           'mid': {'runs': [[2400, 1], [1900, 1]], 'at': 2},
+                                           'unsure': {'runs': [[300, 0]], 'at': 3},      # failed or stopped only
+                                           'cold': {'runs': [[start * 2, 1]], 'at': 4}}}}, f)
+        kind = hq.reservation('build', start, state, out=lambda m: None)[0]
+        self.assertGreater(kind, start)
+        return state, kind
+
+    def test_a_job_whose_step_has_learned_is_charged_its_steps_peak_asking_and_running(self):
+        """#2650: one big build taught its kind twice the start value, and every build was charged that. A step that
+        has learned (heavy_queue.step_runs, the queue's own rule) is charged its own peak x 1.15 instead, when it asks
+        (--step) and while it runs (its ticket's step), never under its kind's start value."""
+        start = self.cost('job-build')
+        state, kind = self.step_history(start)
+        mid = hq._learned(2400)                         # 2816 MB: above the start value, below the kind's
+        self.assertTrue(start < mid < kind)
+        ask = lambda *step: self.facts('--kind', 'build', '--mb', '128', *step, '--fresh')[1]['memory']['costMb']
+        self.assertEqual((ask('--step', 'small'), ask('--step', 'mid'), ask()), (start, mid, kind),
+                         'a small step costs the start value (its floor), a bigger one its own peak, no step the kind')
+        self.assertEqual(ask('--step', 'cold'), kind, 'a step whose own peak is the big one costs that')
+        self.m.job('build', 384, demand_mb=0, step='small')         # running: the queue reserved the step's 384 MB
+        self.m.job('build', mid, demand_mb=0, step='mid')
+        self.assertEqual(self.facts('--fresh')[1]['memory']['owedMb'], start + mid,
+                         'running jobs owe what their steps were charged when they asked')
+        for argv in (['--step', 'small'], ['--kind', 'build', '--step', 'Bad Step'], ['--kind', 'build', '--step']):
+            self.assertEqual(self.facts(*argv)[0], 2, f'{argv}: a usage error, never a cheaper answer')
+
+    def test_a_step_that_has_not_learned_is_charged_its_kinds_value(self):
+        """#2650 S2: no step (an older heavy's ticket or ask), a new step, one with only failed or stopped runs, a
+        history without steps (an older heavy's file) or one that cannot be read: the kind's value, as before."""
+        start = self.cost('job-build')
+        state, kind = self.step_history(start)
+        self.m.job('build', 384, demand_mb=0)                       # an older heavy's ticket: no step
+        self.m.job('build', 384, demand_mb=0, step='unsure')
+        self.m.job('build', 384, demand_mb=0, step='new')
+        d = self.facts('--kind', 'build', '--step', 'unsure', '--mb', '128', '--fresh')[1]['memory']
+        self.assertEqual((d['owedMb'], d['costMb']), (3 * kind, kind))
+        self.m.job('build', 384, demand_mb=0, step='small')
+        for text, want in ((json.dumps({'v': 1, 'kinds': {'build': [start * 2]}}), kind), ('{broken', start)):
+            with open(os.path.join(state, 'peaks.json'), 'w') as f:
+                f.write(text)
+            d = self.facts('--kind', 'build', '--step', 'small', '--mb', '128', '--fresh')[1]['memory']
+            self.assertEqual((d['owedMb'], d['costMb']), (4 * want, want), text)
+
     def test_two_callers_at_once(self):
         self.m.agent('a', 100)
         procs = [subprocess.Popen([HEAVY, 'facts', '--mb', '64'], stdout=subprocess.PIPE, cwd=self.work,
@@ -2750,8 +2801,8 @@ class FirstJob(Case):
                      meminfo=self.m.root + '/proc/meminfo', queue_root=self.m.queue, state_dir=state)
         answers = []
 
-        def capacity(kind, mb):
-            code, d = self.facts('--kind', kind, '--mb', str(mb), '--fresh')
+        def capacity(kind, mb, step=None):          # heavy's own check: its ticket's step goes with it (#2650)
+            code, d = self.facts('--kind', kind, *(['--step', step] if step else []), '--mb', str(mb), '--fresh')
             answers.append((d['memory']['marginMb'], d['memory']['owedMb'], d['memory']['freeMb']))
             return code == hf.EXIT_FREE, d.get('reason', 'free'), d.get('level')
         q = hq.Queue(box, hq.machine_file.fields({}, hq.SETTINGS, 'test'), out=lambda m: None, capacity=capacity)
@@ -2880,8 +2931,8 @@ class FirstJob(Case):
         ends = []
         self.addCleanup(lambda: [hq.close(t) for t in ends])
 
-        def capacity(kind, mb):
-            code, d = self.facts('--kind', kind, '--mb', str(mb), '--fresh')
+        def capacity(kind, mb, step=None):          # heavy's own check: its ticket's step goes with it (#2650)
+            code, d = self.facts('--kind', kind, *(['--step', step] if step else []), '--mb', str(mb), '--fresh')
             verdict, held, _ = hf.hold(f'{kind}:{mb}', 'free' if code == hf.EXIT_FREE else 'busy',
                                        now_ms=int(clock[0] * 1000), folder=holds, who=f'{kind}-{mb}')
             return verdict == 'free', held or d.get('reason', 'free'), d.get('level')

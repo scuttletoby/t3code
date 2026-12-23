@@ -741,14 +741,15 @@ class Queue:
         detail = f': {line}' if code is not None and line else ''
         return False, f'the admit command says not now ({what}{detail})'
 
-    def ask_capacity(self, kind, mb):
+    def ask_capacity(self, kind, mb, step=None):
         """(admit?, reason, (level, why)) from the machine's capacity rule (#866: heavy checks it itself, so a job
-        started right after a NOT OK still waits). Anything but a clear "free" is not now: busy, no answer, a broken
-        answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked."""
+        started right after a NOT OK still waits), for a job of this kind, reservation and step (#2650: a step that
+        has learned is charged its own peak there, as here). Anything but a clear "free" is not now: busy, no
+        answer, a broken answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked."""
         if self.capacity is None:
             return True, 'fits', None
         try:
-            ok, why, level = self.capacity(kind, mb)
+            ok, why, level = self.capacity(kind, mb, step)
         except Exception as e:          # the check itself failed: never a yes
             ok, why, level = False, f'{e.__class__.__name__}: {e}', None
         if ok is not True:
@@ -778,7 +779,7 @@ class Queue:
         ok, why, fig = self.decide(t, live, self.box.facts(self.cfg))
         refused = False
         if ok:
-            ok, why, level = self.ask_capacity(t.kind, t.mb)
+            ok, why, level = self.ask_capacity(t.kind, t.mb, t.data.get('step'))
             refused = not ok
             if ok and fig.get('swapLow'):   # the queue's own rule, as the room: not a refusal (hookNo)
                 ok, why = self.swap_level(fig['swapLow'], level)
@@ -1330,6 +1331,16 @@ def learned_max_percent():
         return LEARN_MAX_PERCENT
 
 
+def step_runs(steps, kind, step):
+    """The peaks (MB) a step has learned from, or None while it has learned nothing: one rule for whether a step
+    counts, in the queue (reservation) and in the capacity check (heavy_facts: a job's charge, #2650). A step counts
+    once one of its last 20 runs exited 0 by itself; a new step, one with only failed or stopped runs (which may have
+    ended before their real peak), no step (None) or one in no history (read_steps of an older heavy's file): None.
+    steps: read_steps()."""
+    own = ((steps.get(kind) or {}).get(step) or {}).get('runs', []) if step and isinstance(steps, dict) else []
+    return [mb for mb, _ok in own] if any(ok for _mb, ok in own) else None
+
+
 def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None, max_percent=LEARN_MAX_PERCENT):
     """(MB to reserve, how it was chosen): the highest peak of the kind's recent runs x 1.15, rounded up to 128 MB;
     never below the start value (learning only ever raises it), at most max_percent of it (the capacity rule's
@@ -1341,9 +1352,9 @@ def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None, max_
     guess for its largest step); until then (a new step, or only failed and stopped runs, which may have ended
     before their real peak) the kind's value is its first-run default. The same caps hold."""
     kinds, steps, _ = load_peaks(state_dir, out)
-    own = ((steps.get(kind) or {}).get(step) or {}).get('runs', []) if step else []
-    if any(ok for _mb, ok in own):
-        top = max(mb for mb, _ok in own)
+    own = step_runs(steps, kind, step)
+    if own:
+        top = max(own)
         mb = _learned(top)
         how = f'learned for this step (highest of its last {len(own)} runs: {top} MB, x {LEARN_MARGIN})'
     else:
