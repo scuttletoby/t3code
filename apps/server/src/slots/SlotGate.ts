@@ -1868,15 +1868,20 @@ const make = Effect.gen(function* () {
   const sample = Effect.gen(function* () {
     const settings = yield* readSettings;
     const mode = Option.isNone(settings) ? "fixed" : agentSlotsMode(settings.value.agentSlots);
-    // `observe` too: its rule beside the gate is `enforce`'s, with the same state. It
-    // reads first, outside the semaphore, so its reading never holds a decision.
     if (mode === "fixed") return;
-    const observed = mode === "observe" ? yield* readRunning : undefined;
-    const early = mode === "observe" ? yield* readFor(observed?.running) : null;
-    yield* Effect.gen(function* () {
-      const running = mode === "observe" ? observed : yield* readRunning;
+    if (mode === "observe") {
+      // `observe` too: its rule beside the gate is `enforce`'s, so the level and the fallback step
+      // between asks as there. The machine only: the thread list is read at decisions, never on a
+      // timer, and the reading is taken outside the semaphore, so it never holds a decision.
+      const reading = yield* readFor(undefined);
       const nowMs = yield* Clock.currentTimeMillis;
-      yield* stepOn(early ?? (yield* readFor(running?.running)), nowMs);
+      yield* stepOn(reading, nowMs).pipe(semaphore.withPermits(1));
+      return;
+    }
+    yield* Effect.gen(function* () {
+      const running = yield* readRunning;
+      const nowMs = yield* Clock.currentTimeMillis;
+      yield* readAndStep(running?.running, nowMs);
       // A count read that failed shows no runs: none is taken for ended on it.
       if (running !== undefined) yield* endFinishedRuns(running.visible);
       // A write that failed is tried again (nothing is written when the peaks are on disk).
