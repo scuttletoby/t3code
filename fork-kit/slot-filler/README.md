@@ -1475,8 +1475,9 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
 - Memory pressure (this machine's capacity-rule level, or the level a linked T3 reports) at `elevated` or `severe`
   starts nothing there this run.
 - The capacity gate (#2459): a writer, or an item with `capacityMb`, goes to a linked machine only when its reading's
-  `capacityTier` (its T3's facts: its kit's tier) is `full` or `machine`. Elsewhere (`basic`, `none`: no kit read
-  there, e.g. a Mac; `unknown`: no answer yet) it waits ("`<machine>`'s capacity gate cannot pass (its kit's tier:
+  `capacityTier` (its T3's facts: its kit's tier) is `full`, `machine` or `macos` (a Mac with the kit installed per
+  user: heavy README, "macOS, per user"). Elsewhere (`basic`, also a reading there that failed; `none`: no kit read
+  there; `unknown`: no answer yet) it waits ("`<machine>`'s capacity gate cannot pass (its kit's tier:
   ...)"), as its tests would wait there on a t3-capacity that never says OK. Other items go as before. A T3 too old
   to say (no `capacityTier`) is placed as before. This machine's gate is its `capacity` rule (below).
 
