@@ -4383,6 +4383,56 @@ class OtherUsers(Case):
         self.assertEqual(self.facts('--kind', 'build')[1]['queue']['running'], 0)
 
 
+class MacOS(Case):
+    """macOS (no cgroups, no PSI): the system's own tools answer (vm_stat, the OS pressure level, ps -E for T3's
+    agents) in the macos tier; any of them that gives no answer (fails, or hangs past its 2 s) is Basic, never free."""
+
+    VM_STAT = ('Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:  100000.\n'
+               'Pages active:  300000.\nPages inactive:  200000.\nPages speculative:  10000.\n')
+    PS = (f'  101 {UID} 204800 /opt/claude --resume HOME=/h T3CODE_THREAD_ID=thread-1 PATH=/bin\n'
+          f'  102 {UID} 102400 node test.js T3CODE_THREAD_ID=thread-1\n'
+          f'  103 {UID} 51200 codex app-server T3CODE_THREAD_ID=thread-2\n'
+          f'  104 {UID + 1} 999999 claude T3CODE_THREAD_ID=thread-3\n'          # another user's: not seen
+          f'  105 {UID} 400000 /Applications/Browser\n'                          # not an agent
+          f"  106 {UID} 3000 grep -o T3CODE_THREAD_ID=[^ ]*\n"                  # names it only: not an agent
+          '  garbled line\n')
+
+    def mac(self, **answers):
+        """In-process heavy facts on a fake Mac whose tools give `answers` (None: no answer)."""
+        tools = dict({'/usr/bin/vm_stat': self.VM_STAT, '/usr/sbin/sysctl': '1\n', hf.PS: self.PS}, **answers)
+
+        class Mac(hf.rd.RealHost):
+            def __init__(self, root=''):
+                super().__init__(root)
+                self.platform = 'darwin'
+
+            def run(self, file, args):
+                return tools[file]
+
+            @staticmethod
+            def total_mem_bytes():
+                return 16 << 30
+        with mock.patch.object(hf.rd, 'RealHost', Mac):
+            return self.facts('--kind', WRITER, '--fresh')
+
+    def test_its_own_tools_answer_in_the_macos_tier(self):
+        code, d = self.mac()
+        self.assertEqual((code, d['free'], d['tier'], d['level']), (0, True, 'macos', 'ok'), d)
+        self.assertEqual(d['memory']['availableMb'], 310000 * 16384 // MB)
+        self.assertEqual(d['queue']['agents'], 2)                   # one per thread, this user's only
+        self.assertEqual(d['memory']['owedMb'], self.owed(300, 50))
+        self.assertIn(hf.MACOS_WHY, d['notes'])
+        code, d = self.mac(**{'/usr/sbin/sysctl': '4\n'})           # the OS says critical
+        self.assertEqual((code, d['tier'], d['level']), (75, 'macos', 'severe'))
+
+    def test_a_tool_without_an_answer_is_never_free(self):
+        for tool, answer in (('/usr/bin/vm_stat', None), ('/usr/sbin/sysctl', None), ('/usr/sbin/sysctl', 'x\n'),
+                             (hf.PS, None), (hf.PS, 'garbled\n')):
+            code, d = self.mac(**{tool: answer})
+            self.assertEqual((code, d['free'], d['tier'], set(d['fits'].values())), (75, False, 'basic', {0}),
+                             f'{tool}: {answer!r}')
+
+
 class Folders(Case):
     """A reservation's folder matches itself and what is below it, written with or without a trailing '/', never a
     sibling that shares its first letters; through a link it matches its real folder."""
@@ -4683,9 +4733,14 @@ class RedCheck(Case):
                  'test_no_user_manager_gets_the_machine_wide_answer'),
                 ("    if tier == 'basic':\n        what =", "    if False:\n        what =", Ledger,
                  'test_ready_refuses_a_basic_tier_machine_at_once'),
-                ("    basic = readings['tier'] not in ('full', 'machine')\n",
+                ("    basic = readings['tier'] not in GATE_TIERS\n",
                  "    basic = readings['tier'] != 'full'\n", Ledger,
                  'test_no_user_manager_gets_the_machine_wide_answer'),
+                # #2656: macOS judged by cgroups (always basic), or a failed macOS reading taken as whole
+                ("    if host.platform != 'darwin':\n", "    if True:\n", MacOS,
+                 'test_its_own_tools_answer_in_the_macos_tier'),
+                ("    return 'macos' if whole else 'basic'\n", "    return 'macos'\n", MacOS,
+                 'test_a_tool_without_an_answer_is_never_free'),
                 ("    if private and (st.st_uid != os.getuid() or st.st_mode & 0o077):\n", "    if False:\n", State,
                  'test_without_run_user_the_cache_is_a_private_temporary_folder'),
                 ("    else:\n        whys = []\n", "    else:\n        return None, 'no cache'\n", State,
@@ -4707,12 +4762,12 @@ class RedCheck(Case):
                  'test_two_folders_nested_folders_and_work_across_them_count_each_debt_once'),
                 ("        if d > depth:\n", "        if d >= 0 and found is None:\n", Reservations,
                  'test_two_folders_nested_folders_and_work_across_them_count_each_debt_once'),
-                ("    if tier != 'basic':\n        # #945", "    if False:\n        # #945", Ledger,
+                ("    if tier in ('full', 'machine'):\n        # #945", "    if False:\n        # #945", Ledger,
                  'test_the_machine_and_full_tiers_see_every_person_s_reservations'),
                 ("            blind += cannot\n", "            pass\n", Ledger,
                  'test_the_machine_and_full_tiers_see_every_person_s_reservations'),
                 # #800: the full tier read no other person's reservations
-                ("    if tier != 'basic':\n        # #945", "    if tier == 'machine':\n        # #945", Ledger,
+                ("    if tier in ('full', 'machine'):\n        # #945", "    if tier == 'machine':\n        # #945", Ledger,
                  'test_the_machine_and_full_tiers_see_every_person_s_reservations'),
                 ("        return None, no_carry()\n    age = now_ms", "        return None, None\n    age = now_ms", State,
                  'test_a_cache_of_another_version_never_skips_the_hold_down'),

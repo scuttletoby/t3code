@@ -114,6 +114,9 @@ BASIC_WHY = 'basic tier: no cgroup v2, or neither a systemd user manager for thi
 MACHINE_WHY = 'machine tier: no systemd user manager for this user, so it has no agents or heavy jobs of its own; ' \
               'judged on the machine-wide numbers (memory, swap, pressure, holds, every person\'s reservations, every ' \
               'user\'s heavy jobs and agents)'
+MACOS_WHY = 'macos tier: no cgroups, so this user\'s T3 agents are counted from `ps -E` (one per ' \
+            'T3CODE_THREAD_ID, using what its processes hold, RSS), and other users\' work and reservations cannot ' \
+            'be seen; judged on vm_stat\'s available memory and the OS memory pressure level (no PSI, no swap counted)'
 
 
 def _read(path, limit=1 << 16):
@@ -1479,6 +1482,52 @@ def cgroup_tier(cgroup, uid):
     return 'machine' if os.path.isdir(ROOT + USERS) else 'basic'
 
 
+GATE_TIERS = ('full', 'machine', 'macos')       # tiers whose answer can be free (basic never is)
+DARWIN_LEVELS = ('ok', 'elevated', 'severe')
+PS = '/bin/ps'
+PS_ARGS = ('-A', '-E', '-ww', '-o', 'pid=,uid=,rss=,command=')
+# a thread id as T3 makes them (a UUID, mcp:launch:<hex>); a command line that only names the variable (a grep for it)
+# is no agent
+THREAD_RE = re.compile(r'(?:^|\s)T3CODE_THREAD_ID=([A-Za-z0-9:._-]{1,200})(?=\s|$)')
+
+
+def machine_tier(host, m, uid):
+    """The tier of this machine's readings m (capacity_readings.read_machine): on Linux cgroup_tier; on macOS 'macos'
+    when the system's own tools answered (vm_stat's available memory, no "free pages only" stand-in, and
+    kern.memorystatus_vm_pressure_level), else 'basic': a reading that failed is never free."""
+    if host.platform != 'darwin':
+        return cgroup_tier(m['cgroup'], uid)
+    whole = m.get('availableMb') is not None and m.get('totalMb') is not None and m.get('osLevel') in DARWIN_LEVELS \
+        and not any(g.get('reading') == 'available' for g in m.get('gaps') or ())
+    return 'macos' if whole else 'basic'
+
+
+def darwin_agents(host, uid):
+    """macOS has no cgroups: this user's T3 agents from `ps -E` ({thread id: MB its processes hold}), or None when ps
+    gives no answer. T3 starts every agent with T3CODE_THREAD_ID and all it starts inherit it, so the processes that
+    carry one thread's id are one agent (its scope on Linux); their RSS added up is its demand (shared pages count
+    in each: a higher demand owes less, the OS pressure level brakes the rest). ps shows the environment a process
+    started with: a shell that set the variable itself is not counted, so the demand can read low (owing more,
+    the safe side), while the agent's own CLI always carries it. ps shows the environment of this
+    user's processes only. A line that is not "pid uid rss command" is skipped; an answer with no such line at all is
+    no answer."""
+    out = host.run(PS, list(PS_ARGS))
+    if not isinstance(out, str):
+        return None
+    agents, lines = {}, 0
+    for line in out.splitlines():
+        parts = line.split(None, 3)
+        if len(parts) < 4 or not all(x.isdigit() for x in parts[:3]):
+            continue
+        lines += 1
+        if int(parts[1]) != uid:
+            continue
+        found = THREAD_RE.search(parts[3])
+        if found:
+            agents[found.group(1)] = agents.get(found.group(1), 0) + int(parts[2]) // 1024
+    return agents if lines else None
+
+
 AGENT_RUNS_FILE = 'agent-runs-v4.json'          # #882 D5: the peaks of this user's finished agent scopes; its own
 #                                                 file since v4 (#2641): no kit before v4 writes it, so none drops
 #                                                 its runs' projects while both run (jobs started before an update)
@@ -1820,9 +1869,9 @@ def read_machine(rule, where, carry, now):
     host = rd.RealHost(ROOT)
     m = rd.read_machine(host)
     manager = f'{USERS}/user-{uid}.slice/user@{uid}.service'
-    tier = cgroup_tier(m['cgroup'], uid)
+    tier = machine_tier(host, m, uid)
     mine = tier == 'full'                           # this user's own agents and heavy jobs can be read
-    full = tier != 'basic'
+    full = tier in ('full', 'machine')              # cgroups: every user's pieces can be read
     heavy_rel = '/' + slice_path(where['slice'])
     heavy_box = manager + heavy_rel
     learned_notes = []
@@ -1898,6 +1947,14 @@ def read_machine(rule, where, carry, now):
                 # a writer near the cap. No or an unreadable memory.stat: nothing learned (the cost stays).
                 if unit and unit[1] and cr.is_num(demand) and demand > 0:
                     seen[s] = dict({'kind': unit[1], 'mb': demand}, **({'project': project} if project else {}))
+    if tier == 'macos':
+        found = darwin_agents(host, uid)
+        if found is None:
+            tier = 'basic'
+            notes.append(f'{PS} {" ".join(PS_ARGS)} gave no answer: T3 agents cannot be counted, never free')
+        for thread in sorted(found or ()):
+            pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': found[thread]})
+            agents += 1
     if full:
         more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces),
                                                                   empty, orphaned)
@@ -1936,7 +1993,7 @@ def read_machine(rule, where, carry, now):
             more_res, more, _ = reservation_files(ROOT + listed[where['user']], now, size=size)
             res += more_res
             notes += more
-    if tier != 'basic':
+    if tier in ('full', 'machine'):
         # #945: a caller with no user manager is often another user (a CI runner, root), whose own reserve.d is not
         # the owner's: read every person's, so it never takes the room they keep. One it cannot read: never free.
         # #800: the full tier reads them too, so one person's reservation holds against every other person's work;
@@ -1966,6 +2023,8 @@ def read_machine(rule, where, carry, now):
         notes.append(BASIC_WHY)
     elif tier == 'machine':
         notes.append(MACHINE_WHY)
+    elif tier == 'macos':
+        notes.append(MACOS_WHY)
     notes += learned_notes
     # A box with no live piece of its own passes no box pressure (as the server's observer); one that has some is
     # read by the shared reader: missing or broken is "unreadable".
@@ -2231,7 +2290,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
         held_mb = None if with_it['owedMb'] is None or d['owedMb'] is None else with_it['owedMb'] - d['owedMb']
         own_room = own_job_room(readings['facts'], d, held_mb)
         free_mb = free_mb if own_room is None or free_mb is None else max(free_mb, own_room)
-    basic = readings['tier'] not in ('full', 'machine')
+    basic = readings['tier'] not in GATE_TIERS
     # #1683: an ask inside the room its own job still holds is free at level ok however the others' debts stand.
     # #1694: only those debts (a refusal for the budget): the job ceiling and the cores still hold
     within = (own_room is not None and d['level'] == 'ok' and d['reason'] in OWN_ROOM_REASONS
@@ -3035,10 +3094,13 @@ def ready(hq, slice_name=None):
     except Exception as e:
         return f'{e.__class__.__name__}: {e}'
     uid = os.getuid()
-    cgroup = rd.read_machine(rd.RealHost(ROOT))['cgroup']
-    tier = cgroup_tier(cgroup, uid)
+    host = rd.RealHost(ROOT)
+    m = rd.read_machine(host)
+    cgroup = m['cgroup']
+    tier = machine_tier(host, m, uid)
     if tier == 'basic':
-        what = 'no cgroup v2' if cgroup != 'v2' else 'neither a systemd user manager for this user nor user.slice'
+        what = 'vm_stat or the memory pressure level cannot be read' if host.platform == 'darwin' else \
+            'no cgroup v2' if cgroup != 'v2' else 'neither a systemd user manager for this user nor user.slice'
         return f'basic tier ({what}): heavy facts is never free on this machine'
     # #998 item 2: a caller outside its cgroup namespace (`0::/..`, the machine tier) is busy for every kind, and
     # no wait changes where it runs
