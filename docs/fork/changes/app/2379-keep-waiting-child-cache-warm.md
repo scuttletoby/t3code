@@ -1,0 +1,5 @@
+- Change: Keep a waiting child's prompt cache warm: an idle delegated Claude child with an open `wait_for` wait and at least 50k tokens of context gets one short "[T3 keep-warm]" turn about 3 minutes before its 1 h prompt cache expires, through the agent slot gate, at most `waitFor.keepCacheWarmPings` in a row; any other turn starts the count again. Settings → Waits and slots (advanced).
+- Why: A child that waits 1-4 h for a pull request's checks or merge was woken with a cold cache and wrote its whole context again (median 177k tokens at twice the input price; 8% of all usage on 2026-12-22/23). A keep-warm turn reads the cache at a twentieth of that.
+- Setting: `server.waitFor.keepCacheWarmPings`
+- Default: 8 (0 turns it off)
+- PR: [#2379](https://github.com/scuttletoby/t3code/issues/2379)

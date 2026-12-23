@@ -94,6 +94,8 @@ export function idleCompactionWindow(
     contextTransfers,
   }: IdleCompactionRecords,
   nowMs: number,
+  // Fork (cache keep-warm): the same window for a smaller context.
+  minContextTokens: number = MIN_CONTEXT_TOKENS,
 ): {
   readonly runId: (typeof runs)[number]["id"];
   readonly startMs: number;
@@ -152,7 +154,7 @@ export function idleCompactionWindow(
   )
     return null;
   const usage = latestTokenUsage(providerTurns, providerThread.id);
-  if ((usage?.usedTokens ?? 0) < MIN_CONTEXT_TOKENS) return null;
+  if ((usage?.usedTokens ?? 0) < minContextTokens) return null;
   const endMs = promptCacheEndMs(usage);
   if (endMs === null || nowMs >= endMs) return null;
   return {
