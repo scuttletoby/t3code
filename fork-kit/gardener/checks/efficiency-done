@@ -11,10 +11,12 @@ For each such issue closed as completed:
     that keeps it true. None, or only paths that are not there: `efficiency-done.not-enforced` (error);
   - installed here: each kit the merge changed (`fork-kit/<kit>/`; `fork-kit/common/` is in every kit) that has an
     install record on this machine runs a release that has the merge (its `current` link in `<etc>/<kit>/installed.tsv`,
-    as install-drift reads it). One that does not: `efficiency-done.not-installed` (warn). Gardener runs on every
-    machine, so every machine reports its own. A change to no kit (the app) is counted in the summary, not checked here.
+    as install-drift reads it): the merge is in the main commit the release names on its `Fork-CI-Source:` line. One
+    that does not: `efficiency-done.not-installed` (warn). Gardener runs on every machine, so every machine reports
+    its own. A change to no kit (the app) is counted in the summary, not checked here.
 Closed as not planned: `efficiency-done.not-planned` (info); as a duplicate: nothing. What the clone cannot tell (the
-merge or a release is not in it; fetch): `efficiency-done.unknown` (warn). `efficiency-done.summary` (info) counts.
+merge, a release or its source is not in it: fetch; a release that names no source):
+`efficiency-done.unknown` (warn). `efficiency-done.summary` (info) counts.
 
 Options (the repository is the project's own "repo"; the check reads the project's root clone):
   labels   [label name, ...] (required): the labels that mark efficiency work
@@ -43,6 +45,7 @@ QUERY = '''query($q: String!, $after: String) {
 }'''
 ENFORCED = re.compile(r'^[ \t>*-]*enforced by:[ \t]*(.+)$', re.I | re.M)
 KIT = re.compile(r'^fork-kit/([^/]+)/')
+SHA = re.compile(r'^[0-9a-f]{40}$')
 
 
 def fail(msg):
@@ -84,6 +87,18 @@ def git(root, *args):
     except (OSError, subprocess.TimeoutExpired):
         return None, ''
     return r.returncode, r.stdout.strip()
+
+
+def released_source(root, release):
+    """(the main commit a release was made from, '' or why not). A release commit holds only the kit paths and does
+    not descend from main, so a merge is in it only when it is in the source its `Fork-CI-Source:` line names."""
+    code, out = git(root, 'log', '-1', '--format=%(trailers:key=Fork-CI-Source,valueonly,separator=%x20)', release)
+    if code != 0:
+        return '', 'which is not in the project\'s clone'
+    found = out.split()
+    if found and SHA.match(found[-1]):
+        return found[-1], ''
+    return '', 'which names no source commit (no Fork-CI-Source line)'
 
 
 def running_releases(etc, prefix):
@@ -186,12 +201,16 @@ def main():
             continue
         lacking, unsure = [], []
         for name in etcs:
-            code, _ = git(root, 'merge-base', '--is-ancestor', oid, releases[name])
-            (lacking if code == 1 else unsure if code != 0 else []).append(f'{name} runs release '
-                                                                            f'{releases[name][:12]}')
+            source, why = released_source(root, releases[name])
+            code = git(root, 'merge-base', '--is-ancestor', oid, source)[0] if source else None
+            runs = f'{name} runs release {releases[name][:12]}'
+            if code == 1:
+                lacking.append(f'{runs} (from {source[:12]})')
+            elif code != 0:
+                unsure.append(f'{runs}, {why or "whose source is not in the project's clone"}')
         if unsure:
-            emit('efficiency-done.unknown', 'warn', f'{"; ".join(unsure)}, not in the project\'s clone: cannot tell '
-                 f'whether it has the merge of {via}', n, 'fetch the project\'s clone')
+            emit('efficiency-done.unknown', 'warn', f'{"; ".join(unsure)}: cannot tell whether it has the merge of '
+                 f'{via}', n, 'fetch the project\'s clone; a release that names no source: install a newer one')
         elif lacking:
             emit('efficiency-done.not-installed', 'warn', f'{"; ".join(lacking)}, without the merge of {via}', n,
                  'install the latest release on this machine (fork-align does it every 15 minutes: see why it has '
