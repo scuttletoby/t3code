@@ -14,7 +14,9 @@ input before. One file is both the Mac's launcher and its "walls" (the agent's `
   start NAME    stdin: ACTIONS_RUNNER_INPUT_JITCONFIG=, FORK_FLEET_RUN= and FORK_FLEET_ATTEMPT=, nothing else. Clones
                 the template (APFS copy-on-write) to RUNS/NAME and starts its run.sh in a session of its own under
                 `caffeinate -i -s` (no idle or system sleep while the job runs on AC), with HOME and TMPDIR inside the
-                copy and the job-started hook (the kit's fork-fleet-hook.sh: `fork-fleet.py gate`) set
+                copy and the job-started hook (the kit's fork-fleet-hook.sh: `fork-fleet.py gate`) set. FORK_FLEET_SHARED
+                names SHARED, the one folder that outlives a job: its pnpm store and the macOS build the signature
+                check takes (fork-setup-ci-deps, fork-release-handoff.sh)
   stop NAME     ends that runner (its process group, then anything still running from its copy) and removes its copy
   prune         removes the copies of runners that have ended. A copy is moved to TRASH at once and deleted by a
                 process of its own: a job's checkout, node_modules and package store take minutes to delete, longer
@@ -37,6 +39,7 @@ HOME = pwd.getpwuid(os.geteuid()).pw_dir   # the desk agent gives no HOME
 ROOT = os.path.join(HOME, '.fork-fleet')
 TEMPLATE = os.path.join(ROOT, 'template')
 RUNS = os.path.join(ROOT, 'runs')
+SHARED = os.path.join(ROOT, 'shared')   # the release jobs' downloads and build hand-off, kept between jobs
 TRASH = os.path.join(ROOT, 'trash')   # beside RUNS, on one filesystem: a rename moves a copy at once
 LOCK = os.path.join(ROOT, 'launch.lock')
 HOOK = os.path.join(KIT, 'fork-fleet-hook.sh')
@@ -144,14 +147,14 @@ def clone(src, dst):
         shutil.copytree(src, dst, symlinks=True)
 
 
-def job_env(dir, got):
+def job_env(dir, got, shared=SHARED):
     """All the runner and its job get: the JIT config, the run it is for, HOME and TMPDIR inside the copy (the job's
-    keychains, caches and settings go with it), the gate hook, and the owner's Rust toolchain (not downloaded again
-    per job)."""
+    keychains, caches and settings go with it), the shared folder, the gate hook, and the owner's Rust toolchain (not
+    downloaded again per job)."""
     path = [os.path.join(HOME, '.cargo', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin',
             '/usr/sbin', '/sbin']
     return {**got, 'HOME': os.path.join(dir, 'home'), 'TMPDIR': os.path.join(dir, 'tmp'),
-            'ACTIONS_RUNNER_HOOK_JOB_STARTED': HOOK, 'PATH': ':'.join(path), 'LANG': 'en_US.UTF-8',
+            'FORK_FLEET_SHARED': shared, 'ACTIONS_RUNNER_HOOK_JOB_STARTED': HOOK, 'PATH': ':'.join(path), 'LANG': 'en_US.UTF-8',
             'RUSTUP_HOME': os.path.join(HOME, '.rustup'), 'CARGO_HOME': os.path.join(HOME, '.cargo')}
 
 
@@ -166,9 +169,11 @@ def start(name, stdin, runs=RUNS, template=TEMPLATE, lock=LOCK, popen=subprocess
         clone(template, os.path.join(dir, 'runner'))
     for sub in ('home', 'tmp'):
         os.mkdir(os.path.join(dir, sub), 0o700)
+    shared = os.path.join(os.path.dirname(runs), 'shared')
+    os.makedirs(shared, 0o700, exist_ok=True)
     with open(os.path.join(dir, 'runner.log'), 'ab') as log:
         proc = popen([*CAFFEINATE, os.path.join(dir, 'runner', 'run.sh')], cwd=os.path.join(dir, 'runner'),
-                     env=job_env(dir, got), stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+                     env=job_env(dir, got, shared), stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
     with open(os.path.join(dir, 'pid'), 'x') as f:
         f.write(f'{proc.pid}\n')
 

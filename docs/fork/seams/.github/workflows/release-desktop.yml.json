@@ -17,15 +17,10 @@
     "uses: ./.github/actions/fork-setup-ci-deps",
     "with: # Fork: upstream's install, with no node_modules cache (signed output never comes from a cache).",
     "install-args: \"--filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...\"",
-    "cache-node-modules: \"false\""
-  ],
-  "announced": {
-    "since": "2026-12-24",
-    "added": [
-      "# Fork: the release pool's Mac keeps this build for its own signature check (fork-release-handoff.sh).",
-      "- name: Keep the build for the Mac's own signature check",
-      "if: inputs.platform == 'mac' && runner.environment != 'github-hosted'",
-      "run: bash .github/scripts/fork-release-handoff.sh release-publish"
-    ]
-  }
+    "cache-node-modules: \"false\"",
+    "# Fork: the release pool's Mac keeps this build for its own signature check (fork-release-handoff.sh).",
+    "- name: Keep the build for the Mac's own signature check",
+    "if: inputs.platform == 'mac' && runner.environment != 'github-hosted'",
+    "run: bash .github/scripts/fork-release-handoff.sh release-publish"
+  ]
 }
