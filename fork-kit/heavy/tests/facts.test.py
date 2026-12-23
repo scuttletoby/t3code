@@ -2651,6 +2651,22 @@ class AgentCosts(Case):
         self.assertEqual(self.file()['runs'][WRITER][-1], {'mb': 224, 'atMs': LATER_S * 1000})
         self.assertEqual(d['memory']['costMb'], learned_mb([320] + [200] * (RUNS_TO_LOWER - 1) + [224], WRITER))
 
+    def test_agents_above_their_usual_use_at_once_are_recorded_once_a_minute(self):
+        # #1816 item 6: agentsPerKeptGrowth needs how many agents are above their usual use at the same time, which
+        # the runs' peaks cannot show. A reading writes one line a minute at most: the live agents, the tagged ones
+        # and how far each tagged one is above its kind's usual use (largest first, none at or below it)
+        usual = RULE['kinds'][WRITER]['usualMb']
+        for i, demand in enumerate((usual + 500, usual - 100, usual + 40)):
+            self.m.agent(None, demand, unit=self.unit(i))
+        path = os.path.join(os.path.dirname(self.state()), 'agent-growth.jsonl')
+        for at in (NOW, NOW + datetime.timedelta(seconds=30), NOW + datetime.timedelta(seconds=61)):
+            self.facts('--kind', WRITER, '--fresh', now=at)
+            if at == NOW:                       # the line's own time: the fake clock, not the file system's
+                os.utime(path, (NOW_S, NOW_S))
+        with open(path) as f:
+            lines = [json.loads(x) for x in f]
+        self.assertEqual(lines, [{'atS': NOW_S + d, 'agents': 3, 'tagged': 3, 'growMb': [500, 40]} for d in (0, 61)])
+
     def test_a_scope_that_is_still_there_never_ends_even_when_its_demand_cannot_be_read(self):
         # memory.stat gone: the scope is not counted at all; unreadable (EACCES) or broken: it owes its full cost.
         # Either way its folder is still there, so it is no finished run and its last good reading stays.
