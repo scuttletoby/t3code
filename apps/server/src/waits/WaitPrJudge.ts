@@ -7,6 +7,7 @@ import type { OrchestrationProjectShell, PullRequestRef } from "@t3tools/contrac
 import { WaitPrSpec } from "@t3tools/contracts/waitFor";
 import { type Judgement, judgePrChecks, type PrSeen } from "@t3tools/shared/waitFor";
 import { PullRequestProviderError } from "@t3tools/source-control-core/server/PullRequestProvider";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
 import * as Result from "effect/Result";
@@ -89,8 +90,24 @@ function failedRead(
       `Pull request ${name} was not found: it may be deleted, its repository renamed or moved, or not readable with this host's login. Wait again with its current repository.`,
     );
   }
+  // Not a failure of the wait (as for PullRequestWatchReactor): it pauses until the host's limit
+  // lifts. T3's rate limiter (SourceControlRateLimit, GitHubQuota) refuses reads meanwhile
+  // without asking the host, and its own back-off gives `retryAt` when the host named none.
   if (provider?.reason === "rate-limited") {
-    return transient(`The host is limiting reads of ${name} (rate limit); it is read again later.`);
+    const retryAt =
+      provider.retryAt !== undefined && Number.isFinite(provider.retryAt)
+        ? provider.retryAt
+        : undefined;
+    const when =
+      retryAt === undefined
+        ? "later"
+        : `after ${DateTime.formatIso(DateTime.makeUnsafe(retryAt))}, when it lifts`;
+    return {
+      type: "failed",
+      message: `The host is limiting reads of ${name} (rate limit); it is read again ${when}.`,
+      permanent: false,
+      rateLimited: retryAt === undefined ? {} : { retryAt },
+    };
   }
   if (registering && (provider?.reason === "forbidden" || provider?.reason === "unauthenticated")) {
     return permanent(clip(`Pull request ${name} cannot be read: ${error.detail}`));

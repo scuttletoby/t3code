@@ -27,6 +27,7 @@ import {
   limitErrorWakes,
   joinedWakeMessage,
   messageText,
+  nextJudgeAt,
   nextWaitState,
   shouldPruneWait,
   storedBytes,
@@ -714,6 +715,45 @@ describe("nextWaitState: judging", () => {
       },
     });
     expect(ended.errorSince).toBeUndefined();
+  });
+
+  it("a rate-limited read never ends a wait before its deadline and restarts the grace (#2625)", () => {
+    const message = "The host is limiting reads (rate limit).";
+    const limited = judged({
+      type: "failed",
+      message,
+      permanent: false,
+      rateLimited: { retryAt: T0 + HOUR },
+    });
+    // Stored by an older version that counted rate limits: failing for longer than the grace.
+    const old = makeWait({ errorSince: iso(T0 - HOUR), lastError: "rate limit" });
+    const paused = nextWaitState(old, limited, T0, stateSettings)!.record;
+    expect(paused).toMatchObject({ state: "waiting", lastError: message });
+    expect(paused.errorSince).toBeUndefined();
+    expect(nextWaitState(paused, limited, T0 + 2 * HOUR, stateSettings)).toBeNull();
+    // Its deadline still applies.
+    const timedOut = nextWaitState(paused, limited, T0 + 24 * HOUR, stateSettings)!.record;
+    expect(timedOut.result?.outcome).toBe("timeout");
+  });
+
+  it("judges a rate-limited wait again when the limit lifts, within its deadline and an hour", () => {
+    const at = (retryAt: number | undefined, deadline = T0 + 24 * HOUR) =>
+      nextJudgeAt({
+        now: T0,
+        intervalMs: 120 * SECOND,
+        deadline,
+        judgement: {
+          type: "failed",
+          message: "rate limit",
+          permanent: false,
+          rateLimited: retryAt === undefined ? {} : { retryAt },
+        },
+      }) - T0;
+    expect(at(T0 + 40 * 60 * SECOND)).toBe(40 * 60 * SECOND);
+    expect(at(undefined)).toBe(120 * SECOND);
+    expect(at(T0 - HOUR)).toBe(120 * SECOND);
+    expect(at(T0 + 30 * HOUR)).toBe(HOUR);
+    expect(at(T0 + 40 * 60 * SECOND, T0 + 10 * 60 * SECOND)).toBe(10 * 60 * SECOND);
   });
 
   it("clears the error run on a good read", () => {
