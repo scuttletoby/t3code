@@ -2493,12 +2493,10 @@ class AgentCosts(Case):
         self.assertEqual(owed_of_two(), 2 * (usual - 250) + 2 * (writer - usual), 'too few runs: as before')
         for i in range(RUNS_TO_LOWER):
             self.finish(100 + i, 250, folder=fork, unit=untagged(100 + i))
+        self.assertEqual(owed_of_two(), 2 * (usual - 250), 'they owe their own use: no kept growth for them')
         self.assertEqual(self.runs()[WRITER], [2528] * 10, 'never in the tagged writers\' runs')
         with open(os.path.join(os.path.dirname(self.state()), 'agent-runs-untagged.json')) as f:
-            self.assertEqual(len([r for r in json.load(f)['runs'][WRITER] if r['mb'] == 256]), 10)
-        self.assertEqual(owed_of_two(), 2 * (usual - 250), 'they owe their own use: no kept growth for them')
-        with open(os.path.join(os.path.dirname(self.state()), 'agent-growth.jsonl')) as f:
-            self.assertEqual(json.loads(f.readlines()[-1])['untagged'], 2)
+            self.assertEqual([r['mb'] for r in json.load(f)['runs'][WRITER]], [256] * 10)   # the 10th: ended above
 
     def test_a_kit_before_v4_beside_this_one_never_drops_projects_and_the_learned_costs_carry_over(self):
         # 12-23: after an update, heavy jobs started before it and a test of an old version ran `heavy facts` of a
@@ -2702,6 +2700,7 @@ class AgentCosts(Case):
         usual = RULE['kinds'][WRITER]['usualMb']
         for i, demand in enumerate((usual + 500, usual - 100, usual + 40)):
             self.m.agent(None, demand, unit=self.unit(i))
+        self.m.agent(None, usual + 200, unit='t3code-claude-0000000a.scope')     # untagged (an orchestrator): #1816
         box = MANAGER + '/app.slice/app-t3code.slice'                   # T3's whole agents slice: its demand
         self.m.write(box + '/memory.stat', f'anon {(3 * usual + 440) * MB}\nfile 999999999\nshmem 0\n')
         path = os.path.join(os.path.dirname(self.state()), 'agent-growth.jsonl')
@@ -2711,8 +2710,10 @@ class AgentCosts(Case):
                 os.utime(path, (NOW_S, NOW_S))
         with open(path) as f:
             lines = [json.loads(x) for x in f]
-        self.assertEqual([{k: x[k] for k in ('atS', 'agents', 'tagged', 'growMb')} for x in lines],
-                         [{'atS': NOW_S + d, 'agents': 3, 'tagged': 3, 'growMb': [500, 40]} for d in (0, 16)])
+        self.assertEqual([{k: x[k] for k in ('atS', 'agents', 'tagged', 'growMb', 'untagged', 'otherGrowMb')}
+                          for x in lines],
+                         [{'atS': NOW_S + d, 'agents': 4, 'tagged': 3, 'growMb': [500, 40], 'untagged': 1,
+                           'otherGrowMb': [200]} for d in (0, 16)])
         for x in lines:
             self.assertEqual(x['agentsMb'], 3 * usual + 440)
             self.assertIsInstance(x['availableMb'], int)
