@@ -1167,13 +1167,30 @@ class ReleasePool(unittest.TestCase):
         self.assertIsNone(ff.refused(CFG, release_env(), PUSH))
         self.assertIsNone(ff.run_refused(CFG, FakeGitHub(), a_run(event='workflow_dispatch', path=RELEASE)))
 
+    def test_a_push_release_on_main_is_trusted_and_the_rescues_re_run_of_it(self):
+        """#2573 option 2: a push to main by the owner may use the Mac (route keeps its first attempt hosted), and so
+        may the rescue's one re-run of it (attempt 2, triggered by github-actions)."""
+        push = release_env(GITHUB_EVENT_NAME='push')
+        rescued = dict(push, GITHUB_TRIGGERING_ACTOR=ff.RESCUER, GITHUB_RUN_ATTEMPT='2')
+        self.assertIsNone(ff.refused(CFG, push, PUSH))
+        self.assertIsNone(ff.refused(CFG, rescued, PUSH))
+        for run in (a_run(path=RELEASE), a_run(path=RELEASE, attempt=2, triggering=ff.RESCUER)):
+            self.assertIsNone(ff.run_refused(CFG, FakeGitHub(), run))
+
     def test_every_other_release_run_is_refused(self):
         follow = f'{REPO}/.github/workflows/fork-follow.yml@refs/heads/main'
+        push = release_env(GITHUB_EVENT_NAME='push')
         cases = {
             'the upstream sync\'s release (a workflow_call carries the caller\'s workflow ref)':
                 (env(GITHUB_EVENT_NAME='schedule', GITHUB_WORKFLOW_REF=follow), PUSH),
             'the sync\'s release when its caller was started by hand': (release_env(GITHUB_WORKFLOW_REF=follow), PUSH),
-            'a push run of the release workflow': (release_env(GITHUB_EVENT_NAME='push'), PUSH),
+            'a push run\'s attempt 3 by github-actions (the rescue after the Mac)': (
+                dict(push, GITHUB_TRIGGERING_ACTOR=ff.RESCUER, GITHUB_RUN_ATTEMPT='3'), PUSH),
+            'a push to another branch': (dict(push, GITHUB_REF='refs/heads/fork/x',
+                                              GITHUB_WORKFLOW_REF=f'{REPO}/{RELEASE}@refs/heads/fork/x'), PUSH),
+            'a push the upstream sync made': (dict(push, GITHUB_SHA=SYNCED), PUSH),
+            'a stranger\'s push': (dict(push, GITHUB_ACTOR='someone', GITHUB_TRIGGERING_ACTOR='someone'), PUSH),
+            'a push to another repository': (push, {'repository': {'full_name': 'someone/t3code'}}),
             'a pull request run of the release workflow': (release_env(**PR_ENV), pr()),
             'a manual run of another branch': (release_env(GITHUB_REF='refs/heads/fork/x',
                                                            GITHUB_WORKFLOW_REF=f'{REPO}/{RELEASE}@refs/heads/fork/x'),
@@ -1195,9 +1212,14 @@ class ReleasePool(unittest.TestCase):
                           'the rescue\'s re-run': a_run(event='workflow_dispatch', path=RELEASE, attempt=2,
                                                         triggering='github-actions[bot]'),
                           'a manual run of another branch': a_run(event='workflow_dispatch', path=RELEASE,
-                                                                  branch='fork/x')}.items():
+                                                                  branch='fork/x'),
+                          'a push run\'s attempt 3 by github-actions': a_run(path=RELEASE, attempt=3,
+                                                                             triggering=ff.RESCUER),
+                          'a pull request run': a_run(event='pull_request', path=RELEASE, prs=(7,))}.items():
             with self.subTest(name):
-                self.assertIsNotNone(ff.run_refused(CFG, FakeGitHub(), run))
+                gh = FakeGitHub()
+                gh.own_pr()   # an owner's pull request of this repository: still never the release pool
+                self.assertIsNotNone(ff.run_refused(CFG, gh, run))
 
     def test_the_config_is_checked(self):
         def broken(change):
@@ -1247,6 +1269,18 @@ class ReleasePool(unittest.TestCase):
     def test_route_sends_the_macos_jobs_to_a_free_mac(self):
         got, _ = self.route(beat=beacon(1), e=release_env(GITHUB_RUN_ATTEMPT='3'))
         self.assertEqual(got, {k: mac_labels(k, attempt=3) for k in RELEASE_KEYS})
+
+    def test_route_keeps_a_push_runs_first_attempt_hosted_and_gives_its_re_run_the_mac(self):
+        push = release_env(GITHUB_EVENT_NAME='push')
+        self.assertEqual(self.route(beat=beacon(1), e=push)[0], {})
+        rescued = dict(push, GITHUB_TRIGGERING_ACTOR=ff.RESCUER, GITHUB_RUN_ATTEMPT='2')
+        self.assertEqual(self.route(beat=beacon(1), e=rescued)[0], {k: mac_labels(k, attempt=2) for k in RELEASE_KEYS})
+        for name, kw in {'the Mac is busy': dict(beat=beacon(0)),
+                         'the Mac is off or asleep (a stale heartbeat)': dict(beat=beacon(1, at=T0 - 3600)),
+                         'a pull request run': dict(beat=beacon(1), e=release_env(**PR_ENV, GITHUB_RUN_ATTEMPT='2'),
+                                                    event=pr())}.items():
+            with self.subTest(name):
+                self.assertEqual(self.route(**dict({'e': rescued}, **kw))[0], {})
 
     def test_route_keeps_everything_hosted_otherwise(self):
         stale = beacon(1, at=T0 - CFG['beacon_fresh_seconds'] - 1)
@@ -1340,6 +1374,17 @@ class ReleasePool(unittest.TestCase):
                 got, _ = quiet(ff.gate, CFG, e, stop=lambda why: stops.append(why) or 1, release_check=check)
             return got, len(stops), asked
         self.assertEqual(gate({'ref': 'main', 'publish': 'false'}), (0, 0, []))
+        with tempfile.TemporaryDirectory() as d:   # a push run builds its pushed commit, which must be on main
+            path = os.path.join(d, 'event.json')
+            with open(path, 'w') as f:
+                json.dump(PUSH, f)
+            for on_main, want in ((True, 0), (False, 1)):
+                asked = []
+                e = release_env(GITHUB_EVENT_NAME='push', GITHUB_TRIGGERING_ACTOR=ff.RESCUER, GITHUB_RUN_ATTEMPT='2',
+                                GITHUB_EVENT_PATH=path, FORK_FLEET_RUN='5', FORK_FLEET_ATTEMPT='2')
+                got, _ = quiet(ff.gate, CFG, e, stop=lambda why: 1,
+                               release_check=lambda cfg, sha: asked.append(sha) or (None if on_main else 'not on main'))
+                self.assertEqual((got, asked), (want, [SHA]))
         self.assertEqual(gate({'ref': SHA}), (0, 0, [SHA]))
         for name, (inputs, on_main) in {'a commit not on main': ({'ref': SHA}, False),
                                         'a branch': ({'ref': 'fork/x'}, True),
@@ -1486,9 +1531,50 @@ class ReleasePool(unittest.TestCase):
                         'queue times.'}]
         return gh, run
 
-    def hosted_rescue(self, gh, run):
-        got, log = quiet(ff.rescue_release, CFG, {'RELEASE_RUN_ID': str(run['id'])}, gh)
+    def hosted_rescue(self, gh, run, **e):
+        got, log = quiet(ff.rescue_release, CFG, {'RELEASE_RUN_ID': str(run['id']), **e}, gh, now=lambda: T0)
         return got, gh.writes(), log
+
+    def test_the_rescue_sends_a_push_run_github_lost_to_a_free_mac(self):
+        """#2573 option 2: no hosted runner took the push run's macOS build, and the Mac reports a free slot: the
+        rescue re-runs the run's route (and so every job that needs it), whose attempt 2 gives the Mac's labels."""
+        gh, run = self.lost_release()
+        got, writes, log = self.hosted_rescue(gh, run, **{MAC['beacon']: beacon(1)})
+        self.assertEqual((got, writes), (0, [('POST', 'actions/jobs/157490979561/rerun')]))
+        self.assertIn('GitHub had no hosted runner for Desktop macOS arm64 / Build macOS arm64', log)
+
+    def test_the_rescue_keeps_a_lost_release_hosted_when_the_mac_cannot_take_it(self):
+        cases = {
+            'the Mac is busy (no free slot)': (dict(free=0), None),
+            'the Mac is off or asleep (a stale heartbeat)': (dict(free=1, at=T0 - CFG['beacon_fresh_seconds'] - 1),
+                                                             None),
+            'the Mac never reported': (None, None),
+            'the release setting is github': (dict(free=1), lambda gh, run: None),
+            'a manual run (its route already asked for the Mac)': (
+                dict(free=1), lambda gh, run: run.update(event='workflow_dispatch')),
+            'a Windows job was lost too': (
+                dict(free=1), lambda gh, run: gh.jobs[run['id']][5].update(
+                    runner_name='', steps=[], status='completed', conclusion='cancelled') or gh.annotations.update(
+                    {157492291221: gh.annotations[157492291344]})),
+        }
+        for name, (beat, change) in cases.items():
+            with self.subTest(name):
+                gh, run = self.lost_release()
+                if change:
+                    change(gh, gh.runs[run['id']])
+                e = {} if beat is None else {MAC['beacon']: beacon(beat['free'], at=beat.get('at', T0))}
+                if name == 'the release setting is github':
+                    e['FLEET_MODE'] = 'github'
+                got, writes, _ = self.hosted_rescue(gh, gh.runs[run['id']], **e)
+                self.assertEqual((got, writes), (0, [('POST', 'actions/runs/51011622960/rerun-failed-jobs')]))
+
+    def test_the_rescue_never_sends_a_pull_request_run_to_the_mac(self):
+        gh, run = self.lost_release()
+        gh.runs[run['id']].update(event='pull_request', head_branch='fork/x', pull_requests=[{'number': 7}])
+        gh.own_pr()
+        got, writes, log = self.hosted_rescue(gh, gh.runs[run['id']], **{MAC['beacon']: beacon(1)})
+        self.assertEqual((got, writes), (0, []))
+        self.assertIn('not re-run', log)
 
     def test_the_rescue_re_runs_once_a_release_whose_hosted_job_github_never_took(self):
         gh, run = self.lost_release()
@@ -1537,6 +1623,19 @@ class ReleasePool(unittest.TestCase):
         self.assertIn('serves .github/workflows/fork-release.yml only', log)
         self.assertEqual([n for n, _ in fake.started], [f'{MAC["label"]}-11'])
         self.assertEqual(fake.fits_asked, [CFG['release']['jobs'][0]['memory_mb']])
+
+    def test_the_mac_dispatcher_starts_a_runner_for_the_rescues_re_run_of_a_push_and_never_a_pull_request(self):
+        fake = FakeLauncher(MAC['name'])
+        hosts = {MAC['name']: ff.Host(MAC, run=fake.run)}
+        gh = FakeGitHub()
+        gh.add(a_run(5, path=RELEASE, attempt=2, triggering=ff.RESCUER),
+               a_job(11, mac_labels('mac_build', attempt=2)))
+        gh.add(a_run(6, event='pull_request', path=RELEASE, branch='fork/x', prs=(7,)),
+               a_job(12, mac_labels('mac_build', nonce='1' * 16)))
+        gh.own_pr()
+        _, log = quiet(ff.dispatch_pass, CFG, gh, hosts, ff.new_state(), now=lambda: T0)
+        self.assertIn("a 'pull_request' run of the release workflow", log)
+        self.assertEqual([n for n, _ in fake.started], [f'{MAC["label"]}-11'])
 
 
 class WorkerAboveMac(unittest.TestCase):
@@ -6588,6 +6687,14 @@ class Wiring(unittest.TestCase):
         self.assertEqual(job['steps'][-1]['env'], {'FLEET_MODE': f'${{{{ vars.{CFG["variable"]} }}}}',
                                                    'GITHUB_TOKEN': '${{ github.token }}'})
         self.assertEqual(job['steps'][-1]['run'], 'python3 -I .github/scripts/fork-fleet.py sweep')
+
+    def test_the_rescue_knows_the_release_route_and_reads_the_macs_heartbeat(self):
+        self.assertEqual(self.release['jobs']['route']['name'], ff.ROUTE_JOB)
+        step = self.sweep['jobs']['rescue_release']['steps'][-1]
+        rel = CFG['release']
+        self.assertEqual({k: step['env'].get(k) for k in ('FLEET_MODE', rel['pool']['beacon'])},
+                         {'FLEET_MODE': f'${{{{ vars.{rel["variable"]} }}}}',
+                          rel['pool']['beacon']: f'${{{{ vars.{rel["pool"]["beacon"]} }}}}'})
 
     def test_the_release_caller_grants_what_fork_tests_asks(self):
         """A called workflow fails to start when a job, even a skipped one, asks for more than the caller grants."""
