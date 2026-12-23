@@ -1168,8 +1168,8 @@ class ReleasePool(unittest.TestCase):
         self.assertIsNone(ff.run_refused(CFG, FakeGitHub(), a_run(event='workflow_dispatch', path=RELEASE)))
 
     def test_a_push_release_on_main_is_trusted_and_the_rescues_re_run_of_it(self):
-        """#2573 option 2: a push to main by the owner may use the Mac (route keeps its first attempt hosted), and so
-        may the rescue's one re-run of it (attempt 2, triggered by github-actions)."""
+        """A push to main by the owner may use the Mac from its first attempt, and so may the rescue's one re-run of it
+        (attempt 2, triggered by github-actions)."""
         push = release_env(GITHUB_EVENT_NAME='push')
         rescued = dict(push, GITHUB_TRIGGERING_ACTOR=ff.RESCUER, GITHUB_RUN_ATTEMPT='2')
         self.assertIsNone(ff.refused(CFG, push, PUSH))
@@ -1270,17 +1270,23 @@ class ReleasePool(unittest.TestCase):
         got, _ = self.route(beat=beacon(1), e=release_env(GITHUB_RUN_ATTEMPT='3'))
         self.assertEqual(got, {k: mac_labels(k, attempt=3) for k in RELEASE_KEYS})
 
-    def test_route_keeps_a_push_runs_first_attempt_hosted_and_gives_its_re_run_the_mac(self):
+    def test_route_sends_a_push_run_to_a_free_mac_from_its_first_attempt(self):
+        """Mac first (owner decision 2026-12-23): no push release waits for GitHub to give up on a hosted runner. The
+        rescue's re-run from route (attempt 2) asks again; the way back is GitHub-hosted whenever the Mac is not free."""
         push = release_env(GITHUB_EVENT_NAME='push')
-        self.assertEqual(self.route(beat=beacon(1), e=push)[0], {})
+        self.assertEqual(self.route(beat=beacon(1), e=push)[0], {k: mac_labels(k, attempt=1) for k in RELEASE_KEYS})
         rescued = dict(push, GITHUB_TRIGGERING_ACTOR=ff.RESCUER, GITHUB_RUN_ATTEMPT='2')
         self.assertEqual(self.route(beat=beacon(1), e=rescued)[0], {k: mac_labels(k, attempt=2) for k in RELEASE_KEYS})
-        for name, kw in {'the Mac is busy': dict(beat=beacon(0)),
-                         'the Mac is off or asleep (a stale heartbeat)': dict(beat=beacon(1, at=T0 - 3600)),
-                         'a pull request run': dict(beat=beacon(1), e=release_env(**PR_ENV, GITHUB_RUN_ATTEMPT='2'),
-                                                    event=pr())}.items():
-            with self.subTest(name):
-                self.assertEqual(self.route(**dict({'e': rescued}, **kw))[0], {})
+        for e in (push, rescued):
+            for name, kw in {'the Mac is busy': dict(beat=beacon(0)),
+                             'the Mac is off or asleep (a stale heartbeat)': dict(beat=beacon(1, at=T0 - 3600)),
+                             'the setting is github': dict(beat=beacon(1), mode='github'),
+                             'a push the upstream sync made': dict(beat=beacon(1), e=dict(e, GITHUB_SHA=SYNCED)),
+                             'a commit not on main': dict(beat=beacon(1), on_main=False),
+                             'a pull request run': dict(beat=beacon(1), e=release_env(
+                                 **PR_ENV, GITHUB_RUN_ATTEMPT=e['GITHUB_RUN_ATTEMPT']), event=pr())}.items():
+                with self.subTest(name, attempt=e['GITHUB_RUN_ATTEMPT']):
+                    self.assertEqual(self.route(**dict({'e': e}, **kw))[0], {})
 
     def test_route_judges_the_heartbeat_when_the_run_read_its_vars(self):
         """GitHub reads a run's vars when it starts; route runs after preflight. A heartbeat 100 s old when the run
@@ -1467,6 +1473,25 @@ class ReleasePool(unittest.TestCase):
             with self.subTest(name):
                 got, writes, _ = self.rescue(run, *jobs)
                 self.assertEqual((got, writes), (0, [('POST', 'actions/runs/5/rerun-failed-jobs')]))
+
+    def test_a_push_run_the_mac_did_not_finish_ends_github_hosted(self):
+        """Mac first: a push run's first attempt on the Mac that failed, or that no runner took (the Mac slept), has
+        its failed jobs re-run GitHub-hosted (attempt 2: route does not run again). When GitHub then loses that
+        hosted job too, nothing re-runs it again: a person's (or the next push's) release."""
+        bound = CFG['release']['stuck_seconds']
+        push = dict(path=RELEASE, status='completed')
+        for name, job in {'the build failed on the Mac': a_job(11, mac_labels('mac_build'), status='completed',
+                                                               runner='r', conclusion='failure', completed=T0 + 60),
+                          'the Mac slept (no runner took it)': a_job(11, mac_labels('mac_build'), status='completed',
+                                                                     conclusion='cancelled', completed=T0 + bound)}.items():
+            with self.subTest(name):
+                got, writes, _ = self.rescue(a_run(**push, conclusion='failure'), job)
+                self.assertEqual((got, writes), (0, [('POST', 'actions/runs/5/rerun-failed-jobs')]))
+        gh, run = self.lost_release()
+        gh.runs[run['id']].update(run_attempt=2, triggering_actor={'login': ff.RESCUER})
+        got, writes, log = self.hosted_rescue(gh, gh.runs[run['id']], **{MAC['beacon']: beacon(1)})
+        self.assertEqual((got, writes), (0, []))
+        self.assertIn('This release is lost', log)
 
     def test_the_rescue_never_re_runs_another_red_of_the_release(self):
         """Nightly audit #2220: a release whose tests went red gets no retry (and no publish on a flaky pass) only
