@@ -84,7 +84,11 @@ type PrState = {
   error?: PullRequestService.PullRequestError;
 };
 
-const providerError = (reason: PullRequestProviderError["reason"], detail: string) =>
+const providerError = (
+  reason: PullRequestProviderError["reason"],
+  detail: string,
+  retryAt?: number,
+) =>
   new PullRequestOperationError({
     operation: "detail",
     detail,
@@ -94,6 +98,7 @@ const providerError = (reason: PullRequestProviderError["reason"], detail: strin
       operation: "getChangeRequest",
       reason,
       detail,
+      ...(retryAt === undefined ? {} : { retryAt }),
     }),
   });
 
@@ -371,7 +376,7 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
   );
 
   it.effect(
-    "rate limited or host down: kept waiting, then check_error after the grace, joined per thread, never met",
+    "host down: check_error after the grace; rate limited: paused until the reset, never ended by it",
     () => {
       const host = fakeHost();
       const send = recordingDelivery();
@@ -384,10 +389,11 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
         yield* register(service, prWait({ number: 7, until: "merged" }));
         yield* register(service, prWait({ number: 8, until: "merged" }));
 
-        // The host answers with its rate limit for one, and is down for the other.
+        // The host's hourly limit is used up for one (it lifts in 40 min); the other's host is down.
+        const reset = NOW + SWEEP + 40 * MINUTE;
         host.prs.set("acme/widgets#7", {
           state: "merged",
-          error: providerError("rate-limited", "API rate limit exceeded"),
+          error: providerError("rate-limited", "API rate limit exceeded", reset),
         });
         host.prs.set("acme/widgets#8", {
           state: "merged",
@@ -395,24 +401,43 @@ it.layer(NodeServices.layer)("WaitPrJudge", (it) => {
         });
         yield* TestClock.adjust(SWEEP);
         assert.deepStrictEqual(yield* service.judgeDue(), { judged: 2, ended: 0 });
-        const errors = (yield* storedWaits(filePath)).map((wait) => wait.lastError);
-        assert.deepStrictEqual(errors, [
-          "The host is limiting reads of acme/widgets#7 (rate limit); it is read again later.",
-          "Pull request acme/widgets#8 could not be read: HTTP 502 from the host",
-        ]);
+        const first = yield* storedWaits(filePath);
+        assert.deepStrictEqual(
+          first.map((wait) => [wait.lastError, wait.errorSince === undefined]),
+          [
+            [
+              "The host is limiting reads of acme/widgets#7 (rate limit); it is read again after 2026-11-15T12:42:00.000Z, when it lifts.",
+              true,
+            ],
+            ["Pull request acme/widgets#8 could not be read: HTTP 502 from the host", false],
+          ],
+        );
 
+        const readsBefore = host.reads.length;
         for (let minute = 0; minute < 16; minute += 2) {
           yield* TestClock.adjust(SWEEP);
           yield* service.judgeDue();
         }
-        const ended = yield* storedWaits(filePath);
+        // Only the host that is down was read during the pause, and only its wait ended.
+        assert.isTrue(host.reads.slice(readsBefore).every((read) => read.includes("#8")));
+        const later = yield* storedWaits(filePath);
         assert.deepStrictEqual(
-          ended.map((wait) => wait.result?.outcome),
-          ["check_error", "check_error"],
+          later.map((wait) => [wait.state, wait.result?.outcome]),
+          [
+            ["waiting", undefined],
+            ["delivering", "check_error"],
+          ],
         );
         yield* service.deliverDue();
         assert.strictEqual(send.sent.length, 1);
-        assert.match(send.sent[0]!.messageId, /:joined:2$/u);
+        assert.notMatch(send.sent[0]!.messageId, /:joined:/u);
+
+        // After the reset the read goes through and the wait ends as met.
+        host.prs.set("acme/widgets#7", { state: "merged" });
+        yield* TestClock.setTime(reset);
+        yield* service.judgeDue();
+        const met = (yield* storedWaits(filePath))[0]!;
+        assert.strictEqual(met.result?.outcome, "merged");
       }).pipe(Effect.provide(Layer.merge(host.layer, ServerSettingsService.layerTest(ON))));
     },
   );
