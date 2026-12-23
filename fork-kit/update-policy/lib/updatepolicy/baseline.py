@@ -13,6 +13,8 @@ check(host, settings, state, now) returns the drift lines ([]: none):
   from outside and for each of baseline.sshUsers (`sshd -T -C`, so Match blocks count);
 - no disk of baseline.diskPaths fuller than baseline.diskPercent;
 - no backup of baseline.backups older than its maxHours (its stamp file's time);
+- each folder of baseline.subvolumes is a btrfs subvolume of its own (so the snapshots of the subvolume it sits in
+  leave it out), and no `<folder>.new` or `<folder>.old` of a half-finished conversion is beside it;
 - the failed-login follower (update-policy-logins.service) runs, and its last alert went out.
 
 watch() is the part of it the tick runs every 5 minutes (disk, ports, backups): each finding is alerted when it is
@@ -22,7 +24,7 @@ backup did not come; the tick runs anyway.
 A fact it cannot read is drift too ("cannot read ..."), never a pass, and one check that breaks never stops the
 others.
 """
-import datetime, ipaddress, os, re
+import datetime, ipaddress, os, re, stat
 
 from updatepolicy import aptconf, settings as settings_mod, tick
 
@@ -304,6 +306,37 @@ def backups_drift(host, s, now):
     return [line for _key, line in backups_found(host, s, now)]
 
 
+SUBVOL_INO = 256       # BTRFS_FIRST_FREE_OBJECTID: the inode of every btrfs subvolume's root folder
+LEFTOVERS = ('.new', '.old')
+
+
+def subvolumes_drift(host, s):
+    """Each folder of baseline.subvolumes is the root of a btrfs subvolume of its own: inode 256 and a device number
+    of its own (btrfs gives every subvolume one), so a snapshot of the subvolume it sits in (btrbk, snapper) leaves
+    everything below it out. Drift: it is missing, a link, or a plain folder (never converted, or a tool deleted the
+    subvolume and made the folder again: the next files would land in the snapshots), and a `<folder>.new` or
+    `<folder>.old` beside it, which a conversion that stopped half-way leaves."""
+    out = []
+    for path in s['baseline']['subvolumes']:
+        try:
+            st, up = os.lstat(host.p(path)), os.stat(host.p(os.path.dirname(path)))
+        except FileNotFoundError:
+            out.append(f'{path} does not exist (it should be a btrfs subvolume of its own)')
+            st = None
+        except OSError as e:
+            out.append(f'cannot read {path} ({e.strerror})')
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            out.append(f'{path} is not a folder (it should be a btrfs subvolume of its own)')
+        elif st is not None and (st.st_ino != SUBVOL_INO or st.st_dev == up.st_dev):
+            out.append(f'{path} is a plain folder, not a btrfs subvolume of its own: what is in it is in the '
+                       f'snapshots of the one it sits in')
+        for end in LEFTOVERS:
+            if os.path.lexists(host.p(path + end)):
+                out.append(f'{path}{end} is beside {path}: a conversion stopped half-way (compare, then remove it)')
+    return out
+
+
 WATCH_EVENTS = (('port ', 'new-port'), ('disk ', 'disk-full'), ('backup ', 'backup-missed'))
 
 
@@ -362,6 +395,7 @@ def check(host, m, s, state, now):
                      ('sshd\'s settings', lambda: ssh_drift(host, s)),
                      ('the disks', lambda: disk_drift(host, s)),
                      ('the backups', lambda: backups_drift(host, s, now)),
+                     ('the subvolumes', lambda: subvolumes_drift(host, s)),
                      ('the failed-login follower', lambda: logins_drift(host, m)),
                      ('the alert channel', lambda: alert_drift(s))):
         lines += _guarded(name, fn)
