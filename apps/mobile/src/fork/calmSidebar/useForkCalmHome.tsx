@@ -1,7 +1,7 @@
 /**
  * Fork (calm sidebar): the phone home list's calm view (rules: calmHome.logic.ts), one hook call
- * and one props spread in HomeScreen. `listProps` is `{}` while the calm view is off. While this
- * device's assistant chat view switch is on, the assistant's role row is drawn as a card.
+ * and one props spread in HomeScreen. The assistant is left out of the list with the calm view on or
+ * off: its face is over it (fork/assistantFace). `listProps` is `{}` with neither.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { useAtomValue } from "@effect/atom-react";
@@ -15,8 +15,7 @@ import {
   SwipeRowActivationContext,
 } from "../../features/home/swipe-row-activation";
 import type { ThreadListRowItem } from "../../features/threads/threadList";
-import { useAssistantChatView } from "../assistantLook/assistantLookDeviceStore";
-import { AssistantCard } from "./AssistantCard";
+import { scopedThreadKey } from "../../lib/scopedEntities";
 import {
   calmGroupWakeKeys,
   calmHomeLayout,
@@ -29,7 +28,7 @@ import {
 } from "./calmHome.logic";
 import { useCalmHomeSwitch } from "./calmHomeDeviceStore";
 import { CALM_HOME_ENABLED_KEY, CALM_HOME_OTHER_EXPANDED_KEY } from "./calmHomeStore";
-import { forkThreadRolesAtom } from "./threadRolesAtom";
+import { forkShownAssistantAtom, forkThreadRolesAtom } from "./threadRolesAtom";
 
 type RowInfo = { readonly item: CalmHomeListItem };
 
@@ -48,7 +47,7 @@ export function useForkCalmHome(
 ): ForkCalmHome {
   const [enabled] = useCalmHomeSwitch(CALM_HOME_ENABLED_KEY);
   const [expanded, setExpanded] = useCalmHomeSwitch(CALM_HOME_OTHER_EXPANDED_KEY);
-  const [assistantCard] = useAssistantChatView();
+  const assistant = useAtomValue(forkShownAssistantAtom);
   const roles = useAtomValue(calmRolesAtom(enabled, forkThreadRolesAtom));
   const searching = props.searchQuery.trim().length > 0;
   return {
@@ -66,7 +65,10 @@ export function useForkCalmHome(
           openThreadKey,
           now,
           scopeTitle: scope?.title ?? null,
-          assistantCard,
+          assistantKey:
+            assistant === null
+              ? null
+              : scopedThreadKey(assistant.environmentId, assistant.threadId),
         });
       const layout = layoutFor(expanded);
       if (layout.kind === "off") return {};
@@ -79,18 +81,14 @@ export function useForkCalmHome(
         if (activation !== null && wake !== null) activation.activate(wake);
         setExpanded(next);
       };
-      return calmHomeListProps<Info>(layout, (info, group, card) => (
+      return calmHomeListProps<Info>(layout, (info, group) => (
         <CalmRowActivation aliases={layout.aliases}>
-          {group === null && card === null ? (
+          {group === null ? (
             renderRow(info)
           ) : (
             <View>
-              {card === null ? (
-                renderRow(info)
-              ) : (
-                <AssistantCard card={card}>{renderRow(info)}</AssistantCard>
-              )}
-              {group === null ? null : <CalmGroupRow group={group} onToggle={toggle} />}
+              {renderRow(info)}
+              <CalmGroupRow group={group} onToggle={toggle} />
             </View>
           )}
         </CalmRowActivation>

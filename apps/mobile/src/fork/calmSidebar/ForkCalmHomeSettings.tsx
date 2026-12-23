@@ -26,8 +26,8 @@ export function ForkCalmHomeSettings() {
         />
       </SettingsSection>
       <Text className="px-2 text-sm text-foreground-muted">
-        Show the assistant and project orchestrator threads on top and fold the other threads into
-        one group. Search shows every thread. This switch is for this device only.
+        Show the project orchestrator threads on top and fold the other threads into one group.
+        Search shows every thread. This switch is for this device only.
       </Text>
       <ForkThreadRolesSettings />
     </View>
