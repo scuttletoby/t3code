@@ -9,19 +9,14 @@
     "if: ${{ inputs.platform == 'linux' }}",
     "run: test ! -f /etc/apt/sources.list.d/ubuntu.sources || printf '%s\\n' 'Dir::Etc::sourcelist \"/etc/apt/sources.list.d/ubuntu.sources\";' 'Dir::Etc::sourceparts \"/dev/null\";' | sudo tee /etc/apt/apt.conf.d/99-fork-ubuntu-sources-only > /dev/null",
     "# A runner label, or a JSON list of labels (fork-release.yml's release pool: its label and this job's own).",
-    "runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}"
-  ],
-  "announced": {
-    "since": "2026-12-23",
-    "added": [
-      "if: runner.environment == 'github-hosted'",
-      "# Fork: on the release pool (a fleet runner) the fork's copy, which restores Vite+ and saves caches on GitHub-hosted runners only (#2663).",
-      "- name: Setup dependencies on the release pool",
-      "if: runner.environment != 'github-hosted'",
-      "uses: ./.github/actions/fork-setup-ci-deps",
-      "with: # Fork: upstream's install, with no node_modules cache (signed output never comes from a cache).",
-      "install-args: \"--filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...\"",
-      "cache-node-modules: \"false\""
-    ]
-  }
+    "runs-on: ${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}",
+    "if: runner.environment == 'github-hosted'",
+    "# Fork: on the release pool (a fleet runner) the fork's copy, which restores Vite+ and saves caches on GitHub-hosted runners only (#2663).",
+    "- name: Setup dependencies on the release pool",
+    "if: runner.environment != 'github-hosted'",
+    "uses: ./.github/actions/fork-setup-ci-deps",
+    "with: # Fork: upstream's install, with no node_modules cache (signed output never comes from a cache).",
+    "install-args: \"--filter=@t3tools/desktop... --filter=t3... --filter=@t3tools/scripts...\"",
+    "cache-node-modules: \"false\""
+  ]
 }
