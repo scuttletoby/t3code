@@ -12,6 +12,7 @@ import {
 import { selectThreadPanelOpen, useRightPanelStore } from "../../rightPanelStore";
 import { observeResize } from "../../lib/observeResize";
 import type { ScopedThreadRef } from "@t3tools/contracts";
+import { useForkFaceRow } from "../fork/assistantPanel/useForkFaceRow"; // Fork (assistant panel)
 
 function panelWidthTransitions(element: HTMLElement) {
   const panels = element
@@ -202,6 +203,7 @@ export function ChatCanvas({
     detailsCardTopInset: model.detailsCardTopInset,
     preferredDetailsCard: model.preferredDetailsCard,
     detailsCardPlacement: model.detailsCardPlacement,
+    ...useForkFaceRow(model, threadRef), // Fork (assistant panel)
   };
   const { layout } = context;
   const frame = layout.overlapsChat ? layout.frame : null;
