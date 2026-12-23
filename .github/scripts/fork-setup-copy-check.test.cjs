@@ -168,7 +168,12 @@ const FORK_CLAUSE = {
   // Fork: a restored Vite+ is used only when its vp runs ("Check cached Vite+"); else setup-vp installs.
   "Use cached Vite+": [[" && steps.vp_check.outputs.usable == 'true'", ""]],
   "Setup Vite+": [[" || steps.vp_check.outputs.usable != 'true'", ""]],
-  "Restore pnpm store": [[" && steps.node_modules_cache.outputs.cache-hit != 'true'", ""]],
+  "Restore pnpm store": [
+    [
+      " && steps.node_modules_cache.outputs.cache-hit != 'true' && steps.pool_store.outputs.dir == ''",
+      "",
+    ],
+  ],
   "Save lockfile verification": [[HOSTED, ""]],
   // Fork: the install runs again when it stalls (install.cjs).
   "Install dependencies": [
@@ -306,6 +311,53 @@ test("a restore without a hit leaves no partial node_modules behind", () => {
   assert.ok(!fs.existsSync(path.join(dir, "apps/web/node_modules")));
   assert.ok(fs.existsSync(path.join(dir, "apps/web/src/keep.ts")));
   assert.ok(fs.existsSync(path.join(dir, "keep.txt")));
+});
+
+test("the release pool's pnpm store outlives the job, nothing restores into it, and an oversized one starts again", () => {
+  const keep = byName("Keep the pnpm store on the release pool");
+  assert.ok(index("Keep the pnpm store on the release pool") < index("Resolve pnpm store"));
+  assert.ok(byName("Restore pnpm store").if.includes("steps.pool_store.outputs.dir == ''"));
+  const run = (env) => {
+    const dir = tmp();
+    const files = { env: path.join(dir, "env"), out: path.join(dir, "out") };
+    fs.mkdirSync(path.join(dir, "home"));
+    const result = spawnSync("bash", ["-c", keep.run], {
+      env: {
+        ...process.env,
+        HOME: path.join(dir, "home"),
+        GITHUB_ENV: files.env,
+        GITHUB_OUTPUT: files.out,
+        ...env(dir),
+      },
+      encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    const read = (file) => (fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "");
+    return {
+      dir,
+      env: read(files.env),
+      out: read(files.out),
+      home: fs.readdirSync(path.join(dir, "home")),
+    };
+  };
+  // Not on the Mac: the store stays where pnpm puts it.
+  assert.deepEqual(run(() => ({ FORK_FLEET_SHARED: "" })).env, "");
+  // On the Mac: the shared store; one over the limit goes with this job's home.
+  const kept = run((dir) => {
+    fs.mkdirSync(path.join(dir, "shared/pnpm-store/v11"), { recursive: true });
+    return { FORK_FLEET_SHARED: path.join(dir, "shared"), STORE_KB: "1048576" };
+  });
+  assert.equal(kept.env, `pnpm_config_store_dir=${kept.dir}/shared/pnpm-store\n`);
+  assert.equal(kept.out, `dir=${kept.dir}/shared/pnpm-store\n`);
+  assert.deepEqual(kept.home, []);
+  const full = run((dir) => {
+    fs.mkdirSync(path.join(dir, "shared/pnpm-store/v11"), { recursive: true });
+    fs.writeFileSync(path.join(dir, "shared/pnpm-store/v11/package"), "x".repeat(8192));
+    return { FORK_FLEET_SHARED: path.join(dir, "shared"), STORE_KB: "1" };
+  });
+  assert.equal(full.home.length, 1);
+  assert.ok(!fs.existsSync(path.join(full.dir, "shared/pnpm-store")));
+  assert.equal(full.env, `pnpm_config_store_dir=${full.dir}/shared/pnpm-store\n`);
 });
 
 test("after a node_modules hit the store is neither restored nor saved (no near-empty store under the full key)", () => {
