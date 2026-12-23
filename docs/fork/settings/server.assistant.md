@@ -5,8 +5,8 @@ Default: `{"enabled":true}`, which differs from upstream's. Decided in [#1556](h
 With `enabled` on, T3 makes and keeps the assistant's thread itself (**Settings → Fork**, section
 Assistant, shows which one and opens it): it picks the built-in MCP profile `assistant` for a thread
 id, makes the thread "Assistant" in the Scratch project, and points `threadRoles.assistant` at it,
-in that order, and makes it again if it is ever missing. While it is on, that thread sits at the top
-of the sidebar, and it cannot be archived, deleted, settled or renamed, nor its pointer moved or
+in that order, and makes it again if it is ever missing. While it is on, its face is in
+the corner of every page (on the phone it is in the thread list), and it cannot be archived, deleted, settled or renamed, nor its pointer moved or
 cleared (the server refuses each). Off: T3 makes nothing; a thread already named the
 assistant stays as it is, as an ordinary thread. Only the person can change it. Anything but
 `{"enabled": true}` in the file reads as off; a save with a bad value is refused. The thread
@@ -17,7 +17,7 @@ managed policy that owns `mcpThreadProfiles` can drop the pick). More in
 `home` (fork [#1598](https://github.com/scuttletoby/t3code/issues/1598)): the environment id of the
 one assistant's home; left out or `null`, none is named and the server keeps its own as before. A
 server whose `home` names another environment keeps no assistant: its keeper archives the thread it
-kept (never deletes it) and clears the pointer. The sidebar names the always-on server here once it
+kept (never deletes it) and clears the pointer. The app names the always-on server here once it
 is clear, on every server that names none; **Settings → Fork → Assistant home** sets it on all
 servers by hand. A blank or bad value in the file reads as none named; a save with a blank one is
 refused. See [assistant.md](../assistant.md#one-assistant-for-all-devices).

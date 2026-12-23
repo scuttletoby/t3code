@@ -1,10 +1,6 @@
 {
   "why": "The default key of the fork's assistant.toggle command (assistant panel, #2614): one entry in the default key list; settings show and change it like any other.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-23",
-    "added": [
-      "{ key: \"mod+.\", command: \"assistant.toggle\", when: \"!terminalFocus\" }, // Fork (assistant panel)"
-    ]
-  }
+  "added": [
+    "{ key: \"mod+.\", command: \"assistant.toggle\", when: \"!terminalFocus\" }, // Fork (assistant panel)"
+  ]
 }

@@ -15,13 +15,17 @@ const EDGE = 12;
 const SIDE_COLUMN_AIR = 44;
 const MAX_BESIDE_WIDTH = 440;
 const MAX_OVER_WIDTH = 880;
+/** Narrower than this is a phone: a strip of what lies under the panel would only take its room. */
+const PHONE_WIDTH = 480;
+/** What a page without a thread keeps beside the panel to stay in use; under it the panel covers it. */
+const MIN_PAGE_BESIDE = 640;
 
 /**
  * Beside the text (`side`), over the right panel's column (`code`) or over a maximised one (`max`),
- * over the text where it has no room beside it (`narrow`). `sheet`: the right panel is a sheet over
+ * over the text where it has no room beside it (`narrow`), over a page without a thread (`page`). `sheet`: the right panel is a sheet over
  * the window, which wins: no face.
  */
-export type AssistantView = "sheet" | "side" | "code" | "max" | "narrow";
+export type AssistantView = "sheet" | "side" | "code" | "max" | "narrow" | "page";
 
 export interface AssistantPlacement {
   readonly view: AssistantView;
@@ -34,6 +38,25 @@ export interface AssistantPlacement {
   readonly width: number;
   /** Whether Bigger or Smaller means anything here. */
   readonly resizable: boolean;
+}
+
+const widthOver = (areaWidth: number, scale: number) =>
+  areaWidth < PHONE_WIDTH
+    ? Math.max(0, areaWidth - EDGE * 2)
+    : Math.min(MAX_OVER_WIDTH * scale, areaWidth - EDGE - Math.max(40, areaWidth * 0.12));
+
+/** On a page without a thread: beside what you read there, or over all of it. */
+export function resolvePagePlacement(input: {
+  readonly areaWidth: number;
+  readonly big: boolean;
+  readonly scale: number;
+}): AssistantPlacement {
+  const { areaWidth, big, scale } = input;
+  const beside = MAX_BESIDE_WIDTH * scale;
+  const roomy = areaWidth - beside - EDGE * 2 >= MIN_PAGE_BESIDE * scale;
+  return roomy && !big
+    ? { view: "page", covers: "nothing", width: beside, resizable: true }
+    : { view: "page", covers: "all", width: widthOver(areaWidth, scale), resizable: roomy };
 }
 
 export function resolveAssistantPlacement(input: {
@@ -49,10 +72,7 @@ export function resolveAssistantPlacement(input: {
   readonly scale: number;
 }): AssistantPlacement {
   const { areaWidth, rightPanel, scale } = input;
-  const overWidth = Math.max(
-    0,
-    Math.min(MAX_OVER_WIDTH * scale, areaWidth - EDGE - Math.max(40, areaWidth * 0.12)),
-  );
+  const overWidth = widthOver(areaWidth, scale);
   const over = (view: AssistantView, resizable: boolean): AssistantPlacement => ({
     view,
     covers: "all",

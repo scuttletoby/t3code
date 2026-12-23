@@ -15,7 +15,6 @@ import {
   EnvironmentId,
   type LocalApi,
   ProjectId,
-  ProviderInstanceId,
   ThreadId,
 } from "@t3tools/contracts";
 import { Atom } from "effect/reactivity";
@@ -275,7 +274,7 @@ function addOwnDraft() {
 /** Holds Ctrl and checks the draft and the role rows hold back-to-back jump numbers, in that order. */
 async function expectRoleRowsNumberedAfterDraft(screen: { container: HTMLElement }) {
   await userEvent.keyboard("{Control>}");
-  const own = [`draft:${OWN_DRAFT}`, keyOf(ASSISTANT), keyOf(LEAD), keyOf(WORKER)];
+  const own = [`draft:${OWN_DRAFT}`, keyOf(LEAD), keyOf(WORKER)];
   // Only this test's rows, in drawn order: a draft another test left behind may sit above them.
   const ownRows = () => jumpRows(screen.container).filter(({ row }) => own.includes(row));
   await vi.waitFor(() => expect(ownRows().map(({ row }) => row)).toEqual(own));
@@ -290,10 +289,12 @@ describe("calm role rows in the sidebar's own order", () => {
     addOwnDraft();
     await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER, FOLDED]);
     const { screen } = sidebar;
-    await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
+    await expect.element(screen.getByText("Thread lead").first()).toBeInTheDocument();
+    // The assistant is in the corner of the page, and takes no jump number.
+    expect(screen.container.textContent).not.toContain("Thread assistant");
     // The folded thread is under the closed Other threads group, so it has no row.
     expect(screen.container.textContent).not.toContain("Thread folded");
-    // Drawn top to bottom: the draft, the assistant, the orchestrator, the open thread.
+    // Drawn top to bottom: the draft, the orchestrator, the open thread.
     await expectRoleRowsNumberedAfterDraft(screen);
     await userEvent.keyboard("{Control>}");
     // With no other drafts, the test's own draft is the first jump row.
@@ -323,11 +324,11 @@ describe("calm role rows in the sidebar's own order", () => {
     using _drafts = emptyDraftStore();
     await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
     const { screen } = sidebar;
-    await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
-    await userEvent.click(screen.getByText("Thread assistant").first(), { modifiers: ["Control"] });
+    await expect.element(screen.getByText("Thread lead").first()).toBeInTheDocument();
+    await userEvent.click(screen.getByText("Thread lead").first(), { modifiers: ["Control"] });
     await userEvent.click(screen.getByText("Thread worker").first(), { modifiers: ["Shift"] });
     expect([...useThreadSelectionStore.getState().selectedThreadKeys].toSorted()).toEqual(
-      [keyOf(ASSISTANT), keyOf(LEAD), keyOf(WORKER)].toSorted(),
+      [keyOf(LEAD), keyOf(WORKER)].toSorted(),
     );
   });
 
@@ -335,9 +336,9 @@ describe("calm role rows in the sidebar's own order", () => {
     using _drafts = emptyDraftStore();
     await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
     const { screen, show } = sidebar;
-    await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
+    await expect.element(screen.getByText("Thread lead").first()).toBeInTheDocument();
     const selection = useThreadSelectionStore.getState();
-    selection.toggleThread(keyOf(ASSISTANT));
+    selection.toggleThread(keyOf(LEAD));
     selection.toggleThread(keyOf(WORKER));
     await userEvent.click(screen.getByText("Thread worker").first(), { button: "right" });
     await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(1));
@@ -345,72 +346,41 @@ describe("calm role rows in the sidebar's own order", () => {
     expect(settle?.label).toBe("Settle (2)");
   });
 
-  // Fork issue 1597: the assistant's card started with its Scratch project and ended with Claude's
-  // logo, so it read as a "No project" folder holding a working thread.
-  it("a kept assistant that never ran is on top with its face, with no project and no provider logo", async () => {
+  it("a kept assistant has no row, in the calm view or out of it, until a search looks for it", async () => {
     using _drafts = emptyDraftStore();
-    const scratch = ProjectId.make("scratch");
-    // As the keeper makes it: in Scratch, on Claude, with no run.
-    const claude = { providerInstanceId: ProviderInstanceId.make("claudeAgent") };
-    const made = thread("assistant", { projectId: scratch, ...claude });
-    const worker = thread("worker", claude);
-    await using sidebar = await renderCalmSidebar([worker, made], {
-      settings: {
-        calmSidebarEnabled: false,
-        boringSidebarEnabled: true,
-        boringSidebarMultilineRows: true,
-      },
-      // Its own folder: in web's, it would be grouped with web and its rows named "web".
-      projects: [
-        webProject,
-        {
-          ...webProject,
-          id: scratch,
-          title: "No project",
-          workspaceRoot: "/scratch",
-          isScratch: true,
-        },
-      ],
-    });
-    const { container } = sidebar.screen;
-    const rowOf = (shell: EnvironmentThreadShell) =>
-      container.querySelector<HTMLElement>(`[data-sidebar-row="${keyOf(shell)}"]`);
-    await vi.waitFor(() => expect(rowOf(made)).not.toBeNull());
-    const row = rowOf(made)!;
-    const face = container.querySelector('[data-testid="fork-assistant-face"]')!;
-    const logo = '[data-testid="provider-logo"]';
-    const FOLLOWS = Node.DOCUMENT_POSITION_FOLLOWING;
-    expect(face.compareDocumentPosition(row) & FOLLOWS).toBe(FOLLOWS);
-    expect(row.compareDocumentPosition(rowOf(worker)!) & FOLLOWS).toBe(FOLLOWS);
-    expect(container.textContent).not.toContain("No project");
-    expect(row.getAttribute("aria-label")).toBe("Thread assistant");
-    // Another row on Claude still has the logo, so its absence here is the assistant's own look.
-    expect(rowOf(worker)!.querySelector(logo)).not.toBeNull();
-    expect(row.querySelector(logo)).toBeNull();
+    for (const calmSidebarEnabled of [true, false]) {
+      await using sidebar = await renderCalmSidebar([ASSISTANT, WORKER], {
+        settings: { calmSidebarEnabled },
+      });
+      const { screen } = sidebar;
+      await expect.element(screen.getByText("Thread worker").first()).toBeInTheDocument();
+      expect(screen.container.textContent).not.toContain("Assistant");
+      expect(screen.container.textContent).not.toContain("Thread assistant");
+      await userEvent.fill(screen.getByRole("combobox", { name: "Search threads" }), "assistant");
+      await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
+      await userEvent.clear(screen.getByRole("combobox", { name: "Search threads" }));
+    }
   });
 
   it("a settled role row's menu offers Un-settle, and a snoozed one's offers Wake", async () => {
     using _drafts = emptyDraftStore();
-    const settledLead = thread("lead", {
-      settledOverride: "settled",
-      settledAt: "2026-01-01T00:00:00.000Z",
-    });
-    const snoozedAssistant = thread("assistant", {
-      snoozedAt: "2026-01-01T00:00:00.000Z",
-      snoozedUntil: "2099-01-01T00:00:00.000Z",
-    });
-    await using sidebar = await renderCalmSidebar([snoozedAssistant, settledLead, WORKER]);
-    const { screen, show } = sidebar;
-    await expect.element(screen.getByText("Thread lead").first()).toBeInTheDocument();
-    const ids = () => (show.mock.lastCall?.[0] ?? []).map((item: { id: string }) => item.id);
-    await userEvent.click(screen.getByText("Thread lead").first(), { button: "right" });
-    await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(1));
-    expect(ids()).toContain("unsettle");
-    expect(ids()).not.toContain("settle");
-    await userEvent.click(screen.getByText("Thread assistant").first(), { button: "right" });
-    await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(2));
-    expect(ids()).toContain("unsnooze");
-    expect(ids()).not.toContain("snooze");
+    const parked = [
+      [{ settledOverride: "settled", settledAt: "2026-01-01T00:00:00.000Z" }, "unsettle", "settle"],
+      [
+        { snoozedAt: "2026-01-01T00:00:00.000Z", snoozedUntil: "2099-01-01T00:00:00.000Z" },
+        "unsnooze",
+        "snooze",
+      ],
+    ] as const;
+    for (const [changes, offered, left] of parked) {
+      await using sidebar = await renderCalmSidebar([thread("lead", changes), WORKER]);
+      const { screen, show } = sidebar;
+      await userEvent.click(screen.getByText("Thread lead").first(), { button: "right" });
+      await vi.waitFor(() => expect(show).toHaveBeenCalledTimes(1));
+      const ids = (show.mock.lastCall?.[0] ?? []).map((item: { id: string }) => item.id);
+      expect(ids).toContain(offered);
+      expect(ids).not.toContain(left);
+    }
   });
 });
 
@@ -481,31 +451,29 @@ async function dragOut(
 describe("dragging a role row", () => {
   it("a role row drags out of the list to the composer as thread context, like other rows", async () => {
     using _drafts = emptyDraftStore();
-    using _drags = allowDrags([ASSISTANT, LEAD, WORKER]);
-    await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
+    using _drags = allowDrags([LEAD, WORKER]);
+    await using sidebar = await renderCalmSidebar([LEAD, WORKER]);
     const { screen } = sidebar;
-    await expect.element(screen.getByText("Thread assistant").first()).toBeInTheDocument();
+    await expect.element(screen.getByText("Thread lead").first()).toBeInTheDocument();
     using _release = {
       [Symbol.dispose]: () => document.dispatchEvent(pointer("pointerup", OUTSIDE.x, OUTSIDE.y)),
     };
     // Out of the list the context ghost follows the pointer with the row's title.
-    await dragOut(screen, "Thread assistant");
+    await dragOut(screen, "Thread lead");
     expect(moveThreadContextDrag).toHaveBeenLastCalledWith(OUTSIDE, {
-      title: "Thread assistant",
+      title: "Thread lead",
       count: 1,
     });
     await act(() => document.dispatchEvent(pointer("pointerup", OUTSIDE.x, OUTSIDE.y)));
     await vi.waitFor(() =>
-      expect(dropThreadContext).toHaveBeenCalledWith(OUTSIDE, [
-        scopeThreadRef(local, ASSISTANT.id),
-      ]),
+      expect(dropThreadContext).toHaveBeenCalledWith(OUTSIDE, [scopeThreadRef(local, LEAD.id)]),
     );
   });
 
   it("inside the list a role row keeps its place: it drops nowhere, as a folder row", async () => {
     using _drafts = emptyDraftStore();
-    using _drags = allowDrags([ASSISTANT, LEAD, WORKER]);
-    await using sidebar = await renderCalmSidebar([ASSISTANT, LEAD, WORKER]);
+    using _drags = allowDrags([LEAD, WORKER]);
+    await using sidebar = await renderCalmSidebar([LEAD, WORKER]);
     const { screen } = sidebar;
     await expect.element(screen.getByText("Thread lead").first()).toBeInTheDocument();
     using _release = {

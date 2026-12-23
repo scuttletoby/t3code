@@ -38,8 +38,10 @@ export default function AssistantPanelBody(props: {
   const { environmentId, threadId } = threadRef;
   const newFrom = useAssistantPanelStore((state) => state.newFrom);
   const poppedOut = useThreadPopout(threadRef) !== undefined;
-  // Another server's files are not this thread's, so the panel cannot show them beside it.
-  const hosted = shown && environmentId === hostRef.environmentId && !poppedOut;
+  // Another server's files are not this thread's, so the panel cannot show them beside it; a page
+  // without a thread has no right panel.
+  const hosted =
+    shown && environmentId === hostRef.environmentId && threadId !== hostRef.threadId && !poppedOut;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the thread on screen as the one whose right panel shows what the assistant's links open
   useEffect(
     () => (hosted ? hostRightPanel({ environmentId, threadId }, hostRef) : undefined),

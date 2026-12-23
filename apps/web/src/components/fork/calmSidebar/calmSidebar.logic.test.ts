@@ -96,7 +96,7 @@ describe("calm sidebar view", () => {
     expect(view({ enabled: false })).toEqual({ kind: "off" });
     expect(view({ searching: true })).toEqual({ kind: "off" });
     expect(calmHiddenKeys(view({ searching: true }), false, null).size).toBe(0);
-    // A server that keeps its assistant: with calm off its thread alone goes on top, and
+    // A server that keeps its assistant: with calm off its thread alone leaves the list, and
     // nothing folds. Not during a search, and not for a server whose assistant is off.
     const kept = view({ enabled: false, assistantOn: new Set([local]) });
     expect(kept.kind === "assistant" && kept.roleRows.map((row) => row.thread.id)).toEqual([
@@ -114,9 +114,13 @@ describe("calm sidebar view", () => {
     const noRoles = view({ roles: new Map() });
     expect(noRoles).toEqual({ kind: "no-roles" });
     expect(calmHiddenKeys(noRoles, false, null).size).toBe(0);
+    // The assistant alone has no row to put on top: the list stays whole without it, and no hint.
+    const alone = view({ roles: roles("assistant"), assistantOn: new Set([local]) });
+    expect(alone.kind).toBe("assistant");
+    expect([...calmHiddenKeys(alone, false, null)]).toEqual([calmThreadKey(assistant)]);
   });
 
-  it("role rows go on top, assistant first; the rest fold, snoozed and settled stay in their shelves", () => {
+  it("role rows leave the list; the rest fold, snoozed and settled stay in their shelves", () => {
     const calm = view();
     if (calm.kind !== "calm") throw new Error("expected the calm view");
     expect(calm.roleRows.map((row) => [row.thread.id, row.role])).toEqual([
@@ -135,7 +139,7 @@ describe("calm sidebar view", () => {
       "waiting",
       "assistant",
     ]);
-    // Under a project scope that excludes the assistant's project, calm-on still keeps it on top.
+    // Under a project scope that excludes the assistant's project, it still holds its role.
     const scoped = includeKeptAssistants(
       [gameLead, worker],
       LIST,
@@ -155,7 +159,7 @@ describe("calm sidebar view", () => {
     if (calm.kind !== "calm") throw new Error("expected the calm view");
     expect(calm.waitingCount).toBe(1);
     expect(calmGroupText(calm)).toEqual({ label: "Other threads (2)", waiting: "1 waiting" });
-    const quiet = view({ visible: [assistant, worker] });
+    const quiet = view({ visible: [gameLead, worker] });
     if (quiet.kind !== "calm") throw new Error("expected the calm view");
     expect(calmGroupText(quiet)).toEqual({ label: "Other threads (1)", waiting: null });
   });
@@ -169,7 +173,7 @@ describe("calm sidebar view", () => {
     expect(hidden.has(calmThreadKey(snoozed))).toBe(false);
   });
 
-  it("an open group leaves out only the role rows, which are drawn on top, and sub-orchestrators", () => {
+  it("an open group leaves out only the role rows and sub-orchestrators", () => {
     const hidden = calmHiddenKeys(view(), true, null);
     expect([...hidden].toSorted()).toEqual(
       [assistant, gameLead, subLead].map(calmThreadKey).toSorted(),
@@ -178,7 +182,7 @@ describe("calm sidebar view", () => {
 
   it("a snooze that has passed folds the thread like any other", () => {
     const woke = shell("woke", site, { snoozedUntil: "2026-11-27T11:00:00.000Z" });
-    const calm = view({ visible: [assistant, woke] });
+    const calm = view({ visible: [gameLead, woke] });
     if (calm.kind !== "calm") throw new Error("expected the calm view");
     expect(calm.folded.map((thread) => thread.id)).toEqual(["woke"]);
   });
