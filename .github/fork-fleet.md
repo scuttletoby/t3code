@@ -1085,9 +1085,15 @@ building and signing there, and why the rule is this narrow.
    nothing either (`continue-on-error`).
 2. The jobs' `runs-on` uses the route only for the attempt it was made for: a
    re-run is GitHub-hosted.
-3. `release_watch` (hosted, only when the Mac was chosen) watches both macOS
+3. `release_watch` (hosted, only when the Mac was chosen, and only in route's
+   attempt: a re-run has no Mac job to wait for) watches both macOS
    jobs. When one waits `stuck_seconds` with no runner (the Mac slept, lost its
    link, was busy), it cancels the run. It stops early when a Mac job failed.
+   The check's runner must start within that bound after the build: the Mac's
+   `stop` and `prune` move a finished copy (its checkout, `node_modules` and
+   package store) to `trash` at once and delete it in a process of their own,
+   since deleting it takes longer than the link's limit for the verb, and a
+   killed verb leaves the pool down for that dispatcher pass.
 4. `fork-fleet.yml`'s `rescue_release` (on `workflow_run` of Fork release,
    completed and not a success) checks the run again (`run_refused`): when a Mac
    job never got a runner, or failed or was cancelled on the Mac, it asks GitHub

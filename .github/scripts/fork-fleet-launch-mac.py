@@ -16,7 +16,9 @@ input before. One file is both the Mac's launcher and its "walls" (the agent's `
                 `caffeinate -i -s` (no idle or system sleep while the job runs on AC), with HOME and TMPDIR inside the
                 copy and the job-started hook (the kit's fork-fleet-hook.sh: `fork-fleet.py gate`) set
   stop NAME     ends that runner (its process group, then anything still running from its copy) and removes its copy
-  prune         removes the copies of runners that have ended
+  prune         removes the copies of runners that have ended. A copy is moved to TRASH at once and deleted by a
+                process of its own: a job's checkout, node_modules and package store take minutes to delete, longer
+                than the verb's limit on the link (a killed prune leaves the pool down for that dispatcher pass)
   check         the kit: macOS on arm64, this file, fork-fleet-hook.sh, fork-fleet.py and fork-fleet.json are this
                 user's and no one else may write them, the template is there
   refresh       local only (a LaunchAgent every hour, or by hand): the newest actions/runner osx-arm64 release into
@@ -35,6 +37,7 @@ HOME = pwd.getpwuid(os.geteuid()).pw_dir   # the desk agent gives no HOME
 ROOT = os.path.join(HOME, '.fork-fleet')
 TEMPLATE = os.path.join(ROOT, 'template')
 RUNS = os.path.join(ROOT, 'runs')
+TRASH = os.path.join(ROOT, 'trash')   # beside RUNS, on one filesystem: a rename moves a copy at once
 LOCK = os.path.join(ROOT, 'launch.lock')
 HOOK = os.path.join(KIT, 'fork-fleet-hook.sh')
 KIT_FILES = (os.path.basename(__file__), 'fork-fleet-hook.sh', 'fork-fleet.py', 'fork-fleet.json')
@@ -182,9 +185,10 @@ def leftovers(dir, run=subprocess.run):
 
 
 def stop(name, runs=RUNS, run=subprocess.run, wait=STOP_WAIT, sleep=time.sleep):
+    """The deleter of its copy (see sweep), if any."""
     dir = os.path.join(runs, name)
     if not os.path.isdir(dir):
-        return
+        return None
     if alive(name, runs, run):
         pid = pid_of(name, runs)
         for sig, then in ((signal.SIGTERM, wait), (signal.SIGKILL, 2)):
@@ -201,13 +205,42 @@ def stop(name, runs=RUNS, run=subprocess.run, wait=STOP_WAIT, sleep=time.sleep):
             os.kill(pid, signal.SIGKILL)
         except ProcessLookupError:
             pass
-    shutil.rmtree(dir, ignore_errors=True)
+    return discard(dir, os.path.join(os.path.dirname(runs), 'trash'))
+
+
+# At most one deleter: it holds TRASH.lock. One that stops half-way (a sleep, a reboot) leaves the rest to the next.
+SWEEP = '''import fcntl, os, shutil, sys
+held = open(sys.argv[1] + '.lock', 'a')
+try:
+    fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except OSError:
+    sys.exit(0)
+for n in os.listdir(sys.argv[1]):
+    shutil.rmtree(os.path.join(sys.argv[1], n), ignore_errors=True)
+'''
+
+
+def discard(dir, trash=TRASH, popen=subprocess.Popen):
+    os.makedirs(trash, 0o700, exist_ok=True)
+    try:
+        os.rename(dir, tempfile.mkdtemp(prefix=os.path.basename(dir) + '-', dir=trash) + '/copy')
+    except FileNotFoundError:
+        pass
+    return sweep(trash, popen)
+
+
+def sweep(trash=TRASH, popen=subprocess.Popen):
+    """The deleter it started, if TRASH holds anything."""
+    if os.path.isdir(trash) and os.listdir(trash):
+        return popen([sys.executable, '-I', '-c', SWEEP, trash], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL, start_new_session=True)
 
 
 def prune(runs=RUNS, run=subprocess.run):
     for name in names(runs):
         if not alive(name, runs, run):
             stop(name, runs, run)
+    return sweep(os.path.join(os.path.dirname(runs), 'trash'))
 
 
 # ---------------------------------------------------------------- fits

@@ -2,7 +2,7 @@
 """Tests of fork-fleet-desk-agent.py, the desk link's desktop side: through the real `serve` and `launch` of
 fork-fleet-desk.py (row D2) behind a fake ssh, and against a scripted fake serve for a broken or hostile always-on
 host. Fake launcher and walls in a temp folder; no root, no ssh connection, no network. Run: python3 <this>. Linux."""
-import configparser, glob, importlib.util, io, json, os, resource, signal, subprocess, sys, tempfile, threading, time, unittest
+import configparser, fcntl, glob, importlib.util, io, json, os, resource, signal, subprocess, sys, tempfile, threading, time, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -580,8 +580,12 @@ class MacLauncher(unittest.TestCase):
 
     def tearDown(self):
         for n in self.L.names(self.runs):
-            self.L.stop(n, self.runs, wait=1)
+            self.done(self.L.stop(n, self.runs, wait=1))
         subprocess.run(['rm', '-rf', '--', self.tmp], check=True)
+
+    def done(self, deleter):
+        if deleter:
+            self.assertEqual(deleter.wait(timeout=30), 0)
 
     def test_it_takes_every_verb_the_link_sends_and_nothing_else(self):
         # the link's verbs, plus its own walls check and refresh, which the link never sends
@@ -605,16 +609,27 @@ class MacLauncher(unittest.TestCase):
         with self.assertRaises(self.L.Refused):
             self.L.start('fleet-mac-t3code-12', START_IN + 'HOME=/x\n', self.runs, self.template,
                          os.path.join(self.tmp, 'lock'))
-        self.L.stop(name, self.runs, wait=1)
+        self.done(self.L.stop(name, self.runs, wait=1))
         self.assertEqual((self.L.active(self.runs), os.path.exists(copy)), ([], False))
+        self.assertEqual(os.listdir(os.path.join(self.tmp, 'trash')), [])
 
     def test_prune_removes_the_copy_of_a_runner_that_ended(self):
         dead = os.path.join(self.runs, 'fleet-mac-t3code-13')
-        os.makedirs(dead)
+        os.makedirs(os.path.join(dead, 'home', 'node_modules'))
         with open(os.path.join(dead, 'pid'), 'w') as f:
             f.write('999999\n')   # no such process, or not ours
-        self.L.prune(self.runs)
-        self.assertFalse(os.path.exists(dead))
+        trash = os.path.join(self.tmp, 'trash')
+        left = os.path.join(trash, 'fleet-mac-t3code-12-x')   # a deleter that stopped half-way: the next one ends it
+        os.makedirs(os.path.join(left, 'copy', 'home'))
+        held = open(trash + '.lock', 'a')
+        fcntl.flock(held, fcntl.LOCK_EX)   # a deleter still running: another one leaves the work to it
+        self.done(self.L.prune(self.runs))
+        self.assertFalse(os.path.exists(dead))   # moved at once, whatever the deleter does
+        self.assertEqual(len(os.listdir(trash)), 2)
+        held.close()
+        self.done(self.L.prune(self.runs))
+        self.assertEqual(os.listdir(trash), [])
+        self.assertIsNone(self.L.prune(self.runs))   # nothing left: no deleter
 
     def test_fits_only_on_ac_power_with_memory_to_spare(self):
         vm = 'Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free: {}.\nPages inactive: 0.\n'

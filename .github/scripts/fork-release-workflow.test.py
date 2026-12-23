@@ -109,6 +109,9 @@ check("of this workflow's own jobs only release_watch may cancel the run (action
       and [j for j, job in jobs.items() if (job.get("permissions") or {}).get("actions") == "write"]
       == ["tests", "release_watch"])
 attempt = "needs.route.outputs.attempt == github.run_attempt && "
+check("release_watch runs in route's own attempt only (a re-run of failed jobs has no Mac job to wait for)",
+      jobs["release_watch"].get("if")
+      == "needs.route.outputs.watch == 'true' && needs.route.outputs.attempt == github.run_attempt")
 mac_build = jobs["desktop_mac_arm64"]["with"]["runner"]
 mac_verify = jobs["verify_mac_signature"]["runs-on"]
 check("the macOS build goes to route's labels for route's own attempt only, else GitHub-hosted",
