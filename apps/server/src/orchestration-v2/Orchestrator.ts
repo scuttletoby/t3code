@@ -12566,7 +12566,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
     if (task.result !== null) {
       // A Stop or cancel here that lost the race to the result still owes its stop.
       if (command.stoppedThere === undefined) {
-        return yield* emitRemoteStopOwed(events, command, task, task.remoteChild);
+        yield* emitRemoteStopOwed(events, command, task, task.remoteChild);
+        return undefined;
       }
       const owesStop =
         task.status === "cancelled" ||
@@ -12689,6 +12690,8 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
     }
+    // The run was read before this commit; a turn end written meanwhile must stand.
+    return task.runId ?? undefined;
   });
 
   /** Runs a pending remote task: the queued run there that carries it started. */
@@ -14312,6 +14315,47 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         queuedRunId: queuedRun.id,
         targetRunId: stops ? target.id : undefined,
         reason: "Skipped compaction to send a queued message",
+        now,
+      });
+    }
+    // A run whose attempt already ended has no turn left to take a steer, and nothing would end
+    // it: a parked steer would wait forever. Sending now closes it and starts this message.
+    // The command's read keeps live attempts only, so the ended one is read by its id.
+    const targetAttempt =
+      command.unattended !== true &&
+      target?.status === "running" &&
+      target.activeAttemptId !== null &&
+      !projection.providerTurns.some(
+        (turn) => turn.runAttemptId === target.activeAttemptId && turn.status === "running",
+      )
+        ? (yield* loadProjectionForCommand(command, ["attempts"], {
+            attemptIds: [target.activeAttemptId],
+          })).attempts[0]
+        : undefined;
+    if (
+      target !== undefined &&
+      targetAttempt !== undefined &&
+      targetAttempt.status !== "pending" &&
+      targetAttempt.status !== "running"
+    ) {
+      yield* emitEvent({
+        type: "run.updated",
+        threadId: command.threadId,
+        runId: queuedRun.id,
+        nodeId: queuedRootNode.id,
+        providerInstanceId: queuedRun.providerInstanceId,
+        occurredAt: now,
+        payload: { ...queuedRun, queuePosition: 1 },
+      });
+      const stops = !(yield* stopReachedRun(command, command.threadId, target.id));
+      return yield* stopRunForQueuedCommand({
+        command,
+        events,
+        effects,
+        projection,
+        queuedRunId: queuedRun.id,
+        targetRunId: stops ? target.id : undefined,
+        reason: "Closed a turn that had already ended to send a queued message",
         now,
       });
     }
@@ -19370,7 +19414,10 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         yield* dispatchThreadLinkOriginAdopt(command, events);
         break;
       case "delegated_task.remote.complete":
-        yield* dispatchRemoteDelegatedTaskComplete(command, events);
+        updateDelegatedCompletionOnlyRunId = yield* dispatchRemoteDelegatedTaskComplete(
+          command,
+          events,
+        );
         break;
       case "delegated_task.remote.start":
         yield* dispatchRemoteDelegatedTaskStart(command, events);

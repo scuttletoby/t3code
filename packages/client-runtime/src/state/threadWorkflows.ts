@@ -54,6 +54,8 @@ export interface ThreadQueueWorkflowState {
   readonly canPromoteToSteer: boolean;
   /** The active run is a compaction, so promoting a queued message stops it instead of steering. */
   readonly promoteSkipsCompaction: boolean;
+  /** The active run's attempt already ended, so promoting closes the run and starts the message. */
+  readonly promoteEndsFinishedRun: boolean;
   readonly canSendNow: boolean;
 }
 
@@ -217,6 +219,24 @@ export function deriveThreadQueueWorkflowState(
     projection.providerTurns.some(
       (turn) => turn.runAttemptId === activeRun.activeAttemptId && turn.status === "running",
     );
+  // Odd state, such as a turn end that did not reach the run: its attempt or its provider turn
+  // already ended. The server closes the run on Send now.
+  const endedAttemptId =
+    !hasSteerableProviderTurn && activeRun?.status === "running" ? activeRun.activeAttemptId : null;
+  const promoteEndsFinishedRun =
+    endedAttemptId != null &&
+    (projection.attempts.some(
+      (attempt) =>
+        attempt.id === endedAttemptId &&
+        attempt.status !== "pending" &&
+        attempt.status !== "running",
+    ) ||
+      projection.providerTurns.some(
+        (turn) =>
+          turn.runAttemptId === endedAttemptId &&
+          turn.status !== "pending" &&
+          turn.status !== "running",
+      ));
   const stopRequested = runStopRequested(projection, activeRun?.id) && !promoteSkipsCompaction;
   const queuedRuns = copySorted(
     getUserQueuedThreadRuns(projection),
@@ -248,10 +268,12 @@ export function deriveThreadQueueWorkflowState(
       projection.thread.deletedAt == null,
     canPromoteToSteer:
       promoteSkipsCompaction ||
+      promoteEndsFinishedRun ||
       ((activeRun?.status === "preparing" || activeRun?.status === "starting") &&
         (capabilities === undefined || canSteer)) ||
       (hasSteerableProviderTurn && canSteer),
     promoteSkipsCompaction,
+    promoteEndsFinishedRun,
   };
 }
 

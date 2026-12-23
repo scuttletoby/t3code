@@ -155,7 +155,9 @@ export function QueuedRunsControl({
     (workflow?.canSendNow === true ||
       (workflow?.canPromoteToSteer === true &&
         !stopBlocksPromotion &&
-        (!startsOwnTurn || workflow.promoteSkipsCompaction === true)));
+        (!startsOwnTurn ||
+          workflow.promoteSkipsCompaction === true ||
+          workflow.promoteEndsFinishedRun === true)));
   const queuedImageUrlById = new Map(
     queuedImageAttachmentUrls.flatMap((url, index) => {
       const resource = queuedImageAttachmentResources[index];
@@ -404,14 +406,14 @@ export function QueuedRunsControl({
                       render={<span className="flex shrink-0" />}
                       label={
                         item.serverIndex === 0 && steerShortcutLabel
-                          ? workflow?.canSendNow
+                          ? workflow?.canSendNow || workflow?.promoteEndsFinishedRun
                             ? gt`Start a turn with this message (${{ shortcut: steerShortcutLabel }})`
                             : workflow?.promoteSkipsCompaction
                               ? gt`Skip compaction and send this message (${{ shortcut: steerShortcutLabel }})`
                               : movesCommandFirst
                                 ? gt`Move this command to the front of the queue (${{ shortcut: steerShortcutLabel }})`
                                 : gt`Send into the current turn (${{ shortcut: steerShortcutLabel }})`
-                          : workflow?.canSendNow
+                          : workflow?.canSendNow || workflow?.promoteEndsFinishedRun
                             ? gt`Start a turn with this message`
                             : workflow?.promoteSkipsCompaction
                               ? gt`Skip compaction and send this message`

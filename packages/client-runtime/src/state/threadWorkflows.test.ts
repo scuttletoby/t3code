@@ -283,6 +283,27 @@ describe("thread workflows", () => {
     },
   );
 
+  it("offers to send a queued message when the running run's attempt already ended", () => {
+    // The turn ended, but the run stayed running: nothing else would ever start the queue.
+    const state = deriveThreadQueueWorkflowState({
+      thread: { id: "thread", activeProviderThreadId: "provider-thread" },
+      turnItems: [],
+      runs: [
+        { id: "ended", status: "running", activeAttemptId: "attempt", ordinal: 1 },
+        { id: "queued", status: "queued", userMessageId: "message", ordinal: 2 },
+      ],
+      attempts: [{ id: "attempt", status: "completed" }],
+      messages: [{ id: "message", text: "Send this" }],
+      providerThreads: [],
+      providerTurns: [{ runAttemptId: "attempt", status: "completed" }],
+      providerSessions: [],
+    } as never);
+
+    expect(state.canSendNow).toBe(false);
+    expect(state.canPromoteToSteer).toBe(true);
+    expect(state.promoteEndsFinishedRun).toBe(true);
+  });
+
   it.each(["running"])("does not offer send now while a turn is %s", (status) => {
     const state = deriveThreadQueueWorkflowState({
       thread: { id: "thread", activeProviderThreadId: null },
