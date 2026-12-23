@@ -113,6 +113,8 @@ import kit_load  # noqa: E402  (the kit's one loader, #800 item 5)
 machine_file = kit_load.load('fork_kit_machine_file', 'common/machine_file.py', __file__)
 # heavy's one wait for blocked signals (lib/heavy_signals.py: CPython 3.12 sigtimedwait can return garbage)
 wait_signal = kit_load.load('heavy_signals', 'lib/heavy_signals.py', __file__).wait_signal
+# its state folders, 0700 with the folders above them (lib/heavy_folders.py, #2189)
+private_folders = kit_load.load('heavy_folders', 'lib/heavy_folders.py', __file__).private_folders
 
 
 def _at_least(low, high=None):
@@ -912,7 +914,7 @@ class Queue:
         with pruning)."""
         d = self.box.state_dir
         try:
-            os.makedirs(d, mode=0o700, exist_ok=True)
+            private_folders(d)
             path = os.path.join(d, 'waits.log')
             lock_path = os.path.join(d, 'waits.lock')
             line = json.dumps({'at': _iso(self.now()), 'kind': kind, 'mb': mb, 'waitedS': round(waited, 1),
@@ -1372,7 +1374,7 @@ def record_peak(queue, kind, peak_mb, wait=None, step=None, ok=False):
     try:
         deadline = queue.monotonic() + (queue.lock_wait() if wait is None else wait)
         with _Locked(queue, deadline):
-            os.makedirs(d, mode=0o700, exist_ok=True)
+            private_folders(d)
             fd = queue.flock(os.path.join(d, 'peaks.lock'), deadline, 'the lock of peaks.json')
             try:
                 _record_peak(queue, d, kind, peak_mb, step, ok)
