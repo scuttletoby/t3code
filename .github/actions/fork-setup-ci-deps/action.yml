@@ -67,8 +67,26 @@ runs:
     # this exact version is installed. A cache hit already has everything, so
     # skip setup-vp and do its remaining work here. This keeps npm outages from
     # failing jobs.
-    - name: Use cached Vite+
+    # Fork: a restored entry is used only when its vp runs here. One that does
+    # not (made in another home, or broken) is removed and setup-vp installs
+    # instead, so a bad entry costs an install, not the job. Its key exists, so
+    # "Save Vite+" still skips it.
+    - name: Check cached Vite+
+      id: vp_check
       if: steps.vp_cache.outputs.cache-hit == 'true'
+      shell: bash
+      env:
+        NODE_VERSION: ${{ steps.vp.outputs.node }}
+      run: |
+        if "$HOME/.vite-plus/bin/vp" env use "$NODE_VERSION"; then
+          echo "usable=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "::warning::The cached Vite+ does not run on this runner: it is removed and setup-vp installs Vite+."
+          rm -rf -- "${HOME:?}/.vite-plus"
+        fi
+
+    - name: Use cached Vite+
+      if: steps.vp_cache.outputs.cache-hit == 'true' && steps.vp_check.outputs.usable == 'true'
       shell: bash
       run: |
         echo "$HOME/.vite-plus/bin" >> "$GITHUB_PATH"
@@ -78,7 +96,7 @@ runs:
     # stalled stream holds the job that long. It retries 3 times and resumes
     # partial bytes, so a shorter limit costs a slow download only a retry.
     - name: Setup Vite+
-      if: steps.vp_cache.outputs.cache-hit != 'true'
+      if: steps.vp_cache.outputs.cache-hit != 'true' || steps.vp_check.outputs.usable != 'true'
       uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
       env:
         VP_DOWNLOAD_TIMEOUT: "120"

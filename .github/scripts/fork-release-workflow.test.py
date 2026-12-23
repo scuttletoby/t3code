@@ -123,6 +123,18 @@ check("release-desktop.yml takes a label or a JSON list of labels",
       desktop[True]["workflow_call"]["inputs"]["runner"]["type"] == "string"
       and desktop["jobs"]["build"]["runs-on"]
       == "${{ startsWith(inputs.runner, '[') && fromJSON(inputs.runner) || inputs.runner }}")
+# On the release pool upstream's setup-ci-deps restores the hosted Vite+ entry, whose vp is missing there
+# (#2663): its step runs on GitHub-hosted runners only, and the fork's copy (hosted-only Vite+ and saves)
+# runs everywhere else, with the same install and no node_modules cache (signed output).
+setups = {str(s.get("uses")): s for s in desktop["jobs"]["build"]["steps"]
+          if str(s.get("uses", "")).endswith("setup-ci-deps")}
+up, copy = setups.get("./.github/actions/setup-ci-deps"), setups.get("./.github/actions/fork-setup-ci-deps")
+check("release-desktop.yml sets up with upstream's action on GitHub-hosted runners, the fork's copy elsewhere",
+      len(setups) == 2 and up is not None and copy is not None
+      and up.get("if") == "runner.environment == 'github-hosted'"
+      and copy.get("if") == "runner.environment != 'github-hosted'"
+      and copy["with"].get("install-args") == up["with"].get("install-args")
+      and copy["with"].get("cache-node-modules") == "false", str(sorted(setups)))
 
 release_steps = [(j, s) for j, s in all_steps() if str(s.get("uses", "")).startswith("softprops/action-gh-release@")]
 check("one release-action step", len(release_steps) == 1)
