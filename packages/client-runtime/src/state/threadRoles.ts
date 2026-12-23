@@ -533,4 +533,6 @@ export {
   type AssistantHomeServer,
   type AssistantHomeView,
   assistantHomeView,
+  createAssistantHomeAtom,
 } from "./assistantHome.ts";
+export * from "./assistantFace.ts";
