@@ -27,7 +27,10 @@ works them out again (the unit says it is automatic), so the caps follow the mac
 turn it off again. With --sweep-timer it also writes the user units heavy-sweep.service and heavy-sweep.timer to
 /etc/systemd/user/ (each user enables the timer); --no-sweep-timer removes them. With --core-limit SIZE it writes
 /etc/systemd/user.conf.d/heavy-core-limit.conf: every program a user's manager starts may write a core dump of at
-most SIZE (soft limit 0, hard limit SIZE); --no-core-limit removes it. Safe to run again, and to stop at any step.
+most SIZE (soft limit 0, hard limit SIZE); --no-core-limit removes it. It always writes /etc/tmpfiles.d/heavy.conf
+and makes /run/heavy-waiting (root's, sticky, open to every user; systemd-tmpfiles makes it again at each boot), where
+each waiting heavy puts its job so every user's `heavy queue` sees it (#2732); uninstall removes the file and leaves
+the folder (a tmpfs, empty after the next boot). Safe to run again, and to stop at any step.
 """
 import argparse, contextlib, hashlib, json, os, re, shutil, stat, subprocess, sys
 import tempfile
@@ -74,6 +77,9 @@ SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'sbin/t3-capacity-pack', 'sbi
                 'capacity/agent-units.json')
 SWEEP_UNITS = ('heavy-sweep.service', 'heavy-sweep.timer')
 UNIT_HEADER = '# heavy kit: written by heavy-install.'
+# #2732: every user's waiting jobs (lib/heavy_queue.py BOARD): made now and at each boot
+WAITING = '/run/heavy-waiting'
+TMPFILES = '/etc/tmpfiles.d/heavy.conf'
 EXECUTABLE = {'bin/heavy', 'sbin/heavy-install', 'sbin/t3-capacity-pack', 'sbin/heavy-pack', 'bin/t3-capacity', 'bin/agent-slots'}
 DEFAULTS = {'slice': 'heavy.slice', 'grace_seconds': 30}
 SHA_RE = re.compile(r'^[0-9a-f]{40}\Z')
@@ -89,7 +95,7 @@ AUTO_MARK = '# memory caps: auto (heavy-install works them out from this machine
 CGROUP2 = '/sys/fs/cgroup/cgroup.controllers'   # there: cgroup v2, so heavy's users' pieces have their own caps
 EXTRA_KEYS = ('swap_max', 'cpu_weight')
 STEPS = ('check', 'folders', 'copy', 'self-test', 'slice-unit', 'config', 'switch', 'links', 'sweep-units',
-         'core-limit', 'record')
+         'core-limit', 'waiting', 'record')
 
 
 class Refused(Exception):
@@ -484,6 +490,24 @@ def core_limit_text(size):
         '[Manager]', f'DefaultLimitCORE=0:{size}']) + '\n'
 
 
+def tmpfiles_text():
+    return '\n'.join([
+        UNIT_HEADER + ' Do not edit: run the installer again.',
+        "# Every user's waiting heavy jobs (fork-kit/heavy README, Every user's waiting jobs): root's, sticky, open to",
+        '# every user, so each can put and remove only its own entries.',
+        f'd {WAITING} 1777 root root -']) + '\n'
+
+
+def waiting_folder():
+    """Make WAITING now, as systemd-tmpfiles makes it at each boot: a folder (never a link), root's, mode 1777."""
+    real = p(WAITING)
+    if os.path.islink(real) or (os.path.lexists(real) and not os.path.isdir(real)):
+        raise Refused(f'{WAITING} exists and is not a folder: remove it by hand and run again')
+    os.makedirs(real, mode=0o755, exist_ok=True)
+    os.chown(real, ROOT_UID, -1, follow_symlinks=False)
+    os.chmod(real, 0o1777)
+
+
 def core_limit_written():
     """The SIZE in the drop-in this kit wrote; None when there is none (or it is not the kit's)."""
     if not ours_unit(CORE_DROPIN):
@@ -507,6 +531,8 @@ def record_rows(sha, unit_path, sweep_timer=False, core_limit=None):
         rows += [(path, 'file', sha256_file(p(path))) for path in sweep_unit_paths()]
     if core_limit is not None:
         rows.append((CORE_DROPIN, 'file', sha256_file(p(CORE_DROPIN))))
+    if os.path.isfile(p(TMPFILES)):
+        rows.append((TMPFILES, 'file', sha256_file(p(TMPFILES))))
     return rows
 
 
@@ -556,6 +582,8 @@ def install(a, stop_after=None):
     if core_limit is not None and os.path.lexists(p(CORE_DROPIN)) and not ours_unit(CORE_DROPIN):
         raise Refused(f'{CORE_DROPIN} exists and was not written by this kit: remove it and run again, or run '
                       f'without --core-limit to leave it alone')
+    if os.path.lexists(p(TMPFILES)) and not ours_unit(TMPFILES):
+        raise Refused(f'{TMPFILES} exists and was not written by this kit: remove it and run again')
     done('check')
     for path in (ETC, LIBEXEC, VERSIONS):
         ensure_dir(path)
@@ -626,6 +654,10 @@ def install(a, stop_after=None):
         os.unlink(p(CORE_DROPIN))
         say(f'removed {CORE_DROPIN} (each user runs `systemctl --user daemon-reload`)')
     done('core-limit')
+    os.makedirs(p(os.path.dirname(TMPFILES)), mode=0o755, exist_ok=True)
+    write_file(TMPFILES, tmpfiles_text())
+    waiting_folder()
+    done('waiting')
     rows = record_rows(a.sha, unit_path, sweep_timer, core_limit)
     write_file(INSTALLED, '# path\tkind\twant (written by heavy-install; read by heavy --self-check)\n'
                + ''.join('\t'.join(r) + '\n' for r in rows))
@@ -684,6 +716,9 @@ def uninstall():
     if ours_unit(CORE_DROPIN):
         os.unlink(p(CORE_DROPIN))
         say(f'removed {CORE_DROPIN} (each user runs `systemctl --user daemon-reload`)')
+    if ours_unit(TMPFILES):
+        os.unlink(p(TMPFILES))
+        say(f'removed {TMPFILES} ({WAITING} stays until the next boot)')
     unit = cfg.get('slice_unit')
     if unit and unit.startswith(UNIT_DIR + '/') and os.path.isfile(p(unit)):
         with open(p(unit), encoding='utf-8') as f:

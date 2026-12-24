@@ -11,8 +11,9 @@ need more (never less). It is admitted when
   reservation <= budget - used - owed     and     reservation <= MemAvailable - vmReserveMb - owed
 
 budget   the slice's memory.high (else memory.max, else machine-file budgetMb) minus headroomMb
-used     the slice's memory that cannot simply be dropped: memory.current minus clean file cache, at least its anon,
-         plus its swap
+used     the slice's memory that cannot simply be given back, plus its swap: memory.current less its inactive
+         file cache, half its clean active file cache and half its reclaimable slab (#2732: the one reading of
+         every reader, capacity_readings.cgroup_held, which says why half)
 owed     for every admitted job: the part of its reservation it has not used yet (its scope's own `used`, plus
          the `used` of the containers it labelled, below), so a job that has not grown yet still holds its room,
          and a job that has grown is counted once
@@ -76,7 +77,7 @@ missing or down: nothing is credited, the safe side (memory is never counted as 
 Settings: the optional "queue" object in the machine file's "heavy" section (fork-kit/common/README.md); without
 the file or the key, the defaults below hold. Standard library only.
 """
-import datetime, errno, fcntl, hashlib, json, math, os, re, signal, stat, subprocess, sys, time
+import datetime, errno, fcntl, hashlib, json, math, os, pwd, re, signal, stat, subprocess, sys, time
 
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 VERSION = 1
@@ -133,6 +134,8 @@ machine_file = kit_load.load('fork_kit_machine_file', 'common/machine_file.py', 
 wait_signal = kit_load.load('heavy_signals', 'lib/heavy_signals.py', __file__).wait_signal
 # its state folders, 0700 with the folders above them (lib/heavy_folders.py, #2189)
 private_folders = kit_load.load('heavy_folders', 'lib/heavy_folders.py', __file__).private_folders
+# #2732: a cgroup's use read the one way every reader reads it (capacity_readings.cgroup_held)
+cgroup_held = kit_load.load('capacity_readings', 'lib/capacity_readings.py', __file__).cgroup_held
 
 
 def _at_least(low, high=None):
@@ -289,31 +292,25 @@ def _read(path):
         return f.read()
 
 
-def _flat(text):
-    out = {}
-    for line in text.splitlines():
-        k, _, v = line.partition(' ')
-        try:
-            out[k] = int(v)
-        except ValueError:
-            pass
-    return out
-
-
 def cgroup_used(folder):
-    """Bytes the cgroup holds that cannot simply be dropped, or None when it is not there."""
+    """Bytes the cgroup holds that cannot simply be given back (capacity_readings.cgroup_held, #2732) plus its swap,
+    or None when it is not there. A memory.stat that cannot be read or lacks its inactive_file line: all of
+    memory.current is held (never room that is not known)."""
     try:
-        current = int(_read(os.path.join(folder, 'memory.current')))
-        st = _flat(_read(os.path.join(folder, 'memory.stat')))
+        current = _read(os.path.join(folder, 'memory.current'))
+        total = int(current)
     except (OSError, ValueError):
         return None
+    try:
+        stat = _read(os.path.join(folder, 'memory.stat'))
+    except (OSError, ValueError):
+        stat = None
     try:
         swap = int(_read(os.path.join(folder, 'memory.swap.current')))
     except (OSError, ValueError):
         swap = 0
-    droppable = (st.get('active_file', 0) + st.get('inactive_file', 0) - st.get('file_mapped', 0)
-                 - st.get('file_dirty', 0) - st.get('file_writeback', 0))
-    return max(current - max(droppable, 0), st.get('anon', 0)) + swap
+    held = cgroup_held(current, stat)
+    return (total if held is None else held) + swap
 
 
 def pressure(folder):
@@ -355,7 +352,7 @@ class Box:
     """Where the figures come from. heavy builds one from the slice; the tests build one on a fake cgroup tree."""
 
     def __init__(self, slice_name, slice_cg, limit_bytes, cg_root='/sys/fs/cgroup', meminfo='/proc/meminfo',
-                 queue_root=None, state_dir=None, resolve=None, level=None):
+                 queue_root=None, state_dir=None, resolve=None, level=None, board=None):
         self.slice_name = slice_name
         self.slice_cg = slice_cg            # '' while the slice is not active; resolve() asks again
         self.limit_bytes = limit_bytes      # memory.high, else memory.max, of the slice (None: neither)
@@ -367,6 +364,8 @@ class Box:
         self.queue_dir = os.path.join(queue_root or f'/run/user/{os.getuid()}/heavy-queue', slice_name)
         self.state_dir = state_dir or os.path.join(os.path.expanduser('~'), '.local', 'state', 'heavy')
         self.resolve = resolve
+        # #2732: every user's waiting jobs (board_put, board_read); a private queue (tests) has a private one
+        self.board = board or (os.path.join(queue_root, 'heavy-waiting') if queue_root else BOARD)
 
     def refresh(self):
         """Ask again for the slice's cgroup while it is not active. It may ask systemd, so never under the lock."""
@@ -420,6 +419,124 @@ class Box:
             return 0
         own = self.slice_cg + '/' + scope
         return sum(cgroup_used(self.cg_root + path) or 0 for path in container_cgroups(self.queue_dir, scope, own))
+
+
+# ---------- every user's waiting jobs (#2732) ----------
+# Each user's queue folder is its own (closed to others), so one user's `heavy queue` saw "no queued jobs" while
+# another's jobs had waited half an hour. A waiting heavy puts one small entry here too (kind, MB, since, the reason
+# it waits: never its command line); heavy-install makes the folder (root's, sticky: only an entry's owner can
+# change or remove it; systemd-tmpfiles makes it again at each boot). No folder (an older install): nothing is put,
+# and `heavy queue` says other users' waiting jobs cannot be seen.
+BOARD = '/run/heavy-waiting'
+BOARD_NAME_RE = re.compile(r'^([0-9]{1,10})-([0-9]{1,10})\.json\Z', re.ASCII)
+BOARD_MAX = 4096                    # bytes of one entry
+BOARD_ENTRIES = 256                 # entries read at most
+BOARD_WHY = 300                     # characters of the reason kept
+BOARD_OWNER = 0                     # tests only: the board folder's owner (root)
+
+
+def board_ok(folder):
+    """Whether the board folder is the one heavy-install makes: a folder (not a link), root's, sticky."""
+    try:
+        st = os.lstat(folder)
+    except OSError:
+        return False
+    return stat.S_ISDIR(st.st_mode) and st.st_uid == BOARD_OWNER and bool(st.st_mode & stat.S_ISVTX)
+
+
+def _printable(text, limit):
+    return ''.join(c if c.isprintable() else ' ' for c in str(text))[:limit]
+
+
+def board_put(folder, t, why):
+    """Put (or renew) waiting ticket t's entry, with the reason it waits. Never fails the job: visibility only."""
+    if not board_ok(folder):
+        return
+    uid, pid = os.getuid(), os.getpid()
+    name = f'{uid}-{pid}.json'
+    tmp = os.path.join(folder, f'.{name}.tmp')
+    data = json.dumps({'v': VERSION, 'kind': t.kind, 'mb': t.mb, 'since': t.since, 'origin': t.data.get('origin'),
+                       'why': _printable(why, BOARD_WHY)}, sort_keys=True).encode()
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        os.replace(tmp, os.path.join(folder, name))
+    except OSError:
+        _quiet_unlink(tmp)
+
+
+def board_drop(folder):
+    """Take this process's entry off the board (admitted, gave up, stopped)."""
+    _quiet_unlink(os.path.join(folder, f'{os.getuid()}-{os.getpid()}.json'))
+
+
+def _quiet_unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _alive(pid, uid):
+    """Whether process pid runs and is user uid's (a pid used again by another user's process is not it)."""
+    try:
+        return os.stat(f'/proc/{pid}').st_uid == uid
+    except OSError:
+        return False
+
+
+def board_read(folder, now, skip_uid=None):
+    """Every live entry on the board but skip_uid's, oldest first: [{'user', 'kind', 'mb', 'waitedS', 'why'}]; None
+    when the board is not there (or not the installer's). An entry counts only when its file is a plain file of the
+    user its name says and that user's process of its pid still runs; one of a process that is gone is the caller's
+    own to remove, else skipped (the folder is emptied at each boot)."""
+    if not board_ok(folder):
+        return None
+    try:
+        names = sorted(os.listdir(folder))[:BOARD_ENTRIES * 4]
+    except OSError:
+        return None
+    out = []
+    for name in names:
+        m = BOARD_NAME_RE.match(name)
+        if not m or len(out) >= BOARD_ENTRIES:
+            continue
+        uid, pid = int(m.group(1)), int(m.group(2))
+        if uid == skip_uid:
+            continue
+        path = os.path.join(folder, name)
+        if not _alive(pid, uid):
+            if uid == os.getuid():
+                _quiet_unlink(path)
+            continue
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+                continue
+            e = json.loads(os.read(fd, BOARD_MAX).decode('utf-8'))
+        except (OSError, ValueError, UnicodeDecodeError):
+            continue
+        finally:
+            os.close(fd)
+        if not (isinstance(e, dict) and e.get('v') == VERSION and isinstance(e.get('kind'), str)
+                and KIND_RE.match(e['kind']) and type(e.get('mb')) is int and 0 <= e['mb'] <= 1 << 24
+                and type(e.get('since')) in (int, float)):
+            continue
+        try:
+            user = pwd.getpwuid(uid).pw_name
+        except KeyError:
+            user = str(uid)
+        out.append({'user': _printable(user, 32), 'kind': e['kind'], 'mb': e['mb'],
+                    'waitedS': max(0, int(now - e['since'])), 'origin': 'ci' if e.get('origin') == 'ci' else None,
+                    'why': _printable(e.get('why') or '', BOARD_WHY)})
+    return sorted(out, key=lambda r: -r['waitedS'])
 
 
 def queue_folder(d):
@@ -834,7 +951,10 @@ class Queue:
                            f'first, nothing else runs, the slice is near empty and the machine has the budget free'), fig
         if need(me) <= room - shares:
             return admit('fits')
-        why = f'needs {me.mb} MB, room {max(0, fig["roomMb"])} MB'
+        # #2732: which limit holds it, the slice's own budget or the memory the whole machine has left
+        held = f'{self.box.slice_name} budget' if box_room is None or slice_room <= box_room else \
+            "the machine's available memory"
+        why = f'needs {me.mb} MB, room {max(0, fig["roomMb"])} MB (held by {held})'
         return False, why, fig
 
     def yields(self, me, t):
@@ -996,6 +1116,7 @@ class Queue:
                              f'{fig["availMb"]}); position {fig["position"]} of {fig["waiting"]}, waited '
                              f'{_dur(waited)}')
                     last, last_print = key, self.monotonic()
+                    board_put(self.box.board, t, why)       # #2732: seen by every user's `heavy queue`
                 stuck.check(waited, f'waiting for memory for {_dur(waited)}, not admitted yet: {kind} {why} '
                                     f'(reservation {mb} MB, budget {fig["budgetMb"]} MB)')
                 rem = wait_s - waited
@@ -1028,6 +1149,7 @@ class Queue:
             raise
         finally:
             self.sigs = None
+            board_drop(self.box.board)
             if not (admitted and keep_blocked):
                 signal.pthread_sigmask(signal.SIG_SETMASK, old_mask)
 
@@ -1631,7 +1753,9 @@ def status(queue, rule=None):
             'settings': dict(queue.cfg), 'classes': classes,
             'queue': {'running': sum(r['state'] != 'waiting' for r in rows),
                       'waiting': sum(r['state'] == 'waiting' for r in rows)},
-            'capacity': capacity_answer(queue, rule), 'jobs': rows}
+            'capacity': capacity_answer(queue, rule), 'jobs': rows,
+            # #2732: other users' waiting jobs (None: they cannot be seen, no board)
+            'others': board_read(queue.box.board, queue.now(), skip_uid=os.getuid())}
 
 
 def queue_main(queue, argv, rule=None):
@@ -1675,7 +1799,15 @@ def queue_main(queue, argv, rule=None):
         if r['note']:
             print(f'    note: {r["note"]}')
     if not st['jobs']:
-        print('  no queued jobs')
+        print('  no queued jobs of this user')
+    others = st['others']
+    if others is None:
+        print(f"  other users' waiting jobs: cannot be seen ({queue.box.board} is not there: heavy-install makes it)")
+    elif others:
+        print(f"  other users' waiting jobs: {len(others)}")
+        for r in others:
+            ci = ' (ci)' if r['origin'] == 'ci' else ''
+            print(f'    {r["user"]:<12} {r["kind"]:<16} {r["mb"]:>6} MB{ci}  for {_dur(r["waitedS"])}: {r["why"]}')
     return 0
 
 
