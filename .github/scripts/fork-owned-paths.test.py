@@ -222,6 +222,31 @@ r = subprocess.run(["node", "-e", "const m = require(process.argv[1]);"
 check("script: narrowing refuses an empty workspace and an empty path list (the caller then prints no gates)",
       r.stdout.split()[0::2] == ["threw", "threw"] and r.stdout.split()[1] == "printed", r.stdout + r.stderr)
 
+# check:changed (#2709) gives upstream's detector the changed paths without the fork-owned ones: a change only to
+# fork-ci/ or fork-kit/ Python affects no package (no type check, no i18n), a generated file changed beside it still
+# affects its app, and a list it cannot read (an old base) keeps every path, so every package.
+def check_changed_affected(paths, list_path=""):
+    return node("const m = require(process.argv[1]); const p = require('node:path');"
+                "const { decide, readWorkspace } = require(p.join(p.dirname(process.argv[1]), 'ci-changes.cjs'));"
+                "const files = m.notForkOwned(JSON.parse(process.argv[2]), process.argv[3] || undefined);"
+                "console.log(JSON.stringify(decide(files, readWorkspace(), false).affected))",
+                json.dumps(paths), list_path)
+
+
+python_only = ["fork-ci/actions/head-check/head_gate.py", "fork-kit/adopt/adopt.py"]
+every_package = node("const p = require('node:path');"
+                     "const { decide, readWorkspace } = require(p.join(p.dirname(process.argv[1]), 'ci-changes.cjs'));"
+                     "console.log(JSON.stringify(decide(null, readWorkspace(), false).affected))")
+seen = {
+    "python only": check_changed_affected(python_only),
+    "with a generated file": check_changed_affected([*python_only, "apps/web/src/routeTree.gen.ts"]),
+    "no list": check_changed_affected(python_only, str(root / "no-such-list.txt")),
+}
+check("script: check:changed's paths: fork-ci/ and fork-kit/ Python affects no package; a generated file beside it "
+      "affects its app; no list affects every package",
+      seen["python only"] == [] and "@t3tools/web" in seen["with a generated file"]
+      and len(every_package) > 1 and seen["no list"] == every_package, str(seen))
+
 out, err = run_script({"fork-ci/x.py": "1\n"}, event="push")
 check("script: a push to main with only fork-ci/ changes runs every job", out == ["fork_only=false"], f"{out} {err}")
 # A push's post-merge check (#862 S5): the range since the last verified commit, gated as a pull request is, and
