@@ -39,7 +39,9 @@ name: Fork fleet sweep
 # The macOS follow-up (macos_follow, #2699): after each Fork release run, and every 15 minutes,
 # while the latest release still waits for its macOS part it dispatches fork-release.yml with
 # macos_for (a fresh run, which judges the Mac by its live heartbeat): one at a time per tag,
-# release.follow_pause_seconds after the last one ended, release.follow_tries in all.
+# release.follow_pause_seconds after the last one ended, release.follow_tries in all. A follow-up whose
+# macOS jobs the Mac did not finish has its failed jobs re-run GitHub-hosted at the next pass first: GitHub
+# sends no workflow_run when a run made with this token ends, so the rescue never sees it.
 # fork-fleet.py macos-follow.
 on:
   workflow_dispatch:
