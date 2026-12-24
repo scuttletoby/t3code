@@ -84,14 +84,12 @@ const shellOf =
         shell === null
           ? Effect.succeed(null)
           : orchestratorOf(settings, threadId).pipe(
-              Effect.map(
-                (orchestratorThreadId): GuardThread => ({
-                  title: shell.deletedAt === null ? shell.title : null,
-                  parentThreadId: shell.lineage.parentThreadId ?? null,
-                  archived: shell.archivedAt !== null,
-                  orchestratorThreadId,
-                }),
-              ),
+              Effect.map((orchestratorThreadId): GuardThread => ({
+                title: shell.deletedAt === null ? shell.title : null,
+                parentThreadId: shell.lineage.parentThreadId ?? null,
+                archived: shell.archivedAt !== null,
+                orchestratorThreadId,
+              })),
             ),
       ),
       Effect.orElseSucceed(() => null),

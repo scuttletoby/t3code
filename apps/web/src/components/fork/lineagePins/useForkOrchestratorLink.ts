@@ -47,7 +47,8 @@ export function useForkOrchestratorLink(
   const navigate = useNavigate();
   const roles = useAtomValue(forkThreadRolesAtom);
   const lead = thread == null ? null : pinnedUnder(thread.id, roles.get(thread.environmentId));
-  const leadRef = thread == null || lead === null ? null : scopeThreadRef(thread.environmentId, lead);
+  const leadRef =
+    thread == null || lead === null ? null : scopeThreadRef(thread.environmentId, lead);
   const title = useQuietThreadShellSelector(leadRef, selectTitle) ?? "Orchestrator";
   if (leadRef === null) return NONE;
   return {
@@ -57,7 +58,10 @@ export function useForkOrchestratorLink(
         title,
         relation: { label: "Sub-orchestrator of", actionLabel: "Open orchestrator" },
         open: (): void => {
-          void navigate({ to: "/$environmentId/$threadId", params: buildThreadRouteParams(leadRef) });
+          void navigate({
+            to: "/$environmentId/$threadId",
+            params: buildThreadRouteParams(leadRef),
+          });
         },
       },
     },

@@ -117,7 +117,8 @@ export function threadRoleRows(
   return pointers.map((pointer) => {
     const thread = threads.get(pointer.threadId) ?? null;
     const leaderless = pointer.role === "subOrchestrator" && pointer.projectId === null;
-    const problem = leaderless && thread !== null ? "moved" : threadRoleProblem(thread, pointer.projectId);
+    const problem =
+      leaderless && thread !== null ? "moved" : threadRoleProblem(thread, pointer.projectId);
     return {
       role: pointer.role,
       projectId: pointer.projectId,
