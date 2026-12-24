@@ -25,7 +25,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "records": [{"path": "/srv/records", "projectsDir": "projects",
                                     "shared": ["machines", "orch", "shared"]}]},
     "harnessEnv":     [{"name": "API_TIMEOUT_MS", "value": "400000"}, {"name": "DISABLE_AUTOUPDATER", "value": "1"}],
-    "pollLoop":       {"enabled": true, "maxSleepSeconds": 120, "loopSleepSeconds": 5},
+    "pollLoop":       {"enabled": true, "maxSleepSeconds": 120, "loopSleepSeconds": 5, "heavyWrappers": []},
     "readSize":       {"enabled": true, "maxChars": 20000},
     "reviewGuard":    {"enabled": true, "nightlyStateDir": "~/.local/state/nightly-audit",
                        "reviewSkills": ["skyrpg-review", "code-review", "review", "security-review"],
@@ -458,6 +458,7 @@ SPEC = {
         'enabled': (bool, True, None),
         'maxSleepSeconds': (int, 120, _positive),
         'loopSleepSeconds': (int, 5, _positive),
+        'heavyWrappers': (list, [], lambda v: _commands(v) if v else None),
     },
     'readSize': {
         'enabled': (bool, True, None),
