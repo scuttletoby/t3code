@@ -1542,7 +1542,7 @@ def rescue_release(cfg, env, gh, now=time.time):
         say(f'run {run.get("id")}: {path} {run.get("status")} {run.get("conclusion")}: nothing to rescue')
         return 0
     if (run.get('display_title') or '').startswith(FOLLOW_TITLE):
-        say(f'run {run["id"]}: a macOS follow-up: macos-follow starts the next one, after a pause')
+        say(f'run {run["id"]}: a macOS follow-up: macos-follow re-runs it GitHub-hosted or starts the next one')
         return 0
     every = gh.pages(f'actions/runs/{run["id"]}/jobs?filter=latest', 'jobs')
     if any(j.get('name') == PUBLISH_JOB and j.get('conclusion') == 'success' for j in every):
@@ -1595,11 +1595,37 @@ def macos_missing(tag, assets):
     return None
 
 
+def rescue_follow_up(cfg, env, gh, run):
+    """True when the newest macOS follow-up (a completed run) had its failed jobs re-run here, GitHub-hosted: its
+    first attempt's jobs on the release pool did not finish (release_rescue_reason: no runner took one within
+    stuck_seconds and the release watch cancelled the run, or the Mac's job failed). The rescue never sees such a run:
+    macos_follow dispatches it with fork-fleet.yml's GITHUB_TOKEN, and GitHub sends no workflow_run when a run made
+    with that token ends (run 51510382312, cancelled by its watch, started no fork-fleet.yml run). The re-run does not
+    re-run route, so its macOS jobs take the hosted runner; it is attempt 2, never re-run again: a red of its own, or
+    a red of a job off the pool, waits for the next follow-up (macos_follow's pause and limit)."""
+    if (run.get('status') != 'completed' or run.get('conclusion') == 'success'
+            or str(run.get('run_attempt') or 1) != '1'):
+        return False
+    every = gh.pages(f'actions/runs/{int(run["id"])}/jobs?filter=latest', 'jobs')
+    why = release_rescue_reason(cfg, run, [j for j in every if is_fleet(cfg, j)])
+    if not why:
+        return False
+    reds = sorted(str(j.get('name')) for j in every if not is_fleet(cfg, j) and j.get('conclusion') in FAILED)
+    if reds:
+        say(f'follow-up run {run["id"]}: {why}, and {", ".join(reds)} failed: no re-run, the next follow-up builds it')
+        return False
+    gh.call(f'actions/runs/{int(run["id"])}/rerun-failed-jobs', method='POST')
+    say(f'::notice::fork-fleet: follow-up run {run["id"]}: {why}: its failed jobs re-run GitHub-hosted')
+    summary(env, [f'follow-up run {run["id"]}: failed jobs re-run GitHub-hosted: {why}'])
+    return True
+
+
 def macos_follow(cfg, env, gh, now=time.time):
     """fork-fleet.yml's macOS follow-up (#2699): while the latest release still waits for its macOS part
     (macos_missing), dispatch fork-release.yml with macos_for=<its tag> and ref=<its commit>. The new run reads the
     Mac's heartbeat live (route). At most one follow-up per tag at a time, none within follow_pause_seconds of the last
-    one's end, and follow_tries in all: a missing Mac never starts run after run."""
+    one's end, and follow_tries in all: a missing Mac never starts run after run. A follow-up the Mac did not finish
+    is first re-run GitHub-hosted (rescue_follow_up), at the next pass, without a pause."""
     rel = cfg.get('release')
     if not rel:
         say('no release in the config: no macOS follow-up')
@@ -1618,6 +1644,9 @@ def macos_follow(cfg, env, gh, now=time.time):
     running = [r for r in tries if r.get('status') != 'completed']
     if running:
         say(f'{tag}: {why}; follow-up run {running[0].get("id")} is on it')
+        return 0
+    newest = max(tries, key=lambda r: int(r.get('id') or 0), default=None)
+    if newest and rescue_follow_up(cfg, env, gh, newest):
         return 0
     if len(tries) >= rel['follow_tries']:
         say(f'::warning::fork-fleet: {tag}: {why}, and {len(tries)} follow-up runs did not add it: no more are '
