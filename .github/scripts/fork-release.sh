@@ -14,6 +14,16 @@
 #   on-main SHA             Before a publish: SHA must be on this fork's main, unless WORKFLOW_REF
 #                           (github.workflow_ref) is fork-follow.yml on main, which publishes the
 #                           rebased candidate it built itself before it moves main there.
+#   mac-lost                Assemble, when this run built no verified macOS: every macOS job of it
+#                           that did not succeed was skipped or never got a runner, else it refuses.
+#   mac-carry DIR SUMS      Assemble: puts the newest published release's whole macOS part in DIR
+#                           (its latest-mac.yml and macOS files, checked against its SHA256SUMS) and
+#                           their SHA256SUMS lines in SUMS.
+#   mac-state TAG           A macOS follow-up's preflight: tag, version, ref and macos=done|finish|build
+#                           for release TAG, which must be the latest and built from HEAD.
+#   mac-sums TAG DIR        Writes DIR/SHA256SUMS: release TAG's lines less macOS, plus DIR's macOS files.
+#   mac-add TAG VERSION DIR Adds macOS VERSION (DIR, or a swap a stopped run left) to release TAG while
+#                           it is the latest; does nothing once a newer release is.
 #
 # Environment: FORK_FOLLOW_CHANNEL (nightly or stable, default nightly: which upstream tags a base
 # may be; fork-channel.sh), REPOSITORY (owner/name of this fork; GITHUB_REPOSITORY in a run), UPSTREAM
@@ -393,6 +403,245 @@ cmd_check_archives() {
   (( found )) || die "No CLI archive in $dir."
 }
 
+# --- The macOS part of a release (#2699) -------------------------------------------------------
+# A run with no Mac (GitHub had none, or the Mac's heartbeat was too old to judge) publishes the
+# server, Linux and Windows at once, with the macOS part of the release before it (mac-carry): its
+# latest-mac.yml and the files that names, so a Mac app sees the version it has and never a missing
+# file. fork-fleet.py macos-follow then starts a run that builds macOS for the tag (mac-add).
+# GitHub keeps one asset per name, so latest-mac.yml and SHA256SUMS change by an upload as NAME.new,
+# then delete NAME and rename NAME.new. A stop in between leaves NAME.new, which the next run renames.
+
+mac_file_re='^T3-Code-[0-9A-Za-z.+-]+-arm64\.(zip|dmg)(\.blockmap)?$'
+declare -A asset_id=()
+stale_ids=()
+rel_id=""
+
+latest_tag() {
+  gh api "repos/$REPOSITORY/releases/latest" --jq .tag_name \
+    || die "Could not read the latest release of $REPOSITORY; nothing was changed."
+}
+
+# Release TAG's id, its uploaded assets by name, and the ids of assets whose upload never finished.
+read_release() {
+  local lines id state name
+  lines="$(gh api "repos/$REPOSITORY/releases/tags/$1" --jq '.id, (.assets[] | "\(.id)\t\(.state)\t\(.name)")')" \
+    || die "Could not read release $1; nothing was changed."
+  rel_id="$(head -n 1 <<< "$lines")"
+  asset_id=()
+  stale_ids=()
+  while IFS=$'\t' read -r id state name; do
+    [[ -n "$id" ]] || continue
+    if [[ "$state" == uploaded ]]; then asset_id["$name"]="$id"; else stale_ids+=("$id"); fi
+  done < <(tail -n +2 <<< "$lines")
+}
+
+fetch_asset() { # fetch_asset NAME FILE
+  gh api -H 'Accept: application/octet-stream' "repos/$REPOSITORY/releases/assets/${asset_id[$1]}" > "$2" \
+    || die "Could not download $1."
+}
+
+feed_version() { sed -n 's/^version: *//p' "$1" | head -n 1 | tr -d "'\""; }
+
+# feed_whole FEED VERSION: FEED names VERSION, and every file it names (files[].url and path) is a
+# macOS file name that is uploaded.
+feed_whole() {
+  local name names
+  [[ "$(feed_version "$1")" == "$2" ]] || return 1
+  names="$(sed -n -e 's/^ *- url: *//p' -e 's/^path: *//p' "$1" | tr -d "'\"" | sort -u)"
+  [[ -n "$names" ]] || return 1
+  while IFS= read -r name; do
+    [[ "$name" =~ $mac_file_re && -n "${asset_id[$name]:-}" ]] || return 1
+  done <<< "$names"
+}
+
+# mac_part VERSION WORK: what release TAG (read_release) needs for macOS VERSION, in mac_state:
+# done, finish (a whole feed of VERSION is in place or waits as latest-mac.yml.new; left: a rename,
+# or files of another version), or build. mac_feed_ok=1 when latest-mac.yml itself is that feed.
+mac_part() {
+  local version="$1" work="$2" name
+  mac_state=build mac_feed_ok=0
+  if [[ -n "${asset_id[latest-mac.yml]:-}" ]]; then
+    fetch_asset latest-mac.yml "$work/feed.yml"
+    if feed_whole "$work/feed.yml" "$version"; then
+      mac_feed_ok=1 mac_state=done
+      ((${#stale_ids[@]} == 0)) || mac_state=finish
+      for name in "${!asset_id[@]}"; do
+        if [[ "$name" == *.new || ("$name" =~ $mac_file_re && "$name" != *"-$version-arm64."*) ]]; then
+          mac_state=finish
+        fi
+      done
+      return 0
+    fi
+  fi
+  if [[ -n "${asset_id[latest-mac.yml.new]:-}" ]]; then
+    fetch_asset latest-mac.yml.new "$work/feed.yml"
+    if feed_whole "$work/feed.yml" "$version"; then
+      mac_state=finish
+    fi
+  fi
+}
+
+remove_asset() { # remove_asset NAME
+  gh api -X DELETE "repos/$REPOSITORY/releases/assets/${asset_id[$1]}" > /dev/null || die "Could not delete $1."
+  unset 'asset_id[$1]'
+}
+
+upload_asset() { # upload_asset FILE NAME
+  local id
+  id="$(gh api -X POST "https://uploads.github.com/repos/$REPOSITORY/releases/$rel_id/assets?name=$2" \
+    -H 'Content-Type: application/octet-stream' --input "$1" --jq .id)" || die "Could not upload $2."
+  asset_id["$2"]="$id"
+}
+
+# finish_swap NAME: NAME.new, when one waits, takes NAME's place.
+finish_swap() {
+  [[ -n "${asset_id[$1.new]:-}" ]] || return 0
+  [[ -z "${asset_id[$1]:-}" ]] || remove_asset "$1"
+  gh api -X PATCH "repos/$REPOSITORY/releases/assets/${asset_id[$1.new]}" -f "name=$1" > /dev/null \
+    || die "Could not rename $1.new to $1; the next run finishes it."
+  asset_id["$1"]="${asset_id[$1.new]}"
+  unset 'asset_id[$1.new]'
+  echo "$1 is in place."
+}
+
+mac_temp() {
+  mac_work="$(mktemp -d "${TMPDIR:-/tmp}/fork-release.XXXXXX")" || die "Could not make a temporary folder."
+  # shellcheck disable=SC2064
+  trap "rm -rf -- $(printf '%q' "$mac_work")" EXIT
+}
+
+cmd_mac_lost() {
+  local jobs conclusion runner steps name found=0
+  jobs="$(gh api "repos/$REPOSITORY/actions/runs/${GITHUB_RUN_ID:?}/jobs?filter=latest" --paginate \
+    --jq '.jobs[] | select(.name | test("^(Desktop macOS arm64( / .*)?|Verify macOS signatures)$")) | "\(.conclusion)|\(.runner_name // "")|\(.steps | length)|\(.name)"')" \
+    || die "Could not read this run's jobs, so nothing tells whether macOS failed in its own code."
+  while IFS="|" read -r conclusion runner steps name; do
+    [[ -n "$name" ]] || continue
+    found=1
+    case "$conclusion" in
+      success | skipped) continue ;;
+      cancelled | failure) [[ -z "$runner" && "$steps" == 0 ]] && continue ;;
+    esac
+    die "$name ended $conclusion on runner '${runner:-none}' after $steps steps: macOS failed in its own code, so nothing is published."
+  done <<< "$jobs"
+  ((found)) || die "This run lists no macOS job, so nothing tells why macOS was not built."
+  echo "No macOS job of this run got a runner: the release carries the macOS part of the one before it."
+}
+
+cmd_mac_carry() {
+  local dir="${1:?directory}" sums tag version name
+  sums="$(realpath -m "${2:?sums file}")"
+  mac_temp
+  while read -r _ tag; do
+    read_release "$tag"
+    [[ -n "${asset_id[latest-mac.yml]:-}" && -n "${asset_id[SHA256SUMS]:-}" ]] || continue
+    fetch_asset latest-mac.yml "$mac_work/feed.yml"
+    version="$(feed_version "$mac_work/feed.yml")"
+    [[ -n "$version" ]] && feed_whole "$mac_work/feed.yml" "$version" || continue
+    find "$dir" -maxdepth 1 \( -name 'T3-Code-*-arm64.*' -o -name 'latest-mac.yml' \) -delete
+    cp "$mac_work/feed.yml" "$dir/latest-mac.yml"
+    fetch_asset SHA256SUMS "$mac_work/SHA256SUMS"
+    : > "$sums"
+    for name in "${!asset_id[@]}"; do
+      [[ "$name" =~ $mac_file_re && "$name" == *"-$version-arm64."* ]] || continue
+      fetch_asset "$name" "$dir/$name"
+      [[ "$name" == *.blockmap ]] && continue
+      grep -E "^[0-9a-f]{64}  $(sed 's/[.+]/\\&/g' <<< "$name")\$" "$mac_work/SHA256SUMS" >> "$sums" \
+        || die "$tag's SHA256SUMS has no line for $name, so it is not carried."
+    done
+    (cd "$dir" && sha256sum --check --quiet "$sums") || die "$tag's macOS files do not match its SHA256SUMS."
+    grep -q '\.dmg$' "$sums" && grep -q '\.zip$' "$sums" || die "$tag has no macOS zip and dmg to carry."
+    echo "Carried the macOS part of $tag (macOS $version)."
+    return 0
+  done < <(releases '.[] | select(.draft | not) | "\(.created_at) \(.tag_name)"' | sort -r | head -n 10)
+  die "None of the 10 newest releases has a whole macOS part to carry, so nothing is published."
+}
+
+cmd_mac_state() {
+  local tag="${1:?tag}" latest commit head
+  [[ "$tag" =~ $fork_version_re && "$tag" == v* ]] || die "'$tag' is not a fork release tag."
+  mac_temp
+  {
+    echo "tag=$tag"
+    echo "version=${tag#v}"
+  } >> "$OUTPUT"
+  latest="$(latest_tag)"
+  if [[ "$latest" != "$tag" ]]; then
+    echo "::notice::$tag is no longer the latest release ($latest is): nothing to add."
+    echo "macos=done" >> "$OUTPUT"
+    return 0
+  fi
+  commit="$(git ls-remote "$ORIGIN" "refs/tags/$tag" "refs/tags/$tag^{}" | awk '{ c = $1 } END { print c }')"
+  head="$(git rev-parse HEAD)"
+  [[ -n "$commit" && "$commit" == "$head" ]] || die "This run builds $head, not $tag's commit (${commit:-none})."
+  read_release "$tag"
+  mac_part "${tag#v}" "$mac_work"
+  {
+    echo "ref=$commit"
+    echo "macos=$mac_state"
+  } >> "$OUTPUT"
+}
+
+cmd_mac_sums() {
+  local tag="${1:?tag}" dir="${2:?directory}" from=SHA256SUMS
+  mac_temp
+  read_release "$tag"
+  [[ -n "${asset_id[SHA256SUMS]:-}" ]] || from=SHA256SUMS.new
+  [[ -n "${asset_id[$from]:-}" ]] || die "$tag has no SHA256SUMS."
+  fetch_asset "$from" "$mac_work/old"
+  {
+    grep -vE '  T3-Code-[^ ]*-arm64\.(zip|dmg)$' "$mac_work/old" || true
+    (cd "$dir" && sha256sum -- T3-Code-*-arm64.zip T3-Code-*-arm64.dmg)
+  } > "$dir/SHA256SUMS"
+  cat "$dir/SHA256SUMS"
+}
+
+cmd_mac_add() {
+  local tag="${1:?tag}" version="${2:?version}" dir="${3:?directory}" latest id name file
+  mac_temp
+  latest="$(latest_tag)"
+  if [[ "$latest" != "$tag" ]]; then
+    echo "::notice::$tag is no longer the latest release: its macOS part stays as it is."
+    return 0
+  fi
+  read_release "$tag"
+  for id in "${stale_ids[@]}"; do
+    gh api -X DELETE "repos/$REPOSITORY/releases/assets/$id" > /dev/null || die "Could not delete a half-uploaded file."
+  done
+  mac_part "$version" "$mac_work"
+  if [[ "$mac_state" == build ]]; then
+    [[ -f "$dir/T3-Code-$version-arm64.zip" && -f "$dir/T3-Code-$version-arm64.dmg" && -f "$dir/SHA256SUMS" ]] \
+      || die "No macOS $version build in $dir to add."
+    [[ "$(feed_version "$dir/latest-mac.yml")" == "$version" ]] || die "$dir/latest-mac.yml does not name $version."
+    finish_swap SHA256SUMS
+    [[ -z "${asset_id[latest-mac.yml.new]:-}" ]] || remove_asset latest-mac.yml.new
+    for file in "$dir"/T3-Code-"$version"-arm64.*; do
+      name="$(basename "$file")"
+      [[ "$name" =~ $mac_file_re ]] || continue
+      [[ -z "${asset_id[$name]:-}" ]] || remove_asset "$name"
+      upload_asset "$file" "$name"
+    done
+    [[ -z "${asset_id[SHA256SUMS.new]:-}" ]] || remove_asset SHA256SUMS.new
+    upload_asset "$dir/SHA256SUMS" SHA256SUMS.new
+    finish_swap SHA256SUMS
+    upload_asset "$dir/latest-mac.yml" latest-mac.yml.new
+  fi
+  # A newer release may have come while this run built: its feed is the one Mac apps read.
+  latest="$(latest_tag)"
+  if [[ "$latest" != "$tag" ]]; then
+    echo "::notice::$tag stopped being the latest release during this run ($latest is): its feed stays as it is."
+    return 0
+  fi
+  finish_swap SHA256SUMS
+  # A feed of VERSION in place stays; a latest-mac.yml.new beside it is left over.
+  if ((mac_feed_ok)) && [[ -n "${asset_id[latest-mac.yml.new]:-}" ]]; then remove_asset latest-mac.yml.new; fi
+  finish_swap latest-mac.yml
+  for name in "${!asset_id[@]}"; do
+    if [[ "$name" =~ $mac_file_re && "$name" != *"-$version-arm64."* ]]; then remove_asset "$name"; fi
+  done
+  echo "macOS $version is in $tag."
+}
+
 command="${1:-}"
 shift || true
 case "$command" in
@@ -403,5 +652,10 @@ case "$command" in
   check-archives) cmd_check_archives "$@" ;;
   on-main) cmd_on_main "$@" ;;
   version-gt) version_gt "$@" ;;
-  *) die "usage: $0 resolve | remove-drafts TAG | publish ID TAG VERSION | check-bundle DIR | check-archives DIR | on-main SHA" ;;
+  mac-lost) cmd_mac_lost "$@" ;;
+  mac-carry) cmd_mac_carry "$@" ;;
+  mac-state) cmd_mac_state "$@" ;;
+  mac-sums) cmd_mac_sums "$@" ;;
+  mac-add) cmd_mac_add "$@" ;;
+  *) die "usage: $0 resolve | remove-drafts TAG | publish ID TAG VERSION | check-bundle DIR | check-archives DIR | on-main SHA | mac-lost | mac-carry DIR SUMS | mac-state TAG | mac-sums TAG DIR | mac-add TAG VERSION DIR" ;;
 esac
