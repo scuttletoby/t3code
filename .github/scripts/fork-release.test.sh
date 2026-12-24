@@ -74,7 +74,7 @@ case "$method $path" in
     printf '%s' "$name" > "$api/asset/$id.name"; exit 0 ;;
   "POST https://uploads.github.com/repos/me/t3code/releases/"*)
     rid="${path#*/releases/}" rid="${rid%%/*}" name="${path##*name=}"
-    tag="$(grep -lx "$rid" "$api"/rel/* | head -n 1)"
+    tag="$(grep -lx "$rid" "$api"/rel/*)"
     id="$(cat "$api/next_asset")"
     echo $((id + 1)) > "$api/next_asset"
     printf '%s' "${tag##*/}" > "$api/asset/$id.tag"
@@ -563,7 +563,9 @@ body_of() { # body_of TAG NAME
 # A Mac app's view of release TAG: its feed names VERSION and every file the feed names is there.
 feed_ok() { # feed_ok TAG VERSION
   [[ "$(body_of "$1" latest-mac.yml | sed -n 's/^version: //p')" == "$2" ]] || return 1
-  assets_of "$1" | grep -qx "T3-Code-$2-arm64.zip" && assets_of "$1" | grep -qx "T3-Code-$2-arm64.dmg"
+  local names
+  names="$(assets_of "$1")"
+  grep -qx "T3-Code-$2-arm64.zip" <<< "$names" && grep -qx "T3-Code-$2-arm64.dmg" <<< "$names"
 }
 # Whole: that, SHA256SUMS holds each macOS file's hash and the server archive's line, and nothing
 # else is left (no NAME.new, no macOS file of another version).
@@ -571,9 +573,9 @@ mac_whole() { # mac_whole TAG VERSION
   local name left
   feed_ok "$1" "$2" || return 1
   for name in "T3-Code-$2-arm64.zip" "T3-Code-$2-arm64.dmg"; do
-    body_of "$1" SHA256SUMS | grep -qx "$(body_of "$1" "$name" | sha256sum | cut -d' ' -f1)  $name" || return 1
+    grep -qx "$(body_of "$1" "$name" | sha256sum | cut -d' ' -f1)  $name" <<< "$(body_of "$1" SHA256SUMS)" || return 1
   done
-  body_of "$1" SHA256SUMS | grep -q "  t3-${1#v}-linux-x64.tar.gz$" || return 1
+  grep -q "  t3-${1#v}-linux-x64.tar.gz$" <<< "$(body_of "$1" SHA256SUMS)" || return 1
   left="$(assets_of "$1" | grep -E '\.new$|^T3-Code-' | grep -v -- "-$2-arm64\." || true)"
   [[ -z "$left" ]]
 }
@@ -624,7 +626,7 @@ carried_release
 mk_build "$root/mac/b1" 0.1.9-fork.2 one
 if run "$root/work" mac-state "$new" && grep -qx macos=build "$root/out" && grep -qx "ref=$(git -C "$root/work" rev-parse HEAD)" "$root/out" \
   && mac_follow "$new" "$root/mac/b1" && mac_whole "$new" 0.1.9-fork.2 \
-  && ! assets_of "$new" | grep -qE '0\.1\.9-fork\.1|\.new$' && grep -q "one" <<< "$(body_of "$new" T3-Code-0.1.9-fork.2-arm64.zip)"; then
+  && ! grep -qE '0\.1\.9-fork\.1|\.new$' <<< "$(assets_of "$new")" && grep -q "one" <<< "$(body_of "$new" T3-Code-0.1.9-fork.2-arm64.zip)"; then
   pass "mac-add: the follow-up puts its macOS in the latest release, then drops the carried files"
 else
   fail "mac-add: the follow-up puts its macOS in the latest release, then drops the carried files"
@@ -663,7 +665,7 @@ mkdir -p "$root/mac/empty"
 if ! grep -qx latest-mac.yml <<< "$before" && grep -qx latest-mac.yml.new <<< "$before" \
   && run "$root/work" mac-state "$new" && grep -qx macos=finish "$root/out" \
   && run "$root/work" mac-add "$new" 0.1.9-fork.2 "$root/mac/empty" && mac_whole "$new" 0.1.9-fork.2 \
-  && ! assets_of "$new" | grep -qE '0\.1\.9-fork\.1|\.new$'; then
+  && ! grep -qE '0\.1\.9-fork\.1|\.new$' <<< "$(assets_of "$new")"; then
   pass "mac-add: stopped inside the swap (no feed), the next run renames the waiting feed without a build"
 else
   fail "mac-add: stopped inside the swap (no feed), the next run renames the waiting feed without a build"
