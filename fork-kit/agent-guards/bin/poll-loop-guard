@@ -71,14 +71,22 @@ Also refuses (foreground or background: F7, 107 calls in two weeks) a `pkill -f 
 P | xargs kill` whose pattern also matches this command's text: the host runs the command as `bash -c '<text>'`, so
 that shell's command line matches too, pkill spares only itself, and the shell dies (exit 143/144, nothing after it
 runs). Lets through -x, -A (--ignore-ancestors), -v, -F, no -f, and a pattern from a variable (not read: a gap).
-Settings (machine file, pollLoop): enabled (default true), maxSleepSeconds (120), loopSleepSeconds (5).
+Also refuses (foreground or background, #2716) a `t3-capacity` wait loop (a loop that runs it and sleeps, past the
+wait limits above) in front of `heavy` or a project's build wrapper that uses heavy (pollLoop.heavyWrappers) in the
+same command: heavy queues the job and waits for room itself, in order, and a loop outside its queue can wait forever
+while queued jobs take the free memory first. A single `t3-capacity` call, and a wait in front of anything else (a
+server, an agent), stay allowed.
+Settings (machine file, pollLoop): enabled (default true), maxSleepSeconds (120), loopSleepSeconds (5),
+heavyWrappers ([]: command names of build wrappers that run their job through heavy).
 Fail open: a broken settings part, a lib that cannot load, broken input or its own error lets the command run, with
 one line saying so. Exit 2 (refuse) only answers a wait it found. Tests: fork-kit/agent-guards/tests/poll-loop.test.py
 """
 import json, math, os, re, shlex, sys, time
 
 NAME = 'poll-loop-guard'
-DEFAULTS = {'enabled': True, 'maxSleepSeconds': 120, 'loopSleepSeconds': 5}
+DEFAULTS = {'enabled': True, 'maxSleepSeconds': 120, 'loopSleepSeconds': 5, 'heavyWrappers': []}
+CAPACITY = 't3-capacity'     # the machine's capacity check (fork-kit/heavy)
+HEAVY = 'heavy'              # heavy's queue waits for room itself (#2716)
 
 
 def _settings():
@@ -315,7 +323,8 @@ def rounds(words):
 
 def frame(kind, n=1):
     """One loop being read (or the top): its rounds, the sleep of one round, and the checks made inside it."""
-    return {'kind': kind, 'n': n, 'sleep': 0.0, 'ci': [], 'local': [], 'bound': None, 'cond': kind == 'while'}
+    return {'kind': kind, 'n': n, 'sleep': 0.0, 'ci': [], 'local': [], 'bound': None, 'cond': kind == 'while',
+            'capacity': False}
 
 
 def substitutions(word):
@@ -558,6 +567,9 @@ class Reading:
         self.top_slept = 0.0   # the plain sleeps at the top so far (not inside a loop)
         self.gates = []        # commands that run after top-level sleeps over maxSleepSeconds (#2387)
         self.own_seen = False
+        self.capacity_seen = False   # a `t3-capacity` ran inside a loop so far (#2716)
+        self.capacity_wait = None    # why a loop running `t3-capacity` is a wait, once one has closed
+        self.heavy_after = []        # heavy or a heavy build wrapper run after such a `t3-capacity`
         self.stack = [frame('top')]
 
     def _nested(self, text, depth):
@@ -863,6 +875,14 @@ class Reading:
         n = f['bound'] if f['kind'] == 'while' and f['bound'] is not None else f['n']
         checks = sorted(set(f['ci'] + f['local']))
         kind = 'ci' if f['ci'] else 'local'
+        if f['capacity'] and f['sleep'] > 0 and self.capacity_wait is None:
+            if math.isinf(n):
+                self.capacity_wait = f'a loop with no end, sleeping {f["sleep"]:g} s a round'
+            elif f['sleep'] * n > self.s['maxSleepSeconds']:
+                total = 'without end' if math.isinf(f['sleep']) else f'{f["sleep"] * n:g} s'
+                self.capacity_wait = f'a loop whose sleeps add up to {total}'
+        if len(self.stack) > 1:
+            up['capacity'] = up['capacity'] or f['capacity']
         if checks and f['sleep'] > 0:
             if math.isinf(n):
                 if f['sleep'] >= self.s['loopSleepSeconds'] or f['ci']:
@@ -884,6 +904,7 @@ class Reading:
 
     def _command(self, word, args, piped, depth):
         """Notes the sleep and the checks of one simple command, and reads text it hands to a shell."""
+        self._heavy(word)
         while word in WRAPPERS:
             takes = WRAPPERS[word]
             while args and (args[0].startswith('-') or re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*=.*', args[0], re.S)):
@@ -897,6 +918,7 @@ class Reading:
             if not args:
                 return
             word, args = os.path.basename(args[0]), args[1:]
+            self._heavy(word)
         if word in OWN_LIST:                   # `declare -n f=..` (a reference) and the like: not known
             options = any(a.startswith(('-', '+')) for a in args)
             for a in args:
@@ -924,8 +946,15 @@ class Reading:
         if gate and not self.own_seen:     # a wait on its own background job is what bg-guard asks for
             self.gates.append(word)
 
+    def _heavy(self, word):
+        if self.capacity_seen and (word == HEAVY or word in self.s.get('heavyWrappers', ())):
+            self.heavy_after.append(word)
+
     def _classify(self, word, args, piped, depth):
-        if word == 'sleep':
+        if word == CAPACITY:
+            if self._in_loop():
+                self.stack[-1]['capacity'] = self.capacity_seen = True
+        elif word == 'sleep':
             self._sleep(sum(seconds(a, self.s['loopSleepSeconds']) for a in args if not a.startswith('-')) or 0)
         elif word in SHELLS:
             for k, a in enumerate(args):
@@ -992,6 +1021,8 @@ def verdict(command, settings, background=False, own=None, monitor=False):
     r.read(command)
     if r.kills and sys.platform != 'darwin':   # macOS's pkill and pgrep leave out their own ancestors
         return r.kills[0][0], r.kills[0][1], 'kill'
+    if r.capacity_wait and r.heavy_after:      # #2716: foreground, background and Monitor alike
+        return r.heavy_after[0], r.capacity_wait, 'capacity'
     gate = r.gates and (r.gates[0], f'it sleeps {r.top_slept:g} s first (more than {settings["maxSleepSeconds"]} s), '
                                     'then runs it', 'gate')
     if background:
@@ -1035,12 +1066,19 @@ def reason(what, why, kind, settings):
                 "own text: bracket one letter (`pkill -f '[v]itest run'`, and don't name the process elsewhere in "
                 'the same command), or kill by PID (`kill "$(cat run.pid)"`). Not refused: -x, -A '
                 '(--ignore-ancestors), -F, or a pattern from a variable.')
+    if kind == 'capacity':
+        return (f'Refused by {NAME}: this command waits for room with its own `{CAPACITY}` loop ({why}) and then '
+                f'runs `{what}`, which goes through heavy\'s memory queue. A loop outside that queue holds no place in '
+                'it: with jobs queued, free memory goes to them first, so the loop can wait forever. Start the '
+                f'command directly: heavy queues it and waits for room itself. Not refused: a single `{CAPACITY}` '
+                'call, or a wait in front of a server or agent that does not run through heavy.')
     if kind == 'gate':
         return (f'Refused by {NAME}: this command starts `{what}` after a guessed wait ({why}), in the foreground or '
                 'the background. A time gate fires too early or too late and holds a slot while it sleeps. Start it '
                 'when what it waits for happens: push and stop for CI (watch_pull_request wakes you), '
                 'run_in_background plus t3_background_wait for a job, Monitor with an until-condition for a file '
-                'or a process, or the capacity check (`t3-capacity MB && cmd`) for room. Not refused: a sleep '
+                'or a process; for room, run it through `heavy`, which waits for room itself (a server or agent '
+                'outside heavy: `t3-capacity MB && cmd`). Not refused: a sleep '
                 f'alone, or up to {settings["maxSleepSeconds"]} s before a command.')
     way = ('To wait for CI or a pull request: push and stop (or watch_pull_request); you are told when it ends.'
            if kind == 'ci' else

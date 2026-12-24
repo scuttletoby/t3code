@@ -13,7 +13,7 @@ Anything that guides or guards agents (rules, hooks, guards, skills, settings) r
 
 ## This machine's capacity
 
-Check free memory before a build or a test server.
+Run builds through `heavy`, which waits for room itself; check free memory before a test server.
 <!-- /only -->
 
 <!-- only providers=claude -->

@@ -227,6 +227,28 @@ class Reads(unittest.TestCase):
             with self.subTest(cmd):
                 self.assertIsNone(G.verdict(cmd, DEFAULTS, background=True))
 
+    def test_a_capacity_wait_loop_in_front_of_heavy_is_refused_also_in_the_background(self):
+        """#2716: heavy queues the job and waits for room itself; a t3-capacity loop outside its queue can wait
+        forever. A wrapper that uses heavy counts by its configured name; one check, or a wait before a server, passes."""
+        cfg = dict(DEFAULTS, heavyWrappers=['proj-gradle'])
+        for cmd in ('until t3-capacity 3072; do sleep 20; done; heavy --kind build -- make',
+                    'while ! t3-capacity 3072 >/dev/null; do sleep 30; done && proj-gradle -- heavy ./gradlew build',
+                    'while true; do t3-capacity 3072 && { heavy -- make; break; }; sleep 20; done',
+                    "bash -c 'until t3-capacity 2048; do sleep 15; done; heavy -- vp test'"):
+            for background in (False, True):
+                with self.subTest(cmd, background=background):
+                    found = G.verdict(cmd, cfg, background=background)
+                    self.assertEqual(found and found[2], 'capacity')
+                    self.assertIn('heavy queues it', G.reason(*found, cfg))
+        for cmd in ('t3-capacity 3072 && heavy -- make',
+                    'until t3-capacity 3072; do sleep 20; done; ./start-server.sh',
+                    'until t3-capacity 3072; do sleep 20; done; proj-gradle -- heavy ./gradlew build',
+                    'for i in 1 2 3; do t3-capacity 3072 && break; sleep 10; done; heavy -- make',
+                    'heavy -- make; until t3-capacity 3072; do sleep 20; done; ./start-server.sh'):
+            with self.subTest(cmd):
+                self.assertIsNone(G.verdict(cmd, DEFAULTS, background=True))
+                self.assertIsNone(G.verdict(cmd, DEFAULTS))
+
     def test_broken_or_deep_text_never_crashes(self):
         for cmd in ('while', 'do done; ;; ((', 'for i in; do', 'sleep', 'sleep x; gh run view',
                     '$(' * 200 + 'sleep 1', 'bash -c ' * 30 + 'ls', 'x' * 200000):
