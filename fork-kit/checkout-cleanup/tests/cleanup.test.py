@@ -195,6 +195,37 @@ class Deletes(Case):
         self.assertEqual(self.run_tool()[0], 0)
         self.assertFalse(os.path.exists(path))
 
+    def test_in_a_partial_clone_nothing_is_fetched_and_a_failed_object_list_keeps_all(self):
+        """Pushed commits the clone lacks (other pull requests) are never asked of git, which would start a refused
+        fetch for each; the local objects are listed once instead, and a list that fails keeps the checkout."""
+        self.git(self.hub, 'config', 'uploadpack.allowFilter', 'true')
+        self.git(self.top, 'clone', '-q', '--filter=blob:none', self.url(), self.at('home', 'main'))
+        seed = self.at('seed')
+        for n in range(1, 31):
+            made = self.git(seed, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', str(n))
+            self.git(seed, 'update-ref', f'refs/pull/{n}/head', made)
+        self.git(seed, 'push', '-q', 'origin', 'refs/pull/*:refs/pull/*')
+        pushed, mine = self.worktree('pushed', 'done'), self.worktree('mine', 'open')
+        self.commit(mine, 'only-here.txt')
+        real, said = tool.run_git, []
+
+        def failing(cwd, *args, stdin=None):
+            done = real(cwd, *args, stdin=stdin)
+            said.append(done.stderr)
+            return subprocess.CompletedProcess(done.args, 1, done.stdout, done.stderr) if '--batch-all-objects' in args else done
+        with mock.patch.object(tool, 'run_git', failing):
+            self.kept(pushed, 'could not read', code=1)
+
+        def watched(cwd, *args, stdin=None):
+            done = real(cwd, *args, stdin=stdin)
+            said.append(done.stderr)
+            return done
+        with mock.patch.object(tool, 'run_git', watched):
+            code, text = self.run_tool()
+        self.assertEqual((code, os.path.exists(pushed), os.path.exists(mine)), (0, False, True), text)
+        self.assertIn('unpushed commits', text)
+        self.assertFalse([e for e in said if 'not allowed' in e or 'lazy fetch' in e], text)
+
     def test_a_dry_run_names_it_and_changes_nothing(self):
         path = self.clone()
         cfg = self.write(self.at('machine.json'), json.dumps({'version': 1, 'checkout-cleanup': self.section}))
