@@ -32,16 +32,23 @@ export const ACTIVITY_PROBE_VERSION = 1;
 export type ActivityProbeServerState = "running" | "stopping";
 
 /**
- * The counts, and (from this fork build on, same probe version: a field was added, none changed) the
- * threads that hold them, so a reader can leave out threads that are always on (an orchestrator).
- * Terminal commands are not split by thread: a reader counts them all.
+ * The counts and the threads that hold them (fields added, none changed), so a reader can leave out
+ * always-on threads; terminal commands are not split by thread. Tasks on other machines are only in
+ * `remoteDelegates` (issue 2627); an older build counts them in `backgroundTasks`, so it stays busy.
  */
 export interface ActivityProbeActivity extends AutoUpdateActivity {
-  /** `openBackgroundTasks` is missing from builds older than it. */
+  /** The per-thread fields after the counts are missing from builds older than each. */
   readonly busyThreads?: ReadonlyArray<
-    Omit<BusyThread, "openBackgroundTasks"> & Partial<Pick<BusyThread, "openBackgroundTasks">>
+    Omit<BusyThread, OptionalBusyThreadField> & Partial<Pick<BusyThread, OptionalBusyThreadField>>
   >;
+  readonly remoteDelegates?: number;
 }
+
+type OptionalBusyThreadField =
+  | "openBackgroundTasks"
+  | "title"
+  | "remoteDelegates"
+  | "backgroundWork";
 
 export interface ActivityProbeAnswer {
   readonly probeVersion: typeof ACTIVITY_PROBE_VERSION;

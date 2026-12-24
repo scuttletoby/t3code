@@ -135,6 +135,13 @@ describe("readActivityProbe", () => {
     expect(reading).toMatchObject({ quiet: true, state: "quiet", reason: "nothing is running" });
     expect(reading.answer).toEqual(answer());
     expect(ask.urls).toEqual([`http://127.0.0.1:3773${ACTIVITY_PROBE_PATH}`]);
+    // Tasks delegated to other machines do not hold it (a restart does not stop them); it says so.
+    const remote = await readActivityProbe(
+      makeHome(record()),
+      deps(() => json(answer({ activity: { ...answer().activity, remoteDelegates: 2 } }))),
+    );
+    expect(remote).toMatchObject({ quiet: true, state: "quiet" });
+    expect(remote.reason).toContain("2 delegated tasks on other machines");
   });
 
   it("asks the recorded local address when bound to one of this machine's addresses, and never probes off-machine", async () => {
@@ -195,6 +202,51 @@ describe("readActivityProbe", () => {
       quiet: false,
       state: "busy",
       reason: "1 running turn, 1 pending approval or question",
+    });
+  });
+
+  it("names the threads that hold it and what they run, so a wait that cannot end is seen", async () => {
+    // As the server lists it: a settled thread whose shell command waits for this very switch.
+    const waiter = busyThread("thread-w", {
+      thread: { title: "Switch\nhelper", activeProviderThreadId: null } as never,
+      runs: [{ id: "run-0", ordinal: 0, status: "completed" }] as never,
+      runtimeRequests: [],
+      providerThreads: [],
+      turnItems: [
+        {
+          id: "item-1",
+          type: "command_execution",
+          status: "running",
+          title: null,
+          nativeItemRef: null,
+          input: "until t3-golive status | grep -q done; do sleep 30; done",
+        },
+      ] as never,
+    });
+    const reading = await readActivityProbe(
+      makeHome(record()),
+      deps(() => json(busyFrom([waiter]))),
+    );
+    expect(reading).toMatchObject({
+      quiet: false,
+      state: "busy",
+      reason:
+        '1 background task; held by "Switch helper" (thread-w): 1 background task: command "until t3-golive status | grep -q done; do sleep 30; done"',
+    });
+    // An older build lists threads by id and counts alone, and counts a task on another machine as
+    // background work: still busy, as before, named by id.
+    const older = await readActivityProbe(
+      makeHome(record()),
+      deps(() =>
+        json(
+          busy([thread("thread-p", { activeRuns: 0, backgroundTasks: 1 })], { backgroundTasks: 1 }),
+        ),
+      ),
+    );
+    expect(older).toMatchObject({
+      quiet: false,
+      state: "busy",
+      reason: "1 background task; held by thread-p: 1 background task",
     });
   });
 

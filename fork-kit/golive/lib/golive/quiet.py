@@ -4,7 +4,9 @@ automaticUpdatesQuietCommand): is the live T3 busy?
 Busy means a thread with a running, queued or waiting turn, a pending approval or question, a background task, or
 a running terminal command, as the live server's own activity probe counts them (`<live t3> __fork-report
 --base-dir <home> --activity`, fork setting server.activityProbe). Processes are not counted, so T3's own launcher
-and monitor never hold the window. The threads in golive.alwaysOnThreads (an orchestrator that is always on) do
+and monitor never hold the window. Tasks delegated to another machine do not either: a restart does not stop them,
+and the next start brings their results to their parents (a live build older than that still counts them). The
+busy line names the threads that hold the window and what they run, so a wait that cannot end is seen at once. The threads in golive.alwaysOnThreads (an orchestrator that is always on) do
 not hold it with their turns; their open background work (even while their turn runs) and every terminal command
 still do.
 
@@ -20,6 +22,7 @@ from golive import live, osadapter
 # command, so that wait does not kill it first (if it did, the answer would still be not quiet, only without a reason).
 SERVICE_TIMEOUT = 4
 TIMEOUT = 25
+LINE_MAX = 300
 
 
 def ask(binary, home, always_on):
@@ -44,10 +47,11 @@ def ask(binary, home, always_on):
                 if always_on else '')
         return 2, (f'cannot tell: the live build gave no activity reading (exit {p.returncode}){hint}: '
                    f'{p.stderr.strip()[-200:]}')
-    reason = str(reading.get('reason', ''))[:300]
+    reason = str(reading.get('reason', ''))
+    # At most LINE_MAX, from the start: copy and follow keep the last LINE_MAX characters of what this prints.
     if reading['quiet'] and p.returncode == 0:
-        return 0, f'quiet: {reason}'
-    return 1, f'busy ({reading.get("state")}): {reason}'
+        return 0, f'quiet: {reason}'[:LINE_MAX]
+    return 1, f'busy ({reading.get("state")}): {reason}'[:LINE_MAX]
 
 
 def main(cfg, adapter, out):
