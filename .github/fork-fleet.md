@@ -1149,6 +1149,12 @@ building and signing there, and why the rule is this narrow.
    `NAME.new`, then a delete and a rename. A run that stops between those two
    leaves no feed, and the next follow-up renames the waiting file without a
    build. A macOS build that fails in our own code still stops the release.
+   Step 4 never sees a follow-up: `macos_follow` dispatches it with its
+   `GITHUB_TOKEN`, and GitHub sends no `workflow_run` when a run made with that
+   token ends (run 51510382312). So `macos_follow`'s next pass rescues it
+   itself (`rescue_follow_up`, before the pause): a first attempt whose Mac
+   job got no runner or failed on the Mac, with no other red, has its failed
+   jobs re-run GitHub-hosted (attempt 2, step 2), once.
 
    Only macOS. The Linux build needs `sudo apt` and a GitHub-hosted image, and
    fleet runners have no sudo (`vm`, `pc`: Linux one-job runners in their own

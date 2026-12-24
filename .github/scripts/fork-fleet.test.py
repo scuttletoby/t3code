@@ -1787,6 +1787,35 @@ class MacosFollow(unittest.TestCase):
                                         *[self.a_try(i, tag='v0.1.9-fork.1') for i in range(2, tries + 2)])
         self.assertEqual(writes, [('POST', 'actions/workflows/fork-release.yml/dispatches')])
 
+    def test_a_follow_up_the_mac_did_not_take_is_re_run_hosted_once(self):
+        """Run 51510382312: a follow-up's macOS build waited for the Mac until its watch cancelled the run, and as
+        GitHub sends no workflow_run when a run made with a workflow's token ends, no rescue came. The next pass
+        re-runs its failed jobs GitHub-hosted, inside the pause; its attempt 2, a red off the pool and a short
+        wait (a person's cancel) are not re-run."""
+        bound = CFG['release']['stuck_seconds']
+
+        def lost(attempt=1, waited=bound + 27, *others):
+            run = dict(self.a_try(1, ended=T0 - 60), conclusion='cancelled', run_attempt=attempt)
+            build = a_job(11, mac_labels('mac_build', attempt=attempt), status='completed', conclusion='cancelled',
+                          created=T0 - 300, completed=T0 - 300 + waited, name='Desktop macOS arm64 / Build macOS arm64')
+            gh = FakeGitHub()
+            gh.latest = a_release()
+            gh.add(run, build, *others)
+            got, log = quiet(ff.macos_follow, CFG, {}, gh, now=lambda: T0)
+            return got, gh.writes(), log
+
+        got, writes, log = lost()
+        self.assertEqual((got, writes), (0, [('POST', 'actions/runs/1/rerun-failed-jobs')]))
+        self.assertIn('re-run GitHub-hosted', log)
+        red = a_job(12, ['ubuntu-24.04'], status='completed', conclusion='failure', runner='GitHub Actions 2',
+                    name='Build JS bundle')
+        cases = {'its attempt 2': lost(2), 'a red off the pool': lost(1, bound + 27, red),
+                 'a person cancelled it before the bound': lost(1, bound - 60)}
+        for name, (got, writes, log) in cases.items():
+            with self.subTest(name):
+                self.assertEqual((got, writes), (0, []))
+                self.assertIn('the last follow-up ended 60 s ago', log)
+
 
 class WorkerAboveMac(unittest.TestCase):
     def test_macos_reads_each_parent_from_ps(self):
