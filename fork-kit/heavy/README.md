@@ -217,7 +217,7 @@ its scope as a job).
   level in the capacity check's own answer (one `heavy facts` run under the queue lock for both), with it off one
   `heavy facts` run of its own. Skipped on a machine without swap. budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
-  that is not clean cache, plus its swap (cache that can be dropped does not count); owed = for each admitted job,
+  that cannot simply be given back, plus its swap (see "Used memory of a cgroup" below); owed = for each admitted job,
   the part of its reservation its scope and its labelled containers have not used yet (so a job that has not grown
   yet still holds its room, and one that has is counted once; containers: below). Not counted: memory other tools
   have promised but not used yet, and plain `heavy` jobs before they grow (their real use is in `used`). A machine
@@ -356,6 +356,45 @@ and how much memory each starts with, so a project can drop its own build-slot l
 - The count comes from the live tickets, so a job that dies, is killed or ends with a reboot frees its place at
   the next look, and a rerun counts again from what runs now. Lowering `maxJobs` stops nothing that runs: new jobs
   of the class wait until fewer run. A garbled ticket counts in no class (its memory still counts).
+
+### Used memory of a cgroup (#2732)
+
+Every place that reads how much of a cgroup's memory is in use (the container root and a box's limits in the shared
+reader `capacityReadings.ts` / `lib/capacity_readings.py`, the user-slice and manager caps of `heavy facts`, the
+queue's slice, job scopes and containers, the measured need) reads it one way, `cgroup_held` (`cgroupHeldBytes`):
+`memory.current` less what the kernel can take back:
+
+- all of `inactive_file` (cold page cache, dropped first);
+- half of the clean `active_file` cache, and at most the clean file cache in all (file cache that is mapped, dirty
+  or being written back is never free);
+- half of `slab_reclaimable` (dentries and inodes).
+
+Why half: part of the active cache and of the reclaimable slab is what the running work uses right now (open files, a
+build's sources); dropping it means reading it again. The kernel's own MemAvailable keeps up to half of page cache
+and reclaimable slab back for the same reason; a cgroup has no watermark to size that part, so half it is. Before
+#2732 the caps counted only `inactive_file` as free and the queue all clean cache but no slab: a user slice with 3 GB
+of reclaimable slab and active cache read as full, and its jobs waited 30+ minutes for room that was there.
+
+Old or missing state: a `memory.stat` without one of `active_file`, `file_mapped`, `file_dirty`, `file_writeback`
+counts the active cache as held, one without `slab_reclaimable` (older kernels, cgroup v1) the slab: the reading of
+before, never more room. No `inactive_file` line or no `memory.current`: the use is unknown (busy in `heavy facts`;
+all of `memory.current` is held in the queue).
+
+### Every user's waiting jobs (#2732)
+
+Each user's queue folder is closed to others, so `heavy queue` of one user said "no queued jobs" while another user's
+jobs had waited half an hour. A waiting heavy also puts its job on a board every user reads, `/run/heavy-waiting/`
+(heavy-install makes it: root's, sticky, mode 1777, so each user can put and remove only its own entries;
+`/etc/tmpfiles.d/heavy.conf` makes it again at each boot): one file `<uid>-<pid>.json` with the kind, MB, since when
+and the reason it waits (never its command line), renewed with each waiting line and removed when it is admitted,
+gives up or stops. `heavy queue` lists other users' entries (`other users' waiting jobs: N`, each with user, kind,
+MB, age and reason; `--json`: `others`). An entry counts only when it is a plain file of the user its name says and
+that user's process of its pid still runs; one of a process that is gone is skipped (its own user's `heavy queue`
+removes it; the board is empty after a boot). No board (an older install): nothing is put, and `heavy queue` says
+other users' waiting jobs cannot be seen. A job waits on two limits, and its waiting line names the one that holds
+it: `held by heavy.slice budget` (the queue's own slice) or `held by the machine's available memory`, and in the
+capacity rule's reason `held by the memory cap of <user slice>` or the machine's (above). Jobs without `--kind`
+(they wait for the capacity rule alone, with no ticket) are not on the board.
 
 ### A job's containers count as its use (#2698)
 
@@ -764,7 +803,10 @@ It runs the capacity rule (`packages/shared/src/capacity`, installed
 as `capacity/` next to the kit; `lib/capacity_rule.py` is the kit's evaluator of it and passes the same vectors as
 the TypeScript one) on a ledger read from the kernel. Memory, swap, PSI, cores and container limits (the cgroup
 root's `memory.max` and `cpu.max`) come from `lib/capacity_readings.py`, the port of the shared reader that runs the
-same `capacity-readings.json` cases. Pieces: heavy's live queue tickets (admitted jobs with their scope's demand;
+same `capacity-readings.json` cases. A busy answer for memory says what holds it: `held by the memory cap of
+/user.slice/user-1001.slice (9216 MB, 2290 MB of it free)` when a cap the work starts under leaves less room than the
+machine, else `held by the machine's available memory` (#2732). Pieces: heavy's live queue tickets (admitted jobs
+with their scope's demand;
 waiting ones are counted only; every ticket is a job: of the rule's kind for its name, `build` is `job-build`,
 else of a kind the rule does not know, `unknownKinds.job`, never an agent), heavy's scopes in the slice with no
 live ticket (jobs without `--kind`: each one job of `unknownKinds.job` with its scope's demand, counted once; one
@@ -1272,6 +1314,7 @@ limit options. A user's own unit in `~/.config/systemd/user/` wins over the one 
 | `/etc/systemd/user/<slice>`                                | only with limit options: the slice unit                                   |
 | `/etc/systemd/user/heavy-sweep.{service,timer}`            | only with `--sweep-timer`: the leftover sweep (each user enables it)      |
 | `/etc/systemd/user.conf.d/heavy-core-limit.conf`           | only with `--core-limit`: the core dump cap of every user's manager       |
+| `/etc/tmpfiles.d/heavy.conf`, `/run/heavy-waiting/`        | every user's waiting jobs (#2732): the board, made at each boot           |
 | `/etc/fork-kit/machine.json`                               | written by the owner, never the kit: sweep and queue settings             |
 | `~/.local/state/heavy-sweep/`                              | each user's sweep log, last report and lock                               |
 | `/run/user/<uid>/heavy-queue/<slice>/`                     | the memory queue: its lock and one ticket per queued job (tmpfs)          |
