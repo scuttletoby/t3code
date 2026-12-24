@@ -271,6 +271,30 @@ class Remotes:
         return found, silent
 
 
+class Local:
+    """The commits and tags each repository holds, listed once per repository and run. A partial clone lacks most
+    commits a remote names (other pull requests), and git asked for a missing object fetches it by itself, one process
+    each (protocol.allow=never only refuses it; GIT_NO_LAZY_FETCH needs git 2.44). So no git call here names an object
+    that may be missing: what is here is listed, and compared in Python. A list that fails raises Unreadable."""
+
+    def __init__(self):
+        self.lists = {}
+
+    def objects(self, cwd):
+        common = same(os.path.join(cwd, git(cwd, 'rev-parse', '--git-common-dir').rstrip('\n')))
+        if common not in self.lists:
+            found = set()
+            for line in git(cwd, 'cat-file', '--batch-all-objects', '--unordered',
+                            '--batch-check=%(objecttype) %(objectname)').splitlines():
+                what, _, oid = line.partition(' ')
+                if not OID.match(oid):
+                    raise Unreadable(f'git cat-file: an object list line it cannot read ({line[:80]})')
+                if what in ('commit', 'tag'):
+                    found.add(oid)
+            self.lists[common] = found
+        return self.lists[common]
+
+
 # --- the folder -----------------------------------------------------------------------------------------------------
 def is_link(st):
     """A symbolic link, or a Windows junction or other reparse point: never entered."""
@@ -375,7 +399,7 @@ def no_changes(path, regenerable):
             raise Keep(f'a file hidden from git status ({field[2:]})')
 
 
-def all_pushed(path, kind, remotes):
+def all_pushed(path, kind, remotes, local):
     """Keep for a stash entry or a commit that no remote has. A worktree's removal leaves every branch, tag and stash
     in its repository, so only its own HEAD and the stash entries made on its branch count."""
     stash_refs = git(path, 'for-each-ref', '--format=%(refname)', 'refs/stash').splitlines()
@@ -399,8 +423,7 @@ def all_pushed(path, kind, remotes):
     if not pushed:
         raise (Unreadable if any('no answer' in s for s in silent) else Keep)(
             f'no remote that can say what is pushed ({"; ".join(silent) or "no remote"})')
-    known = git(path, 'cat-file', '--batch-check=%(objectname) %(objecttype)', stdin='\n'.join(sorted(pushed)) + '\n')
-    here = [line.split()[0] for line in known.splitlines() if line.endswith((' commit', ' tag'))]
+    here = sorted(pushed & local.objects(path))
     alone = git(path, 'rev-list', '--max-count=1', *revisions, '--stdin', stdin=''.join(f'^{oid}\n' for oid in here))
     if alone.strip():
         raise Keep(f'unpushed commits ({alone[:10]}{"; " + "; ".join(silent) if silent else ""})')
@@ -641,7 +664,7 @@ class Checkout:
 class Run:
     def __init__(self, settings, really, say, now=None):
         self.cfg, self.really, self.say, self.now = settings, really, say, now or time.time()
-        self.remotes, self.threads, self.pulls = Remotes(), None, PullRequests(settings.github)
+        self.remotes, self.local, self.threads, self.pulls = Remotes(), Local(), None, PullRequests(settings.github)
         self.trouble, self.unread = [], []      # for a person (also an alert); no answer this time (log only)
         self.deleted = self.kept = 0
         self.journaled = set()                  # same() of every half-deleted folder a journal names
@@ -744,7 +767,7 @@ class Run:
             raise Keep('HEAD has no commit')
         checkout.state = git_state(path, checkout.kind, git_dir)
         no_changes(path, self.cfg.regenerable)
-        all_pushed(path, checkout.kind, self.remotes)
+        all_pushed(path, checkout.kind, self.remotes, self.local)
         pull = self.pulls.check(path, checkout.state[0], ended is not None)
         when = 'its threads ended' if ended is not None else f'no thread known, pull request #{pull} ended'
         checkout.why = f'{checkout.kind}, {when}, clean, pushed'
