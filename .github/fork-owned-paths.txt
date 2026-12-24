@@ -44,6 +44,8 @@ fork-kit/
 .github/merge-conveyor.json
 # Read by app jobs or the runner routing every app job uses.
 !.github/scripts/fork-fleet.py
+# The types scripts/check-changed.ts type checks its notForkOwned import against (#2709).
+!.github/scripts/fork-owned-paths.d.cts
 !.github/scripts/fork-ci-pressure.py
 !.github/scripts/fork-tested-tree.py
 !.github/scripts/fork-test-shards.cjs
