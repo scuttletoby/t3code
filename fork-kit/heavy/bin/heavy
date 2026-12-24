@@ -226,16 +226,18 @@ def own_cgroup():
 
 # T3's agents run in an app-t3code* slice or a t3code-*.scope (lib/heavy_facts.py agent_scopes: the same places)
 AGENT_CGROUP_RE = re.compile(r'(^|/)(app-t3code[^/]*\.slice|t3code-[^/]+\.scope)(/|$)')
+CI_JOB_ENV = ('RUNNER_TRACKING_ID', 'GITHUB_RUN_ID', 'RUNNER_NAME')
 
 
 def ci_origin(environ=None, cgroup=None):
     """'ci' when heavy was started by a CI runner's job (#2673: its jobs go before agents' own in the queue), else
-    None. Both: the runner's job environment (GITHUB_ACTIONS=true and a RUNNER_TRACKING_ID, which the runner sets for
-    each job) and a caller outside every T3 agent scope (its cgroup, which a command an agent runs cannot leave by
+    None. Both: the runner's job environment (GITHUB_ACTIONS=true and any non-empty variable from CI_JOB_ENV —
+    callers may strip RUNNER_TRACKING_ID so runner job-end clean-up does not SIGKILL heavy before scope clean-up,
+    #2624) and a caller outside every T3 agent scope (its cgroup, which a command an agent runs cannot leave by
     setting a variable). A cgroup that cannot be read is not CI."""
     env = os.environ if environ is None else environ
     cg = own_cgroup() if cgroup is None else cgroup
-    if env.get('GITHUB_ACTIONS') != 'true' or not env.get('RUNNER_TRACKING_ID') or not cg:
+    if env.get('GITHUB_ACTIONS') != 'true' or not any(env.get(k) for k in CI_JOB_ENV) or not cg:
         return None
     return None if AGENT_CGROUP_RE.search(cg) else 'ci'
 
