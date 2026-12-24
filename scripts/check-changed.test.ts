@@ -150,6 +150,7 @@ function launcherFixture() {
     "scripts/check-changed.ts",
     "scripts/check-changed-command.ts",
     ".github/scripts/ci-changes.cjs",
+    ".github/scripts/fork-owned-paths.cjs",
   ]) {
     write(file, NodeFS.readFileSync(NodePath.join(import.meta.dirname, "..", file), "utf8"));
   }

@@ -4,6 +4,7 @@
 // from the merge commit: node .github/scripts/fork-owned-paths.cjs >> "$GITHUB_OUTPUT" (fork-owned-paths.test.py).
 const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
+const path = require("node:path");
 const { decide, readWorkspace } = require("./ci-changes.cjs");
 
 const LIST = ".github/fork-owned-paths.txt";
@@ -58,6 +59,22 @@ function owned(file, rules) {
 function judge(files, rules) {
   const notOwned = files.filter((file) => !owned(file, rules));
   return { forkOnly: files.length > 0 && notOwned.length === 0, notOwned };
+}
+
+/**
+ * The paths `vp run check:changed` (scripts/check-changed.ts) gives upstream's detector: `files` without the fork-owned
+ * ones, as the `changes` job judges a partly fork-owned pull request. Without it a change only to fork-ci/ or
+ * fork-kit/ is a path the detector does not know, so every package counts as affected and the whole workspace is type
+ * checked. Fail closed: a list that is missing (an old base) or does not parse keeps every path.
+ */
+function notForkOwned(files, listPath = path.join(__dirname, "..", "..", LIST)) {
+  let rules;
+  try {
+    rules = parseList(fs.readFileSync(listPath, "utf8"));
+  } catch {
+    return [...files];
+  }
+  return files.filter((file) => !owned(file, rules));
 }
 
 /**
@@ -138,7 +155,17 @@ function main(env = process.env, log = console.error) {
   }
 }
 
-module.exports = { NEVER, parseList, owned, judge, gates, forkOnlyOutputs, narrowedOutputs, main };
+module.exports = {
+  NEVER,
+  parseList,
+  owned,
+  judge,
+  notForkOwned,
+  gates,
+  forkOnlyOutputs,
+  narrowedOutputs,
+  main,
+};
 
 if (require.main === module) {
   for (const line of main()) console.log(line);
