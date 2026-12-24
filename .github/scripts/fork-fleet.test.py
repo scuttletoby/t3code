@@ -224,6 +224,7 @@ class FakeGitHub:
         self.annotations = {}
         self.newest = NEWEST_RUNNER
         self.ids = iter(range(900, 10_000))
+        self.latest = None
 
     def add(self, run, *jobs):
         self.runs[run['id']] = run
@@ -254,6 +255,13 @@ class FakeGitHub:
             mine = [r for r in self.runs.values() if r['event'] == 'push' and r['head_branch'] == m[2]
                     and os.path.basename(r['path']) == m[1]]
             return {'workflow_runs': sorted(mine, key=lambda r: -r['id'])[:1]}
+        if route == 'GET releases/latest':
+            return copy.deepcopy(self.latest)
+        if m := re.fullmatch(r'GET actions/workflows/([\w.-]+)/runs\?event=workflow_dispatch', route):
+            return {'workflow_runs': sorted((r for r in self.runs.values() if r['event'] == 'workflow_dispatch'
+                                             and os.path.basename(r['path']) == m[1]), key=lambda r: -r['id'])}
+        if re.fullmatch(r'POST actions/workflows/[\w.-]+/dispatches', route):
+            return {}
         if m := re.fullmatch(r'GET check-runs/(\d+)/annotations', route):
             return copy.deepcopy(self.annotations.get(int(m[1]), []))
         if m := re.fullmatch(r'GET actions/runs/(\d+)/(?:jobs\?filter=latest|attempts/\d+/jobs)', route):
@@ -1170,6 +1178,17 @@ class ReleasePool(unittest.TestCase):
         self.assertIsNone(ff.refused(CFG, release_env(), PUSH))
         self.assertIsNone(ff.run_refused(CFG, FakeGitHub(), a_run(event='workflow_dispatch', path=RELEASE)))
 
+    def test_a_macos_follow_up_on_main_is_trusted(self):
+        """macos_follow dispatches it with fork-fleet.yml's token (github-actions); its jobs see the macos_for input,
+        the dispatcher GitHub's record of the run (its run name). Without either it is any github-actions run."""
+        e = release_env(GITHUB_ACTOR=ff.RESCUER, GITHUB_TRIGGERING_ACTOR=ff.RESCUER)
+        self.assertIsNone(ff.refused(CFG, e, dict(PUSH, inputs={'ref': SHA, 'macos_for': 'v1'})))
+        self.assertIsNotNone(ff.refused(CFG, e, dict(PUSH, inputs={'ref': SHA})))
+        run = dict(a_run(event='workflow_dispatch', path=RELEASE, actor=ff.RESCUER), display_title='macOS for v1')
+        self.assertIsNone(ff.run_refused(CFG, FakeGitHub(), run))
+        self.assertIsNotNone(ff.run_refused(CFG, FakeGitHub(), dict(run, display_title='Fork release')))
+        self.assertIsNotNone(ff.refused(CFG, dict(e, GITHUB_EVENT_NAME='push'), dict(PUSH, inputs={'macos_for': 'v1'})))
+
     def test_a_push_release_on_main_is_trusted_and_the_rescues_re_run_of_it(self):
         """A push to main by the owner may use the Mac from its first attempt, and so may the rescue's one re-run of it
         (attempt 2, triggered by github-actions)."""
@@ -1282,7 +1301,6 @@ class ReleasePool(unittest.TestCase):
         self.assertEqual(self.route(beat=beacon(1), e=rescued)[0], {k: mac_labels(k, attempt=2) for k in RELEASE_KEYS})
         for e in (push, rescued):
             for name, kw in {'the Mac is busy': dict(beat=beacon(0)),
-                             'the Mac is off or asleep (a stale heartbeat)': dict(beat=beacon(1, at=T0 - 3600)),
                              'the setting is github': dict(beat=beacon(1), mode='github'),
                              'a push the upstream sync made': dict(beat=beacon(1), e=dict(e, GITHUB_SHA=SYNCED)),
                              'a commit not on main': dict(beat=beacon(1), on_main=False),
@@ -1292,22 +1310,40 @@ class ReleasePool(unittest.TestCase):
                     self.assertEqual(self.route(**dict({'e': e}, **kw))[0], {})
 
     def test_route_judges_the_heartbeat_when_the_run_read_its_vars(self):
-        """GitHub reads a run's vars when it starts; route runs after preflight. A heartbeat 100 s old when the run
-        started is fresh, though route runs 2 minutes later; without preflight's start of this attempt (a re-run of
-        route alone, which reads the vars anew), or with one that cannot be right, it is judged from now."""
+        """A heartbeat 100 s old when the run started is fresh, though route runs 2 minutes later; without preflight's
+        start of this attempt (a re-run of route alone, which reads the vars anew), or with one that cannot be right,
+        it is judged from now: too old to tell (macOS to a follow-up run), or from the future (GitHub-hosted)."""
         at = T0 - 220
         read = release_env(FLEET_VARS_AT=str(T0 - 120))
         self.assertEqual(self.route(beat=beacon(1, at=at), e=read)[0], {k: mac_labels(k) for k in RELEASE_KEYS})
         for name, value in {'no start (a re-run of route alone)': '', 'not a time': 'soon',
-                            'after now': str(T0 + 30), 'a start long ago': str(at - 3600)}.items():
+                            'after now': str(T0 + 30)}.items():
             with self.subTest(name):
-                self.assertEqual(self.route(beat=beacon(1, at=at), e=release_env(FLEET_VARS_AT=value))[0], {})
+                self.assertIsNone(self.route(beat=beacon(1, at=at), e=release_env(FLEET_VARS_AT=value))[0])
+        self.assertEqual(self.route(beat=beacon(1, at=at), e=release_env(FLEET_VARS_AT=str(at - 3600)))[0], {})
+
+    def test_route_leaves_macos_to_a_follow_up_when_the_heartbeat_is_too_old_to_tell(self):
+        """#2699: GitHub fixes a run's vars when it creates the run, and a queued push run starts much later (run
+        51468811544: created 65 s after a heartbeat that said no slot, started 973 s later, while the Mac had one). Such
+        a heartbeat says nothing about the Mac now: macOS goes to the follow-up run, which reads it live, and the
+        message gives the heartbeat's age when the vars were fixed. The follow-up itself goes GitHub-hosted then."""
+        at, created, started = T0 - 1039, T0 - 974, T0
+        push = dict(release_env(GITHUB_EVENT_NAME='push'), FLEET_VARS_AT=str(started), FLEET_RUN_CREATED=str(created))
+        for name, beat in {'it said no slot': beacon(0, at=at), 'it said a free slot': beacon(1, at=at)}.items():
+            with self.subTest(name):
+                got, log = self.route(beat=beat, e=push)
+                self.assertIsNone(got)
+                self.assertIn('65 s old when GitHub created this run', log)
+                self.assertIn('974 s later: 1039 s old', log)
+        self.assertEqual(self.route(beat=beacon(1, at=at), e=dict(push, FLEET_MACOS_FOR='v1'))[0], {})
+        for name, kw in {'a fresh heartbeat with no slot': dict(beat=beacon(0)), 'no heartbeat': dict(),
+                         'the setting is github': dict(beat=beacon(1, at=at), mode='github')}.items():
+            with self.subTest(name):
+                self.assertEqual(self.route(e=push, **kw)[0], {})
 
     def test_route_keeps_everything_hosted_otherwise(self):
-        stale = beacon(1, at=T0 - CFG['beacon_fresh_seconds'] - 1)
         cases = {
             'no heartbeat (the Mac\'s dispatcher never ran)': dict(),
-            'a stale heartbeat (the Mac sleeps, or its link is down)': dict(beat=stale),
             'no free slot (on battery, lid closed, memory short)': dict(beat=beacon(0)),
             'the setting is github': dict(beat=beacon(1), mode='github'),
             'an unknown setting': dict(beat=beacon(1), mode='fleet'),
@@ -1333,7 +1369,8 @@ class ReleasePool(unittest.TestCase):
             quiet(ff.cmd_route_release, CFG, e, release_check=on_main)
             with open(out) as f:
                 hosted = dict(line.split('=', 1) for line in f.read().splitlines())
-            self.assertEqual(hosted, {'attempt': '1', 'watch': 'false', 'want': '0', **{k: '' for k in RELEASE_KEYS}})
+            self.assertEqual(hosted, {'attempt': '1', 'watch': 'false', 'want': '0', 'defer': 'false',
+                                      **{k: '' for k in RELEASE_KEYS}})
             os.remove(out)
             e[MAC['beacon']] = beacon(1, at=time.time())
             quiet(ff.cmd_route_release, CFG, e, release_check=on_main)
@@ -1495,6 +1532,19 @@ class ReleasePool(unittest.TestCase):
         got, writes, log = self.hosted_rescue(gh, gh.runs[run['id']], **{MAC['beacon']: beacon(1)})
         self.assertEqual((got, writes), (0, []))
         self.assertIn('This release is lost', log)
+
+    def test_the_rescue_leaves_a_published_release_and_a_macos_follow_up_to_macos_follow(self):
+        """#2699: a run that published without its macOS (GitHub never took the macOS build) ends red, and a re-run of
+        it would publish again; a follow-up that did not finish is started again by macos-follow, after its pause."""
+        lost = a_job(11, ['macos-26'], status='completed', conclusion='cancelled')
+        published = a_job(12, ['ubuntu-24.04'], status='completed', conclusion='success', runner='r', name='Publish release')
+        got, writes, log = self.rescue(a_run(status='completed', conclusion='failure', path=RELEASE), lost, published)
+        self.assertEqual((got, writes), (0, []))
+        self.assertIn('macos-follow adds it', log)
+        follow = dict(a_run(event='workflow_dispatch', status='completed', conclusion='failure', path=RELEASE,
+                            actor=ff.RESCUER), display_title='macOS for v1')
+        got, writes, log = self.rescue(follow, lost)
+        self.assertEqual((got, writes), (0, []))
 
     def test_the_rescue_never_re_runs_another_red_of_the_release(self):
         """Nightly audit #2220: a release whose tests went red gets no retry (and no publish on a flaky pass) only
@@ -1676,6 +1726,66 @@ class ReleasePool(unittest.TestCase):
         _, log = quiet(ff.dispatch_pass, CFG, gh, hosts, ff.new_state(), now=lambda: T0)
         self.assertIn("a 'pull_request' run of the release workflow", log)
         self.assertEqual([n for n, _ in fake.started], [f'{MAC["label"]}-11'])
+
+
+def a_release(tag='v0.1.9-fork.2', mac='0.1.9-fork.1', feed=True, extra=()):
+    """GitHub's latest release: its server archive, the macOS files of version mac, its feed and SHA256SUMS."""
+    names = [f't3-{tag[1:]}-linux-x64.tar.gz', 'SHA256SUMS', *extra] + (['latest-mac.yml'] if feed else [])
+    names += [f'T3-Code-{mac}-arm64.{k}' for k in ('zip', 'dmg', 'zip.blockmap', 'dmg.blockmap')]
+    return {'tag_name': tag, 'target_commitish': SHA, 'assets': [{'name': n, 'state': 'uploaded'} for n in names]}
+
+
+class MacosFollow(unittest.TestCase):
+    """fork-fleet.yml's macOS follow-up (#2699): a release published without its macOS gets it from a fresh run of
+    fork-release.yml, one at a time, after a pause, a limited number of times."""
+
+    def follow(self, latest, *runs, at=T0):
+        gh = FakeGitHub()
+        gh.latest = latest
+        for r in runs:
+            gh.add(r)
+        got, log = quiet(ff.macos_follow, CFG, {}, gh, now=lambda: at)
+        return got, gh.writes(), [d for m, _, d in gh.calls if m == 'POST'], log
+
+    def a_try(self, rid, status='completed', ended=T0 - 3600, tag='v0.1.9-fork.2'):
+        return dict(a_run(rid, event='workflow_dispatch', path=RELEASE, actor=ff.RESCUER, status=status,
+                          conclusion='failure' if status == 'completed' else None),
+                    display_title=f'macOS for {tag}', updated_at=iso(ended))
+
+    def test_a_whole_release_needs_no_follow_up(self):
+        got, writes, _, log = self.follow(a_release(mac='0.1.9-fork.2'))
+        self.assertEqual((got, writes), (0, []))
+        self.assertIn('whole', log)
+
+    def test_a_release_without_its_own_macos_gets_a_follow_up_of_its_commit(self):
+        """A carried macOS part, a feed lost inside its swap (latest-mac.yml gone, latest-mac.yml.new waiting) and
+        carried files a swap has not cleared each start one, dispatched on main with the tag's commit."""
+        want = [{'ref': 'main', 'inputs': {'ref': SHA, 'macos_for': 'v0.1.9-fork.2'}}]
+        own = [f'T3-Code-0.1.9-fork.2-arm64.{k}' for k in ('zip', 'dmg')]
+        cases = {'it carries an earlier release\'s macOS': a_release(),
+                 'a stop inside the swap left no feed': a_release(mac='0.1.9-fork.2', feed=False,
+                                                                  extra=['latest-mac.yml.new']),
+                 'the carried files are left': a_release(extra=own)}
+        for name, latest in cases.items():
+            with self.subTest(name):
+                got, writes, sent, _ = self.follow(latest)
+                self.assertEqual((got, writes, sent),
+                                 (0, [('POST', 'actions/workflows/fork-release.yml/dispatches')], want))
+
+    def test_one_follow_up_at_a_time_after_a_pause_and_a_limit_in_all(self):
+        pause, tries = CFG['release']['follow_pause_seconds'], CFG['release']['follow_tries']
+        cases = {'one is running': [self.a_try(1, status='in_progress')],
+                 'the last one ended within the pause': [self.a_try(1, ended=T0 - pause + 60)],
+                 'the limit is reached': [self.a_try(i) for i in range(1, tries + 1)]}
+        for name, runs in cases.items():
+            with self.subTest(name):
+                got, writes, _, log = self.follow(a_release(), *runs)
+                self.assertEqual((got, writes), (0, []))
+        _, _, _, log = self.follow(a_release(), *cases['the limit is reached'])
+        self.assertIn('::warning::', log)
+        got, writes, _, _ = self.follow(a_release(), self.a_try(1, ended=T0 - pause - 1),
+                                        *[self.a_try(i, tag='v0.1.9-fork.1') for i in range(2, tries + 2)])
+        self.assertEqual(writes, [('POST', 'actions/workflows/fork-release.yml/dispatches')])
 
 
 class WorkerAboveMac(unittest.TestCase):
@@ -6737,6 +6847,17 @@ class Wiring(unittest.TestCase):
         self.assertEqual(job['steps'][-1]['env'], {'FLEET_MODE': f'${{{{ vars.{CFG["variable"]} }}}}',
                                                    'GITHUB_TOKEN': '${{ github.token }}'})
         self.assertEqual(job['steps'][-1]['run'], 'python3 -I .github/scripts/fork-fleet.py sweep')
+
+    def test_the_macos_follow_up_matches_the_release_workflow(self):
+        """macos-follow finds a follow-up by fork-release.yml's run name, dispatches it with its inputs, and the rescue
+        knows a published run by its publish job's name (#2699)."""
+        self.assertEqual(self.release['run-name'],
+                         "${{ inputs.macos_for && format('" + ff.FOLLOW_TITLE + "{0}', inputs.macos_for) || '' }}")
+        self.assertEqual(self.release['jobs']['publish']['name'], ff.PUBLISH_JOB)
+        self.assertLessEqual({'ref', 'macos_for'}, set(self.release[True]['workflow_dispatch']['inputs']))
+        job = self.sweep['jobs']['macos_follow']
+        self.assertEqual(job['permissions'], {'actions': 'write', 'contents': 'read'})
+        self.assertEqual(job['steps'][-1]['run'], 'python3 -I .github/scripts/fork-fleet.py macos-follow')
 
     def test_the_rescue_knows_the_release_route_and_reads_the_macs_heartbeat(self):
         self.assertEqual(self.release['jobs']['route']['name'], ff.ROUTE_JOB)
