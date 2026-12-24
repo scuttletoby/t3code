@@ -1,7 +1,7 @@
 /**
  * Fork (assistant panel): the assistant's face at the bottom right of every page, and the panel it
- * opens. Drawn over the workspace, never in its flow: the thread, its details card and its right
- * panel keep their size and place, and are only covered (assistantPanel.css).
+ * opens. Drawn over the workspace, never in its flow: the details card and the right panel are only
+ * covered (assistantPanel.css), and the thread's text steps aside at its own width (useChatAside).
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import "./assistantPanel.css";
@@ -26,6 +26,7 @@ import { useAssistantPanelBehavior } from "./useAssistantPanelBehavior";
 import type { AssistantHostChat } from "./useForkAssistantPanel";
 import { useAssistantPanelMotion } from "./useAssistantPanelMotion";
 import { type AssistantHostLayout, useAssistantPlacement } from "./useAssistantPlacement";
+import { useChatAside } from "./useChatAside";
 
 export function ForkAssistantCorner(props: {
   readonly host: AssistantHostChat;
@@ -49,7 +50,7 @@ function ThreadCorner(props: {
 }) {
   const { host } = props;
   const rootRef = useRef<HTMLDivElement | null>(null);
-  const { measured, ...placement } = useAssistantPlacement(rootRef, host);
+  const { chat, measured, ...placement } = useAssistantPlacement(rootRef, host);
   const overRightPanel = placement.view === "code" || placement.view === "max";
   return (
     <AssistantCorner
@@ -63,6 +64,7 @@ function ThreadCorner(props: {
       // The thread's area ends above an open terminal drawer; the right panel beside it does not.
       drawer={overRightPanel ? 0 : measured.drawerHeight}
       column={overRightPanel ? measured.panelWidth : 0}
+      chatLeft={chat.left}
     />
   );
 }
@@ -80,6 +82,8 @@ export function AssistantCorner(props: {
   readonly composerRef: ComposerHandleRef | null;
   readonly drawer: number;
   readonly column: number;
+  /** Where the thread's text stands while the panel is closed. */
+  readonly chatLeft?: number;
 }) {
   const { assistantRef, column, placement, rootRef } = props;
   const navigate = useNavigate();
@@ -97,6 +101,13 @@ export function AssistantCorner(props: {
     width: placement.width,
   });
   const { shown } = motion;
+  useChatAside(rootRef, {
+    hostKey: props.hostKey,
+    shown,
+    big,
+    left: props.chatLeft ?? 0,
+    aside: placement.aside,
+  });
   // Opening is what makes a message seen, so an open panel never says "new".
   const mood = open && activity.mood === "new" ? "quiet" : activity.mood;
   const unseen = useUnseenReplies(mood === "new" ? assistantRef : null, activity.lastVisitedAt);
