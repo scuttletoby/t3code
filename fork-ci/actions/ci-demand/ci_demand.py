@@ -7,7 +7,7 @@ per runner label set, and the share of completed runs that ended cancelled or fa
 
   python3 -I ci_demand.py (--repo OWNER/REPO | --config FILE) (--days N | --since DAY --until DAY | --run ID...)
                           --cache DIR [--max-requests N] [--reserve N] [--max-share PCT] [--max-wait S]
-                          [--max-skipped-runs N] [--json]
+                          [--share-file FILE] [--max-skipped-runs N] [--json]
 
 A re-run's attempts count on the day the run was created (a re-run of a run created before the range is not
 counted), and queue wait includes time a job waits for an environment approval, not only for a runner.
@@ -20,11 +20,12 @@ It only ever sends GET requests (`gh api -X GET`): it never writes to GitHub. Ra
 X-RateLimit-Remaining falls below --reserve (default 20% of X-RateLimit-Limit, so a workflow token's 1000
 an hour works too), once it sent --max-share percent of X-RateLimit-Limit in one rate-limit window (default
 MAX_SHARE: the limit is shared by every caller of the token, so one run of this never takes a large part of the
-hour), and after --max-requests requests. Each of these is read from the answers' own headers (never from
-GET /rate_limit, which can be wrong). The reserve and the share wait for the window's reset (X-RateLimit-Reset) and
-go on when that is at most --max-wait seconds away (default MAX_WAIT), else they stop; on 403/429 it waits
-Retry-After or the reset time the same way, else it stops. An isolated 5xx on one run's jobs page after retries skips
-that run so the rest can finish (counted in runs_without_jobs, exit 3); MAX_JOB_ERRORS consecutive live
+hour; --share-file makes it one share for several processes of one run), and after --max-requests requests. Each
+of these is read from the answers' own headers (never from GET /rate_limit, which can be wrong). The reserve and
+the share wait for the window's reset (X-RateLimit-Reset) and go on when that is at most --max-wait seconds away
+(default MAX_WAIT), else they stop; on 403/429 it waits Retry-After or the reset time the same way, else it stops.
+An isolated 5xx on one run's jobs page after retries skips that run so the rest can finish (counted in
+runs_without_jobs, exit 3); MAX_JOB_ERRORS consecutive live
 failures, a failure past --max-skipped-runs skipped runs (default MAX_SKIPPED_RUNS) or every run failing
 still aborts (exit 2). A stop prints what it has, marked INCOMPLETE (exit 3):
 run it again with the same --cache and it goes on from the pages it already saved. A cache that could not be
@@ -46,6 +47,10 @@ Exit: 0 complete, 2 bad arguments (a config file of the wrong shape too) or an A
 missing or of the wrong type too), 3 incomplete (budget or isolated run 5xx).
 """
 import argparse, contextlib, datetime as dt, hashlib, json, math, os, re, subprocess, sys, time
+try:
+    import fcntl
+except ImportError:   # Windows: no --share-file there
+    fcntl = None
 
 MAX_WAIT = 120          # default --max-wait, seconds: a longer rate-limit wait stops the run (INCOMPLETE) instead
 MAX_SHARE = 10          # default --max-share: at most this share of X-RateLimit-Limit in one rate-limit window
@@ -94,9 +99,13 @@ def parse_include(out):
 class Api:
     """GET-only `gh api` with a request cap, a rate-limit reserve, back-off and a page cache."""
 
-    def __init__(self, cache, max_requests, reserve, gh='gh', max_share=MAX_SHARE, max_wait=MAX_WAIT):
+    def __init__(self, cache, max_requests, reserve, gh='gh', max_share=MAX_SHARE, max_wait=MAX_WAIT, share_file=None):
         self.cache, self.max_requests, self.reserve, self.gh = cache, max_requests, reserve, gh
-        self.max_share, self.max_wait = max_share, max_wait
+        self.max_share, self.max_wait, self.share_file = max_share, max_wait, share_file
+        if share_file:
+            if fcntl is None:
+                raise ValueError('--share-file needs file locks (not on Windows)')
+            os.close(os.open(share_file + '.lock', os.O_RDWR | os.O_CREAT, 0o600))   # a folder that is not there: now
         self.requests = self.hits = 0
         self.stop = self.save_failed = self.cleanup_failed = None
         self.window, self.spent, self.resume_at = None, 0, None   # this rate-limit window's reset, own answers in it
@@ -229,10 +238,11 @@ class Api:
         reserve = self.reserve_for(h)
         limit = int(h['x-ratelimit-limit']) if h.get('x-ratelimit-limit', '').isdigit() else None
         share = limit * self.max_share // 100 if limit and reset is not None and self.max_share < 100 else None
+        spent = self.charge(reset, share) if self.share_file and reset is not None else self.spent
         if remaining is not None and remaining < reserve:
             why = f'rate limit: {remaining} left, reserve {reserve}'
-        elif share is not None and self.spent >= max(share, 1):
-            why = f'rate limit: {self.spent} sent in this window, share {self.max_share}% of {limit}'
+        elif share is not None and spent >= max(share, 1):
+            why = f'rate limit: {spent} sent in this window, share {self.max_share}% of {limit}'
         else:
             return
         wait = reset - int(now()) + 1 if reset is not None else None
@@ -242,6 +252,40 @@ class Api:
             self.resume_at = reset + 1
         else:
             self.stop = why
+
+    def charge(self, window, share):
+        """One answer more in the window `window` (its X-RateLimit-Reset) for the whole run: every process of the run
+        (and the caller's own tools, same format) counts in one --share-file, under a lock. The run's count in that
+        window after it. A file of another window counts from 0; a damaged one counts as the whole share, so the run
+        waits for the next window; one that cannot be written stops the run (INCOMPLETE): its share would be unknown.
+        Each process can send one answer more than the share: it learns the window from that answer."""
+        fd = os.open(self.share_file + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                with open(self.share_file, encoding='utf-8') as f:
+                    doc = json.load(f)
+                good = isinstance(doc, dict) and doc.get('v') == FORMAT and is_count(doc.get('window')) \
+                    and is_count(doc.get('spent'))
+            except FileNotFoundError:
+                doc, good = {}, True
+            except (OSError, ValueError, RecursionError):
+                doc, good = {}, False
+            spent = (doc['spent'] if good and doc.get('window') == window else 0) + 1
+            if not good:
+                spent = max(spent, share or 0)
+            part = f'{self.share_file}.part-{os.getpid()}'
+            try:
+                with open(part, 'w', encoding='utf-8') as f:
+                    json.dump({'v': FORMAT, 'window': window, 'spent': spent}, f)
+                os.replace(part, self.share_file)
+            except OSError as e:
+                with contextlib.suppress(OSError):
+                    os.unlink(part)
+                self.stop = f'--share-file not written ({shown(e)})'
+            return spent
+        finally:
+            os.close(fd)
 
     def reserve_for(self, headers):
         """--reserve, or by default RESERVE_PCT of the answer's limit (a workflow token has only 1000 an hour)."""
@@ -302,6 +346,8 @@ def page_ok(body, kind):
     uses, of their types (a saved file can hold anything; a missing field would count as no runs or no jobs)."""
     if kind == 'run':
         return run_ok(body)
+    if kind == 'list':   # any list page, for a caller's own reads through Api.get (never saved: no saved_ok kind)
+        return isinstance(body, list)
     if not (isinstance(body, dict) and is_count(body.get('total_count')) and isinstance(body.get(kind), list)):
         return False
     return all(map(run_ok if kind == 'workflow_runs' else job_ok, body[kind]))
@@ -558,6 +604,8 @@ def main(argv=None):
                     help='send at most this percent of X-RateLimit-Limit in one rate-limit window (100: no cap)')
     ap.add_argument('--max-wait', type=int, default=MAX_WAIT,
                     help='wait at most this many seconds for a rate-limit window to reset, else stop (INCOMPLETE)')
+    ap.add_argument('--share-file', help='one --max-share for every process of a run that names this file '
+                    '(the processes count their answers in it)')
     ap.add_argument('--max-skipped-runs', type=int, default=MAX_SKIPPED_RUNS,
                     help='skip at most this many runs failing with a server error in one call; one more aborts (exit 2)')
     ap.add_argument('--json', action='store_true')
@@ -575,7 +623,8 @@ def main(argv=None):
         print(f'ci-demand: {shown(e)}', file=sys.stderr)
         return 2
     try:
-        api = Api(args.cache, args.max_requests, args.reserve, max_share=args.max_share, max_wait=args.max_wait)
+        api = Api(args.cache, args.max_requests, args.reserve, max_share=args.max_share, max_wait=args.max_wait,
+                  share_file=args.share_file)
     except (ValueError, OSError) as e:
         print(f'ci-demand: {shown(e)}', file=sys.stderr)
         return 2
