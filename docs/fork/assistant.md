@@ -69,11 +69,15 @@ every menu a thread has. Both are one thread: one history, one draft.
   assistant's message box with a seat for the face. Both boxes grow upward. Beside an open right
   panel the panel's content (code, preview, files) ends at the top line of that box, so the face
   covers nothing.
-- **Where it opens:** in the free room right of the thread's text, over the details card; over the
-  right panel's column when that is open; else over the thread. **Bigger** opens it over the thread
-  at full size, and this device remembers that. Over something wide the rest is dimmed and out of
-  reach. The thread's text never moves or wraps again. On a page without a thread: over its right
-  side while 640 pixels of it stay free, else over the whole page.
+- **Where it opens:** beside the thread's text, over the details card; over the right panel's column
+  when that is open; else, where the thread leaves less room than the details card needs, over the
+  thread. On a page without a thread: over its right side while 640 pixels of it stay free, else over
+  the whole page.
+- **The thread steps aside.** Beside a thread the panel takes the room of both sides, up to 720
+  pixels: messages and message box go left together, keep their width and their lines, and go back to
+  the middle when it closes. Where there is room enough already they stay.
+- **Bigger** gives the panel its full size, beside the text where the window has room for both, else
+  over it; this device remembers that. Over something wide the rest is dimmed and out of reach.
 - **It moves as one box** from that bottom line, 300 ms up and 260 ms back, at once under reduced
   motion. The edges and the times are at the top of `assistantPanel.css`.
 - **Esc closes the panel first.** It does not stop a running turn while the panel is open. An open

@@ -2,7 +2,8 @@
  * Fork (assistant panel, #2614). Placed over the workspace box (ChatView's setWorkspaceLayoutElement),
  * or over a page without a thread, and sized in rem, so it grows with the interface font as the
  * details card does. The box carries data-fork-assistant-view always, and data-fork-assistant-covers
- * while the panel is open. No rule here may change the width or place of the thread's text.
+ * while the panel is open. No rule here may change the width of the thread's text; only the lane of
+ * data-fork-assistant-aside may move it.
  */
 
 /* Where things end and how they move: change it here, nothing else repeats these. */
@@ -411,6 +412,14 @@
     env(safe-area-inset-right) + var(--fork-assistant-face-right) +
       var(--fork-assistant-face-size) + 1.75rem
   );
+}
+
+/* The thread's text beside the open panel: ChatCanvas's own lane, moved (useChatAside). */
+[data-fork-assistant-aside] > [data-chat-column] [data-chat-canvas] {
+  --chat-lane-inset-start: var(--fork-assistant-lane-start) !important;
+  --chat-lane-inset-end: var(--fork-assistant-lane-end) !important;
+  --html-preview-lane-offset: var(--fork-assistant-html-offset, 0px) !important;
+  --html-preview-lane-width: var(--fork-assistant-html-width, auto) !important;
 }
 
 /* Find in the thread stays in reach beside the panel in the side column. */
