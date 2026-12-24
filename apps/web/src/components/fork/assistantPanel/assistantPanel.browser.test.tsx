@@ -83,3 +83,44 @@ it("opens, turns round half-way and widens without moving its text", async () =>
   expect(text()).toEqual(wide);
   expect(panel()).toEqual([left! - 300, top]);
 });
+
+/** The boxes ChatView draws in the panel, as far as they decide what scrolls. */
+function Chat() {
+  return (
+    <div data-fork-assistant-body="" style={{ width: 400, height: 500 }}>
+      <div data-chat-column="" className="flex min-h-0 min-w-0 flex-1 flex-col overflow-x-hidden">
+        <div data-chat-canvas="" className="relative flex min-h-0 min-w-0 flex-1 flex-col">
+          <div className="messages-timeline-scroll h-full min-h-0 overflow-x-hidden">
+            <div style={{ height: 2000 }} />
+          </div>
+          <div data-chat-composer-overlay="true" className="absolute inset-x-0 bottom-0">
+            <div className="chat-composer-lane w-full">
+              <div data-chat-composer-stack="true">
+                <div>
+                  <div data-chat-composer-main-surface="true" style={{ height: 48 }} />
+                  <div aria-hidden className="h-5" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+it("only the messages scroll, with the message box just above the panel's bottom line", async () => {
+  await using screen = await render(<Chat />);
+  const scrollers = [...screen.container.querySelectorAll("*")].filter(
+    (box) =>
+      box.scrollHeight > box.clientHeight && /auto|scroll/.test(getComputedStyle(box).overflowY),
+  );
+  expect(scrollers.map((box) => box.className)).toEqual([
+    expect.stringContaining("messages-timeline-scroll"),
+  ]);
+  const bottom = (selector: string) =>
+    screen.container.querySelector(selector)!.getBoundingClientRect().bottom;
+  expect(
+    bottom("[data-fork-assistant-body]") - bottom("[data-chat-composer-main-surface]"),
+  ).toBeCloseTo(7);
+});
