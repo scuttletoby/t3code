@@ -51,7 +51,7 @@
       "The release's own jobs on the owner's Mac (fork-fleet.md, The release pool): fork-release.yml's macOS build and its signature check.",
       "Only a manual run of `workflow` on a trusted branch by a trusted actor, or a later attempt of a trusted actor's push to one (the rescue re-runs its route when GitHub had no hosted runner for its macOS jobs; its first attempt is GitHub-hosted), building a commit on that branch, goes there (route-release, the dispatcher and the gate check it; the commit: route-release and the gate); the upstream sync's release (a workflow_call from fork-follow.yml) and pull requests never do.",
       "`variable`: auto (unset too) or github. route-release sends the jobs to the pool only when its dispatcher reported a free slot within beacon_fresh_seconds (the Mac is awake, on AC power, with memory and disk to spare).",
-      "mac_build 1500: the measured peak of its process tree plus 10% (12-24, the job's steps run on the Mac unsigned: install 1054 MB, resource monitor 1030, packaging 1360 with electron-builder, 7za and dmgbuild, signature check 32). Not in it: the runner itself and the launch check, which opens the app.",
+      "mac_build 1650: the whole job's measured peak plus 10% (12-24, release run 51502569466 on the Mac: 1481 MB for its process tree, runner and launch check included; its steps alone, run unsigned: install 1054 MB, resource monitor 1030, packaging 1360). mac_verify 1024 stays: it runs after the build in the one slot (measured 334 and 338 MB, runs 51495944789 and 51502569466).",
       "follow_pause_seconds, follow_tries: the macOS follow-up (macos-follow, #2699) of a release published without its own macOS starts no sooner than this after the last one ended, and this many times in all.",
       "stuck_seconds: a release job that waits this long for the Mac's runner cancels the run (watch --release); fork-fleet.yml's rescue then re-runs the Mac's jobs GitHub-hosted (the run's failed jobs, unless another job failed on its own). show_up_seconds: how long the watch waits for the check job, which GitHub lists only once the build has ended."
     ],
@@ -71,7 +71,7 @@
       "waits": false
     },
     "jobs": [
-      { "job": "mac_build", "memory_mb": 1500 },
+      { "job": "mac_build", "memory_mb": 1650 },
       { "job": "mac_verify", "memory_mb": 1024 }
     ]
   },
