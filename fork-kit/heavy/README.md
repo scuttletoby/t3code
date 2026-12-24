@@ -253,8 +253,10 @@ its scope as a job).
   later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
   refused with none running (a 20 s hold of that check is no such refusal), for 30 s at most.
 - **CI first (#2673):** a CI job goes before agents' own jobs. A job is CI only when heavy runs in a CI runner's job
-  (`GITHUB_ACTIONS=true` and a `RUNNER_TRACKING_ID`) **and** its caller is outside every T3 agent scope (an
-  `app-t3code*` slice or a `t3code-*.scope`: a command an agent runs cannot leave its cgroup by setting a variable);
+  (`GITHUB_ACTIONS=true` and any non-empty `RUNNER_TRACKING_ID`, `GITHUB_RUN_ID` or `RUNNER_NAME`, so wrappers that
+  strip `RUNNER_TRACKING_ID` to avoid runner job-end `SIGKILL` still count) **and** its caller is outside every T3
+  agent scope (an `app-t3code*` slice or a `t3code-*.scope`: a command an agent runs cannot leave its cgroup by setting
+  a variable);
   its ticket then says `origin: ci`. Every other job (an agent's, a person's, a ticket of an older kit) is not CI.
   The order is by rank, then arrival: CI jobs, and every other job that has waited `ciFirstSeconds` (30 min), come
   first; the others after them. So a CI job takes no room after an agent's waiting job, and an agent's job past its

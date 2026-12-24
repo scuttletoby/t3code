@@ -1336,15 +1336,30 @@ class Parts(unittest.TestCase):
         return path
 
     def test_only_a_ci_runners_job_outside_t3s_agents_is_ci(self):
-        # #2673: CI goes first, so the mark needs both the runner's job environment and a caller outside every T3
-        # agent scope (a command an agent runs cannot leave its cgroup by setting a variable)
+        # #2673: CI goes first, so the mark needs both the runner's job environment (GITHUB_ACTIONS=true plus any
+        # non-empty RUNNER_TRACKING_ID, GITHUB_RUN_ID or RUNNER_NAME, since callers may strip RUNNER_TRACKING_ID)
+        # and a caller outside every T3 agent scope (a command an agent runs cannot leave its cgroup by setting a
+        # variable)
         ci = {'GITHUB_ACTIONS': 'true', 'RUNNER_TRACKING_ID': 'github_0a1b'}
+        ci_run = {'GITHUB_ACTIONS': 'true', 'GITHUB_RUN_ID': '123456789'}
+        ci_name = {'GITHUB_ACTIONS': 'true', 'RUNNER_NAME': 'runner-1'}
         runner = '/user.slice/user-1000.slice/user@1000.service/ci.slice/runner-1.service'
         agent = '/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code.slice/app-t3code-agents.slice/' \
                 'app-t3code-agents-ab.slice/t3code-claude-writer-0a1b2c3d.scope'
-        for env, cg, want in ((ci, runner, 'ci'), (ci, agent, None), (ci, runner + '/t3code-x-0a1b2c3d.scope', None),
-                              (dict(ci, GITHUB_ACTIONS='1'), runner, None), ({'GITHUB_ACTIONS': 'true'}, runner, None),
-                              ({'CI': 'true'}, runner, None), (ci, '', None)):
+        agent_slice = '/user.slice/user-1000.slice/user@1000.service/app.slice/app-t3code-agents.slice/job.scope'
+        agent_scope = runner + '/t3code-x-0a1b2c3d.scope'
+        cases = []
+        for env in (ci, ci_run, ci_name):
+            cases.extend(((env, runner, 'ci'), (env, agent, None), (env, agent_slice, None),
+                          (env, agent_scope, None), (dict(env, GITHUB_ACTIONS='1'), runner, None),
+                          (env, '', None)))
+        cases.extend((
+            ({'GITHUB_ACTIONS': 'true'}, runner, None),
+            ({'GITHUB_ACTIONS': 'true', 'RUNNER_TRACKING_ID': '', 'GITHUB_RUN_ID': '', 'RUNNER_NAME': ''}, runner, None),
+            ({'GITHUB_RUN_ID': '123456789', 'RUNNER_NAME': 'runner-1'}, runner, None),
+            ({'CI': 'true'}, runner, None),
+        ))
+        for env, cg, want in cases:
             self.assertEqual(self.mod.ci_origin(env, cg), want, (env, cg))
 
     def test_the_queues_level_is_the_capacity_rules_answer_and_none_without_one(self):
