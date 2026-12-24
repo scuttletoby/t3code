@@ -937,7 +937,13 @@ why on the pull request, once per head, check and reason, and passed over (with
   on the head any more, also when no check at all reported. The comment says
   to push or merge the base: a re-run repeats the jobs of the workflow files
   the head was built with, so it cannot add a check those files do not have
-  (one added or renamed since).
+  (one added or renamed since). A job of the queue's own workflow may post a
+  required check from the default branch (a gate job before the queue job),
+  and that run lists on no head: so while a run of the queue's workflow created
+  after the head's last workflow run ended is still queued or running, the
+  pull request waits (no fixed time; the run judging now counts as one that had
+  its chance). If the check reports after the notice after all, a later run
+  edits the notice to say no push is needed (recorded in `STATE.told-never`).
 - up to date, every required check's newest run passed, and GitHub still says
   `BLOCKED` while an older run of one of them on the same head failed (one that
   failed before an override was posted, issue 1608): GitHub may keep it blocked
