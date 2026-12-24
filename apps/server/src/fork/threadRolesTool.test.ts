@@ -57,7 +57,10 @@ it("lists the assistant first, then each orchestrator, then each sub-orchestrato
     threadRolePointers({
       assistant: null,
       orchestrators: { [WEB]: ThreadId.make("o-web") },
-      subOrchestrators: { s: ThreadId.make("o-web"), stale: ThreadId.make("gone") },
+      subOrchestrators: {
+        [ThreadId.make("s")]: ThreadId.make("o-web"),
+        [ThreadId.make("stale")]: ThreadId.make("gone"),
+      },
     }),
   ).toEqual([
     { role: "orchestrator", projectId: WEB, threadId: "o-web" },
