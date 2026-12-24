@@ -456,7 +456,7 @@ class Desk(unittest.TestCase):
         waits, stopping = [], threading.Event()
 
         class Fake:   # linked each time, but dropped at once: still backs off
-            def __init__(self, *a):
+            def __init__(self, *a, **kw):
                 pass
             def run(self):
                 return True, 1
