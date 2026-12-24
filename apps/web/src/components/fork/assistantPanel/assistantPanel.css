@@ -269,9 +269,15 @@
   padding-inline: calc(max(1rem, var(--fork-assistant-lane)) - var(--chat-timeline-gutter, 0px));
 }
 
-/* Upstream ends with 1.25rem of air for a window's edge; this ends 7 px from the panel's. */
-[data-fork-assistant-body] [data-chat-composer-overlay] {
-  bottom: -0.8125rem;
+/* Upstream ends with 1.25rem of air for a window's edge; this ends 7 px from the panel's. The air
+ * itself shrinks: a box pushed below the column's edge makes the whole column scroll. */
+[data-fork-assistant-body] [data-chat-composer-stack] > :last-child > [aria-hidden]:last-child {
+  height: 0.4375rem;
+}
+
+/* The list's scrollbar ends above the face, which would lie over its last part. */
+[data-fork-assistant-body] .messages-timeline-scroll::-webkit-scrollbar-track {
+  margin-block: 0.5rem 4.25rem;
 }
 
 /* No room for the strip of turns beside a wide panel's text, and the drawing has none. */
