@@ -39,7 +39,9 @@ patterns when it has them. It goes only when **all** of this holds; every other 
 | it may be deleted | strictly inside a configured root, reached through no link, owned by this user, no mount in it, no `KEEP` file, and it holds neither the home folder nor T3's data                                                                      |
 
 **A worktree** shares its repository: deleting it leaves every branch, tag and stash there, so only its own `HEAD`
-must be pushed. **No answer means keep**: a T3 database, a remote or a folder that cannot be read keeps what it was
+must be pushed. **A partial clone** (`--filter`) lacks most commits a remote names; git, asked for a missing object,
+would start a fetch for each, so the check lists the repository's own objects once per run and compares with that list.
+**No answer means keep**: a T3 database, a remote or a folder that cannot be read keeps what it was
 asked about.
 
 ## Settings
