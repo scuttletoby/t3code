@@ -1,10 +1,11 @@
 /**
  * Fork (assistant panel): measures the workspace the corner sits in: how wide the thread and its
- * right panel are, and how much room the text leaves beside it.
+ * right panel are, and which lane the thread's text has in it.
  */
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { type RefObject, useLayoutEffect, useState } from "react";
 import { useStore } from "zustand";
+import { useShallow } from "zustand/react/shallow";
 
 import { observeResize } from "../../../lib/observeResize";
 import { selectThreadPanelOpen, useRightPanelStore } from "../../../rightPanelStore";
@@ -14,7 +15,11 @@ import {
   selectCanvasMeasurements,
 } from "../../chat/canvasStore";
 import type { ChatCanvasPreview } from "../../chat/chatCanvasLayout";
-import { type AssistantPlacement, resolveAssistantPlacement } from "./assistantPanel.logic";
+import {
+  type AssistantPlacement,
+  type ChatLane,
+  resolveAssistantPlacement,
+} from "./assistantPanel.logic";
 import { useAssistantPanelStore } from "./assistantPanelStore";
 
 export interface AssistantHostLayout {
@@ -29,7 +34,7 @@ export interface AssistantHostLayout {
 export const CHAT_COLUMN = ":scope > [data-chat-column]";
 export const RIGHT_PANEL = ':scope > [data-preview-panel-mode="inline"]';
 /** The thread and its message box; a terminal drawer opening under it makes it shorter. */
-const CHAT = `${CHAT_COLUMN} [data-chat-canvas]`;
+export const CHAT = `${CHAT_COLUMN} [data-chat-canvas]`;
 
 const EMPTY = {
   width: 0,
@@ -62,22 +67,32 @@ function measure(box: HTMLElement): Measured {
 export function useAssistantPlacement(
   rootRef: RefObject<HTMLElement | null>,
   host: AssistantHostLayout,
-): AssistantPlacement & { readonly measured: Measured } {
+): AssistantPlacement & { readonly measured: Measured; readonly chat: ChatLane } {
   const { hostRef, preview, rightPanelMaximized, rightPanelOpen, rightPanelSheet } = host;
   const big = useAssistantPanelStore((state) => state.big);
   const cardOpen = useRightPanelStore((state) =>
     selectThreadPanelOpen(state.threadPanelVisibilityByThreadKey, hostRef, "inline"),
   );
-  const freeRoom = useStore(host.canvasStore, (state) => {
-    const { container, layout } = resolveChatCanvasModel({
-      measurements: selectCanvasMeasurements(state, rightPanelOpen),
-      detailsCardMeasurement: state.detailsCardMeasurement,
-      threadRef: hostRef,
-      preview,
-      detailsCardInlineOpen: cardOpen,
-    });
-    return Math.floor(container.width - layout.chat.left - layout.chat.width);
-  });
+  // The lane upstream gives the text: useChatAside moves it without changing what this reads.
+  const chat = useStore(
+    host.canvasStore,
+    useShallow((state): ChatLane => {
+      const { container, lane, layout } = resolveChatCanvasModel({
+        measurements: selectCanvasMeasurements(state, rightPanelOpen),
+        detailsCardMeasurement: state.detailsCardMeasurement,
+        threadRef: hostRef,
+        preview,
+        detailsCardInlineOpen: cardOpen,
+      });
+      return {
+        canvasWidth: container.width,
+        padding: lane.padding,
+        left: layout.chat.left,
+        width: layout.chat.width,
+        htmlWidth: layout.htmlPreview.width,
+      };
+    }),
+  );
   const cardWidth = useStore(
     host.canvasStore,
     (state) => selectCanvasMeasurements(state, rightPanelOpen).detailsCardWidth,
@@ -114,11 +129,12 @@ export function useAssistantPlacement(
       rightPanel,
       rightPanelWidth: measured.panelWidth,
       areaWidth: measured.width,
-      freeRoom,
+      chat,
       cardWidth,
       big,
       scale: measured.scale,
     }),
     measured,
+    chat,
   };
 }

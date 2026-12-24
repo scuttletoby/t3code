@@ -1,0 +1,5 @@
+- Change: Beside a thread the assistant's panel uses the free room of both sides. The chat, its messages and its message box together, moves left by as much as the panel needs and back to the middle when it closes; its text keeps its width and its lines. The panel is up to 720 pixels wide there (440 before), and "Bigger" lies beside the text too where the window has room for both. A window without spare room, a phone, an open right panel and the pages without a thread stay as they were.
+- Why: On a wide window half of the free room lay unused left of the chat while the panel was narrow.
+- Setting: none of its own (`server.assistant`)
+- Default: on, but nothing changes until a thread holds the assistant role (`server.assistant`, off)
+- PR: [#2706](https://github.com/scuttletoby/t3code/issues/2706)
