@@ -1211,10 +1211,9 @@ a cache; past 8 GB a job starts a new one) and the macOS build the check takes
 artifact when it is not there or not whole; assemble still compares the
 published files with the checked ones). A hand-off no check took goes after a
 day. It also holds the jobs' own rustup home (`RUSTUP_HOME`): the release
-build's Setup Rust runs `rustup default`, which in the owner's home would
-change the owner's default Rust. The Rust that builds `native/*` is the one
-`rust-toolchain.toml` names, installed there on first use. Nothing else of a
-job stays: no `node_modules`, no other build output.
+build's Setup Rust installs `stable` and runs `rustup default`, which in the
+owner's home would change the owner's default Rust. Nothing else of a job
+stays: no `node_modules`, no other build output.
 
 **Free.** `fits` says no on battery, with less than the job's memory to spare
 (free, inactive and speculative pages, less 2 GB for the owner) or under 20 GB of

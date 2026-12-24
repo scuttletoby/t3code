@@ -109,7 +109,6 @@
     "packages/shared/src/placementSettings*",
     "packages/shared/src/slotObserve*",
     "packages/shared/src/waitFor*",
-    "rust-toolchain.toml",
     "scripts/lib/release-repository.ts",
     "scripts/release-repository.test.ts",
     "apps/web/src/routes/_chat.settings.fork.tsx",
