@@ -28,9 +28,15 @@ import json, os, sys
 if sys.argv[1:3] != ['--json', 'add']:     # the real slot filler takes its options before the command
     sys.exit(2)
 item = json.load(open(sys.argv[-1]))
+sys.path.insert(0, os.environ['NA_TEST_COMMON'])
+import load_gate                            # the real slot filler's rule for a brief's text
+gate = load_gate.found(open(item['brief']).read())
+if gate:
+    print(json.dumps({'id': item['id'], 'state': 'refused', 'why': load_gate.refusal('its brief', gate)}))
+    sys.exit(3)
 queue = os.environ['NA_TEST_QUEUE']
 refuse = os.path.join(queue, '..', 'refuse')
-if os.path.exists(refuse) and open(refuse).read().strip() == item['id']:
+if os.path.exists(refuse) and item['id'] in open(refuse).read().split():
     print(json.dumps({'id': item['id'], 'state': 'refused', 'why': 'test refusal'}))
     sys.exit(3)
 path = os.path.join(queue, item['id'] + '.json')
@@ -139,6 +145,7 @@ class Night(unittest.TestCase):
         self.queue = os.path.join(self.tmp, 'filler', 'queue')
         os.makedirs(self.queue)
         os.environ['NA_TEST_QUEUE'] = self.queue
+        os.environ['NA_TEST_COMMON'] = os.path.join(os.path.dirname(KIT), 'common')
         filler = os.path.join(self.tmp, 'filler.py')
         with open(filler, 'w') as f:
             f.write(FILLER)
@@ -474,6 +481,59 @@ class Night(unittest.TestCase):
         self.assertEqual(len(self.gh.runs), 1, 'the run started before the stop is found, not started again')
         self.assertEqual(len(self.queued()), 3)
 
+    def test_text_from_others_is_data_in_every_brief(self):
+        gate = 'wait when the machine is busy'
+        self.commit(f'app/{gate}.py', f'Judge: `heavy` ``` {gate} (#1)')
+        self.commit('lib/b.py', 'Add lib (#2)')
+        self.gh.checks['head-of-1'] = [{'id': 8, 'name': 'Root cause', 'status': 'completed', 'conclusion': 'success',
+                                        'output': {'annotations_count': 1}}]
+        self.gh.notes[8] = [{'annotation_level': 'notice', 'message': f'root-cause: #1 body:\n```\n{gate}\n```\n{gate}'}]
+        old = os.path.join(self.tmp, 'state', 'demo', 'briefs', 'na-demo-20261219-pr1-a.md')
+        na.write_text(old, f'- PR #1 "{gate}"\n')       # a brief an earlier version wrote and the filler refused
+        self.tick()
+        self.assertEqual(self.queued(), ['na-demo-20261219-pr1-a', 'na-demo-20261219-pr2-a'])
+        with open(old) as f:
+            self.assertIn(f"- PR #1 `Judge: 'heavy' ''' {gate} (#1)`, merged as", f.read())
+        self.gh.finish_runs('success')
+        self.report('na-demo-20261219-pr1-a', major=f'app/a.py:1 `run` says {gate} -> drop it')
+        self.report('na-demo-20261219-pr2-a', minor=f'lib/b.py:1 {gate}')
+        self.tick('2026-12-19T02:00:00Z')
+        self.assertEqual(self.queued()[:2], ['na-demo-20261219-minors', 'na-demo-20261219-pr1-a'])
+        self.assertIn('na-demo-20261219-pr1-fix', self.queued())
+
+    def test_a_refused_item_is_shown_and_the_rest_of_the_night_goes_on(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        self.commit('db/s.sql', 'Change the schema (#2)')
+        head = self.commit('lib/b.py', 'Add lib (#3)')
+        red, lens = f'na-red-demo-{head[:12]}', 'na-demo-20261219-pr'
+        with open(os.path.join(self.queue, '..', 'refuse'), 'w') as f:
+            f.write(f'{lens}1-a {lens}2-b {red}')
+        for _ in range(2):                          # run again: queued once, shown once, failed each time
+            self.assertIn(f'NOT QUEUED: slot-filler refused {lens}1-a: test refusal', self.tick(want=1))
+        self.assertEqual(self.queued(), [f'{lens}2-a', f'{lens}3-a'])
+        shown = [c['body'] for c in self.gh.comments[1]]
+        self.assertEqual([(f'`{lens}1-a`' in b, f'`{lens}2-b`' in b) for b in shown], [(True, True)])
+        self.gh.finish_runs('failure')
+        self.report(f'{lens}2-a', major='db/s.sql:1 wrong -> right')
+        self.report(f'{lens}3-a')
+        self.tick('2026-12-19T02:00:00Z', want=1)   # the red's writer is refused: the reports are read all the same
+        self.assertIn(f'{lens}2-fix', self.queued())
+        self.assertIsNone(self.state()['current']['suiteResult'])
+        with open(os.path.join(self.queue, '..', 'refuse'), 'w') as f:
+            f.write(f'{lens}1-a {lens}2-b')
+        self.tick('2026-12-19T02:10:00Z', want=1)
+        self.assertIn(red, self.queued())
+        self.assertIsNotNone(self.state()['current'], 'inside the window a refused item can still be queued')
+        self.tick('2026-12-19T05:10:00Z', want=1)
+        st = self.state()
+        self.assertEqual((st['current'], st['markers']['lastAudited'], sorted(st['units'])), (None, None, ['pr3']))
+        self.assertIn('NOT reviewed, 2 group(s)', self.gh.comments[1][-1]['body'])
+        self.assertEqual(self.gh.issues[0]['state'], 'open')
+        self.tick('2026-12-19T05:20:00Z')
+        self.tick('2026-12-20T01:05:00Z')           # the next night: only the refused groups, by every seat
+        self.assertEqual([i for i in self.queued() if '20261220' in i],
+                         ['na-demo-20261220-pr1-a', 'na-demo-20261220-pr2-a', 'na-demo-20261220-pr2-b'])
+
     def test_a_missed_night_catches_up_without_reviewing_twice(self):
         self.commit('app/a.py', 'Add app (#1)')
         self.commit('db/s.sql', 'Change the schema (#2)')
@@ -537,7 +597,7 @@ class Night(unittest.TestCase):
         self.assertIsNotNone(self.state()['current'], 'the suites still run')
         item, brief = self.job(fix + '-2')
         self.assertEqual(item['priority'], 8)
-        self.assertIn('- blocker: db/s.sql:3 loses rows -> lock', brief)
+        self.assertIn('- blocker: `db/s.sql:3 loses rows -> lock`', brief)
         self.assertNotIn('column', brief.split('## The changes')[0].split('## Findings')[1].split('Two reviewers')[0])
         self.assertIn(f'went to {fix} ', brief)
         self.gh.finish_runs('success')
@@ -551,7 +611,7 @@ class Night(unittest.TestCase):
         for when in ('2026-12-19T09:05:00Z', '2026-12-19T09:15:00Z', '2026-12-19T10:00:00Z'):  # run again
             self.tick(when)
         _, brief = self.job(fix + '-3')
-        self.assertIn('- major: db/s.sql:9 no index -> add', brief)
+        self.assertIn('- major: `db/s.sql:9 no index -> add`', brief)
         self.assertNotIn('rows', brief.split('## The changes')[0].split('Two reviewers')[0])
         notes = [x['body'] for x in self.gh.comments[1] if x['body'].startswith('Read after night')]
         self.assertEqual(notes, [f'Read after night 2026-12-19 ended: u/a. New work: {fix}-3.'])

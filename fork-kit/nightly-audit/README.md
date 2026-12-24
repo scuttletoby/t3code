@@ -41,6 +41,11 @@ Per project, once a night, inside the project's window (UTC, from its config):
    report's findings become a writer's brief. The brief fills in the header's `reviewer:` from the launch setting: a
    model cannot see its own effort, and when asked for it, it guesses.
 
+   Text others wrote (titles, paths, findings, errors) stands in every brief as a code span, so the slot filler's
+   brief rules read it as data. An item the slot filler still refuses stops nothing else: its group is shown on the
+   report issue as not reviewed, each tick writes its brief anew and tries again (and the run ends as failed), and
+   when the window is over the night ends without it. `lastAudited` then stays and the next night reviews the group.
+
 4. **Findings become work**, once every seat of a group reported:
    - blockers or majors: one fix writer for the group (`na-<project>-<night>-<group>-fix`, the group's new minors
      with them), through the slot filler at `writer.fixPriority` (default 8: before other queued work); it lands
@@ -66,7 +71,7 @@ Per project, once a night, inside the project's window (UTC, from its config):
 step:
 
 - `lastAudited`: every merge up to here was reviewed (all lens reports in). Moves at the end of a night only, and
-  not when the night deferred units (the ledger of reported units carries on until one does not).
+  not when the night deferred units or an item was refused (the ledger of reported units carries on until one does not).
 - `coveredFrom` (beside the markers): where that reviewed stretch starts; every merge after it up to `lastAudited` was
   reviewed. A night reviews whatever part of `auditFrom..head` lies outside `coveredFrom..lastAudited`, so a gap (an
   `auditFrom` set earlier, or state from before `coveredFrom` existed) is reviewed once and then recorded. Commits come
