@@ -21,7 +21,8 @@ with open(os.path.join(_GUARD, 'bin', 'gh'), 'w') as _f:
              'echo "pr_queue.test.py: a test started the real gh" >&2\nexit 97\n')
 os.chmod(os.path.join(_GUARD, 'bin', 'gh'), 0o755)
 os.environ['PATH'] = os.path.join(_GUARD, 'bin') + os.pathsep + os.environ.get('PATH', '')
-for _k in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_HOST'):
+for _k in ('GH_TOKEN', 'GITHUB_TOKEN', 'GH_ENTERPRISE_TOKEN', 'GITHUB_ENTERPRISE_TOKEN', 'GH_HOST',
+           'GITHUB_WORKFLOW', 'GITHUB_RUN_ID'):   # the run a test is in is not the queue's run
     os.environ.pop(_k, None)
 os.environ.update(GH_CONFIG_DIR=os.path.join(_GUARD, 'gh-config'), GIT_ALLOW_PROTOCOL='file',
                   GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM='1', GIT_TERMINAL_PROMPT='0')
@@ -2156,17 +2157,18 @@ class StuckUpToDate(unittest.TestCase):
         return out
 
     def sweep(self, first, comments=(), runs='[]', runs_fail=False, dry=False, rerun_fail=False, actions=None,
-              gate_all=(), gate_fails=False, moved=None, fail_page=None, notes=None):
+              gate_all=(), gate_fails=False, moved=None, fail_page=None, notes=None, later=None, head=None):
         """#1 (oldest): up to date (BLOCKED) with rollup `first`; #2: BEHIND and green. actions: {run id: run} as the
         Actions API shows it (None: gone; default ACTIONS); gate_all: the gate App's every run of its check on #1's head
         (gate_fails: that read fails); moved: #1's head once the queue has posted a notice (True: at once); fail_page:
         the page of a run's jobs or of the gate history that fails; notes: {job id: its annotations} (None: the read
-        fails)."""
+        fails); later: the runs of the queue's own workflow (id 9) since the head's CI ended (None: the read fails);
+        head: #1's head in the list (default H1)."""
         self.posted, self.updated, self.asked, self.reruns, self.annotated = [], [], [], [], []
-        self.dispatched, self.gate_read = [], []
+        self.dispatched, self.gate_read, self.later_read, self.edited = [], [], [], []
         actions = self.ACTIONS if actions is None else actions
         listed = [{'number': 1, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1}, 'mergeStateStatus': 'BLOCKED',
-                   'createdAt': '2026-11-07T00:00:01Z', 'statusCheckRollup': first, 'headRefOid': self.H1,
+                   'createdAt': '2026-11-07T00:00:01Z', 'statusCheckRollup': first, 'headRefOid': head or self.H1,
                    'baseRefName': 'main'},
                   {'number': 2, 'title': 't', 'isDraft': False, 'autoMergeRequest': {'m': 1}, 'mergeStateStatus': 'BEHIND',
                    'createdAt': '2026-11-07T00:00:02Z', 'statusCheckRollup': self.checks(), 'headRefOid': self.H2,
@@ -2180,7 +2182,15 @@ class StuckUpToDate(unittest.TestCase):
                 return ok(json.dumps({'headRefOid': head, 'comments': [own(c) for c in comments]}))
             if a[:2] == ('pr', 'comment'):
                 self.posted.append(a[-1])
+                return ok(f'https://github.com/{REPO}/pull/1#issuecomment-{len(self.posted) + 700}\n')
+            if a[:3] == ('api', '-X', 'PATCH'):
+                self.edited.append((a[3], a[-1]))
                 return ok()
+            if a[0] == 'api' and a[1] == f'repos/{REPO}/actions/runs/{os.environ.get("GITHUB_RUN_ID")}':
+                return ok('9\n')
+            if a[0] == 'api' and a[1].startswith(f'repos/{REPO}/actions/workflows/9/runs?'):
+                self.later_read.append(a[1])
+                return failed('boom') if later is None else ok(json.dumps(later))
             if a[0] == 'api' and (m := re.fullmatch(rf'repos/{REPO}/check-runs/(\d+)/annotations\?per_page=100', a[1])):
                 self.annotated.append(m[1])
                 found = (notes or {}).get(m[1])
@@ -2284,6 +2294,49 @@ class StuckUpToDate(unittest.TestCase):
         self.assertNotIn('Push again', told)
         self.sweep(self.checks(test=None, review_check=None), runs='[{"status": "completed", "workflowName": "ci"}]')
         self.assertIn('required check test never reported', self.posted[0], 'a workflow check missing too: as before')
+
+    QUEUE_ENV = {'GITHUB_WORKFLOW': 'pr-queue', 'GITHUB_RUN_ID': '500'}
+    CI_ENDED = '[{"status": "completed", "workflowName": "ci", "updatedAt": "2026-12-24T03:15:08Z"}]'
+
+    def test_a_missing_check_waits_for_a_later_run_of_the_queue_workflow(self):   # #2717
+        # The check is posted by a job of the queue's own workflow from the default branch (a caller's gate job),
+        # which lists on no head. This run started before the head's CI ended; the run the kick started after it waits
+        # in the concurrency group: the check is missing, not "never reported".
+        with unittest.mock.patch.dict(os.environ, self.QUEUE_ENV):
+            for later in ([{'id': 500, 'status': 'in_progress'}, {'id': 501, 'status': 'pending'}], None):
+                with self.subTest(later=later):
+                    code, out = self.sweep(self.checks(test=None), runs=self.CI_ENDED, later=later)
+                    self.assertEqual((code, self.updated, self.posted), (0, [], []), out)
+            self.assertIn('run 501 of this workflow started after', self.sweep(
+                self.checks(test=None), runs=self.CI_ENDED, later=[{'id': 501, 'status': 'queued'}])[1])
+            self.assertEqual(self.later_read, [f'repos/{REPO}/actions/workflows/9/runs?created=%3E%3D'
+                                               '2026-12-24T03:15:08Z&per_page=100'])
+            # Only this run (its jobs before the queue's had their chance), or a later run that ended (also cancelled
+            # half-way) without posting it: never reported, told as before.
+            for later in ([{'id': 500, 'status': 'in_progress'}], [{'id': 501, 'status': 'completed'}]):
+                with self.subTest(later=later):
+                    code, out = self.sweep(self.checks(test=None), runs=self.CI_ENDED, later=later)
+                    self.assertEqual((self.updated, len(self.posted)), ([2], 1), out)
+                    self.assertIn('required check test never reported', self.posted[0])
+
+    def test_a_never_reported_notice_says_no_push_once_the_check_reports(self):   # #2717
+        with unittest.mock.patch.dict(os.environ, self.QUEUE_ENV):
+            self.sweep(self.checks(test=None), runs=self.CI_ENDED, later=[])
+            notice = self.posted[0]
+            self.sweep(self.checks(test=None), comments=[notice], runs=self.CI_ENDED, later=[])   # runs again
+            self.assertEqual((self.posted, self.edited), ([], []))
+            self.sweep(self.checks(), comments=[notice])   # a later run's gate job posted it
+            self.assertEqual([e[0] for e in self.edited], [f'repos/{REPO}/issues/comments/701'])
+            self.assertTrue(self.edited[0][1].startswith(f'body=pr_queue: required check test never reported on '
+                                                         f'{self.H1[:12]},'), 'the mark stays: not told again')
+            self.assertIn('no push is needed', self.edited[0][1])
+            self.sweep(self.checks(), comments=[notice])
+            self.assertEqual(self.edited, [], 'edited once')
+            # the head moved before the check came: the record goes, nothing is edited
+            self.sweep(self.checks(test=None), runs=self.CI_ENDED, later=[])
+            self.sweep(self.checks(), head=self.H2)
+            self.sweep(self.checks())
+            self.assertEqual(self.edited, [])
 
     def test_a_check_that_never_reported_is_not_told_to_re_run(self):   # the source told it to re-run
         # A re-run repeats the jobs of the workflow files the head was built with: a check added to the workflows
@@ -5576,7 +5629,8 @@ class GitVersion(unittest.TestCase):
 class OnlyWritesUseTheCallersToken(unittest.TestCase):
     """The caller's token (a fine-grained PAT) cannot read check results: a read moved to it fails quietly (the queue
     waits behind a PR it can no longer judge). So every call made with it is one of these, by its source."""
-    WRITES = {('pr', 'comment'), ('pr', 'merge'), ('pr', 'update-branch'), ('run', 'rerun'), ('workflow', 'run')}
+    WRITES = {('pr', 'comment'), ('pr', 'merge'), ('pr', 'update-branch'), ('run', 'rerun'), ('workflow', 'run'),
+              ('api', '-X')}   # api -X PATCH: settle_never edits the queue's own notice
 
     def test_every_call_with_the_callers_token_is_a_write_or_the_one_view(self):
         import ast
