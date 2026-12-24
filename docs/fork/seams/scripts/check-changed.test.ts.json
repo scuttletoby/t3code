@@ -3,8 +3,6 @@
   "added": [],
   "announced": {
     "since": "2026-12-24",
-    "added": [
-      "\".github/scripts/fork-owned-paths.cjs\","
-    ]
+    "added": ["\".github/scripts/fork-owned-paths.cjs\","]
   }
 }
