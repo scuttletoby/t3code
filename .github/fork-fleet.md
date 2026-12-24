@@ -1191,8 +1191,14 @@ own check, `release_commit_refused`): the agent fetches that commit's kit into
 the next try clears), switches the `kit` link in one step, keeps the kit before
 (a runner it started keeps its hook), removes older ones and exits; launchd
 starts the new kit. No answer (an older host), a commit not on `main`, a failed
-download: the kit stays and the link is dialled as before. Nothing polls: the
-host's upgrade is the event, and a start, a wake or a dropped link asks again.
+download: the kit stays and the link is dialled as before. A failed download (a
+429, a dropped connection) is tried again by itself, after 60 s doubling to an
+hour or the server's `Retry-After` when longer: the session ends for it once no
+verb runs. Meanwhile `~/.fork-fleet/kit-stays` says why, the launcher's `ready`
+passes it on, and the heartbeat carries it as `kit` (route prints it). Nothing
+polls when nothing failed: the host's upgrade is the event, and a start, a wake
+or a dropped link asks again. When `fits` says no, the heartbeat's `why` carries
+its reason (on battery, memory short by N MB, disk).
 The LaunchAgents' plists are not re-applied: a change to them needs step 4
 again.
 

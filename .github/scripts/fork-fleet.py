@@ -821,6 +821,15 @@ def beacon_free(cfg, pool, env, now):
     return max(free, 0), None
 
 
+def beacon_kit(pool, env):
+    """What the pool's heartbeat says about its kit (the Mac's: why it is not the host's), or ''."""
+    try:
+        note = json.loads(env.get(pool['beacon']) or '{}').get('kit')
+    except (ValueError, AttributeError):
+        return ''
+    return re.sub(r'[^\w .,:;()/+=-]', '?', note)[:300] if isinstance(note, str) else ''
+
+
 def mode_in(cfg, value):
     """The setting as route, watch and sweep apply it: with no GitHub-hosted runners ("hosted": false), auto and github
     act as fleet, so a job always has a runner of the fleet's to wait for."""
@@ -1124,6 +1133,9 @@ def route_release(cfg, env, event, now=time.time, nonce=None, release_check=rele
     attempt = int(env.get('GITHUB_RUN_ATTEMPT') or 1)
     pool = rel['pool']
     free, why = beacon_free(cfg, pool, env, vars_read_at(env, now()))
+    kit = beacon_kit(pool, env)
+    if kit:
+        say(f'::warning::fork-fleet: pool {pool["name"]}: {kit}')
     if why or free < 1:
         say(f'GitHub-hosted: pool {pool["name"]}: ' + (why or 'no free slot'))
         return {}
@@ -1548,11 +1560,16 @@ class Host:
         return {n for n in self._must('active').split() if self.made(n)}
 
     def fits(self, mb):
-        return self._do('fits', str(int(mb))).returncode == 0
+        """Whether MB fit now; when not, `no` holds the launcher's reason (its last stderr line)."""
+        got = self._do('fits', str(int(mb)))
+        last = (got.stderr or '').strip().splitlines()[-1:]
+        self.no = re.sub(r'^[\w-]+: (not free: )?', '', last[0]) if got.returncode and last else None
+        return got.returncode == 0
 
     def ready(self, newest):
-        """HostError (with the launcher's reason) unless the pool's runner template is not older than `newest`."""
-        self._must('ready', newest)
+        """HostError (with the launcher's reason) unless the pool's runner template is not older than `newest`; else
+        what the launcher says about its kit (the Mac's: why it is not the host's), or ''."""
+        return self._must('ready', newest).strip()
 
     def refresh_net(self):
         """HostError unless the host looked its own public address up again and blocks it for running jobs too."""
@@ -1696,14 +1713,14 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
     state['said'] = {k for k in state['said'] if k[0] in queued_ids or k[0] in ('ready', 'net')}
     state['tries'] = {k: v for k, v in state['tries'].items() if k in queued_ids}
     newest = newest_runner(gh, state, now())
-    units = {}
+    units, kits = {}, {}
     for p in pools:
         got = host(p, 'units')
         if got is None:
             continue
         units[p['name']] = got
         try:
-            hosts[p['name']].ready(newest)
+            kits[p['name']] = hosts[p['name']].ready(newest)[:300]
         except HostError as e:
             closed[p['name']] = str(e)
             once(state, ('ready', p['name'], str(e)), f'::warning::fork-fleet: {e}')
@@ -1841,14 +1858,18 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
             free += 1
         if p['name'] in down:
             free, why = 0, down[p['name']]
+        elif not free and slots:
+            why = getattr(hosts[p['name']], 'no', None)   # the launcher's own reason: on battery, memory short
         beat = {'at': int(t), 'free': free}
         if why:
             beat['why'] = why[:300]
+        if kits.get(p['name']):
+            beat['kit'] = kits[p['name']]
         last = state['beacon'].get(p['name'])
-        if last and last[0] == (free, why) and t - last[1] < cfg['dispatch']['beacon_seconds']:
+        if last and last[0] == (free, why, beat.get('kit')) and t - last[1] < cfg['dispatch']['beacon_seconds']:
             continue
         set_variable(gh, p['beacon'], json.dumps(beat, separators=(',', ':')))
-        state['beacon'][p['name']] = ((free, why), t)
+        state['beacon'][p['name']] = ((free, why, beat.get('kit')), t)
     for p in pools:
         gone = p['name'] not in down and state.setdefault('down', {}).pop(p['name'], None)
         if gone and gone['passes'] > 1:

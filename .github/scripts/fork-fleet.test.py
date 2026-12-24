@@ -1106,7 +1106,7 @@ class FakeLauncher:
     def __init__(self, pool):
         self.pool, self.units, self.memory_ok, self.template = pool, set(), True, NEWEST_RUNNER
         self.started, self.stopped, self.fits_asked, self.pruned, self.fail = [], [], [], 0, None
-        self.refreshed = 0
+        self.refreshed, self.no, self.kit = 0, None, ''   # fits' reason when it says no; what `ready` says of the kit
 
     def run(self, cmd, input=None, capture_output=True, text=True, timeout=None):
         launch = (POOLS.get(self.pool) or ff.release_pool(CFG))['launch']
@@ -1121,6 +1121,8 @@ class FakeLauncher:
             self.fits_asked.append(int(args[0]))
             ok = self.memory_ok(int(args[0])) if callable(self.memory_ok) else self.memory_ok
             code = 0 if ok else 1
+            if not ok and self.no:
+                return subprocess.CompletedProcess(cmd, 1, '', f'fork-fleet-launch-mac: not free: {self.no}\n')
         elif verb == 'start':
             self.started.append((args[0], input))
             self.units.add(args[0])
@@ -1138,6 +1140,7 @@ class FakeLauncher:
                 return subprocess.CompletedProcess(cmd, 1, '', f'fork-fleet-launch: the runner template is actions/runner '
                                                    f'{self.template}, older than the newest release {args[0]}: no '
                                                    'runner starts until the owner refreshes the template\n')
+            out = self.kit
         else:
             raise AssertionError(cmd)
         return subprocess.CompletedProcess(cmd, code, out, '')
@@ -2166,7 +2169,17 @@ class Dispatch(unittest.TestCase):
     def test_no_free_slot_without_memory_for_the_biggest_job(self):
         self.fake[WAITING].memory_ok = lambda mb: mb < max(MEMORY[k] for k in HELD)   # the biggest it holds
         self.dispatch()
-        self.assertEqual(json.loads(self.gh.variables[POOLS[WAITING]['beacon']])['free'], 0)
+        self.assertEqual(json.loads(self.gh.variables[POOLS[WAITING]['beacon']]), {'at': T0, 'free': 0})
+        # The launcher's reason, and what it says of its kit, reach the heartbeat and route says them.
+        self.fake[WAITING].no, self.fake[WAITING].kit = 'on battery', 'kit c95bc5ddd81a: HTTP Error 429; again in 60 s\n'
+        self.clock[0] += 5
+        self.dispatch()
+        beacon = POOLS[WAITING]['beacon']
+        self.assertEqual(json.loads(self.gh.variables[beacon]),
+                         {'at': T0 + 5, 'free': 0, 'why': 'on battery', 'kit': 'kit c95bc5ddd81a: HTTP Error 429; again in 60 s'})
+        env = {beacon: self.gh.variables[beacon]}
+        self.assertEqual(ff.beacon_free(CFG, POOLS[WAITING], env, T0 + 5), (0, 'its dispatcher says: on battery'))
+        self.assertEqual(ff.beacon_kit(POOLS[WAITING], env), 'kit c95bc5ddd81a: HTTP Error 429; again in 60 s')
 
     def test_a_desk_with_room_for_one_test_job_reports_one_free_slot(self):
         """PR #1990 round 2: lint and build grew to 7372 MB; a desk counting its slots in them told route 0 with room
