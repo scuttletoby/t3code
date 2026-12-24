@@ -52,11 +52,14 @@
       "Only a manual run of `workflow` on a trusted branch by a trusted actor, or a later attempt of a trusted actor's push to one (the rescue re-runs its route when GitHub had no hosted runner for its macOS jobs; its first attempt is GitHub-hosted), building a commit on that branch, goes there (route-release, the dispatcher and the gate check it; the commit: route-release and the gate); the upstream sync's release (a workflow_call from fork-follow.yml) and pull requests never do.",
       "`variable`: auto (unset too) or github. route-release sends the jobs to the pool only when its dispatcher reported a free slot within beacon_fresh_seconds (the Mac is awake, on AC power, with memory and disk to spare).",
       "mac_build 1500: the measured peak of its process tree plus 10% (12-24, the job's steps run on the Mac unsigned: install 1054 MB, resource monitor 1030, packaging 1360 with electron-builder, 7za and dmgbuild, signature check 32). Not in it: the runner itself and the launch check, which opens the app.",
+      "follow_pause_seconds, follow_tries: the macOS follow-up (macos-follow, #2699) of a release published without its own macOS starts no sooner than this after the last one ended, and this many times in all.",
       "stuck_seconds: a release job that waits this long for the Mac's runner cancels the run (watch --release); fork-fleet.yml's rescue then re-runs the Mac's jobs GitHub-hosted (the run's failed jobs, unless another job failed on its own). show_up_seconds: how long the watch waits for the check job, which GitHub lists only once the build has ended."
     ],
     "workflow": ".github/workflows/fork-release.yml",
     "variable": "FORK_RELEASE_RUNNERS",
     "stuck_seconds": 180,
+    "follow_pause_seconds": 1800,
+    "follow_tries": 8,
     "show_up_seconds": 3600,
     "pool": {
       "_doc": "The owner's Mac, a desk pool: its desk agent (a LaunchAgent in the owner's login session; the launch check opens the app, so it needs the GUI session) dials out to the always-on host, whose dispatcher for this pool (dispatch --pool mac) starts one-job runners on the Mac through that link. One slot: the build and then its check.",
