@@ -1405,10 +1405,8 @@ def cgroup_cap(rel, must=False):
         return None
     current, err = _small_text(f'{folder}/memory.current')
     stat, err2 = _small_text(f'{folder}/memory.stat')
-    used = None
-    if not err and not err2 and re.fullmatch(r'[0-9]{1,19}\n?', current, re.ASCII):
-        inactive = re.search(r'^inactive_file ([0-9]{1,19})$', stat, re.M | re.ASCII)
-        used = None if inactive is None else max(0, int(current) - int(inactive.group(1)))
+    # #2732: what it cannot give back, read as every other cgroup use is (capacity_readings.cgroup_held)
+    used = None if err or err2 else rd.cgroup_held(current, stat)
     return {'path': rel, 'limitMb': limit // MIB, 'why': None if used is not None else 'its use cannot be read',
             'roomMb': None if used is None else max(0, limit - used) // MIB}
 
@@ -1499,7 +1497,8 @@ def answer_in_box(rule, readings, name, *ask):
 
 
 def apply_caps(m, caps):
-    """#951: the machine's total and available memory held to the caps the work starts under (own_caps); notes."""
+    """#951: the machine's total and available memory held to the caps the work starts under (own_caps); notes.
+    m['heldBy'] (#2732): the cap with the least room, when that is below the machine's available memory."""
     notes = []
     for c in caps:
         if c['limitMb'] is None:
@@ -1513,8 +1512,10 @@ def apply_caps(m, caps):
             notes.append(f'memory cap of {c["path"]}: {c["limitMb"]} MB; {c["why"]}: no room known (busy for every '
                          f'kind)')
         else:
-            if m['availableMb'] is not None:
-                m['availableMb'] = min(m['availableMb'], c['roomMb'])
+            if m['availableMb'] is not None and c['roomMb'] < m['availableMb']:
+                m['availableMb'] = c['roomMb']
+                # #2732: what holds the room now, for the busy reason (a user slice's cap, not the machine's memory)
+                m['heldBy'] = f'the memory cap of {c["path"]} ({c["limitMb"]} MB, {c["roomMb"]} MB of it free)'
             notes.append(f'memory cap of {c["path"]}: {c["limitMb"]} MB, {c["roomMb"]} MB of it free (the work '
                          f'starts under it)')
     return notes
@@ -2470,9 +2471,13 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
         free_text = f'{free_mb} MB free'
         if own_room is not None:                     # inside its own heavy job: the room that job still holds
             free_text += f'; own job holds {own_room} MB'
+        held_by = ''
+        if d['reason'] == 'budget':                 # #2732: which memory holds it, a cap's or the machine's
+            held_by = '; held by ' + (facts.get('heldBy') or "the machine's available memory")
         out['reason'] = f'{kind or f"{need_mb} MB"}: {why}' + \
             f' ({free_text}, {d["costMb"]} MB needed, level ' \
-            f'{d["level"]}{", machine-wide numbers: no user manager" if readings["tier"] == "machine" else ""})'
+            f'{d["level"]}{", machine-wide numbers: no user manager" if readings["tier"] == "machine" else ""}' \
+            f'{held_by})'
     while len(json.dumps(out)) > 4000 and (out['notes'] or out['reservations']):
         (out['notes'] or out['reservations']).pop()
     return (EXIT_FREE if free else EXIT_BUSY), out

@@ -112,6 +112,54 @@ const statBytes = (text: string, key: string): number | null =>
 const oneNumber = (text: string | null): number | null =>
   text === null ? null : whole(/^(\d+)\n?$/.exec(text)?.[1]);
 
+/** `memory.stat` names of the memory a cgroup can give back, cgroup v2 and v1 (v1 has no slab line). */
+const HELD_KEYS = {
+  v2: [
+    "inactive_file",
+    "active_file",
+    "file_mapped",
+    "file_dirty",
+    "file_writeback",
+    "slab_reclaimable",
+  ],
+  v1: [
+    "total_inactive_file",
+    "total_active_file",
+    "total_mapped_file",
+    "total_dirty",
+    "total_writeback",
+    null,
+  ],
+} as const;
+
+/**
+ * Bytes of a cgroup's use it cannot give back (`null`: unknown, busy). Free: all of inactive_file, half of the
+ * clean active file cache and half of slab_reclaimable (part of those is the running work's; MemAvailable keeps
+ * up to half back too). A missing line counts as held. Mirrors `capacity_readings.cgroup_held`.
+ */
+function cgroupHeldBytes(current: string | null, stat: string | null, v1 = false): number | null {
+  const now = oneNumber(current);
+  if (now === null || stat === null) return null;
+  const [inactiveKey, activeKey, mappedKey, dirtyKey, writebackKey, slabKey] =
+    HELD_KEYS[v1 ? "v1" : "v2"];
+  const inactive = statBytes(stat, inactiveKey);
+  if (inactive === null) return null;
+  let free = inactive;
+  const active = statBytes(stat, activeKey);
+  const mapped = statBytes(stat, mappedKey);
+  const dirty = statBytes(stat, dirtyKey);
+  const writeback = statBytes(stat, writebackKey);
+  if (active !== null && mapped !== null && dirty !== null && writeback !== null) {
+    free = Math.min(
+      inactive + Math.floor(active / 2),
+      Math.max(0, inactive + active - mapped - dirty - writeback),
+    );
+  }
+  const slab = slabKey === null ? null : statBytes(stat, slabKey);
+  if (slab !== null) free += Math.floor(slab / 2);
+  return Math.max(0, now - free);
+}
+
 const psiLine = (kind: string) =>
   new RegExp(`^${kind} avg10=(\\d+\\.\\d+) avg60=\\d+\\.\\d+ avg300=\\d+\\.\\d+ total=\\d+$`, "m");
 
@@ -163,11 +211,6 @@ async function containerMemory(
 ): Promise<
   { readonly limitBytes: number; readonly usedBytes: number | null } | null | "unreadable"
 > {
-  const used = (current: string | null, stat: string | null, inactiveKey: string) => {
-    const now = oneNumber(current);
-    const inactive = stat === null ? null : statBytes(stat, inactiveKey);
-    return now === null || inactive === null ? null : Math.max(0, now - inactive);
-  };
   if (cgroup === "unreadable") return "unreadable";
   if (cgroup === "v2") {
     const max = await readText(host, `${CGROUP}/memory.max`);
@@ -177,7 +220,7 @@ async function containerMemory(
     if (limitBytes === null) return "unreadable";
     const current = await textOf(host, `${CGROUP}/memory.current`);
     const stat = await textOf(host, `${CGROUP}/memory.stat`);
-    return { limitBytes, usedBytes: used(current, stat, "inactive_file") };
+    return { limitBytes, usedBytes: cgroupHeldBytes(current, stat) };
   }
   if (cgroup === "v1") {
     const limit = await readText(host, `${CGROUP}/memory/memory.limit_in_bytes`);
@@ -189,7 +232,7 @@ async function containerMemory(
     if (totalBytes !== null && limitBytes >= totalBytes) return null;
     const current = await textOf(host, `${CGROUP}/memory/memory.usage_in_bytes`);
     const stat = await textOf(host, `${CGROUP}/memory/memory.stat`);
-    return { limitBytes, usedBytes: used(current, stat, "total_inactive_file") };
+    return { limitBytes, usedBytes: cgroupHeldBytes(current, stat, true) };
   }
   return null;
 }
@@ -444,13 +487,11 @@ export async function withBoxLimits(
     }
     if (broken) availableMb = null;
     if (limit === null) continue;
-    const current = oneNumber(await textOf(host, `${base}/memory.current`));
-    const stat = await textOf(host, `${base}/memory.stat`);
-    const inactive = stat === null ? null : statBytes(stat, "inactive_file");
-    const roomMb =
-      current === null || inactive === null
-        ? null
-        : mbOf(Math.max(0, limit - Math.max(0, current - inactive)));
+    const held = cgroupHeldBytes(
+      await textOf(host, `${base}/memory.current`),
+      await textOf(host, `${base}/memory.stat`),
+    );
+    const roomMb = held === null ? null : mbOf(Math.max(0, limit - held));
     totalMb = totalMb === null ? null : Math.min(totalMb, mbOf(limit) ?? totalMb);
     availableMb = availableMb === null || roomMb === null ? null : Math.min(availableMb, roomMb);
   }
