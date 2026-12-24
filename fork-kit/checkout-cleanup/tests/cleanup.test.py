@@ -205,7 +205,7 @@ class Deletes(Case):
             made = self.git(seed, 'commit-tree', 'HEAD^{tree}', '-p', 'HEAD', '-m', str(n))
             self.git(seed, 'update-ref', f'refs/pull/{n}/head', made)
         self.git(seed, 'push', '-q', 'origin', 'refs/pull/*:refs/pull/*')
-        pushed, mine = self.worktree('pushed', 'a'), self.worktree('mine', 'b')
+        pushed, mine = self.worktree('pushed', 'done'), self.worktree('mine', 'open')
         self.commit(mine, 'only-here.txt')
         real, said = tool.run_git, []
 
