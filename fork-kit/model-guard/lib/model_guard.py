@@ -411,6 +411,12 @@ def _efforts_in(pairs, effort_ids=EFFORT_OPTION_IDS):
     return efforts
 
 
+class Missing(str):
+    """A problem of a call that only leaves out its model or effort (#2714): the agent fixes it by naming the value,
+    so decide() refuses it without asking the owner (no override request, so no card). A call that names a value
+    outside the policy is a plain text problem and still asks."""
+
+
 def check_pick(where, model, efforts, driver, rows, agent, problems, matched, pairs=None):
     """One model pick against the rows; adds problems, or the rows it matched. Without a driver every row naming
     the model must accept the pick. A row without "efforts" accepts only a pick that names no effort. A T3 pick
@@ -418,7 +424,8 @@ def check_pick(where, model, efforts, driver, rows, agent, problems, matched, pa
     id it cannot read (#601), and wants the effort under each id its driver reads it from (row_effort_ids; with none
     known, a row with efforts refuses the pick, #629)."""
     if not isinstance(model, str) or not js_trim(model) or js_trim(model) == 'inherit':
-        problems.append(f'{where} names no model (every call must name one; the guard cannot see the parent\'s)')
+        problems.append(Missing(f'{where} names no model (every call must name one; the guard cannot see the '
+                                f'parent\'s)'))
         return
     model = js_trim(model)  # T3 trims it too
     if driver is not None and not isinstance(driver, str):
@@ -467,9 +474,9 @@ def check_pick(where, model, efforts, driver, rows, agent, problems, matched, pa
             if missing and row['efforts'] is not None:
                 # the driver reads its reasoning there: left out, it runs its default or the parent's level, whatever
                 # a shared id it ignores says (#618 review)
-                problems.append(f'{where} names no effort for {model!r} under {missing[0]!r}, the option '
-                                f'{row["driver"]} reads it from (allowed: {"|".join(row["efforts"])}); left out, '
-                                f'the driver runs its default or inherited level')
+                problems.append(Missing(f'{where} names no effort for {model!r} under {missing[0]!r}, the option '
+                                        f'{row["driver"]} reads it from (allowed: {"|".join(row["efforts"])}); left '
+                                        f'out, the driver runs its default or inherited level'))
                 return
             efforts = _efforts_in(pairs, effort_ids)
         if row['efforts'] is None:
@@ -479,7 +486,7 @@ def check_pick(where, model, efforts, driver, rows, agent, problems, matched, pa
                 return
             continue
         if not efforts:
-            problems.append(f'{where} names no effort for {model!r} (allowed: {"|".join(row["efforts"])})')
+            problems.append(Missing(f'{where} names no effort for {model!r} (allowed: {"|".join(row["efforts"])})'))
             return
         bad = [e for e in efforts if e not in row['efforts']]
         if bad:
@@ -806,7 +813,7 @@ def check_call(kind, args, rows):
 
     def target(where, value, selection=False):
         if not isinstance(value, dict):
-            problems.append(f'{where} is missing: name its model and options.effort (nothing is inherited)')
+            problems.append(Missing(f'{where} is missing: name its model and options.effort (nothing is inherited)'))
             return
         if selection and 'driverKind' in value:
             # A ModelSelection (t3_thread_launch, t3_thread_configure, a project's default) has only instanceId or
@@ -1180,8 +1187,14 @@ def decide(payload, load, record=None, lock=None, override=None):
     rows = '; '.join(describe(r) for r in policy['allow']) or 'none (every pick is refused)'
     why = (f'{"; ".join(problems)}. Name an allowed model and its effort on every such call. '
            f'Allowed rows: {rows}. The policy ({cfg["policyFile"]}) is the machine owner\'s; do not edit it.')
+    # Only left-out values (#2714): the agent adds them and calls again, so the owner is not asked (no request file,
+    # no card); the call stays refused. One problem that names a value outside the policy asks as before.
+    incomplete = all(isinstance(p, Missing) for p in problems)
+    if incomplete:
+        why += (' The call only leaves a value out: add it and call again. No owner confirmation is asked for an '
+                'incomplete call.')
     if policy['mode'] == 'enforce':
-        if override is not None:
+        if override is not None and not incomplete:
             try:
                 ov_state, ov_note, ov_info = override(tool, raw_input, '; '.join(problems), payload)
             except Exception:  # noqa: BLE001 - fail closed
