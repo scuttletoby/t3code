@@ -40,6 +40,10 @@ class RateLimited(Problem):
     share the same limit) and the next tick goes on from here."""
 
 
+class Refused(Problem):
+    """The slot filler refused one item: that item is not queued, the rest of the night goes on."""
+
+
 RATE_LIMITED = re.compile(r'rate limit exceeded|secondary rate limit|HTTP 429', re.IGNORECASE)
 
 
@@ -421,6 +425,13 @@ def fold(text):
     return ' '.join(str(text).split()).lower()
 
 
+def data(text):
+    """Text others wrote (a title, a path, a finding, an error) as one code span: a brief quotes it, and the brief
+    rules (common/load_gate.py) and the reader take it as data. One line, its own backticks as quotes, so nothing in
+    it ends the span."""
+    return '`' + ' '.join(str(text).split()).replace('`', "'") + '`'
+
+
 def report_items(body):
     """The item ids a comment's `item:` lines name, in order (a report names one)."""
     out = []
@@ -437,6 +448,7 @@ class Audit:
         self.gh = gh or GitHub(host['gh'])
         self.state_dir = expand(host['stateDir'])
         self.authors = None
+        self.refused = False            # an item was refused in this run: the run ends as failed
 
     def log(self, project, text):
         line = f'{stamp(self.now)} {project}: {text}'
@@ -668,7 +680,8 @@ class Audit:
         what it did not finish (reported units stay reported). Its queued lenses still run, so the next night keeps
         their groups, ids and issue and collects them there; a group kept once already is reviewed afresh."""
         cur['state'] = 'superseded'
-        kept = [g for g in cur['groups'] if g.get('queued') and not g.get('done') and not g.get('kept')]
+        kept = [g for g in cur['groups'] if g.get('queued') and not g.get('done') and not g.get('kept')
+                and not g.get('refused')]           # one with a refused seat is reviewed afresh, by every seat
         for g in kept:
             g.update(kept=True, issue=cur['issue'], target=cur['target'])
         st['kept'] = {'groups': kept, 'units': {k: cur['units'][k] for g in kept for k in g['units']}}
@@ -691,10 +704,17 @@ class Audit:
             cur['issue'] = self.ensure_issue(p, cur)
             self.save(p, st)
         if cur['suitesNeeded'] and cur['suiteResult'] is None:
-            self.suites(p, st, cur)
+            try:
+                self.suites(p, st, cur)
+            except Refused as e:                    # the red's writer: the lenses go on, the next tick tries again
+                self.not_queued(p, e)
         self.queue_lenses(p, st, cur)
-        self.collect(p, st, cur)
-        groups_done = all(g.get('done') for g in cur['groups'])
+        if not self.collect(p, st, cur):
+            return
+        # a refused group is tried again until the window ends; then the night ends without it (finish)
+        over = window_night(cur['config']['window'], self.now) != cur['night']
+        groups_done = all(g.get('done') or (g.get('refused') and over and all(
+            i in (g.get('reports') or {}) for i in g['items'])) for g in cur['groups'])
         if (not cur['suitesNeeded'] or cur['suiteResult'] is not None) and groups_done:
             self.finish(p, st, cur)
 
@@ -754,8 +774,8 @@ class Audit:
         if any(r[0] == 'running' for r in results):
             return
         if any(r[0] == 'failure' for r in results):
-            cur['suiteResult'] = 'failed'
             self.queue_red(p, st, cur, [r[1] for r in results if r[0] == 'failure'])
+            cur['suiteResult'] = 'failed'           # after its writer is queued: a refused one is tried again
         elif any(r[0] == 'stopped' for r in results):
             cur['suiteResult'] = 'stopped'
         else:
@@ -855,15 +875,21 @@ class Audit:
         return [base + '-a'] + ([base + '-b'] if g['critical'] else [])
 
     def queue_lenses(self, p, st, cur):
+        """Queues every lens item not queued yet. A refused one is kept in the group's `refused` (item -> why), shown
+        once on the report issue and tried again each tick with its brief written anew; the group's `items` are the
+        accepted ones. A group with a refused item never counts as reviewed."""
         for g in cur['groups']:
-            if g.get('queued'):
+            if g.get('queued') and not g.get('refused'):
                 continue
+            refused = {}
             ids = self.item_ids(p, cur, g)
             for k in g['units']:
                 u = cur['units'][k]
                 if u['pr'] and 'cause' not in u:     # read once: a re-queued brief gets the same text
                     u['cause'] = self.cause_notes(p, u['pr'])
             for seat, iid in enumerate(ids):
+                if iid in (g.get('items') or []):
+                    continue                        # accepted on an earlier tick, only the other seat was refused
                 brief = self.lens_brief(p, cur, g, iid, seat)
                 path = os.path.join(self.state_dir, p['name'], 'briefs', f'{iid}.md')
                 if not self.dry:
@@ -876,10 +902,31 @@ class Audit:
                 else:
                     item['jobKind'] = cur['config']['secondSeatJobKind']
                 item.update(p.get('item', {}))
-                self.add_item(p, item)
-            g['queued'] = True
-            g['items'] = ids
+                try:
+                    self.add_item(p, item)
+                except Refused as e:
+                    self.not_queued(p, e)
+                    refused[iid] = str(e)
+            g['items'] = [i for i in ids if i not in refused]
+            g['queued'] = bool(g['items'])
+            g.pop('refused', None)
+            if refused:
+                g['refused'] = refused
             self.save(p, st)
+        shown = cur.setdefault('refusedShown', [])
+        new = [(g['key'], i, why) for g in cur['groups'] for i, why in (g.get('refused') or {}).items()
+               if i not in shown]
+        if new:
+            self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}/comments', 'POST', {'body': '\n'.join(
+                ['Not queued, so not reviewed (tried again each tick until the window ends, then by the next night):',
+                 '', *[f'- group `{key}`, `{i}`: {data(why)}' for key, i, why in new]])})
+            shown += [i for _, i, _ in new]
+            self.save(p, st)
+
+    def not_queued(self, p, e):
+        """A refused item: logged, and the run ends as failed once everything else went on."""
+        self.refused = True
+        self.log(p['name'], f'NOT QUEUED: {e} (the rest of the night goes on; the next tick tries it again)')
 
     def cause_notes(self, p, pr):
         """CI's root-cause annotations about merged PR `pr` on its head ({'notes': [[level, message]]}), or
@@ -926,7 +973,10 @@ class Audit:
         except (ValueError, IndexError):
             ans = {'state': 'refused', 'why': (done.stderr or done.stdout).strip()[:300]}
         if done.returncode != 0 or ans.get('state') == 'refused':
-            raise Problem(f'slot-filler refused {item["id"]}: {ans.get("why") or done.stderr.strip()[:300]}')
+            # an answer that is not about this item (a crash, a bad config) is no refusal: the project stops
+            about = ans.get('state') == 'refused' and ans.get('id') == item['id']
+            raise (Refused if about else Problem)(
+                f'slot-filler refused {item["id"]}: {ans.get("why") or done.stderr.strip()[:300]}')
         self.log(p['name'], f'queued {item["id"]} ({ans.get("state")})')
 
     def lens_brief(self, p, cur, g, iid, seat):
@@ -945,9 +995,9 @@ class Audit:
             u = cur['units'][k]
             how = f'`gh pr diff {u["pr"]} -R {repo}` or `git show {u["sha"]}`' if u['pr'] else f'`git show {u["sha"]}`'
             name = f'PR #{u["pr"]}' if u['pr'] else f'commit {u["sha"][:12]}'
-            out.append(f'- {name} "{u["subject"]}", merged as {u["sha"]}, {len(u["files"])} file(s): {how}')
+            out.append(f'- {name} {data(u["subject"])}, merged as {u["sha"]}, {len(u["files"])} file(s): {how}')
             for f in u['files'][:15]:
-                out.append(f'  - {f}')
+                out.append(f'  - {data(f)}')
             if len(u['files']) > 15:
                 out.append(f'  - ... and {len(u["files"]) - 15} more')
         cause = [(cur['units'][k]['pr'], cur['units'][k].get('cause') or {}) for k in g['units']]
@@ -958,10 +1008,11 @@ class Audit:
                     'not be read. It already checked that each body names a Cause (file:line) and a Regression test, and '
                     'ran that test with the fix taken out: do not check or run that again.', '']
             for pr, c in cause:
-                out += [f'- PR #{pr}:' + (f' its notes were not read ({c["error"]}): read the head\'s `root-cause` '
+                out += [f'- PR #{pr}:' + (f' its notes were not read ({data(c["error"])}): read the head\'s `root-cause` '
                                           'check annotations yourself' if c.get('error') else ''), '']
                 if c.get('notes'):
-                    out += ['  ```', *[f'  {level}: {m}' for level, m in c['notes']], '  ```', '']
+                    # their own fences as quotes: nothing in a note ends the block
+                    out += ['  ```', *[f'  {level}: {m}'.replace('```', "'''") for level, m in c['notes']], '  ```', '']
             out += ['For each, answer with file:line on the `cause:` line (one PR after another, split by "; "): does '
                     'the change remove the cause or only hide the symptom; where else does the same pattern occur '
                     '(name the search; each place fixed, named in an open issue, or neither); does the proof show the '
@@ -1003,11 +1054,12 @@ class Audit:
     def collect(self, p, st, cur):
         """Reads every report on the issues of the night's queued groups, each tick, also once a group is done: a
         second report of an item (a stand-in ran first, a late reviewer, an edit) is read like the first. The night
-        finishes in the same step only after this read, so it never closes over a posted report."""
+        finishes in the same step only after this read, so it never closes over a posted report. False when the work
+        of a group was refused: the night stays open and the next tick tries it again."""
         groups = [g for g in cur['groups'] if g.get('queued')]
         if not groups or not cur['issue']:      # issue 0: a plan, which makes no issue
-            return
-        authors, comments = self.report_authors(p), {}
+            return True
+        authors, comments, ok = self.report_authors(p), {}, True
         for g in groups:
             issue = g.get('issue') or cur['issue']
             if issue not in comments:
@@ -1017,7 +1069,12 @@ class Audit:
             self.reads(cur, g)
             for c in comments[issue]:
                 self.read(p, cur, g, c)
-            self.settle(p, st, cur, g)
+            try:
+                self.settle(p, st, cur, g)
+            except Refused as e:
+                self.not_queued(p, e)
+                ok = False
+        return ok
 
     def reads(self, rec, g):
         """The group's record of the reports read: `read` (comment URL -> the version read), `all` (every report),
@@ -1074,7 +1131,7 @@ class Audit:
         if is_open and not g.get('done') and not all(i in g['reports'] for i in g['items']):
             return
         self.work_from(p, st, rec, g)
-        if is_open and not g.get('done'):
+        if is_open and not g.get('done') and not g.get('refused'):
             g['done'] = True
             for k in g['units']:
                 st['units'][k] = {'reported': True, 'night': rec['night']}
@@ -1278,7 +1335,7 @@ class Audit:
                f'#{g.get("issue") or cur["issue"]}, group `{g["key"]}`). Report(s): {", ".join(map(str, urls))}.', '',
                '## Findings (as reported)', '']
         for k in ('blocker', 'major', 'minor'):
-            out += [f'- {k}: {f} ({r["item"]})' for r, f in new[k]]
+            out += [f'- {k}: {data(f)} ({r["item"]})' for r, f in new[k]]
         out += ['', 'Two reviewers may name one problem in other words: check, and fix it once.']
         if g['jobs']:
             out += [f'Earlier findings of this group went to {", ".join(g["jobs"])} (their briefs and pull requests): '
@@ -1287,7 +1344,8 @@ class Audit:
         out += ['', '## The changes', '']
         for k in g['units']:
             u = cur['units'][k]
-            out.append(f'- {"PR #" + str(u["pr"]) if u["pr"] else "commit " + u["sha"][:12]} "{u["subject"]}" ({u["sha"]})')
+            out.append(f'- {"PR #" + str(u["pr"]) if u["pr"] else "commit " + u["sha"][:12]} {data(u["subject"])} '
+                       f'({u["sha"]})')
         return '\n'.join(out + [''] + self.writer_rules(p, cur, g.get('issue'))) + '\n'
 
     def decision_issue(self, p, cur, g, iid, r, decisions):
@@ -1324,7 +1382,7 @@ class Audit:
         out += ['', f'Last passed commit: {last or "none known (no earlier pass recorded)"}. The first bad change is '
                     f'in {ranges} on `{cur["config"]["branch"]}`.', '']
         for n, title in alerts:
-            out += [f'The suite\'s own alert already opened issue #{n} ("{title}") for this red: fix it through that '
+            out += [f'The suite\'s own alert already opened issue #{n} ({data(title)}) for this red: fix it through that '
                     f'issue (your pull request says `Fixes #{n}`, your findings go there as a comment); open no other '
                     'issue for it.', '']
         out += ['- Read the failing jobs, reproduce once, find the first bad change (bisect over first-parent commits '
@@ -1350,11 +1408,12 @@ class Audit:
             out = [f'# Nightly audit minors: {p["repo"]}, night {cur["night"]}', '',
                    f'Small findings of clean lens reports (issue #{cur["issue"]}). Fix them in one pull request.', '']
             for x in cur['minors']:
-                out.append(f'- {x["url"]}: ' + '; '.join(x['minor']))
+                out.append(f'- {x["url"]}: ' + '; '.join(map(data, x['minor'])))
             self.queue_writer(p, st, cur, wid, f'Nightly audit minors {p["name"]} {cur["night"]}',
                               '\n'.join(out + [''] + self.writer_rules(p, cur)) + '\n')
-        if cur['lensesNeeded'] and not cur.get('deferred'):
-            # deferred units are not reviewed yet: the marker stays and the ledger of reported units goes on
+        refused = [g for g in cur['groups'] if g.get('refused')]
+        if cur['lensesNeeded'] and not cur.get('deferred') and not refused:
+            # deferred and refused units are not reviewed yet: the marker stays and the ledger of reported units goes on
             # a night opened before coveredFrom existed records none: coverage is then known from the marker on
             m['lastAudited'], st['coveredFrom'] = cur['target'], cur.get('coveredFrom')
             st['units'] = {}
@@ -1371,13 +1430,16 @@ class Audit:
         cur['state'] = 'done'
         cur['finishedAt'] = stamp(self.now)
         clean = cur['suiteResult'] in (None, 'passed') and not cur['work'] and not cur['decisions'] and \
-            not cur.get('deferred')
+            not cur.get('deferred') and not refused
         summary = [f'Night {cur["night"]} done at {cur["finishedAt"]}.',
                    f'- suites: {cur["suiteResult"] or "not needed (passed before)"}',
                    f'- lens groups: {len(cur["groups"])}, deferred to the next night: {len(cur.get("deferred") or [])} '
                    f'change(s), work queued: {", ".join(cur["work"]) or "none"}',
                    f'- markers: last audited {(m["lastAudited"] or "-")[:12]}, last passed {(m["lastPassed"] or "-")[:12]},'
                    f' last deployed {(m["lastDeployed"] or "-")[:12]}']
+        if refused:
+            summary.insert(3, f'- NOT reviewed, {len(refused)} group(s) with an item the slot filler refused (the next '
+                              f'night reviews them): {", ".join(g["key"] for g in refused)}')
         if not self.dry:
             self.gh.api(f'repos/{p["repo"]}/issues/{cur["issue"]}/comments', 'POST', {'body': '\n'.join(summary)})
             if clean:
@@ -1457,7 +1519,7 @@ def main(argv, out=sys.stdout, err=sys.stderr, gh=None):
     finally:
         if lock:
             lock.close()
-    return bad
+    return bad or int(audit.refused)
 
 
 if __name__ == '__main__':
