@@ -1830,6 +1830,119 @@ class WorkerAboveMac(unittest.TestCase):
         self.assertEqual(ff.ps_parent(30, run=ps), ('Runner.Worker', 20))
 
 
+class FakeAPI:
+    """GitHub's REST API for GitHub.call: url -> (etag, body). It answers a GET whose If-None-Match is the URL's
+    ETag with a 304, as GitHub does, and records each request's ETag."""
+
+    def __init__(self):
+        self.answers, self.asked = {}, []
+
+    def urlopen(self, req, timeout=None):
+        etag, body = self.answers[req.full_url]
+        sent = req.get_header('If-none-match')
+        self.asked.append((req.full_url, sent))
+        if sent == etag:
+            raise urllib.error.HTTPError(req.full_url, 304, 'Not Modified', None, None)
+        reply = unittest.mock.MagicMock()
+        reply.__enter__.return_value = reply
+        reply.read.return_value = json.dumps(body).encode()
+        reply.headers = {'ETag': etag}
+        return reply
+
+
+class GitHubETags(unittest.TestCase):
+    """#2724: the dispatchers ask with ETags, from a cache every dispatcher on the host shares, so an unchanged
+    answer (a 304) does not count against the owner's hourly limit, and log the calls that do count."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.api = FakeAPI()
+        patcher = unittest.mock.patch.object(ff.urllib.request, 'urlopen', side_effect=self.api.urlopen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.url = f'{ff.API}/repos/{REPO}/actions/runs?status=queued'
+
+    def a_dispatcher(self):
+        tally = ff.Tally(T0)
+        return ff.GitHub('tok', REPO, cache=ff.ETagCache(os.path.join(self.dir, 'github-cache')), tally=tally), tally
+
+    def test_an_unchanged_answer_is_free_for_every_pool_and_a_changed_one_is_read_in_full(self):
+        """The vm pool's dispatcher reads the queued runs; the mac pool's (another process, the same cache) and a
+        restarted one get a 304 for the same list; once it changes, the next read is a full one."""
+        self.api.answers[self.url] = ('W/"a1"', {'workflow_runs': [{'id': 1}]})
+        vm, vm_tally = self.a_dispatcher()
+        mac, mac_tally = self.a_dispatcher()
+        self.assertEqual(vm.call('actions/runs?status=queued'), {'workflow_runs': [{'id': 1}]})
+        self.assertEqual(mac.call('actions/runs?status=queued'), {'workflow_runs': [{'id': 1}]})
+        restarted, again = self.a_dispatcher()
+        self.assertEqual(restarted.call('actions/runs?status=queued'), {'workflow_runs': [{'id': 1}]})
+        self.assertEqual([(t.counted, t.free) for t in (vm_tally, mac_tally, again)], [(1, 0), (0, 1), (0, 1)])
+        self.api.answers[self.url] = ('W/"b2"', {'workflow_runs': [{'id': 1}, {'id': 2}]})
+        self.assertEqual(mac.call('actions/runs?status=queued'), {'workflow_runs': [{'id': 1}, {'id': 2}]})
+        self.assertEqual(vm.call('actions/runs?status=queued'), {'workflow_runs': [{'id': 1}, {'id': 2}]})
+        self.assertEqual([s for _, s in self.api.asked], [None, 'W/"a1"', 'W/"a1"', 'W/"a1"', 'W/"b2"'])
+        self.assertEqual((mac_tally.counted, vm_tally.free), (1, 1))
+        self.assertEqual([n for n in os.listdir(os.path.join(self.dir, 'github-cache')) if n.startswith('.new-')], [])
+
+    def test_a_broken_old_or_foreign_entry_is_a_full_read_never_a_missed_job(self):
+        """State question: whatever the shared cache holds (half written, corrupt, another URL's answer, no body,
+        a body that does not parse, an ETag GitHub no longer has), the dispatcher gets GitHub's current list."""
+        now = {'workflow_runs': [{'id': 7, 'status': 'queued'}]}
+        self.api.answers[self.url] = ('W/"now"', now)
+        other = f'{ff.API}/repos/{REPO}/actions/runs?status=in_progress'
+        cache = ff.ETagCache(os.path.join(self.dir, 'github-cache'))
+        whole = json.dumps({'url': self.url, 'etag': 'W/"now"', 'body': '{"workflow_runs": []}'})
+        cases = {'half written': whole[:len(whole) // 2],
+                 'not JSON': '\x00garbage',
+                 'another URL\'s answer': json.dumps({'url': other, 'etag': 'W/"now"', 'body': '{}'}),
+                 'no body': json.dumps({'url': self.url, 'etag': 'W/"now"'}),
+                 'a body that does not parse': json.dumps({'url': self.url, 'etag': 'W/"now"', 'body': '{"wor'}),
+                 'an ETag GitHub no longer has': json.dumps({'url': self.url, 'etag': 'W/"old"', 'body': '{}'})}
+        for name, text in cases.items():
+            with self.subTest(name):
+                os.makedirs(cache.folder, exist_ok=True)
+                with open(cache.path(self.url), 'w', encoding='utf-8') as f:
+                    f.write(text)
+                gh, tally = self.a_dispatcher()
+                self.assertEqual(gh.call('actions/runs?status=queued'), now)
+                self.assertEqual((tally.counted, tally.free), (1, 0))
+                self.assertEqual(cache.get(self.url), ('W/"now"', json.dumps(now).encode()))   # stored whole again
+
+    def test_a_write_that_stops_half_way_keeps_the_old_entry_whole(self):
+        cache = ff.ETagCache(os.path.join(self.dir, 'github-cache'))
+        cache.put(self.url, 'W/"a1"', b'{"workflow_runs": []}')
+        with unittest.mock.patch.object(ff.os, 'replace', side_effect=OSError('disk full')):
+            cache.put(self.url, 'W/"b2"', b'{"workflow_runs": [{"id": 2}]}')
+        self.assertEqual(cache.get(self.url), ('W/"a1"', b'{"workflow_runs": []}'))
+        self.assertEqual(sorted(os.listdir(cache.folder)), [os.path.basename(cache.path(self.url))])
+        cache.put(self.url, None, b'{}')   # no ETag: nothing stored, the old entry stays as it is
+        self.assertEqual(cache.get(self.url)[0], 'W/"a1"')
+
+    def test_a_304_to_a_request_without_an_etag_stops_the_pass(self):
+        """GitHub never sends one; if it did, there is no body to give: the pass stops and the next reads in full."""
+        gh, tally = self.a_dispatcher()
+        with unittest.mock.patch.object(ff.urllib.request, 'urlopen',
+                                        side_effect=urllib.error.HTTPError(self.url, 304, 'Not Modified', None, None)):
+            with self.assertRaises(urllib.error.HTTPError):
+                gh.call('actions/runs?status=queued')
+        self.assertEqual((tally.counted, tally.free), (1, 0))
+
+    def test_the_dispatcher_says_its_counted_calls_once_an_hour_and_prunes_old_entries(self):
+        cache = ff.ETagCache(os.path.join(self.dir, 'github-cache'))
+        cache.put(self.url, 'W/"a1"', b'{}')
+        old = cache.path(self.url)
+        os.utime(old, (T0 - ff.CACHE_KEEP - 1, T0 - ff.CACHE_KEEP - 1))
+        tally = ff.Tally(T0 - 3000)
+        tally.counted, tally.free = 120, 900
+        _, log = quiet(ff.say_calls, tally, cache, ['mac'], T0)
+        self.assertEqual(log, '')
+        _, log = quiet(ff.say_calls, tally, cache, ['mac'], T0 + 1200)
+        self.assertIn('pool mac: 103 an hour counted against the limit, 771 an hour free (304, unchanged)', log)
+        self.assertEqual((tally.counted, tally.free, tally.since), (0, 0, T0 + 1200))
+        self.assertFalse(os.path.exists(old))
+
+
 class Dispatch(unittest.TestCase):
     def setUp(self):
         self.gh = FakeGitHub()
