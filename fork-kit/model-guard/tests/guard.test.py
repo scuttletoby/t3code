@@ -3125,6 +3125,37 @@ class OwnerOverride(unittest.TestCase):
         self.assertEqual(out_broken['hookSpecificOutput']['permissionDecision'], 'deny')
         self.assertEqual(called, [])
 
+    def test_a_call_that_only_leaves_a_value_out_is_refused_without_asking_the_owner(self):
+        # #2714: a missing model or effort is the agent's to add, so no override request (no card); a call that
+        # also names a value outside the policy still asks.
+        cases = {
+            'no effort': ({'model': 'claude-opus-4-6'}, False),
+            'no model': ({'effort': 'high'}, False),
+            'model inherit': ({'model': 'inherit', 'effort': 'high'}, False),
+            'not allowed': ({'model': 'claude-opus-4-6', 'effort': 'low'}, True),
+        }
+        for name, (inp, asks) in cases.items():
+            with self.subTest(name):
+                called, logged = [], []
+                out = self.m.decide(
+                    {'tool_name': 'Agent', 'tool_input': inp},
+                    lambda: (self.cfg, self.policy),
+                    record=logged.append,
+                    override=lambda *a: (called.append(a), ('pending', ' Waiting for owner confirmation.', None))[1],
+                )
+                reason = out['hookSpecificOutput']['permissionDecisionReason']
+                self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny')
+                self.assertEqual(len(called), 1 if asks else 0)
+                self.assertEqual('Waiting for owner confirmation.' in reason, asks)
+                self.assertEqual('add it and call again' in reason, not asks)
+                self.assertTrue(any('enforce: refused Agent' in line for line in logged))
+        called = []
+        wf = "export const meta = {}\nagent('a', {model: 'claude-opus-4-6'})\nagent('b', {model: 'sonnet', effort: 'high'})\n"
+        out = self.m.decide({'tool_name': 'Workflow', 'tool_input': {'script': wf}}, lambda: (self.cfg, self.policy),
+                            override=lambda *a: (called.append(a), ('pending', ' Waiting.', None))[1])
+        self.assertEqual(out['hookSpecificOutput']['permissionDecision'], 'deny')
+        self.assertEqual(len(called), 1)
+
 
 class RedCheck(unittest.TestCase):
     def test_each_rule_has_a_test_that_fails_without_it(self):
