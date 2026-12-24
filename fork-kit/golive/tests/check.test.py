@@ -1106,6 +1106,11 @@ class Quiet(CheckBase):
              {'alwaysOnThreads': ['overseer', 'orch']}, 0, 'quiet: only always-on'),
             ('a child thread working', {'quiet': False, 'reason': '1 running turn', 'state': 'busy'}, {}, 1,
              'busy (busy): 1 running turn'),
+            # The threads that hold it are named; the line stays short enough that copy and follow keep its start.
+            ('a long list of holders',
+             {'quiet': False, 'state': 'busy', 'reason': '1 background task; held by "Switch helper" (thread-w): '
+              + 'command "until t3-golive status; do sleep 30; done" ' * 20}, {}, 1,
+             'busy (busy): 1 background task; held by "Switch helper" (thread-w): command'),
             ('a live build that refuses the flag', 'error: unknown flag --always-on-threads\n',
              {'alwaysOnThreads': ['overseer']}, 2, 'cannot tell: the live build gave no activity reading'),
         ]
@@ -1114,6 +1119,7 @@ class Quiet(CheckBase):
                 self.setUp()
                 got, text, asked = self.run_quiet(reading, **golive)
                 self.assertEqual((got, text.splitlines()[0][:len(said)]), (code, said), text)
+                self.assertLessEqual(len(text.splitlines()[0]), quiet.LINE_MAX, text)
                 self.assertEqual(asked, [self.m.path(f'home/runtime/versions/{fx.LIVE}/t3')])
                 argv = self.m.calls('activity-calls.jsonl')[-1]
                 self.assertEqual(argv[:4], ['__fork-report', '--base-dir', self.m.home, '--activity'])

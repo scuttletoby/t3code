@@ -1116,7 +1116,9 @@ as `check` does (its own runtime file and process, never a `t3` from PATH) and r
 `__fork-report --base-dir <home> --activity` with an empty HOME. Busy is what the server counts: a thread with a
 running, queued or waiting turn, a pending approval or question, a background task, or a running terminal
 command. Processes are not counted, so T3's own launcher, its monitor and an idle agent session never hold the
-window. Threads named in `alwaysOnThreads` (an orchestrator that is always on and would otherwise keep T3 busy
+window, and neither do tasks a thread delegated to another machine (a restart does not stop them; their
+results reach their parents after it; an older live build still counts them). A busy line names the first
+threads that hold the window and what they run, so a wait that cannot end is seen at once. Threads named in `alwaysOnThreads` (an orchestrator that is always on and would otherwise keep T3 busy
 for ever) do not hold it with their turns; their open background work (a build it started, even while its
 turn is still running or queued) and every terminal command still do. Exit 0 quiet, 1 busy (also: the probe
 off or unreachable, an answer it does not know, a busy reason its counts do not explain, or a server too old

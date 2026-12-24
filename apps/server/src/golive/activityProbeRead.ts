@@ -11,7 +11,7 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 
 import { formatHostForUrl, isWildcardHost } from "@t3tools/shared/hostClassification";
-import { type AutoUpdateActivity, activityReason } from "../cloud/autoUpdate.ts";
+import { type AutoUpdateActivity, activityReason, noActivity } from "../cloud/autoUpdate.ts";
 import {
   ACTIVITY_PROBE_PATH,
   ACTIVITY_PROBE_VERSION,
@@ -109,8 +109,18 @@ function busyThreadsAgree(activity: Record<string, unknown>): boolean {
       isRecord(thread) &&
       typeof thread.threadId === "string" &&
       THREAD_COUNTS.every((key) => isCount(thread[key])) &&
-      // Not one of the summed counts; older builds do not send it.
-      (thread.openBackgroundTasks === undefined || isCount(thread.openBackgroundTasks)),
+      // Not summed counts and names; older builds do not send them.
+      (thread.openBackgroundTasks === undefined || isCount(thread.openBackgroundTasks)) &&
+      (thread.remoteDelegates === undefined || isCount(thread.remoteDelegates)) &&
+      (thread.title === undefined || typeof thread.title === "string") &&
+      (thread.backgroundWork === undefined ||
+        (Array.isArray(thread.backgroundWork) &&
+          thread.backgroundWork.every(
+            (work) =>
+              isRecord(work) &&
+              typeof work.kind === "string" &&
+              (work.description === undefined || typeof work.description === "string"),
+          ))),
   );
   if (!valid || new Set(threads.map((thread) => thread.threadId)).size !== threads.length) {
     return false;
@@ -132,6 +142,8 @@ function decodeAnswer(body: unknown): ActivityProbeAnswer | null {
     !(
       isRecord(activity) &&
       ACTIVITY_COUNTS.every((key) => isCount(activity[key])) &&
+      // Not one of the busy counts; older builds do not send it.
+      (activity.remoteDelegates === undefined || isCount(activity.remoteDelegates)) &&
       busyThreadsAgree(activity)
     )
   ) {
@@ -306,6 +318,45 @@ export interface ActivityProbeReadOptions {
   readonly alwaysOnThreads?: ReadonlyArray<string>;
 }
 
+type ProbeThread = NonNullable<NonNullable<ActivityProbeAnswer["activity"]>["busyThreads"]>[number];
+
+const NAMED_THREADS = 3;
+const TITLE_MAX = 60;
+
+/** One thread and what it holds, e.g. `"Fix CI" (thread-1): 1 background task: command "vp run test"`. */
+function namedThread(thread: ProbeThread): string {
+  const title = thread.title?.replace(/\s+/g, " ").trim();
+  const name =
+    title === undefined || title === ""
+      ? thread.threadId
+      : `"${title.length <= TITLE_MAX ? title : `${title.slice(0, TITLE_MAX - 1)}…`}" (${thread.threadId})`;
+  const counts = activityReason({ ...noActivity, ...thread }) ?? "busy";
+  const work = (thread.backgroundWork ?? []).map((piece) =>
+    piece.description === undefined ? piece.kind : `${piece.kind} "${piece.description}"`,
+  );
+  return `${name}: ${counts}${work.length === 0 ? "" : `: ${work.join(", ")}`}`;
+}
+
+/**
+ * The busy reason and who holds T3 (issue 2627): the first few threads with their work, so a wait
+ * that cannot end (a command that waits for this very switch) is seen at once. Terminal commands
+ * are not split by thread; older builds name threads by id alone, or not at all.
+ */
+function withHolders(reason: string, threads: ReadonlyArray<ProbeThread> | undefined): string {
+  if (threads === undefined || threads.length === 0) return reason;
+  const named = threads.slice(0, NAMED_THREADS).map(namedThread);
+  const more = threads.length - named.length;
+  return `${reason}; held by ${named.join("; ")}${more > 0 ? `; +${more} more thread${more === 1 ? "" : "s"}` : ""}`;
+}
+
+/** Why a quiet T3 is quiet, naming its tasks on other machines: they do not hold it. */
+function quietReason(answer: ActivityProbeAnswer): string {
+  const remote = answer.activity?.remoteDelegates ?? 0;
+  return remote === 0
+    ? "nothing is running"
+    : `nothing is running here (${remote} delegated task${remote === 1 ? "" : "s"} on other machines: a restart does not stop ${remote === 1 ? "it" : "them"})`;
+}
+
 /** The busy answer with the always-on threads' turns left out: quiet when nothing else works. */
 function withoutAlwaysOn(
   answer: ActivityProbeAnswer,
@@ -348,7 +399,10 @@ function withoutAlwaysOn(
     terminalCommands: activity.terminalCommands,
   };
   const reason = activityReason(rest);
-  if (reason !== null) return notQuiet("busy", reason, pid, answer);
+  if (reason !== null) {
+    const holding = activity.busyThreads.filter((thread) => !left.includes(thread));
+    return notQuiet("busy", withHolders(reason, holding), pid, answer);
+  }
   return {
     quiet: true,
     reason: `only always-on threads are working (${answer.reason ?? "busy"})`,
@@ -413,8 +467,13 @@ export async function readActivityProbe(
     );
   }
   if (answer.quiet)
-    return { quiet: true, reason: "nothing is running", state: "quiet", pid, answer };
+    return { quiet: true, reason: quietReason(answer), state: "quiet", pid, answer };
   const alwaysOn = new Set(options.alwaysOnThreads ?? []);
   if (alwaysOn.size > 0) return withoutAlwaysOn(answer, alwaysOn, pid);
-  return notQuiet("busy", answer.reason ?? "busy", pid, answer);
+  return notQuiet(
+    "busy",
+    withHolders(answer.reason ?? "busy", answer.activity?.busyThreads),
+    pid,
+    answer,
+  );
 }

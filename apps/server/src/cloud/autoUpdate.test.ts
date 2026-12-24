@@ -256,7 +256,10 @@ describe("busyThread", () => {
     } = {},
   ) =>
     busyThread("thread-a", {
-      thread: { activeProviderThreadId: options.activeProviderThreadId ?? null } as never,
+      thread: {
+        title: "Thread A",
+        activeProviderThreadId: options.activeProviderThreadId ?? null,
+      } as never,
       runs: runs.map((status, ordinal) => ({ id: `run-${ordinal}`, ordinal, status })) as never,
       runtimeRequests: [],
       providerThreads: options.providerThreads ?? roster,
@@ -272,6 +275,9 @@ describe("busyThread", () => {
       backgroundTasks: 1,
       // The roster task and its turn item are one task.
       openBackgroundTasks: 1,
+      title: "Thread A",
+      remoteDelegates: 0,
+      backgroundWork: [{ kind: "command" }],
     });
     expect(entry(["completed", "queued"])).toMatchObject({
       queuedRuns: 1,
@@ -299,6 +305,48 @@ describe("busyThread", () => {
         turnItems: [],
       }),
     ).toMatchObject({ activeRuns: 1, openBackgroundTasks: 1 });
+  });
+
+  it("leaves tasks delegated to another machine out of the busy counts and names the local work", () => {
+    const task = (id: string, extra: Record<string, unknown>) => ({
+      id: `item-${id}`,
+      type: "subagent",
+      status: "running",
+      title: null,
+      nativeItemRef: null,
+      origin: "app_owned",
+      subagentId: id,
+      prompt: `Task ${id}`,
+      ...extra,
+    });
+    // Settled: the parent waits only for its tasks' results.
+    const settled = entry(["completed"], {
+      providerThreads: [],
+      turnItems: [
+        task("on-box", {
+          childThreadId: null,
+          remoteChild: { environmentId: "env-box", threadId: "thread-there" },
+        }),
+        build,
+      ] as never,
+    });
+    expect(settled).toMatchObject({
+      backgroundTasks: 1,
+      openBackgroundTasks: 1,
+      remoteDelegates: 1,
+      backgroundWork: [{ kind: "command", description: "npm run build" }],
+    });
+    // A task whose child thread runs here still counts.
+    expect(
+      entry(["completed"], {
+        providerThreads: [],
+        turnItems: [task("here", { childThreadId: "thread-child" })] as never,
+      }),
+    ).toMatchObject({
+      backgroundTasks: 1,
+      remoteDelegates: 0,
+      backgroundWork: [{ kind: "subagent", description: "Task here" }],
+    });
   });
 });
 
@@ -972,6 +1020,8 @@ describe("makeActivityCounter", () => {
     "thread-b": ["completed"],
     // Settled; the build it started runs on in an older provider session.
     "thread-c": ["completed"],
+    // Settled, waiting only for a task it delegated to another machine.
+    "thread-d": ["completed"],
   };
   const projections = (threadIds: ReadonlyArray<string>, fail = false) => ({
     getRecoveryThreadIds: () =>
@@ -992,7 +1042,22 @@ describe("makeActivityCounter", () => {
                 { id: "pt-new", pendingBackgroundTasks: [] },
               ]
             : [],
-        turnItems: [],
+        turnItems:
+          threadId === "thread-d"
+            ? [
+                {
+                  id: "item-remote",
+                  type: "subagent",
+                  status: "running",
+                  title: null,
+                  nativeItemRef: null,
+                  origin: "app_owned",
+                  subagentId: "task-on-box",
+                  childThreadId: null,
+                  remoteChild: { environmentId: "env-box", threadId: "thread-there" },
+                },
+              ]
+            : [],
       } as never),
   });
   const terminals = {
@@ -1023,7 +1088,7 @@ describe("makeActivityCounter", () => {
       Effect.scoped(
         Effect.gen(function* () {
           const input = {
-            projections: projections(["thread-a", "thread-b", "thread-c"]) as never,
+            projections: projections(["thread-a", "thread-b", "thread-c", "thread-d"]) as never,
             terminals,
           };
           const total = {
@@ -1035,11 +1100,16 @@ describe("makeActivityCounter", () => {
             terminalCommands: 1,
           };
           expect(yield* yield* makeActivityCounter(input)).toEqual(total);
+          // thread-d's task on another machine makes nothing busy; it is counted apart.
           expect(yield* yield* makeActivityBreakdown(input)).toEqual({
             ...total,
+            remoteDelegates: 1,
             busyThreads: [
               {
                 threadId: "thread-a",
+                title: undefined,
+                remoteDelegates: 0,
+                backgroundWork: [],
                 activeRuns: 1,
                 queuedRuns: 1,
                 pendingRequests: 0,
@@ -1048,6 +1118,9 @@ describe("makeActivityCounter", () => {
               },
               {
                 threadId: "thread-b",
+                title: undefined,
+                remoteDelegates: 0,
+                backgroundWork: [],
                 activeRuns: 0,
                 queuedRuns: 0,
                 pendingRequests: 1,
@@ -1056,6 +1129,9 @@ describe("makeActivityCounter", () => {
               },
               {
                 threadId: "thread-c",
+                title: undefined,
+                remoteDelegates: 0,
+                backgroundWork: [{ kind: "command" }],
                 activeRuns: 0,
                 queuedRuns: 0,
                 pendingRequests: 0,
