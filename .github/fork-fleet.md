@@ -431,7 +431,14 @@ does leave the marker, and that turns the test red.
    job, as long as the pool has slots and the host has memory (`fits`: the job's
    `memory_mb` plus the runners started this pass, above a 2 GB reserve). It
    writes the pool's heartbeat when the free count changes, and at least once a
-   minute.
+   minute. Its reads ask with ETags (#2724): every dispatcher on the host
+   keeps GitHub's answers in one cache (`github-cache` in `--lock-dir`, one
+   file per URL, each written whole), so a list that has not changed since
+   any of them read it is a 304, which does not count against the token's
+   hourly limit. An entry that cannot be read whole, or is another URL's, is
+   no entry: a full read. Once an hour each dispatcher says how many of its
+   calls counted (`GitHub calls of the dispatcher for pool ...`) and drops
+   entries nobody read for a day.
 4. On the runner, the job-started hook (`gate`) re-checks the run, the attempt
    and the trust rule before the first step.
 5. `fleet_watch` runs in each run that sent a job to the fleet. Every 30 s it
