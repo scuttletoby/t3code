@@ -1,0 +1,8 @@
+{
+  "why": "check:changed imports notForkOwned from .github/scripts/fork-owned-paths.cjs (docs/fork/seams/scripts/check-changed.ts.json). The launcher fixture copies only the files check-changed.ts loads into a throw-away repository, so the fork's line copies that script too; without it the script stops on a missing module before any step. The fixture has no .github/fork-owned-paths.txt, so every changed path stays, as upstream's detector had them. Drop this line with the check-changed.ts seam.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-24",
+    "added": ["\".github/scripts/fork-owned-paths.cjs\","]
+  }
+}
