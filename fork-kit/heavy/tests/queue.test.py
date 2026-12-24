@@ -285,6 +285,37 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.decide(2000)[2]['owedMb'], 0)
         self.assertTrue(a)
 
+    def test_a_jobs_labelled_containers_count_as_its_use(self):
+        """#2698: Docker runs a job's container outside its scope, so its memory left MemAvailable while the job's
+        whole reservation still counted as not used: counted twice (measured: 3072 MB reserved, 11 MB in use, its
+        container 1.67 GiB). The cgroups its heavy noted count; never the scope, a part of it or a folder above it,
+        nor a broken note (then counted as before, the safe side). A note of a heavy that is gone goes."""
+        hq = self.hq()
+        self.other('viewer', 3072, 'admitted', scope='heavy-v.scope')
+        self.host.set_scope('heavy-v.scope', 11)
+        container = '/user.slice/user-1.slice/user@1.service/user.slice/docker-' + 'a' * 64 + '.scope'
+        self.host._cg(self.host.cg_root + container, 1700)
+        self.assertEqual(self.decide(100)[2]['owedMb'], 3061, 'no note: as before')
+        p = subprocess.Popen(['true'])
+        p.wait(timeout=60)                          # a pid that is gone
+        os.makedirs(self.host.box.queue_dir, exist_ok=True)
+        stale = hq.note_path(self.host.box.queue_dir, 'heavy-gone.scope')
+        with open(stale, 'w') as f:
+            json.dump({'v': 1, 'scope': 'heavy-gone.scope', 'pid': p.pid, 'cgroups': [container]}, f)
+        own = SLICE_CG + '/heavy-v.scope'
+        hq.note_containers(self.host.box, 'heavy-v.scope', [container, container + '/init.scope', own, own + '/x',
+                                                             SLICE_CG, '/../etc'])
+        self.assertFalse(os.path.exists(stale))
+        self.assertEqual(self.decide(100)[2]['owedMb'], 3072 - 11 - 1700)
+        row = [r for r in hq.status(self.q)['jobs'] if r['kind'] == 'viewer'][0]
+        self.assertEqual((row['usedMb'], row['containersMb']), (1711, 1700))
+        with open(hq.note_path(self.host.box.queue_dir, 'heavy-v.scope'), 'w') as f:
+            f.write('{"v": 1, "scope": "heavy-v.sc')                 # half a note (never written so: rename)
+        self.assertEqual(self.decide(100)[2]['owedMb'], 3061)
+        hq.note_containers(self.host.box, 'heavy-v.scope', [container])
+        hq.forget_containers(self.host.box, 'heavy-v.scope')        # the job ended
+        self.assertFalse([n for n in self.host.files() if n.startswith('c-')])
+
     def test_the_machines_free_memory_limits_too(self):
         self.host.set_avail(3000)                   # 3000 - 1024 reserve = 1976
         ok, why, fig = self.decide(2048)
@@ -1401,6 +1432,18 @@ class QueueTests(unittest.TestCase):
         s.record_soon() if stopped else s.record()
         self.host.drop_scope(scope)
 
+    def test_a_run_with_containers_peaks_with_them_and_never_lowers_its_step(self):
+        """#2698: the step of a job whose memory is in its container learned the scope's few MB and would have
+        reserved 128 MB next time. Its peak includes the containers; no high-water mark covers them, so it never
+        lowers its step."""
+        hq = self.hq()
+        container = '/user.slice/user-1.slice/user@1.service/user.slice/docker-' + 'b' * 64 + '.scope'
+        self.host._cg(self.host.cg_root + container, 1700)
+        hq.note_containers(self.host.box, 'heavy-viewer.scope', [container])
+        self.step_run('viewer', 'viewer', 11)
+        self.assertEqual(hq.read_peaks(self.host.state)[0], {'viewer': [1711]})
+        self.assertEqual(self.q.reservation('viewer', 3072, step='viewer')[0], 3072)
+
     def test_a_light_step_with_a_small_peak_starts_while_the_shared_default_waits(self):
         """The consumer's case: every light CI step shared one kind (start value 1536 MB), so a 25 s step that peaks
         at ~300 MB waited 10 min for 1536 MB of room. A step that ran before uses its own peak; a new step still gets
@@ -2079,8 +2122,11 @@ MUTATIONS = {
                                          '                continue\n',
                                          '            else:\n                pass\n',
                                          'test_a_crashed_job_frees_its_reservation'),
-    'owed counts unused reservations': ('owed += max(0, t.mb * MB - used)', 'owed += 0',
+    'owed counts unused reservations': ('owed += max(0, t.mb * MB - used - outside)', 'owed += 0',
                                         'test_admitted_jobs_hold_what_they_have_not_used_yet'),
+    'a job\'s containers are its use (#2698)': ('owed += max(0, t.mb * MB - used - outside)',
+                                                'owed += max(0, t.mb * MB - used)',
+                                                'test_a_jobs_labelled_containers_count_as_its_use'),
     'the VM check': ('box_room = None if avail is None else avail - reserve - owed', 'box_room = None',
                      'test_the_machines_free_memory_limits_too'),
     'the pressure brake': ("if facts['full10'] > cfg['pressureFull10'] or facts['some60'] > cfg['pressureSome60']:",

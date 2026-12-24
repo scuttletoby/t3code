@@ -1633,6 +1633,63 @@ class Parts(unittest.TestCase):
         self.assertEqual(run(grandchild=False), 0)
         self.assertEqual(run(grandchild=True), 127)
 
+    def test_a_jobs_running_labelled_containers_are_noted_until_it_ends(self):
+        # #2698: heavy notes the cgroups of the running containers labelled exactly as its scope's (the folder that
+        # names the id: a reused pid gives none), and asks Docker only once the scope is noted as labelled; Docker
+        # down keeps the last note; the end of the job removes it
+        hq = self.mod.queue_module()
+        unit = 'heavy-t-0a1b2c3d.scope'
+        value = self.mod.owner_value(unit)
+        base = '/user.slice/user-1.slice/user@1.service/user.slice'
+        proc = os.path.join(self.dir, 'proc')
+        self.mod.PROC = proc
+        found = []
+
+        def container(label, pid, cgroup):
+            cid = secrets.token_hex(32)
+            os.makedirs(os.path.join(proc, str(pid)))
+            with open(os.path.join(proc, str(pid), 'cgroup'), 'w') as f:
+                f.write(f'0::{cgroup.format(id=cid)}\n')
+            found.append(cgroup.format(id=cid))
+            return {'Id': cid, 'Name': '/c' + str(pid), 'State': {'Running': True, 'Pid': pid},
+                    'Config': {'Labels': {LABEL: label}}}
+        state = os.path.join(self.dir, 'docker.json')
+        with open(state, 'w') as f:
+            json.dump({'containers': [
+                container(value, 101, base + '/docker-{id}.scope/init.scope'),          # its own init below it
+                container(self.mod.owner_value('heavy-x-00000000.scope'), 102, base + '/docker-{id}.scope'),
+                container(value, 103, '/user.slice/user-1.slice/session-1.scope')]}, f)    # its pid was reused
+        docker = os.path.join(self.dir, 'docker')
+        with open(docker, 'w') as f:
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{FAKE_TOOLS}" "{state}" docker "$@"\n')
+        os.chmod(docker, 0o755)
+        marks = os.path.join(self.dir, 'marks')
+        os.mkdir(marks)
+        box = hq.Box('heavy.slice', '', None, queue_root=os.path.join(self.dir, 'queue'))
+        os.makedirs(os.path.dirname(os.path.dirname(box.queue_dir)), exist_ok=True)
+        clock = [0.0]
+        watch = self.mod.ContainerWatch(hq, box, docker, unit, (marks,), monotonic=lambda: clock[0])
+        note = hq.note_path(box.queue_dir, unit)
+        watch.sample()
+        self.assertFalse(os.path.exists(note))
+        with open(state) as f:
+            self.assertEqual(json.load(f).get('calls'), None, 'not labelled yet: Docker is not asked')
+        open(os.path.join(marks, unit), 'w').close()               # `heavy docker-label` ran in the scope
+        watch.sample()
+        self.assertFalse(os.path.exists(note), 'not due before CONTAINER_SECONDS')
+        clock[0] += self.mod.CONTAINER_SECONDS
+        watch.sample()
+        self.assertEqual(hq.container_cgroups(box.queue_dir, unit), [found[0].rpartition('/')[0]])
+        with open(state) as f:
+            down = dict(json.load(f), dockerDown=True)
+        with open(state, 'w') as f:
+            json.dump(down, f)
+        clock[0] += self.mod.CONTAINER_SECONDS
+        watch.sample()
+        self.assertEqual(hq.container_cgroups(box.queue_dir, unit), [found[0].rpartition('/')[0]], 'the last note')
+        watch.done()
+        self.assertFalse(os.path.exists(note))
+
     def test_docker_through_a_context_counts_as_reachable(self):
         # rootless Docker picked with `docker context use`: no DOCKER_HOST, no DOCKER_CONTEXT, no usable default socket
         from unittest import mock

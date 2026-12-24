@@ -330,6 +330,19 @@ class Ledger(Case):
         self.assertEqual(d['queue']['running'], 2)
         self.assertEqual(d['memory']['owedMb'], self.cost(build) - 1000 + self.cost(RULE['unknownKinds']['job']))
 
+    def test_a_jobs_labelled_containers_count_as_its_demand(self):
+        """#2698: Docker runs a job's container outside its scope, so its memory was in the machine's reading and
+        in the job's debt too. The cgroups its heavy noted (lib/heavy_queue.py note_containers) count as the job's
+        demand; without a note it owes its cost less its scope, as before."""
+        build = 'job-build' if 'job-build' in RULE['kinds'] else RULE['unknownKinds']['job']
+        self.m.job('build', BUILD_MB, demand_mb=11)
+        container = MANAGER[len('/sys/fs/cgroup'):] + '/user.slice/docker-' + 'c' * 64 + '.scope'
+        self.m.write('/sys/fs/cgroup' + container + '/memory.stat', f'anon {1000 * MB}\nshmem 0\n')
+        self.assertEqual(self.facts('--kind', build)[1]['memory']['owedMb'], self.cost(build) - 11)
+        with open(os.path.join(self.m.queue, 'heavy.slice', 'c-run-j1.scope.json'), 'w') as f:
+            json.dump({'v': 1, 'scope': 'run-j1.scope', 'pid': os.getpid(), 'cgroups': [container]}, f)
+        self.assertEqual(self.facts('--kind', build, '--fresh')[1]['memory']['owedMb'], self.cost(build) - 1011)
+
     def test_a_heavy_scope_whose_heavy_is_gone_is_no_job_and_the_first_job_still_starts(self):
         """#2624: a cancelled CI job left a plain heavy scope whose heavy (and guard) were gone: counted as a running
         job owing unknownKinds.job's whole cost, it took the first-job floor and ~3 GB from every job of its slice for
@@ -2386,10 +2399,11 @@ class AgentCosts(Case):
     def unit(i, tag='writer', agent='claude'):
         return f't3code-{agent}-{tag}-{i:08x}.scope'
 
-    def finish(self, i, demand_mb, tag='writer', agent='claude', peak_mb=None, reads=(NOW, LATER), folder=None):
+    def finish(self, i, demand_mb, tag='writer', agent='claude', peak_mb=None, reads=(NOW, LATER), folder=None,
+               unit=None):
         """One agent scope that lived with demand_mb and ended; the reads (at `reads`) see it live, then gone.
-        folder: the working folder the agent runs in (its project), else none can be read."""
-        unit = self.unit(i, tag, agent)
+        folder: the working folder the agent runs in (its project), else none can be read. unit: another unit name."""
+        unit = unit or self.unit(i, tag, agent)
         self.m.agent(None, demand_mb, unit=unit, peak_mb=peak_mb, pids=self.started_in(folder) if folder else ())
         for at in reads:
             self.facts('--kind', WRITER, '--fresh', now=at)
@@ -2456,6 +2470,33 @@ class AgentCosts(Case):
             json.dump(data, f)
         d = self.facts('--kind', WRITER, '--fresh', now=LATER)[1]
         self.assertEqual(d['memory']['owedMb'], 6 * (usual - 250) + kept * (machine - usual))
+
+    def test_untagged_agents_learn_their_own_cost_apart_from_the_tagged_writers(self):
+        """#1816: two orchestrator threads (untagged scopes) of a project whose writers run builds were charged that
+        project's writer cost while they used ~250 MB, and held both kept growths (5376 MB). Untagged agents learn
+        their own runs, in a file of their own; once their project has 10, they owe what those give. The tagged
+        writers' cost never moves for them, and until then they owe the writer cost as before."""
+        fork = os.path.join(self.tmp, 'fork')
+        untagged = 't3code-claude-{:08x}.scope'.format
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 2500, folder=fork)                       # tagged writers that run builds
+        writer, usual = learned_mb([2528] * 10, WRITER), cr.usual_mb(RULE, WRITER)
+
+        def owed_of_two():
+            units = [untagged(900 + n) for n in range(2)]
+            for u in units:
+                self.m.agent(None, 250, unit=u, pids=self.started_in(fork))
+            d = self.facts('--kind', WRITER, '--fresh')[1]
+            for u in units:
+                shutil.rmtree(self.m.root + f'{AGENTS}/{u}')
+            return d['memory']['owedMb']
+        self.assertEqual(owed_of_two(), 2 * (usual - 250) + 2 * (writer - usual), 'too few runs: as before')
+        for i in range(RUNS_TO_LOWER):
+            self.finish(100 + i, 250, folder=fork, unit=untagged(100 + i))
+        self.assertEqual(owed_of_two(), 2 * (usual - 250), 'they owe their own use: no kept growth for them')
+        self.assertEqual(self.runs()[WRITER], [2528] * 10, 'never in the tagged writers\' runs')
+        with open(os.path.join(os.path.dirname(self.state()), 'agent-runs-untagged.json')) as f:
+            self.assertEqual([r['mb'] for r in json.load(f)['runs'][WRITER]], [256] * 10)   # the 10th: ended above
 
     def test_a_kit_before_v4_beside_this_one_never_drops_projects_and_the_learned_costs_carry_over(self):
         # 12-23: after an update, heavy jobs started before it and a test of an old version ran `heavy facts` of a
@@ -2659,6 +2700,7 @@ class AgentCosts(Case):
         usual = RULE['kinds'][WRITER]['usualMb']
         for i, demand in enumerate((usual + 500, usual - 100, usual + 40)):
             self.m.agent(None, demand, unit=self.unit(i))
+        self.m.agent(None, usual + 200, unit='t3code-claude-0000000a.scope')     # untagged (an orchestrator): #1816
         box = MANAGER + '/app.slice/app-t3code.slice'                   # T3's whole agents slice: its demand
         self.m.write(box + '/memory.stat', f'anon {(3 * usual + 440) * MB}\nfile 999999999\nshmem 0\n')
         path = os.path.join(os.path.dirname(self.state()), 'agent-growth.jsonl')
@@ -2668,8 +2710,10 @@ class AgentCosts(Case):
                 os.utime(path, (NOW_S, NOW_S))
         with open(path) as f:
             lines = [json.loads(x) for x in f]
-        self.assertEqual([{k: x[k] for k in ('atS', 'agents', 'tagged', 'growMb')} for x in lines],
-                         [{'atS': NOW_S + d, 'agents': 3, 'tagged': 3, 'growMb': [500, 40]} for d in (0, 16)])
+        self.assertEqual([{k: x[k] for k in ('atS', 'agents', 'tagged', 'growMb', 'untagged', 'otherGrowMb')}
+                          for x in lines],
+                         [{'atS': NOW_S + d, 'agents': 4, 'tagged': 3, 'growMb': [500, 40], 'untagged': 1,
+                           'otherGrowMb': [200]} for d in (0, 16)])
         for x in lines:
             self.assertEqual(x['agentsMb'], 3 * usual + 440)
             self.assertIsInstance(x['availableMb'], int)
