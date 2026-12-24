@@ -1,0 +1,6 @@
+# Fork: the one Rust that builds native/* (sysinfo 0.39.3 needs 1.95 or newer), for every runner
+# and the release pool's Mac alike. rustup installs it, with these components, on first use.
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"
+components = ["rustfmt"]
