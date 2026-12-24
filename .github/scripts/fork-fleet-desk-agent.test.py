@@ -2,7 +2,7 @@
 """Tests of fork-fleet-desk-agent.py, the desk link's desktop side: through the real `serve` and `launch` of
 fork-fleet-desk.py (row D2) behind a fake ssh, and against a scripted fake serve for a broken or hostile always-on
 host. Fake launcher and walls in a temp folder; no root, no ssh connection, no network. Run: python3 <this>. Linux."""
-import configparser, fcntl, glob, importlib.util, io, json, os, resource, signal, subprocess, sys, tempfile, threading, time, unittest
+import configparser, fcntl, glob, importlib.util, io, json, os, resource, signal, subprocess, sys, tempfile, threading, time, unittest, urllib.error
 from unittest import mock
 
 sys.dont_write_bytecode = True
@@ -456,7 +456,7 @@ class Desk(unittest.TestCase):
         waits, stopping = [], threading.Event()
 
         class Fake:   # linked each time, but dropped at once: still backs off
-            def __init__(self, *a):
+            def __init__(self, *a, **kw):
                 pass
             def run(self):
                 return True, 1
@@ -757,6 +757,32 @@ class KitFollow(unittest.TestCase):
         self.assertEqual(sorted(os.listdir(self.kits)), [self.OLD, self.NEW])
         self.assertIn('not on main', self.log.getvalue())
 
+    def test_a_failed_download_is_tried_again_by_itself_and_says_why_meanwhile(self):
+        clock, retry, stays = [1000.0], {}, os.path.join(self.tmp, 'kit-stays')
+
+        def busy(url):
+            raise urllib.error.HTTPError(url, 429, 'Too Many Requests', {'Retry-After': '300'}, None)
+
+        def follow(fetch=None):
+            return A.follow_host({'POOL': 'mac'}, self.log, self.link, ask=lambda conf: self.NEW,
+                                 fetch=fetch or self.fetch, refused=lambda cfg, sha: None, retry=retry,
+                                 now=lambda: clock[0])
+        self.assertFalse(follow(busy))
+        self.assertEqual(retry, {'tries': 1, 'at': 1300.0})   # Retry-After, longer than KIT_RETRY
+        with open(stays) as f:
+            self.assertIn(f'the host runs {self.NEW[:12]}, not taken: HTTPError', f.read())
+        self.urls.clear()
+        clock[0] = 1299.0
+        self.assertFalse(follow())   # not due yet: GitHub is not asked
+        self.assertEqual((self.urls, self.at()), ([], self.OLD))
+        clock[0] = 1300.0
+        self.assertFalse(follow(lambda url: (_ for _ in ()).throw(urllib.error.URLError('gone'))))
+        self.assertEqual(retry, {'tries': 2, 'at': 1300.0 + 2 * A.KIT_RETRY})   # doubling
+        self.assertFalse(os.path.exists(os.path.join(self.kits, self.NEW)))   # nothing half-made is taken
+        clock[0] = retry['at']
+        self.assertTrue(follow())
+        self.assertEqual((retry, self.at(), os.path.exists(stays)), ({}, self.NEW, False))
+
     def test_a_kit_folder_that_is_no_link_is_left_alone(self):
         os.unlink(self.link)
         os.rename(os.path.join(self.kits, self.OLD), self.link)
@@ -785,7 +811,7 @@ class KitFollow(unittest.TestCase):
         conf = {'POOL': 'mac', 'RUN_DIR': os.path.join(self.tmp, 'run')}
         dialled = []
         self.assertEqual(A.run(conf, log=io.StringIO(), session=lambda *a: dialled.append(a),
-                               follow=lambda conf, log: True), 0)
+                               follow=lambda conf, log, retry: True), 0)
         self.assertEqual(dialled, [])
 
 if __name__ == '__main__':

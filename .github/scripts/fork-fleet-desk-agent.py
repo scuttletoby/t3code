@@ -44,12 +44,15 @@ dial (start, wake, a dropped link) the agent asks the host which main commit its
 answered by the same forced command; serve ends its session when those files change, so a host upgrade is the event).
 Another commit, on main (fork-fleet.py's release_commit_refused): its Mac kit files are fetched from that commit,
 checked, made kits/SHA, the link is switched in one step, and the agent exits 0 for launchd to start the new kit. The
-kit before stays (a runner started by it keeps its hook); older ones go. No answer, or any doubt: the kit stays.
+kit before stays (a runner started by it keeps its hook); older ones go. No answer, or any doubt: the kit stays, and
+~/.fork-fleet/kit-stays says why (the launcher's `ready` hands it to the heartbeat). A download that failed (a 429,
+a dropped connection) is tried again by itself: the session ends for it once no verb runs, after KIT_RETRY s doubling
+to KIT_RETRY_MAX, or the server's Retry-After when that is longer. Nothing is asked again when nothing failed.
 Standard library only (macOS's own /usr/bin/python3, 3.9, runs it). Linux (and WSL2) or macOS; another OS is refused
 by the walls.
 """
 import argparse, fcntl, importlib.util, json, os, pwd, queue, random, re, select, shutil, signal, stat, subprocess, sys
-import tempfile, threading, time, urllib.request
+import tempfile, threading, time, urllib.error, urllib.request
 
 sys.dont_write_bytecode = True
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -85,6 +88,7 @@ FIRST, BASE, MAX = (2, 10), 30, 900   # seconds: after a link that was up; then 
 CONNECT, DEAD = 15, 45   # ssh's connect time; no frame in DEAD s (serve pings every 15 s): the link is gone
 TERM_BEFORE, KILL_BEFORE = 3, 1   # seconds before a verb's limit: SIGTERM to its process group, then SIGKILL
 MAX_VERBS = 8
+KIT_RETRY, KIT_RETRY_MAX = 60, 3600   # seconds before a failed kit download is tried again, doubling to the most
 OUT_MAX = 64   # frames waiting to be sent (at most MAX_FRAME bytes each): more, and the session ends
 KIT_FILES = (('fork-fleet-desk-agent.py', 'scripts/fork-fleet-desk-agent.py', 0o644),   # the Mac kit: name, source, mode
              ('fork-fleet-desk-wire.py', 'scripts/fork-fleet-desk-wire.py', 0o644),
@@ -222,8 +226,9 @@ class Verb:
 class Session:
     """One ssh session: hello, then requests, pings and answers until it ends. run() -> (linked, exit code)."""
 
-    def __init__(self, conf, log, stopping, clock=None):
+    def __init__(self, conf, log, stopping, clock=None, until=None):
         self.conf, self.log, self.stopping, self.clock = conf, log, stopping, clock or Clock()
+        self.until = until   # boottime() when a failed kit download is due again: the session ends then, idle
         self.out, self.verbs, self.lock = queue.Queue(OUT_MAX), {}, threading.Lock()
         self.jammed, self.closed = False, threading.Event()
 
@@ -260,6 +265,11 @@ class Session:
                     raise Ended(f'no word from the always-on host in {round(now - heard)} s (asleep, or the link '
                                 'is down)')
                 self.police(now)
+                if self.until is not None and boottime() >= self.until:
+                    with self.lock:
+                        idle = not self.verbs
+                    if idle:
+                        raise Ended('the kit download is due again')
         except wire.VersionError as e:
             code = wire.WRONG_VERSION
             side = "this desktop's desk agent" if e.got > wire.VERSION else "the always-on host's fork-fleet files"
@@ -448,12 +458,30 @@ def kit_module(kit):
     return mod
 
 
-def follow_host(conf, log, link=None, ask=host_source, fetch=fetch_url, refused=None):
-    """macOS: the kit link follows the host's commit (module doc). True: the link now leads to a new kit."""
+def retry_after(e):
+    """The seconds an HTTP answer's Retry-After asks for, or 0."""
+    raw = (getattr(e, 'headers', None) or {}).get('Retry-After') or ''
+    return min(int(raw), KIT_RETRY_MAX) if raw.strip().isdigit() else 0
+
+
+def follow_host(conf, log, link=None, ask=host_source, fetch=fetch_url, refused=None, retry=None, now=boottime):
+    """macOS: the kit link follows the host's commit (module doc). True: the link now leads to a new kit. `retry` (the
+    run's own dict) holds a failed download's tries and when it is due again ('at', boottime); a download that is not
+    due yet is not tried."""
     link = link or os.path.join(_MINE, 'kit')   # macOS only: _MINE is ~/.fork-fleet
+    retry = {} if retry is None else retry
+    stays = os.path.join(os.path.dirname(link), 'kit-stays')
 
     def say(msg):
         print(f'fork-fleet-desk-agent {conf["POOL"]}: {msg}', file=log, flush=True)
+
+    def note(text):
+        with open(stays + '.new', 'w') as f:
+            f.write(text[:300] + '\n')
+        os.replace(stays + '.new', stays)
+    if retry.get('at') is not None and now() < retry['at']:
+        return False
+    want = None
     try:
         want = ask(conf)
         if want is None:
@@ -464,6 +492,9 @@ def follow_host(conf, log, link=None, ask=host_source, fetch=fetch_url, refused=
             return False
         here = os.path.realpath(link)
         if os.path.basename(here) == want:
+            retry.clear()
+            if os.path.lexists(stays):
+                os.unlink(stays)
             return False
         with open(os.path.join(here, 'fork-fleet.json')) as f:
             cfg = json.load(f)
@@ -474,6 +505,8 @@ def follow_host(conf, log, link=None, ask=host_source, fetch=fetch_url, refused=
         why = (refused or kit_module(here).release_commit_refused)(cfg, want)
         if why:
             say(f'the host runs fleet files of {want[:12]}; not taken: {why}')
+            retry.clear()
+            note(f'the host runs {want[:12]}, not taken: {why}')
             return False
         kits = os.path.join(os.path.dirname(link), 'kits')
         os.makedirs(kits, 0o755, exist_ok=True)
@@ -502,9 +535,25 @@ def follow_host(conf, log, link=None, ask=host_source, fetch=fetch_url, refused=
             if name not in (want, os.path.basename(here)):
                 shutil.rmtree(os.path.join(kits, name), ignore_errors=True)
         say(f'kit {os.path.basename(here)[:12]} -> {want[:12]} (the host\'s): starting on it')
+        retry.clear()
+        if os.path.lexists(stays):
+            os.unlink(stays)
         return True
     except Exception as e:   # any doubt: the kit stays, the link is dialled as before
-        say(f'the kit stays: following the host failed ({e.__class__.__name__}: {str(e)[:200]})')
+        why = f'{e.__class__.__name__}: {str(e)[:200]}'
+        again = ''
+        if isinstance(e, (urllib.error.URLError, TimeoutError, ConnectionError)):   # the network: it passes
+            wait = max(min(KIT_RETRY_MAX, KIT_RETRY * 2 ** retry.get('tries', 0)), retry_after(e))
+            retry.update(tries=retry.get('tries', 0) + 1, at=now() + wait)
+            again = f'; trying again in {wait} s'
+        else:
+            retry.clear()
+        say(f'the kit stays: following the host failed ({why}){again}')
+        try:
+            if want:
+                note(f'the host runs {want[:12]}, not taken: {why}{again}')
+        except OSError:
+            pass
         return False
 
 
@@ -541,12 +590,12 @@ def run(conf, log=sys.stderr, stopping=None, session=Session, follow=None):
         print('fork-fleet-desk-agent: another desk agent runs on this desktop: one per desktop', file=log)
         return 1
     follow = (follow_host if DARWIN else None) if follow is None else follow
-    tries = 0
+    tries, retry = 0, {}
     while not stopping.is_set():
-        if follow and follow(conf, log):
+        if follow and follow(conf, log, retry=retry):
             break   # a new kit: exit 0, launchd starts it (KeepAlive)
         began = boottime()
-        linked, code = session(conf, log, stopping).run()
+        linked, code = session(conf, log, stopping, until=retry.get('at')).run()
         if stopping.is_set():
             break
         up = linked and boottime() - began >= BASE    # a link that drops at once counts as a failure: no hammering
