@@ -6,7 +6,8 @@
 
 Copies the tool to ~/.local/share/fork-kit/nightly-audit and starts it with a systemd user timer (Linux, WSL). Each
 start does at most one step per project and exits; the project's night window decides when a night starts. First it
-runs `plan` with the same settings and installs nothing when the tool refuses them. Run again: updates the copy and
+runs `status` with the same settings (it checks them and reads no GitHub: a `plan` costs hundreds of calls of the
+shared rate limit, #2724) and installs nothing when the tool refuses them. Run again: updates the copy and
 the timer. --uninstall takes the timer and the copy away and leaves the settings, the state and the log. No root.
 Exit 0 done, 2 an error.
 """
@@ -59,9 +60,10 @@ def install(config, home, run=subprocess.run, path=None):
     dest = os.path.join(home, *HOME_DIR)
     python = getattr(sys, '_base_executable', None) or sys.executable
     conf = ['--config', os.path.abspath(os.path.expanduser(config))] if config else []
-    plan = call([python, '-I', '-B', TOOL, 'plan', *conf], must=False, run=run)
-    if plan.returncode not in (0, 1):
-        raise Refused(f'the plan refused the settings, nothing installed: {plan.stderr.strip()[:500]}')
+    check = call([python, '-I', '-B', TOOL, 'status', *conf], must=False, run=run)
+    if check.returncode != 0:
+        why = (check.stderr or check.stdout).strip()[:500]
+        raise Refused(f'the tool refused the settings, nothing installed: {why}')
     with open(TOOL) as f:
         write(os.path.join(dest, 'bin', 'nightly-audit'), f.read())
     for name, data in units(home, [python, '-I', '-B', os.path.join(dest, 'bin', 'nightly-audit'), 'run', *conf],
@@ -69,7 +71,7 @@ def install(config, home, run=subprocess.run, path=None):
         write(name, data)
     call(['systemctl', '--user', 'daemon-reload'], run=run)
     call(['systemctl', '--user', 'enable', '--now', f'{JOB}.timer'], run=run)
-    print(plan.stdout, end='')
+    print(check.stdout, end='')
     print(f'installed in {dest}; the timer starts a step every 10 minutes')
 
 
