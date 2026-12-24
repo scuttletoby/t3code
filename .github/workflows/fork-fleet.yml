@@ -34,11 +34,20 @@ name: Fork fleet sweep
 # A push run whose lost jobs are its macOS jobs is re-run from its route instead, when the
 # owner's Mac reports a free slot (the release setting and the Mac's heartbeat below): route
 # then sends the macOS jobs to the Mac, or GitHub-hosted if it went away (#2573 option 2).
+# A release run that published (without its macOS) is left alone: the macOS follow-up adds it.
+#
+# The macOS follow-up (macos_follow, #2699): after each Fork release run, and every 15 minutes,
+# while the latest release still waits for its macOS part it dispatches fork-release.yml with
+# macos_for (a fresh run, which judges the Mac by its live heartbeat): one at a time per tag,
+# release.follow_pause_seconds after the last one ended, release.follow_tries in all.
+# fork-fleet.py macos-follow.
 on:
   workflow_dispatch:
   workflow_run:
     workflows: [Fork release]
     types: [completed]
+  schedule:
+    - cron: "*/15 * * * *"
 
 permissions:
   contents: read
@@ -101,3 +110,25 @@ jobs:
           FLEET_BEACON_MAC: ${{ vars.FLEET_BEACON_MAC }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -I .github/scripts/fork-fleet.py rescue-release
+
+  macos_follow:
+    name: macOS follow-up
+    if: github.repository_id == '1455037189' && (github.event_name == 'schedule' || github.event_name == 'workflow_run')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: write
+      contents: read
+    steps:
+      - name: Checkout
+        uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          sparse-checkout: |
+            /.github/fork-fleet.json
+            /.github/scripts/fork-fleet.py
+          sparse-checkout-cone-mode: false
+
+      - name: Start a macOS follow-up of the latest release when it waits for one
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 -I .github/scripts/fork-fleet.py macos-follow

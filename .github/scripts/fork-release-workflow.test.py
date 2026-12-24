@@ -90,7 +90,7 @@ bad = [j for j, s in all_steps() if str(s.get("uses", "")).startswith("actions/c
 check("no job uses actions/checkout", not bad, ", ".join(bad))
 plain = {j for j, s in all_steps() if s.get("name") == "Checkout" and "git init" in str(s.get("run", ""))}
 check("every job that checks out uses the plain-git step, with no token",
-      plain == {"preflight", "build_bundle", "route", "release_watch", "assemble", "publish"}
+      plain == {"preflight", "build_bundle", "route", "release_watch", "assemble", "publish", "publish_macos"}
       and all("github.token" not in yaml.safe_dump(s) and "secrets." not in yaml.safe_dump(s)
               for _, s in all_steps() if s.get("name") == "Checkout"), ", ".join(sorted(plain)))
 
@@ -144,15 +144,53 @@ check("one release-action step", len(release_steps) == 1)
 check("the release action fails on unmatched files",
       all((s.get("with") or {}).get("fail_on_unmatched_files") is True for _, s in release_steps))
 
-# The write token: only the publish job has it, and only its three release-writing steps use it.
+# The write token: only the publish job and the macOS follow-up's publish_macos have it, and only
+# their release-writing steps use it.
 write_jobs = [j for j, job in jobs.items() if (job.get("permissions") or {}).get("contents") == "write"]
-check("only the publish job has contents: write", write_jobs == ["publish"], ", ".join(write_jobs))
+check("only publish and publish_macos have contents: write", write_jobs == ["publish", "publish_macos"],
+      ", ".join(write_jobs))
 package_code = re.compile(r"(^|[\s;&|(])(vp|node|npm|npx|pnpm|bun)\s")
 for job_id in write_jobs:
     job_steps = steps(jobs[job_id])
     runs_packages = [s.get("name") for s in job_steps
                      if str(s.get("uses", "")).startswith("./") or package_code.search(str(s.get("run", "")))]
     check(f"{job_id}: runs no package code", not runs_packages, ", ".join(map(str, runs_packages)))
+    guard = [s for s in job_steps if "git init" in str(s.get("run", ""))]
+    check(f"{job_id}: checks out only its guard scripts, at github.workflow_sha",
+          len(guard) == 1 and guard[0].get("env") == {"REF": "${{ github.workflow_sha }}", "HISTORY": "tip",
+                                                      "SPARSE": "/.github/scripts/"})
+    conc = jobs[job_id].get("concurrency") or {}
+    check(f"{job_id}: in the publish group, which never cancels",
+          conc.get("group") == "fork-release-publish" and conc.get("cancel-in-progress") is False)
+
+# The macOS follow-up's publish (#2699): the token reaches only the mac-sums and mac-add steps; it
+# attests the new SHA256SUMS, compares the files with the verified hashes first, and adds last.
+mac_steps = steps(jobs["publish_macos"])
+mac_token = [s.get("name") for s in mac_steps if "github.token" in yaml.safe_dump(s) or "secrets." in yaml.safe_dump(s)]
+mac_runs = [str(s.get("run", "")) for s in mac_steps]
+mac_names = [s.get("name") for s in mac_steps]
+check("publish_macos: the token reaches only its mac-sums and mac-add steps",
+      mac_token == ["Write SHA256SUMS with this macOS", "Add macOS to the release"]
+      and 'bash .github/scripts/fork-release.sh mac-sums "$TAG" release-assets' in mac_runs
+      and any('bash .github/scripts/fork-release.sh mac-add "$TAG" "$VERSION" release-assets' in r for r in mac_runs),
+      ", ".join(map(str, mac_token)))
+mac_attest = [s for s in mac_steps if str(s.get("uses", "")).startswith("actions/attest-build-provenance@")]
+mac_compare = [s for s in mac_steps if "needs.verify_mac_signature.outputs.sums" in str((s.get("env") or {}).get("VERIFIED"))]
+check("publish_macos: compares with the verified hashes, writes and attests SHA256SUMS, then adds",
+      len(mac_attest) == 1 and mac_attest[0]["with"]["subject-path"] == "release-assets/SHA256SUMS" and len(mac_compare) == 1
+      and mac_names.index(mac_compare[0]["name"]) < mac_names.index("Write SHA256SUMS with this macOS")
+      < mac_names.index(mac_attest[0]["name"]) < mac_names.index("Add macOS to the release") == len(mac_names) - 1
+      and (jobs["publish_macos"].get("permissions") or {}) == {"contents": "write", "id-token": "write",
+                                                                "attestations": "write"})
+mac_if = " ".join(str(jobs["publish_macos"].get("if") or "").split())
+check("publish_macos runs for a follow-up only, after a verified build or to finish a stopped swap",
+      "inputs.macos_for &&" in mac_if and "!cancelled()" in mac_if
+      and "(needs.preflight.outputs.macos == 'finish' || (needs.preflight.outputs.macos == 'build' && "
+          "needs.desktop_mac_arm64.result == 'success' && needs.verify_mac_signature.result == 'success'))" in mac_if,
+      mac_if)
+
+for job_id in ["publish"]:
+    job_steps = steps(jobs[job_id])
     token_steps = [s for s in job_steps if "github.token" in yaml.safe_dump(s) or "secrets." in yaml.safe_dump(s)
                    or str(s.get("uses", "")).startswith("softprops/")]
     allowed = [s for s in token_steps if str(s.get("uses", "")).startswith("softprops/")
@@ -309,7 +347,8 @@ check("preflight's schema step: the whole fork since its upstream release, no if
       "none on the job but the repository guard, after the resolve step that fetches the upstream tags, full history, and the build and publish "
       "jobs need preflight",
       len(schema) == 1 and meta is not None and meta < schema[0] and resolve is not None and resolve < schema[0]
-      and "if" not in step
+      # A macOS follow-up adds to a release whose own run checked this; nothing else may skip it.
+      and step.get("if") == "${{ !inputs.macos_for }}"
       and "continue-on-error" not in step and "continue-on-error" not in jobs["preflight"]
       and jobs["preflight"].get("if") in (None, "github.repository_id == '1455037189'")
       and {"build_bundle", "publish"} <= set(jobs)
@@ -352,23 +391,34 @@ check("no job has a concurrency group that cancels in progress, and no group kee
 check("preflight checks out inputs.ref or github.sha on push",
       (pre[0].get("env") or {}).get("REF") == "${{ inputs.ref || github.sha }}",
       str((pre[0].get("env") or {}).get("REF")))
-check("full tests job skips on push only (runs on workflow_call and workflow_dispatch)",
-      jobs["tests"].get("if") == "github.event_name != 'push'",
+check("full tests job skips on push and in a macOS follow-up only (runs on workflow_call and workflow_dispatch)",
+      jobs["tests"].get("if") == "github.event_name != 'push' && !inputs.macos_for",
       str(jobs["tests"].get("if")))
 assemble_if = " ".join(str(jobs["assemble"].get("if") or "").split())
-check("assemble requires preflight, all desktop/signature jobs, and tests (except skipped on push)",
+check("assemble requires preflight, Linux and Windows, and tests (except skipped on push); macOS is its carry step's",
       "github.repository_id == '1455037189'" in assemble_if
       and "!cancelled()" in assemble_if
       and "needs.preflight.result == 'success'" in assemble_if
       and "(needs.tests.result == 'success' || (github.event_name == 'push' && needs.tests.result == 'skipped'))" in assemble_if
       and "needs.desktop_linux_x64.result == 'success'" in assemble_if
       and "needs.desktop_win_x64.result == 'success'" in assemble_if
-      and "needs.desktop_mac_arm64.result == 'success'" in assemble_if
-      and "needs.verify_mac_signature.result == 'success'" in assemble_if,
+      and "!inputs.macos_for" in assemble_if
+      and "desktop_mac_arm64" not in assemble_if and "verify_mac_signature" not in assemble_if,
       assemble_if)
-check("route and build_bundle skip on push when preflight reports already_released",
-      jobs["route"].get("if") == "github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'"
-      and jobs["build_bundle"].get("if") == "github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'",
+# #2699: with no verified macOS, the release goes only when no macOS job ran our code (mac-lost), and then
+# with the newest whole macOS part (mac-carry), before SHA256SUMS is written over it.
+carry = next((s for s in steps(jobs["assemble"]) if s.get("id") == "macos"), {})
+carry_run = str(carry.get("run", ""))
+check("assemble carries macOS only when this run built none and none of its macOS jobs ran our code",
+      (carry.get("env") or {}).get("BUILT")
+      == "${{ needs.desktop_mac_arm64.result == 'success' && needs.verify_mac_signature.result == 'success' }}"
+      and -1 < carry_run.find("fork-release.sh mac-lost") < carry_run.find("fork-release.sh mac-carry")
+      and assemble_names.index(carry.get("name")) < assemble_names.index(sums[0].get("name"))
+      and (compare[0].get("env") or {}).get("PART") == "${{ steps.macos.outputs.part }}", carry_run)
+skip_if = ("(github.event_name != 'push' || needs.preflight.outputs.already_released != 'true') && "
+           "(!inputs.macos_for || needs.preflight.outputs.macos == 'build')")
+check("route and build_bundle skip on push when preflight reports already_released, and in a follow-up with no build",
+      jobs["route"].get("if") == skip_if and jobs["build_bundle"].get("if") == skip_if,
       f"route={jobs['route'].get('if')}, build_bundle={jobs['build_bundle'].get('if')}")
 publish_if = " ".join(str(jobs["publish"].get("if") or "").split())
 check("publish checks repository_id, !cancelled(), preflight, assemble, and inputs.publish or push to main when not already_released",
@@ -386,7 +436,7 @@ STATUS_FN = re.compile(r"\b(?:success|failure|cancelled|always)\(\s*\)")
 
 
 def eval_release_dag(event_name, *, ref="refs/heads/main", inputs=None, preflight_outputs=None,
-                     outcomes=None, cancelled=False):
+                     outcomes=None, cancelled=False, route_outputs=None):
     inputs = inputs or {}
     preflight_outputs = {"already_released": "false", **(preflight_outputs or {})}
     outcomes = outcomes or {}
@@ -419,8 +469,8 @@ def eval_release_dag(event_name, *, ref="refs/heads/main", inputs=None, prefligh
                 "status": status,
                 "github": {"event_name": event_name, "ref": ref, "repository_id": "1455037189"},
                 "inputs": inputs,
-                "needs": {n: {"result": results[n], "outputs": preflight_outputs if n == "preflight" else {}}
-                          for n in dn},
+                "needs": {n: {"result": results[n], "outputs": preflight_outputs if n == "preflight"
+                              else route_outputs or {} if n == "route" else {}} for n in dn},
             }
             results[j] = outcomes.get(j, "success") if gh_eval(expr, ctx) else "skipped"
     return results
@@ -435,6 +485,30 @@ disp_nopub = eval_release_dag("workflow_dispatch", inputs={"publish": False})
 disp_test_fail = eval_release_dag("workflow_dispatch", inputs={"publish": True}, outcomes={"tests": "failure"})
 call_pub = eval_release_dag("workflow_call", inputs={"publish": True})
 call_nopub = eval_release_dag("workflow_call", inputs={"publish": False})
+# #2699: macOS left to a follow-up (route's defer) or not built still publishes; a follow-up builds and adds
+# macOS only, finishes a stopped swap without a build, and does nothing once preflight says done.
+push_defer = eval_release_dag("push", route_outputs={"defer": "true"})
+push_lost = eval_release_dag("push", outcomes={"desktop_mac_arm64": "cancelled"})
+push_mac_red = eval_release_dag("push", outcomes={"desktop_mac_arm64": "failure"})
+follow = {"macos_for": "v1", "publish": False}
+f_build = eval_release_dag("workflow_dispatch", inputs=follow, preflight_outputs={"macos": "build"})
+f_red = eval_release_dag("workflow_dispatch", inputs=follow, preflight_outputs={"macos": "build"},
+                         outcomes={"verify_mac_signature": "failure"})
+f_finish = eval_release_dag("workflow_dispatch", inputs=follow, preflight_outputs={"macos": "finish"})
+f_done = eval_release_dag("workflow_dispatch", inputs=follow, preflight_outputs={"macos": "done"})
+others = ("tests", "desktop_linux_x64", "desktop_win_x64", "assemble", "publish")
+check("job graph: macOS deferred or lost still publishes (assemble's carry step decides); a follow-up adds macOS only",
+      push_defer["desktop_mac_arm64"] == "skipped" and push_defer["verify_mac_signature"] == "skipped"
+      and push_defer["publish"] == "success" and push_defer["publish_macos"] == "skipped"
+      and push_lost["assemble"] == "success" and push_mac_red["assemble"] == "success"
+      and push_run["publish_macos"] == "skipped" and disp_pub["publish_macos"] == "skipped"
+      and f_build["desktop_mac_arm64"] == "success" and f_build["publish_macos"] == "success"
+      and all(f_build[j] == "skipped" for j in others)
+      and f_red["publish_macos"] == "skipped"
+      and f_finish["build_bundle"] == "skipped" and f_finish["desktop_mac_arm64"] == "skipped"
+      and f_finish["publish_macos"] == "success"
+      and all(r == "skipped" for j, r in f_done.items() if j != "preflight"),
+      f"defer={push_defer} build={f_build} finish={f_finish} done={f_done}")
 check("job graph: push to main publishes despite skipped tests; already_released, failures, cancel, and dispatch/call publish rules hold",
       push_run["tests"] == "skipped" and push_run["assemble"] == "success" and push_run["publish"] == "success"
       and push_done["build_bundle"] == "skipped" and push_done["assemble"] == "skipped" and push_done["publish"] == "skipped"

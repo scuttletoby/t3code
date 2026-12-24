@@ -1082,7 +1082,11 @@ building and signing there, and why the rule is this narrow.
    labels `[fleet-mac-t3code,
    fleet-mac-t3code-JOB-NONCE-aATTEMPT]`; otherwise nothing, and the jobs use
    `vars.FORK_MACOS_RUNNER || macos-26` as before. A `route` that fails gives
-   nothing either (`continue-on-error`).
+   nothing either (`continue-on-error`). A heartbeat older than
+   `beacon_fresh_seconds` is unknown, not "Mac away": GitHub fixes a run's
+   `vars` when it creates the run, and a push run can wait in its concurrency
+   group long after that. Then route outputs `defer`, the run builds no macOS,
+   and step 7's follow-up decides with a live heartbeat.
 2. The jobs' `runs-on` uses the route only for the attempt it was made for: a
    re-run is GitHub-hosted.
 3. `release_watch` (hosted, only when the Mac was chosen, and only in route's
@@ -1130,6 +1134,21 @@ building and signing there, and why the rule is this narrow.
    commit on `main`), and a Mac that fails it then is rescued once more,
    GitHub-hosted (attempt 3, which nothing trusts or rescues again). A manual
    run that GitHub lost is re-run GitHub-hosted (step 5).
+7. A Mac shortage delays only macOS (#2699). When a run has no verified macOS
+   and none of its macOS jobs ran our code (deferred in step 1, or no runner
+   took them), assemble publishes the server, Linux and Windows at once with the
+   newest release's whole macOS part (`fork-release.sh mac-carry`), so a Mac
+   app sees the version it has. Steps 4 to 6 leave a run that published alone.
+   `fork-fleet.yml`'s `macos_follow` (after each release run and every 15
+   minutes) then dispatches `fork-release.yml` with `macos_for` while the
+   latest release waits for its macOS: one run per tag at a time,
+   `follow_pause_seconds` after the last one ended, `follow_tries` in all. That
+   run builds macOS only, routed as in step 1, and `publish_macos` adds it if
+   the tag is still the latest release, checking again right before the feed's
+   swap. `latest-mac.yml` and `SHA256SUMS` are replaced by an upload as
+   `NAME.new`, then a delete and a rename. A run that stops between those two
+   leaves no feed, and the next follow-up renames the waiting file without a
+   build. A macOS build that fails in our own code still stops the release.
 
    Only macOS. The Linux build needs `sudo apt` and a GitHub-hosted image, and
    fleet runners have no sudo (`vm`, `pc`: Linux one-job runners in their own

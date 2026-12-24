@@ -73,6 +73,11 @@ RESCUER = 'github-actions[bot]'
 # fork-release.yml's route job, by its name: the rescue re-runs it (and so the jobs that need it) to give a push
 # run's macOS jobs the release pool when GitHub had no hosted runner (rescue_hosted; Wiring holds it to the workflow).
 ROUTE_JOB = 'Route macOS jobs'
+# fork-release.yml's run name for a macOS follow-up of a tag (its run-name), and its publish job's name (#2699).
+FOLLOW_TITLE = 'macOS for '
+PUBLISH_JOB = 'Publish release'
+# A release's own macOS files (fork-release.sh mac_file_re).
+MAC_FILE = re.compile(r'T3-Code-[0-9A-Za-z.+-]+-arm64\.(zip|dmg)(\.blockmap)?')
 # The run's label for one job: <pool label>-<job key>-<16 hex, made by route>-a<attempt, added by the job's runs-on>.
 NONCE = re.compile(r'(?P<key>[a-z0-9_]{1,40}(?:-[0-9]{1,3})?)-[0-9a-f]{16}-a(?P<attempt>[1-9][0-9]{0,4})')
 VERSION = re.compile(r'v?([0-9]{1,5})\.([0-9]{1,5})\.([0-9]{1,5})')
@@ -234,7 +239,8 @@ def check_config(cfg):
     return out
 
 
-RELEASE_FIELDS = frozenset({'_doc', 'workflow', 'variable', 'stuck_seconds', 'show_up_seconds', 'pool', 'jobs'})
+RELEASE_FIELDS = frozenset({'_doc', 'workflow', 'variable', 'stuck_seconds', 'show_up_seconds', 'follow_pause_seconds',
+                            'follow_tries', 'pool', 'jobs'})
 RELEASE_POOL_FIELDS = frozenset({'_doc', 'name', 'label', 'slots', 'beacon', 'launch', 'waits', 'job_memory_mb'})
 WORKFLOW_PATH = re.compile(r'\.github/workflows/[a-z0-9][a-z0-9._-]{0,80}\.yml')
 
@@ -259,7 +265,7 @@ def check_release(cfg):
     if not (isinstance(rel.get('variable'), str) and VARIABLE.fullmatch(rel['variable'])) \
             or rel.get('variable') == cfg.get('variable'):
         out.append('release.variable must be a repository variable name of its own (not the fork-tests setting)')
-    for key in ('stuck_seconds', 'show_up_seconds'):
+    for key in ('stuck_seconds', 'show_up_seconds', 'follow_pause_seconds', 'follow_tries'):
         if not positive(rel.get(key)):
             out.append(f'release.{key} must be a positive whole number')
     pool = rel.get('pool')
@@ -490,6 +496,8 @@ def refused(cfg, env, event):
         if (name == 'GITHUB_TRIGGERING_ACTOR' and is_release and kind == 'push' and env.get(name) == RESCUER
                 and str(env.get('GITHUB_RUN_ATTEMPT')) == '2'):
             continue   # the rescue's one re-run of a trusted push (rescue_hosted): the same pushed commit, attempt 2
+        if is_release and kind == 'workflow_dispatch' and env.get(name) == RESCUER and follow_up_tag(env, event):
+            continue   # a macOS follow-up macos_follow started with fork-fleet.yml's token; it builds a commit on main
         return f'{name} is {env.get(name)!r}, not a trusted actor'
     if not isinstance(event, dict):
         return 'no event payload'
@@ -624,6 +632,17 @@ def release_input_refused(cfg, env, event, check=release_commit_refused):
             'release pool')
 
 
+def follow_up_tag(env, event):
+    """The tag a macOS follow-up run adds macOS to (fork-release.yml's macos_for input, or its run name in GitHub's
+    record of the run), else None."""
+    inputs = event.get('inputs') if isinstance(event, dict) else None
+    tag = inputs.get('macos_for') if isinstance(inputs, dict) else None
+    if isinstance(tag, str) and tag:
+        return tag
+    title = env.get('FLEET_RUN_TITLE') or ''
+    return title[len(FOLLOW_TITLE):] or None if title.startswith(FOLLOW_TITLE) else None
+
+
 def first_line(text, limit=200, prefer=()):
     """The first non-empty line of a tool's output, printable characters only and at most `limit` long, for a log
     line: never more than one line, so it cannot add a line (a workflow command) of its own. With `prefer`, the first
@@ -647,7 +666,8 @@ def facts_of_run(run):
             'GITHUB_ACTOR': (run.get('actor') or {}).get('login'),
             'GITHUB_TRIGGERING_ACTOR': (run.get('triggering_actor') or {}).get('login'),
             'GITHUB_EVENT_NAME': run.get('event'), 'GITHUB_REF': f'refs/heads/{run.get("head_branch")}',
-            'GITHUB_SHA': run.get('head_sha'), 'GITHUB_RUN_ATTEMPT': str(run.get('run_attempt'))}
+            'GITHUB_SHA': run.get('head_sha'), 'GITHUB_RUN_ATTEMPT': str(run.get('run_attempt')),
+            'FLEET_RUN_TITLE': run.get('display_title') or ''}
 
 
 def run_refused(cfg, gh, run):
@@ -1110,8 +1130,32 @@ def vars_read_at(env, now):
     return int(raw) if raw.isdigit() and 0 < int(raw) <= now else now
 
 
+def heartbeat_unknown(cfg, pool, env, now):
+    """Why the pool's heartbeat tells nothing about the Mac now, or None: it reads fine but is older than
+    beacon_fresh_seconds when route runs. GitHub fixes a run's vars when it creates the run, and a push run may wait
+    in its concurrency group long after that (run 51468811544: a 1039 s old heartbeat said no slot while the Mac had
+    one). Missing or unreadable is not unknown: no dispatcher has reported (beacon_free)."""
+    try:
+        got = json.loads(env.get(pool['beacon']) or '')
+        at = got['at']
+        if isinstance(at, bool) or not isinstance(at, (int, float)):
+            return None
+    except (ValueError, TypeError, KeyError):
+        return None
+    read_at = vars_read_at(env, now)
+    if read_at - at <= cfg['beacon_fresh_seconds']:
+        return None
+    raw = env.get('FLEET_RUN_CREATED') or ''
+    created = int(raw) if raw.isdigit() and int(raw) <= now else None
+    if created is None:
+        return f'its heartbeat is {int(read_at - at)} s old'
+    return (f'its heartbeat was {int(created - at)} s old when GitHub created this run and fixed its vars, and the run '
+            f'started {max(int(read_at - created), 0)} s later: {int(read_at - at)} s old')
+
+
 def route_release(cfg, env, event, now=time.time, nonce=None, release_check=release_commit_refused):
-    """{release job: runs-on labels} for the jobs that go to the release pool, {} for all GitHub-hosted. Only for a
+    """{release job: runs-on labels} for the jobs that go to the release pool, {} for all GitHub-hosted, None to leave
+    macOS to a follow-up run (a release run that cannot judge the Mac: heartbeat_unknown). Only for a
     trusted run (`refused`: a manual run of the release workflow on a trusted branch by a trusted actor, or a push to
     one) in auto, and only when the pool's dispatcher reported a free slot within beacon_fresh_seconds: the owner's Mac
     is awake, on power, with its lid open and memory free (its launcher's `fits`). That holds for a push run's first
@@ -1132,11 +1176,17 @@ def route_release(cfg, env, event, now=time.time, nonce=None, release_check=rele
         return {}
     attempt = int(env.get('GITHUB_RUN_ATTEMPT') or 1)
     pool = rel['pool']
-    free, why = beacon_free(cfg, pool, env, vars_read_at(env, now()))
+    t = now()
+    free, why = beacon_free(cfg, pool, env, vars_read_at(env, t))
     kit = beacon_kit(pool, env)
     if kit:
         say(f'::warning::fork-fleet: pool {pool["name"]}: {kit}')
     if why or free < 1:
+        unknown = heartbeat_unknown(cfg, pool, env, t)
+        if unknown and not env.get('FLEET_MACOS_FOR'):
+            say(f'::notice::fork-fleet: macOS left to a follow-up run: pool {pool["name"]}: {unknown}, so nothing tells '
+                'whether the Mac is there now; the server, Linux and Windows are published without waiting (#2699)')
+            return None
         say(f'GitHub-hosted: pool {pool["name"]}: ' + (why or 'no free slot'))
         return {}
     why = release_check(cfg, env.get('RELEASE_SHA'))
@@ -1156,13 +1206,15 @@ def cmd_route_release(cfg, env, release_check=release_commit_refused):
     rel = cfg.get('release') or {}
     event, _ = read_event(env)
     out = route_release(cfg, env, event, release_check=release_check)
+    defer = out is None
+    out = out or {}
     lines = [f'attempt={env.get("GITHUB_RUN_ATTEMPT") or "1"}', f'watch={"true" if out else "false"}',
-             f'want={len(out)}']
+             f'want={len(out)}', f'defer={"true" if defer else "false"}']
     lines += [f'{j["job"]}={json.dumps(out[j["job"]], separators=(",", ":")) if j["job"] in out else ""}'
               for j in rel.get('jobs', [])]
     with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
         f.write(''.join(f'{line}\n' for line in lines))
-    where = f'pool {rel["pool"]["name"]}' if out else 'GitHub-hosted'
+    where = 'a follow-up run' if defer else f'pool {rel["pool"]["name"]}' if out else 'GitHub-hosted'
     summary(env, [f'### Release runners: {where}', ''] + [f'- `{k}`' for k in out])
     return 0
 
@@ -1489,7 +1541,13 @@ def rescue_release(cfg, env, gh, now=time.time):
     if path != rel['workflow'] or run.get('status') != 'completed' or run.get('conclusion') == 'success':
         say(f'run {run.get("id")}: {path} {run.get("status")} {run.get("conclusion")}: nothing to rescue')
         return 0
+    if (run.get('display_title') or '').startswith(FOLLOW_TITLE):
+        say(f'run {run["id"]}: a macOS follow-up: macos-follow starts the next one, after a pause')
+        return 0
     every = gh.pages(f'actions/runs/{run["id"]}/jobs?filter=latest', 'jobs')
+    if any(j.get('name') == PUBLISH_JOB and j.get('conclusion') == 'success' for j in every):
+        say(f'run {run["id"]}: published (without its macOS, which GitHub or the Mac did not build): macos-follow adds it')
+        return 0
     jobs = [j for j in every if is_fleet(cfg, j)]
     refusal = run_refused(cfg, gh, run)
     why = None if refusal else release_rescue_reason(cfg, run, jobs)
@@ -1517,6 +1575,68 @@ def rescue_release(cfg, env, gh, now=time.time):
     say(f'::notice::fork-fleet: run {run["id"]}: {why}: {first.get("name")} and the jobs after it re-run '
         f'GitHub-hosted; {left} failed on its own and is left to a person')
     summary(env, [f'run {run["id"]}: {first.get("name")} re-run GitHub-hosted ({why}); not re-run: {left}'])
+    return 0
+
+
+def macos_missing(tag, assets):
+    """Why the latest release (tag, its uploaded asset names) still waits for its macOS part, or None when it is
+    whole. By name only: a feed or SHA256SUMS swap a run left (NAME.new, or no feed), or macOS files of another
+    version (a carried part, or one a swap has not cleared yet). fork-release.sh mac-state reads the feed itself."""
+    version = tag[1:]
+    if 'latest-mac.yml' not in assets:
+        return 'it has no latest-mac.yml (a run stopped inside its swap)'
+    if any(n.endswith('.new') for n in assets):
+        return 'a swap waits to be finished'
+    own = {f'T3-Code-{version}-arm64.zip', f'T3-Code-{version}-arm64.dmg'}
+    if not own <= assets:
+        return 'it carries the macOS part of an earlier release'
+    if any(MAC_FILE.fullmatch(n) and f'-{version}-arm64.' not in n for n in assets):
+        return 'macOS files of an earlier release are left'
+    return None
+
+
+def macos_follow(cfg, env, gh, now=time.time):
+    """fork-fleet.yml's macOS follow-up (#2699): while the latest release still waits for its macOS part
+    (macos_missing), dispatch fork-release.yml with macos_for=<its tag> and ref=<its commit>. The new run reads the
+    Mac's heartbeat live (route). At most one follow-up per tag at a time, none within follow_pause_seconds of the last
+    one's end, and follow_tries in all: a missing Mac never starts run after run."""
+    rel = cfg.get('release')
+    if not rel:
+        say('no release in the config: no macOS follow-up')
+        return 0
+    latest = gh.call('releases/latest')
+    tag = latest.get('tag_name') or ''
+    assets = {a.get('name') for a in latest.get('assets') or [] if a.get('state') == 'uploaded'}
+    why = macos_missing(tag, assets)
+    if not why:
+        say(f'{tag}: its macOS part is whole')
+        return 0
+    workflow = os.path.basename(rel['workflow'])
+    title = FOLLOW_TITLE + tag
+    tries = [r for r in gh.pages(f'actions/workflows/{workflow}/runs?event=workflow_dispatch', 'workflow_runs', most=3)
+             if r.get('display_title') == title]
+    running = [r for r in tries if r.get('status') != 'completed']
+    if running:
+        say(f'{tag}: {why}; follow-up run {running[0].get("id")} is on it')
+        return 0
+    if len(tries) >= rel['follow_tries']:
+        say(f'::warning::fork-fleet: {tag}: {why}, and {len(tries)} follow-up runs did not add it: no more are '
+            'started; the next release brings macOS again')
+        return 0
+    last = max((stamp(r.get('updated_at')) or 0 for r in tries), default=0)
+    if now() - last < rel['follow_pause_seconds']:
+        say(f'{tag}: {why}; the last follow-up ended {int(now() - last)} s ago, the next starts after '
+            f'{rel["follow_pause_seconds"]} s')
+        return 0
+    sha = latest.get('target_commitish') or ''
+    if not SHA.fullmatch(sha):
+        say(f'::error::fork-fleet: {tag}: its release names {sha!r}, not a commit, so no follow-up can build it')
+        return 1
+    branch = cfg['trusted']['push_branches'][0]
+    gh.call(f'actions/workflows/{workflow}/dispatches', method='POST',
+            data={'ref': branch, 'inputs': {'ref': sha, 'macos_for': tag}})
+    say(f'::notice::fork-fleet: {tag}: {why}: follow-up {len(tries) + 1} of {rel["follow_tries"]} started')
+    summary(env, [f'{tag}: macOS follow-up {len(tries) + 1} of {rel["follow_tries"]} started ({why})'])
     return 0
 
 
@@ -2014,6 +2134,8 @@ def main(argv=None, env=None):
                                           'its release-pool jobs did not finish or GitHub had no '
                                           'hosted runner for a job (a push run\'s macOS jobs: from route, '
                                           'for the release pool when it has a free slot)')
+    sub.add_parser('macos-follow', help='start a macOS follow-up of the latest release while it waits for its macOS '
+                                        'part, one at a time, with a pause and a limit (#2699)')
     sub.add_parser('biggest', help="print the biggest memory_mb of a job POOL holds (a host's per-job cap must cover "
                                    "it)").add_argument('--pool', required=True)
     dis = sub.add_parser('dispatch', allow_abbrev=False)   # --lock (one lock for all pools) is gone: no prefix match
@@ -2043,6 +2165,8 @@ def main(argv=None, env=None):
     gh = GitHub(env.get('GITHUB_TOKEN'), cfg['repository'])
     if args.cmd == 'rescue-release':
         return rescue_release(cfg, env, gh)
+    if args.cmd == 'macos-follow':
+        return macos_follow(cfg, env, gh)
     return watch(cfg, env, gh, release=args.release) if args.cmd == 'watch' else sweep(cfg, env, gh)
 
 

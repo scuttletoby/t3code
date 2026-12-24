@@ -18,17 +18,72 @@ api="${FAKE_API:?the gh stub needs FAKE_API}"
 echo "gh $*" >> "$api/calls"
 [[ "$1" == api ]] || { echo "fake gh: only api" >&2; exit 2; }
 shift
-method=GET path="" jq="" fields=()
+method=GET path="" jq="" fields=() input=""
 while (( $# )); do
   case "$1" in
     -X) method="$2"; shift 2 ;;
     --jq) jq="$2"; shift 2 ;;
     --paginate) shift ;;
+    -H) shift 2 ;;
+    --input) input="$2"; shift 2 ;;
     -f|-F) fields+=("$2"); shift 2 ;;
     *) path="$1"; shift ;;
   esac
 done
+# A stop: the call that matches $api/stop_at fails, as a run cut off there would never make it.
+# Its line 1 is a pattern; line 2, when set, how many matching calls go through first.
+if [[ -s "$api/stop_at" ]]; then
+  read -r pattern < "$api/stop_at"
+  # shellcheck disable=SC2053
+  if [[ "$method $path" == $pattern ]]; then
+    skip="$(sed -n 2p "$api/stop_at")"
+    if (( ${skip:-0} > 0 )); then
+      sed -i "2s/.*/$((skip - 1))/" "$api/stop_at"
+    else
+      rm "$api/stop_at"
+      echo "HTTP 502: Bad Gateway (a stop)" >&2
+      exit 1
+    fi
+  fi
+fi
+# Release assets: $api/asset/<id>.{tag,name,state,body}; $api/rel/<tag> holds the release's id.
+asset() { cat "$api/asset/$1.$2"; }
 case "$method $path" in
+  "GET repos/me/t3code/releases/latest")
+    [[ -s "$api/latest" ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    body="{\"tag_name\":\"$(head -n 1 "$api/latest")\"}"
+    # Each read takes the next line while one is left: the latest release changing during a run.
+    if (( $(wc -l < "$api/latest") > 1 )); then sed -i 1d "$api/latest"; fi ;;
+  "GET repos/me/t3code/releases/tags/"*)
+    tag="${path##*/}"
+    [[ -f "$api/rel/$tag" ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    body="$(for f in "$api"/asset/*.tag; do
+      [[ -e "$f" && "$(cat "$f")" == "$tag" ]] || continue
+      id="$(basename "$f" .tag)"
+      jq -n --argjson id "$id" --arg name "$(asset "$id" name)" --arg state "$(asset "$id" state)" '{id: $id, name: $name, state: $state}'
+    done | jq -s --argjson id "$(cat "$api/rel/$tag")" '{id: $id, assets: .}')" ;;
+  "GET repos/me/t3code/releases/assets/"*)
+    cat "$api/asset/${path##*/}.body"; exit 0 ;;
+  "DELETE repos/me/t3code/releases/assets/"*)
+    id="${path##*/}"
+    echo "deleted $(asset "$id" name)" >> "$api/writes"
+    rm "$api/asset/$id".*; exit 0 ;;
+  "PATCH repos/me/t3code/releases/assets/"*)
+    id="${path##*/}" name="${fields[0]#name=}"
+    echo "renamed $(asset "$id" name) $name" >> "$api/writes"
+    printf '%s' "$name" > "$api/asset/$id.name"; exit 0 ;;
+  "POST https://uploads.github.com/repos/me/t3code/releases/"*)
+    rid="${path#*/releases/}" rid="${rid%%/*}" name="${path##*name=}"
+    tag="$(grep -lx "$rid" "$api"/rel/*)"
+    id="$(cat "$api/next_asset")"
+    echo $((id + 1)) > "$api/next_asset"
+    printf '%s' "${tag##*/}" > "$api/asset/$id.tag"
+    printf '%s' "$name" > "$api/asset/$id.name"
+    echo uploaded > "$api/asset/$id.state"
+    cp "$input" "$api/asset/$id.body"
+    echo "uploaded $name" >> "$api/writes"
+    body="{\"id\":$id}" ;;
+  "GET repos/me/t3code/actions/runs/"*"/jobs?filter=latest") body="$(cat "$api/jobs.json")" ;;
   "GET repos/me/t3code") body='{"parent":{"full_name":"up/t3code"}}' ;;
   "GET repos/up/t3code/releases/latest") body="{\"tag_name\":\"$(cat "$api/upstream_latest")\"}" ;;
   "GET repos/up/t3code/releases/tags/"*)
@@ -441,6 +496,207 @@ got="$(printf '%s\n' v0.1.10-nightly.20261112.999 v0.1.10-nightly.20261112.1000 
 printf 'v0.1.9\nv0.1.10-rc.1\n' | newest_first > /dev/null && fail "newest_first fails on a form it cannot order" \
   || pass "newest_first fails on a form it cannot order"
 new_upstream
+
+# --- the macOS part (#2699) ------------------------------------------------------------------
+# Releases in the fake API: their assets under $root/api/asset, the latest in $root/api/latest.
+mac_reset() {
+  rm -rf "$root/api/asset" "$root/api/rel" "$root/mac"
+  reset_api
+  mkdir -p "$root/api/asset" "$root/api/rel"
+  echo 100 > "$root/api/next_asset"
+}
+mk_asset() { # mk_asset TAG NAME BODY [STATE]
+  local id
+  id="$(cat "$root/api/next_asset")"
+  echo $((id + 1)) > "$root/api/next_asset"
+  printf '%s' "$1" > "$root/api/asset/$id.tag"
+  printf '%s' "$2" > "$root/api/asset/$id.name"
+  printf '%s\n' "$3" > "$root/api/asset/$id.body"
+  echo "${4:-uploaded}" > "$root/api/asset/$id.state"
+}
+feed() { # feed VERSION: a latest-mac.yml for macOS VERSION
+  printf 'version: %s\nfiles:\n  - url: T3-Code-%s-arm64.zip\n    sha512: x\n  - url: T3-Code-%s-arm64.dmg\n    sha512: y\npath: T3-Code-%s-arm64.zip\n' "$1" "$1" "$1" "$1"
+}
+sum_of() { printf '%s\n' "$1" | sha256sum | cut -d' ' -f1; }
+# mk_published TAG ID MAC [CREATED]: a published release TAG with its server archive and the macOS part
+# of version MAC (its own, or one it carries), each file's body its name and MAC.
+mk_published() {
+  local tag="$1" version="${1#v}" mac="$3" name sums=""
+  echo "$2" > "$root/api/rel/$tag"
+  mk_asset "$tag" "t3-$version-linux-x64.tar.gz" "server $version"
+  sums+="$(sum_of "server $version")  t3-$version-linux-x64.tar.gz"$'\n'
+  for name in "T3-Code-$mac-arm64.zip" "T3-Code-$mac-arm64.dmg"; do
+    mk_asset "$tag" "$name" "$name"
+    mk_asset "$tag" "$name.blockmap" "map $name"
+    sums+="$(sum_of "$name")  $name"$'\n'
+  done
+  mk_asset "$tag" latest-mac.yml "$(feed "$mac")"
+  mk_asset "$tag" SHA256SUMS "${sums%$'\n'}"
+  jq --arg tag "$tag" --argjson id "$2" --arg at "${4:-2026-12-2${2}T00:00:00Z}" \
+    '. + [{id: $id, draft: false, prerelease: false, tag_name: $tag, created_at: $at}]' "$root/api/releases.json" > "$root/api/r.tmp"
+  mv "$root/api/r.tmp" "$root/api/releases.json"
+  echo "$tag" > "$root/api/latest"
+}
+# mk_build DIR VERSION BUILD: what the follow-up's macOS build of VERSION leaves in DIR (BUILD tells builds apart).
+mk_build() {
+  rm -rf "$1" && mkdir -p "$1"
+  local name
+  for name in "T3-Code-$2-arm64.zip" "T3-Code-$2-arm64.dmg"; do
+    printf '%s %s\n' "$name" "$3" > "$1/$name"
+    printf 'map %s %s\n' "$name" "$3" > "$1/$name.blockmap"
+  done
+  feed "$2" > "$1/latest-mac.yml"
+}
+assets_of() { # the uploaded assets of release TAG, by name
+  local f
+  for f in "$root"/api/asset/*.tag; do
+    [[ -e "$f" && "$(cat "$f")" == "$1" ]] || continue
+    printf '%s\n' "$(cat "${f%.tag}.name")"
+  done | sort
+}
+body_of() { # body_of TAG NAME
+  local f
+  for f in "$root"/api/asset/*.tag; do
+    if [[ "$(cat "$f")" == "$1" && "$(cat "${f%.tag}.name")" == "$2" ]]; then cat "${f%.tag}.body"; fi
+  done
+}
+# A Mac app's view of release TAG: its feed names VERSION and every file the feed names is there.
+feed_ok() { # feed_ok TAG VERSION
+  [[ "$(body_of "$1" latest-mac.yml | sed -n 's/^version: //p')" == "$2" ]] || return 1
+  local names
+  names="$(assets_of "$1")"
+  grep -qx "T3-Code-$2-arm64.zip" <<< "$names" && grep -qx "T3-Code-$2-arm64.dmg" <<< "$names"
+}
+# Whole: that, SHA256SUMS holds each macOS file's hash and the server archive's line, and nothing
+# else is left (no NAME.new, no macOS file of another version).
+mac_whole() { # mac_whole TAG VERSION
+  local name left
+  feed_ok "$1" "$2" || return 1
+  for name in "T3-Code-$2-arm64.zip" "T3-Code-$2-arm64.dmg"; do
+    grep -qx "$(body_of "$1" "$name" | sha256sum | cut -d' ' -f1)  $name" <<< "$(body_of "$1" SHA256SUMS)" || return 1
+  done
+  grep -q "  t3-${1#v}-linux-x64.tar.gz$" <<< "$(body_of "$1" SHA256SUMS)" || return 1
+  left="$(assets_of "$1" | grep -E '\.new$|^T3-Code-' | grep -v -- "-$2-arm64\." || true)"
+  [[ -z "$left" ]]
+}
+# Runs the follow-up's two steps: mac-sums, then mac-add.
+mac_follow() { # mac_follow TAG BUILD_DIR
+  run "$root/work" mac-sums "$1" "$2" && run "$root/work" mac-add "$1" "${1#v}" "$2"
+}
+old=v0.1.9-fork.1 new=v0.1.9-fork.2
+new_upstream
+new_fork v0.1.9
+
+mac_reset
+echo '{"jobs":[{"name":"Desktop macOS arm64 / Build macOS arm64","conclusion":"cancelled","runner_name":null,"steps":[]},
+  {"name":"Verify macOS signatures","conclusion":"skipped","runner_name":null,"steps":[]},
+  {"name":"Desktop Linux x64 / Build Linux x64","conclusion":"success","runner_name":"r","steps":[{}]}]}' > "$root/api/jobs.json"
+export GITHUB_RUN_ID=7
+if run "$root/work" mac-lost; then pass "mac-lost: macOS jobs no runner took (GitHub had no Mac) let the release go"; else fail "mac-lost: macOS jobs no runner took (GitHub had no Mac) let the release go"; fi
+echo '{"jobs":[{"name":"Desktop macOS arm64 / Build macOS arm64","conclusion":"failure","runner_name":"mac","steps":[{},{}]},
+  {"name":"Verify macOS signatures","conclusion":"skipped","runner_name":null,"steps":[]}]}' > "$root/api/jobs.json"
+expect_refused "mac-lost: a macOS build that failed in its own code still stops the release" \
+  "failed in its own code" "$root/work" mac-lost
+unset GITHUB_RUN_ID
+
+# The newest release lost its feed in a stopped swap: the one before it is carried, whole and checked.
+mac_reset
+mk_published "$old" 1 0.1.9-fork.1
+mk_published "$new" 2 0.1.9-fork.1
+rm "$root/api/asset/$(grep -lx latest-mac.yml "$root"/api/asset/*.name | tail -n 1 | xargs basename | cut -d. -f1)".*
+mkdir -p "$root/mac/out"
+if run "$root/work" mac-carry "$root/mac/out" "$root/mac/sums" \
+  && [[ "$(sed -n 's/^version: //p' "$root/mac/out/latest-mac.yml")" == 0.1.9-fork.1 ]] \
+  && (cd "$root/mac/out" && sha256sum --check --quiet "$root/mac/sums") && [[ "$(wc -l < "$root/mac/sums")" == 2 ]] \
+  && [[ -f "$root/mac/out/T3-Code-0.1.9-fork.1-arm64.zip.blockmap" ]]; then
+  pass "mac-carry: carries the newest whole macOS part (feed, files, blockmaps), checked against its SHA256SUMS"
+else
+  fail "mac-carry: carries the newest whole macOS part (feed, files, blockmaps), checked against its SHA256SUMS"
+fi
+
+# A release published with the macOS part it carried, and its own macOS built later.
+carried_release() {
+  mac_reset
+  mk_published "$old" 1 0.1.9-fork.1
+  mk_published "$new" 2 0.1.9-fork.1
+  fork_tag "$new" 2> /dev/null || true
+  rm -f "$root/api/writes"
+}
+carried_release
+mk_build "$root/mac/b1" 0.1.9-fork.2 one
+if run "$root/work" mac-state "$new" && grep -qx macos=build "$root/out" && grep -qx "ref=$(git -C "$root/work" rev-parse HEAD)" "$root/out" \
+  && mac_follow "$new" "$root/mac/b1" && mac_whole "$new" 0.1.9-fork.2 \
+  && ! grep -qE '0\.1\.9-fork\.1|\.new$' <<< "$(assets_of "$new")" && grep -q "one" <<< "$(body_of "$new" T3-Code-0.1.9-fork.2-arm64.zip)"; then
+  pass "mac-add: the follow-up puts its macOS in the latest release, then drops the carried files"
+else
+  fail "mac-add: the follow-up puts its macOS in the latest release, then drops the carried files"
+fi
+rm -f "$root/api/writes"
+if mac_follow "$new" "$root/mac/b1" && [[ ! -e "$root/api/writes" ]] && run "$root/work" mac-state "$new" && grep -qx macos=done "$root/out"; then
+  pass "mac-add: runs again: nothing is written, and the state reads done"
+else
+  fail "mac-add: runs again: nothing is written, and the state reads done"
+fi
+
+# Stops half-way (before the feed's swap): Mac apps keep the carried feed, whose files are all there;
+# the next follow-up (another build) finishes with its own files.
+carried_release
+mk_build "$root/mac/b1" 0.1.9-fork.2 one
+echo "POST https://uploads.github.com/repos/me/t3code/releases/2/assets?name=latest-mac.yml.new" > "$root/api/stop_at"
+mac_follow "$new" "$root/mac/b1" || true
+mk_build "$root/mac/b2" 0.1.9-fork.2 two
+if feed_ok "$new" 0.1.9-fork.1 && run "$root/work" mac-state "$new" && grep -qx macos=build "$root/out" \
+  && mac_follow "$new" "$root/mac/b2" && mac_whole "$new" 0.1.9-fork.2 \
+  && grep -q two <<< "$(body_of "$new" T3-Code-0.1.9-fork.2-arm64.dmg)"; then
+  pass "mac-add: stopped before the swap, the carried feed still holds; the next run finishes with its own build"
+else
+  fail "mac-add: stopped before the swap, the carried feed still holds; the next run finishes with its own build"
+fi
+
+# Stops inside the swap: latest-mac.yml deleted, latest-mac.yml.new not renamed yet. The next run
+# finds the feed missing and finishes the rename itself, without a build.
+carried_release
+mk_build "$root/mac/b1" 0.1.9-fork.2 one
+# The first rename is SHA256SUMS', the second the feed's.
+printf '%s\n' "PATCH repos/me/t3code/releases/assets/*" 1 > "$root/api/stop_at"
+mac_follow "$new" "$root/mac/b1" || true
+before="$(assets_of "$new")"
+mkdir -p "$root/mac/empty"
+if ! grep -qx latest-mac.yml <<< "$before" && grep -qx latest-mac.yml.new <<< "$before" \
+  && run "$root/work" mac-state "$new" && grep -qx macos=finish "$root/out" \
+  && run "$root/work" mac-add "$new" 0.1.9-fork.2 "$root/mac/empty" && mac_whole "$new" 0.1.9-fork.2 \
+  && ! grep -qE '0\.1\.9-fork\.1|\.new$' <<< "$(assets_of "$new")"; then
+  pass "mac-add: stopped inside the swap (no feed), the next run renames the waiting feed without a build"
+else
+  fail "mac-add: stopped inside the swap (no feed), the next run renames the waiting feed without a build"
+fi
+
+# A newer release first: at the start nothing is written; during the run, the old feed stays.
+carried_release
+mk_build "$root/mac/b1" 0.1.9-fork.2 one
+mk_published v0.1.9-fork.3 3 0.1.9-fork.3
+rm -f "$root/api/writes"
+if run "$root/work" mac-state "$new" && grep -qx macos=done "$root/out" && run "$root/work" mac-add "$new" 0.1.9-fork.2 "$root/mac/b1" \
+  && [[ ! -e "$root/api/writes" ]]; then
+  pass "mac-add: a follow-up for a release that is no longer the latest does nothing"
+else
+  fail "mac-add: a follow-up for a release that is no longer the latest does nothing"
+fi
+carried_release
+mk_build "$root/mac/b1" 0.1.9-fork.2 one
+mk_published v0.1.9-fork.3 3 0.1.9-fork.3
+printf '%s\n' "$new" v0.1.9-fork.3 > "$root/api/latest"
+rm -f "$root/api/writes"
+if mac_follow "$new" "$root/mac/b1" && [[ "$(body_of "$new" latest-mac.yml | sed -n 's/^version: //p')" == 0.1.9-fork.1 ]] \
+  && ! grep -q "^renamed latest-mac.yml" "$root/api/writes" && mac_whole v0.1.9-fork.3 0.1.9-fork.3; then
+  pass "mac-add: a newer release published during the build keeps the old release's feed as it was"
+else
+  fail "mac-add: a newer release published during the build keeps the old release's feed as it was"
+fi
+carried_release
+(cd "$root/work" && git commit -q --allow-empty -m "fork: later")
+expect_refused "mac-state: a follow-up must build the tag's own commit" "not $new's commit" "$root/work" mac-state "$new"
+rm -rf "$root/api/asset" "$root/api/rel" "$root/mac"
 
 # --- remove-drafts -----------------------------------------------------------------------------
 new_upstream

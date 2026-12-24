@@ -24,6 +24,13 @@ name: Fork release
 #   the full app test suite (tests job) alongside the build.
 # - publish has its own non-cancelling concurrency group (`fork-release-publish`), serializing all
 #   publishes across push, workflow_dispatch and workflow_call so they never race on drafts or tags.
+# - A Mac shortage delays only macOS (#2699). When this run builds no verified macOS and none of
+#   its macOS jobs ran our code (GitHub had no hosted Mac, or route found the Mac's heartbeat too
+#   old to judge: a run's vars are fixed when it is created, and a queued run waits), the release
+#   is published at once with the newest whole macOS part (fork-release.sh mac-carry), so a Mac app
+#   sees the version it has. fork-fleet.yml's macOS follow-up then dispatches this workflow with
+#   macos_for: a fresh run (live vars) that builds macOS only and adds it while the release is the
+#   latest (publish_macos). A macOS build that failed in our own code still stops the release.
 #
 # Builds name this repository as their release repository (scripts/lib/release-repository.ts reads
 # T3CODE_DESKTOP_UPDATE_REPOSITORY, else GITHUB_REPOSITORY in Actions), so the server's update and
@@ -36,6 +43,8 @@ name: Fork release
 # version that is already published or below a published one, no silent API failures. Actions are
 # pinned by commit. Only the publish job holds a write token; it runs no package code, and its guard
 # script comes from this workflow's own commit, not from the commit being built.
+run-name: ${{ inputs.macos_for && format('macOS for {0}', inputs.macos_for) || '' }}
+
 on:
   push:
     branches: [main]
@@ -51,6 +60,11 @@ on:
         required: false
         default: false
         type: boolean
+      macos_for:
+        description: A macOS follow-up for this release tag (fork-fleet.yml starts it with ref = the tag's commit)
+        required: false
+        default: ""
+        type: string
   workflow_call:
     inputs:
       ref:
@@ -101,7 +115,8 @@ on:
         value: ${{ jobs.publish.outputs.published == 'true' }}
 
 concurrency:
-  group: fork-release-${{ github.event_name == 'push' && 'push' || 'manual' }}
+  # A macOS follow-up has a group of its own: it never holds up, nor waits for, a release.
+  group: fork-release-${{ inputs.macos_for && 'macos' || github.event_name == 'push' && 'push' || 'manual' }}
   cancel-in-progress: false
 
 permissions:
@@ -116,14 +131,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     outputs:
-      ref: ${{ steps.meta.outputs.ref }}
-      version: ${{ steps.meta.outputs.version }}
-      tag: ${{ steps.meta.outputs.tag }}
+      ref: ${{ steps.meta.outputs.ref || steps.follow.outputs.ref }}
+      version: ${{ steps.meta.outputs.version || steps.follow.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag || steps.follow.outputs.tag }}
+      macos: ${{ steps.follow.outputs.macos }}
       base_tag: ${{ steps.meta.outputs.base_tag }}
       upstream: ${{ steps.meta.outputs.upstream }}
       already_released: ${{ steps.meta.outputs.already_released }}
       existing_tag: ${{ steps.meta.outputs.existing_tag }}
       started: ${{ steps.started.outputs.at }}
+      created: ${{ steps.started.outputs.created }}
       started_attempt: ${{ github.run_attempt }}
     steps:
       # Plain git, not actions/checkout: upstream's tree has gitlinks under .repos/ and no
@@ -209,7 +226,15 @@ jobs:
       - name: Note the start
         id: started
         shell: bash
-        run: echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          echo "at=$(date +%s)" >> "$GITHUB_OUTPUT"
+          # When GitHub created the run and fixed its vars, for route's message only: no answer is no time.
+          created="$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" --jq .created_at 2> /dev/null || true)"
+          created="$(date -d "$created" +%s 2> /dev/null || true)"
+          [[ -z "$created" ]] || echo "created=$created" >> "$GITHUB_OUTPUT"
 
       - name: Test the release guards
         shell: bash
@@ -226,11 +251,23 @@ jobs:
       # released (stable: above upstream's latest; nightly: no published release of that tag).
       - id: meta
         name: Resolve fork release version
+        if: ${{ !inputs.macos_for }}
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
           FORK_FOLLOW_CHANNEL: ${{ vars.FORK_FOLLOW_CHANNEL || 'nightly' }}
         run: bash .github/scripts/fork-release.sh resolve
+
+      # A macOS follow-up builds the release it names (the tag's commit, its ref input) as it is: no
+      # new version. done: nothing to add (a newer release came, or the macOS part is whole).
+      - id: follow
+        name: Read the release a macOS follow-up adds to
+        if: ${{ inputs.macos_for }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.macos_for }}
+        run: bash .github/scripts/fork-release.sh mac-state "$TAG"
 
       # T3 has no down-migrations, so a fork migration would strand installs that return to upstream. Pull requests no
       # longer run this check (owner 12-18) and the daily run checks main only once a day, so the release checks the
@@ -238,6 +275,8 @@ jobs:
       # commit it releases). The fork carries no schema change, so the whole range must pass; it never waits for the
       # daily run. Same script as fork-checks.yml's "Refuse schema and migration changes".
       - name: Refuse schema and migration changes since the upstream release
+        # A macOS follow-up adds to a release whose own run checked this.
+        if: ${{ !inputs.macos_for }}
         shell: bash
         timeout-minutes: 10
         env:
@@ -251,7 +290,7 @@ jobs:
     # + launch and CLI smoke tests + macOS signature verification); PR CI checked changed code
     # before merge and fork-tests-full.yml runs the full suite nightly. Upstream catch-ups
     # (workflow_call from fork-follow.yml) and manual runs still run the full app test suite.
-    if: github.event_name != 'push'
+    if: github.event_name != 'push' && !inputs.macos_for
     # A called workflow's job may not ask for more than its caller grants, even a job that is
     # skipped: fork-tests.yml's fleet_watch asks for actions: write (it cancels a run stuck waiting
     # for the fleet; never in a release run, which is GitHub-hosted). Its changes and
@@ -289,7 +328,7 @@ jobs:
   route:
     name: Route macOS jobs
     needs: [preflight]
-    if: github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'
+    if: (github.event_name != 'push' || needs.preflight.outputs.already_released != 'true') && (!inputs.macos_for || needs.preflight.outputs.macos == 'build')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions: {}
@@ -299,6 +338,7 @@ jobs:
       want: ${{ steps.route.outputs.want }}
       mac_build: ${{ steps.route.outputs.mac_build }}
       mac_verify: ${{ steps.route.outputs.mac_verify }}
+      defer: ${{ steps.route.outputs.defer }}
     steps:
       - name: Checkout
         shell: bash
@@ -385,6 +425,9 @@ jobs:
           FLEET_VARS_AT: ${{ needs.preflight.outputs.started_attempt == github.run_attempt && needs.preflight.outputs.started || '' }}
           # The commit the release builds: the Mac takes it only when it is on main (release_commit_refused).
           RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
+          # When GitHub created the run and read those vars (route's message), and the macOS follow-up's tag.
+          FLEET_RUN_CREATED: ${{ needs.preflight.outputs.created }}
+          FLEET_MACOS_FOR: ${{ inputs.macos_for }}
         run: python3 -I .github/scripts/fork-fleet.py route-release
 
   release_watch:
@@ -481,7 +524,7 @@ jobs:
   build_bundle:
     name: Build JS bundle
     needs: [preflight]
-    if: github.event_name != 'push' || needs.preflight.outputs.already_released != 'true'
+    if: (github.event_name != 'push' || needs.preflight.outputs.already_released != 'true') && (!inputs.macos_for || needs.preflight.outputs.macos == 'build')
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -627,6 +670,7 @@ jobs:
   desktop_linux_x64:
     name: Desktop Linux x64
     needs: [preflight, build_bundle]
+    if: ${{ !inputs.macos_for }}
     uses: ./.github/workflows/release-desktop.yml
     secrets:
       CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -664,6 +708,7 @@ jobs:
   desktop_win_x64:
     name: Desktop Windows x64
     needs: [preflight, build_bundle]
+    if: ${{ !inputs.macos_for }}
     uses: ./.github/workflows/release-desktop.yml
     secrets:
       CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -702,6 +747,8 @@ jobs:
   desktop_mac_arm64:
     name: Desktop macOS arm64
     needs: [preflight, build_bundle, route]
+    # defer: route could not judge the Mac (its heartbeat too old); the macOS follow-up builds it.
+    if: needs.route.outputs.defer != 'true'
     uses: ./.github/workflows/release-desktop.yml
     secrets:
       CSC_LINK: ${{ secrets.CSC_LINK }}
@@ -875,8 +922,7 @@ jobs:
       (needs.tests.result == 'success' || (github.event_name == 'push' && needs.tests.result == 'skipped')) &&
       needs.desktop_linux_x64.result == 'success' &&
       needs.desktop_win_x64.result == 'success' &&
-      needs.desktop_mac_arm64.result == 'success' &&
-      needs.verify_mac_signature.result == 'success'
+      !inputs.macos_for
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -979,6 +1025,24 @@ jobs:
           merge-multiple: true
           path: release-assets
 
+      # No verified macOS from this run: only when none of its macOS jobs ran our code (mac-lost), the
+      # release carries the newest whole macOS part, and the macOS follow-up adds this version's (#2699).
+      - name: Carry the macOS part when this run built none
+        id: macos
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BUILT: ${{ needs.desktop_mac_arm64.result == 'success' && needs.verify_mac_signature.result == 'success' }}
+        run: |
+          set -euo pipefail
+          if [[ "$BUILT" == true ]]; then
+            echo "part=built" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          bash .github/scripts/fork-release.sh mac-lost
+          bash .github/scripts/fork-release.sh mac-carry release-assets "$RUNNER_TEMP/carried.sums"
+          echo "part=carried" >> "$GITHUB_OUTPUT"
+
       # Every file a person downloads to install: the server archives and the desktop apps (macOS
       # dmg and zip, Windows exe, Linux AppImage), so a command-line install checks any of them
       # against this one file. Updater manifests and blockmaps are read by the apps, not people.
@@ -1001,15 +1065,17 @@ jobs:
           cat SHA256SUMS
 
       # The macOS files that ship are the ones verify_mac_signature checked: another job of this
-      # run could upload a desktop-* artifact with the same file name after it.
+      # run could upload a desktop-* artifact with the same file name after it. Carried ones are the
+      # ones their own release's SHA256SUMS lists.
       - name: Compare the macOS files with the verified ones
         shell: bash
         env:
           VERIFIED: ${{ needs.verify_mac_signature.outputs.sums }}
+          PART: ${{ steps.macos.outputs.part }}
         run: |
           set -euo pipefail
           listed="$(awk '{ name = substr($0, 67) } name ~ /\.dmg$/ || name ~ /^T3-Code-.*\.zip$/' release-assets/SHA256SUMS | sort)"
-          verified="$(sort <<< "$VERIFIED")"
+          if [[ "$PART" == carried ]]; then verified="$(sort "$RUNNER_TEMP/carried.sums")"; else verified="$(sort <<< "$VERIFIED")"; fi
           if [[ -z "$verified" || "$listed" != "$verified" ]]; then
             echo "::error::The macOS files in SHA256SUMS are not the ones verify_mac_signature checked." >&2
             diff <(echo "$verified") <(echo "$listed") >&2 || true
@@ -1266,3 +1332,147 @@ jobs:
           TAG: ${{ needs.preflight.outputs.tag }}
           VERSION: ${{ needs.preflight.outputs.version }}
         run: bash .github/scripts/fork-release.sh publish "$RELEASE_ID" "$TAG" "$VERSION"
+
+  # A macOS follow-up (#2699; fork-fleet.py macos-follow dispatches it): adds this run's verified macOS
+  # to the release it names while that is the latest, or finishes what a stopped follow-up left
+  # (macos: finish, no build). As publish: the guard script of this workflow's own commit, no package
+  # code, and publish's group, so it never runs beside a publish.
+  publish_macos:
+    name: Add macOS to the release
+    needs: [preflight, desktop_mac_arm64, verify_mac_signature]
+    if: >-
+      github.repository_id == '1455037189' &&
+      !cancelled() &&
+      inputs.macos_for &&
+      needs.preflight.result == 'success' &&
+      (needs.preflight.outputs.macos == 'finish' ||
+      (needs.preflight.outputs.macos == 'build' && needs.desktop_mac_arm64.result == 'success' && needs.verify_mac_signature.result == 'success'))
+    concurrency:
+      group: fork-release-publish
+      cancel-in-progress: false
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout
+        shell: bash
+        env:
+          REF: ${{ github.workflow_sha }}
+          HISTORY: tip
+          SPARSE: /.github/scripts/
+        run: |
+          set -euo pipefail
+          # git_retry: a copy of .github/scripts/fork-git-retry.sh (the checkout has no files yet); fork-git-retry.test.py holds it to that file.
+          git_retry() {
+            local net real waits err lock code=0 limit try=1 end=$((SECONDS + ${GIT_RETRY_TOTAL:-150}))
+            net='Failed to connect|Could(n.t| not) resolve|Connection (refused|reset|timed out)|Operation timed out|Network is unreachable'
+            net+='|Temporary failure in name resolution|Recv failure|Send failure|SSL_ERROR_SYSCALL|SSL_(connect|read)|gnutls_handshake'
+            net+='|TLS connect error|returned error: (429|5[0-9][0-9])|RPC failed|early EOF|unexpected disconnect|hung up unexpectedly'
+            net+='|was not closed cleanly|transfer closed with|Empty reply from server|SSL connection timeout'
+            net+='|GnuTLS recv error|HTTP2 framing layer|Resolving timed out'
+            real='not our ref|find remote ref|no such remote ref|unadvertised object|Authentication failed|could not read (Username|Password)'
+            real+='|Repository not found|returned error: 4([01][0-9]|2[0-8]|[3-9][0-9])|not appear to be a git repository|invalid refspec'
+            read -r -a waits <<< "${GIT_RETRY_WAITS:-5 10 20}"
+            while :; do
+              limit=$((end - SECONDS))
+              ((limit < ${GIT_RETRY_TRY:-90})) || limit=${GIT_RETRY_TRY:-90}
+              ((limit > 0)) || limit=1
+              code=0
+              if [[ -n "${GIT_RETRY_STDIN:-}" ]]; then
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&- < "$GIT_RETRY_STDIN")" || code=$?; } 3>&1
+              else
+                { err="$(LC_ALL=C timeout -k 5 "$limit" git "$@" 2>&1 >&3 3>&-)" || code=$?; } 3>&1
+              fi
+              [[ -z "$err" ]] || printf '%s\n' "$err" >&2
+              ((code)) || return 0
+              if ((code != 124 && code != 137)) && { ! grep -qE "$net" <<< "$err" || grep -qE "$real" <<< "$err"; }; then
+                return "$code"
+              fi
+              if ((try > ${#waits[@]})) || ((SECONDS + ${waits[try - 1]} + 5 > end)); then
+                echo "::error::git $1: a connection error on try $try, the last one (git_retry: no tries or time left)" >&2
+                return "$code"
+              fi
+              echo "::warning::git $1: a connection error on try $try (exit $code); trying again in ${waits[try - 1]} s" >&2
+              sleep "${waits[try - 1]}"
+              try=$((try + 1))
+              # A checkout cut off half-way leaves index.lock behind, and every later try would fail on it. It goes only when lsof
+              # says no process has it open. Without lsof nothing tells (a git of another user, or under another name, may hold it):
+              # it stays, and the next try fails on it.
+              lock=""
+              [[ "$1" != checkout ]] || lock="$(git rev-parse --git-path index.lock 2> /dev/null)" || lock=""
+              if [[ -n "$lock" && -e "$lock" ]]; then
+                if ! command -v lsof > /dev/null; then
+                  echo "::warning::git_retry: $lock stays: with no lsof, nothing tells whether a process has it open" >&2
+                elif [[ -z "$(lsof -t -- "$lock" 2> /dev/null || true)" ]]; then
+                  echo "::warning::git_retry: removing $lock, left by the try that was cut off (no process has it open)" >&2
+                  rm -f -- "$lock"
+                fi
+              fi
+            done
+          }
+          [[ -n "$REF" ]] || { echo "::error::No commit or branch to check out." >&2; exit 1; }
+          case "$HISTORY" in
+            full) history=(--filter=blob:none) ;;
+            tip) history=(--depth=1 --filter=blob:none) ;;
+            *) echo "::error::HISTORY is full or tip, not '$HISTORY'." >&2; exit 1 ;;
+          esac
+          read -r -a sparse <<< "$SPARSE"
+          git init -q
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          # A name is a branch, fetched as refs/heads/<name>: a bare name would take a tag of the same
+          # name first.
+          if [[ "$REF" =~ ^[0-9a-f]{40}$ ]]; then src="$REF"; else src="refs/heads/$REF"; fi
+          git_retry fetch -q --no-tags --no-recurse-submodules "${history[@]}" origin "$src"
+          # A whole tree's checkout fetches every file in one go: longer tries than the default ones.
+          if (( ${#sparse[@]} )); then git sparse-checkout set --no-cone "${sparse[@]}"; else export GIT_RETRY_TRY=300 GIT_RETRY_TOTAL=600; fi
+          git_retry checkout -q -f --detach FETCH_HEAD
+
+      - name: Download the macOS build
+        if: needs.preflight.outputs.macos == 'build'
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: desktop-mac-*
+          merge-multiple: true
+          path: release-assets
+
+      - name: Compare the macOS files with the verified ones
+        if: needs.preflight.outputs.macos == 'build'
+        shell: bash
+        env:
+          VERIFIED: ${{ needs.verify_mac_signature.outputs.sums }}
+        run: |
+          set -euo pipefail
+          got="$(cd release-assets && sha256sum -- T3-Code-*-arm64.zip T3-Code-*-arm64.dmg | sort)"
+          if [[ -z "$VERIFIED" || "$got" != "$(sort <<< "$VERIFIED")" ]]; then
+            echo "::error::The macOS files are not the ones verify_mac_signature checked." >&2
+            exit 1
+          fi
+
+      - name: Write SHA256SUMS with this macOS
+        if: needs.preflight.outputs.macos == 'build'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+        run: bash .github/scripts/fork-release.sh mac-sums "$TAG" release-assets
+
+      - name: Attest the new SHA256SUMS
+        if: needs.preflight.outputs.macos == 'build'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: release-assets/SHA256SUMS
+
+      # Re-checks that the tag is the latest right before the feed's swap: a newer release keeps its own.
+      - name: Add macOS to the release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.preflight.outputs.tag }}
+          VERSION: ${{ needs.preflight.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p release-assets
+          bash .github/scripts/fork-release.sh mac-add "$TAG" "$VERSION" release-assets
