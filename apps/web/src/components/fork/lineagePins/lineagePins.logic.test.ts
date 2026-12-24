@@ -3,7 +3,7 @@ import type { ResolvedThreadRoles } from "@t3tools/client-runtime/state/thread-r
 import { ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
 
-import { lineagePins, type PinnableThread } from "./lineagePins.logic";
+import { lineagePins, pinnedUnder, type PinnableThread } from "./lineagePins.logic";
 
 const game = ProjectId.make("project-game");
 const thread = (id: string, projectId = game): PinnableThread => ({
@@ -49,5 +49,12 @@ describe("lineagePins", () => {
   it("pins nothing for a thread that is not its project's orchestrator, or without roles", () => {
     expect(lineagePins({ open: thread("sub-a"), threads, roles })).toEqual([]);
     expect(lineagePins({ open: ORCH, threads, roles: undefined })).toEqual([]);
+  });
+
+  it("leads a sub-orchestrator back to its orchestrator, and nothing else anywhere", () => {
+    expect(pinnedUnder(id("sub-a"), roles)).toBe(ORCH.id);
+    expect(pinnedUnder(id("gardener"), roles)).toBeNull();
+    expect(pinnedUnder(ORCH.id, roles)).toBeNull();
+    expect(pinnedUnder(id("sub-a"), undefined)).toBeNull();
   });
 });

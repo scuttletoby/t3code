@@ -43,6 +43,18 @@ left side shows only the assistant and the project orchestrators, and the orches
 pins its sub-orchestrators on top of its Lineage list (below). Not done yet: Settings → Fork → Calm sidebar does not list sub-orchestrator entries,
 and the mobile app keeps them under Other threads.
 
+**The one link up** ([#2714](https://github.com/scuttletoby/t3code/issues/2714)). The mark is the
+only link from a sub-orchestrator to its orchestrator (its thread is a top thread: no lineage parent).
+Every reader takes it from here: the prompt index's walk (a question, step, secret or pairing card
+shows in the orchestrator's thread), the guard approvals (a guard card of the sub-orchestrator or of
+its children shows in the orchestrator's thread too, and in its own), the web's back link (header
+breadcrumb and the timeline's parent row "Sub-orchestrator of", as a child has), the Lineage pins and
+`t3_thread_roles` (a `subOrchestrator` row with `orchestratorThreadId`). The back link and pins read
+the resolved mark; the guard walk follows it only to an orchestrator thread that is there, not
+deleted and not archived, so a stale mark leaves a card in the sub-orchestrator's own thread. An
+existing thread is linked by Role → Make sub-orchestrator or `role_pass`; the mark is keyed by
+thread id, so it outlives a handoff to a fresh session and a server restart.
+
 **Pinned in the orchestrator's Lineage** ([#2098](https://github.com/scuttletoby/t3code/issues/2098)).
 The orchestrator's side panel pins its gardener, then its sub-orchestrators (by title), on top of
 its Lineage list: the same rows (provider logo,
