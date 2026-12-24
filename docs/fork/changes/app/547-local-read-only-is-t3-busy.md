@@ -2,4 +2,4 @@
 - Why: A host quiet check reads T3's own turns and approvals instead of guessing from processes.
 - Setting: `server.activityProbe`
 - Default: off
-- PR: [#547](https://github.com/scuttletoby/t3code/pull/547)
+- PR: [#547](https://github.com/scuttletoby/t3code/pull/547), [#2731](https://github.com/scuttletoby/t3code/pull/2731)
