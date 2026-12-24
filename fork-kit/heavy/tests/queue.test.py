@@ -79,8 +79,8 @@ class FakeHost:
         os.makedirs(folder, exist_ok=True)
         files = {
             'memory.current': str((used_mb + cache_mb) * MB),
-            'memory.stat': f'anon {used_mb * MB}\nfile {cache_mb * MB}\nactive_file {cache_mb * MB}\n'
-                           f'inactive_file 0\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\n',
+            'memory.stat': f'anon {used_mb * MB}\nfile {cache_mb * MB}\nactive_file 0\n'
+                           f'inactive_file {cache_mb * MB}\nfile_mapped 0\nfile_dirty 0\nfile_writeback 0\n',
             'memory.swap.current': str(swap_mb * MB),
             'memory.pressure': f'some avg10=0.00 avg60={some60:.2f} avg300=0.00 total=1\n'
                                f'full avg10={full10:.2f} avg60=0.00 avg300=0.00 total=1\n',
@@ -245,6 +245,19 @@ class QueueTests(unittest.TestCase):
         facts = self.host.box.facts(self.cfg)
         self.assertEqual(facts['used'], 1500 * MB)
         self.assertEqual(facts['budget'], (5120 - 512) * MB)
+        # #2732: the one reading of every reader (capacity_readings.cgroup_held): half the active cache and half the
+        # reclaimable slab are free too (the numbers of the issue: 8325 MB current, 2634 held), plus the swap
+        stat = (f'anon {1094 * MB}\ninactive_file {4196 * MB}\nactive_file {596 * MB}\nfile_mapped {100 * MB}\n'
+                f'file_dirty {4 * MB}\nfile_writeback 0\nslab_reclaimable {2394 * MB}\n')
+        folder = self.host.cg_root + SLICE_CG
+        for name, text in (('memory.current', str(8325 * MB)), ('memory.stat', stat)):
+            with open(os.path.join(folder, name), 'w') as f:
+                f.write(text)
+        self.assertEqual(self.host.box.facts(self.cfg)['used'], (2634 + 500) * MB)
+        # a memory.stat cut short (no inactive_file line): all of memory.current is held, never room not known
+        with open(os.path.join(folder, 'memory.stat'), 'w') as f:
+            f.write(f'anon {1094 * MB}\n')
+        self.assertEqual(self.host.box.facts(self.cfg)['used'], (8325 + 500) * MB)
 
     def test_waits_with_reason_and_position_until_memory_frees(self):
         self.host.set_slice(used_mb=3500)
@@ -259,10 +272,43 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(t.state, 'admitted')
         self.assertEqual(len(polls), 5)
         self.assertEqual(len([m for m in self.lines if m.startswith('waiting')]), 1)   # printed on change only
-        self.assertIn('needs 3072 MB, room 1108 MB', self.lines[0])
+        self.assertIn('needs 3072 MB, room 1108 MB (held by heavy.slice budget)', self.lines[0])
         self.assertIn('position 1 of 1', self.lines[0])
         self.assertIn('admitted typecheck (3072 MB) after waiting 10s', self.lines[-1])
         self.assertEqual(self.host.log()[-1]['waitedS'], 10)
+
+    def test_every_user_sees_a_waiting_job_and_which_limit_holds_it(self):
+        """#2732: one user's `heavy queue` said "no queued jobs" while another user's jobs had waited half an hour. A
+        waiting job is on the board every user reads (kind, MB, age, why: never its command line) until admitted; an
+        entry of a process that is gone is dropped; no board (an older install) is said, never a crash."""
+        hq = self.hq()
+        board = self.host.box.board
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(hq.queue_main(self.q, []), 0)
+        self.assertIn("other users' waiting jobs: cannot be seen", out.getvalue())
+        os.makedirs(board)
+        os.chmod(board, 0o1777)
+        self.addCleanup(setattr, hq, 'BOARD_OWNER', hq.BOARD_OWNER)
+        hq.BOARD_OWNER = os.getuid()
+        gone = os.path.join(board, f'{os.getuid()}-9999999999.json')
+        with open(gone, 'w') as f:
+            f.write(json.dumps({'v': 1, 'kind': 'old', 'mb': 1, 'since': 0}))
+        self.host.set_slice(used_mb=3500)
+        seen = []
+
+        def look(clock):
+            seen.append(hq.board_read(board, self.clock.now()))
+            if len(seen) == 3:
+                self.host.set_slice(used_mb=500)
+        self.clock.hooks.append(look)
+        self.assertEqual(self.q.enter('typecheck', 3072, 's.scope', 'tsc --token=hush', 600).state, 'admitted')
+        self.assertEqual([(r['kind'], r['mb'], r['waitedS']) for r in seen[1]], [('typecheck', 3072, 4)])
+        self.assertIn('held by heavy.slice budget', seen[1][0]['why'])
+        self.assertNotIn('hush', json.dumps(seen))
+        self.assertFalse(os.path.exists(gone))
+        self.assertEqual(hq.board_read(board, self.clock.now()), [])            # admitted: off the board
+        self.assertEqual(hq.status(self.q)['others'], [])
 
     def test_a_waiting_line_is_printed_again_once_a_minute(self):
         self.host.set_slice(used_mb=4000)
@@ -2201,7 +2247,7 @@ MUTATIONS = {
                                            'test_one_high_run_among_many_low_ones_sets_the_reservation'),
     'stale temporary files': ('        _unlink(os.path.join(folder, name))\n', '        pass\n',
                               'test_temporary_files_of_killed_writers_are_removed'),
-    'cache is not used memory': ("max(current - max(droppable, 0), st.get('anon', 0)) + swap", 'current + swap',
+    'cache is not used memory': ('return (total if held is None else held) + swap', 'return total + swap',
                                  'test_used_counts_anon_and_swap_but_not_clean_cache'),
     'the wait limit': ('if waited >= wait_s:', 'if False:', 'test_gives_up_after_the_wait_and_leaves_no_ticket'),
     'garbled tickets count': ("return Ticket(name, {'v': None, 'kind': '?', 'mb': DEFAULT_MB, 'state': 'admitted',",
@@ -2220,7 +2266,7 @@ MUTATIONS = {
                                               '            if waited >= limit:',
                                               'test_a_job_without_kind_asks_under_the_queue_lock_and_keeps_it_once_free'),
     'heavy queue shows the capacity rule\'s answer beside its own room': (
-        "'capacity': capacity_answer(queue, rule), 'jobs': rows}", "'jobs': rows}",
+        "'capacity': capacity_answer(queue, rule), 'jobs': rows,", "'jobs': rows,",
         'test_queue_status_has_the_free_v1_memory_and_queue_fields'),
     'a plain waiter tries the lock LOCK_MIN even with --wait 0': (
         'max(min(start + limit, monotonic() + LOCK_STUCK), start + LOCK_MIN)', 'start + limit',
