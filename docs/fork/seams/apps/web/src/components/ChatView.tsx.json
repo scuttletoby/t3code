@@ -58,8 +58,8 @@
   "announced": {
     "since": "2026-12-24",
     "added": [
-      "import { useForkOrchestratorLink } from \"./fork/lineagePins/useForkOrchestratorLink\"; // Fork (#2714)",
-      "const forkLead = useForkOrchestratorLink(activeThread); // Fork (#2714)",
+      "import { useForkOrchestratorLink } from \"./fork/lineagePins/useForkOrchestratorLink\"; // Fork (sub-orchestrator link)",
+      "const forkLead = useForkOrchestratorLink(activeThread); // Fork (sub-orchestrator link)",
       "{...forkLead.header}",
       "{...forkLead.row}"
     ]
