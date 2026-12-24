@@ -9,7 +9,8 @@ input before. One file is both the Mac's launcher and its "walls" (the agent's `
   fits MB       exit 0 when a release job may start now: on AC power (a job on battery drains it, and caffeinate
                 keeps the Mac awake only on AC), MB of memory to spare (vm_stat: free, inactive and speculative pages,
                 less RESERVE_MB for the owner) and DISK_GB free beside ROOT; else 1, with why on stderr
-  ready VERSION exit 0 when the template's runner (TEMPLATE/.fork-fleet-version) is not older than VERSION
+  ready VERSION exit 0 when the template's runner (TEMPLATE/.fork-fleet-version) is not older than VERSION; when
+                the desk agent could not follow the host's kit (ROOT/kit-stays), it prints why, for the heartbeat
   refresh-net   nothing to do here (the Mac has no network walls: only the owner's own release runs reach it): exit 0
   start NAME    stdin: ACTIONS_RUNNER_INPUT_JITCONFIG=, FORK_FLEET_RUN= and FORK_FLEET_ATTEMPT=, nothing else. Clones
                 the template (APFS copy-on-write) to RUNS/NAME and starts its run.sh in a session of its own under
@@ -273,7 +274,8 @@ def fits(mb, root=ROOT, run=subprocess.run):
         return 'on battery'
     spare = spare_mb(run) - RESERVE_MB
     if spare < mb:
-        return f'{spare} MB to spare, the job needs {mb}'
+        return (f'memory: {mb - spare} MB short ({spare} MB to spare beside the owner\'s {RESERVE_MB}, '
+                f'the job needs {mb})')
     st = os.statvfs(root)
     if st.f_bavail * st.f_frsize < DISK_GB * 1024 ** 3:
         return f'less than {DISK_GB} GB free disk'
@@ -380,6 +382,18 @@ def refresh(root=ROOT, template=TEMPLATE, lock=LOCK, fetch=None):
         shutil.rmtree(new, ignore_errors=True)
 
 
+def kit_note(root=ROOT, kit=KIT):
+    """'kit SHA: why it is not the host's' when the desk agent left ROOT/kit-stays, else ''."""
+    try:
+        with open(os.path.join(root, 'kit-stays')) as f:
+            why = f.read(300).strip()
+        with open(os.path.join(kit, 'SOURCE')) as f:
+            own = f.read(40).strip()[:12] or '?'
+    except OSError:
+        return ''
+    return f'kit {own}: {why}\n' if why else ''
+
+
 # ---------------------------------------------------------------- main
 
 def main(argv=None, stdin=sys.stdin):
@@ -401,6 +415,7 @@ def main(argv=None, stdin=sys.stdin):
             if have < version_of(args[0]):
                 raise Refused(f'the runner template is actions/runner {".".join(map(str, have))}, older than the '
                               f'newest release {args[0]}: no runner starts until refresh renews it')
+            print(kit_note(), end='')
         elif verb == 'refresh-net' and not args:
             pass
         elif verb in ('start', 'stop') and len(args) == 1 and NAME.fullmatch(args[0]):
