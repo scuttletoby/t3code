@@ -150,13 +150,14 @@ def clone(src, dst):
 
 def job_env(dir, got, shared=SHARED):
     """All the runner and its job get: the JIT config, the run it is for, HOME and TMPDIR inside the copy (the job's
-    keychains, caches and settings go with it), the shared folder, the gate hook, and the owner's Rust toolchain (not
-    downloaded again per job)."""
+    keychains, caches and settings go with it), the shared folder, the gate hook, and the owner's cargo and rustup
+    binaries with a rustup home of the jobs' own in the shared folder: toolchains stay between jobs, and a job's
+    `rustup default` (dtolnay/rust-toolchain runs one) never changes the owner's default."""
     path = [os.path.join(HOME, '.cargo', 'bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin',
             '/usr/sbin', '/sbin']
     return {**got, 'HOME': os.path.join(dir, 'home'), 'TMPDIR': os.path.join(dir, 'tmp'),
             'FORK_FLEET_SHARED': shared, 'ACTIONS_RUNNER_HOOK_JOB_STARTED': HOOK, 'PATH': ':'.join(path), 'LANG': 'en_US.UTF-8',
-            'RUSTUP_HOME': os.path.join(HOME, '.rustup'), 'CARGO_HOME': os.path.join(HOME, '.cargo')}
+            'RUSTUP_HOME': os.path.join(shared, 'rustup'), 'CARGO_HOME': os.path.join(HOME, '.cargo')}
 
 
 def start(name, stdin, runs=RUNS, template=TEMPLATE, lock=LOCK, popen=subprocess.Popen):
