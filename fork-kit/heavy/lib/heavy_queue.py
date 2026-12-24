@@ -13,8 +13,9 @@ need more (never less). It is admitted when
 budget   the slice's memory.high (else memory.max, else machine-file budgetMb) minus headroomMb
 used     the slice's memory that cannot simply be dropped: memory.current minus clean file cache, at least its anon,
          plus its swap
-owed     for every admitted job: the part of its reservation it has not used yet (its scope's own `used`), so a
-         job that has not grown yet still holds its room, and a job that has grown is counted once
+owed     for every admitted job: the part of its reservation it has not used yet (its scope's own `used`, plus
+         the `used` of the containers it labelled, below), so a job that has not grown yet still holds its room,
+         and a job that has grown is counted once
 
 and the slice is not under memory pressure (full avg10 > pressureFull10 or some avg60 > pressureSome60), and the
 machine has swapFreeMinMb of swap free or, short of that, the capacity rule's memory pressure level of the machine
@@ -61,6 +62,17 @@ once one of them exited 0 with that figure, that step reserves its own highest x
 new step gets the kind's value. Sampling can miss a spike shorter than the
 interval, so a kind with short spikes should get a start value above its spikes.
 
+A job's containers (#2698): Docker starts a container in a cgroup of its own, outside the job's scope, so its
+memory is gone from MemAvailable while the job's reservation would still count as not used: counted twice, and
+jobs waited for room that was there. A container the command labelled with `heavy docker-label` is the job's: its
+heavy looks up the cgroups of those that run (bin/heavy ContainerWatch, only once the scope is noted as labelled)
+and notes them in this folder (c-<scope>.json, written whole by rename). Their `used` counts as the job's use here,
+in the capacity rule (lib/heavy_facts.py) and in the job's peak; a run with containers never lowers its step (a
+spike between two looks is not seen). Only a cgroup that names the container's id counts (a reused pid gives
+none), never the scope itself, a part of it or a folder above it. No note, one that cannot be read, a container
+without the label, a job that ended (its container is then outside every job, in MemAvailable only) or Docker
+missing or down: nothing is credited, the safe side (memory is never counted as free when it is not).
+
 Settings: the optional "queue" object in the machine file's "heavy" section (fork-kit/common/README.md); without
 the file or the key, the defaults below hold. Standard library only.
 """
@@ -84,6 +96,10 @@ DEFAULT_MB = 3072
 KIND_RE = re.compile(r'^(?=.{1,40}\Z)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*\Z')
 STEP_RE = re.compile(r'^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}\Z')
 TICKET_RE = re.compile(r'^t-([0-9]{1,15})-([0-9]{1,10})\.json\Z')
+NOTE_RE = re.compile(r'^c-([A-Za-z0-9_.:@-]{1,200}\.scope)\.json\Z')     # #2698: a job's container cgroups
+SCOPE_NAME_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
+CGROUP_PATH_RE = re.compile(r'^(?:/[A-Za-z0-9_.:@\\-]{1,255}){1,32}\Z')
+MAX_CONTAINERS = 64         # cgroups one note may name (more are not counted: the safe side)
 EXIT_GAVE_UP = 76
 STALL_ROOM_MB = 64          # roomMb must grow by at least this over the best seen to count as progress for --stall
 PRINT_EVERY = 60
@@ -397,6 +413,104 @@ class Box:
         folder = self.folder(scope) if scope else None
         return cgroup_used(folder) if folder else None
 
+    def containers_used(self, scope):
+        """#2698: what the running containers the job in `scope` labelled hold now (cgroup_used of each noted
+        cgroup), 0 without any or while the slice is not active (nothing to compare the cgroups with)."""
+        if not scope or not self.slice_cg:
+            return 0
+        own = self.slice_cg + '/' + scope
+        return sum(cgroup_used(self.cg_root + path) or 0 for path in container_cgroups(self.queue_dir, scope, own))
+
+
+def queue_folder(d):
+    """The queue folder d (and the one above it), made if missing; refused unless both are this user's own."""
+    parent = os.path.dirname(d)
+    base = os.path.dirname(parent)
+    if not os.path.isdir(base):
+        raise Refused(f'{base} is not there (heavy needs the systemd user manager, which makes it)')
+    for folder in (parent, d):
+        try:
+            os.mkdir(folder, 0o700)
+        except FileExistsError:
+            pass
+        st = os.lstat(folder)
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+            raise Refused(f'{folder}: not a folder of this user that only it can change; not using it')
+    return d
+
+
+# ---------- a job's containers (#2698) ----------
+
+def note_path(queue_dir, scope):
+    return os.path.join(queue_dir, f'c-{scope}.json')
+
+
+def container_cgroups(queue_dir, scope, own=None):
+    """The cgroups (below the cgroup root) of the containers the job in `scope` labelled, as its heavy noted them
+    (note_containers); [] without a note or with one that cannot be read. own: the scope's own cgroup; a noted
+    cgroup that is it, a part of it or a folder above it is left out (counted already, or more than the job), and
+    so is one inside another noted cgroup (counted with that one)."""
+    if not (isinstance(scope, str) and SCOPE_NAME_RE.match(scope)):
+        return []
+    try:
+        fd = os.open(note_path(queue_dir, scope), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return []
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return []
+        data = json.loads(os.read(fd, 65536).decode('utf-8'))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return []
+    finally:
+        os.close(fd)
+    paths = data.get('cgroups') if isinstance(data, dict) and data.get('v') == VERSION and \
+        data.get('scope') == scope else None
+    if not isinstance(paths, list) or len(paths) > MAX_CONTAINERS:
+        return []
+    paths = {p for p in paths if isinstance(p, str) and CGROUP_PATH_RE.match(p)
+             and not {'.', '..'} & set(p.split('/'))}
+    if own is not None:
+        paths = {p for p in paths if not (p == own or p.startswith(own + '/') or own.startswith(p + '/'))}
+    return sorted(p for p in paths if not any(p.startswith(q + '/') for q in paths))
+
+
+def note_containers(box, scope, cgroups):
+    """Note the cgroups of the running containers the job in `scope` labelled (bin/heavy ContainerWatch), whole by
+    rename, so a reader never sees half a note; none: the note goes. Notes of heavies that are gone go too."""
+    if not cgroups:
+        forget_containers(box, scope)
+        return
+    d = queue_folder(box.queue_dir)
+    _drop_stale_notes(d)
+    _replace(note_path(d, scope), json.dumps({'v': VERSION, 'scope': scope, 'pid': os.getpid(),
+                                               'cgroups': sorted(cgroups)}, sort_keys=True))
+
+
+def forget_containers(box, scope):
+    """The job ended: its note goes (one left by a heavy killed with -9 goes with the next note written)."""
+    _unlink(note_path(box.queue_dir, scope))
+
+
+def _drop_stale_notes(folder):
+    """Container notes whose heavy is gone (killed with -9: its scope ended since, or ends with its guard)."""
+    for name in os.listdir(folder):
+        if not NOTE_RE.match(name):
+            continue
+        path = os.path.join(folder, name)
+        try:
+            with open(path, 'rb') as f:
+                pid = json.loads(f.read(65536).decode('utf-8')).get('pid')
+            if type(pid) is not int or pid <= 0:
+                raise ValueError
+            os.kill(pid, 0)
+            continue                    # its heavy still runs
+        except ProcessLookupError:
+            pass
+        except (OSError, ValueError, UnicodeDecodeError, AttributeError):
+            continue                    # not ours to judge (unreadable, another user's pid): left alone
+        _unlink(path)
+
 
 # ---------- tickets ----------
 
@@ -432,20 +546,7 @@ class Queue:
     # ----- the folder and its lock -----
 
     def _folder(self):
-        d = self.box.queue_dir
-        parent = os.path.dirname(d)
-        base = os.path.dirname(parent)
-        if not os.path.isdir(base):
-            raise Refused(f'{base} is not there (heavy needs the systemd user manager, which makes it)')
-        for folder in (parent, d):
-            try:
-                os.mkdir(folder, 0o700)
-            except FileExistsError:
-                pass
-            st = os.lstat(folder)
-            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
-                raise Refused(f'{folder}: not a folder of this user that only it can change; not using it')
-        return d
+        return queue_folder(self.box.queue_dir)
 
     def pause(self, seconds):
         """Wait. While enter() holds the stop signals blocked, one that comes ends the wait with Stopped, raised
@@ -586,14 +687,16 @@ class Queue:
     # ----- the decision -----
 
     def use_of(self, admitted):
-        """(owed, used): for the admitted jobs, the part of their reservations not used yet, and what their scopes
-        use now."""
-        owed = used_now = 0
+        """(owed, used, outside): for the admitted jobs, the part of their reservations not used yet, what their
+        scopes use now, and what their labelled containers use now (outside the slice: #2698)."""
+        owed = used_now = outside_now = 0
         for t in admitted:
             used = self.box.scope_used(t.data.get('scope')) or 0
-            owed += max(0, t.mb * MB - used)
+            outside = self.box.containers_used(t.data.get('scope'))
+            owed += max(0, t.mb * MB - used - outside)
             used_now += used
-        return owed, used_now
+            outside_now += outside
+        return owed, used_now, outside_now
 
     def owed(self, admitted):
         return self.use_of(admitted)[0]
@@ -622,16 +725,17 @@ class Queue:
         cfg = self.cfg
         admitted = [t for t in live if t.state != 'waiting']
         waiting = [t for t in live if t.state == 'waiting']
-        owed, admitted_used = self.use_of(admitted)
+        owed, admitted_used, admitted_outside = self.use_of(admitted)
         budget, used, avail = facts['budget'], facts['used'], facts['avail']
         headroom, reserve = cfg['headroomMb'] * MB, cfg['vmReserveMb'] * MB
         slice_room = budget - used - owed
         box_room = None if avail is None else avail - reserve - owed
         room = slice_room if box_room is None else min(slice_room, box_room)
-        # the room once every admitted queued job has ended (their use and what they still owe come back)
+        # the room once every admitted queued job has ended (their use and what they still owe come back; heavy
+        # removes their labelled containers then, whose memory is outside the slice)
         room_after = budget - max(0, used - admitted_used)
         if avail is not None:
-            room_after = min(room_after, avail + admitted_used - reserve)
+            room_after = min(room_after, avail + admitted_used + admitted_outside - reserve)
         used_after = max(0, used - admitted_used)
         fig = {'budgetMb': _mb(budget), 'usedMb': _mb(used), 'owedMb': _mb(owed), 'roomMb': int(room // MB),
                'availMb': None if avail is None else _mb(avail)}
@@ -1242,7 +1346,7 @@ def _iso(t):
     return datetime.datetime.fromtimestamp(t, datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')
 
 
-TMP_RE = re.compile(r'^(peaks\.json|waits\.log)\.([0-9]{1,10})\.tmp\Z')
+TMP_RE = re.compile(r'^(peaks\.json|waits\.log|c-[A-Za-z0-9_.:@-]{1,200}\.scope\.json)\.([0-9]{1,10})\.tmp\Z')
 
 
 def _replace(path, text):
@@ -1444,19 +1548,27 @@ class Sampler:
         self.queue, self.ticket, self.peak = queue, ticket, 0
         self.status = None              # the command's wait status, which heavy sets before record()
         self.high_water = False         # the peak includes the kernel's high-water mark (no spike missed)
+        self.outside = False            # its labelled containers were seen using memory (#2698)
 
     def sample(self):
+        scope = self.ticket.data.get('scope')
         try:
-            used = self.queue.box.scope_used(self.ticket.data.get('scope'))
+            used = self.queue.box.scope_used(scope) or 0
         except Exception:
-            used = None
-        if used:
-            self.peak = max(self.peak, used)
+            used = 0
+        try:
+            outside = self.queue.box.containers_used(scope)
+        except Exception:
+            outside = 0
+        self.outside = self.outside or outside > 0
+        if used + outside:
+            self.peak = max(self.peak, used + outside)
 
     def record(self, wait=None, stopped=False):
         if self.peak:
             try:
-                ok = not stopped and self.high_water and self.status is not None and \
+                # a run with containers never lowers its step: no high-water mark covers them
+                ok = not stopped and self.high_water and not self.outside and self.status is not None and \
                     os.waitstatus_to_exitcode(self.status) == 0
             except ValueError:
                 ok = False
@@ -1492,11 +1604,15 @@ def status(queue, rule=None):
         owed = queue.owed([t for t in live if t.state != 'waiting'])
         rows = []
         for t in live:
-            used = queue.box.scope_used(t.data.get('scope')) if t.state != 'waiting' else None
+            used = outside = None
+            if t.state != 'waiting':
+                used = queue.box.scope_used(t.data.get('scope'))
+                outside = queue.box.containers_used(t.data.get('scope'))
+                used = None if used is None and not outside else (used or 0) + outside
             rows.append({'kind': t.kind, 'step': t.data.get('step'), 'mb': t.mb, 'state': t.state,
                          'pid': t.data.get('pid'),
                          'usedMb': None if used is None else _mb(used), 'since': t.data.get('since'),
-                         'note': t.note})
+                         'containersMb': None if outside is None else _mb(outside), 'note': t.note})
     room = facts['budget'] - facts['used'] - owed
     if facts['avail'] is not None:
         room = min(room, facts['avail'] - queue.cfg['vmReserveMb'] * MB - owed)
@@ -1553,7 +1669,8 @@ def queue_main(queue, argv, rule=None):
             n += 1
             print(f'  waiting #{n}  {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}')
         else:
-            using = '' if r['usedMb'] is None else f'  using {r["usedMb"]} MB'
+            using = '' if r['usedMb'] is None else f'  using {r["usedMb"]} MB' + \
+                (f' ({r["containersMb"]} in its containers)' if r['containersMb'] else '')
             print(f'  running     {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}{using}')
         if r['note']:
             print(f'    note: {r["note"]}')

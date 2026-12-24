@@ -49,6 +49,9 @@ Docker containers labelled with the scope (heavy docker-label) are removed then 
 
   heavy: removed N leftover containers (<names>)
 
+While the command runs, the cgroups of the running containers it labelled are looked up every 10 s and noted
+beside the queue's tickets: the memory queue and the capacity rule count their memory as the job's use (#2698).
+
 Nothing is printed when nothing was left. Docker is asked only when heavy docker-label noted the scope (in
 /run/user/<uid>/heavy/labelled), or when that folder is not usable. If heavy itself dies without cleaning up
 (kill -9 of heavy, its process group or its process tree, its caller's unit stopped, a CI runner's end-of-job kill;
@@ -108,6 +111,9 @@ DOCKER_DIRS = ('/usr/bin', '/bin', '/usr/local/bin')
 RUNTIME_ROOT = '/run/user'      # <root>/<uid>/heavy/labelled: the scopes `heavy docker-label` labelled a container for
 STATE_ROOT = ''                 # <root>/heavy/labelled: the same, where /run/user is out of reach ('' = ~/.local/state)
 DOCKER_TIMEOUT = 20
+CONTAINER_SECONDS = 10          # how often a running job that labelled a container looks its containers up (#2698)
+CONTAINER_TIMEOUT = 5           # each docker call of that look: a slow daemon delays heavy's next look, not the job
+PROC = '/proc'
 MAX_NAMES = 5
 DEFAULT_WAIT = math.inf         # a job waits for memory (--kind) or capacity (any job, #866) until it fits: a busy
                                 # machine is no reason to refuse it (#1891). --wait S ends it with exit 76
@@ -702,6 +708,125 @@ def say_containers(why, unit, removed, problem):
         say(f'{why}could not remove the containers of {unit} ({problem}); the leftover sweep looks again')
 
 
+def container_cgroups(docker, unit):
+    """#2698: the cgroups (below the cgroup root) of the running containers labelled as this scope's, or None when
+    Docker gave no answer. Only an exact label match counts, as in remove_containers."""
+    value = owner_value(unit)
+    try:
+        r = subprocess.run([docker, 'ps', '-q', '--no-trunc', '--filter', f'label={LABEL}={value}'],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CONTAINER_TIMEOUT)
+        if r.returncode != 0:
+            return None
+        ids = [i for i in r.stdout.split() if re.fullmatch(r'[0-9a-f]{64}', i)]
+        if not ids:
+            return []
+        r = subprocess.run([docker, 'inspect', '--type', 'container', *ids], stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, timeout=CONTAINER_TIMEOUT)
+        found = json.loads(r.stdout or '[]')      # one gone since `ps` is left out (exit 1, the rest printed)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    out = set()
+    for c in found if isinstance(found, list) else []:
+        try:
+            if ((c.get('Config') or {}).get('Labels') or {}).get(LABEL) != value or c['Id'] not in ids:
+                continue
+            pid = (c.get('State') or {}).get('Pid')
+            path = container_cgroup(pid, c['Id']) if type(pid) is int and pid > 0 else None
+        except (AttributeError, KeyError, TypeError):
+            continue
+        if path:
+            out.add(path)
+    return sorted(out)
+
+
+def container_cgroup(pid, cid):
+    """The cgroup of container cid, from its process's /proc/<pid>/cgroup (the v2 line), cut at the deepest folder
+    that names the id (docker-<id>.scope, <id>, libpod-<id>.scope; a container with its own init below it too).
+    None when no folder names it: the pid ended and was reused, or an engine names its cgroups otherwise (then its
+    memory is not counted as the job's, the safe side)."""
+    try:
+        with open(f'{PROC}/{pid}/cgroup') as f:
+            text = f.read()
+    except OSError:
+        return None
+    for line in text.splitlines():
+        if line.startswith('0::/'):
+            parts = line[3:].split('/')
+            for i in range(len(parts) - 1, 0, -1):
+                if cid in parts[i]:
+                    return '/'.join(parts[:i + 1])
+    return None
+
+
+class ContainerWatch:
+    """#2698: Docker starts a container in a cgroup of its own, outside the job's scope, so the queue saw the
+    job's reservation as not used while the container's memory was already gone from the machine: counted twice.
+    Every CONTAINER_SECONDS while the command runs, once the scope is noted as labelled (`heavy docker-label`: a run
+    without containers never asks Docker), heavy looks up the cgroups of the running containers labelled as this
+    scope's and notes them beside the queue's tickets (lib/heavy_queue.py note_containers); the queue, the capacity
+    rule and the job's peak count their memory as the job's use. Docker without an answer: the last note stands
+    (a cgroup that ended reads as nothing). The note goes when the job ends (done). It has the sampler's interface
+    and calls the inner sampler (the queue's, the Measurer) after its own look, so a peak includes a new container.
+    It never raises: a look that fails is no reason to fail the job."""
+
+    def __init__(self, hq, box, docker, unit, marks, inner=None, monotonic=time.monotonic):
+        self.hq, self.box, self.docker, self.unit, self.marks = hq, box, docker, unit, marks
+        self.inner, self.monotonic = inner, monotonic
+        self.due, self.noted, self._status = 0.0, None, None
+
+    @property
+    def interval(self):
+        return CONTAINER_SECONDS if self.inner is None else min(CONTAINER_SECONDS, self.inner.interval)
+
+    @property
+    def status(self):
+        return self._status if self.inner is None else self.inner.status
+
+    @status.setter
+    def status(self, value):
+        self._status = value
+        if self.inner is not None:
+            self.inner.status = value
+
+    def sample(self):
+        if self.monotonic() >= self.due:
+            self.due = self.monotonic() + CONTAINER_SECONDS
+            self.look()
+        if self.inner is not None:
+            self.inner.sample()
+
+    def ended(self):
+        """The command ended: no more Docker calls (heavy asks Docker once more only to remove the containers); the
+        last note stands for the last looks of the inner sampler."""
+        self.due = math.inf
+
+    def look(self):
+        try:
+            if not (self.marks and labelled(self.marks, self.unit)):
+                return              # no note (or no folder to tell): no Docker call, nothing counted
+            found = container_cgroups(self.docker, self.unit)
+            if found is None or found == self.noted:
+                return
+            self.hq.note_containers(self.box, self.unit, found)
+            self.noted = found
+        except Exception:
+            pass
+
+    def record(self, wait=None):
+        if self.inner is not None:
+            self.inner.record(wait)
+
+    def record_soon(self):
+        if self.inner is not None:
+            self.inner.record_soon()
+
+    def done(self):
+        try:
+            self.hq.forget_containers(self.box, self.unit)
+        except Exception:
+            pass
+
+
 class ScopeGuard:
     """heavy's guard: a process outside the scope that cleans up when heavy cannot. heavy tells it "done" once heavy
     itself has cleaned up; when heavy goes away without that (kill -9, a crash, its caller's unit stopped, a CI
@@ -1281,6 +1406,15 @@ def run(argv, cfg, job=None):
             sampler = hm.Measurer(box, unit, measure_kind, hm.state_dir(), hq.cgroup_used, inner=sampler, out=say)
         except Exception as e:      # the measurement is never a reason not to run the job
             say(f'not recording the memory of {measure_kind}: {e}')
+    watch_box = None
+    if not keep and not nested and docker_tool():     # #2698: its labelled containers count as the job's use
+        try:
+            hq = queue_module() if queue is None else hq
+            watch_box = queue.box if queue is not None else hq.Box(
+                cfg['slice'], slice_cg, None, cg_root=cgroup_root(), queue_root=queue_root(),
+                resolve=lambda: slice_cgroup(systemctl, cfg['slice']))
+        except Exception as e:      # never a reason not to run the job: its containers are counted twice, as before
+            say(f'not counting the containers of {unit} as its use: {e}')
     started = None
     if admission is not None:
         def started(child):
@@ -1289,7 +1423,8 @@ def run(argv, cfg, job=None):
             finally:
                 admission.drop()
     try:
-        return run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask, started)
+        return run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask, started,
+                         watch_box=watch_box, hq=hq if watch_box is not None else None)
     finally:
         if admission is not None:
             admission.drop()
@@ -1297,7 +1432,8 @@ def run(argv, cfg, job=None):
             hq.release(queue, ticket)
 
 
-def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask=None, started=None):
+def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask=None, started=None,
+              watch_box=None, hq=None):
     signal_waits()      # a kit that cannot load it fails here, before any signal is blocked or a guard exists
     ignored = [s for s in WATCH + FORWARD if signal.getsignal(s) == signal.SIG_IGN]
     watch = [s for s in WATCH if s not in ignored]
@@ -1311,6 +1447,9 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
     docker = docker_tool()
     marks = marks_dirs()    # also without Docker: a note `heavy docker-label` leaves is forgotten at the end
     give_marks(env, marks)
+    containers = None
+    if docker and watch_box is not None:
+        containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler)
     # a kept scope outlives heavy on purpose: no guard for it (the command still dies with heavy)
     guard = None if keep else ScopeGuard(systemctl, docker, unit, grace, marks, systemd_run, env)
     probe = GroupProbe(list(WATCH + FORWARD))
@@ -1332,6 +1471,8 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
                               marks)
     finally:
         probe.close()
+        if containers is not None:  # the job ended: its containers are its no more (removed, or outside every job)
+            containers.done()
         if guard is not None:       # an error on the way: heavy cleaned up nothing, the guard does
             guard.abandon()
 
@@ -1401,6 +1542,8 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             return finish(got, got)
 
     if sampler is not None:             # one more look before the leftovers stop; every run teaches the queue,
+        if isinstance(sampler, ContainerWatch):
+            sampler.ended()
         sampler.sample()                # failed and killed ones too (the reservation only ever goes up)
         if status is not None:          # after a signal to heavy only a short try for the lock: it wants out
             sampler.status = status     # the exit code goes into the measured record

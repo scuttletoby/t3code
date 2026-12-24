@@ -218,10 +218,10 @@ its scope as a job).
   `heavy facts` run of its own. Skipped on a machine without swap. budget
   = the slice's `memory.high` (else `memory.max`, else `budgetMb`) minus `headroomMb`; used = the slice's memory
   that is not clean cache, plus its swap (cache that can be dropped does not count); owed = for each admitted job,
-  the part of its reservation its scope has not used yet (so a job that has not grown yet still holds its room, and
-  one that has is counted once). Not counted: memory other tools have promised but not used yet, and plain `heavy`
-  jobs before they grow (their real use is in `used`). A machine that has its own check for that sets
-  `admitCommand`.
+  the part of its reservation its scope and its labelled containers have not used yet (so a job that has not grown
+  yet still holds its room, and one that has is counted once; containers: below). Not counted: memory other tools
+  have promised but not used yet, and plain `heavy` jobs before they grow (their real use is in `used`). A machine
+  that has its own check for that sets `admitCommand`.
 - **Capacity rule:** after the queue's own rule says yes, the job must also be free by the machine's capacity rule
   (`heavy facts --kind <kind> --step <step> --mb <reservation> --fresh`; a fresh reading, so a job admitted a second
   ago counts). Not free is not now, as for the admit command (below: the job keeps its place, the jobs behind it keep
@@ -356,6 +356,38 @@ and how much memory each starts with, so a project can drop its own build-slot l
 - The count comes from the live tickets, so a job that dies, is killed or ends with a reboot frees its place at
   the next look, and a rerun counts again from what runs now. Lowering `maxJobs` stops nothing that runs: new jobs
   of the class wait until fewer run. A garbled ticket counts in no class (its memory still counts).
+
+### A job's containers count as its use (#2698)
+
+Docker starts a container in a cgroup of its own (rootless Docker's `user.slice/docker-<id>.scope` under the
+user's manager, rootful Docker's `system.slice/docker-<id>.scope`), never in the job's scope. Its memory is gone
+from the machine's available memory at once, while the job's scope uses a few MB: the job's whole reservation
+counted as "reserved, not yet used" on top, so its memory was counted twice and other jobs waited for room that was
+there (one measured job: 3072 MB reserved, 11 MB shown in use, its container 1.67 GiB).
+
+A container the command labels with `heavy docker-label` (below: the same label heavy removes it by) is the job's.
+While the command runs, its heavy looks up the cgroups of those that run every 10 s, once the scope is noted as
+labelled (a run that labelled nothing never asks Docker), and notes them in
+`/run/user/<uid>/heavy-queue/<slice>/c-<scope>.json`. The queue (owed, `heavy queue`'s `using N MB (M in its
+containers)`), the capacity rule (the job's demand in `heavy facts`) and the job's peak count their memory as the
+job's. Label every container a job starts:
+
+```
+docker run -d --label "$(heavy docker-label)" mariadb:11
+```
+
+| Case                                                                 | What happens                                                                                                    |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| a container without the label, or with another scope's               | not the job's: counted as before (its memory in the machine's reading, the job owes all)                        |
+| a job without containers                                             | no note, no Docker call                                                                                         |
+| a container that outlives its job (`HEAVY_KEEP=1`, a failed removal) | the job's note goes when it ends: the container's memory is in the machine's reading only, counted once         |
+| Docker missing, stopped or slow (5 s per call)                       | no note, or the last one stands (a container that stopped reads as nothing)                                     |
+| the container's pid ended and was reused                             | only a cgroup that names the container's id counts: nothing credited                                            |
+| a noted cgroup that is the job's scope, part of it or above it       | not counted again                                                                                               |
+| containers already running when this version is installed            | a job started by the older heavy writes no note: counted twice until it ends, as before                         |
+| an install stopped half-way, or an older heavy beside this one       | an older reader ignores the notes (counted twice, the safe side); a note is written whole by rename             |
+| heavy killed with `-9`                                               | the note stays while the job's processes hold its ticket; the next note written drops notes whose heavy is gone |
+| a run with containers and a step                                     | its peak includes them; it never lowers its step (no high-water mark covers them)                               |
 
 ### The queue runs again, stops half-way, or meets old or empty state
 
@@ -835,7 +867,13 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   for an agent's own scope whose slot its gate started with a kind (`delegate_task`'s role), which are the runs
   the server learns from; `packages/shared/src/capacity/agent-units.json` is the one list of agent names and tags
   both read. A live tagged scope owes its own kind's cost whatever is asked (a light agent the learned light cost); a terminal, the
-  preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run. A scope that is surely gone becomes one finished run of its kind, and writers and light agents
+  preview browser, a shared (Codex) or untagged agent scope owes as a writer but is never a run of a kind.
+  **Untagged agents (#1816):** an agent's own scope without a kind (`t3code-claude-<8 hex>.scope`: an orchestrator,
+  the assistant, a thread a person started) keeps its runs in `agent-runs-untagged.json` (the same format and rule,
+  a file of its own, so no kit ever mixes them into the tagged writers' cost). Once its project has 10 such runs in
+  the window, an untagged agent there owes what they give; until then its project's writer cost, as before (one
+  measured case: two orchestrator threads charged 3072 MB each, the learned cost of the project's writers that run
+  tests and builds, while they used about 250 MB, held both kept growths, 5376 MB). A scope that is surely gone becomes one finished run of its kind, and writers and light agents
   are learned apart, so light runs never lower the writer cost. As in T3's gate, a run whose readings span less
   than 30 s (read once, a failed start) counts only when it used more than its kind's cost, and never lowers it. Each kind costs what T3's own agent learning
   gives for its runs (the p95 of the runs that ended in the last 24 hours: the top 5 % left out, at least one run,
@@ -846,9 +884,11 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   `peakS`, the seconds from its first reading to the reading that saw its peak (#1816: how long agents take to reach
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. **Growth at once (#1816 item 6):** a reading also writes,
-  at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "agentsMb",
-  "availableMb"}`, the live agents, the tagged ones, how far each tagged one is above its kind's usual use (largest
-  first, at most 8), the demand of T3's agents slice and the machine's MemAvailable (2 MB, then it moves to `.1`). A run's peak has no duration, so the runs cannot show how many agents are above their
+  at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "untagged",
+  "otherGrowMb", "agentsMb", "availableMb"}`, the live agents, the tagged ones, how far each tagged one is above its
+  kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
+  growth was not seen), the demand of T3's agents slice and the machine's MemAvailable. What agents start outside
+  their scope (Docker containers, `systemd-run` units) is in none of these (2 MB, then it moves to `.1`). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
   follow. Neither learning nor the rule reads it. **Per project (#882):** each run also
   keeps its agent's `project`, an opaque key (a hash, never a path) of the working folder of the scope's first
@@ -1063,9 +1103,9 @@ slice's judgement:
 The answer's numbers are those of the judgement that refuses, else of the one with less free memory. A NOT OK holds
 20 s for callers that name the same slice only (`:box=<slice>` in the hold's question).
 
-**Containers outside heavy.** Their memory is counted where it is used: the machine's available memory (and a
-container's own `memory.max`, read as the reader's container cap) already leaves out what every container holds
-now. What a container may still grow into is not: most have no limit, and their cgroups sit in places that differ
+**Containers outside heavy.** A heavy job's labelled containers count as its use (#2698, Memory queue above). Any
+other container's memory is counted where it is used: the machine's available memory (and a container's own
+`memory.max`, read as the reader's container cap) already leaves out what every container holds now. What a container may still grow into is not: most have no limit, and their cgroups sit in places that differ
 by engine (rootful Docker's `system.slice/docker-<id>.scope`, rootless Docker's under its user's manager, Podman's
 `libpod-*`, Kubernetes' `kubepods`), so no cheap and general read gives a budget. To keep room for them, give their
 slice a hold (`heavy.capacity.holds`, below) where it is one fixed cgroup outside the user managers, or a

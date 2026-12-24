@@ -72,7 +72,10 @@ that window (none: the start cost, never an old highest), never above 4x it; a r
 lowers it. Per project (#882): each run keeps its agent's project (agent_project, an opaque key), and a project
 with 10 runs in the window costs what its own runs give; every other agent, and a new one outside an agent scope,
 costs the machine-wide value (per_project). A live agent scope owes its
-unit's kind (none named: a writer). Other users' agents cost the start cost, never a learned one. A missing, broken,
+unit's kind (none named: a writer). An untagged agent's own scope (an agent name, no kind: an orchestrator, the
+assistant, a thread a person started; #1816) keeps its runs in agent-runs-untagged.json, never with the tagged
+ones; once its project has 10 such runs in the window, an untagged agent there costs what they give, else its
+project's writer cost as before. Other users' agents cost the start cost, never a learned one. A missing, broken,
 older or newer file is no runs (the start cost; a v2 file's runs have no time, so they count as old, while its live
 scopes are kept); a busy file lock skips learning once.
 """
@@ -1258,6 +1261,21 @@ def empty_cgroup(folder):
 CLOCK_TICKS = os.sysconf('SC_CLK_TCK')     # /proc/<pid>/stat start times count these since boot
 
 
+def with_containers(host, where, heavy_box, scope, demand):
+    """#2698: a job's demand with what its labelled containers hold (anon + shmem + swap of each cgroup its heavy
+    noted, where['containers']: lib/heavy_queue.py container_cgroups), which Docker keeps outside its scope. A demand
+    that is not a number (None: owes its whole cost; False: no job) stays as it is; a container that cannot be read
+    adds nothing (the safe side)."""
+    reader = where.get('containers')
+    if reader is None or not cr.is_num(demand):
+        return demand
+    for path in reader(scope, cg(heavy_box + '/' + scope)):
+        mb = rd.read_piece_demand(host, 'v2', path).get('demandMb')
+        if cr.is_num(mb) and mb > 0:
+            demand += mb
+    return demand
+
+
 def scope_demand(host, folder, empty=None):
     """A live piece's demand in MB (None: owes its whole cost), or False when its cgroup has ended or has no process
     left in it (empty_cgroup; the folder is added to `empty`). For scopes found by listing a folder only: a ticket's
@@ -1563,6 +1581,9 @@ def darwin_agents(host, uid):
 AGENT_RUNS_FILE = 'agent-runs-v4.json'          # #882 D5: the peaks of this user's finished agent scopes; its own
 #                                                 file since v4 (#2641): no kit before v4 writes it, so none drops
 #                                                 its runs' projects while both run (jobs started before an update)
+AGENT_RUNS_OTHER_FILE = 'agent-runs-untagged.json'   # #1816: the runs of untagged agent scopes (no kind in the unit:
+#                                                 orchestrators, the assistant, threads a person started), the same
+#                                                 format; no older kit reads it, so none mixes them into a kind's cost
 LEGACY_AGENT_RUNS_FILE = 'agent-runs.json'      # v2/v3, which kits before v4 keep writing: read only to start the v4
 #                                                 file, never written
 AGENT_RUNS_VERSION = 4                          # v4: v3 in its own file; v3: runs {mb, atMs[, peakS][, project]}; v2:
@@ -1898,15 +1919,16 @@ def learn_agents(rule, path, seen, notes, now_s=None):
     return costs
 
 
-def record_growth(rule, path, seen, agents, now_s, agents_mb=None, available_mb=None):
+def record_growth(rule, path, seen, agents, now_s, agents_mb=None, available_mb=None, seen_other=None):
     """#1816 item 6: one line in agent-growth.jsonl, at most every AGENT_GROWTH_SECONDS: how many agents were live
     (`agents`, every agent piece), how many of them are tagged (`seen`, learn_agents' readings), and the largest
     `growMb` of the tagged ones: their demand above their kind's usual use (cr.usual_mb), the part owed_of keeps
     room for in whole growths (max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) of them). That many agents
     above their usual at once is what tunes agentsPerKeptGrowth; the runs' peaks do not show it (a peak has no
     duration). agents_mb: the demand of T3's agents slice (all agents, tool children too); available_mb: the
-    machine's MemAvailable: so short dips show next to the agents' growth (None: unknown). Never read by the rule.
-    Never blocks the answer: an error writes nothing this time."""
+    machine's MemAvailable: so short dips show next to the agents' growth (None: unknown). seen_other: the untagged
+    agents (#1816: `untagged`, their growth `otherGrowMb`, above the usual use of the kind they are charged as).
+    Never read by the rule. Never blocks the answer: an error writes nothing this time."""
     try:
         try:
             st = os.stat(path, follow_symlinks=False)
@@ -1916,10 +1938,13 @@ def record_growth(rule, path, seen, agents, now_s, agents_mb=None, available_mb=
                 os.replace(path, path + '.1')
         except FileNotFoundError:
             pass
-        grow = sorted((max(0, math.ceil(r['mb'] - cr.usual_mb(rule, r['kind']))) for r in seen.values()
-                       if r.get('kind') in rule['kinds']), reverse=True)
+        def growths(readings):
+            return sorted((max(0, math.ceil(r['mb'] - cr.usual_mb(rule, r['kind']))) for r in readings.values()
+                           if r.get('kind') in rule['kinds']), reverse=True)
+        grow, other = growths(seen), growths(seen_other or {})
         line = json.dumps({'atS': math.floor(now_s), 'agents': agents, 'tagged': len(grow),
-                           'growMb': [g for g in grow if g > 0][:AGENT_GROWTH_TOP],
+                           'growMb': [g for g in grow if g > 0][:AGENT_GROWTH_TOP], 'untagged': len(other),
+                           'otherGrowMb': [g for g in other if g > 0][:AGENT_GROWTH_TOP],
                            'agentsMb': math.ceil(agents_mb) if cr.is_num(agents_mb) else None,
                            'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None},
                           separators=(',', ':'))
@@ -1964,6 +1989,7 @@ def read_machine(rule, where, carry, now):
         if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
             # an admitted job whose scope is not there (yet) owes its whole cost: it is never dropped
             demand = rd.read_piece_demand(host, 'v2', cg(heavy_box + '/' + scope)).get('demandMb')
+            demand = with_containers(host, where, heavy_box, scope, demand)
             owners.update(dict.fromkeys(scope_pids(heavy_box + '/' + scope), len(pieces)))
         rk = ticket_kind(rule, t['kind'])
         decl = t.get('mb')
@@ -1989,7 +2015,7 @@ def read_machine(rule, where, carry, now):
             notes.append(f'{heavy_box} cannot be listed ({e.strerror}): plain heavy jobs not counted')
             full, tier = False, 'basic'
         for n in plain:
-            demand = scope_demand(host, f'{heavy_box}/{n}', empty)
+            demand = with_containers(host, where, heavy_box, n, scope_demand(host, f'{heavy_box}/{n}', empty))
             if demand is not False and heavy_gone(f'{heavy_box}/{n}', manager):
                 orphaned.append(n)      # #2624: its memory is in the machine's reading already; it owes nothing more
             elif demand is not False:
@@ -1997,7 +2023,7 @@ def read_machine(rule, where, carry, now):
                 pieces.append({'kind': unknown_job, 'demandMb': demand, 'declaredMb': unknown_job_mb, 'scope': n})
                 running += 1
     own_jobs = running
-    agents, agent_box, seen = 0, None, {}
+    agents, agent_box, seen, seen_other, untagged = 0, None, {}, {}, []
     if mine:
         scopes, agent_box, more = agent_scopes(manager)
         notes += more
@@ -2020,6 +2046,11 @@ def read_machine(rule, where, carry, now):
                 # a writer near the cap. No or an unreadable memory.stat: nothing learned (the cost stays).
                 if unit and unit[1] and cr.is_num(demand) and demand > 0:
                     seen[s] = dict({'kind': unit[1], 'mb': demand}, **({'project': project} if project else {}))
+                elif unit and unit[0] in agent_units()['agents'] and cr.is_num(demand) and demand > 0:
+                    # #1816: an untagged agent (an orchestrator, the assistant, a thread a person started) learns
+                    # its own runs, in a file of its own (AGENT_RUNS_OTHER_FILE): never the tagged writers' cost
+                    seen_other[s] = dict({'kind': kind, 'mb': demand}, **({'project': project} if project else {}))
+                    untagged.append(pieces[-1])
     if tier == 'macos':
         found = darwin_agents(host, uid)
         if found is None:
@@ -2050,9 +2081,15 @@ def read_machine(rule, where, carry, now):
                      f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
     if mine and where.get('agentRuns'):         # #882 D5: what this user's agents really use (their own scopes)
         learned = dict(learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes, now.timestamp()))
+        other = learn_agents(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_RUNS_OTHER_FILE),
+                             seen_other, learned_notes, now.timestamp())
+        for piece in untagged:
+            own = ((other.get(piece['kind']) or {}).get('projects') or {}).get(piece.get('project'))
+            if cr.is_num(own):          # only a project with AGENT_RUNS_TO_LOWER runs of its untagged agents
+                piece['untaggedMb'] = own
         box_mb = scope_demand(host, agent_box) if agent_box else None
         record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), seen, agents,
-                      now.timestamp(), box_mb if cr.is_num(box_mb) else None, m.get('availableMb'))
+                      now.timestamp(), box_mb if cr.is_num(box_mb) else None, m.get('availableMb'), seen_other)
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
         rk = ask_kind(rule, kind)
         return cr.cost_of(rule, rk, kind_learned(rule, learned, kind, rk), None)['mb']
@@ -2302,15 +2339,18 @@ def per_project(rule, facts, learned):
     size is a floor of the cost): each agent owes, and its growth share is, what agents of its own project grow to.
     Off: the facts and agent_learned as they are."""
     agent = agent_learned(rule, learned)
-    if not (any(isinstance(v, dict) and v.get('projects') for v in agent.values())
-            and isinstance(facts.get('pieces'), list)):
+    listed = isinstance(facts.get('pieces'), list)
+    untagged = listed and any(isinstance(p, dict) and cr.is_num(p.get('untaggedMb')) for p in facts['pieces'])
+    if not ((any(isinstance(v, dict) and v.get('projects') for v in agent.values()) or untagged) and listed):
         return facts, agent, False
     pieces = []
     for p in facts['pieces']:
         if isinstance(p, dict) and isinstance(p.get('kind'), str) and p.get('unlearned') is not True:
             k = cr.capacity_kind(rule, p['kind'])
             if k in agent:
-                p = dict(p, declaredMb=own_agent_cost(rule, learned, k, p.get('project')))
+                # #1816: an untagged agent whose project's untagged agents have learned costs what they use
+                own = p['untaggedMb'] if cr.is_num(p.get('untaggedMb')) else None
+                p = dict(p, declaredMb=own if own is not None else own_agent_cost(rule, learned, k, p.get('project')))
         pieces.append(p)
     return dict(facts, pieces=pieces), {k: {'mb': 1} for k in agent}, True
 
@@ -3036,6 +3076,8 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
                  'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE),
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
                  'reserveDir': reserve_dir()}
+        if hasattr(hq, 'container_cgroups'):    # #2698: what each job's labelled containers hold counts as its use
+            where['containers'] = lambda scope, own: hq.container_cgroups(where['queueDir'], scope, own)
         # the machine file: under HEAVY_FACTS_ROOT too (tests: a fake machine, which also fakes all of /proc and /sys)
         mf = hq.machine_file
         settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
