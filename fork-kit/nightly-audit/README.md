@@ -156,7 +156,9 @@ nightly-audit plan [--project NAME] [--now 2026-12-19T01:05:00Z]        # what a
 nightly-audit status                                                    # markers and the open night per project
 ```
 
-The timer runs a copy, so it does not follow main by itself: run the installer again from an up-to-date checkout
-after a change here. The gardener's install-drift check reports a copy that is not main's (its `userCopies` option).
+`status` reads no GitHub and changes nothing; the installer checks the settings with it (a `plan` costs hundreds of
+calls of the shared rate limit, #2724). The timer runs a copy, so it does not follow main by itself: run the
+installer again from an up-to-date checkout after a change here. The gardener's install-drift check reports a copy
+that is not main's (its `userCopies` option).
 
 Tests: `python3 -I -B fork-kit/nightly-audit/tests/audit.test.py`.

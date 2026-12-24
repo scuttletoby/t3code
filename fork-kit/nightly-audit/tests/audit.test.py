@@ -835,6 +835,9 @@ class Night(unittest.TestCase):
         with open(timer) as f:
             self.assertIn('Persistent=true', f.read())
         self.assertEqual(calls[-1][-1], 'fork-nightly-audit.timer')
+        # The settings are checked by `status`, which reads no GitHub; a `plan` cost hundreds of calls (#2724).
+        self.assertEqual(calls[0][4:6], ['status', '--config'])
+        self.assertFalse([c for c in calls if 'plan' in c])
         copy = os.path.join(home, *installer.HOME_DIR, 'bin', 'nightly-audit')
         done = subprocess.run([sys.executable, '-I', '-B', copy, '--help'], capture_output=True, text=True)
         self.assertEqual(done.returncode, 0, done.stderr)

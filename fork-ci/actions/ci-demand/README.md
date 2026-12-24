@@ -51,6 +51,7 @@ Two choices to keep in mind when comparing before and after:
 | `--reserve N`          | stop once the rate limit has fewer than N left, so other tools keep working (default 20% of the limit)  |
 | `--max-share PCT`      | send at most PCT% of the limit in one rate-limit window, as the token is shared (default 10; 100: none) |
 | `--max-wait S`         | wait at most S seconds for a rate-limit window to reset; a longer wait stops the run (default 120)      |
+| `--share-file FILE`    | one `--max-share` for all processes of a run naming FILE, each counting its answers in it (no Windows)  |
 | `--max-skipped-runs N` | skip at most N runs whose jobs page fails with a server error in one call; one more aborts (default 10) |
 
 ## What it guarantees
@@ -67,6 +68,12 @@ Two choices to keep in mind when comparing before and after:
   run. The default reserve is 20% of the token's hourly limit: 1000 of a user's 5000, 200 of a workflow
   `GITHUB_TOKEN`'s 1000, so it also runs inside a workflow; the default share, 10%, is 500 of 5000 an hour. A
   nightly job that may take hours passes a long `--max-wait` (3600) so it spreads its reads over the windows.
+  A run of several processes (several projects, the caller's own export) passes them one `--share-file`: each
+  counts its answers there under a file lock, `{"v": 1, "window": <X-RateLimit-Reset>, "spent": N}`, so the share
+  holds for the whole run. A file of an older window counts from 0 (a run stopped half-way or yesterday's run); a
+  damaged one counts as the whole share (the run waits for the next window); one that cannot be written stops the
+  run (`INCOMPLETE`). Each process can send one answer more than the share, as it learns the window from an answer.
+  Another tool can count in the same file through `Api(..., share_file=FILE).get(endpoint, 'list')`.
   Server errors and network trouble are retried three times with back-off. If a single run's jobs page still returns
   HTTP 5xx after retries, that run is skipped (logged on stderr, counted in `runs_without_jobs`, marked `INCOMPLETE`,
   exit 3) so the remaining runs still finish; three consecutive live runs failing with 5xx (a cache hit does not reset
