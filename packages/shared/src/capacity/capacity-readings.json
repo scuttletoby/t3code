@@ -338,6 +338,40 @@
       }
     },
     {
+      "name": "container limit, reclaimable cache and slab (#2732)",
+      "why": "the numbers of #2732 at a 9216 MB limit: current 8325 MB; free = inactive_file 4196 + min(half of active_file 596 = 298, clean file 4196 + 596 - mapped 100 - dirty 4 - writeback 0 = 4688, less 4196) = 4494, + half of slab_reclaimable 2394 = 1197: 5691; held 8325 - 5691 = 2634, so available min(6886, 9216 - 2634 = 6582)",
+      "host": "linux-container",
+      "patch": {
+        "files": {
+          "/sys/fs/cgroup/memory.max": "9663676416\n",
+          "/sys/fs/cgroup/memory.current": "8729395200\n",
+          "/sys/fs/cgroup/memory.stat": "anon 1147142144\nfile 5024776192\nkernel 2621440000\ninactive_file 4399824896\nactive_file 624951296\nfile_mapped 104857600\nfile_dirty 4194304\nfile_writeback 0\nslab_reclaimable 2510290944\n"
+        }
+      },
+      "read": "machine",
+      "expect": {
+        "totalMb": 9216,
+        "availableMb": 6582
+      }
+    },
+    {
+      "name": "container limit, no file_mapped line",
+      "why": "without one of active_file, file_mapped, file_dirty, file_writeback the active cache counts as held (as before #2732); slab_reclaimable still half: free 4196 + 1197 = 5393, held 8325 - 5393 = 2932, available 9216 - 2932 = 6284",
+      "host": "linux-container",
+      "patch": {
+        "files": {
+          "/sys/fs/cgroup/memory.max": "9663676416\n",
+          "/sys/fs/cgroup/memory.current": "8729395200\n",
+          "/sys/fs/cgroup/memory.stat": "anon 1147142144\nfile 5024776192\nkernel 2621440000\ninactive_file 4399824896\nactive_file 624951296\nfile_dirty 4194304\nfile_writeback 0\nslab_reclaimable 2510290944\n"
+        }
+      },
+      "read": "machine",
+      "expect": {
+        "totalMb": 9216,
+        "availableMb": 6284
+      }
+    },
+    {
       "name": "container without limits",
       "why": "memory.max 'max' and cpu.max 'max 100000': the machine's own numbers",
       "host": "linux-container",

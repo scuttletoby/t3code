@@ -95,12 +95,47 @@ def _cgroup_version(host):
     return None if v1['error'] == 'missing' else 'unreadable'
 
 
+# memory.stat names of the memory a cgroup can give back (#2732), cgroup v2 and v1 (v1 has no slab line)
+HELD_KEYS = {False: ('inactive_file', 'active_file', 'file_mapped', 'file_dirty', 'file_writeback',
+                     'slab_reclaimable'),
+             True: ('total_inactive_file', 'total_active_file', 'total_mapped_file', 'total_dirty',
+                    'total_writeback', None)}
+
+
+def cgroup_held(current, stat, v1=False):
+    """#2732: the bytes of a cgroup's use (current: the text of memory.current, v1 memory.usage_in_bytes) it cannot
+    simply give back, from the text of its memory.stat; None when that cannot be worked out (current or the
+    inactive_file line missing or broken: busy, never room). The one reading of "used" for every place that has a
+    cgroup's use (the container root here, a box's limits, heavy facts' caps, heavy's queue; capacityReadings.ts
+    cgroupHeldBytes the same).
+
+    Given back, counted as free: all of inactive_file (cold page cache the kernel drops first, as before), half of
+    the clean active file cache and half of slab_reclaimable (dentries and inodes). Not all of those two: part of
+    them is what the running work uses right now (open files, a build's sources), and dropping it means reading it
+    again, so the kernel's own MemAvailable keeps up to half of page cache and reclaimable slab back for the same
+    reason; a cgroup has no watermark to size that part, so half it is. File cache that is mapped, dirty or being
+    written back is never free (at most the clean cache counts). A line that is missing (an older kernel, cgroup
+    v1 has no slab line) adds nothing: the reading of before it, never more room."""
+    now = _one_number(current)
+    if now is None or stat is None:
+        return None
+    inactive_k, active_k, mapped_k, dirty_k, wb_k, slab_k = HELD_KEYS[bool(v1)]
+    inactive = _stat_bytes(stat, inactive_k)
+    if inactive is None:
+        return None
+    free = inactive
+    active, mapped, dirty, wb = (_stat_bytes(stat, k) for k in (active_k, mapped_k, dirty_k, wb_k))
+    if None not in (active, mapped, dirty, wb):
+        free = min(inactive + active // 2, max(0, inactive + active - mapped - dirty - wb))
+    slab = _stat_bytes(stat, slab_k) if slab_k else None
+    if slab is not None:
+        free += slab // 2
+    return max(0, now - free)
+
+
 def _container_memory(host, cgroup, total_bytes):
     """The cgroup root's memory limit: None none, 'unreadable' unknown, else {limitBytes, usedBytes}."""
-    def used(current, stat, inactive_key):
-        now = _one_number(current)
-        inactive = None if stat is None else _stat_bytes(stat, inactive_key)
-        return None if now is None or inactive is None else max(0, now - inactive)
+    used = cgroup_held
     if cgroup == 'unreadable':
         return 'unreadable'
     if cgroup == 'v2':
@@ -113,7 +148,7 @@ def _container_memory(host, cgroup, total_bytes):
         if limit is None:
             return 'unreadable'
         return {'limitBytes': limit, 'usedBytes': used(_text_of(host, f'{CGROUP}/memory.current'),
-                                                        _text_of(host, f'{CGROUP}/memory.stat'), 'inactive_file')}
+                                                        _text_of(host, f'{CGROUP}/memory.stat'), False)}
     if cgroup == 'v1':
         lim = _read_text(host, f'{CGROUP}/memory/memory.limit_in_bytes')
         if 'error' in lim:
@@ -127,7 +162,7 @@ def _container_memory(host, cgroup, total_bytes):
             return None
         return {'limitBytes': limit,
                 'usedBytes': used(_text_of(host, f'{CGROUP}/memory/memory.usage_in_bytes'),
-                                  _text_of(host, f'{CGROUP}/memory/memory.stat'), 'total_inactive_file')}
+                                  _text_of(host, f'{CGROUP}/memory/memory.stat'), True)}
     return None
 
 
