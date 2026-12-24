@@ -41,7 +41,8 @@ def found(text):
 
 def refusal(what, phrase):
     """The one-paragraph refusal; its first sentence is the rule."""
-    return (f'{RULE}. Refused: {what} gates its work on "{phrase}". The capacity check is the one gate: '
-            '`t3-capacity <MB> && <command>` (or heavy, which waits for room itself) before a build or test run; on '
-            'NOT OK do lighter work and check again on the next wake. Take the condition out of the brief and start '
+    return (f'{RULE}. Refused: {what} gates its work on "{phrase}". The machine\'s capacity rule is the one gate: '
+            'run a build or test run through `heavy`, which waits for room itself (a server or agent outside heavy: '
+            '`t3-capacity <MB> && <command>`; on NOT OK do lighter work and check again on the next wake). Take the '
+            'condition out of the brief and start '
             'it again; a brief that only describes code which reads the load quotes that phrase in a code span.')
