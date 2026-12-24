@@ -164,17 +164,12 @@ export function activityReason(activity: AutoUpdateActivity): string | null {
   return busy.length === 0 ? null : busy.join(", ");
 }
 
-/** One thread's work, from the same projection startup recovery reads. Background work is the larger
- * of the thread list's pending count and the work open on any provider thread (openBackgroundWork),
- * so a build an older provider session still runs after the turn settled is counted. Pull request
- * watches are left out: they survive a restart. */
-export function threadActivity(
-  projection: Pick<
-    ProjectionStore.ProjectionRuntimeRecoveryState,
-    "thread" | "runs" | "runtimeRequests" | "providerThreads" | "turnItems"
-  >,
-): AutoUpdateActivity {
+/** One thread's work, from the projection startup recovery reads. Background work is the larger of the
+ * thread list's pending count and openBackgroundWork, so an older session's build counts after the turn
+ * settled. Left out, as they survive a restart: pull request watches and tasks on other machines. */
+export function threadActivity(projection: ThreadProjection): AutoUpdateActivity {
   const runs = projection.runs.filter((run) => run.status !== "rolled_back");
+  const remote = openRemoteDelegates(projection);
   return {
     ...noActivity,
     activeRuns: runs.filter(
@@ -194,27 +189,80 @@ export function threadActivity(
         providerThreads: projection.providerThreads,
         turnItems: projection.turnItems,
         activeProviderThreadId: projection.thread.activeProviderThreadId,
-      }).length,
-      openBackgroundWork(projection),
+      }).filter((task) => !remote.has(task.taskId)).length,
+      openBackgroundWork(projection, remote).size,
     ),
   };
 }
 
-type ThreadProjection = Parameters<typeof threadActivity>[0];
+type ThreadProjection = Pick<
+  ProjectionStore.ProjectionRuntimeRecoveryState,
+  "thread" | "runs" | "runtimeRequests" | "providerThreads" | "turnItems"
+>;
 
 /**
- * Background work a thread has open now, whatever its turns are doing: the provider's task roster and
- * the command, subagent and tool items still running. Unlike the thread list's pending count it does
- * not wait for the latest turn to settle, so a build started from a turn that is still running or
- * queued counts; a command the running turn waits on counts too (a stop would kill it as well).
+ * Open tasks this thread delegated to another machine (`delegate_task` with a target environment), by
+ * task id. A restart here does not hurt them: they run there, and the next start follows each again
+ * and brings its result to the parent, also when it ended while T3 was down or that machine is
+ * offline at the start (RemoteDelegation.start, fork/remoteCompletionDelivery.test.ts).
  */
-function openBackgroundWork(projection: ThreadProjection): number {
-  const open = new Set<string>();
+function openRemoteDelegates(projection: ThreadProjection): ReadonlySet<string> {
+  const remote = new Set<string>();
+  for (const item of pendingBackgroundTurnItems({
+    turnItems: projection.turnItems,
+    runs: projection.runs,
+  })) {
+    if (
+      item.type === "subagent" &&
+      item.origin === "app_owned" &&
+      item.childThreadId === null &&
+      item.remoteChild !== undefined
+    ) {
+      remote.add(item.subagentId);
+    }
+  }
+  return remote;
+}
+
+/** One piece of background work that holds a thread, as the activity probe names it. */
+export interface BackgroundHold {
+  /** `command`, `monitor`, `subagent`, `tool`, or the kind a provider's task roster gives. */
+  readonly kind: string;
+  /** Its title, command or prompt, shortened; missing when it has none. */
+  readonly description?: string;
+}
+
+const HOLD_DESCRIPTION_MAX = 80;
+
+const shortDescription = (text: unknown): string | undefined => {
+  if (typeof text !== "string") return undefined;
+  const flat = text.replace(/\s+/g, " ").trim();
+  if (flat === "") return undefined;
+  return flat.length <= HOLD_DESCRIPTION_MAX ? flat : `${flat.slice(0, HOLD_DESCRIPTION_MAX - 1)}…`;
+};
+
+const hold = (kind: string, description: unknown): BackgroundHold => {
+  const short = shortDescription(description);
+  return short === undefined ? { kind } : { kind, description: short };
+};
+
+/**
+ * Background work open now by task id, whatever the turns do (a stop would kill it): every provider
+ * roster and the command, subagent and tool items still running, even under a running or queued turn.
+ * Tasks on other machines (`remote`) are left out.
+ */
+function openBackgroundWork(
+  projection: ThreadProjection,
+  remote: ReadonlySet<string>,
+): ReadonlyMap<string, BackgroundHold> {
+  const open = new Map<string, BackgroundHold>();
   // Every provider thread's roster, not only the active one: after a provider hand-off or a scheduled
   // fresh run the old session stays up with its build still running, and a stop would kill it.
   for (const providerThread of projection.providerThreads) {
     for (const task of providerThread.pendingBackgroundTasks ?? []) {
-      if (task.taskId.length > 0) open.add(task.taskId);
+      if (task.taskId.length > 0 && !remote.has(task.taskId)) {
+        open.set(task.taskId, hold(task.kind, task.description));
+      }
     }
   }
   for (const item of pendingBackgroundTurnItems({
@@ -223,12 +271,23 @@ function openBackgroundWork(projection: ThreadProjection): number {
   })) {
     // The task id the roster would use for it, so one task is not counted twice.
     const delegated = item.type === "subagent" && item.origin === "app_owned";
-    open.add(
-      (delegated ? item.subagentId : undefined) || item.nativeItemRef?.nativeId || String(item.id),
+    const id =
+      (delegated ? item.subagentId : undefined) || item.nativeItemRef?.nativeId || String(item.id);
+    if (remote.has(id) || open.has(id)) continue;
+    open.set(
+      id,
+      item.type === "command_execution"
+        ? hold(item.monitor === true ? "monitor" : "command", item.title || item.input)
+        : item.type === "subagent"
+          ? hold("subagent", item.title || item.prompt)
+          : hold("tool", item.title || (item.type === "dynamic_tool" ? item.toolName : undefined)),
     );
   }
-  return open.size;
+  return open;
 }
+
+/** At most this many pieces of background work are named per thread; the count says how many. */
+const HOLDS_PER_THREAD = 5;
 
 /** One thread's work as the activity probe lists it (fork/activityProbe.ts): only threads with some. */
 export interface BusyThread {
@@ -243,24 +302,37 @@ export interface BusyThread {
    * when it is above 0. Older builds of this fork do not send it.
    */
   readonly openBackgroundTasks: number;
+  /** The thread's title, so a reader can say who holds T3 (issue 2627). Older builds do not send it. */
+  readonly title: string;
+  /** Its open tasks on other machines: not counted as busy. Older builds count them as background tasks. */
+  readonly remoteDelegates: number;
+  /** What its open background work is, the first few. Older builds do not send it. */
+  readonly backgroundWork: ReadonlyArray<BackgroundHold>;
 }
 
 /** The thread's entry in the activity probe's `busyThreads`. */
 export function busyThread(threadId: string, projection: ThreadProjection): BusyThread {
   const { activeRuns, queuedRuns, pendingRequests, backgroundTasks } = threadActivity(projection);
+  const remote = openRemoteDelegates(projection);
+  const open = openBackgroundWork(projection, remote);
   return {
     threadId,
     activeRuns,
     queuedRuns,
     pendingRequests,
     backgroundTasks,
-    openBackgroundTasks: openBackgroundWork(projection),
+    openBackgroundTasks: open.size,
+    title: projection.thread.title,
+    remoteDelegates: remote.size,
+    backgroundWork: [...open.values()].slice(0, HOLDS_PER_THREAD),
   };
 }
 
 /** The counts and, for a reader that leaves some threads out, which threads hold them. */
 export interface ActivityBreakdown extends AutoUpdateActivity {
   readonly busyThreads: ReadonlyArray<BusyThread>;
+  /** Open tasks delegated to other machines, on every thread: a restart does not hurt them. */
+  readonly remoteDelegates: number;
 }
 
 const addActivity = (left: AutoUpdateActivity, right: AutoUpdateActivity): AutoUpdateActivity => ({
@@ -851,7 +923,8 @@ export const makeActivityBreakdown = Effect.fn("cloud.auto_update.makeActivityBr
       const busyThreads = threads.filter(
         (thread) => activityReason({ ...noActivity, ...thread }) !== null,
       );
-      return { ...total, terminalCommands: yield* terminalCommands, busyThreads };
+      const remoteDelegates = threads.reduce((sum, thread) => sum + thread.remoteDelegates, 0);
+      return { ...total, terminalCommands: yield* terminalCommands, busyThreads, remoteDelegates };
     });
   },
 );
@@ -861,7 +934,13 @@ export const makeActivityCounter = (input: Parameters<typeof makeActivityBreakdo
   makeActivityBreakdown(input).pipe(
     Effect.map((count) =>
       count.pipe(
-        Effect.map(({ busyThreads: _busyThreads, ...activity }): AutoUpdateActivity => activity),
+        Effect.map(
+          ({
+            busyThreads: _busyThreads,
+            remoteDelegates: _remoteDelegates,
+            ...activity
+          }): AutoUpdateActivity => activity,
+        ),
       ),
     ),
   );

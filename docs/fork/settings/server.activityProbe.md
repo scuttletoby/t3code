@@ -47,7 +47,19 @@ The answer's `activity.busyThreads` lists the threads that hold work (thread id,
 and `openBackgroundTasks`; same probe version: the fields were added, none changed).
 `openBackgroundTasks` is the background work open now on any of the thread's provider sessions, even
 while a turn runs or is queued; `backgroundTasks` is never below it, so a build an older session still
-runs after the turn settled keeps the thread busy and listed.
+runs after the turn settled keeps the thread busy and listed. Each entry also carries the thread's
+`title` and `backgroundWork` (the first five pieces of its open background work, each a `kind` such
+as `command`, `monitor`, `subagent` or `tool` and a shortened `description`), and the reader's busy
+`reason` names the first threads that hold T3 and what they run (`...; held by "title" (id): 1
+background task: command "..."`), so a wait that cannot end (a command waiting for this very switch)
+is seen at once ([#2627](https://github.com/scuttletoby/t3code/issues/2627)).
+
+Tasks delegated to another machine (`delegate_task` with a target environment) do not make T3 busy:
+they run there, a restart does not stop them, and the next start follows each again and brings its
+result to its parent, also when it ended while T3 was down or that machine is offline at the start.
+They are counted apart in `activity.remoteDelegates` (and per thread), never in `backgroundTasks`; a
+quiet reading mentions them. A build older than this counts them as background tasks, so it stays
+busy as before.
 With `--always-on-threads <id,id>` the reader leaves those threads' running, queued and waiting
 turns and pending requests out, for an orchestrator that is always on and would otherwise keep T3
 busy for ever, but only for a thread whose `openBackgroundTasks` is 0; every terminal command still
