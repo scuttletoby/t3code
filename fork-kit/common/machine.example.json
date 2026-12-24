@@ -346,7 +346,12 @@
         }
       ]
     },
-    "pollLoop": { "enabled": true, "maxSleepSeconds": 120, "loopSleepSeconds": 5 },
+    "pollLoop": {
+      "enabled": true,
+      "maxSleepSeconds": 120,
+      "loopSleepSeconds": 5,
+      "heavyWrappers": []
+    },
     "overseerGuard": {
       "logOnly": true,
       "callCapSeconds": 30,
