@@ -214,7 +214,7 @@ const LensReportTool = Tool.make("lens_report", {
 // threads group and the narrow read group (fork/mcpProfile.ts), so the assistant keeps it.
 const ThreadRolesTool = Tool.make("t3_thread_roles", {
   description:
-    "List the threads that hold a role on this server: the assistant and each project's orchestrator. A row with a problem holds no role now.",
+    "Threads that hold a role on this server: the assistant, each orchestrator and sub-orchestrator. A row with a problem holds no role now.",
   // No `parameters`: Tool.EmptyParams serializes to `type: "object"`; an empty Schema.Struct({})
   // does not, and clients then reject the whole server (worktree/tools.ts).
   success: ThreadRolesToolResult,
