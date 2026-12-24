@@ -548,8 +548,9 @@ it.live("the link is down when the child ends: the end arrives once the link is 
   }).pipe(Effect.scoped),
 );
 
+// Issue 2627: why a restart may go ahead while a parent here waits for a task on another machine.
 it.live(
-  "the parent server restarts while the child runs: the next start follows it to its end",
+  "the parent server restarts while the child runs: the next start follows it to its end, also with the machine there offline at the start",
   () =>
     Effect.gen(function* () {
       const there = yield* makeBox;
@@ -561,10 +562,17 @@ it.live(
           return yield* delegate(before);
         }),
       );
-      // The task ends there while the parent server is down.
-      yield* there.update({ status: "completed", reply });
+      // The task ends there while the parent server is down, and the machine there is offline
+      // when the parent server starts again.
+      yield* there.update({ status: "completed", reply, reachable: false });
       const after = yield* makeParentServer(database, there);
       yield* after.remote.start();
+      yield* Queue.take(there.failed);
+      expect((yield* parentView(after, taskId)).task?.result).toBeNull();
+      expect(yield* after.projections.getOpenRemoteDelegatedTasks).toHaveLength(1);
+      // Once it answers again, the end arrives and wakes the parent once.
+      yield* there.update({ reachable: true });
+      yield* there.step;
       expectDeliveredOnce(yield* awaitResult(after, taskId), taskId, reply);
       yield* expectNothingToFollow(after);
     }).pipe(Effect.scoped),
