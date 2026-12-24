@@ -111,6 +111,10 @@ class Install(FakeHost):
         self.assertEqual(self.config(), {'version': 1, 'slice': 'heavy.slice', 'grace_seconds': 30})
         self.assertFalse(os.path.exists(self.path('/etc/systemd/user')))
         self.assertEqual(self.run_main('self-check')[0], 0)
+        # #2732: every user's waiting jobs: a sticky folder open to all, made again at each boot by systemd-tmpfiles
+        self.assertEqual(os.lstat(self.path('/run/heavy-waiting')).st_mode & 0o7777, 0o1777)
+        with open(self.path('/etc/tmpfiles.d/heavy.conf')) as f:
+            self.assertIn('\nd /run/heavy-waiting 1777 root root -\n', f.read())
         # the installed wrapper runs from its version folder
         r = subprocess.run([sys.executable, '-I', '-B', self.path(f'/usr/local/libexec/heavy/versions/{SHA1}/bin/heavy'),
                             '--help'], capture_output=True, text=True, timeout=60)
@@ -153,6 +157,7 @@ class Install(FakeHost):
         self.assertEqual(os.stat(old).st_mode & 0o777, 0o755)
         self.assertFalse(os.path.exists(self.path('/usr/local/libexec/heavy')))
         self.assertFalse(os.path.exists(self.path('/etc/heavy')))
+        self.assertFalse(os.path.exists(self.path('/etc/tmpfiles.d/heavy.conf')))
         self.assertEqual(self.run_main('uninstall')[0], 0)            # again: nothing left, still fine
 
     def test_fresh_install_links_t3_capacity_to_the_release(self):
