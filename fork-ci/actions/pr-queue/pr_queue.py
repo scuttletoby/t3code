@@ -168,6 +168,9 @@ FSCK_KNOWN = '.fsck-known'
 # Beside STATE: an unreadable plan kept aside (STATE.bad, STATE.bad-<ns>: keep_bad), and which of those were told once
 # through notify_command (report_bad).
 BAD, TOLD_BAD = '.bad', '.told-bad'
+# Beside STATE: each "never reported" notice the queue posted, [{repo, pr, head, check, comment url}], so a later run
+# edits it once the check reports after all (settle_never, #2717).
+TOLD_NEVER = '.told-never'
 # Beside STATE: every workflow run (repository#run id) the queue ever asked GitHub to re-run (old_red), and every head
 # check (repository#head-check head config blob) it re-ran because the config changed (rejudge), written before
 # the request. STATE itself is only a stopped run's plan (any content there is finished first), so not in it.
@@ -1139,6 +1142,7 @@ class Queue:
         self.later, self.fetch_error, self.fsck_said = None, '', ''   # check_later, fetch, objects_problem
         self.rebuilt = False   # this run downloaded the cache from scratch (fetch_again): never a second time
         self.dry = True   # run() sets it: only a real run writes the NOTES cache
+        self.own_workflow = None   # later_own_run: the workflow id of GITHUB_RUN_ID, read once
         self.not_yet = set()   # the NOTES keys this process made NOT_YET: only a later run's empty read makes them ""
         self.unknown = 'the queue could not fetch from GitHub'   # why fetch_checked knows nothing (PR comment words)
         self.review = lens.Review(cfg.bot_logins, cfg.override_prefix, cfg.override_association,
@@ -1663,11 +1667,12 @@ class Queue:
         return {name: state for name, (_, state) in newest.items()}
 
     def workflow_runs(self, head):
-        """The workflow runs on commit `head` (status, workflowName), or None when GitHub could not say (printed)."""
+        """The workflow runs on commit `head` (status, workflowName, updatedAt), or None when GitHub could not say
+        (printed)."""
         if not SHA.fullmatch(head or ''):
             return None
         r = self.gh('run', 'list', '--repo', self.repo, '--commit', head, '--limit', '50', '--json',
-                    'status,workflowName')
+                    'status,workflowName,updatedAt')
         if r.returncode != 0:
             print(f'gh run list --commit {head[:12]} failed: {r.stderr.strip()[:200]}')
             return None
@@ -1709,7 +1714,47 @@ class Queue:
         gate = self.cfg.head_check if self.cfg.head_check_app else None
         if missing == [gate]:   # no workflow of the head posts it: the gate's run lists on the default branch
             return gate, GATE_NOT_YET
+        later = self.later_own_run(p['number'], [x for x in runs if not own or x.get('workflowName') != own])
+        if later is None or later:   # unknown, or a later run of the queue's workflow may still post it
+            return None
         return next(m for m in missing if m != gate), NEVER
+
+    def later_own_run(self, n, runs):
+        """Whether a run of the queue's own workflow (GITHUB_WORKFLOW) that was created after the head's last workflow
+        run ended (`runs`: the head's runs, all ended) is still queued or running; None when GitHub could not say
+        (printed). A job of that workflow may post a required check from the default branch (a caller's gate job before
+        the queue job), and no run of the default branch lists on the head: once the head's CI ends, the check is
+        missing until such a run's job posts it. The run the kick starts then often waits in the concurrency group
+        behind the run judging now, which started before the CI ended (#2717). No fixed wait: the later run either
+        posts the check or ends, and the queue then judges again. This run counts as one that had its chance: its
+        jobs before the queue's ran (a job that posts a check after the queue job is never waited for). False without
+        GITHUB_RUN_ID (not in Actions) or when no head run says when it ended: as before."""
+        rid = os.environ.get('GITHUB_RUN_ID') or ''
+        ended = max((x.get('updatedAt') or '' for x in runs), default='')
+        if not rid.isdigit() or not ended:
+            return False
+        if self.own_workflow is None:
+            r = self.gh('api', f'repos/{self.repo}/actions/runs/{rid}', '--jq', '.workflow_id')
+            wid = r.stdout.strip() if r.returncode == 0 else ''
+            if not wid.isdigit():
+                print(f'#{n}: the workflow of this run {rid} could not be read: {r.stderr.strip()[:200] or wid[:80]}')
+                return None
+            self.own_workflow = wid
+        r = self.gh('api', f'repos/{self.repo}/actions/workflows/{self.own_workflow}/runs?created=%3E%3D{ended}'
+                    '&per_page=100', '--jq', '[.workflow_runs[] | {id, status}]')
+        try:
+            later = json.loads(r.stdout) if r.returncode == 0 else None
+            if not isinstance(later, list) or not all(isinstance(x, dict) for x in later):
+                raise ValueError
+        except ValueError:
+            print(f'#{n}: the runs of this workflow since its head\'s CI ended ({ended}) could not be read: '
+                  f'{r.stderr.strip()[:200] or "no list"}: waiting')
+            return None
+        going = sorted(str(x.get('id')) for x in later if str(x.get('id')) != rid and x.get('status') != 'completed')
+        if going:
+            print(f'#{n}: a required check is missing, but run {", ".join(going)} of this workflow started after its '
+                  f'head\'s CI ended ({ended}) and may post it: waiting')
+        return bool(going)
 
     def old_reds(self, p):
         """{name: failed runs} of each required check whose newest run passed while an older run of the same name on
@@ -2126,7 +2171,8 @@ class Queue:
             print(f'#{n}: could not comment: {r.stderr.strip()[:300]}')
             return
         self.notify(n, (pr.get('headRefOid') or '').lower(), kind, reason, link)
-        return True   # posted by this call: old_red's record that this head's run is re-run
+        return r.stdout.strip() or True   # posted by this call (gh prints the comment's URL): old_red's record that
+        # this head's run is re-run, and record_never's link to the comment
 
     def notify(self, n, head, kind, reason, link=None):
         """Run the config's notify_command for a notice tell() just posted, or for an unreadable plan report_bad() just
@@ -2210,7 +2256,10 @@ class Queue:
         also = '.'
         if check == self.cfg.head_check and what == 'is red':
             also = f', or if a new lens read or override covers this head: `{self.cfg.ready(n)}`.'
-        return self.tell(n, head, f'required check {check} {what}', fix + also, kind=kind, link=link)
+        said = self.tell(n, head, f'required check {check} {what}', fix + also, kind=kind, link=link)
+        if what == NEVER and isinstance(said, str):   # settle_never edits it if the check reports later
+            self.record_never(n, head, check, said)
+        return said
 
     @staticmethod
     def check_link(p, check):
@@ -2350,6 +2399,70 @@ class Queue:
             keep = {k: v for k, v in cache.items() if kept(k)}
             if keep != cache:
                 self.write_notes(keep)
+        self.settle_never(prs)
+
+    def settle_never(self, prs):
+        """Under the lock, with every open PR listed: each "never reported" notice the queue posted (TOLD_NEVER) whose
+        check the PR's head shows now is edited to say no push is needed for it (a later run of a workflow posted it,
+        #2717), and its record goes; a record of a PR no longer open or whose head moved goes as it is (a push or a
+        merge settled it). The edit keeps the notice's mark, so the same head is not told again. A failed edit keeps
+        the record for the next run; a record that cannot be read or written is left as it is (only a cleanup)."""
+        path = self.state + TOLD_NEVER
+        if not os.path.lexists(path):
+            return
+        try:
+            told = json.loads(read_own(path) or 'null')
+            if not isinstance(told, list) or not all(isinstance(t, dict) for t in told):
+                raise ValueError
+        except ValueError:
+            print(f'::warning::pr-queue: {path} is not a record the queue wrote: its notices are not settled')
+            return
+        open_heads = {p.get('number'): p for p in prs}
+        keep = []
+        for t in told:
+            if t.get('repo') != self.repo.lower():
+                keep.append(t)
+                continue
+            p = open_heads.get(t.get('pr'))
+            if not p or (p.get('headRefOid') or '').lower() != t.get('head'):
+                continue
+            check, n = t.get('check'), t.get('pr')
+            if check not in self.required_now(p.get('statusCheckRollup') or []):
+                keep.append(t)
+                continue
+            m = re.search(r'#issuecomment-(\d+)$', t.get('comment') or '')
+            body = (f'pr_queue: required check {check} {NEVER} on {t["head"][:12]}, said an earlier run, but it has '
+                    'reported on this head since: no push is needed for it. The queue judges this PR by that check '
+                    'now.')
+            r = self.gh_write('api', '-X', 'PATCH', f'repos/{self.repo}/issues/comments/{m[1]}', '-f',
+                              f'body={body}') if m else None
+            if r is not None and r.returncode != 0:
+                print(f'#{n}: its notice that {check} never reported could not be edited, tried again next run: '
+                      f'{r.stderr.strip()[:200]}')
+                keep.append(t)
+            elif r is not None:
+                print(f'#{n}: {check} reported after its notice: the notice now says no push is needed')
+        if keep != told:
+            try:
+                write_text(path, json.dumps(keep))
+            except OSError as e:
+                print(f'::warning::pr-queue: could not write {path} ({e})')
+
+    def record_never(self, n, head, check, url):
+        """Note a "never reported" notice just posted (TOLD_NEVER), for settle_never. Not written: it is never edited
+        (printed)."""
+        path = self.state + TOLD_NEVER
+        try:
+            text = read_own(path) if os.path.lexists(path) else '[]'
+            if text is None:   # a link, another user's file: never written over (as NOTES)
+                raise ValueError('not a file the queue wrote')
+            told = json.loads(text)
+            told = told if isinstance(told, list) else []
+            write_text(path, json.dumps(told + [{'repo': self.repo.lower(), 'pr': n, 'head': head.lower(),
+                                                 'check': check, 'comment': url}]))
+        except (OSError, ValueError) as e:
+            print(f'::warning::pr-queue: could not note the notice on #{n} in {path} ({e}): it is not edited if '
+                  f'{check} reports later')
 
     def commit_checks(self, expr, cache):
         """(oid, required_now of its checks) of commit `expr` (a sha or refs/heads/<base>), read once per run (`cache`);
