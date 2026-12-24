@@ -1483,7 +1483,7 @@ def main(argv, out=sys.stdout, err=sys.stderr, gh=None):
     a = ap.parse_args(argv)
     try:
         host = load_host(expand(a.config))
-        audit = Audit(host, gh=gh, now=now_utc(a.now), out=out, dry=a.command == 'plan')
+        audit = Audit(host, gh=gh, now=now_utc(a.now), out=out, dry=a.command != 'run')   # plan, status: change nothing
     except (Problem, ValueError) as e:
         print(f'nightly-audit: {e}', file=err)
         return 2
