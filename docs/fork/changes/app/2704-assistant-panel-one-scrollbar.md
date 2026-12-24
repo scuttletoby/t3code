@@ -1,0 +1,5 @@
+- Change: Only the messages scroll in the assistant's panel, with one scrollbar that ends above the face. Before, the whole chat inside the panel could also move by 13 pixels and drew a second scrollbar beside the first.
+- Why: The panel pushed its message box a little below the chat's own edge to sit nearer the panel's bottom line, and that made the whole chat too tall for its room. Now the air under the box is smaller instead.
+- Setting: none of its own (`server.assistant`)
+- Default: on, but nothing changes until a thread holds the assistant role (`server.assistant`, off)
+- PR: [#2704](https://github.com/scuttletoby/t3code/issues/2704)
