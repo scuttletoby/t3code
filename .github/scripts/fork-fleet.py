@@ -50,7 +50,7 @@ refuses any job but the run and attempt its runner was made for, or one that bre
 Runner.Worker, so no later step runs, `if: always()` ones included.
 Standard library only: a fleet host copies this file and CONFIG, nothing else.
 """
-import argparse, calendar, http.client, json, os, re, secrets, signal, subprocess, sys, tempfile, time
+import argparse, calendar, hashlib, http.client, json, os, re, secrets, signal, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -780,21 +780,130 @@ def gate(cfg, env, stop=stop_job, release_check=release_commit_refused):
 
 # ---------------------------------------------------------------- GitHub
 
+ETAG = re.compile(r'(?:W/)?"[\x21\x23-\x7e]{1,200}"')   # an entity tag as GitHub sends it, weak or strong
+CACHE_KEEP = 24 * 3600   # seconds an answer nobody asked for again stays in the shared cache
+
+
+class ETagCache:
+    """GET answers with their ETag, one file per URL in a folder that every dispatcher on this host shares (its lock
+    folder, #2724): the next read of the same URL asks with If-None-Match, and GitHub's 304 for an answer that has not
+    changed does not count against the token's hourly limit. So a list one pool's dispatcher read is free for the other
+    pool's, and an unchanged one is free every pass. The ETag only ever saves the body: GitHub decides each time, so an
+    old entry (another process, a restart, another pool) is either confirmed by a 304 or replaced by a full answer.
+    An entry that is unreadable, half written, for another URL or without a body is no entry: a full read. Each file
+    is written whole (a temporary file renamed over it), so a reader sees the old answer or the new one."""
+
+    def __init__(self, folder):
+        self.folder = folder
+
+    def path(self, url):
+        return os.path.join(self.folder, hashlib.sha256(url.encode()).hexdigest() + '.json')
+
+    def get(self, url):
+        """(etag, body bytes) when a whole entry for this URL is stored, else None."""
+        try:
+            with open(self.path(url), encoding='utf-8') as f:
+                got = json.load(f)
+            etag, body = got['etag'], got['body']
+            if got['url'] != url or not isinstance(etag, str) or not ETAG.fullmatch(etag) or not isinstance(body, str):
+                return None
+            raw = body.encode()
+            json.loads(raw)   # a body that does not parse would make the 304 a broken answer
+            return etag, raw
+        except (OSError, ValueError, KeyError, TypeError, UnicodeError):
+            return None
+
+    def put(self, url, etag, body):
+        """Store a full answer; a missing or odd ETag, a body that is not text, or a folder that cannot be written
+        leaves nothing (the next read is a full one)."""
+        if not isinstance(etag, str) or not ETAG.fullmatch(etag):
+            return
+        try:
+            text = body.decode()
+            os.makedirs(self.folder, mode=0o700, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(dir=self.folder, prefix='.new-')
+            try:
+                with os.fdopen(fd, 'w', encoding='utf-8') as f:
+                    json.dump({'url': url, 'etag': etag, 'body': text}, f, separators=(',', ':'))
+                os.replace(tmp, self.path(url))
+            except BaseException:
+                try:
+                    os.unlink(tmp)
+                except OSError:
+                    pass
+                raise
+        except (OSError, UnicodeError):
+            return
+
+    def touch(self, url):
+        """A 304 confirmed this entry: it is in use (prune keeps it)."""
+        try:
+            os.utime(self.path(url))
+        except OSError:
+            pass
+
+    def prune(self, now, keep=CACHE_KEEP):
+        """Delete entries nobody read for `keep` seconds (the jobs of runs long over), and temporary files a stopped
+        writer left. Returns how many."""
+        gone = 0
+        try:
+            names = os.listdir(self.folder)
+        except OSError:
+            return 0
+        for name in names:
+            if not (name.endswith('.json') or name.startswith('.new-')):
+                continue
+            path = os.path.join(self.folder, name)
+            try:
+                old = now - os.stat(path).st_mtime > (keep if name.endswith('.json') else 3600)
+                if old:
+                    os.unlink(path)
+                    gone += 1
+            except OSError:
+                pass
+        return gone
+
+
+class Tally:
+    """GitHub calls of one dispatcher: `counted` count against the token's hourly limit, `free` were 304s."""
+
+    def __init__(self, now):
+        self.counted, self.free, self.since = 0, 0, now
+
+
 class GitHub:
-    def __init__(self, token, repo):
-        self.token, self.repo = token, repo
+    def __init__(self, token, repo, cache=None, tally=None):
+        self.token, self.repo, self.cache, self.tally = token, repo, cache, tally
 
     def call(self, path, method='GET', data=None):
-        """path: below /repos/<repo>/, or from the API's root when it starts with /."""
+        """path: below /repos/<repo>/, or from the API's root when it starts with /. With a cache, a GET asks with
+        the stored ETag and a 304 returns the stored body."""
         if not self.token:
             raise ValueError(f'no token for {path}')
         body = None if data is None else json.dumps(data).encode()
         url = f'{API}{path}' if path.startswith('/') else f'{API}/repos/{self.repo}/{path}'
-        req = urllib.request.Request(url, data=body, method=method,
-                                     headers={'Accept': 'application/vnd.github+json', 'User-Agent': 'fork-fleet',
-                                              'Authorization': f'Bearer {self.token}'})
-        with urllib.request.urlopen(req, timeout=30) as r:
-            got = r.read()
+        headers = {'Accept': 'application/vnd.github+json', 'User-Agent': 'fork-fleet',
+                   'Authorization': f'Bearer {self.token}'}
+        stored = self.cache.get(url) if self.cache and method == 'GET' else None
+        if stored:
+            headers['If-None-Match'] = stored[0]
+        req = urllib.request.Request(url, data=body, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as r:
+                got, etag = r.read(), r.headers.get('ETag')
+        except urllib.error.HTTPError as e:
+            if e.code == 304 and stored:
+                if self.tally:
+                    self.tally.free += 1
+                self.cache.touch(url)
+                return json.loads(stored[1])
+            if self.tally:
+                self.tally.counted += 1
+            raise   # a 304 to a request that sent no ETag is no answer: the pass stops, the next one reads in full
+        if self.tally:
+            self.tally.counted += 1
+        if self.cache and method == 'GET':
+            self.cache.put(url, etag, got)
         return json.loads(got) if got else {}
 
     def pages(self, path, key, most=10):
@@ -2102,6 +2211,22 @@ def say_through(state):
         say(f'fork-fleet: passes go through again after {last["passes"]} stopped passes in a row')
 
 
+CALLS_EVERY = 3600   # seconds between a dispatcher's lines with its GitHub calls
+
+
+def say_calls(tally, cache, names, t):
+    """Once an hour: the GitHub calls this dispatcher made that count against the token's hourly limit, and the free
+    304s (#2724: the limit is shared with every other client of the owner's token); then old cache entries go."""
+    if t - tally.since < CALLS_EVERY:
+        return
+    hours = (t - tally.since) / 3600
+    say(f'fork-fleet: GitHub calls of the dispatcher for pool {", ".join(sorted(names))}: '
+        f'{round(tally.counted / hours)} an hour counted against the limit, {round(tally.free / hours)} an hour free '
+        f'(304, unchanged), over the last {int(t - tally.since)} s')
+    tally.counted, tally.free, tally.since = 0, 0, t
+    cache.prune(t)
+
+
 def cmd_dispatch(cfg, args, sleep=time.sleep, now=time.time):
     """Passes until stopped. A dispatcher reads its config, its token and this script once, at start: when any of
     them changes on disk (host step 3 installs new files, a new token), it exits 0 after the pass, and its unit's
@@ -2116,7 +2241,9 @@ def cmd_dispatch(cfg, args, sleep=time.sleep, now=time.time):
     marks = file_marks(watched)
     token = read_token(args.token_file)
     locks = take_locks(args.lock_dir, names)
-    gh = GitHub(token, cfg['repository'])
+    cache = ETagCache(os.path.join(args.lock_dir, 'github-cache'))
+    tally = Tally(now())
+    gh = GitHub(token, cfg['repository'], cache=cache, tally=tally)
     hosts = {p['name']: Host(p) for p in launched(cfg) if p['name'] in names}
     state = new_state()
     while True:
@@ -2128,6 +2255,7 @@ def cmd_dispatch(cfg, args, sleep=time.sleep, now=time.time):
                 return 1
         else:
             say_through(state)
+        say_calls(tally, cache, names, now())
         if args.once:
             for fd in locks:
                 os.close(fd)
@@ -2170,7 +2298,9 @@ def main(argv=None, env=None):
     dis = sub.add_parser('dispatch', allow_abbrev=False)   # --lock (one lock for all pools) is gone: no prefix match
     dis.add_argument('--pool', action='append', help='a pool this host serves (default: every pool)')
     dis.add_argument('--token-file', default='/etc/fork-fleet/token')
-    dis.add_argument('--lock-dir', default='/run/fork-fleet', help='where dispatch-<pool>.lock is taken, one per pool')
+    dis.add_argument('--lock-dir', default='/run/fork-fleet',
+                     help='where dispatch-<pool>.lock is taken, one per pool, and the GET answers every dispatcher on '
+                          'the host shares (github-cache)')
     dis.add_argument('--once', action='store_true', help='one pass, then exit (1 when it stopped half-way)')
     args = ap.parse_args(argv)
     cfg = load(args.config)
