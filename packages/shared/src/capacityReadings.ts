@@ -133,18 +133,9 @@ const HELD_KEYS = {
 } as const;
 
 /**
- * The bytes of a cgroup's use (`current`: the text of `memory.current`, v1 `memory.usage_in_bytes`) it
- * cannot simply give back, from the text of its `memory.stat`; `null` when that cannot be worked out (current or
- * the inactive_file line missing or broken: busy, never room). The one reading of "used" for every cgroup use
- * (the container root, a box's limits; the host kit's `capacity_readings.cgroup_held` the same, which its
- * `heavy facts` caps and `heavy` queue use too).
- *
- * Counted as free: all of inactive_file (cold page cache the kernel drops first), half of the clean active file
- * cache and half of slab_reclaimable. Not all of those two: part of them is what the running work uses right now,
- * and dropping it means reading it again; the kernel's own MemAvailable keeps up to half of page cache and
- * reclaimable slab back for the same reason, and a cgroup has no watermark to size that part. File cache that is
- * mapped, dirty or being written back is never free. A missing line (an older kernel; v1 has no slab line) adds
- * nothing: the reading of before it, never more room.
+ * Bytes of a cgroup's use it cannot give back (`null`: unknown, busy). Free: all of inactive_file, half of the
+ * clean active file cache and half of slab_reclaimable (part of those is the running work's; MemAvailable keeps
+ * up to half back too). A missing line counts as held. Mirrors `capacity_readings.cgroup_held`.
  */
 function cgroupHeldBytes(current: string | null, stat: string | null, v1 = false): number | null {
   const now = oneNumber(current);
