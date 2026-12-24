@@ -112,7 +112,7 @@ const statBytes = (text: string, key: string): number | null =>
 const oneNumber = (text: string | null): number | null =>
   text === null ? null : whole(/^(\d+)\n?$/.exec(text)?.[1]);
 
-/** `memory.stat` names of the memory a cgroup can give back (#2732), cgroup v2 and v1 (v1 has no slab line). */
+/** `memory.stat` names of the memory a cgroup can give back, cgroup v2 and v1 (v1 has no slab line). */
 const HELD_KEYS = {
   v2: [
     "inactive_file",
@@ -133,7 +133,7 @@ const HELD_KEYS = {
 } as const;
 
 /**
- * #2732: the bytes of a cgroup's use (`current`: the text of `memory.current`, v1 `memory.usage_in_bytes`) it
+ * The bytes of a cgroup's use (`current`: the text of `memory.current`, v1 `memory.usage_in_bytes`) it
  * cannot simply give back, from the text of its `memory.stat`; `null` when that cannot be worked out (current or
  * the inactive_file line missing or broken: busy, never room). The one reading of "used" for every cgroup use
  * (the container root, a box's limits; the host kit's `capacity_readings.cgroup_held` the same, which its
