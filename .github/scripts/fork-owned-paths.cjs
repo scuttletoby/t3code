@@ -63,7 +63,7 @@ function judge(files, rules) {
 
 /**
  * The paths `vp run check:changed` (scripts/check-changed.ts) gives upstream's detector: `files` without the fork-owned
- * ones, as the `changes` job judges a partly fork-owned pull request (#2709). Without it a change only to fork-ci/ or
+ * ones, as the `changes` job judges a partly fork-owned pull request. Without it a change only to fork-ci/ or
  * fork-kit/ is a path the detector does not know, so every package counts as affected and the whole workspace is type
  * checked. Fail closed: a list that is missing (an old base) or does not parse keeps every path.
  */
