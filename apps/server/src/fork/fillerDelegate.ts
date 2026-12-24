@@ -37,6 +37,7 @@ import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { forkParked } from "../serverActivation.ts";
+import { ServerSettingsService } from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { WorkAdmission } from "../workAdmission.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
@@ -1282,6 +1283,7 @@ export const layerRoutes = Layer.unwrap(
     const guardApprovals = yield* GuardApprovalsRoutes.makeLayer({
       auth,
       threads,
+      settings: yield* ServerSettingsService,
       textMax: NOTIFY_TEXT_MAX,
       sweep: !heldFromBoot,
       notify: guardApprovalsNotify(world),

@@ -24,6 +24,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import type * as EnvironmentAuth from "../../auth/EnvironmentAuth.ts";
 import { forkParked } from "../../serverActivation.ts";
 import type * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
+import type { ServerSettingsService } from "../../serverSettings.ts";
 import { isLocalProbeRequest } from "../activityProbe.ts";
 import {
   cleanGuardRequests,
@@ -51,6 +52,7 @@ const decodeConsumeBody = Schema.decodeUnknownOption(GuardApprovalConsumeInput);
 
 type Auth = Pick<EnvironmentAuth.EnvironmentAuth["Service"], "authenticateHttpRequest">;
 type Threads = Pick<ThreadManagement.ThreadManagementService["Service"], "getThreadShell">;
+type Settings = Pick<ServerSettingsService["Service"], "getSettings">;
 
 /** The request's session holds `scope`; else the response to send instead. */
 const authorize = Effect.fn("fork.guardApprovals.authorize")(function* (
@@ -66,18 +68,29 @@ const authorize = Effect.fn("fork.guardApprovals.authorize")(function* (
   return null;
 });
 
+/** The orchestrator `threadId` is marked to work for (`threadRoles.subOrchestrators`); unread: none. */
+const orchestratorOf = (settings: Settings, threadId: string) =>
+  settings.getSettings.pipe(
+    Effect.map((value) => value.threadRoles.subOrchestrators?.[ThreadId.make(threadId)] ?? null),
+    Effect.orElseSucceed(() => null),
+  );
+
 /** A thread as the walk reads it; `null` when it is not there or its read failed. */
 const shellOf =
-  (threads: Threads) =>
+  (threads: Threads, settings: Settings) =>
   (threadId: string): Effect.Effect<GuardThread | null> =>
     threads.getThreadShell(ThreadId.make(threadId)).pipe(
-      Effect.map((shell) =>
+      Effect.flatMap((shell) =>
         shell === null
-          ? null
-          : {
-              title: shell.deletedAt === null ? shell.title : null,
-              parentThreadId: shell.lineage.parentThreadId ?? null,
-            },
+          ? Effect.succeed(null)
+          : orchestratorOf(settings, threadId).pipe(
+              Effect.map((orchestratorThreadId): GuardThread => ({
+                title: shell.deletedAt === null ? shell.title : null,
+                parentThreadId: shell.lineage.parentThreadId ?? null,
+                archived: shell.archivedAt !== null,
+                orchestratorThreadId,
+              })),
+            ),
       ),
       Effect.orElseSucceed(() => null),
       Effect.catchDefect(() => Effect.succeed(null)),
@@ -170,6 +183,7 @@ const handleConsume = Effect.fn("fork.guardApprovals.consume.route")(function* (
 export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input: {
   readonly auth: Auth;
   readonly threads: Threads;
+  readonly settings: Settings;
   readonly notify: GuardApprovalsWorld["notify"];
   readonly textMax: number;
   readonly sweep: boolean;
@@ -177,7 +191,7 @@ export const makeLayer = Effect.fn("fork.guardApprovals.layer")(function* (input
   const store = yield* makeGuardApprovalsStore;
   const overrides = makeOverrideMemoryStore();
   const world: GuardApprovalsWorld = {
-    shell: shellOf(input.threads),
+    shell: shellOf(input.threads, input.settings),
     notify: input.notify,
     textMax: input.textMax,
   };

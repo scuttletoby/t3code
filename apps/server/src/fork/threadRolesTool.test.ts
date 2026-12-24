@@ -40,7 +40,7 @@ const thread = (
   ...overrides,
 });
 
-it("lists the assistant first, then each orchestrator in the file's order", () => {
+it("lists the assistant first, then each orchestrator, then each sub-orchestrator with its lead", () => {
   expect(threadRolePointers(null)).toEqual([]);
   expect(threadRolePointers({ assistant: null, orchestrators: {} })).toEqual([]);
   expect(
@@ -52,6 +52,20 @@ it("lists the assistant first, then each orchestrator in the file's order", () =
     { role: "assistant", projectId: null, threadId: "a" },
     { role: "orchestrator", projectId: WEB, threadId: "o-web" },
     { role: "orchestrator", projectId: API, threadId: "o-api" },
+  ]);
+  expect(
+    threadRolePointers({
+      assistant: null,
+      orchestrators: { [WEB]: ThreadId.make("o-web") },
+      subOrchestrators: {
+        [ThreadId.make("s")]: ThreadId.make("o-web"),
+        [ThreadId.make("stale")]: ThreadId.make("gone"),
+      },
+    }),
+  ).toEqual([
+    { role: "orchestrator", projectId: WEB, threadId: "o-web" },
+    { role: "subOrchestrator", projectId: WEB, threadId: "s", orchestratorThreadId: "o-web" },
+    { role: "subOrchestrator", projectId: null, threadId: "stale", orchestratorThreadId: "gone" },
   ]);
   expect(
     threadRolePointers(

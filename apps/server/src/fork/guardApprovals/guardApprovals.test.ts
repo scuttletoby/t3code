@@ -151,6 +151,38 @@ it.effect("a grandchild's request is listed under its root thread", () =>
   ),
 );
 
+it.effect(
+  "a sub-orchestrator's request is listed under its orchestrator; a stale mark keeps it home",
+  () =>
+    withConfig(
+      Effect.gen(function* () {
+        const store = yield* makeGuardApprovalsStore;
+        writeRequest(store.dir!, "aaaaaaaaaaaaaaaa.json", request("aaaaaaaaaaaaaaaa", "worker"));
+        writeRequest(store.dir!, "cccccccccccccccc.json", request("cccccccccccccccc", "stale"));
+        const list = yield* listGuardApprovals(
+          store,
+          fakeWorld({
+            lead: { title: "Lead", parentThreadId: null },
+            old: { title: "Old lead", parentThreadId: null, archived: true },
+            sub: { title: "Sub", parentThreadId: null, orchestratorThreadId: "lead" },
+            worker: { title: "Worker", parentThreadId: "sub" },
+            stale: { title: "Stale", parentThreadId: null, orchestratorThreadId: "old" },
+          }),
+          NOW,
+        );
+        assert.strictEqual(list.state, "read");
+        if (list.state !== "read") return;
+        assert.deepStrictEqual(
+          list.approvals.map((each) => [each.threadTitle, each.topThreadId]).toSorted(),
+          [
+            ["Stale", "stale"],
+            ["Worker", "lead"],
+          ],
+        );
+      }),
+    ),
+);
+
 it.effect("approve writes one decision and wakes the requester once; a second tap is already", () =>
   withConfig(
     Effect.gen(function* () {

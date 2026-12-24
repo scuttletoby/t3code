@@ -1,6 +1,7 @@
 /**
  * Fork (assistant, issue 879): `t3_thread_roles` lists the `threadRoles` pointers, each marked by
  * the contracts threadRolesRule.ts rule, and an orchestrator thread that names no effort (issue 876).
+ * A sub-orchestrator mark is listed too (issue 2714): the one link from it to its orchestrator.
  * Read only. Docs: docs/fork/assistant.md.
  */
 import {
@@ -24,8 +25,11 @@ import { currentProviders } from "./modelPolicyCheck.ts";
 import { orchestratorEffortProblem } from "./orchestratorEffort.ts";
 
 export const ThreadRoleRow = Schema.Struct({
-  role: Schema.Literals(["assistant", "orchestrator"]),
-  /** The project an orchestrator pointer is for; `null` for the assistant (it has no project). */
+  role: Schema.Literals(["assistant", "orchestrator", "subOrchestrator"]),
+  /**
+   * The project an orchestrator pointer is for, or a sub-orchestrator's orchestrator's; `null` for
+   * the assistant (it has no project) and a sub-orchestrator whose orchestrator leads none.
+   */
   projectId: Schema.NullOr(ProjectId),
   /** That project's title, or `null` when this server has no such project. */
   projectTitle: Schema.NullOr(Schema.String),
@@ -38,6 +42,8 @@ export const ThreadRoleRow = Schema.Struct({
    * (issue 876), else `null`. Always `null` for the assistant and for a row with a problem.
    */
   modelProblem: Schema.NullOr(Schema.String),
+  /** A sub-orchestrator's orchestrator thread (`role_pass` marks it); absent on other rows. */
+  orchestratorThreadId: Schema.optionalKey(ThreadId),
 });
 export type ThreadRoleRow = typeof ThreadRoleRow.Type;
 
@@ -64,10 +70,12 @@ export interface ThreadRolePointer {
   readonly role: ThreadRoleRow["role"];
   readonly projectId: ProjectId | null;
   readonly threadId: ThreadId;
+  /** A sub-orchestrator's orchestrator thread. */
+  readonly orchestratorThreadId?: ThreadId;
 }
 
 const NOTE =
-  "A row whose problem is not null holds no role now (missing, deleted, archived, a sub-agent or delegated task, or moved to another project). Only the person sets roles, in a thread's menu (Role) or Settings. An orchestrator row whose modelProblem is not null runs at its provider's default effort: orchestrators always name an effort, so tell the person to pick one in that thread's model picker.";
+  "A row whose problem is not null holds no role now (missing, deleted, archived, a sub-agent or delegated task, or moved to another project; a subOrchestrator row also when the thread it names no longer leads a project). The person sets the assistant and orchestrators, in a thread's menu (Role) or Settings; an orchestrator marks a top thread of its project as its sub-orchestrator with role_pass, which links that thread's cards and back button to it. An orchestrator row whose modelProblem is not null runs at its provider's default effort: orchestrators always name an effort, so tell the person to pick one in that thread's model picker.";
 
 /** The pointers `roles` holds; none for a missing value. Omits the assistant while disabled. */
 export function threadRolePointers(
@@ -84,6 +92,15 @@ export function threadRolePointers(
       projectId: ProjectId.make(projectId),
       threadId,
     })),
+    ...Object.entries(roles.subOrchestrators ?? {}).map(([threadId, orchestratorThreadId]) => ({
+      role: "subOrchestrator" as const,
+      projectId:
+        Object.entries(roles.orchestrators ?? {})
+          .filter(([, lead]) => lead === orchestratorThreadId)
+          .map(([projectId]) => ProjectId.make(projectId))[0] ?? null,
+      threadId: ThreadId.make(threadId),
+      orchestratorThreadId,
+    })),
   ];
 }
 
@@ -99,7 +116,9 @@ export function threadRoleRows(
 ): ReadonlyArray<ThreadRoleRow> {
   return pointers.map((pointer) => {
     const thread = threads.get(pointer.threadId) ?? null;
-    const problem = threadRoleProblem(thread, pointer.projectId);
+    const leaderless = pointer.role === "subOrchestrator" && pointer.projectId === null;
+    const problem =
+      leaderless && thread !== null ? "moved" : threadRoleProblem(thread, pointer.projectId);
     return {
       role: pointer.role,
       projectId: pointer.projectId,
@@ -112,6 +131,9 @@ export function threadRoleRows(
         pointer.role === "orchestrator" && problem === null && thread !== null
           ? orchestratorEffortProblem(providers, thread.modelSelection)
           : null,
+      ...(pointer.orchestratorThreadId === undefined
+        ? {}
+        : { orchestratorThreadId: pointer.orchestratorThreadId }),
     };
   });
 }
