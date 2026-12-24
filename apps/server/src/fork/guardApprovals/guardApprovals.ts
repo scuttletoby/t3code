@@ -41,6 +41,13 @@ export interface GuardThread {
   /** `null` when the thread is deleted. */
   readonly title: string | null;
   readonly parentThreadId: string | null;
+  /** Archived: a sub-orchestrator mark never leads to it. Absent: not archived. */
+  readonly archived?: boolean;
+  /**
+   * The orchestrator a top thread works for: its sub-orchestrator mark (`threadRoles`, fork issue
+   * 2714), the link the prompt mirror's walk reads too. Absent or `null`: none.
+   */
+  readonly orchestratorThreadId?: string | null;
 }
 
 export type GuardNotify = "sent" | "held" | "gone" | "failed";
@@ -63,7 +70,28 @@ const deciding = Semaphore.makeUnsafe(1);
 const waking = new Set<string>();
 
 /**
- * The thread's title and its top thread, walked up by parent; stops on a cycle, a gone parent or
+ * The next thread up from `shell`: its lineage parent; a top thread's sub-orchestrator mark only
+ * when that orchestrator is there, not deleted and not archived (a stale mark leaves the card where
+ * it was). `null`: `shell` is the top.
+ */
+const upFrom = Effect.fn("fork.guardApprovals.up")(function* (
+  world: Pick<GuardApprovalsWorld, "shell">,
+  shell: GuardThread,
+) {
+  if (shell.parentThreadId !== null) {
+    const parent = yield* world.shell(shell.parentThreadId);
+    return parent === null ? null : { id: shell.parentThreadId, shell: parent };
+  }
+  const lead = shell.orchestratorThreadId ?? null;
+  if (lead === null) return null;
+  const leader = yield* world.shell(lead);
+  return leader === null || leader.title === null || leader.archived === true
+    ? null
+    : { id: lead, shell: leader };
+});
+
+/**
+ * The thread's title and its top thread, walked up by parent, then by a sub-orchestrator mark; stops on a cycle, a gone parent or
  * 32 steps. `top` is `null` when this server has no thread with that id (or there is no id): the
  * request then shows on the page alone. Any id shape is a thread id here (`mcp:launch:<hash>` too).
  */
@@ -75,14 +103,12 @@ const topThreadOf = Effect.fn("fork.guardApprovals.top")(function* (
   const first = yield* world.shell(threadId);
   if (first === null) return { title: null, top: null };
   let top = { id: threadId, title: first.title };
-  let parent = first.parentThreadId;
   const seen = new Set([threadId]);
-  for (let step = 0; parent !== null && step < TOP_STEPS_MAX && !seen.has(parent); step++) {
-    seen.add(parent);
-    const shell = yield* world.shell(parent);
-    if (shell === null) break;
-    top = { id: parent, title: shell.title };
-    parent = shell.parentThreadId;
+  let parent = yield* upFrom(world, first);
+  for (let step = 0; parent !== null && step < TOP_STEPS_MAX && !seen.has(parent.id); step++) {
+    seen.add(parent.id);
+    top = { id: parent.id, title: parent.shell.title };
+    parent = yield* upFrom(world, parent.shell);
   }
   return { title: first.title, top };
 });

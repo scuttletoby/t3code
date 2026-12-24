@@ -53,15 +53,10 @@
     "rightPanelSheet: shouldUsePlanSidebarSheet, // Fork (assistant panel)",
     "}); // Fork (assistant panel)",
     "...forkAssistantPanel.proactive, // Fork (assistant panel)",
-    "<ForkAssistantCorner {...forkAssistantPanel.corner} />"
-  ],
-  "announced": {
-    "since": "2026-12-24",
-    "added": [
-      "import { useForkOrchestratorLink } from \"./fork/lineagePins/useForkOrchestratorLink\"; // Fork (#2714)",
-      "const forkLead = useForkOrchestratorLink(activeThread); // Fork (#2714)",
-      "{...forkLead.header}",
-      "{...forkLead.row}"
-    ]
-  }
+    "<ForkAssistantCorner {...forkAssistantPanel.corner} />",
+    "import { useForkOrchestratorLink } from \"./fork/lineagePins/useForkOrchestratorLink\"; // Fork (#2714)",
+    "const forkLead = useForkOrchestratorLink(activeThread); // Fork (#2714)",
+    "{...forkLead.header}",
+    "{...forkLead.row}"
+  ]
 }
