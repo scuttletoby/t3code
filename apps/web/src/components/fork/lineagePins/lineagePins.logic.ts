@@ -47,3 +47,16 @@ export function lineagePins<Thread extends PinnableThread>(input: {
     ...subs.map((thread) => ({ role: "subOrchestrator" as const, thread })),
   ];
 }
+
+/**
+ * The orchestrator `threadId` works for, the reverse of its pin (fork issue 2714): its resolved
+ * sub-orchestrator mark, so a stale or moved mark names none. The back link of a sub-orchestrator's
+ * thread reads it, as a child's reads its lineage parent.
+ */
+export function pinnedUnder(
+  threadId: ThreadId | null,
+  roles: ResolvedThreadRoles | undefined,
+): ThreadId | null {
+  if (threadId === null) return null;
+  return roles?.subOrchestrators?.get(threadId) ?? null;
+}

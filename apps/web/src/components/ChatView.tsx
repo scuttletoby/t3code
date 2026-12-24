@@ -430,6 +430,7 @@ import { useForkPromptMirrorItems } from "./fork/promptMirror/useForkPromptMirro
 import { useForkSendWhenReady } from "./fork/sendWhenReady/useForkSendWhenReady"; // Fork (send when ready)
 import { ForkAssistantCorner } from "./fork/assistantPanel/ForkAssistantCorner"; // Fork (assistant panel)
 import { useForkAssistantPanel } from "./fork/assistantPanel/useForkAssistantPanel"; // Fork (assistant panel)
+import { useForkOrchestratorLink } from "./fork/lineagePins/useForkOrchestratorLink"; // Fork (sub-orchestrator link)
 import { modelFallbackBannerItem } from "./chat/ComposerUsageLimits";
 import { ComposerSurface } from "./chat/ComposerSurface";
 import { hasAvailableCompactionProvider } from "./chat/compaction.logic";
@@ -1247,6 +1248,7 @@ export default function ChatView(props: ChatViewProps) {
           }),
     };
   })();
+  const forkLead = useForkOrchestratorLink(activeThread); // Fork (sub-orchestrator link)
   // The header's breadcrumb opens a parent in this environment only.
   const headerParentThreadLink =
     parentSubagentThreadRef === null
@@ -4266,6 +4268,7 @@ export default function ChatView(props: ChatViewProps) {
               }
               activeProject={activeProject ?? null}
               parentThreadLink={headerParentThreadLink}
+              {...forkLead.header}
               onOpenThread={onOpenRelatedThreadStable}
               rightPanelOpen={inlineRightPanelOwnsTitleBar}
               // A pop-out is pinned to its thread, so its project is a label there.
@@ -4414,6 +4417,7 @@ export default function ChatView(props: ChatViewProps) {
                   onOpenThread={onOpenRelatedThreadStable}
                   subagentRequests={subagentRequests}
                   parentThreadLink={parentThreadLink}
+                  {...forkLead.row}
                   workflowOpening={workflowOpening}
                   supportsConversationRollback={supportsConversationRollback}
                   threadStartCheckpointAvailable={threadStartCheckpointAvailable}
