@@ -754,6 +754,26 @@ class RateLimit(Case):
         self.assertEqual((code, self.slept), (0, [31]), self.err)
         self.assertEqual(doc['days']['total']['runs_without_jobs'], 0)
 
+    def test_one_share_file_caps_every_process_of_a_run_together(self):
+        # #2724: several processes of one run (and the caller's own export) count in one file, so the run as a whole
+        # sends at most --max-share of a window; a file of an older window counts from 0, a damaged one as full.
+        share_file = os.path.join(self.d, 'share.json')
+        small = {'X-Ratelimit-Limit': '40', 'X-Ratelimit-Reset': str(int(NOW) + 3600)}   # 10%: 4 requests
+        self.serve({k: [ok(v, **small)] for k, v in PAGES.items()})
+        code, doc = self.numbers('--share-file', share_file)
+        self.assertEqual((code, len(self.calls())), (3, 4), self.err)
+        shutil.rmtree(self.cache)   # a second process of the same run: the window's share is already spent
+        code, doc = self.numbers('--share-file', share_file)
+        self.assertEqual((code, len(self.calls())), (3, 5), self.err)
+        self.assertIn('5 sent in this window, share 10% of 40', doc['incomplete'])
+        for old, calls in (({'v': 1, 'window': int(NOW) - 60, 'spent': 99}, 4), ('{"v": 1, "wind', 1)):
+            with open(share_file, 'w') as f:
+                f.write(old if isinstance(old, str) else json.dumps(old))
+            shutil.rmtree(self.cache)
+            os.unlink(self.log)
+            code, doc = self.numbers('--share-file', share_file)
+            self.assertEqual((code, len(self.calls())), (3, calls), (old, self.err))
+
     def test_default_reserve_follows_the_limit_so_a_workflow_token_works(self):
         token = {'X-Ratelimit-Limit': '1000', 'X-Ratelimit-Remaining': '990'}   # GITHUB_TOKEN: 1000 an hour
         self.serve({k: [ok(v, **token)] for k, v in PAGES.items()})
