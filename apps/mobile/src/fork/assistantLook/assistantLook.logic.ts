@@ -9,7 +9,10 @@ import { secretRequestDisplay } from "@t3tools/client-runtime/secret-request";
 import type { MessageId, ThreadId } from "@t3tools/contracts";
 import type { ViewStyle } from "react-native";
 
-import type { ThreadFeedRow } from "../../features/threads/pending-thread-feed";
+import type {
+  GroupedThreadFeedRow,
+  ThreadFeedRow,
+} from "../../features/threads/pending-thread-feed";
 
 /** The switch's key in the fork's own key-value store; the web's setting has the same name. */
 export const ASSISTANT_CHAT_VIEW_KEY = "t3code-fork.assistant-chat-view";
@@ -107,23 +110,20 @@ export function rowProps(
   };
 }
 
-type FeedInfo = { readonly item: ThreadFeedRow; readonly index: number };
+type FeedInfo = { readonly item: GroupedThreadFeedRow; readonly index: number };
 
 /** The props `sentAsReply` reads and changes of `renderFeedEntry`'s. */
 interface ReplyProps {
   readonly forkAssistantLook: Look;
   readonly threadId: ThreadId;
-  readonly terminalAssistantMessageIds: ReadonlySet<string>;
   readonly onCiteAssistantText?: unknown;
 }
-
-const NO_TERMINAL_IDS: ReadonlySet<string> = new Set();
 
 /**
  * While the look is on, a `send_to_user` row as an assistant reply, so it is drawn through the
  * reply row and gets the same bubble. It stays as plain as upstream's row for it: no cite action
- * (`onCiteAssistantText` left out), and no copy, share or time line (no id counts as a finished
- * reply). Off, or any other row: `undefined`, and the row is upstream's.
+ * (`onCiteAssistantText` left out), and no copy, share or time line (the row is never a run's
+ * finished reply). Off, or any other row: `undefined`, and the row is upstream's.
  */
 export function sentAsReply<P extends ReplyProps>(
   info: FeedInfo,
@@ -131,13 +131,15 @@ export function sentAsReply<P extends ReplyProps>(
 ): readonly [FeedInfo, P] | undefined {
   const entry = info.item;
   if (!props.forkAssistantLook.on || entry.type !== "sent-message") return undefined;
-  const { onCiteAssistantText: _cite, ...rest } = props;
-  const replyProps = { ...rest, terminalAssistantMessageIds: NO_TERMINAL_IDS };
+  const { onCiteAssistantText: _cite, ...replyProps } = props;
   return [
     {
       index: info.index,
       item: {
         type: "message",
+        terminalAssistant: false,
+        failedRun: false,
+        userMessageGrouping: entry.userMessageGrouping,
         id: entry.id,
         createdAt: entry.createdAt,
         message: {

@@ -21,7 +21,7 @@ import { formatBytes } from "../../../lib/formatBytes";
 import { readLocalApi } from "../../../localApi";
 import { environmentHostPressureAtom, environmentPresentations } from "../../../state/presentation";
 import { serverEnvironment } from "../../../state/server";
-import { percentOf } from "../../chat/ThreadDetailsMachineLoad.logic";
+import { percentOf } from "@t3tools/client-runtime/host-storage";
 import { UsageRow, type UsageTone } from "../../chat/ThreadDetailsUsage";
 import { useSidebarVisibility } from "../../ui/sidebar";
 import { machineUnreachable } from "../remoteChild/remoteChildLook.logic";

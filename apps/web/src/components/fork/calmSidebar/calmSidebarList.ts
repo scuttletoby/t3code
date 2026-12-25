@@ -4,7 +4,6 @@
  * menu, swipes, Un-settle / Wake, settle-next and dragging read. `undefined` leaves upstream's data
  * as it is.
  */
-import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import type { EnvironmentId } from "@t3tools/contracts";
 
@@ -61,10 +60,7 @@ export function dragKeys(
   partition: { readonly draggableThreadKeys: ReadonlySet<string> },
   input: {
     readonly forkTop?: Top;
-    readonly serverConfigs: ReadonlyMap<
-      EnvironmentId,
-      Pick<EnvironmentServerConfig, "environment">
-    >;
+    readonly serverConfigs: ReadonlySet<EnvironmentId>;
     readonly connectedEnvironmentIds: readonly EnvironmentId[];
   },
 ): { readonly draggableThreadKeys?: Set<string> } {

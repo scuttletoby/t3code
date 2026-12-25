@@ -420,7 +420,7 @@ describe("Claude model downgrade refusal", () => {
     },
     { name: "a CLI notice from <synthetic>", model: undefined, reported: "<synthetic>" },
     { name: "a [1m] request", model: "claude-opus-5-5[1m]", reported: "claude-opus-5-5" },
-    { name: "an alias request", model: "opus", reported: "claude-opus-5-5" },
+    { name: "an alias request", model: "opus", reported: "claude-opus-5-6" },
     { name: "a gateway id the catalog does not know", model: undefined, reported: "gw-model-x" },
     { name: "no root reply", model: undefined, reported: undefined },
   ])("completes a run after a blocked one for $name", ({ model, reported }) =>
