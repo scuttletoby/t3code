@@ -439,6 +439,36 @@ class Heavy(unittest.TestCase):
                                              'other-scope': f'uid={uid},scope=heavy-other-0a1b2c3d.scope',
                                              'other-user': f'uid={uid + 1},scope=heavy-sh-0a1b2c3d.scope'})
 
+    def test_a_docker_run_rm_command_gets_heavys_label_itself_and_no_other_does(self):
+        # #2707: `heavy docker run --rm ...` (also nested, under docker's own options) is labelled by heavy just after
+        # `run`, never among the image's arguments, so its container counts as the job's use and goes with it. A
+        # container that labels itself, or outlives the command (-d, no --rm), is left as the caller wrote it.
+        uid, sh = os.getuid(), f'"{HEAVY}" "$HEAVY_DOCKER" run --rm --name inner img; echo "$HEAVY_SCOPE"'
+        for args, mine in ((['--context', 'x', 'run', '--rm', '--name', 'own', 'img', '--', '--label', 'z'], 'own'),
+                           (['sh', '-c', sh], 'inner'),
+                           (['run', '--rm', '-l', f'{LABEL}=mine', '--name', 'mine', 'img'], None),
+                           (['run', '--rm', '-d', '--name', 'bg', 'img'], None),
+                           (['run', '--name', 'kept', 'img'], None)):
+            with self.subTest(args=args):
+                with open(self.docker_state, 'w') as f:
+                    json.dump({'containers': []}, f)
+                r = self.heavy(*([] if mine == 'inner' else [self.docker]), *args)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                with open(self.docker_state) as f:
+                    [call] = [c[1:] for c in json.load(f)['calls'] if 'img' in c]
+                if mine is None:
+                    self.assertEqual(call, args)
+                    self.assertEqual(self.heavy_lines(r.stderr), [])
+                    self.assertEqual(len(self.containers()), 1)
+                    continue
+                label = call[call.index('run') + 2]
+                scope = r.stdout.split()[-1] if mine == 'inner' else label.rpartition(',scope=')[2]
+                want = ['run', '--label', f'{LABEL}=uid={uid},scope={scope}', '--rm', '--name', mine, 'img']
+                self.assertEqual(call, (args[:2] + want + args[-3:]) if mine == 'own' else want)
+                self.assertRegex(scope, r'^heavy-(docker|sh)-[0-9a-f]{8}\.scope$')
+                self.assertEqual(self.heavy_lines(r.stderr), [f'heavy: removed 1 leftover container ({mine})'])
+                self.assertEqual(self.containers(), {})
+
     def test_a_looser_docker_filter_still_removes_only_the_own_container(self):
         # heavy keeps only the containers whose inspected label is exactly its own: a Docker whose `ps --filter
         # label=K=V` matched more (the key only) still never makes heavy remove another scope's or user's container
