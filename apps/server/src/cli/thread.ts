@@ -46,6 +46,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import * as ForkTimeline from "./forkThreadTimeline.ts"; // Fork (newest-first timeline)
 
 /**
  * Short enough that a run which stops to ask the user something is noticed
@@ -708,6 +709,8 @@ const runResultText = Effect.fn("cli.thread.runResultText")(function* (
   runId: RunId,
   type: "assistant_message" | "error",
 ) {
+  const fast = yield* ForkTimeline.runResultText(tools, threadId, runId, type, readFullText);
+  if (fast !== undefined) return fast;
   const { items } = yield* readTimeline(
     tools,
     threadId,
@@ -776,6 +779,8 @@ const runsAfter = Effect.fn("cli.thread.runsAfter")(function* (
   if (own === undefined) return { later: [], sent: true };
   const later = recentRuns.filter((run) => run.ordinal > own.ordinal);
   if (later.length === 0) return { later, sent: false };
+  const fastSent = yield* ForkTimeline.runsAfterSent(tools, threadId, own, later, recentRuns);
+  if (fastSent !== undefined) return { later, sent: fastSent };
   const { items } = yield* readTimeline(tools, threadId, "messages");
   const sent = items.some(
     (item) => item.type === "user_message" && later.some((run) => run.runId === item.runId),
