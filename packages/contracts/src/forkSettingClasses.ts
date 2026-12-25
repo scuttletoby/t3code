@@ -113,6 +113,8 @@ export const SERVER_SETTING_CLASSES = {
   hostToolsOutsideInput: fleet("guard"),
   roleQuestionsWait: fleet(),
   removedBuiltInProviderInstances: fleet("risky"),
+  hiddenUsageWindows: fleet(),
+  usagePlanLabels: fleet(),
   favorites: fleet(),
   providerModelPreferences: fleet(),
   worktreeCleanup: fleet("risky"),

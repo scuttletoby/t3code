@@ -8,6 +8,7 @@ import { toServerClock } from "@t3tools/client-runtime/clock";
 import type { LimitPool, LimitPresentations } from "@t3tools/shared/usageLimits";
 import { formatResetsIn } from "@t3tools/shared/usageLimitsCopy";
 import { useMessages } from "gt-react";
+import type { ReactNode } from "react";
 
 import { environmentPresentations } from "../../../state/presentation";
 import { readUsagePagePreferences } from "../../usage/usagePagePreferences";
@@ -17,8 +18,14 @@ import { accountLabel, combinedResetCountdowns } from "./combinedUsage.logic";
 import { mergeFleetPresentations, type MergedFleetUsage } from "./fleetUsage.logic";
 import { useForkFleetUsage } from "./fleetUsageAtom";
 import { useFleetUsageNow } from "./fleetUsageClock";
+import { ForkUsageLimitsView } from "./ForkUsageLimitsView";
 
 export { combinePoolAccounts, withoutCoveredNotices } from "./combinedUsage.logic";
+
+/** Renders the redesigned unified Usage · Limits view (fork issue 2748). */
+export function renderLimits(presentations: LimitPresentations, now: number): ReactNode | null {
+  return <ForkUsageLimitsView presentations={presentations} now={now} />;
+}
 
 /**
  * Merge linked-machine usage readings into `presentations` (freshest reading wins, deduped,

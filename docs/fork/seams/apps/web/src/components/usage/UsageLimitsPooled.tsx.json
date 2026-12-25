@@ -9,13 +9,8 @@
     "collectLimitPools(collectLimitAccounts(presentations), now),",
     "now,",
     "); // Fork (combined usage bars)",
-    "const notices = collectLimitNotices(ForkFleetUsage.withoutCoveredNotices(presentations), m); // Fork (combined usage bars)"
-  ],
-  "announced": {
-    "since": "2026-12-25",
-    "added": [
-      "const forkLimits = ForkFleetUsage.renderLimits(presentations, now); // Fork (limits)",
-      "if (forkLimits !== null) return forkLimits; // Fork (limits)"
-    ]
-  }
+    "const notices = collectLimitNotices(ForkFleetUsage.withoutCoveredNotices(presentations), m); // Fork (combined usage bars)",
+    "const forkLimits = ForkFleetUsage.renderLimits(presentations, now); // Fork (limits)",
+    "if (forkLimits !== null) return forkLimits; // Fork (limits)"
+  ]
 }

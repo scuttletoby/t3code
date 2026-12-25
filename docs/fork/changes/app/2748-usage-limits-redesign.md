@@ -1,0 +1,5 @@
+- Change: Usage · Limits redesign: unified 2x2 cards for 1 to 32+ accounts, flat provider bar with crisp weighted internal plan splits, 4-color `[gauge %]` pace pill with hover-bridge Pace popover, silent bar-slice hover highlighting an 8-column shorthand rail with inline `[+N] more` expansion, hover-bridge Upcoming resets popover with rolling next-24h urgency divider, 300-minute `Session` to `5-hour` naming, auto-hide for shorter windows capped by an empty Weekly window, redundant bucket-prefix stripping, and configurable `server.hiddenUsageWindows` and `server.usagePlanLabels`.
+- Why: Keeps multi-subscription usage readable and scannable from 1 plan up to 32+ plans without visual clutter, overlapping tooltips, or missing plan labels.
+- Setting: `server.hiddenUsageWindows`, `server.usagePlanLabels`
+- Default: `[]` and `{}` (all windows shown, no plan overrides)
+- PR: [#2748](https://github.com/scuttletoby/t3code/issues/2748)
