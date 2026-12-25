@@ -1,0 +1,8 @@
+{
+  "why": "#2676 (#2379, part of #2333 list-only seam sync): adds an optional minContextTokens parameter (defaulting to MIN_CONTEXT_TOKENS) to idleCompactionWindow so the fork's cache keep-warm worker can reuse the same window calculation for a smaller context threshold (lost counts 1/1).",
+  "added": [
+    "// Fork (cache keep-warm): the same window for a smaller context.",
+    "minContextTokens: number = MIN_CONTEXT_TOKENS,",
+    "if ((usages[0]?.usedTokens ?? 0) < minContextTokens) return null;"
+  ]
+}

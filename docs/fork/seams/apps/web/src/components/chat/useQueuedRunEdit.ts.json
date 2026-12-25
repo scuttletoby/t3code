@@ -1,0 +1,6 @@
+{
+  "why": "#2689 (part of #2333 list-only seam sync): allows promoting a queued message that starts its own turn when workflow.promoteEndsFinishedRun is true (lost counts 1/1).",
+  "added": [
+    "(queued.startsOwnTurn && !workflow.promoteSkipsCompaction && !workflow.promoteEndsFinishedRun)"
+  ]
+}
