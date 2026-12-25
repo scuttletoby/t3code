@@ -20,7 +20,7 @@ again if the run left it stopped, so a killed copy cannot leave T3 down.
 import contextlib, ctypes, datetime, errno, fcntl, hashlib, json, os, re, select, shutil, signal, sqlite3, stat, \
     subprocess, sys, tempfile, time
 
-from golive import check as check_mod, handoff, journal, keptruntime, live, osadapter, strays
+from golive import check as check_mod, handoff, journal, keptruntime, live, osadapter, pause, strays
 
 KIT_BIN = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.realpath(__file__)))), 'bin',
                        't3-golive')
@@ -1910,14 +1910,20 @@ def wait_quiet(cfg, live_version, say):
 
 
 def _hooks(run, name, paths, home):
-    with run.step(name) as facts:
+    """A run's pre or post hooks, in one step. They keep the host pause's marker (pause.py): the pre hooks set it
+    before the first runs, the post hooks remove it once every one ran ok."""
+    with pause.hooks_lock(run.state_dir), run.step(name) as facts:
         facts['ran'] = []
+        if name == 'pre-hooks' and paths:
+            pause.mark(run.state_dir, f't3-golive {run.command}', 'its stop of T3')
         for path in paths:
             ok, detail = _run_command(path, home, HOOK_TIMEOUT)
             facts['ran'].append(detail)
             if not ok:
                 facts['failed'] = detail
                 return detail
+        if name == 'post-hooks':
+            pause.unmark(run.state_dir)
     return None
 
 
@@ -2455,7 +2461,8 @@ def guard(cfg, adapter, run_id):
             except osadapter.AdapterError as e:
                 did.append(f'could not start {osadapter.UNIT}: {e}')
         if paused:
-            did += [_run_command(p, cfg.home, HOOK_TIMEOUT)[1] for p in cfg.post_hooks]
+            did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
+                                        lambda p: _run_command(p, cfg.home, HOOK_TIMEOUT))
         try:
             _guard_log(cfg.state_dir, {'run': run_id, 'found': bool(mine), 'did': did})
         except OSError:

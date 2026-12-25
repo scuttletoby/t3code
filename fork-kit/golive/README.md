@@ -1133,6 +1133,36 @@ counts as not quiet. Its first line says which, and why. Install this kit before
 the machine file, and remove the key before going back to an older kit: an older kit refuses the unknown
 key for every command that reads the machine file, `back` included.
 
+## Pause new starts: `t3-golive pause --reason "<why>"`, `t3-golive resume`
+
+`pause` runs the machine file's `preHooks` (the jobs that start agents on this machine) and keeps the marker
+`<stateDir>/paused.json` (`by`, `since`, `reason`) while the pause is on. It ends with `resume`, which runs the
+`postHooks` and removes the marker once every one ran ok, or with the post hooks of a golive run: a switch, copy or
+back runs the same hooks around its stop, and its pre hooks write the same marker. A thread that must go on only
+after the pause registers a T3 wait on the marker and ends its turn; `pause` prints it:
+
+```
+wait_for {"kind": "file", "file": {"path": "<stateDir>/paused.json", "until": "gone"}}
+```
+
+Never wait with a shell loop: a running command is background work, so the quiet check counts it and the switch
+waits for the command while the command waits for the switch. A T3 wait is not counted while it waits (#2627 S3).
+Neither command takes the run lock (a rollout that waits for its quiet point holds it, and the pause is what lets
+that wait end); the hooks and the marker share `<stateDir>/pause.lock`. Exit 0 ok; 1 no `preHooks`, a hook failed
+(the marker stays: some jobs may be paused, `resume` ends it), or `resume` while a golive run is between its own pre
+and post hooks (its post hooks, or its guard, end the pause then).
+
+The state question. _Paused twice:_ the hooks run again (each must be safe to run twice) and the first marker stays.
+_The pause ends while nobody waits:_ the marker is gone; a wait registered later is met at once, and so is one
+registered when no pause was ever on. _T3 restarts during the wait:_ waits are kept in T3's own store, so the wait
+goes on after the restart; the marker goes only with post hooks that run after T3 runs again, so it never ends
+while T3 is stopped. A wait whose pause never ends (a run that needs settling, a W1 that keeps the jobs paused)
+ends at its deadline with a timeout message, never silently. _An older kit:_ it has no `pause` and writes no
+marker, so its runs' post hooks end the jobs' pause but not the marker: install this kit before using `pause`.
+The file wait itself is in every T3 build that has `wait_for`. _Another machine:_ the marker is this machine's
+file and a file wait reads only its own machine, so the waiting thread runs here; an offline machine elsewhere
+neither holds nor ends this pause.
+
 ## Lock and journal
 
 `<stateDir>/lock` is an `flock`, so it is gone when its holder dies; a changing run holds it alone and writes

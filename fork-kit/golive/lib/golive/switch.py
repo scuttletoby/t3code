@@ -26,7 +26,7 @@ import contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shutil, 
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
     prune, rehearse as rehearse_mod, stage as stage_mod
-from golive import launchers, strays
+from golive import launchers, pause, strays
 from golive.config import EXACT_VERSION
 
 MIN_LIMIT = 600     # verify's time limit: 3 x the rehearsal's time, at least this (seconds)
@@ -928,7 +928,8 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                     finally:
                         handoff.close(cfg.home)
                     did.append(f'started {osadapter.UNIT}')
-                did += [coldcopy._run_command(p, cfg.home, coldcopy.HOOK_TIMEOUT)[1] for p in cfg.post_hooks]
+                did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
+                                            lambda p: coldcopy._run_command(p, cfg.home, coldcopy.HOOK_TIMEOUT))
             mine = runs[-1] if runs and runs[-1]['id'] == run_id else None
             if mine is not None:
                 cfg = _installed_by(cfg, mine['steps'])
