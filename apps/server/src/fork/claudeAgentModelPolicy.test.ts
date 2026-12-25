@@ -408,7 +408,7 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
     const colon = "description: Review the code: bugs and style";
     yield* write(user, "inline-colon", `---\n${colon}\n---\nInline.`);
     yield* write(user, "fork-colon", `---\n${colon}\ncontext: fork\nmodel: sonnet\n---\n`);
-    // Still broken after that repair (it leaves a value starting with "[" alone).
+    // The list's second repair quotes a value starting with "[": read as the model "[opus".
     yield* write(user, "colon-broken", `---\n${colon}\ncontext: fork\nmodel: [opus\n---\n`);
     yield* write(own, "project-fork", "---\ncontext: fork\nmodel: haiku\neffort: high\n---\n");
     yield* write(
@@ -510,6 +510,7 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
         ["fork-inherit", "the call names no model"],
         ["inline-model", "claude-sonnet-5-5 (claudeAgent) is in no row"],
         ["fork-colon", "claude-sonnet-5-6 (claudeAgent) is in no row"],
+        ["colon-broken", "[opus (claudeAgent) is in no row"],
         ["project-fork", "claude-haiku-5-5 (claudeAgent) is in no row"],
       ] as const) {
         // Runs again: the same answer.
@@ -533,7 +534,6 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
         ["late", session, "T3 cannot read the frontmatter of the skill late"],
         // T3's list drops these; the hook reads them where they are.
         ["bad-yaml", session, "T3 cannot read the frontmatter of the skill bad-yaml"],
-        ["colon-broken", session, "T3 cannot read the frontmatter of the skill colon-broken"],
         [
           "fork-opus",
           { ...session, transcript: "/elsewhere/t.jsonl" },
