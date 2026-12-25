@@ -1,0 +1,23 @@
+{
+  "why": "The core read asks the base branch for its required checks in the same request (#2764, see gitHubPullRequestJson.ts's entry): the PullRequestRequiredChecks fragment on the rulesets and classic protection's refUpdateRule.requiredStatusCheckContexts. Drop this seam with that one.",
+  "added": [
+    "}",
+    "}",
+    "}",
+    "}",
+    "}",
+    "}",
+    "context",
+    "nodes {",
+    "...PullRequestRequiredChecks",
+    "# Required checks of classic branch protection. A required check not created on the head",
+    "# yet (a `needs:` job) is in no rollup context.",
+    "refUpdateRule @include(if: $branchRules) {",
+    "requiredStatusCheckContexts",
+    "parameters {",
+    "# Required checks of rulesets, read with the merge rules at no extra request.",
+    "fragment PullRequestRequiredChecks on RepositoryRuleConnection {",
+    "... on RequiredStatusChecksParameters {",
+    "requiredStatusChecks {"
+  ]
+}

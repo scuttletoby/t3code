@@ -188,6 +188,22 @@
       "lines": 1,
       "gone": 1
     },
+    "packages/source-control-github/src/server/GitHubPullRequestApi.test.ts": {
+      "lines": 1,
+      "gone": 1
+    },
+    "packages/source-control-github/src/server/GitHubPullRequestApi.ts": {
+      "lines": 2,
+      "gone": 2
+    },
+    "packages/source-control-github/src/server/gitHubPullRequestJson.ts": {
+      "lines": 6,
+      "gone": 6
+    },
+    "packages/source-control-github/src/server/pullRequestReads.graphql.ts": {
+      "lines": 13,
+      "gone": 12
+    },
     "apps/server/src/server.ts": {
       "lines": 9,
       "gone": 6
