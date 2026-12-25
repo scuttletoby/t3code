@@ -184,9 +184,11 @@ ROWS = [
     # 3: the state lock is waited on LOCK_WAIT_SECONDS at most, well under the entry's timeout
     ('a turn state lock held by another call: no limits, no hang', [], pre('Read', file_path='/repo/a.ts'), 'passed',
      '', {'held': True, 'logged': 'no-limit'}),
-    # 3: the guard's own error lets the call run, and is logged
-    ("the guard's own error: the call runs", [], pre('Edit', file_path='{own}/a\u0000b'), 'passed', '',
-     {'logged': 'error'}),
+    # 3: the guard's own error lets the call run, and is logged (a path it cannot place is no error: issue 2705)
+    ("the guard's own error: the call runs", [], dict(pre('Edit', file_path='{own}/a.ts'), tool_name=['Edit']),
+     'passed', '', {'logged': 'error'}),
+    ('a path with a NUL byte is unknown, not an error', [], pre('Edit', file_path='{own}/a\u0000b'), 'refused',
+     'edits only its own folders', {'logged': 'refuse'}),
     # 7: events without a session id do not share one turn state
     ('no session id: no shared turn', [dict(post(130_000), **NO_SESSION)],
      dict(pre('Read', file_path='/repo/a.ts'), **NO_SESSION), 'passed', '', {}),
@@ -486,6 +488,48 @@ class Table(unittest.TestCase):
                 if want == 'rewritten':
                     self.assertEqual(spec['permissionDecision'], 'allow')
                     self.assertEqual(spec['updatedInput'], dict(call['tool_input'], timeout=int(says)))
+
+    def test_paths_it_cannot_place(self):
+        """Issue 2705: a path the guard cannot resolve (another user's /proc/<pid>/cwd: PermissionError; a process that
+        ended: its cwd link is gone, FileNotFoundError; a folder without read access) is an unknown path: alone it
+        passes, and the rest of the command is still checked; the guard never fails open on it."""
+        locked = os.path.join(self.tmp, 'locked')
+        os.makedirs(os.path.join(locked, 'sub'))
+        os.symlink('/', os.path.join(locked, 'link'))
+        os.chmod(locked, 0)
+        self.addCleanup(os.chmod, locked, 0o700)
+        ended = subprocess.Popen(['true'])          # a zombie: /proc/<pid> stays, its cwd link cannot be read
+        self.addCleanup(ended.wait)
+        for _ in range(500):
+            with open(f'/proc/{ended.pid}/stat') as f:
+                if f.read().rsplit(')', 1)[1].split()[0] == 'Z':
+                    break
+            time.sleep(0.01)
+        paths = [f'/proc/{ended.pid}/cwd', f'/proc/{ended.pid}/cwd/x', f'{locked}/link/x', f'{locked}/sub/x']
+        other = next((p for p in (f'/proc/{d}/cwd' for d in os.listdir('/proc') if d.isdigit())
+                      if self._denied(p)), None)
+        if other:   # none as root, or where every process is ours; the zombie's link fails the same way then
+            paths += [other, other + '/x']
+        for path in paths:
+            for command, want, says in ((f'readlink {path}', 'passed', ''),
+                                        (f'cd {path} && echo x > a.ts', 'passed', ''),
+                                        (f'readlink {path}; vp run build', 'refused', 'builds or tests'),
+                                        (f'cat {path} {{state}}/turns/s.json', 'refused', 'turn states')):
+                with self.subTest(command):
+                    r, _ = self.run_row([], bash(command, **SHORT), {})
+                    self.assertNotIn('unchecked', r.stdout + r.stderr)
+                    self.assertEqual(r.returncode, 2 if want == 'refused' else 0, r.stderr)
+                    self.assertIn(says, r.stderr)
+
+    @staticmethod
+    def _denied(path):
+        try:
+            os.readlink(path)
+        except PermissionError:
+            return True
+        except OSError:
+            pass
+        return False
 
     def test_session_start_note(self):
         """Antigravity (issue 1510): SessionStart gives the note T3 wrote for the thread's role; a thread without one,
