@@ -11,9 +11,10 @@ import type {
   ServerProvider,
 } from "@t3tools/contracts";
 
+import { useAtomValue } from "@effect/atom-react";
 import { getProviderClient } from "@t3tools/client-runtime/provider-clients";
 
-import { useEnvironment } from "../../../state/environments";
+import { environmentPresentations } from "../../../state/presentation";
 import { machineUnreachable, remoteChildDriver } from "./remoteChildLook.logic";
 
 const isKnownDriver = (kind: string) => getProviderClient(kind) !== undefined;
@@ -27,14 +28,18 @@ export function useRemoteChildLook(row: {
   readonly provider: ServerProvider | undefined;
 }): { readonly driver: ProviderDriverKind | undefined; readonly offline: boolean } {
   const { agent } = row;
-  const machine = useEnvironment(agent.remoteChild.environmentId);
+  // One boolean, like upstream's row reads its machine: other config updates do not re-render it.
+  const offline = useAtomValue(
+    environmentPresentations.presentationAtom(agent.remoteChild.environmentId),
+    machineUnreachable,
+  );
   return {
     driver: remoteChildDriver({
       remoteProvider: row.provider,
       providerInstanceId: agent.providerInstanceId,
       isDriver: isKnownDriver,
     }),
-    offline: machineUnreachable(machine),
+    offline,
   };
 }
 
