@@ -1,0 +1,8 @@
+{
+  "why": "Give Pi the same agent efficiency guidance as the other T3-managed agents: the extension puts piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS (added in mcpExtensionSource.ts) in its own system prompt section, or before T3's instructions when a full prompt override bypasses Pi's sections.",
+  "added": [
+    "const AGENT_WORKFLOW_INSTRUCTIONS = piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS; // Fork",
+    "sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;",
+    "event = { ...event, systemPrompt: event.systemPrompt + \"\\n\\n\" + AGENT_WORKFLOW_INSTRUCTIONS };"
+  ]
+}
