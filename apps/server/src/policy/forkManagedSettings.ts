@@ -11,6 +11,7 @@ const WHOLE_ONLY = [
   "armedSweep",
   "assistant",
   "handoff",
+  "hiddenUsageWindows",
   "hostTools",
   "hostToolsOutsideInput",
   "lanes",
@@ -29,6 +30,7 @@ const WHOLE_ONLY = [
   "roleQuestionsWait",
   "stopFinishedChildren",
   "threadRoles",
+  "usagePlanLabels",
 ] as const satisfies ReadonlyArray<ForkServerSettingKey>;
 
 export const FORK_WHOLE_MANAGED_SETTINGS: ReadonlySet<string> = new Set(WHOLE_ONLY);

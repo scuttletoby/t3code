@@ -375,6 +375,24 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#2264",
   },
   {
+    scope: "server",
+    key: "hiddenUsageWindows",
+    default: [],
+    off: true,
+    reason:
+      "No usage window is hidden on Usage · Limits until the owner lists its id, label, or bucket prefix.",
+    decidedIn: "#2748",
+  },
+  {
+    scope: "server",
+    key: "usagePlanLabels",
+    default: {},
+    off: true,
+    reason:
+      "No provider instance plan label is overridden until the owner sets one for Usage · Limits.",
+    decidedIn: "#2748",
+  },
+  {
     scope: "projectOverride",
     key: "mcpProfile",
     default: undefined,

@@ -72,6 +72,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.handoff`                            | machine-meaning | risky    | none (#2400)                        |
 | `server.headlessUsageRefreshInterval`       | fleet           | harmless | none (#2400)                        |
 | `server.hiddenThreadTags`                   | fleet           | harmless | none (#2400)                        |
+| `server.hiddenUsageWindows`                 | fleet           | harmless | none (#2400)                        |
 | `server.hideTaggedThreads`                  | fleet           | harmless | none (#2400)                        |
 | `server.hostTools`                          | fleet           | guard    | none (#2400)                        |
 | `server.hostToolsOutsideInput`              | fleet           | guard    | none (#2400)                        |
@@ -148,6 +149,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.usagePacingExempt`                  | fleet           | harmless | none (#2400)                        |
 | `server.usagePacingGate`                    | fleet           | harmless | none (#2400)                        |
 | `server.usagePacingLowerEffort`             | fleet           | harmless | none (#2400)                        |
+| `server.usagePlanLabels`                    | fleet           | harmless | none (#2400)                        |
 | `server.usagePriceOverrides`                | fleet           | harmless | none (#2400)                        |
 | `server.waitChecks`                         | machine-meaning | risky    | none (#2400)                        |
 | `server.waitFor`                            | fleet           | harmless | none (#2400)                        |
