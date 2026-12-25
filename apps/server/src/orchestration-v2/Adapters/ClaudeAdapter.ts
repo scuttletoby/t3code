@@ -13678,11 +13678,13 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
             (message.subtype === "model_refusal_fallback" ||
               (message.subtype === "informational" && message.level !== "info"))
           ) {
+            // prettier-ignore
             const switched =
               input.replayed === true
                 ? undefined
                 : message.subtype === "model_refusal_fallback"
-                  ? message.scope === "local" || !Downgrade.followsRefusalFallback // Fork
+                  ? message.scope === "local"
+                    || !Downgrade.followsRefusalFallback // Fork: no model downgrade
                     ? undefined
                     : { from: message.original_model, to: message.fallback_model }
                   : Option.match(decodeClaudeModelRestriction(message), {

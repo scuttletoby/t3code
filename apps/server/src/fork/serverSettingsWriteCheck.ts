@@ -133,15 +133,6 @@ export const check = Effect.fn("ForkSettingsWrite.check")(function* (
   });
 });
 
-/** `update`, then {@link check} on what it returns. */
-export const withCheck =
-  <E>(
-    update: (current: ServerSettings) => Effect.Effect<ServerSettings, E>,
-    settingsPath: string,
-  ) =>
-  (current: ServerSettings): Effect.Effect<ServerSettings, E | ServerSettingsError> =>
-    update(current).pipe(Effect.tap((next) => check(current, next, settingsPath)));
-
 /**
  * The top-level Duration values of test settings overrides, kept whole. Upstream's test settings
  * deep-merge overrides into the defaults, and that merge spreads a Duration into a plain object

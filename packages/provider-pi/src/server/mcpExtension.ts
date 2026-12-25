@@ -21,6 +21,7 @@ const PI_CURRENCY_NAME_PATTERN = /^[0-9][0-9_]*(?:[kKmMbBtT]|[eE][0-9]+)?$/;
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set<string>(piMcpConfig.FILE_CHANGE_TOOLS);
+const AGENT_WORKFLOW_INSTRUCTIONS = piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS; // Fork
 
 type RuntimeMode = "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 
@@ -855,11 +856,11 @@ export default async function t3McpExtension(pi: ExtensionAPI) {
       event.systemPromptOptions?.forceSystemPrompt === undefined
     ) {
       // A full prompt override bypasses Pi's later section rendering.
-      sections.t3_code_agent_workflow = piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS;
+      sections.t3_code_agent_workflow = AGENT_WORKFLOW_INSTRUCTIONS;
       sections.t3_code_orchestration = instructions;
       return undefined;
     }
-    const systemPrompt = event.systemPrompt + "\n\n" + piMcpConfig.AGENT_WORKFLOW_INSTRUCTIONS;
-    return { systemPrompt: systemPrompt + "\n\n" + instructions };
+    event = { ...event, systemPrompt: event.systemPrompt + "\n\n" + AGENT_WORKFLOW_INSTRUCTIONS };
+    return { systemPrompt: event.systemPrompt + "\n\n" + instructions };
   });
 }

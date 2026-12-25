@@ -16,7 +16,7 @@
     "apps/server/src/orchestration-v2/EffectWorker.ts": 27,
     "apps/server/src/orchestration-v2/runtimeLayer.test.ts": 261,
     "apps/server/src/processRunner.ts": 8,
-    "apps/server/src/provider/ProviderRegistry.test.ts": 14,
+    "apps/server/src/provider/ProviderRegistry.test.ts": 13,
     "apps/server/src/provider/ProviderRegistry.ts": 11,
     "apps/server/src/provider/providerMaintenanceRunner.test.ts": 1,
     "apps/server/src/provider/testUtils/providerRegistryMock.ts": 1,
@@ -141,8 +141,8 @@
       "gone": 2
     },
     "apps/server/src/serverSettings.ts": {
-      "lines": 7,
-      "gone": 6
+      "lines": 6,
+      "gone": 5
     },
     "apps/server/src/cloud/CloudLink.ts": {
       "lines": 1,

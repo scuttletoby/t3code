@@ -485,7 +485,8 @@ const makeTest = Effect.fn("serverSettings.makeTest")(function* (
       Effect.gen(function* () {
         const current = yield* Ref.get(currentSettingsRef);
         if (guard && !guard(current)) return resolveTextGenerationProvider(current);
-        return yield* ForkSettingsWrite.withCheck(update, "test settings")(current).pipe( // Fork: save check
+        return yield* update(current).pipe(
+          Effect.tap((next) => ForkSettingsWrite.check(current, next, "test settings")), // Fork
           Effect.flatMap(normalizeServerSettings),
           Effect.tap((nextSettings) => Ref.set(currentSettingsRef, nextSettings)),
           Effect.map(resolveTextGenerationProvider),
