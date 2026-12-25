@@ -1,12 +1,16 @@
 /**
- * Fork: the one step in ThreadManagementService.dispatch. It refuses changes to the kept assistant's
+ * Fork: the one step in ThreadManagementService.dispatch (and, as `settleCheck`, before upstream's
+ * settle after a run, which skips dispatch). It refuses changes to the kept assistant's
  * thread, a link's send naming a sender it does not own, an agent's settle or archive of an
  * orchestrator or a parent of open work, and an agent's model outside the model policy.
  */
 import {
+  CommandId,
   EMPTY_THREAD_ROLES,
   type ModelSelection,
   type OrchestrationV2ServerCommand,
+  type RunId,
+  type ThreadId,
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -211,3 +215,26 @@ export const check = Effect.fn("ModelPolicyBackstop.check")(function* (
     }),
   );
 });
+
+/**
+ * Upstream's settle after a run (`settleThreadIfUnchanged`) no longer goes through dispatch, where
+ * `check` runs: the deferred settle of an agent's own thread is judged here as that settle.
+ */
+export const settleCheck = (
+  settle: { readonly threadId: ThreadId; readonly expectedLatestRunId: RunId },
+  orchestrator: Orchestrator,
+  receipts: Receipts,
+  serverSettings: ServerSettings.ServerSettingsService["Service"],
+) =>
+  check(
+    {
+      type: "thread.settle",
+      commandId: CommandId.make(
+        `fork:settle-check:${settle.threadId}:${settle.expectedLatestRunId}`,
+      ),
+      ...settle,
+    },
+    orchestrator,
+    receipts,
+    serverSettings,
+  );

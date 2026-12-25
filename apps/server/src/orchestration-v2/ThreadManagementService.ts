@@ -1723,6 +1723,8 @@ const make = Effect.gen(function* () {
       }
       const latest = latestRun(records);
       if (latest === undefined) return true;
+      const forkSettle = { threadId: input.threadId, expectedLatestRunId: latest.id }; // Fork
+      yield* ModelPolicyBackstop.settleCheck(forkSettle, orchestrator, receipts, serverSettings);
       return yield* orchestrator
         .settleThreadIfUnchanged({
           commandId: CommandId.make(`server:settle-after-run:${input.runId}:${sequence}`),

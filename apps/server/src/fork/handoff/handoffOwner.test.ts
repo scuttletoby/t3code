@@ -139,6 +139,7 @@ const compaction = (state: State, completions = 1) =>
     let reported = completions;
     const upstream = Layer.mock(Orchestrator.OrchestratorV2)({
       streamDomainEvents: Stream.fromQueue(events),
+      streamReactorEvents: () => Stream.fromQueue(events),
       hasUnsettledCheckpointCapture: () => Effect.succeed(false),
       dispatch: (command) =>
         Effect.sync(() => {

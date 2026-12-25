@@ -246,6 +246,12 @@ const settleOwnThreadMidTurn = (scope: McpInvocationContext.McpInvocationScope) 
               Deferred.doneUnsafe(ended, Effect.succeed("dispatched"));
             return { sequence: 2, storedEvents: [] } as never;
           }),
+        // Upstream's settle after a run goes here, not through dispatch.
+        settleThreadIfUnchanged: () =>
+          Effect.sync(() => {
+            Deferred.doneUnsafe(ended, Effect.succeed("dispatched"));
+            return "settled" as const;
+          }),
       }),
     ),
     Layer.provide(ServerSettings.layerTest({ threadRoles: ROLES } as never)),

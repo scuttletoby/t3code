@@ -1,7 +1,8 @@
 /**
  * Fork: a child whose stdin closed before the runner wrote it ends with its own non-zero exit code
  * (the handoff's `timeout` exits 127 at once for a missing program, EPIPE in a few runs of a
- * hundred); an empty stdin loses nothing. Exit 0 without reading a real stdin stays an error.
+ * hundred); an empty stdin loses nothing. Upstream now ends any stdin failure of a child
+ * whose exit code can be read with that exit code, exit 0 included.
  */
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
@@ -76,26 +77,28 @@ describe("a child that closed its stdin", () => {
     }),
   );
 
-  it.effect("any other stdin failure is still a stdin error", () =>
+  it.effect("any other stdin failure ends with the exit code too (as upstream does)", () =>
     Effect.gen(function* () {
-      const error = yield* runOn(exitedChild({ code: 0, stdout: "", stdin: "EIO" }), {
+      const result = yield* runOn(exitedChild({ code: 0, stdout: "", stdin: "EIO" }), {
         command: "program",
         args: [],
         stdin: "input",
-      }).pipe(Effect.flip);
-      assert.strictEqual(error._tag, "ProcessStdinError");
+      });
+      assert.strictEqual(result.code, 0);
     }),
   );
 
-  it.effect("a child that exited 0 without reading its stdin is still a stdin error", () =>
-    Effect.gen(function* () {
-      const error = yield* runOn(exitedChild({ code: 0, stdout: "", stdin: "EPIPE" }), {
-        command: "true",
-        args: [],
-        stdin: "input",
-      }).pipe(Effect.flip);
-      assert.strictEqual(error._tag, "ProcessStdinError");
-    }),
+  it.effect(
+    "a child that exited 0 without reading its stdin ends with exit 0 (as upstream does)",
+    () =>
+      Effect.gen(function* () {
+        const result = yield* runOn(exitedChild({ code: 0, stdout: "", stdin: "EPIPE" }), {
+          command: "true",
+          args: [],
+          stdin: "input",
+        });
+        assert.strictEqual(result.code, 0);
+      }),
   );
 
   it.effect(

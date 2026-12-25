@@ -1108,6 +1108,7 @@ const compaction = (
     const slots = yield* WorkerWakeSlots.makeWorkerWakeSlots({
       orchestrator: {
         streamDomainEvents: Stream.fromQueue(events),
+        streamReactorEvents: () => Stream.fromQueue(events),
         hasUnsettledCheckpointCapture: () => Effect.succeed(false),
         dispatch: (command: OrchestrationV2ServerCommand) =>
           Effect.sync(() => {
