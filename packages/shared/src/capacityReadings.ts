@@ -133,9 +133,10 @@ const HELD_KEYS = {
 } as const;
 
 /**
- * Bytes of a cgroup's use it cannot give back (`null`: unknown, busy). Free: all of inactive_file, half of the
- * clean active file cache and half of slab_reclaimable (part of those is the running work's; MemAvailable keeps
- * up to half back too). A missing line counts as held. Mirrors `capacity_readings.cgroup_held`.
+ * Bytes of a cgroup's use it cannot give back (`null`: unknown, busy). Free, as the kernel's MemAvailable counts
+ * the machine (#2773): all of the clean file cache (inactive_file and active_file less mapped, dirty and writeback)
+ * and all of slab_reclaimable (MemAvailable holds back only min(half, the low watermark), tens of MB, which the
+ * rule's margin covers). A missing line counts as held. Mirrors `capacity_readings.cgroup_held`.
  */
 function cgroupHeldBytes(current: string | null, stat: string | null, v1 = false): number | null {
   const now = oneNumber(current);
@@ -150,13 +151,10 @@ function cgroupHeldBytes(current: string | null, stat: string | null, v1 = false
   const dirty = statBytes(stat, dirtyKey);
   const writeback = statBytes(stat, writebackKey);
   if (active !== null && mapped !== null && dirty !== null && writeback !== null) {
-    free = Math.min(
-      inactive + Math.floor(active / 2),
-      Math.max(0, inactive + active - mapped - dirty - writeback),
-    );
+    free = Math.max(0, inactive + active - mapped - dirty - writeback);
   }
   const slab = slabKey === null ? null : statBytes(stat, slabKey);
-  if (slab !== null) free += Math.floor(slab / 2);
+  if (slab !== null) free += slab;
   return Math.max(0, now - free);
 }
 
