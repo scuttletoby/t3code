@@ -3,12 +3,7 @@
   "added": [
     "import { keepsLocalEntries as keepsForkShadowHome } from \"../../fork/codexKeptShadowHomes.ts\"; // Fork",
     "keepLocalEntries = keepsForkShadowHome(layout), // Fork: an added instance's own shadow home keeps its files",
-    "return (isWindows || keepLocalEntries) && !KNOWN_SHARED_DIRECTORY_NAMES.has(entryName)"
-  ],
-  "announced": {
-    "since": "2026-12-25",
-    "added": [
-      "PRIVATE_ENTRY_NAMES.add(\"auth.json.lock\"); // Fork: Codex shadow-home private auth lock"
-    ]
-  }
+    "return (isWindows || keepLocalEntries) && !KNOWN_SHARED_DIRECTORY_NAMES.has(entryName)",
+    "PRIVATE_ENTRY_NAMES.add(\"auth.json.lock\"); // Fork: Codex shadow-home private auth lock"
+  ]
 }
