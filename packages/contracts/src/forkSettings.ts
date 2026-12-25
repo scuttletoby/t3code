@@ -50,6 +50,13 @@ import {
 import { PlaytestSettingsFromSettingsFile, PlaytestSettingsPatch } from "./playtest.ts";
 import { ProviderInstanceId } from "./providerInstance.ts";
 import {
+  HiddenUsageWindows,
+  HiddenUsageWindowsFromSettingsFile,
+  USAGE_PLAN_LABELS_MAX,
+  UsagePlanLabelsFromSettingsFile,
+  UsagePlanLabelsPatch,
+} from "./forkUsageLimitsDisplay.ts";
+import {
   RemovedBuiltInProviderInstances,
   RemovedBuiltInProviderInstancesFromSettingsFile,
 } from "./forkRemovedProviderInstances.ts";
@@ -119,6 +126,7 @@ export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
 export * from "./forkRemovedProviderInstances.ts";
 export * from "./forkSupervisor.ts";
+export * from "./forkUsageLimitsDisplay.ts";
 export * from "./handoff.ts";
 export * from "./mcpProfile.ts";
 export * from "./mcpProfileResolve.ts";
@@ -270,6 +278,10 @@ export const ForkServerSettingsFields = {
   removedBuiltInProviderInstances: RemovedBuiltInProviderInstancesFromSettingsFile.pipe(
     Schema.withDecodingDefault(Effect.succeed([])),
   ),
+  /** Usage · Limits windows hidden by id, label, or bucket prefix; empty hides nothing. */
+  hiddenUsageWindows: HiddenUsageWindowsFromSettingsFile,
+  /** Optional per-provider-instance plan label overrides shown on Usage · Limits; empty overrides none. */
+  usagePlanLabels: UsagePlanLabelsFromSettingsFile,
 };
 
 /** A key of {@link ForkServerSettingsFields}. */
@@ -342,6 +354,10 @@ export const ForkServerSettingsPatchFields = {
   roleQuestionsWait: Schema.optionalKey(Schema.Boolean),
   /** Strict: a save refuses an id that is not an instance id, or one listed twice. */
   removedBuiltInProviderInstances: Schema.optionalKey(RemovedBuiltInProviderInstances),
+  /** Strict: non-blank unique entries up to HIDDEN_USAGE_WINDOWS_MAX. */
+  hiddenUsageWindows: Schema.optionalKey(HiddenUsageWindows),
+  /** Strict: provider instance id to non-blank plan label; `null` removes an override. */
+  usagePlanLabels: Schema.optionalKey(UsagePlanLabelsPatch),
 } satisfies Record<ForkServerSettingKey, unknown>;
 
 /**
@@ -433,6 +449,10 @@ export const FORK_PATCH_RULES: { readonly [K in ForkServerSettingKey]: ForkPatch
   roleQuestionsWait: "replace",
   // One list: a save replaces it whole.
   removedBuiltInProviderInstances: "replace",
+  // One list: a save replaces it whole.
+  hiddenUsageWindows: "replace",
+  // One override per provider instance, so two saves for different instances keep both; `null` clears one, `{}` clears all.
+  usagePlanLabels: { replaceEntries: { maxEntries: USAGE_PLAN_LABELS_MAX, emptyClears: true } },
 };
 
 /**
