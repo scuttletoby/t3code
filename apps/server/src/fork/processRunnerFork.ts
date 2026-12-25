@@ -71,8 +71,8 @@ export function isClosedStdin(error: unknown): boolean {
 
 /**
  * Lets a closed stdin pass when nothing went unread (an empty stdin, as the handoff command gives)
- * or the child failed, its own non-zero exit code saying why. A child that exited 0 without reading
- * a real stdin is still upstream's stdin error.
+ * or the child failed, its own non-zero exit code saying why. Upstream's catch after it
+ * now also passes exit 0; this one keeps an empty stdin passing when the exit code cannot be read.
  */
 export const closedStdinOf =
   (child: Pick<ChildProcessHandle, "exitCode">, stdin: string) =>
