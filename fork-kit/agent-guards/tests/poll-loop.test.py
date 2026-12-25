@@ -5,7 +5,7 @@ machine file (its defaults) and, in Configured, with one. Its settings entry is 
 
   python3 -I -B fork-kit/agent-guards/tests/poll-loop.test.py
 """
-import atexit, io, json, os, shutil, subprocess, sys, tempfile, time, unittest, uuid
+import atexit, io, json, os, shutil, socket, subprocess, sys, tempfile, time, unittest, uuid
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -679,6 +679,59 @@ class OwnJob(unittest.TestCase):
                                     "2>/dev/null; do sleep 30; done'", DEFAULTS, own=own))   # wrapped (round 2)
         self.assertIsNotNone(G.verdict(f'until kill -0 {free}; do sleep 30; done', DEFAULTS, own=own))
         self.assertIsNotNone(G.verdict(f'while kill -0 {os.getpid()}; do sleep 30; done', DEFAULTS, own=own))
+
+    def test_bg_guard_leaves_out_a_monitor_a_subagent_started(self):
+        """bg-guard's side (#2738): a Monitor's stdout is a socket, so it has no task id. One whose command is a
+        Monitor call in a native Agent child's transcript and not in the session's own never holds the session's
+        turn end; the session's own Monitor, and any it cannot place, still count (as before)."""
+        B = fx.load_hook('bg-guard')
+        tmp = tempfile.mkdtemp(prefix='poll-loop-monitor-')
+        self.addCleanup(shutil.rmtree, tmp, True)
+        cmd = "until test -f done; do eval 'echo not yet'; sleep 5; done"     # quotes, and an eval of its own
+        line = (f"source shell-snapshots/snapshot-bash-t.sh && eval '{cmd.replace(chr(39), B.QUOTE)}' < /dev/null "
+                '&& pwd -P >| cwd')
+        a, b = socket.socketpair()
+        self.addCleanup(a.close)
+        self.addCleanup(b.close)
+        procs = [subprocess.Popen(['sh', '-c', 'sleep 30; true', line], stdout=out, stderr=subprocess.DEVNULL)
+                 for out in (b, subprocess.DEVNULL)]
+        for p in procs:
+            self.addCleanup(p.wait)
+            self.addCleanup(p.kill)
+        monitor = procs[0].pid
+        self.assertEqual(B.monitor_text(monitor), cmd)
+        self.assertEqual(B.monitor_text(procs[1].pid), '')                # stdout not a socket: no Monitor
+        running = B.background_commands(os.getpid(), set())
+        self.assertEqual(sorted(p for p, _ in running), sorted(p.pid for p in procs))
+        parent, agents = os.path.join(tmp, 's1.jsonl'), os.path.join(tmp, 's1', 'subagents')
+
+        def call(c, **o):
+            return json.dumps({'type': 'assistant', 'message': {'role': 'assistant', 'content': [
+                {'type': 'tool_use', 'id': 'toolu_1', 'name': 'Monitor', 'input': {'command': c, 'timeout_ms': 1}}]}},
+                **o) + '\n'
+
+        def write(path, text):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
+                f.write(text)
+
+        def children():
+            return B.subagents_commands(running, parent)
+
+        write(parent, call('tail -f other.log'))
+        self.assertEqual(children(), set())                               # no subagents folder (old or none)
+        write(os.path.join(agents, 'agent-a1.jsonl'), json.dumps({'type': 'user', 'message': {'content': cmd}}) + '\n')
+        self.assertEqual(children(), set())                               # its text, but not as a Monitor call
+        write(os.path.join(agents, 'agent-a1.jsonl'), call(cmd)[:-20])
+        self.assertEqual(children(), set())                               # its call only half written
+        write(os.path.join(agents, 'workflows', 'wf_1', 'agent-a2.jsonl'), call(cmd, indent=1)[:-1].replace('\n', ' ')
+              + '\n' + call('x')[:-9])
+        self.assertEqual(children(), {monitor})                           # whole, with a half line after it
+        self.assertEqual(children(), {monitor})                           # the same state again: the same answer
+        write(parent, call('tail -f other.log') + call(cmd))
+        self.assertEqual(children(), set())                               # the session's own too: it counts
+        os.unlink(parent)
+        self.assertEqual(children(), set())                               # no own transcript: it counts
 
     def test_a_monitor_curl_to_anything_but_this_machine_counts_as_ci(self):
         for cmd in ('until curl -sf localhost:8080/health; do sleep 5; done',

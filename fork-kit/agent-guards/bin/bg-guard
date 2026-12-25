@@ -12,9 +12,12 @@ Commands of the session's in-process subagents (native `Agent` children) run und
 not the agent's own and never block it (a child running a build would hold the parent's turn end for as long, #1808):
 Claude Code writes each Bash command's output to …/<session>/tasks/<id>.output and tells the agent that started a
 command in the background (or moved it there) that id, so when the session has subagents (…/<session>/subagents/
-agent-*.jsonl beside its transcript), a command whose id is not in the session's own transcript is a subagent's. A
-command whose id or transcript cannot be read still counts, and so does one in another session's folder: after /clear
-the agent's older commands run on, and the new transcript does not name them.
+agent-*.jsonl beside its transcript, also in subagents/workflows/…), a command whose id is not in the session's own
+transcript is a subagent's. A command whose id or transcript cannot be read still counts, and so does one in another
+session's folder: after /clear the agent's older commands run on, and the new transcript does not name them.
+A Monitor's command has no such file (its stdout is a socket, #2738): it is a subagent's when its text, read back from
+the `eval '…'` Claude Code runs it in, is the command of a Monitor call in a subagent transcript and of none in the
+session's own transcript (the same text in both, or a transcript it cannot read: it counts, as before).
 
 General (any project, any Claude config dir). Settings, all optional (machine file, bgGuard):
   skipSessionsFiles  files with one session id per line (# comments): sessions never blocked (e.g. orchestrators
@@ -38,6 +41,8 @@ SNAPSHOT = 'shell-snapshots/snapshot-'             # in the command line of each
 NAME = 'bg-guard'
 HANDOFF_MARKER = '[T3 handoff notes]'            # apps/server/src/fork/handoff/handoffAgent.ts HANDOFF_AGENT_MARKER
 TAIL_BYTES = 4 * 1024 * 1024                       # the transcript's end that is read for the marker check
+QUOTE = "'\"'\"'"                                    # how Claude Code writes a ' inside the eval '…' of a command
+MONITOR = b'"Monitor"'                             # in each transcript line that can hold a Monitor call
 
 
 def _settings():
@@ -102,15 +107,54 @@ def task_id(pid, session):
     return tid if tid.isalnum() else ''
 
 
+def monitor_text(pid):
+    """The command of a running Monitor (its stdout is a socket), as the agent wrote it: Claude Code runs it as
+    `… && eval '<command, each ' written '"'"'>' < /dev/null && …`. '' for any other process or command line."""
+    try:
+        if not os.readlink(f'/proc/{pid}/fd/1').startswith('socket:'):
+            return ''
+    except OSError:
+        return ''
+    head, sep, _ = cmdline(pid).rpartition("' < /dev/null")
+    i = head.find(" eval '") if sep else -1
+    while i >= 0:                       # the one whose rest is a whole quoted word (a command can hold " eval '")
+        word = head[i + 7:]
+        if "'" not in word.replace(QUOTE, ''):
+            return word.replace(QUOTE, "'").strip()
+        i = head.find(" eval '", i + 1)
+    return ''
+
+
+def monitor_calls(path):
+    """The commands of the Monitor calls in a transcript. A line that is not whole JSON (the last one, while Claude
+    Code still writes it) is left out; OSError when the file cannot be read."""
+    out = set()
+    with open(path, 'rb') as f:
+        for line in f:
+            if MONITOR not in line:
+                continue
+            try:
+                msg = json.loads(line).get('message')
+            except (ValueError, AttributeError, RecursionError):
+                continue
+            content = msg.get('content') if isinstance(msg, dict) else None
+            for b in content if isinstance(content, list) else ():
+                if isinstance(b, dict) and b.get('type') == 'tool_use' and b.get('name') == 'Monitor' \
+                        and isinstance(b.get('input'), dict) and isinstance(b['input'].get('command'), str):
+                    out.add(b['input']['command'].strip())
+    return out
+
+
 def subagents_commands(running, transcript):
     """The PIDs of `running` that belong to an in-process subagent of the session (see the top of this file): none
     when the session has no subagent transcripts, or its own transcript cannot be read."""
     if not transcript or not transcript.endswith('.jsonl'):
         return set()
+    agents = [os.path.join(d, n) for d, _, names in os.walk(os.path.join(transcript[:-len('.jsonl')], 'subagents'))
+              for n in names if n.startswith('agent-') and n.endswith('.jsonl')]
+    if not agents:
+        return set()
     try:
-        if not any(n.startswith('agent-') and n.endswith('.jsonl')
-                   for n in os.listdir(os.path.join(transcript[:-len('.jsonl')], 'subagents'))):
-            return set()
         session = os.path.basename(transcript)[:-len('.jsonl')]
         ids = {pid: task_id(pid, session) for pid, _ in running}
         unseen = {t.encode() for t in ids.values() if t}
@@ -123,9 +167,23 @@ def subagents_commands(running, transcript):
                 window = tail + chunk
                 unseen = {t for t in unseen if t not in window}
                 tail = window[-64:]
+        theirs = {pid for pid, t in ids.items() if t and t.encode() in unseen}
+        texts = {pid: monitor_text(pid) for pid, t in ids.items() if not t}
+        texts = {pid: text for pid, text in texts.items() if text}
+        if texts:
+            calls = set()
+            for a in agents:
+                try:
+                    calls |= monitor_calls(a)
+                except OSError:
+                    pass                # a child's transcript gone or unreadable: its Monitor counts
+            texts = {pid: text for pid, text in texts.items() if text in calls}
+            if texts:
+                own = monitor_calls(transcript)
+                theirs |= {pid for pid, text in texts.items() if text not in own}
     except OSError:
         return set()
-    return {pid for pid, t in ids.items() if t and t.encode() in unseen}
+    return theirs
 
 
 def skipped(c):
