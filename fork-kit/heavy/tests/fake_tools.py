@@ -5,10 +5,10 @@
 State: {"proc": fake /proc folder, "units": {name: {MainPID, ControlPID, Description, ActiveState}},
 "systemdDown": bool, "stuckUnits": [names], "containers": [docker inspect objects], "dockerDown": bool,
 "vanishOnRm": [ids], "psMatchesKeyOnly": bool, "calls": [[tool, args...]]}. Stopping a unit removes the fake
-processes in it. docker also takes `run [-d] [--label K=V]... [--name N] IMAGE ...` (tests/heavy.test.py: a container
-a test starts), and `ps --filter label=K` or `label=K=V` as Docker reads it (split at the first "="); with
-psMatchesKeyOnly, `label=K=V` matches every container with the key K (a looser filter than Docker's: the caller's
-own exact check must then keep the others out).
+processes in it. docker also takes `[--context X] run [-d] [--label K=V]... [--name N] IMAGE ...`
+(tests/heavy.test.py: a container a test starts), and `ps --filter label=K` or `label=K=V` as Docker reads it (split
+at the first "="); with psMatchesKeyOnly, `label=K=V` matches every container with the key K (a looser filter than
+Docker's: the caller's own exact check must then keep the others out).
 """
 import fcntl, fnmatch, json, os, secrets, shutil, sys, time
 
@@ -80,6 +80,8 @@ def docker(state, args):
         return 1, '', ('Cannot connect to the Docker daemon at unix:///var/run/docker.sock. '
                        'Is the docker daemon running?')
     containers = state.setdefault('containers', [])
+    while args[:1] in (['--context'], ['-c']):     # a global option before the verb: docker --context X run ...
+        args = args[2:]
     verb = args[0]
     if verb == 'ps':
         out = []

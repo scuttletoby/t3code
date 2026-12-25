@@ -426,11 +426,24 @@ job's. Label every container a job starts:
 docker run -d --label "$(heavy docker-label)" mariadb:11
 ```
 
+**heavy labels a `docker run --rm` it runs itself** (#2707): when heavy's command is itself `docker [global
+options] [container] run --rm ...` in the foreground (also a nested `heavy docker run --rm ...` inside another heavy
+job: the outer job's label), heavy puts `--label fork-kit.heavy.owner=<its scope>` just after `run`, never among the
+image's own arguments, and notes the scope as `heavy docker-label` does; the caller changes nothing. Only such a
+container lives exactly as long as the command, so only it is labelled: heavy removes a labelled container when its
+command ends, and `-d`, `docker create` or a run without `--rm` (kept stopped for `docker logs` or `docker cp`) would
+lose their container. A command that already labels its container (`--label`/`-l` with heavy's key, or a
+`--label-file`, which heavy cannot read) and one heavy cannot read (an option it does not know) are left as written.
+Containers started any other way (a script, a test, a compose file: `docker compose up` has no label option, and
+`compose run` cannot label the services it starts) still need the label from their caller.
+
 | Case                                                                 | What happens                                                                                                    |
 | -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------- |
 | a container without the label, or with another scope's               | not the job's: counted as before (its memory in the machine's reading, the job owes all)                        |
 | a job without containers                                             | no note, no Docker call                                                                                         |
 | a container that outlives its job (`HEAVY_KEEP=1`, a failed removal) | the job's note goes when it ends: the container's memory is in the machine's reading only, counted once         |
+| `heavy docker run --rm`, its docker CLI killed (container runs on)   | labelled by heavy: removed when the job ends, or by heavy's guard after a `kill -9` of heavy                    |
+| `HEAVY_KEEP=1 heavy docker run --rm ...`; Docker missing for heavy   | not labelled by heavy (a kept scope's containers are not the job's; no Docker: nothing to count)                |
 | Docker missing, stopped or slow (5 s per call)                       | no note, or the last one stands (a container that stopped reads as nothing)                                     |
 | the container's pid ended and was reused                             | only a cgroup that names the container's id counts: nothing credited                                            |
 | a noted cgroup that is the job's scope, part of it or above it       | not counted again                                                                                               |
@@ -1614,7 +1627,8 @@ started, a rerun of the same test after a kill (the same container name), the gu
 and its children (the guard is no child), a `kill -9` of heavy's process group (the guard's own session), the
 guard ignoring the signals heavy handles, a kept scope that gets no guard, a signal to heavy that removes the
 container of a command outliving it (after the grace time and at a second signal), a looser `docker ps` filter
-(heavy's own exact label check), Docker asked only after a run that labelled a container, a stop by hand that
+(heavy's own exact label check), Docker asked only after a run that labelled a container, heavy's own label on a
+`docker run --rm` it runs (nested too), a stop by hand that
 never signals a pid no longer in the scope, a heavy gone before its command starts, and a Docker context. Container tests use
 a fake `docker` (`HEAVY_DOCKER`, `tests/fake_tools.py`), never the machine's. Run `heavy.test.py` itself without
 heavy: inside a heavy scope the heavy under test would run nested, so it refuses there; every command it runs gets
