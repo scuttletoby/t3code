@@ -55,6 +55,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `server.disabledAgentMcpServers`            | fleet           | harmless | none (#2400)                        |
 | `server.disabledSkills`                     | fleet           | harmless | none (#2400)                        |
 | `server.dismissedMcpSignIns`                | state           | harmless | T3 itself                           |
+| `server.eagerMcpServers`                    | fleet           | harmless | none (#2400)                        |
 | `server.easDeviceHosts`                     | fleet           | guard    | none (#2400)                        |
 | `server.enableAgentBrowserAccess`           | fleet           | guard    | none (#2400)                        |
 | `server.enableAgentDeviceAccess`            | fleet           | guard    | none (#2400)                        |
@@ -251,6 +252,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `client.fontSmoothing`                    | fleet  | harmless | none (#2400)   |
 | `client.githubStarPromptDismissed`        | state  | harmless | T3 itself      |
 | `client.glassOpacity`                     | fleet  | harmless | none (#2400)   |
+| `client.hostRequestNotificationsEnabled`  | fleet  | harmless | none (#2400)   |
 | `client.htmlPreviewWidth`                 | fleet  | harmless | none (#2400)   |
 | `client.inAppNotificationsEnabled`        | fleet  | harmless | none (#2400)   |
 | `client.labsWarningAccepted`              | state  | harmless | T3 itself      |
@@ -259,6 +261,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `client.loadBalancingWeights`             | fleet  | harmless | none (#2400)   |
 | `client.mathRenderingEnabled`             | fleet  | harmless | none (#2400)   |
 | `client.notificationMode`                 | fleet  | harmless | none (#2400)   |
+| `client.notificationsOnlyWhenNeeded`      | fleet  | harmless | none (#2400)   |
 | `client.onboardingCompletedAt`            | device | harmless | none (#2400)   |
 | `client.openThreadsAtLastUserMessage`     | fleet  | harmless | none (#2400)   |
 | `client.ownerQuestionsPage`               | fleet  | harmless | none (#2400)   |

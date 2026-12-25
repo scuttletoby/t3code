@@ -138,6 +138,7 @@ const relayStandIn = (published: Array<string | null>) =>
           ),
         drain: Effect.void,
         requestCatchUp: () => Effect.void,
+        forgetLink: Effect.void,
         start: () => Effect.void,
       });
     }),

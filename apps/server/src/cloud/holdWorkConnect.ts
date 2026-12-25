@@ -166,6 +166,7 @@ const holdAgentActivity = (hold: ConnectHold): AgentAwarenessRelay.AgentAwarenes
     publishThread: Effect.fn("HoldWorkConnect.publishThread")(() => Effect.void),
     drain: Effect.void,
     requestCatchUp: Effect.fn("HoldWorkConnect.requestCatchUp")(() => Effect.void),
+    forgetLink: Effect.void,
     start: Effect.fn("HoldWorkConnect.startAgentActivity")(() =>
       Effect.logInfo(
         holdLog(

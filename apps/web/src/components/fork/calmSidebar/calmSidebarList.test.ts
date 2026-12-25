@@ -1,7 +1,6 @@
 // Fork (calm sidebar): the role rows in upstream's list data (order, sections, parked
 // keys, draggable keys), and the order and section each role row is drawn with. Each test names the question it
 // answers.
-import type { EnvironmentServerConfig } from "@t3tools/client-runtime/connection";
 import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/models";
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts";
 import { describe, expect, it } from "vite-plus/test";
@@ -142,14 +141,10 @@ describe("role rows a drag can pick up", () => {
   const top: Top = calmRows([lead]);
   const away = EnvironmentId.make("away");
   const awayLead = { ...shell("site-lead", site), environmentId: away } as EnvironmentThreadShell;
-  const config = { environment: { capabilities: {} } } as unknown as Pick<
-    EnvironmentServerConfig,
-    "environment"
-  >;
   const upstream = { draggableThreadKeys: new Set(["worker-key"]) };
 
   it("no role rows (calm off): nothing is added, and upstream's own set stands", () => {
-    const input = { serverConfigs: new Map([[local, config]]), connectedEnvironmentIds: [local] };
+    const input = { serverConfigs: new Set([local]), connectedEnvironmentIds: [local] };
     expect(dragKeys(upstream, input)).toEqual({});
     expect(dragKeys(upstream, { ...input, forkTop: [] })).toEqual({});
   });
@@ -157,7 +152,7 @@ describe("role rows a drag can pick up", () => {
   it("role rows on a connected machine with its config join upstream's set, whatever their section", () => {
     const keys = dragKeys(upstream, {
       forkTop: top,
-      serverConfigs: new Map([[local, config]]),
+      serverConfigs: new Set([local]),
       connectedEnvironmentIds: [local],
     });
     expect([...(keys.draggableThreadKeys ?? [])]).toEqual(["worker-key", calmThreadKey(lead)]);
@@ -169,21 +164,22 @@ describe("role rows a drag can pick up", () => {
     const rows: Top = [...top, { thread: awayLead, section: "active" }];
     const connectedOnly = dragKeys(upstream, {
       forkTop: rows,
-      serverConfigs: new Map([[local, config]]),
+      serverConfigs: new Set([local]),
       connectedEnvironmentIds: [local, away],
     });
     expect(connectedOnly.draggableThreadKeys?.has(calmThreadKey(awayLead))).toBe(false);
     const noConfig = dragKeys(upstream, {
       forkTop: rows,
-      serverConfigs: new Map([
-        [local, config],
-        [away, config],
-      ]),
+      serverConfigs: new Set([local, away]),
       connectedEnvironmentIds: [local],
     });
     expect(noConfig.draggableThreadKeys?.has(calmThreadKey(awayLead))).toBe(false);
     expect(
-      dragKeys(upstream, { forkTop: rows, serverConfigs: new Map(), connectedEnvironmentIds: [] }),
+      dragKeys(upstream, {
+        forkTop: rows,
+        serverConfigs: new Set<EnvironmentId>(),
+        connectedEnvironmentIds: [],
+      }),
     ).toEqual({});
   });
 });

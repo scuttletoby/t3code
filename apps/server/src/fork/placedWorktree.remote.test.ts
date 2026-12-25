@@ -220,9 +220,9 @@ it.effect(
           type: "worktree",
           startFromOrigin: true,
         });
-        // A shared child there gets no workspace strategy: that project's checkout, as upstream's.
+        // A shared child there runs in that project's checkout, as upstream's.
         yield* remote.delegate(scope, { ...input, isolation: "shared", clientRequestId: "shared" });
-        assert.isUndefined(launched[1]?.workspaceStrategy);
+        assert.deepStrictEqual(launched[1]?.workspaceStrategy, { type: "root" });
       }),
     ),
 );

@@ -347,6 +347,7 @@ const WORKSPACE_PREPARATION_STEP: Record<ThreadLaunchError["operation"], string>
   "run-setup-script": "running the setup script",
   "create-thread": "creating the thread",
   "update-thread": "updating the thread",
+  "verify-thread": "checking the thread",
   "dispatch-message": "starting the message",
   "release-run": "starting the run",
   "fail-run": "recording the failure",
