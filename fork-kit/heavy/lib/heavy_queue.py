@@ -24,25 +24,29 @@ is ok (the level t3-capacity reports, from `heavy facts`: low swap alone is cold
 pressure; low swap with that level unknown, or with no SwapFree or MemAvailable figure, waits; not checked on a
 machine without swap), and then the optional admitCommand
 (the machine's own check, argv with {mb} filled in, run under the queue lock with a time limit) exits 0; any other
-exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it
-by the jobs behind it until it is admitted; the pass limit still holds for it). Waiting jobs go in order of
-arrival. A job that does not fit lets later jobs pass. Once it has waited passLimitSeconds, nothing passes it while
-that helps it: while a queued job runs whose end would make room for it. CI jobs go first (#2673: ticket origin
-'ci', from bin/heavy ci_origin), and every other job once it has waited ciFirstSeconds; the rest after them, each
-group by arrival. Every slice's jobs share the machine's
-memory: a job the capacity rule (or the admit command) refused that has waited past passLimitSeconds is not passed
-by a job of another slice, nor by a job without --kind, while a queued job runs in any slice (#2624). A job that
-cannot fit even with every
-queued job ended (memory outside the queue is short) does not hold the others. A job larger than the whole budget
-runs alone: when it is first, nothing else is admitted, the slice is near empty (used <= headroomMb) and the
-machine has the whole budget free.
+exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it by
+the jobs behind it until it is admitted; the pass limit still holds for it). Waiting jobs go in order of arrival. A
+job that does not fit lets later jobs that fit now pass. Once it is reserved (it has waited passLimitSeconds, or
+passLimitJobs later jobs passed it: #2742), nothing passes it while that helps it: while a queued job runs whose end
+would make room for it, by the queue's figures and by the MB the capacity rule found short for it (capShortMb:
+memory outside the queue, such as agents', is not given back by holding the queue). CI jobs go first (#2673: ticket
+origin 'ci', from bin/heavy ci_origin), and every other job once it has waited ciFirstSeconds; the rest after them,
+each group by arrival. Every slice's jobs share the machine's memory: a job the capacity rule (or the admit command)
+refused that is reserved is not passed by a job of another slice, nor by a job without --kind, while a queued job
+runs in any slice (#2624). A job that cannot fit even with every queued job ended (memory outside the queue is
+short) does not hold the others. A job larger than the whole budget runs alone: when it is first, nothing else is
+admitted, the slice is near empty (used <= headroomMb) and the machine has the whole budget free.
 
 State: one folder per user and slice in /run/user/<uid>/heavy-queue/ (tmpfs: empty after a reboot). Each job holds
 an exclusive flock on its own ticket file for its whole life (the command inherits it, so a heavy killed with -9
 keeps its reservation until the processes it started are gone); the kernel drops it when the last holder ends in
 any way, and whoever takes the queue lock next deletes tickets nobody holds. So a waiter that dies or a job that
 crashes frees its place, and nothing in the folder can keep the queue stuck. A live ticket that cannot be read
-(garbled, or written by another version) counts as admitted at 3072 MB, with a note.
+(garbled, or written by another version) counts as admitted at 3072 MB, with a note. A waiting job's age, its pass
+count and the MB the capacity rule found short for it (#2742) are in its own ticket, written only by its own heavy
+under the queue lock: a heavy that restarts is a new arrival at the end of the queue, both at 0 (its place goes with
+its ticket); a ticket of an older kit has neither figure (0 passes, and the queue's own figures alone decide whether
+holding helps).
 
 Waiting polls the real figures every pollSeconds (default 2) and prints the reason and the position when they
 change and once a minute. With --wait, heavy gives up after that many seconds with exit 76; without it, it waits, and a wait
@@ -209,6 +213,7 @@ SETTINGS = {
     'pressureFull10': ((int, float), 5, _at_least(0, 100)),
     'pressureSome60': ((int, float), 10, _at_least(0, 100)),
     'passLimitSeconds': ((int, float), 600, _at_least(0)),
+    'passLimitJobs': (int, 10, _at_least(0)),               # #2742: or once this many later jobs passed it
     'ciFirstSeconds': ((int, float), 1800, _at_least(0)),   # #2673: CI jobs go first for this long; 0: arrival only
     'pollSeconds': ((int, float), 2, _at_least(0.2, 30)),
     'admitCommand': (list, [], _argv),                      # the machine's own check: exit 0 = admit now
@@ -448,15 +453,26 @@ def _printable(text, limit):
     return ''.join(c if c.isprintable() else ' ' for c in str(text))[:limit]
 
 
-def board_put(folder, t, why):
-    """Put (or renew) waiting ticket t's entry, with the reason it waits. Never fails the job: visibility only."""
+def passes_text(passed, reserved):
+    """#2742: how often a waiting job was passed, and whether it is reserved now (Queue.aged), for its lines."""
+    text = f'; passed by {passed} later job{"s" if passed != 1 else ""}' if passed else ''
+    if reserved:
+        text += f'; reserved ({reserved}): nothing passes it while a running queued job\'s end would make room for it'
+    return text
+
+
+def board_put(folder, t, why, passed=0, reserved=None):
+    """Put (or renew) waiting ticket t's entry, with the reason it waits, how often later jobs passed it and why it is
+    reserved (#2742; None: not). Never fails the job: visibility only."""
     if not board_ok(folder):
         return
     uid, pid = os.getuid(), os.getpid()
     name = f'{uid}-{pid}.json'
     tmp = os.path.join(folder, f'.{name}.tmp')
     data = json.dumps({'v': VERSION, 'kind': t.kind, 'mb': t.mb, 'since': t.since, 'origin': t.data.get('origin'),
-                       'why': _printable(why, BOARD_WHY)}, sort_keys=True).encode()
+                       'why': _printable(why, BOARD_WHY), 'passed': passed,
+                       'reserved': None if reserved is None else _printable(reserved, BOARD_WHY)},
+                      sort_keys=True).encode()
     try:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
         try:
@@ -489,7 +505,8 @@ def _alive(pid, uid):
 
 
 def board_read(folder, now, skip_uid=None):
-    """Every live entry on the board but skip_uid's, oldest first: [{'user', 'kind', 'mb', 'waitedS', 'why'}]; None
+    """Every live entry on the board but skip_uid's, oldest first: [{'user', 'kind', 'mb', 'waitedS', 'origin', 'why',
+    'passed', 'reserved'}] (#2742; an entry of an older kit has neither: 0 and None); None
     when the board is not there (or not the installer's). An entry counts only when its file is a plain file of the
     user its name says and that user's process of its pid still runs; one of a process that is gone is the caller's
     own to remove, else skipped (the folder is emptied at each boot)."""
@@ -535,7 +552,9 @@ def board_read(folder, now, skip_uid=None):
             user = str(uid)
         out.append({'user': _printable(user, 32), 'kind': e['kind'], 'mb': e['mb'],
                     'waitedS': max(0, int(now - e['since'])), 'origin': 'ci' if e.get('origin') == 'ci' else None,
-                    'why': _printable(e.get('why') or '', BOARD_WHY)})
+                    'why': _printable(e.get('why') or '', BOARD_WHY),
+                    'passed': e['passed'] if type(e.get('passed')) is int and e['passed'] >= 0 else 0,
+                    'reserved': _printable(e['reserved'], BOARD_WHY) if isinstance(e.get('reserved'), str) else None})
     return sorted(out, key=lambda r: -r['waitedS'])
 
 
@@ -657,6 +676,8 @@ class Queue:
         # (kind, mb) -> (free?, why): the machine's capacity rule (`heavy facts`, read fresh); None: not asked
         self.capacity = capacity if cfg.get('capacityCheck', True) else None
         self.yielding = {}          # (my ticket, one ahead of it): since when mine lets it go first (yields)
+        self.passers = {}           # #2742: my waiting ticket -> the names of the later jobs admitted while it waited
+        self.short = None           # #2742: the MB the capacity check found short on its last answer (ask_capacity)
         self.lock_fd = None
         self.sigs = None            # the stop signals, while enter() keeps them blocked
 
@@ -770,14 +791,45 @@ class Queue:
         found = self.other_slices(own)
         if not (any(True for _ in admitted) or any(t.state != 'waiting' for _, t in found)):
             return None
-        limit = self.cfg['passLimitSeconds']
+        back = None
         for name, t in found:
             if t.state == 'waiting' and t.data.get('hookNo') is True and not (first and not self.first(t)):
-                waited = self.waited(t)
-                if waited >= limit and waited > my_wait:
-                    return (f'{t.kind} ({t.mb} MB) in {name} has waited past the pass limit for the machine\'s '
-                            f'memory; nothing passes it')
+                aged = self.aged(t)
+                if aged and self.waited(t) > my_wait:
+                    if back is None:        # #2742: what every running queued job of this user gives back
+                        back = self.given_back(admitted) + sum(t.mb * MB for _, t in found if t.state != 'waiting')
+                    if self.short_covered(t, back):
+                        return f'{t.kind} ({t.mb} MB) in {name} {aged} for the machine\'s memory; nothing passes it'
         return None
+
+    def aged(self, t):
+        """#2742: why waiting ticket t is reserved, or None. Reserved: nothing passes it any more while that helps it
+        (decide: holding_helps). It has waited passLimitSeconds, or passLimitJobs later jobs have passed it (its own
+        count, 'passed' in its ticket: look())."""
+        if self.waited(t) >= self.cfg['passLimitSeconds']:
+            return 'has waited past the pass limit'
+        n = t.data.get('passed')
+        if type(n) is int and n >= self.cfg['passLimitJobs']:
+            return f'was passed {n} time{"s" if n != 1 else ""} (passLimitJobs {self.cfg["passLimitJobs"]})'
+        return None
+
+    def given_back(self, admitted):
+        """#2742: at most what the end of the admitted jobs gives back to the machine: each its reservation, or its use
+        (with its containers) when that is more."""
+        back = 0
+        for t in admitted:
+            scope = t.data.get('scope')
+            back += max(t.mb * MB, (self.box.scope_used(scope) or 0) + self.box.containers_used(scope))
+        return back
+
+    def short_covered(self, t, back):
+        """#2742: can `back` bytes (what running queued jobs give back when they end) make the room the capacity rule
+        found short for t on its last look (capShortMb in its ticket)? A big job waited on the machine's memory, which
+        agents outside the queue held: holding the queue for it helped nobody, and seven smaller jobs that fitted waited
+        half an hour behind it. No figure (the admit command refused it, a ticket of an older kit, no capacity check):
+        True, the queue's own figures decide alone."""
+        short = t.data.get('capShortMb')
+        return type(short) is not int or short <= 0 or back >= short * MB
 
     def create(self, kind, mb, scope, cmd, step=None, origin=None):
         live = self.tickets()
@@ -908,8 +960,12 @@ class Queue:
 
         def holding_helps(t, shares):
             """Nothing passes t only while that helps it: queued jobs run, or are about to (the ones ahead of it that
-            fit), and t fits once they have all ended. A job that cannot fit even then does not hold the queue."""
+            fit), and t fits once they have all ended, by the queue's figures and (#2742) by the capacity rule's that
+            refused it. A job that cannot fit even then does not hold the queue."""
             if not admitted and not shares:
+                return False
+            if t.data.get('hookNo') is True and not self.short_covered(t, self.given_back(admitted) + shares + sum(
+                    o.mb * MB for _, o in self.other_slices() if o.state != 'waiting')):
                 return False
             if t.mb * MB > budget:
                 return used_after <= headroom and (avail is None or need(t) <= avail + admitted_used - reserve)
@@ -934,8 +990,9 @@ class Queue:
                 if c:
                     taken[c] = taken.get(c, 0) + 1  # ahead: it takes a place of its class
                 continue
-            if self.waited(t) >= cfg['passLimitSeconds'] and holding_helps(t, shares):
-                return False, f'{t.kind} ({t.mb} MB) has waited past the pass limit; nothing passes it', fig
+            aged = self.aged(t)
+            if aged and holding_helps(t, shares):
+                return False, f'{t.kind} ({t.mb} MB) {aged}; nothing passes it', fig
         fig['roomMb'] = int((room - shares) // MB)
         across = self.held_across(self.waited(me), admitted, first=self.first(me))
         if across:
@@ -984,13 +1041,19 @@ class Queue:
 
     def ask_capacity(self, kind, mb, step=None):
         """(admit?, reason, (level, why)) from the machine's capacity rule (#866: heavy checks it itself, so a job
-        started right after a NOT OK still waits), for a job of this kind, reservation and step (#2650: a step that
-        has learned is charged its own peak there, as here). Anything but a clear "free" is not now: busy, no
-        answer, a broken answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked."""
+        started right after a NOT OK still waits), for a job of this kind, reservation and step (#2650: a step that has
+        learned is charged its own peak there, as here). Anything but a clear "free" is not now: busy, no answer, a
+        broken answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked.
+        #2742: a check may answer a 4th item, the MB it found short (its cost less its free memory; None: not known):
+        kept as self.short for look()."""
+        self.short = None
         if self.capacity is None:
             return True, 'fits', None
         try:
-            ok, why, level = self.capacity(kind, mb, step)
+            answer = self.capacity(kind, mb, step)
+            ok, why, level = answer[:3]
+            short = answer[3] if len(answer) > 3 else None
+            self.short = short if type(short) is int and short > 0 else None
         except Exception as e:          # the check itself failed: never a yes
             ok, why, level = False, f'{e.__class__.__name__}: {e}', None
         if ok is not True:
@@ -1017,20 +1080,30 @@ class Queue:
         idle = all(o.state == 'waiting' for o in live)
         if not idle:
             self.yielding.clear()
+        # #2742: a later job admitted while t waits has passed it (one CI job that ranks ahead of t has not); counted
+        # once each, by t's own heavy (the only writer of its ticket), seen within one poll of its admission
+        passers = self.passers.setdefault(t.name, set())
+        passers.update(o.name for o in live if o.state != 'waiting' and o.note is None and o.seq > t.seq
+                       and self.rank(o) > self.rank(t))
         ok, why, fig = self.decide(t, live, self.box.facts(self.cfg))
         refused = False
+        short = None
         if ok:
             ok, why, level = self.ask_capacity(t.kind, t.mb, t.data.get('step'))
             refused = not ok
+            short = self.short if refused else None
             if ok and fig.get('swapLow'):   # the queue's own rule, as the room: not a refusal (hookNo)
                 ok, why = self.swap_level(fig['swapLow'], level)
             if ok:
                 ok, why = self.ask_hook(t.mb)
                 refused = not ok
-        marks = {'hookNo': refused, 'idleNo': refused and idle and HELD not in why}
-        if any(t.data.get(k, False) != v for k, v in marks.items()):
+        marks = {'hookNo': refused, 'idleNo': refused and idle and HELD not in why, 'capShortMb': short,
+                 'passed': len(passers)}
+        if any(t.data.get(k, None if k == 'capShortMb' else 0 if k == 'passed' else False) != v
+               for k, v in marks.items()):
             t.data.update(marks)
             self.write(t)
+        fig['passed'], fig['reserved'] = len(passers), self.aged(t)
         return ok, why, fig
 
     def reservation(self, kind, start_mb, step=None):
@@ -1109,14 +1182,14 @@ class Queue:
                                      f"slice's memory.high)")
                         raise GaveUp(f'gave up after waiting {_dur(waited)} (stalled {_dur(stalled)} with no '
                                      f'progress in position or room): {kind} {why}{whole}')
-                key = (why.split(',')[0].split('(')[0], fig['position'])
+                key = (why.split(',')[0].split('(')[0], fig['position'], fig['passed'], bool(fig['reserved']))
                 if key != last or last_print is None or self.monotonic() - last_print >= PRINT_EVERY:
                     self.out(f'waiting for memory: {kind} {why} (budget {fig["budgetMb"]} MB, used '
                              f'{fig["usedMb"]}, reserved not yet used {fig["owedMb"]}, available '
                              f'{fig["availMb"]}); position {fig["position"]} of {fig["waiting"]}, waited '
-                             f'{_dur(waited)}')
+                             f'{_dur(waited)}{passes_text(fig["passed"], fig["reserved"])}')
                     last, last_print = key, self.monotonic()
-                    board_put(self.box.board, t, why)       # #2732: seen by every user's `heavy queue`
+                    board_put(self.box.board, t, why, fig['passed'], fig['reserved'])   # #2732, #2742: all users
                 stuck.check(waited, f'waiting for memory for {_dur(waited)}, not admitted yet: {kind} {why} '
                                     f'(reservation {mb} MB, budget {fig["budgetMb"]} MB)')
                 rem = wait_s - waited
@@ -1731,8 +1804,11 @@ def status(queue, rule=None):
                 used = queue.box.scope_used(t.data.get('scope'))
                 outside = queue.box.containers_used(t.data.get('scope'))
                 used = None if used is None and not outside else (used or 0) + outside
+            waiting = t.state == 'waiting' and t.note is None
+            passed = t.data.get('passed') if waiting and type(t.data.get('passed')) is int else 0
             rows.append({'kind': t.kind, 'step': t.data.get('step'), 'mb': t.mb, 'state': t.state,
-                         'pid': t.data.get('pid'),
+                         'pid': t.data.get('pid'), 'passed': passed,             # #2742
+                         'reserved': queue.aged(t) if waiting else None,
                          'usedMb': None if used is None else _mb(used), 'since': t.data.get('since'),
                          'containersMb': None if outside is None else _mb(outside), 'note': t.note})
     room = facts['budget'] - facts['used'] - owed
@@ -1791,7 +1867,8 @@ def queue_main(queue, argv, rule=None):
         age = _dur(now - r['since']) if r['since'] else '?'
         if r['state'] == 'waiting':
             n += 1
-            print(f'  waiting #{n}  {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}')
+            print(f'  waiting #{n}  {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}'
+                  f'{passes_text(r["passed"], r["reserved"])}')
         else:
             using = '' if r['usedMb'] is None else f'  using {r["usedMb"]} MB' + \
                 (f' ({r["containersMb"]} in its containers)' if r['containersMb'] else '')
@@ -1807,7 +1884,8 @@ def queue_main(queue, argv, rule=None):
         print(f"  other users' waiting jobs: {len(others)}")
         for r in others:
             ci = ' (ci)' if r['origin'] == 'ci' else ''
-            print(f'    {r["user"]:<12} {r["kind"]:<16} {r["mb"]:>6} MB{ci}  for {_dur(r["waitedS"])}: {r["why"]}')
+            print(f'    {r["user"]:<12} {r["kind"]:<16} {r["mb"]:>6} MB{ci}  for {_dur(r["waitedS"])}: {r["why"]}'
+                  f'{passes_text(r["passed"], r["reserved"])}')
     return 0
 
 

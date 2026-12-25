@@ -239,15 +239,21 @@ its scope as a job).
   and asks again on the next look. Its last output line is shown as the reason. Its output is read with a deadline:
   a command that exits but leaves a process holding its output open is not now too (that process group is
   killed). The refusal goes into the job's ticket: until it is admitted, the jobs behind it do not keep its room for
-  it, so a later job that fits (and that the command admits) starts; once it has waited `passLimitSeconds` it holds
-  them by the pass-limit rule below, as any job that does not fit. `heavy queue --json` shows the setting
+  it, so a later job that fits (and that the command admits) starts; once it is reserved it holds them by the
+  pass-limit rule below, as any job that does not fit. `heavy queue --json` shows the setting
   (`settings.admitCommand`), so a caller can tell whether the machine's own check already runs here.
-- **Order:** first come, first served. A job that does not fit lets later jobs that do fit pass until it has waited
-  `passLimitSeconds` (10 min, on the monotonic clock); after that nothing passes it while that helps it: while queued
-  jobs run (or are about to) whose end would make room for it. A job that would not fit even with every queued job
-  ended (other programs use the memory) does not hold the queue; later jobs keep passing it. Every slice's jobs share
-  the machine's memory: a job that the capacity check or the admit command refused and that has waited past
-  `passLimitSeconds` is not passed by a job of another slice, nor by a job without `--kind`, while a queued job runs
+- **Order:** first come, first served. A job that does not fit lets later jobs that do fit now pass (backfill) until
+  it is reserved: it has waited `passLimitSeconds` (10 min, on the monotonic clock) or `passLimitJobs` later jobs
+  (10) have passed it (#2742). A reserved job is passed by nothing while that helps it: while queued jobs run (or are
+  about to) whose end would make room for it, by the queue's figures and, for a job the capacity check refused, by
+  that check's own: the end of the running queued jobs (each its reservation, or its use when that is more) must
+  cover the MB the check found short on its last look (`capShortMb` in its ticket). A job that would not fit even
+  with every queued job ended (other programs, such as agents, use the memory) does not hold the queue; later jobs
+  keep passing it (#2742: a 7680 MB job the machine's memory held, beside agents, held seven jobs that fitted for
+  half an hour). Each waiting heavy counts the later jobs admitted while it waits (`passed` in its ticket: it alone
+  writes its ticket); its waiting line, its board entry and `heavy queue` say how often it was passed and when it is
+  reserved. Every slice's jobs share the machine's memory: a job that the capacity check or the admit command refused
+  and that is reserved is not passed by a job of another slice, nor by a job without `--kind`, while a queued job runs
   in any of the user's slices (#2624; with none running, the capacity rule's first-job floor admits it). While no
   queued job runs,
   later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
@@ -309,6 +315,7 @@ The optional `queue` object in the machine file's `heavy` section; without the f
       "pressureFull10": 5,
       "pressureSome60": 10,
       "passLimitSeconds": 600,
+      "passLimitJobs": 10,
       "ciFirstSeconds": 1800,
       "pollSeconds": 2,
       "budgetMb": 0,
@@ -384,19 +391,21 @@ all of `memory.current` is held in the queue).
 
 ### Every user's waiting jobs (#2732)
 
-Each user's queue folder is closed to others, so `heavy queue` of one user said "no queued jobs" while another user's
-jobs had waited half an hour. A waiting heavy also puts its job on a board every user reads, `/run/heavy-waiting/`
-(heavy-install makes it: root's, sticky, mode 1777, so each user can put and remove only its own entries;
-`/etc/tmpfiles.d/heavy.conf` makes it again at each boot): one file `<uid>-<pid>.json` with the kind, MB, since when
-and the reason it waits (never its command line), renewed with each waiting line and removed when it is admitted,
-gives up or stops. `heavy queue` lists other users' entries (`other users' waiting jobs: N`, each with user, kind,
-MB, age and reason; `--json`: `others`). An entry counts only when it is a plain file of the user its name says and
-that user's process of its pid still runs; one of a process that is gone is skipped (its own user's `heavy queue`
-removes it; the board is empty after a boot). No board (an older install): nothing is put, and `heavy queue` says
-other users' waiting jobs cannot be seen. A job waits on two limits, and its waiting line names the one that holds
-it: `held by heavy.slice budget` (the queue's own slice) or `held by the machine's available memory`, and in the
-capacity rule's reason `held by the memory cap of <user slice>` or the machine's (above). Jobs without `--kind`
-(they wait for the capacity rule alone, with no ticket) are not on the board.
+Each user's queue folder is closed to others, so `heavy queue` of one user said "no queued jobs" while another
+user's jobs had waited half an hour. A waiting heavy also puts its job on a board every user reads,
+`/run/heavy-waiting/` (heavy-install makes it: root's, sticky, mode 1777, so each user can put and remove only its
+own entries; `/etc/tmpfiles.d/heavy.conf` makes it again at each boot): one file `<uid>-<pid>.json` with the kind,
+MB, since when and the reason it waits (never its command line), how often later jobs passed it and why it is
+reserved (#2742: `passed`, `reserved`; an entry of an older kit has neither), renewed with each waiting line and
+removed when it is admitted, gives up or stops. `heavy queue` lists other users' entries (`other users' waiting
+jobs: N`, each with user, kind, MB, age and reason; `--json`: `others`). An entry counts only when it is a plain
+file of the user its name says and that user's process of its pid still runs; one of a process that is gone is
+skipped (its own user's `heavy queue` removes it; the board is empty after a boot). No board (an older install):
+nothing is put, and `heavy queue` says other users' waiting jobs cannot be seen. A job waits on two limits, and its
+waiting line names the one that holds it: `held by heavy.slice budget` (the queue's own slice) or `held by the
+machine's available memory`, and in the capacity rule's reason `held by the memory cap of <user slice>` or the
+machine's (above). Jobs without `--kind` (they wait for the capacity rule alone, with no ticket) are not on the
+board.
 
 ### A job's containers count as its use (#2698)
 

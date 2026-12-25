@@ -1250,12 +1250,13 @@ def machine_level():
 
 
 def capacity_check(slice_name=None):
-    """(kind, mb, step) -> (free?, why, level): this kit's `heavy facts --fresh` for the job (#866), judged by free/v1's
-    reader, with the same 20 s hold of a NOT OK as t3-capacity (lib/heavy_facts.py checked: one source); busy, no answer
-    within 5 s or a broken answer is not free. Raises CheckCannotRun when this kit's facts can never answer free (the
-    capacity rule not installed with it, a broken machine file, a basic tier machine: #981): waiting would only end
-    at --wait. slice_name: heavy's slice (its folder must be listable). level: the capacity rule's pressure level in
-    that answer (level_of), which the queue needs while swap is low: one `heavy facts` run for both."""
+    """(kind, mb, step) -> (free?, why, level, short): this kit's `heavy facts --fresh` for the job (#866), judged by
+    free/v1's reader, with the same 20 s hold of a NOT OK as t3-capacity (lib/heavy_facts.py checked: one source); busy,
+    no answer within 5 s or a broken answer is not free. Raises CheckCannotRun when this kit's facts can never answer
+    free (the capacity rule not installed with it, a broken machine file, a basic tier machine: #981): waiting would
+    only end at --wait. slice_name: heavy's slice (its folder must be listable). level: the capacity rule's pressure
+    level in that answer (level_of), which the queue needs while swap is low: one `heavy facts` run for both. short:
+    short_of."""
     hf = facts_module()
     heavy = hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__)     # tests: a fake `heavy facts`
     if heavy == os.path.realpath(__file__):
@@ -1265,8 +1266,18 @@ def capacity_check(slice_name=None):
 
     def check(kind, mb, step=None):
         verdict, why, d = hf.checked(heavy, kind, mb, fresh=True, step=step)
-        return verdict == 'free', why, level_of(d)
+        return verdict == 'free', why, level_of(d), short_of(d)
     return check
+
+
+def short_of(d):
+    """#2742: the MB the capacity rule found short for the job in a `heavy facts` answer (its cost less its free
+    memory), None without both figures: the queue then holds a job by its own figures only."""
+    m = d.get('memory') if isinstance(d, dict) else None
+    cost, free = (m.get('costMb'), m.get('freeMb')) if isinstance(m, dict) else (None, None)
+    if all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in (cost, free)):
+        return max(0, math.ceil(cost - free))
+    return None
 
 
 class CheckCannotRun(Exception):
