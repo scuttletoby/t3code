@@ -1737,14 +1737,14 @@ def a_release(tag='v0.1.9-fork.2', mac='0.1.9-fork.1', feed=True, extra=()):
 
 class MacosFollow(unittest.TestCase):
     """fork-fleet.yml's macOS follow-up (#2699): a release published without its macOS gets it from a fresh run of
-    fork-release.yml, one at a time, after a pause, a limited number of times."""
+    fork-release.yml, one at a time, a limited number of times, each started by an event (#2713)."""
 
-    def follow(self, latest, *runs, at=T0):
+    def follow(self, latest, *runs, at=T0, env=None):
         gh = FakeGitHub()
         gh.latest = latest
         for r in runs:
             gh.add(r)
-        got, log = quiet(ff.macos_follow, CFG, {}, gh, now=lambda: at)
+        got, log = quiet(ff.macos_follow, CFG, env or {}, gh, now=lambda: at)
         return got, gh.writes(), [d for m, _, d in gh.calls if m == 'POST'], log
 
     def a_try(self, rid, status='completed', ended=T0 - 3600, tag='v0.1.9-fork.2'):
@@ -1772,10 +1772,10 @@ class MacosFollow(unittest.TestCase):
                 self.assertEqual((got, writes, sent),
                                  (0, [('POST', 'actions/workflows/fork-release.yml/dispatches')], want))
 
-    def test_one_follow_up_at_a_time_after_a_pause_and_a_limit_in_all(self):
-        pause, tries = CFG['release']['follow_pause_seconds'], CFG['release']['follow_tries']
+    def test_one_follow_up_at_a_time_the_next_when_the_last_ended_and_a_limit_in_all(self):
+        """No pause (#2713): a follow-up that just ended starts the next at once; another tag's runs do not count."""
+        tries = CFG['release']['follow_tries']
         cases = {'one is running': [self.a_try(1, status='in_progress')],
-                 'the last one ended within the pause': [self.a_try(1, ended=T0 - pause + 60)],
                  'the limit is reached': [self.a_try(i) for i in range(1, tries + 1)]}
         for name, runs in cases.items():
             with self.subTest(name):
@@ -1783,15 +1783,38 @@ class MacosFollow(unittest.TestCase):
                 self.assertEqual((got, writes), (0, []))
         _, _, _, log = self.follow(a_release(), *cases['the limit is reached'])
         self.assertIn('::warning::', log)
-        got, writes, _, _ = self.follow(a_release(), self.a_try(1, ended=T0 - pause - 1),
+        got, writes, _, _ = self.follow(a_release(), self.a_try(1, ended=T0 - 5),
                                         *[self.a_try(i, tag='v0.1.9-fork.1') for i in range(2, tries + 2)])
         self.assertEqual(writes, [('POST', 'actions/workflows/fork-release.yml/dispatches')])
+
+    def test_a_pass_from_a_follow_ups_end_waits_for_that_run_to_complete(self):
+        """fork-release.yml's follow_up_end dispatches the pass from inside its run: the pass waits for the run to be
+        marked completed before it reads it as ended, and ends red (no write) if it never is."""
+        gh = FakeGitHub()
+        gh.latest = a_release()
+        run = gh.add(self.a_try(1, status='in_progress'))
+        clock = [T0]
+
+        def sleep(s):
+            clock[0] += s
+            run.update(status='completed', conclusion='failure')
+
+        got, _ = quiet(ff.macos_follow, CFG, {'FOLLOW_AFTER_RUN': '1'}, gh, now=lambda: clock[0], sleep=sleep)
+        self.assertEqual((got, gh.writes()), (0, [('POST', 'actions/workflows/fork-release.yml/dispatches')]))
+        gh = FakeGitHub()
+        gh.latest = a_release()
+        gh.add(self.a_try(1, status='in_progress'))
+        clock = [T0]
+        got, log = quiet(ff.macos_follow, CFG, {'FOLLOW_AFTER_RUN': '1'}, gh, now=lambda: clock[0],
+                         sleep=lambda s: clock.__setitem__(0, clock[0] + s))
+        self.assertEqual((got, gh.writes()), (1, []))
+        self.assertIn('still in_progress', log)
 
     def test_a_follow_up_the_mac_did_not_take_is_re_run_hosted_once(self):
         """Run 51510382312: a follow-up's macOS build waited for the Mac until its watch cancelled the run, and as
         GitHub sends no workflow_run when a run made with a workflow's token ends, no rescue came. The next pass
-        re-runs its failed jobs GitHub-hosted, inside the pause; its attempt 2, a red off the pool and a short
-        wait (a person's cancel) are not re-run."""
+        re-runs its failed jobs GitHub-hosted; its attempt 2, a red off the pool and a short wait (a person's
+        cancel) are not re-run: the next follow-up starts instead."""
         bound = CFG['release']['stuck_seconds']
 
         def lost(attempt=1, waited=bound + 27, *others):
@@ -1813,8 +1836,7 @@ class MacosFollow(unittest.TestCase):
                  'a person cancelled it before the bound': lost(1, bound - 60)}
         for name, (got, writes, log) in cases.items():
             with self.subTest(name):
-                self.assertEqual((got, writes), (0, []))
-                self.assertIn('the last follow-up ended 60 s ago', log)
+                self.assertEqual((got, writes), (0, [('POST', 'actions/workflows/fork-release.yml/dispatches')]))
 
 
 class WorkerAboveMac(unittest.TestCase):
@@ -7000,6 +7022,14 @@ class Wiring(unittest.TestCase):
         job = self.sweep['jobs']['macos_follow']
         self.assertEqual(job['permissions'], {'actions': 'write', 'contents': 'read'})
         self.assertEqual(job['steps'][-1]['run'], 'python3 -I .github/scripts/fork-fleet.py macos-follow')
+        # #2713: events only. A follow-up's end comes as a dispatch with after_run (fork-release.yml's follow_up_end),
+        # which runs macos_follow, not the sweep.
+        self.assertNotIn('schedule', self.sweep[True])
+        self.assertIn('after_run', self.sweep[True]['workflow_dispatch']['inputs'])
+        self.assertEqual(job['steps'][-1]['env']['FOLLOW_AFTER_RUN'], '${{ inputs.after_run }}')
+        self.assertIn('inputs.after_run', job['if'])
+        self.assertIn('!inputs.after_run', self.sweep['jobs']['sweep']['if'])
+        self.assertIn('inputs[after_run]', self.release['jobs']['follow_up_end']['steps'][-1]['run'])
 
     def test_the_rescue_knows_the_release_route_and_reads_the_macs_heartbeat(self):
         self.assertEqual(self.release['jobs']['route']['name'], ff.ROUTE_JOB)

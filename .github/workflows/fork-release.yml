@@ -1476,3 +1476,50 @@ jobs:
           set -euo pipefail
           mkdir -p release-assets
           bash .github/scripts/fork-release.sh mac-add "$TAG" "$VERSION" release-assets
+
+  # A macOS follow-up hands its own end to fork-fleet.yml's macos_follow (#2713): macos_follow dispatches
+  # it with fork-fleet.yml's GITHUB_TOKEN, and GitHub sends no workflow_run when a run made with that
+  # token ends, so no schedule is needed to notice it. The pass waits for this run to complete, then
+  # re-runs a Mac job that got no runner GitHub-hosted, starts the next follow-up, or stops (done, or
+  # follow_tries). always(): a run the release watch cancelled ends here too. A re-run of failed jobs
+  # re-runs this job as well (it needs them), so attempt 2 hands over its end the same way. A dispatch
+  # by GITHUB_TOKEN starts a run (workflow_dispatch is the exception GitHub allows); no other token.
+  follow_up_end:
+    name: Hand the follow-up's end to macos_follow
+    needs:
+      - preflight
+      - route
+      - release_watch
+      - build_bundle
+      - desktop_mac_arm64
+      - verify_mac_signature
+      - publish_macos
+    if: >-
+      always() &&
+      github.repository_id == '1455037189' &&
+      inputs.macos_for &&
+      needs.preflight.outputs.macos != 'done'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      actions: write
+    steps:
+      - name: Dispatch fork-fleet.yml with this run
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          for wait in 10 30 60 0; do
+            if gh api -X POST "repos/$GITHUB_REPOSITORY/actions/workflows/fork-fleet.yml/dispatches" \
+                -f ref=main -f "inputs[after_run]=$RUN_ID"; then
+              echo "fork-fleet.yml dispatched for follow-up run $RUN_ID"
+              exit 0
+            fi
+            ((wait)) || break
+            echo "::warning::dispatching fork-fleet.yml failed; trying again in $wait s" >&2
+            sleep "$wait"
+          done
+          echo "::error::fork-fleet.yml was not dispatched: no macOS follow-up pass for run $RUN_ID (re-run this job)" >&2
+          exit 1
