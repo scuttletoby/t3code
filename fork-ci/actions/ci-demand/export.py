@@ -2,7 +2,7 @@
 """The scorecard rows nothing else writes: released, verified and accepted (#2740).
 
   python3 -I export.py --config FILE --archive DIR --git DIR --cache DIR [--share-file FILE] [--max-wait S]
-                       [--installs FILE]... [--smoke FILE]... [--launches DIR]... [--json]
+                       [--installs FILE]... [--smoke FILE]... [--launches DIR [OWNER/NAME]]... [--json]
 
 It writes three files under --archive (<project> is ciDemand.scorecard.project), each a whole new file (a `.part-` file, then a rename), so a run that stops
 half-way changes nothing and a run again gives the same bytes:
@@ -11,9 +11,13 @@ half-way changes nothing and a run again gives the same bytes:
   commits the release's tag reaches and no earlier release's tag did (never from the release notes, which GitHub cuts).
 - releases/<project>/verified.jsonl: one `verified` row per release, from the records of verified installs (a t3-golive
   journal, --installs) or passed smoke tests (--smoke). A release that was skipped counts at the switch that installed
-  a later one. A row once written stays, also when its install record is trimmed.
+  a later one. A row once written stays, also when its install record is trimmed. With ciDemand.export.module (one
+  repository releasing several modules), a skip counts only inside one module, and the release tags on one commit are
+  one deploy, verified when each of its modules is.
 - events/<project>/accepted.jsonl: one `accepted` row per merged change, at the launch of the work for it (a slot-filler
-  started record, --launches). A change with no launch record gets no row: none is made up.
+  started record, --launches). A change with no launch record gets no row: none is made up. A record counts only for
+  the config's `repo`: its own `repo`, else the OWNER/NAME given with its folder (the slot filler's config `repo`, which
+  a record without one belongs to); a record with neither is not counted, as one folder serves several repositories.
 
 The release list (tag, publish time) and the newest issue number are the only GitHub reads, through ci_demand.Api (GET, the same reserve and share).
 Everything else is local: the git checkout (--git, kept fetched with tags by the caller) and the given files. The rows,
@@ -29,38 +33,51 @@ import scorecard   # noqa: E402
 from scorecard import iso, shown, when   # noqa: E402
 
 FILES = {'released': 'releases', 'verified': 'releases', 'accepted': 'events'}   # the folder of <name>.jsonl
+REPO = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')   # owner/name, as the slot filler takes an item's `repo`
 TRAILER = re.compile(r'(?:\s*\(#[0-9]+\))+\s*$')               # a squash merge: "subject (#issue) (#pull)"
 MERGE = re.compile(r'Merge pull request #([0-9]+) ')            # a merge commit
 NAMES = re.compile(r'\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?|part of)\s*:?\s+#([0-9]+)', re.I)
 
 
 def read_config(path):
-    """(the scorecard's config, the tag pattern of a release, the tag pattern of history that is not the project's)."""
+    """(the scorecard's config, the tag pattern of a release, the tag pattern of history that is not the project's,
+    the tag pattern of a release's module or None)."""
     cfg = scorecard.read_config(path)
     with open(path, encoding='utf-8-sig') as f:
         section = json.load(f)['ciDemand'].get('export')
-    if not isinstance(section, dict) or set(section) - {'releaseTags', 'notFrom'}:
-        raise ValueError(f'{path}: ciDemand.export must be an object of releaseTags and notFrom')
+    if not isinstance(section, dict) or set(section) - {'releaseTags', 'notFrom', 'module'}:
+        raise ValueError(f'{path}: ciDemand.export must be an object of releaseTags, notFrom and module')
     patterns = []
-    for key in ('releaseTags', 'notFrom'):
+    for key in ('releaseTags', 'notFrom', 'module'):
         v = section.get(key)
-        if v is None and key == 'notFrom':
+        if v is None and key != 'releaseTags':
             patterns.append(None)
             continue
         try:
             patterns.append(re.compile(v) if isinstance(v, str) and v else None)
         except re.error as e:
             raise ValueError(f'{path}: ciDemand.export.{key} is not a pattern ({e})')
-        if patterns[-1] is None or (key == 'releaseTags' and patterns[-1].groups > 1):
-            raise ValueError(f'{path}: ciDemand.export.{key} must be a pattern (releaseTags: one group at most)')
+        if patterns[-1] is None or (key != 'notFrom' and patterns[-1].groups > 1):
+            raise ValueError(f'{path}: ciDemand.export.{key} must be a pattern (releaseTags, module: one group at '
+                             'most)')
+    if patterns[2] and patterns[0].groups:
+        raise ValueError(f'{path}: with ciDemand.export.module, releaseTags has no group (a release is its whole tag)')
     return cfg, *patterns
+
+
+def module_of(pattern):
+    """A release's module: the `module` pattern's group, else its match, in the tag (None: one line of releases)."""
+    def of(tag):
+        m = pattern.search(tag) if pattern else None
+        return (m.group(1) if pattern.groups else m.group(0)) if m else None
+    return of
 
 
 # --- releases and their changes ---
 
-def releases(api, repo, tags):
-    """[(published, tag, release id)] oldest first: published releases whose tag matches `tags`. The id is the
-    pattern's group (the version an install names), else the tag."""
+def releases(api, repo, tags, module=None):
+    """[(published, tag, release id)] oldest first: published releases whose tag matches `tags`, and `module` when it
+    is set. The id is the pattern's group (the version an install names), else the tag."""
     out, page = {}, 1
     while True:
         body = api.get(f'repos/{repo}/releases?per_page=100&page={page}', 'list')
@@ -68,7 +85,7 @@ def releases(api, repo, tags):
             tag = r.get('tag_name') if isinstance(r, dict) else None
             at = when(r.get('published_at')) if isinstance(r, dict) else None
             m = tags.search(tag) if isinstance(tag, str) else None
-            if m and at and not r.get('draft'):
+            if m and at and not r.get('draft') and (module is None or module.search(tag)):
                 rid = m.group(1) if tags.groups else tag
                 if rid in out:
                     raise ValueError(f'release id {shown(rid)} of two tags: fix ciDemand.export.releaseTags')
@@ -116,7 +133,12 @@ class History:
 
     def __init__(self, folder, release_tags, not_from, newest):
         self.folder = folder
-        self.tags = set(git(folder, 'for-each-ref', '--format=%(refname:short)', 'refs/tags').split())
+        self.commit = {}   # tag: the commit it points at (an annotated tag's, peeled)
+        for line in git(folder, 'for-each-ref', '--format=%(refname:short)%09%(objectname)%09%(*objectname)',
+                        'refs/tags').splitlines():
+            tag, sha, peeled = (line.split('\t') + ['', ''])[:3]
+            self.commit[tag] = peeled or sha
+        self.tags = set(self.commit)
         self.exclude = ''.join(f'^refs/tags/{t}\n' for t in sorted(self.tags) if not_from and not_from.search(t))
         refs = ''.join(f'refs/tags/{t}\n' for t in sorted(self.tags & set(release_tags))) + 'HEAD\n'
         self.commits = {}   # sha: (pull request, the issues it names, author time: when GitHub merged it)
@@ -210,27 +232,55 @@ def smoke_records(path, problems):
     return out
 
 
-def verified_at(rels, sources):
-    """{release id: first time it was live and verified}. Per source (one host's journal, one smoke log), in time
-    order: a record verifies its release, and a switch up from the record before it verifies every release it skipped.
-    A source's first record verifies only its own release: what was live before it is not known."""
-    index = {rid: i for i, (_, _, rid) in enumerate(rels)}
+def verified_at(rels, sources, module=lambda tag: None):
+    """{release id: first time it was live and verified}. Per source (one host's journal, one smoke log) and module
+    (one line of releases without `module`), in time order: a record verifies its release, and a switch up from the
+    module's record before it verifies every release of that module it skipped, in publish order (one version can have
+    several builds). A source's first record of a module verifies only its own release: what was live before it is
+    not known. The same record twice changes nothing."""
+    lines, index = {}, {}
+    for _, tag, rid in rels:
+        line = lines.setdefault(module(tag), [])
+        index[rid] = (module(tag), len(line))
+        line.append(rid)
     out = {}
     for records in sources:
-        before = None
+        before = {}
         for at, rid in sorted(r for r in records if r[1] in index):
-            i = index[rid]
-            for j in range(i if before is None or before >= i else before + 1, i + 1):
-                name = rels[j][2]
+            m, i = index[rid]
+            b = before.get(m)
+            for j in range(i if b is None or b >= i else b + 1, i + 1):
+                name = lines[m][j]
                 out[name] = min(out.get(name, at), at)
-            before = i
+            before[m] = i
+    return out
+
+
+def deploys_verified(rels, found, commit, module):
+    """{release id: verified at} with `module`: the release tags on one commit are one deploy, and it is verified
+    when each of its modules is, at the latest of them. A module with several tags (builds) on the commit counts at
+    the first of them verified."""
+    deploy = {}   # commit: {module: [verified at of each of its tags there]}
+    for _, tag, rid in rels:
+        if tag in commit:
+            deploy.setdefault(commit[tag], {}).setdefault(module(tag), []).append(found.get(rid))
+    out = {}
+    for _, tag, rid in rels:
+        mods = deploy.get(commit.get(tag), {})
+        firsts = [min((t for t in times if t), default=None) for times in mods.values()]
+        if firsts and all(firsts):
+            out[rid] = max(firsts)
     return out
 
 
 # --- accepted at launch ---
 
-def launch_records(folder, problems):
-    """[(time, issue)] of the writers a slot-filler started (<queue>/started/*.json with `startedAt` and `issue`)."""
+def launch_records(folder, repo, default, problems, seen):
+    """[(time, issue)] of the writers a slot-filler started (<queue>/started/*.json with `startedAt` and `issue`) for
+    `repo`. One filler serves several repositories, and an issue number names another issue in each: a record counts
+    only when its `repo` is this one (GitHub ignores case). The filler writes `repo` only for an item that named one;
+    a record without it is of the filler's config `repo`, `default` (None: not known, so it is not counted). `seen`
+    counts the writer records per answer: `counted`, `otherRepository`, `noRepository`."""
     out = []
     for path in sorted(glob.glob(os.path.join(glob.escape(folder), '*.json'))):
         try:
@@ -240,9 +290,17 @@ def launch_records(folder, problems):
             problems.append(f'{shown(os.path.basename(path))}: not a launch record')
             continue
         issue = rec.get('issue') if isinstance(rec, dict) else None
-        if isinstance(rec, dict) and rec.get('kind') == 'writer' and when(rec.get('startedAt')) \
-                and isinstance(issue, int) and not isinstance(issue, bool) and issue > 0:
+        if not (isinstance(rec, dict) and rec.get('kind') == 'writer' and when(rec.get('startedAt'))
+                and isinstance(issue, int) and not isinstance(issue, bool) and issue > 0):
+            continue
+        own = default if rec.get('repo') is None else rec['repo']
+        if own is None:
+            seen['noRepository'] += 1
+        elif isinstance(own, str) and own.lower() == repo.lower():
+            seen['counted'] += 1
             out.append((when(rec['startedAt']), issue))
+        else:
+            seen['otherRepository'] += 1
     return out
 
 
@@ -314,7 +372,9 @@ def main(argv=None):
         ap.add_argument(f'--{name}', required=True, help=what)
     ap.add_argument('--installs', action='append', default=[], help='a t3-golive journal.jsonl (repeatable)')
     ap.add_argument('--smoke', action='append', default=[], help='a JSONL file of smoke test results (repeatable)')
-    ap.add_argument('--launches', action='append', default=[], help="a slot-filler's started/ folder (repeatable)")
+    ap.add_argument('--launches', action='append', nargs='+', default=[], metavar=('DIR', 'OWNER/NAME'),
+                    help="a slot-filler's started/ folder, then that filler's config `repo`: the repository of a "
+                         'record without one (none given: such a record is not counted; repeatable)')
     ap.add_argument('--max-requests', type=int, default=50)
     ap.add_argument('--max-wait', type=int, default=ci_demand.MAX_WAIT)
     ap.add_argument('--share-file', help="ci_demand.py's --share-file of this run")
@@ -322,14 +382,21 @@ def main(argv=None):
     args = ap.parse_args(argv)
     problems, written = [], {}
     try:
-        cfg, tags, not_from = read_config(args.config)
+        cfg, tags, not_from, module = read_config(args.config)
         project = cfg['project']
+        for folder, *default in args.launches:     # before any GitHub read: a bad argument costs no request
+            if len(default) > 1 or not all(REPO.match(r) for r in default):
+                raise ValueError(f'--launches {shown(" ".join([folder, *default]))}: give a folder and at most one '
+                                 'owner/name')
         api = ci_demand.Api(args.cache, args.max_requests, None, max_wait=args.max_wait, share_file=args.share_file)
-        rels = releases(api, cfg['repo'], tags)
+        rels = releases(api, cfg['repo'], tags, module)
         history = History(args.git, [t for _, t, _ in rels], not_from, newest_number(api, cfg['repo']))
         released = released_rows(project, rels, history, problems)
         sources = [install_records(p, problems) for p in args.installs] + [smoke_records(p, problems) for p in args.smoke]
-        launches = [x for folder in args.launches for x in launch_records(folder, problems)]
+        seen = dict.fromkeys(('counted', 'otherRepository', 'noRepository'), 0)
+        launches = []
+        for folder, *default in args.launches:
+            launches += launch_records(folder, cfg['repo'], (default or [None])[0], problems, seen)
     except ci_demand.Budget as e:
         print(f'export: stopped before writing: {shown(e)}; run it again later', file=sys.stderr)
         return 3
@@ -338,7 +405,9 @@ def main(argv=None):
         return 2
     has_row = {r['release'] for r in released}
     paths = {k: os.path.join(args.archive, folder, project, f'{k}.jsonl') for k, folder in FILES.items()}
-    found = verified_at(rels, sources)
+    found = verified_at(rels, sources, module_of(module))
+    if module:
+        found = deploys_verified(rels, found, history.commit, module_of(module))
     verified = merge(kept(paths['verified'], 'verified'), [
         {'project': project, 'event': 'verified', 'at': iso(at), 'release': rid}
         for rid, at in found.items() if rid in has_row], 'release')
@@ -350,11 +419,13 @@ def main(argv=None):
         print(f'export: {shown(e)}', file=sys.stderr)
         return 2
     if args.json:
-        print(json.dumps({'project': project, 'releases': len(rels), 'files': written, 'problems': problems,
-                          'requests': api.requests}, indent=1))
+        print(json.dumps({'project': project, 'releases': len(rels), 'files': written, 'launches': seen,
+                          'problems': problems, 'requests': api.requests}, indent=1))
     else:
         print(f'{project}: ' + ', '.join(f'{n} {w["rows"]} rows' + (' (changed)' if w['changed'] else '')
                                          for n, w in written.items()) + f'; {api.requests} requests')
+        if seen['noRepository']:
+            print(f'  {seen["noRepository"]} launch records name no repository and their folder none: not counted')
         for p in problems:
             print(f'  {p}')
     return 3 if problems else 0
