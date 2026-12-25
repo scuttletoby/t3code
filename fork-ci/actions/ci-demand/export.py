@@ -2,7 +2,7 @@
 """The scorecard rows nothing else writes: released, verified and accepted (#2740).
 
   python3 -I export.py --config FILE --archive DIR --git DIR --cache DIR [--share-file FILE] [--max-wait S]
-                       [--installs FILE]... [--smoke FILE]... [--launches DIR]... [--json]
+                       [--installs FILE]... [--smoke FILE]... [--launches DIR [OWNER/NAME]]... [--json]
 
 It writes three files under --archive (<project> is ciDemand.scorecard.project), each a whole new file (a `.part-` file, then a rename), so a run that stops
 half-way changes nothing and a run again gives the same bytes:
@@ -13,7 +13,9 @@ half-way changes nothing and a run again gives the same bytes:
   journal, --installs) or passed smoke tests (--smoke). A release that was skipped counts at the switch that installed
   a later one. A row once written stays, also when its install record is trimmed.
 - events/<project>/accepted.jsonl: one `accepted` row per merged change, at the launch of the work for it (a slot-filler
-  started record, --launches). A change with no launch record gets no row: none is made up.
+  started record, --launches). A change with no launch record gets no row: none is made up. A record counts only for
+  the config's `repo`: its own `repo`, else the OWNER/NAME given with its folder (the slot filler's config `repo`, which
+  a record without one belongs to); a record with neither is not counted, as one folder serves several repositories.
 
 The release list (tag, publish time) and the newest issue number are the only GitHub reads, through ci_demand.Api (GET, the same reserve and share).
 Everything else is local: the git checkout (--git, kept fetched with tags by the caller) and the given files. The rows,
@@ -29,6 +31,7 @@ import scorecard   # noqa: E402
 from scorecard import iso, shown, when   # noqa: E402
 
 FILES = {'released': 'releases', 'verified': 'releases', 'accepted': 'events'}   # the folder of <name>.jsonl
+REPO = re.compile(r'^[A-Za-z0-9-]+/[A-Za-z0-9_.-]+$')   # owner/name, as the slot filler takes an item's `repo`
 TRAILER = re.compile(r'(?:\s*\(#[0-9]+\))+\s*$')               # a squash merge: "subject (#issue) (#pull)"
 MERGE = re.compile(r'Merge pull request #([0-9]+) ')            # a merge commit
 NAMES = re.compile(r'\b(?:fix(?:e[sd])?|close[sd]?|resolve[sd]?|part of)\s*:?\s+#([0-9]+)', re.I)
@@ -229,8 +232,12 @@ def verified_at(rels, sources):
 
 # --- accepted at launch ---
 
-def launch_records(folder, problems):
-    """[(time, issue)] of the writers a slot-filler started (<queue>/started/*.json with `startedAt` and `issue`)."""
+def launch_records(folder, repo, default, problems, seen):
+    """[(time, issue)] of the writers a slot-filler started (<queue>/started/*.json with `startedAt` and `issue`) for
+    `repo`. One filler serves several repositories, and an issue number names another issue in each: a record counts
+    only when its `repo` is this one (GitHub ignores case). The filler writes `repo` only for an item that named one;
+    a record without it is of the filler's config `repo`, `default` (None: not known, so it is not counted). `seen`
+    counts the writer records per answer: `counted`, `otherRepository`, `noRepository`."""
     out = []
     for path in sorted(glob.glob(os.path.join(glob.escape(folder), '*.json'))):
         try:
@@ -240,9 +247,17 @@ def launch_records(folder, problems):
             problems.append(f'{shown(os.path.basename(path))}: not a launch record')
             continue
         issue = rec.get('issue') if isinstance(rec, dict) else None
-        if isinstance(rec, dict) and rec.get('kind') == 'writer' and when(rec.get('startedAt')) \
-                and isinstance(issue, int) and not isinstance(issue, bool) and issue > 0:
+        if not (isinstance(rec, dict) and rec.get('kind') == 'writer' and when(rec.get('startedAt'))
+                and isinstance(issue, int) and not isinstance(issue, bool) and issue > 0):
+            continue
+        own = default if rec.get('repo') is None else rec['repo']
+        if own is None:
+            seen['noRepository'] += 1
+        elif isinstance(own, str) and own.lower() == repo.lower():
+            seen['counted'] += 1
             out.append((when(rec['startedAt']), issue))
+        else:
+            seen['otherRepository'] += 1
     return out
 
 
@@ -314,7 +329,9 @@ def main(argv=None):
         ap.add_argument(f'--{name}', required=True, help=what)
     ap.add_argument('--installs', action='append', default=[], help='a t3-golive journal.jsonl (repeatable)')
     ap.add_argument('--smoke', action='append', default=[], help='a JSONL file of smoke test results (repeatable)')
-    ap.add_argument('--launches', action='append', default=[], help="a slot-filler's started/ folder (repeatable)")
+    ap.add_argument('--launches', action='append', nargs='+', default=[], metavar=('DIR', 'OWNER/NAME'),
+                    help="a slot-filler's started/ folder, then that filler's config `repo`: the repository of a "
+                         'record without one (none given: such a record is not counted; repeatable)')
     ap.add_argument('--max-requests', type=int, default=50)
     ap.add_argument('--max-wait', type=int, default=ci_demand.MAX_WAIT)
     ap.add_argument('--share-file', help="ci_demand.py's --share-file of this run")
@@ -324,12 +341,19 @@ def main(argv=None):
     try:
         cfg, tags, not_from = read_config(args.config)
         project = cfg['project']
+        for folder, *default in args.launches:     # before any GitHub read: a bad argument costs no request
+            if len(default) > 1 or not all(REPO.match(r) for r in default):
+                raise ValueError(f'--launches {shown(" ".join([folder, *default]))}: give a folder and at most one '
+                                 'owner/name')
         api = ci_demand.Api(args.cache, args.max_requests, None, max_wait=args.max_wait, share_file=args.share_file)
         rels = releases(api, cfg['repo'], tags)
         history = History(args.git, [t for _, t, _ in rels], not_from, newest_number(api, cfg['repo']))
         released = released_rows(project, rels, history, problems)
         sources = [install_records(p, problems) for p in args.installs] + [smoke_records(p, problems) for p in args.smoke]
-        launches = [x for folder in args.launches for x in launch_records(folder, problems)]
+        seen = dict.fromkeys(('counted', 'otherRepository', 'noRepository'), 0)
+        launches = []
+        for folder, *default in args.launches:
+            launches += launch_records(folder, cfg['repo'], (default or [None])[0], problems, seen)
     except ci_demand.Budget as e:
         print(f'export: stopped before writing: {shown(e)}; run it again later', file=sys.stderr)
         return 3
@@ -350,11 +374,13 @@ def main(argv=None):
         print(f'export: {shown(e)}', file=sys.stderr)
         return 2
     if args.json:
-        print(json.dumps({'project': project, 'releases': len(rels), 'files': written, 'problems': problems,
-                          'requests': api.requests}, indent=1))
+        print(json.dumps({'project': project, 'releases': len(rels), 'files': written, 'launches': seen,
+                          'problems': problems, 'requests': api.requests}, indent=1))
     else:
         print(f'{project}: ' + ', '.join(f'{n} {w["rows"]} rows' + (' (changed)' if w['changed'] else '')
                                          for n, w in written.items()) + f'; {api.requests} requests')
+        if seen['noRepository']:
+            print(f'  {seen["noRepository"]} launch records name no repository and their folder none: not counted')
         for p in problems:
             print(f'  {p}')
     return 3 if problems else 0

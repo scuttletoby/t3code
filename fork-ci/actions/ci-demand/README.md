@@ -265,7 +265,7 @@ verified, and a stage needs every milestone before it.
 
 ```sh
 python3 -I export.py --config .github/fleet.json --archive "$ARCHIVE" --git "$CHECKOUT" --cache "$CACHE" \
-  --share-file "$SHARE" [--installs JOURNAL]... [--smoke FILE]... [--launches DIR]... [--json]
+  --share-file "$SHARE" [--installs JOURNAL]... [--smoke FILE]... [--launches DIR [OWNER/NAME]]... [--json]
 ```
 
 It imports `ci_demand.py` and `scorecard.py` from its own folder, so it runs from a checkout of the kit (a worktree at
@@ -295,6 +295,11 @@ tags; it is only read. Its GitHub reads are the release list and the newest issu
   merged change takes the earliest launch, before its merge, of a writer for itself or for an issue its commit names
   (in its subject's `(#N)` before its own number, or `Fixes #N`, `Closes #N`, `Resolves #N`, `Part of #N`) that no
   change merged before it took: one issue's slices take its launches one by one. An open change has no row yet.
+  One slot filler serves several repositories, and issue 12 of one is not issue 12 of another, so a record counts
+  only for the config's `repo` (case does not matter): its own `repo`, else the `OWNER/NAME` given after its folder
+  (`--launches DIR OWNER/NAME`: the filler's config `repo`, as the filler writes `repo` only for an item that named
+  one). A record with neither is not counted; `--json` gives the counts (`launches`: `counted`, `otherRepository`,
+  `noRepository`).
 - **Runs again, stops half-way, old or empty state.** Each file is written whole (a `.part-` file, then a rename) and
   only when its bytes change; the same inputs give the same bytes. A stop of the release list (the cap, the reserve)
   writes nothing (exit 3: run it again). `verified` and `accepted` keep every row they hold, the earliest per release

@@ -43,8 +43,10 @@ def verify(at, version, step='verify', phase='done'):
             'data': {'version': version, 'result': 'verified'}}
 
 
-def launch(at, issue, kind='writer'):
-    return {'id': f'item-{issue}-{at}', 'kind': kind, 'issue': issue, 'startedAt': at, 'taskId': 'task'}
+def launch(at, issue, kind='writer', repo='acme/widgets'):
+    """A slot-filler started record; repo=None: one without `repo` (its item named none)."""
+    return {'id': f'item-{issue}-{at}', 'kind': kind, 'issue': issue, 'startedAt': at, 'taskId': 'task',
+            **({'repo': repo} if repo else {})}
 
 
 class Export(unittest.TestCase):
@@ -247,6 +249,27 @@ class Export(unittest.TestCase):
         self.assertEqual(self.rows('accepted'), [
             {'project': 'widgets', 'event': 'accepted', 'at': t(2, 20), 'change': 6},
             {'project': 'widgets', 'event': 'accepted', 'at': t(2, 21), 'change': 9}])
+
+    def test_a_launch_counts_only_for_its_own_repository(self):
+        self.history()
+        # One folder serves two repositories: gadgets' issue 5 launched first, and a record without `repo` is of the
+        # filler's config `repo`, known only when the folder names it.
+        folder = self.launches(launch(t(2, 18), 5, repo='acme/gadgets'), launch(t(2, 19), 5, repo=None),
+                               launch(t(2, 20), 5, repo='Acme/Widgets'))
+        code, doc = self.run_main('--launches', folder)
+        self.assertEqual((code, doc['launches']), (0, {'counted': 1, 'otherRepository': 1, 'noRepository': 1}))
+        self.assertEqual(self.rows('accepted'), [
+            {'project': 'widgets', 'event': 'accepted', 'at': t(2, 20), 'change': 6}])
+        os.remove(os.path.join(self.archive, 'events', 'widgets', 'accepted.jsonl'))
+        code, doc = self.run_main('--launches', folder, 'acme/gadgets')
+        self.assertEqual((code, doc['launches']), (0, {'counted': 1, 'otherRepository': 2, 'noRepository': 0}))
+        self.assertEqual([r['at'] for r in self.rows('accepted')], [t(2, 20)])
+        code, doc = self.run_main('--launches', folder, 'acme/widgets')
+        self.assertEqual((code, doc['launches']), (0, {'counted': 2, 'otherRepository': 1, 'noRepository': 0}))
+        self.assertEqual([r['at'] for r in self.rows('accepted')], [t(2, 19)])
+        before = len(self.calls())
+        self.assertEqual(self.run_main('--launches', folder, 'not a repo')[0], 2)
+        self.assertEqual(len(self.calls()), before, 'a bad argument stops before any GitHub read')
 
     def test_no_launch_records_no_accepted_rows(self):
         self.history()
