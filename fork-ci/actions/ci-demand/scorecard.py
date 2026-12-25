@@ -311,6 +311,8 @@ def read_ci(source, cfg, end, over=True):
                 seen[m.group(1)] = max(seen.get(m.group(1), 0), int(m.group(2) or 1))
             for j in body.get('jobs', []) if m else []:
                 done, made = when(j.get('completed_at')), when(j.get('created_at')) or when(j.get('started_at'))
+                if made is None and 'runner_name' not in j:   # a batch check run that never started: only its end
+                    made = done
                 attempt = count(j.get('run_attempt')) or 1
                 seen[m.group(1)] = max(seen[m.group(1)], attempt)
                 if done is None or made is None:
@@ -319,9 +321,11 @@ def read_ci(source, cfg, end, over=True):
                     later[m.group(1)] = min(later.get(m.group(1), attempt), attempt)
                     continue
                 r = run(m.group(1))
+                # A check run of a batch page (ci_demand.py --jobs batch) names no runner: it ran when it started.
+                ran = j.get('runner_name') if 'runner_name' in j else j.get('started_at')
                 r['jobs'][name_of(j.get('id')) or f'{made}'] = {
                     'done': done, 'start': when(j.get('started_at')), 'attempt': attempt,
-                    'ran': bool(j.get('runner_name')) and j.get('conclusion') != 'skipped'}
+                    'ran': bool(ran) and j.get('conclusion') != 'skipped'}
                 r['revision'] = r['revision'] or name_of(j.get('head_sha'))
                 r['at'] = min(r['at'] or made, made)
         except (OSError, ValueError, RecursionError, KeyError, TypeError, AttributeError):
@@ -719,6 +723,11 @@ def build(cfg, args, day, is_over):
     if no_jobs:
         joined.gap('runs_without_jobs', f'{no_jobs} CI runs have not all their jobs saved, or jobs of a newer attempt '
                    'than their saved list page: run ci_demand.py again')
+    delivered = [r for r in rows if r['state'] == 'delivered']
+    never = [s for s in cfg['stages'] if delivered and not any(r['milestones'][s] for r in delivered)]
+    if never:   # #2740: one milestone the project does not record leaves every stage from it on without a number
+        joined.gap('stage_never_recorded', f'no delivered change has {", ".join(never)}: no stage from there on has a '
+                   'number; name in `stages` only the milestones this project records')
     rerun = sum(r['rerun_later'] for r, _ in joined.ci)
     if rerun:
         joined.gap('runs_rerun_later', f'{rerun} CI runs were over by the end of this day and re-run after it: their '

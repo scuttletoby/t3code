@@ -31,6 +31,9 @@ with open(log, 'a') as f:
     f.write(json.dumps(sys.argv[1:]) + '\n')
 routes = json.load(open(os.environ['FAKE_GH_ROUTES']))
 ep = sys.argv[-1]
+if ep == 'graphql':   # the query and its variables come on stdin: logged one line per call
+    with open(log + '.stdin', 'a') as f:
+        f.write(json.dumps(json.loads(sys.stdin.read())) + '\n')
 calls = sum(1 for line in open(log) if json.loads(line)[-1] == ep)
 answers = routes.get(ep) or [{"status": 404, "body": {"message": "Not Found"}}]
 a = answers[min(calls, len(answers)) - 1]
@@ -960,6 +963,199 @@ class Arguments(Case):
                            (('--repo', 'a/b'), ('--run', '12', '--days', '1'))):
             self.assertEqual(self.run_main(repo=repo, days=days)[0], 2, (repo, days))
         self.assertEqual(self.calls(), [])
+
+
+# --jobs batch (#2625 S5): the jobs of many runs per GraphQL query, as check runs.
+GQL = {'X-Ratelimit-Resource': 'graphql', 'X-Ratelimit-Remaining': '4900', 'X-Ratelimit-Reset': str(int(NOW) + 1800)}
+
+
+def check_run(cid, conclusion, started, completed, status='COMPLETED'):
+    return {'databaseId': cid, 'status': status, 'conclusion': conclusion, 'startedAt': started,
+            'completedAt': completed}
+
+
+def node(rid, *runs, attempt=1, total=None):
+    return {'databaseId': rid, 'runAttempt': attempt,
+            'checkSuite': {'checkRuns': {'totalCount': len(runs) if total is None else total, 'nodes': list(runs)}}}
+
+
+def gql(*nodes, cost=1, **headers):
+    return ok({'data': {'rateLimit': {'cost': cost}, 'nodes': list(nodes)}}, **{**GQL, **headers})
+
+
+# The same jobs as the REST pages of testdata/two-days.json, as GraphQL sends them.
+NODES = {
+    101: node(101, check_run(1, 'SUCCESS', '2026-11-01T10:01:00Z', '2026-11-01T10:31:00Z'),
+              check_run(2, 'SUCCESS', '2026-11-01T10:00:10Z', '2026-11-01T10:05:10Z'),
+              check_run(3, 'SKIPPED', None, None)),
+    102: node(102, check_run(4, 'CANCELLED', '2026-11-01T11:10:00Z', '2026-11-01T11:20:00Z'),
+              check_run(5, 'CANCELLED', None, '2026-11-01T11:20:00Z')),
+    201: node(201, check_run(6, 'SUCCESS', '2026-11-02T09:20:00Z', '2026-11-02T09:50:00Z')),
+}
+J104 = f'{R}/104/jobs?filter=all&per_page=100&page=1'
+
+
+def with_node_ids(pages):
+    p = copy.deepcopy(pages)
+    for k, v in p.items():
+        for r in v.get('workflow_runs', []):
+            r['node_id'] = f'WFR_{r["id"]}'
+    return p
+
+
+class Batch(Case):
+    """--jobs batch: one GraphQL query for many runs; re-runs and odd runs still read their REST jobs page."""
+
+    def setUp(self):
+        super().setUp()
+        self.pages = with_node_ids(PAGES)
+        self.serve({**{k: [ok(v)] for k, v in self.pages.items()}, 'graphql': [gql(*NODES.values())]})
+
+    def queries(self):
+        path = self.log + '.stdin'
+        if not os.path.exists(path):
+            return []
+        with open(path) as f:
+            return [json.loads(line) for line in f]
+
+    def test_one_query_reads_the_jobs_of_many_runs_with_the_same_hours(self):
+        code, doc = self.numbers('--jobs', 'batch')
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual(sorted(c[-1] for c in self.calls()), sorted([DAY1, DAY2, J104, 'graphql']))
+        self.assertEqual([q['variables'] for q in self.queries()], [{'ids': ['WFR_101', 'WFR_102', 'WFR_201']}])
+        query = self.queries()[0]['query']
+        self.assertTrue(query.startswith('query(') and 'mutation' not in query)
+        self.assertEqual(self.calls()[[c[-1] for c in self.calls()].index('graphql')],
+                         ['api', '--include', '--input', '-', 'graphql'])
+        d1, d2 = doc['days']['2026-11-01'], doc['days']['2026-11-02']
+        self.assertEqual((d1['ci_hours'], d2['ci_hours'], doc['days']['total']['ci_hours']), (2.75, 0.5, 3.25))
+        # Queue wait only from the re-run 104, read through REST; the 3 check runs that started have none.
+        self.assertEqual(d1['queue_wait_s'], {'self-hosted,build': {'n': 2, 'p50': 30.0, 'p90': 120.0, 'max': 120.0}})
+        self.assertEqual((d1['jobs_without_queue_time'], d2['jobs_without_queue_time']), (3, 1))
+        self.assertEqual((d1['never_started_jobs'], d1['runs_without_jobs'], doc['jobs']), (1, 0, 'batch'))
+        code, out = self.run_main('--jobs', 'batch')
+        self.assertIn('  queue wait not known for 3 jobs (read in batches)', out)
+
+    def test_runs_again_from_the_cache_without_a_request(self):
+        self.assertEqual(self.numbers('--jobs', 'batch')[0], 0, self.err)
+        n = len(self.calls())
+        code, doc = self.numbers('--jobs', 'batch')
+        self.assertEqual((code, len(self.calls()) - n, doc['days']['total']['ci_hours']), (0, 0, 3.25))
+
+    def test_a_busy_day_takes_one_query_per_batch_well_inside_the_cap(self):
+        runs = [{'id': 1000 + i, 'node_id': f'WFR_{1000 + i}', 'path': '.github/workflows/ci.yml',
+                 'status': 'completed', 'conclusion': 'success', 'run_attempt': 1,
+                 'created_at': '2026-11-01T10:00:00Z'} for i in range(120)]
+        nodes = [node(r['id'], check_run(r['id'], 'SUCCESS', '2026-11-01T10:00:00Z', '2026-11-01T10:06:00Z'))
+                 for r in runs]
+        day = DAY1.replace('&page=1', '')
+        self.serve({f'{day}&page=1': [ok({'total_count': 120, 'workflow_runs': runs[:100]})],
+                    f'{day}&page=2': [ok({'total_count': 120, 'workflow_runs': runs[100:]})],
+                    'graphql': [gql(*nodes[:50]), gql(*nodes[50:100]), gql(*nodes[100:])]})
+        code, doc = self.numbers('--jobs', 'batch', '--max-requests', '6', days=('--since', '2026-11-01',
+                                                                                  '--until', '2026-11-01'))
+        self.assertEqual((code, doc['requests']), (0, 5), self.err)   # 2 list pages, 3 queries: not 120 jobs pages
+        self.assertEqual((doc['days']['total']['ci_hours'], doc['days']['total']['runs_without_jobs']), (12.0, 0))
+        self.assertEqual([len(q['variables']['ids']) for q in self.queries()], [50, 50, 20])
+
+    def test_stops_half_way_says_so_and_goes_on_without_asking_twice(self):
+        with mock.patch.object(M, 'BATCH', 2):
+            self.serve({**self.routes, 'graphql': [gql(NODES[101], NODES[102]), gql(NODES[201])]})
+            code, doc = self.numbers('--jobs', 'batch', '--max-requests', '3')
+            self.assertEqual(code, 3)
+            self.assertIn('--max-requests 3 reached', doc['incomplete'])
+            self.assertIn('acme/widgets INCOMPLETE (exit 3): --max-requests 3 reached; 2 runs without jobs', self.err)
+            self.assertEqual(doc['days']['2026-11-01']['runs_without_jobs'], 1)   # 104: its REST page comes after
+            self.serve({**self.routes, 'graphql': [gql(NODES[201])]})
+            n = len(self.queries())
+            code, doc = self.numbers('--jobs', 'batch')
+        self.assertEqual((code, doc['days']['total']['ci_hours']), (0, 3.25), self.err)
+        self.assertEqual([q['variables']['ids'] for q in self.queries()[n:]], [['WFR_201']])
+
+    def test_a_rerun_an_unknown_run_and_a_big_run_are_read_through_rest(self):
+        big = node(201, *[check_run(i, 'SUCCESS', '2026-11-02T09:20:00Z', '2026-11-02T09:21:00Z')
+                          for i in range(100)], total=150)
+        self.serve({**self.routes, 'graphql': [gql(node(101, attempt=2), None, big)]})
+        code, doc = self.numbers('--jobs', 'batch')
+        self.assertEqual(code, 0, self.err)
+        self.assertEqual(sorted(c[-1] for c in self.calls() if c[-1] != 'graphql'),
+                         sorted([DAY1, DAY2, J101, J102, J104, J201]))
+        self.assertEqual(doc['days']['total']['ci_hours'], 3.25)
+        self.assertEqual(doc['days']['total']['jobs_without_queue_time'], 0)
+
+    def test_a_saved_rest_page_is_kept_so_its_queue_times_stay(self):
+        self.numbers()   # --jobs rest saved every jobs page (an old cache, before the switch to batch)
+        code, doc = self.numbers('--jobs', 'batch')
+        self.assertEqual((code, self.queries(), doc['requests']), (0, [], 0), self.err)
+        self.assertEqual(doc['days']['2026-11-01']['jobs_without_queue_time'], 0)
+
+    def test_a_run_without_node_id_is_read_through_rest(self):
+        self.pages[DAY2]['workflow_runs'][0].pop('node_id')
+        self.serve({**{k: [ok(v)] for k, v in self.pages.items()}, 'graphql': [gql(NODES[101], NODES[102])]})
+        code, doc = self.numbers('--jobs', 'batch')
+        self.assertEqual((code, doc['days']['total']['ci_hours']), (0, 3.25), self.err)
+        self.assertEqual([q['variables']['ids'] for q in self.queries()], [['WFR_101', 'WFR_102']])
+        self.assertIn(J201, [c[-1] for c in self.calls()])
+
+    def test_an_unfinished_run_is_not_saved_and_is_asked_again(self):
+        going = node(201, check_run(6, None, '2026-11-02T09:20:00Z', None, status='IN_PROGRESS'))
+        self.pages[DAY2]['workflow_runs'][0].update(status='in_progress', conclusion=None)
+        self.serve({**{k: [ok(v)] for k, v in self.pages.items()},
+                    'graphql': [gql(NODES[101], NODES[102], going), gql(going)]})
+        self.assertEqual(self.numbers('--jobs', 'batch')[0], 0, self.err)
+        self.numbers('--jobs', 'batch')
+        self.assertEqual([q['variables']['ids'] for q in self.queries()], [['WFR_101', 'WFR_102', 'WFR_201'],
+                                                                           ['WFR_201']])
+
+    def test_graphql_points_count_in_a_share_of_their_own(self):
+        share_file = os.path.join(self.d, 'share.json')
+        self.serve({**self.routes, 'graphql': [gql(*NODES.values(), cost=7)]})
+        self.assertEqual(self.numbers('--jobs', 'batch', '--share-file', share_file)[0], 0, self.err)
+        with open(share_file) as f:
+            core = json.load(f)
+        with open(share_file + '.graphql') as f:
+            graphql = json.load(f)
+        self.assertEqual((core['spent'], graphql), (3, {'v': 1, 'window': int(NOW) + 1800, 'spent': 7}))
+
+    def test_graphql_share_reached_waits_for_its_reset(self):
+        self.serve({**self.routes, 'graphql': [gql(*NODES.values(), cost=500)]})   # 10% of 5000
+        code, doc = self.numbers('--jobs', 'batch')
+        self.assertEqual((code, self.slept), (3, []), self.err)   # the reset is 1800 s away: over --max-wait
+        self.assertIn('graphql rate limit: 500 sent in this window, share 10% of 5000', doc['incomplete'])
+
+    def test_a_used_up_graphql_limit_waits_for_its_reset_and_goes_on(self):
+        limited = ok({'errors': [{'type': 'RATE_LIMITED', 'message': 'API rate limit exceeded'}]},
+                     **{**GQL, 'X-Ratelimit-Remaining': '0', 'X-Ratelimit-Reset': str(int(NOW) + 60)})
+        self.serve({**self.routes, 'graphql': [limited, gql(*NODES.values())]})
+        code, doc = self.numbers('--jobs', 'batch')
+        self.assertEqual((code, self.slept, doc['days']['total']['ci_hours']), (0, [61], 3.25), self.err)
+
+    def test_a_broken_answer_stops_with_exit_2(self):
+        for bad in (ok({'errors': [{'type': 'FORBIDDEN'}]}, **GQL), gql(NODES[101]),
+                    gql(NODES[101], NODES[102], node(999)),
+                    gql(NODES[101], NODES[102], node(201, {'databaseId': 'x'}))):
+            shutil.rmtree(self.cache, True)
+            self.serve({**self.routes, 'graphql': [bad]})
+            self.assertEqual(self.numbers('--jobs', 'batch')[0], 2, bad)
+
+    def test_config_names_the_way_and_the_argument_wins(self):
+        cfg = os.path.join(self.d, 'project.json')
+        for jobs, args, queried in (('batch', (), True), ('batch', ('--jobs', 'rest'), False), ('rest', (), False)):
+            with open(cfg, 'w') as f:
+                json.dump({'ciDemand': {'repo': 'acme/widgets', 'jobs': jobs}}, f)
+            shutil.rmtree(self.cache, True)
+            n = len(self.queries())
+            self.assertEqual(self.numbers(*args, repo=('--config', cfg))[0], 0, self.err)
+            self.assertEqual(len(self.queries()) > n, queried, (jobs, args))
+        with open(cfg, 'w') as f:
+            json.dump({'ciDemand': {'repo': 'acme/widgets', 'jobs': 'fast'}}, f)
+        self.assertEqual(self.numbers(repo=('--config', cfg))[0], 2)
+        self.assertIn('ciDemand.jobs must be one of rest, batch', self.err)
+
+    def test_rest_mode_also_says_a_stop_on_stderr(self):
+        code, doc = self.numbers('--max-requests', '1')
+        self.assertEqual(code, 3)
+        self.assertIn('INCOMPLETE (exit 3): --max-requests 1 reached', self.err)
 
 
 if __name__ == '__main__':

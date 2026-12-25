@@ -62,6 +62,7 @@
     "fork-ci/actions/check-record/check_record.test.py",
     "fork-ci/actions/checkout-state/checkout_state.test.py",
     "fork-ci/actions/ci-demand/ci_demand.test.py",
+    "fork-ci/actions/ci-demand/export.test.py",
     "fork-ci/actions/ci-demand/scorecard.test.py",
     "fork-ci/actions/deploy/deploy.test.py",
     "fork-ci/actions/deploy/deploy_laws.test.py",

@@ -107,6 +107,23 @@ class Scorecard(unittest.TestCase):
         self.assertEqual(doc['ci'], {'runs': 4, 'runner_minutes': 70, 'unmatched_minutes': 30})
         self.assertEqual([r['run'] for r in doc['unmatched']['ci_runs']['today']], ['14'])
 
+    def test_check_runs_read_in_a_batch_count_like_jobs(self):
+        # #2625 S5: ci_demand.py --jobs batch saves a run's check runs: no runner name, no queue time.
+        self.rows('events', [ev('pushed', t(10, 1), 1, revision='a1'), ev('merged', t(10, 5), 1, revision='a1')])
+        self.ci((11, 'a1', t(10, 1), [(1, None)], 'success'))
+        with mock.patch.object(ci_demand, 'now', lambda: NOW):
+            ci_demand.Api(self.cache, 1, 1).save(ci_demand.batch_key('acme/widgets', 11), {'total_count': 3, 'jobs': [
+                {'id': 1, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'success',
+                 'started_at': t(10, 1), 'completed_at': t(10, 1, 12)},
+                {'id': 2, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'skipped',
+                 'started_at': t(10, 1), 'completed_at': t(10, 1, 30)},
+                {'id': 3, 'run_attempt': 1, 'status': 'completed', 'conclusion': 'cancelled',
+                 'started_at': None, 'completed_at': t(10, 2)}]})
+        doc = self.card()
+        self.assertEqual((self.changes['1']['runner_minutes'], self.changes['1']['ci_runs_without_jobs']), (12, 0))
+        self.assertEqual(self.changes['1']['milestones']['green'], t(10, 2))
+        self.assertEqual(doc['ci']['runner_minutes'], 12)
+
     def test_a_batched_release_delivers_its_first_list_once_it_is_verified(self):
         merged = [e for c in (1, 2, 3) for e in (ev('accepted', t(8), c), ev('merged', t(9), c, revision=f'm{c}'))]
         self.rows('events', merged)

@@ -529,7 +529,7 @@ class Neighbours(Case):
         actions = os.path.dirname(HERE)
         for rel, ok in (('pinned/pinned.py', True), ('docs-scope/docs_scope.py', True),
                         ('gradle-cache/gradle_cache.py', True), ('ci-demand/ci_demand.py', True),
-                        ('ci-demand/scorecard.py', True),
+                        ('ci-demand/scorecard.py', True), ('ci-demand/export.py', False),
                         ('job-changed/job_changed.py', True), ('pr-queue/pr_queue.py', False),
                         ('head-check/head_check.py', False), ('head-check/head_gate.py', False),
                         ('fleet-watch/fleet_watch.py', False), ('test-select/test_select.py', False),

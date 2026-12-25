@@ -13,6 +13,20 @@ nothing.
 
 ## After ci/v14
 
+### ci-demand: `--jobs batch` reads a busy repository inside its share; `export.py` writes delivered rows (#2625, #2740)
+
+`ci_demand.py --jobs batch` (or `ciDemand.jobs: "batch"`) reads the jobs of 50 runs per GraphQL query instead of one
+REST page per run, with the reserve and share counted against GraphQL's own limit (`<share-file>.graphql`). Hours,
+results, runner minutes and `green` are the same; a batch-read job has no queue wait (`jobs_without_queue_time`).
+An incomplete run (exit 3) now also says so on stderr. `export.py` writes `released` (git range), `verified` (t3-golive
+journals, smoke results) and `accepted` (slot-filler launches) rows for `scorecard.py`, which now names a stage no
+delivered change has (`stage_never_recorded`) and counts a batch page's check runs as jobs.
+
+**Upgrade**: for a busy repository set `ciDemand.jobs` to `batch`. Run `export.py` (from a checkout at the new tag)
+before `scorecard.py`, in place of an export that took changes from release notes, with `ciDemand.export` in the
+project's config; then name in `ciDemand.scorecard.stages` only the milestones the project records. A caller that maps
+exit 3 to 0 must report the stop.
+
 ### test-select: a module's own `run_module` is not runpy; a module loaded by a computed name is followed (SkyRPG #3150, #3148)
 
 A bare `run_module(...)` or `import_module(...)` now counts as `runpy`'s or `importlib`'s only when the file imports
