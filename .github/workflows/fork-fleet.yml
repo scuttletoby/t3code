@@ -36,33 +36,40 @@ name: Fork fleet sweep
 # then sends the macOS jobs to the Mac, or GitHub-hosted if it went away (#2573 option 2).
 # A release run that published (without its macOS) is left alone: the macOS follow-up adds it.
 #
-# The macOS follow-up (macos_follow, #2699): after each Fork release run, and every 15 minutes,
-# while the latest release still waits for its macOS part it dispatches fork-release.yml with
-# macos_for (a fresh run, which judges the Mac by its live heartbeat): one at a time per tag,
-# release.follow_pause_seconds after the last one ended, release.follow_tries in all. A follow-up whose
-# macOS jobs the Mac did not finish has its failed jobs re-run GitHub-hosted at the next pass first: GitHub
-# sends no workflow_run when a run made with this token ends, so the rescue never sees it.
-# fork-fleet.py macos-follow.
+# The macOS follow-up (macos_follow, #2699): when a Fork release run ends, and when a follow-up
+# ends, while the latest release still waits for its macOS part it dispatches fork-release.yml
+# with macos_for (a fresh run, which judges the Mac by its live heartbeat): one at a time per tag,
+# release.follow_tries in all. Events only, no schedule (#2713): GitHub sends no workflow_run when
+# a run made with this token ends, so each follow-up's last job (fork-release.yml's
+# follow_up_end) dispatches this workflow with after_run = its run id; the pass waits for that
+# run to complete. A follow-up whose macOS jobs the Mac did not finish has its failed jobs re-run
+# GitHub-hosted first (its re-run ends with follow_up_end again); any other end starts the next
+# one. fork-fleet.py macos-follow.
 on:
   workflow_dispatch:
+    inputs:
+      after_run:
+        description: A macOS follow-up run that ended (fork-release.yml's follow_up_end); empty runs the sweep
+        required: false
+        default: ""
+        type: string
   workflow_run:
     workflows: [Fork release]
     types: [completed]
-  schedule:
-    - cron: "*/15 * * * *"
 
 permissions:
   contents: read
 
 concurrency:
   # A rescue has a group of its own per release run: a pending sweep would otherwise replace it.
-  group: ${{ github.event_name == 'workflow_run' && format('fork-fleet-rescue-{0}', github.event.workflow_run.id) || 'fork-fleet-sweep' }}
+  # A follow-up's end has one per follow-up run.
+  group: ${{ github.event_name == 'workflow_run' && format('fork-fleet-rescue-{0}', github.event.workflow_run.id) || inputs.after_run && format('fork-fleet-follow-{0}', inputs.after_run) || 'fork-fleet-sweep' }}
   cancel-in-progress: false
 
 jobs:
   sweep:
     name: Sweep
-    if: github.repository_id == '1455037189' && github.event_name == 'workflow_dispatch'
+    if: github.repository_id == '1455037189' && github.event_name == 'workflow_dispatch' && !inputs.after_run
     runs-on: ubuntu-24.04
     # A retry, not a refusal (#1892): a pass keeps nothing and every GitHub call has its own 30 s limit, so a pass
     # this long is stuck; it ends red and the next tick (10 min) does the whole pass again. A longer limit would
@@ -115,7 +122,7 @@ jobs:
 
   macos_follow:
     name: macOS follow-up
-    if: github.repository_id == '1455037189' && (github.event_name == 'schedule' || github.event_name == 'workflow_run')
+    if: github.repository_id == '1455037189' && (github.event_name == 'workflow_run' || (github.event_name == 'workflow_dispatch' && inputs.after_run))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -132,5 +139,6 @@ jobs:
 
       - name: Start a macOS follow-up of the latest release when it waits for one
         env:
+          FOLLOW_AFTER_RUN: ${{ inputs.after_run }}
           GITHUB_TOKEN: ${{ github.token }}
         run: python3 -I .github/scripts/fork-fleet.py macos-follow

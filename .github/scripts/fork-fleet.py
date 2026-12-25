@@ -239,8 +239,8 @@ def check_config(cfg):
     return out
 
 
-RELEASE_FIELDS = frozenset({'_doc', 'workflow', 'variable', 'stuck_seconds', 'show_up_seconds', 'follow_pause_seconds',
-                            'follow_tries', 'pool', 'jobs'})
+RELEASE_FIELDS = frozenset({'_doc', 'workflow', 'variable', 'stuck_seconds', 'show_up_seconds', 'follow_tries', 'pool',
+                            'jobs'})
 RELEASE_POOL_FIELDS = frozenset({'_doc', 'name', 'label', 'slots', 'beacon', 'launch', 'waits', 'job_memory_mb'})
 WORKFLOW_PATH = re.compile(r'\.github/workflows/[a-z0-9][a-z0-9._-]{0,80}\.yml')
 
@@ -265,7 +265,7 @@ def check_release(cfg):
     if not (isinstance(rel.get('variable'), str) and VARIABLE.fullmatch(rel['variable'])) \
             or rel.get('variable') == cfg.get('variable'):
         out.append('release.variable must be a repository variable name of its own (not the fork-tests setting)')
-    for key in ('stuck_seconds', 'show_up_seconds', 'follow_pause_seconds', 'follow_tries'):
+    for key in ('stuck_seconds', 'show_up_seconds', 'follow_tries'):
         if not positive(rel.get(key)):
             out.append(f'release.{key} must be a positive whole number')
     pool = rel.get('pool')
@@ -1711,7 +1711,7 @@ def rescue_follow_up(cfg, env, gh, run):
     macos_follow dispatches it with fork-fleet.yml's GITHUB_TOKEN, and GitHub sends no workflow_run when a run made
     with that token ends (run 51510382312, cancelled by its watch, started no fork-fleet.yml run). The re-run does not
     re-run route, so its macOS jobs take the hosted runner; it is attempt 2, never re-run again: a red of its own, or
-    a red of a job off the pool, waits for the next follow-up (macos_follow's pause and limit)."""
+    a red of a job off the pool, goes to the next follow-up (macos_follow's limit)."""
     if (run.get('status') != 'completed' or run.get('conclusion') == 'success'
             or str(run.get('run_attempt') or 1) != '1'):
         return False
@@ -1729,12 +1729,40 @@ def rescue_follow_up(cfg, env, gh, run):
     return True
 
 
-def macos_follow(cfg, env, gh, now=time.time):
+FOLLOW_END_WAIT_SECONDS = 300
+
+
+def follow_up_ended(env, gh, now=time.time, sleep=time.sleep):
+    """None once the follow-up run $FOLLOW_AFTER_RUN (its id; unset: nothing to wait for) has completed, else why not.
+    Its last job (fork-release.yml's follow_up_end) dispatches this pass, so the run may not be marked completed yet
+    when the pass starts: a re-run of its failed jobs needs a completed run, and a run in progress reads as "on it".
+    At most FOLLOW_END_WAIT_SECONDS: a run still going by then is not ending."""
+    rid = (env.get('FOLLOW_AFTER_RUN') or '').strip()
+    if not rid:
+        return None
+    if not rid.isdigit():
+        return f'FOLLOW_AFTER_RUN is {rid!r}, not a run id'
+    end = now() + FOLLOW_END_WAIT_SECONDS
+    while True:
+        run = gh.call(f'actions/runs/{int(rid)}')
+        if run.get('status') == 'completed':
+            return None
+        if now() >= end:
+            return f'follow-up run {rid} is still {run.get("status")} {FOLLOW_END_WAIT_SECONDS} s after its last job'
+        sleep(10)
+
+
+def macos_follow(cfg, env, gh, now=time.time, sleep=time.sleep):
     """fork-fleet.yml's macOS follow-up (#2699): while the latest release still waits for its macOS part
     (macos_missing), dispatch fork-release.yml with macos_for=<its tag> and ref=<its commit>. The new run reads the
-    Mac's heartbeat live (route). At most one follow-up per tag at a time, none within follow_pause_seconds of the last
-    one's end, and follow_tries in all: a missing Mac never starts run after run. A follow-up the Mac did not finish
-    is first re-run GitHub-hosted (rescue_follow_up), at the next pass, without a pause."""
+    Mac's heartbeat live (route). Events only, no timer (#2713): a pass runs when a release run ends (workflow_run)
+    and when a follow-up ends (its follow_up_end job: GitHub sends no workflow_run for a run made with this token).
+    At most one follow-up per tag at a time, follow_tries in all. A follow-up the Mac did not finish is first re-run
+    GitHub-hosted (rescue_follow_up); any other end starts the next one at once."""
+    why = follow_up_ended(env, gh, now, sleep)
+    if why:
+        say(f'::error::fork-fleet: {why}: no macOS follow-up pass')
+        return 1
     rel = cfg.get('release')
     if not rel:
         say('no release in the config: no macOS follow-up')
@@ -1760,11 +1788,6 @@ def macos_follow(cfg, env, gh, now=time.time):
     if len(tries) >= rel['follow_tries']:
         say(f'::warning::fork-fleet: {tag}: {why}, and {len(tries)} follow-up runs did not add it: no more are '
             'started; the next release brings macOS again')
-        return 0
-    last = max((stamp(r.get('updated_at')) or 0 for r in tries), default=0)
-    if now() - last < rel['follow_pause_seconds']:
-        say(f'{tag}: {why}; the last follow-up ended {int(now() - last)} s ago, the next starts after '
-            f'{rel["follow_pause_seconds"]} s')
         return 0
     sha = latest.get('target_commitish') or ''
     if not SHA.fullmatch(sha):
@@ -2292,7 +2315,8 @@ def main(argv=None, env=None):
                                           'hosted runner for a job (a push run\'s macOS jobs: from route, '
                                           'for the release pool when it has a free slot)')
     sub.add_parser('macos-follow', help='start a macOS follow-up of the latest release while it waits for its macOS '
-                                        'part, one at a time, with a pause and a limit (#2699)')
+                                        'part, one at a time, with a limit (#2699); first waits for the follow-up '
+                                        'run $FOLLOW_AFTER_RUN to complete, when set')
     sub.add_parser('biggest', help="print the biggest memory_mb of a job POOL holds (a host's per-job cap must cover "
                                    "it)").add_argument('--pool', required=True)
     dis = sub.add_parser('dispatch', allow_abbrev=False)   # --lock (one lock for all pools) is gone: no prefix match
