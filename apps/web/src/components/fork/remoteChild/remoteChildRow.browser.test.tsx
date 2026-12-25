@@ -16,17 +16,41 @@ const state = vi.hoisted(() => ({
   projection: null as unknown,
   phases: new Map<string, string>(),
   providers: new Map<unknown, ReadonlyArray<unknown>>(),
+  machineAtoms: new Set<unknown>(),
 }));
 
 vi.mock(import("../../../state/query"), async (original) => ({
   ...(await original()),
   useEnvironmentQuery: (() => ({ data: null, isSuccess: false, isPending: false })) as never,
 }));
-vi.mock(import("@effect/atom-react"), async (original) => ({
-  ...(await original()),
-  useAtomValue: (() => false) as never,
-}));
-// Fork (lineage pins): every atom reads `false` here, so the pins read none.
+// The offline mark reads the machine's presentation atom, a real one here so a phase change
+// re-renders the row as in the app; every other atom reads `false`.
+vi.mock(import("@effect/atom-react"), async (original) => {
+  const actual = await original();
+  return {
+    ...actual,
+    useAtomValue: ((atom: unknown, select?: (value: unknown) => unknown) =>
+      state.machineAtoms.has(atom)
+        ? actual.useAtomValue(atom as never, select as never)
+        : false) as never,
+  };
+});
+vi.mock(import("../../../state/presentation"), async (original) => {
+  const actual = await original();
+  const { Atom } = await import("effect/reactivity");
+  const presentationAtom = Atom.family((id: string) => {
+    const phase = state.phases.get(id);
+    const atom = Atom.make<unknown>(
+      phase === undefined ? null : { entry: { enabled: true }, connection: { phase } },
+    );
+    state.machineAtoms.add(atom);
+    return atom;
+  });
+  return {
+    ...actual,
+    environmentPresentations: { ...actual.environmentPresentations, presentationAtom } as never,
+  };
+});
 vi.mock(import("../lineagePins/ForkLineagePins"), async (original) => ({
   ...(await original()),
   useForkLineagePins: (() => []) as never,
@@ -49,12 +73,10 @@ vi.mock(import("../../../state/entities"), () => ({
 vi.mock(import("../../../state/environments"), () => ({
   useEnvironments: (() => []) as never,
   usePrimaryEnvironment: (() => null) as never,
-  useEnvironment: ((id: string | null) => {
-    const phase = id === null ? undefined : state.phases.get(id);
-    return phase === undefined
-      ? null
-      : { label: "Linked machine", entry: { enabled: true }, connection: { phase } };
-  }) as never,
+  useEnvironmentLabel: ((id: string | null) =>
+    id !== null && state.phases.has(id) ? "Linked machine" : null) as never,
+  useEnvironmentConnected: ((id: string | null) =>
+    id !== null && state.phases.get(id) === "connected") as never,
   useEnvironmentProviders: (() => state.providers) as never,
   // ThreadRelationshipsControl reads providers through this one since upstream's checkedAt change
   useEnvironmentProvidersIgnoringCheckedAt: (() => state.providers) as never,
@@ -67,7 +89,10 @@ vi.mock(import("../../../lib/archivedThreadsState"), () => ({
   useArchivedThreadSnapshots: (() => ({ snapshots: [] })) as never,
 }));
 
+import { RegistryContext } from "@effect/atom-react";
 import { render } from "../../../../test/render";
+import { appAtomRegistry } from "../../../rpc/atomRegistry";
+import { environmentPresentations } from "../../../state/presentation";
 import { makeThreadProjectionFixture } from "../../../test-fixtures";
 import { ThreadRelationshipsPanel } from "../../chat/ThreadRelationshipsControl";
 
@@ -130,12 +155,14 @@ it("a child on an unreachable machine keeps its icon from the task record, never
     ],
   };
   await using screen = await render(
-    <ThreadRelationshipsPanel
-      environmentId={here}
-      threadId={projection.thread.id}
-      showLineage
-      showSideChats
-    />,
+    <RegistryContext.Provider value={appAtomRegistry}>
+      <ThreadRelationshipsPanel
+        environmentId={here}
+        threadId={projection.thread.id}
+        showLineage
+        showSideChats
+      />
+    </RegistryContext.Provider>,
   );
   const row = async (name: string) => {
     const button = screen.getByRole("button", { name: new RegExp(name) });
@@ -152,15 +179,10 @@ it("a child on an unreachable machine keeps its icon from the task record, never
   expect(named.querySelector('[data-testid="fork-remote-child-offline"]')).not.toBeNull();
 
   // The machine comes back: the mark clears.
-  state.phases = new Map([[there, "connected"]]);
-  await screen.rerender(
-    <ThreadRelationshipsPanel
-      environmentId={here}
-      threadId={projection.thread.id}
-      showLineage
-      showSideChats
-    />,
-  );
+  appAtomRegistry.set(environmentPresentations.presentationAtom(there) as never, {
+    entry: { enabled: true },
+    connection: { phase: "connected" },
+  });
   await vi.waitFor(async () =>
     expect(
       (await row("Default instance task")).querySelector(
