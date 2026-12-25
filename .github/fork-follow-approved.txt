@@ -15,3 +15,4 @@ c154d87d4e5743a488346722bac877bc14a04d8e 1e6262fd7e9b0484cd0cdba8c0011fb18692fdb
 e459309955a880dafb1a4524aee0dee1ed100ff7 49b2dae1f8f6cd940c1a93c7ac6da535e3b42388 catch-up 20261219 b: main through #2291 on upstream v0.1.18-nightly.20261219.6465
 83f87e7c02edb29ddb0135cb035e565bb96fddf8 bf5c150e35516e0b4186a788ab301c12dad51152 catch-up 20261219 c: main through #2292, forkContracts re-export moved off index.ts
 817d5e232dce9ffabb006c07df7f3f2f64c0cec2 d17c92bd35151635365b46e3394b2fa20e9aaecc branch=follow/catchup-20261219-6478 catch-up 20261219 d: main through #2303 on upstream v0.1.18-nightly.20261219.6478
+37280ba1e79eeacdebf8868ae94b56361090fb77 5ea4aac3b87e99897e65fed62925883923aac9b4 branch=follow/catchup-20261222-6600 catch-up 20261222: main through 5ea4aac on upstream v0.1.18-nightly.20261222.6600
