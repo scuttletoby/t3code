@@ -231,10 +231,7 @@ const count = (value: unknown): number | null =>
  * A busy answer's reason and the kit's own numbers (free/v1 `memory` and `queue`), so a refusal
  * can be explained later. A number it does not give (an older kit) is `null`.
  */
-export const kitSaid = (
-  reason: string,
-  facts: Readonly<Record<string, unknown>>,
-): SlotKitObservation => {
+const kitSaid = (reason: string, facts: Readonly<Record<string, unknown>>): SlotKitObservation => {
   const memory = objectAt(facts, "memory");
   const queue = objectAt(facts, "queue");
   return {
