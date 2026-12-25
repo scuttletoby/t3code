@@ -287,7 +287,8 @@ export function useAssistantPanelBehavior(input: {
     if (view === "sheet") return false;
     event.preventDefault();
     if (event.repeat) return;
-    if (open) close();
+    // Asked open, not yet on screen while its body loads: a second press still closes it.
+    if (useAssistantPanelStore.getState().open) close();
     else input.show();
   });
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- registers the assistant's key while its face is on screen
