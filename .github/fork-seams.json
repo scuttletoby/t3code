@@ -307,6 +307,10 @@
     "apps/web/src/components/chat/useQueuedRunEdit.ts": {
       "lines": 1,
       "gone": 1
+    },
+    "apps/web/src/components/usage/UsageLimitsPooled.browser.test.tsx": {
+      "lines": 6,
+      "gone": 6
     }
   }
 }
