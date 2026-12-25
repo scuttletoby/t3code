@@ -5,7 +5,7 @@
     "import { applyServerSettingsPatchKeepingForkProjectKeys as applyServerSettingsPatch } from \"./fork/serverSettingsPatch.ts\";",
     "import * as ForkSettingsWrite from \"./fork/serverSettingsWriteCheck.ts\";",
     ": decodePersistedServerSettingsExit(withDefaults(prepareSettingsFile(parsed.value)));",
-    "Effect.flatMap(ForkSettingsWrite.withCheck(update, \"test settings\")), // Fork: save check",
+    "Effect.tap((next) => ForkSettingsWrite.check(current, next, \"test settings\")), // Fork",
     "...ForkSettingsWrite.wholeDurations(overrides), // Fork: a Duration override stays whole",
     "yield* ForkSettingsWrite.check(current, updated, settingsPath); // Fork: save check",
     "import { renameRetiredAutoUpdateKeys } from \"./cloud/autoUpdateSettings.ts\";",
