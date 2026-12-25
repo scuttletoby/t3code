@@ -1,9 +1,20 @@
 {
-  "why": "#2709: `vp run check:changed` gave upstream's change detector every changed path, and the detector knows no fork-owned path (fork-ci/, fork-kit/, .github/scripts/fork-*), so a change only to the fork's Python counted as a change to every package and ran the whole workspace's type check (6.2 GB) and the i18n check. The fork's lines give the detector the changed paths without the fork-owned ones (notForkOwned from .github/scripts/fork-owned-paths.cjs, the same list and rules Fork tests' `changes` job uses for a partly fork-owned pull request) and put every path back right after, so format, knip, tests and the other steps still see every changed file; upstream's decide line stays as it is. A list that is missing or does not parse keeps every path. Tested in .github/scripts/fork-owned-paths.test.py. Drop this seam when upstream's detector or check:changed takes a list of paths to leave out.",
+  "why": "#2709: `vp run check:changed` gave upstream's change detector every changed path, and the detector knows no fork-owned path (fork-ci/, fork-kit/, .github/scripts/fork-*), so a change only to the fork's Python counted as a change to every package and ran the whole workspace's type check (6.2 GB) and the i18n check. The fork's lines give the detector the changed paths without the fork-owned ones (notForkOwned from .github/scripts/fork-owned-paths.cjs, the same list and rules Fork tests' `changes` job uses for a partly fork-owned pull request) and put every path back right after, so format, knip, tests and the other steps still see every changed file; upstream's decide line stays as it is. A list that is missing or does not parse keeps every path. Tested in .github/scripts/fork-owned-paths.test.py. Drop this seam when upstream's detector or check:changed takes a list of paths to leave out. Also #2546 (#2518, part of #2333 list-only seam sync): watches process.ppid and interrupts every step's process group when the caller exits without forwarding SIGTERM.",
   "added": [
     "import { notForkOwned } from \"../.github/scripts/fork-owned-paths.cjs\";",
     "const allFiles = files;",
     "files = notForkOwned(files);",
-    "files = allFiles;"
+    "files = allFiles;",
+    "// `vp run` exits on SIGTERM without passing it on, so a `timeout` around it left this script and",
+    "// its lint running with no caller. A new parent means the caller is gone: interrupting the run",
+    "// kills each step's process group. Windows keeps the exited parent's id.",
+    "const caller = process.ppid;",
+    "const callerGone = Effect.gen(function* () {",
+    "if ((yield* HostProcess.Platform) === \"win32\" || caller <= 1) return yield* Effect.never;",
+    "while (process.ppid === caller) yield* Effect.sleep(\"1 second\");",
+    "yield* Console.error(\"check:changed: its caller exited; stopped every step.\");",
+    "return false;",
+    "});",
+    "Effect.raceFirst(callerGone),"
   ]
 }
