@@ -1146,10 +1146,10 @@ building and signing there, and why the rule is this narrow.
    took them), assemble publishes the server, Linux and Windows at once with the
    newest release's whole macOS part (`fork-release.sh mac-carry`), so a Mac
    app sees the version it has. Steps 4 to 6 leave a run that published alone.
-   `fork-fleet.yml`'s `macos_follow` (after each release run and every 15
-   minutes) then dispatches `fork-release.yml` with `macos_for` while the
-   latest release waits for its macOS: one run per tag at a time,
-   `follow_pause_seconds` after the last one ended, `follow_tries` in all. That
+   `fork-fleet.yml`'s `macos_follow` (when a release run ends, and when a
+   follow-up ends) then dispatches `fork-release.yml` with `macos_for` while
+   the latest release waits for its macOS: one run per tag at a time, the next
+   when the last one ended, `follow_tries` in all. No schedule (#2713). That
    run builds macOS only, routed as in step 1, and `publish_macos` adds it if
    the tag is still the latest release, checking again right before the feed's
    swap. `latest-mac.yml` and `SHA256SUMS` are replaced by an upload as
@@ -1158,10 +1158,17 @@ building and signing there, and why the rule is this narrow.
    build. A macOS build that fails in our own code still stops the release.
    Step 4 never sees a follow-up: `macos_follow` dispatches it with its
    `GITHUB_TOKEN`, and GitHub sends no `workflow_run` when a run made with that
-   token ends (run 51510382312). So `macos_follow`'s next pass rescues it
-   itself (`rescue_follow_up`, before the pause): a first attempt whose Mac
-   job got no runner or failed on the Mac, with no other red, has its failed
-   jobs re-run GitHub-hosted (attempt 2, step 2), once.
+   token ends (run 51510382312). So each follow-up's last job
+   (`follow_up_end`, `always()`, skipped when preflight says `done`)
+   dispatches `fork-fleet.yml` with `after_run` = its run id; that pass waits
+   (at most 5 minutes) for the run to be marked completed, then rescues it
+   itself (`rescue_follow_up`): a first attempt whose Mac job got no runner or
+   failed on the Mac, with no other red, has its failed jobs re-run
+   GitHub-hosted (attempt 2, step 2), once. Any other end starts the next
+   follow-up at once. A re-run of failed jobs re-runs `follow_up_end` too (it
+   needs them), so attempt 2 hands over its end the same way. A follow-up
+   whose `follow_up_end` could not dispatch (red after 4 tries) waits for a
+   person to re-run that job, or for the next release run's end.
 
    Only macOS. The Linux build needs `sudo apt` and a GitHub-hosted image, and
    fleet runners have no sudo (`vm`, `pc`: Linux one-job runners in their own
