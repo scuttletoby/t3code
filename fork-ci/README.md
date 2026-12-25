@@ -117,7 +117,8 @@ for this say which names callers may import in their README's "Python API" secti
 [`actions/ci-demand`](actions/ci-demand/README.md) is such a command only: a read-only measure of a repository's CI
 per day (CI hours, runs per workflow, queue wait per runner label, cancelled and failed share), for a before/after
 record of a CI change. Its second command, `scorecard.py`, joins those runs with exported events, releases and agent
-runs into time and cost per delivered change.
+runs into time and cost per delivered change; its third, `export.py`, writes the released, verified and accepted rows
+the scorecard needs (from a checkout: it imports the other two).
 
 ### Test lanes
 
