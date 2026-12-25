@@ -533,6 +533,61 @@ describe("pull request detail decoding", () => {
     expect(detail.checksState).toBe("pending");
   });
 
+  it.each([
+    ["branch protection", { refUpdateRule: { requiredStatusCheckContexts: ["Done"] } }],
+    [
+      "a ruleset",
+      {
+        refUpdateRule: null,
+        rules: {
+          nodes: [
+            {
+              type: "REQUIRED_STATUS_CHECKS",
+              parameters: {
+                __typename: "RequiredStatusChecksParameters",
+                requiredStatusChecks: [{ context: "Done" }],
+              },
+            },
+          ],
+          pageInfo: { hasNextPage: false, endCursor: null },
+        },
+      },
+    ],
+  ])("waits for a check %s requires that has not started yet", (_source, rules) => {
+    const detail = detailOf(
+      [
+        check({ name: "lint", status: "COMPLETED", conclusion: "SUCCESS", isRequired: true }),
+        check({ name: "Done", status: "COMPLETED", conclusion: "SUCCESS", isRequired: false }),
+      ],
+      { baseRef: { compare: null, ...rules } },
+    );
+
+    // Another app's namesake that GitHub calls not required does not start the required check.
+    expect(detail.checks.filter((entry) => entry.required)).toEqual([
+      { name: "lint", status: "success", description: null, url: null, required: true },
+      { name: "Done", status: "pending", description: null, url: null, required: true },
+    ]);
+    expect(detail.checksState).toBe("pending");
+  });
+
+  it("gates on every check when the base branch rules run past one page", () => {
+    const detail = detailOf(
+      [check({ name: "lint", status: "COMPLETED", conclusion: "SUCCESS", isRequired: true })],
+      {
+        baseRef: {
+          compare: null,
+          refUpdateRule: { requiredStatusCheckContexts: ["Done"] },
+          rules: { nodes: [], pageInfo: { hasNextPage: true, endCursor: "next" } },
+        },
+      },
+    );
+
+    expect(detail.checks).toEqual([
+      { name: "lint", status: "success", description: null, url: null },
+      { name: "Done", status: "pending", description: null, url: null },
+    ]);
+  });
+
   it("keeps a check pending while another run of it on the same commit is still going", () => {
     const finished = {
       name: "check",

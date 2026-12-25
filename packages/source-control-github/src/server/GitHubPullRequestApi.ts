@@ -1217,7 +1217,10 @@ function resolveGitHubMergeMethod(
 
 interface MergeRuleRef {
   readonly rules?: PullRequestMergeRules | null | undefined;
-  readonly refUpdateRule?: { readonly requiresLinearHistory: boolean } | null | undefined;
+  readonly refUpdateRule?:
+    | { readonly requiresLinearHistory?: boolean | undefined }
+    | null
+    | undefined;
 }
 
 const PullRequestGraphQLGroup = GraphQLGroup.merge(
@@ -1927,7 +1930,7 @@ export const make = Effect.gen(function* () {
         const all = yield* readAllCheckContexts(input, toPullRequestCheckContextsPage(result)!);
         core = {
           ...core,
-          ...pullRequestChecksFromContexts(all.contexts),
+          ...pullRequestChecksFromContexts(all.contexts, core.requiredChecks),
           checksTruncated: all.truncated,
         };
       }
