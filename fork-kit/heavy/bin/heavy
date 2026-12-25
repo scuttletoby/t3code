@@ -51,6 +51,8 @@ Docker containers labelled with the scope (heavy docker-label) are removed then 
 
 While the command runs, the cgroups of the running containers it labelled are looked up every 10 s and noted
 beside the queue's tickets: the memory queue and the capacity rule count their memory as the job's use (#2698).
+A command that is itself `docker [options] run --rm ...` in the foreground gets that label from heavy, just after
+`run` (#2707; not -d, `docker create`, a run without --rm, or a command that labels its container itself).
 
 Nothing is printed when nothing was left. Docker is asked only when heavy docker-label noted the scope (in
 /run/user/<uid>/heavy/labelled), or when that folder is not usable. If heavy itself dies without cleaning up
@@ -655,6 +657,120 @@ def clean_containers(docker, unit, marks):
 def owner_value(unit):
     """The owner label value `heavy docker-label` gives a container started in this scope (lib/heavy_sweep.py)."""
     return f'uid={os.getuid()},scope={unit}'
+
+
+# The Docker CLI's own options before its command (docker --help), and `docker run`'s options that take no value
+# (docker run --help): every other run option takes one. Short options can be grouped (-it) and take their value
+# joined (-lK=V, -l=K=V) as pflag reads them.
+DOCKER_GLOBAL_VALUES = {'--config', '-c', '--context', '-H', '--host', '-l', '--log-level', '--tlscacert',
+                        '--tlscert', '--tlskey'}
+DOCKER_GLOBAL_FLAGS = {'-D', '--debug', '--tls', '--tlsverify'}
+RUN_FLAGS = {'--rm', '--detach', '--interactive', '--tty', '--init', '--privileged', '--publish-all', '--read-only',
+             '--no-healthcheck', '--oom-kill-disable', '--sig-proxy', '--disable-content-trust', '--quiet', '--help',
+             '--use-api-socket'}
+RUN_SHORT_FLAGS = {'d': '--detach', 'i': '--interactive', 't': '--tty', 'P': '--publish-all', 'q': '--quiet'}
+RUN_SHORT_VALUES = set('acehlmpuvw')
+TRUE = ('1', 't', 'T', 'true', 'TRUE', 'True')     # what pflag reads as true in --flag=value
+
+
+def docker_run_label_at(argv):
+    """Where heavy puts its own owner label into its command (#2707): the place just after `run` (so never after the
+    image or among the image's own arguments) when the command is itself `docker [global options] [container] run
+    --rm` in the foreground; None for any other command. Only such a container lives exactly as long as the command:
+    heavy removes its labelled containers when the command ends, so a detached one (-d), one created to start later
+    (`docker create`) or one kept stopped for `docker logs`/`docker cp` (no --rm) would be removed under its caller.
+    `docker compose` labels nothing here either: `compose up` has no label option and `compose run` cannot label the
+    services it starts with it. None too when the command labels its container itself (--label with heavy's key, or
+    a --label-file, which heavy cannot read: Docker would then take heavy's label over the file's), or when heavy
+    cannot read the command line (an option it does not know): the container is then counted as before."""
+    if os.path.basename(argv[0]) != 'docker':
+        return None
+    i = 1
+    while i < len(argv) and argv[i].startswith('-'):
+        name, eq, _ = argv[i].partition('=')
+        if name in DOCKER_GLOBAL_FLAGS or (eq and name in DOCKER_GLOBAL_VALUES):
+            i += 1
+        elif name in DOCKER_GLOBAL_VALUES:
+            i += 2
+        else:
+            return None
+    if argv[i:i + 1] == ['container']:
+        i += 1
+    if argv[i:i + 1] != ['run']:
+        return None
+    at = i = i + 1
+    seen = {}
+
+    def value():
+        nonlocal i
+        i += 1
+        return argv[i - 1] if i <= len(argv) else None
+
+    while i < len(argv):
+        a = argv[i]
+        i += 1
+        if a == '--' or a == '-' or not a.startswith('-'):
+            if a == '--' and i == len(argv):
+                return None         # no image: Docker refuses it
+            break
+        if a.startswith('--'):
+            name, eq, given = a.partition('=')
+            if name in RUN_FLAGS:
+                seen[name] = not eq or given in TRUE
+                continue
+            given = given if eq else value()
+            if given is None or name == '--label-file' or (name == '--label' and given.partition('=')[0] == LABEL):
+                return None
+            continue
+        for j, ch in enumerate(a[1:], 2):
+            rest = a[j:]
+            if ch in RUN_SHORT_FLAGS:
+                seen[RUN_SHORT_FLAGS[ch]] = not rest.startswith('=') or rest[1:] in TRUE
+                if rest.startswith('='):
+                    break
+                continue
+            if ch not in RUN_SHORT_VALUES:
+                return None
+            given = rest[1:] if rest.startswith('=') else rest or value()
+            if given is None or (ch == 'l' and given.partition('=')[0] == LABEL):
+                return None
+            break
+    else:
+        return None                 # no image: Docker refuses it
+    return at if seen.get('--rm') and not seen.get('--detach') else None
+
+
+def own_label(argv, value, note):
+    """argv with heavy's owner label VALUE put in at docker_run_label_at (#2707), once note() noted the scope where
+    heavy reads it (True; else the label would only make the leftover sweep remove the container): argv unchanged
+    for any other command."""
+    at = docker_run_label_at(argv)
+    if at is None or not note():
+        return argv
+    return [*argv[:at], '--label', f'{LABEL}={value}', *argv[at:]]
+
+
+def note_own(marks, unit):
+    """heavy's own note that its scope labelled a container (lib/heavy_sweep.py note_label writes the same one for
+    `heavy docker-label`): in the first of its folders it can write, True; or no folder (heavy asks Docker anyway)."""
+    if not marks:
+        return True
+    for m in marks:
+        try:
+            os.close(os.open(os.path.join(m, unit), os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600))
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def nested_note(value):
+    """For a heavy inside another heavy's scope: `heavy docker-label`'s own note for the outer scope (HEAVY_MARKS
+    tells it which folders the outer heavy reads). False when it cannot be noted or the sweep cannot be loaded."""
+    try:
+        return not kit_module('heavy_sweep').note_label(value)
+    except (OSError, ImportError, SyntaxError):
+        return False
 
 
 def short_name(name):
@@ -1328,7 +1444,10 @@ def run(argv, cfg, job=None):
     pin_pnpm_store(env)
     nested = in_heavy_scope(slice_cg)
     if not keep and nested:     # the outer heavy holds the memory (and its queue place) for this command too
-        env[b'HEAVY_SCOPE'] = own_cgroup().rpartition('/')[2].encode()
+        outer = own_cgroup().rpartition('/')[2]
+        env[b'HEAVY_SCOPE'] = outer.encode()
+        value = owner_value(outer)  # a `docker run --rm` of its own: the outer job's container (#2707)
+        argv = own_label(argv, value, lambda: bool(docker_tool()) and nested_note(value))
         for sig in PYTHON_IGNORED:
             signal.signal(sig, signal.SIG_DFL)
         try:
@@ -1455,11 +1574,13 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
     signal.signal(signal.SIGCHLD, signal.SIG_DFL)
     old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, watch + forward + [signal.SIGCHLD])
     restore = ignored + ([signal.SIGCHLD] if chld_ignored else [])
-    cmd = [systemd_run, '--user', '--scope', '--quiet', '--collect', f'--slice={cfg["slice"]}', f'--unit={unit}',
-           '-p', f'TimeoutStopSec={grace:g}s', '--', *argv]
     docker = docker_tool()
     marks = marks_dirs()    # also without Docker: a note `heavy docker-label` leaves is forgotten at the end
     give_marks(env, marks)
+    if docker and not keep:     # a `docker run --rm` of its own: the job's container, counted and removed (#2707)
+        argv = own_label(argv, owner_value(unit), lambda: note_own(marks, unit))
+    cmd = [systemd_run, '--user', '--scope', '--quiet', '--collect', f'--slice={cfg["slice"]}', f'--unit={unit}',
+           '-p', f'TimeoutStopSec={grace:g}s', '--', *argv]
     containers = None
     if docker and watch_box is not None:
         containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler)
@@ -1473,6 +1594,7 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
         probe.close()
         if guard is not None:
             guard.done()
+        forget(marks, unit)         # heavy's own note (#2707): nothing started, nothing labelled
         say(f'cannot start systemd-run: {e}')
         return 1
     try:
