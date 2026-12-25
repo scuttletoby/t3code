@@ -18,7 +18,7 @@ import {
   type HostStorageSummary,
   percentOf,
   summarizeHostStorage,
-} from "../../chat/ThreadDetailsMachineLoad.logic";
+} from "@t3tools/client-runtime/host-storage";
 import { ThreadDetailsSection } from "../../chat/ThreadDetailsSection";
 import { UsageRow, type UsageTone } from "../../chat/ThreadDetailsUsage";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../../ui/tooltip";

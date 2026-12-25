@@ -393,7 +393,7 @@ it.effect("an old unfenced row stays expired through a refusal and a renewal", (
 const serveBoxWithDatabase = Effect.gen(function* () {
   const authContext = yield* Layer.build(
     EnvironmentAuth.layer.pipe(
-      Layer.provide(ManagedPolicy.layerTest()),
+      Layer.provideMerge(ManagedPolicy.layerTest()),
       Layer.provideMerge(ServerSettings.layerTest()),
       Layer.provideMerge(Sqlite.layerMemory),
       Layer.provideMerge(ServerSecretStore.layer),

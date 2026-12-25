@@ -120,6 +120,7 @@ const relayFor = (heldFromBoot: boolean, baseDir?: string) =>
               publishThread: record("publishThread"),
               drain: record("drain")(),
               requestCatchUp: record("requestCatchUp"),
+              forgetLink: record("forgetLink")(),
               start: record("start"),
             }),
           ),
@@ -416,6 +417,7 @@ describe("holdWorkConnect one marker read per boot", () => {
           publishThread: () => Effect.sync(() => void relayCalls.push("publishThread")),
           drain: Effect.sync(() => void relayCalls.push("drain")),
           requestCatchUp: () => Effect.sync(() => void relayCalls.push("requestCatchUp")),
+          forgetLink: Effect.sync(() => void relayCalls.push("forgetLink")),
           start: () => Effect.sync(() => void relayCalls.push("start")),
         }),
       );

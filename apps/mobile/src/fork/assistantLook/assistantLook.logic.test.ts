@@ -15,7 +15,10 @@ import {
 import { Atom, AtomRegistry } from "effect/reactivity";
 import { describe, expect, it } from "vite-plus/test";
 
-import type { ThreadFeedRow } from "../../features/threads/pending-thread-feed";
+import type {
+  GroupedThreadFeedRow,
+  ThreadFeedRow,
+} from "../../features/threads/pending-thread-feed";
 import {
   ASSISTANT_CHAT_VIEW_KEY,
   bubbleContentWidth,
@@ -35,37 +38,51 @@ import { createIsAssistantThreadAtom } from "./assistantThread";
 const ON = ON_LOOK;
 const threadId = ThreadId.make("thread-assistant");
 
-const sentRow: ThreadFeedRow = {
+// Upstream's feed grouping; the fork's rules read only `terminalAssistant` of it.
+const grouped = (row: ThreadFeedRow, terminalAssistant = false): GroupedThreadFeedRow => ({
+  ...row,
+  terminalAssistant,
+  failedRun: false,
+  userMessageGrouping: {
+    groupedWithPrevious: false,
+    groupedWithNext: false,
+    continuesSteer: false,
+  },
+});
+
+const sentRow = grouped({
   type: "sent-message",
   id: "sent-message:local:thread-assistant:item-1",
   createdAt: "2026-11-29T10:00:00.000Z",
   runId: RunId.make("run-1"),
   itemId: TurnItemId.make("item-1"),
   text: "Your build is green.",
-};
+});
 
-const replyRow: ThreadFeedRow = {
-  type: "message",
-  id: "message-1",
-  createdAt: "2026-11-29T10:00:00.000Z",
-  message: {
-    id: MessageId.make("message-1"),
-    role: "assistant",
-    text: "Done.",
-    attachments: [],
-    runId: RunId.make("run-1"),
-    streaming: false,
-    visibility: "local",
-    sourceThreadId: threadId,
+const replyRow = grouped(
+  {
+    type: "message",
+    id: "message-1",
     createdAt: "2026-11-29T10:00:00.000Z",
-    updatedAt: "2026-11-29T10:00:00.000Z",
+    message: {
+      id: MessageId.make("message-1"),
+      role: "assistant",
+      text: "Done.",
+      attachments: [],
+      runId: RunId.make("run-1"),
+      streaming: false,
+      visibility: "local",
+      sourceThreadId: threadId,
+      createdAt: "2026-11-29T10:00:00.000Z",
+      updatedAt: "2026-11-29T10:00:00.000Z",
+    },
   },
-};
+  true,
+);
 
 const rowPropsFor = (look = ON) => ({
   forkAssistantLook: look,
   threadId,
-  terminalAssistantMessageIds: new Set<string>([sentRow.id, "message-1"]),
   onCiteAssistantText: () => {},
   markdownContentWidth: 360,
 });
@@ -115,7 +132,12 @@ describe("the cards the assistant shows", () => {
   const createdAt = "2026-11-29T10:00:00.000Z";
   // The rule reads only a row's type, and a request's status and where it is answered.
   const row = (fields: Record<string, unknown>) =>
-    ({ id: `row-${String(fields.type)}`, createdAt, runId: null, ...fields }) as ThreadFeedRow;
+    grouped({
+      id: `row-${String(fields.type)}`,
+      createdAt,
+      runId: null,
+      ...fields,
+    } as ThreadFeedRow);
   const STATUS = {
     secret_request: "secretStatus",
     link_request: "linkStatus",
@@ -185,9 +207,8 @@ describe("a send_to_user row while the look is on", () => {
   it("has no cite action, copy button or time stamp, as upstream's row", () => {
     const [info, props] = converted!;
     expect(props).not.toHaveProperty("onCiteAssistantText");
-    // The reply row shows its copy, share and time line only for an id in this set.
-    expect(props.terminalAssistantMessageIds.has(info.item.id)).toBe(false);
-    expect(props.terminalAssistantMessageIds.size).toBe(0);
+    // The reply row shows its copy, share and time line only for a run's finished reply.
+    expect(info.item.terminalAssistant).toBe(false);
     expect(props.forkAssistantLook).toBe(ON);
     expect(props.markdownContentWidth).toBe(360);
   });
