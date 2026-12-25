@@ -905,6 +905,38 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('pass limit', why)
 
+    def test_a_job_passes_a_refused_big_one_until_it_is_reserved_and_holding_helps(self):
+        """#2742: a later job that fits passes a first job that does not, and the first one counts the pass. Once it
+        is reserved (here: passed passLimitJobs times; passLimitSeconds alike) nothing passes it, but only while the
+        end of the running queued jobs covers what the capacity rule found short for it: memory held outside the queue
+        (agents) is not given back by holding the queue, and seven jobs that fitted waited half an hour for nothing."""
+        hq, short = self.hq(), [7000]
+        self.other('running', 1000, 'admitted', scope='heavy-run.scope')
+        self.host.set_scope('heavy-run.scope', 1000)
+        self.host.set_slice(used_mb=1000)
+        q = hq.Queue(self.host.box, dict(self.cfg, passLimitJobs=1), now=self.clock.now, sleep=self.clock.sleep,
+                     monotonic=self.clock.monotonic, out=self.lines.append,
+                     capacity=lambda kind, mb, step=None: (False, 'busy', 'ok', short[0]))
+        big = self.other('big', 3072)               # fits the slice (room 3608 MB); the capacity rule says no
+        with q:
+            self.assertEqual(q.look(big)[2]['passed'], 0)
+        self.assertTrue(self.decide(512, keep=False, passLimitJobs=1)[0], 'big does not fit now: a small job passes')
+        self.other('small', 512, 'admitted', scope='heavy-small.scope')    # it started
+        with q:
+            _, _, fig = q.look(big)
+        self.assertEqual((fig['passed'], fig['reserved']), (1, 'was passed 1 time (passLimitJobs 1)'))
+        self.assertEqual(self.live()[1].data['passed'], 1, 'in its ticket, for the jobs behind it')
+        self.assertTrue(self.decide(512, keep=False, passLimitJobs=1)[0],
+                        'reserved, but 1512 MB given back by the running jobs cannot cover 7000 MB short')
+        short[0] = 1500
+        with q:
+            q.look(big)
+        ok, why, _ = self.decide(512, keep=False, passLimitJobs=1)
+        self.assertFalse(ok, 'their end covers what it is short: nothing passes it')
+        self.assertIn('big (3072 MB) was passed 1 time (passLimitJobs 1); nothing passes it', why)
+        status = hq.status(q)['jobs'][1]
+        self.assertEqual((status['passed'], status['reserved']), (1, 'was passed 1 time (passLimitJobs 1)'))
+
     def test_past_the_pass_limit_no_job_of_another_slice_passes_while_a_job_runs(self):
         """#2624: the pass limit was kept per slice, but every slice's jobs share the machine's memory: jobs of one
         slice passed for ever a job the capacity rule refused in another. Now neither a queued job nor a job without
@@ -2203,8 +2235,13 @@ MUTATIONS = {
                  'test_a_ci_job_passes_waiting_agent_jobs_that_fit_or_are_past_their_pass_limit'),
     'an agent job gets in under steady CI load': ("or self.waited(t) >= limit", "or False",
                                                   'test_a_ci_job_is_not_held_by_an_agent_job_past_its_pass_limit_until_the_bound'),
-    'the pass limit': ("if self.waited(t) >= cfg['passLimitSeconds'] and holding_helps(t, shares):", 'if False:',
+    'the pass limit': ('if aged and holding_helps(t, shares):', 'if False:',
                        'test_a_small_job_passes_a_big_one_until_the_pass_limit'),
+    'the pass count': ("'passed': len(passers)}", "'passed': 0}",
+                       'test_a_job_passes_a_refused_big_one_until_it_is_reserved_and_holding_helps'),
+    'holding helps only when the end covers the capacity shortfall': (
+        'return type(short) is not int or short <= 0 or back >= short * MB', 'return True',
+        'test_a_job_passes_a_refused_big_one_until_it_is_reserved_and_holding_helps'),
     'holding only while it helps': ('            return need(t) <= room_after\n', '            return True\n',
                                     'test_a_job_that_cannot_fit_even_when_the_queue_empties_does_not_hold_it'),
     'oversized runs alone': ('return (not admitted and not shares and used <= headroom',

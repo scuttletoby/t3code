@@ -3225,7 +3225,7 @@ class T3Capacity(Case):
             code, out, err = self.cli([sys.executable, '-I', '-B', '-c', ask, HEAVY, '' if mb is None else str(mb),
                                        kind or ''])
             self.assertEqual(code, 0, err)
-            return eval(out)            # (free?, why, level) from our own print
+            return eval(out)[:3]        # (free?, why, level) from our own print (its 4th: the MB short, #2742)
         self.m.write('/proc/meminfo', self.m.meminfo(16384, 2048))      # busy for a build of 2048 MB and a job
         self.assertEqual(self.cli([T3CAP, '--long', '--kind', 'job-build', '2048'])[0], 1)
         self.assertFalse(heavy_check()[0])                               # heavy's plain ask: busy, held from now

@@ -1392,7 +1392,7 @@ class Parts(unittest.TestCase):
                                                      HEAVY_FACTS_CACHE=os.path.join(hold, 'facts.json'),
                                                      HEAVY_CHECK_HEAVY=self.level_fake(name.replace(' ', '-'), level,
                                                                                        code)):
-                ok, why, got = self.mod.capacity_check()('build', 100)
+                ok, why, got = self.mod.capacity_check()('build', 100)[:3]
                 self.assertEqual((ok, got), want, why)
 
     def test_a_stop_by_hand_never_signals_a_pid_that_is_no_longer_in_the_scope(self):
