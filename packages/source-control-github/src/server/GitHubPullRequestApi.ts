@@ -2416,6 +2416,8 @@ export const make = Effect.gen(function* () {
         );
       }
       const { owner, name } = parseRepositorySelector(input.repository);
+      // Revalidate each approval page with the same credential as the original read.
+      const restRead = revalidatedRestRead;
       const runs: GitHubWorkflowRunApproval[] = [];
       for (let page = 1; runs.length <= workflowApprovalLimit; page++) {
         const read: GitHubWorkflowRunPage = yield* restRead({

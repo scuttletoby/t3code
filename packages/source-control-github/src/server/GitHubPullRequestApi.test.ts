@@ -2949,6 +2949,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
       const read = cli.listWorkflowRunsRequiringApproval(workflowApprovalInput);
 
+      const approvalHeaders = { etag: '"approval-page"' };
+      const emptyPage = output(encodeJson(workflowRuns([])), false, false, approvalHeaders);
+      mockedExecute.mockReturnValueOnce(Effect.succeed(emptyPage));
       expect(yield* read).toEqual([]);
       expect(
         yield* read.pipe(
@@ -2968,6 +2971,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
       ).toEqual([]);
 
       expect(restCallsTo("actions/runs?")).toHaveLength(1);
+      const unchanged = output("", false, false, {}, 304);
+      mockedExecute.mockReturnValueOnce(Effect.succeed(unchanged));
+      assert.deepStrictEqual(yield* read, []);
+      expect(callAt(1)).toMatchObject({ ifNoneMatch: '"approval-page"' });
       expect(variablesOf("PullRequestHeads")).toEqual([]);
     }),
   );
