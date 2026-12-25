@@ -11,9 +11,24 @@
   ],
   "approvals": [
     {
-      "pr": 1993,
+      "pr": 2267,
       "files": ["apps/server/src/orchestration-v2/Orchestrator.ts"],
-      "decision": "https://github.com/scuttletoby/t3code/issues/2004#issuecomment-7669741678"
+      "decision": "https://github.com/scuttletoby/t3code/issues/2331#issuecomment-7970195280"
+    },
+    {
+      "pr": 2360,
+      "files": ["apps/server/src/orchestration-v2/Orchestrator.ts"],
+      "decision": "https://github.com/scuttletoby/t3code/issues/2331#issuecomment-7970195280"
+    },
+    {
+      "pr": 2362,
+      "files": ["apps/server/src/orchestration-v2/Orchestrator.ts"],
+      "decision": "https://github.com/scuttletoby/t3code/issues/2331#issuecomment-7970195280"
+    },
+    {
+      "pr": 2363,
+      "files": ["apps/server/src/orchestration-v2/Orchestrator.ts"],
+      "decision": "https://github.com/scuttletoby/t3code/issues/2331#issuecomment-7970195280"
     }
   ]
 }
