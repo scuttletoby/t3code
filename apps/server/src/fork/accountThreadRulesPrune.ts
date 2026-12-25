@@ -10,6 +10,7 @@ import * as SqlClient from "effect/sql/SqlClient";
 import type * as SqlError from "effect/sql/SqlError";
 
 import * as ServerSettingsFile from "../serverSettings.ts";
+import { withRemovedProviderSettingsPruned } from "./providerInstanceSettingsPrune.ts";
 
 /** Which of `threadIds` this server still has: archived threads count, deleted ones do not. */
 export type LiveThreads = (
@@ -76,12 +77,25 @@ export const layerPruningSettings = Layer.effect(
     return ServerSettingsFile.ServerSettingsService.of({
       ...settings,
       updateSettings: Effect.fn("accountThreadRulesPrune.updateSettings")(function* (patch) {
-        return yield* settings.updateSettings(yield* prune(patch));
+        const pruned =
+          (yield* withRemovedProviderSettingsPruned(
+            undefined,
+            patch,
+            settings.getSettings,
+            settings.managedPolicy,
+          )) ?? patch;
+        return yield* settings.updateSettings(yield* prune(pruned));
       }),
       updateProviderInstance: Effect.fn("accountThreadRulesPrune.updateProviderInstance")(
         function* (mutation, patch) {
-          if (patch === undefined) return yield* settings.updateProviderInstance(mutation);
-          return yield* settings.updateProviderInstance(mutation, yield* prune(patch));
+          const pruned = yield* withRemovedProviderSettingsPruned(
+            mutation,
+            patch,
+            settings.getSettings,
+            settings.managedPolicy,
+          );
+          if (pruned === undefined) return yield* settings.updateProviderInstance(mutation);
+          return yield* settings.updateProviderInstance(mutation, yield* prune(pruned));
         },
       ),
     });
