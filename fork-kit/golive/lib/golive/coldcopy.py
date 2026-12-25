@@ -17,8 +17,8 @@ Every change is made inside a journalled step (journal.py); the checks and the w
 A guard (a second detached unit, started before T3 stops) waits for the run to end however it ends and starts T3
 again if the run left it stopped, so a killed copy cannot leave T3 down.
 """
-import contextlib, ctypes, datetime, errno, fcntl, hashlib, json, os, re, shutil, sqlite3, stat, subprocess, sys, \
-    tempfile, time
+import contextlib, ctypes, datetime, errno, fcntl, hashlib, json, os, re, select, shutil, signal, sqlite3, stat, \
+    subprocess, sys, tempfile, time
 
 from golive import check as check_mod, handoff, journal, keptruntime, live, osadapter, strays
 
@@ -50,6 +50,8 @@ RACY_NS = 2 * 10**9
 QUIET_GAP, STOP_WAIT, START_WAIT, POLL = 60, 120, 180, 1.0  # seconds; tests make them small
 GUARD_WAIT = 30  # seconds for the guard to say it waits, before T3 may stop
 GUARD_LOG = 'guard.log'
+QUIET_WAIT_LOCK = 'quiet-wait.lock'
+QUIET_WAIT_ACTIVE = 'quiet-wait.active'
 HOOK_TIMEOUT, QUIET_TIMEOUT, CHUNK = 120, 30, 8 << 20
 BLOCK = 4 << 20  # the part of a pre-copied file the stop window compares, and writes again when it changed
 DEFAULT_RESTORE = (live.DATABASE, 'settings.json')
@@ -1498,21 +1500,413 @@ def quiet_now(cfg, live_version):
         'T3CODE_AUTO_UPDATE_CURRENT_VERSION': live_version, 'T3CODE_AUTO_UPDATE_TARGET_VERSION': cfg.target_version})
 
 
+_REAL_QUIET_NOW = quiet_now
+
+
+class QuietSuperseded(journal.Refused):
+    """A quiet wait yielded to a manual update request before anything was changed."""
+
+
+def _read_json_fd(fd):
+    try:
+        raw = os.pread(fd, 4096, 0)
+        data = json.loads(raw) if raw else None
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _write_json_fd(fd, data):
+    os.ftruncate(fd, 0)
+    if data is not None:
+        os.pwrite(fd, json.dumps(data, sort_keys=True).encode('utf-8'), 0)
+
+
+def _quiet_wait_active_held(state_dir):
+    """True when a live process currently holds `<stateDir>/quiet-wait.active` (kernel-enforced flock).
+    Never creates files."""
+    path = os.path.join(state_dir, QUIET_WAIT_ACTIVE)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return False
+        except OSError as e:
+            return e.errno in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK)
+    finally:
+        os.close(fd)
+
+
+class _QuietWait:
+    """Atomic quiet-wait state on `<stateDir>/quiet-wait.lock` + kernel-proven liveness flock on
+    `<stateDir>/quiet-wait.active`, with a SIGUSR1 self-pipe for instant wakeup on manual takeover.
+
+    Ordering invariant (prevents both missed takeovers and late signals):
+      1. Install SIGUSR1 handler FIRST (writing 1 byte to a non-blocking self-pipe).
+      2. Under LOCK_EX on quiet-wait.lock: acquire LOCK_EX|LOCK_NB on quiet-wait.active and write
+         `{"state": "waiting", "pid": pid, "token": token, "target": target, "at": ...}`.
+      3. Run the quiet wait loop (interruptible sleep and quiet command).
+      4. Commit/exit: under LOCK_EX on quiet-wait.lock, check whether a manual takeover already flipped
+         state to "takeover", truncate quiet-wait.lock, and close quiet-wait.active.
+      5. Restore SIGUSR1 handler and close self-pipe AFTER releasing quiet-wait.lock.
+    """
+
+    def __init__(self, state_dir, target):
+        self.state_dir = state_dir
+        self.target = target
+        self.token = f'{os.getpid()}-{os.urandom(8).hex()}'
+        self._active_fd = None
+        self._superseded = False
+        self._r = None
+        self._w = None
+        self._sig = None
+        self._old_handler = None
+
+    @property
+    def wake_fd(self):
+        return self._r
+
+    def __enter__(self):
+        self._r, self._w = os.pipe()
+        for fd in (self._r, self._w):
+            os.set_blocking(fd, False)
+            os.set_inheritable(fd, False)
+        sig = getattr(signal, 'SIGUSR1', None)
+        if sig is not None:
+            def _wake(_signum, _frame):
+                w = self._w
+                if w is not None:
+                    try:
+                        os.write(w, b'w')
+                    except OSError:
+                        pass
+            try:
+                self._old_handler = signal.signal(sig, _wake)
+                self._sig = sig
+            except ValueError:  # not the main thread (e.g. threaded tests)
+                self._sig = None
+        if not journal._not_roots(self.state_dir):
+            os.makedirs(self.state_dir, mode=0o700, exist_ok=True)
+            lock_path = os.path.join(self.state_dir, QUIET_WAIT_LOCK)
+            active_path = os.path.join(self.state_dir, QUIET_WAIT_ACTIVE)
+            lfd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            try:
+                fcntl.flock(lfd, fcntl.LOCK_EX)
+                afd = os.open(active_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+                try:
+                    fcntl.flock(afd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    os.close(afd)
+                else:
+                    self._active_fd = afd
+                    _write_json_fd(lfd, {
+                        'state': 'waiting',
+                        'pid': os.getpid(),
+                        'token': self.token,
+                        'target': self.target,
+                        'at': _stamp(),
+                    })
+            finally:
+                os.close(lfd)
+        return self
+
+    def is_superseded(self):
+        """True once a manual update request has claimed takeover of this wait."""
+        if self._superseded:
+            return True
+        if self._active_fd is None:
+            return False
+        lock_path = os.path.join(self.state_dir, QUIET_WAIT_LOCK)
+        try:
+            lfd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            return False
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_SH)
+            rec = _read_json_fd(lfd)
+            if isinstance(rec, dict) and rec.get('token') == self.token and rec.get('state') == 'takeover':
+                self._superseded = True
+        finally:
+            os.close(lfd)
+        return self._superseded
+
+    def commit_or_abort(self):
+        """Atomically leave the waiting state. Returns True if superseded by a manual takeover (caller must
+        not proceed past the wait), False if this run won the transition and may proceed."""
+        if self._active_fd is None:
+            return self._superseded
+        lock_path = os.path.join(self.state_dir, QUIET_WAIT_LOCK)
+        try:
+            lfd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        except OSError:
+            os.close(self._active_fd)
+            self._active_fd = None
+            return self._superseded
+        try:
+            fcntl.flock(lfd, fcntl.LOCK_EX)
+            rec = _read_json_fd(lfd)
+            if isinstance(rec, dict) and rec.get('token') == self.token and rec.get('state') == 'takeover':
+                self._superseded = True
+            if isinstance(rec, dict) and rec.get('token') == self.token:
+                _write_json_fd(lfd, None)
+            os.close(self._active_fd)
+            self._active_fd = None
+        finally:
+            os.close(lfd)
+        return self._superseded
+
+    def __exit__(self, *exc):
+        try:
+            self.commit_or_abort()
+        finally:
+            if self._sig is not None:
+                signal.signal(self._sig, signal.SIG_DFL if self._old_handler is None else self._old_handler)
+                self._sig = None
+            w, r = self._w, self._r
+            self._w, self._r = None, None
+            for fd in (w, r):
+                if fd is not None:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+        return False
+
+
+def quiet_wait_holder(state_dir):
+    """Read-only check under `quiet-wait.lock`: return the waiting record `{'state', 'pid', 'token', ...}` if a
+    live process currently holds `quiet-wait.active` in state 'waiting', else None. Never creates files."""
+    lock_path = os.path.join(state_dir, QUIET_WAIT_LOCK)
+    try:
+        lfd = os.open(lock_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_SH)
+        if not _quiet_wait_active_held(state_dir):
+            return None
+        rec = _read_json_fd(lfd)
+        if isinstance(rec, dict) and rec.get('state') == 'waiting' and isinstance(rec.get('pid'), int):
+            return rec
+        return None
+    finally:
+        os.close(lfd)
+
+
+def claim_quiet_takeover(state_dir, active_pids, target=None):
+    """Atomically claim takeover of a run that is currently only waiting for quiet.
+
+    `active_pids`: callable returning the list of holder PIDs currently holding golive's rollout/journal locks
+    (None entries if a held lock's PID cannot be read, or [] when neither lock is held). Checked while holding
+    `quiet-wait.lock` so a run that already exited or moved past the wait is never signalled.
+
+    Returns:
+      - ('free', None): no rollout/journal lock is held anymore.
+      - ('claimed', rec): takeover was recorded and SIGUSR1 sent to `rec['pid']` (if another process).
+      - ('not-waiting', None): an active run is past the quiet wait (or already yielding); nothing disturbed.
+    """
+    lock_path = os.path.join(state_dir, QUIET_WAIT_LOCK)
+    try:
+        lfd = os.open(lock_path, os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return ('free', None) if not active_pids() else ('not-waiting', None)
+    except OSError:
+        return 'not-waiting', None
+    try:
+        fcntl.flock(lfd, fcntl.LOCK_EX)
+        pids = active_pids()
+        if not pids:
+            if not _quiet_wait_active_held(state_dir):
+                _write_json_fd(lfd, None)
+            return 'free', None
+        if not _quiet_wait_active_held(state_dir):
+            return 'not-waiting', None
+        rec = _read_json_fd(lfd)
+        if not (isinstance(rec, dict) and rec.get('state') == 'waiting'
+                and isinstance(rec.get('pid'), int) and isinstance(rec.get('token'), str)):
+            return 'not-waiting', None
+        if not all(p == rec['pid'] for p in pids):
+            return 'not-waiting', None
+        updated = {**rec, 'state': 'takeover', 'by': os.getpid(), 'takeoverTarget': target, 'takeoverAt': _stamp()}
+        _write_json_fd(lfd, updated)
+        sig = getattr(signal, 'SIGUSR1', None)
+        if sig is not None and rec['pid'] != os.getpid():
+            try:
+                os.kill(rec['pid'], sig)
+            except OSError:
+                pass
+        return 'claimed', updated
+    finally:
+        os.close(lfd)
+
+
+def _run_command_interruptible(path, home, timeout, env_extra, wake_fd, is_cancelled):
+    """Like _run_command, but returns None immediately when is_cancelled() becomes True (terminating the child
+    process group cleanly)."""
+    try:
+        proc = subprocess.Popen([path], cwd=home, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, env={**os.environ, **(env_extra or {})},
+                                start_new_session=True)
+    except OSError as e:
+        return False, f'{path}: {e}'
+
+    def _stop_child():
+        try:
+            os.killpg(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=0.5)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
+
+    deadline = time.monotonic() + timeout
+    out_buf, err_buf = bytearray(), bytearray()
+    max_buf = 64 * 1024
+    fds = {}
+    try:
+        for stream, buf in ((proc.stdout, out_buf), (proc.stderr, err_buf)):
+            if stream is not None:
+                os.set_blocking(stream.fileno(), False)
+                fds[stream.fileno()] = buf
+        while True:
+            if is_cancelled():
+                _stop_child()
+                return None
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                _stop_child()
+                return False, f'{path}: timed out after {timeout} s'
+            if not fds and proc.poll() is not None:
+                break
+            step = min(rem, max(0.01, min(POLL, 0.2)))
+            if not fds:
+                step = min(step, 0.01)
+            watch = list(fds) + ([wake_fd] if wake_fd is not None else [])
+            if watch:
+                try:
+                    ready, _, _ = select.select(watch, [], [], step)
+                except InterruptedError:
+                    ready = []
+            else:
+                time.sleep(step)
+                ready = []
+            for fd in ready:
+                if fd == wake_fd:
+                    try:
+                        os.read(wake_fd, 4096)
+                    except OSError:
+                        pass
+                    if is_cancelled():
+                        _stop_child()
+                        return None
+                    continue
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    chunk = b''
+                if not chunk:
+                    fds.pop(fd, None)
+                else:
+                    buf = fds[fd]
+                    if len(buf) + len(chunk) > max_buf:
+                        del buf[:max(0, len(buf) + len(chunk) - max_buf)]
+                    buf.extend(chunk[-max_buf:])
+            if not fds and proc.poll() is not None:
+                break
+        rc = proc.wait(timeout=max(0.1, deadline - time.monotonic()))
+    except subprocess.TimeoutExpired:
+        _stop_child()
+        return False, f'{path}: timed out after {timeout} s'
+    finally:
+        for stream in (proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+    out_text = out_buf.decode('utf-8', errors='replace').strip()
+    err_text = err_buf.decode('utf-8', errors='replace').strip()
+    detail = (out_text or err_text)[-300:]
+    return rc == 0, f'{path} exited {rc}' + (f': {detail}' if detail else '')
+
+
+def _quiet_now_interruptible(cfg, live_version, wake_fd, is_cancelled):
+    return _run_command_interruptible(cfg.quiet_command, cfg.home, QUIET_TIMEOUT, {
+        'T3CODE_AUTO_UPDATE_CURRENT_VERSION': live_version, 'T3CODE_AUTO_UPDATE_TARGET_VERSION': cfg.target_version},
+        wake_fd, is_cancelled)
+
+
+def _sleep_until(until, wake_fd, is_cancelled):
+    """Sleep until monotonic `until`, returning True immediately if `is_cancelled()` becomes True."""
+    while True:
+        rem = until - time.monotonic()
+        if rem <= 0:
+            return False
+        if is_cancelled():
+            return True
+        step = min(rem, max(0.01, min(POLL, 0.2)))
+        if wake_fd is not None:
+            try:
+                ready, _, _ = select.select([wake_fd], [], [], step)
+            except InterruptedError:
+                ready = []
+            if ready:
+                try:
+                    os.read(wake_fd, 4096)
+                except OSError:
+                    pass
+                if is_cancelled():
+                    return True
+        else:
+            time.sleep(step)
+
+
 def wait_quiet(cfg, live_version, say):
     """Read only. Returns when the quiet command said quiet twice, QUIET_GAP seconds apart; journal.Refused when
-    quietWaitSeconds pass first."""
+    quietWaitSeconds pass first, or QuietSuperseded (a journal.Refused) when a manual update request takes over
+    while waiting."""
     end, first, last = time.monotonic() + cfg.quiet_wait_seconds, None, ''
-    while True:
-        ok, last = quiet_now(cfg, live_version)
-        now = time.monotonic()
-        if ok and first is not None and now - first >= QUIET_GAP:
-            return
-        first = (first if first is not None else now) if ok else None
-        if now >= end:
-            raise journal.Refused(f'no quiet point within {cfg.quiet_wait_seconds} s (last: {last}); nothing '
-                                  'was changed')
-        say(f'waiting for a quiet point: {last}')
-        time.sleep(max(0.0, min(QUIET_GAP if ok else POLL * 30, end - now)))
+    with _QuietWait(cfg.state_dir, cfg.target_version) as qw:
+        while True:
+            if qw.is_superseded():
+                raise QuietSuperseded('superseded by a manual update request; nothing was changed')
+            if quiet_now is _REAL_QUIET_NOW:
+                sample = _quiet_now_interruptible(cfg, live_version, qw.wake_fd, qw.is_superseded)
+                if sample is None:
+                    raise QuietSuperseded('superseded by a manual update request; nothing was changed')
+                ok, last = sample
+            else:
+                ok, last = quiet_now(cfg, live_version)
+            now = time.monotonic()
+            if ok and first is not None and now - first >= QUIET_GAP:
+                if qw.commit_or_abort():
+                    raise QuietSuperseded('superseded by a manual update request; nothing was changed')
+                return
+            if qw.is_superseded():
+                raise QuietSuperseded('superseded by a manual update request; nothing was changed')
+            first = (first if first is not None else now) if ok else None
+            if now >= end:
+                if qw.commit_or_abort():
+                    raise QuietSuperseded('superseded by a manual update request; nothing was changed')
+                raise journal.Refused(f'no quiet point within {cfg.quiet_wait_seconds} s (last: {last}); nothing '
+                                      'was changed')
+            say(f'waiting for a quiet point: {last}')
+            until = now + max(0.0, min(QUIET_GAP if ok else POLL * 30, end - now))
+            if _sleep_until(until, qw.wake_fd, qw.is_superseded):
+                raise QuietSuperseded('superseded by a manual update request; nothing was changed')
 
 
 def _hooks(run, name, paths, home):
