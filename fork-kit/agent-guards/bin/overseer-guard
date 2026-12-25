@@ -716,9 +716,9 @@ def writes(w, cmd, at):
 
 def repo_file(path, dirs):
     """True for a path in a git checkout (a worktree or a clone) that is outside the folders `dirs`."""
-    if inside(path, dirs):
+    folder = real(path)
+    if folder is None or inside(path, dirs):     # a path it cannot place is unknown, like one made at run time
         return False
-    folder = os.path.realpath(path)
     while True:
         if os.path.exists(os.path.join(folder, '.git')):
             return True
@@ -809,9 +809,22 @@ def command_refusal(command, extra, cwd='/', edit_dirs=(), guard_dir=None):
 GUARD_FILES = 'this reaches the guard\'s own turn states, which an overseer leaves alone (a change would undo its turn).'
 
 
+def real(path):
+    """`path` with its links resolved, or None when the guard cannot place it: a link it may not read (another user's
+    /proc/<pid>/cwd), one whose process ended meanwhile, a name with a NUL byte. Such a path counts as unknown, like one
+    made at run time, and the rest of the command is still read; it never fails the guard open (issue 2705). A folder
+    it may not read is not an error here: realpath keeps the rest of such a path as written."""
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+
+
 def inside(path, dirs):
-    real = os.path.realpath(path)
-    return any(real == d or real.startswith(d.rstrip('/') + '/') for d in map(os.path.realpath, dirs))
+    """True for a path in one of the folders `dirs`; never for a path (or a folder) it cannot place."""
+    path = real(path)
+    return path is not None and any(path == d or path.startswith(d.rstrip('/') + '/')
+                                    for d in map(real, dirs) if d is not None)
 
 
 def _prune(folder, keep):
