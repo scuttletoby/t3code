@@ -225,6 +225,7 @@ const followTask = (answer: unknown, options: { readonly betaOff?: boolean } = {
         }))) as never,
       streamStoredEventsFrom: () => Stream.never,
       streamDomainEvents: Stream.never,
+      streamReactorEvents: () => Stream.never,
       dispatch: ((command: {
         readonly type: string;
         readonly status: string;
@@ -251,6 +252,8 @@ const followTask = (answer: unknown, options: { readonly betaOff?: boolean } = {
             Layer.mock(PeerLinks.PeerLinks)({ get: () => Effect.succeedNone }),
             Layer.mock(ProjectionStore.ProjectionStoreV2)({
               getOpenRemoteDelegatedTasks: Effect.succeed([{ parentThreadId, taskId }]),
+              // Upstream's follower first looks for a task that already holds this answer: none.
+              getThreadRecords: (() => Effect.succeed({ subagents: [] })) as never,
             }),
             Layer.mock(ProjectService.ProjectService)({}),
             // Upstream's launch reads the providers to check an agent's mode pick.

@@ -422,9 +422,12 @@ describe("the kept assistant's thread", () => {
     const providers = [
       provider("codex", "codex", [{ slug: "gpt" }]),
       provider("claudeWork", "claudeAgent", [{ slug: "claude-x", isDefault: true }]),
-      provider("claudeAgent", "claudeAgent", [{ slug: "claude-x" }, { slug: "claude-opus-5-5" }]),
+      provider("claudeAgent", "claudeAgent", [{ slug: "claude-x" }, { slug: "claude-opus-5-6" }]),
     ];
-    assert.deepStrictEqual(assistantModelSelection(providers), MODEL as never);
+    assert.deepStrictEqual(assistantModelSelection(providers), {
+      instanceId: "claudeAgent",
+      model: "claude-opus-5-6",
+    } as never);
     assert.deepStrictEqual(assistantModelSelection(providers.slice(0, 2)), {
       instanceId: "claudeWork",
       model: "claude-x",
