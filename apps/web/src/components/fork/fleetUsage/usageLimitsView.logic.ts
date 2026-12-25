@@ -27,7 +27,13 @@ import {
   usageLimitDisplayPercent,
 } from "@t3tools/shared/usageLimits";
 
+import {
+  deriveProviderInstanceEntries,
+  type ProviderInstanceEntry,
+  sortProviderInstanceEntries,
+} from "../../../providerInstances";
 import { resolveHour12 } from "../../../timestampFormat";
+import { isFleetSyntheticInstance } from "./fleetUsage.logic";
 
 const MINUTE_MS = 60_000;
 const HOUR_MS = 60 * MINUTE_MS;
@@ -388,18 +394,67 @@ function accountDisplayName(account: LimitAccount): string {
 }
 
 /**
- * Resolves crisp, collision-free shorthand badges (`A1`, `C2`, `W1`, `PE`, `C19`, ...) for every
- * account in a provider pool, built on T3's native `resolveProviderInstanceInitials`.
+ * The model picker's initials for the instance that names an account on this client, as upstream's
+ * Usage badges show them, by environment and instance id. `undefined` for a hub's account and for a
+ * linked machine's reading, whose instance no picker here lists.
+ */
+export function accountPickerInitials(
+  presentations: LimitPresentations,
+): (account: LimitAccount) => string | undefined {
+  const pickerByEnvironment = new Map<string, ReadonlyArray<ProviderInstanceEntry>>();
+  return (account) => {
+    const named = account.namedBy;
+    if (named === undefined || isFleetSyntheticInstance(named.instanceId)) return undefined;
+    let entries = pickerByEnvironment.get(named.environmentId);
+    if (entries === undefined) {
+      const providers = presentations.get(named.environmentId)?.serverConfig?.providers ?? [];
+      entries = sortProviderInstanceEntries(
+        deriveProviderInstanceEntries(
+          providers.filter((provider) => !isFleetSyntheticInstance(provider.instanceId)),
+        ),
+      );
+      pickerByEnvironment.set(named.environmentId, entries);
+    }
+    const entry = entries.find((candidate) => candidate.instanceId === named.instanceId);
+    return (entry && resolveProviderInstanceInitials(entry, entries)) || undefined;
+  };
+}
+
+/**
+ * Resolves crisp, collision-free shorthand badges for every account in a provider pool: the model
+ * picker's initials where `pickerInitials` names them and no other account in the pool shares them,
+ * else (`A1`, `C2`, `W1`, `PE`, `C19`, ...) built on T3's native `resolveProviderInstanceInitials`.
  */
 export function resolveAccountShorthands(
   accounts: readonly LimitAccount[],
+  pickerInitials?: (account: LimitAccount) => string | undefined,
 ): ReadonlyMap<string, string> {
-  const entries = accounts.map((account) => ({
-    instanceId: account.key,
-    driverKind: account.driver,
-    displayName: accountDisplayName(account),
-    enabled: true,
-  }));
+  // By key, not the pool's order (usage or reset time), so a number stays on its account.
+  const ordered = accounts.toSorted((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+  const fromPicker = new Map<string, string>();
+  const pickerCounts = new Map<string, number>();
+  for (const account of ordered) {
+    const initials = pickerInitials?.(account);
+    if (!initials) continue;
+    fromPicker.set(account.key, initials);
+    pickerCounts.set(initials, (pickerCounts.get(initials) ?? 0) + 1);
+  }
+  const resolved = new Map<string, string>();
+  const taken = new Set<string>();
+  for (const [key, initials] of fromPicker) {
+    if (pickerCounts.get(initials) !== 1) continue;
+    resolved.set(key, initials);
+    taken.add(initials);
+  }
+
+  const entries = ordered
+    .filter((account) => !resolved.has(account.key))
+    .map((account) => ({
+      instanceId: account.key,
+      driverKind: account.driver,
+      displayName: accountDisplayName(account),
+      enabled: true,
+    }));
 
   const rawByKey = new Map<string, string>();
   const numberedKeys = new Set<string>();
@@ -434,8 +489,6 @@ export function resolveAccountShorthands(
   for (const value of rawByKey.values()) {
     counts.set(value, (counts.get(value) ?? 0) + 1);
   }
-  const taken = new Set<string>();
-  const resolved = new Map<string, string>();
   for (const entry of entries) {
     const base = rawByKey.get(entry.instanceId) ?? "?";
     if ((counts.get(base) ?? 0) === 1 && !taken.has(base)) {
@@ -764,6 +817,7 @@ export function prepareProviderPool(input: {
   readonly hiddenUsageWindows: readonly string[];
   readonly usagePlanLabels: UsagePlanLabels;
   readonly instanceIdsByKey?: ReadonlyMap<string, ReadonlyArray<string>> | undefined;
+  readonly pickerInitials?: ((account: LimitAccount) => string | undefined) | undefined;
   readonly resolveWindowDetails?:
     | ((
         window: LimitPoolWindow,
@@ -781,11 +835,12 @@ export function prepareProviderPool(input: {
     hiddenUsageWindows,
     usagePlanLabels,
     instanceIdsByKey,
+    pickerInitials,
     resolveWindowDetails,
     timeZone,
   } = input;
 
-  const shorthands = resolveAccountShorthands(pool.accounts);
+  const shorthands = resolveAccountShorthands(pool.accounts, pickerInitials);
   const resolvedPlans = new Map<string, string | undefined>(
     pool.accounts.map((account) => [
       account.key,

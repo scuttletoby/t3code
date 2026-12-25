@@ -17,6 +17,12 @@ import {
 import { describe, expect, it } from "vite-plus/test";
 
 import {
+  deriveProviderInstanceEntries,
+  resolveProviderInstanceInitials,
+  sortProviderInstanceEntries,
+} from "../../../providerInstances";
+import {
+  accountPickerInitials,
   buildAccountInstanceIdsMap,
   buildResetPopoverModel,
   computePaceInfo,
@@ -690,5 +696,80 @@ describe("window naming, scoping, auto-hide, prefix stripping, hidden windows, a
     expect(new Set(values).size).toBe(4);
     expect(values).toContain("P1");
     expect(values).toContain("P19");
+  });
+
+  it("names a picker instance by the picker's initials, by machine, and numbers the rest by key", () => {
+    const weekly = (usedPercent: number): ServerProviderUsageWindow[] => [
+      { id: "seven_day", kind: "weekly", label: "Weekly", usedPercent },
+    ];
+    const here = [
+      makeProvider({
+        id: "claudeAgent",
+        driver: "claudeAgent",
+        displayName: "Claude",
+        email: "a@example.com",
+        windows: weekly(88),
+      }),
+      makeProvider({
+        id: "claudeAgent_2",
+        driver: "claudeAgent",
+        displayName: "Claude",
+        email: "b@example.com",
+        windows: weekly(0),
+      }),
+    ];
+    // The same instance id on another machine, and a linked machine's reading the fleet merge made up.
+    const there = [
+      makeProvider({
+        id: "claudeAgent_2",
+        driver: "claudeAgent",
+        displayName: "Work",
+        email: "c@example.com",
+        windows: weekly(40),
+      }),
+      makeProvider({
+        id: "fork-fleet-peer-1",
+        driver: "claudeAgent",
+        displayName: "Rig",
+        email: "d@example.com",
+        windows: weekly(10),
+      }),
+    ];
+    const thereId = EnvironmentId.make("env-2");
+    const presentations: LimitPresentations = new Map([
+      ...presentationsOf(here),
+      [thereId, { entry: { target: { label: "Rig" } }, serverConfig: { providers: there } }],
+    ]);
+    const picker = (providers: readonly ServerProvider[], id: string) => {
+      const entries = sortProviderInstanceEntries(
+        deriveProviderInstanceEntries(
+          providers.filter((p) => !p.instanceId.startsWith("fork-fleet-")),
+        ),
+      );
+      return resolveProviderInstanceInitials(
+        entries.find((e) => e.instanceId === id)!,
+        entries,
+      );
+    };
+    const [pool] = collectLimitPools(collectLimitAccounts(presentations), FRI_2300_UTC);
+    const lookup = accountPickerInitials(presentations);
+    const byEmail = (shorthands: ReadonlyMap<string, string>) =>
+      Object.fromEntries(pool!.accounts.map((a) => [a.email, shorthands.get(a.key)]));
+
+    const shorthands = byEmail(resolveAccountShorthands(pool!.accounts, lookup));
+    expect(shorthands).toMatchObject({
+      "a@example.com": picker(here, "claudeAgent"),
+      "b@example.com": picker(here, "claudeAgent_2"),
+      "c@example.com": picker(there, "claudeAgent_2"),
+    });
+    expect(shorthands["d@example.com"]).not.toBe(undefined);
+    expect(new Set(Object.values(shorthands)).size).toBe(4);
+    // Another order (the pool sorts by usage and reset time): every account keeps its badge.
+    expect(byEmail(resolveAccountShorthands(pool!.accounts.toReversed(), lookup))).toEqual(
+      shorthands,
+    );
+    expect(byEmail(resolveAccountShorthands(pool!.accounts.toReversed()))).toEqual(
+      byEmail(resolveAccountShorthands(pool!.accounts)),
+    );
   });
 });

@@ -1,0 +1,13 @@
+{
+  "why": "Upstream's #62483 test checks that the Usage limits badge of each account matches the model picker's initials by hovering upstream's per-account bar segments. The fork's Usage limits card (#2748, ForkFleetUsage.renderLimits) replaces upstream's segments, so its popover never renders; the fork lines read the same badge from the card's shorthand rail, which takes the picker's initials (accountPickerInitials in components/fork/fleetUsage/usageLimitsView.logic.ts). Both cases and the assertion stay upstream's. Drop this seam if the fork goes back to upstream's segment bar.",
+  "added": [
+    "// Fork (usage limits redesign): the fork's card shows each account's badge in its rail.",
+    "const popoverBadge = async (_segment: RegExp, left: string) => {",
+    "await expect.element(screen.getByTestId(\"fork-shorthand-rail\")).toBeVisible();",
+    "const part = (tag: Element, name: string) =>",
+    "tag.querySelector(`[data-fork-ul=\"${name}\"]`)?.textContent;",
+    "const tags = page.getByTestId(\"fork-rail-tag\").elements();",
+    "const tag = tags.find((each) => part(each, \"pc\") === left);",
+    "return tag && part(tag, \"sh\");"
+  ]
+}
