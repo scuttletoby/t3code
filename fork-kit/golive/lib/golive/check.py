@@ -588,6 +588,16 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                                    'ask again later. 1: refused, the first line says why.')
     p.add_argument('--target', dest='follow_tag', required=True, metavar='TAG',
                    help='the published release tag (v<version>) or its exact version')
+    p = sub.add_parser('pause', help='stop new starts here (the machine\'s preHooks) until `t3-golive resume`',
+                       description='Run the machine file\'s preHooks, the jobs that start agents here, and keep the '
+                                   'pause marker <stateDir>/paused.json until `t3-golive resume`, or the post hooks '
+                                   'of a golive run, end it. Safe to run twice (the first marker stays). Prints the '
+                                   'T3 wait (a file wait on the marker, until gone) that wakes a thread at its end: '
+                                   'a wait is not background work, so it never holds a switch, as a shell loop does.')
+    p.add_argument('--reason', required=True, help='why new starts are paused (kept in the marker)')
+    sub.add_parser('resume', help='end `t3-golive pause`: run the postHooks; the marker goes when each ran ok',
+                   description='Run the machine file\'s postHooks and remove the pause marker once every one ran ok. '
+                               'Refused while a golive run is between its own pre and post hooks (they end it).')
     p = sub.add_parser('switch-guard', help='after a switch run that died: put T3 back as its journal says',
                        description='What the switch guard runs (its unit and timer). Waits for the kit lock, then '
                                    'acts only if the given switch run is the last run and has no end line (it was '
@@ -618,6 +628,10 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         except ValueError as e:
             print(f't3-golive: --target: {e}', file=err)
             return 1
+    if args.command in ('pause', 'resume'):  # the machine's own jobs, never T3: no adapter, no run lock
+        from golive import coldcopy, pause
+        return pause.main(args.command, cfg, lambda path: coldcopy._run_command(path, cfg.home, coldcopy.HOOK_TIMEOUT),
+                          getattr(args, 'reason', None), out, err)
     if args.command == 'stage':
         from golive import stage
         try:

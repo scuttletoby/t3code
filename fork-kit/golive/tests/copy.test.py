@@ -8,7 +8,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import golive_fixture as fx  # noqa: E402
-from golive import check, coldcopy, config, journal, live, osadapter, strays  # noqa: E402
+from golive import check, coldcopy, config, journal, live, osadapter, pause, strays  # noqa: E402
 
 # A stub command: appends ["<name>", <env facts>] to the shared call log, then exits with the next code from
 # <name>.codes (one per line; the last one repeats; none: 0).
@@ -1084,9 +1084,16 @@ os.rename = lambda src, dst: kill() if dst.endswith('manifest.json') else real_r
         self.assertEqual(self.steps(run)[-1], ('manifest', 'done'))
         dest = os.path.join(self.m.backups, self.copies()[0])
         self.assertEqual(coldcopy.verify_copy(dest)['liveVersion'], fx.LIVE)
-        did = coldcopy.guard(config.load(), self.adapter, run['id'])
+        # The run's pre hooks set the host pause; resume waits for the run (#2627 S3), and its guard ends it.
+        marker = pause.marker_path(self.m.state)
+        self.assertTrue(os.path.exists(marker))
+        cfg, err = config.load(), io.StringIO()
+        self.assertEqual(pause.main('resume', cfg, None, out=io.StringIO(), err=err), 1)
+        self.assertIn('its own post hooks (or its guard) end the pause', err.getvalue())
+        did = coldcopy.guard(cfg, self.adapter, run['id'])
         self.assertEqual(len(did), 1)  # the service already runs; only the post hooks
         self.assertIn('post says 0', did[0])
+        self.assertFalse(os.path.exists(marker))
         with self.assertRaises(journal.Unfinished):
             self.copy()
 
@@ -2591,6 +2598,37 @@ class CommandLine(CopyBase):
         code = coldcopy.main_copy(config.load(), self.adapter, True, True, out, err)
         self.assertEqual(code, 0, err.getvalue())
         self.assertIn('copy done', out.getvalue())
+
+
+    def test_a_pause_lasts_until_resume_or_a_runs_post_hooks_and_a_t3_file_wait_reads_its_end(self):
+        # #2627 S3: whoever waits for the end of a pause registers this T3 wait instead of a shell loop, which
+        # counts as background work and so holds the switch it waits for.
+        marker = pause.marker_path(self.m.state)
+        wait = json.dumps({'kind': 'file', 'file': {'path': marker, 'until': 'gone'}})
+        code, out, err = self.main('pause', '--reason', 'a planned switch')
+        self.assertEqual(code, 0, err)
+        self.assertIn(wait, out)
+        with open(marker) as f:
+            first = f.read()
+        self.assertEqual(json.loads(first)['reason'], 'a planned switch')
+        self.assertEqual(self.main('pause', '--reason', 'again')[0], 0)  # set twice: the first pause stays
+        with open(marker) as f:
+            self.assertEqual(f.read(), first)
+        # A run pauses with the same hooks around its stop; its post hooks end the pause, whoever set it.
+        self.copy(owner_says_go=True)
+        self.assertFalse(os.path.exists(marker))
+        # A post hook that fails leaves the pause on (jobs may still be paused); resume again ends it.
+        self.assertEqual(self.main('pause', '--reason', 'r')[0], 0)
+        self.codes('post', 1, 0)
+        code, _, err = self.main('resume')
+        self.assertEqual(code, 1)
+        self.assertIn('the pause stays on', err)
+        self.assertTrue(os.path.exists(marker))
+        self.assertEqual(self.main('resume')[0], 0)
+        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(self.main('resume')[0], 0)  # nothing paused: the hooks are safe to run again
+        self.assertEqual(self.calls(), ['pre', 'pre', 'run_detached', 'pre', 'stop', 'start', 'post',
+                                        'pre', 'post', 'post', 'post'])
 
 
 class WalBeginsWith(unittest.TestCase):
