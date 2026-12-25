@@ -34,6 +34,7 @@ import { Popover, PopoverPopup, PopoverTrigger } from "../../ui/popover";
 import { ResetCredits, barColor } from "../../usage/UsageLimits";
 import { accountLabel, withoutCoveredNotices } from "./combinedUsage.logic";
 import {
+  accountPickerInitials,
   buildAccountInstanceIdsMap,
   prepareProviderPool,
   type PaceInfo,
@@ -542,6 +543,7 @@ export function ForkUsageLimitsView({
 
   const pools = collectLimitPools(collectLimitAccounts(presentations), now);
   const instanceIdsByKey = buildAccountInstanceIdsMap(presentations);
+  const pickerInitials = accountPickerInitials(presentations);
   const preparedPools = pools.map((pool) =>
     prepareProviderPool({
       pool,
@@ -551,6 +553,7 @@ export function ForkUsageLimitsView({
       hiddenUsageWindows,
       usagePlanLabels,
       instanceIdsByKey,
+      pickerInitials,
       resolveWindowDetails:
         pool.driver === "cursor"
           ? (window) => cursorUsageWindowDetails(window.id, pool, m)

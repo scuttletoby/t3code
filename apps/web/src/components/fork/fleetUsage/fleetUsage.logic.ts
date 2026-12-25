@@ -213,6 +213,11 @@ function hubIdentity(environmentId: EnvironmentId, source: UsageLimitSourceSnaps
   return endpoint && !local ? endpoint : `${environmentId}:${source.id}`;
 }
 
+/** Whether this merge made the instance id up for a linked machine's reading: no picker here lists it. */
+export function isFleetSyntheticInstance(instanceId: string): boolean {
+  return instanceId.startsWith("fork-fleet-");
+}
+
 function syntheticInstanceId(prefix: string, key: string): string {
   const digest = bytesToHex(sha256(new TextEncoder().encode(`${prefix}\n${key}`))).slice(0, 32);
   return `${prefix}-${digest}`;

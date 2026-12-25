@@ -79,12 +79,14 @@ it.each([
     </RegistryContext.Provider>,
   );
 
-  const popoverBadge = async (segment: RegExp, left: string) => {
-    await screen.getByRole("button", { name: segment }).first().hover();
-    // The outgoing segment's panel stays mounted while the shared popover moves.
-    const panel = () => page.getByRole("dialog").query()?.querySelector("[data-current]");
-    await expect.poll(() => panel()?.textContent).toContain(left);
-    return panel()?.querySelector("[aria-hidden]:not(svg)")?.textContent;
+  // Fork (usage limits redesign): the fork's card shows each account's badge in its rail.
+  const popoverBadge = async (_segment: RegExp, left: string) => {
+    await expect.element(screen.getByTestId("fork-shorthand-rail")).toBeVisible();
+    const part = (tag: Element, name: string) =>
+      tag.querySelector(`[data-fork-ul="${name}"]`)?.textContent;
+    const tags = page.getByTestId("fork-rail-tag").elements();
+    const tag = tags.find((each) => part(each, "pc") === left);
+    return tag && part(tag, "sh");
   };
   expect({
     default: await popoverBadge(/12% left/, "12%"),
