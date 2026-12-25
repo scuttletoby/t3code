@@ -163,7 +163,7 @@ const context = (output: unknown) =>
     ?.additionalContext;
 
 const START_PASSES =
-  'Agent calls that pass: model "opus" (claude-opus-5-5 here) with effort high, xhigh; model "fable" (claude-fable-5-2 here) with effort high, xhigh.';
+  'Agent calls that pass: model "opus" (claude-opus-5-6 here) with effort high, xhigh; model "fable" (claude-fable-5-2 here) with effort high, xhigh.';
 
 describe("claudeAgentCallPick", () => {
   it("reads the alias as the full id this machine's Claude list maps it to, keeping the alias", () => {
@@ -171,7 +171,7 @@ describe("claudeAgentCallPick", () => {
       claudeAgentCallPick(BUNDLED_CLAUDE_MODEL_CATALOG, { model: "opus", effort: "high" }),
       {
         driver: "claudeAgent",
-        model: "claude-opus-5-5",
+        model: "claude-opus-5-6",
         namedAs: "opus",
         options: [{ id: "effort", value: "high" }],
       },
@@ -189,7 +189,7 @@ describe("claudeAgentCallPick", () => {
     assert.strictEqual(
       claudeAgentCallPick(BUNDLED_CLAUDE_MODEL_CATALOG, { subagent_type: "fork", model: "sonnet" })
         .model,
-      "claude-sonnet-5-5",
+      "claude-sonnet-5-6",
     );
   });
 });
@@ -198,17 +198,17 @@ describe("the Agent tool under the model policy (#128)", () => {
   it.effect("enforce: refuses a model outside the rows, an effort it does not allow, or none", () =>
     Effect.gen(function* () {
       for (const [input, why] of [
-        [{ model: "sonnet", effort: "high" }, "claude-sonnet-5-5 (claudeAgent) is in no row"],
-        [{ model: "opus", effort: "max" }, "claude-opus-5-5 does not allow effort max"],
+        [{ model: "sonnet", effort: "high" }, "claude-sonnet-5-6 (claudeAgent) is in no row"],
+        [{ model: "opus", effort: "max" }, "claude-opus-5-6 does not allow effort max"],
         [
           { model: "opus" },
-          "claude-opus-5-5 needs an effort from its row, and the pick names none",
+          "claude-opus-5-6 needs an effort from its row, and the pick names none",
         ],
         [{ effort: "high" }, "the call names no model"],
         [{ model: "inherit", effort: "high" }, "the call names no model"],
         [
           { model: "opus", effort: 3 },
-          "claude-opus-5-5's effort option effort holds no effort name",
+          "claude-opus-5-6's effort option effort holds no effort name",
         ],
       ] as const) {
         // Runs again: the same answer.
@@ -238,11 +238,14 @@ describe("the Agent tool under the model policy (#128)", () => {
       assert.isUndefined(decision(inside));
       assert.strictEqual(
         context(inside),
-        "Model policy: claude-opus-5-5 is for most work: building, routine work, review lenses.",
+        "Model policy: claude-opus-5-6 is for most work: building, routine work, review lenses.",
       );
-      // The full id reads the same as its alias.
+      // The full id reads the same as its alias; an older id the alias no longer runs stays its own row.
       assert.isUndefined(
         decision(yield* answer(ENFORCE, { model: "claude-fable-5-2", effort: "xhigh" })),
+      );
+      assert.isUndefined(
+        decision(yield* answer(ENFORCE, { model: "claude-opus-5-5", effort: "high" })),
       );
       // A fork must name an allowed model too: none is refused, an inside one runs.
       assert.strictEqual(decision(yield* answer(ENFORCE, { subagent_type: "fork" })), "deny");
@@ -267,7 +270,7 @@ describe("the Agent tool under the model policy (#128)", () => {
         assert.strictEqual(decision(outside), mode === "enforce" ? "deny" : undefined);
         assert.include(
           text,
-          'Agent calls that pass: model "opus" (claude-opus-5-5 here) with effort high.',
+          'Agent calls that pass: model "opus" (claude-opus-5-6 here) with effort high.',
         );
         // The effort is still the row's.
         const effort = yield* answer(rows, { model: "opus", effort: "max" });
@@ -420,7 +423,7 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
     yield* write(
       own,
       "twice-alias",
-      "---\ncontext: fork\nmodel: claude-opus-5-5\neffort: high\n---\n",
+      "---\ncontext: fork\nmodel: claude-opus-5-6\neffort: high\n---\n",
     );
     yield* write(user, "twice-alias", opusHigh);
     yield* write(user, "twice-diff", opusHigh);
@@ -502,11 +505,11 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
         assert.deepStrictEqual(yield* skill(ADVISE, name, session), {}, name);
       }
       for (const [name, why] of [
-        ["fork-sonnet", "claude-sonnet-5-5 (claudeAgent) is in no row"],
+        ["fork-sonnet", "claude-sonnet-5-6 (claudeAgent) is in no row"],
         ["fork-none", "the call names no model"],
         ["fork-inherit", "the call names no model"],
         ["inline-model", "claude-sonnet-5-5 (claudeAgent) is in no row"],
-        ["fork-colon", "claude-sonnet-5-5 (claudeAgent) is in no row"],
+        ["fork-colon", "claude-sonnet-5-6 (claudeAgent) is in no row"],
         ["project-fork", "claude-haiku-5-5 (claudeAgent) is in no row"],
       ] as const) {
         // Runs again: the same answer.
@@ -627,7 +630,7 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
         assert.strictEqual(decision(outside), "deny");
         assert.include(
           reason(outside),
-          "Model policy refused this pick: claude-sonnet-5-5 (claudeAgent) is in no row.",
+          "Model policy refused this pick: claude-sonnet-5-6 (claudeAgent) is in no row.",
         );
         assert.strictEqual(
           blocked(yield* expansionAnswer(ENFORCE, "cmd-sonnet", session)),
@@ -691,7 +694,7 @@ describe("a skill that starts a sub-agent under the model policy (#128)", () => 
         }
       }
       for (const [name, why] of [
-        ["fork-sonnet", "claude-sonnet-5-5 (claudeAgent) is in no row"],
+        ["fork-sonnet", "claude-sonnet-5-6 (claudeAgent) is in no row"],
         ["fork-none", "the call names no model"],
         ["inline-model", "claude-sonnet-5-5 (claudeAgent) is in no row"],
         ["project-fork", "claude-haiku-5-5 (claudeAgent) is in no row"],

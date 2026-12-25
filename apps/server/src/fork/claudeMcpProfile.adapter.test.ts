@@ -373,7 +373,7 @@ describe("ClaudeAdapter MCP profile", () => {
       Effect.gen(function* () {
         const modelPolicy = {
           mode: "enforce",
-          allow: [{ driver: "claudeAgent", model: "claude-opus-5-5", efforts: ["high"] }],
+          allow: [{ driver: "claudeAgent", model: "claude-opus-5-6", efforts: ["high"] }],
         } as never;
         const bare = { servers: "all", t3Tools: "all", builtinTools: "none" } as const;
         // With no profile, and with a profile that adds its own PreToolUse hooks.
@@ -411,7 +411,7 @@ describe("ClaudeAdapter MCP profile", () => {
             assert.lengthOf(
               reasons(refused).filter((text) =>
                 text?.startsWith(
-                  "Model policy refused this pick: claude-sonnet-5-5 (claudeAgent) is in no row.",
+                  "Model policy refused this pick: claude-sonnet-5-6 (claudeAgent) is in no row.",
                 ),
               ),
               1,
