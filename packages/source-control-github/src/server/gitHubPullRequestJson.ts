@@ -1169,13 +1169,40 @@ export interface GitHubPullRequestCore extends GitHubPullRequestDetail {
   };
   readonly comparison: GitHubBaseComparison | null;
   readonly checksTruncated: boolean;
+  readonly requiredChecks: GitHubRequiredChecks;
 }
 
+type CorePullRequest = NonNullable<
+  NonNullable<PullRequestCore.Result["repository"]>["pullRequest"]
+>;
+
 type CoreRequestedReviewer = NonNullable<
-  NonNullable<
-    NonNullable<NonNullable<PullRequestCore.Result["repository"]>["pullRequest"]>["reviewRequests"]
-  >["nodes"]
+  NonNullable<CorePullRequest["reviewRequests"]>["nodes"]
 >[number];
+
+/** The checks the base branch requires; `complete` is false when its rules ran past one page. */
+export interface GitHubRequiredChecks {
+  readonly names: ReadonlyArray<string>;
+  readonly complete: boolean;
+}
+
+const NO_REQUIRED_CHECKS: GitHubRequiredChecks = { names: [], complete: true };
+
+function toRequiredChecks(baseRef: CorePullRequest["baseRef"]): GitHubRequiredChecks {
+  const rules = baseRef?.rules;
+  const names = [
+    ...(baseRef?.refUpdateRule?.requiredStatusCheckContexts ?? []),
+    ...nodesOf(rules).flatMap(({ parameters }) =>
+      parameters?.__typename === "RequiredStatusChecksParameters"
+        ? parameters.requiredStatusChecks.map((check) => check.context)
+        : [],
+    ),
+  ];
+  return {
+    names: [...new Set(names.flatMap((name) => trimmed(name) ?? []))],
+    complete: rules?.pageInfo.hasNextPage !== true,
+  };
+}
 
 export function applyPullRequestMergeRules(
   capabilities: PullRequestMergeCapabilities,
@@ -1211,6 +1238,9 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
   const rollup = nodesOf(pr.commits)[0]?.commit.statusCheckRollup;
   const contexts = rollup?.contexts;
   const removal = nodesOf(pr.mergeQueueRemovals).at(-1);
+  const checkContexts = toCheckContexts(nodesOf(contexts));
+  // Rules are read as they are now, which says nothing of a pull request already settled.
+  const requiredChecks = pr.state === "OPEN" ? toRequiredChecks(pr.baseRef) : NO_REQUIRED_CHECKS;
   return {
     ...(removal === undefined || !("id" in removal)
       ? {}
@@ -1256,8 +1286,9 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
                 targetUrl: `${pr.url}/checks`,
               },
             ]
-          : toCheckContexts(nodesOf(contexts)),
+          : checkContexts,
     }),
+    ...(contexts === undefined ? {} : pullRequestChecksFromContexts(checkContexts, requiredChecks)),
     headRepositoryNameWithOwner: trimmed(pr.headRepository?.nameWithOwner),
     maintainerCanModify: pr.maintainerCanModify,
     canEditMaintainerEdits:
@@ -1288,6 +1319,7 @@ export function toPullRequestCore(result: PullRequestCore.Result): GitHubPullReq
             viewerCanUpdate: pr.viewerCanUpdateBranch,
           },
     checksTruncated: contexts?.pageInfo.hasNextPage === true,
+    requiredChecks,
   };
 }
 
@@ -1443,11 +1475,50 @@ export function toPullRequestCheckContextsPage(
   };
 }
 
-export function pullRequestChecksFromContexts(contexts: ReadonlyArray<GitHubCheckContext>): {
+/**
+ * A check the base branch requires is matched by exact name and appears on the head only once it
+ * starts (a job with `needs:`), so a required name no context carries yet is still pending. A head
+ * with no context at all stays empty, so a watch can still tell that no check ever reported. Rules
+ * past one page are unknown, so no check is called required and every check gates.
+ */
+export function pullRequestChecksFromContexts(
+  contexts: ReadonlyArray<GitHubCheckContext>,
+  requiredChecks: GitHubRequiredChecks,
+): {
   readonly checks: ReadonlyArray<PullRequestCheck>;
   readonly checksState: PullRequestChecksState | null;
 } {
-  return { checks: toChecks(contexts), checksState: rollupChecksState(contexts) };
+  const read = toChecks(contexts);
+  const checks = requiredChecks.complete
+    ? read
+    : read.map(({ required: _required, ...check }) => check);
+  const checksState = rollupChecksState(contexts);
+  if (contexts.length === 0) return { checks, checksState };
+  // Raw names, since deduping prefixes same-named jobs of different workflows with the workflow. A
+  // context GitHub calls not required is another app's namesake of an app-bound requirement.
+  const started = new Set(
+    contexts.flatMap((c) =>
+      c.isRequired === false ? [] : [trimmed(c.name) ?? trimmed(c.context)],
+    ),
+  );
+  const missing = requiredChecks.names.flatMap((name): ReadonlyArray<PullRequestCheck> =>
+    started.has(name)
+      ? []
+      : [
+          {
+            name,
+            status: "pending",
+            description: null,
+            url: null,
+            ...(requiredChecks.complete ? { required: true } : {}),
+          },
+        ],
+  );
+  if (missing.length === 0) return { checks, checksState };
+  return {
+    checks: [...checks, ...missing],
+    checksState: checksState === "failing" ? "failing" : "pending",
+  };
 }
 
 export interface GitHubReviewThreadComments {

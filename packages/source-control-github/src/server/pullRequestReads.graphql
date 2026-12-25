@@ -216,8 +216,14 @@ query PullRequestCore(
         }
         rules(first: 100) @include(if: $branchRules) {
           ...PullRequestMergeRules
+          ...PullRequestRequiredChecks
         }
         ...PullRequestLinearHistory @include(if: $branchRules)
+        # Required checks of classic branch protection. A required check not created on the head
+        # yet (a `needs:` job) is in no rollup context.
+        refUpdateRule @include(if: $branchRules) {
+          requiredStatusCheckContexts
+        }
       }
     }
   }
@@ -261,6 +267,19 @@ fragment PullRequestMergeRules on RepositoryRuleConnection {
   pageInfo {
     hasNextPage
     endCursor
+  }
+}
+
+# Required checks of rulesets, read with the merge rules at no extra request.
+fragment PullRequestRequiredChecks on RepositoryRuleConnection {
+  nodes {
+    parameters {
+      ... on RequiredStatusChecksParameters {
+        requiredStatusChecks {
+          context
+        }
+      }
+    }
   }
 }
 
