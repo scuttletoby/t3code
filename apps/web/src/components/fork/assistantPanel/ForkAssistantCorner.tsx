@@ -10,11 +10,14 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { assistantFaceLabel } from "@t3tools/client-runtime/state/thread-roles";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { type CSSProperties, lazy, type RefObject, Suspense, use, useRef, useState } from "react";
+import { type CSSProperties, type RefObject, use, useEffect, useRef, useState } from "react";
+import { flushSync } from "react-dom";
 
 import type { ComposerHandleRef } from "../../../composerHandleContext";
+import { trackRequiredChunkLoad } from "../../../lib/chunkReloadGuard";
 import { buildThreadRouteParams } from "../../../threadRoutes";
 import { BackgroundThreadContext } from "../../chat/backgroundThread";
+import { stackedThreadToast, toastManager } from "../../ui/toast";
 import { AssistantFaceIcon } from "../assistantLook/AssistantFaceIcon";
 import type { AssistantPlacement } from "./assistantPanel.logic";
 import { AssistantPanelFrame } from "./AssistantPanelFrame";
@@ -27,9 +30,13 @@ import { useAssistantPanelMotion } from "./useAssistantPanelMotion";
 import { type AssistantHostLayout, useAssistantPlacement } from "./useAssistantPlacement";
 import { useChatAside } from "./useChatAside";
 
-// The body renders ChatView: loading it here would put ChatView in every page's chat layout, which
-// the thread route loads lazily. On a thread page it is there already, so this resolves at once.
-const AssistantPanelBody = lazy(() => import("./AssistantPanelBody"));
+// Imported on first open: a static import pulls ChatView into whatever loads the chat layout, tests
+// that stub the thread view included. It mounts in the sync update that opens the panel, never in a
+// Suspense retry: tiptap destroys an editor whose mount effect has not run within 1 ms.
+type PanelBody = typeof import("./AssistantPanelBody").default;
+let loadedBody: PanelBody | undefined;
+const loadBody = async () =>
+  (loadedBody ??= (await trackRequiredChunkLoad(() => import("./AssistantPanelBody"))).default);
 
 export function ForkAssistantCorner(props: {
   readonly host: AssistantHostChat;
@@ -91,11 +98,38 @@ export function AssistantCorner(props: {
   const { assistantRef, column, placement, rootRef } = props;
   const navigate = useNavigate();
   const [composer] = useState(createComposerSlot);
+  const [Body, setBody] = useState(() => loadedBody);
   const background = use(BackgroundThreadContext);
   const activity = useAssistantActivity(assistantRef);
   const { covers, view } = placement;
   const big = useAssistantPanelStore((state) => state.big);
-  const open = useAssistantPanelStore((state) => state.open) && view !== "sheet";
+  const wantsOpen = useAssistantPanelStore((state) => state.open) && view !== "sheet";
+  // Until its body is in, an asked-for panel stays closed: it never slides in empty.
+  const open = wantsOpen && Body !== undefined;
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- imports the panel body when the panel is asked open, then mounts it with the open in one sync update
+  useEffect(() => {
+    if (!wantsOpen || Body !== undefined) return;
+    let current = true;
+    loadBody().then(
+      (body) => {
+        if (current) flushSync(() => setBody(() => body));
+      },
+      (error: unknown) => {
+        if (!current) return;
+        useAssistantPanelStore.getState().close();
+        toastManager.add(
+          stackedThreadToast({
+            type: "error",
+            title: "The assistant could not open",
+            description: error instanceof Error ? error.message : String(error),
+          }),
+        );
+      },
+    );
+    return () => {
+      current = false;
+    };
+  }, [wantsOpen, Body]);
   const motion = useAssistantPanelMotion({
     cornerRef: rootRef,
     open,
@@ -172,8 +206,8 @@ export function AssistantCorner(props: {
         />
         {/* Its keys are the panel's: the chat behind it leaves them alone. */}
         <div data-side-chat-pane="" data-fork-assistant-body="">
-          <Suspense fallback={null}>
-            <AssistantPanelBody
+          {Body === undefined ? null : (
+            <Body
               key={scopedThreadKey(assistantRef)}
               threadRef={assistantRef}
               hostRef={props.hostRef}
@@ -181,7 +215,7 @@ export function AssistantCorner(props: {
               shown={shown}
               onOpenPage={openPage}
             />
-          </Suspense>
+          )}
         </div>
       </AssistantPanelFrame>
       <button
@@ -189,7 +223,7 @@ export function AssistantCorner(props: {
         data-fork-assistant-button=""
         aria-label={assistantFaceLabel(mood, news)}
         aria-expanded={open}
-        onClick={open ? close : show}
+        onClick={wantsOpen ? close : show}
       >
         <AssistantFaceIcon mood={mood} className="size-full" />
         {!open && news > 0 ? (
