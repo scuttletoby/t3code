@@ -43,8 +43,10 @@ def verify(at, version, step='verify', phase='done'):
             'data': {'version': version, 'result': 'verified'}}
 
 
-def launch(at, issue, kind='writer'):
-    return {'id': f'item-{issue}-{at}', 'kind': kind, 'issue': issue, 'startedAt': at, 'taskId': 'task'}
+def launch(at, issue, kind='writer', repo='acme/widgets'):
+    """A slot-filler started record; repo=None: one without `repo` (its item named none)."""
+    return {'id': f'item-{issue}-{at}', 'kind': kind, 'issue': issue, 'startedAt': at, 'taskId': 'task',
+            **({'repo': repo} if repo else {})}
 
 
 class Export(unittest.TestCase):
@@ -214,6 +216,55 @@ class Export(unittest.TestCase):
         self.assertEqual(self.run_main('--installs', installs, '--installs', settled)[0], 0, self.err)
         self.assertEqual([(r['release'], r['at']) for r in self.rows('verified')], [('1.1', t(3, 9)), ('1.2', t(4, 7))])
 
+    def modules(self):
+        """Two modules released from one repository, a module's tags at times on one commit: a/1.0 and b/1.0 (the
+        edge), a/1.1 (#2), b/1.1 (#3), a/1.2 (#4), a/1.3+i1 and b/1.3 on one commit (#5), a/1.3+i2 (#6, a rebuild of
+        1.3)."""
+        tag = lambda name, at: (self.git('tag', name), release(name, at))[1]
+        self.commit('feat: base (#1)', t(2))
+        rels = [tag('mod-a/v1.0+i1', t(2, 1)), tag('mod-b/v1.0+i1', t(2, 2))]
+        self.commit('feat: a two (#2)', t(3))
+        rels.append(tag('mod-a/v1.1+i1', t(3, 1)))
+        self.commit('feat: b two (#3)', t(3, 2))
+        rels.append(tag('mod-b/v1.1+i1', t(3, 3)))
+        self.commit('feat: a three (#4)', t(3, 4))
+        rels.append(tag('mod-a/v1.2+i1', t(3, 5)))
+        self.commit('feat: both (#5)', t(4))
+        rels += [tag('mod-a/v1.3+i1', t(4, 1)), tag('mod-b/v1.3+i1', t(4, 2))]
+        self.commit('fix: rebuild (#6)', t(4, 3))
+        rels.append(tag('mod-a/v1.3+i2', t(4, 4)))
+        self.serve(releases=rels)
+        self.config['ciDemand']['export'] = {'releaseTags': r'^mod-[a-z]+/v[0-9.]+\+i[0-9]+$', 'module': '^[^/]+'}
+
+    def test_modules_verify_apart_and_one_commit_s_tags_are_one_deploy(self):
+        self.modules()
+        passed = lambda rel, at: {'release': rel, 'at': at, 'status': 'passed'}
+        smoke = self.jsonl('smoke.jsonl', [passed('mod-a/v1.0+i1', t(2, 3)), passed('mod-a/v1.2+i1', t(3, 6)),
+                                           passed('mod-b/v1.3+i1', t(4, 5))])
+        verified = lambda: [(r['release'], r['at']) for r in self.rows('verified')]
+        self.assertEqual(self.run_main('--smoke', smoke)[0], 0, self.err)
+        self.assertEqual([(r['release'], r['changes']) for r in self.rows('released')], [
+            ('mod-a/v1.1+i1', [2]), ('mod-b/v1.1+i1', [3]), ('mod-a/v1.2+i1', [4]), ('mod-a/v1.3+i1', [5]),
+            ('mod-a/v1.3+i2', [6])])
+        # a's pass of 1.2 verifies the a/1.1 it skipped, never b/1.1 published between; #5's commit has a's and b's
+        # tags, and only b passed there: no row yet.
+        self.assertEqual(verified(), [('mod-a/v1.1+i1', t(3, 6)), ('mod-a/v1.2+i1', t(3, 6))])
+        # a's rebuild of 1.3 passes (twice: a line repeated changes nothing): a skipped 1.3+i1, so #5's commit has
+        # passed for a and b, at the later of the two.
+        with open(smoke, 'a') as f:
+            f.write(json.dumps(passed('mod-a/v1.3+i2', t(4, 7))) + '\n' + json.dumps(passed('mod-a/v1.3+i2', t(4, 7)))
+                    + '\n')
+        self.assertEqual(self.run_main('--smoke', smoke)[0], 0, self.err)
+        self.assertEqual(verified(), [('mod-a/v1.1+i1', t(3, 6)), ('mod-a/v1.2+i1', t(3, 6)),
+                                      ('mod-a/v1.3+i1', t(4, 7)), ('mod-a/v1.3+i2', t(4, 7))])
+        # Without `module` (a single-line project): one list in publish order, as before this setting.
+        os.remove(os.path.join(self.archive, 'releases', 'widgets', 'verified.jsonl'))
+        del self.config['ciDemand']['export']['module']
+        self.assertEqual(self.run_main('--smoke', smoke)[0], 0, self.err)
+        self.assertEqual(verified(), [('mod-a/v1.1+i1', t(3, 6)), ('mod-a/v1.2+i1', t(3, 6)),
+                                      ('mod-b/v1.1+i1', t(3, 6)), ('mod-a/v1.3+i1', t(4, 5)),
+                                      ('mod-a/v1.3+i2', t(4, 7))])
+
     def test_verified_rows_stay_when_the_install_record_is_trimmed(self):
         self.history()
         installs = self.jsonl('journal.jsonl', [verify(t(3, 6), '1.1'), verify(t(4, 7), '1.2')])
@@ -247,6 +298,27 @@ class Export(unittest.TestCase):
         self.assertEqual(self.rows('accepted'), [
             {'project': 'widgets', 'event': 'accepted', 'at': t(2, 20), 'change': 6},
             {'project': 'widgets', 'event': 'accepted', 'at': t(2, 21), 'change': 9}])
+
+    def test_a_launch_counts_only_for_its_own_repository(self):
+        self.history()
+        # One folder serves two repositories: gadgets' issue 5 launched first, and a record without `repo` is of the
+        # filler's config `repo`, known only when the folder names it.
+        folder = self.launches(launch(t(2, 18), 5, repo='acme/gadgets'), launch(t(2, 19), 5, repo=None),
+                               launch(t(2, 20), 5, repo='Acme/Widgets'))
+        code, doc = self.run_main('--launches', folder)
+        self.assertEqual((code, doc['launches']), (0, {'counted': 1, 'otherRepository': 1, 'noRepository': 1}))
+        self.assertEqual(self.rows('accepted'), [
+            {'project': 'widgets', 'event': 'accepted', 'at': t(2, 20), 'change': 6}])
+        os.remove(os.path.join(self.archive, 'events', 'widgets', 'accepted.jsonl'))
+        code, doc = self.run_main('--launches', folder, 'acme/gadgets')
+        self.assertEqual((code, doc['launches']), (0, {'counted': 1, 'otherRepository': 2, 'noRepository': 0}))
+        self.assertEqual([r['at'] for r in self.rows('accepted')], [t(2, 20)])
+        code, doc = self.run_main('--launches', folder, 'acme/widgets')
+        self.assertEqual((code, doc['launches']), (0, {'counted': 2, 'otherRepository': 1, 'noRepository': 0}))
+        self.assertEqual([r['at'] for r in self.rows('accepted')], [t(2, 19)])
+        before = len(self.calls())
+        self.assertEqual(self.run_main('--launches', folder, 'not a repo')[0], 2)
+        self.assertEqual(len(self.calls()), before, 'a bad argument stops before any GitHub read')
 
     def test_no_launch_records_no_accepted_rows(self):
         self.history()
@@ -299,7 +371,8 @@ class Export(unittest.TestCase):
     def test_bad_config_or_api_errors_stop_with_exit_2(self):
         self.history()
         for export in ({}, {'releaseTags': '('}, {'releaseTags': '^(v)(x)$'}, {'releaseTags': 'v', 'other': 1},
-                       {'releaseTags': 'v', 'notFrom': ''}):
+                       {'releaseTags': 'v', 'notFrom': ''}, {'releaseTags': '^(v)', 'module': '^[^/]+'},
+                       {'releaseTags': 'v', 'module': '('}):
             self.config['ciDemand']['export'] = export
             self.assertEqual(self.run_main()[0], 2, export)
         self.config['ciDemand']['export'] = {'releaseTags': r'^v([0-9.]+)$'}
