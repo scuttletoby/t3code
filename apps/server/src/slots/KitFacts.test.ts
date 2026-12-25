@@ -116,17 +116,31 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       }),
     );
 
-    it.live("busy: the kit's reason", () =>
+    it.live("busy: the kit's reason and its numbers; an older kit's missing ones are null", () =>
       Effect.gen(function* () {
         const dir = scratch();
         const path = kitIn(
           dir,
-          `printf '{"v":1,"free":false,"reason":"agent-writer: budget (900 MB free)","at":"%s"}' "$now"\nexit 75`,
+          `printf '{"v":1,"free":false,"reason":"agent-writer: budget (900 MB free)","at":"%s","level":"ok","memory":{"availableMb":15485,"marginMb":3194,"owedMb":9145,"holdMb":0,"costMb":1664,"freeMb":900.6},"queue":{"running":2,"waiting":1}}' "$now"\nexit 75`,
         );
         const answer = yield* askReal(path);
         assert.deepStrictEqual(answer, {
           type: "busy",
           reason: "agent-writer: budget (900 MB free)",
+          said: {
+            detail: "agent-writer: budget (900 MB free)",
+            availableMb: 15_485,
+            marginMb: 3194,
+            owedMb: 9145,
+            holdMb: 0,
+            costMb: 1664,
+            freeMb: 901,
+            level: "ok",
+            jobs: 2,
+            waiting: 1,
+            // Not in this answer (as from an older kit): null, never a guess.
+            agents: null,
+          },
         });
       }),
     );
