@@ -308,11 +308,12 @@ const observerFor = (
   readRunning: Effect.Effect<
     { readonly visible: ReadonlySet<string> } | undefined
   > = Effect.succeed({ visible: new Set<string>() }),
+  host: CapacityHost = hostOf(world),
 ) =>
   makeSlotObserver(readRunning).pipe(
     Effect.provide(
       Layer.mergeAll(
-        Layer.succeed(SlotCapacityHost, hostOf(world)),
+        Layer.succeed(SlotCapacityHost, host),
         Layer.succeed(AgentScope, scopesOf(world)),
         Layer.succeed(HostProcess.UserId, UID),
         Layer.succeed(HostProcess.Platform, "linux"),
@@ -495,9 +496,12 @@ describe("SlotGate observe mode", () => {
         level: "elevated",
         readings: "ok",
         pieces: 2,
+        // What keeps it up, in the log: the start's level, held until calm.
+        signals: ["held: calm 0 s of 60 s"],
       });
       assert.strictEqual(first.disagreed, 1);
       assert.deepInclude(second.last, { rule: "allow", reason: "fits", level: "ok" });
+      assert.notProperty(second.last, "signals");
       assert.strictEqual(second.observed, 2);
       // A new gate (a server restart) remembers nothing: elevated again.
       const after = yield* run(world, observe(), Effect.andThen(acquire, statusAfter(1)));
@@ -703,9 +707,22 @@ describe("SlotGate observe mode", () => {
     }),
   );
 
-  it.effect("logs the decision enforce would make, the host kit's busy too", () =>
+  it.effect("logs the decision enforce would make, the host kit's busy too, with its numbers", () =>
     Effect.gen(function* () {
       const world = newWorld();
+      const SAID = {
+        detail: "agent-writer: budget",
+        availableMb: 15_485,
+        marginMb: 3194,
+        owedMb: 9145,
+        holdMb: 0,
+        costMb: 1664,
+        freeMb: 1482,
+        level: "ok",
+        jobs: 2,
+        waiting: 1,
+        agents: 14,
+      };
       const asked: Array<KitFacts.KitAsk> = [];
       const kit = Layer.succeed(
         KitFacts.KitFacts,
@@ -713,7 +730,7 @@ describe("SlotGate observe mode", () => {
           ask: (input) =>
             Effect.sync(() => {
               asked.push(input);
-              return { type: "busy", reason: "agent-writer: budget" } as const;
+              return { type: "busy", reason: "agent-writer: budget", said: SAID } as const;
             }),
           reading: () => Effect.succeed({ costs: {}, tier: "full" }),
         }),
@@ -732,7 +749,7 @@ describe("SlotGate observe mode", () => {
       );
       // Today's answer stands; the log shows that `enforce` would have waited on the kit.
       assert.strictEqual(answer.type, "allow");
-      assert.deepInclude(status.last, { today: "allow", rule: "refuse", reason: "kit" });
+      assert.deepInclude(status.last, { today: "allow", rule: "refuse", reason: "kit", kit: SAID });
       assert.deepInclude(asked.at(-1), { kind: "agent-writer" });
     }),
   );
@@ -1250,6 +1267,41 @@ describe("SlotGate observe mode", () => {
       assert.strictEqual(status.observed, 2);
       assert.strictEqual(status.last?.owedMb, 768);
       assert.strictEqual(status.last?.pieces, 0);
+    }),
+  );
+
+  it.effect("the reading's file reads start together: every agent's files at once", () =>
+    Effect.gen(function* () {
+      // A busy server's event loop runs other work between two turns; reads that each waited for
+      // the one before took seconds there. Here a read answers a turn later: count those in flight.
+      const world = newWorld();
+      world.threads = Array.from({ length: 8 }, (_, index) => ({
+        id: `t${index}`,
+        unit: `t3code-claude-${index}.scope`,
+      }));
+      for (const thread of world.threads) scopeFiles(world, thread.unit!, 300);
+      const base = hostOf(world);
+      let inFlight = 0;
+      let most = 0;
+      const host: CapacityHost = {
+        ...base,
+        readFile: (path) => {
+          inFlight += 1;
+          most = Math.max(most, inFlight);
+          return Promise.resolve().then(() => {
+            inFlight -= 1;
+            return base.readFile(path);
+          });
+        },
+      };
+      const observer = yield* observerFor(world, undefined, host);
+      const reading = yield* observer.enforceReading(world.threads.map((thread) => thread.id));
+      assert.deepStrictEqual(
+        [...(reading.facts?.demand.values() ?? [])],
+        world.threads.map(() => 300),
+      );
+      // Four files per agent, all asked before the first answer.
+      assert.isAtLeast(most, 4 * world.threads.length);
     }),
   );
 

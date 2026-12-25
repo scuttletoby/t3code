@@ -100,7 +100,7 @@ function withoutCap(
  * The level of one read: the worse PSI of machine (less a cgroup at its own limit, `capPsi`, but
  * not for the severe line) and box. Swap counts by trend only where there is no PSI: nearly full
  * and filling is elevated, filling never calm, no previous read an unknown trend. `unread`: a part
- * could not be read (elevated at once, see `nextPressure`).
+ * could not be read (elevated at once). `signals`: what set the level, for the log only.
  */
 export function rawLevel(
   rule: PressureRule,
@@ -112,23 +112,32 @@ export function rawLevel(
   readonly calm: boolean;
   readonly trendKnown: boolean;
   readonly unread: boolean;
+  readonly signals: ReadonlyArray<string>;
 } {
   const { elevated, severe, calm } = rule;
   const { swap, osLevel } = readings;
-  const psiReads = [readings.psi, readings.boxPsi].filter(
-    (psi): psi is CapacityPsi => typeof psi === "object" && psi !== null,
-  );
   const softReads = [withoutCap(readings.psi, readings.capPsi), readings.boxPsi].filter(
     (psi): psi is CapacityPsi => typeof psi === "object" && psi !== null,
   );
   const psiUnreadable = readings.psi === "unreadable" || readings.boxPsi === "unreadable";
   const available100 = readings.availableMb * 100;
-  if (
-    psiReads.some((psi) => psi.fullAvg10Pct >= severe.psiFullAvg10Pct) ||
-    available100 < marginMb * severe.availableBelowMarginPercent ||
-    osLevel === "severe"
-  ) {
-    return { level: "severe", calm: false, trendKnown: true, unread: false };
+  const available = (percent: number) =>
+    `available ${Math.floor(readings.availableMb)} MB < ${percent}% of margin ${marginMb} MB`;
+  const severeSignals = [
+    ...psiSignals(readings, "full", severe.psiFullAvg10Pct, false),
+    ...(available100 < marginMb * severe.availableBelowMarginPercent
+      ? [available(severe.availableBelowMarginPercent)]
+      : []),
+    ...(osLevel === "severe" ? ["os level severe"] : []),
+  ];
+  if (severeSignals.length > 0) {
+    return {
+      level: "severe",
+      calm: false,
+      trendKnown: true,
+      unread: false,
+      signals: severeSignals,
+    };
   }
   const swapRead = typeof swap === "object" && swap !== null && readings.psi === null ? swap : null;
   const trendKnown = swapRead === null || isFiniteNumber(previousSwapFreeMb);
@@ -137,21 +146,35 @@ export function rawLevel(
     isFiniteNumber(previousSwapFreeMb) &&
     previousSwapFreeMb - swapRead.freeMb > rule.swapFillingMb;
   if (psiUnreadable || swap === "unreadable" || osLevel === "unreadable") {
-    return { level: "elevated", calm: false, trendKnown: true, unread: true };
+    const signals = [
+      ...(readings.psi === "unreadable" ? ["machine psi unread"] : []),
+      ...(readings.boxPsi === "unreadable" ? ["box psi unread"] : []),
+      ...(swap === "unreadable" ? ["swap unread"] : []),
+      ...(osLevel === "unreadable" ? ["os level unread"] : []),
+    ];
+    return { level: "elevated", calm: false, trendKnown: true, unread: true, signals };
   }
-  if (
-    osLevel === "elevated" ||
-    softReads.some(
-      (psi) =>
-        psi.someAvg10Pct >= elevated.psiSomeAvg10Pct ||
-        psi.fullAvg10Pct >= elevated.psiFullAvg10Pct,
-    ) ||
-    available100 < marginMb * elevated.availableBelowMarginPercent ||
-    (filling &&
-      swapRead !== null &&
-      swapRead.freeMb * 100 < swapRead.totalMb * elevated.swapFreeBelowPercent)
-  ) {
-    return { level: "elevated", calm: false, trendKnown: true, unread: false };
+  const elevatedSignals = [
+    ...(osLevel === "elevated" ? ["os level elevated"] : []),
+    ...psiSignals(readings, "some", elevated.psiSomeAvg10Pct, true),
+    ...psiSignals(readings, "full", elevated.psiFullAvg10Pct, true),
+    ...(available100 < marginMb * elevated.availableBelowMarginPercent
+      ? [available(elevated.availableBelowMarginPercent)]
+      : []),
+    ...(filling &&
+    swapRead !== null &&
+    swapRead.freeMb * 100 < swapRead.totalMb * elevated.swapFreeBelowPercent
+      ? [`swap filling, ${Math.floor(swapRead.freeMb)} of ${Math.floor(swapRead.totalMb)} MB free`]
+      : []),
+  ];
+  if (elevatedSignals.length > 0) {
+    return {
+      level: "elevated",
+      calm: false,
+      trendKnown: true,
+      unread: false,
+      signals: elevatedSignals,
+    };
   }
   const quiet =
     softReads.every(
@@ -159,7 +182,31 @@ export function rawLevel(
     ) &&
     available100 >= marginMb * calm.availableAtLeastMarginPercent &&
     !filling;
-  return { level: "ok", calm: quiet, trendKnown, unread: false };
+  return { level: "ok", calm: quiet, trendKnown, unread: false, signals: [] };
+}
+
+/**
+ * The machine's and the box's PSI `line` at or over `limit`, as log text (`soft`: the machine's
+ * less a cgroup at its own limit, as the elevated line reads it; the severe line reads it whole).
+ */
+function psiSignals(
+  readings: PressureReadings,
+  line: "some" | "full",
+  limit: number,
+  soft: boolean,
+): ReadonlyArray<string> {
+  const key = line === "some" ? "someAvg10Pct" : "fullAvg10Pct";
+  const machine = soft ? withoutCap(readings.psi, readings.capPsi) : readings.psi;
+  return (
+    [
+      ["machine", machine],
+      ["box", readings.boxPsi],
+    ] as const
+  ).flatMap(([where, psi]) =>
+    typeof psi === "object" && psi !== null && psi[key] >= limit
+      ? [`${where} psi ${line} ${psi[key]}% >= ${limit}%`]
+      : [],
+  );
 }
 
 /**
