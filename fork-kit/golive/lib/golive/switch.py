@@ -22,7 +22,7 @@ which gives a stop time to put T3 back; the `t3` children die with the run (live
 
 Every change is made inside a journalled step (journal.py); the refusals all come first.
 """
-import contextlib, datetime, fcntl, hashlib, json, math, os, re, shutil, signal, sys, time
+import contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shutil, signal, sys, time
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
     prune, rehearse as rehearse_mod, stage as stage_mod
@@ -1004,6 +1004,10 @@ def _said_to(out):
 
 
 UPDATE_ORIGINS = ('manual', 'automatic')
+_PID_RE = re.compile(r'\(pid (\d+)\)$')
+_UPDATE_COMMANDS = frozenset({'switch', 'copy', 'rehearse', 'prune'})
+TAKEOVER_WAIT = 15.0  # seconds manual update-request waits for a superseded quiet-wait run to release its locks
+TAKEOVER_POLL = 0.05  # seconds between lock polls while waiting for a superseded quiet-wait run
 
 
 @contextlib.contextmanager
@@ -1012,7 +1016,7 @@ def rollout_lock(state_dir, owner_label='rollout'):
     switch) runs at a time, even across phases where `journal.lock` is released between sub-runs."""
     os.makedirs(state_dir, mode=0o700, exist_ok=True)
     path = os.path.join(state_dir, ROLLOUT_LOCK)
-    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1032,27 +1036,167 @@ def rollout_lock(state_dir, owner_label='rollout'):
         os.close(fd)
 
 
-def _rollout_busy(state_dir):
-    """If a rollout holds `<stateDir>/rollout.lock`, return a short description; else None. Never creates files."""
+def _rollout_lock_info(state_dir):
+    """If a rollout holds `<stateDir>/rollout.lock`, return `(detail, pid)`; else None. Never creates files."""
     path = os.path.join(state_dir, ROLLOUT_LOCK)
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except FileNotFoundError:
         return None
     except OSError as e:
-        return f'cannot check {path}: {e}'
+        return f'cannot check {path}: {e}', None
     try:
         try:
             fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
             return None
-        except BlockingIOError:
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return f'cannot check {path}: {e}', None
             try:
                 holder = os.read(fd, 200).decode('utf-8', errors='replace').strip()
             except OSError:
                 holder = ''
-            return f'another golive rollout is active{": " + holder if holder else ""}'
+            m = _PID_RE.search(holder)
+            pid = int(m.group(1)) if m else None
+            return f'another golive rollout is active{": " + holder if holder else ""}', pid
     finally:
         os.close(fd)
+
+
+def _rollout_busy(state_dir):
+    """If a rollout holds `<stateDir>/rollout.lock`, return a short description; else None. Never creates files."""
+    info = _rollout_lock_info(state_dir)
+    return info[0] if info is not None else None
+
+
+def _journal_busy(state_dir):
+    """If an exclusive run holds `<stateDir>/lock`, return `(detail, pid, command)`; else None. Never creates files."""
+    path = os.path.join(state_dir, 'lock')
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return None
+    except PermissionError as e:
+        if journal.wrong_owner(state_dir):
+            return None  # let journal.lock surface its WrongUser fix message
+        return f'cannot check {path}: {e}', None, None
+    except OSError as e:
+        return f'cannot check {path}: {e}', None, None
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return None
+        except OSError as e:
+            if e.errno not in (errno.EAGAIN, errno.EACCES, errno.EWOULDBLOCK):
+                return f'cannot check {path}: {e}', None, None
+            detail = journal._holder_text(fd, wanted_exclusive=False)
+            pid, cmd = None, None
+            try:
+                holder = json.loads(os.pread(fd, 4096, 0) or b'null')
+            except (OSError, ValueError):
+                holder = None
+            if isinstance(holder, dict) and isinstance(holder.get('pid'), int) and journal._alive(holder['pid']):
+                pid = holder['pid']
+                cmd = holder.get('command') if isinstance(holder.get('command'), str) else None
+            return detail, pid, cmd
+    finally:
+        os.close(fd)
+
+
+def _active_locks(state_dir):
+    """Snapshot of active exclusive locks on `state_dir`, or None when neither rollout.lock nor lock is held."""
+    r = _rollout_lock_info(state_dir)
+    j = _journal_busy(state_dir)
+    if r is None and j is None:
+        return None
+    return {'rollout': r, 'journal': j}
+
+
+def _active_lock_pids(state_dir):
+    """Holder PIDs for currently held rollout.lock / lock (None entry if unreadable), or [] when idle."""
+    locks = _active_locks(state_dir)
+    if locks is None:
+        return []
+    pids = []
+    if locks['rollout'] is not None:
+        pids.append(locks['rollout'][1])
+    if locks['journal'] is not None:
+        pids.append(locks['journal'][1])
+    return pids
+
+
+def _format_busy_text(detail, manual):
+    """For a manual update click refused by an active update past the quiet wait, say plainly that an update is
+    already happening while keeping the lock-holder detail."""
+    if not manual:
+        return detail
+    if detail.startswith(('another golive rollout is active', 'a golive run is just starting')):
+        return f'an update is already happening ({detail})'
+    prefix = 'another golive run is active: '
+    if detail.startswith(prefix):
+        cmd = detail[len(prefix):].split(' ', 1)[0]
+        if cmd in _UPDATE_COMMANDS:
+            return f'an update is already happening ({detail})'
+    return detail
+
+
+def _busy_refusal(locks, manual):
+    detail = locks['rollout'][0] if locks['rollout'] is not None else locks['journal'][0]
+    return _format_busy_text(detail, manual)
+
+
+def _pre_takeover_problem(cfg, adapter, asked):
+    """Fast read-only checks before taking over a waiting automatic run, so an obviously invalid manual request
+    (already-live version, downgrade, unstaged in pinned mode, unpublished release) never cancels a valid wait."""
+    try:
+        svc = adapter.service()
+        if svc['active']:
+            server = live.live_server(cfg.home, svc['mainPid'])
+            order = live.compare_versions(asked, server['version'])
+            if order == 0:
+                return f't3 {asked} already runs here'
+            if order < 0:
+                return (f't3 {asked} is older than the live t3 {server["version"]}: '
+                        'use `t3-golive back` for a downgrade')
+    except (osadapter.AdapterError, live.NotLive):
+        pass
+    try:
+        live.staged_build(cfg.stage_dir, asked)
+    except live.NotLive as e:
+        if not cfg.release_base_url:
+            return str(e)
+        why = stage_mod.published(cfg, asked)
+        if why is not None:
+            return why
+    return None
+
+
+def _takeover_quiet_wait(cfg, adapter, asked):
+    """If an active run holds rollout.lock or lock, take over ONLY if that run is still waiting for a quiet point.
+    Returns None once locks are free so the manual request can start; otherwise returns a refusal message without
+    disturbing a run that is already past the quiet wait."""
+    locks = _active_locks(cfg.state_dir)
+    if locks is None:
+        return None
+    if coldcopy.quiet_wait_holder(cfg.state_dir) is None:
+        return _busy_refusal(locks, manual=True)
+    why = _pre_takeover_problem(cfg, adapter, asked)
+    if why is not None:
+        return why
+    status, _ = coldcopy.claim_quiet_takeover(cfg.state_dir, lambda: _active_lock_pids(cfg.state_dir), target=asked)
+    if status == 'free':
+        return None
+    if status != 'claimed':
+        now_locks = _active_locks(cfg.state_dir)
+        return None if now_locks is None else _busy_refusal(now_locks, manual=True)
+    deadline = time.monotonic() + TAKEOVER_WAIT
+    while True:
+        now_locks = _active_locks(cfg.state_dir)
+        if now_locks is None:
+            return None
+        if time.monotonic() >= deadline:
+            return f'{_busy_refusal(now_locks, manual=True)}; waited {TAKEOVER_WAIT:g} s for the quiet wait to stop'
+        time.sleep(min(TAKEOVER_POLL, max(0.0, deadline - time.monotonic())))
 
 
 def _find_live_copy(cfg, live_version):
@@ -1127,7 +1271,7 @@ def _rollout_precheck(cfg, adapter, asked, manual):
                 return None, (f't3 {asked} is older than the live t3 {server["version"]}: '
                               'use `t3-golive back` for a downgrade')
     except journal.Busy as e:
-        return None, str(e)
+        return None, _format_busy_text(str(e), manual)
     try:
         live.staged_build(cfg.stage_dir, asked)
     except live.NotLive:  # the rollout downloads it: refuse now (T3 shows why) what it could not find there
@@ -1321,9 +1465,14 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
     manual = origin == 'manual'
     if not manual and target_cfg.quiet_command is None:
         return refuse('automatic updates wait for a quiet point, and the machine file has no golive.quietCommand')
-    busy = _rollout_busy(target_cfg.state_dir)
-    if busy is not None:
-        return refuse(busy)
+    locks = _active_locks(target_cfg.state_dir)
+    if locks is not None:
+        if manual:
+            why = _takeover_quiet_wait(target_cfg, adapter, asked)
+            if why is not None:
+                return refuse(why)
+        else:
+            return refuse(_busy_refusal(locks, manual=False))
     # Fast path: if already staged and either rehearsed or migrations are identical, launch switch directly.
     try:
         binary, sha = live.staged_build(target_cfg.stage_dir, asked)
@@ -1334,7 +1483,10 @@ def update_request(cfg, adapter, env, out=sys.stdout, err=sys.stderr):
         if result.get('nothing') == 'already-on-target':
             return refuse(f't3 {asked} already runs here')
         if code != 0:
-            failed = [f'{c["name"]}: {c["detail"]}' for c in result['checks'] if not c['ok']]
+            failed_checks = [c for c in result['checks'] if not c['ok']]
+            if len(failed_checks) == 1 and failed_checks[0]['name'] == 'one run at a time' and not result['info']:
+                return refuse(_format_busy_text(failed_checks[0]['detail'], manual))
+            failed = [f'{c["name"]}: {c["detail"]}' for c in failed_checks]
             return refuse('; '.join(failed + result['info']) or 'the check refused')
         try:
             passed_rehearsal(target_cfg, result['live']['version'], sha)
