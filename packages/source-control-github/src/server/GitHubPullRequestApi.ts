@@ -1282,7 +1282,10 @@ function resolveGitHubMergeMethod(
 
 interface MergeRuleRef {
   readonly rules?: PullRequestMergeRules | null | undefined;
-  readonly refUpdateRule?: { readonly requiresLinearHistory: boolean } | null | undefined;
+  readonly refUpdateRule?:
+    | { readonly requiresLinearHistory?: boolean | undefined }
+    | null
+    | undefined;
 }
 
 // graphqlgen omits introspection fields. GHES 3.12 added this type alongside review
@@ -2174,7 +2177,7 @@ export const make = Effect.gen(function* () {
         );
         core = {
           ...core,
-          ...pullRequestChecksFromContexts(all.contexts),
+          ...pullRequestChecksFromContexts(all.contexts, core.requiredChecks),
           checksTruncated: all.truncated,
         };
       }

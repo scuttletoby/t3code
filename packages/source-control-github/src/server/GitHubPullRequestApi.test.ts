@@ -2876,6 +2876,9 @@ layer("GitHubPullRequestApi.layer", (it) => {
       const cli = yield* GitHubPullRequestApi.GitHubPullRequestApi;
       const read = cli.listWorkflowRunsRequiringApproval(workflowApprovalInput);
 
+      const approvalHeaders = { etag: '"approval-page"' };
+      const emptyPage = output(encodeJson(workflowRuns([])), false, false, approvalHeaders);
+      mockedExecute.mockReturnValueOnce(Effect.succeed(emptyPage));
       expect(yield* read).toEqual([]);
       expect(
         yield* read.pipe(
@@ -2895,6 +2898,10 @@ layer("GitHubPullRequestApi.layer", (it) => {
       ).toEqual([]);
 
       expect(restCallsTo("actions/runs?")).toHaveLength(1);
+      const unchanged = output("", false, false, {}, 304);
+      mockedExecute.mockReturnValueOnce(Effect.succeed(unchanged));
+      assert.deepStrictEqual(yield* read, []);
+      expect(callAt(1)).toMatchObject({ ifNoneMatch: '"approval-page"' });
       expect(variablesOf("PullRequestHeads")).toEqual([]);
     }),
   );
@@ -3745,7 +3752,7 @@ layer("GitHubPullRequestApi.layer", (it) => {
         expect(detail.checks.map((check) => check.name).sort()).toEqual(["first", "last"]);
         expect(detail.checksState).toBe("failing");
         expect(detail.checksTruncated).toBe(false);
-        expect(variablesOf("CheckContexts").map((v) => v["after"])).toEqual([null, "c1"]);
+        expect(variablesOf("PullRequestCheckContexts").map((v) => v["after"])).toEqual([null, "c1"]);
         const reviewers = refused ? [100, 0] : [100];
         expect(variablesOf("PullRequestOverview").map((v) => v["requestedReviewers"])).toEqual(
           reviewers,
