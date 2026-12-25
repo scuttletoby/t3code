@@ -1,0 +1,4 @@
+{
+  "why": "The test's core fields carry the core read's requiredChecks (#2764, see gitHubPullRequestJson.ts's entry). Drop this seam with that one.",
+  "added": ["requiredChecks: { names: [], complete: true },"]
+}
