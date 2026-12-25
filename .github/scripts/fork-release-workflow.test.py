@@ -107,7 +107,18 @@ check("route has no token and never fails the release",
 check("of this workflow's own jobs only release_watch may cancel the run (actions: write; tests calls fork-tests.yml)",
       jobs["release_watch"].get("permissions") == {"actions": "write"}
       and [j for j, job in jobs.items() if (job.get("permissions") or {}).get("actions") == "write"]
-      == ["tests", "release_watch"])
+      == ["tests", "release_watch", "follow_up_end"])
+# #2713: a follow-up's end starts no workflow_run (its run is made with fork-fleet.yml's token), so
+# its last job dispatches fork-fleet.yml itself: no checkout, no code, only that dispatch.
+end_job = jobs["follow_up_end"]
+end_run = " ".join(str(s.get("run", "")) for s in end_job["steps"])
+check("follow_up_end only dispatches fork-fleet.yml with this run's id, after every job a follow-up runs",
+      end_job.get("permissions") == {"actions": "write"} and len(end_job["steps"]) == 1
+      and "actions/workflows/fork-fleet.yml/dispatches" in end_run and "inputs[after_run]=$RUN_ID" in end_run
+      and (end_job["steps"][0].get("env") or {}).get("RUN_ID") == "${{ github.run_id }}"
+      and set(end_job["needs"]) == {"preflight", "route", "release_watch", "build_bundle", "desktop_mac_arm64",
+                                    "verify_mac_signature", "publish_macos"},
+      str(end_job.get("needs")))
 attempt = "needs.route.outputs.attempt == github.run_attempt && "
 check("release_watch runs in route's own attempt only (a re-run of failed jobs has no Mac job to wait for)",
       jobs["release_watch"].get("if")
@@ -509,6 +520,12 @@ check("job graph: macOS deferred or lost still publishes (assemble's carry step 
       and f_finish["publish_macos"] == "success"
       and all(r == "skipped" for j, r in f_done.items() if j != "preflight"),
       f"defer={push_defer} build={f_build} finish={f_finish} done={f_done}")
+f_cancel = eval_release_dag("workflow_dispatch", inputs=follow, preflight_outputs={"macos": "build"}, cancelled=True)
+check("job graph: a follow-up hands every end but done to macos_follow (green, red, cancelled, finish); no other run does",
+      all(r["follow_up_end"] == "success" for r in (f_build, f_red, f_cancel, f_finish))
+      and f_done["follow_up_end"] == "skipped"
+      and all(r["follow_up_end"] == "skipped" for r in (push_run, push_defer, disp_pub, call_pub)),
+      f"cancel={f_cancel} done={f_done}")
 check("job graph: push to main publishes despite skipped tests; already_released, failures, cancel, and dispatch/call publish rules hold",
       push_run["tests"] == "skipped" and push_run["assemble"] == "success" and push_run["publish"] == "success"
       and push_done["build_bundle"] == "skipped" and push_done["assemble"] == "skipped" and push_done["publish"] == "skipped"
