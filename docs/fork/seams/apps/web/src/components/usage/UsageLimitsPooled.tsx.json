@@ -1,5 +1,5 @@
 {
-  "why": "The Usage tab's limits (fork issues 1146 & 1553) fold linked-machine readings into upstream's per-provider pooled bars (deduped, freshest reading wins, no separate card): one namespace import, one hook call and presentations binding before upstream's pool collection, and one combined reset-credits element under each provider section (#2108), which also names each account's reset where a combined bar's accounts reset at different times (#2315); all inert while the server it is connected to has no linked machine (components/fork/fleetUsage). One provider's accounts combine into one bar (fork issue 2108): upstream's pool list and notice list each pass through one fork function (combinePoolAccounts, withoutCoveredNotices), which replaces those two upstream lines.",
+  "why": "The Usage tab's limits (fork issues 1146 & 1553) fold linked-machine readings into upstream's per-provider pooled bars (deduped, freshest reading wins, no separate card): one namespace import, one hook call and presentations binding before upstream's pool collection, and one combined reset-credits element under each provider section (#2108), which also names each account's reset where a combined bar's accounts reset at different times (#2315); all inert while the server it is connected to has no linked machine (components/fork/fleetUsage). One provider's accounts combine into one bar (fork issue 2108): upstream's pool list and notice list each pass through one fork function (combinePoolAccounts, withoutCoveredNotices), which replaces those two upstream lines. Fork issue #2748 delegates UsageLimitsPooled rendering to `ForkFleetUsage.renderLimits(presentations, now)` for the unified multi-subscription 2x2 card layout, internal weighted plan splits, 4-color pace pill, shorthand rail, and hover-bridge reset popovers.",
   "added": [
     "import * as ForkFleetUsage from \"../fork/fleetUsage/ForkFleetUsage\"; // Fork (fleet usage)",
     "const forkFleet = ForkFleetUsage.useFleetUsage(presentations, now); // Fork (fleet usage)",
@@ -10,5 +10,12 @@
     "now,",
     "); // Fork (combined usage bars)",
     "const notices = collectLimitNotices(ForkFleetUsage.withoutCoveredNotices(presentations), m); // Fork (combined usage bars)"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-25",
+    "added": [
+      "const forkLimits = ForkFleetUsage.renderLimits(presentations, now); // Fork (limits)",
+      "if (forkLimits !== null) return forkLimits; // Fork (limits)"
+    ]
+  }
 }
