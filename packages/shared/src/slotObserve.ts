@@ -98,6 +98,9 @@ export function slotRuleObservation(input: {
     costMb: Math.max(0, Math.round(decision.costMb)),
     pieces: input.pieces,
     readings: input.readings,
+    ...(decision.level === "ok" || decision.signals.length === 0
+      ? {}
+      : { signals: [...decision.signals] }),
   };
 }
 
