@@ -191,10 +191,12 @@ function cgroupPath(path: string): string | null {
 
 /** Only a file that does not exist rules a version out; a failed read leaves it unknown. */
 async function cgroupVersion(host: CapacityHost): Promise<CapacityCgroup> {
-  const v2 = await readText(host, `${CGROUP}/cgroup.controllers`);
+  const [v2, v1] = await Promise.all([
+    readText(host, `${CGROUP}/cgroup.controllers`),
+    readText(host, `${CGROUP}/memory/memory.stat`),
+  ]);
   if ("text" in v2) return "v2";
   if (v2.error !== "missing") return "unreadable";
-  const v1 = await readText(host, `${CGROUP}/memory/memory.stat`);
   if ("text" in v1) return "v1";
   return v1.error === "missing" ? null : "unreadable";
 }
@@ -218,8 +220,10 @@ async function containerMemory(
     if (/^max\n?$/.test(max.text)) return null;
     const limitBytes = oneNumber(max.text);
     if (limitBytes === null) return "unreadable";
-    const current = await textOf(host, `${CGROUP}/memory.current`);
-    const stat = await textOf(host, `${CGROUP}/memory.stat`);
+    const [current, stat] = await Promise.all([
+      textOf(host, `${CGROUP}/memory.current`),
+      textOf(host, `${CGROUP}/memory.stat`),
+    ]);
     return { limitBytes, usedBytes: cgroupHeldBytes(current, stat) };
   }
   if (cgroup === "v1") {
@@ -230,8 +234,10 @@ async function containerMemory(
     const limitBytes = oneNumber(limit.text);
     if (limitBytes === null) return "unreadable";
     if (totalBytes !== null && limitBytes >= totalBytes) return null;
-    const current = await textOf(host, `${CGROUP}/memory/memory.usage_in_bytes`);
-    const stat = await textOf(host, `${CGROUP}/memory/memory.stat`);
+    const [current, stat] = await Promise.all([
+      textOf(host, `${CGROUP}/memory/memory.usage_in_bytes`),
+      textOf(host, `${CGROUP}/memory/memory.stat`),
+    ]);
     return { limitBytes, usedBytes: cgroupHeldBytes(current, stat, true) };
   }
   return null;
@@ -270,11 +276,18 @@ const NO_DEMAND: CapacityGap = {
 };
 
 async function readLinux(host: CapacityHost): Promise<MachineReadings> {
-  const meminfo = (await textOf(host, "/proc/meminfo")) ?? "";
+  const [meminfoText, cgroup, psiRead] = await Promise.all([
+    textOf(host, "/proc/meminfo"),
+    cgroupVersion(host),
+    readText(host, "/proc/pressure/memory"),
+  ]);
+  const meminfo = meminfoText ?? "";
   let totalBytes = meminfoBytes(meminfo, "MemTotal");
   let availableBytes = meminfoBytes(meminfo, "MemAvailable");
-  const cgroup = await cgroupVersion(host);
-  const container = await containerMemory(host, cgroup, totalBytes);
+  const [container, cpus] = await Promise.all([
+    containerMemory(host, cgroup, totalBytes),
+    containerCpus(host, cgroup),
+  ]);
   if (container === "unreadable") availableBytes = null;
   else if (container !== null) {
     if (totalBytes !== null) totalBytes = Math.min(totalBytes, container.limitBytes);
@@ -296,8 +309,7 @@ async function readLinux(host: CapacityHost): Promise<MachineReadings> {
         : { totalMb: swapTotal, freeMb: swapFree };
 
   // psi=0 or CONFIG_PSI_DEFAULT_DISABLED: the file is there but EOPNOTSUPP; the machine has no PSI.
-  const psi = psiOf(await readText(host, "/proc/pressure/memory"));
-  const cpus = await containerCpus(host, cgroup);
+  const psi = psiOf(psiRead);
   const hostCpus = cpuCoresOf(host);
   const cpuCores =
     cpus === "unreadable" || hostCpus === null
@@ -363,16 +375,17 @@ async function readDarwin(host: CapacityHost): Promise<MachineReadings> {
     NO_DEMAND,
   ];
   const totalBytes = nodeNumber(host.totalMemBytes);
-  const vmStat = await run(host, "/usr/bin/vm_stat", []);
+  const [vmStat, levelOutput] = await Promise.all([
+    run(host, "/usr/bin/vm_stat", []),
+    run(host, "/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"]),
+  ]);
   let availableBytes = vmStat === null ? null : darwinAvailableBytes(vmStat);
   if (availableBytes === null) {
     // Free pages alone: always less than really available, never more.
     availableBytes = nodeNumber(host.freeMemBytes);
     gaps.push({ reading: "available", instead: "vm_stat failed: free pages only (an under-read)" });
   }
-  const level = (
-    await run(host, "/usr/sbin/sysctl", ["-n", "kern.memorystatus_vm_pressure_level"])
-  )?.trim();
+  const level = levelOutput?.trim();
   const totalMb = mbOf(totalBytes);
   const availableMb = mbOf(availableBytes);
   return {
@@ -472,25 +485,38 @@ export async function withBoxLimits(
   const parts = cgroupPath(box)?.split("/").filter(Boolean);
   if (parts === undefined) return { ...machine, availableMb: null };
   let { totalMb, availableMb } = machine;
-  for (let depth = 1; depth <= parts.length; depth++) {
-    const base = `${CGROUP}/${parts.slice(0, depth).join("/")}`;
-    let limit: number | null = null;
-    let broken = false;
-    for (const file of ["memory.high", "memory.max"]) {
-      const read = await readText(host, `${base}/${file}`);
-      if ("error" in read) broken ||= read.error !== "missing";
-      else if (!/^max\n?$/.test(read.text)) {
-        const value = oneNumber(read.text);
-        if (value === null) broken = true;
-        else limit = Math.min(limit ?? value, value);
+  // Every level's limits at once; then the use of each level that has one, at once.
+  const levels = await Promise.all(
+    parts.map(async (_, index) => {
+      const base = `${CGROUP}/${parts.slice(0, index + 1).join("/")}`;
+      let limit: number | null = null;
+      let broken = false;
+      const reads = await Promise.all(
+        ["memory.high", "memory.max"].map((file) => readText(host, `${base}/${file}`)),
+      );
+      for (const read of reads) {
+        if ("error" in read) broken ||= read.error !== "missing";
+        else if (!/^max\n?$/.test(read.text)) {
+          const value = oneNumber(read.text);
+          if (value === null) broken = true;
+          else limit = Math.min(limit ?? value, value);
+        }
       }
-    }
+      const held =
+        limit === null
+          ? null
+          : cgroupHeldBytes(
+              ...(await Promise.all([
+                textOf(host, `${base}/memory.current`),
+                textOf(host, `${base}/memory.stat`),
+              ])),
+            );
+      return { limit, broken, held };
+    }),
+  );
+  for (const { limit, broken, held } of levels) {
     if (broken) availableMb = null;
     if (limit === null) continue;
-    const held = cgroupHeldBytes(
-      await textOf(host, `${base}/memory.current`),
-      await textOf(host, `${base}/memory.stat`),
-    );
     const roomMb = held === null ? null : mbOf(Math.max(0, limit - held));
     totalMb = totalMb === null ? null : Math.min(totalMb, mbOf(limit) ?? totalMb);
     availableMb = availableMb === null || roomMb === null ? null : Math.min(availableMb, roomMb);
@@ -524,6 +550,25 @@ export interface CgroupOoms {
 
 /** Cgroups read beside a box at most (a host with more is read up to this many, the rest not told apart). */
 const BESIDE_MAX = 512;
+/**
+ * Reads that do not wait on each other start together: on a busy server each read waits several
+ * event-loop turns, so a hundred in a row took seconds. Cgroups go this many at once (beside a
+ * box, or pieces), so a host with hundreds never holds hundreds of files open.
+ */
+export const CGROUPS_AT_ONCE = 64;
+
+/** `read` of every item, `size` at a time, in order. */
+export async function inGroups<A, B>(
+  items: ReadonlyArray<A>,
+  size: number,
+  read: (item: A) => Promise<B>,
+): Promise<Array<B>> {
+  const out: Array<B> = [];
+  for (let start = 0; start < items.length; start += size) {
+    out.push(...(await Promise.all(items.slice(start, start + size).map(read))));
+  }
+  return out;
+}
 
 /**
  * The `memory.events` OOM counts of every cgroup beside the root-to-`box` path, each for its whole
@@ -538,23 +583,31 @@ export async function readBesideOoms(
   if (cgroup !== "v2" || host.readDir === undefined) return null;
   const parts = cgroupPath(box)?.split("/").filter(Boolean);
   if (parts === undefined) return null;
-  const counts: Record<string, CgroupOoms> = {};
-  let read = 0;
-  for (let depth = 0; depth < parts.length; depth++) {
-    const parent = parts
+  const readDir = host.readDir;
+  const parents = parts.map((_, depth) =>
+    parts
       .slice(0, depth)
       .map((part) => `/${part}`)
-      .join("");
-    const names = await host.readDir(`${CGROUP}${parent}`);
+      .join(""),
+  );
+  // Every level listed at once, then the files read at once (in groups).
+  const listed = await Promise.all(parents.map((parent) => readDir(`${CGROUP}${parent}`)));
+  const paths: Array<string> = [];
+  for (const [depth, names] of listed.entries()) {
     for (const name of names ?? []) {
-      const path = cgroupPath(`${parent}/${name}`);
-      if (name === parts[depth] || path === null || read >= BESIDE_MAX) continue;
-      read += 1;
-      const text = await textOf(host, `${CGROUP}${path}/memory.events`);
-      const oom = text === null ? null : /^oom (\d+)$/m.exec(text);
-      const kills = text === null ? null : /^oom_kill (\d+)$/m.exec(text);
-      if (oom && kills) counts[path] = { oom: Number(oom[1]), kills: Number(kills[1]) };
+      const path = cgroupPath(`${parents[depth]}/${name}`);
+      if (name === parts[depth] || path === null || paths.length >= BESIDE_MAX) continue;
+      paths.push(path);
     }
+  }
+  const texts = await inGroups(paths, CGROUPS_AT_ONCE, (path) =>
+    textOf(host, `${CGROUP}${path}/memory.events`),
+  );
+  const counts: Record<string, CgroupOoms> = {};
+  for (const [index, text] of texts.entries()) {
+    const oom = text === null ? null : /^oom (\d+)$/m.exec(text);
+    const kills = text === null ? null : /^oom_kill (\d+)$/m.exec(text);
+    if (oom && kills) counts[paths[index]!] = { oom: Number(oom[1]), kills: Number(kills[1]) };
   }
   return counts;
 }
@@ -570,19 +623,18 @@ export async function readPieceDemand(
   if (cgroup === null || cgroup === "unreadable" || path === null) return unknown;
   const v2 = cgroup === "v2";
   const base = v2 ? `${CGROUP}${path}` : `${CGROUP}/memory${path}`;
-  const stat = await readText(host, `${base}/memory.stat`);
+  const [stat, swapText, currentText, peakText] = await Promise.all([
+    readText(host, `${base}/memory.stat`),
+    v2 ? textOf(host, `${base}/memory.swap.current`) : null,
+    textOf(host, `${base}/${v2 ? "memory.current" : "memory.usage_in_bytes"}`),
+    textOf(host, `${base}/${v2 ? "memory.peak" : "memory.max_usage_in_bytes"}`),
+  ]);
   if ("error" in stat) return stat.error === "missing" ? { gone: true } : unknown;
   const anon = statBytes(stat.text, v2 ? "anon" : "total_rss");
   const shmem = statBytes(stat.text, v2 ? "shmem" : "total_shmem");
-  const swap = v2
-    ? oneNumber(await textOf(host, `${base}/memory.swap.current`))
-    : statBytes(stat.text, "total_swap");
-  const current = oneNumber(
-    await textOf(host, `${base}/${v2 ? "memory.current" : "memory.usage_in_bytes"}`),
-  );
-  const peak = oneNumber(
-    await textOf(host, `${base}/${v2 ? "memory.peak" : "memory.max_usage_in_bytes"}`),
-  );
+  const swap = v2 ? oneNumber(swapText) : statBytes(stat.text, "total_swap");
+  const current = oneNumber(currentText);
+  const peak = oneNumber(peakText);
   return {
     gone: false,
     demandMb: anon === null || shmem === null ? null : mbOf(anon + shmem + (swap ?? 0)),
