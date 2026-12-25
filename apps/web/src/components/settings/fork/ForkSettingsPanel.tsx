@@ -53,6 +53,7 @@ import {
   UsagePacingPrimaryRows,
 } from "./UsagePacingSettings";
 import { SidebarMemoryRow } from "./SidebarMemorySettings";
+import { UsageLimitsSettingsSection } from "./UsageLimitsSettings";
 
 const PROJECT_ADVANCED_TARGET_IDS: ReadonlyArray<string> = [
   "mcp-profiles",
@@ -168,6 +169,7 @@ export function ForkSettingsPanel() {
         <SidebarMemoryRow />
         <AssistantLookRow />
       </SettingsSection>
+      <UsageLimitsSettingsSection />
       <ForkAdvancedSection
         summary="Models, tool profiles, host tools, placement, playtests, reserves, waits, armed PR sweep & tuning"
         targetIds={SERVER_ADVANCED_TARGET_IDS}

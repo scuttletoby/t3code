@@ -841,6 +841,8 @@ export function UsageLimitsPooled({
   const segmentPopoverActions = useRef<PopoverPrimitive.Root.Actions | null>(null);
   const forkFleet = ForkFleetUsage.useFleetUsage(presentations, now); // Fork (fleet usage)
   presentations = forkFleet.presentations; // Fork (fleet usage)
+  const forkLimits = ForkFleetUsage.renderLimits(presentations, now); // Fork (limits)
+  if (forkLimits !== null) return forkLimits; // Fork (limits)
   const pools = ForkFleetUsage.combinePoolAccounts(
     collectLimitPools(collectLimitAccounts(presentations), now),
     now,
