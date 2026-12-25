@@ -511,4 +511,20 @@ export const FORK_SETTINGS_SEARCH_ITEMS = [
     searchTerms: ["issues owner questions waiting on you decision inbox page"],
     environmentOnly: true,
   },
+  {
+    id: "usage-limits-hidden-windows",
+    title: "Hidden usage windows",
+    to: FORK_PAGE,
+    searchTerms: ["hiddenUsageWindows usage limits hide window bucket prefix 5-hour weekly"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
+  {
+    id: "usage-limits-plan-labels",
+    title: "Plan labels on Usage · Limits",
+    to: FORK_PAGE,
+    searchTerms: ["usagePlanLabels usage limits plan tier label override pro max"],
+    environmentOnly: true,
+    scope: "environment-defaults",
+  },
 ] as const;

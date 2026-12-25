@@ -76,6 +76,10 @@
       "value": 600000,
       "locked": true
     },
+    "hiddenUsageWindows": {
+      "value": [],
+      "locked": true
+    },
     "hostTools": {
       "value": {
         "computers": {},
@@ -207,6 +211,10 @@
       "locked": true
     },
     "usagePacingLowerEffort": {
+      "value": {},
+      "locked": true
+    },
+    "usagePlanLabels": {
       "value": {},
       "locked": true
     },
