@@ -531,6 +531,31 @@ const SlotUse = Schema.Struct({ used: NonNegativeInt, max: Schema.NullOr(NonNega
 
 const SlotAnswer = Schema.Literals(["allow", "refuse"]);
 
+const KitMb = Schema.optionalKey(Schema.NullOr(Schema.Int));
+const KitCount = Schema.optionalKey(Schema.NullOr(NonNegativeInt));
+
+/**
+ * The host kit's busy answer (`heavy facts`, free/v1): its reason, and its own numbers where it gives
+ * them (`memory`, `queue`; `null` or absent: not given, as by an older kit). MB, whole.
+ */
+export const SlotKitObservation = Schema.Struct({
+  detail: Schema.String,
+  availableMb: KitMb,
+  marginMb: KitMb,
+  /** What its live pieces still owe (agents, heavy jobs, other users'), and its reservations' hold. */
+  owedMb: KitMb,
+  holdMb: KitMb,
+  /** The cost it charged this start (its learned cost, or T3's `--mb` when larger). */
+  costMb: KitMb,
+  freeMb: KitMb,
+  level: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /** Its queue: heavy jobs running and waiting, and the agents it counts (every agent scope). */
+  jobs: KitCount,
+  waiting: KitCount,
+  agents: KitCount,
+});
+export type SlotKitObservation = typeof SlotKitObservation.Type;
+
 /** One slot decision with what the capacity rule would have answered (`observe` mode). */
 export const SlotRuleObservation = Schema.Struct({
   at: IsoDateTime,
@@ -552,6 +577,14 @@ export const SlotRuleObservation = Schema.Struct({
    * `failed`, `slow` (over the time limit) or `busy` (earlier reads still hang): the rule saw nothing.
    */
   readings: Schema.Literals(["ok", "failed", "slow", "busy"]),
+  /**
+   * What set a `level` that is not "ok": the signals this read tripped (PSI, available memory, swap,
+   * an unread part), or "held" while the level waits for its calm time. Absent at "ok" and in lines
+   * of older servers.
+   */
+  signals: Schema.optionalKey(Schema.Array(Schema.String)),
+  /** `reason: "kit"`: what the host kit said (absent in lines of older servers). */
+  kit: Schema.optionalKey(SlotKitObservation),
 });
 export type SlotRuleObservation = typeof SlotRuleObservation.Type;
 

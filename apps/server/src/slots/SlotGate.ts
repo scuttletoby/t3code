@@ -1332,14 +1332,17 @@ const make = Effect.gen(function* () {
     }
     if (answer.type !== "busy") return null;
     return {
-      type: "refuse",
-      rule: "capacity",
-      used: mb,
-      max: mb,
-      instanceId: input.targetInstanceId,
-      capacity: "kit",
-      detail: answer.reason,
-    } satisfies Extract<SlotDecision, { readonly type: "refuse" }>;
+      refusal: {
+        type: "refuse",
+        rule: "capacity",
+        used: mb,
+        max: mb,
+        instanceId: input.targetInstanceId,
+        capacity: "kit",
+        detail: answer.reason,
+      } satisfies Extract<SlotDecision, { readonly type: "refuse" }>,
+      said: answer.said ?? { detail: answer.reason },
+    };
   });
 
   /**
@@ -1392,18 +1395,18 @@ const make = Effect.gen(function* () {
               targetInstanceId !== undefined &&
               first?.admit === true &&
               ask.today[0] === "allow"
-                ? (yield* kitRefusal(
+                ? ((yield* kitRefusal(
                     kit,
                     { kind: ask.kind, targetInstanceId },
                     ask.starting.map((entry) => (entry === undefined ? {} : { kind: entry })),
                     0,
                     ask.today.length - 1,
-                  )) !== null
-                : false;
+                  ))?.said ?? null)
+                : null;
             return {
               answers: decisions.map((decision, index) => ({
                 decision,
-                kit: index === 0 && kitBusy,
+                kit: index === 0 ? kitBusy : null,
               })),
               readings,
             };
@@ -1576,7 +1579,7 @@ const make = Effect.gen(function* () {
           others.length,
           alsoNeeds.length,
         );
-        if (refused !== null) return asDecided(full(refused, 0), []);
+        if (refused !== null) return asDecided(full(refused.refusal, 0), []);
       }
       const token = yield* Ref.getAndUpdate(nextToken, (value) => value + 1);
       // A message into an idle thread names that thread at once, so no other caller counts its

@@ -350,16 +350,40 @@ function pressureOf(
   readings: Readings,
   marginMb: number,
   input: { readonly previous?: PressureState | null; readonly nowMs?: number },
-): PressureState {
-  const next = nextPressure(
-    rule.pressure,
-    rawLevel(rule.pressure, readings, marginMb, input.previous?.swapFreeMb),
-    input.previous,
-    input.nowMs,
-  );
+): { readonly pressure: PressureState; readonly signals: ReadonlyArray<string> } {
+  const raw = rawLevel(rule.pressure, readings, marginMb, input.previous?.swapFreeMb);
+  const next = nextPressure(rule.pressure, raw, input.previous, input.nowMs);
   // The swap free of this read, for the next one's trend (`swapFillingMb`).
   const swap = readings.swap;
-  return { ...next, swapFreeMb: typeof swap === "object" && swap !== null ? swap.freeMb : null };
+  const pressure = {
+    ...next,
+    swapFreeMb: typeof swap === "object" && swap !== null ? swap.freeMb : null,
+  };
+  return { pressure, signals: levelSignals(rule, raw.signals, pressure, input.nowMs) };
+}
+
+/**
+ * Why a level is not "ok", for the log: what this read tripped, else that it holds the level of
+ * earlier reads until the calm time has passed (how long it has been calm so far).
+ */
+function levelSignals(
+  rule: CapacityRule,
+  tripped: ReadonlyArray<string>,
+  pressure: PressureState,
+  nowMs: number | undefined,
+): ReadonlyArray<string> {
+  if (pressure.level === "ok") return [];
+  if (tripped.length > 0) return tripped;
+  const clearSeconds =
+    pressure.level === "severe"
+      ? rule.pressure.severeClearSeconds
+      : rule.pressure.elevatedClearSeconds;
+  const since = pressure.calmSinceMs;
+  return [
+    typeof since === "number" && typeof nowMs === "number" && since <= nowMs
+      ? `held: calm ${Math.floor((nowMs - since) / 1000)} s of ${clearSeconds} s`
+      : "held: not calm yet",
+  ];
 }
 
 /**
@@ -381,7 +405,7 @@ export function capacityLevel(
   const readings = readFacts(rule, input.facts);
   if (readings === null) return { ...unreadableLevel(input.previous), marginMb: null };
   const marginMb = marginOf(rule, readings, input.facts.pieceCaps === true);
-  const pressure = pressureOf(rule, readings, marginMb, input);
+  const { pressure } = pressureOf(rule, readings, marginMb, input);
   return { level: pressure.level, pressure, marginMb };
 }
 
@@ -407,6 +431,11 @@ export interface CapacityDecision {
   readonly owedMb: number | null;
   readonly reservedMb: number | null;
   readonly costMb: number;
+  /**
+   * What set a level that is not "ok" (`rawLevel`'s signals, or "held" while it waits for calm);
+   * empty at "ok". For the observe log only: no answer depends on it.
+   */
+  readonly signals: ReadonlyArray<string>;
 }
 
 /**
@@ -431,6 +460,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
       owedMb: null,
       reservedMb: null,
       costMb: cost.mb,
+      signals: ["readings unread"],
     };
   }
   const marginMb = marginOf(rule, readings, input.facts.pieceCaps === true);
@@ -447,7 +477,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
   });
   const { owedMb, debts } = owedOf(rule, live);
   const freeMb = readings.availableMb - marginMb - owedMb - readings.reservedMb;
-  const pressure = pressureOf(rule, readings, marginMb, input);
+  const { pressure, signals } = pressureOf(rule, readings, marginMb, input);
   const result = (admit: boolean, reason: CapacityReason): CapacityDecision => ({
     admit,
     reason,
@@ -459,6 +489,7 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
     owedMb,
     reservedMb: readings.reservedMb,
     costMb: cost.mb,
+    signals,
   });
 
   const groupLive = live.filter((piece) => piece.group === spec.group).length;

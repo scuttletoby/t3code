@@ -7,6 +7,7 @@
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
+import type { SlotKitObservation } from "@t3tools/contracts/waitFor";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -37,7 +38,8 @@ export type KitAnswer =
   /** No kit here: the gate's own rule alone decides, as before. */
   | { readonly type: "absent" }
   | { readonly type: "free" }
-  | { readonly type: "busy"; readonly reason: string }
+  /** `said`: the reason and the kit's own numbers, for the observe log. */
+  | { readonly type: "busy"; readonly reason: string; readonly said?: SlotKitObservation }
   /** A kit that gave no answer (unsafe path, timeout, a broken answer): the gate's rule decides. */
   | { readonly type: "unavailable"; readonly reason: string };
 
@@ -198,7 +200,11 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
     case "free":
       return { type: "free" } satisfies KitAnswer;
     case "busy":
-      return { type: "busy", reason: judged.reason } satisfies KitAnswer;
+      return {
+        type: "busy",
+        reason: judged.reason,
+        said: kitSaid(judged.reason, judged.facts),
+      } satisfies KitAnswer;
     default: {
       const said = stderr.trim().split(/\r?\n/u)[0]?.slice(0, 200);
       return {
@@ -208,6 +214,40 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
     }
   }
 });
+
+const objectAt = (value: unknown, key: string): Readonly<Record<string, unknown>> | null => {
+  const inner =
+    typeof value === "object" && value !== null ? (value as Record<string, unknown>)[key] : null;
+  return typeof inner === "object" && inner !== null && !Array.isArray(inner)
+    ? (inner as Record<string, unknown>)
+    : null;
+};
+const wholeMb = (value: unknown): number | null =>
+  typeof value === "number" && Number.isFinite(value) ? Math.round(value) : null;
+const count = (value: unknown): number | null =>
+  Number.isSafeInteger(value) && (value as number) >= 0 ? (value as number) : null;
+
+/**
+ * A busy answer's reason and the kit's own numbers (free/v1 `memory` and `queue`), so a refusal
+ * can be explained later. A number it does not give (an older kit) is `null`.
+ */
+const kitSaid = (reason: string, facts: Readonly<Record<string, unknown>>): SlotKitObservation => {
+  const memory = objectAt(facts, "memory");
+  const queue = objectAt(facts, "queue");
+  return {
+    detail: reason,
+    availableMb: wholeMb(memory?.availableMb),
+    marginMb: wholeMb(memory?.marginMb),
+    owedMb: wholeMb(memory?.owedMb),
+    holdMb: wholeMb(memory?.holdMb),
+    costMb: wholeMb(memory?.costMb),
+    freeMb: wholeMb(memory?.freeMb),
+    level: typeof facts.level === "string" ? facts.level.slice(0, 20) : null,
+    jobs: count(queue?.running),
+    waiting: count(queue?.waiting),
+    agents: count(queue?.agents),
+  };
+};
 
 /**
  * The learned cost per start in one `heavy facts --kind K` answer (`memory.costMb`: what that kind's

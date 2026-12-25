@@ -11,6 +11,7 @@ import {
   type CapacityFacts,
   parseCapacityRule,
 } from "./capacityRule.ts";
+import type { CapacityPsi } from "./capacityPressure.ts";
 import { type CapacityVectorsFile, runCapacityVector } from "./capacityVectors.ts";
 
 const vectorsFile = vectorsJson as unknown as CapacityVectorsFile;
@@ -237,6 +238,8 @@ describe("capacity rule", () => {
       nowMs: 5_000,
     });
     expect(first.pressure).toEqual({ level: "elevated", calmSinceMs: 5_000, swapFreeMb: 4096 });
+    // The log says what keeps the level up: this calm read holds the earlier level.
+    expect(first.signals).toEqual(["held: calm 0 s of 60 s"]);
     const second = capacityDecision(CAPACITY_RULE, {
       facts: calm,
       ask: { kind: "agent-light" },
@@ -244,6 +247,29 @@ describe("capacity rule", () => {
       nowMs: 65_000,
     });
     expect(second).toMatchObject({ admit: true, level: "ok", pressure: { calmSinceMs: null } });
+  });
+
+  it("a level that is not ok says what set it; ok says nothing", () => {
+    const at = (psi: CapacityPsi, boxPsi: CapacityPsi | "unreadable" | null = null) =>
+      capacityDecision(CAPACITY_RULE, {
+        facts: facts({ psi, boxPsi }),
+        ask: { kind: "agent-writer" },
+      });
+    expect(at({ someAvg10Pct: 30, fullAvg10Pct: 12 })).toMatchObject({
+      level: "severe",
+      signals: ["machine psi full 12% >= 10%"],
+    });
+    expect(
+      at({ someAvg10Pct: 0, fullAvg10Pct: 0 }, { someAvg10Pct: 15, fullAvg10Pct: 0 }),
+    ).toMatchObject({
+      level: "elevated",
+      signals: ["box psi some 15% >= 10%"],
+    });
+    expect(at({ someAvg10Pct: 0, fullAvg10Pct: 0 }, "unreadable")).toMatchObject({
+      level: "elevated",
+      signals: ["box psi unread"],
+    });
+    expect(at({ someAvg10Pct: 0, fullAvg10Pct: 0 })).toMatchObject({ level: "ok", signals: [] });
   });
 
   it("learns the swap trend on the first read: the calm wait starts there, ends on a known trend", () => {
