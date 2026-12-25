@@ -1,0 +1,10 @@
+{
+  "why": "Required checks that have not reported yet (#2764, see gitHubPullRequestJson.ts's entry): the merge rule ref's refUpdateRule may come without requiresLinearHistory (the core read asks it for requiredStatusCheckContexts only), and the check page reread passes the core's required checks to pullRequestChecksFromContexts. Drop this seam with that one.",
+  "added": [
+    "readonly refUpdateRule?:",
+    "| { readonly requiresLinearHistory?: boolean | undefined }",
+    "| null",
+    "| undefined;",
+    "...pullRequestChecksFromContexts(all.contexts, core.requiredChecks),"
+  ]
+}
