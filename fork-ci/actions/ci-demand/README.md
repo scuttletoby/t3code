@@ -290,7 +290,16 @@ tags; it is only read. Its GitHub reads are the release list and the newest issu
   naming the build the owner verified. `--smoke` is JSONL of `{"release", "at", "status": "passed"}`. Per file, in time
   order, a switch up from the release before installs every release it skipped: they count at that switch. A file's
   first record counts only its own release, as what ran before it is not known. The earliest time wins, and a row once
-  written stays when the journal is moved aside or trimmed.
+  written stays when the journal is moved aside or trimmed. The same record twice changes nothing.
+- **Modules.** With `module`, one repository releases several modules (tags such as `mod-a/v1.2.3+iabc`), the
+  pattern's group (else its match) in a tag names the module, and a release is its whole tag (`releaseTags` has no
+  group, and a tag `module` does not match is no release). Records name the whole tag: one append-only `--smoke` file
+  can hold every module. A skip counts only inside one module, in publish order (never by version number: one version
+  can have several builds). The release tags on one commit are one deploy: the first of them published holds the
+  `released` row (its changes), and its `verified` row comes once each module with a tag there has passed, through
+  any of its tags there, itself or through a later pass of that module; it counts at the latest of those modules. A
+  tag on a later commit is another deploy, even when it reaches the same changes. Without `module`, all releases are
+  one line, as before.
 - **Accepted.** From a launch record (`kind` writer, `issue`, `startedAt`) on, never made up for work without one. A
   merged change takes the earliest launch, before its merge, of a writer for itself or for an issue its commit names
   (in its subject's `(#N)` before its own number, or `Fixes #N`, `Closes #N`, `Resolves #N`, `Part of #N`) that no
@@ -319,7 +328,8 @@ tags; it is only read. Its GitHub reads are the release list and the newest issu
 }
 ```
 
-`releaseTags` is required (a pattern with one group at most); `notFrom` is optional.
+`releaseTags` is required (a pattern with one group at most); `notFrom` and `module` (a pattern with one group at
+most, for example `"^[^/]+"`) are optional.
 
 ## General vs project
 

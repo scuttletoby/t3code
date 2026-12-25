@@ -13,6 +13,17 @@ nothing.
 
 ## After ci/v14
 
+### ci-demand: `export.py` verifies the modules of one repository apart (#2740)
+
+New optional `ciDemand.export.module`: a pattern whose group (else match) in a release tag names the module, for a
+repository that releases several (`mod-a/v1.2.3+iabc`). With it a release is its whole tag (`releaseTags` has no
+group), a skipped release counts only inside its own module, in publish order, and the release tags on one commit are
+one deploy: its `verified` row comes once each of its modules has passed, at the latest of them. One append-only
+`--smoke` file of whole tags holds every module. Without it nothing changes.
+
+**Upgrade**: when you turn `module` on, delete `releases/<project>/verified.jsonl` once so it is made again from the
+smoke file: rows once written stay, and rows a shared list wrote across modules would stay too.
+
 ### ci-demand: `export.py` counts a launch only for its own repository (#2740)
 
 A slot-filler launch record now makes an `accepted` row only when its `repo`, else the `OWNER/NAME` given after its
