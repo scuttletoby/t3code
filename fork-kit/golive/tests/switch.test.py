@@ -877,7 +877,8 @@ class UpdateRequest(Published, SwitchBase):
         return switch.update_request(config.load(), self.adapter, env, out, out), out.getvalue()
 
     def detached(self):
-        return [c[2] for c in self.m.calls('fake-adapter-calls.jsonl') if c[0] == 'run_detached']
+        return [c[2] for c in self.m.calls('fake-adapter-calls.jsonl')
+                if c[0] == 'run_detached' and c[2][1:2] in (['switch'], ['rollout'])]
 
     def test_a_request_for_the_rehearsed_target_starts_the_switch_detached(self):
         self.rehearsed()
@@ -951,6 +952,329 @@ class UpdateRequest(Published, SwitchBase):
         self.assertEqual(self.detached(), [])
 
 
+class ManualTakeover(Published, SwitchBase):
+    """#2652: a manual update-request takes over an automatic run that is only waiting for a quiet point,
+    while never disturbing a run that has moved past the wait."""
+
+    def request(self, target=fx.TARGET, origin='manual'):
+        out = io.StringIO()
+        env = {'T3CODE_UPDATE_TARGET_VERSION': target, 'T3CODE_UPDATE_ORIGIN': origin}
+        return switch.update_request(config.load(), self.adapter, env, out, out), out.getvalue()
+
+    def detached(self):
+        return [c[2] for c in self.m.calls('fake-adapter-calls.jsonl')
+                if c[0] == 'run_detached' and c[2][1:2] in (['switch'], ['rollout'])]
+
+    def wait_until(self, predicate, timeout=5.0):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            val = predicate()
+            if val:
+                return val
+            time.sleep(0.01)
+        self.fail(f'condition not met within {timeout} s')
+
+    def start_bg(self, fn):
+        box = {'done': threading.Event(), 'result': None, 'exc': None}
+
+        def runner():
+            try:
+                box['result'] = fn()
+            except BaseException as e:
+                box['exc'] = e
+            finally:
+                box['done'].set()
+
+        t = threading.Thread(target=runner, daemon=True)
+        t.start()
+        self.addCleanup(lambda: t.join(timeout=5))
+        return box, t
+
+    def test_manual_request_takes_over_automatic_switch_waiting_for_quiet_same_and_newer_version(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        self.rehearsed()
+        self.m.write('quiet.code', '1')  # busy: automatic switch stays in wait_quiet
+        box, t = self.start_bg(lambda: switch.run_switch(config.load(), self.adapter, owner_says_go=False,
+                                                         say=lambda *_: None))
+        self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state))
+        # Same version manual click takes over cleanly.
+        code, out = self.request(target=fx.TARGET, origin='manual')
+        t.join(timeout=5)
+        self.assertEqual(code, 0, out)
+        self.assertIsInstance(box['exc'], coldcopy.QuietSuperseded)
+        self.assertIsNone(journal.unfinished(self.m.state))
+        self.assertEqual(self.last_run()['end']['result'], 'refused')
+        self.assertNotIn('stop', self.calls())
+        self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok']])
+
+        # Newer version manual click also takes over a waiting automatic switch targeting an older version.
+        newer = '0.2.0-nightly.20261221.9999.fork.2'
+        box2, t2 = self.start_bg(lambda: switch.run_switch(config.load(), self.adapter, owner_says_go=False,
+                                                           say=lambda *_: None))
+        self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state))
+        code, out = self.request(target=newer, origin='manual')
+        t2.join(timeout=5)
+        self.assertEqual(code, 0, out)
+        self.assertIsInstance(box2['exc'], coldcopy.QuietSuperseded)
+        self.assertIsNone(journal.unfinished(self.m.state))
+        self.assertEqual(self.detached()[-1],
+                         [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--owner-says-go', '--ssh-clients-ok'])
+
+    def test_manual_request_takes_over_automatic_rollout_waiting_in_copy_or_switch(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        self.m.write('quiet.code', '1')
+        cfg = config.load()
+        newer = '0.2.0-nightly.20261221.9999.fork.3'
+
+        # Case 1: automatic rollout waiting for quiet inside coldcopy.run_copy (holds rollout.lock + lock).
+        box, t = self.start_bg(lambda: switch.run_rollout(cfg, self.adapter, owner_says_go=False, say=lambda *_: None))
+        self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state))
+        self.assertIsNotNone(switch._rollout_busy(self.m.state))
+        code, out = self.request(target=newer, origin='manual')
+        t.join(timeout=5)
+        self.assertEqual(code, 0, out)
+        self.assertIsInstance(box['exc'], coldcopy.QuietSuperseded)
+        self.assertIsNone(switch._active_locks(self.m.state))
+        self.assertIsNone(journal.unfinished(self.m.state))
+        self.assertEqual(self.detached()[-1],
+                         [coldcopy.KIT_BIN, 'rollout', '--here', '--target', newer, '--owner-says-go', '--ssh-clients-ok'])
+
+        # Case 2: automatic rollout waiting for quiet inside switch.run_switch (rehearsal already passed).
+        self.rehearsed()
+        box2, t2 = self.start_bg(lambda: switch.run_rollout(cfg, self.adapter, owner_says_go=False, say=lambda *_: None))
+        self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state))
+        self.assertIsNotNone(switch._rollout_busy(self.m.state))
+        code, out = self.request(target=fx.TARGET, origin='manual')
+        t2.join(timeout=5)
+        self.assertEqual(code, 0, out)
+        self.assertIsInstance(box2['exc'], coldcopy.QuietSuperseded)
+        self.assertIsNone(switch._active_locks(self.m.state))
+        self.assertEqual(self.detached()[-1],
+                         [coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok'])
+
+    def test_cross_process_sigusr1_interrupts_slow_quiet_command_promptly(self):
+        self.rehearsed()
+        # A slow quiet probe (30 s): SIGUSR1 + interruptible subprocess must stop it within a second.
+        self.m.write('bin/quiet', f'#!{sys.executable} -I\nimport time\ntime.sleep(30)\n', mode=0o755)
+        child_script = self.m.write('wait-child.py', (
+            f'import sys\nsys.path[:0] = {[os.path.join(fx.KIT, "lib"), fx.COMMON]!r}\n'
+            'from golive import coldcopy, config, journal\n'
+            f'config.MACHINE_FILE = {config.MACHINE_FILE!r}\n'
+            f'config.MACHINE_OWNER = {os.getuid()!r}\n'
+            'cfg = config.load()\n'
+            'try:\n'
+            '    with journal.run(cfg.state_dir, "switch"):\n'
+            f'        coldcopy.wait_quiet(cfg, {fx.LIVE!r}, lambda *_: None)\n'
+            'except coldcopy.QuietSuperseded:\n'
+            '    sys.exit(42)\n'
+        ))
+        proc = subprocess.Popen([sys.executable, '-I', child_script], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        def _cleanup_proc():
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+            for stream in (proc.stdout, proc.stderr):
+                if stream is not None:
+                    stream.close()
+        self.addCleanup(_cleanup_proc)
+        rec = self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state))
+        self.assertEqual(rec['pid'], proc.pid)
+
+        started = time.monotonic()
+        code, out = self.request(target=fx.TARGET, origin='manual')
+        elapsed = time.monotonic() - started
+        rc = proc.wait(timeout=5)
+        self.assertEqual(code, 0, out)
+        self.assertEqual(rc, 42, f'child stderr: {proc.stderr.read().decode(errors="replace")}')
+        self.assertLess(elapsed, 5.0, f'takeover should interrupt slow quiet command immediately, took {elapsed:.2f}s')
+        self.assertIsNone(journal.unfinished(self.m.state))
+        self.assertEqual(self.last_run()['end']['result'], 'refused')
+
+    def test_manual_request_refuses_without_disturbing_run_past_quiet_wait(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        self.rehearsed()
+        entered_precopy, release_precopy = threading.Event(), threading.Event()
+        real_precopy = coldcopy.precopy
+
+        def gated_precopy(*a, **kw):
+            entered_precopy.set()
+            release_precopy.wait(timeout=5)
+            return real_precopy(*a, **kw)
+
+        with mock.patch.object(coldcopy, 'precopy', side_effect=gated_precopy):
+            box, t = self.start_bg(lambda: self.switch(owner_says_go=False))
+            self.assertTrue(entered_precopy.wait(timeout=5))
+            # Switch is past quiet wait (in pre-copy): manual click refuses clearly without disturbing it.
+            code, out = self.request(target=fx.TARGET, origin='manual')
+            release_precopy.set()
+            t.join(timeout=5)
+        self.assertEqual(code, 1)
+        self.assertIn('an update is already happening', out.splitlines()[0])
+        self.assertIn('another golive run is active: switch', out.splitlines()[0])
+        self.assertEqual(self.detached(), [])
+        self.assertIsNone(box['exc'])
+        self.assertEqual(box['result']['verified'], fx.TARGET)
+
+        # Active rollout past wait (e.g. staging/rehearsing or manual rollout): refuses clearly.
+        newer = '0.2.0-nightly.20261221.9999.fork.4'
+        with switch.rollout_lock(self.m.state, owner_label=f'rollout {newer}'):
+            code, out = self.request(target=newer, origin='manual')
+        self.assertEqual(code, 1)
+        self.assertIn('an update is already happening', out.splitlines()[0])
+        self.assertIn('another golive rollout is active', out.splitlines()[0])
+        self.assertEqual(self.detached(), [])
+
+        # Non-update command (rollback) keeps its plain busy text without calling it an update.
+        with journal.lock(self.m.state, 'back', exclusive=True):
+            code, out = self.request(target=newer, origin='manual')
+        self.assertEqual(code, 1)
+        self.assertIn('another golive run is active: back', out.splitlines()[0])
+        self.assertNotIn('an update is already happening', out.splitlines()[0])
+
+    def test_race_click_at_exact_moment_quiet_wait_ends(self):
+        self.rehearsed()
+
+        # Side A: automatic switch commits past quiet wait first; click arrives immediately after commit.
+        committed, release = threading.Event(), threading.Event()
+        real_commit = coldcopy._QuietWait.commit_or_abort
+
+        def commit_then_pause(qw):
+            superseded = real_commit(qw)
+            committed.set()
+            release.wait(timeout=5)
+            return superseded
+
+        with mock.patch.object(coldcopy._QuietWait, 'commit_or_abort', commit_then_pause):
+            box, t = self.start_bg(lambda: self.switch(owner_says_go=False))
+            self.assertTrue(committed.wait(timeout=5))
+            code, out = self.request(target=fx.TARGET, origin='manual')
+            release.set()
+            t.join(timeout=5)
+        self.assertEqual(code, 1)
+        self.assertIn('an update is already happening', out.splitlines()[0])
+        self.assertEqual(self.detached(), [])
+        self.assertIsNone(box['exc'])
+        self.assertEqual(box['result']['verified'], fx.TARGET)
+
+        # Side B: manual click claims takeover right after quiet samples succeed, just before commit_or_abort.
+        self.m.t3_home(fx.LIVE)
+        self.m.unit()
+        self.m.set_report(self.before)
+        self.rehearsed()
+        before_commit, allow_commit = threading.Event(), threading.Event()
+        commit_called = False
+
+        def pause_then_commit(qw):
+            nonlocal commit_called
+            if not commit_called:
+                commit_called = True
+                before_commit.set()
+                allow_commit.wait(timeout=5)
+            return real_commit(qw)
+
+        with mock.patch.object(coldcopy._QuietWait, 'commit_or_abort', pause_then_commit):
+            box2, t2 = self.start_bg(lambda: self.switch(owner_says_go=False))
+            self.assertTrue(before_commit.wait(timeout=5))
+            # Start manual request in parallel: it claims takeover while auto run is paused before commit.
+            req_box, req_t = self.start_bg(lambda: self.request(target=fx.TARGET, origin='manual'))
+            self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state) is None)
+            allow_commit.set()
+            t2.join(timeout=5)
+            req_t.join(timeout=5)
+        self.assertIsInstance(box2['exc'], coldcopy.QuietSuperseded)
+        self.assertEqual(req_box['result'][0], 0, req_box['result'][1])
+        self.assertIsNone(journal.unfinished(self.m.state))
+        self.assertEqual(self.detached(),
+                         [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok']])
+
+    def test_automatic_request_and_follow_do_not_disturb_waiting_automatic_run(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        self.rehearsed()
+        self.m.write('quiet.code', '1')
+        box, t = self.start_bg(lambda: self.switch(owner_says_go=False))
+        self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state))
+        # Automatic update-request is refused without disturbing the waiting run.
+        code, out = self.request(target=fx.TARGET, origin='automatic')
+        self.assertEqual(code, 1)
+        self.assertIn('another golive run is active: switch', out.splitlines()[0])
+        # follow also gets FOLLOW_LATER without disturbing the waiting run.
+        fout = io.StringIO()
+        fcode = switch.follow(config.load(), self.adapter, f'v{fx.TARGET}', fout, fout)
+        self.assertEqual(fcode, switch.FOLLOW_LATER)
+        self.assertIsNotNone(coldcopy.quiet_wait_holder(self.m.state))
+        self.assertEqual(self.detached(), [])
+        # Now let the quiet wait succeed: the original automatic run finishes ok.
+        self.m.write('quiet.code', '0')
+        t.join(timeout=5)
+        self.assertIsNone(box['exc'])
+        self.assertEqual(box['result']['verified'], fx.TARGET)
+
+    def test_invalid_manual_request_does_not_cancel_waiting_automatic_run(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        self.rehearsed()
+        self.m.write('quiet.code', '1')
+        box, t = self.start_bg(lambda: self.switch(owner_says_go=False))
+        self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state))
+        # Unpublished version, already-live version, and downgrade all refuse without touching the waiting run.
+        self.unpublished = ('0.2.0-nightly.20261221.9999.fork.9',)
+        for bad, snippet in ((self.unpublished[0], 'does not publish'), (fx.LIVE, 'already runs here'),
+                             ('0.0.1', 'older than the live')):
+            code, out = self.request(target=bad, origin='manual')
+            self.assertEqual(code, 1, (bad, out))
+            self.assertIn(snippet, out.splitlines()[0])
+            self.assertIsNotNone(coldcopy.quiet_wait_holder(self.m.state))
+        self.m.write('quiet.code', '0')
+        t.join(timeout=5)
+        self.assertIsNone(box['exc'])
+        self.assertEqual(box['result']['verified'], fx.TARGET)
+
+    def test_killed_waiting_run_needs_no_settling_and_stale_marker_cannot_mislead(self):
+        self.rehearsed()
+        self.m.write('quiet.code', '1')
+        child_script = self.m.write('kill-child.py', (
+            f'import sys\nsys.path[:0] = {[os.path.join(fx.KIT, "lib"), fx.COMMON]!r}\n'
+            'from golive import coldcopy, config, journal\n'
+            f'config.MACHINE_FILE = {config.MACHINE_FILE!r}\n'
+            f'config.MACHINE_OWNER = {os.getuid()!r}\n'
+            'cfg = config.load()\n'
+            'with journal.run(cfg.state_dir, "switch"):\n'
+            f'    coldcopy.wait_quiet(cfg, {fx.LIVE!r}, lambda *_: None)\n'
+        ))
+        proc = subprocess.Popen([sys.executable, '-I', child_script], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.addCleanup(lambda: (proc.kill(), proc.wait()) if proc.poll() is None else None)
+        self.wait_until(lambda: coldcopy.quiet_wait_holder(self.m.state))
+        proc.terminate()  # SIGTERM while waiting for quiet (no end line written)
+        proc.wait(timeout=5)
+        self.assertIsNone(journal.unfinished(self.m.state))
+        self.assertIsNone(coldcopy.quiet_wait_holder(self.m.state))
+        # Even if stale quiet-wait.lock matches a later non-waiting run's PID, quiet-wait.active is NOT held,
+        # so a manual click refuses safely instead of mistaking the non-waiting run for a quiet wait.
+        with open(os.path.join(self.m.state, coldcopy.QUIET_WAIT_LOCK), 'w', encoding='utf-8') as f:
+            json.dump({'state': 'waiting', 'pid': os.getpid(), 'token': 'stale', 'target': fx.TARGET, 'at': 't'}, f)
+        with journal.lock(self.m.state, 'switch', exclusive=True):
+            code, out = self.request(target=fx.TARGET, origin='manual')
+        self.assertEqual(code, 1)
+        self.assertIn('an update is already happening', out.splitlines()[0])
+        # Once idle, immediate manual request succeeds despite the SIGTERM'd waiting run in journal.jsonl.
+        code, out = self.request(target=fx.TARGET, origin='manual')
+        self.assertEqual(code, 0, out)
+        self.assertEqual(self.detached(),
+                         [[coldcopy.KIT_BIN, 'switch', '--here', '--owner-says-go', '--ssh-clients-ok']])
+
+    def test_manual_request_fails_closed_when_waiting_run_does_not_release_lock_in_time(self):
+        self.rehearsed()
+        with mock.patch.object(switch, 'TAKEOVER_WAIT', 0.05), mock.patch.object(switch, 'TAKEOVER_POLL', 0.01):
+            with journal.lock(self.m.state, 'switch', exclusive=True), \
+                 coldcopy._QuietWait(self.m.state, fx.TARGET):
+                code, out = self.request(target=fx.TARGET, origin='manual')
+        self.assertEqual(code, 1)
+        self.assertIn('an update is already happening', out.splitlines()[0])
+        self.assertIn('waited 0.05 s for the quiet wait to stop', out.splitlines()[0])
+        self.assertEqual(self.detached(), [])
+
+
 class Follow(Published, SwitchBase):
     """`t3-golive follow --target <tag>`: a wake on "release published" asks again until the release (or newer) is live."""
     newer = '0.2.0-nightly.20261221.9999.fork.1'
@@ -960,7 +1284,8 @@ class Follow(Published, SwitchBase):
         return switch.follow(config.load(), self.adapter, tag, out, out), out.getvalue().splitlines()[-1]
 
     def detached(self):
-        return [c[2] for c in self.m.calls('fake-adapter-calls.jsonl') if c[0] == 'run_detached']
+        return [c[2] for c in self.m.calls('fake-adapter-calls.jsonl')
+                if c[0] == 'run_detached' and c[2][1:2] in (['switch'], ['rollout'])]
 
     def test_a_newer_release_starts_an_automatic_rollout_and_asks_again_later(self):
         self.assertEqual(self.follow(f'v{self.newer}')[0], 1)  # no releaseBaseUrl: this machine follows no releases

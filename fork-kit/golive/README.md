@@ -490,15 +490,20 @@ it with no arguments and `T3CODE_UPDATE_TARGET_VERSION` (the build asked for), `
   starts `t3-golive rollout --here --target <version>` detached (exiting 0 to T3 at once), which holds
   `<stateDir>/rollout.lock` across the whole pipeline: downloads and checksum-verifies the release into `stageDir`
   (`t3-golive stage`), takes a cold copy if no complete copy of the live build exists yet, rehearses on a clone
-  (`t3-golive rehearse`), and then runs the switch with verify and automatic W1 rollback. A concurrent request
-  while a rollout or switch is active is refused immediately.
+  (`t3-golive rehearse`), and then runs the switch with verify and automatic W1 rollback. A concurrent automatic
+  request while a rollout or switch is active is refused immediately. A manual request (`T3CODE_UPDATE_ORIGIN=manual`)
+  takes over an active run that is **only waiting for a quiet point** (signalling it atomically via
+  `<stateDir>/quiet-wait.lock` + `quiet-wait.active`, waiting until it ends cleanly and releases its locks, and then
+  starting the requested manual switch or rollout so one run at a time stays true); once an active run has moved past
+  the quiet wait, the manual click is refused without disturbing it (`an update is already happening (...)`).
 - **Pinned mode (`golive.releaseBaseUrl` unset):** refuses unless the asked build is `targetVersion`, `check`
   passes and the last rehearsal passed for the staged build from the live one; then starts `t3-golive switch`
   detached.
 
 The switch runs the pre hooks, the copy, the rehearsed build's update, the verify and the post hooks, and restarts
-T3 itself. A refusal exits 1 and its first line is what T3 shows, e.g. `golive: another golive run is active:
-switch (pid ..., since ...)` while a switch runs (one run at a time: the request never races it). `check` refuses
+T3 itself. A refusal exits 1 and its first line is what T3 shows, e.g. `golive: an update is already happening
+(another golive run is active: switch (pid ..., since ...))` while a switch runs past its quiet wait (one run at a
+time: the request never races or disturbs it). `check` refuses
 while automatic updates are on and `updateCommand` is not this kit's `bin/t3-golive-update` (preferring the stable
 `current` link); `status` fails then, and also when the live build knows `updateCommand` (its report has
 `fork.settings.updateCommandSet`) and it is not the kit's. A build older than the setting cannot store it: `check`
