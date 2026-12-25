@@ -1,7 +1,12 @@
 {
-  "why": "Fork (#1499 part 3): each queued row in the composer says whether it steers into the running turn's next step (a person's steer parked for that step, upstream's steerWhenReadyRunId) or waits for the turn to end, and why (forkQueuedDeliveryNote.tsx, forkQueuedDelivery.ts): one import, and one line under each row's bubble.",
+  "why": "Fork (#1499 part 3): each queued row in the composer says whether it steers into the running turn's next step (a person's steer parked for that step, upstream's steerWhenReadyRunId) or waits for the turn to end, and why (forkQueuedDeliveryNote.tsx, forkQueuedDelivery.ts): one import, and one line under each row's bubble. Also #2689 (part of #2333 list-only seam sync): offers Send now when workflow.promoteEndsFinishedRun is true so a queued message can close a running run whose attempt already ended (lost counts 3/3).",
   "added": [
     "import { ForkQueuedDeliveryNote } from \"./forkQueuedDeliveryNote\"; // Fork (steer in)",
-    "<ForkQueuedDeliveryNote entry={queued[item.serverIndex ?? -1]} />"
+    "<ForkQueuedDeliveryNote entry={queued[item.serverIndex ?? -1]} />",
+    "(!startsOwnTurn ||",
+    "workflow.promoteSkipsCompaction === true ||",
+    "workflow.promoteEndsFinishedRun === true)));",
+    "? workflow?.canSendNow || workflow?.promoteEndsFinishedRun",
+    ": workflow?.canSendNow || workflow?.promoteEndsFinishedRun"
   ]
 }
