@@ -134,7 +134,7 @@ const HELD_KEYS = {
 
 /**
  * Bytes of a cgroup's use it cannot give back (`null`: unknown, busy). Free, as the kernel's MemAvailable counts
- * the machine (#2773): all of the clean file cache (inactive_file and active_file less mapped, dirty and writeback)
+ * the machine: all of the clean file cache (inactive_file and active_file less mapped, dirty and writeback)
  * and all of slab_reclaimable (MemAvailable holds back only min(half, the low watermark), tens of MB, which the
  * rule's margin covers). A missing line counts as held. Mirrors `capacity_readings.cgroup_held`.
  */
