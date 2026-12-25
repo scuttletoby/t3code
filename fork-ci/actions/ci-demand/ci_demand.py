@@ -7,7 +7,7 @@ per runner label set, and the share of completed runs that ended cancelled or fa
 
   python3 -I ci_demand.py (--repo OWNER/REPO | --config FILE) (--days N | --since DAY --until DAY | --run ID...)
                           --cache DIR [--max-requests N] [--reserve N] [--max-share PCT] [--max-wait S]
-                          [--share-file FILE] [--max-skipped-runs N] [--json]
+                          [--share-file FILE] [--max-skipped-runs N] [--jobs rest|batch] [--json]
 
 A re-run's attempts count on the day the run was created (a re-run of a run created before the range is not
 counted), and queue wait includes time a job waits for an environment approval, not only for a runner.
@@ -16,7 +16,9 @@ counted), and queue wait includes time a job waits for an environment approval, 
 each run's own page (saved once the run is completed, keyed by its attempt, so scorecard.py counts it on the day
 it was created before that day's list can be saved) and its jobs. --config reads `ciDemand.repo` from a JSON file
 of the project.
-It only ever sends GET requests (`gh api -X GET`): it never writes to GitHub. Rate limit: it stops before
+It only ever sends GET requests (`gh api -X GET`), and with --jobs batch one fixed GraphQL query (a POST, as GraphQL
+needs; never a mutation): it never writes to GitHub. --jobs batch reads the jobs of BATCH runs per query, as check runs
+without queue time or runner (README "Busy repositories"). Rate limit: it stops before
 X-RateLimit-Remaining falls below --reserve (default 20% of X-RateLimit-Limit, so a workflow token's 1000
 an hour works too), once it sent --max-share percent of X-RateLimit-Limit in one rate-limit window (default
 MAX_SHARE: the limit is shared by every caller of the token, so one run of this never takes a large part of the
@@ -63,6 +65,12 @@ MAX_JOB_ERRORS = 3      # consecutive live runs whose /jobs hit 5xx after retrie
 MAX_SKIPPED_RUNS = 10   # default --max-skipped-runs: at most this many 5xx runs skipped in one call, then abort
 FORMAT = 1              # cache file format: a file of another format (older or newer tool) is fetched again
 RESERVE_PCT = 20        # default --reserve: this share of X-RateLimit-Limit (1000 when the limit is not given)
+JOBS = ('rest', 'batch')   # --jobs: how the jobs of a run are read (README "Busy repositories")
+BATCH = 50              # --jobs batch: runs per GraphQL query (cost 1 point each, measured)
+# --jobs batch: one fixed read-only query. CheckRun has no queue time (created_at) and no runner name or labels.
+BATCH_QUERY = ('query($ids: [ID!]!) { rateLimit { cost } nodes(ids: $ids) { ... on WorkflowRun { databaseId runAttempt '
+               'checkSuite { checkRuns(first: 100, filterBy: {checkType: ALL}) { totalCount '
+               'nodes { databaseId status conclusion startedAt completedAt } } } } } }')
 sleep = time.sleep      # tests replace these two
 now = time.time
 
@@ -108,7 +116,7 @@ class Api:
             os.close(os.open(share_file + '.lock', os.O_RDWR | os.O_CREAT, 0o600))   # a folder that is not there: now
         self.requests = self.hits = 0
         self.stop = self.save_failed = self.cleanup_failed = None
-        self.window, self.spent, self.resume_at = None, 0, None   # this rate-limit window's reset, own answers in it
+        self.windows, self.resume_at = {}, None   # per resource (core, graphql): [window's reset, spent in it, answers]
         os.makedirs(cache, mode=0o700, exist_ok=True)   # pages of a private repository: kept private
         getuid = getattr(os, 'getuid', None)   # None on Windows: no owner or mode bits to check there
         if getuid is not None:
@@ -133,7 +141,7 @@ class Api:
     def _path(self, key):
         return os.path.join(self.cache, hashlib.sha256(key.encode()).hexdigest()[:40] + '.json')
 
-    def cached(self, key, kind, max_age=None):
+    def cached(self, key, kind, max_age=None, count=True):
         try:
             with open(self._path(key), encoding='utf-8') as f:
                 doc = json.load(f)
@@ -152,7 +160,7 @@ class Api:
             return None   # a damaged date (NaN, infinite, huge, before 1970 or in the future): fetched again
         if max_age is not None and now() - saved > max_age:
             return None
-        self.hits += 1
+        self.hits += count
         return doc['body']
 
     def save(self, key, body):
@@ -177,6 +185,23 @@ class Api:
 
     def get(self, endpoint, kind):
         """The decoded JSON of one GET (a `kind` page, see page_ok); Budget when the cap or reserve would be crossed."""
+        doc = self.send(['api', '-X', 'GET', '--include', endpoint], endpoint)
+        if not page_ok(doc, kind):
+            raise ApiError(f'{endpoint}: unexpected answer (a field missing or of the wrong type)')
+        return doc
+
+    def graphql(self, query, variables):
+        """The `data` of one GraphQL read. GraphQL takes only POST, so this is the one request that is not a GET: the
+        body is BATCH_QUERY, a query (never a mutation), on stdin. Its own limit (X-RateLimit-Resource: graphql) gets
+        the same reserve and share, counted in points (`rateLimit.cost`)."""
+        doc = self.send(['api', '--include', '--input', '-', 'graphql'], 'graphql',
+                        json.dumps({'query': query, 'variables': variables}))
+        if not isinstance(doc, dict) or not isinstance(doc.get('data'), dict):   # a node not found is only null in it
+            raise ApiError(f'graphql: {shown(json.dumps(doc.get("errors") if isinstance(doc, dict) else doc)[:300])}')
+        return doc['data']
+
+    def send(self, argv, endpoint, stdin=None):
+        """The decoded JSON object of one answer 200, with retries, waits and the budget (see get)."""
         for attempt in range(RETRIES + 1):
             if self.requests >= self.max_requests:
                 raise Budget(f'--max-requests {self.max_requests} reached')
@@ -184,7 +209,7 @@ class Api:
                 sleep(max(self.resume_at - now(), 1))
                 self.resume_at = None
             self.requests += 1
-            r = subprocess.run([self.gh, 'api', '-X', 'GET', '--include', endpoint], capture_output=True, text=True,
+            r = subprocess.run([self.gh, *argv], input=stdin, capture_output=True, text=True,
                                encoding='utf-8', errors='replace')   # not the locale's code page (Windows)
             got = parse_include(r.stdout)
             if got is None:   # network or gh trouble: no HTTP answer
@@ -195,14 +220,22 @@ class Api:
             status, h, body = got
             remaining = int(h['x-ratelimit-remaining']) if h.get('x-ratelimit-remaining', '').isdigit() else None
             if status == 200:
-                self.pace(h, remaining)
                 try:
                     doc = json.loads(body)
                 except (ValueError, RecursionError):
+                    self.pace(h, remaining)
                     raise ApiError(f'{endpoint}: not JSON')
-                if not page_ok(doc, kind):
-                    raise ApiError(f'{endpoint}: unexpected answer (a field missing or of the wrong type)')
-                return doc
+                errors = doc.get('errors') if isinstance(doc, dict) else None
+                # GraphQL says a used-up limit in a 200 answer
+                limited = isinstance(errors, list) and any(isinstance(e, dict) and e.get('type') == 'RATE_LIMITED'
+                                                           for e in errors)
+                if not limited:
+                    data = doc.get('data') if isinstance(doc, dict) else None
+                    rate = data.get('rateLimit') if isinstance(data, dict) else None
+                    cost = rate.get('cost') if isinstance(rate, dict) else None
+                    self.pace(h, remaining, cost if is_count(cost) and cost > 0 else 1)
+                    return doc
+                status, remaining = 403, 0
             secondary = status in (403, 429) and 'rate limit' in body.lower()
             if status in (403, 429) and (h.get('retry-after') or remaining == 0 or secondary):
                 if h.get('retry-after', '').isdigit():
@@ -226,44 +259,52 @@ class Api:
             raise ApiError(f'{endpoint}: HTTP {status} {shown(body[:200])}', status=status)
         raise ApiError(f'{endpoint}: gave up')   # not reached
 
-    def pace(self, h, remaining):
+    def pace(self, h, remaining, cost=1):
         """After an answer: the reserve or this run's share of the window reached means wait for the window's reset
         before the next request (when that is at most --max-wait away), else stop. The share counts this run's answers
-        in the window the answer names (X-RateLimit-Reset); a new window starts it again. A window already below the
-        reserve at this run's first answer in it stops the run: waiting would only meet the next busy window."""
+        (GraphQL: their points, `cost`) in the window the answer names (X-RateLimit-Reset), per limit
+        (X-RateLimit-Resource: REST's core and GraphQL's are two); a new window starts it again. A window already below
+        the reserve at this run's first answer in it stops the run: waiting would only meet the next busy window."""
         reset = int(h['x-ratelimit-reset']) if h.get('x-ratelimit-reset', '').isdigit() else None
-        if reset != self.window:
-            self.window, self.spent = reset, 0
-        self.spent += 1
+        resource = h.get('x-ratelimit-resource', '')
+        resource = resource if re.fullmatch(r'[a-z_]{1,40}', resource) else 'core'
+        w = self.windows.setdefault(resource, [None, 0, 0])
+        if reset != w[0]:
+            w[:] = [reset, 0, 0]
+        w[1], w[2] = w[1] + cost, w[2] + 1
         reserve = self.reserve_for(h)
         limit = int(h['x-ratelimit-limit']) if h.get('x-ratelimit-limit', '').isdigit() else None
         share = limit * self.max_share // 100 if limit and reset is not None and self.max_share < 100 else None
-        spent = self.charge(reset, share) if self.share_file and reset is not None else self.spent
+        spent = self.charge(reset, share, resource, cost) if self.share_file and reset is not None else w[1]
         if remaining is not None and remaining < reserve:
             why = f'rate limit: {remaining} left, reserve {reserve}'
         elif share is not None and spent >= max(share, 1):
             why = f'rate limit: {spent} sent in this window, share {self.max_share}% of {limit}'
         else:
             return
+        if resource != 'core':
+            why = f'{resource} {why}'
         wait = reset - int(now()) + 1 if reset is not None else None
         # Below the reserve on its first answer of a window, the others are using the window: no waiting for the next.
-        others = remaining is not None and remaining < reserve and self.spent == 1
+        others = remaining is not None and remaining < reserve and w[2] == 1
         if wait is not None and 0 < wait <= self.max_wait and not others:
-            self.resume_at = reset + 1
+            self.resume_at = max(self.resume_at or 0, reset + 1)
         else:
             self.stop = why
 
-    def charge(self, window, share):
-        """One answer more in the window `window` (its X-RateLimit-Reset) for the whole run: every process of the run
-        (and the caller's own tools, same format) counts in one --share-file, under a lock. The run's count in that
+    def charge(self, window, share, resource='core', cost=1):
+        """One answer more (`cost` points) in the window `window` (its X-RateLimit-Reset) for the whole run: every
+        process of the run (and the caller's own tools, same format) counts in one --share-file, under a lock; another
+        limit than REST's core (GraphQL's) in a file of its own, `<file>.<resource>`. The run's count in that
         window after it. A file of another window counts from 0; a damaged one counts as the whole share, so the run
         waits for the next window; one that cannot be written stops the run (INCOMPLETE): its share would be unknown.
         Each process can send one answer more than the share: it learns the window from that answer."""
-        fd = os.open(self.share_file + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
+        path = self.share_file if resource == 'core' else f'{self.share_file}.{resource}'
+        fd = os.open(path + '.lock', os.O_RDWR | os.O_CREAT, 0o600)
         try:
             fcntl.flock(fd, fcntl.LOCK_EX)
             try:
-                with open(self.share_file, encoding='utf-8') as f:
+                with open(path, encoding='utf-8') as f:
                     doc = json.load(f)
                 good = isinstance(doc, dict) and doc.get('v') == FORMAT and is_count(doc.get('window')) \
                     and is_count(doc.get('spent'))
@@ -271,14 +312,14 @@ class Api:
                 doc, good = {}, True
             except (OSError, ValueError, RecursionError):
                 doc, good = {}, False
-            spent = (doc['spent'] if good and doc.get('window') == window else 0) + 1
+            spent = (doc['spent'] if good and doc.get('window') == window else 0) + cost
             if not good:
                 spent = max(spent, share or 0)
-            part = f'{self.share_file}.part-{os.getpid()}'
+            part = f'{path}.part-{os.getpid()}'
             try:
                 with open(part, 'w', encoding='utf-8') as f:
                     json.dump({'v': FORMAT, 'window': window, 'spent': spent}, f)
-                os.replace(part, self.share_file)
+                os.replace(part, path)
             except OSError as e:
                 with contextlib.suppress(OSError):
                     os.unlink(part)
@@ -348,13 +389,15 @@ def page_ok(body, kind):
         return run_ok(body)
     if kind == 'list':   # any list page, for a caller's own reads through Api.get (never saved: no saved_ok kind)
         return isinstance(body, list)
-    if not (isinstance(body, dict) and is_count(body.get('total_count')) and isinstance(body.get(kind), list)):
+    field = 'jobs' if kind == 'checkruns' else kind   # a run's check runs from a batch: a jobs page (batch_jobs)
+    if not (isinstance(body, dict) and is_count(body.get('total_count')) and isinstance(body.get(field), list)):
         return False
-    return all(map(run_ok if kind == 'workflow_runs' else job_ok, body[kind]))
+    return all(map(run_ok if kind == 'workflow_runs' else job_ok, body[field]))
 
 
 SAVED_FIELDS = {'workflow_runs': ('status', 'conclusion'),
-                'jobs': ('status', 'conclusion', 'runner_name', 'created_at', 'started_at', 'completed_at', 'labels')}
+                'jobs': ('status', 'conclusion', 'runner_name', 'created_at', 'started_at', 'completed_at', 'labels'),
+                'checkruns': ('id', 'status', 'conclusion', 'started_at', 'completed_at')}
 
 
 def saved_ok(body, kind):
@@ -366,10 +409,16 @@ def saved_ok(body, kind):
     count ever run ahead of its list, that empty last page is fetched again each run: a request more, numbers right)."""
     if kind == 'run':
         return body.get('status') == 'completed' and all(k in body for k in SAVED_FIELDS['workflow_runs'])
-    if not body[kind] and body['total_count'] > 0:
+    field = 'jobs' if kind == 'checkruns' else kind
+    if kind == 'checkruns' and len(body[field]) < body['total_count']:
+        return False   # a batch page is one page: every check run of the run, or not saved
+    if not body[field] and body['total_count'] > 0:
         return False
-    for x in body[kind]:
+    for x in body[field]:
         if x.get('status') != 'completed' or not all(k in x for k in SAVED_FIELDS[kind]):
+            return False
+        if kind == 'checkruns' and x['conclusion'] != 'skipped' and x['started_at'] \
+                and not is_date(x['completed_at'], needed=True):
             return False
         if kind == 'jobs' and not is_date(x['created_at'], needed=True):
             return False
@@ -438,6 +487,69 @@ def run_jobs(api, repo, run):
         page += 1
 
 
+def batch_jobs(api, repo, runs, out):
+    """--jobs batch: the jobs of many runs per GraphQL query (BATCH runs) into `out`, as check runs: their times and
+    results, without queue time or runner. A run whose jobs page run_jobs saved is read from there. The runs it
+    leaves for run_jobs: a re-run (a check run does not say its attempt), a run without `node_id`, one GraphQL does
+    not find, and one with more than PAGE jobs."""
+    rest, todo = [], []
+    for r in runs:
+        if api.cached(f'repos/{repo}/actions/runs/{r["id"]}/jobs?filter=all&per_page={PAGE}&page=1'
+                      f'#attempt={r.get("run_attempt", 1)}', 'jobs', count=False) is not None \
+                or (r.get('run_attempt') or 1) != 1 or not isinstance(r.get('node_id'), str):
+            rest.append(r)
+            continue
+        body = api.cached(batch_key(repo, r['id']), 'checkruns')
+        if body is not None:
+            out[r['id']] = body['jobs']
+        else:
+            todo.append(r)
+    for i in range(0, len(todo), BATCH):
+        part = todo[i:i + BATCH]
+        nodes = api.graphql(BATCH_QUERY, {'ids': [r['node_id'] for r in part]}).get('nodes')
+        if not (isinstance(nodes, list) and len(nodes) == len(part)):
+            raise ApiError('graphql: unexpected answer (not one node per run)')
+        for r, node in zip(part, nodes):
+            page = checkruns_page(node, r['id'])
+            if page is None:
+                rest.append(r)
+                continue
+            out[r['id']] = page['jobs']
+            if r.get('status') == 'completed' and saved_ok(page, 'checkruns'):
+                api.save(batch_key(repo, r['id']), page)
+        api.check()
+    return sorted(rest, key=lambda r: r['id'])
+
+
+def batch_key(repo, rid):
+    """The cache key of a run's batch page: a jobs page to scorecard.py, of attempt 1 (batch_jobs reads no re-run)."""
+    return f'repos/{repo}/actions/runs/{rid}/jobs?via=graphql#attempt=1'
+
+
+def checkruns_page(node, rid):
+    """One run's GraphQL node as a jobs page ({total_count, jobs}; a job without runner_name, labels and created_at),
+    or None when run_jobs must read it: not found, re-run since it was listed, or more check runs than one page."""
+    if node is None:
+        return None
+    suite = node.get('checkSuite') if isinstance(node, dict) else None
+    runs = suite.get('checkRuns') if isinstance(suite, dict) else None
+    if not (isinstance(runs, dict) and node.get('databaseId') == rid and is_count(node.get('runAttempt'))
+            and is_count(runs.get('totalCount')) and isinstance(runs.get('nodes'), list)):
+        raise ApiError(f'graphql: unexpected answer for run {rid} (a field missing or of the wrong type)')
+    if node['runAttempt'] != 1 or runs['totalCount'] > len(runs['nodes']):
+        return None
+    jobs = []
+    for c in runs['nodes']:
+        if not (isinstance(c, dict) and is_count(c.get('databaseId')) and isinstance(c.get('status'), str)
+                and isinstance(c.get('conclusion') or '', str) and is_date(c.get('startedAt'))
+                and is_date(c.get('completedAt'))):
+            raise ApiError(f'graphql: unexpected check run in run {rid} (a field missing or of the wrong type)')
+        jobs.append({'id': c['databaseId'], 'run_attempt': 1, 'status': c['status'].lower(),
+                     'conclusion': c['conclusion'].lower() if c.get('conclusion') else None,
+                     'started_at': c.get('startedAt'), 'completed_at': c.get('completedAt')})
+    return {'total_count': runs['totalCount'], 'jobs': jobs}
+
+
 def pct(values, p):
     """Nearest-rank percentile of a non-empty list."""
     s = sorted(values)
@@ -455,7 +567,7 @@ def summarize(runs, jobs_by_run):
         day = r['created_at'][:10]
         d = days.setdefault(day, {'runs': 0, 'workflows': {}, 'completed': 0, 'cancelled': 0, 'failed': 0,
                                   'seconds': 0, 'waits': {}, 'never_started': 0, 'still_queued': 0,
-                                  'jobs_missing': 0})
+                                  'jobs_missing': 0, 'no_queue_time': 0})
         d['runs'] += 1
         wf = os.path.basename(r.get('path') or '') or shown(r.get('name', '?'))
         d['workflows'][wf] = d['workflows'].get(wf, 0) + 1
@@ -471,7 +583,11 @@ def summarize(runs, jobs_by_run):
             if j.get('conclusion') == 'skipped':
                 continue
             created, started, completed = ts(j.get('created_at')), ts(j.get('started_at')), ts(j.get('completed_at'))
-            if not j.get('runner_name'):   # never reached a runner: cancelled while queued, or queued now
+            batched = 'runner_name' not in j   # a check run of batch_jobs: no runner and no queue time
+            if batched and started:
+                d['no_queue_time'] += 1
+            # Never reached a runner: cancelled while queued, or queued now.
+            if not (started if batched else j.get('runner_name')):
                 if j.get('status') == 'completed':
                     d['never_started'] += 1
                 else:
@@ -523,7 +639,7 @@ def row(d):
             'cancelled_pct': share(d['cancelled']), 'failed_pct': share(d['failed']),
             'queue_wait_s': {lab: wait_stats(v) for lab, v in sorted(d['waits'].items())},
             'never_started_jobs': d['never_started'], 'still_queued_jobs': d['still_queued'],
-            'runs_without_jobs': d['jobs_missing']}
+            'runs_without_jobs': d['jobs_missing'], 'jobs_without_queue_time': d['no_queue_time']}
 
 
 def fmt_s(s):
@@ -541,6 +657,8 @@ def text(out):
         for lab, w in r['queue_wait_s'].items():
             lines.append(f'  wait {shown(lab)}: n {w["n"]}, p50 {fmt_s(w["p50"])}, p90 {fmt_s(w["p90"])}, '
                          f'max {fmt_s(w["max"])}')
+        if r['jobs_without_queue_time']:
+            lines.append(f'  queue wait not known for {r["jobs_without_queue_time"]} jobs (read in batches)')
         if r['never_started_jobs'] or r['still_queued_jobs']:
             lines.append(f'  jobs that never reached a runner: {r["never_started_jobs"]} (cancelled in queue), '
                          f'{r["still_queued_jobs"]} still queued')
@@ -583,6 +701,9 @@ def repo_of(args):
         repo = section.get('repo') if isinstance(section, dict) else None
         if not repo or not isinstance(repo, str):
             raise ValueError(f'{args.config}: no ciDemand.repo (a text "OWNER/REPO" in a "ciDemand" object)')
+        if section.get('jobs', 'rest') not in JOBS:
+            raise ValueError(f'{args.config}: ciDemand.jobs must be one of {", ".join(JOBS)}')
+        args.jobs = args.jobs or section.get('jobs')
     if not re.fullmatch(r'[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+', repo):
         raise ValueError(f'not OWNER/REPO: {shown(repo)}')
     return repo
@@ -608,6 +729,8 @@ def main(argv=None):
                     '(the processes count their answers in it)')
     ap.add_argument('--max-skipped-runs', type=int, default=MAX_SKIPPED_RUNS,
                     help='skip at most this many runs failing with a server error in one call; one more aborts (exit 2)')
+    ap.add_argument('--jobs', choices=JOBS, help='rest (default): one jobs page per run, with queue times; batch: '
+                    f'{BATCH} runs per GraphQL query, without queue times (default: ciDemand.jobs of --config)')
     ap.add_argument('--json', action='store_true')
     args = ap.parse_args(argv)
     try:
@@ -639,7 +762,10 @@ def main(argv=None):
             list_runs(api, repo, start, start + dt.timedelta(seconds=86399), runs)
             day += dt.timedelta(days=1)
         listed = True
-        for r in runs_needing_jobs(runs):
+        need = runs_needing_jobs(runs)
+        if args.jobs == 'batch':
+            need = batch_jobs(api, repo, need, jobs)
+        for r in need:
             before = api.requests
             try:
                 jobs[r['id']] = run_jobs(api, repo, r)
@@ -682,9 +808,11 @@ def main(argv=None):
     if api.save_failed:   # the pages that failed were not saved: a run again would fetch them again
         head += f'; cache not written ({shown(api.save_failed)})' + (
             ', so a run again asks for the same pages: fix --cache first' if incomplete else '')
+    if incomplete:   # also on stderr: a caller that keeps only the log (or reads --json) still sees the stop
+        print(f'ci-demand: {repo} INCOMPLETE (exit 3): {incomplete}; {missing} runs without jobs', file=sys.stderr)
     if args.json:
         print(json.dumps({'repo': repo, 'since': since and str(since), 'until': until and str(until),
-                          'runs': sorted(map(int, set(args.run))), 'requests': api.requests,
+                          'runs': sorted(map(int, set(args.run))), 'jobs': args.jobs or 'rest', 'requests': api.requests,
                           'cached': api.hits, 'incomplete': incomplete, 'run_list_complete': listed,
                           'cache_write_failed': api.save_failed, 'cache_cleanup_failed': api.cleanup_failed,
                           'days': out}, indent=1))

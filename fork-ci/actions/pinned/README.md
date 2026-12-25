@@ -44,8 +44,8 @@ paste what `files` prints.
   `co_filename`, `__code__`, `__traceback__`, `tb_frame`, `__main__`, `inspect`, `traceback`) or the importer
   (`__import__`, `__builtins__`) would load the files next to it, which nothing checked, so it is refused
   (`FetchError`). `from sys import` takes only a short list of names (`argv`, `exit`, `stdout`, ...).
-  `pr-queue/pr_queue.py`, `head-check/*.py`, `fleet-watch/fleet_watch.py`, `test-select/test_select.py` and
-  `test-select/trace_check.py` are such files: they run only from a checkout or a
+  `pr-queue/pr_queue.py`, `head-check/*.py`, `fleet-watch/fleet_watch.py`, `test-select/test_select.py`,
+  `test-select/trace_check.py` and `ci-demand/export.py` are such files: they run only from a checkout or a
   workflow's `uses:`. The check is static and covers the usual spellings, not every one: a constant or built string
   passed to `getattr`, `eval` or `exec`, stdlib introspection (tracing, profiling, `gc`, `tracemalloc`,
   `faulthandler`, the repr of a code or frame object), `compile`, `pickle`, `marshal`, a `logging` record's

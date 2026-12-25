@@ -27,10 +27,11 @@ For each day (a run belongs to the UTC day it was created), then a `total` row:
 | queue wait               | job `created_at -> started_at`: n, p50, p90 (nearest rank), max, per runner label set (`self-hosted,build`)  |
 | never reached a runner   | jobs with no runner: cancelled while queued (not in the wait numbers), or still queued now                   |
 | runs without jobs        | runs whose jobs were not read because the run stopped early (see below)                                      |
+| jobs without queue time  | jobs read in a batch (`--jobs batch`): their hours count, their queue wait is not known                      |
 
 Skipped jobs count nowhere; skipped runs count as runs but cost no request. `--json` prints the same numbers as one
-object (`days.<day>`, `days.total`), plus `incomplete`, `run_list_complete`, `cache_write_failed` and
-`cache_cleanup_failed` (see below).
+object (`days.<day>`, `days.total`), plus `jobs` (`rest` or `batch`), `incomplete`, `run_list_complete`,
+`cache_write_failed` and `cache_cleanup_failed` (see below).
 
 Two choices to keep in mind when comparing before and after:
 
@@ -45,6 +46,7 @@ Two choices to keep in mind when comparing before and after:
 | ---------------------- | ------------------------------------------------------------------------------------------------------- |
 | `--repo OWNER/REPO`    | the repository; or                                                                                      |
 | `--config FILE`        | a UTF-8 JSON file of the project with `{"ciDemand": {"repo": "OWNER/REPO"}}` (other keys are ignored)   |
+| `--jobs MODE`          | `rest` or `batch`: how a run's jobs are read (default `ciDemand.jobs` of `--config`, else `rest`)       |
 | `--days N`             | the N full UTC days before today; or `--since DAY --until DAY` (both included)                          |
 | `--cache DIR`          | required: the caller's folder for saved pages (made 0700 where the OS has modes)                        |
 | `--max-requests N`     | stop after N requests (default 2000)                                                                    |
@@ -57,8 +59,11 @@ Two choices to keep in mind when comparing before and after:
 ## What it guarantees
 
 - **Read-only.** Every request is `gh api -X GET --include <endpoint>`: no field, body or method that could write.
+  The one exception is `--jobs batch`: GraphQL takes only POST, so it sends `gh api --include --input - graphql`
+  with one fixed `query` of this file on stdin (never a mutation).
 - **Rate limit.** One runs-list query per day (a day over the API's 1000-run cap is split in halves), then one jobs
-  page per run that was not skipped, so a busy day costs one request per run. It stops at `--max-requests`. The
+  page per run that was not skipped, so a busy day costs one request per run (`--jobs batch`: one GraphQL query per
+  50 runs, see below). It stops at `--max-requests`. The
   reserve and the share are read from each answer's own `X-RateLimit-*` headers (never from `GET /rate_limit`,
   which can be wrong): once fewer than `--reserve` are left, or once this run sent `--max-share` percent of the
   limit in the current window (`X-RateLimit-Reset` names it), it waits for that window's reset when it is at most
@@ -111,7 +116,25 @@ Two choices to keep in mind when comparing before and after:
 - Exit codes: 0 complete, 2 bad arguments (also a config file that is not JSON or not of the shape above) or an API
   error (404, no access, network down after retries, an outage of repeated 5xx or too many runs with 5xx, an
   answer with a field missing or of the wrong type), 3 incomplete (budget or isolated run 5xx).
-  A bad file or answer is one line on stderr, not a traceback.
+  A bad file or answer is one line on stderr, not a traceback. An incomplete run also says so in one line on stderr
+  (`ci-demand: OWNER/REPO INCOMPLETE (exit 3): <why>; N runs without jobs`), with `--json` too. A caller that goes on
+  after exit 3 (the scorecard still runs on what was saved) must still report it, never turn it into a success.
+
+## Busy repositories: `--jobs batch`
+
+One jobs page per run is one request per run: a repository with thousands of CI runs a day cannot be read inside a
+10% share of the hour. `--jobs batch` (or `"jobs": "batch"` in `ciDemand`) reads the jobs of 50 runs in one GraphQL
+query (`WorkflowRun.checkSuite.checkRuns`), against GraphQL's own limit: 5,000 runs a day are about 100 queries of 1
+point each, while REST answers only the day lists. GraphQL's points get the same `--reserve` and `--max-share`, read
+from its answers' `X-RateLimit-*` headers (`X-RateLimit-Resource: graphql`) and counted in `<share-file>.graphql`.
+
+What a check run has: id, status, result, start and end, so CI hours, results and the scorecard's runner minutes and
+`green` are the same as with `rest`. What it lacks: the job's queue time (`created_at`) and runner (name and labels),
+so a batch-read job has no queue wait and counts under `jobs without queue time`; a job with no start never reached a
+runner. A run whose jobs page `rest` saved is read from that page (queue times stay). These runs still take one REST
+jobs page each: a re-run (a check run does not say its attempt), a run without `node_id`, one GraphQL does not find,
+and one with more than 100 jobs. A run's check runs are saved as one jobs page
+(`.../runs/<id>/jobs?via=graphql#attempt=1`) once the run and every check run are completed.
 
 ## Scorecard: time and cost per delivered change
 
@@ -143,7 +166,7 @@ complete, 2 bad arguments or an unusable folder, 3 written but with `gaps` (or t
 | `<archive>/events/**/*.jsonl`   | one JSON object per line: event rows, or a change's GitHub timeline                                                          |
 | `<archive>/releases/**/*.jsonl` | event rows with a `release`                                                                                                  |
 | `<archive>/agents/**/*.jsonl`   | the server's [run records](../../../docs/fork/run-records.md), or copied Claude Code transcripts; not both for the same work |
-| `--cache`                       | the pages `ci_demand.py` saved: every job of every attempt                                                                   |
+| `--cache`                       | the pages `ci_demand.py` saved: every job of every attempt (a batch page's check runs too)                                   |
 
 An event row is `{"project", "event", "at"}` (a time with a zone) plus what it knows of `change` or `changes`,
 `revision`, `run`, `release`, `id`, `area`, `risk` and `size`. Events:
@@ -173,7 +196,8 @@ gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
   again counts from the new `released` row). A `verified` row dated before `accepted` gives no elapsed time and a
   `time_order` gap.
 - **Stages** run from the milestone before in time, so they add up to the whole. A stage after a missing milestone has no
-  number. A project without some milestones names the ones it has in `stages`. `started` is also an agent run linked
+  number. A project without some milestones names the ones it has in `stages`: a milestone no delivered change has is
+  a `stage_never_recorded` gap. `started` is also an agent run linked
   to the change; `green` is also a successful `greenWorkflow` run, the last one before the merge.
 - **Holds** are part of the elapsed time and are shown beside it (`held_s`).
 - **Tokens** are per provider, raw and weighted (input 1, cache write 1.25, cache read 0.1, output 5). A run whose
@@ -234,9 +258,67 @@ gh api --paginate "repos/OWNER/REPO/issues/N/timeline?per_page=100" |
 Only `project` is required. `agentProjects` (default: `project`) are the project ids or titles in run records, or the last
 part of a transcript's folder. `providers` are the ones expected to run every week.
 
+## Export: released, verified and accepted rows
+
+`export.py` writes the scorecard rows no other tool writes. Without them nothing is delivered: delivered means
+verified, and a stage needs every milestone before it.
+
+```sh
+python3 -I export.py --config .github/fleet.json --archive "$ARCHIVE" --git "$CHECKOUT" --cache "$CACHE" \
+  --share-file "$SHARE" [--installs JOURNAL]... [--smoke FILE]... [--launches DIR]... [--json]
+```
+
+It imports `ci_demand.py` and `scorecard.py` from its own folder, so it runs from a checkout of the kit (a worktree at
+the pinned `ci/vN`), not through `pinned.py`. `--git` is a checkout of the repository the caller keeps fetched with its
+tags; it is only read. Its GitHub reads are the release list and the newest issue number, through `ci_demand.Api`
+(GET, the same reserve, and the run's `--share-file`). Run it before `scorecard.py`, under the same lock.
+
+| File under `--archive`              | Rows                                                                                                     |
+| ----------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `releases/<project>/released.jsonl` | one `released` per release, `changes` from its git range (never from the notes, which GitHub cuts)       |
+| `releases/<project>/verified.jsonl` | one `verified` per release, from verified installs (`--installs`) or passed smoke tests (`--smoke`)      |
+| `events/<project>/accepted.jsonl`   | one `accepted` per merged change, at the launch of its writer (`--launches`, a slot-filler's `started/`) |
+
+- **Released.** A release is a published GitHub release whose tag matches `releaseTags`; its id is the pattern's
+  group (the version an install names), else the tag. Its changes are the pull requests its tag's commits name (`...
+  (#N)` at the end of a squash merge's subject, or `Merge pull request #N`) that no earlier release's tag reached, so
+  a rebase that copies old commits does not release them again. Commits a `notFrom` tag reaches are another project's
+  history (the upstream a fork follows); a number above the repository's newest issue or pull request is another
+  repository's. The oldest release whose tag is in `--git` is the edge and has no row. A tag missing from `--git` is a
+  problem: its changes count in the next release until it is fetched.
+- **Verified.** `--installs` is a t3-golive `journal.jsonl` (one per machine): a `verify` step done, or a `settle`
+  naming the build the owner verified. `--smoke` is JSONL of `{"release", "at", "status": "passed"}`. Per file, in time
+  order, a switch up from the release before installs every release it skipped: they count at that switch. A file's
+  first record counts only its own release, as what ran before it is not known. The earliest time wins, and a row once
+  written stays when the journal is moved aside or trimmed.
+- **Accepted.** From a launch record (`kind` writer, `issue`, `startedAt`) on, never made up for work without one. A
+  merged change takes the earliest launch, before its merge, of a writer for itself or for an issue its commit names
+  (in its subject's `(#N)` before its own number, or `Fixes #N`, `Closes #N`, `Resolves #N`, `Part of #N`) that no
+  change merged before it took: one issue's slices take its launches one by one. An open change has no row yet.
+- **Runs again, stops half-way, old or empty state.** Each file is written whole (a `.part-` file, then a rename) and
+  only when its bytes change; the same inputs give the same bytes. A stop of the release list (the cap, the reserve)
+  writes nothing (exit 3: run it again). `verified` and `accepted` keep every row they hold, the earliest per release
+  or change; delete a file to make it again from its sources. A file's lines of other events, or that are not JSON, are
+  dropped. No archive yet: the folders are made (0700). Finished scorecard days are made again with `--day`.
+- Exit codes: 0 complete, 2 bad arguments (an `export` section of the wrong shape) or an API error, 3 written with
+  `problems` (a missing tag, a record that is not JSON), or stopped before writing.
+
+```json
+{
+  "ciDemand": {
+    "export": {
+      "releaseTags": "^v(.*\\.fork\\.[0-9]+)$",
+      "notFrom": "^v[0-9.]+-nightly\\.[0-9.]+$"
+    }
+  }
+}
+```
+
+`releaseTags` is required (a pattern with one group at most); `notFrom` is optional.
+
 ## General vs project
 
 General: the command, its counting rules and its cache. Project: only the repository (an argument, or `ciDemand.repo`
 in the project's own config file), the `ciDemand.scorecard` facts, and where the caller keeps the cache, the exported
-rows and the snapshots (private, off the repository). The examples here, as in
+rows and the snapshots (private, off the repository), and the `export` patterns. The examples here, as in
 [fleet-route](../fleet-route/README.md), call that file `.github/fleet.json`; the name is the project's choice.
