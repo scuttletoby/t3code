@@ -33,6 +33,7 @@ import * as NodeCrypto from "node:crypto";
 
 import * as BackgroundPolicy from "../../background/BackgroundPolicy.ts";
 import { effectiveIntervalMs } from "../../usage/HeadlessUsageRefresher.interval.ts";
+import { withCustomBinaryVersionAdvisory } from "./customBinaryAdvisory.ts";
 import {
   knownVersion,
   MESSAGES,
@@ -496,12 +497,14 @@ export const makeCliRun = Effect.fn("ForkAntigravityLimits.cliRun")(
 );
 
 /**
- * The driver's seam: `...(yield* overlay(...))` in its instance. Google account instances get the
- * wrapped snapshot; API key and Vertex ones keep theirs, as `/usage` reports Google plans only.
+ * The driver's seam: `...(yield* overlay(...))` in its instance. Google account instances get
+ * `/usage` limits; any instance with a custom `binaryPath` also gets a manual-only version
+ * advisory so outdated custom binaries do not look up to date.
  */
 export const overlay = Effect.fn("ForkAntigravityLimits.overlay")(function* <E>(
   snapshot: ManagedServerProvider,
-  settings: Pick<AntigravitySettings, "authMethod">,
+  settings: Pick<AntigravitySettings, "authMethod"> &
+    Partial<Pick<AntigravitySettings, "binaryPath" | "enabled">>,
   prepareSpawn: PrepareSpawn<E>,
   processEnvironment: NodeJS.ProcessEnv,
 ): Effect.fn.Return<
@@ -513,44 +516,46 @@ export const overlay = Effect.fn("ForkAntigravityLimits.overlay")(function* <E>(
   | Path.Path
   | ProviderHost.ProviderHost
 > {
-  if (settings.authMethod !== "oauth-personal" && settings.authMethod !== "oauth-business") {
-    return {};
-  }
-  const services = yield* Effect.context<
-    ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
-  >();
-  const host = yield* ProviderHost.ProviderHost;
-  // The server provides it; without it (tools, tests) nothing runs in the background.
-  const background = yield* Effect.serviceOption(BackgroundPolicy.BackgroundPolicy);
-  const serverSettings = host.settings.get.pipe(Effect.option);
-  const policy: LimitsPolicy = {
-    // Settings that cannot be read run nothing. A run reads the instance's sign-in, so it needs the
-    // access upstream's own read needs: "allowed", not just unanswered.
-    enabled: Effect.gen(function* () {
-      const read = yield* serverSettings;
-      if (Option.isNone(read) || !read.value.antigravityUsageLimits) return false;
-      const { instanceId } = yield* snapshot.getSnapshot;
-      return read.value.providerInstances[instanceId]?.usageAccess === "allowed";
-    }),
-    backgroundIntervalMs: Effect.gen(function* () {
-      const read = yield* serverSettings;
-      if (Option.isNone(read) || Option.isNone(background)) return null;
-      const intervalMs = effectiveIntervalMs(read.value);
-      if (intervalMs === null) return null;
-      return (yield* background.value.shouldRunHostWork) ? intervalMs : null;
-    }),
-  };
-  const run = (context: RunContext) =>
-    makeCliRun(prepareSpawn, processEnvironment, settings, context).pipe(
+  let wrapped = snapshot;
+  if (settings.authMethod === "oauth-personal" || settings.authMethod === "oauth-business") {
+    const services = yield* Effect.context<
+      ChildProcessSpawner.ChildProcessSpawner | FileSystem.FileSystem | Path.Path
+    >();
+    const host = yield* ProviderHost.ProviderHost;
+    // The server provides it; without it (tools, tests) nothing runs in the background.
+    const background = yield* Effect.serviceOption(BackgroundPolicy.BackgroundPolicy);
+    const serverSettings = host.settings.get.pipe(Effect.option);
+    const policy: LimitsPolicy = {
+      // Settings that cannot be read run nothing. A run reads the instance's sign-in, so it needs the
+      // access upstream's own read needs: "allowed", not just unanswered.
+      enabled: Effect.gen(function* () {
+        const read = yield* serverSettings;
+        if (Option.isNone(read) || !read.value.antigravityUsageLimits) return false;
+        const { instanceId } = yield* snapshot.getSnapshot;
+        return read.value.providerInstances[instanceId]?.usageAccess === "allowed";
+      }),
+      backgroundIntervalMs: Effect.gen(function* () {
+        const read = yield* serverSettings;
+        if (Option.isNone(read) || Option.isNone(background)) return null;
+        const intervalMs = effectiveIntervalMs(read.value);
+        if (intervalMs === null) return null;
+        return (yield* background.value.shouldRunHostWork) ? intervalMs : null;
+      }),
+    };
+    const run = (context: RunContext) =>
+      makeCliRun(prepareSpawn, processEnvironment, settings, context).pipe(
+        Effect.provideContext(services),
+      );
+    const accountIn = Effect.fn("ForkAntigravityLimits.accountIn")(
+      function* (signIn: string) {
+        const fileSystem = yield* FileSystem.FileSystem;
+        return accountDigest(yield* fileSystem.readFileString(signIn));
+      },
+      Effect.orElseSucceed(() => undefined),
       Effect.provideContext(services),
     );
-  const accountIn = Effect.fn("ForkAntigravityLimits.accountIn")(
-    function* (signIn: string) {
-      const fileSystem = yield* FileSystem.FileSystem;
-      return accountDigest(yield* fileSystem.readFileString(signIn));
-    },
-    Effect.orElseSucceed(() => undefined),
-    Effect.provideContext(services),
-  );
-  return { snapshot: yield* makeAntigravityLimits({ base: snapshot, run, accountIn, policy }) };
+    wrapped = yield* makeAntigravityLimits({ base: snapshot, run, accountIn, policy });
+  }
+  wrapped = yield* withCustomBinaryVersionAdvisory(wrapped, settings);
+  return wrapped === snapshot ? {} : { snapshot: wrapped };
 });
