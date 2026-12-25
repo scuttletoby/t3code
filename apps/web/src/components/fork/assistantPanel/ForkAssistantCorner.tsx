@@ -10,14 +10,13 @@ import { scopedThreadKey } from "@t3tools/client-runtime/environment";
 import { assistantFaceLabel } from "@t3tools/client-runtime/state/thread-roles";
 import type { ScopedThreadRef } from "@t3tools/contracts";
 import { useNavigate } from "@tanstack/react-router";
-import { type CSSProperties, type RefObject, use, useRef, useState } from "react";
+import { type CSSProperties, lazy, type RefObject, Suspense, use, useRef, useState } from "react";
 
 import type { ComposerHandleRef } from "../../../composerHandleContext";
 import { buildThreadRouteParams } from "../../../threadRoutes";
 import { BackgroundThreadContext } from "../../chat/backgroundThread";
 import { AssistantFaceIcon } from "../assistantLook/AssistantFaceIcon";
 import type { AssistantPlacement } from "./assistantPanel.logic";
-import AssistantPanelBody from "./AssistantPanelBody";
 import { AssistantPanelFrame } from "./AssistantPanelFrame";
 import { useAssistantPanelStore } from "./assistantPanelStore";
 import { createComposerSlot } from "./composerSlot";
@@ -27,6 +26,10 @@ import type { AssistantHostChat } from "./useForkAssistantPanel";
 import { useAssistantPanelMotion } from "./useAssistantPanelMotion";
 import { type AssistantHostLayout, useAssistantPlacement } from "./useAssistantPlacement";
 import { useChatAside } from "./useChatAside";
+
+// The body renders ChatView: loading it here would put ChatView in every page's chat layout, which
+// the thread route loads lazily. On a thread page it is there already, so this resolves at once.
+const AssistantPanelBody = lazy(() => import("./AssistantPanelBody"));
 
 export function ForkAssistantCorner(props: {
   readonly host: AssistantHostChat;
@@ -169,14 +172,16 @@ export function AssistantCorner(props: {
         />
         {/* Its keys are the panel's: the chat behind it leaves them alone. */}
         <div data-side-chat-pane="" data-fork-assistant-body="">
-          <AssistantPanelBody
-            key={scopedThreadKey(assistantRef)}
-            threadRef={assistantRef}
-            hostRef={props.hostRef}
-            composer={composer}
-            shown={shown}
-            onOpenPage={openPage}
-          />
+          <Suspense fallback={null}>
+            <AssistantPanelBody
+              key={scopedThreadKey(assistantRef)}
+              threadRef={assistantRef}
+              hostRef={props.hostRef}
+              composer={composer}
+              shown={shown}
+              onOpenPage={openPage}
+            />
+          </Suspense>
         </div>
       </AssistantPanelFrame>
       <button
