@@ -4,7 +4,7 @@
  * never changes or delays an answer. Memory only: a restart starts at "elevated" (a calm wait).
  * Each answer also goes to a small capped log of its own, so a day of observe can be judged.
  */
-import type { SlotRuleStatus } from "@t3tools/contracts/waitFor";
+import type { SlotKitObservation, SlotRuleStatus } from "@t3tools/contracts/waitFor";
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import {
   countedStarting,
@@ -23,6 +23,8 @@ import {
 } from "@t3tools/shared/capacityRule";
 import {
   capacityFactsOf,
+  CGROUPS_AT_ONCE,
+  inGroups,
   nodeCapacityHost,
   readBesideOoms,
   readBoxOomKills,
@@ -92,9 +94,15 @@ export interface EnforceAsk {
   readonly atMs: number;
 }
 
-/** `enforce`'s answer to each of `today`; `kit`: its rule let it through and the host kit said busy. */
+/**
+ * `enforce`'s answer to each of `today`; `kit`: its rule let it through and the host kit said busy
+ * (what it said), else `null`.
+ */
 export interface EnforceAnswer {
-  readonly answers: ReadonlyArray<{ readonly decision: CapacityDecision; readonly kit: boolean }>;
+  readonly answers: ReadonlyArray<{
+    readonly decision: CapacityDecision;
+    readonly kit: SlotKitObservation | null;
+  }>;
   readonly readings: SlotReadings;
 }
 
@@ -208,9 +216,24 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
 
   /** The machine and each piece; `boxes`: the slices of the pieces whose scope reads live. */
   const readAll = async (pieces: ReadonlyArray<OwnPiece>) => {
-    // Agents start under the agents slice's limits and those of every group above it.
+    // Agents start under the agents slice's limits and those of every group above it. Reads that
+    // do not wait on each other start together: one after another, a busy server's event loop
+    // stretched a hundred tiny reads past the time limit.
     const whole = await readMachine(host);
-    const machine = agentsBox === null ? whole : await withBoxLimits(host, whole, agentsBox);
+    const piecePath = (piece: OwnPiece) =>
+      piece.scope === undefined || userRoot === null
+        ? null
+        : `${userRoot}${slicePath(piece.scope.slice)}`;
+    const [machine, demands] = await Promise.all([
+      agentsBox === null ? whole : withBoxLimits(host, whole, agentsBox),
+      // A piece reads four files: a group of pieces keeps at most `CGROUPS_AT_ONCE` files open.
+      inGroups(pieces, CGROUPS_AT_ONCE / 4, (piece) => {
+        const path = piecePath(piece);
+        return path === null || piece.scope === undefined
+          ? Promise.resolve(null)
+          : readPieceDemand(host, whole.cgroup, `${path}/${piece.scope.unit}`);
+      }),
+    ]);
     // Each agent runs in its scope under a cap below the machine's memory (the box's or one above
     // it): the narrower margin, as the kit's full tier. No scopes, no cap read or a cap at
     // or above the machine's total: the wide margin.
@@ -221,16 +244,13 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
       machine.totalMb < whole.totalMb;
     const read: Array<CapacityPiece> = [];
     const boxes = new Set<string>();
-    for (const piece of pieces) {
-      const path =
-        piece.scope === undefined || userRoot === null
-          ? null
-          : `${userRoot}${slicePath(piece.scope.slice)}`;
-      if (path === null || piece.scope === undefined) {
+    for (const [index, piece] of pieces.entries()) {
+      const path = piecePath(piece);
+      const demand = demands[index];
+      if (path === null || demand === null || demand === undefined) {
         read.push({ kind: piece.kind ?? kind, demandMb: null });
         continue;
       }
-      const demand = await readPieceDemand(host, machine.cgroup, `${path}/${piece.scope.unit}`);
       // The gate's records say this agent runs, so a scope that reads as gone keeps the piece
       // (its memory unread). Only the records end a piece.
       read.push({ kind, demandMb: demand.gone ? null : demand.demandMb });
@@ -299,13 +319,16 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
       const demand = new Map(
         threadIds.map((threadId, index) => [threadId, facts.pieces?.[index]?.demandMb ?? null]),
       );
-      const oomKills = await readOomKills();
-      const besideOoms =
-        agentsBox === null ? null : await readBesideOoms(host, machine.cgroup, agentsBox);
+      const slices = [...new Set([...boxes, ...knownSlices])];
+      const [oomKills, besideOoms, sliceKills] = await Promise.all([
+        readOomKills(),
+        agentsBox === null ? null : readBesideOoms(host, machine.cgroup, agentsBox),
+        Promise.all(slices.map((slice) => readBoxOomKills(host, machine.cgroup, slice))),
+      ]);
       const agentKills: Record<string, number> = {};
-      for (const slice of new Set([...boxes, ...knownSlices])) {
-        const kills = await readBoxOomKills(host, machine.cgroup, slice);
-        if (kills !== null) agentKills[slice] = kills;
+      for (const [index, slice] of slices.entries()) {
+        const kills = sliceKills[index];
+        if (kills !== null && kills !== undefined) agentKills[slice] = kills;
       }
       // Full: the gate can see each agent's memory and every OOM kill; anything else is basic.
       const tier: EnforceTier =
@@ -409,7 +432,7 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
         kind: input.kind,
       });
       yield* Ref.set(pressure, ruled.pressure);
-      answers = ruled.decisions.map((decision) => ({ decision, kit: false }));
+      answers = ruled.decisions.map((decision) => ({ decision, kit: null }));
     }
     const at = DateTime.formatIso(DateTime.makeUnsafe(input.atMs));
     for (const [index, { decision, kit }] of answers.entries()) {
@@ -420,9 +443,11 @@ export const makeSlotObserver = Effect.fn("makeSlotObserver")(function* (
         pieces: pieces === null ? null : pieces.length,
         readings: read.readings,
       });
-      const observation = kit
-        ? { ...ruleObservation, rule: "refuse" as const, reason: "kit" }
-        : ruleObservation;
+      // The kit's numbers stay with its refusal, so a past answer can be explained.
+      const observation =
+        kit === null
+          ? ruleObservation
+          : { ...ruleObservation, rule: "refuse" as const, reason: "kit", kit };
       if (observeLog !== undefined) {
         yield* encodeLogLine({ ...observation, kind: decision.kind }).pipe(
           Effect.flatMap((line) =>
