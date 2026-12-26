@@ -16,6 +16,7 @@ import {
 import * as NodeCrypto from "node:crypto";
 import * as NodeOS from "node:os";
 
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -24,7 +25,7 @@ import * as Schema from "effect/Schema";
 
 import * as HostResources from "../resourceTelemetry/HostResources.ts";
 import * as Settings from "../serverSettings.ts";
-import type { KitReading } from "../slots/KitFacts.ts";
+import { fixedReading, type KitReading } from "../slots/KitFacts.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { WorkAdmission } from "../workAdmission.ts";
 import { type FactsCommandResult, FactsCommands } from "./factsCommand.ts";
@@ -174,9 +175,14 @@ const selfFacts = Effect.fn("EnvironmentFacts.selfFacts")(
   Effect.catchCause(() => Effect.succeed({ labels: [], notAvailable: REASON_FACTS_UNREAD })),
 );
 
-/** The slot gate's last read of the kit's learned agent costs; never waits on the kit, never fails. */
+/**
+ * The slot gate's last read of the kit's learned agent costs; never waits on the kit, never fails.
+ * Where no kit exists the answer is constant, so the first read after a restart has it too.
+ */
 const unreadKit: KitReading = { costs: {}, tier: "unknown" };
 const kitReading = Effect.gen(function* () {
+  const fixed = fixedReading(yield* HostProcess.Platform);
+  if (fixed !== null) return fixed;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   return Option.isNone(gate) ? unreadKit : yield* gate.value.kitReading;
 }).pipe(Effect.catchCause(() => Effect.succeed(unreadKit)));
