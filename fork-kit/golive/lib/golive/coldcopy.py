@@ -148,12 +148,20 @@ def _try_clonefile(src, dst):
         return False
 
 
+def _nocow(fd):
+    # Linux FS_IOC_GETFLAGS, FS_NOCOW_FL. Only used after identifying btrfs.
+    flags = bytearray(8)
+    fcntl.ioctl(fd, 0x80086601 if sys.maxsize > 2**32 else 0x80046601, flags)
+    return bool(int.from_bytes(flags[:4], sys.byteorder) & 0x00800000)
+
+
 def supports_reflink(src_dir, dst_dir):
     """Runtime detection of copy-on-write reflink support between `src_dir` and `dst_dir` (never hard-coded by
     machine, never writes into `src_dir`). Returns True when a tiny file can be reflinked into `dst_dir`."""
     try:
         src_ex, dst_ex = _existing(src_dir), _existing(dst_dir)
-        if _device(src_ex) != _device(dst_ex):
+        device = _device(src_ex)
+        if device != _device(dst_ex):
             return False
     except OSError:
         return False
@@ -188,6 +196,20 @@ def supports_reflink(src_dir, dst_dir):
             return _try_clonefile(probe_src, tmp_dst)
         fd_out, tmp_dst = tempfile.mkstemp(prefix='.golive-reflink-dst-', dir=dst_ex)
         try:
+            # Older databases can have different CoW flags from settings.json or their parent.
+            # A successful tiny probe alone would then budget a reflink for a full database copy.
+            if isinstance(device, tuple) and device[0] == 'btrfs':
+                nocow = _nocow(fd_out)
+                for name in ROLLBACK_FILES:
+                    try:
+                        fd = os.open(os.path.join(src_ex, name), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                    except FileNotFoundError:
+                        continue
+                    try:
+                        if not stat.S_ISREG(os.fstat(fd).st_mode) or _nocow(fd) != nocow:
+                            return False
+                    finally:
+                        os.close(fd)
             fd_in = os.open(probe_src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
             try:
                 return _try_reflink_fd(fd_in, fd_out)
