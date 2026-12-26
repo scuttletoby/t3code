@@ -3,7 +3,7 @@ with GET-only `gh api` calls. Every case runs the real command against a fake `g
 pages (testdata/) and logs each call: no network.
 Run: python3 fork-ci/actions/ci-demand/ci_demand.test.py
 """
-import contextlib, copy, io, json, os, shutil, subprocess, sys, tempfile, unittest
+import contextlib, copy, io, json, os, shutil, subprocess, sys, tempfile, tracemalloc, unittest
 from unittest import mock
 
 sys.dont_write_bytecode = True   # leave no __pycache__ in the action folder
@@ -145,6 +145,24 @@ class Numbers(Case):
         self.assertEqual(M.pct([1, 2, 3, 4], 50), 2)
         self.assertEqual(M.pct(list(range(1, 11)), 90), 9)
         self.assertEqual(M.pct(list(range(1, 11)), 91), 10)
+
+    def test_holds_the_pages_of_one_run_at_a_time(self):
+        p, pad = copy.deepcopy(PAGES), 300_000   # text the counting does not use, in every run and every job
+        for page in p.values():
+            for x in page.get('workflow_runs') or page.get('jobs') or []:
+                x['pad'] = 'x' * pad
+        self.serve({k: [ok(v)] for k, v in p.items()})
+        held, real = [], M.run_jobs
+
+        def run_jobs(*a):   # what is still held when the next run's jobs are asked for
+            held.append(tracemalloc.get_traced_memory()[0])
+            return real(*a)
+        with mock.patch.object(M, 'run_jobs', run_jobs):
+            tracemalloc.start()
+            self.addCleanup(tracemalloc.stop)
+            code, doc = self.numbers()
+        self.assertEqual((code, doc['days']['total']['ci_hours'], len(held)), (0, 3.25, 4), self.err)
+        self.assertLess(max(held), pad)
 
     def test_job_still_queued_and_job_in_progress(self):
         p = copy.deepcopy(PAGES)
