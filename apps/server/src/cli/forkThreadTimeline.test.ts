@@ -22,10 +22,13 @@ import * as Context from "effect/Context";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as SqlClient from "effect/sql/SqlClient";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
@@ -788,8 +791,39 @@ const cliFixture = Effect.fn("test.thread.cli")(function* (port = 3773) {
           ),
       });
     });
+  const sendAndWait = (wait: Effect.Effect<boolean, AcpMcpBridgeError>) => {
+    const runId = derivedRunId(threadId, 1);
+    return command("send", threadId, "hello", "--wait").pipe(
+      connect((tool, args) =>
+        Effect.gen(function* () {
+          if (tool === "t3_pending_request") return { structuredContent: { requestIds: [] } };
+          if (tool === "t3_thread_send")
+            return {
+              structuredContent: {
+                threadId,
+                messageId: "message-1",
+                runId,
+                status: "running",
+                delivery: "started",
+              },
+            };
+          if (tool !== "t3_thread_wait") return yield* server.sessionCall(tool, args);
+          const timedOut = args.runId === undefined || (yield* wait);
+          return {
+            structuredContent: {
+              threadId,
+              runId,
+              status: timedOut ? "running" : "completed",
+              timedOut,
+            },
+          };
+        }),
+      ),
+    );
+  };
   return {
     baseDir,
+    sendAndWait,
     auth,
     store,
     show,
@@ -889,39 +923,13 @@ it.layer(
 
   it.effect("send --wait keeps working beyond the first lifetime", () =>
     Effect.gen(function* () {
-      const { command, connect, tokens, server, auth } = yield* cliFixture();
-      const runId = derivedRunId(threadId, 1);
+      const { sendAndWait, tokens, auth } = yield* cliFixture();
       let slices = 0;
-      yield* command("send", threadId, "hello", "--wait").pipe(
-        connect((tool, args) =>
-          Effect.gen(function* () {
-            if (tool === "t3_pending_request") return { structuredContent: { requestIds: [] } };
-            if (tool === "t3_thread_send")
-              return {
-                structuredContent: {
-                  threadId,
-                  messageId: "message-1",
-                  runId,
-                  status: "running",
-                  delivery: "started",
-                },
-              };
-            if (tool !== "t3_thread_wait") return yield* server.sessionCall(tool, args);
-            if (args.runId) {
-              yield* TestClock.adjust("15 seconds");
-              slices++;
-            }
-            const timedOut = slices < 22;
-            return {
-              structuredContent: {
-                threadId,
-                runId,
-                status: timedOut ? "running" : "completed",
-                timedOut,
-              },
-            };
-          }),
-        ),
+      yield* sendAndWait(
+        Effect.gen(function* () {
+          yield* TestClock.adjust("15 seconds");
+          return ++slices < 22;
+        }),
       );
       assert.isAbove(tokens.length, 1);
       assert.equal(slices, 22);
@@ -929,47 +937,74 @@ it.layer(
     }),
   );
 
-  it.effect("retries one failed replacement after sleeping past expiry", () =>
+  it.effect("keeps an admitted response alive beyond its token lifetime", () =>
     Effect.gen(function* () {
-      const { show, store, server } = yield* cliFixture();
+      const { show, connect, store, tokens, server } = yield* cliFixture();
+      yield* show.pipe(
+        connect((tool, args) =>
+          Effect.gen(function* () {
+            if (server.reads.length === 0) {
+              const { sessionId } = yield* store.verify(tokens[0]!).pipe(Effect.orDie);
+              // The test clock advances timers, but the SQLite worker commits asynchronously.
+              const cliStore = Option.getOrThrow(yield* Effect.serviceOption(SessionStore));
+              const extended = yield* cliStore.streamChanges.pipe(
+                Stream.runHead,
+                Effect.forkChild({ startImmediately: true }),
+              );
+              yield* TestClock.adjust("3 minutes");
+              yield* Fiber.join(extended);
+              yield* TestClock.adjust("3 minutes");
+              yield* store.verifyActive(sessionId).pipe(Effect.orDie);
+            }
+            return yield* server.sessionCall(tool, args);
+          }),
+        ),
+      );
+    }),
+  );
+
+  it.effect("retries a failed replacement once and releases both sessions", () =>
+    Effect.gen(function* () {
+      const { show, auth, server } = yield* cliFixture();
       let attempts = 0;
       yield* show.pipe(
-        Effect.provideService(ThreadToolSessionConnector, ({ authorization }) => {
+        Effect.provideService(ThreadToolSessionConnector, () => {
           attempts++;
           if (attempts === 2)
             return Effect.fail(new AcpMcpBridgeError({ message: "temporary failure" }));
           return Effect.succeed({
             call: (tool, args) =>
               Effect.gen(function* () {
-                yield* store.verify(authorization.slice(7)).pipe(Effect.orDie);
-                if (attempts === 1) yield* TestClock.adjust("10 minutes");
+                if (attempts === 1) yield* TestClock.adjust("3 minutes");
                 return yield* server.sessionCall(tool, args);
               }),
           });
         }),
       );
       assert.equal(attempts, 3);
+      assert.isEmpty(yield* auth.listSessions());
     }),
   );
 
-  it.effect("reconnects after the server drops a wait during restart", () =>
+  it.effect("resumes a wait after sleep with no successful heartbeat", () =>
     Effect.gen(function* () {
-      const { command, connect, tokens } = yield* cliFixture();
-      yield* command("send", threadId, "hello", "--wait").pipe(
-        connect((tool) => {
-          if (tool === "t3_thread_wait" && tokens.length === 1)
-            return Effect.fail(new AcpMcpBridgeError({ message: "server restarted" }));
-          if (tool === "t3_thread_wait")
-            return Effect.succeed({
-              structuredContent: { threadId, runId: null, status: "idle", timedOut: false },
-            });
-          return Effect.succeed({
-            isError: true,
-            content: [{ type: "text", text: "after restart" }],
-          });
-        }),
-        Effect.flip,
-        Effect.tap((error) => Effect.sync(() => assert.match(String(error), /after restart/))),
+      const { sendAndWait, sql, tokens } = yield* cliFixture();
+      yield* sql`CREATE TRIGGER missed_tick BEFORE UPDATE OF expires_at ON auth_sessions
+        BEGIN SELECT RAISE(FAIL, 'sleep'); END`;
+      yield* sendAndWait(TestClock.adjust("10 minutes").pipe(Effect.as(false)));
+      assert.lengthOf(tokens, 2);
+    }),
+  );
+
+  it.effect("resumes the same wait after the server drops its HTTP session", () =>
+    Effect.gen(function* () {
+      const { sendAndWait, tokens } = yield* cliFixture();
+      yield* sendAndWait(
+        Effect.suspend(() =>
+          tokens.length === 1
+            ? Effect.fail(new AcpMcpBridgeError({ message: "server restarted" }))
+            : Effect.succeed(false),
+        ),
       );
       assert.lengthOf(tokens, 2);
     }),
@@ -995,7 +1030,17 @@ it.layer(
       const token = yield* Effect.callback<string>((resume) => {
         const child = NodeChildProcess.spawn(
           process.execPath,
-          ["src/bin.ts", "thread", "show", threadId, "--base-dir", baseDir, "--json"],
+          [
+            "src/bin.ts",
+            "thread",
+            "send",
+            threadId,
+            "hello",
+            "--wait",
+            "--base-dir",
+            baseDir,
+            "--json",
+          ],
           { cwd: path.resolve(import.meta.dirname, "../.."), stdio: "ignore" },
         );
         child.once("error", (error) => resume(Effect.die(error)));
@@ -1016,7 +1061,7 @@ it.layer(
         });
       });
       yield* TestClock.setTime(yield* TestClock.withLive(Clock.currentTimeMillis));
-      yield* store.verify(token);
+      assert.equal((yield* store.verify(token)).runtimeModeCeiling, "full-access");
       yield* TestClock.adjust("5 minutes");
       assert.equal((yield* Effect.flip(store.verify(token)))._tag, "SessionTokenExpiredError");
     }),

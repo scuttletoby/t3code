@@ -43,19 +43,20 @@ export const connect = Effect.fn("cli.thread.connect")(function* (
           ),
     );
     // The server watches the row until a streaming response finishes. A slow
-    // request can outlast the token that admitted it.
+    // request can outlast the token that admitted it. Start at minute three,
+    // after ordinary waits have already rotated, and retry every minute.
     yield* Effect.gen(function* () {
       yield* Effect.sleep("1 minute");
       const now = yield* DateTime.now;
       yield* store
         .extend(issued.sessionId, DateTime.addDuration(now, ttl), Duration.zero)
         .pipe(Effect.ignore);
-    }).pipe(Effect.forever, Effect.forkScoped);
+    }).pipe(Effect.forever, Effect.delay("2 minutes"), Effect.forkScoped);
     const session = yield* connector({
       endpoint: new URL("/mcp", origin).href,
       authorization: `Bearer ${issued.token}`,
       clientName: "t3-thread-cli",
-    });
+    }).pipe(Effect.interruptible);
     return { session, expiresAt: issued.expiresAt };
   });
   // The token itself has a signed expiry. Rotate between calls so a suspended
