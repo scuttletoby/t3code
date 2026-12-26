@@ -16,6 +16,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
@@ -113,6 +114,7 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
   options: WakeOptions = { interval: POLL_INTERVAL },
 ) {
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const sql = yield* SqlClient.SqlClient;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   const placeOf = (id: string) => `local-task-prompt:${id}`;
@@ -182,12 +184,14 @@ export const make = Effect.fn("LocalTaskPromptWakes.make")(function* <E, R, E2, 
     open: LocalTaskPrompts.OpenLocalTask,
     round: PromptWakeRecord.Round,
   ) {
-    const parent = yield* threads.getThreadRecords(open.parentThreadId, ["subagents", "runs"]);
-    if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) return;
-    const task = parent.subagents.find(
-      (candidate: OrchestrationV2Subagent) =>
-        candidate.id === open.taskId && candidate.origin === "app_owned",
+    const parent = yield* PromptWakeRecord.readParent(
+      threads,
+      sql,
+      open.parentThreadId,
+      open.taskId,
     );
+    if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) return;
+    const { task } = parent;
     if (
       task === undefined ||
       task.childThreadId !== open.childThreadId ||

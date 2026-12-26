@@ -16,6 +16,7 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
@@ -140,6 +141,7 @@ const makeWorld = (
       return Effect.succeed({ sequence: 1 } as never);
     });
   const layer = Layer.mergeAll(
+    NodeSqliteClient.layer({ filename: ":memory:" }),
     Layer.mock(ProjectionStore.ProjectionStoreV2)({
       getOpenRemoteDelegatedTasks: Effect.sync(() =>
         world.open
@@ -151,6 +153,7 @@ const makeWorld = (
       ),
     }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      ensureLegacyTranscript: () => Effect.void,
       getThreadRecords: () =>
         Effect.sync(
           () =>
@@ -205,7 +208,10 @@ const makeWorld = (
     ),
   );
   /** A start of the server: a new watcher on the same thread and receipts. */
-  const start = RemoteTaskPromptWakes.make(read, queuedWakes).pipe(Effect.provide(layer));
+  const start = Effect.gen(function* () {
+    const context = yield* Layer.build(layer);
+    return yield* RemoteTaskPromptWakes.make(read, queuedWakes).pipe(Effect.provide(context));
+  });
   const of = <T extends Command["type"]>(type: T) =>
     world.accepted.filter(
       (command): command is Extract<Command, { type: T }> => command.type === type,
