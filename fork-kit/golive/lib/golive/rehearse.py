@@ -405,7 +405,8 @@ def _prechecks(cfg, copy_dir, port, held):
         raise journal.Refused(f'{copy_dir} was taken under t3 {old_version}, but the live home now runs t3 {active}: '
                               'take a new copy; nothing was changed')
     if live.compare_versions(cfg.target_version, old_version) <= 0:
-        raise journal.Refused(f'the target {cfg.target_version} is not newer than the copy\'s t3 {old_version}')
+        raise journal.Refused(f'the target {cfg.target_version} is not newer than the copy\'s t3 {old_version}'
+                              + (f': {why}' if (why := cfg.names_no_move(old_version)) else ''))
     old = os.path.join(cfg.home, 'runtime', 'versions', old_version, 't3')
     if not (os.path.isfile(old) and os.access(old, os.X_OK)):
         raise journal.Refused(f'{old} (the old build) is missing; nothing was changed')

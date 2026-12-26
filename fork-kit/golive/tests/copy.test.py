@@ -2572,8 +2572,29 @@ class CommandLine(CopyBase):
         self.assertTrue(unit.startswith('t3-golive-copy-'), unit)
         self.assertEqual(call[call.index('--') + 1:], [coldcopy.KIT_BIN, 'copy', '--here', '--owner-says-go'])
         self.assertIn(unit, out)
+        self.assertEqual(self.main('copy', '--target', NEWER)[0], 0)  # the unit judges the build that was asked
+        call = self.m.calls('systemd-run-calls.jsonl')[-1]
+        self.assertEqual(call[call.index('--') + 1:], [coldcopy.KIT_BIN, 'copy', '--here', '--target', NEWER])
         self.assertEqual(self.calls(), [], 'nothing ran in this process')
         self.assertFalse(os.path.exists(os.path.join(self.m.state, 'journal.jsonl')))
+
+    def test_a_copy_where_releases_are_followed_does_not_need_a_fresh_pin(self):
+        # #2622: a copy moves nothing, so a pin behind the live build (and not staged any more) does not refuse it.
+        self.distinct_stamps()
+        self.configure(targetVersion='0.1.8', releaseBaseUrl='https://releases.example.test/download')
+        with self.assertRaises(journal.Refused) as cm:  # a live build no golive run verified: the same rule as ever
+            self.copy(owner_says_go=True)
+        self.assertIn('is not recorded as verified', str(cm.exception))
+        self.assertNotIn('stop', self.calls())
+        with journal.run(self.m.state, 'switch') as r, r.step('verify') as facts:
+            facts['version'] = fx.LIVE
+        old_pid = self.m.server.pid
+        self.assertEqual(coldcopy.read_manifest(self.copy()['copy'])['liveVersion'], fx.LIVE)
+        self.assert_t3_runs_again(old_pid)
+        with self.assertRaises(journal.Refused) as cm:  # a build that is asked for is judged as ever
+            coldcopy.run_copy(config.load().with_target('0.1.8'), self.adapter, True, say=self.said.append)
+        self.assertIn('target is newer', str(cm.exception))
+        coldcopy.run_copy(config.load().with_target(fx.TARGET), self.adapter, True, say=self.said.append)
 
     def test_copy_here_is_refused_inside_the_boot_service(self):
         self.m.write('cgroup', '0::/user.slice/user-1000.slice/user@1000.service/app.slice/t3code.service\n')
