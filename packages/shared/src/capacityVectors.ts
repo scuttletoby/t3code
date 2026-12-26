@@ -24,13 +24,14 @@ export interface CapacityVector {
   readonly ceilings?: CapacityPerGroup;
   /** Run with the rule's own growth room, not the file's: these vectors hold the shipped value. */
   readonly shippedGrowthRoom?: boolean;
+  readonly growthBlocks?: boolean;
   readonly expect: Readonly<Record<string, unknown>>;
 }
 
 export interface CapacityVectorsFile {
   readonly format: "capacity-vectors/1";
   /** The growth room the file's cases were worked with: replaces the rule's for every vector. */
-  readonly growthRoom?: CapacityRule["growthRoom"];
+  readonly growthRoom?: Omit<CapacityRule["growthRoom"], "trialCapMb">;
   readonly factSets: Readonly<Record<string, CapacityFacts>>;
   readonly vectors: ReadonlyArray<CapacityVector>;
 }
@@ -61,8 +62,11 @@ export function runCapacityVector(
     ...rule,
     floors: vector.floors ?? rule.floors,
     ceilings: vector.ceilings ?? rule.ceilings,
+    growthBlocks: vector.growthBlocks === true,
     growthRoom:
-      vector.shippedGrowthRoom === true ? rule.growthRoom : (file.growthRoom ?? rule.growthRoom),
+      vector.shippedGrowthRoom === true
+        ? rule.growthRoom
+        : { ...rule.growthRoom, ...file.growthRoom },
   };
   const input = {
     facts: { ...base, ...vector.patch },

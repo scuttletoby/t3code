@@ -43,6 +43,10 @@ overspend: one whole growth kept per `agentsPerKeptGrowth` agents, at least `kep
 they grow into the margin and then swap, and the pressure level refuses the next start. An agent's age does not
 count (`runSeconds` is not read).
 
+The optional `growthBlocks` trial caps only the sum of the K largest rests at `growthRoom.trialCapMb`
+(two 2560 MB blocks). It never increases that sum. The kit reads the switch from `heavy.capacity` on
+each check. The server observer uses the default off. The first-job allowance still uses whole debts.
+
 A piece is admitted, in this order:
 
 1. **Refused at once:** unreadable readings; its group's ceiling reached; level `severe`.
@@ -203,7 +207,7 @@ container's. Process-tree demand for macOS and Windows comes with the basic tier
 - `floors` / `ceilings` replace the rule's for this vector. The file's `growthRoom` replaces the rule's for every
   vector: the growth room the cases were worked with, so tuning the shipped one does not change them. A vector with
   `shippedGrowthRoom: true` runs with the rule's own instead: those few hold the shipped value, so a change to it
-  still turns a vector red.
+  still turns a vector red. Set `growthBlocks: true` on a vector to exercise the trial.
 - `ask: {kind, declaredMb?}` runs one decision. `expect` may hold `admit`, `reason`, `level`, `calmSinceMs`,
   `elevatedSeenMs`, `freeMb`, `marginMb`, `owedMb`, `reservedMb`, `costMb` (`null` for the numbers when unreadable); only the keys
   given are compared.

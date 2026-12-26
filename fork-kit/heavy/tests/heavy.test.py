@@ -1030,7 +1030,7 @@ class Heavy(unittest.TestCase):
         self.assertIn('--mb 64 does not lower that', r.stderr)
         state = os.path.join(self.dir, '.local', 'state', 'heavy')
         with open(os.path.join(state, 'waits.log')) as f:
-            self.assertIn('"outcome": "admitted"', f.read())
+            self.assertEqual([json.loads(line)['outcome'] for line in f], ['admitted'])
         self.assertGreater(len(self.peaks()['heavy-test']), 0)
         self.assertEqual(self.queue_jobs(env), [])
         self.assertTrue(os.path.isdir(os.path.join(self.queue_root, SLICE)))       # the private queue was used

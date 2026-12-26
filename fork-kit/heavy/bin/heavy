@@ -37,7 +37,7 @@
                                   may one more piece of work start? The capacity rule's answer as a free/v1
                                   object with per-kind "fits" (lib/heavy_facts.py; exit 0 free, 75 busy); --step:
                                   a job of that step, charged its learned peak
-  heavy waits [--days N] [--json] minutes waited for memory per day
+  heavy waits [--days N] [--json] [--growth] daily waits or growth trial report
   heavy -- <command> [args...]    run a command named like one of the words above
 
 The command runs with the same folder, environment, stdin, stdout, stderr and open files, and heavy exits with
@@ -1403,8 +1403,8 @@ def machine_level():
 
 
 def capacity_check(slice_name=None):
-    """(kind, mb, step) -> (free?, why, level, short): this kit's `heavy facts --fresh` for the job (#866), judged by
-    free/v1's reader, with the same 20 s hold of a NOT OK as t3-capacity (lib/heavy_facts.py checked: one source); busy,
+    """(kind, mb, step) -> (free?, why, level, short, trial only?): this kit's `heavy facts --fresh` for the job
+    (#866), judged by free/v1's reader, with the same 20 s hold of a NOT OK as t3-capacity (lib/heavy_facts.py checked: one source); busy,
     no answer within 5 s or a broken answer is not free. Raises CheckCannotRun when this kit's facts can never answer
     free (the capacity rule not installed with it, a broken machine file, a basic tier machine: #981): waiting would
     only end at --wait. slice_name: heavy's slice (its folder must be listable). level: the capacity rule's pressure
@@ -1412,14 +1412,17 @@ def capacity_check(slice_name=None):
     short_of."""
     hf = facts_module()
     heavy = hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__)     # tests: a fake `heavy facts`
+    hq = queue_module()
     if heavy == os.path.realpath(__file__):
-        why = hf.ready(queue_module(), slice_name)
+        why = hf.ready(hq, slice_name)
         if why:
             raise CheckCannotRun(why)
 
+    state_dir = hq.Box(slice_name or 'heavy.slice', '', None).state_dir
+
     def check(kind, mb, step=None):
         verdict, why, d = hf.checked(heavy, kind, mb, fresh=True, step=step)
-        return verdict == 'free', why, level_of(d), short_of(d)
+        return verdict == 'free', why, level_of(d), short_of(d), hf.record_decision(state_dir, kind, d)
     return check
 
 
