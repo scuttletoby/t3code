@@ -206,6 +206,9 @@ terminal included; `--here` runs it in the calling process and is refused inside
    "waiting" line, then what it did) and writes no journal line. The run goes on only after it sees the
    guard's "waiting" line (within 30 s); else it refuses and says where to look
    (`journalctl --user -u <guard unit>` and `<stateDir>/guard.log`).
+   Copy and switch guards wait on a separate flock on `journal.jsonl`, released at the end of the run or on
+   process death. After a successful copy with T3 running and no hooks left to run, the guard leaves the kit lock
+   free for an immediate rehearsal. Before any recovery it takes the kit lock and checks the journal again.
 4. **Pre hooks** (`preHooks`, in order), then one more quiet sample, the live server read again, and the guard
    unit checked still active. Any failure runs the post hooks and refuses: T3 was never stopped. If a post
    hook fails there, the run ends "failed" and needs `settle` (jobs may still be paused).
@@ -432,9 +435,10 @@ neither the target nor the old build is started on it), the post hooks do not ru
 `t3-golive status` exits 1 naming the run and where it stopped, and `t3-golive back --way w1` resumes it (it finds
 the `t3-switch-*` copy and the kept runtime). Nothing runs W1 a second time on its own.
 
-The guard (`switch-guard`) waits for the kit lock, so a run or a `back` still going is waited for, never acted
-on (the timer too). It does nothing when the run is not the last one, ended, was settled, or its journal says it
-is final ("verified", "rolled back", or the old build started again); otherwise it puts T3 back as above from
+The guard (`switch-guard`) and its timer leave the kit lock free when their switch has an end line.
+Before recovery each waits for the kit lock, so it never acts on a running switch or `back`.
+It does nothing when the run is not the last one, ended, was settled, or its journal says it is final
+("verified", "rolled back", or the old build started again). Otherwise it puts T3 back as above from
 what the journal says the run got to (W1 only if no W1 stopped T3 yet; a W1 that got past its own update or
 verify is only verified again and recorded "rolled back"), runs the post hooks if the run paused the
 jobs, did not resume them and no failed W1 holds them, and ends the run "failed". A journal it cannot read fails

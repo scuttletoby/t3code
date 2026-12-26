@@ -2456,6 +2456,12 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
                     'incompleteCopies': [f for f, _ in incomplete], 'keptFiles': [f for f, _ in kept]}
 
 
+def _guard_checks(run):
+    steps = {(s['step'], s['phase']) for s in run['steps']}
+    paused = ('pre-hooks', 'started') in steps and ('post-hooks', 'done') not in steps
+    return ('stop-service', 'started') in steps, paused
+
+
 def guard(cfg, adapter, run_id):
     """Started detached by a copy run before T3 stops. Logs that it waits (the run stops T3 only after this line),
     then waits for that run to end however it ends (the lock frees when its holder dies), then starts T3 if the
@@ -2468,14 +2474,22 @@ def guard(cfg, adapter, run_id):
         _guard_log(cfg.state_dir, {'run': run_id, 'waiting': True})
     except OSError:
         pass  # the run then does not see this guard and refuses before T3 stops
+    # A slow guard must not take the kit lock from the rehearsal that follows a successful copy.
+    # Still check the service: even a verified server could have exited since the copy's last check.
+    ended = journal.ended_run(cfg.state_dir, run_id)
+    if ended and ended['command'] == 'copy' and ended['end']['result'] == 'ok':
+        stopped, paused = _guard_checks(ended)
+        try:
+            if not paused and (not stopped or adapter.service()['active']):
+                return _guard_done(cfg.state_dir, run_id, True, [])
+        except osadapter.AdapterError:
+            pass  # check again under the lock before recovery
     with journal.lock(cfg.state_dir, 'guard', exclusive=True, wait=True):
         did = []
         try:
             runs, _ = journal.read(cfg.state_dir)
             mine = [r for r in runs if r['id'] == run_id]
-            steps = {(s['step'], s['phase']) for s in mine[0]['steps']} if mine else set()
-            stopped = ('stop-service', 'started') in steps
-            paused = ('pre-hooks', 'started') in steps and ('post-hooks', 'done') not in steps
+            stopped, paused = _guard_checks(mine[0]) if mine else (False, False)
         except (journal.Damaged, OSError) as e:  # Newer included
             mine, stopped, paused = [], True, True
             did.append(f'journal unreadable, so T3 is put back as if the run had stopped it: {e}')
@@ -2499,11 +2513,15 @@ def guard(cfg, adapter, run_id):
         if paused:
             did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,
                                         lambda p: _run_command(p, cfg.home, HOOK_TIMEOUT))
-        try:
-            _guard_log(cfg.state_dir, {'run': run_id, 'found': bool(mine), 'did': did})
-        except OSError:
-            pass
-        return did
+        return _guard_done(cfg.state_dir, run_id, bool(mine), did)
+
+
+def _guard_done(state_dir, run_id, found, did):
+    try:
+        _guard_log(state_dir, {'run': run_id, 'found': found, 'did': did})
+    except OSError:
+        pass
+    return did
 
 
 def main_copy(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None):
