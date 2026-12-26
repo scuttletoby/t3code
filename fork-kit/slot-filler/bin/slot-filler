@@ -6092,8 +6092,8 @@ class Filler:
         for k in keys:
             m = m.get(k) if isinstance(m, dict) else None
         nxt = m.get('nextAt') if isinstance(m, dict) else None
-        if not isinstance(nxt, (int, float)):
-            return None
+        if not isinstance(nxt, (int, float)) or m.get('lastCode') == 'slots_full':
+            return None  # also ignore a full machine's old backoff after an upgrade
         now = self.w.now().timestamp()
         if nxt - now > BACKOFF_MAX_S:
             nxt = now + BACKOFF_MAX_S
@@ -6112,6 +6112,12 @@ class Filler:
         account+model so remaining instances/models on the same machine can still run.
         request_rejected (T3 refused that id for good) also gets a new id, and the count stays."""
         req = self.request_of(iid, parent)
+        if code == 'slots_full':
+            # Capacity can return before the next pass. The pass already skips this machine for later items.
+            self.full_why[name] = f'{name} refused slots_full'
+            req = set_in(req, ('machines', name), {'lastCode': code, 'refusals': 0})
+            write_json(self.request_path(iid), req)
+            return 'capacity can free up on its own, retry on the next pass'
         usage = bool(account) and code.startswith('usage_')
         acct_unavail = bool(account) and per_account and code in ('provider_unavailable', 'model_unavailable')
         if usage or (acct_unavail and code == 'provider_unavailable'):
@@ -7530,7 +7536,7 @@ class Filler:
                 if n.endswith('.json') and n[:-5] not in keep:
                     self.forget_request(n[:-5])   # its queue or backlog file is gone
         self.warn_in_thread(queue + backlog)
-        full, wanted = set(), {}
+        full, wanted = set(self.full_why), {}  # includes machines that refused a recovered start
         backing = self.fill(queue, counts, pinned, full, wanted)     # queue items always go first,
         self.hold(backing, counts)                                   # also while they back off
         self.fill(backlog, counts, pinned, full, wanted)   # then standing work, into what is still free

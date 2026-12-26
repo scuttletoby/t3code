@@ -175,8 +175,9 @@ These are not gated, on purpose:
 - `t3_thread_transfer`: a fork copies context into a new thread and runs no turn; merge_back
   leaves the context for the target's next run. The first message into the fork is a
   `t3_thread_send`, gated as above.
-- A delegated task's result delivered to its parent: this mostly takes the slot the finished child
-  gives back. Restart recovery resumes runs that were running when the server stopped.
+- A delegated task's result usually takes the slot the finished child gives back. A slot filler
+  child on another machine frees no slot here, so its result waits as described below.
+- Restart recovery resumes runs that were running when the server stopped.
   `t3_worktree_handoff` continues the same agent's work after its own turn.
 
 These start a run in an idle thread on their own, and take a slot the same way
@@ -199,9 +200,11 @@ only queues: no slot.
   it is asked again every 5 s (logged once); the adapter offers no second one meanwhile. A granted
   slot is held until upstream's dispatch of that request ends (it may wait behind its own thread's
   earlier dispatch), then counts until its run shows, for the start grace at most; a request
-  upstream never dispatches holds it 10 minutes at most. A delegated result is left as above. It waits in memory, as upstream's queue does: a
-  restart loses it, as the restart ends the provider session whose background work it reports
-  (Claude's buffered output lives in that process).
+  upstream never dispatches holds it 10 minutes at most. The provider continuation waits in memory.
+  A restart loses it because the provider session ends and takes its buffered output with it.
+- A remote slot filler result uses the same line and retry interval. The continuation worker
+  checks the task ids just before dispatch and holds the slot through dispatch. The existing
+  delegated completion record survives a restart.
 - A delegated task's question to its idle parent (upstream's question reactor;
   `apps/server/src/fork/workerWakeSlots.ts`). Refused, nothing is sent: the wake is kept in
   `fork-held-wakes.json` in the server's state folder and asked again every 5 s (logged once). It

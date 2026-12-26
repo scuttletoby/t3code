@@ -9,7 +9,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 
 import { type Caller, isLiveCallerShell } from "../mcp/threadAccess.ts";
-import { FillerStart } from "./fillerParentRun.ts";
+import { endedRun, FillerStart } from "./fillerParentRun.ts";
 
 /** How often a waiting caller looks again in its first minute, and after it. */
 const READ_AGAIN = Duration.millis(500);
@@ -40,10 +40,27 @@ export const afterQueuedRun =
   <E, R>(reload: Effect.Effect<Caller, E, R>) =>
   (caller: Caller): Effect.Effect<Caller, E, R> => {
     const queued = caller.caller;
-    if (!waitsForQueuedRun(caller, queued)) return Effect.succeed(caller);
+    if (queued?.activeRunId !== null) return Effect.succeed(caller);
     return Effect.gen(function* () {
+      // actsAsCaller checks for a run before RemoteDelegation gets to choose one. Present
+      // the eligible owner only to that check. No stored shell or slot count changes, and
+      // RemoteDelegation and the record both check the actual run again.
+      const start = yield* FillerStart;
+      if (
+        start === queued.id &&
+        queued.archivedAt === null &&
+        (queued.handoff === undefined || queued.handoff.state === "failed") &&
+        queued.providerInstanceId === caller.scope.thread?.providerInstanceId &&
+        !isLiveCallerShell(queued, queued.providerInstanceId)
+      ) {
+        const [owner] = yield* caller.threads.getThreadRecords(queued.id, ["runs"]).pipe(
+          Effect.flatMap(({ runs }) => endedRun(caller.threads, runs, queued.providerInstanceId)),
+          Effect.orElseSucceed(() => []),
+        );
+        if (owner !== undefined) return { ...caller, caller: { ...queued, activeRunId: owner.id } };
+      }
       // A queue can wait for minutes (a busy thread, a usage limit): the filler's own wake loop is bounded.
-      if (yield* FillerStart) return caller;
+      if (start || !waitsForQueuedRun(caller, queued)) return caller;
       const longWaitMs = Duration.toMillis(LONG_WAIT);
       let waitedMs = 0;
       let loggedAtMs = 0;
