@@ -249,11 +249,31 @@ its scope as a job).
   `"firstKinds": ["server.wake"]`. The default is an empty list. Use
   `heavy --first --kind server.wake --mb 8000 -- wake-command` for a person and omit `--first` for an automatic
   wake. Heavy refuses an unlisted kind immediately. Listing `server` does not allow `server.wake`.
-  The flag reserves the job immediately. Running jobs keep running and all memory, pressure, capacity and class
-  limits still apply. The reservation belongs to the waiting ticket. A timeout or death releases the place and
+  The flag reserves the job immediately. By default all running jobs keep running. Memory, pressure, capacity
+  and class limits still apply. The reservation belongs to the waiting ticket. A timeout or death releases the place and
   a repeat call gets a new place. `heavy queue` and the wait log show the origin as `first`.
   Existing version 1 tickets keep their places within their group. An older reader counts a new ticket as an
   ordinary job. Update the kit before adding the setting, since old versions reject unknown machine keys.
+- **Letting disposable jobs give way.** Set `heavy.queue.restartableKinds` to an exact list, for example
+  `["test.measure"]` (default `[]`). Run `heavy --restartable --kind test.measure -- measure-command` only if
+  starting over is safe, including after a partial run. Use a dedicated kind. Heavy refuses CI, build and deploy
+  kinds and classes, CI runners, kept or nested scopes and combining the flag with `--first`. It cannot tell
+  what an arbitrary script does. Keep builds, deploys, PR tests and anything that changes persistent data out
+  of these jobs.
+  - Only the leading `--first` waiter can request stops, in its own queue. It counts measured scope use toward
+    the slice and adds the job's validated containers for the machine. An unused reservation cannot justify a
+    stop. It credits jobs already ending, then marks the fewest jobs that cover both shortfalls, or none if
+    they cannot. The mark grants no memory. Admission still waits for the normal checks on fresh readings.
+  - Heavy writes the requests together under the queue lock. Each job's own heavy sees its ticket, scope and
+    start time, sends TERM, gives the command its normal grace period and cleans up as usual. A command already
+    ending finishes its cleanup. Only exact scope labels permit container removal. A process label is for
+    accounting only. If cleanup cannot be confirmed, heavy fails instead of starting another copy.
+  - After cleanup the same heavy takes a fresh ticket, waits again (including any `--wait` or `--stall` limit)
+    and runs the command from the beginning in a new scope. `HEAVY_RESTART_COUNT` is `0` initially, then `1`
+    and `2`. After two stops the job runs to completion. An external stop cancels the restart.
+  - A waiter killed before publishing the marks stops nothing. Published marks survive the waiter. A stale
+    mark cannot target a new run, and a ticket without the opt-in remains protected. An empty queue needs
+    no recovery. Update the kit before adding the new key.
 - **Passing a waiting job.** A job that does not fit lets later jobs that fit pass until it is reserved.
   Jobs without `--first` become reserved after `passLimitSeconds` (10 min on the monotonic clock) or after
   `passLimitJobs` later jobs (10) pass them (#2742). A reservation holds later jobs only while queued jobs run (or are
@@ -326,6 +346,7 @@ The optional `queue` object in the machine file's `heavy` section; without the f
       "passLimitSeconds": 600,
       "passLimitJobs": 10,
       "firstKinds": [],
+      "restartableKinds": [],
       "ciFirstSeconds": 1800,
       "pollSeconds": 2,
       "budgetMb": 0,
