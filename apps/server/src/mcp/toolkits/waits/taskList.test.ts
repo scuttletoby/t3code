@@ -98,6 +98,8 @@ interface World {
   readonly shells: ReadonlyMap<ThreadId, OrchestrationV2ThreadShell>;
   /** Local children of this thread, as upstream lists them (also those of settled tasks). */
   readonly children?: ReadonlyArray<ThreadId>;
+  readonly index?: ReadonlyArray<{ id: ThreadId; mayBeLive: boolean }>;
+  readonly reads?: Set<ThreadId>;
 }
 
 /** Reads of a run there, per environment; tests read it. */
@@ -112,11 +114,21 @@ const toolsLayer = (world: World) => {
     Layer.mock(ProjectService)({}),
     Layer.mock(ProviderRegistry.ProviderRegistry)({}),
     Layer.mock(ThreadManagement.ThreadManagementService)({
-      getThreadShell: (threadId) =>
-        Effect.succeed(
+      getThreadShell: (threadId) => {
+        if (threadId !== PARENT) world.reads?.add(threadId);
+        return Effect.succeed(
           threadId === PARENT
             ? McpToolAccessTestkit.liveThreadShell(PARENT)
             : (world.shells.get(threadId) ?? null),
+        );
+      },
+      listActiveShellIndex: () =>
+        Effect.succeed(
+          (world.index ?? []).map(({ id, mayBeLive }) => ({
+            ...shell(id),
+            mayBeLive,
+            hasRemoteTasks: false,
+          })),
         ),
       getThreadRecords: ((
         _threadId: ThreadId,
@@ -386,6 +398,40 @@ describe("task_list", () => {
         }),
       ),
     ),
+  );
+
+  it.effect("skips only known idle children when counting slots for settled tasks", () =>
+    Effect.gen(function* () {
+      const idle = Array.from({ length: 100 }, (_, i) => ThreadId.make(`idle-${i}`));
+      const running = ThreadId.make("sent-more");
+      const waiting = ThreadId.make("waiting");
+      const held = ThreadId.make("held");
+      const missing = ThreadId.make("missing");
+      const reads = new Set<ThreadId>();
+      const listed = yield* callTaskList({}).pipe(
+        Effect.provide(
+          toolsLayer({
+            tasks: [],
+            children: [...idle, running, waiting, held, missing],
+            index: [
+              ...idle.map((id) => ({ id, mayBeLive: false })),
+              ...[running, waiting, held].map((id) => ({ id, mayBeLive: true })),
+            ],
+            shells: new Map([
+              ...idle.map((id) => [id, shell(id)] as const),
+              [running, shell(running, { status: "running" })],
+              [waiting, shell(waiting, { activityRunStatus: "waiting" })],
+              // A held queue can block handoff without showing as active in the shell.
+              [held, shell(held, { handoffBlocked: true })],
+            ]),
+            reads,
+          }),
+        ),
+      );
+      expect(listed.tasks).toEqual([]);
+      expect(listed.slots).toEqual([{ where: "local", live: 2, unknown: 1 }]);
+      expect(reads).toEqual(new Set([running, waiting, held, missing]));
+    }),
   );
 
   it.effect("finds a thread launched in a linked environment that no task follows", () =>

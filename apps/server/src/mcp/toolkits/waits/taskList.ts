@@ -92,6 +92,8 @@ export type TaskListResult = typeof TaskListResult.Type;
  */
 export const REMOTE_READ_TIMEOUT = Duration.seconds(5);
 const REMOTE_READ_CONCURRENCY = 4;
+// The index covers the whole environment. For a short history, read the few shells directly.
+const CHILD_INDEX_THRESHOLD = 64;
 /** Pages of `t3_thread_list` read per linked environment for orphans: its newest 500 threads. */
 export const ORPHAN_PAGES = 5;
 
@@ -166,12 +168,20 @@ export const listTasks = Effect.fn("waits.taskList")(function* (input: TaskListI
   );
 
   // Slots count every local child, also one of a settled task that was sent more work since.
-  const listedChildren = new Set(tasks.map((task) => task.threadId));
-  const otherChildren = (yield* threads
-    .listAppOwnedChildThreadIds(caller.id)
-    .pipe(Effect.orElseSucceed((): ReadonlyArray<ThreadId> => []))).filter(
-    (threadId) => !listedChildren.has(threadId),
+  const otherChildren = new Set(
+    yield* threads
+      .listAppOwnedChildThreadIds(caller.id)
+      .pipe(Effect.orElseSucceed((): ReadonlyArray<ThreadId> => [])),
   );
+  for (const task of tasks) otherChildren.delete(task.threadId);
+  // Only a negative index entry rules out work. Check possible matches (including held
+  // queues) against the full shell, as well as archived or missing children and failed reads.
+  if (otherChildren.size >= CHILD_INDEX_THRESHOLD) {
+    const index = yield* threads.listActiveShellIndex().pipe(Effect.orElseSucceed(() => []));
+    for (const entry of index) {
+      if (entry.mayBeLive === false) otherChildren.delete(entry.id);
+    }
+  }
   const otherActivity = yield* Effect.forEach(
     otherChildren,
     (threadId) =>
