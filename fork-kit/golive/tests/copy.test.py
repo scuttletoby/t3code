@@ -252,7 +252,13 @@ class Copy(CopyBase):
                 self.assertEqual(coldcopy._device(src_dir), coldcopy._device(dst_dir))
                 with mock.patch.object(coldcopy, '_try_reflink_fd', return_value=True), \
                         mock.patch.object(coldcopy, '_try_clonefile', return_value=True):
-                    self.assertTrue(coldcopy.supports_reflink(src_dir, dst_dir))
+                    with mock.patch.object(coldcopy, '_nocow', return_value=False):
+                        self.assertTrue(coldcopy.supports_reflink(src_dir, dst_dir))
+                    # The probe can clone settings even though the database needs a full copy.
+                    if sys.platform.startswith('linux'):
+                        db = os.stat(os.path.join(src_dir, live.DATABASE)).st_ino
+                        with mock.patch.object(coldcopy, '_nocow', side_effect=lambda fd: os.fstat(fd).st_ino == db):
+                            self.assertFalse(coldcopy.supports_reflink(src_dir, dst_dir))
             # Different btrfs fsids -> distinct filesystems & reflink refused.
             with mock.patch.object(
                 coldcopy,
