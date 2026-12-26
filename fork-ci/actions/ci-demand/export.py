@@ -24,7 +24,7 @@ Everything else is local: the git checkout (--git, kept fetched with tags by the
 the config and the rules are in README.md ("Export"). Exit: 0 complete, 2 bad arguments or an API error, 3 written but
 something could not be read (a tag not in --git, an unreadable record; listed in `problems`).
 """
-import argparse, contextlib, functools, glob, json, os, re, subprocess, sys
+import argparse, collections, contextlib, glob, json, os, re, subprocess, sys, tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)   # python3 -I leaves the script's folder out
@@ -115,7 +115,54 @@ def git(folder, *args, stdin=None):
     return r.stdout
 
 
-@functools.lru_cache(maxsize=None)   # a rebase copies a commit and its message
+LOG_CHUNK = 256 * 1024
+MESSAGE_BYTES = 128 * 1024 * 1024
+MESSAGE_COUNT = 16384
+
+
+def records(stream):
+    """Split before decoding. Join a long record only once, even when it spans many reads."""
+    pending = []
+    while chunk := stream.read(LOG_CHUNK):
+        parts = chunk.split(b'\x1e')
+        pending.append(parts[0])
+        if len(parts) > 1:
+            yield b''.join(pending)
+            yield from parts[1:-1]
+            pending = [parts[-1]]
+    if pending:
+        yield b''.join(pending)
+
+
+@contextlib.contextmanager
+def git_log(folder, refs):
+    # Keep stderr separate so a full error pipe cannot block Git while we read stdout.
+    cmd = ['git', '-C', folder, 'log', '--stdin', '--format=%H%x1f%aI%x1f%B%x1e']
+    with tempfile.TemporaryFile() as revisions, tempfile.TemporaryFile('w+', encoding='utf-8', errors='replace') as err:
+        revisions.write(refs.encode())
+        revisions.seek(0)
+        with subprocess.Popen(cmd, stdin=revisions, stdout=subprocess.PIPE, stderr=err) as proc:
+            try:
+                yield records(proc.stdout)
+                if proc.wait():
+                    err.seek(0)
+                    prefix = ''
+                    while chunk := err.read(4096):
+                        prefix = (prefix + chunk).lstrip()
+                        if len(prefix.rstrip()) >= 300:
+                            break
+                        prefix = prefix[:300]
+                    raise ValueError(f'git log in --git: {shown(prefix.rstrip()[:300])}')
+            except BaseException:
+                proc.kill()
+                proc.wait()
+                raise
+
+
+def decoded(raw):
+    return raw.decode('utf-8', 'replace').replace('\r\n', '\n').replace('\r', '\n')
+
+
 def change_of(message):
     """(pull request number or None, the issues it names) of one commit message."""
     subject, _, body = message.partition('\n')
@@ -142,12 +189,27 @@ class History:
         self.exclude = ''.join(f'^refs/tags/{t}\n' for t in sorted(self.tags) if not_from and not_from.search(t))
         refs = ''.join(f'refs/tags/{t}\n' for t in sorted(self.tags & set(release_tags))) + 'HEAD\n'
         self.commits = {}   # sha: (pull request, the issues it names, author time: when GitHub merged it)
-        for raw in git(folder, 'log', '--stdin', '--format=%H%x1f%aI%x1f%B%x1e', stdin=refs + self.exclude).split('\x1e'):
-            sha, _, rest = raw.strip('\n').partition('\x1f')
-            at, _, message = rest.partition('\x1f')
-            pr, names = change_of(message)
-            if sha and pr and pr <= newest and when(at):
-                self.commits[sha] = (pr, names, when(at))
+        # Rebases repeat whole messages. Limit both raw key bytes and the number of parsed results per scan.
+        memo, size = collections.OrderedDict(), 0
+        with git_log(folder, refs + self.exclude) as log:
+            for raw in log:
+                fields = raw.strip(b'\r\n').split(b'\x1f', 2)
+                if len(fields) != 3:
+                    continue
+                sha, at, message = fields
+                parsed = memo.get(message)
+                if parsed is not None:
+                    memo.move_to_end(message)
+                else:
+                    parsed = change_of(decoded(message))
+                    if len(message) <= MESSAGE_BYTES:
+                        while size + len(message) > MESSAGE_BYTES or len(memo) >= MESSAGE_COUNT:
+                            size -= len(memo.popitem(last=False)[0])
+                        memo[message] = parsed
+                        size += len(message)
+                pr, names = parsed
+                if sha and pr and pr <= newest and (stamp := when(decoded(at))):
+                    self.commits[decoded(sha)] = (pr, names, stamp)
 
     def changes(self, tag, before=()):
         """The pull requests whose commits `tag` reaches and the tags `before` do not."""
