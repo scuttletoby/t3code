@@ -395,6 +395,109 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(fig['position'], 2)
         self.assertEqual(fig['roomMb'], 4608 - 3000)
 
+    def tiny_queue(self, mode='on', **cfg):
+        self.q = self.queue(tinyPass=mode, **cfg)
+        self.other('running', 2048, 'admitted')
+        return self.other('big', 3072, since=self.clock.now() - 601)
+
+    def test_tiny_pass_is_spent_once_even_after_restart_and_a_long_overrun(self):
+        big = self.tiny_queue()
+        os.makedirs(self.host.state, exist_ok=True)
+        with open(os.path.join(self.host.state, 'peaks.json'), 'w') as f:
+            f.write('{')
+        self.assertFalse(self.decide(257, keep=False, look=True)[0])
+        small = self.q.enter('small', 128, 'heavy-small.scope', 'job', 0)
+        self.clock.sleep(1000)
+        self.q = self.queue(tinyPass='on')
+        self.assertFalse(self.decide(128, keep=False, look=True)[0])
+        self.hq().release(self.q, small)
+        self.assertFalse(self.decide(128, keep=False, look=True)[0], 'no new pass after the first one ends')
+        self.hq().release(self.q, big)
+        self.assertTrue(self.decide(128, look=True)[0])
+
+    def test_tiny_pass_requires_a_known_ticket_and_intact_credit(self):
+        old = self.other('old', 64, 'admitted')
+        big = self.tiny_queue()
+        self.assertFalse(self.decide(128, keep=False, look=True)[0])
+        self.hq().release(self.q, old)
+        with open(self.q.credit(big.name), 'w') as f:
+            f.write('{')
+        self.assertFalse(self.decide(128, keep=False, look=True)[0])
+        os.unlink(self.q.credit(big.name))
+        self.assertFalse(self.decide(128, keep=False, look=True)[0])
+
+    def test_tiny_pass_never_takes_the_first_or_run_alone_place(self):
+        self.q = self.queue(tinyPass='on')
+        self.other('running', 2048, 'admitted')
+        for origin, size in (('first', 3072), (None, 4609), (None, 3600)):
+            big = self.other('big', size, since=self.clock.now() - 601, origin=origin)
+            self.assertFalse(self.decide(128, keep=False, look=True)[0], (origin, size))
+            self.hq().release(self.q, big)
+
+    def test_tiny_pass_keeps_shares_class_places_and_pressure_checks(self):
+        self.tiny_queue()
+        earlier = self.other('earlier', 2500)
+        self.assertFalse(self.decide(128, keep=False, look=True)[0])
+        self.hq().release(self.q, earlier)
+        for kind in ('running', 'big'):
+            self.q.cfg['classes'] = {'one': {'kinds': [kind, 'me'], 'maxJobs': 1}}
+            self.assertFalse(self.decide(128, keep=False, look=True)[0])
+        self.q.cfg['classes'] = {}
+        self.host.set_slice(used_mb=0, some60=11)
+        self.assertFalse(self.decide(128, keep=False, look=True)[0])
+        self.host.set_slice(used_mb=0)
+        self.q.cfg['admitCommand'] = ['/bin/true']
+        self.assertFalse(self.decide(128, keep=False, look=True)[0])
+        self.q.cfg['admitCommand'] = []
+        self.assertTrue(self.decide(128, look=True)[0])
+
+    def test_tiny_pass_pays_the_capacity_price_and_never_credits_other_shares(self):
+        self.q = self.queue(tinyPass='on')
+        self.other('running', 2048, 'admitted')
+        big = self.other('big', 2048, since=self.clock.now() - 601)
+        self.other('ahead', 512)
+        short, cost = 1025, 768
+
+        def check(kind, mb, step):
+            if kind == 'big':
+                return False, 'budget', 'ok', short, False, True, {'freeMb': 1536, 'costMb': 1536 + short}
+            return True, 'free', 'ok', None, False, False, {'freeMb': 1536, 'costMb': cost}
+
+        self.q.capacity = check
+        with self.q:
+            self.q.look(big)
+        self.assertFalse(self.decide(128, keep=False, look=True)[0])
+        short, cost = 1024, 1025
+        with self.q:
+            self.q.look(big)
+        self.assertFalse(self.decide(128, keep=False, look=True)[0])
+        cost = 768
+        self.assertTrue(self.decide(128, look=True)[0])
+
+    def test_tiny_log_leaves_decisions_alone_and_joins_real_ends_by_ticket(self):
+        self.q = self.queue(tinyPass='log')
+        running = self.other('running', 2048, 'admitted')
+        big = self.other('big', 2048, since=self.clock.now() - 601)
+        small = self.other('small', 128)
+        self.q.capacity = mock.Mock(return_value=(False, 'budget', 'ok', 512, False, True,
+                                                  {'costMb': 2048, 'freeMb': 1536}))
+        with self.q:
+            self.q.look(big)
+            self.assertFalse(self.q.look(small)[0])
+            self.assertFalse(self.q.look(small)[0])
+        self.q.capacity.assert_called_once()
+        self.assertEqual(self.hq().tiny_report(self.host.state, 1, self.clock.now())['unknown'], 1)
+        self.hq().release(self.q, running)
+        self.clock.sleep(10)
+        self.q.trace(big, 'start', spareMb=2000, costMb=2048, freeMb=2200)
+        self.clock.sleep(20)
+        self.q.trace(small, 'start', spareMb=2048, costMb=768, freeMb=1536)
+        small.data['state'] = 'admitted'
+        self.clock.sleep(15)
+        self.hq().release(self.q, small)
+        report = self.hq().tiny_report(self.host.state, 1, self.clock.now())
+        self.assertEqual((report['proposed'], report['earlierSeconds'], report['possibleDelays']), (1, 30, 1))
+
     def test_a_small_job_passes_a_big_one_until_the_pass_limit(self):
         self.other('running', 2000, 'admitted', scope='heavy-run.scope')    # its end makes room for big
         self.host.set_scope('heavy-run.scope', 2000)
@@ -2417,6 +2520,9 @@ class CommandLine(unittest.TestCase):
 
 
 MUTATIONS = {
+    'tiny jobs keep the reserved charge': ('need(t) + TINY_CHARGE_MB * MB > room_after',
+                                          'need(t) > room_after',
+                                          'test_tiny_pass_never_takes_the_first_or_run_alone_place'),
     'a class runs at most maxJobs': ('        if class_full(me):\n', '        if False:\n',
                                      'test_a_class_runs_at_most_max_jobs_at_once'),
     'a class waiter ahead counts': ("            taken[c] = taken.get(c, 0) + 1  # ahead: it takes a place of its class",
