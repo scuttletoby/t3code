@@ -383,6 +383,10 @@
     "pnpm-workspace.yaml": {
       "lines": 20,
       "gone": 20
+    },
+    "scripts/build-desktop-artifact.ts": {
+      "lines": 16,
+      "gone": 7
     }
   }
 }
