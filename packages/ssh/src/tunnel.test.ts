@@ -1728,6 +1728,7 @@ describe("SSH launch during desktop update", () => {
           });
           assert.deepEqual(result.output, { remotePort: 4888, serverKind: "external" });
           assert.equal(result.now, 3_000);
+          assert.isFalse(result.events.some((event) => event.startsWith("start ")));
         }
       }),
   );
@@ -1749,6 +1750,7 @@ describe("SSH launch during desktop update", () => {
           });
           assert.deepEqual(result.output, { remotePort: 4888, serverKind: "external" });
           assert.equal(result.now, 3_000);
+          assert.isFalse(result.events.some((event) => event.startsWith("start ")));
         }
       }),
   );

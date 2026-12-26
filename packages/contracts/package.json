@@ -11,6 +11,10 @@
       "types": "./src/index.ts",
       "import": "./src/index.ts"
     },
+    "./desktopBootstrap": {
+      "types": "./src/desktopBootstrap.ts",
+      "import": "./src/desktopBootstrap.ts"
+    },
     "./settings": {
       "types": "./src/settings.ts",
       "import": "./src/settings.ts"
