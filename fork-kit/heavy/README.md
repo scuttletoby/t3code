@@ -373,16 +373,17 @@ reader `capacityReadings.ts` / `lib/capacity_readings.py`, the user-slice and ma
 queue's slice, job scopes and containers, the measured need) reads it one way, `cgroup_held` (`cgroupHeldBytes`):
 `memory.current` less what the kernel can take back:
 
-- all of `inactive_file` (cold page cache, dropped first);
-- half of the clean `active_file` cache, and at most the clean file cache in all (file cache that is mapped, dirty
-  or being written back is never free);
-- half of `slab_reclaimable` (dentries and inodes).
+- all of the clean file cache: `inactive_file` and `active_file` less what is mapped, dirty or being written back
+  (that file cache is never free);
+- all of `slab_reclaimable` (dentries and inodes).
 
-Why half: part of the active cache and of the reclaimable slab is what the running work uses right now (open files, a
-build's sources); dropping it means reading it again. The kernel's own MemAvailable keeps up to half of page cache
-and reclaimable slab back for the same reason; a cgroup has no watermark to size that part, so half it is. Before
-#2732 the caps counted only `inactive_file` as free and the queue all clean cache but no slab: a user slice with 3 GB
-of reclaimable slab and active cache read as full, and its jobs waited 30+ minutes for room that was there.
+That is how the kernel's own MemAvailable counts the machine (#2773): it holds back only min(half, the low
+watermark) of page cache and of reclaimable slab, tens of MB (83 MB on a 16 GB machine), which the capacity rule's
+margin covers. A cgroup's cache is taken back when the cgroup reaches its own memory.high or memory.max, so a
+user slice with a cap fills with it while the machine is calm. #2732 counted half of the active cache and half of
+the slab as used ("the kernel keeps up to half back", a misreading of that min): a user slice of 9216 MB with
+3.4 GB of slab, most of it left by ended agents, read 2 GB fuller than the kernel has it, and its jobs waited 40
+minutes while the machine had 12 GB available. Before #2732 the caps counted only `inactive_file` as free.
 
 Old or missing state: a `memory.stat` without one of `active_file`, `file_mapped`, `file_dirty`, `file_writeback`
 counts the active cache as held, one without `slab_reclaimable` (older kernels, cgroup v1) the slab: the reading of

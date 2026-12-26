@@ -427,13 +427,14 @@ class Ledger(Case):
         self.assertIn(f'held by the memory cap of {user[len("/sys/fs/cgroup"):]} (4096 MB, 3072 MB of it free)',
                       d['reason'])
         self.assertEqual(self.facts('--mb', '64')[1]['memory']['availableMb'], 3072, 'runs again: the cache')
-        # #2732: reclaimable slab and half the clean active cache are free too (capacity_readings.cgroup_held): the
-        # issue's numbers, 8325 MB used of a 9216 MB cap, leave 6582 MB, not the 5087 of inactive_file alone
+        # #2732, #2773: reclaimable slab and the clean active cache are free too, all of them as MemAvailable counts
+        # them (capacity_readings.cgroup_held): 8325 MB used of a 9216 MB cap leave 9216 - (8325 - 4688 - 2394) =
+        # 7973 MB, not the 6582 of half of them (#2732) or the 5087 of inactive_file alone
         cap(user, mx=9216, current=8325)
         self.m.write(user + '/memory.stat', f'anon {1094 * mib}\ninactive_file {4196 * mib}\nactive_file {596 * mib}\n'
                      f'file_mapped {100 * mib}\nfile_dirty {4 * mib}\nfile_writeback 0\n'
                      f'slab_reclaimable {2394 * mib}\n')
-        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['memory']['availableMb'], 6582)
+        self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['memory']['availableMb'], 7973)
         cap(user, high=2048, mx=4096, current=1536, inactive=512)  # memory.high below memory.max: the tighter one
         self.assertEqual(self.facts('--mb', '64', '--fresh')[1]['memory']['availableMb'], 1024)
         cap(MANAGER, mx=512, current=0)                             # the manager's own cap, below the slice's
