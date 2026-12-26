@@ -1,0 +1,96 @@
+"""The Windows reporter's rules (windows/PcInUse.cs) on Linux: compiled as the C# 5 that Windows' own compiler takes, its
+rules called with made-up programs and windows. What needs Windows itself is not tested here (README.md, "On the PC").
+
+  python3 -I -B fork-kit/pc-in-use/tests/reporter.test.py
+"""
+import json, os, re, shutil, subprocess, tempfile, unittest
+
+KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SOURCE = os.path.join(KIT, 'windows', 'PcInUse.cs')
+SETUP = os.path.join(KIT, 'windows', 'setup.ps1')
+
+RULES = r'''
+$ErrorActionPreference = 'Stop'
+Add-Type -Path $args[0] -CompilerOptions '-langversion:5' -IgnoreWarnings
+$set = [System.Collections.Generic.HashSet[string]]
+$out = [ordered]@{}
+$c = [PcInUse]::Read(@('# mine', '', 'game MyGame.exe', 'notgame Blender', 'gamefolder D:\Play\', 'slow T3 Code.exe', 'wsl agents', 'ssh -p 2222 me@host'))
+function Game($path, $name) { [PcInUse]::IsGame($path, $name, $set::new([string[]]@('c:\odd\known.exe')), $c.Games, $c.Folders, $c.NotGames) }
+$out.games = @(
+  (Game 'C:\Program Files (x86)\Steam\steamapps\common\Some Game\game.exe' 'game.exe'),
+  (Game 'C:\Odd\Known.exe' 'Known.exe'), (Game $null 'MYGAME.exe'), (Game 'D:\play\x\y.exe' 'y.exe'),
+  (Game 'C:\Users\u\AppData\Roaming\.minecraft\runtime\j\bin\javaw.exe' 'javaw.exe'))
+$out.notGames = @(
+  (Game 'C:\Program Files\Epic Games\Launcher\Portal\Binaries\Win64\EpicGamesLauncher.exe' 'EpicGamesLauncher.exe'),
+  (Game 'C:\Steam\steamapps\common\Blender\blender.exe' 'blender.exe'), (Game $null 'protected.exe'),
+  (Game 'C:\Program Files\Java\bin\javaw.exe' 'javaw.exe'), (Game 'C:\Windows\explorer.exe' 'explorer.exe'))
+$out.windows = @('GLFW30', 'UnrealWindow', 'UnityWndClass', 'Chrome_WidgetWin_1' | ForEach-Object { [PcInUse]::IsGameWindow($_) })
+$m = @(0, 0, 2560, 1440)
+$out.full = @(
+  [PcInUse]::IsFullScreen('AnyGame', $false, $false, $m, $m),                                       # borderless
+  [PcInUse]::IsFullScreen('AnyGame', $false, $true, $m, $m),                                        # borderless, maximized
+  [PcInUse]::IsFullScreen('AnyGame', $false, $false, @(-2560, 0, 0, 1440), @(-2560, 0, 0, 1440)))   # on a second screen
+$out.notFull = @(
+  [PcInUse]::IsFullScreen('WorkerW', $false, $false, $m, $m),                                       # the desktop itself
+  [PcInUse]::IsFullScreen('Editor', $true, $true, @(-8, -8, 2568, 1408), $m),                       # maximized
+  [PcInUse]::IsFullScreen('Editor', $true, $true, @(-8, -8, 2568, 1448), $m),                       # the taskbar hides itself
+  [PcInUse]::IsFullScreen('Editor', $false, $true, @(-8, -8, 2568, 1448), $m),                      # its own title bar
+  [PcInUse]::IsFullScreen('Player', $false, $false, @(0, 0, 1280, 720), $m))
+$out.shell = @(0..8 | ForEach-Object { [PcInUse]::FromShell($_) })
+$out.both = @([PcInUse]::Both('free', 'free'), [PcInUse]::Both('free', 'unknown'), [PcInUse]::Both('unknown', 'in use'))
+$out.line = [PcInUse]::Line('in use', 12)
+$out.sends = @($c.Sends | ForEach-Object { $_ -join '|' })
+$out.refused = @('gmae x', 'game', 'wsl a -- evil' | ForEach-Object { try { [void][PcInUse]::Read(@($_)); 'taken' } catch { 'refused' } })
+# T3 (10) runs its window (11) and a shell (12) with a build (13); 20 is someone's own shell; 30 says its parent is 12,
+# but started before it: an old number.
+$parents = [System.Collections.Generic.Dictionary[int, int]]::new(); $names = [System.Collections.Generic.Dictionary[int, string]]::new()
+foreach ($x in @(@(1, 0, 'explorer', 1), @(10, 1, 't3 code', 5), @(11, 10, 't3 code', 6), @(12, 10, 'bash', 7), @(13, 12, 'java', 8), @(20, 1, 'bash', 9), @(30, 12, 'old', 2))) { $parents[$x[0]] = $x[1]; $names[$x[0]] = $x[2] }
+$started = [Func[int, long]] { param($p) @{ 1 = 1; 10 = 5; 11 = 6; 12 = 7; 13 = 8; 20 = 9; 30 = 2 }[$p] }
+$out.below = @([PcInUse]::Below($parents, $names, $c.Slow, $started) | Sort-Object)
+$out | ConvertTo-Json -Depth 4
+'''
+
+
+class Reporter(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('pwsh'), 'pwsh is not installed')
+    def test_the_rules_as_windows_compiler_takes_them(self):
+        with tempfile.TemporaryDirectory() as d:
+            script = os.path.join(d, 'rules.ps1')
+            with open(script, 'w', encoding='utf-8') as f:
+                f.write(RULES)
+            r = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', script, SOURCE], capture_output=True,
+                               text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        got = json.loads(r.stdout)
+        self.assertEqual(got['games'], [True] * 5)
+        self.assertEqual(got['notGames'], [False] * 5)
+        self.assertEqual(got['windows'], [True, True, True, False])
+        self.assertEqual(got['full'], [True] * 3)
+        self.assertEqual(got['notFull'], [False] * 5)
+        self.assertEqual(got['shell'], ['unknown'] * 2 + ['in use'] * 3 + ['free'] * 3 + ['unknown'])
+        self.assertEqual(got['both'], ['free', 'unknown', 'in use'])
+        self.assertEqual(json.loads(got['line']), {'v': 1, 'state': 'in use', 'up': 12})
+        wsl, ssh = (s.split('|') for s in got['sends'])
+        self.assertEqual((wsl[0], wsl[2]), ('wsl.exe', 'agents'))
+        self.assertTrue(wsl[1].endswith('/sbin/pc-agents give-way'))
+        self.assertTrue(ssh[0] == 'ssh.exe' and 'BatchMode=yes' in ssh[1] and ssh[1].endswith(' -p 2222 me@host'))
+        self.assertEqual(got['refused'], ['refused'] * 3)
+        self.assertEqual(got['below'], [12, 13])          # never T3 itself, its window, or another program's
+
+    def test_the_source_sends_no_name_and_the_setup_parses(self):
+        with open(SOURCE, encoding='utf-8') as f:
+            code = f.read()
+        self.assertNotRegex(code, r'GetWindowText|SetForegroundWindow|SetWindowsHook|runas')
+        self.assertEqual(re.findall(r'\.Send\((.*)\);', code), ['Line(state, (long)GetTickCount64())'])
+        with open(SETUP, 'rb') as f:
+            raw = f.read()
+        self.assertTrue(raw.isascii())                    # Windows PowerShell 5.1 reads a file without a BOM as ANSI
+        if shutil.which('pwsh'):
+            r = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-Command',
+                                '$e = $null; [void][Management.Automation.Language.Parser]::ParseFile($env:F, [ref]$null, [ref]$e); $e; exit $e.Count'],
+                               capture_output=True, text=True, env={**os.environ, 'F': SETUP})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

@@ -2,9 +2,10 @@
 
 Every path is read and written under ROOT, which is '' (the real machine) except in the tests, where
 PC_AGENTS_ROOT names a fake one; root never gets a fake one. Standard library only."""
-import hashlib, ipaddress, json, os, re, signal, stat, subprocess, time
+import glob, hashlib, ipaddress, json, os, re, signal, stat, subprocess, time
 
 import machine_file
+import pc_in_use
 
 KIT = 'pc-agents'
 ROOT = os.environ.get('PC_AGENTS_ROOT', '')
@@ -56,6 +57,7 @@ CLEANUP_UNITS = (CLEANUP + '.service', CLEANUP + '.timer')
 STATIC += (CLEANUP_UNITS[0],)
 CLEANUP_CONFIG = '/.config/fork-kit/checkout-cleanup.json'   # under the agent's HOME: its settings, the agent's own
 UPDATE_STATE = STATE + '/auto-update.json'   # the automatic update's journal and last result (root's, never the agent's)
+IN_USE = '/run/pc-agents/in-use.json'   # what the Windows reporter said last (giveWay; fork-kit/pc-in-use)
 LOCK = '/run/pc-agents/setup.lock'   # setup and the automatic update take it: never two at once
 KEEP_VERSIONS = 3   # T3 version folders kept after an automatic update: the new one, the one before (rollback), one more
 UPDATE_TRIES = 3   # a switch to a new version stopped half-way this often is rolled back, not finished
@@ -145,6 +147,7 @@ for _n in CARETAKER_LIB:
 # checkout-cleanup's own file; it finds alert.py and machine_file.py in the release's lib/
 CODE['fork-kit/checkout-cleanup/bin/checkout-cleanup'] = ('checkout-cleanup/bin/checkout-cleanup', 0o755)
 CODE['fork-kit/common/alert.py'] = ('lib/alert.py', 0o644)
+CODE['fork-kit/common/pc_in_use.py'] = ('lib/pc_in_use.py', 0o644)
 for _w, _m in (('linux', 0o755), ('wsl2', 0o755), ('linux.fixture.json', 0o644), ('wsl2.fixture.json', 0o644)):
     CODE['.github/scripts/fork-fleet-walls/' + _w] = ('walls/fork-fleet-walls/' + _w, _m)
 
@@ -190,7 +193,9 @@ SPEC = {
     'keepUserManager': (bool, False, None),
     'caretakerReport': (dict, {}, None),   # {} : no reporter; else REPORT_SPEC (config() checks it)
     'checkoutCleanup': (bool, False, None),
+    'giveWay': (dict, {}, None),   # {} : off; else GIVE_WAY (config() checks it)
 }
+GIVE_WAY = {'cpuQuota': (str, machine_file.REQUIRED, lambda v: None if re.fullmatch(r'[1-9]\d*%', v) else 'like 50%')}
 # A path glob the reporter's unit passes on its command line: absolute or under the agent's home (~/), of characters
 # systemd and the shell take as they are (no blank, quote, %, $ or backslash)
 REPORT_GLOB = re.compile(r'(~/|/)[A-Za-z0-9._/*?\[\]-]{0,200}')
@@ -351,6 +356,10 @@ def config():
         if r['gid'] == c['agentUid']:
             raise machine_file.MachineFileError(f'{where}.caretakerReport.gid: not the agent\'s own ({c["agentUid"]}): '
                                                 'the agent must never have the reporter\'s group')
+    if c['giveWay']:
+        c['giveWay'] = g = machine_file.fields(c['giveWay'], GIVE_WAY, where + '.giveWay')
+        if int(g['cpuQuota'][:-1]) >= int(c['cpuQuota'][:-1]):
+            raise machine_file.MachineFileError(f'{where}.giveWay.cpuQuota: less than cpuQuota ({c["cpuQuota"]})')
     global USER, HOME
     USER, HOME = c['agentUser'], c['agentHome']
     return c
@@ -1161,6 +1170,32 @@ def home_problem(c):
         return f'{HOME} is not a folder of uid {c["agentUid"]}\'s: the agent needs a home of its own (chown it, or ' \
             'another agentHome)'
     return None
+
+
+def give_way(c):
+    """Caps T3's unit and every as-agent unit to giveWay's cpuQuota while the PC's people use it (or nobody can tell),
+    and gives them the machine file's cpuQuota back when it is free, or when giveWay is off again. The running units'
+    control groups only: systemd's own setting stays the kit's file (a drop-in would fail the walls), and a cap never
+    pauses or stops anything. Returns why it could not, or None."""
+    record, off = ROOT + IN_USE, not c['giveWay']
+    if off and not os.path.exists(record):
+        return None
+    aside = not off and pc_in_use.read(record)[0] != pc_in_use.FREE
+    want = f'{int((c["giveWay"] if aside else c)["cpuQuota"][:-1]) * 1000} 100000'
+    slices = ROOT + '/sys/fs/cgroup/system.slice/'
+    bad = []
+    for folder in [slices + UNIT, *glob.glob(slices + AS_AGENT + '-*.service')]:
+        try:
+            with open(folder + '/cpu.max', 'r+', encoding='ascii') as f:
+                if f.read().strip() != want:
+                    f.seek(0)
+                    f.write(want + '\n')
+        except (OSError, ValueError) as e:
+            if os.path.isdir(folder):      # else the unit does not run, or just ended
+                bad.append(f'{os.path.basename(folder)}: {e}')
+    if off and not bad:
+        os.unlink(record)
+    return 'the CPU cap was not set: ' + '; '.join(bad) if bad else None
 
 
 def gid(group):
