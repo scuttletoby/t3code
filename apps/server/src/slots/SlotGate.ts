@@ -41,6 +41,7 @@ import {
 import { AgentScope } from "@t3tools/shared/AgentScope";
 import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import {
+  agentCostMb,
   ENFORCE_START,
   enforceCeilings,
   enforceDecision,
@@ -55,6 +56,7 @@ import {
   type AgentPeaks,
   type EnforceState,
   type EnforceTier,
+  type KitAgentCosts,
 } from "@t3tools/shared/slotObserve";
 import * as DateTime from "effect/DateTime";
 import * as Cause from "effect/Cause";
@@ -237,6 +239,12 @@ export const KIT_RETRY_AFTER = Duration.seconds(30);
  * filler on another machine reads them each pass; they change only when an agent run ends.
  */
 export const KIT_COSTS_FRESH = Duration.seconds(60);
+/**
+ * Fork: the gate's own rule prices agents at the kit's learned costs while its last reading
+ * of them is at most this old; older (reads that stopped coming, a clock that went back): the
+ * gate's own learned costs, as with no kit.
+ */
+export const KIT_COSTS_MAX_AGE = Duration.minutes(5);
 const UNREAD_KIT: KitFacts.KitReading = { costs: {}, tier: "unknown" };
 
 export interface SlotAcquireInput {
@@ -803,6 +811,15 @@ const make = Effect.gen(function* () {
 
   /** The kit's reading as last read, and when (`kitReading`); null: not read yet. */
   let kitLast: { readonly atMs: number; readonly reading: KitFacts.KitReading } | null = null;
+  /** How old the last reading is at `nowMs`; null: none, or one from a later time (a clock that went back). */
+  const kitAge = (nowMs: number) => {
+    const age = kitLast === null ? -1 : nowMs - kitLast.atMs;
+    return age >= 0 ? age : null;
+  };
+  const kitFresh = (nowMs: number) => {
+    const age = kitAge(nowMs);
+    return age !== null && age < Duration.toMillis(KIT_COSTS_FRESH);
+  };
   const wakeKitReading = yield* Queue.sliding<void>(1);
   if (kit !== undefined) {
     const agentKinds = Object.keys(CAPACITY_RULE.kinds).filter(
@@ -810,8 +827,7 @@ const make = Effect.gen(function* () {
     );
     // One read at a time; wakes while it runs fold into one, and a fresh answer is not read again.
     const readKitReading = Effect.gen(function* () {
-      const nowMs = yield* Clock.currentTimeMillis;
-      if (kitLast !== null && nowMs - kitLast.atMs < Duration.toMillis(KIT_COSTS_FRESH)) return;
+      if (kitFresh(yield* Clock.currentTimeMillis)) return;
       const reading = yield* kit.reading(agentKinds);
       kitLast = { atMs: yield* Clock.currentTimeMillis, reading };
     }).pipe(Effect.ignoreCause);
@@ -821,6 +837,20 @@ const make = Effect.gen(function* () {
       Effect.forkScoped,
     );
   }
+
+  /**
+   * The kit's learned agent costs for a decision at `nowMs`, never waiting for the kit: its
+   * last reading while at most `KIT_COSTS_MAX_AGE` old, else none (the gate's own costs). A reading
+   * older than `KIT_COSTS_FRESH` wakes a new one in the background, which a later decision gets.
+   */
+  const kitCostsAt = Effect.fn("SlotGate.kitCostsAt")(function* (nowMs: number) {
+    if (kit === undefined) return undefined;
+    if (!kitFresh(nowMs)) yield* Queue.offer(wakeKitReading, undefined);
+    const age = kitAge(nowMs);
+    return age !== null && age <= Duration.toMillis(KIT_COSTS_MAX_AGE)
+      ? (kitLast?.reading.costs satisfies KitAgentCosts | undefined)
+      : undefined;
+  });
 
   /**
    * A child the gate started is no longer running or starting: its run's peak teaches its kind. A
@@ -955,6 +985,7 @@ const make = Effect.gen(function* () {
     yield* endFinishedRuns(read.visible);
     const state = ruleState;
     const peaks = agentPeaks;
+    const kitCosts = yield* kitCostsAt(nowMs);
     const at = DateTime.formatIso(DateTime.makeUnsafe(nowMs));
     const capacity =
       (record: boolean) =>
@@ -980,6 +1011,7 @@ const make = Effect.gen(function* () {
           strictBefore: step.strictBefore,
           nowMs,
           peaks,
+          ...(kitCosts === undefined ? {} : { kitCosts }),
         });
         const counted = running.length + starting.length;
         if (record) {
@@ -1281,20 +1313,14 @@ const make = Effect.gen(function* () {
   /** A decision and the caller's held slots it used up (typed whole, for `observeBeside`). */
   const asDecided = (outcome: SlotAcquire, used: ReadonlyArray<string>) => ({ outcome, used });
 
-  /** A kind's learned cost (MB) at `nowMs`; a kind the rule does not know costs a writer's. */
-  const costMb = (kind: string | undefined, nowMs: number) =>
-    learnedAgentMb(
-      CAPACITY_RULE,
-      agentPeaks,
-      kind !== undefined && CAPACITY_RULE.kinds[kind] !== undefined ? kind : WRITER_KIND,
-      nowMs,
-    );
+  /** The kind a start counts as: its own when the rule knows it, else a writer. */
+  const knownKind = (kind: string | undefined) =>
+    kind !== undefined && CAPACITY_RULE.kinds[kind] !== undefined ? kind : WRITER_KIND;
 
   /**
-   * The kit's refusal of a start the gate's own rule allowed, or null. It cannot see this gate's
-   * starts that show no run yet nor its held slots, so one piece of this kind declares their cost
-   * too (`--mb`). A kit that gives no answer: null (the gate's own rule decided), warned once, and
-   * not asked again for `KIT_RETRY_AFTER`.
+   * The kit's refusal of a start the gate's own rule allowed, or null. The ask names by kind what
+   * the kit cannot see yet (starts with no run, held slots, the rest of a batch: `KitFacts.askKit`).
+   * No answer: null (the gate's own rule decided), warned once, not asked for `KIT_RETRY_AFTER`.
    */
   const kitRefusal = Effect.fn("SlotGate.kitRefusal")(function* (
     kitFacts: KitFacts.KitFacts["Service"],
@@ -1303,18 +1329,20 @@ const make = Effect.gen(function* () {
     held: number,
     batch: number,
   ) {
-    const kind =
-      input.kind !== undefined && CAPACITY_RULE.kinds[input.kind] !== undefined
-        ? input.kind
-        : WRITER_KIND;
+    const kind = knownKind(input.kind);
     const nowMs = yield* Clock.currentTimeMillis;
-    const mb =
-      costMb(input.kind, nowMs) +
-      batch * costMb(undefined, nowMs) +
-      starting.reduce((sum, entry) => sum + costMb(entry.kind, nowMs), 0) +
-      held * costMb(undefined, nowMs);
     if (kitUnavailable && nowMs < kitRetryAtMs) return null;
-    const answer = yield* kitFacts.ask({ kind, mb });
+    const kitCosts = yield* kitCostsAt(nowMs);
+    const costMb = (of: string) => agentCostMb(CAPACITY_RULE, agentPeaks, of, nowMs, kitCosts);
+    // Each pending start once, by kind; a held slot and a batch's later start are writers.
+    const counts = new Map<string, number>();
+    for (const entry of starting) {
+      counts.set(knownKind(entry.kind), (counts.get(knownKind(entry.kind)) ?? 0) + 1);
+    }
+    if (batch + held > 0) counts.set(WRITER_KIND, (counts.get(WRITER_KIND) ?? 0) + batch + held);
+    const pending = [...counts].map(([of, count]) => ({ kind: of, count, mb: costMb(of) }));
+    const mb = pending.reduce((sum, entry) => sum + entry.count * entry.mb, costMb(kind));
+    const answer = yield* kitFacts.ask({ kind, mb: costMb(kind), pending });
     if (answer.type === "unavailable") {
       kitRetryAtMs = (yield* Clock.currentTimeMillis) + Duration.toMillis(KIT_RETRY_AFTER);
       if (!kitUnavailable) {
@@ -1367,6 +1395,7 @@ const make = Effect.gen(function* () {
           }));
           const kind = ask.kind ?? WRITER_KIND;
           const starting = ask.starting.map((entry) => entry ?? WRITER_KIND);
+          const kitCosts = yield* kitCostsAt(nowMs);
           const decisions = ask.today.map((today) => {
             const decision = enforceDecision(CAPACITY_RULE, {
               facts: read?.facts ?? null,
@@ -1380,6 +1409,7 @@ const make = Effect.gen(function* () {
               strictBefore: step.strictBefore,
               nowMs,
               peaks: agentPeaks,
+              ...(kitCosts === undefined ? {} : { kitCosts }),
             });
             if (today === "allow") starting.push(kind);
             return decision;
@@ -1923,9 +1953,7 @@ const make = Effect.gen(function* () {
     ),
     kitReading: Effect.gen(function* () {
       if (kit === undefined) return UNREAD_KIT;
-      const nowMs = yield* Clock.currentTimeMillis;
-      if (kitLast === null || nowMs - kitLast.atMs >= Duration.toMillis(KIT_COSTS_FRESH))
-        yield* Queue.offer(wakeKitReading, undefined);
+      if (!kitFresh(yield* Clock.currentTimeMillis)) yield* Queue.offer(wakeKitReading, undefined);
       return kitLast?.reading ?? UNREAD_KIT;
     }),
     attachReservations: Effect.fn("SlotGate.attachReservations")((source: StoredReservations) =>
