@@ -318,8 +318,10 @@ jobs:
   # macOS runner), that builds a commit on main (not another branch or a
   # pull request's head: the ref input), and the Mac's dispatcher reported a free slot (awake, on
   # power, lid open, memory free) within 3 minutes; GitHub-hosted otherwise, and always with the
-  # repository variable FORK_RELEASE_RUNNERS=github. The upstream sync's release (a workflow_call)
-  # and pull requests never use the Mac. The script comes from this workflow's own commit. Each
+  # repository variable FORK_RELEASE_RUNNERS=github. The upstream sync's release (a workflow_call) uses
+  # the Mac only for a landing whose series main's fork-follow-approved.txt approves right then
+  # (#2780); pull requests never do. When the run's own copy of the report is too old, route reads it
+  # fresh (it starts fork-fleet.yml with report_for: actions: write). The script comes from this workflow's own commit. Each
   # label ends with -a<this attempt>, so a re-run of failed jobs (route does not run again) takes
   # the hosted runner. A job that waits 3 minutes for the Mac's runner cancels the run
   # (release_watch), and fork-fleet.yml's rescue then re-runs the Mac's jobs GitHub-hosted.
@@ -329,7 +331,8 @@ jobs:
     if: (github.event_name != 'push' || needs.preflight.outputs.already_released != 'true') && (!inputs.macos_for || needs.preflight.outputs.macos == 'build')
     runs-on: ubuntu-24.04
     timeout-minutes: 10
-    permissions: {}
+    permissions:
+      actions: write
     outputs:
       attempt: ${{ steps.route.outputs.attempt }}
       watch: ${{ steps.route.outputs.watch }}
@@ -421,11 +424,14 @@ jobs:
           FLEET_BEACON_MAC: ${{ vars.FLEET_BEACON_MAC }}
           # When those vars were read: preflight's start in this attempt (a re-run of route alone reads them anew).
           FLEET_VARS_AT: ${{ needs.preflight.outputs.started_attempt == github.run_attempt && needs.preflight.outputs.started || '' }}
-          # The commit the release builds: the Mac takes it only when it is on main (release_commit_refused).
+          # The commit the release builds: the Mac takes it only when it is on main (release_commit_refused) or
+          # is an approved landing's (landing_refused).
           RELEASE_SHA: ${{ needs.preflight.outputs.ref }}
           # When GitHub created the run and read those vars (route's message), and the macOS follow-up's tag.
           FLEET_RUN_CREATED: ${{ needs.preflight.outputs.created }}
           FLEET_MACOS_FOR: ${{ inputs.macos_for }}
+          # To read the Mac's report fresh (a run of fork-fleet.yml, by its title).
+          GITHUB_TOKEN: ${{ github.token }}
         run: python3 -I .github/scripts/fork-fleet.py route-release
 
   release_watch:

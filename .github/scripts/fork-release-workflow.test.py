@@ -102,12 +102,14 @@ for job_id in ("route", "release_watch"):
     check(f"{job_id}: checks out the fleet script at github.workflow_sha", (ck.get("env") or {}) == {
         "REF": "${{ github.workflow_sha }}", "HISTORY": "tip",
         "SPARSE": "/.github/fork-fleet.json /.github/scripts/"})
-check("route has no token and never fails the release",
-      jobs["route"].get("permissions") == {} and jobs["route"]["steps"][-1].get("continue-on-error") is True)
-check("of this workflow's own jobs only release_watch may cancel the run (actions: write; tests calls fork-tests.yml)",
+# actions: write starts the run whose title is the Mac's report as it is now (#2780); only that step gets the token.
+check("route has no other permission, gives its token to its last step only, and never fails the release",
+      jobs["route"].get("permissions") == {"actions": "write"}
+      and [i for i, s in enumerate(jobs["route"]["steps"]) if "github.token" in str(s)] == [len(jobs["route"]["steps"]) - 1] and jobs["route"]["steps"][-1].get("continue-on-error") is True)
+check("of this workflow's own jobs only these hold actions: write (tests calls fork-tests.yml)",
       jobs["release_watch"].get("permissions") == {"actions": "write"}
       and [j for j, job in jobs.items() if (job.get("permissions") or {}).get("actions") == "write"]
-      == ["tests", "release_watch", "follow_up_end"])
+      == ["tests", "route", "release_watch", "follow_up_end"])
 # #2713: a follow-up's end starts no workflow_run (its run is made with fork-fleet.yml's token), so
 # its last job dispatches fork-fleet.yml itself: no checkout, no code, only that dispatch.
 end_job = jobs["follow_up_end"]
