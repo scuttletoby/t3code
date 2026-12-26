@@ -32,7 +32,7 @@ import {
 } from "./mcpProfile.ts";
 
 const TOOLKITS_DIR = NodePath.resolve(import.meta.dirname, "../mcp/toolkits");
-/** Every toolkit folder; each must define its tools in `tools.ts` and export its toolkits there. */
+/** Every toolkit folder must export its toolkits from `tools.ts`. */
 const toolkitFolders = (): ReadonlyArray<string> =>
   NodeFS.readdirSync(TOOLKITS_DIR, { withFileTypes: true })
     .filter((entry) => entry.isDirectory())
@@ -91,18 +91,21 @@ const NOT_ADVERTISED: Readonly<Record<string, string>> = {
   "fork/placementAdvice.ts": "a client of another environment's tool",
 };
 
+/** Fork files whose tools are advertised by an existing toolkit. */
+const FORK_TOOL_SOURCES = [
+  { file: "fork/linkedAttachmentTool.ts", folder: "attachment", toolkit: "AttachmentToolkit" },
+];
+const sourcePath = (file: string) => NodePath.resolve(import.meta.dirname, "..", file);
+const countToolsIn = (file: string) => toolMakeCalls(NodeFS.readFileSync(file, "utf8"));
+const isTool = (value: unknown): value is Tool.Any =>
+  typeof value === "object" && value !== null && Tool.TypeId in value;
+
 // A toolkit: an object whose `tools` are all `Tool`s (Toolkit exports no type guard).
 const isToolkit = (value: unknown): value is Toolkit.Toolkit<Record<string, Tool.Any>> => {
   if ((typeof value !== "object" && typeof value !== "function") || value === null) return false;
   if (!("tools" in value)) return false;
   const toolsOf: unknown = value.tools;
-  return (
-    typeof toolsOf === "object" &&
-    toolsOf !== null &&
-    Object.values(toolsOf).every(
-      (tool: unknown) => typeof tool === "object" && tool !== null && Tool.TypeId in tool,
-    )
-  );
+  return typeof toolsOf === "object" && toolsOf !== null && Object.values(toolsOf).every(isTool);
 };
 
 const tools = new Map<string, Tool.Any>();
@@ -334,8 +337,24 @@ describe("person-only fork settings", () => {
       expect(tools.has(name), name).toBe(true);
     }
     expect(tools.size).toBeGreaterThanOrEqual(70);
-    // A tool defined outside the toolkit modules would be missed above.
-    expect(toolsDefinedElsewhere().toSorted()).toEqual(Object.keys(NOT_ADVERTISED).toSorted());
+    expect(toolsDefinedElsewhere().toSorted()).toEqual(
+      [...Object.keys(NOT_ADVERTISED), ...FORK_TOOL_SOURCES.map(({ file }) => file)].toSorted(),
+    );
+  });
+
+  it("checks every fork tool through the toolkit that advertises it", async () => {
+    for (const { file, folder, toolkit } of FORK_TOOL_SOURCES) {
+      const source = (await import(sourcePath(file))) as Record<string, unknown>;
+      const exported = Object.values(source).filter(isTool);
+      expect(exported, file).toHaveLength(countToolsIn(sourcePath(file)));
+      const module = (await import(toolsFile(folder))) as Record<string, unknown>;
+      const kit = module[toolkit];
+      if (!isToolkit(kit)) throw new Error(`${folder} does not export ${toolkit}`);
+      for (const tool of exported) {
+        expect(kit.tools[tool.name], toolkit).toBe(tool);
+        expect(tools.get(tool.name), tool.name).toBe(tool);
+      }
+    }
   });
 
   it("loads every toolkit file, and every tool each one makes is in an exported toolkit", () => {
@@ -346,7 +365,12 @@ describe("person-only fork settings", () => {
     const counts = (count: (folder: string) => number) =>
       Object.fromEntries(folders.map((folder) => [folder, count(folder)]));
     expect(counts((folder) => toolsByFolder.get(folder)?.size ?? 0)).toEqual(
-      counts((folder) => toolMakeCalls(NodeFS.readFileSync(toolsFile(folder), "utf8"))),
+      counts((folder) =>
+        FORK_TOOL_SOURCES.filter((source) => source.folder === folder).reduce(
+          (sum, { file }) => sum + countToolsIn(sourcePath(file)),
+          countToolsIn(toolsFile(folder)),
+        ),
+      ),
     );
   });
 

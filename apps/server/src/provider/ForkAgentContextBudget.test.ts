@@ -15,6 +15,7 @@ import { bytesInRuntime } from "../fork/forkAgentWorkflowBudget.ts";
 import { FORK_INPUT_FIELDS, withoutForkInputFields } from "../fork/forkToolInputFields.ts";
 import { advertisedJsonSchema } from "../mcp/advertisedJsonSchema.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import { AttachmentToolkit } from "../mcp/toolkits/attachment/tools.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { ProjectToolkit } from "../mcp/toolkits/project/tools.ts";
 import { ThreadToolkit } from "../mcp/toolkits/thread/tools.ts";
@@ -107,6 +108,7 @@ it.effect("fork tool context matches the fork's committed budget", () =>
 /** The upstream tools the fork adds input fields to (fork/forkToolInputFields.ts), as advertised. */
 const upstreamTools: ReadonlyMap<string, Tool.Any> = new Map(
   [
+    ...Object.values(AttachmentToolkit.tools),
     ...Object.values(OrchestratorToolkit.tools),
     ...Object.values(ThreadToolkit.tools),
     ...Object.values(ProjectToolkit.tools),

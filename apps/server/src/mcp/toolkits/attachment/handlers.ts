@@ -1,3 +1,4 @@
+import { linkedReceiver } from "../../../fork/linkedAttachmentReceiver.ts";
 import { type ChatAttachment, MessageId, OrchestratorMcpFailure } from "@t3tools/contracts";
 import { stableStringify } from "@t3tools/shared/relaySigning";
 import * as Digest from "effect/crypto/Digest";
@@ -76,6 +77,7 @@ export const layer = McpToolAccess.toLayer(
     const assetSigner = yield* AssetSigner.AssetSigner;
     const uploadOwners = yield* PendingUploadOwners.PendingUploadOwners;
     return {
+      ...linkedReceiver(sendToThread, uploadOwners, attachmentSendIds, resolveAttachmentReferences),
       // A pending upload belongs to its caller until a send claims it, so
       // linked callers may stage the uploads their own sends need.
       t3_attachment_prepare_upload: McpToolAccess.writes(
