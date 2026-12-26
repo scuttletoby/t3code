@@ -36,9 +36,17 @@ $out.notFull = @(
   [PcInUse]::IsFullScreen('Editor', $true, $true, @(-8, -8, 2568, 1448), $m),                       # the taskbar hides itself
   [PcInUse]::IsFullScreen('Editor', $false, $true, @(-8, -8, 2568, 1448), $m),                      # its own title bar
   [PcInUse]::IsFullScreen('Player', $false, $false, @(0, 0, 1280, 720), $m))
-$out.shell = @(0..8 | ForEach-Object { [PcInUse]::FromShell($_) })
+$out.shell = @(0..8 | ForEach-Object {
+  $look = [PcInUse+Look]::new()
+  $look.Shell($_)
+  "$($look.State) $($look.Reason)"
+})
 $out.both = @([PcInUse]::Both('free', 'free'), [PcInUse]::Both('free', 'unknown'), [PcInUse]::Both('unknown', 'in use'))
-$out.line = [PcInUse]::Line('in use', 12)
+$look = [PcInUse+Look]::new()
+$look.Shell(1)
+$look.Says('in use', 'GameProcess', 'private.exe')
+$look.Shell(2)
+$out.line = [PcInUse]::Line($look.State, $look.Reason, 12)
 $out.sends = @($c.Sends | ForEach-Object { $_ -join '|' })
 $out.refused = @('gmae x', 'game', 'wsl a -- evil' | ForEach-Object { try { [void][PcInUse]::Read(@($_)); 'taken' } catch { 'refused' } })
 # T3 (10) runs its window (11) and a shell (12) with a build (13); 20 is someone's own shell; 30 says its parent is 12,
@@ -51,25 +59,28 @@ $out | ConvertTo-Json -Depth 4
 '''
 
 
+@unittest.skipUnless(shutil.which('pwsh'), 'pwsh is not installed')
 class Reporter(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('pwsh'), 'pwsh is not installed')
-    def test_the_rules_as_windows_compiler_takes_them(self):
+    @classmethod
+    def setUpClass(cls):
         with tempfile.TemporaryDirectory() as d:
             script = os.path.join(d, 'rules.ps1')
             with open(script, 'w', encoding='utf-8') as f:
                 f.write(RULES)
             r = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', script, SOURCE], capture_output=True,
                                text=True, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        got = json.loads(r.stdout)
+        if r.returncode:
+            raise AssertionError(r.stdout + r.stderr)
+        cls.got = json.loads(r.stdout)
+
+    def test_the_rules_as_windows_compiler_takes_them(self):
+        got = self.got
         self.assertEqual(got['games'], [True] * 5)
         self.assertEqual(got['notGames'], [False] * 5)
         self.assertEqual(got['windows'], [True, True, True, False])
         self.assertEqual(got['full'], [True] * 3)
         self.assertEqual(got['notFull'], [False] * 5)
-        self.assertEqual(got['shell'], ['unknown'] * 2 + ['in use'] * 3 + ['free'] * 3 + ['unknown'])
         self.assertEqual(got['both'], ['free', 'unknown', 'in use'])
-        self.assertEqual(json.loads(got['line']), {'v': 1, 'state': 'in use', 'up': 12})
         wsl, ssh = (s.split('|') for s in got['sends'])
         self.assertEqual((wsl[0], wsl[2]), ('wsl.exe', 'agents'))
         self.assertTrue(wsl[1].endswith('/sbin/pc-agents give-way'))
@@ -77,11 +88,21 @@ class Reporter(unittest.TestCase):
         self.assertEqual(got['refused'], ['refused'] * 3)
         self.assertEqual(got['below'], [12, 13])          # never T3 itself, its window, or another program's
 
+    def test_shell_rules_are_distinguishable(self):
+        self.assertEqual(self.got['shell'], ['unknown Unreadable', 'unknown NotPresent', 'in use Busy',
+                                            'in use Direct3D', 'in use Presentation'] + ['free Clear'] * 3 +
+                         ['unknown Unreadable'])
+
+    def test_only_the_winning_rule_leaves_the_pc(self):
+        self.assertEqual(json.loads(self.got['line']), {'v': 1, 'state': 'in use', 'why': 'GameProcess', 'up': 12})
+
+
+class Source(unittest.TestCase):
     def test_the_source_sends_no_name_and_the_setup_parses(self):
         with open(SOURCE, encoding='utf-8') as f:
             code = f.read()
         self.assertNotRegex(code, r'GetWindowText|SetForegroundWindow|SetWindowsHook|runas')
-        self.assertEqual(re.findall(r'\.Send\((.*)\);', code), ['Line(state, (long)GetTickCount64())'])
+        self.assertEqual(re.findall(r'\.Send\((.*)\);', code), ['Line(state, reason, (long)GetTickCount64())'])
         with open(SETUP, 'rb') as f:
             raw = f.read()
         self.assertTrue(raw.isascii())                    # Windows PowerShell 5.1 reads a file without a BOM as ANSI

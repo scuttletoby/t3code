@@ -45,6 +45,28 @@ class State(unittest.TestCase):
     def state(self):
         return p.read(self.path, lambda: self.c.wall, lambda: self.c.boot, lambda: self.c.id)[0]
 
+    def test_rule_reaches_the_record_and_reader(self):
+        r = self.receiver()
+        for state, why in [('in use', 'GameWindow'), ('unknown', 'Unreadable')]:
+            r.line(self.line(state, why=why))
+            with open(self.path) as f:
+                rec = json.load(f)
+            self.assertEqual(rec['why'], why)
+            self.assertEqual(p.meaning(rec, self.c.wall, self.c.boot, self.c.id), (state, why))
+
+    def test_unknown_or_missing_rule_never_changes_state_or_copies_arbitrary_text(self):
+        r = self.receiver()
+        for extra in ({}, {'why': 'private.exe'}, {'why': ['private.exe']}):
+            for state in ('in use', 'unknown', 'free'):
+                r.line(self.line(state, **extra))
+                with open(self.path) as f:
+                    rec = json.load(f)
+                self.assertIsNone(rec['why'])
+                self.assertEqual(rec['state'], state)
+                if state == 'free':
+                    self.report(r, 'free', 120)
+                self.assertEqual(self.state(), state)
+
     def test_free_only_after_the_settle_time_without_a_gap(self):
         r = self.receiver()
         self.report(r, 'free', 105)
