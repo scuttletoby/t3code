@@ -680,6 +680,7 @@ export class EnvironmentAuth extends Context.Service<
     /** How many times "revoke all others" has run since this server started. */
     readonly otherSessionRevocationCount: Effect.Effect<number>;
     readonly issueMcpClientSession: (input: {
+      readonly ttl?: Duration.Duration;
       readonly label: string;
       readonly access: AuthMcpClientAccess;
       readonly peerLink: boolean;
@@ -1786,6 +1787,7 @@ export const make = Effect.gen(function* () {
         method: "bearer-access-token",
         scopes: mcpClientScopes(input.access),
         ttl: MCP_CLIENT_SESSION_TTL,
+        ...(input.ttl !== undefined && { ttl: input.ttl }),
         ...(input.access === "read-only" ? {} : { runtimeModeCeiling: input.access }),
         peerLink: input.peerLink,
         client: { ...input.client, label: input.label, deviceType: "bot" },
