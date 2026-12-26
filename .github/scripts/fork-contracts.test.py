@@ -119,10 +119,8 @@ copies that must fail (so a check that stops seeing its problem goes red too):
   one-run      fork-tests.yml starts a pull request run only on opened, synchronize and reopened (no label
                starts a run, #1858, owner 12-19), and a push starts changes and fork_ci_result, named
                fork-ci-result.
-  pr-checks-nightly  the owner's own pull request blocks only on build and typecheck, the tests of the changed
-               code and the secret scan (owner 12-18): in fork-tests.yml the lints, the upstream compares,
-               the fork lines in upstream files and the fork-checks steps skip on it and its head runs and
-               run in every other run (a push to main and Fork tests full's call too); the nightly audit
+  pr-checks-nightly  every pull request and its head runs check seams. The lints, upstream compares and
+               fork-checks steps skip on the owner's own pull request and its head runs. The nightly audit
                runs Fork tests full.
   light-owner  the light lane is the owner's only (owner 12-18, a public repository): fork-light-lane.py says
                light only when the author and the head's pusher are the owner or a bot of
@@ -229,10 +227,7 @@ HOME_ID = "1455037189"
 HOME = f"github.repository_id == '{HOME_ID}'"
 OWN_BRANCH = "(!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)"
 PR_GUARD = f"({HOME} && {OWN_BRANCH})"
-# A run that is not the owner's own pull request's (owner 12-18: such a pull request blocks only on build and
-# typecheck, the tests of the changed code and the secret scan): fork-tests.yml's changes job says `light` for that
-# pull request's run and its head runs (#1157). The lints, upstream compares, the seam step and the fork-checks steps
-# of fork-tests.yml run only when it is not (pr-checks-nightly, light-owner below).
+# Lints, upstream compares and the separate fork-checks steps skip on the owner's light runs.
 NOT_LIGHT = "needs.changes.outputs.light != 'true'"
 # The owner's own pull request (owner 12-18, a public repository): fork-light-lane.py (light-owner below) said its author
 # and its head's pusher are the owner or one of the owner's App bots.
@@ -6603,17 +6598,14 @@ for label, edit in {
     check(f"head-run-scope: {label} fails", caught)
 
 # --- pr-checks-nightly (owner 12-18) -------------------------------------------------------------
-# The owner's own pull request blocks only on build and typecheck, the tests of the changed code and the secret scan
-# (a dev environment). These steps of fork-tests.yml skip on such a pull request and its head runs (NOT_LIGHT: they
-# burn no minutes there) and run in every other run: a push to main that runs its jobs, and Fork tests full, which
-# calls fork-tests.yml on main and which the nightly audit runs each night (.github/nightly-audit.json). The fork-checks steps of fork_ci_result keep the same rule (policies); fork-checks.yml: checks-daily.
+# These steps skip on light pull requests and their head runs. Fork tests full still runs them on main.
 NIGHTLY_STEPS = {"workflows": ["Lint fork workflows (actionlint)", "Lint the fleet launcher (shellcheck)",
                                "Compare upstream's test jobs with the recorded copy",
                                "Compare upstream's setup-ci-deps with the fork's copy"]}
 # The fork's script tests still run on a pull request (the tests of the changed code).
 PR_STEPS = {"workflows": ["Fork script tests"]}
-# Another author's pull request (and its head runs) only: Fork tests full's fork-checks covers the rest.
-SEAM_STEP = "Fork lines in upstream files"
+# Only pull requests and their head runs have the merge commit and its first parent.
+SEAM_STEP = "Check pull request seams"
 FULL_FILE = "fork-tests-full.yml"
 AUDIT_FILE = root / ".github/nightly-audit.json"
 OWNER_LOGIN = HOME_REPO.split("/")[0]
@@ -6670,9 +6662,11 @@ def pr_nightly_problems(tests, full, audit):
         if st is None:
             problems.append(f"fork-tests.yml: {job_id}: no step {name!r}")
             continue
+        if name == SEAM_STEP and (st.get("run") != "node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD"
+                                  or st.get("continue-on-error", False)):
+            problems.append("fork-tests.yml: the merge commit must pass the seam check against its first parent")
         for label, ctx, pr_run, light in NIGHTLY_RUNS:
-            want = True if name in PR_STEPS.get(job_id, []) else (pr_run and not light) if name == SEAM_STEP \
-                else not light
+            want = pr_run if name == SEAM_STEP else name in PR_STEPS.get(job_id, []) or not light
             try:
                 got = bool(gh_eval(expression(st.get("if", "success()")), {**with_light(tests, ctx), "status": "success"}))
             except ValueError as e:
@@ -6713,6 +6707,9 @@ for label, edit in {
         t, NIGHTLY_STEPS["workflows"][3]).__setitem__("if", "${{ github.event_name == 'workflow_dispatch' }}"),
     "the fork script tests skipped on a pull request": lambda t, d: _nightly_step(t, "Fork script tests").__setitem__(
         "if", "${{ " + NOT_LIGHT + " }}"),
+    "the seam step skipped on light runs": lambda t, d: _nightly_step(t, SEAM_STEP).__setitem__(
+        "if", "${{ (" + expression(_nightly_step(t, SEAM_STEP)["if"]) + ") && " + NOT_LIGHT + " }}"),
+    "a warning-only seam step": lambda t, d: _nightly_step(t, SEAM_STEP).__setitem__("continue-on-error", True),
     "the seam step skipped on another author's pull request": lambda t, d: _nightly_step(t, SEAM_STEP).__setitem__(
         "if", "${{ github.event_name == 'pull_request' && github.event_name != 'pull_request' }}"),
     "light on every pull request (no light-lane script)": lambda t, d: _light_expr(
