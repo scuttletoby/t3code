@@ -263,6 +263,77 @@ class Prune(unittest.TestCase):
         self.assertIn('Actions run', why['heads/merged'])
         self.assertEqual(self.hub.deletes, [])
 
+    def started_work(self, response):
+        queue = os.path.join(self.sd, 'queue')
+        os.makedirs(os.path.join(queue, 'started'), exist_ok=True)
+        brief = os.path.join(self.sd, 'brief')
+        with open(brief, 'w') as f:
+            f.write('Read origin/lonely before working on PR #44.')
+        for task in ('job', 'other'):
+            with open(os.path.join(queue, 'started', task + '.json'), 'w') as f:
+                json.dump({'parentThreadId': 'extra', 'taskId': task, 'brief': brief, 'pr': 42}, f)
+        t3 = cli.T3.__new__(cli.T3)
+        t3.c = mock.Mock()
+        t3.c._call.side_effect = lambda method, path: response if path.endswith('=extra') else (200, {'children': []})
+        return cli.Work(queue, REPO, ['configured'], t3).load()
+
+    def test_started_brief_keeps_branch_under_an_unconfigured_parent(self):
+        self.run_pass()
+        work = self.started_work(
+            (200, {'children': [{'taskId': 'job', 'live': True, 'title': 'PR #43', 'environmentId': 'linked'}]})
+        )
+        trees = [{'name': 'builder', 'command': ['tree-list'], 'environments': ['linked']}]
+        s = self.run_pass(cfg=self.cfg(worktrees=trees), work=work)
+        self.assertNotIn('heads/lonely', self.hub.deletes)
+        self.assertEqual(s['kept']['lonely'], 'named by live agent work')
+        for n in (42, 43, 44):
+            self.assertTrue(work.names(REPO, n))
+        self.assertEqual(work.live_envs, {'linked'})
+        self.assertEqual(work.t3.c._call.call_count, 2)
+
+    def test_missing_parent_can_still_have_running_children(self):
+        work = self.started_work(
+            (
+                404,
+                {
+                    'state': 'refused',
+                    'code': 'parent_missing',
+                    'children': [{'taskId': 'job', 'live': True}, {'taskId': 'other', 'live': False}],
+                },
+            )
+        )
+        self.assertEqual(work.live, {'job'})
+        self.assertIn('lonely', prune.agent_text(work))
+        gone = self.started_work((404, {'state': 'refused', 'code': 'parent_missing', 'children': []}))
+        self.assertEqual(gone.live, set())
+        refused = self.started_work((409, {'state': 'refused', 'code': 'request_rejected'}))
+        self.assertIn('lonely', prune.agent_text(refused))
+        self.assertIn('heads/merged', [x['ref'] for x in self.run_pass(work=refused)['planned']])
+        self.assertIsNone(self.started_work((503, {})).live)
+
+        with mock.patch('caretaker.work.EXTRA_PARENTS', 0):
+            capped = self.started_work((200, {'children': []}))
+        self.assertEqual(capped.t3.c._call.call_count, 1)
+        self.assertIn('lonely', prune.agent_text(capped))
+
+    def test_start_during_archive_stops_branch_deletion(self):
+        work = self.started_work((200, {'children': []}))
+        cfg = self.cfg()
+        cfg['filler'] = {'stateDir': self.sd, 'queueDir': work.queue_dir}
+        self.run_pass(cfg=cfg, work=work)
+
+        def start(*args):
+            with open(os.path.join(work.queue_dir, 'started', 'new.json'), 'w') as f:
+                json.dump({'taskId': 'new', 'title': 'uses lonely'}, f)
+            os.utime(os.path.join(work.queue_dir, 'started'), (NOW, NOW))
+            return fake_archive(*args)
+
+        s = self.run_pass(cfg=cfg, work=work, archive_fn=start)
+        self.assertEqual(self.hub.deletes, ['tags/v2'])
+        self.assertTrue(any('slot filler' in x['why'] for x in s['skipped']))
+        self.run_pass(cfg=cfg, work=cli.Work(work.queue_dir, REPO, ['configured'], work.t3).load())
+        self.assertIn('heads/lonely', self.hub.deletes, 'the next pass can confirm the job has ended')
+
     def test_unknown_live_use_or_partial_read_deletes_nothing(self):
         self.run_pass()
         s = self.run_pass(work=Work(live=False))
@@ -310,7 +381,7 @@ class Prune(unittest.TestCase):
         # the parent repository's PR list not read: no branch goes
         self.tearDown(); self.setUp()
         self.run_pass()
-        self.hub.fail.add(f'repos/up/r/pulls?state=open&head=o%3Alonely&per_page=5')
+        self.hub.fail.add('repos/up/r/pulls?state=open&head=o%3Alonely&per_page=5')
         self.run_pass()
         self.assertNotIn('heads/lonely', self.hub.deletes)
 
