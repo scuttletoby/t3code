@@ -37,15 +37,36 @@ $out.notFull = @(
   [PcInUse]::IsFullScreen('Editor', $false, $true, @(-8, -8, 2568, 1448), $m),                      # its own title bar
   [PcInUse]::IsFullScreen('Player', $false, $false, @(0, 0, 1280, 720), $m))
 $out.shell = @(0..8 | ForEach-Object {
-  $look = [PcInUse+Look]::new()
-  $look.Shell($_)
+  $look = [PcInUse+Look]::new($c)
+  $look.Shell($_, $null)
+  "$($look.State) $($look.Reason)"
+})
+function Foreground($program, $state, $background = '') {
+  $look = [PcInUse+Look]::new($c)
+  $look.Window($program, $false, $true)
+  if ($background -eq 'process' -and (Game $null 'MyGame.exe')) { $look.Says('in use', 'GameProcess') }
+  if ($background -eq 'engine') { $look.Window('other', $true, $false) }
+  if ($background -eq 'full') { $look.Window('other', $false, $true) }
+  $look.Shell($state, $program)
+  "$($look.State) $($look.Reason)"
+}
+$out.excepted = Foreground 'blender' 2
+$out.defaults = @('t3 code (beta)', 't3 code (nightly)', 'snippingtool' | ForEach-Object { Foreground $_ 2 })
+$out.process = Foreground 'blender' 2 'process'
+$out.engine = Foreground 'blender' 2 'engine'
+$out.otherFull = Foreground 'blender' 2 'full'
+$out.direct = Foreground 'blender' 3
+$out.presentation = Foreground 'blender' 4
+$out.busy = @('other', $null | ForEach-Object {
+  $look = [PcInUse+Look]::new($c)
+  $look.Shell(2, $_)
   "$($look.State) $($look.Reason)"
 })
 $out.both = @([PcInUse]::Both('free', 'free'), [PcInUse]::Both('free', 'unknown'), [PcInUse]::Both('unknown', 'in use'))
-$look = [PcInUse+Look]::new()
-$look.Shell(1)
+$look = [PcInUse+Look]::new($c)
+$look.Shell(1, $null)
 $look.Says('in use', 'GameProcess', 'private.exe')
-$look.Shell(2)
+$look.Shell(2, $null)
 $out.line = [PcInUse]::Line($look.State, $look.Reason, 12)
 $out.sends = @($c.Sends | ForEach-Object { $_ -join '|' })
 $out.refused = @('gmae x', 'game', 'wsl a -- evil' | ForEach-Object { try { [void][PcInUse]::Read(@($_)); 'taken' } catch { 'refused' } })
@@ -92,6 +113,30 @@ class Reporter(unittest.TestCase):
         self.assertEqual(self.got['shell'], ['unknown Unreadable', 'unknown NotPresent', 'in use Busy',
                                             'in use Direct3D', 'in use Presentation'] + ['free Clear'] * 3 +
                          ['unknown Unreadable'])
+
+    def test_excepted_full_screen_with_busy_is_free(self):
+        self.assertEqual(self.got['excepted'], 'free Clear')
+
+    def test_desktop_exceptions_need_no_config(self):
+        self.assertEqual(self.got['defaults'], ['free Clear'] * 3)
+
+    def test_background_game_process_still_counts(self):
+        self.assertEqual(self.got['process'], 'in use GameProcess')
+
+    def test_background_engine_still_counts(self):
+        self.assertEqual(self.got['engine'], 'in use GameWindow')
+
+    def test_another_full_screen_window_still_counts(self):
+        self.assertEqual(self.got['otherFull'], 'in use FullScreen')
+
+    def test_direct3d_still_counts(self):
+        self.assertEqual(self.got['direct'], 'in use Direct3D')
+
+    def test_presentation_still_counts(self):
+        self.assertEqual(self.got['presentation'], 'in use Presentation')
+
+    def test_busy_counts_for_unknown_or_unreadable_foreground(self):
+        self.assertEqual(self.got['busy'], ['in use Busy'] * 2)
 
     def test_only_the_winning_rule_leaves_the_pc(self):
         self.assertEqual(json.loads(self.got['line']), {'v': 1, 'state': 'in use', 'why': 'GameProcess', 'up': 12})

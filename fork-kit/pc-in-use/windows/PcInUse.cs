@@ -78,7 +78,8 @@ public static class PcInUse
         public readonly Dictionary<int, int> Parents = new Dictionary<int, int>();
         public readonly Dictionary<int, string> Names = new Dictionary<int, string>();
 
-        public Look() { State = Free; }
+        readonly Config config;
+        public Look(Config config) { this.config = config; State = Free; }
 
         public void Says(string state, Rule reason, string detail = null)
         {
@@ -86,10 +87,16 @@ public static class PcInUse
             Why.Add(state + ": " + reason + (detail == null ? "" : " - " + detail));
         }
 
-        public void Shell(int state)
+        public void Window(string program, bool game, bool full)
+        {
+            if ((!game && !full) || config.NotGames.Contains(program)) return;
+            Says(InUse, game ? Rule.GameWindow : Rule.FullScreen, program);
+        }
+
+        public void Shell(int state, string foreground)
         {
             if (state == 1) Says(Unknown, Rule.NotPresent);
-            else if (state == 2) Says(InUse, Rule.Busy);
+            else if (state == 2) { if (!config.NotGames.Contains(foreground)) Says(InUse, Rule.Busy); }
             else if (state == 3) Says(InUse, Rule.Direct3D);
             else if (state == 4) Says(InUse, Rule.Presentation);
             else if (state < 5 || state > 7) Says(Unknown, Rule.Unreadable, "Windows' notification state");
@@ -149,6 +156,8 @@ public static class PcInUse
             }
             else throw new FormatException("config.txt: " + word + " is no setting");
         }
+        foreach (string desktop in new string[] { "t3 code (beta)", "t3 code (nightly)", "snippingtool" })
+            if (!c.Games.Contains(desktop)) c.NotGames.Add(desktop);
         return c;
     }
 
@@ -275,13 +284,16 @@ public static class PcInUse
 
     static Look Now(Config config)
     {
-        Look look = new Look();
+        Look look = new Look(config);
         int shell;
         OtherUsers(look);
         if (knownAt == 0 || GetTickCount64() - knownAt > GameListMs) { known = KnownGames(); knownAt = GetTickCount64(); seen.Clear(); }
         Programs(look, config);
-        Windows(look, config);
-        look.Shell(SHQueryUserNotificationState(out shell) == 0 ? shell : 0);
+        Windows(look);
+        IntPtr front = GetForegroundWindow();
+        if (SHQueryUserNotificationState(out shell) != 0) shell = 0;
+        string program = shell == 2 ? WindowProgram(front) : null;
+        look.Shell(shell, front == GetForegroundWindow() ? program : null);
         return look;
     }
 
@@ -339,7 +351,17 @@ public static class PcInUse
         if (look.Names.Count < 5) look.Says(Unknown, Rule.Unreadable, "the programs cannot be listed");
     }
 
-    static void Windows(Look look, Config config)
+    // A snapshot PID can have been reused. Check the image of the live owner before granting an exception.
+    static string WindowProgram(IntPtr window)
+    {
+        int pid, after;
+        if (window == IntPtr.Zero || GetWindowThreadProcessId(window, out pid) == 0) return null;
+        string path = PathOf(pid);
+        if (string.IsNullOrEmpty(path) || GetWindowThreadProcessId(window, out after) == 0 || after != pid) return null;
+        return Bare(Path.GetFileName(path));
+    }
+
+    static void Windows(Look look)
     {
         int visible = 0;
         bool whole = EnumWindows(delegate(IntPtr window, IntPtr data)
@@ -361,15 +383,13 @@ public static class PcInUse
                     new int[] { monitor.Monitor.Left, monitor.Monitor.Top, monitor.Monitor.Right, monitor.Monitor.Bottom });
             if (full && (GetWindowLong(window, -20) & 0x08000020) != 0) full = false;     // an overlay: clicks go through it, or it never takes the keyboard
             if (!game && !full) return true;
-            int pid;
-            GetWindowThreadProcessId(window, out pid);
-            string program = look.Names.ContainsKey(pid) ? look.Names[pid] : "?";
-            if (!config.NotGames.Contains(program)) look.Says(InUse, game ? Rule.GameWindow : Rule.FullScreen, program);
+            look.Window(WindowProgram(window), game, full);
             return true;
         }, IntPtr.Zero);
         if (!whole || visible == 0) look.Says(Unknown, Rule.Unreadable, "the windows cannot be listed");
     }
 
+    [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
     [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
 
     // ---- a heavy step that runs already: the lowest priority, never paused or stopped (README.md, "What steps aside") ---
