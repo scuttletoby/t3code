@@ -170,6 +170,14 @@ def _checks(cfg, adapter, result, add, info, own_id, ssh_clients_ok=False):
         return 1, result
 
     if server is not None:
+        no_move = cfg.names_no_move(server['version'])
+        if no_move is not None:  # #2622: a note, not a refusal; the commands that move refuse it (moveNeedsTarget)
+            result.update(target=server['version'], moveNeedsTarget=no_move)
+            info.append(no_move)
+            if all_ok():
+                result.update(ok=True, nothing='already-on-target')
+                return 0, result
+            return 1, result
         order = live.compare_versions(cfg.target_version, server['version'])
         if order == 0:
             if all_ok():
@@ -520,6 +528,8 @@ def main(argv, out=sys.stdout, err=sys.stderr):
     p.add_argument('--owner-says-go', action='store_true',
                    help='do not wait for a quiet point (the owner says now is fine)')
     p.add_argument('--ssh-clients-ok', action='store_true', help=SSH_OK_HELP)
+    p.add_argument('--target', help='check against this exact version instead of golive.targetVersion (e.g. the '
+                                    'staged build you go on to rehearse on this copy)')
     p.add_argument('--here', action='store_true',
                    help='what the detached unit runs: refused anywhere but inside its own t3-golive-switch unit')
     p = sub.add_parser('back', help='the way back from a fork build: say which of W1-W3 is possible, or take one',
@@ -630,6 +640,11 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         except ValueError as e:
             print(f't3-golive: --target: {e}', file=err)
             return 1
+    if (cfg.target_version is None and args.command in ('stage', 'rehearse', 'switch', 'rollout')
+            and getattr(args, 'version', None) is None):  # follow mode with no pin: these need a build
+        print(f't3-golive: {args.command}: the machine file pins no golive.targetVersion: name the build '
+              f'({"`stage <version>`" if args.command == "stage" else "--target <version>"})', file=err)
+        return 1
     if args.command in ('pause', 'resume'):  # the machine's own jobs, never T3: no adapter, no run lock
         from golive import coldcopy, pause
         return pause.main(args.command, cfg, lambda path: coldcopy._run_command(path, cfg.home, coldcopy.HOOK_TIMEOUT),
@@ -677,7 +692,7 @@ def main(argv, out=sys.stdout, err=sys.stderr):
             coldcopy.guard(cfg, adapter, args.run)
             return 0
         return coldcopy.main_copy(cfg, adapter, args.here, args.owner_says_go, out, err,
-                                  ssh_clients_ok=args.ssh_clients_ok)
+                                  ssh_clients_ok=args.ssh_clients_ok, target=args.target)
     try:
         code, result = run_check(cfg, adapter, ssh_clients_ok=args.ssh_clients_ok)
     except Exception as e:  # fork #187: --json always prints JSON; never reads as ok
