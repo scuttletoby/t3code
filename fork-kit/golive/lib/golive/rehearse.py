@@ -6,7 +6,8 @@ which the next run throws away and redoes, so a stop needs no settling. The old 
 _guard_old (in R0 and again right before the removal), its mark last, so a run killed half-way leaves a folder the
 next run still knows as its own.
 """
-import contextlib, ctypes, errno, json, os, random, shutil, signal, socket, stat, subprocess, sys, tempfile, time
+import contextlib, ctypes, errno, json, os, random, re, shutil, signal, socket, stat, subprocess, sys, tempfile, time
+import urllib.parse
 
 from golive import coldcopy, journal, live, osadapter
 
@@ -65,6 +66,18 @@ ALWAYS_OFF = {
 # The administrator's policy (managedPolicyPath in packages/shared/src/managedPolicyFile.ts): a value it locks wins
 # over settings.json, in every project too.
 POLICY_FILE = '/etc/t3code/policy.json'
+# Where the R3 server finds every absolute path of its settings.json (_move_paths), in the rehearsal folder: /a/b is
+# <folder>/outside/a/b. Never the clone or the server's HOME: an account folder moved there could meet a sign-in.
+OUTSIDE = 'outside'
+# Where an absolute path starts in a setting's text (a match ends right before its `/`): at the start, after a space,
+# quote, `=`, `:` (a PATH list), ..., after `file://` and the like without a host, or glued to a one-letter option
+# (`-C/x`). Not a relative path's `/` (a/b, ./a, ~/a: the server's HOME and working folder are empty temporary ones),
+# not after a variable, not in a URL with a host (matched first, as `url`, and kept).
+_SCHEME = r'(?<![\w/.+-])[a-z][a-z0-9+.-]+://'
+PATH_START = re.compile(rf'(?P<url>(?!file:){_SCHEME}[^/\s"\'`]+)|{_SCHEME}(?=/)|file://localhost(?=/)'
+                        r'|(?<![^\s"\'`=])-[a-z](?=/)|(?<![\w/.~%+\-)\]}$])(?=/)', re.I)
+UP = re.compile(r'\.\.(?=/)|(?<=/)\.\.|(?<![\w.])\.\.(?![\w.])')  # a path's `..`
+PATH_REST = r'[^\s"\'`=:,;()\[\]{}<>|]*'  # what of a moved path follows its new folder, up to the next delimiter
 NEVER_IN_CLONE = ('server-runtime.json', coldcopy.OWNER_LOCK, *sorted(NOT_CLONED))  # R0 checks
 LIVE_DEFAULT_PORT = 3773
 # A port the rehearsal picks itself lies just outside the kernel's ephemeral range (the ports it picks on its own),
@@ -700,11 +713,15 @@ def _policy_acts(path, value):
 
 
 def _no_policy_acts():
-    """Failed when this machine's policy locks on what the kit must switch off in the clone, or cannot be read."""
+    """Failed when this machine's policy locks on what the kit must switch off in the clone, names a path outside the
+    rehearsal (_move_paths changes settings.json only, and a value that is not locked fills an empty one), or cannot
+    be read."""
     try:
         with open(POLICY_FILE, encoding='utf-8') as f:
             policy = json.load(f)
         locked = {path: entry['value'] for path, entry in policy.get('settings', {}).items() if entry['locked']}
+        given = {'settings': {path: entry['value'] for path, entry in policy.get('settings', {}).items()},
+                 'limits': {'providers': policy.get('limits', {}).get('providers')}}
     except FileNotFoundError:
         return
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as e:
@@ -717,6 +734,11 @@ def _no_policy_acts():
                      'clone: the rehearsal server would run a project\'s settle script or handoff command, or remove '
                      'worktrees, in the real project folders the clone names. Have the administrator lift that lock '
                      'for the rehearsal; nothing ran on the clone')
+    paths = [at for at, text in _strings(given) if _moved(text, '/' + OUTSIDE) != text]
+    if paths:
+        raise Failed(f'R3: the policy {POLICY_FILE} names a path outside the rehearsal ({", ".join(paths)}), which the '
+                     'kit cannot move in the clone: the rehearsal server could write there. Have the administrator '
+                     'take it out for the rehearsal; nothing ran on the clone')
 
 
 def _settings_read(p, report):
@@ -727,6 +749,58 @@ def _settings_read(p, report):
         raise Failed(f'R3: the target cannot read the settings.json of the clone and would use its defaults '
                      f'({settings["parseWarning"]}): correct it in the live home and take a new copy; nothing ran on '
                      f'{p["home"]}')
+
+
+def _strings(value, at=''):
+    """[(place, text)] of every text in a JSON value, the keys of its objects too; a place is `key.key.0`."""
+    if isinstance(value, str):
+        return [(at, value)]
+    items = value.items() if isinstance(value, dict) else enumerate(value) if isinstance(value, list) else ()
+    keys = [(at or 'a key', key) for key, _ in items] if isinstance(value, dict) else []
+    return keys + [one for key, inner in items for one in _strings(inner, f'{at}.{key}' if at else str(key))]
+
+
+def _moved(text, to):
+    """`text` with every absolute path in it under the folder `to`, and no `..` that could lead back out of it."""
+    return PATH_START.sub(lambda m: m[0] if m['url'] else m[0] + to, UP.sub('_up_', text))
+
+
+def _move_paths(settings, to, homes):
+    """`settings` (the clone's) with every absolute path under the folder `to` in the rehearsal folder, wherever it
+    stands: the server makes, links and signs in to a provider's home at its start, also of a provider that is off,
+    and its HOME is not the live one. With the live path left in, it linked a live Codex shadow home to its own
+    temporary HOME (12-26). By the shape of the text, not by a list of names, so a setting of a later build is moved
+    too; programs as well (a wrapper script can name the live home itself). Failed when a path cannot be moved
+    safely: `to` would not stay one word in a command line or a PATH list, or one of the live folders `homes` is
+    still named (glued to other text, or percent-encoded). Returns (the settings, the places moved)."""
+    places = [at for at, text in _strings(settings) if _moved(text, to) != text]
+    if places and not re.fullmatch(r'[\w./@+-]+', to):
+        raise Failed(f'R3: the settings.json of the clone names paths outside the rehearsal ({", ".join(places)}), and '
+                     f'the kit cannot move them to {to}: a space or another special character in that path would split '
+                     'it in a command line; use another backupDir; nothing ran on the clone')
+    left = []
+    for at, text in _strings(settings):
+        rest = re.sub(re.escape(to) + PATH_REST, ' ', _moved(text, to))
+        if any(home in urllib.parse.unquote(rest) for home in homes):
+            left.append(at)
+    if left:
+        raise Failed(f'R3: {", ".join(left)} in the settings.json of the clone names the live home in a way the kit '
+                     'cannot move into the rehearsal folder: the rehearsal server could write there. Write it as a '
+                     'plain absolute path in the live home and take a new copy; nothing ran on the clone')
+
+    def walk(value):
+        if isinstance(value, str):
+            return _moved(value, to)
+        if isinstance(value, dict):
+            return {_moved(key, to): walk(inner) for key, inner in value.items()}
+        return [walk(inner) for inner in value] if isinstance(value, list) else value
+    return walk(settings), places
+
+
+def _live_homes(cfg):
+    """The live T3 home and the home folder of the user, as named and as they really are."""
+    named = (cfg.home, os.path.expanduser('~'))
+    return {path for one in named for path in (os.path.normpath(one), os.path.realpath(one)) if path != '/'}
 
 
 def _write_settings(path, settings):
@@ -742,11 +816,12 @@ def _write_settings(path, settings):
     os.replace(tmp, path)
 
 
-def _features_off(p, before):
+def _features_off(cfg, p, before):
     """R3 runs a server on the clone: with a fork feature on (waitFor, handoff, ...) it could act, deliver waits or
     send messages, and some of what it starts is not held at all (ALWAYS_OFF). So every feature on in the clone and
     all of ALWAYS_OFF are switched off in the clone's settings.json (never the home's; the restore puts the copy's
-    back), and a report must then read the file and every feature off. Returns (facts, the report)."""
+    back), every path in it is moved into the rehearsal folder (_move_paths), and a report must then read the file and
+    every feature off. Returns (facts, the report)."""
     fork = before.get('fork') if isinstance(before.get('fork'), dict) else {}
     on = live.features_list(fork)
     if on is None:
@@ -754,7 +829,8 @@ def _features_off(p, before):
                      'its server would act; nothing ran on it')
     _settings_read(p, before)
     _no_policy_acts()
-    facts = {'featuresOn': on, 'where': live.features_on(fork), 'switchedOff': [], 'alwaysOff': []}
+    facts = {'featuresOn': on, 'where': live.features_on(fork), 'switchedOff': [], 'alwaysOff': [],
+             'movedPaths': []}
     path = os.path.join(p['home'], 'userdata', 'settings.json')
     if os.path.islink(path):
         raise Failed(f'R3: {path} is a link: the kit writes no settings through a link, so it cannot switch off what '
@@ -774,6 +850,7 @@ def _features_off(p, before):
                      'ran on it') from None
     facts['switchedOff'] = _off_in(settings, fork)
     facts['alwaysOff'] = _always_off(settings)
+    settings, facts['movedPaths'] = _move_paths(settings, os.path.join(p['root'], OUTSIDE), _live_homes(cfg))
     _write_settings(path, settings)
     after = _report(p)
     _settings_read(p, after)
@@ -853,11 +930,14 @@ def run_rehearse(cfg, copy_dir=None, port=None, say=print):
                     raise Failed(f'R1: the preflight of t3 {version} on the clone says {facts[name]}: {why}')
             before = _report(p)
         with run.step('features-off') as facts:  # the clone's own settings only; the restore puts the copy's back
-            off, before = _features_off(p, before)
+            off, before = _features_off(cfg, p, before)
             facts.update(off)
         result['featuresOff'] = off
         if off['featuresOn']:
             say(f'R3: the fork features on in the copy ({off["where"]}) are switched off in the clone only')
+        if off['movedPaths']:
+            say(f'R3: {len(off["movedPaths"])} settings that name a path are moved into '
+                f'{os.path.join(p["root"], OUTSIDE)} in the clone only')
         settings = coldcopy._file_sum(os.path.join(p['home'], 'userdata', 'settings.json'))
         result['migrations'] = list(_db(before).get('pendingMigrations') or [])
         with run.step('migrate') as facts:
