@@ -39,6 +39,8 @@ export const UsageReading = Schema.Struct({
    * snapshot, as the Limits UI groups it. Such an account is never carried as last known.
    */
   borrowed: Schema.optional(Schema.Literal(true)),
+  /** The plan the provider named; absent on readings from before it was kept, or when unnamed. */
+  plan: Schema.optional(TrimmedNonEmptyString),
   unavailable: Schema.optional(Schema.Literals(["unsupported", "probeFailed"])),
   /**
    * A full read: a provider check brought these limits (both its stamp and the usage stamp
@@ -110,6 +112,9 @@ export function accountOf(provider: ServerProvider): string | undefined {
     ? base
     : `${base}.${shortHash(`${identity.base}:${identity.workspaceId}`)}`;
 }
+
+export const planOf = (provider: ServerProvider): string | undefined =>
+  provider.auth.label?.trim() || undefined;
 
 const baseOf = (account: string) => account.split(".")[0];
 const hasWorkspace = (account: string) => account.includes(".");
@@ -211,11 +216,13 @@ function readingOf(
 ): UsageReading | undefined {
   const limits = provider.usageLimits;
   if (limits === undefined) return undefined;
+  const plan = planOf(provider);
   return {
     checkedAt: limits.checkedAt,
     windows: limits.windows.map((window) => ({ ...window })),
     ...(resolved.account === undefined ? {} : { account: resolved.account }),
     ...(resolved.account !== undefined && resolved.borrowed ? { borrowed: true as const } : {}),
+    ...(plan === undefined ? {} : { plan }),
     ...(limits.unavailable === undefined ? {} : { unavailable: limits.unavailable.reason }),
     ...(full ? { full: true as const } : {}),
   };
@@ -244,10 +251,11 @@ function windowsChanged(previous: UsageReading, next: UsageReading, meterStep: n
   });
 }
 
-/** Changes other than meter moves: account, availability, windows or their resets. */
+/** Changes other than meter moves: account, plan, availability, windows or their resets. */
 const structureChanged = (previous: UsageReading, next: UsageReading) =>
   previous.account !== next.account ||
   previous.borrowed !== next.borrowed ||
+  (next.plan !== undefined && previous.plan !== next.plan) ||
   previous.unavailable !== next.unavailable ||
   windowsChanged(previous, next, Number.POSITIVE_INFINITY);
 

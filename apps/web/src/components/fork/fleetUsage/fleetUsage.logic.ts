@@ -18,7 +18,11 @@ import {
   type UsageLimitSourceAccount,
   type UsageLimitSourceSnapshot,
 } from "@t3tools/contracts";
-import { type LimitPresentations, providersWithLimits } from "@t3tools/shared/usageLimits";
+import {
+  type LimitPresentations,
+  providersWithLimits,
+  withKnownWeeklyCosts,
+} from "@t3tools/shared/usageLimits";
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex } from "@noble/hashes/utils";
 import * as Schema from "effect/Schema";
@@ -512,12 +516,20 @@ export function mergeFleetPresentations(
     const fleetWins =
       bestFleet !== null &&
       (bestDirect === null || isMoreRecentAge(bestFleet.ageMs, bestDirect.ageMs));
-    const winningWindows =
+    const freshestWindows =
       fleetWins && bestFleet !== null
         ? bestFleet.windows
         : bestDirect !== null
           ? bestDirect.windows
           : null;
+    // The freshest reading may come from a machine that has not learned the weekly cost yet.
+    const winningWindows =
+      freshestWindows === null
+        ? null
+        : [...refs.map((ref) => ref.windows), bestFleet?.windows ?? []].reduce(
+            withKnownWeeklyCosts,
+            freshestWindows,
+          );
     decisionByRowKey.set(rowKey, { hasUsableDirect, winningWindows });
   }
 
