@@ -1880,7 +1880,9 @@ class Hook(unittest.TestCase):
                                               'tool_input': tool_input, 'session_id': 'rule-guard-test',
                                               'cwd': '/tmp'}, machine)
         for gate in ('Run the suite only when the load average is under 2.', 'Wait until the machine is idle.',
-                     'Build it only if at least 8 GB is free.', 'If free memory is below 4 GB, wait.'):
+                     'Build it only if at least 8 GB is free.', 'If free memory is below 4 GB, wait.',
+                     'Wait for 2 GB free.', 'Wait for 2 GB free memory.', 'Wait for 2 GB of RAM free.',
+                     'Only with 20 GB free disk and 2 GB free memory.'):
             for tool, ti in (('mcp__t3-code__delegate_task', {'title': 't', 'task': gate}),
                              ('Agent', {'description': 'd', 'prompt': gate}),
                              ('mcp__t3-code__t3_thread_launch', {'title': 't', 'message': gate}),
@@ -1893,6 +1895,9 @@ class Hook(unittest.TestCase):
                     self.assertEqual(r.returncode, 2, r.stderr)
                     self.assertIn('Refused by rule-guard: Gate work only on the capacity check', r.stderr)
         for text in ('Run `t3-capacity 3072 && vp test run a.test.ts` first; on NOT OK do lighter work.',
+                     'Dispatch only with at least 20 GB free disk.', 'Wait for 20 GB free disk space.',
+                     'Wait for 20 GB available space.', 'Wait for 20 GB spare storage.',
+                     'Run only if the disk has at least 20 GB free.', 'Wait for disk 20 GB free.',
                      'If the parent is idle, wake it. When the page load is slow, profile it.',
                      'Fix the reader: it skips a start `only when the load average is under 2`.'):
             with self.subTest(text=text):
