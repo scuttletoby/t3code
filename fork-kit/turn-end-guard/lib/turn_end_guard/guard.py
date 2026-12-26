@@ -267,7 +267,7 @@ class Slow(str):
     """Why a command gave no answer, when it ran out of time (every other reason is a plain str)."""
 
 
-def run_json(argv, timeout):
+def run_json(argv, timeout, *, wait_list=False):
     """(parsed JSON, None) or (None, why not: a Slow when it ran out of time)."""
     timeout = budget(timeout)
     if timeout <= 0:
@@ -280,13 +280,15 @@ def run_json(argv, timeout):
         return None, Slow(f'{argv[0]} took over {timeout:.1f} s')
     except OSError as e:
         return None, f'{argv[0]}: {e}'
-    if r.returncode != 0:
-        err = r.stderr.decode('utf-8', errors='replace').strip().splitlines()
-        return None, f'{os.path.basename(argv[0])} exit {r.returncode}' + (f': {err[-1][:160]}' if err else '')
-    try:
-        return json.loads(r.stdout.decode('utf-8')), None
-    except (ValueError, UnicodeDecodeError) as e:
-        return None, f'{os.path.basename(argv[0])} printed no JSON ({e})'
+    # A wait adapter can report service health by exit code alongside a complete list.
+    if r.returncode == 0 or wait_list:
+        try:
+            return json.loads(r.stdout.decode('utf-8')), None
+        except ValueError as e:
+            if r.returncode == 0:
+                return None, f'{os.path.basename(argv[0])} printed no JSON ({e})'
+    err = r.stderr.decode('utf-8', errors='replace').strip().splitlines()
+    return None, f'{os.path.basename(argv[0])} exit {r.returncode}' + (f': {err[-1][:160]}' if err else '')
 
 
 def missing_store(cmd):
@@ -313,7 +315,7 @@ def wait_sources(project, timeout=WAIT_LIST_TIMEOUT, notes=None, first_error=Fal
     cmds = project.get('waitListCommand') or []
     out, seen, errs = [], set(), []
     for cmd in cmds:
-        data, err = run_json(cmd, timeout)
+        data, err = run_json(cmd, timeout, wait_list=True)
         which = f'the wait list command {os.path.basename(cmd[0])}' if len(cmds) > 1 else 'the wait list command'
         waits = data.get('waits') if isinstance(data, dict) else data
         if err and missing_store(cmd):

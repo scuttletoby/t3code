@@ -45,6 +45,7 @@ IDLE_SLACK = 10             # seconds: transcript writes this soon after the sto
 KEEP_DAYS = 31              # woken ends are kept this long (silentEndHours is at most 30 days)
 LIST_MAX = 8                # waits named in one message; the rest are counted
 DEFAULT_TOKEN = '~/.config/slot-filler/token'
+DELIVERY_STUCK = 600        # seconds since a wait fired with a delivery error
 LIST_STRIKES = 3            # failed wait lists with no good read between before the run fails (a one-off is no fault)
 LIST_UNREAD = 45 * 60       # seconds without a good read before the run fails: a command that hangs looks slow
 BUSY_MINUTES = 15          # a transcript written this recently is a running turn; a running turn writes far more often
@@ -308,6 +309,17 @@ def _run(paths, cfg, woken, client, now, dry_run, log):
             wait_lists[name] = guard.wait_sources(project, WAIT_TIMEOUT, notes)
             log += [f'project {name!r}: {n}' for n in notes]
         waits, errs = wait_lists[name]
+        # A firing wait is still live. The adapter owns retries, even when delivery is stuck.
+        for w in waits:
+            if w.get('threadId') != thread or w.get('state') != 'firing' or not w.get('last_error'):
+                continue
+            fired = w.get('fired_at')
+            if type(fired) in (int, float) and 0 < fired <= now:
+                age = int(now - fired)
+                log.append(f'{thread}: wait {guard.clip(w["id"])} delivery pending for {age} s, last error: '
+                           f'{guard.clip(w["last_error"], 1000)}')
+                if age >= DELIVERY_STUCK:
+                    code = 1
         # a failing source is said (and fails the run in the end: list_strikes), but the other sources and the
         # kept messages still go: the watchdog acts only on a record it reads, so a wait of the failing source is not
         # woken for, never taken as ended
