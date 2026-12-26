@@ -6,7 +6,7 @@ file, a fixed clock and recorded signals. No root, no systemd, no Docker; nothin
 RedCheck breaks each stop or report rule in a copy of lib/heavy_sweep.py and shows the test for that rule fails.
 One test sends real signals, to a child process this test starts.
 """
-import contextlib, fcntl, importlib.machinery, importlib.util, io, json, os, re, shutil, signal, subprocess, sys
+import fcntl, importlib.machinery, importlib.util, io, json, os, re, shutil, signal, subprocess, sys
 import tempfile, time, types, unittest
 from unittest import mock
 
@@ -800,6 +800,7 @@ class SweepTests(unittest.TestCase):
         self.host.load()['units'][listed] = {'ActiveState': 'active'}
         self.host.save()
         self.notes('heavy-gone-0a1b2c3d.scope', 'heavy-keep-gone-0a1b2c3d.scope', live, listed)
+        self.notes('heavy-gone-0a1b2c3d.scope.pid', live + '.pid')
         self.notes('heavy-young-0a1b2c3d.scope', age=100)              # its scope may have just ended: next time
         self.notes('notes.txt')                                       # not a note of heavy's
         for d in self.note_dirs:
@@ -808,15 +809,15 @@ class SweepTests(unittest.TestCase):
             os.utime(os.path.join(d, 'heavy-full-0a1b2c3d.scope'), (NOW - 700, NOW - 700))
             os.symlink('/nowhere', os.path.join(d, 'heavy-link-0a1b2c3d.scope'))
         kept = sorted(['heavy-young-0a1b2c3d.scope', 'notes.txt', 'heavy-full-0a1b2c3d.scope',
-                       'heavy-link-0a1b2c3d.scope', live, listed])
+                       'heavy-link-0a1b2c3d.scope', live, listed, live + '.pid'])
         code, out, _ = self.run_sweep('--dry-run')                     # a dry run changes nothing
         self.assertEqual(code, 0, out)
-        self.assertEqual(len(self.left_notes()[0]), len(kept) + 2)
+        self.assertEqual(len(self.left_notes()[0]), len(kept) + 3)
         code, out, _ = self.run_sweep()
         self.assertEqual(code, 0, out)
         self.assertEqual(self.left_notes(), [kept, kept])
         with open(os.path.join(self.report, 'sweep.log')) as f:
-            self.assertIn('removed 4 old notes of docker-label for scopes that are gone', f.read())
+            self.assertIn('removed 6 old notes of docker-label for scopes that are gone', f.read())
         code, out, _ = self.run_sweep()                                # again: nothing more, no error
         self.assertEqual((code, self.left_notes()), (0, [kept, kept]))
 

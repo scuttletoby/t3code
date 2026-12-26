@@ -214,7 +214,7 @@ def check_slice(systemctl, name, limits=None):
 def cgroup_of(pid):
     """The cgroup v2 path of a process ('self' for heavy itself), '' when it cannot be read."""
     try:
-        with open(f'/proc/{pid}/cgroup', encoding='utf-8') as f:
+        with open(f'{PROC}/{pid}/cgroup', encoding='utf-8') as f:
             for line in f:
                 if line.startswith('0::'):
                     return line[3:].strip()
@@ -642,10 +642,11 @@ def labelled(marks, unit):
 
 def forget(marks, unit):
     for m in marks:
-        try:
-            os.unlink(os.path.join(m, unit))
-        except OSError:
-            pass
+        for name in (unit, unit + '.pid'):
+            try:
+                os.unlink(os.path.join(m, name))
+            except OSError:
+                pass
 
 
 def clean_containers(docker, unit, marks):
@@ -827,35 +828,60 @@ def say_containers(why, unit, removed, problem):
         say(f'{why}could not remove the containers of {unit} ({problem}); the leftover sweep looks again')
 
 
-def container_cgroups(docker, unit):
-    """#2698: the cgroups (below the cgroup root) of the running containers labelled as this scope's, or None when
-    Docker gave no answer. Only an exact label match counts, as in remove_containers."""
-    value = owner_value(unit)
+def pid_owner_in(value, scope_cg):
+    """Only for counting. Check membership before the start tick, so a pid reused during the look cannot match."""
+    if not scope_cg or not isinstance(value, str):
+        return False
+    uid = os.getuid()
+    owner = re.fullmatch(rf'uid={uid},pid=([1-9][0-9]*),start=([0-9]+)', value)
+    if not owner:
+        return False
+    pid, start = owner.groups()
     try:
-        r = subprocess.run([docker, 'ps', '-q', '--no-trunc', '--filter', f'label={LABEL}={value}'],
+        if not in_cgroup(pid, scope_cg):
+            return False
+        with open(f'{PROC}/{pid}/status') as f:
+            if next(line.split()[1] for line in f if line.startswith('Uid:')) != str(uid):
+                return False
+        with open(f'{PROC}/{pid}/stat', 'rb') as f:
+            fields = f.read().rsplit(b')', 1)[1].split()  # comm can contain spaces and parentheses
+        return fields[0] not in (b'Z', b'X') and fields[19] == start.encode()
+    except (OSError, ValueError, IndexError, StopIteration):
+        return False
+
+
+def container_cgroups(docker, unit, slice_cg):
+    """#2698: cgroup to owner label for this scope, or None without a Docker answer. Only the sampler accepts a
+    process owner. Cleanup still requires the exact scope label."""
+    value = owner_value(unit)
+    scope_cg = slice_cg + '/' + unit if slice_cg else ''
+    label = LABEL if scope_cg else f'{LABEL}={value}'
+    try:
+        r = subprocess.run([docker, 'ps', '-q', '--no-trunc', '--filter', f'label={label}'],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=CONTAINER_TIMEOUT)
         if r.returncode != 0:
             return None
         ids = [i for i in r.stdout.split() if re.fullmatch(r'[0-9a-f]{64}', i)]
         if not ids:
-            return []
+            return {}
         r = subprocess.run([docker, 'inspect', '--type', 'container', *ids], stdin=subprocess.DEVNULL,
                            capture_output=True, text=True, timeout=CONTAINER_TIMEOUT)
         found = json.loads(r.stdout or '[]')      # one gone since `ps` is left out (exit 1, the rest printed)
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
-    out = set()
+    out = {}
     for c in found if isinstance(found, list) else []:
         try:
-            if ((c.get('Config') or {}).get('Labels') or {}).get(LABEL) != value or c['Id'] not in ids:
+            owner = ((c.get('Config') or {}).get('Labels') or {}).get(LABEL)
+            if c['Id'] not in ids or (owner != value and not pid_owner_in(owner, scope_cg)):
                 continue
             pid = (c.get('State') or {}).get('Pid')
             path = container_cgroup(pid, c['Id']) if type(pid) is int and pid > 0 else None
         except (AttributeError, KeyError, TypeError):
             continue
         if path:
-            out.add(path)
-    return sorted(out)
+            out[path] = owner
+    return out
 
 
 def container_cgroup(pid, cid):
@@ -883,15 +909,16 @@ class ContainerWatch:
     Every CONTAINER_SECONDS while the command runs, once the scope is noted as labelled (`heavy docker-label`: a run
     without containers never asks Docker), heavy looks up the cgroups of the running containers labelled as this
     scope's and notes them beside the queue's tickets (lib/heavy_queue.py note_containers); the queue, the capacity
-    rule and the job's peak count their memory as the job's use. Docker without an answer: the last note stands
-    (a cgroup that ended reads as nothing). The note goes when the job ends (done). It has the sampler's interface
-    and calls the inner sampler (the queue's, the Measurer) after its own look, so a peak includes a new container.
+    rule and the job's peak count their memory as the job's use. Without a Docker answer only scope labels keep
+    their credit. A process could have ended or left. The note goes when the job ends (done).
+    It calls the inner sampler (the queue's, the Measurer) after its own look, so a peak includes a new container.
     It never raises: a look that fails is no reason to fail the job."""
 
     def __init__(self, hq, box, docker, unit, marks, inner=None, monotonic=time.monotonic):
         self.hq, self.box, self.docker, self.unit, self.marks = hq, box, docker, unit, marks
         self.inner, self.monotonic = inner, monotonic
-        self.due, self.noted, self._status = 0.0, None, None
+        self.due, self.noted, self._status = 0.0, [], None
+        self.scope_paths = []
 
     @property
     def interval(self):
@@ -921,13 +948,22 @@ class ContainerWatch:
 
     def look(self):
         try:
-            if not (self.marks and labelled(self.marks, self.unit)):
-                return              # no note (or no folder to tell): no Docker call, nothing counted
-            found = container_cgroups(self.docker, self.unit)
-            if found is None or found == self.noted:
+            if not self.marks:
                 return
-            self.hq.note_containers(self.box, self.unit, found)
-            self.noted = found
+            by_pid = labelled(self.marks, self.unit + '.pid')
+            found = None
+            if by_pid or labelled(self.marks, self.unit):
+                if by_pid:
+                    self.box.refresh()
+                found = container_cgroups(self.docker, self.unit, self.box.slice_cg if by_pid else '')
+            if found is not None:
+                value = owner_value(self.unit)
+                self.scope_paths = sorted(path for path, owner in found.items() if owner == value)
+            paths = sorted(found) if found is not None else self.scope_paths
+            if paths == self.noted:
+                return
+            self.hq.note_containers(self.box, self.unit, paths)
+            self.noted = paths
         except Exception:
             pass
 

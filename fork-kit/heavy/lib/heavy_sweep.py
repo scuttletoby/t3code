@@ -1146,10 +1146,11 @@ class Sweep:
                 names = os.listdir(folder)
             except OSError:
                 continue
-            for name in names:
+            for filename in names:
+                name = filename[:-4] if filename.endswith('.pid') else filename
                 if not is_heavy_scope(name) or name in known:
                     continue
-                path = os.path.join(folder, name)
+                path = os.path.join(folder, filename)
                 with contextlib.suppress(OSError):
                     st = os.lstat(path)
                     if stat.S_ISREG(st.st_mode) and st.st_size == 0 and st.st_mtime < before:
@@ -1510,7 +1511,7 @@ def note_in(base, scope, state=False):
     return folder, ''
 
 
-def note_label(value, marks=None):
+def note_label(value, marks=None, pid_scope=None):
     """For a scope owner: note the scope where heavy reads it (bin/heavy marks_dirs), so heavy asks Docker for the
     scope's containers when it ends; a run that labelled none never asks. First <RUNTIME_ROOT>/<uid>/heavy/labelled;
     when that note cannot reach heavy (not written: /run/user full or not allowed; or written into another folder
@@ -1521,7 +1522,10 @@ def note_label(value, marks=None):
     written; when it was not, the container is left to the leftover sweep."""
     scope = value.partition(',scope=')[2]
     if not scope:
-        return ''
+        # A PID label wakes only the sampler. Never create the scope note that triggers removal.
+        if not pid_scope or not re.fullmatch(r'heavy-[A-Za-z0-9_.-]+[.]scope', pid_scope):
+            return ''
+        scope = pid_scope + '.pid'
     marks = os.environ.get('HEAVY_MARKS') if marks is None else marks
     reads = set(filter(None, (marks or '').split(',')))
     whys = []
@@ -1565,7 +1569,7 @@ def label_main(argv, out=None, err=None):
     except (OSError, ValueError, IndexError, StopIteration) as e:
         print(f'heavy docker-label: cannot read the owner process ({e})', file=err)
         return 1
-    problem = note_label(value)
+    problem = note_label(value, pid_scope=os.environ.get('HEAVY_SCOPE') if pid is not None else None)
     if problem:
         print(f'heavy docker-label: cannot note the scope for heavy ({problem}); the leftover sweep removes the '
               f'container later', file=err)
