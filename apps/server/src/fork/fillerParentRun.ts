@@ -10,10 +10,13 @@ import * as Option from "effect/Option";
 
 import type * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 
-/** Whether the `delegate_task` call running now is the slot filler's. */
-export const FillerStart = Context.Reference<boolean>("t3/fork/fillerParentRun/FillerStart", {
-  defaultValue: () => false,
-});
+/** Only the route sets this. A linked start identifies the parent whose ended run may own this call. */
+export const FillerStart = Context.Reference<boolean | ThreadId>(
+  "t3/fork/fillerParentRun/FillerStart",
+  {
+    defaultValue: () => false,
+  },
+);
 
 /** The read of a run's stop request, from the projection store or ThreadManagementService. */
 export interface StopReads<E> {

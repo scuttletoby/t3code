@@ -35,6 +35,7 @@ import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
+import { remoteTarget } from "../peer/PeerForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
@@ -1065,7 +1066,10 @@ const makeWorld = (
             ),
           ),
         ),
-        Effect.provideService(FillerParentRun.FillerStart, true),
+        Effect.provideService(
+          FillerParentRun.FillerStart,
+          remoteTarget(scope, task.target?.environmentId) === undefined ? true : parent.threadId,
+        ),
         Effect.provideService(McpInvocationContext.McpInvocationContext, scope),
         Effect.provideService(McpSchema.McpServerClient, serverClient),
       );
