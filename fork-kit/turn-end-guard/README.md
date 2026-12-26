@@ -207,6 +207,10 @@ the user timer `turn-end-guard-watchdog.timer` every 2 minutes, closes that gap 
   since goes in a message of its own. A `watchdog.json` that cannot be written sends nothing. A wait that ends
   again later (a new end time) is a new wake.
 
+A valid JSON wait list counts as a read even when the adapter exits nonzero. For a registered thread, a
+`firing` wait with `last_error` logs the thread, age since `fired_at` (Unix seconds) and error. At ten minutes
+the watchdog exits 1 while the error persists. The adapter keeps retrying the delivery.
+
 Exit codes (the journal holds every line: `journalctl --user -t turn-end-guard-watchdog`; on a loaded machine
 journald can file a short run's last lines without their unit, so `-u turn-end-guard-watchdog.service` may show a
 failed run with no line of its own): 0 nothing due, everything due sent, or only "no agent slot free" (for less
