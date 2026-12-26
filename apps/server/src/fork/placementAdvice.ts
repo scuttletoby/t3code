@@ -97,7 +97,6 @@ const takeNote = (scope: McpInvocationContext.McpInvocationScope) =>
 
 /** `t3_environment_read` there; its answer is decoded by `factsFromAnswer`, not by this schema. */
 const FactsReadTool = Tool.make("t3_environment_read", {
-  parameters: Schema.Struct({}),
   success: Schema.Unknown,
   failure: OrchestratorMcpFailure,
   failureMode: "return",
