@@ -14,8 +14,8 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import back_fixture as bx  # noqa: E402
 import golive_fixture as fx  # noqa: E402
-from golive import back, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, rehearse, stage, \
-    strays, switch  # noqa: E402
+from golive import back, check, coldcopy, config, handoff, journal, keptruntime, launchers, live, pause, rehearse, \
+    stage, strays, switch  # noqa: E402
 
 HOOK = '''#!{python} -I
 import json, sys
@@ -1895,6 +1895,32 @@ class Guard(SwitchBase):
         self.assertIn('rolled back', ' '.join(did))
         self.assertEqual(self.last_run()['end']['result'], 'failed')
         self.assert_rolled_back()
+
+    def test_a_pause_held_before_the_switch_stays_on_however_the_switch_ends(self):
+        marker = pause.marker_path(self.m.state)
+        os.makedirs(self.m.state, 0o700)
+        pause.mark(self.m.state, pause.BY, 'a planned window')
+        self.rehearsed()
+        run = self.kill_after('update', 'done')
+        self.assertEqual(self.started_data('pre-hooks', run), {'heldBefore': True})
+        did = self.guard(run['id'])  # W1, then no post hook
+        self.assertIn('stays on', did[-1])
+        self.assert_rolled_back(post=False)
+        journal.settle(self.m.state, 'looked at it')
+        self.m.set_report(self.before)
+        self.rehearsed()
+        self.mode = 'never'  # the switch's own way back
+        with mock.patch.object(coldcopy, '_stamp', return_value='20990101T000000Z'), self.assertRaises(RuntimeError):
+            self.switch()
+        self.assert_rolled_back(post=False)
+        journal.settle(self.m.state, 'looked at it')
+        self.m.set_report(self.before)
+        self.rehearsed()
+        self.mode = 'ok'
+        with mock.patch.object(coldcopy, '_stamp', return_value='20990101T000001Z'):
+            self.assertEqual(self.switch()['verified'], fx.TARGET)
+        self.assertNotIn('post', self.calls())
+        self.assertTrue(os.path.exists(marker))
 
     def test_a_guard_timer_firing_into_a_running_back_waits_and_then_does_nothing(self):
         self.rehearsed()

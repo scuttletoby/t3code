@@ -48,6 +48,26 @@ def unit_home(unit_text):
     return unquote_systemd(m.group(1)) if m else None
 
 
+def unit_name(unit):
+    """`unit` as systemd names it (`x` is `x.service`); AdapterError when it is no safe unit name."""
+    if not _UNIT_NAME.match(unit) or unit.startswith('-'):
+        raise AdapterError(f'not a safe unit name: {unit!r}')
+    return unit if unit.endswith(('.service', '.scope')) else f'{unit}.service'
+
+
+# which limit ends the state a unit is in (a oneshot unit runs in `activating`)
+STATE_LIMITS = {'activating': 'TimeoutStartUSec', 'active': 'RuntimeMaxUSec', 'deactivating': 'TimeoutStopUSec'}
+_SPAN = {'us': 1e-6, 'ms': 1e-3, 's': 1, 'min': 60, 'h': 3600, 'd': 86400, 'w': 604800, 'month': 2629800, 'y': 31557600}
+
+
+def timespan(text):
+    """Seconds of a time as `systemctl show` prints it (`1min 30s`), None for `infinity` or one that cannot be read."""
+    parts = [re.fullmatch(r'(\d+(?:\.\d+)?)([a-z]+)', p) for p in text.split()]
+    if not parts or not all(p and p.group(2) in _SPAN for p in parts):
+        return 0 if text == '0' else None
+    return sum(float(p.group(1)) * _SPAN[p.group(2)] for p in parts)
+
+
 class SystemdUser:
     name = 'systemd (user)'
 
@@ -111,6 +131,34 @@ class SystemdUser:
             raise AdapterError(f'not a safe unit name: {unit!r}')
         out = self._run([SYSTEMCTL, '--user', 'show', unit, '--property=ActiveState'])
         return any(line.strip() in ('ActiveState=active', 'ActiveState=activating') for line in out.splitlines())
+
+    def _show(self, unit, *names):
+        out = self._run([SYSTEMCTL, '--user', 'show', unit_name(unit), f'--property={",".join(names)}'])
+        return dict(line.split('=', 1) for line in out.splitlines() if '=' in line)
+
+    def unit_run(self, unit):
+        """The id of the run a user unit is in (systemd's InvocationID: another one after a restart), or None when it
+        does not run; read only."""
+        props = self._show(unit, 'ActiveState', 'InvocationID')
+        return None if props.get('ActiveState') in ('inactive', 'failed') else props.get('InvocationID', '')
+
+    def unit_limit(self, unit):
+        """(state, seconds): how long systemd lets a user unit stay in the state it is in; None: no limit. Read only."""
+        props = self._show(unit, 'ActiveState', *STATE_LIMITS.values())
+        state = props.get('ActiveState', '')
+        if state in ('inactive', 'failed'):
+            return state, 0
+        return state, timespan(props.get(STATE_LIMITS.get(state), 'infinity'))
+
+    def keep_running(self, unit_path):
+        """Start the user unit in the file `unit_path` anew, now and at every boot, until forget()."""
+        self._run([SYSTEMCTL, '--user', 'enable', unit_path])  # links the file
+        self._run([SYSTEMCTL, '--user', 'daemon-reload'])  # a file with other words under a link that was there
+        self._run([SYSTEMCTL, '--user', 'restart', os.path.basename(unit_path)])
+
+    def forget(self, unit):
+        """Undo keep_running's start at boot and its link; a running unit goes on."""
+        self._run([SYSTEMCTL, '--user', 'disable', unit_name(unit)])
 
     def stop(self):
         self._run([SYSTEMCTL, '--user', 'stop', UNIT])
