@@ -46,6 +46,7 @@ import * as ProcessRunner from "../processRunner.ts";
 import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
+import * as ForkSession from "./forkThreadSession.ts";
 import * as ForkTimeline from "./forkThreadTimeline.ts"; // Fork (newest-first timeline)
 
 /**
@@ -280,6 +281,7 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
     readonly clientLabel?: string;
   },
   run: (tools: ThreadTools) => Effect.Effect<A, E, R>,
+  threadAccess?: "read-only" | "full-access",
 ) {
   const logLevel = yield* GlobalFlag.LogLevel;
   const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
@@ -290,6 +292,13 @@ export const withThreadTools = Effect.fn("cli.thread.withThreadTools")(function*
       return yield* new ThreadServerNotRunningError({ baseDir: config.baseDir });
     }
     const origin = runtimeState.value.origin;
+    if (threadAccess) {
+      const connector = yield* ThreadToolSessionConnector;
+      const renewed = yield* ForkSession.connect(origin, threadAccess, connector).pipe(
+        Effect.mapError((cause) => new ThreadServerUnreachableError({ origin, cause })),
+      );
+      return yield* run(makeThreadTools(renewed, origin));
+    }
     const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
     const issued = yield* Effect.acquireRelease(
       environmentAuth.issueMcpClientSession({
@@ -1104,6 +1113,7 @@ const threadListCommand = Command.make("list", {
           yield* Console.log(`${thread.threadId}  ${status.padEnd(11)}  ${thread.title}`);
         }
       }),
+      "read-only",
     ).pipe(reportThreadErrors),
   ),
 );
@@ -1183,6 +1193,7 @@ const threadStartCommand = Command.make("start", {
           }
           yield* flags.json ? printJson(launched) : Console.log(launched.threadId);
         }),
+        "full-access",
       );
     }).pipe(reportThreadErrors),
   ),
@@ -1334,6 +1345,7 @@ const threadSendCommand = Command.make("send", {
             ? printJson(sent)
             : Console.log(sent.delivery === "queued" ? "Queued." : "Sent.");
         }),
+        "full-access",
       );
     }).pipe(reportThreadErrors),
   ),
@@ -1402,6 +1414,7 @@ const threadShowCommand = Command.make("show", {
             yield* Console.log(`\n[${entry.role}]\n${entry.text}`);
           }
         }),
+        "read-only",
       );
     }).pipe(reportThreadErrors),
   ),
@@ -1454,6 +1467,7 @@ const threadConfigureCommand = Command.make("configure", {
             ].join("  "),
           );
         }),
+        "full-access",
       );
     }).pipe(reportThreadErrors),
   ),
