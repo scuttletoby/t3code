@@ -1,0 +1,10 @@
+{
+  "why": "The learned share of the week one full 5-hour window costs travels with the window (#2781), so every client and linked machine gets it with the limits it already reads; optional, so older servers and clients ignore it.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-26",
+    "added": [
+      "weeklyCostPercent: Schema.optional(Schema.Number), // Fork: % of the week one full window costs"
+    ]
+  }
+}
