@@ -36,11 +36,76 @@ $out.notFull = @(
   [PcInUse]::IsFullScreen('Editor', $true, $true, @(-8, -8, 2568, 1448), $m),                       # the taskbar hides itself
   [PcInUse]::IsFullScreen('Editor', $false, $true, @(-8, -8, 2568, 1448), $m),                      # its own title bar
   [PcInUse]::IsFullScreen('Player', $false, $false, @(0, 0, 1280, 720), $m))
-$out.shell = @(0..8 | ForEach-Object { [PcInUse]::FromShell($_) })
+$out.shell = @(0..8 | ForEach-Object {
+  $look = [PcInUse+Look]::new($c, 'Clear')
+  $look.Shell($_, $null)
+  "$($look.State) $($look.Reason)"
+})
+function Foreground($program, $state, $background = '') {
+  $look = [PcInUse+Look]::new($c, 'Clear')
+  $look.Window($program, $false, $true)
+  if ($background -eq 'process') { [void]$look.Program($null, 'MyGame.exe', $set::new(), $true) }
+  if ($background -eq 'engine') { $look.Window('other', $true, $false) }
+  if ($background -eq 'full') { $look.Window('other', $false, $true) }
+  $look.Shell($state, $program)
+  "$($look.State) $($look.Reason)"
+}
+$out.excepted = Foreground 'blender' 2
+$out.defaults = @('t3 code (beta)', 't3 code (nightly)', 'snippingtool' | ForEach-Object { Foreground $_ 2 })
+$out.process = Foreground 'blender' 2 'process'
+$out.engine = Foreground 'blender' 2 'engine'
+$out.otherFull = Foreground 'blender' 2 'full'
+$out.direct = Foreground 'blender' 3
+$out.presentation = Foreground 'blender' 4
+$out.busy = @('other', $null | ForEach-Object {
+  $look = [PcInUse+Look]::new($c, 'Clear')
+  $look.Shell(2, $_)
+  "$($look.State) $($look.Reason)"
+})
+$on = [PcInUse]::Read(@('lockedfree on'))
+function Session($flag, $saver = 0, $console = 7, $id = 7, $connection = 0) {
+  [PcInUse]::SessionRule(7, $console, $id, $connection, $flag, $saver)
+}
+function Reading($config, $session, $shell = 1, $match = '') {
+  $look = [PcInUse+Look]::new($config, $session)
+  if ($match -eq 'engine') { $look.Window('other', $true, $true) }
+  if ($match -eq 'full') { $look.Window('other', $false, $true) }
+  if ($match -eq 'failed') { $look.Says('unknown', 'Unreadable') }
+  $listed = $set::new([string[]]@('c:\odd\known.exe'))
+  if ($match -eq 'protected') { [void]$look.Program($null, 'app.exe', $listed, $true) }
+  if ($match -eq 'system') { [void]$look.Program($null, 'service.exe', $listed, $false) }
+  if ($match -eq 'store') { [void]$look.Program('D:\Steam\steamapps\common\x\app.exe', 'app.exe', $listed, $true) }
+  if ($match -eq 'listed') { [void]$look.Program('C:\Odd\Known.exe', 'Known.exe', $listed, $true) }
+  $look.Shell($shell, $null)
+  "$($look.State) $($look.Reason)"
+}
+$locked = Session 0
+$saver = Session 1 1
+$out.off = Reading $c $locked
+$out.explicitOff = Reading ([PcInUse]::Read(@('lockedfree off'))) $saver
+$out.locked = Reading $on $locked
+$out.saver = Reading $on $saver
+$out.unproved = Reading $on (Session 1)
+$out.ambiguous = @((Session -1), (Session 1 -1), (Session 0 0 -1), (Session 0 0 9), (Session 0 0 7 9),
+                   (Session 0 0 7 7 4) | ForEach-Object { Reading $on $_ })
+$out.other = Reading $on 'OtherUser'
+$out.protected = Reading $on $locked 1 'protected'
+$out.system = Reading $on $locked 1 'system'
+$out.failure = Reading $on $locked 1 'failed'
+$out.shellFailure = Reading $on $locked 0
+$out.store = Reading $on $locked 1 'store'
+$out.listed = Reading $on $locked 1 'listed'
+$out.lockedEngine = Reading $on $locked 1 'engine'
+$out.saverEngine = Reading $on $saver 1 'engine'
+$out.unlock = @((Reading $on $locked 1 'full'), (Reading $on (Session 1) 5 'full'), (Reading $on (Session 1) 5))
 $out.both = @([PcInUse]::Both('free', 'free'), [PcInUse]::Both('free', 'unknown'), [PcInUse]::Both('unknown', 'in use'))
-$out.line = [PcInUse]::Line('in use', 12)
+$look = [PcInUse+Look]::new($c, 'Clear')
+$look.Shell(1, $null)
+$look.Says('in use', 'GameProcess', 'private.exe')
+$look.Shell(2, $null)
+$out.line = [PcInUse]::Line($look.State, $look.Reason, 12)
 $out.sends = @($c.Sends | ForEach-Object { $_ -join '|' })
-$out.refused = @('gmae x', 'game', 'wsl a -- evil' | ForEach-Object { try { [void][PcInUse]::Read(@($_)); 'taken' } catch { 'refused' } })
+$out.refused = @('gmae x', 'game', 'wsl a -- evil', 'lockedfree maybe' | ForEach-Object { try { [void][PcInUse]::Read(@($_)); 'taken' } catch { 'refused' } })
 # T3 (10) runs its window (11) and a shell (12) with a build (13); 20 is someone's own shell; 30 says its parent is 12,
 # but started before it: an old number.
 $parents = [System.Collections.Generic.Dictionary[int, int]]::new(); $names = [System.Collections.Generic.Dictionary[int, string]]::new()
@@ -51,37 +116,120 @@ $out | ConvertTo-Json -Depth 4
 '''
 
 
+@unittest.skipUnless(shutil.which('pwsh'), 'pwsh is not installed')
 class Reporter(unittest.TestCase):
-    @unittest.skipUnless(shutil.which('pwsh'), 'pwsh is not installed')
-    def test_the_rules_as_windows_compiler_takes_them(self):
+    @classmethod
+    def setUpClass(cls):
         with tempfile.TemporaryDirectory() as d:
             script = os.path.join(d, 'rules.ps1')
             with open(script, 'w', encoding='utf-8') as f:
                 f.write(RULES)
             r = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', script, SOURCE], capture_output=True,
                                text=True, timeout=120)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        got = json.loads(r.stdout)
+        if r.returncode:
+            raise AssertionError(r.stdout + r.stderr)
+        cls.got = json.loads(r.stdout)
+
+    def test_the_rules_as_windows_compiler_takes_them(self):
+        got = self.got
         self.assertEqual(got['games'], [True] * 5)
         self.assertEqual(got['notGames'], [False] * 5)
         self.assertEqual(got['windows'], [True, True, True, False])
         self.assertEqual(got['full'], [True] * 3)
         self.assertEqual(got['notFull'], [False] * 5)
-        self.assertEqual(got['shell'], ['unknown'] * 2 + ['in use'] * 3 + ['free'] * 3 + ['unknown'])
         self.assertEqual(got['both'], ['free', 'unknown', 'in use'])
-        self.assertEqual(json.loads(got['line']), {'v': 1, 'state': 'in use', 'up': 12})
         wsl, ssh = (s.split('|') for s in got['sends'])
         self.assertEqual((wsl[0], wsl[2]), ('wsl.exe', 'agents'))
         self.assertTrue(wsl[1].endswith('/sbin/pc-agents give-way'))
         self.assertTrue(ssh[0] == 'ssh.exe' and 'BatchMode=yes' in ssh[1] and ssh[1].endswith(' -p 2222 me@host'))
-        self.assertEqual(got['refused'], ['refused'] * 3)
+        self.assertEqual(got['refused'], ['refused'] * 4)
         self.assertEqual(got['below'], [12, 13])          # never T3 itself, its window, or another program's
 
+    def test_shell_rules_are_distinguishable(self):
+        self.assertEqual(self.got['shell'], ['unknown Unreadable', 'unknown NotPresent', 'in use Busy',
+                                            'in use Direct3D', 'in use Presentation'] + ['free Clear'] * 3 +
+                         ['unknown Unreadable'])
+
+    def test_excepted_full_screen_with_busy_is_free(self):
+        self.assertEqual(self.got['excepted'], 'free Clear')
+
+    def test_desktop_exceptions_need_no_config(self):
+        self.assertEqual(self.got['defaults'], ['free Clear'] * 3)
+
+    def test_background_game_process_still_counts(self):
+        self.assertEqual(self.got['process'], 'in use GameProcess')
+
+    def test_background_engine_still_counts(self):
+        self.assertEqual(self.got['engine'], 'in use GameWindow')
+
+    def test_another_full_screen_window_still_counts(self):
+        self.assertEqual(self.got['otherFull'], 'in use FullScreen')
+
+    def test_direct3d_still_counts(self):
+        self.assertEqual(self.got['direct'], 'in use Direct3D')
+
+    def test_presentation_still_counts(self):
+        self.assertEqual(self.got['presentation'], 'in use Presentation')
+
+    def test_busy_counts_for_unknown_or_unreadable_foreground(self):
+        self.assertEqual(self.got['busy'], ['in use Busy'] * 2)
+
+    def test_locked_free_is_opt_in(self):
+        self.assertEqual(self.got['off'], 'unknown Locked')
+        self.assertEqual(self.got['explicitOff'], 'unknown ScreenSaver')
+
+    def test_confirmed_console_lock_can_be_free(self):
+        self.assertEqual(self.got['locked'], 'free Locked')
+
+    def test_confirmed_screen_saver_can_be_free_without_locking(self):
+        self.assertEqual(self.got['saver'], 'free ScreenSaver')
+
+    def test_not_present_alone_cannot_prove_a_lock(self):
+        self.assertEqual(self.got['unproved'], 'unknown NotPresent')
+
+    def test_unreadable_or_mismatched_session_never_frees_the_pc(self):
+        self.assertEqual(self.got['ambiguous'], ['unknown Unreadable'] * 6)
+
+    def test_another_user_blocks_work(self):
+        self.assertEqual(self.got['other'], 'unknown OtherUser')
+
+    def test_unreadable_user_path_blocks_locked_work(self):
+        self.assertEqual(self.got['protected'], 'unknown Unreadable')
+
+    def test_protected_system_service_does_not_block_locked_work(self):
+        self.assertEqual(self.got['system'], 'free Locked')
+
+    def test_incomplete_game_scan_blocks_work(self):
+        self.assertEqual(self.got['failure'], 'unknown Unreadable')
+
+    def test_unreadable_shell_blocks_work(self):
+        self.assertEqual(self.got['shellFailure'], 'unknown Unreadable')
+
+    def test_locked_with_store_game_is_in_use(self):
+        self.assertEqual(self.got['store'], 'in use GameProcess')
+
+    def test_locked_with_listed_game_is_in_use(self):
+        self.assertEqual(self.got['listed'], 'in use GameProcess')
+
+    def test_locked_with_engine_window_is_in_use(self):
+        self.assertEqual(self.got['lockedEngine'], 'in use GameWindow')
+
+    def test_screen_saver_with_engine_window_is_in_use(self):
+        self.assertEqual(self.got['saverEngine'], 'in use GameWindow')
+
+    def test_unlock_restores_normal_window_rules_immediately(self):
+        self.assertEqual(self.got['unlock'], ['free Locked', 'in use FullScreen', 'free Clear'])
+
+    def test_only_the_winning_rule_leaves_the_pc(self):
+        self.assertEqual(json.loads(self.got['line']), {'v': 1, 'state': 'in use', 'why': 'GameProcess', 'up': 12})
+
+
+class Source(unittest.TestCase):
     def test_the_source_sends_no_name_and_the_setup_parses(self):
         with open(SOURCE, encoding='utf-8') as f:
             code = f.read()
         self.assertNotRegex(code, r'GetWindowText|SetForegroundWindow|SetWindowsHook|runas')
-        self.assertEqual(re.findall(r'\.Send\((.*)\);', code), ['Line(state, (long)GetTickCount64())'])
+        self.assertEqual(re.findall(r'\.Send\((.*)\);', code), ['Line(state, reason, (long)GetTickCount64())'])
         with open(SETUP, 'rb') as f:
             raw = f.read()
         self.assertTrue(raw.isascii())                    # Windows PowerShell 5.1 reads a file without a BOM as ANSI
