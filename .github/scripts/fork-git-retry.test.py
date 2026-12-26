@@ -109,7 +109,7 @@ class Copies(unittest.TestCase):
                     self.assertEqual(copy, FUNCTION, f"{label}: git_retry differs from fork-git-retry.sh")
         # The shared checkout (20 jobs), the secret scan's step and its script, check_record's lookup, the daily fork
         # checks' range step. A fork-ci action sources the helper instead (test_actions_source_the_helper).
-        self.assertEqual(n, 24)
+        self.assertEqual(n, 25)
 
     def test_actions_source_the_helper(self):
         # An action runs from its own repository at the caller's pinned SHA, which holds the helper: a copy there could
