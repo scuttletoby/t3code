@@ -36,6 +36,7 @@ import {
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
 import { UsageLimitResetFallback } from "../usage/UsageLimitSources.ts";
+import * as ProviderModelSwitch from "../fork/providerModelSwitch.ts"; // Fork: model policy
 import * as EventSink from "./EventSink.ts";
 import * as ProjectionStore from "./ProjectionStore.ts";
 import { isLaunchNoticeItem } from "./NotificationMailbox.ts";
@@ -340,6 +341,7 @@ export const layer: Layer.Layer<
         return event;
       });
 
+    const checkSwitch = yield* ProviderModelSwitch.make(makeDomainEvent); // Fork: model policy
     const dismissNativeRequests = Effect.fn("ProviderEventIngestor.dismissNativeRequests")(
       function* (
         input: ProviderEventIngestInput,
@@ -655,6 +657,8 @@ export const layer: Layer.Layer<
               );
               const current = thread?.modelSelection;
               if (thread === null || current?.instanceId !== instanceId) return [];
+              const refused = yield* checkSwitch(input, current, modelChange); // Fork: model policy
+              if (refused !== undefined) return refused; // Fork: model policy
               const model = modelChange?.from === current.model ? modelChange.to : current.model;
               let changed = model !== current.model;
               const options = current.options?.map((option) => {

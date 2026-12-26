@@ -120,6 +120,16 @@ const noFallbackNotice = frame({
   content: "Claude's safeguards declined this request.",
 });
 
+/** Claude Code's notice when the organization restricts the picked model; the SDK types omit the field. */
+const restrictionNotice = (requested: string, effective: string) =>
+  frame({
+    type: "system",
+    subtype: "informational",
+    level: "warning",
+    content: `Model "${requested}" is restricted by your organization's settings. Using ${effective} instead.`,
+    model_restriction: { requested_model: requested, effective_model: effective, at: "start" },
+  });
+
 type Terminal = Extract<ProviderAdapter.ProviderAdapterEvent, { type: "turn.terminal" }>;
 
 /**
@@ -137,6 +147,7 @@ const runTurns = (
     readonly interrupt?: Effect.Effect<void>;
     readonly beforeResult?: (turn: number) => Effect.Effect<void>;
     readonly modelCatalog?: Effect.Effect<ClaudeModelCatalog>;
+    readonly settings?: Parameters<typeof ServerSettingsService.layerTest>[0];
   } = {},
 ) =>
   Effect.gen(function* () {
@@ -242,7 +253,7 @@ const runTurns = (
         McpProviderSessions.layer,
         NodeServices.layer,
         NodeCrypto.layer,
-        ServerSettingsService.layerTest({}),
+        ServerSettingsService.layerTest(options.settings ?? {}),
       ),
     ),
   );
@@ -286,6 +297,75 @@ describe("Claude model downgrade refusal", () => {
     }),
   );
 
+  it.effect(
+    "fails the run on an organization's model restriction and keeps the thread's model",
+    () =>
+      Effect.gen(function* () {
+        const model = { ...MODEL, model: "claude-fable-5-2" };
+        const effective = "claude-opus-5-5";
+        const run = yield* runTurns([
+          {
+            model,
+            frames: [
+              // Another model's restriction, such as a subagent's, is not this thread's.
+              restrictionNotice("claude-sonnet-4-6", "claude-opus-4-8"),
+              restrictionNotice(model.model, effective),
+              reply(effective),
+            ],
+          },
+          { model, frames: [reply(model.model)] },
+          // The process still answers with the other model, and says nothing.
+          { model, frames: [reply(effective)] },
+        ]);
+        const failure = failureOf(run.settled[0]);
+        assert.equal(failure?.code, "model_downgrade_refused");
+        assert.include(failure?.message, model.model);
+        assert.include(failure?.message, effective);
+        assert.include(failure?.message, "organization");
+        assert.equal(failureOf(run.settled[2])?.code, "model_downgrade_refused");
+        assert.deepEqual(run.modelSwitches, []);
+        // The next turn asks for the thread's own model again.
+        assert.deepEqual(run.setModels, [model.model]);
+        assert.equal(run.settled[1]?.status, "completed");
+      }),
+  );
+
+  // A model the catalog does not list is never a downgrade, so the model policy alone decides.
+  it.effect.each([
+    { name: "follows", allowed: "gw-model-x", code: undefined, switched: true },
+    {
+      name: "refuses",
+      allowed: "claude-sonnet-4-6",
+      code: "model_downgrade_refused",
+      switched: false,
+    },
+  ])("$name a restriction to an unlisted model as the policy says", ({ allowed, code, switched }) =>
+    Effect.gen(function* () {
+      const model = { ...MODEL, options: [{ id: "effort", value: "high" }] };
+      const run = yield* runTurns(
+        [
+          {
+            model,
+            frames: [restrictionNotice("claude-sonnet-4-6", "gw-model-x"), reply("gw-model-x")],
+          },
+        ],
+        {
+          settings: {
+            modelPolicy: {
+              mode: "enforce",
+              allow: [{ driver: "claudeAgent", model: allowed, efforts: ["high"] }],
+            },
+          },
+        },
+      );
+      assert.equal(failureOf(run.settled[0])?.code, code);
+      assert.deepEqual(
+        run.modelSwitches,
+        switched ? [{ from: "claude-sonnet-4-6", to: "gw-model-x" }] : [],
+      );
+    }),
+  );
+
   it.effect("a refused turn's late stop leaves the next turn on the same process running", () =>
     Effect.gen(function* () {
       // Claude answers the stop only after the refused turn settled and the next one started.
@@ -313,7 +393,7 @@ describe("Claude model downgrade refusal", () => {
 
   it.effect("a guard stop that runs after its turn settled sends nothing to the process", () =>
     Effect.gen(function* () {
-      const turn = { input: { modelSelection: { model: MODEL.model } } };
+      const turn = { input: { modelSelection: MODEL } };
       const activeTurn = yield* Ref.make<typeof turn | null>(turn);
       const sent: Array<string> = [];
       const live = {

@@ -13701,6 +13701,7 @@ export const makeClaudeAdapter = Effect.fn("makeClaudeAdapter")(function* (
               const to = slug(switched.to);
               const selection = context.input.modelSelection;
               if (from && to && from !== to && from === slug(liveQuery.selection.apiModelId)) {
+                if (yield* downgrades.refuses(context, liveQuery, from, to, serverSettings)) return; // Fork: no model downgrade
                 // The CLI switched but kept its effort and settings: the next turn applies the thread's.
                 liveQuery.selection = {
                   ...compileClaudeModelSelection(
