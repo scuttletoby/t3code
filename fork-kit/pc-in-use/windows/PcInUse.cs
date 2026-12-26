@@ -1,0 +1,504 @@
+// The reporter of fork-kit/pc-in-use: does someone play a game or use a full-screen program on this PC?
+// Built by setup.ps1 with the C# compiler that ships with Windows (.NET Framework 4, C# 5) into
+//   pc-in-use.exe        no window; looks every LookMs and sends one line to each `send` of config.txt
+//   pc-in-use-look.exe   the same source as a console program: prints once what it sees here, sends nothing
+// It opens no window, hooks nothing, reads no window title and asks for no administrator right. What it sends is one of
+// three words and its running time in ms: {"v":1,"state":"in use","up":12345}. Program names never leave the PC.
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Threading;
+
+public static class PcInUse
+{
+    public const string Free = "free", InUse = "in use", Unknown = "unknown";
+    const int LookMs = 5000, SendMs = 15000, RestoreMs = 120000, GameListMs = 600000;
+
+    // ---- the rules: no Windows call, tested on Linux (tests/reporter.test.py) ---------------------------------------
+    // Folders the game stores install into, and the runtime of Minecraft's launcher (its javaw.exe).
+    static readonly string[] GameFolders = {
+        @"\steamapps\common\", @"\epic games\", @"\xboxgames\", @"\gog galaxy\games\", @"\gog games\",
+        @"\riot games\", @"\ea games\", @"\ubisoft game launcher\games\", @"\rockstar games\", @"\battle.net games\",
+        @"\.minecraft\runtime\", @"\microsoft.4297127d64ec6_8wekyb3d8bbwe\localcache\local\runtime\",
+        @"\curseforge\minecraft\" };
+    // The stores' own programs and helpers, which run all day below those folders.
+    static readonly string[] NotGames = {
+        "epicgameslauncher", "epicwebhelper", "epiconlineservicesuserhelper", "riotclientservices", "riotclientux",
+        "riotclientuxrender", "riotclientcrashhandler", "crashreportclient", "unitycrashhandler64",
+        "rockstarservice", "launcher", "wallpaper32", "wallpaper64", "wallpaperservice32", "steamwebhelper" };
+    // Window classes of game engines: Unreal (its editor too), Unity, GLFW (Minecraft), older LWJGL, SDL.
+    static readonly string[] GameWindows = { "unrealwindow", "unitywndclass", "glfw30", "lwjgl", "sdl_app" };
+    // Windows' own surfaces that cover the whole screen.
+    static readonly string[] ShellWindows = {
+        "progman", "workerw", "shell_traywnd", "shell_secondarytraywnd", "windows.ui.core.corewindow",
+        "xamlexplorerhostislandwindow", "multitaskingviewframe", "foregroundstaging", "applicationmanager_desktopshellwindow" };
+
+    public static bool IsGame(string path, string name, ICollection<string> known, ICollection<string> games,
+        ICollection<string> folders, ICollection<string> notGames)
+    {
+        string bare = name.ToLowerInvariant();
+        if (bare.EndsWith(".exe")) bare = bare.Substring(0, bare.Length - 4);
+        if (notGames.Contains(bare)) return false;      // the PC's config wins over every other rule
+        if (games.Contains(bare)) return true;
+        if (Array.IndexOf(NotGames, bare) >= 0 || path == null) return false;
+        string low = path.ToLowerInvariant();
+        if (known.Contains(low)) return true;
+        foreach (string folder in GameFolders) if (low.Contains(folder)) return true;
+        foreach (string folder in folders) if (low.Contains(folder)) return true;
+        return false;
+    }
+
+    public static bool IsGameWindow(string windowClass)
+    {
+        string low = windowClass.ToLowerInvariant();
+        foreach (string known in GameWindows) if (low.StartsWith(known)) return true;
+        return false;
+    }
+
+    // A window of a program that covers a whole screen: exclusive, borderless, or a browser's full screen; behind other
+    // windows too. A maximized window has a title bar, or leaves the taskbar's edge free.
+    public static bool IsFullScreen(string windowClass, bool caption, bool maximized, int[] window, int[] monitor)
+    {
+        if (Array.IndexOf(ShellWindows, windowClass.ToLowerInvariant()) >= 0) return false;
+        if (caption || maximized && window[1] < monitor[1]) return false;
+        return window[0] <= monitor[0] && window[1] <= monitor[1] && window[2] >= monitor[2] && window[3] >= monitor[3];
+    }
+
+    // What SHQueryUserNotificationState says. 1: locked, a screen saver, or another user's session is on the screen.
+    // 2, 3, 4: a full-screen program, Direct3D full screen, a presentation. 5, 6, 7: nothing of that.
+    public static string FromShell(int state)
+    {
+        if (state >= 2 && state <= 4) return InUse;
+        return state >= 5 && state <= 7 ? Free : Unknown;
+    }
+
+    // In use beats unknown beats free: a game that is seen is seen, whatever else could not be read.
+    public static string Both(string a, string b)
+    {
+        if (a == InUse || b == InUse) return InUse;
+        return a == Free && b == Free ? Free : Unknown;
+    }
+
+    public static string Line(string state, long up)
+    {
+        return "{\"v\":1,\"state\":\"" + state + "\",\"up\":" + up + "}";
+    }
+
+    public class Config
+    {
+        public readonly List<string[]> Sends = new List<string[]>();      // {program, arguments, distro or null}
+        public readonly HashSet<string> Games = new HashSet<string>(), NotGames = new HashSet<string>(),
+            Folders = new HashSet<string>(), Slow = new HashSet<string>();
+    }
+
+    static string Bare(string name)
+    {
+        string low = name.ToLowerInvariant();
+        return low.EndsWith(".exe") ? low.Substring(0, low.Length - 4) : low;
+    }
+
+    // config.txt, one setting a line (README.md). A line it does not know stops the reporter: then every reader says
+    // unknown, instead of a typo that quietly leaves a game out.
+    public static Config Read(string[] lines)
+    {
+        Config c = new Config();
+        foreach (string raw in lines)
+        {
+            string line = raw.Trim();
+            if (line == "" || line[0] == '#') continue;
+            int cut = line.IndexOf(' ');
+            string word = cut < 0 ? line : line.Substring(0, cut), rest = cut < 0 ? "" : line.Substring(cut + 1).Trim();
+            if (rest == "") throw new FormatException("config.txt: " + word + " needs a value");
+            if (word == "game") c.Games.Add(Bare(rest));
+            else if (word == "notgame") c.NotGames.Add(Bare(rest));
+            else if (word == "gamefolder") c.Folders.Add(rest.ToLowerInvariant());
+            else if (word == "slow") c.Slow.Add(Bare(rest));
+            else if (word == "ssh")
+                c.Sends.Add(new string[] { "ssh.exe", "-T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "
+                    + "-o ServerAliveCountMax=3 " + rest, null });
+            else if (word == "wsl")
+            {
+                foreach (char ch in rest)
+                    if (!(char.IsLetterOrDigit(ch) || ch == '-' || ch == '_' || ch == '.'))
+                        throw new FormatException("config.txt: wsl takes one distro name");
+                c.Sends.Add(new string[] { "wsl.exe", "-d " + rest + " -u root --cd / -- /opt/pc-agents/current/sbin/pc-agents give-way", rest });
+            }
+            else throw new FormatException("config.txt: " + word + " is no setting");
+        }
+        return c;
+    }
+
+    // The programs below `roots` (T3's), not the roots themselves nor their own windows: {pid: parent pid} and names.
+    // A parent that started after its child is another process with an old number.
+    public static List<int> Below(IDictionary<int, int> parents, IDictionary<int, string> names, ICollection<string> roots,
+        Func<int, long> started)
+    {
+        List<int> found = new List<int>();
+        foreach (int pid in parents.Keys)
+        {
+            if (roots.Contains(names[pid])) continue;
+            int at = pid;
+            for (int hops = 0; hops < 64; hops++)
+            {
+                int up = parents[at];
+                if (up == at || !parents.ContainsKey(up) || started(up) > started(at)) break;
+                if (roots.Contains(names[up])) { found.Add(pid); break; }
+                at = up;
+            }
+        }
+        return found;
+    }
+
+    // ---- Windows ---------------------------------------------------------------------------------------------------
+    [StructLayout(LayoutKind.Sequential)]
+    struct Rect { public int Left, Top, Right, Bottom; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct MonitorInfo { public int Size; public Rect Monitor, Work; public int Flags; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    struct ProcessEntry
+    {
+        public uint Size, Usage, Id;
+        public IntPtr Heap;
+        public uint Module, Threads, Parent;
+        public int Priority;
+        public uint Flags;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct SessionInfo { public int Id; public IntPtr Station; public int State; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    struct Throttle { public uint Version, Control, State; }
+
+    delegate bool WindowProc(IntPtr window, IntPtr data);
+
+    [DllImport("shell32.dll")] static extern int SHQueryUserNotificationState(out int state);
+    [DllImport("user32.dll", SetLastError = true)] static extern bool EnumWindows(WindowProc each, IntPtr data);
+    [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+    [DllImport("user32.dll")] static extern bool IsZoomed(IntPtr window);
+    [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Rect rect);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongW")] static extern int GetWindowLong(IntPtr window, int index);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetClassNameW(IntPtr window, StringBuilder name, int size);
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromWindow(IntPtr window, int flags);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern bool GetMonitorInfoW(IntPtr monitor, ref MonitorInfo info);
+    [DllImport("user32.dll")] static extern bool SetProcessDPIAware();
+    [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int what, out int value, int size);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr CreateToolhelp32Snapshot(uint flags, uint pid);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32FirstW(IntPtr snap, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)] static extern bool Process32NextW(IntPtr snap, ref ProcessEntry entry);
+    [DllImport("kernel32.dll", SetLastError = true)] static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+    [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr handle);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern bool QueryFullProcessImageNameW(IntPtr process, int flags, StringBuilder path, ref int size);
+    [DllImport("kernel32.dll")] static extern bool GetProcessTimes(IntPtr process, out long started, out long ended, out long kernel, out long user);
+    [DllImport("kernel32.dll")] static extern bool SetPriorityClass(IntPtr process, uint priority);
+    [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr process, int what, ref Throttle value, int size);
+    [DllImport("kernel32.dll", EntryPoint = "SetProcessInformation")] static extern bool SetProcessMemory(IntPtr process, int what, ref uint value, int size);
+    [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+    [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(int pid, out int session);
+    [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr list, out int count);
+    [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int what, out IntPtr text, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr memory);
+
+    const uint QueryLimited = 0x1000, SetInformation = 0x0200;
+
+    // Games Windows itself recognised on this PC (the Game Bar's list), as full paths in lower case.
+    static HashSet<string> KnownGames()
+    {
+        HashSet<string> found = new HashSet<string>();
+        using (Microsoft.Win32.RegistryKey top = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(@"System\GameConfigStore\Children"))
+        {
+            if (top == null) return found;
+            foreach (string name in top.GetSubKeyNames())
+                using (Microsoft.Win32.RegistryKey one = top.OpenSubKey(name))
+                {
+                    string path = one == null ? null : one.GetValue("MatchedExeFullPath") as string;
+                    if (!string.IsNullOrEmpty(path)) found.Add(path.ToLowerInvariant());
+                }
+        }
+        return found;
+    }
+
+    static string PathOf(int pid)
+    {
+        IntPtr process = OpenProcess(QueryLimited, false, pid);
+        if (process == IntPtr.Zero) return null;
+        try
+        {
+            StringBuilder path = new StringBuilder(1024);
+            int size = path.Capacity;
+            return QueryFullProcessImageNameW(process, 0, path, ref size) ? path.ToString() : null;
+        }
+        finally { CloseHandle(process); }
+    }
+
+    static long Started(int pid)
+    {
+        IntPtr process = OpenProcess(QueryLimited, false, pid);
+        if (process == IntPtr.Zero) return 0;
+        long started, ended, kernel, user;
+        try { return GetProcessTimes(process, out started, out ended, out kernel, out user) ? started : 0; }
+        finally { CloseHandle(process); }
+    }
+
+    class Look
+    {
+        public string State = Free;
+        public readonly List<string> Why = new List<string>();      // for pc-in-use-look.exe alone
+        public readonly Dictionary<int, int> Parents = new Dictionary<int, int>();
+        public readonly Dictionary<int, string> Names = new Dictionary<int, string>();
+        public void Says(string state, string why) { State = Both(State, state); if (state != Free) Why.Add(state + ": " + why); }
+    }
+
+    // Whether each running program is a game, by pid and name: its path is read once, when it is new.
+    static Dictionary<string, bool> seen = new Dictionary<string, bool>();
+    static HashSet<string> known = new HashSet<string>();
+    static ulong knownAt = 0;
+
+    static Look Now(Config config)
+    {
+        Look look = new Look();
+        int shell;
+        look.Says(SHQueryUserNotificationState(out shell) == 0 ? FromShell(shell) : Unknown, "Windows' notification state");
+        OtherUsers(look);
+        if (knownAt == 0 || GetTickCount64() - knownAt > GameListMs) { known = KnownGames(); knownAt = GetTickCount64(); seen.Clear(); }
+        Programs(look, config);
+        Windows(look, config);
+        return look;
+    }
+
+    // Someone else signed in (fast user switching): their programs cannot be read, so nobody can tell.
+    static void OtherUsers(Look look)
+    {
+        IntPtr list;
+        int count, mine;
+        if (!ProcessIdToSessionId(Process.GetCurrentProcess().Id, out mine) || !WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out list, out count))
+        {
+            look.Says(Unknown, "the signed-in users cannot be read");
+            return;
+        }
+        try
+        {
+            int size = Marshal.SizeOf(typeof(SessionInfo));
+            for (int i = 0; i < count; i++)
+            {
+                SessionInfo one = (SessionInfo)Marshal.PtrToStructure(new IntPtr(list.ToInt64() + i * size), typeof(SessionInfo));
+                IntPtr text;
+                int bytes;
+                if (one.Id == mine || one.Id == 0) continue;
+                if (!WTSQuerySessionInformationW(IntPtr.Zero, one.Id, 5, out text, out bytes)) continue;      // it just ended
+                try { if (Marshal.PtrToStringUni(text) != "") look.Says(Unknown, "another user is signed in"); }
+                finally { WTSFreeMemory(text); }
+            }
+        }
+        finally { WTSFreeMemory(list); }
+    }
+
+    static void Programs(Look look, Config config)
+    {
+        Dictionary<string, bool> now = new Dictionary<string, bool>();
+        IntPtr snap = CreateToolhelp32Snapshot(2, 0);
+        if (snap == new IntPtr(-1)) { look.Says(Unknown, "the programs cannot be listed"); return; }
+        try
+        {
+            ProcessEntry entry = new ProcessEntry();
+            entry.Size = (uint)Marshal.SizeOf(typeof(ProcessEntry));
+            for (bool more = Process32FirstW(snap, ref entry); more; more = Process32NextW(snap, ref entry))
+            {
+                int pid = (int)entry.Id;
+                look.Parents[pid] = (int)entry.Parent;
+                look.Names[pid] = Bare(entry.Name);
+                string key = pid + " " + entry.Parent + " " + entry.Name;
+                bool game;
+                if (!seen.TryGetValue(key, out game))
+                    game = IsGame(pid > 4 ? PathOf(pid) : null, entry.Name, known, config.Games, config.Folders, config.NotGames);
+                now[key] = game;
+                if (game) look.Says(InUse, "a game runs: " + entry.Name);
+            }
+        }
+        finally { CloseHandle(snap); }
+        seen = now;
+        if (look.Names.Count < 5) look.Says(Unknown, "the programs cannot be listed");
+    }
+
+    static void Windows(Look look, Config config)
+    {
+        int visible = 0;
+        bool whole = EnumWindows(delegate(IntPtr window, IntPtr data)
+        {
+            if (!IsWindowVisible(window)) return true;
+            int cloaked;
+            if (DwmGetWindowAttribute(window, 14, out cloaked, 4) == 0 && cloaked != 0) return true;   // a suspended app, another desktop
+            visible++;
+            StringBuilder name = new StringBuilder(256);
+            GetClassNameW(window, name, name.Capacity);
+            string windowClass = name.ToString();
+            bool game = IsGameWindow(windowClass), full = false;
+            Rect at;
+            MonitorInfo monitor = new MonitorInfo();
+            monitor.Size = Marshal.SizeOf(typeof(MonitorInfo));
+            if (!IsIconic(window) && GetWindowRect(window, out at) && GetMonitorInfoW(MonitorFromWindow(window, 2), ref monitor))
+                full = IsFullScreen(windowClass, (GetWindowLong(window, -16) & 0x00C00000) == 0x00C00000, IsZoomed(window),
+                    new int[] { at.Left, at.Top, at.Right, at.Bottom },
+                    new int[] { monitor.Monitor.Left, monitor.Monitor.Top, monitor.Monitor.Right, monitor.Monitor.Bottom });
+            if (full && (GetWindowLong(window, -20) & 0x08000020) != 0) full = false;     // an overlay: clicks go through it, or it never takes the keyboard
+            if (!game && !full) return true;
+            int pid;
+            GetWindowThreadProcessId(window, out pid);
+            string program = look.Names.ContainsKey(pid) ? look.Names[pid] : "?";
+            if (!config.NotGames.Contains(program)) look.Says(InUse, (full ? "full screen: " : "a game's window: ") + program);
+            return true;
+        }, IntPtr.Zero);
+        if (!whole || visible == 0) look.Says(Unknown, "the windows cannot be listed");
+    }
+
+    [DllImport("user32.dll")] static extern int GetWindowThreadProcessId(IntPtr window, out int pid);
+
+    // ---- a heavy step that runs already: the lowest priority, never paused or stopped (README.md, "What steps aside") ---
+    static readonly HashSet<string> slowed = new HashSet<string>();
+
+    static void Slow(Look look, Config config, bool aside)
+    {
+        if (config.Slow.Count == 0) return;
+        HashSet<string> alive = new HashSet<string>();
+        foreach (int pid in Below(look.Parents, look.Names, config.Slow, Started))
+        {
+            string key = pid + " " + Started(pid);
+            alive.Add(key);
+            if (slowed.Contains(key) == aside) continue;
+            IntPtr process = OpenProcess(SetInformation | QueryLimited, false, pid);
+            if (process == IntPtr.Zero) continue;
+            try
+            {
+                SetPriorityClass(process, aside ? 0x40u : 0x20u);              // IDLE or NORMAL
+                Throttle power = new Throttle();
+                power.Version = 1;
+                power.Control = aside ? 1u : 0u;                               // EXECUTION_SPEED (EcoQoS), or Windows decides
+                power.State = aside ? 1u : 0u;
+                SetProcessInformation(process, 4, ref power, Marshal.SizeOf(typeof(Throttle)));
+                uint memory = aside ? 1u : 5u;                                 // its pages go first, or NORMAL
+                SetProcessMemory(process, 0, ref memory, 4);
+            }
+            finally { CloseHandle(process); }
+            if (aside) slowed.Add(key); else slowed.Remove(key);
+        }
+        slowed.IntersectWith(alive);
+    }
+
+    // ---- one connection to one reader ---------------------------------------------------------------------------------
+    class Sender
+    {
+        readonly string[] to;
+        Process process;
+        ulong next = 0, wait = 0;
+        public Sender(string[] to) { this.to = to; }
+
+        static Process Start(string program, string arguments, bool output)
+        {
+            ProcessStartInfo start = new ProcessStartInfo(program, arguments);
+            start.UseShellExecute = false;
+            start.CreateNoWindow = true;
+            start.RedirectStandardInput = !output;
+            start.RedirectStandardOutput = output;
+            if (output) start.StandardOutputEncoding = Encoding.Unicode;       // wsl.exe's own lines
+            return Process.Start(start);
+        }
+
+        // wsl.exe would start a distro that is off: one the owner shut down stays off.
+        static bool Running(string distro)
+        {
+            using (Process list = Start("wsl.exe", "--list --running --quiet", true))
+            {
+                System.Threading.Tasks.Task<string> text = list.StandardOutput.ReadToEndAsync();
+                if (!list.WaitForExit(5000)) { list.Kill(); return false; }
+                if (!text.Wait(1000)) return false;
+                foreach (string line in text.Result.Split('\n'))
+                    if (string.Equals(line.Trim(), distro, StringComparison.OrdinalIgnoreCase)) return true;
+                return false;
+            }
+        }
+
+        public void Send(string line)
+        {
+            try
+            {
+                if (process != null && process.HasExited) { process.Dispose(); process = null; }
+                if (process == null)
+                {
+                    if (GetTickCount64() < next) return;
+                    wait = Math.Min(wait == 0 ? 15000 : wait * 2, 120000);
+                    next = GetTickCount64() + wait;
+                    if (to[2] != null && !Running(to[2])) return;
+                    process = Start(to[0], to[1], false);
+                    process.StandardInput.NewLine = "\n";
+                    process.StandardInput.AutoFlush = true;
+                }
+                process.StandardInput.WriteLine(line);
+                if (GetTickCount64() > next + 60000) wait = 0;                 // it holds: the next break starts from 15 s
+            }
+            catch (Exception)      // the reader's end is gone: it says unknown by itself, and a later look connects again
+            {
+                if (process != null) { process.Dispose(); process = null; }
+            }
+        }
+    }
+
+    static int Main()
+    {
+        bool look = Path.GetFileNameWithoutExtension(Process.GetCurrentProcess().MainModule.FileName).EndsWith("-look");
+        try { return Run(look); }
+        catch (Exception e)        // never Windows' crash window over a game: the readers say unknown
+        {
+            if (look) Console.WriteLine(e.Message);
+            return 2;
+        }
+    }
+
+    static int Run(bool onlyLook)
+    {
+        SetProcessDPIAware();      // window and monitor sizes in the same pixels
+        Config config = Read(File.ReadAllLines(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "config.txt")));
+        if (onlyLook)
+        {
+            Look once = Now(config);
+            foreach (string why in once.Why) Console.WriteLine("  " + why);
+            Console.WriteLine(once.State);
+            return 0;
+        }
+        bool mine;
+        using (Mutex only = new Mutex(true, @"Local\t3-pc-in-use", out mine))
+        {
+            if (!mine) return 0;       // one reporter for each signed-in user
+            Process.GetCurrentProcess().PriorityClass = ProcessPriorityClass.BelowNormal;
+            List<Sender> senders = new List<Sender>();
+            foreach (string[] to in config.Sends) senders.Add(new Sender(to));
+            string said = null;
+            ulong sent = 0, busy = GetTickCount64();
+            while (true)
+            {
+                string state = Unknown;
+                try
+                {
+                    Look look = Now(config);
+                    state = look.State;
+                    if (state != Free) busy = GetTickCount64();
+                    Slow(look, config, GetTickCount64() - busy < RestoreMs);
+                }
+                catch (Exception) { state = Unknown; busy = GetTickCount64(); }
+                if (state != said || GetTickCount64() - sent >= SendMs)
+                {
+                    foreach (Sender sender in senders) sender.Send(Line(state, (long)GetTickCount64()));
+                    said = state;
+                    sent = GetTickCount64();
+                }
+                Thread.Sleep(LookMs);
+            }
+        }
+    }
+}

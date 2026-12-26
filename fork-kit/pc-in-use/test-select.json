@@ -1,0 +1,10 @@
+{
+  "tests": ["fork-kit/pc-in-use/tests/reporter.test.py", "fork-kit/pc-in-use/tests/state.test.py"],
+  "inputs": [
+    {
+      "test": "fork-kit/pc-in-use/**",
+      "reads": ["fork-kit/common/pc_in_use.py", "fork-kit/pc-in-use/**"],
+      "why": "its own folder, and the shared rule its tests drive (common/pc_in_use.py)"
+    }
+  ]
+}
