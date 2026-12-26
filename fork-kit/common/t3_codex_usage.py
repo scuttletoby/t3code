@@ -2,6 +2,7 @@
 import argparse
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -224,75 +225,113 @@ def last_limit_stop(database, instance, since, now):
         """, (instance, since.isoformat(), latest.isoformat())).fetchone()
 
 
+def reading_fault(instance, usage, now):
+    """Why this usage reading cannot be used at all (missing, corrupt or future-dated), else None."""
+    windows = usage.get('windows')
+    if usage.get('unavailable') is not None or not isinstance(windows, list) or not windows:
+        return f'no usage reading for {instance}'
+    if not isinstance(usage.get('checkedAt'), str):
+        return f'corrupt usage reading for {instance}'
+    try:
+        if read_time(usage['checkedAt']) > now + timedelta(seconds=FUTURE_SKEW_S):
+            return f'usage reading for {instance} is ahead of clock'
+        for window in windows:
+            if not isinstance(window, dict):
+                return f'corrupt usage reading for {instance}'
+            used = window.get('usedPercent')
+            if not _finite_number(used) or used < 0:
+                return f'corrupt usage reading for {instance}'
+            reset = window.get('resetsAt')
+            if reset is not None:
+                if not isinstance(reset, str) or not reset:
+                    return f'corrupt usage reading for {instance}'
+                read_time(reset)
+    except ValueError:
+        return f'no usage reading for {instance}'
+    return None
+
+
+def reading_problem(cfg, instance, usage, now):
+    """Why this usage reading holds `instance`, by its limits in `cfg`; None when it has usage left."""
+    fault = reading_fault(instance, usage, now)
+    if fault:
+        return fault
+    windows = usage['windows']
+    by_acct = cfg.get('maxUsedPercentByAccount')
+    max_used = by_acct.get(instance) if isinstance(by_acct, dict) else None
+    if max_used is None:
+        max_used = cfg.get('maxUsedPercent')
+    if max_used is None:
+        max_used = 95
+    if not _finite_number(max_used):
+        return f'invalid maxUsedPercent for {instance}'
+    active = [w for w in windows if w.get('resetsAt') is None or read_time(w['resetsAt']) > now]
+    if not active:
+        return f'usage reading for {instance} has expired windows'
+    for window in active:
+        used = window['usedPercent']
+        if used >= max_used:
+            return f'{instance} is full ({window.get("label", window.get("id", "window"))} {used:g}%)'
+    pace_why = pace_windows_problem(cfg, instance, windows, now)
+    if pace_why:
+        return pace_why
+    age = (now - read_time(usage['checkedAt'])).total_seconds() / 60
+    max_age = cfg.get('maxAgeMinutes')
+    if max_age is None:
+        max_age = 90
+    if not _finite_number(max_age) or max_age < 0:
+        return f'invalid maxAgeMinutes for {instance}'
+    if age > max_age:
+        return f'usage reading for {instance} is {age:.0f} min old'
+    return None
+
+
+def cache_dir(cfg, home):
+    return Path(cfg.get('cacheDir') or home / 'caches').expanduser()
+
+
+def account_of(snapshot):
+    """T3's hashed account of a Codex cache file (UsageReadingsHistory.accountOf), so no email leaves the machine.
+    None unless the login names its workspace: one email can have several workspaces, each with its own usage."""
+    auth = snapshot.get('auth') if snapshot.get('driver') == 'codex' else None
+    email, workspace = (auth.get('email'), auth.get('workspaceId')) if isinstance(auth, dict) else (None, None)
+    if not (isinstance(email, str) and email.strip() and isinstance(workspace, str) and workspace):
+        return None
+    base = f'codex:{email.strip().lower()}'
+    return '.'.join(hashlib.sha256(text.encode()).hexdigest()[:16] for text in (base, f'{base}:{workspace}'))
+
+
+def account_readings(cfg, now, home=Path('~/.t3')):
+    """This machine's valid Codex readings whose account is known. A file that cannot be used is left out."""
+    readings = []
+    try:
+        paths = sorted(cache_dir(cfg, home).glob('*.json'))
+    except (OSError, TypeError, ValueError, RuntimeError):
+        return readings
+    for path in paths:
+        try:
+            snapshot = json.loads(path.read_text(encoding='utf-8'))
+            account, usage = account_of(snapshot), snapshot['usageLimits']
+            if account and valid_instance_id(path.stem) and not reading_fault(path.stem, usage, now):
+                readings.append({'instanceId': path.stem, 'account': account, 'checkedAt': usage['checkedAt'],
+                                 'windows': usage['windows']})
+        except (OSError, ValueError, TypeError, KeyError, AttributeError):
+            continue
+    return readings
+
+
 def local_problem(cfg, instance, now, home=Path('~/.t3')):
     if not valid_instance_id(instance):
         return 'invalid Codex provider instance id'
     try:
-        cache = Path(cfg.get('cacheDir') or home / 'caches').expanduser()
-        raw = json.loads((cache / (instance + '.json')).read_text(encoding='utf-8'))
+        raw = json.loads((cache_dir(cfg, home) / (instance + '.json')).read_text(encoding='utf-8'))
         usage = raw['usageLimits'] if isinstance(raw, dict) else None
         if not isinstance(usage, dict):
             return f'no usage reading for {instance}'
-        windows_raw = usage.get('windows')
         unavail = usage.get('unavailable')
-        if isinstance(unavail, dict):
-            unavail_reason = unavail.get('reason') or 'unavailable'
-        elif isinstance(unavail, str) and unavail:
-            unavail_reason = unavail
-        elif unavail is not None:
-            unavail_reason = 'unavailable'
-        else:
-            unavail_reason = None
-        unsupported = (not windows_raw) and unavail_reason == 'unsupported'
-        if not unsupported:
-            if unavail_reason or not isinstance(windows_raw, list) or not windows_raw:
-                return f'no usage reading for {instance}'
-            checked_raw = usage.get('checkedAt')
-            if not isinstance(checked_raw, str):
-                return f'corrupt usage reading for {instance}'
-            checked = read_time(checked_raw)
-            if checked > now + timedelta(seconds=FUTURE_SKEW_S):
-                return f'usage reading for {instance} is ahead of clock'
-            by_acct = cfg.get('maxUsedPercentByAccount')
-            max_used = by_acct.get(instance) if isinstance(by_acct, dict) else None
-            if max_used is None:
-                max_used = cfg.get('maxUsedPercent')
-            if max_used is None:
-                max_used = 95
-            if not _finite_number(max_used):
-                return f'invalid maxUsedPercent for {instance}'
-            active_windows = []
-            for window in windows_raw:
-                if not isinstance(window, dict):
-                    return f'corrupt usage reading for {instance}'
-                used = window.get('usedPercent')
-                if not _finite_number(used) or used < 0:
-                    return f'corrupt usage reading for {instance}'
-                reset = window.get('resetsAt')
-                if reset is not None:
-                    if not isinstance(reset, str) or not reset:
-                        return f'corrupt usage reading for {instance}'
-                    if read_time(reset) <= now:
-                        continue
-                active_windows.append(window)
-            if not active_windows:
-                return f'usage reading for {instance} has expired windows'
-            for window in active_windows:
-                used = window['usedPercent']
-                if used >= max_used:
-                    return f'{instance} is full ({window.get("label", window.get("id", "window"))} {used:g}%)'
-            pace_why = pace_windows_problem(cfg, instance, windows_raw, now)
-            if pace_why:
-                return pace_why
-            age = (now - checked).total_seconds() / 60
-            max_age = cfg.get('maxAgeMinutes')
-            if max_age is None:
-                max_age = 90
-            if not _finite_number(max_age) or max_age < 0:
-                return f'invalid maxAgeMinutes for {instance}'
-            if age > max_age:
-                return f'usage reading for {instance} is {age:.0f} min old'
-            return None
+        reason = unavail.get('reason') if isinstance(unavail, dict) else unavail
+        if usage.get('windows') or reason != 'unsupported':
+            return reading_problem(cfg, instance, usage, now)
     except (OSError, ValueError, TypeError, KeyError, AttributeError):
         return f'no usage reading for {instance}'
 
@@ -312,24 +351,67 @@ def local_problem(cfg, instance, now, home=Path('~/.t3')):
     return None
 
 
-def usage_problem(cfg, env, instance, now):
+def _checked_readings(readings, now):
+    """The usable part of a reader's `readings`, by this machine's clock."""
+    return [r for r in (readings if isinstance(readings, list) else ())
+            if isinstance(r, dict) and valid_instance_id(r.get('instanceId')) and isinstance(r.get('account'), str)
+            and r['account'] and not reading_fault(r['instanceId'], r, now)]
+
+
+def usage_answer(cfg, env, instance, now):
+    """(hold, account readings) of one machine. A reader installed before `readings` existed gives none."""
     if not env or env == cfg.get('localEnvironmentId'):
-        return local_problem(cfg, instance, now)
+        return local_problem(cfg, instance, now), account_readings(cfg, now)
     try:
         command = (cfg.get('remoteCodexUsage') or {}).get(env)
         if command is None:
-            return f'no Codex usage reader for environment {env}'
+            return f'no Codex usage reader for environment {env}', []
         if not isinstance(command, list) or not command or not all(isinstance(arg, str) and arg for arg in command):
-            return f'invalid Codex usage reader for environment {env}'
+            return f'invalid Codex usage reader for environment {env}', []
         request = {'instanceId': instance, 'now': now.isoformat(), 'usage': {key: cfg.get(key) for key in METER_KEYS}}
         answer = subprocess.run(command, input=json.dumps(request), capture_output=True, text=True, timeout=5,
                                 check=True)
-        hold = json.loads(answer.stdout)['hold']
+        answer = json.loads(answer.stdout)
+        hold = answer['hold']
         if hold is None or (isinstance(hold, str) and hold):
-            return hold
+            return hold, _checked_readings(answer.get('readings'), now)
     except (OSError, subprocess.SubprocessError, ValueError, KeyError, TypeError, AttributeError):
         pass
-    return f'Codex usage reader for environment {env} did not return a reading for {instance}'
+    return f'Codex usage reader for environment {env} did not return a reading for {instance}', []
+
+
+def usage_problem(cfg, env, instance, now):
+    """One machine's own answer."""
+    return usage_answer(cfg, env, instance, now)[0]
+
+
+class SharedUsage:
+    """Usage answers for one pass, where the newest valid reading of an account decides on every machine that uses it.
+    Keeps nothing on disk. Each other machine is asked at most once, also when it does not answer."""
+
+    def __init__(self):
+        self.readings = {}   # environment (None: this machine) -> its account readings
+
+    def _ask(self, cfg, env, instance, now):
+        hold, self.readings[env] = usage_answer(cfg, env, instance, now)
+        return hold
+
+    def problem(self, cfg, env, instance, now):
+        local = cfg.get('localEnvironmentId')
+        env = None if not env or env == local else env
+        hold = self._ask(cfg, env, instance, now)
+        own = next((r for r in self.readings[env] if r['instanceId'] == instance), None)
+        if own is None:   # no valid reading, or no proof of its account: this machine's own answer stands
+            return hold
+        remotes = cfg.get('remoteCodexUsage')
+        for other in (None, *(remotes if isinstance(remotes, dict) else ())):
+            if other not in self.readings and (other is None or other != local):
+                self._ask(cfg, other, instance, now)
+        newest = max((r for found in self.readings.values() for r in found if r['account'] == own['account']),
+                     key=lambda r: read_time(r['checkedAt']))
+        if read_time(newest['checkedAt']) <= read_time(own['checkedAt']):
+            return hold
+        return reading_problem(cfg, instance, newest, now)
 
 
 if __name__ == '__main__':
@@ -337,6 +419,6 @@ if __name__ == '__main__':
     parser.add_argument('--t3-home', default='~/.t3', type=Path)
     args = parser.parse_args()
     request = json.load(sys.stdin)
-    hold = local_problem({k: request['usage'].get(k) for k in METER_KEYS}, request['instanceId'],
-                         read_time(request['now']), args.t3_home)
-    print(json.dumps({'hold': hold}))
+    usage_cfg, at = {k: request['usage'].get(k) for k in METER_KEYS}, read_time(request['now'])
+    print(json.dumps({'hold': local_problem(usage_cfg, request['instanceId'], at, args.t3_home),
+                      'readings': account_readings(usage_cfg, at, args.t3_home)}))
