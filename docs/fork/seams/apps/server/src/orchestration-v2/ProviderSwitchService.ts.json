@@ -1,0 +1,12 @@
+{
+  "why": "Fork issue 879 (S10 item 1): upstream's provider switch plan is the one step every move of a thread to another provider instance takes (a sent message with a new pick, a model pick, a queued run). Three lines: an import; reading the fork's MCP profile switch check as the layer is built (none without the fork's layers, so upstream's tests are unchanged); and one call after the target instance is read, which refuses a move onto a driver that cannot run the thread's MCP profile (fork/mcpProfileSwitchCheck.ts, the rule in contracts' mcpProfileDrivers.ts) before anything is planned or written. Without it the thread moves and the turn check refuses every turn there.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-22",
+    "added": [
+      "import * as ForkMcpProfileSwitch from \"../fork/mcpProfileSwitchCheck.ts\"; // Fork (MCP profiles)",
+      "const forkSwitch = yield* ForkMcpProfileSwitch.switchCheck; // Fork (MCP profiles): never onto a provider that cannot run the thread's profile",
+      "yield* forkSwitch(projection, currentInstance, targetInstance, targetModelSelection); // Fork (MCP profiles)"
+    ]
+  }
+}

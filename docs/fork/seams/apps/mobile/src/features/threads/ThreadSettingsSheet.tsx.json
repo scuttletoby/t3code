@@ -1,0 +1,12 @@
+{
+  "why": "Fork issue 879 (S10 item 1): the phone's thread model picker shows each model of a provider that cannot run the thread's MCP profile as unavailable, with the reason as its subtitle. Three lines in ExistingThreadSettingsRouteScreen: an import; one hook call with the other hooks (before the early return); and one spread after upstream's providerGroups prop that replaces it only when a provider is refused, so upstream's line stays. Code in fork/mcpProfilePick/mcpProfilePick.ts.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-22",
+    "added": [
+      "import * as ForkMcpPick from \"../../fork/mcpProfilePick/mcpProfilePick\"; // Fork (MCP profiles)",
+      "const forkMcpProfile = ForkMcpPick.useThreadProfile(threadKey); // Fork (MCP profiles)",
+      "{...ForkMcpPick.groupsProps(modelOptions, forkMcpProfile)} // Fork (MCP profiles): after upstream's own"
+    ]
+  }
+}
