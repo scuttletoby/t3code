@@ -435,6 +435,85 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('big (3500 MB) has waited past the pass limit', why)
 
+    def rig(self, kind, used, reserved=64):
+        self.q.cfg['restartableKinds'] = [*self.q.cfg['restartableKinds'], kind]
+        with self.q:
+            t = self.q.create(kind, reserved, f'heavy-{kind}.scope', 'cmd')
+            t.data.update(state='admitted', restartable=True)
+            self.q.write(t)
+        self.addCleanup(self.hq().close, t)
+        self.host.set_scope(t.scope, used)
+        return t
+
+    def request(self, mb):
+        wake = self.other('wake', mb, origin='first')
+        with self.q:
+            ok, _, _ = self.q.look(wake, stop_until=math.inf)
+        self.hq().release(self.q, wake)
+        self.assertFalse(ok, 'a stop request must never itself admit the job')
+
+    def test_first_chooses_fewest_real_scopes_and_proven_containers_for_both_limits(self):
+        # Slice short 500, machine short 1500. Neither the largest scope nor the largest total works alone.
+        big = self.rig('big', 800)
+        docker = self.rig('docker', 100)
+        both = self.rig('both', 600)
+        for t, size in ((docker, 1600), (both, 900)):
+            path = '/docker/' + t.kind
+            self.host._cg(self.host.cg_root + path, size)
+            self.hq().note_containers(self.host.box, t.scope, [path])
+        self.host.set_slice(1500)
+        self.host.set_avail(1024 + 3608 - 1500)
+        self.request(3608)
+        self.assertEqual([self.q.requested(t) for t in (big, docker, both)], [False, False, True])
+        # A later waiter sees the same pending room even after the first disappears.
+        self.request(3608)
+        self.assertEqual([self.q.requested(t) for t in (big, docker, both)], [False, False, True])
+        both.data['sinceMono'] += 1
+        self.assertFalse(self.q.requested(both), 'even a reused ticket name and scope have a new start')
+
+    def test_first_never_stops_for_promises_old_tickets_or_insufficient_room(self):
+        old = self.other('old', 64, 'admitted')
+        self.host.set_scope(old.scope, 900)
+        self.q.cfg['restartableKinds'] = ['old']
+        job = self.rig('small', 100, reserved=1000)
+        self.host.set_slice(1000)
+        self.request(3000)      # 900 + 100 used, 900 owed: 292 short, only 100 would come back
+        self.assertFalse(any(self.q.requested(t) for t in (old, job)))
+
+    def test_first_only_requests_for_a_memory_shortfall_and_obeys_capacity_afterwards(self):
+        job = self.rig('rig', 600)
+        self.host.set_slice(600, full10=99)
+        self.request(4200)
+        self.host.set_slice(600)
+        for answer in ((False, 'cpu', 'ok', None), (False, 'pressure', 'high', 500),
+                       (False, 'budget', 'ok', 601), (False, 'busy', 'ok', 500, False, False)):
+            self.q.capacity = lambda *a: answer
+            self.request(4200)
+            self.assertFalse(self.q.requested(job))
+        self.q.capacity = lambda *a: (False, 'budget', 'ok', 500, False, True)
+        self.request(2000)      # room in the slice, only the machine's capacity rule is short
+        self.assertTrue(self.q.requested(job))
+        self.hq().release(self.q, job)
+        self.host.set_slice(0)
+        self.request(2000)      # still refused until a fresh capacity answer actually says yes
+
+    def test_first_credits_cleanup_and_only_adds_the_missing_room(self):
+        ending = self.rig('ending', 1000)
+        a = self.rig('a', 500)
+        b = self.rig('b', 500)
+        self.host.set_slice(2000)
+        self.q.ending(ending)
+        self.request(3608)
+        self.assertFalse(any(self.q.requested(t) for t in (ending, a, b)))
+        # Cleanup sheds pages before the owner can release its ticket. No extra stop for the rising debt.
+        self.host.set_scope(ending.scope, 0)
+        self.host.set_slice(1000)
+        self.request(3608)
+        self.assertFalse(any(self.q.requested(t) for t in (ending, a, b)))
+        self.request(4108)
+        self.assertFalse(self.q.requested(ending))
+        self.assertEqual(sum(self.q.requested(t) for t in (a, b)), 1)
+
     def test_first_precedes_ci_and_aged_jobs_and_keeps_arrival_order(self):
         self.other('old', 3000, since=self.clock.now() - 1801)  # v1 without an origin
         self.other('build', 3000, origin='ci')
@@ -2148,7 +2227,7 @@ class CommandLine(unittest.TestCase):
                 self.assertEqual(jo(bad)[0], 'usage')
 
     def started(self, argv, job=None, nested=False, check_on=True, answers=((True, 'free'),), broken=None,
-                first_kinds=None):
+                first_kinds=None, restartable=None):
         """bin/heavy's run() up to the scope, with fakes for systemd and the capacity check: (exit code, the checks
         asked, whether the command was started, what heavy said). broken: why the machine file's heavy.queue is
         refused (hq.settings raises Refused). The queue (the plain wait's lock) is a private one."""
@@ -2172,6 +2251,8 @@ class CommandLine(unittest.TestCase):
             cfg = {'capacityCheck': check_on, 'pollSeconds': 0.2}
             if first_kinds is not None:
                 cfg['firstKinds'] = first_kinds
+            if restartable is not None:
+                cfg['restartableKinds'] = restartable
             return hq.machine_file.fields(cfg, hq.SETTINGS, 'test')
         hq.settings = settings
         heavy.queue_module = lambda: hq
@@ -2229,6 +2310,24 @@ class CommandLine(unittest.TestCase):
         with self.assertRaises(self.heavy.Refused):
             self.started(['gradle'], job={'kind': 'build', 'mb': 2048, 'wait': 10}, broken=why)
 
+    def test_restart_requires_both_opt_ins_and_refuses_protected_jobs(self):
+        jo = self.heavy.job_options
+        for args in ([], ['--kind=x', '--first'], ['--kind=x', '--restartable']):
+            self.assertEqual(jo(['--restartable', *args, 'cmd'])[0], 'usage')
+        with mock.patch.dict(os.environ, {'CI': '', 'GITHUB_ACTIONS': '', 'HEAVY_KEEP': ''}):
+            for kind, allowed in [('test.rig', None), ('test.rig', ['test'])] + [
+                    (k, [k]) for k in ('ci', 'ci.light', 'build', 'build.app', 'gradle-build', 'deploy.prod')]:
+                job, argv = jo(['--restartable', '--kind', kind, 'cmd'])
+                with self.assertRaisesRegex(self.heavy.Refused, '--restartable'):
+                    self.started(argv, job=job, restartable=allowed)
+            job, argv = jo(['--restartable', '--kind=test.rig', 'cmd'])
+            with self.assertRaisesRegex(self.heavy.Refused, 'builds'):
+                self.started(['./gradlew', 'build'], job=job, restartable=['test.rig'])
+            with mock.patch.dict(os.environ, {'CI': 'true'}), self.assertRaisesRegex(self.heavy.Refused, 'CI'):
+                self.started(argv, job=job, restartable=['test.rig'])
+            with self.assertRaisesRegex(self.heavy.Refused, 'own queue ticket'):
+                self.started(argv, job=job, restartable=['test.rig'], nested=True)
+
     def test_first_needs_an_exact_allowed_kind_and_is_explicit_even_for_that_kind(self):
         jo = self.heavy.job_options
         for args in (['--first'], ['--first', '--kind='], ['--first=yes', '--kind=x'],
@@ -2274,7 +2373,8 @@ class CommandLine(unittest.TestCase):
                 got.append(('reservation', kind, mb, step))
                 return 384, 'learned for this step'
 
-            def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, origin=None):
+            def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, origin=None,
+                      restart=False):
                 got.append(('enter', kind, mb, step))
                 raise Stop()
         self.heavy.queue_for = lambda *a, capacity=None, settings=None: FakeQueue()

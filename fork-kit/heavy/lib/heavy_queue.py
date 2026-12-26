@@ -1,6 +1,6 @@
 """heavy's memory queue: a job of a known kind starts only when its memory fits; the others wait in order.
 
-  heavy [--first] --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
+  heavy [--first | --restartable] --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
   heavy queue [--json]            what is admitted and what waits, and the memory figures behind it
   heavy waits [--days N] [--json] [--growth] daily waits or growth trial report
 
@@ -81,7 +81,7 @@ missing or down: nothing is credited, the safe side (memory is never counted as 
 Settings: the optional "queue" object in the machine file's "heavy" section (fork-kit/common/README.md); without
 the file or the key, the defaults below hold. Standard library only.
 """
-import datetime, errno, fcntl, hashlib, json, math, os, pwd, re, signal, stat, subprocess, sys, time
+import datetime, errno, fcntl, hashlib, itertools, json, math, os, pwd, re, signal, stat, subprocess, sys, time
 
 KIT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 VERSION = 1
@@ -118,6 +118,7 @@ MAX_PEAK_MB = 1 << 30       # discard impossible/corrupt peak samples in peaks.j
 STEPS_KEEP = 200            # steps kept per kind in peaks.json (the least recently run go first)
 WAITS_KEEP_LINES = 5000
 WAITS_MAX_BYTES = 1 << 20
+MAX_RESTARTS = 2
 SAMPLE_SECONDS = 3
 CAPACITY_SECONDS = 7        # one `heavy facts` answer (heavy_facts.ANSWER_SECONDS, 5) and its hold (HOLD_LOCK_SECONDS,
                             # 2) under the queue lock
@@ -157,7 +158,7 @@ def _argv(value):
     return None                     # that it can be run is checked per job (ask_hook): a missing one stops that job
 
 
-def _first_kinds(value):
+def _exact_kinds(value):
     for kind in value:
         if not isinstance(kind, str) or not KIND_RE.match(kind):
             return f'bad kind {kind!r}, expected an exact --kind name'
@@ -208,6 +209,15 @@ def class_of(cfg, kind):
     return None, None
 
 
+def restartable(cfg, kind, cmd=''):
+    """Both the command and the waiter check the machine policy, including the class of a dotted sub-kind."""
+    if kind not in cfg.get('restartableKinds', ()):
+        return False
+    protected = {'ci', 'build', 'builds', 'gradle', 'gradlew', 'deploy', 'deploys', 'deployment', 'release'}
+    labels = [kind, class_of(cfg, kind)[0] or '', os.path.basename(cmd).lower()]
+    return not protected.intersection(re.split(r'[._-]', '.'.join(labels)))
+
+
 def runnable(path):
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
@@ -221,7 +231,8 @@ SETTINGS = {
     'pressureSome60': ((int, float), 10, _at_least(0, 100)),
     'passLimitSeconds': ((int, float), 600, _at_least(0)),
     'passLimitJobs': (int, 10, _at_least(0)),               # #2742: or once this many later jobs passed it
-    'firstKinds': (list, [], _first_kinds),                # exact kinds allowed to request --first
+    'firstKinds': (list, [], _exact_kinds),                # exact kinds allowed to request --first
+    'restartableKinds': (list, [], _exact_kinds),          # also needs --restartable on the command
     'ciFirstSeconds': ((int, float), 1800, _at_least(0)),   # 0: arrival order after --first
     'pollSeconds': ((int, float), 2, _at_least(0.2, 30)),
     'admitCommand': (list, [], _argv),                      # the machine's own check: exit 0 = admit now
@@ -637,6 +648,24 @@ def note_path(queue_dir, scope):
     return os.path.join(queue_dir, f'c-{scope}.json')
 
 
+def queue_note(path):
+    """An atomic JSON note in the queue. A broken note, link or pipe cannot block a reader."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return {}
+    try:
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            data = json.loads(os.read(fd, 65536).decode('utf-8'))
+            if isinstance(data, dict):
+                return data
+    except (OSError, ValueError, RecursionError):
+        pass
+    finally:
+        os.close(fd)
+    return {}
+
+
 def container_cgroups(queue_dir, scope, own=None):
     """The cgroups (below the cgroup root) of the containers the job in `scope` labelled, as its heavy noted them
     (note_containers); [] without a note or with one that cannot be read. own: the scope's own cgroup; a noted
@@ -644,20 +673,8 @@ def container_cgroups(queue_dir, scope, own=None):
     so is one inside another noted cgroup (counted with that one)."""
     if not (isinstance(scope, str) and SCOPE_NAME_RE.match(scope)):
         return []
-    try:
-        fd = os.open(note_path(queue_dir, scope), os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
-    except OSError:
-        return []
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return []
-        data = json.loads(os.read(fd, 65536).decode('utf-8'))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return []
-    finally:
-        os.close(fd)
-    paths = data.get('cgroups') if isinstance(data, dict) and data.get('v') == VERSION and \
-        data.get('scope') == scope else None
+    data = queue_note(note_path(queue_dir, scope))
+    paths = data.get('cgroups') if data.get('v') == VERSION and data.get('scope') == scope else None
     if not isinstance(paths, list) or len(paths) > MAX_CONTAINERS:
         return []
     paths = {p for p in paths if isinstance(p, str) and CGROUP_PATH_RE.match(p)
@@ -722,6 +739,42 @@ class Ticket:
             return self.__dict__['data'][key]
         except KeyError:
             raise AttributeError(key) from None
+
+
+def stop_key(t):
+    # A pid and even a ticket name can come back after the queue empties.
+    return [t.data.get('scope'), t.data.get('sinceMono')]
+
+
+def stop_requests(folder):
+    """One atomic plan per slice. A writer killed before the rename stops nobody, after it all owners see it."""
+    return queue_note(os.path.join(folder, 'stops.json'))
+
+
+def fewest(candidates, slice_short, machine_short):
+    """Only scopes free slice memory. Both scopes and outside containers free machine memory."""
+    if max(slice_short, machine_short) <= 0:
+        return []
+    by_scope = sorted(candidates, key=lambda x: -x[1])
+    by_total = sorted(candidates, key=lambda x: -x[2])
+    scope = total = 0
+    for count, (a, b) in enumerate(zip(by_scope, by_total), 1):
+        scope += a[1]
+        total += b[2]
+        if scope < slice_short or total < machine_short:
+            continue
+        # The largest on either axis usually suffice. Only mixed container loads need a subset search.
+        if sum(x[1] for x in by_total[:count]) >= slice_short:
+            return [x[0] for x in by_total[:count]]
+        if sum(x[2] for x in by_scope[:count]) >= machine_short:
+            return [x[0] for x in by_scope[:count]]
+        # Never tie up the admission lock on an exponential search or guess at a larger set.
+        if math.comb(len(candidates), count) > 10000:
+            return []
+        for group in itertools.combinations(by_total, count):
+            if sum(x[1] for x in group) >= slice_short and sum(x[2] for x in group) >= machine_short:
+                return [x[0] for x in group]
+    return []
 
 
 def _mb(value):
@@ -927,13 +980,67 @@ class Queue:
 
     # ----- the decision -----
 
-    def use_of(self, admitted):
+    def ending(self, t):
+        """The owner alone writes its ticket. Append the field in one write without a lock wait or truncation
+        during signal handling. From here on a mark cannot start or shorten cleanup."""
+        if t.data.get('ending'):
+            return
+        t.data['ending'] = True
+        try:
+            os.pwrite(t.fd, json.dumps(t.data, sort_keys=True).encode(), 0)
+        except OSError as e:
+            self.out(f'cannot note the end of {t.kind}: {e}')
+
+    def requested(self, t):
+        return stop_requests(self.box.queue_dir).get(t.name) == stop_key(t)
+
+    def request_stops(self, me, readings, shortages, capacity_short):
+        """Under the queue lock, at the head only. Never count an unused promise as memory freed."""
+        slice_short, machine_short, alone = shortages
+        capacity_short *= MB
+        marks = stop_requests(self.box.queue_dir)
+        pending, candidates = {}, []
+        for t, scope, total in readings:
+            if t.data.get('ending') is True or marks.get(t.name) == stop_key(t):
+                # Once marked, the ticket will also release its unused debt. As its scope shrinks, the
+                # corresponding rise in owed must not trigger another stop while cleanup finishes.
+                debt = max(0, t.mb * MB - total)
+                slice_short -= scope + (0 if alone else debt)
+                machine_short -= total + debt
+                capacity_short -= total
+                if not t.data.get('ending'):
+                    pending[t.name] = stop_key(t)
+            elif (t.data.get('restartable') is True and t.origin == 'other'
+                  and isinstance(t.data.get('scope'), str) and SCOPE_NAME_RE.match(t.scope)
+                  and isinstance(t.data.get('cmd'), str) and restartable(self.cfg, t.kind, t.cmd)
+                  and type(t.data.get('sinceMono')) in (int, float) and total > 0):
+                candidates.append((t, scope, total))
+            elif alone:
+                return
+        machine_short = max(machine_short, capacity_short)
+        if alone:
+            if sum(x[1] for x in candidates) < slice_short or sum(x[2] for x in candidates) < machine_short:
+                return
+            chosen = [x[0] for x in candidates]
+        else:
+            chosen = fewest(candidates, slice_short, machine_short)
+        if chosen:
+            pending.update((t.name, stop_key(t)) for t in chosen)
+            raw = json.dumps(pending)
+            if len(raw) > 65536:        # queue_note's read limit
+                return
+            _replace(os.path.join(self.box.queue_dir, 'stops.json'), raw)
+            self.out(f'{me.kind} requests a restart of ' + ', '.join(t.kind for t in chosen))
+
+    def use_of(self, admitted, readings=None):
         """(owed, used, outside): for the admitted jobs, the part of their reservations not used yet, what their
         scopes use now, and what their labelled containers use now (outside the slice: #2698)."""
         owed = used_now = outside_now = 0
         for t in admitted:
             used = self.box.scope_used(t.data.get('scope')) or 0
             outside = self.box.containers_used(t.data.get('scope'))
+            if readings is not None:
+                readings.append((t, used, used + outside))
             owed += max(0, t.mb * MB - used - outside)
             used_now += used
             outside_now += outside
@@ -962,13 +1069,13 @@ class Queue:
             return self.monotonic() - mono
         return self.now() - t.since
 
-    def decide(self, me, live, facts):
+    def decide(self, me, live, facts, readings=None):
         """(admit?, reason, figures) for ticket `me` among the live tickets, by the queue's own rule (the admit
         command, when there is one, is asked after this)."""
         cfg = self.cfg
         admitted = [t for t in live if t.state != 'waiting']
         waiting = [t for t in live if t.state == 'waiting']
-        owed, admitted_used, admitted_outside = self.use_of(admitted)
+        owed, admitted_used, admitted_outside = self.use_of(admitted, readings)
         budget, used, avail = facts['budget'], facts['used'], facts['avail']
         headroom, reserve = cfg['headroomMb'] * MB, cfg['vmReserveMb'] * MB
         slice_room = budget - used - owed
@@ -1076,6 +1183,11 @@ class Queue:
             c, spec = class_of(cfg, me.kind)
             return False, (f'class {c}: {taken[c]} of maxJobs {spec["maxJobs"]} jobs run or go first; it waits for '
                            f'one to end'), fig
+        if readings and not ahead and box_room is not None:
+            alone = me.mb * MB > budget
+            fig['shortages'] = (used - headroom if alone else need(me) - slice_room, need(me) - box_room, alone)
+            if low is not None:
+                fig['swapLow'] = low
         if me.mb * MB > budget:
             if alone_fits(me, shares):
                 return admit('larger than the budget: runs alone')
@@ -1120,8 +1232,9 @@ class Queue:
         learned is charged its own peak there, as here). Anything but a clear "free" is not now: busy, no answer, a
         broken answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked.
         #2742: a check may answer a 4th item, the MB it found short (its cost less its free memory; None: not known):
-        kept as self.short for look()."""
+        kept as self.short for look(). A sixth item identifies a budget refusal for restart planning."""
         self.short = self.trial_only = None
+        self.capacity_memory = False
         if self.capacity is None:
             return True, 'fits', None
         try:
@@ -1131,6 +1244,7 @@ class Queue:
             if len(answer) > 4 and type(answer[4]) is bool:
                 self.trial_only = answer[4]
             self.short = short if type(short) is int and short > 0 else None
+            self.capacity_memory = level == 'ok' and (len(answer) < 6 or answer[5] is True)
         except Exception as e:          # the check itself failed: never a yes
             ok, why, level = False, f'{e.__class__.__name__}: {e}', None
         if ok is not True:
@@ -1149,7 +1263,7 @@ class Queue:
             return False, f'{low} and the machine memory pressure is {level} (the capacity rule)'
         return True, 'fits'
 
-    def look(self, t):
+    def look(self, t, stop_until=None):
         """One look for waiting ticket t (under the lock): the queue's rule, the machine's capacity rule, then the
         admit command. Whether one of the last two refused it goes into its ticket (hookNo), so the jobs behind it do
         not keep its room for it; whether that was with no job running and no mere hold, too (idleNo: yields)."""
@@ -1162,18 +1276,30 @@ class Queue:
         passers = self.passers.setdefault(t.name, set())
         passers.update(o.name for o in live if o.state != 'waiting' and o.note is None and o.seq > t.seq
                        and self.rank(o) > self.rank(t))
-        ok, why, fig = self.decide(t, live, self.box.facts(self.cfg))
+        plan = (stop_until is not None and t.origin == 'first' and self.cfg.get('restartableKinds')
+                and any(o.data.get('restartable') is True and o.state == 'admitted' for o in live))
+        readings = [] if plan else None
+        ok, why, fig = self.decide(t, live, self.box.facts(self.cfg), readings)
+        shortages = fig.pop('shortages', None)
         refused = False
         short = None
-        if ok:
-            ok, why, level = self.ask_capacity(t.kind, t.mb, t.data.get('step'))
-            refused = not ok
-            short = self.short if refused else None
-            if ok and fig.get('swapLow'):   # the queue's own rule, as the room: not a refusal (hookNo)
-                ok, why = self.swap_level(fig['swapLow'], level)
+        if ok or (shortages and self.monotonic() < stop_until):
+            free, reason, level = self.ask_capacity(t.kind, t.mb, t.data.get('step'))
+            if shortages and (not ok or not free) and self.monotonic() < stop_until:
+                # A pressure, CPU, hook or unknown refusal cannot be cured by freeing memory.
+                memory = self.short if not free and self.capacity_memory and HELD not in reason else None
+                if (free or memory) and (not fig.get('swapLow') or self.swap_level(fig['swapLow'], level)[0]):
+                    self.stop_pending()
+                    self.request_stops(t, readings, shortages, memory or 0)
             if ok:
-                ok, why = self.ask_hook(t.mb)
+                ok, why = free, reason
                 refused = not ok
+                short = self.short if refused else None
+                if ok and fig.get('swapLow'):   # the queue's own rule, as the room: not a refusal (hookNo)
+                    ok, why = self.swap_level(fig['swapLow'], level)
+                if ok:
+                    ok, why = self.ask_hook(t.mb)
+                    refused = not ok
         marks = {'hookNo': refused, 'idleNo': refused and idle and HELD not in why, 'capShortMb': short,
                  'passed': len(passers)}
         if any(t.data.get(k, None if k == 'capShortMb' else 0 if k == 'passed' else False) != v
@@ -1193,7 +1319,7 @@ class Queue:
     # ----- waiting -----
 
     def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, alert=None,
-              origin=None):
+              origin=None, restart=False):
         """Wait until the job fits; returns its held Ticket. Raises GaveUp after wait_s (or after stall_s without
         improvement in queue position or available room by at least STALL_ROOM_MB), Stopped on INT/TERM/HUP.
         The stop signals stay blocked the whole time and are only taken in pause(), so no signal can land between
@@ -1223,12 +1349,17 @@ class Queue:
                 if stall_s is not None:
                     step_deadline = max(min(until, progress_at + stall_s), start + LOCK_MIN)
                 with _Locked(self, step_deadline):
-                    ok, why, fig = self.look(t)
+                    stop_until = start + wait_s
+                    if stall_s is not None:
+                        stop_until = min(stop_until, progress_at + stall_s)
+                    ok, why, fig = self.look(t, stop_until)
                     now = self.monotonic()
                     waited = now - start
                     if ok:
                         self.stop_pending()             # a stop that came while deciding wins over the admission
                         t.data.update(state='admitted', admittedAt=self.now())
+                        if restart and not origin and restartable(self.cfg, kind, cmd):
+                            t.data['restartable'] = True
                         self.write(t)
                         self.log(kind, mb, waited, 'admitted', origin=origin or 'other',
                                  trial_only=self.trial_only)

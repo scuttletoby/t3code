@@ -1021,6 +1021,107 @@ class Heavy(unittest.TestCase):
         with open(os.path.join(self.dir, '.local', 'state', 'heavy', 'peaks.json')) as f:
             return json.load(f)['kinds']
 
+    def private_job(self, *args):
+        """Real scopes and signals, private machine policy and a budget for only this test's scopes."""
+        driver = """
+import importlib.machinery, importlib.util, sys
+loader = importlib.machinery.SourceFileLoader('heavy', sys.argv[1])
+h = importlib.util.module_from_spec(importlib.util.spec_from_loader('heavy', loader))
+loader.exec_module(h)
+q = h.queue_module()
+h.queue_module = lambda: q
+q.settings = lambda: dict(q.default_settings(), pollSeconds=0.2, firstKinds=['wake'], restartableKinds=['test.rig'])
+def facts(box, cfg):
+    used = sum(box.scope_used(t.scope) or 0 for t in q.live_tickets(box.queue_dir, False))
+    return dict(budget=1248*q.MB, used=used, avail=4096*q.MB, full10=0, some60=0, swapTotal=0)
+q.Box.facts = facts
+sys.exit(h.main(sys.argv[2:]))
+"""
+        os.makedirs(self.queue_root, mode=0o700, exist_ok=True)
+        os.makedirs(os.path.join(self.queue_root, SLICE), mode=0o700, exist_ok=True)
+        env = dict(self.env, HEAVY_GRACE='15', CI='', GITHUB_ACTIONS='')
+        p = subprocess.Popen([sys.executable, '-IB', '-c', driver, HEAVY, *args], env=self.isolated(env),
+                             cwd=self.dir, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                             text=True, start_new_session=True)
+        self.addCleanup(lambda: p.poll() is None and (p.kill(), p.wait(timeout=30)))
+        return p
+
+    def rig(self):
+        # 128 + 1136 exceeds the private budget by 16 MB. Only real use can cover that gap.
+        command = """
+import os, signal, sys
+def stop(sig, frame):
+    print('cleanup', flush=True)
+    os.read(0, 1)
+    sys.exit(0)
+signal.signal(signal.SIGTERM, stop)
+pages = bytearray(32 * 1024 * 1024)
+print(os.environ['HEAVY_RESTART_COUNT'], os.environ['HEAVY_SCOPE'], flush=True)
+os.read(0, 1)
+"""
+        script = self.db_up() + '\nexec ' + shlex.join([sys.executable, '-I', '-c', command])
+        return self.private_job('--kind=test.rig', '--restartable', '--mb=128', 'sh', '-c', script)
+
+    def test_two_first_jobs_and_a_killed_requester_restart_the_owner_only_twice(self):
+        job = self.rig()
+        initial = read_line(job)
+        self.assertTrue(initial.startswith('0 '), initial or job.communicate(timeout=10)[1])
+        wake = ('--first', '--kind=wake', '--mb=1136')
+        folder = os.path.join(self.queue_root, SLICE)
+        hq = self.queue_module()
+        scopes = {initial.split()[1]}
+        for n in (1, 2):
+            # Freeze only this test's owner. First kill the sole requester after its mark. On the next
+            # attempt let two waiters share one mark, with distinct steps so neither learns a smaller ask.
+            job.send_signal(signal.SIGSTOP)
+            try:
+                first = self.private_job(*wake, f'--step=wake{n}', 'true')
+                wait_for(lambda: initial.split()[1] in [v[0] for v in hq.stop_requests(folder).values()],
+                         what='a committed stop for this scope')
+                if n == 1:
+                    first.kill()
+                    first.communicate(timeout=30)
+                else:
+                    second = self.private_job(*wake, '--step=other', 'true')
+                    wait_for(lambda: len(hq.live_tickets(folder, False)) == 3, what='both waiters')
+            finally:
+                job.send_signal(signal.SIGCONT)
+            cleanup = read_line(job)
+            self.assertEqual(cleanup, 'cleanup\n', cleanup or job.communicate(timeout=10)[1])
+            job.stdin.write('x')
+            job.stdin.flush()
+            if n == 2:
+                for waiter in (first, second):
+                    _, err = waiter.communicate(timeout=30)
+                    self.assertEqual(waiter.returncode, 0, err)
+            initial = read_line(job)
+            attempt, scope = initial.split()
+            self.assertEqual(attempt, str(n))
+            self.assertNotIn(scope, scopes)
+            scopes.add(scope)
+        last = self.private_job('--wait=1', *wake, '--step=last', 'true')
+        _, err = last.communicate(timeout=30)
+        self.assertEqual(last.returncode, 76, err)
+        out, err = job.communicate('finish\n', timeout=30)
+        self.assertEqual((job.returncode, out, err.count('giving way')), (0, '', 2), err)
+        self.assertFalse(self.containers())
+        self.assertFalse(hq.live_tickets(folder, False))
+
+    def test_first_leaves_a_commands_own_cleanup_and_an_insufficient_job_alone(self):
+        job = self.rig()
+        self.assertTrue(read_line(job).startswith('0 '))
+        for mb in (1248, 1136):
+            if mb == 1136:
+                job.terminate()
+                self.assertEqual(read_line(job), 'cleanup\n')
+            wake = self.private_job('--first', '--kind=wake', f'--mb={mb}', '--wait=1', 'true')
+            _, err = wake.communicate(timeout=30)
+            self.assertEqual(wake.returncode, 76, err)
+            self.assertFalse(self.queue_module().stop_requests(os.path.join(self.queue_root, SLICE)))
+        out, err = job.communicate('finish cleanup\n', timeout=30)
+        self.assertEqual((job.returncode, out), (0, ''), err)
+        self.assertFalse(self.containers())
+
     def test_a_queued_job_runs_is_logged_and_leaves_its_peak(self):
         env = dict(self.env, HOME=self.dir)
         r = self.heavy('--kind', 'heavy-test', '--mb', '64', '--wait', '60', '--', 'sleep', '4', env=env)
