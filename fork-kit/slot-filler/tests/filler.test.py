@@ -620,8 +620,8 @@ class Caps(Base):
     def test_starts_by_priority_until_every_machine_is_full(self):
         for i, p in enumerate((5, 9, 1, 7)):
             self.item(f'w{i}', priority=p, mtime=1000 + i)
-        self.item('l0', kind='lens', priority=0)
-        self.item('l1', kind='lens', priority=0)
+        self.item('l0', kind='lens', priority=0, mtime=1000)
+        self.item('l1', kind='lens', priority=0, mtime=1001)
         self.run_filler()
         starts = [(b['task']['title'], b['task']['target'].get('environmentId')) for b in self.w.api.starts]
         # local: 2 writers (9, 7) + 1 lens; north: 1 writer (5) + 1 lens; the writer with priority 1 waits
@@ -799,8 +799,8 @@ class Caps(Base):
     def test_a_failed_count_holds_writers_but_the_longest_held_still_goes(self):
         # #2438: a count that keeps failing neither holds writers for good nor opens the cap
         self.w.runs_down = True
-        self.item('w1')
-        self.item('w2')
+        self.item('w1', mtime=1000)
+        self.item('w2', mtime=1001)
         self.run_filler()
         self.busy(29)
         self.run_filler()
@@ -1943,9 +1943,9 @@ class PickTime(Base):
         self.w.prs[8] = green()
         self.w.api.live = [{'taskId': 'x1', 'status': 'running', 'live': True, 'environmentId': None,
                             'title': 'Fix review findings on #7'}]
-        self.item('care-7', pr=7, head=HEAD)
+        self.item('care-7', pr=7, head=HEAD, mtime=NOW.timestamp() - 1)
         self.item('care-8', pr=8, head=HEAD, priority=1)
-        self.item('rebase-8', pr=8, head=HEAD)    # care-8 may have started in this run: not two writers on #8
+        self.item('rebase-8', pr=8, head=HEAD, mtime=NOW.timestamp())    # care-8 may have started in this run
         self.w.api.refuse_next = [('orchestration_error', 'local did not answer.')]   # no clear answer for care-8
         self.run_filler()
         self.assertTrue(any('no clear answer for care-8' in l for l in self.log_lines()))
@@ -2807,8 +2807,8 @@ class Quiet(Base):
         self.cfg['machines']['north']['maxAgents'] = 0
         self.cfg['machines']['local']['maxAgents'] = 1
         self.w.prs[7] = {'state': 'OPEN', 'headRefOid': HEAD, 'checks': []}
-        self.item('w1')
-        self.item('w2')
+        self.item('w1', mtime=1000)
+        self.item('w2', mtime=1001)
         self.item('w3', readyWhen={'type': 'pr-green', 'pr': 7})
         self.write('queue/bad.json', '{')
         self.write('queue/lens-watch/pr7.json', json.dumps({'pr': 7, 'lenses': [{'lens': 'code'}]}))
@@ -3657,8 +3657,8 @@ class ItemCapacity(Base):
         self.w.capacity[('cap', '3072')] = (1, 'NOT OK\n')
         self.w.capacity[('cap',)] = (0, 'available=1500MB swapfree=1100MB\nOK\n')
         self.item('big', capacityMb=3072, priority=2)
-        self.item('l1', kind='lens', priority=1)
-        self.item('l2', kind='lens', priority=1)
+        self.item('l1', kind='lens', priority=1, mtime=1000)
+        self.item('l2', kind='lens', priority=1, mtime=1001)
         self.item('w9', capacityMb=1536)                          # 1536 < 3072: asked as before, and starts
         with self.frees_after(4, ('cap', '3072')):                # big, l1 and its look at 3072, l2
             self.run_filler()
@@ -3746,8 +3746,8 @@ class ItemCapacity(Base):
     def test_a_smaller_capacity_mb_never_lowers_the_rule_number(self):
         self.w.capacity[('cap', '1536')] = (1, 'NOT OK\n')
         self.w.capacity[('cap',)] = (1, 'available=600MB swapfree=1100MB\nNOT OK\n')
-        self.item('w1', capacityMb=256)
-        self.item('l1', kind='lens', capacityMb=512)
+        self.item('w1', capacityMb=256, mtime=1000)
+        self.item('l1', kind='lens', capacityMb=512, mtime=1001)
         self.run_filler()
         self.assertEqual(self.w.api.starts, [])                   # the rule's 1536 and 1024 are the floor
         self.assertIn(['cap', '1536'], self.w.ran)
@@ -5627,10 +5627,10 @@ class AnyMachine(Base):
         self.assertNotIn(self.rules, task['task'])
 
     def test_an_inline_brief_naming_a_server_file_is_refused_there_and_runs_where_it_can(self):
-        self.item('w1', machines=['north', 'local'])
+        self.item('w1', machines=['north', 'local'], mtime=1000)
         with open(os.path.join(self.tmp, 'briefs', 'w1.md'), 'w') as fh:
             fh.write(f'Read {self.rules}, then go.\n')
-        self.item('w2', machines=['north'])
+        self.item('w2', machines=['north'], mtime=1001)
         with open(os.path.join(self.tmp, 'briefs', 'w2.md'), 'w') as fh:   # no file here: fine there
             fh.write(f'Clone into {self.tmp}/work/<name>, see https://example.com/a/b and /no/such/file.md.\n')
         self.run_filler()
@@ -7669,7 +7669,7 @@ class Memory(Base):
 
     def test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start(self):
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         # writer 1536 MB, 1024 MB kept free: local 8000 MB, north 6000 MB, each start pending on its machine
         self.assertEqual([self.machine_of(f'w{i}') for i in range(1, 8)],
@@ -7685,7 +7685,7 @@ class Memory(Base):
             m['host'] = 'desk'
         self.w.api.mem['env-north']['availableMb'] = 8000     # both read the one computer's memory
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1', 'w2', 'w3', 'w4'])      # (8000 - 1024) / 1536, not twice that
         self.assertTrue(any('waiting w5' in l and 'local low on memory' in l and 'north low on memory' in l
@@ -7700,7 +7700,7 @@ class Memory(Base):
         self.item('w1')
         self.item('w2', priority=-1)
         for i in (1, 2):
-            self.item(f'o{i}', kind='other', priority=-2)
+            self.item(f'o{i}', kind='other', priority=-2, mtime=1000 + i)
         self.run_filler()
         self.assertEqual(self.started_ids(), ['o1', 'r0', 'w1'])            # 3 agents there, 1 of them a writer
         self.assertTrue(any('waiting w2' in l and 'its host desk has no writer slot' in l for l in self.log_lines()))
@@ -7785,7 +7785,7 @@ class Memory(Base):
         self.w.learned = {'writer': 2048}
         self.w.api.mem['env-north']['learnedCostMb'] = {'agent-writer': 2400}
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         # local: 8000 - 1024 kept free fits 3 x 2048 (its kit); north: 6000 - 1024 fits 2 x 2400 (its reading),
         # its first start pending at 2400 too, not at the cold 1536
@@ -7890,7 +7890,7 @@ class Memory(Base):
     def test_a_local_reading_that_fails_skips_only_this_machine_for_the_pass(self):
         self.w.local_memory = OSError('/proc/meminfo: no such file')
         for i in range(1, 5):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         self.assertEqual([self.machine_of(i) for i in self.started_ids()], ['north'] * 3)
         self.assertTrue(any('waiting w4: no machine has room (local memory unreadable' in l for l in self.log_lines()))
@@ -7962,7 +7962,7 @@ class Memory(Base):
             self.w.api.live.append({'taskId': f't-old{i}', 'status': 'running', 'live': True,
                                     'environmentId': None})
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         # 8000 MB available, 4 x 1536 MB still to come, 1024 MB kept free: no room for a fifth writer
         new = lambda: [i for i in self.started_ids() if not i.startswith('old')]
@@ -8015,7 +8015,7 @@ class Memory(Base):
             old.append({'taskId': f't-old{i}', 'status': 'running', 'live': True, 'environmentId': None})
         self.w.api.others = {'old-parent': old}
         for i in range(1, 9):
-            self.item(f'w{i}')
+            self.item(f'w{i}', mtime=1000 + i)
         self.run_filler()
         # the same as under the current parent: 8000 MB, 4 x 1536 MB still to come, 1024 MB kept free
         new = lambda: [i for i in self.started_ids() if not i.startswith('old')]
