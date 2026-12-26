@@ -39,7 +39,7 @@
                                   may one more piece of work start? The capacity rule's answer as a free/v1
                                   object with per-kind "fits" (lib/heavy_facts.py; exit 0 free, 75 busy); --step:
                                   a job of that step, charged its learned peak
-  heavy waits [--days N] [--json] [--growth] daily waits or growth trial report
+  heavy waits [--days N] [--json] [--growth | --tiny] daily waits or trial report
   heavy -- <command> [args...]    run a command named like one of the words above
 
 The command runs with the same folder, environment, stdin, stdout, stderr and open files, and heavy exits with
@@ -1425,7 +1425,9 @@ def capacity_check(slice_name=None):
     def check(kind, mb, step=None):
         verdict, why, d = hf.checked(heavy, kind, mb, fresh=True, step=step)
         budget = isinstance(d, dict) and ': budget (' in str(d.get('reason'))
-        return verdict == 'free', why, level_of(d), short_of(d), hf.record_decision(state_dir, kind, d), budget
+        memory = d.get('memory') if isinstance(d, dict) else None
+        return (verdict == 'free', why, level_of(d), short_of(d), hf.record_decision(state_dir, kind, d), budget,
+                memory if isinstance(memory, dict) else {})
     return check
 
 
