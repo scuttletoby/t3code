@@ -3,10 +3,12 @@ on its own when its part of the wall is taken away; --enforce stops T3.
 
   python3 -I -B fork-kit/pc-agents/tests/check.test.py
 """
-import os, shutil, subprocess, sys, time, unittest
+import io, os, shutil, subprocess, sys, time, unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fake_distro import CONFIG, Case, DRVFS, SHA1, cli, k  # noqa: E402
+import pc_in_use  # noqa: E402
 
 
 class Walls(Case):
@@ -575,6 +577,64 @@ class Unit(Case):
                 code, out = self.check()
                 self.assertEqual(code, 1, out)
                 self.assertIn('FAIL  check  ', out)
+
+
+class GiveWay(Case):
+    """giveWay: T3's unit is capped while the PC's people use it (fork-kit/pc-in-use), with a faked reporter."""
+    CPU = '/sys/fs/cgroup/system.slice/%s/cpu.max'
+
+    def setUp(self):
+        super().setUp()
+        self.machine({**CONFIG, 'giveWay': {'cpuQuota': '50%'}})
+        self.walled()
+        self.units = (k.UNIT, k.AS_AGENT + '-7.service')
+        for unit in self.units:
+            self.write(self.CPU % unit, '400000 100000\n')
+
+    def caps(self):
+        return [self.read(self.CPU % unit).split()[0] for unit in self.units]
+
+    def report(self, *states):
+        """What T3's cap was after each state the reporter sends, and after its connection ended."""
+        seen, real = [], k.give_way
+
+        def give_way(c):
+            why = real(c)
+            seen.append(self.caps())
+            return why
+        lines = ''.join(f'{{"v":1,"state":"{s}","up":{int(pc_in_use.boot_clock() * 1000)}}}\n' for s in states)
+        with mock.patch.object(k, 'give_way', give_way), \
+                mock.patch.object(pc_in_use.Receiver.__init__, '__defaults__', (0, 60, time.time, pc_in_use.boot_clock,
+                                                                              pc_in_use.boot_id)), \
+                mock.patch.object(cli.sys, 'stdin', mock.Mock(buffer=io.BytesIO(lines.encode()))):
+            code, out = self.call(cli.main, ['give-way'])
+        self.assertEqual((code, out), (0, ''))
+        return seen
+
+    def test_capped_in_use_given_back_when_free_and_nothing_stopped(self):
+        full, low = ['400000'] * 2, ['50000'] * 2
+        self.assertEqual(self.report('in use', 'free', 'unknown', 'free'), [low, full, low, full, low])   # the end: unknown
+        self.assertEqual([x for x in self.log() if x.startswith(('stop', 'restart'))], [])
+        self.assertEqual(self.check()[0], 0)                 # the walls still hold: no drop-in, the unit is the kit's
+
+    def test_the_two_minute_check_caps_when_nobody_reports_and_undoes_it_when_turned_off(self):
+        self.check('--enforce')                              # no reporter yet, or T3 started since: unknown
+        self.assertEqual(self.caps(), ['50000'] * 2)
+        self.report('in use')
+        self.machine(CONFIG)
+        self.check('--enforce')
+        self.assertEqual(self.caps(), ['400000'] * 2)
+        self.assertFalse(os.path.exists(self.path(k.IN_USE)))
+        self.write(self.CPU % k.UNIT, '123 100000\n')       # off: the kit touches no cap
+        self.check('--enforce')
+        self.assertEqual(self.caps()[0], '123')
+        self.assertEqual(self.call(cli.main, ['give-way'])[0], 1)
+
+    def test_a_cap_that_is_no_cap_is_refused(self):
+        for bad in ({'cpuQuota': '400%'}, {'cpuQuota': '0%'}, {'cpuQuota': '50%', 'memory': '1G'}):
+            with self.subTest(bad):
+                self.machine({**CONFIG, 'giveWay': bad})
+                self.assertRaises(k.machine_file.MachineFileError, k.config)
 
 
 class Run(Case):

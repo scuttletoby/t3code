@@ -17,6 +17,8 @@ an unprivileged user (fork-kit/pc-agents/README.md).
                                            fork's latest release (checked: built by its fork-release.yml on main)
                                            when T3 is idle, check it, roll back on failure. --clear: forget the
                                            alert and the releases it does not try again
+  pc-agents give-way                       as root, started by the PC's reporter (fork-kit/pc-in-use): with giveWay on,
+                                           reads on stdin whether someone uses the PC and caps T3's unit meanwhile
 Standard library only."""
 import contextlib, fcntl, io, json, os, re, shutil, signal, stat, sys, tarfile, time, zlib
 
@@ -27,6 +29,7 @@ sys.path[:0] = [LIB] + ([] if os.path.exists(os.path.join(LIB, 'machine_file.py'
 sys.dont_write_bytecode = True
 import attestation  # noqa: E402
 import machine_file  # noqa: E402
+import pc_in_use  # noqa: E402
 import pc_agents as k  # noqa: E402
 
 
@@ -1108,9 +1111,33 @@ def fleet_walls(c):
                          if w not in k.UNIT_WALLS]
 
 
+def give_way():
+    """The reporter's connection into this distro: each line is written down and applied. The machine file is read again
+    each time, so turning giveWay off holds for a connection that is open."""
+    def apply():
+        try:
+            why = k.give_way(k.config())
+        except machine_file.MachineFileError as e:
+            why = str(e)
+        if why:
+            say(why)
+    if not k.ROOT and os.geteuid() != 0:
+        return say('run this as root') or 2
+    try:
+        if not k.config()['giveWay']:
+            return say('giveWay is off in the machine file') or 1
+    except machine_file.MachineFileError as e:
+        return say(str(e)) or 2
+    os.makedirs(os.path.dirname(k.ROOT + k.IN_USE), mode=0o755, exist_ok=True)
+    pc_in_use.receive(sys.stdin.buffer, pc_in_use.Receiver(k.ROOT + k.IN_USE), apply)
+    return 0
+
+
 def check(enforce, before_enable=False):
     try:
         c = k.config()
+        if enforce and (why := k.give_way(c)):     # every 2 minutes: a reporter that went silent, a T3 that started since
+            say(why)
         results = fleet_walls(c) + own_walls(c, before_enable)
     except Exception as e:   # a wall that cannot be told does not hold
         results = [('check', 'the walls can be read', f'{e.__class__.__name__}: {e}')]
@@ -1762,6 +1789,8 @@ def main(argv):
         return say(why) or 1 if why else 0
     if argv[:2] == ['as-agent', '--'] and len(argv) > 2:
         return as_agent(argv[2:])
+    if argv == ['give-way']:
+        return give_way()
     if argv[:1] == ['pair']:
         return pair(argv[1:])
     print(__doc__, file=sys.stderr)

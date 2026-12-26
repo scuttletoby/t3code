@@ -73,6 +73,7 @@
     "paths": [
       "fork-kit/cleaner/**",
       "fork-kit/clock/**",
+      "fork-kit/pc-in-use/**",
       "fork-kit/common/**",
       "fork-kit/desk/**",
       "fork-kit/heartbeat/**",
