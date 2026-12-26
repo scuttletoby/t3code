@@ -76,6 +76,12 @@ ROUTE_JOB = 'Route macOS jobs'
 # fork-release.yml's run name for a macOS follow-up of a tag (its run-name), and its publish job's name (#2699).
 FOLLOW_TITLE = 'macOS for '
 PUBLISH_JOB = 'Publish release'
+# fork-release.yml's jobs that end red only because the Mac's job did: a landing's rescue does not count them as reds.
+AFTER_MAC_JOBS = ('Release pool watch', 'Assemble release files')
+# fork-follow.yml's run-name for a run started with a prepared series: the dispatcher sees no inputs, only this title.
+LANDING_TITLE = re.compile(r'Landing (?P<sha>[0-9a-f]{40}) of (?P<ref>\S+)')
+REPORT_TITLE = 'Mac report '   # fork-fleet.yml's run-name for a run started with report_for (live_beacon)
+REPORT_WAIT = 45               # seconds route waits for that run to be listed
 # A release's own macOS files (fork-release.sh mac_file_re).
 MAC_FILE = re.compile(r'T3-Code-[0-9A-Za-z.+-]+-arm64\.(zip|dmg)(\.blockmap)?')
 # The run's label for one job: <pool label>-<job key>-<16 hex, made by route>-a<attempt, added by the job's runs-on>.
@@ -159,6 +165,7 @@ def check_config(cfg):
         prefix = (cfg['upstream_sync'] or {}).get('tag_prefix')
         if not (isinstance(prefix, str) and TAG_PREFIX.fullmatch(prefix)):
             out.append('upstream_sync.tag_prefix must be a tag name prefix ending in / (a-z, 0-9, /, _ and -)')
+        out += check_landing(cfg['upstream_sync'] or {})
     retired = cfg.get('retired_labels', [])
     if not (isinstance(retired, list) and all(isinstance(x, str) and LABEL.fullmatch(x) and x not in GENERIC
                                               for x in retired)):
@@ -239,10 +246,25 @@ def check_config(cfg):
     return out
 
 
-RELEASE_FIELDS = frozenset({'_doc', 'workflow', 'variable', 'stuck_seconds', 'show_up_seconds', 'follow_tries', 'pool',
+RELEASE_FIELDS = frozenset({'_doc', 'workflow', 'variable', 'stuck_seconds', 'show_up_seconds', 'follow_tries', 'report_workflow', 'pool',
                             'jobs'})
 RELEASE_POOL_FIELDS = frozenset({'_doc', 'name', 'label', 'slots', 'beacon', 'launch', 'waits', 'job_memory_mb'})
 WORKFLOW_PATH = re.compile(r'\.github/workflows/[a-z0-9][a-z0-9._-]{0,80}\.yml')
+
+
+def check_landing(sync):
+    """upstream_sync's workflow, approvals and candidate (all three, or none): what an approved landing on the release
+    pool is checked against (landing_refused)."""
+    got = [sync.get(k) for k in ('workflow', 'approvals', 'candidate')]
+    if got == [None] * 3:
+        return []
+    out = []
+    if not (isinstance(got[0], str) and WORKFLOW_PATH.fullmatch(got[0])):
+        out.append('upstream_sync.workflow must be a workflow path, .github/workflows/<name>.yml')
+    for key, value in zip(('approvals', 'candidate'), got[1:]):
+        if not (isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9._][A-Za-z0-9._/-]*', value) and '..' not in value):
+            out.append(f'upstream_sync.{key} must be a {"file path" if key == "approvals" else "branch name"}')
+    return out
 
 
 def check_release(cfg):
@@ -262,6 +284,9 @@ def check_release(cfg):
     elif workflow in (cfg.get('trusted') or {}).get('workflows', []):
         out.append('release.workflow is in trusted.workflows: a release run is trusted only by its own rule (a manual '
                    'run of or a push to a trusted branch)')
+    report = rel.get('report_workflow')
+    if report is not None and not (isinstance(report, str) and WORKFLOW_PATH.fullmatch(report)):
+        out.append('release.report_workflow must be a workflow path, .github/workflows/<name>.yml')
     if not (isinstance(rel.get('variable'), str) and VARIABLE.fullmatch(rel['variable'])) \
             or rel.get('variable') == cfg.get('variable'):
         out.append('release.variable must be a repository variable name of its own (not the fork-tests setting)')
@@ -461,6 +486,17 @@ def release_workflow(cfg):
     return (cfg.get('release') or {}).get('workflow')
 
 
+def landing_workflow(cfg):
+    """The upstream sync's workflow, whose approved landing may use the release pool, or None: no landing may."""
+    return (cfg.get('upstream_sync') or {}).get('workflow') if cfg.get('release') else None
+
+
+def is_landing(cfg, env):
+    """Is this a run of the upstream sync's workflow (its release is a workflow_call: the caller's workflow ref)?"""
+    sync = landing_workflow(cfg)
+    return bool(sync) and (env.get('GITHUB_WORKFLOW_REF') or '').startswith(f'{cfg["repository"]}/{sync}@')
+
+
 def fleet_labels(cfg):
     """Labels that mark a job as the fleet's: the watch and the sweep handle a job asking for one. retired_labels keep
     a job queued on a pool's old label (a run routed before the change) handled until it is gone."""
@@ -474,16 +510,21 @@ def is_fleet(cfg, job):
 
 # ---------------------------------------------------------------- the rule: route, dispatcher, sweep and the hook
 
-def refused(cfg, env, event):
-    """Why this run may NOT use the fleet, or None when it may. env: the GITHUB_* variables; event: the payload."""
+def refused(cfg, env, event, landing=False):
+    """Why this run may NOT use the fleet, or None when it may. env: the GITHUB_* variables; event: the payload.
+    `landing`: the question is about the release pool, which an approved landing of the upstream sync may use too
+    (sync_refused). Every other pool leaves it False: no job of the sync ever runs there."""
     repo, trusted = cfg['repository'], cfg['trusted']
     if env.get('GITHUB_REPOSITORY') != repo:
         return f'repository {env.get("GITHUB_REPOSITORY")!r}, not {repo}'
     ref = env.get('GITHUB_WORKFLOW_REF') or ''
     # The release workflow (CONFIG["release"]["workflow"]) is trusted only as a manual run of, or a push to, a
     # trusted branch of this repository (a push run may take the owner's Mac, at its first attempt or at the rescue's
-    # re-run from route when GitHub had no runner). Its workflow_call from the upstream sync (fork-follow.yml) carries the caller's workflow ref, so it
-    # is never trusted here: the sync's release stays GitHub-hosted (owner decision 2026-11-12).
+    # re-run from route when GitHub had no runner). Its workflow_call from the upstream sync carries the caller's
+    # workflow ref: refused here (owner decision 2026-11-12), but for an approved landing's macOS jobs on the release
+    # pool (owner decision 2026-12-26, sync_refused).
+    if landing and is_landing(cfg, env):
+        return sync_refused(cfg, env, event)
     release = release_workflow(cfg)
     is_release = bool(release) and ref.startswith(f'{repo}/{release}@')
     if not is_release and not any(ref.startswith(f'{repo}/{w}@') for w in trusted['workflows']):
@@ -529,6 +570,145 @@ def refused(cfg, env, event):
             return f'a pull request whose {side} is {got!r}'
     if (pr.get('user') or {}).get('login') not in trusted['actors']:
         return f'a pull request opened by {(pr.get("user") or {}).get("login")!r}'
+    return None
+
+
+def landing_of(env, event):
+    """(prepared branch, its head) a run of the upstream sync was started with, from the event's inputs, else from its
+    run name in GitHub's record of the run (LANDING_TITLE); None for a run that lands no prepared series."""
+    if isinstance(event, dict) and 'inputs' in event:
+        inputs = event['inputs'] if isinstance(event['inputs'], dict) else {}
+        ref, sha = inputs.get('series_ref'), inputs.get('series_sha')
+        return (ref, sha) if isinstance(ref, str) and ref and isinstance(sha, str) and sha else None
+    m = LANDING_TITLE.fullmatch(env.get('FLEET_RUN_TITLE') or '')
+    return (m['ref'], m['sha']) if m else None
+
+
+def sync_refused(cfg, env, event):
+    """Why the macOS jobs of this run of the upstream sync may NOT use the release pool, or None: only a manual run on
+    a trusted branch, started and triggered by a trusted actor (never the rescue's re-run), that lands a series main
+    approves now (landing_refused). RELEASE_SHA (route's environment): the commit the release builds."""
+    repo, sync = cfg['repository'], landing_workflow(cfg)
+    if env.get('GITHUB_EVENT_NAME') != 'workflow_dispatch':
+        return f'a {env.get("GITHUB_EVENT_NAME")!r} run of the upstream sync (only a manual landing may use the pool)'
+    for name in ('GITHUB_ACTOR', 'GITHUB_TRIGGERING_ACTOR'):
+        if env.get(name) not in cfg['trusted']['actors']:
+            return f'{name} is {env.get(name)!r}, not a trusted actor'
+    branches = [f'refs/heads/{b}' for b in cfg['trusted']['push_branches']]
+    if env.get('GITHUB_REF') not in branches or env['GITHUB_WORKFLOW_REF'] != f'{repo}/{sync}@{env["GITHUB_REF"]}':
+        return (f'a run of the upstream sync on {env.get("GITHUB_REF")!r} (workflow {env["GITHUB_WORKFLOW_REF"]!r}), '
+                'not on a trusted branch')
+    if not isinstance(event, dict):
+        return 'no event payload'
+    if (event.get('repository') or {}).get('full_name') != repo:
+        return 'a run of another repository'
+    return landing_refused(cfg, landing_of(env, event), env.get('RELEASE_SHA'))
+
+
+def approval(git, text, main, prepared, branch):
+    """The one check of the approval list (.github/fork-follow-approved.txt, whose head says what a line means):
+    fork-follow.sh's plan asks it (the `approval` command) and so does landing_refused. text: the list; git(*args): git
+    in a repository that has `main` (the series head) and `prepared` (the head of the prepared branch `branch`).
+    Returns {bad: lines that are not of the form, approved: [(approved head, series commit)] of the line that names
+    `prepared`, else of the nearest unlanded branch=<branch> line it descends from (two: which one cannot be told),
+    merges: merge commits on top of the approved head, current: does main have the series commit}."""
+    def inside(a, b):
+        return git('merge-base', '--is-ancestor', a, b).returncode == 0
+
+    def listed(*args):
+        got = git('rev-list', *args)
+        if got.returncode != 0:
+            raise ValueError(f'git rev-list exit {got.returncode}')
+        return got.stdout.split()
+    lines = [x for x in (line.split('#', 1)[0] for line in text.split('\n')) if x.strip()]
+    out = {'bad': [x for x in lines if not re.match(r'[0-9a-f]{40}\s+[0-9a-f]{40}(\s|$)', x)],
+           'approved': [], 'merges': [], 'current': False}
+    if out['bad']:
+        return out
+    rows = [x.split() for x in lines]
+    out['approved'] = sorted({(r[0], r[1]) for r in rows if r[0] == prepared})
+    if not out['approved']:
+        near = {}
+        for head, commit in sorted({(r[0], r[1]) for r in rows if r[2:3] == [f'branch={branch}']}):
+            if inside(head, prepared) and not inside(head, main):
+                near.setdefault(int(listed('--count', f'{head}..{prepared}')[0]), []).append((head, commit))
+        out['approved'] = near[min(near)] if near else []
+    if len(out['approved']) == 1:
+        (head, commit), = out['approved']
+        out['merges'] = listed('--merges', f'{head}..{prepared}')
+        out['current'] = inside(commit, main)
+    return out
+
+
+def cmd_approval(path, at, main, prepared, branch, run=subprocess.run):
+    """approval: fork-follow.sh's own question, in its checkout, about the list `path` at commit `at` (no such file is
+    an empty list). Prints one `bad LINE`, `approved HEAD COMMIT`, `merge COMMIT` or `current` a line."""
+    def git(*args):
+        return run(['git', *args], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                   text=True, check=False)
+    got = git('show', f'{at}:{path}')
+    out = approval(git, got.stdout if got.returncode == 0 else '', main, prepared, branch)
+    print('\n'.join([f'bad {x}' for x in out['bad']] + [f'approved {h} {c}' for h, c in out['approved']]
+                    + [f'merge {x}' for x in out['merges']] + ['current'] * out['current']))
+    return 0
+
+
+def landing_refused(cfg, landing, commit=None, run=subprocess.run):
+    """Why the release pool may NOT build this landing of a prepared series, or None (owner decision 2026-12-26): main's
+    own approval list, read now, must approve the series head (`approval`). The Mac has no containment, so this is all
+    that stands before it. landing: (prepared branch, its head) or None. commit: what the release builds, else the
+    sync's candidate branch (the dispatcher and the gate are not told the commit): it must be that head plus plain
+    commits. A landing whose head main already has is refused: such a run rebases onto upstream by itself, code no
+    review approved. Read anonymously in a scratch repository, like release_commit_refused; any doubt refuses, and a
+    refusal only ever means GitHub-hosted."""
+    sync = cfg['upstream_sync']
+    if not landing:
+        return 'the upstream sync without a prepared series: nothing approved its commit'
+    branch, sha = landing
+    if not SHA.fullmatch(sha):
+        return f'the prepared series {sha!r} is not a full sha, so whether it is approved cannot be told'
+    if commit is not None and not SHA.fullmatch(commit):
+        return f'the release commit {commit!r} is not a full sha, so whether its landing is approved cannot be told'
+    main, built = 'refs/heads/main', 'refs/heads/built'
+    plain = {'PATH': '/usr/bin:/bin', 'LC_ALL': 'C', 'GIT_TERMINAL_PROMPT': '0', 'GIT_CONFIG_NOSYSTEM': '1',
+             'GIT_CONFIG_GLOBAL': '/dev/null'}
+    unsure = f'whether the landing of {sha[:12]} is approved cannot be told'
+    with tempfile.TemporaryDirectory(prefix='fork-fleet-landing-') as d:
+        def git(*args):
+            return run(['git', '-c', 'protocol.version=2', '-c', 'http.version=HTTP/1.1', '-c', 'gc.auto=0', '-c',
+                        'maintenance.auto=false', *args], env=plain, cwd=d, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=RELEASE_CHECK_SECONDS, check=False)
+        try:
+            for verb, *args in (('init', '-q', '--bare'),
+                                ('remote', 'add', 'origin', SYNC_REMOTE.format(cfg['repository'])),
+                                ('fetch', '-q', '--no-tags', '--filter=tree:0', 'origin',
+                                 f'+refs/heads/{cfg["trusted"]["push_branches"][0]}:{main}',
+                                 f'+{commit or "refs/heads/" + sync["candidate"]}:{built}')):
+                got = git(verb, *args)
+                if got.returncode != 0:
+                    said = first_line(got.stderr, prefer=('fatal:', 'error:'))
+                    return f'{unsure} (git {verb} exit {got.returncode}{": " + said if said else ""})'
+            landed, on_top = (git('merge-base', '--is-ancestor', sha, x).returncode for x in (main, built))
+            if landed not in (0, 1) or on_top not in (0, 1):
+                return f'{unsure} (git merge-base exit {landed}, {on_top})'
+            if landed == 0:
+                return f'the prepared series {sha[:12]} is on main already: its approval covers nothing more'
+            merges = git('rev-list', '--merges', f'{sha}..{built}')
+            if on_top == 1 or merges.returncode != 0 or merges.stdout.strip():
+                return f'the release does not build the prepared series {sha[:12]} plus plain commits'
+            text = git('show', f'{main}:{sync["approvals"]}')
+            if text.returncode != 0:
+                return f'{unsure} (main has no readable {sync["approvals"]})'
+            got = approval(git, text.stdout, main, sha, branch)
+        except (OSError, ValueError, subprocess.SubprocessError) as e:
+            return f'{unsure} ({e.__class__.__name__})'
+    if got['bad'] or len(got['approved']) > 1:
+        return f'{unsure}: {sync["approvals"]} on main has a malformed line, or two lines for it'
+    if not got['approved']:
+        return f'main\'s {sync["approvals"]} does not approve the prepared series {sha[:12]}'
+    if got['merges'] or not got['current']:
+        return (f'the approval of the prepared series {sha[:12]} does not hold: a merge on top of the approved head, or '
+                'a series commit main does not have')
     return None
 
 
@@ -670,12 +850,12 @@ def facts_of_run(run):
             'FLEET_RUN_TITLE': run.get('display_title') or ''}
 
 
-def run_refused(cfg, gh, run):
-    """`refused` for a run as GitHub records it. A pull request run must list its pull requests (GitHub lists none for
+def run_refused(cfg, gh, run, landing=False):
+    """`refused` for a run as GitHub records it (landing: see there). A pull request run must list its pull requests (GitHub lists none for
     one from a fork); each is read from pulls/<n>, and its head must be the run's head repository."""
     env = facts_of_run(run)
     if env['GITHUB_EVENT_NAME'] != 'pull_request':
-        return refused(cfg, env, {'repository': run.get('repository') or {}})
+        return refused(cfg, env, {'repository': run.get('repository') or {}}, landing)
     prs = run.get('pull_requests') or []
     if not prs:
         return 'a pull request run with no pull request of this repository (one from a fork)'
@@ -770,7 +950,10 @@ def stop_job(why, kill=os.kill, find=worker_above, pause=time.sleep):
 
 def gate(cfg, env, stop=stop_job, release_check=release_commit_refused):
     event, why = read_event(env)
-    why = why or made_for(env) or refused(cfg, env, event) or release_input_refused(cfg, env, event, release_check)
+    pool = release_pool(cfg)   # a landing is only ever allowed on the release pool's own runners (dispatch_pass's names)
+    landing = bool(pool) and bool(re.fullmatch(re.escape(pool['label']) + '-[0-9]+', env.get('RUNNER_NAME') or ''))
+    why = (why or made_for(env) or refused(cfg, env, event, landing)
+           or release_input_refused(cfg, env, event, release_check))
     if why:
         return stop(why)
     say(f'fork-fleet: allowed (run {env.get("GITHUB_RUN_ID")} attempt {env.get("GITHUB_RUN_ATTEMPT")}, '
@@ -1221,6 +1404,14 @@ def cmd_route(cfg, env, with_attempt=False):
 RELEASE_MODES = ('auto', 'github')
 
 
+def beacon_lands(pool, env):
+    """Does the pool's dispatcher say it knows the landing rule? An older one would leave the job to the watch."""
+    try:
+        return json.loads(env.get(pool['beacon']) or '{}').get('landing') == 1
+    except (ValueError, AttributeError):
+        return False
+
+
 def release_mode(value):
     """The release's setting (CONFIG["release"]["variable"]): auto (also unset) or github. Anything else is github,
     with an error: a release never fails, nor waits, over its runner setting."""
@@ -1239,17 +1430,48 @@ def vars_read_at(env, now):
     return int(raw) if raw.isdigit() and 0 < int(raw) <= now else now
 
 
+def beacon_at(raw):
+    """The time a heartbeat was written, or None when it cannot be read."""
+    try:
+        at = json.loads(raw or '')['at']
+    except (ValueError, TypeError, KeyError):
+        return None
+    return at if isinstance(at, (int, float)) and not isinstance(at, bool) else None
+
+
+def live_beacon(cfg, gh, now=time.time, sleep=time.sleep, nonce=None):
+    """The release pool's heartbeat as it is now, or None when GitHub did not answer. GitHub fixes a run's vars when it
+    creates the run, for a called workflow too, and no permission of a job's token reads a variable. So this starts a
+    run of release.report_workflow, whose run-name (REPORT_TITLE) holds the variable as it is then; all its jobs are
+    skipped, and only its title is read."""
+    path = cfg['release'].get('report_workflow')
+    if not path:
+        return None
+    workflow, nonce = os.path.basename(path), nonce or secrets.token_hex(8)
+    title, start = f'{REPORT_TITLE}{nonce}:', now()
+    try:
+        gh.call(f'actions/workflows/{workflow}/dispatches', method='POST',
+                data={'ref': cfg['trusted']['push_branches'][0], 'inputs': {'report_for': nonce}})
+        while now() - start < REPORT_WAIT:
+            sleep(3)
+            got = gh.call(f'actions/workflows/{workflow}/runs?event=workflow_dispatch&per_page=30')['workflow_runs']
+            for run in got:
+                if (run.get('display_title') or '').startswith(title):
+                    return run['display_title'][len(title):].strip()
+        why = f'no run {title!r} within {REPORT_WAIT} s'
+    except TROUBLE as e:
+        why = f'{e.__class__.__name__}: {e}'
+    say(f'::warning::fork-fleet: the Mac\'s report could not be read fresh ({command_text(first_line(why))})')
+    return None
+
+
 def heartbeat_unknown(cfg, pool, env, now):
     """Why the pool's heartbeat tells nothing about the Mac now, or None: it reads fine but is older than
     beacon_fresh_seconds when route runs. GitHub fixes a run's vars when it creates the run, and a push run may wait
     in its concurrency group long after that (run 51468811544: a 1039 s old heartbeat said no slot while the Mac had
     one). Missing or unreadable is not unknown: no dispatcher has reported (beacon_free)."""
-    try:
-        got = json.loads(env.get(pool['beacon']) or '')
-        at = got['at']
-        if isinstance(at, bool) or not isinstance(at, (int, float)):
-            return None
-    except (ValueError, TypeError, KeyError):
+    at = beacon_at(env.get(pool['beacon']))
+    if at is None:
         return None
     read_at = vars_read_at(env, now)
     if read_at - at <= cfg['beacon_fresh_seconds']:
@@ -1262,43 +1484,53 @@ def heartbeat_unknown(cfg, pool, env, now):
             f'started {max(int(read_at - created), 0)} s later: {int(read_at - at)} s old')
 
 
-def route_release(cfg, env, event, now=time.time, nonce=None, release_check=release_commit_refused):
+def route_release(cfg, env, event, now=time.time, nonce=None, release_check=release_commit_refused, live=None):
     """{release job: runs-on labels} for the jobs that go to the release pool, {} for all GitHub-hosted, None to leave
     macOS to a follow-up run (a release run that cannot judge the Mac: heartbeat_unknown). Only for a
     trusted run (`refused`: a manual run of the release workflow on a trusted branch by a trusted actor, or a push to
-    one) in auto, and only when the pool's dispatcher reported a free slot within beacon_fresh_seconds: the owner's Mac
+    one, or the upstream sync's landing of an approved series) in auto, and only when the pool's dispatcher reported a free slot within beacon_fresh_seconds: the owner's Mac
     is awake, on power, with its lid open and memory free (its launcher's `fits`). That holds for a push run's first
     attempt too (Mac first, owner decision 2026-12-23): no release waits ~15 minutes for GitHub to give up on a hosted
     macOS runner. Each label ends with -a<this attempt>, so a re-run of failed jobs (which does not re-run route, as
     the rescue's way back from a Mac that slept, stalled or failed) never asks for it: its jobs take the hosted runner
-    instead."""
+    instead. `live` reads the heartbeat as it is now (live_beacon), asked only when the run's own copy is too old. A
+    landing never defers: with no report to trust, its macOS jobs are GitHub-hosted, as before 2026-12-26."""
     rel = cfg.get('release')
     if not rel:
         return {}
     if release_mode(env.get('FLEET_MODE')) == 'github':
         say('GitHub-hosted: the release setting is github')
         return {}
-    why = outside(cfg, env, event) or refused(cfg, env, event)
+    landing = is_landing(cfg, env)
+    why = outside(cfg, env, event) or refused(cfg, env, event, landing=True)
     if why:
-        say(f'::notice::fork-fleet: GitHub-hosted: {command_text(why)} (only a trusted manual or push release uses '
-            'the release pool)')
+        say(f'::notice::fork-fleet: GitHub-hosted: {command_text(why)} (only a trusted manual or push release, or an '
+            'approved landing, uses the release pool)')
         return {}
     attempt = int(env.get('GITHUB_RUN_ATTEMPT') or 1)
     pool = rel['pool']
     t = now()
-    free, why = beacon_free(cfg, pool, env, vars_read_at(env, t))
+    at = beacon_at(env.get(pool['beacon']))
+    fresh = live() if live and at is not None and t - at > cfg['beacon_fresh_seconds'] else None
+    if fresh is not None:
+        t = now()
+        env = {**env, pool['beacon']: fresh, 'FLEET_VARS_AT': ''}   # read just now: its age counts from now
+        say(f'pool {pool["name"]}: the run\'s own copy of the heartbeat was {int(t - at)} s old; read fresh: {fresh}')
+    free, why = beacon_free(cfg, pool, env, t if landing else vars_read_at(env, t))
     kit = beacon_kit(pool, env)
     if kit:
         say(f'::warning::fork-fleet: pool {pool["name"]}: {kit}')
+    if landing and not why and free > 0 and (kit or not beacon_lands(pool, env)):
+        why = 'its dispatcher or the Mac\'s kit is older than the landing rule (install main\'s kit on the host)'
     if why or free < 1:
-        unknown = heartbeat_unknown(cfg, pool, env, t)
+        unknown = heartbeat_unknown(cfg, pool, env, t) if fresh is None and not landing else None
         if unknown and not env.get('FLEET_MACOS_FOR'):
             say(f'::notice::fork-fleet: macOS left to a follow-up run: pool {pool["name"]}: {unknown}, so nothing tells '
                 'whether the Mac is there now; the server, Linux and Windows are published without waiting (#2699)')
             return None
         say(f'GitHub-hosted: pool {pool["name"]}: ' + (why or 'no free slot'))
         return {}
-    why = release_check(cfg, env.get('RELEASE_SHA'))
+    why = None if landing else release_check(cfg, env.get('RELEASE_SHA'))   # a landing's commit: landing_refused
     if why:
         say(f'::notice::fork-fleet: GitHub-hosted: {command_text(why)}')
         return {}
@@ -1314,7 +1546,8 @@ def cmd_route_release(cfg, env, release_check=release_commit_refused):
     GitHub-hosted) to $GITHUB_OUTPUT."""
     rel = cfg.get('release') or {}
     event, _ = read_event(env)
-    out = route_release(cfg, env, event, release_check=release_check)
+    gh = GitHub(env.get('GITHUB_TOKEN'), cfg['repository'])
+    out = route_release(cfg, env, event, release_check=release_check, live=lambda: live_beacon(cfg, gh))
     defer = out is None
     out = out or {}
     lines = [f'attempt={env.get("GITHUB_RUN_ATTEMPT") or "1"}', f'watch={"true" if out else "false"}',
@@ -1369,7 +1602,7 @@ def watch(cfg, env, gh, now=time.time, sleep=time.sleep, release=False):
                 waited = int((now() - stamp(j['created_at'])) // 60)
                 say(f'::error::fork-fleet: {j["name"]} waited {waited} min for a fleet runner (labels '
                     f'{", ".join(j.get("labels") or [])}): cancelling this run. '
-                    + ('The rescue (fork-fleet.yml) re-runs its failed jobs GitHub-hosted when it has ended.'
+                    + ('The rescue (fork-fleet.yml) re-runs what is left GitHub-hosted when it has ended.'
                        if release else 'The sweep re-runs it GitHub-hosted within 10 minutes.' if mode != 'fleet' else
                        'Fleet mode: check the pool\'s dispatcher (.github/fork-fleet.md).'))
                 gh.call(f'actions/runs/{rid}/cancel', method='POST')
@@ -1625,6 +1858,30 @@ def rescue_hosted(cfg, env, gh, run, every, lost, now=time.time):
     return 0
 
 
+def rescue_landing(cfg, env, gh, run, every, jobs):
+    """A landing of the upstream sync that ended without its release because the Mac did not finish a macOS job (it
+    slept, went away, failed): the whole run is re-run once. Not its failed jobs only: the sync moves main only when its
+    guard passed in the same attempt. The re-run is triggered by github-actions, no trusted actor, so route sends it
+    GitHub-hosted and it is never rescued again. The plan runs again too: it checks the approval and main's head anew.
+    Left to a person: a landing the Mac had no part in (as before), one the owner cancelled, one whose approval no
+    longer holds, and one where another job of the release failed on its own."""
+    why = release_rescue_reason(cfg, run, jobs) if jobs else None
+    refusal = run_refused(cfg, gh, run, landing=True) if why else None
+    if not why or refusal:
+        say(f'run {run["id"]}: a landing, left alone: ' + (refusal or 'no job of the release pool to rescue'))
+        return 0
+    reds = [j['name'] for j in every if not is_fleet(cfg, j) and j.get('conclusion') in FAILED
+            and ' / ' in j['name'] and j['name'].split(' / ')[-1] not in AFTER_MAC_JOBS]
+    if reds:
+        say(f'::warning::fork-fleet: run {run["id"]}: {why}, but {", ".join(sorted(reds))} failed on its own: the '
+            'landing is left to a person')
+        return 0
+    gh.call(f'actions/runs/{run["id"]}/rerun', method='POST')
+    say(f'::notice::fork-fleet: run {run["id"]}: {why}: the landing is re-run GitHub-hosted')
+    summary(env, [f'run {run["id"]}: the landing re-run GitHub-hosted: {why}'])
+    return 0
+
+
 def rescue_release(cfg, env, gh, now=time.time):
     """fork-fleet.yml's rescue job, on each completed release run (workflow_run): a trusted run whose jobs on the
     release pool did not finish has them re-run, GitHub-hosted: the re-run does not re-run route, so its jobs' runs-on
@@ -1647,17 +1904,20 @@ def rescue_release(cfg, env, gh, now=time.time):
         return 0
     run = gh.call(f'actions/runs/{int(env["RELEASE_RUN_ID"])}')
     path = (run.get('path') or '').split('@')[0]
-    if path != rel['workflow'] or run.get('status') != 'completed' or run.get('conclusion') == 'success':
+    landing = path == landing_workflow(cfg)
+    if not (landing or path == rel['workflow']) or run.get('status') != 'completed' or run.get('conclusion') == 'success':
         say(f'run {run.get("id")}: {path} {run.get("status")} {run.get("conclusion")}: nothing to rescue')
         return 0
     if (run.get('display_title') or '').startswith(FOLLOW_TITLE):
         say(f'run {run["id"]}: a macOS follow-up: macos-follow re-runs it GitHub-hosted or starts the next one')
         return 0
     every = gh.pages(f'actions/runs/{run["id"]}/jobs?filter=latest', 'jobs')
-    if any(j.get('name') == PUBLISH_JOB and j.get('conclusion') == 'success' for j in every):
+    if any((j.get('name') or '').split(' / ')[-1] == PUBLISH_JOB and j.get('conclusion') == 'success' for j in every):
         say(f'run {run["id"]}: published (without its macOS, which GitHub or the Mac did not build): macos-follow adds it')
         return 0
     jobs = [j for j in every if is_fleet(cfg, j)]
+    if landing:
+        return rescue_landing(cfg, env, gh, run, every, jobs)
     refusal = run_refused(cfg, gh, run)
     why = None if refusal else release_rescue_reason(cfg, run, jobs)
     if not why:
@@ -1884,11 +2144,12 @@ def fleet_job(cfg, labels):
 
 def workflow_mismatch(cfg, pool, run):
     """Why this run's job may not have a runner of this pool, or None: the release pool serves the release workflow
-    only, and every other pool never serves it (its trust rule is the manual run's, not fork-tests')."""
+    (and the upstream sync's landing, which calls it) only, and every other pool never serves it (its trust rule is the
+    manual run's, not fork-tests')."""
     path = (run.get('path') or '').split('@')[0]
     release = release_workflow(cfg)
     if is_release_pool(cfg, pool):
-        return None if path == release else f'pool {pool["name"]} serves {release} only, not {path!r}'
+        return None if path in (release, landing_workflow(cfg)) else f'pool {pool["name"]} serves {release} only, not {path!r}'
     return f'{path} runs on the release pool only, not on pool {pool["name"]}' if release and path == release else None
 
 
@@ -2079,9 +2340,11 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
         if pool['name'] in down or name in units[pool['name']] or name in ours:
             continue   # its host failed; or started already (its runner is coming up), or a leftover deleted above
         tag = f'job {j["id"]} ({j.get("name")}) of run {run["id"]}'
-        if (run['id'], run.get('run_attempt')) not in trust:
-            trust[(run['id'], run.get('run_attempt'))] = run_refused(cfg, gh, run)
-        why = trust[(run['id'], run.get('run_attempt'))] or workflow_mismatch(cfg, pool, run)
+        landing = is_release_pool(cfg, pool)   # only there may an approved landing of the upstream sync run
+        asked = (run['id'], run.get('run_attempt'), landing)
+        if asked not in trust:
+            trust[asked] = run_refused(cfg, gh, run, landing)
+        why = trust[asked] or workflow_mismatch(cfg, pool, run)
         if why:
             once(state, (j['id'], 'trust'), f'{tag}: no runner, not a trusted run: {why}')
             continue
@@ -2142,6 +2405,8 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
         elif not free and slots:
             why = getattr(hosts[p['name']], 'no', None)   # the launcher's own reason: on battery, memory short
         beat = {'at': int(t), 'free': free}
+        if is_release_pool(cfg, p) and landing_workflow(cfg):
+            beat['landing'] = 1   # this dispatcher knows the landing rule (beacon_lands)
         if why:
             beat['why'] = why[:300]
         if kits.get(p['name']):
@@ -2314,6 +2579,9 @@ def main(argv=None, env=None):
                                           'its release-pool jobs did not finish or GitHub had no '
                                           'hosted runner for a job (a push run\'s macOS jobs: from route, '
                                           'for the release pool when it has a free slot)')
+    app = sub.add_parser('approval', help="fork-follow.sh's check of the approval list FILE at commit AT")
+    for name in ('file', 'at', 'main', 'prepared', 'branch'):
+        app.add_argument(name)
     sub.add_parser('macos-follow', help='start a macOS follow-up of the latest release while it waits for its macOS '
                                         'part, one at a time, with a limit (#2699); first waits for the follow-up '
                                         'run $FOLLOW_AFTER_RUN to complete, when set')
@@ -2327,6 +2595,8 @@ def main(argv=None, env=None):
                           'the host shares (github-cache)')
     dis.add_argument('--once', action='store_true', help='one pass, then exit (1 when it stopped half-way)')
     args = ap.parse_args(argv)
+    if args.cmd == 'approval':
+        return cmd_approval(args.file, args.at, args.main, args.prepared, args.branch)
     cfg = load(args.config)
     if args.cmd == 'gate':
         return gate(cfg, env)

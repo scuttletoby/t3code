@@ -327,6 +327,7 @@ class Config(unittest.TestCase):
             'a dispatcher pace of 0': (lambda c: c['dispatch'].__setitem__('every_seconds', 0), 'every_seconds'),
             'no stuck bound': (lambda c: c.pop('stuck_seconds'), 'stuck_seconds'),
             'an upstream sync with no tag prefix': (lambda c: c['upstream_sync'].pop('tag_prefix'), 'upstream_sync'),
+            'a landing rule without its list': (lambda c: c['upstream_sync'].pop('approvals'), 'upstream_sync.approvals'),
             'a sync tag prefix without its /': (lambda c: c['upstream_sync'].__setitem__('tag_prefix', 'synced'),
                                                 'tag_prefix'),
         }
@@ -1733,6 +1734,270 @@ def a_release(tag='v0.1.9-fork.2', mac='0.1.9-fork.1', feed=True, extra=()):
     names = [f't3-{tag[1:]}-linux-x64.tar.gz', 'SHA256SUMS', *extra] + (['latest-mac.yml'] if feed else [])
     names += [f'T3-Code-{mac}-arm64.{k}' for k in ('zip', 'dmg', 'zip.blockmap', 'dmg.blockmap')]
     return {'tag_name': tag, 'target_commitish': SHA, 'assets': [{'name': n, 'state': 'uploaded'} for n in names]}
+
+
+FOLLOW = CFG['upstream_sync']['workflow']
+
+
+def landing_beacon(free=1, at=T0, **more):
+    """The heartbeat of a dispatcher that knows the landing rule."""
+    return json.dumps({'at': at, 'free': free, 'landing': 1, **more})
+
+
+@unittest.skipUnless(shutil.which('git', path='/usr/bin:/bin'), 'git in /usr/bin or /bin')
+class Landing(unittest.TestCase):
+    """The macOS jobs of an upstream landing on the owner's Mac (owner decision 2026-12-26, #2780): only when main's own
+    approval list, read at that moment, approves the prepared series. The Mac has no containment, so route, the
+    dispatcher and the gate each refuse on their own, with the real git against a local repository."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.top = tempfile.mkdtemp()
+        cls.addClassCleanup(remove_tree, cls.top)
+        cls.remote = os.path.join(cls.top, 'srv', REPO + '.git')
+        cls.work = os.path.join(cls.top, 'work')
+        cls.git('init', '-q', '--bare', cls.remote)
+        cls.git('-C', cls.remote, 'config', 'uploadpack.allowFilter', 'true')
+        cls.git('-C', cls.remote, 'config', 'uploadpack.allowAnySHA1InWant', 'true')
+        cls.git('init', '-q', '-b', 'main', cls.work)
+        cls.old = cls.commit('main')
+        cls.git('-C', cls.work, 'checkout', '-q', '-b', 'series')
+        cls.series = cls.commit('the prepared series')
+        cls.fix = cls.commit('a fix on top')
+        cls.candidate = cls.commit('a commit main gained')
+        cls.git('-C', cls.work, 'checkout', '-q', '--detach', cls.old)
+        cls.other = cls.commit('another series')
+        cls.git('-C', cls.work, 'checkout', '-q', '--detach', cls.series)
+        cls.git('-C', cls.work, 'merge', '-q', '--no-ff', '-m', 'a merge', cls.other)
+        cls.merged = cls.git('-C', cls.work, 'rev-parse', 'HEAD')
+        cls.line = f'{cls.series} {cls.old} branch=follow/x the review read it'
+
+    @classmethod
+    def git(cls, *a):
+        return subprocess.run(['git', *a], env=GIT_ENV, check=True, capture_output=True, text=True).stdout.strip()
+
+    @classmethod
+    def commit(cls, message, approvals=None):
+        if approvals is not None:
+            path = os.path.join(cls.work, CFG['upstream_sync']['approvals'])
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w') as f:
+                f.write(approvals)
+            cls.git('-C', cls.work, 'add', '-A')
+        cls.git('-C', cls.work, 'commit', '-q', '--allow-empty', '-m', message)
+        return cls.git('-C', cls.work, 'rev-parse', 'HEAD')
+
+    def setUp(self):
+        self.publish(self.line)
+        self.push(CFG['upstream_sync']['candidate'], self.candidate)
+        self.enterContext(unittest.mock.patch.object(ff, 'SYNC_REMOTE', f'file://{self.top}/srv/{{}}.git'))
+
+    def push(self, branch, sha):
+        self.git('-C', self.work, 'push', '-q', '-f', self.remote, f'{sha}:refs/heads/{branch}')
+
+    def publish(self, *lines, branch='main', base=None):
+        """`branch` of the repository now holds this approval list (no line: no such file), on top of `base`."""
+        self.git('-C', self.work, 'checkout', '-q', '-f', '--detach', base or self.old)
+        self.push(branch, self.commit('the list', '# comment\n' + ''.join(f'{x}\n' for x in lines)) if lines
+                  else base or self.old)
+
+    def follow_env(self, **over):
+        return env(**{'GITHUB_EVENT_NAME': 'workflow_dispatch', 'GITHUB_WORKFLOW_REF': f'{REPO}/{FOLLOW}@refs/heads/main',
+                      **over})
+
+    def event(self, branch='follow/x', sha=None):
+        return dict(PUSH, inputs={'series_ref': branch, 'series_sha': sha or self.series})
+
+    def route(self, event=None, beat=None, built=None, live=None, **over):
+        e = self.follow_env(**{MAC['beacon']: beat or landing_beacon(), 'RELEASE_SHA': built or self.candidate, **over})
+        return quiet(ff.route_release, CFG, e, event or self.event(), now=lambda: T0, nonce=NONCE, live=live)
+
+    def dispatched(self, branch='follow/x', sha=None, title=None, labels_of=mac_labels, **run):
+        gh, mac = FakeGitHub(), FakeLauncher(MAC['name'])
+        gh.add(dict(a_run(**{'event': 'workflow_dispatch', 'path': FOLLOW, **run}),
+                    display_title=title or f'Landing {sha or self.series} of {branch}'),
+               a_job(11, labels_of('mac_build'), name='Release / Desktop macOS arm64 / Build macOS arm64'))
+        _, log = quiet(ff.dispatch_pass, CFG, gh, {MAC['name']: ff.Host(MAC, run=mac.run)}, ff.new_state(), now=lambda: T0)
+        self.assertEqual(json.loads(gh.variables[MAC['beacon']]).get('landing'), 1)
+        return bool(mac.started), log
+
+    def gated(self, event=None, runner=f'{MAC["label"]}-11', **over):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'event.json')
+            with open(path, 'w') as f:
+                json.dump(event or self.event(), f)
+            e = self.follow_env(GITHUB_EVENT_PATH=path, FORK_FLEET_RUN='5', FORK_FLEET_ATTEMPT='1', RUNNER_NAME=runner, **over)
+            stops = []
+            got, log = quiet(ff.gate, CFG, e, stop=lambda why: stops.append(why) or 1)
+        return got == 0, log + ' '.join(stops)
+
+    def doors(self, branch='follow/x', sha=None, built=None):
+        """Does each door, asked alone, let this landing on the Mac?"""
+        return {'route': bool(self.route(self.event(branch, sha), built=built)[0]),
+                'dispatcher': self.dispatched(branch, sha)[0], 'gate': self.gated(self.event(branch, sha))[0]}
+
+    ALL, NONE = dict.fromkeys(('route', 'dispatcher', 'gate'), True), dict.fromkeys(('route', 'dispatcher', 'gate'), False)
+
+    def test_every_door_lets_an_approved_landing_in(self):
+        self.assertEqual(self.doors(), self.ALL)
+        self.assertEqual(self.route()[0], {k: mac_labels(k) for k in RELEASE_KEYS})
+        self.assertEqual(self.doors(sha=self.fix), self.ALL)   # a plain fix on the approved head needs no new line
+
+    def test_each_door_alone_refuses_a_landing_main_does_not_approve(self):
+        cases = {
+            'no line for it': [f'{self.other} {self.old} branch=follow/y'],
+            'withdrawn by a comment (a re-run after the approval changed)': ['# ' + self.line],
+            'no list at all': [],
+            'a malformed line': [self.line, f'{self.series[:12]} {self.old} short'],
+            'two lines with different series commits': [self.line, f'{self.series} {self.other} again'],
+            'a series commit main does not have': [f'{self.series} {self.other} branch=follow/x'],
+        }
+        for name, lines in cases.items():
+            with self.subTest(name):
+                self.publish(*lines)
+                self.assertEqual(self.doors(), self.NONE)
+
+    def test_only_mains_own_list_counts(self):
+        """A pull request, the series and the candidate may each carry a list that approves the series: none is read."""
+        self.publish()
+        self.publish(self.line, branch='a-pull-request')
+        self.publish(f'{self.series} {self.old} branch=follow/x', branch=CFG['upstream_sync']['candidate'], base=self.fix)
+        listed = self.git('-C', self.remote, 'rev-parse', 'refs/heads/' + CFG['upstream_sync']['candidate'])
+        self.assertEqual(self.doors(built=listed), self.NONE)
+
+    def test_another_commit_never_rides_on_the_approval(self):
+        self.assertEqual(self.doors(sha=self.other), self.NONE)   # a manual run with another series_sha
+        self.assertEqual(self.doors(branch='follow/y', sha=self.fix), self.NONE)   # the line approves its branch only
+        for name, built in {'another commit': self.other, 'a merge on top': self.merged}.items():
+            with self.subTest(name):
+                self.push(CFG['upstream_sync']['candidate'], built)
+                self.assertEqual(self.doors(built=built), self.NONE)
+        # A series that landed: the sync skips it and rebases onto new upstream code nobody read.
+        self.push(CFG['upstream_sync']['candidate'], self.candidate)
+        self.publish(self.line, base=self.candidate)
+        self.assertEqual(self.doors(), self.NONE)
+
+    def test_any_doubt_is_a_refusal(self):
+        self.assertEqual(self.route(RELEASE_SHA='')[0], {})   # preflight named no commit
+        self.git('-C', self.remote, 'update-ref', '-d', 'refs/heads/' + CFG['upstream_sync']['candidate'])
+        self.assertEqual(self.doors(), {'route': True, 'dispatcher': False, 'gate': False})
+        with unittest.mock.patch.object(ff, 'SYNC_REMOTE', f'file://{self.top}/gone/{{}}.git'):
+            self.assertEqual(self.doors(), self.NONE)
+        with unittest.mock.patch.object(ff.subprocess, 'run', side_effect=subprocess.TimeoutExpired('git', 90)):
+            self.assertIn('cannot be told', ff.landing_refused(CFG, ('follow/x', self.series), run=ff.subprocess.run))
+
+    def test_only_a_manual_landing_of_main_by_the_owner(self):
+        plain = dict(PUSH, inputs={'series_ref': '', 'series_sha': ''})
+        cases = {'the daily run': (dict(GITHUB_EVENT_NAME='schedule'), PUSH, dict(event='schedule')),
+                 'a manual run with no series': ({}, plain, dict(title='Fork follow upstream')),
+                 'another branch\'s workflow': (dict(GITHUB_REF='refs/heads/x', GITHUB_WORKFLOW_REF=f'{REPO}/{FOLLOW}@refs/heads/x'),
+                                                None, dict(branch='follow/x', run_branch='x')),
+                 'a stranger\'s run': (dict(GITHUB_ACTOR='someone'), None, dict(actor='someone')),
+                 'the rescue\'s re-run': (dict(GITHUB_TRIGGERING_ACTOR=ff.RESCUER), None, dict(triggering=ff.RESCUER))}
+        for name, (over, event, run) in cases.items():
+            with self.subTest(name):
+                self.assertEqual(self.route(event, **over)[0], {})
+                self.assertFalse(self.gated(event, **over)[0])
+                facts = {k: v for k, v in run.items() if k not in ('title', 'run_branch', 'branch')}
+                gh_run = dict(a_run(**{'event': 'workflow_dispatch', 'path': FOLLOW, 'branch': run.get('run_branch', 'main'),
+                                       **facts}), display_title=run.get('title', f'Landing {self.series} of follow/x'))
+                self.assertIsNotNone(ff.run_refused(CFG, FakeGitHub(), gh_run, landing=True))
+
+    def test_no_other_pool_ever_takes_a_job_of_the_sync(self):
+        for name, pool in POOLS.items():
+            with self.subTest(name):
+                self.assertFalse(self.gated(runner=f'{pool["label"]}-11')[0])
+        self.assertIsNotNone(ff.refused(CFG, self.follow_env(), self.event()))   # fork-tests' route
+        self.assertIsNotNone(ff.run_refused(CFG, FakeGitHub(), dict(   # the dispatcher for another pool, the sweep
+            a_run(event='workflow_dispatch', path=FOLLOW), display_title=f'Landing {self.series} of follow/x')))
+
+    def test_a_landing_is_hosted_when_the_mac_cannot_take_it(self):
+        old = T0 - CFG['beacon_fresh_seconds'] - 1
+        for name, kw in {'no slot': dict(beat=landing_beacon(0, why='memory short')), 'an old report': dict(beat=landing_beacon(at=old)),
+                         'an old report, fresh when preflight began': dict(beat=landing_beacon(at=old), FLEET_VARS_AT=str(old + 5)),
+                         'GitHub did not answer': dict(beat=landing_beacon(at=old), live=lambda: None),
+                         'an empty report': dict(beat=landing_beacon(at=old), live=lambda: ''),
+                         'an unreadable report': dict(beat='{'),
+                         'a dispatcher older than the rule': dict(beat=beacon(1)),
+                         'a Mac whose kit is behind': dict(beat=landing_beacon(kit='kit c95bc5ddd81a: HTTP Error 429')),
+                         'the setting is github': dict(FLEET_MODE='github')}.items():
+            with self.subTest(name):
+                self.assertEqual(self.route(**kw)[0], {})   # hosted at once: never None (no macOS), never a wait
+
+    def rescue(self, *jobs, **run):
+        gh = FakeGitHub()
+        gh.add(dict(a_run(**{'event': 'workflow_dispatch', 'path': FOLLOW, 'status': 'completed', 'conclusion': 'failure',
+                             **run}), display_title=f'Landing {self.series} of follow/x'), *jobs)
+        got, log = quiet(ff.rescue_release, CFG, {'RELEASE_RUN_ID': '5'}, gh, now=lambda: T0)
+        self.assertEqual(got, 0)
+        return gh.writes(), log
+
+    def test_a_landing_the_mac_did_not_finish_runs_once_more(self):
+        done = dict(status='completed', completed=T0 + 200)
+        slept = a_job(11, mac_labels('mac_build'), conclusion='cancelled', **done)
+        failed = a_job(11, mac_labels('mac_build'), runner='r', conclusion='failure', **done)
+        after = [a_job(12, [HOSTED], conclusion='failure', name=f'Release / {x}', **done) for x in ff.AFTER_MAC_JOBS]
+        after.append(a_job(14, [HOSTED], conclusion='failure', name='Report', **done))
+        red = a_job(15, [HOSTED], conclusion='failure', name='Release / Tests / Test (1)', **done)
+        again = [('POST', 'actions/runs/5/rerun')]   # the whole run: its failed jobs alone would not move main
+        self.assertEqual(self.rescue(slept, *after, conclusion='cancelled')[0], again)
+        self.assertEqual(self.rescue(failed, *after)[0], again)
+        published = a_job(16, [HOSTED], conclusion='success', name='Release / Publish release', **done)
+        hosted = a_job(11, ['macos-26'], conclusion='cancelled', **done)
+        for name, (jobs, run) in {
+                'another red': ((failed, red), {}), 'its own re-run': ((failed,), dict(attempt=2, triggering=ff.RESCUER)),
+                'the owner cancelled it': ((dict(failed, conclusion='cancelled'),), dict(conclusion='cancelled')),
+                'the Mac had no part': ((hosted,), {}), 'it published': ((failed, published), {})}.items():
+            with self.subTest(name):
+                self.assertEqual(self.rescue(*jobs, **run)[0], [])
+        self.publish('# ' + self.line)
+        self.assertEqual(self.rescue(failed)[0], [])   # the approval was withdrawn meanwhile
+
+
+class LiveReport(unittest.TestCase):
+    """The Mac's report read at the moment of routing (#2780 S2): a run's vars are fixed when it is created. Landing run
+    51876286663: the report was 5 s old when the run was created, 215 s when preflight began, 361 s when route ran."""
+
+    def read(self, titles, trouble=None):
+        calls, clock = [], [T0]
+
+        class GH:
+            def call(self, path, method='GET', data=None):
+                calls.append((method, path, data))
+                if trouble:
+                    raise trouble
+                return {} if method == 'POST' else {'workflow_runs': [{'display_title': x} for x in (titles.pop(0) if titles else [])]}
+        got, log = quiet(ff.live_beacon, CFG, GH(), now=lambda: clock[0],
+                         sleep=lambda s: clock.__setitem__(0, clock[0] + s), nonce=NONCE)
+        return got, calls, clock[0] - T0, log
+
+    def test_it_is_the_title_of_a_run_started_for_it(self):
+        got, calls, _, _ = self.read([['Fork fleet sweep', 'Mac report ffff: x'], [f'Mac report {NONCE}: {beacon(1)}']])
+        self.assertEqual(got, beacon(1))
+        self.assertEqual(calls[0], ('POST', 'actions/workflows/fork-fleet.yml/dispatches',
+                                    {'ref': 'main', 'inputs': {'report_for': NONCE}}))
+        self.assertEqual(self.read([[f'Mac report {NONCE}:']])[0], '')   # the variable is gone
+
+    def test_no_answer_is_bounded_and_said(self):
+        got, _, waited, log = self.read([])
+        self.assertIsNone(got)
+        self.assertLessEqual(waited, ff.REPORT_WAIT + 3)
+        self.assertIn('could not be read fresh', log)
+        self.assertIsNone(self.read([], trouble=http_error(403))[0])
+
+    def test_route_asks_only_when_its_own_copy_is_too_old(self):
+        def route(at, live):
+            asked = []
+            e = release_env(RELEASE_SHA=SHA, **{MAC['beacon']: beacon(1, at=at)})
+            got, _ = quiet(ff.route_release, CFG, e, PUSH, now=lambda: T0, nonce=NONCE, release_check=lambda c, s: None,
+                           live=lambda: asked.append(1) or live)
+            return got, len(asked)
+        mac, old = {k: mac_labels(k) for k in RELEASE_KEYS}, T0 - CFG['beacon_fresh_seconds'] - 1
+        self.assertEqual(route(T0 - 5, None), (mac, 0))
+        self.assertEqual(route(old, beacon(1, at=T0 - 20)), (mac, 1))
+        self.assertEqual(route(old, beacon(0)), ({}, 1))
+        self.assertEqual(route(old, beacon(1, at=old)), ({}, 1))   # the dispatcher is down: known, so GitHub-hosted
+        self.assertEqual(route(old, None), (None, 1))              # not known: left to a follow-up, as before
 
 
 class MacosFollow(unittest.TestCase):
@@ -6923,7 +7188,8 @@ class Wiring(unittest.TestCase):
     def test_the_upstream_sync_runs_on_github_hosted_runners_only(self):
         """Owner decision 2026-11-12: the upstream sync (fork-follow.yml, fork-checks.yml) and the sweep run on
         GitHub-hosted runners only, whatever CI_RUNNERS says: a literal hosted label, no expression, no fleet or
-        self-hosted label. The sync's release call passes a ref, so fork-tests' route never runs there (every routed
+        self-hosted label. One exception since 2026-12-26 (#2780): the two macOS jobs of a landing main approves; the
+        class Landing holds that each door lets those in and refuses every other one. The sync's release call passes a ref, so fork-tests' route never runs there (every routed
         job is then GitHub-hosted: test_runs_on_follows_the_setting_on_a_re_run, 'a release run')."""
         hosted = re.compile(r'(ubuntu|windows|macos)-(latest|[0-9]+(\.[0-9]+)?)(-arm)?')
         never = {'self-hosted'} | {p['label'] for p in CFG['pools']}
@@ -6940,6 +7206,16 @@ class Wiring(unittest.TestCase):
                     self.assertNotIn('${{', runs_on)
                     self.assertTrue(re.fullmatch(hosted, runs_on), runs_on)
                     self.assertNotIn(runs_on.lower(), never)
+        # In the release it calls, route's answer reaches the two macOS jobs only; every other job is a fixed hosted one.
+        by_route = {'desktop_mac_arm64': 'mac_build', 'verify_mac_signature': 'mac_verify'}
+        self.assertEqual(sorted(by_route.values()), sorted(RELEASE_KEYS))
+        for job, spec in self.release['jobs'].items():
+            with self.subTest(release_job=job):
+                where = str(spec.get('runs-on') or (spec.get('with') or {}).get('runner') or HOSTED)
+                if job in by_route:
+                    self.assertIn(f'needs.route.outputs.attempt == github.run_attempt && needs.route.outputs.{by_route[job]}', where)
+                else:
+                    self.assertTrue(re.fullmatch(hosted, where), where)
         self.assertEqual(self.release['jobs']['tests']['uses'], './.github/workflows/fork-tests.yml')
         self.assertEqual(self.release['jobs']['tests']['with']['ref'], '${{ needs.preflight.outputs.ref }}')
         # A release run passes a ref, so it never routes (every job on GitHub-hosted runners). A push to main never
@@ -7030,6 +7306,33 @@ class Wiring(unittest.TestCase):
         self.assertIn('inputs.after_run', job['if'])
         self.assertIn('!inputs.after_run', self.sweep['jobs']['sweep']['if'])
         self.assertIn('inputs[after_run]', self.release['jobs']['follow_up_end']['steps'][-1]['run'])
+
+    def test_the_landing_rule_matches_the_sync(self):
+        """What route, the dispatcher, the gate and the rescue know a landing by is what the sync writes (#2780)."""
+        sync = CFG['upstream_sync']
+        for script, line in (('fork-follow.sh', f'approval_file={sync["approvals"]}'),
+                             ('fork-follow-push.sh', f'CANDIDATE_BRANCH={sync["candidate"]}')):
+            with open(os.path.join(HERE, script)) as f:
+                self.assertIn(f'\n{line}\n', f.read())
+        self.assertEqual(self.follow['run-name'], "${{ inputs.series_sha && format('Landing {0} of {1}', inputs.series_sha, "
+                                                  "inputs.series_ref) || '' }}")
+        self.assertTrue(ff.LANDING_TITLE.fullmatch(f'Landing {SHA} of follow/x'))
+        self.assertEqual(self.release['jobs']['release_watch']['name'], ff.AFTER_MAC_JOBS[0])
+        self.assertEqual(self.release['jobs']['assemble']['name'], ff.AFTER_MAC_JOBS[1])
+        self.assertEqual(self.sweep[True]['workflow_run']['workflows'], [self.release['name'], self.follow['name']])
+        self.assertIn(f"github.event.workflow.path != '{sync['workflow']}'", self.sweep['jobs']['macos_follow']['if'])
+
+    def test_a_run_for_the_macs_report_only_has_a_title(self):
+        self.assertEqual(CFG['release']['report_workflow'], '.github/workflows/fork-fleet.yml')
+        self.assertEqual(self.sweep['run-name'], "${{ inputs.report_for && format('" + ff.REPORT_TITLE + "{0}: {1}', "
+                                                 f"inputs.report_for, vars.{MAC['beacon']}) || '' }}}}")
+        jobs = self.sweep['jobs']
+        self.assertIn('!inputs.report_for', jobs['sweep']['if'])
+        self.assertIn("github.event_name == 'workflow_run'", jobs['rescue_release']['if'])
+        self.assertIn("github.event_name == 'workflow_dispatch' && inputs.after_run", jobs['macos_follow']['if'])
+        self.assertEqual(set(jobs), {'sweep', 'rescue_release', 'macos_follow'})
+        self.assertIn('inputs.report_for', self.sweep['concurrency']['group'])   # never in the sweep's own queue
+        self.assertEqual(self.release['jobs']['route']['permissions'], {'actions': 'write'})
 
     def test_the_rescue_knows_the_release_route_and_reads_the_macs_heartbeat(self):
         self.assertEqual(self.release['jobs']['route']['name'], ff.ROUTE_JOB)
