@@ -2112,6 +2112,15 @@ class State(Case):
             return types.SimpleNamespace(pw_name=e.pw_name, pw_dir=home, pw_uid=e.pw_uid) if uid == UID else e
         return mock.patch.object(pwd, 'getpwuid', entry)
 
+    def test_a_swappable_home_gets_no_agent_or_growth_history(self):
+        home = self.loose_home()
+        self.m.agent(None, 200, unit='t3code-claude-writer-00000001.scope')
+        # The safe password database home can hold a cache but cannot vouch for the state path under HOME.
+        _, d = self.facts('--kind', 'test', '--fresh', env={'HOME': home})
+        with mock.patch.dict(os.environ, HOME=home):
+            hf.record_decision(os.path.join(home, '.local', 'state', 'heavy'), 'test', d)
+        self.assertEqual(os.listdir(home), [])
+
     def test_a_taken_temporary_cache_name_falls_back_to_a_private_folder_in_the_home(self):
         # #951 point 2: another user can make <tmp>/heavy-facts-<uid> (or a file of that name) before this user
         # does; heavy refused it and ran without a cache, so every call started "elevated" and a --mb ask was never
@@ -2736,6 +2745,22 @@ class AgentCosts(Case):
         d = self.facts('--kind', WRITER, '--fresh', now=LATER)[1]
         self.assertEqual(self.file()['runs'][WRITER][-1], {'mb': 224, 'atMs': LATER_S * 1000})
         self.assertEqual(d['memory']['costMb'], learned_mb([320] + [200] * (RUNS_TO_LOWER - 1) + [224], WRITER))
+
+    def test_the_first_job_records_both_answers_and_later_facts_sample_the_queue(self):
+        state = os.path.dirname(self.state())
+        _, d = self.facts('--kind', 'test', '--fresh')
+        self.assertFalse(os.path.exists(state))
+        self.assertIs(hf.record_decision(state, 'test', d), False)
+        self.assertEqual(os.stat(state).st_mode & 0o777, 0o700)
+        _, again = self.facts('--kind', 'test', '--fresh')
+        hf.record_decision(state, 'test', again)
+        with open(os.path.join(state, 'growth-decisions.jsonl')) as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual(
+            [(r['on'], r['admit'], r['otherAdmit'], r['owedMb'], r['otherOwedMb']) for r in rows],
+            [(False, True, True, 0, 0)] * 2,
+        )
+        self.assertEqual(read_json(os.path.join(state, 'agent-growth.jsonl'))['waiting'], 0)
 
     def test_growth_blocks_switch_on_the_same_reading_with_a_live_job(self):
         for i in range(2):

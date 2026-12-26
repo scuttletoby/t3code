@@ -1845,7 +1845,16 @@ def _write_agent_runs(path, runs, live):
     os.replace(tmp, path)
 
 
-def learn_agents(rule, path, seen, notes, now_s=None):
+def writable_state_home():
+    """State follows HOME. A safe fallback home for the cache cannot authorize writes to an unsafe HOME."""
+    fd, home = open_home()
+    if fd is None:
+        return False
+    os.close(fd)
+    return home == os.path.realpath(os.path.expanduser('~'))
+
+
+def learn_agents(rule, path, seen, notes, now_s=None, *, write=True):
     """#882 D5, the kit's half: this user's agents cost what agents here really use, learned as the server's slot
     gate learns them (cr.learned_agent_mb), each kind from its own runs. `seen`: {scope folder: {kind, mb}} of this
     read, only scopes whose unit names their kind (agent_unit: the units the gate learns from), mb the scope's
@@ -1858,7 +1867,7 @@ def learn_agents(rule, path, seen, notes, now_s=None):
     file that cannot be written learns nothing this time."""
     runs, live, writable = read_agent_runs(rule, path, notes)
     now_s = math.floor(time.time() if now_s is None else now_s)
-    if writable and (seen or live):
+    if write and writable and (seen or live):
         try:
             hfold.private_folders(os.path.dirname(path))
             lock = os.open(path + '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -1928,7 +1937,7 @@ def learn_agents(rule, path, seen, notes, now_s=None):
     return costs
 
 
-def record_sample(path, record, now_s=None):
+def record_sample(path, record, now_s=None, *, make_state=False):
     """Bounded growth recorder. Time-limit the periodic samples only, never a queue decision."""
     try:
         try:
@@ -1938,7 +1947,9 @@ def record_sample(path, record, now_s=None):
             if st.st_size > AGENT_GROWTH_MAX_BYTES:
                 os.replace(path, path + '.1')
         except FileNotFoundError:
-            hfold.private_folders(os.path.dirname(path))
+            # Only a job check can initialize state. A periodic facts sample may use an existing folder.
+            if make_state:
+                hfold.private_folders(os.path.dirname(path))
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
         try:
             os.write(fd, (json.dumps(record, separators=(',', ':')) + '\n').encode())
@@ -1953,9 +1964,20 @@ def record_decision(state_dir, kind, d):
     if not isinstance(d, dict) or not isinstance(d.get('growth'), dict) or not isinstance(d.get('memory'), dict):
         return None
     growth = d['growth']
-    record_sample(os.path.join(state_dir, 'growth-decisions.jsonl'),
-                  dict(growth, atS=int(time.time()), kind=kind, level=d.get('level'),
-                       costMb=d['memory'].get('costMb'), admit=d.get('free'), owedMb=d['memory'].get('owedMb')))
+    if writable_state_home():
+        record_sample(
+            os.path.join(state_dir, 'growth-decisions.jsonl'),
+            dict(
+                growth,
+                atS=int(time.time()),
+                kind=kind,
+                level=d.get('level'),
+                costMb=d['memory'].get('costMb'),
+                admit=d.get('free'),
+                owedMb=d['memory'].get('owedMb'),
+            ),
+            make_state=True,
+        )
     return growth.get('on') is True and growth.get('otherAdmit') is False
 
 
@@ -2102,10 +2124,20 @@ def read_machine(rule, where, carry, now):
     if empty:
         notes.append(f'{len(empty)} empty scope(s) not counted (no process left: cgroup.events populated 0; '
                      f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
-    if mine and where.get('agentRuns'):         # #882 D5: what this user's agents really use (their own scopes)
-        learned = dict(learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes, now.timestamp()))
-        other = learn_agents(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_RUNS_OTHER_FILE),
-                             seen_other, learned_notes, now.timestamp())
+    write_history = False
+    if mine and where.get('agentRuns'):  # #882 D5: what this user's agents really use (their own scopes)
+        write_history = writable_state_home()
+        learned = dict(
+            learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes, now.timestamp(), write=write_history)
+        )
+        other = learn_agents(
+            rule,
+            os.path.join(os.path.dirname(where['agentRuns']), AGENT_RUNS_OTHER_FILE),
+            seen_other,
+            learned_notes,
+            now.timestamp(),
+            write=write_history,
+        )
         for piece in untagged:
             own = ((other.get(piece['kind']) or {}).get('projects') or {}).get(piece.get('project'))
             if cr.is_num(own):          # only a project with AGENT_RUNS_TO_LOWER runs of its untagged agents
@@ -2173,7 +2205,7 @@ def read_machine(rule, where, carry, now):
                 'queue': {'running': running, 'waiting': waiting, 'agents': agents}}
     readings['pressure'] = {g: cr.level(rule, dict(readings['facts'], boxPsi=box_psi[g]),
                                         (carry or {}).get(g), readings['atMs'])[1] for g in ('agent', 'job')}
-    if mine and where.get('agentRuns'):
+    if write_history:
         box_mb = scope_demand(host, agent_box) if agent_box else None
         record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), seen, agents,
                       now.timestamp(), box_mb, m.get('availableMb'), seen_other, readings['pressure']['job']['level'],
