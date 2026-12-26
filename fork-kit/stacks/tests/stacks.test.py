@@ -14,7 +14,7 @@ LIB = os.path.join(KIT, 'lib')
 sys.path.insert(0, LIB)
 
 import stacks as S  # noqa: E402
-from stacks import cli  # noqa: E402
+from stacks import cli, docker as D  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(KIT), 'common'))
 import free_contract as fc  # noqa: E402
@@ -341,6 +341,129 @@ class Busy(WithMachineFile):
             verdict, reason, _ = fc.ask(str(script))
         self.assertEqual(verdict, 'busy')
         self.assertIn('stack x held by agent-1', reason)
+
+
+class MemUsedMb(unittest.TestCase):
+    """Docker.mem_used_mb: real Docker.run/mem_used_mb with run_child faked at the subprocess boundary."""
+
+    def docker_with(self, responder):
+        calls = []
+
+        def fake_run(argv, **kw):
+            self.assertEqual(argv[0], 'docker')
+            args = argv[1:]
+            calls.append(args)
+            rc, out, err = responder(args)
+            return subprocess.CompletedProcess(argv, rc, out, err)
+
+        p = mock.patch.object(D, 'run_child', side_effect=fake_run)
+        p.start()
+        self.addCleanup(p.stop)
+        return D.Docker(), calls
+
+    def test_one_gone_container_does_not_hide_the_others(self):
+        running = {'a': '128MiB / 16GiB', 'b': '1.5GiB / 16GiB'}
+
+        def respond(args):
+            if args[0] == 'stats':
+                asked = args[4:]
+                if any(n not in running for n in asked):
+                    return 1, '', 'Error response from daemon: No such container: gone'
+                return 0, ''.join(f'{n} {running[n]}\n' for n in asked), ''
+            if args[0] == 'ps':
+                return 0, '\n'.join(running) + '\n', ''
+            raise AssertionError(f'unexpected docker args: {args}')
+
+        docker, calls = self.docker_with(respond)
+        self.assertEqual(docker.mem_used_mb(['a', 'b', 'gone']), {'a': 128, 'b': 1536})
+        self.assertEqual(docker.mem_used_mb(['a', 'b', 'gone']), {'a': 128, 'b': 1536})
+        stats_asked = [c[4:] for c in calls if c[0] == 'stats']
+        self.assertEqual(stats_asked, [['a', 'b', 'gone'], ['a', 'b'], ['a', 'b', 'gone'], ['a', 'b']])
+
+    def test_a_container_going_between_retries_still_reads_the_rest(self):
+        running = {'a': '64MiB / 16GiB', 'b': '256MiB / 16GiB', 'gone2': '32MiB / 16GiB'}
+        ps_seen = 0
+
+        def respond(args):
+            nonlocal ps_seen
+            if args[0] == 'stats':
+                asked = args[4:]
+                if any(n not in running for n in asked):
+                    return 1, '', 'Error response from daemon: No such container'
+                return 0, ''.join(f'{n} {running[n]}\n' for n in asked), ''
+            if args[0] == 'ps':
+                ps_seen += 1
+                out = '\n'.join(running) + '\n'
+                if ps_seen == 1:
+                    running.pop('gone2')
+                return 0, out, ''
+            raise AssertionError(f'unexpected docker args: {args}')
+
+        docker, calls = self.docker_with(respond)
+        self.assertEqual(docker.mem_used_mb(['a', 'b', 'gone1', 'gone2']), {'a': 64, 'b': 256})
+        stats_asked = [c[4:] for c in calls if c[0] == 'stats']
+        self.assertEqual(stats_asked, [['a', 'b', 'gone1', 'gone2'], ['a', 'b', 'gone2'], ['a', 'b']])
+
+    def test_retries_stop_at_a_fixed_limit_and_raise_when_still_incomplete(self):
+        # One more container vanishes between every ps and stats call, past the fixed retry limit.
+        gone_queue = ['g2', 'g3', 'g4']
+        running = {'a': '128MiB / 16GiB', 'g2': '10MiB / 16GiB', 'g3': '10MiB / 16GiB', 'g4': '10MiB / 16GiB'}
+
+        def respond(args):
+            if args[0] == 'stats':
+                asked = args[4:]
+                if any(n not in running for n in asked):
+                    return 1, '', 'Error response from daemon: No such container'
+                return 0, ''.join(f'{n} {running[n]}\n' for n in asked), ''
+            if args[0] == 'ps':
+                out = '\n'.join(running) + '\n'
+                if gone_queue:
+                    running.pop(gone_queue.pop(0))
+                return 0, out, ''
+            raise AssertionError(f'unexpected docker args: {args}')
+
+        docker, calls = self.docker_with(respond)
+        with self.assertRaisesRegex(S.StackError, r'docker stats could not read'):
+            docker.mem_used_mb(['a', 'g1', 'g2', 'g3', 'g4'])
+        self.assertEqual(len([c for c in calls if c[0] == 'stats']), D.STATS_TRIES)
+
+    def test_unreadable_running_container_raises_unlike_zero_mb(self):
+        running = {'zero': '0B / 16GiB', 'unreadable': '-- / --'}
+
+        def respond(args):
+            if args[0] == 'stats':
+                return 0, ''.join(f'{n} {running[n]}\n' for n in args[4:]), ''
+            if args[0] == 'ps':
+                return 0, '\n'.join(running) + '\n', ''
+            raise AssertionError(f'unexpected docker args: {args}')
+
+        docker, calls = self.docker_with(respond)
+        self.assertEqual(docker.mem_used_mb(['zero']), {'zero': 0})
+        with self.assertRaisesRegex(S.StackError, r'unreadable'):
+            docker.mem_used_mb(['zero', 'unreadable'])
+        self.assertEqual(len([c for c in calls if c[0] == 'stats']), 1 + D.STATS_TRIES)
+
+    def test_docker_down_raises_stack_error(self):
+        docker, calls = self.docker_with(
+            lambda args: (1, '', 'Cannot connect to the Docker daemon at unix:///var/run/docker.sock')
+        )
+        with self.assertRaisesRegex(S.StackError, r'Cannot connect to the Docker daemon'):
+            docker.mem_used_mb(['a', 'b'])
+        self.assertEqual([c[0] for c in calls], ['stats', 'ps'])
+
+    def test_only_gone_names_returns_empty_after_confirming_none_run(self):
+        def respond(args):
+            if args[0] == 'stats':
+                return 1, '', 'Error response from daemon: No such container: gone1'
+            if args[0] == 'ps':
+                return 0, '', ''
+            raise AssertionError(f'unexpected docker args: {args}')
+
+        docker, calls = self.docker_with(respond)
+        self.assertEqual(docker.mem_used_mb([]), {})
+        self.assertEqual(calls, [])
+        self.assertEqual(docker.mem_used_mb(['gone1', 'gone2']), {})
+        self.assertEqual([c[0] for c in calls], ['stats', 'ps'])
 
 
 if __name__ == '__main__':
