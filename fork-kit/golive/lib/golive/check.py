@@ -504,6 +504,13 @@ SSH_OK_HELP = ('go on although SSH sessions hold connections to the T3 port (a T
                'start a server of its own while T3 is stopped; a switch stops such servers)')
 
 
+def _seconds(text):
+    value = int(text)
+    if value <= 0:
+        raise ValueError(text)
+    return value
+
+
 def main(argv, out=sys.stdout, err=sys.stderr):
     parser = argparse.ArgumentParser(prog='t3-golive', description='Move a T3 boot service to a new build.')
     sub = parser.add_subparsers(dest='command', required=True)
@@ -602,11 +609,25 @@ def main(argv, out=sys.stdout, err=sys.stderr):
                    help='the published release tag (v<version>) or its exact version')
     p = sub.add_parser('pause', help='stop new starts here (the machine\'s preHooks) until `t3-golive resume`',
                        description='Run the machine file\'s preHooks, the jobs that start agents here, and keep the '
-                                   'pause marker <stateDir>/paused.json until `t3-golive resume`, or the post hooks '
-                                   'of a golive run, end it. Safe to run twice (the first marker stays). Prints the '
+                                   'pause marker <stateDir>/paused.json until `t3-golive resume` ends it, or its own '
+                                   'end below. A golive run inside the pause does not end it. Waits for a paused job '
+                                   'that still runs as long as systemd lets it run. Safe to run twice. Prints the '
                                    'T3 wait (a file wait on the marker, until gone) that wakes a thread at its end: '
                                    'a wait is not background work, so it never holds a switch, as a shell loop does.')
     p.add_argument('--reason', required=True, help='why new starts are paused (kept in the marker)')
+    p.add_argument('--owner', metavar='UNIT', help='the user unit that will end the pause: when that unit is gone '
+                                                   'without `resume` or a hand-over, starts are resumed by themselves')
+    p.add_argument('--max-seconds', type=_seconds, metavar='N', help='and so they are after this time at the latest')
+    p = sub.add_parser('pause-hand-over', help='a pause with an owner goes on under the next step',
+                       description='Give a pause that has an owner or a longest time to the next step, so the end of '
+                                   'the owner does not end it: to a user unit that runs now (--to), or to a step '
+                                   'without one yet (--next, only with --max-seconds), whose own `pause --owner` then '
+                                   'takes it. Without --max-seconds the longest time stays as it was.')
+    to = p.add_mutually_exclusive_group(required=True)
+    to.add_argument('--to', metavar='UNIT', help='the user unit that owns the pause from now on')
+    to.add_argument('--next', metavar='STEP', help='what comes next, in words (kept in the marker)')
+    p.add_argument('--max-seconds', type=_seconds, metavar='N', help='end it by itself this long from now')
+    sub.add_parser('pause-watch', help=argparse.SUPPRESS)  # its own unit (pause.WATCH_UNIT)
     sub.add_parser('resume', help='end `t3-golive pause`: run the postHooks; the marker goes when each ran ok',
                    description='Run the machine file\'s postHooks and remove the pause marker once every one ran ok. '
                                'Refused while a golive run is between its own pre and post hooks (they end it).')
@@ -645,10 +666,10 @@ def main(argv, out=sys.stdout, err=sys.stderr):
         print(f't3-golive: {args.command}: the machine file pins no golive.targetVersion: name the build '
               f'({"`stage <version>`" if args.command == "stage" else "--target <version>"})', file=err)
         return 1
-    if args.command in ('pause', 'resume'):  # the machine's own jobs, never T3: no adapter, no run lock
-        from golive import coldcopy, pause
-        return pause.main(args.command, cfg, lambda path: coldcopy._run_command(path, cfg.home, coldcopy.HOOK_TIMEOUT),
-                          getattr(args, 'reason', None), out, err)
+    if args.command in ('pause', 'pause-hand-over', 'pause-watch', 'resume'):  # the machine's own jobs, never T3
+        from golive import coldcopy, pause  # no run lock; an adapter only for a unit's state
+        return pause.main(args, cfg, lambda path: coldcopy._run_hook(path, cfg.home, coldcopy.HOOK_TIMEOUT),
+                          osadapter.for_this_os, out, err)
     if args.command == 'stage':
         from golive import stage
         try:
