@@ -5922,6 +5922,7 @@ describe("ClaudeAdapter skills, steering & model/selection updates", () => {
             at: "start",
           },
         });
+      Object.assign(opus, { model: "gateway-opus" }); // Fork: only follow an unlisted model
       const restricted = yield* makeClaudeHarness();
       yield* restricted.startTurn("Hello.", { modelSelection: fable });
       yield* restricted.claude.emitAll([
