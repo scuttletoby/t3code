@@ -290,6 +290,28 @@ its scope as a job).
   queued job runs,
   later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
   refused with none running (a 20 s hold of that check is no such refusal), for 30 s at most.
+- **One tiny job per reservation (#2805).** The optional `heavy.queue.tinyPass` setting accepts `"off"` (default),
+  `"log"` or `"on"`. Start with a full day on `"log"`. Check `heavy waits --tiny --days 1 --json` before choosing
+  `"on"`. There is no automatic switch. Use `"off"` to stop new passes. Existing processes keep their settings.
+  - At most one job with a reservation up to 256 MB may pass at a time in this slice. Allow 1,024 MB for it,
+    including any learned charge or minimum. Keep every earlier share and class place, and require room for
+    every reservation beside that allowance once the running jobs end. Only a known budget shortage can be
+    covered, using running jobs in this slice alone. The real capacity check must still admit the job at normal
+    pressure and within that allowance. There is no exception for another slice, a custom admit command,
+    low swap, mixed ticket versions or modes, `--first` or a job that must run alone.
+  - The queue issues one credit per ticket and consumes each affected reservation's credit under lock before
+    a pass. A missing or damaged credit closes the exception. A crash partway through can lose a credit.
+    A fresh queue starts empty. No duration history is needed. A long run keeps its ordinary charge and
+    prevents another pass. A change in outside load or a larger actual demand can still affect a later start.
+  - Log mode leaves admission unchanged. It uses the last budget refusal for a proposal without issuing a
+    speculative capacity check that could set a shared hold. It keeps one proposal outstanding until that
+    ticket leaves. The private rotating `tiny-passes.jsonl` records ticket IDs, order, blockers, shares,
+    pressure, class settings, starts and ends. The report uses the actual duration at the proposed start.
+    `earlierSeconds` sums estimated savings on completed proposals. `possibleDelays` counts reservations whose
+    start would overlap without the full allowance left. In on mode it counts reservations still waiting
+    alongside the passer after the original running jobs ended. These are warnings, not causal measurements.
+    Missing starts, ends or prices count as `unknown`, including a ticket that gave up. Check those and changes
+    in pressure before enabling. Update the kit before adding this key because older readers reject it.
 - **CI priority (#2673).** A job without `--first` counts as CI only when heavy runs in a CI runner's job
   (`GITHUB_ACTIONS=true` and any non-empty `RUNNER_TRACKING_ID`, `GITHUB_RUN_ID` or `RUNNER_NAME`, so wrappers that
   strip `RUNNER_TRACKING_ID` to avoid runner job-end `SIGKILL` still count) **and** its caller is outside every T3
@@ -345,6 +367,7 @@ The optional `queue` object in the machine file's `heavy` section; without the f
       "pressureSome60": 10,
       "passLimitSeconds": 600,
       "passLimitJobs": 10,
+      "tinyPass": "off",
       "firstKinds": [],
       "restartableKinds": [],
       "ciFirstSeconds": 1800,
