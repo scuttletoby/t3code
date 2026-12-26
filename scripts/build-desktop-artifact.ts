@@ -4409,11 +4409,10 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
     yield* validateMacPackagedPayload({ stageDistDir, verbose: options.verbose });
   }
 
-  const copiedArtifacts = yield* copyDesktopBuildArtifacts(
-    stageDistDir,
-    options.outputDir,
-    options.target === "dir",
-  );
+  const copiedArtifacts = yield* copyDesktopBuildArtifacts(stageDistDir, options.outputDir, {
+    includeDirectories: options.target === "dir",
+    keepSource: options.keepStage,
+  });
 
   if (copiedArtifacts.length === 0) {
     return yield* new DesktopBuildNoArtifactsProducedError({
@@ -4438,7 +4437,7 @@ const buildDesktopArtifact = Effect.fn("buildDesktopArtifact")(function* (
 export const copyDesktopBuildArtifacts = Effect.fn("copyDesktopBuildArtifacts")(function* (
   stageDistDir: string,
   outputDir: string,
-  includeDirectories = false,
+  options: { readonly includeDirectories: boolean; readonly keepSource: boolean },
 ) {
   const fs = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
@@ -4449,22 +4448,32 @@ export const copyDesktopBuildArtifacts = Effect.fn("copyDesktopBuildArtifacts")(
   for (const { name: entry, type } of stageEntries) {
     const from = path.join(stageDistDir, entry);
     const kind = yield* resolveEntryType(fs, from, type).pipe(Effect.orElseSucceed(() => null));
-    if (kind !== "File" && !(includeDirectories && kind === "Directory")) continue;
+    if (kind !== "File" && !(options.includeDirectories && kind === "Directory")) continue;
 
     const to = path.join(outputDir, entry);
     // Replace whatever a reused output dir already holds at this path. fs.cp refuses to
     // overwrite a directory with a file or a file with a directory, and only merges into
     // an existing directory, so a stale entry of either type must go first.
     yield* fs.remove(to, { recursive: true, force: true });
-    yield* Effect.tryPromise({
-      try: () =>
-        NodeFSP.cp(from, to, {
-          recursive: true,
-          force: true,
-          verbatimSymlinks: true,
-        }),
-      catch: (cause) => new DesktopBuildArtifactCopyError({ from, to, cause }),
-    });
+    // Node cannot clone files on macOS (COPYFILE_FICLONE writes a full copy), so move them.
+    // A move fails when the output is on another disk; the source is then intact to copy.
+    const moved =
+      !options.keepSource &&
+      (yield* fs.rename(from, to).pipe(
+        Effect.as(true),
+        Effect.orElseSucceed(() => false),
+      ));
+    if (!moved) {
+      yield* Effect.tryPromise({
+        try: () =>
+          NodeFSP.cp(from, to, {
+            recursive: true,
+            force: true,
+            verbatimSymlinks: true,
+          }),
+        catch: (cause) => new DesktopBuildArtifactCopyError({ from, to, cause }),
+      });
+    }
     copiedArtifacts.push(to);
   }
 
