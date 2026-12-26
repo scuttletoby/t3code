@@ -48,9 +48,13 @@ separate seam announcement on `packages/contracts/src/settings.ts`).
   line the fork adds to an upstream file beyond the seam lines pinned in the seam list
   ([`.github/fork-seams.json`](../../.github/fork-seams.json), with each upstream file's entry in its
   own file under [`docs/fork/seams/`](seams/README.md)), with or without a comment, in every
-  upstream file, listed or not. It runs on every pull request (Fork tests, "Workflow lint and
-  upstream drift") and in fork-follow before and after each rebase, against the upstream commit
-  the series sits on. A pull request is judged by its base's list, never by its own: a new seam,
+  upstream file, listed or not. For every in-repository pull request and its head runs, Fork tests
+  runs "Check pull request seams" in "Workflow lint and upstream drift". It compares the merge
+  commit with its first parent (`--no-upstream HEAD^1 HEAD`). An unlisted addition or loss fails
+  that job even on the owner's light lane. The separate full-history check in Fork checks still
+  runs at night on main for that lane and on the pull request for other authors. Fork-follow checks
+  the whole series against upstream before and after each rebase.
+  A pull request is judged by its base's list, never by its own: a new seam,
   `pending` or `forkFiles` entry counts once the owner merges it (a new seam line takes two pull
   requests, [below](#adding-a-seam-line)). Its own list is only parsed: a malformed one (bad JSON,
   an unknown or duplicate key, a `files` or `pending` key that is not a plain repository path, a
