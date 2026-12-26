@@ -297,6 +297,72 @@ class Publish(PublishBase):
         self.assertRaisesRegex(M.Refused, 'test', M.run_gh, ['gh', 'release', 'list'])
 
 
+class Issue2807ReleaseConflict(PublishBase):
+    def test_a_rebuilt_pom_is_refused_before_even_the_jar_is_uploaded(self):
+        self.lock([])
+        old = b'<original/>'
+        self.release[f'{sha(old)}-core-1.0.pom'] = old
+        with self.assertRaises(M.Refused) as refused:
+            self.publish()
+        for detail in ('jars', f'{V}/core-1.0.pom', sha(old), sha(POM), 'original bytes', 'new version'):
+            self.assertIn(detail, str(refused.exception))
+        self.assertEqual(self.uploaded, [])
+        self.assertEqual(self.read_lock()['files'], [])
+
+    def test_the_same_bytes_after_a_stop_need_only_the_missing_upload(self):
+        self.lock([])
+        self.release[f'{sha(JAR)}-core-1.0.jar'] = JAR
+        self.publish()
+        self.assertEqual(self.uploaded, [f'{sha(POM)}-core-1.0.pom'])
+        self.assertEqual(self.paths(), [(r['path'], r['sha256']) for r in self.rows()])
+
+    def test_an_unfinished_upload_of_other_bytes_reserves_the_name(self):
+        self.lock([])
+        name = f'{sha(b"original")}-core-1.0.jar'
+        self.release[name] = b''
+        self.states[name] = 'starter'
+        with self.assertRaisesRegex(M.Refused, 'never reused'):
+            self.publish()
+        self.assertEqual(self.uploaded, [])
+
+    def test_a_locked_jar_can_be_repaired_even_with_other_bytes_on_the_release(self):
+        self.lock([dict(row, release='jars') for row in self.rows()])
+        self.release[f'{sha(POM)}-core-1.0.pom'] = POM
+        self.release[f'{sha(b"other")}-core-1.0.jar'] = b'other'
+        self.publish()
+        self.assertEqual(self.uploaded, [f'{sha(JAR)}-core-1.0.jar'])
+
+    def test_a_lock_row_can_account_for_the_same_filename_in_another_group(self):
+        other = {'path': 'net/example/core/1.0/core-1.0.jar', 'sha256': sha(b'other')}
+        self.lock([other])
+        self.release[M.asset_name(other)] = b'other'
+        self.publish()
+        self.assertIn((f'{V}/core-1.0.jar', sha(JAR)), self.paths())
+        self.assertEqual(self.release[M.asset_name(other)], b'other')
+
+    def test_a_lock_row_only_explains_the_asset_on_its_own_release(self):
+        other = {'path': 'net/example/core/1.0/core-1.0.jar', 'sha256': sha(b'other'), 'release': 'older'}
+        self.lock([other])
+        self.release[M.asset_name(other)] = b'other'
+        with self.assertRaisesRegex(M.Refused, 'never reused'):
+            self.publish()
+        self.assertEqual(self.uploaded, [])
+
+    def test_a_listed_older_release_can_block_creation_of_the_new_one(self):
+        self.lock([dict(self.rows()[0], release='jars')], release='next')
+        self.release[f'{sha(b"old")}-core-1.0.pom'] = b'old'
+        with self.assertRaisesRegex(M.Refused, 'jars'):
+            self.publish()
+        self.assertEqual((self.created, self.uploaded), ([], []))
+
+    def test_only_a_whole_filename_after_a_sha256_matches(self):
+        self.lock([])
+        self.release[f'{sha(b"old")}-other-core-1.0.jar'] = b'old'
+        self.release[f'{"z" * 64}-core-1.0.jar'] = b'old'
+        self.publish()
+        self.assertEqual(len(self.uploaded), 2)
+
+
 class Issue1324KilledDownloads(Base):
     """Source issue #1324: a killed download leaves .part-* files nothing removes; a cache file another runner removes
     between the check and the copy turns the job red."""
