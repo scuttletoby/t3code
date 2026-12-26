@@ -3,13 +3,13 @@
 run    one backup: the newest snapshot of each configured mount, bound read-only over that mount in a private mount
        namespace, then `restic backup` of the configured paths with an upload limit. Refuses a snapshot older than
        its maxAgeHours, a missing mustExist file and a missing repository (it never creates one). Writes the stamp
-       file only when restic saved a complete snapshot. It has no forget, prune or delete path.
+       file only when restic saved a complete snapshot. It never prunes the repository.
 verify restore the verifyPaths of the newest backup to a temporary folder, compare sha256 with the snapshot it was
        made from, open each restored SQLite database (quick_check) and read each .sql.gz dump to its end.
 init   create the repository (once, by hand).
 Plain Python 3 standard library; runs as root.
 """
-import datetime, fcntl, gzip, hashlib, json, os, re, shutil, sqlite3, subprocess, sys, tempfile, time
+import contextlib, datetime, fcntl, gzip, hashlib, json, os, re, shutil, sqlite3, stat, struct, subprocess, sys, tempfile, time
 
 from . import config
 
@@ -58,7 +58,9 @@ def newest_snapshot(snap, now):
     return name, os.path.join(snap['dir'], name)
 
 
-BIND_SCRIPT = ('set -e; m="$1"; shift; while [ "$1" != "--" ]; do "$m" --bind "$1" "$2"; '
+BIND_SCRIPT = ('set -e; m="$1"; shift; while [ "$1" != "--" ]; do '
+               '[ "$(readlink -e -- "$2")" = "$2" ] || { echo "unsafe or missing mount: $2" >&2; exit 2; }; '
+               '"$m" --bind "$1" "$2"; '
                '"$m" -o remount,bind,ro "$2"; shift 2; done; shift; exec "$@"')
 
 
@@ -81,10 +83,67 @@ def cmd_run(cfg):
         return run_locked(cfg)
 
 
+@contextlib.contextmanager
+def temporary_snapshot(snap):
+    """Pin the source by fd. Only remove the snapshot this run made in its private staging directory."""
+    mount, folder = snap['mount'], snap['dir']
+    name = 'offsite-' + os.urandom(16).hex()
+    flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
+    parent = os.open(folder, flags)
+    try:
+        st = os.fstat(parent)
+        if st.st_uid != 0 or st.st_mode & 0o077 or os.path.realpath(folder) != folder:
+            raise SystemExit(f'offsite-backup: {folder} must be a private root-owned directory')
+        if os.listdir(parent):
+            raise SystemExit(f'offsite-backup: {folder} is not empty, inspect the previous run before retrying')
+        src = os.open(mount, flags)
+        try:
+            if os.readlink(f'/proc/self/fd/{src}') != mount or os.fstat(src).st_ino != 256:
+                raise SystemExit(f'offsite-backup: {mount} must be a btrfs subvolume root without links')
+            # linux/btrfs.h: SNAP_CREATE_V2, vol_args_v2 (fd, transid, SUBVOL_RDONLY, unused, name)
+            args = bytearray(4096)
+            struct.pack_into('=qQQ32x64s', args, 0, src, 0, 2, name.encode())
+            fcntl.ioctl(parent, 0x50009417, args)
+        finally:
+            os.close(src)
+        try:
+            yield name, os.path.join(folder, name)
+        finally:
+            # SNAP_DESTROY, vol_args (unused fd, name). Never resolve a path supplied by the data owner.
+            args = bytearray(4096)
+            struct.pack_into('=8x64s', args, 0, name.encode())
+            fcntl.ioctl(parent, 0x5000940f, args)
+    finally:
+        os.close(parent)
+
+
 def run_locked(cfg):
+    try:
+        with contextlib.ExitStack() as stack:
+            code = save(cfg, stack)
+    except OSError as e:
+        say(f'backup or snapshot cleanup failed: {e}')
+        return 2
+    if code != 0:
+        say(f'backup failed (exit {code}); stamp not written')
+        return code
+    os.makedirs(os.path.dirname(cfg['stampFile']), exist_ok=True)
+    tmp = cfg['stampFile'] + '.tmp'
+    with open(tmp, 'w') as f:
+        f.write(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') + '\n')
+    os.replace(tmp, cfg['stampFile'])
+    say('done; stamp written')
+    return 0
+
+
+def save(cfg, stack):
     picked, tags, binds = {}, [], []
-    for snap in cfg['snapshots']:
-        name, path = newest_snapshot(snap, NOW())
+    # A parent snapshot has an empty stub for each nested subvolume. Bind parent first.
+    for snap in sorted(cfg['snapshots'], key=lambda x: x['mount'].count('/')):
+        if snap.get('onDemand'):
+            name, path = stack.enter_context(temporary_snapshot(snap))
+        else:
+            name, path = newest_snapshot(snap, NOW())
         picked[snap['mount']] = path
         tags.append(f'source:{snap["mount"]}={name}')
         binds += [path, snap['mount']]
@@ -92,7 +151,12 @@ def run_locked(cfg):
     for m in cfg['mustExist']:
         src = source_path(m['path'], cfg['snapshots'], picked)
         try:
-            size = os.stat(src).st_size
+            st = os.lstat(src)
+            entry = config.mount_of(m['path'], cfg['snapshots'])
+            if not stat.S_ISREG(st.st_mode) or (entry and entry.get('onDemand') and os.path.realpath(src) != src):
+                say(f'{m["path"]} must be a regular file without links')
+                return 2
+            size = st.st_size
         except OSError:
             say(f'{m["path"]} is missing: refusing to save a backup without it')
             return 2
@@ -111,17 +175,7 @@ def run_locked(cfg):
     if binds:   # every file of a mount from one instant, recorded under its real path
         argv = [UNSHARE, '--mount', '--propagation', 'private', '--', '/bin/sh', '-c', BIND_SCRIPT, 'sh', MOUNT] \
             + binds + ['--'] + argv
-    code = backup(argv, restic_env(cfg))
-    if code != 0:
-        say(f'backup failed (exit {code}); stamp not written')
-        return code
-    os.makedirs(os.path.dirname(cfg['stampFile']), exist_ok=True)
-    tmp = cfg['stampFile'] + '.tmp'
-    with open(tmp, 'w') as f:
-        f.write(datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ') + '\n')
-    os.replace(tmp, cfg['stampFile'])
-    say('done; stamp written')
-    return 0
+    return backup(argv, restic_env(cfg))
 
 
 def backup(argv, env):
@@ -196,6 +250,8 @@ def cmd_verify(cfg, paths):
     sources = dict(t[len('source:'):].split('=', 1) for t in snap.get('tags') or [] if t.startswith('source:'))
     dirs = {x['mount']: x['dir'] for x in cfg['snapshots']}
     picked = {m: os.path.join(dirs[m], n) for m, n in sources.items() if m in dirs}
+    # Before a subvolume split, the old parent snapshot still held these files.
+    recorded = [x for x in cfg['snapshots'] if x['mount'] in picked]
     say(f'newest backup {snap["short_id"]} of {snap["time"][:19]}Z, {len(snaps)} backups in the repository')
     target = tempfile.mkdtemp(prefix='offsite-verify-', dir=VERIFY_TMP)
     try:
@@ -204,15 +260,15 @@ def cmd_verify(cfg, paths):
                                   stdout=subprocess.DEVNULL)
         bad, results = 0, []
         for p in paths:   # first every sha256: opening a restored database lets SQLite remove its -wal file
-            src = source_path(p, cfg['snapshots'], picked)
+            src = source_path(p, recorded, picked)
             restored = target + p
             files = [restored] if os.path.isfile(restored) else \
                 [os.path.join(d, f) for d, _, fs in os.walk(restored) for f in fs]
             if not files:
-                if not os.path.lexists(src):
+                if not os.path.lexists(src) and not any(m['path'] == p for m in cfg['mustExist']):
                     say(f'OK {p}: not in the source snapshot either (nothing to restore)')
                 else:
-                    say(f'MISSING {p}: in the source but not in the restored backup')
+                    say(f'MISSING {p}: required or in the source but absent from the restored backup')
                     bad += 1
                 continue
             for r in sorted(files):

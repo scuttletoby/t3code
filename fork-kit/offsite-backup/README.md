@@ -11,7 +11,7 @@ installer comes in its own pull request.
 ## What one run does
 
 1. Takes the run lock (a second run at the same time stops with exit 75).
-2. For each `snapshots` entry, picks the newest read-only btrfs snapshot of that mount made by the snapshot job
+2. For each scheduled `snapshots` entry, picks the newest read-only btrfs snapshot of that mount made by the snapshot job
    (btrbk names like `@home.20261222T0300`). Older than `maxAgeHours`, or none: refuses (the snapshot job is down).
 3. Checks every `mustExist` file in those snapshots: missing, or smaller than `minBytes`: refuses. An empty or
    replaced source never becomes a "successful" backup.
@@ -20,11 +20,29 @@ installer comes in its own pull request.
    mount comes from the same instant, so a live SQLite database and its `-wal` file are copied as one consistent
    (crash-safe) state, never as a raw copy of a file that changes while it is read. Paths outside the configured
    mounts (for example `/etc`) are read live.
-5. Only when restic saved a complete snapshot: writes the stamp file. restic exit 3 (some files could not be read)
+5. Writes the stamp after restic saved a complete snapshot and local cleanup succeeded. restic exit 3 (some files could not be read)
    counts as failed.
 
-The run never creates the repository (a lost or deleted repository fails the run, loudly), and has no forget,
-prune or delete path: retention is everything, until the owner prunes by hand.
+The run never creates the repository (a lost or deleted repository fails the run, loudly), and never deletes anything
+from it. Retention is everything until the owner prunes by hand.
+
+## Nested btrfs subvolumes
+
+A parent snapshot contains an empty directory for a nested subvolume. To include a busy subvolume only at backup
+time, keep its normal path and add a second entry to `snapshots`, for example
+`{"mount":"/home/user/app-data","dir":"/mnt/top/backup-stage","onDemand":true}`. List that exact mount in
+`paths` (restic stays on one filesystem) and a regular file inside it in `mustExist`. Leave the database,
+its `-wal` and `-shm` out of all exclusions. Use real directories without links. Give each entry a dedicated empty
+0700 root-owned staging directory on the same filesystem under trusted parents, outside all snapshot mounts.
+
+The run takes a read-only snapshot of that subvolume, checks its required files and binds it **after** its parent.
+The parent and child can have different capture times. Keep all files of a database together. The run removes
+only its own temporary snapshot on success or error. If a hard kill leaves one behind, the next run refuses.
+With the service stopped, check `btrfs subvolume show` and the logged name, then use `btrfs subvolume delete`
+on that exact staging snapshot and run again. Never clear the staging directory recursively.
+
+After cleanup, `verify` can check the restored content but cannot compare hashes with the deleted source.
+Include the database and its sidecars in the same verification, or restore the whole directory.
 
 ## Again, half-way, empty or old state
 
@@ -73,19 +91,19 @@ The `offsite-backup` section of `/etc/fork-kit/machine.json`. Made-up values:
 }
 ```
 
-| Key                                 | Default                                                                                         | Meaning                                                            |
-| ----------------------------------- | ----------------------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
-| `repository`                        | required                                                                                        | restic repository                                                  |
-| `passwordFile`                      | required                                                                                        | `file:<path>` of the repository password (root-only, 0600)         |
-| `rcloneConfig`                      | none                                                                                            | rclone config for an `rclone:` repository (root-only, 0600)        |
-| `cacheDir`, `stampFile`, `lockFile` | `/var/cache/offsite-backup`, `/var/lib/offsite-backup/last-ok`, `/run/lock/offsite-backup.lock` |                                                                    |
-| `host`                              | system host name                                                                                | host name recorded in the snapshots                                |
-| `snapshots`                         | `[]`                                                                                            | `{mount, dir, prefix, maxAgeHours}` per mount read from a snapshot |
-| `paths`, `exclude`                  | required, `[]`                                                                                  | what to back up, restic exclude patterns                           |
-| `mustExist`                         | `[]`                                                                                            | `{path, minBytes}` files without which a run refuses               |
-| `verifyPaths`                       | `[]`                                                                                            | what `verify` restores by default                                  |
-| `limitUploadKiB`                    | required                                                                                        | upload limit in KiB/s, so the machine and its network stay usable  |
-| `packSizeMiB`                       | 64                                                                                              | restic pack size (fewer, bigger files on the remote)               |
+| Key                                 | Default                                                                                         | Meaning                                                               |
+| ----------------------------------- | ----------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- |
+| `repository`                        | required                                                                                        | restic repository                                                     |
+| `passwordFile`                      | required                                                                                        | `file:<path>` of the repository password (root-only, 0600)            |
+| `rcloneConfig`                      | none                                                                                            | rclone config for an `rclone:` repository (root-only, 0600)           |
+| `cacheDir`, `stampFile`, `lockFile` | `/var/cache/offsite-backup`, `/var/lib/offsite-backup/last-ok`, `/run/lock/offsite-backup.lock` |                                                                       |
+| `host`                              | system host name                                                                                | host name recorded in the snapshots                                   |
+| `snapshots`                         | `[]`                                                                                            | `{mount, dir, prefix, maxAgeHours}` or `{mount, dir, onDemand: true}` |
+| `paths`, `exclude`                  | required, `[]`                                                                                  | what to back up, restic exclude patterns                              |
+| `mustExist`                         | `[]`                                                                                            | `{path, minBytes}` files without which a run refuses                  |
+| `verifyPaths`                       | `[]`                                                                                            | what `verify` restores by default                                     |
+| `limitUploadKiB`                    | required                                                                                        | upload limit in KiB/s, so the machine and its network stay usable     |
+| `packSizeMiB`                       | 64                                                                                              | restic pack size (fewer, bigger files on the remote)                  |
 
 ## Limits
 

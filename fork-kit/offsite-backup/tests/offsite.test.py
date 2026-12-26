@@ -3,7 +3,8 @@
   python3 -I -B fork-kit/offsite-backup/tests/offsite.test.py
 """
 import datetime, hashlib, io, json, os, sqlite3, sys, tempfile, unittest
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
+from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(KIT, 'lib'))
@@ -100,6 +101,49 @@ class Run(Temp):
         self.assertIn('source:%s=%s' % (self.data, os.path.basename(self.snap)), argv)
         self.assertTrue(os.path.exists(self.cfg['stampFile']))
         self.assertIn('files 2 new 2', out)
+
+    def test_nested_subvolume_uses_its_own_snapshot_and_releases_it_even_on_refusal(self):
+        child = self.data + '/nested'
+        os.mkdir(child)
+        folder = self.tmp + '/private'
+        section = dict({k: v for k, v in self.cfg.items() if v is not None}, passwordFile='file:/unused', paths=[self.data, child],
+                       snapshots=[{'mount': child, 'dir': folder, 'onDemand': True}, *self.cfg['snapshots']],
+                       mustExist=[{'path': child + '/db', 'minBytes': 4}])
+        with self.assertRaises(config.MachineFileError):
+            config.load(dict(section, paths=[self.data]))
+        with self.assertRaises(config.MachineFileError):
+            config.load(dict(section, mustExist=[]))
+        self.cfg = config.load(section)
+        snapshot = folder + '/fresh'
+        os.makedirs(snapshot)
+        released = []
+
+        @contextmanager
+        def take(snap):
+            try:
+                yield 'fresh', snapshot
+            finally:
+                released.append(snap['mount'])
+
+        with mock.patch.object(cli, 'temporary_snapshot', take):
+            # Neither a healthy live file nor an old parent copy can stand in for the new snapshot.
+            os.mkdir(self.snap + '/nested')
+            for root in (child, self.snap + '/nested'):
+                with open(root + '/db', 'wb') as f:
+                    f.write(b'good')
+            self.assertEqual(self.run_cmd('run')[0], 2)
+            with open(snapshot + '/db', 'wb'):
+                pass
+            self.assertEqual(self.run_cmd('run')[0], 2)
+            self.assertFalse(os.path.exists(self.cfg['stampFile']))
+            self.assertEqual(self.calls(), [])
+            with open(snapshot + '/db', 'wb') as f:
+                f.write(b'good')
+            self.assertEqual(self.run_cmd('run')[0], 0)
+        self.assertEqual(released, [child] * 3)
+        with open(self.fake + '/mounts.txt') as f:
+            self.assertEqual(f.read().splitlines()[::2], [f'--bind {self.snap} {self.data}',
+                                                         f'--bind {snapshot} {child}'])
 
     def test_the_run_never_forgets_prunes_or_creates_a_repository(self):
         self.run_cmd('run')
