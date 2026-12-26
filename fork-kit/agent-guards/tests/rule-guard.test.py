@@ -11,7 +11,7 @@ path in fast.test.py.
 
   python3 -I -B fork-kit/agent-guards/tests/rule-guard.test.py
 """
-import datetime, glob, json, os, re, shutil, stat, subprocess, sys, tempfile, time, unittest
+import datetime, glob, json, os, shutil, stat, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -25,6 +25,19 @@ UP, FORK = 'example-up/repo', 'example-fork/repo'
 
 # (rule, command): each refused with the defaults (no machine file)
 REFUSED = [
+    ('wideSearch', 'find / -xdev -name report | head'),
+    ('wideSearch', 'bfs -j2 /etc /home/. -maxdepth 4 &'),
+    ('wideSearch', 'sudo --user root nice -n 10 ionice -c 3 env A=b timeout 30 heavy --kind test bash -c "find //"'),
+    ('wideSearch', "timeout 60 ssh host 'timeout 5 find /Users/ -type f'"),
+    ('wideSearch', "ssh host bash <<'EOF'\ncd / && grep -rn needle .\nEOF"),
+    ('wideSearch', 'cd / && find -name report'),
+    ('wideSearch', r'find / -exec echo -maxdepth 2 \;'),
+    ('wideSearch', 'grep -R -e needle -- /home/'),
+    ('wideSearch', 'grep --recursive needle /Users'),
+    ('wideSearch', 'rg --files /'),
+    ('wideSearch', 'rg -g "*.md" -d4 needle /home'),
+    ('wideSearch', 'fd --max-depth=4 needle /Users'),
+    ('wideSearch', 'ag needle /'),
     ('ciSkip', "git commit -m 'fix the thing [skip ci]'"),
     ('ciSkip', 'git commit -m "fix" -m "body [ci skip]"'),
     ('ciSkip', 'git commit -am "x [CI SKIP]"'),
@@ -242,6 +255,21 @@ REFUSED = [
 
 # passes with the defaults: what only mentions a command, the read-only forms, narrowed runs, quoted heredocs
 PASSED = [
+    'find / -maxdepth 3 -type d',
+    "ssh host 'bfs /home -maxdepth 0'",
+    'rg --files --max-depth=3 /Users',
+    'fd -d2 needle /home',
+    'find /home/example/project /etc /usr/lib -path /',
+    'git grep -n needle',
+    'grep needle /',
+    'grep -r / /etc',
+    'grep -e-r needle /',
+    'rg /home .',
+    'find . -name report | grep /Users',
+    'cd / && find /etc',
+    'echo "find /"',
+    "git commit -m 'avoid grep -R needle /home'",
+    "cat > notes <<'EOF'\nfind /\nEOF",
     # #2646: a tmpfs, a named volume or host folder there; a client from the image; other images; only a mention
     'docker run -d --tmpfs /var/lib/mysql:size=192m mariadb:11 --innodb-log-file-size=16M',
     'docker run -d --mount type=tmpfs,destination=/var/lib/mysql mariadb:11',
@@ -450,7 +478,8 @@ PASSED = [
 class Rules(unittest.TestCase):
 
     def test_each_rule_refuses_its_pattern_with_the_reason_and_the_fix(self):
-        words = {'ciSkip': 'CI-skip marker', 'gitStash': 'git stash', 't3Cli': 'T3 CLI', 'heavy': 'whole',
+        words = {'wideSearch': 'git grep', 'ciSkip': 'CI-skip marker', 'gitStash': 'git stash',
+                 't3Cli': 'T3 CLI', 'heavy': 'whole',
                  'heredoc': 'unquoted heredoc', 'rmVar': ':?}',
                  'secretRead': 'secret', 'unitFreeze': 'root causes only', 'ciRerun': 'ci_rerun',
                  'runCancel': 'workflow file', 'sedVar': 'every line', 'dbVolume': '--tmpfs /var/lib/mysql:size=192m'}
@@ -1094,8 +1123,16 @@ class Configured(unittest.TestCase):
         self.assertIsNone(g.decide('cat > b <<EOF\n`x`\nEOF'))
         self.assertIsNotNone(g.decide('vp test'))
 
+    def test_search_roots_are_exact_and_can_include_another_disk(self):
+        machine = fx.machine_file(tempfile.mkdtemp(dir=self.tmp), {'ruleGuard': {
+            'wideSearchRoots': ['/', '/home', '/Users', '/mnt/shared/']}})
+        g = fx.load_hook('rule-guard', machine)
+        self.assertIn('git ls-files', g.decide('find shared', '/mnt'))
+        self.assertIsNone(g.decide('find shared/project', '/mnt'))
+
     def test_a_bad_row_or_key_keeps_the_defaults_and_says_so(self):
         for part, still in (({'off': ['nope']}, 'git stash'), ({'heavyCommands': [{'words': []}]}, 'pnpm x'),
+                            ({'wideSearchRoots': []}, 'find /'), ({'wideSearchRoots': ['bad']}, 'find /home'),
                             ({'upstreamRepos': 'x'}, 'git stash'), ({'t3Names': ['a b']}, 't3 serve')):
             with self.subTest(part=part):
                 machine = fx.machine_file(tempfile.mkdtemp(dir=self.tmp), {'ruleGuard': part})
@@ -1798,6 +1835,9 @@ class Hook(unittest.TestCase):
         self.assertEqual(r.returncode, 2)
         self.assertIn('Refused by rule-guard', r.stderr)
         self.assertEqual(r.stdout, '')
+        with tempfile.TemporaryDirectory() as d:
+            old = fx.machine_file(d, {'ruleGuard': {'off': ['prMerge']}})
+            self.assertEqual(self.run_it('find /', tool='Monitor', machine=old).returncode, 2)
         r = self.run_it('git stash', tool='Monitor')
         self.assertEqual(r.returncode, 2)
         r = self.run_it('git stash list')
