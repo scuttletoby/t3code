@@ -612,6 +612,21 @@ class Refusals(SwitchBase):
         self.rehearsed(targetVersion='0.1.10-nightly.20261101.1.fork.1')
         self.refused('another target')
 
+    def test_a_target_not_newer_than_the_live_build_where_releases_are_followed(self):
+        # #2622: check and copy pass a pin behind the live build; a move needs a build, and never an older one.
+        self.rehearsed()
+        self.configure(targetVersion='0.1.8', releaseBaseUrl='https://releases.example.test/download')
+        self.refused('0.1.8 is behind', '--target <version>')
+        old = config.load().with_target('0.1.8')
+        staged = mock.patch.object(stage, 'ensure_staged', return_value=('t3', '0' * 64, False))
+        for move in (switch.run_switch, switch.run_rollout):
+            with staged, self.assertRaises(journal.Refused) as cm:
+                move(old, self.adapter, True, say=self.said.append)
+            self.assertIn('target is newer', str(cm.exception))
+        self.assertNotIn('stop', self.calls())
+        cfg = config.load().with_target(fx.TARGET)  # the rehearsed newer build is still a target
+        self.assertEqual(switch.run_switch(cfg, self.adapter, True, say=self.said.append)['verified'], fx.TARGET)
+
     def test_a_rehearsal_from_another_version(self):
         self.rehearsed(fromVersion='0.1.8')
         self.refused('t3 0.1.8')

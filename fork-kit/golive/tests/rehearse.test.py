@@ -567,6 +567,8 @@ class Rehearse(Base):
     def test_a_target_not_newer_than_the_copy_is_refused(self):
         self.configure(targetVersion=fx.LIVE)
         self.refused('not newer')
+        self.configure(targetVersion='0.1.8', releaseBaseUrl='https://releases.example.test/download')
+        self.assertIn('--target <version>', self.refused('not newer'))  # follow mode, a stale pin (#2622)
 
     def configure(self, **over):
         self.m.config(**over)

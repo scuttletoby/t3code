@@ -543,6 +543,31 @@ class Refusals(CheckBase):
         self.m.standard(target='0.1.8')
         self.refused('target is newer', '0.1.9 -> 0.1.8')
 
+    def test_a_machine_that_follows_releases_is_not_judged_by_a_pin_behind_the_live_build(self):
+        # #2622: no move writes the pin back, so in follow mode it goes stale at every release.
+        self.m.standard()
+        for pin, said in (('0.1.8', 'golive.targetVersion 0.1.8 is behind t3 0.1.9'), (None, 'pins no golive.target')):
+            with self.subTest(pin=pin):
+                self.m.config(targetVersion=pin, releaseBaseUrl='https://releases.example.test/download')
+                before = self.m.snapshot()
+                for _ in range(2):  # run again: the same answer, nothing written
+                    code, result, err = self.check_json()
+                    self.assertEqual((code, result['ok'], result['nothing']), (0, True, 'already-on-target'), err)
+                    self.assertTrue(any(said in i and '--target <version>' in i for i in result['info']), result)
+                self.assertEqual(self.m.snapshot(), before)
+                code, out, _ = self.check('--target', '0.1.8')  # a build that is asked for is judged as ever
+                self.assertEqual(code, 1)
+                self.assertIn('target is newer: 0.1.9 -> 0.1.8', out)
+                self.assertEqual(self.check('--target', fx.TARGET)[0], 0)
+                self.m.write('home/runtime/.restart-pending', '')  # and no other refusal hides behind the note
+                self.refused('no markers')
+                os.remove(self.m.path('home/runtime/.restart-pending'))
+        for command in ('stage', 'rehearse', 'switch', 'rollout'):  # no pin at all: these need a build
+            out, err = io.StringIO(), io.StringIO()
+            self.assertEqual(check.main([command], out=out, err=err), 1)
+            self.assertIn('name the build', err.getvalue())
+        self.assertEqual(self.m.calls('systemd-run-calls.jsonl'), [])
+
     def test_staged_archive_does_not_match_its_checksum(self):
         self.m.standard()
         line = open(self.m.path('stage/SHA256SUMS')).read()
@@ -831,6 +856,9 @@ class CannotRun(CheckBase):
             'unknown key': ({'version': 1, 'golive': {'home': '/h', 'targetVersion': '1.0.0', 'stageDir': '/s',
                                                       'backupDir': '/b', 'quietCommand': 'x'}}, 'quietCommand'),
             'missing key': ({'version': 1, 'golive': {'home': '/h'}}, 'missing'),
+            'no target and no releaseBaseUrl': ({'version': 1, 'golive': {'home': '/h', 'stageDir': '/s',
+                                                                          'backupDir': '/b', 'stateDir': '/st'}},
+                                                '"targetVersion" is missing'),
             'newer version': ({'version': 2, 'golive': {}}, 'version 2'),
             'no section': ({'version': 1, 'heavy': {}}, 'no "golive" section'),
             'relative path': ({'version': 1, 'golive': {'home': 'h', 'targetVersion': '1.0.0', 'stageDir': '/s',
