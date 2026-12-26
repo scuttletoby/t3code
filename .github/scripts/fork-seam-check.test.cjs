@@ -578,7 +578,8 @@ const readReal = (file) => {
     return fs.readFileSync(path.join(REPO_ROOT, file), "utf8");
   }
   prefetchReal([file]);
-  return realGit(["show", `HEAD:${file}`]);
+  // Match the checker's blob limit. The lockfile exceeds execFileSync's default 1 MiB.
+  return realGit(["show", `HEAD:${file}`], { maxBuffer: 512 * 1024 * 1024 });
 };
 // The real list as the check reads it: CONFIG and its entry files (from HEAD in a sparse checkout).
 const realList = () => {
