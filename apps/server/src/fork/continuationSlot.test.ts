@@ -32,6 +32,7 @@ import * as ProviderContinuationService from "../orchestration-v2/ProviderContin
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as WaitWorker from "../waits/WaitWorker.ts";
+import { fillerCommands } from "./fillerDelegate.ts";
 import * as ContinuationSlot from "./continuationSlot.ts";
 
 const INSTANCE = ProviderInstanceId.make("claudeAgent");
@@ -65,6 +66,7 @@ interface World {
   /** Threads the gate sees live but upstream's worker then reads archived. */
   archivedForUpstream: Set<ThreadId>;
   unreadable: boolean;
+  result?: OrchestrationV2ThreadProjection;
   logs: Array<string>;
 }
 
@@ -134,7 +136,7 @@ const server = (
       Effect.succeed(
         world.gone.has(threadId) || world.archivedForUpstream.has(threadId)
           ? { ...projection, thread: { archivedAt: "2026-11-21T00:00:00.000Z", deletedAt: null } }
-          : projection,
+          : (world.result ?? projection),
       ) as never,
     dispatch: (command) =>
       Queue.offer(dispatched, command).pipe(Effect.as({ sequence: 1, storedEvents: [] })),
@@ -334,6 +336,40 @@ describe("provider continuations take an agent slot", () => {
         assert.deepStrictEqual(cleared, [A]);
         assert.deepStrictEqual(world.asks, []);
         assert.strictEqual(yield* Queue.size(dispatched), 0);
+      }).pipe(Effect.provide(server(world, dispatched)), Effect.scoped);
+    }),
+  );
+
+  it.effect("a remote filler result keeps its place until the idle parent can start", () =>
+    Effect.gen(function* () {
+      const world = newWorld(0);
+      const dispatched = yield* Queue.unbounded<OrchestrationV2ServerCommand>();
+      const completion = {
+        parentRunId: RunId.make("run:earlier"),
+        generation: 1,
+        messageId: MessageId.make("message:result"),
+      };
+      const taskIds = [fillerCommands(A, "job:1")[1]!.taskId];
+      world.result = {
+        ...projection,
+        runs: [
+          {
+            id: completion.parentRunId,
+            delegatedCompletion: { disposition: "open", delivery: { ...completion, taskIds } },
+          },
+        ],
+      } as unknown as OrchestrationV2ThreadProjection;
+      yield* Effect.gen(function* () {
+        yield* offer(request(A, { delegatedCompletion: completion }));
+        yield* TestClock.adjust("6 seconds");
+        assert.strictEqual(yield* Queue.size(dispatched), 0);
+        assert.isDefined(world.asks[0]?.place);
+        assert.deepStrictEqual(world.asks[1]?.place, world.asks[0]?.place);
+        world.free = 1;
+        yield* TestClock.adjust("5 seconds");
+        assert.strictEqual(yield* Queue.size(dispatched), 1);
+        assert.include(yield* Queue.take(dispatched), { type: "message.dispatch", threadId: A });
+        assert.deepStrictEqual(slotCalls(world), [`started ${A} 3`, "release 3"]);
       }).pipe(Effect.provide(server(world, dispatched)), Effect.scoped);
     }),
   );
