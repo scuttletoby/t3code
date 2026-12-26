@@ -104,6 +104,7 @@ The kit reads the `pc-agents` section of the machine file `/etc/fork-kit/machine
 | `keepUserManager`        | optional, `linux` only: `true` leaves the agent's systemd user manager unmasked, so its linger and rootless Docker keep working; the agent can then run code outside the unit, and no sudo rule may name it (see "Adopting an existing user"); off by default                                             |
 | `caretakerReport`        | optional: the caretaker reporter, a kit unit that sends the agent's worktree list and pins to the caretaker's machine every minute (see "Caretaker reporter"); none by default                                                                                                                            |
 | `checkoutCleanup`        | optional: `true` runs [checkout-cleanup](../checkout-cleanup/README.md) on events as the agent, under T3's walls, with the agent's own settings (see "Checkout cleanup"); off by default                                                                                                                  |
+| `giveWay`                | optional: `{"cpuQuota": "50%"}` caps T3 and its agents while someone plays on this PC, see [Give way](#give-way-opt-in)                                                                                                                                                                                   |
 
 `t3Version` must be 0.1.7 or newer: older releases have no managed policy, so they would run with none of the kit's
 locks and with updates on. A 0.1.7 pre-release counts as older (some 0.1.7 nightlies were built before the policy),
@@ -482,6 +483,17 @@ pc-agents as-agent -- /usr/bin/python3 -I -B /opt/pc-agents/current/checkout-cle
 Until they are there, every run refuses (exit 2), deletes nothing, and the unit fails (`systemctl --failed`, and
 unit-watch's alert where it runs). Its log is the tool's own, under the agent's home. Remove the key and run setup:
 the units go, the settings and the log stay.
+
+## Give way (opt-in)
+
+For a PC its people also play on: `"giveWay": { "cpuQuota": "50%" }` in the machine file's `pc-agents` section (less
+than `cpuQuota`), then `pc-agents setup`, after a kit release that knows the key (an older kit refuses it). The PC's
+reporter ([pc-in-use](../pc-in-use/README.md)) starts `pc-agents give-way` in the distro as root and writes to it
+whether someone plays. Unless the answer is `free`, T3's unit and every `as-agent` unit are held to that CPU share;
+nothing is paused or stopped. The cap is set in the running units' control groups (`cpu.max`), so the unit files and the
+walls stay as they are. The 2-minute walls check sets it too: for a T3 that started since, and when the reporter went
+silent (`unknown` counts as in use). So with `giveWay` on and no reporter, T3 stays capped. Take the key out and the
+next check gives the full share back.
 
 ## Plain Linux box (`"platform": "linux"`)
 

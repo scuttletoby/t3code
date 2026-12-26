@@ -75,7 +75,7 @@ import argparse, contextlib, datetime, errno, fcntl, hashlib, json, math, os, re
 _kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 _common = os.path.join(_kit, 'common')
 sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
-import hosted_jobs, load_gate, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
+import hosted_jobs, load_gate, pc_in_use, t3_api, t3_codex_usage, usage_reserve  # noqa: E402
 try:   # the owner's fast day: a daytime review start is refused (common/daytime_review.py, owner 12-19)
     import daytime_review  # noqa: E402
 except ImportError as _e:   # a missing module holds every review item (never starts one unchecked); writers run
@@ -1304,10 +1304,17 @@ def load_config(path):
     for host, caps in (hosts or {}).items():
         if host not in {m.get('host') for m in c['machines'].values()}:
             raise ConfigError(f'config {path}: "hosts.{host}": no machine has this "host"')
-        if not isinstance(caps, dict) or set(caps) - {'maxAgents', 'maxWriters'} or any(
-                whole_mb(v) is None or v < 0 for v in caps.values()):
+        if not isinstance(caps, dict) or set(caps) - {'maxAgents', 'maxWriters', 'inUse'} or any(
+                whole_mb(v) is None or v < 0 for k, v in caps.items() if k != 'inUse'):
             raise ConfigError(f'config {path}: "hosts.{host}" takes "maxAgents" and "maxWriters", whole numbers, 0 '
-                              'or more')
+                              'or more, and "inUse"')
+        use = caps.get('inUse')
+        if 'inUse' in caps and not (isinstance(use, dict) and set(use) <= {'file', 'lightAgents'}
+                                    and isinstance(use.get('file'), str) and os.path.isabs(expand(use['file']))
+                                    and isinstance(use.get('lightAgents', False), bool)):
+            raise ConfigError(f'config {path}: "hosts.{host}.inUse" must be {{"file": "<absolute path>", '
+                              '"lightAgents": true or false}}: the record `pc-in-use receive` keeps for that computer '
+                              '(fork-kit/pc-in-use)')
     wake = c.get('wake')
     if wake is not None:
         files = wake.get('files', []) if isinstance(wake, dict) else None
@@ -1859,6 +1866,7 @@ class World:
         self.run = run_cmd
         self.memory = read_local_memory
         self.system = local_system
+        self.pc_state = pc_in_use.read
         self._learned = None
         self.scopes = lambda: token_scopes(cfg)
         self.fingerprint = lambda: git_token_fingerprint(cfg)
@@ -4667,6 +4675,27 @@ class Filler:
         free_w = max(0, int(caps['maxWriters']) - writers) if 'maxWriters' in caps else free_a
         return free_a, free_w
 
+    # --- a computer its people use (fork-kit/pc-in-use) ----------------------------------------------------------
+    def pc_use(self, name):
+        """(the host's inUse config, its state now, why), or None when the machine's host has none. Read from the
+        record at every question: a pass can take minutes, and a game can open in between."""
+        use = ((self.cfg.get('hosts') or {}).get(self.cfg['machines'].get(name, {}).get('host')) or {}).get('inUse')
+        return (use, *self.w.pc_state(expand(use['file']))) if use else None
+
+    def pc_refuses(self, name, it):
+        """Why the machine's computer takes no start of this item now, or None: its people play a game or use a
+        full-screen program, or nobody can tell (unknown counts as in use). A light agent (no writer, no capacityMb
+        above a light start's) may still start where `lightAgents` says so. One sentence per state, so an item that
+        waits is logged once; `status` says more."""
+        got = self.pc_use(name)
+        if got is None or got[1] == pc_in_use.FREE:
+            return None
+        light = it.get('kind') != 'writer' and (whole_mb(it.get('capacityMb')) or 0) <= COLD_COST_MB['light']
+        if light and got[0].get('lightAgents'):
+            return None
+        said = 'is in use' if got[1] == pc_in_use.IN_USE else 'does not say whether it is in use'
+        return f'{name}: its host {self.cfg["machines"][name]["host"]} {said}'
+
     # --- memory ----------------------------------------------------------------------------------------------
     def capped(self, name):
         """Whether the machine keeps a count cap (maxAgents, an owner setting)."""
@@ -5146,7 +5175,7 @@ class Filler:
         _, why = self.project_on(name, it)
         if why:
             return why
-        why = self.lacks_system(name, it) or self.lacks_gate(name, it)
+        why = self.pc_refuses(name, it) or self.lacks_system(name, it) or self.lacks_gate(name, it)
         if why:
             return why
         if not self.needs_workflow_push(it):
@@ -6144,6 +6173,13 @@ class Filler:
                 intent['tierChoice'] = tier_choice
         parent = intent.get('parentThreadId') or current
         machine, rid = intent['machine'], intent['requestId']
+        in_use = None if hold else self.pc_refuses(machine, intent['item'])
+        if in_use and not retry:
+            return 'in_use'         # someone sat down since the pass looked: nothing was asked, no marker
+        if in_use:                  # its first try may have started it: looked up, never started now
+            self.note(f'inflight/{it["id"]}', f'waiting {it["id"]}: its start on {machine} has no clear answer yet; '
+                      f'{in_use}')
+            hold = in_use
         saved_target = intent.get('target')
         is_tiered = job_kind_of(intent['item']) is not None or 'tierChoice' in intent
         if not retry:
@@ -7010,7 +7046,7 @@ class Filler:
                     break
                 if got == 'slots_full':
                     full.add(name)
-                elif got != 'brief':
+                elif got not in ('brief', 'in_use'):
                     backed = backed or self.hold_on(it, name, got)    # backs off there now
                 reasons.append(f'{name} refused {got}')
             else:
@@ -7122,7 +7158,7 @@ class Filler:
                         active = [x for x in active if x != name]
                         entry_reasons.append(f'{name} refused {got}')
                         break
-                    if got == 'brief':
+                    if got in ('brief', 'in_use'):
                         active = [x for x in active if x != name]
                         entry_reasons.append(f'{name} refused {got}')
                         break
@@ -7287,6 +7323,8 @@ class Filler:
             if wanted.get(name):
                 continue                                    # an item fits there or waits (writers too, for a writer
                                                             # slot): its leftover lens or other slots are not idle
+            if self.pc_refuses(name, {'kind': 'other'}):
+                continue                                    # its people use the computer: nothing may start there
             if self.capacity(name, 'other') or self.startable(name):
                 continue                                    # low memory or no usage left: nothing could start
             p = prev.get(name) if isinstance(prev.get(name), dict) else {}
@@ -7586,6 +7624,9 @@ def status(cfg, world=None, out=None):
                     if isinstance(r, dict) else None)
             if sys_ is not None:
                 mem += f'; system {", ".join(x for x in sys_ if x) or "not said"}'
+            use = f.pc_use(name)
+            if use:
+                mem += f'; host {cfg["machines"][name]["host"]} {use[1]} ({use[2]})'
             if f.capped(name):
                 print(f'{name}: {c["agents"]}/{max_a} agents, {c["writers"]}/{max_w} writers live (T3); '
                       f'{free_a} agent / {free_w} writer slots free{mem}', file=out)

@@ -899,6 +899,12 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   `hosts` (optional, top level) `{"<host>": {"maxAgents": N, "maxWriters": N}}` caps them together, beside each
   machine's own caps. The linked machine's T3 checks its own model policy, usage pacing and slot gate again when the
   start arrives; it does not know `hosts`, which only this filler applies.
+- `hosts.<host>.inUse` (optional): `{"file": "<absolute or ~/ path>", "lightAgents": false}`, the record that
+  [pc-in-use](../pc-in-use/README.md) keeps for a computer its people also play on. Unless it says `free` (no record, an
+  old or a broken one counts as in use), no writer and no item with a `capacityMb` above a light start's begins on any
+  machine of that host; other items only with `lightAgents: true`. It is read again right before each start. A start
+  there without a clear answer is only looked up meanwhile, and asked again once the computer is free. Running agents
+  go on. `status` prints the state and why.
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
   [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
 - `projects` (a linked machine only): `{"owner/name": "<that machine's project id>"}`, the project with each
