@@ -1,0 +1,8 @@
+{
+  "why": "Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Keep the upstream explanations for intentional code flagged by the new rules.",
+  "added": [
+    "/* oxlint-disable react/immutability -- `group` is one mutable record per mounted Markdown; only event callbacks read it, never render. */",
+    "/* oxlint-enable react/immutability */",
+    "{/* oxlint-disable-next-line react/immutability -- map runs during render, so the count never changes after it */}"
+  ]
+}

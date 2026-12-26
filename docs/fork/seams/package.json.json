@@ -1,0 +1,4 @@
+{
+  "why": "Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Use the compatible Effect checker.",
+  "added": ["\"@effect/tsgo\": \"0.80.0\","]
+}

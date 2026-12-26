@@ -1,0 +1,7 @@
+{
+  "why": "Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Find pnpm with Vite+ after its install path changed.",
+  "added": [
+    "vp_pnpm_bin=\"$(dirname \"$(vp env which pnpm | head -n 1)\")\"",
+    "vp_pnpm_bin=\"$(dirname \"$(vp env which pnpm | head -n 1)\")\""
+  ]
+}
