@@ -19,6 +19,7 @@ At most maxPerPass (or --max) deletes go per repository and pass, each tag famil
 Reads go through `CachedGet`: REST with ETags (a 304 costs no rate limit) and no GraphQL."""
 import base64, calendar, concurrent.futures, fnmatch, glob, json, math, os, re, signal, subprocess, tempfile, time
 import urllib.parse
+from contextlib import ExitStack
 
 from .gh import GhError
 
@@ -1266,6 +1267,7 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
             fam = tag_family(rp, n)[1] if kind == 'tags' else None
             try:
                 res = _delete(gh, repo, kind, n, sha, before_write, seen.get('prRepos') or [], released_now,
+                              work=work, filler=cfg.get('filler'),
                               with_release=bool(fam and fam['releases'] == 'delete'),
                               planned=((seen.get('releaseIds') or {}).get(n) or [],
                                        (seen.get('files') or {}).get(n) or []))
@@ -1316,7 +1318,7 @@ def _release_record(gh, repo, rid):
 
 
 def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=None, with_release=False,
-            planned=([], [])):
+            planned=([], []), work=None, filler=None):
     """Read again, then log, then delete: 'done' or why not. with_release: the tag's GitHub Releases go first
     (each one's text and file list go to the log line); planned: (Release ids, file sha256s) the plan judged,
     so a Release made or changed since then (its files never checked against the pins) stops it."""
@@ -1352,10 +1354,24 @@ def _delete(gh, repo, kind, name, sha, before_write, pr_repos=(), released_now=N
     if not isinstance(runs, dict) or any(x.get('status') != 'completed' for x in runs.get('workflow_runs') or []):
         return 'an Actions run uses it now (or GitHub did not say)'
     gone = [_release_record(gh, repo, rid) for rid in rels]
-    before_write(gone)    # the log line comes first: no delete is ever missing from prune.jsonl
-    for rid in rels:      # a pass that stops between the two: next pass sees a tag with no Release, same plan
-        gh.rest('DELETE', f'repos/{repo}/releases/{rid}')
-    gh.rest('DELETE', f'repos/{repo}/git/refs/{kind}/{q(name)}')
+    with ExitStack() as stack:
+        if kind == 'heads' and filler:
+            # Slot filler holds this lock from before launch until the start is on disk. Take it only
+            # for the final check and DELETE, never for a network read or while archiving.
+            import fcntl
+
+            try:
+                lock = stack.enter_context(open(os.path.join(filler['stateDir'], 'filler.lock'), 'a'))
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                inflight = os.path.join(filler['stateDir'], 'inflight', '*.json')
+                if work.starts != work.start_stamp() or glob.glob(inflight):
+                    return 'slot filler started work or has a launch in flight since the plan'
+            except OSError:
+                return 'slot filler busy or starts unreadable'
+        before_write(gone)  # the log line comes first: no delete is ever missing from prune.jsonl
+        for rid in rels:  # a pass that stops between the two: next pass sees a tag with no Release, same plan
+            gh.rest('DELETE', f'repos/{repo}/releases/{rid}')
+        gh.rest('DELETE', f'repos/{repo}/git/refs/{kind}/{q(name)}')
     return 'done'
 
 

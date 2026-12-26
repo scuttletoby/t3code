@@ -173,6 +173,10 @@ class T3:
 
     def children(self, parent):
         status, data = self.c._call('GET', '/api/fork/delegate?parentThreadId=' + urllib.parse.quote(parent, safe=''))
+        # A deleted or archived parent still lists its children. The client raises on transport,
+        # authentication and server failures, which are not a refusal for a single parent.
+        if status in (400, 404, 409) and isinstance(data, dict) and data.get('state') == 'refused':
+            return data
         if status != 200:
             raise RuntimeError(f'HTTP {status} {data.get("code") if isinstance(data, dict) else ""}')
         return data
@@ -491,7 +495,7 @@ def cycle(cfg, gh, work, now, dry_run=False, run=None):
     if cfg.get('prune') and _due(state, 'pruneAt', cfg['every']['prune'], now):
         try:
             got = prune.run_pass(cfg, gh, work, now, write and cfg['prune']['mode'] == 'write', save=not dry_run)
-        except Exception as e:      # noqa: pruning is one part; the rest of the pass and the report go on
+        except Exception as e:      # pruning is one part; the rest of the pass and the report go on
             print(f'caretaker: prune stopped: {type(e).__name__}: {e}', file=sys.stderr)
             got = {r['name']: {'errors': ['stopped'], 'planned': [], 'deleted': [],
                                'skipped': []} for r in cfg['repos'] if r.get('prune')}
@@ -704,7 +708,7 @@ def main(argv=None):
         if cfg.get('server'):
             try:
                 t3 = T3(cfg['server'])
-            except Exception as e:      # noqa: the client could not be made: nothing is known, Work fails closed
+            except Exception as e:      # the client could not be made: nothing is known, Work fails closed
                 print(f'caretaker: T3 client: {e}', file=sys.stderr)
         f = cfg['filler']
         parents = cfg.get('parents') or []
