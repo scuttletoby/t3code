@@ -14,7 +14,7 @@
                                   than AGE (seconds, 30m, 2h, 1d), each with its owner and age; needs no settings
   heavy docker-label [--value]    the owner label for a container a test starts, so heavy (when its command ends)
                                   and the sweep can remove it (--owner-pid PID: the long-lived test process; README)
-  heavy [--first] --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
+  heavy [--first | --restartable] --kind <name> [--mb N] [--wait S] [--stall S] [--step KEY] [--] <command> [args...]
                                   wait in the memory queue until the job's memory fits and
                                   the capacity rule admits it (lib/heavy_queue.py; exit 76 after --wait seconds
                                   when given, or after --stall seconds without progress in position or room, with the
@@ -25,6 +25,8 @@
                                   kind starts from its capacity rule start cost (test, test.unit: job-test's 768 MB),
                                   else 3072 MB. --first reserves at once ahead of CI when a person is waiting.
                                   Only exact kinds listed in heavy.queue.firstKinds (default none) may use it.
+                                  --restartable lets a listed disposable job give way to --first and run again
+                                  from the beginning (heavy.queue.restartableKinds, default none).
   heavy --measure <kind> [--] <command> [args...]
                                   the same, and record the job's peak memory under <kind> for `heavy capacity`
                                   (lib/heavy_measure.py; a --kind job is recorded under its kind too)
@@ -1409,7 +1411,7 @@ def capacity_check(slice_name=None):
     free (the capacity rule not installed with it, a broken machine file, a basic tier machine: #981): waiting would
     only end at --wait. slice_name: heavy's slice (its folder must be listable). level: the capacity rule's pressure
     level in that answer (level_of), which the queue needs while swap is low: one `heavy facts` run for both. short:
-    short_of."""
+    short_of. Last: whether the rule refused for memory alone (for --restartable)."""
     hf = facts_module()
     heavy = hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__)     # tests: a fake `heavy facts`
     hq = queue_module()
@@ -1422,7 +1424,8 @@ def capacity_check(slice_name=None):
 
     def check(kind, mb, step=None):
         verdict, why, d = hf.checked(heavy, kind, mb, fresh=True, step=step)
-        return verdict == 'free', why, level_of(d), short_of(d), hf.record_decision(state_dir, kind, d)
+        budget = isinstance(d, dict) and ': budget (' in str(d.get('reason'))
+        return verdict == 'free', why, level_of(d), short_of(d), hf.record_decision(state_dir, kind, d), budget
     return check
 
 
@@ -1474,9 +1477,39 @@ def scope_counted(box, unit, child, limit=SCOPE_START_SECONDS):
     return False
 
 
+REQUEUE = object()
+
+
 def run(argv, cfg, job=None):
+    if not job or not job.get('restartable'):
+        return run_once(argv, cfg, job)
+    mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
+    chld = signal.getsignal(signal.SIGCHLD)
+    attempt = 0
+    while True:
+        result = run_once(argv, cfg, job, attempt)
+        if result is not REQUEUE:
+            return result
+        # The old guard, scope and ticket are gone. A new command inherits the original signal mask.
+        signal.signal(signal.SIGCHLD, chld)
+        signal.pthread_sigmask(signal.SIG_SETMASK, mask)
+        attempt += 1
+        say(f'requeueing {job["kind"]} from the beginning (restart {attempt})')
+
+
+def run_once(argv, cfg, job, attempt=0):
     first = job and job.get('first')
     settings = None
+    restart = False
+    if job and job.get('restartable'):
+        hq = queue_module()
+        settings = hq.settings()
+        if (first or (not attempt and not hq.restartable(settings, job['kind'], argv[0])) or ci_origin()
+                or os.environ.get('CI', '').lower() in ('true', '1') or os.environ.get('GITHUB_ACTIONS') == 'true'
+                or os.environ.get('HEAVY_KEEP') == '1'):
+            raise Refused(f'--restartable is not allowed for --kind {job["kind"]!r} '
+                          '(check heavy.queue.restartableKinds; never CI, builds, deploys or kept scopes)')
+        restart = attempt < hq.MAX_RESTARTS and hq.restartable(settings, job['kind'], argv[0])
     if first:
         settings = queue_module().settings()
         if job['kind'] not in settings['firstKinds']:
@@ -1489,6 +1522,10 @@ def run(argv, cfg, job=None):
     env = caller_environ()
     pin_pnpm_store(env)
     nested = in_heavy_scope(slice_cg)
+    if job and job.get('restartable'):
+        if nested:
+            raise Refused('--restartable needs its own queue ticket and scope')
+        env[b'HEAVY_RESTART_COUNT'] = str(attempt).encode()
     if not keep and nested:     # the outer heavy holds the memory (and its queue place) for this command too
         outer = own_cgroup().rpartition('/')[2]
         env[b'HEAVY_SCOPE'] = outer.encode()
@@ -1554,7 +1591,8 @@ def run(argv, cfg, job=None):
             # admitted: INT/TERM/HUP stay blocked from here until run_scope takes them, so one that comes just after
             # the admission is no traceback; one that came already stops heavy here, before the command starts
             ticket = queue.enter(job['kind'], mb, unit, os.path.basename(argv[0]), job['wait'], keep_blocked=True,
-                                 step=step, stall_s=job.get('stall'), origin='first' if first else ci_origin())
+                                 step=step, stall_s=job.get('stall'), origin='first' if first else ci_origin(),
+                                 restart=restart)
             hq.stopped_already()
         except OSError as e:
             say(f'memory queue: {e}; not running {argv[0]}')
@@ -1603,7 +1641,8 @@ def run(argv, cfg, job=None):
                 admission.drop()
     try:
         return run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask, started,
-                         watch_box=watch_box, hq=hq if watch_box is not None else None)
+                         watch_box=watch_box, hq=hq if watch_box is not None else None,
+                         queued=(queue, ticket) if ticket and not keep and settings.get('restartableKinds') else None)
     finally:
         if admission is not None:
             admission.drop()
@@ -1612,7 +1651,7 @@ def run(argv, cfg, job=None):
 
 
 def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask=None, started=None,
-              watch_box=None, hq=None):
+              watch_box=None, hq=None, queued=None):
     signal_waits()      # a kit that cannot load it fails here, before any signal is blocked or a guard exists
     ignored = [s for s in WATCH + FORWARD if signal.getsignal(s) == signal.SIG_IGN]
     watch = [s for s in WATCH if s not in ignored]
@@ -1650,7 +1689,7 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
         if guard is not None:       # while the command starts: the guard says it runs in its own unit
             guard.confirm()
         return wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, sampler, docker, guard,
-                              marks)
+                              marks, queued)
     finally:
         probe.close()
         if containers is not None:  # the job ended: its containers are its no more (removed, or outside every job)
@@ -1665,7 +1704,18 @@ def unchecked(why, unit):
 
 
 def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, sampler=None, docker=None, guard=None,
-                   marks=()):
+                   marks=(), queued=None):
+    queue, ticket = queued or (None, None)
+    may_restart = ticket is not None and ticket.data.get('restartable') is True
+    restarting = False
+
+    def result():
+        if not restarting:
+            return finish(status, got)
+        if pids is None or left or problem:
+            say(f'cannot confirm cleanup of {unit}, refusing to restart')
+            return 1
+        return REQUEUE
 
     # The first INT/TERM/HUP/QUIT reaches the command (heavy passes it on when it was sent to heavy alone); heavy
     # gives the command the grace time to end, then stops the whole scope. A second one stops the scope at once.
@@ -1677,6 +1727,16 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             break
         if deadline is not None and time.monotonic() >= deadline:
             break
+        if may_restart and got is None and queue.requested(ticket):
+            # Only the owner acts, after checking for a natural exit. A real stop always cancels a restart.
+            queue.ending(ticket)
+            try:
+                os.kill(child.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                continue
+            got, restarting = signal.SIGTERM, True
+            deadline = time.monotonic() + grace
+            say(f'{unit} giving way to --first (grace {grace:g}s)')
         wanted = watch + forward + [signal.SIGCHLD]
         if sampler is not None:         # a queued job: look at its memory every few seconds for its peak
             wait = sampler.interval if deadline is None else min(sampler.interval, deadline - time.monotonic())
@@ -1704,6 +1764,11 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
                 except OSError:
                     pass
             continue
+        if queued:
+            queue.ending(ticket)
+        if restarting:                               # keep the command's original grace period
+            got, restarting = sig, False
+            continue
         if got is not None:                         # a second signal: stop now
             got = sig
             break
@@ -1723,6 +1788,8 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             guard.abandon()
             return finish(got, got)
 
+    if queued:
+        queue.ending(ticket)
     if sampler is not None:             # one more look before the leftovers stop; every run teaches the queue,
         if isinstance(sampler, ContainerWatch):
             sampler.ended()
@@ -1749,13 +1816,15 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             say(f'{name}: stopped {text}')
         if left:
             say(f'{name}: {len(left)} processes are still running in {unit}: {", ".join(map(str, left[:10]))}')
-        say_containers(f'{name}: ', unit, *clean_containers(docker, unit, marks))
+        removed, problem = clean_containers(docker, unit, marks)
+        say_containers(f'{name}: ', unit, removed, problem)
         if guard is not None:
             guard.done()
-        return finish(status, got)
+        return result()
 
     why = f'{signal.Signals(got).name}: ' if got is not None else ''   # the command ended after a signal to heavy
 
+    left, problem = [], ''
     cg, pids = scope_state(systemctl, unit)
     if pids is None and not cg:                      # systemctl failed or timed out
         unchecked(why, unit)
@@ -1775,12 +1844,13 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
             if left:
                 say(f'{len(left)} processes are still running in {unit}: {", ".join(map(str, left[:10]))}')
     if not (keep and got is None):      # what the command left in Docker: kept with the scope, else removed
-        say_containers(why, unit, *clean_containers(docker, unit, marks))
+        removed, problem = clean_containers(docker, unit, marks)
+        say_containers(why, unit, removed, problem)
     else:
         forget(marks, unit)
     if guard is not None:
         guard.done()
-    return finish(status, got)
+    return result()
 
 
 def sha256_file(path):
@@ -1862,13 +1932,13 @@ def kit_module(name):
 
 def job_options(argv):
     """(job options as a dict, or None without them, or 'usage'; the rest of argv).
-    --first, --mb, --stall and --step need --kind; --measure works alone (no queue) or with --kind (another kind for the
-    record); --wait alone is how long a job without --kind waits for capacity."""
+    --first, --restartable, --mb, --stall and --step need --kind. --measure also works alone (no queue).
+    --wait alone is how long a job without --kind waits for capacity."""
     opts, rest = {}, list(argv)
-    options = ('--first', '--kind', '--mb', '--wait', '--stall', '--measure', '--step')
+    options = ('--first', '--restartable', '--kind', '--mb', '--wait', '--stall', '--measure', '--step')
     while rest and rest[0].split('=', 1)[0] in options:
         key, eq, value = rest.pop(0).partition('=')
-        if key == '--first':
+        if key in ('--first', '--restartable'):
             if eq:
                 return 'usage', argv
         elif not eq:
@@ -1892,8 +1962,11 @@ def job_options(argv):
             or (stall is not None and not 0 < stall <= 7 * 86400)):
         return 'usage', argv
     job = {'kind': opts.get('--kind'), 'mb': mb, 'wait': wait}
-    if '--first' in opts:
-        job['first'] = True
+    if '--first' in opts and '--restartable' in opts:
+        return 'usage', argv
+    for flag in ('--first', '--restartable'):
+        if flag in opts:
+            job[flag[2:]] = True
     if stall is not None:
         job['stall'] = stall
     if '--measure' in opts:
@@ -1994,7 +2067,7 @@ def main(argv):
         return hm.capacity_main(argv[1:])
     job, argv = job_options(argv)
     if job == 'usage':
-        print('usage: heavy --kind <name> [--first] [--mb N] [--wait SECONDS] [--stall SECONDS] '
+        print('usage: heavy --kind <name> [--first | --restartable] [--mb N] [--wait SECONDS] [--stall SECONDS] '
               '[--measure <kind>] [--step KEY] [--] <command> [args...]\n'
               '       heavy --measure <kind> [--] <command> [args...]', file=sys.stderr)
         return 2
