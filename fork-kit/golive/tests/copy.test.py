@@ -1094,8 +1094,8 @@ os.rename = lambda src, dst: kill() if dst.endswith('manifest.json') else real_r
         marker = pause.marker_path(self.m.state)
         self.assertTrue(os.path.exists(marker))
         cfg, err = config.load(), io.StringIO()
-        self.assertEqual(pause.main('resume', cfg, None, out=io.StringIO(), err=err), 1)
-        self.assertIn('its own post hooks (or its guard) end the pause', err.getvalue())
+        self.assertEqual(check.main(['resume'], out=io.StringIO(), err=err), 1)
+        self.assertIn('its own post hooks (or its guard) come first', err.getvalue())
         did = coldcopy.guard(cfg, self.adapter, run['id'])
         self.assertEqual(len(did), 1)  # the service already runs; only the post hooks
         self.assertIn('post says 0', did[0])
@@ -2627,35 +2627,251 @@ class CommandLine(CopyBase):
         self.assertIn('copy done', out.getvalue())
 
 
-    def test_a_pause_lasts_until_resume_or_a_runs_post_hooks_and_a_t3_file_wait_reads_its_end(self):
+
+class Units:
+    """The user units a pause asks about and the watch it starts, faked (never this machine's)."""
+
+    def __init__(self, **runs):
+        self.runs, self.limits, self.kept, self.forgot = runs, {}, [], []
+
+    def unit_run(self, unit):
+        if isinstance(self.runs.get(unit), Exception):
+            raise self.runs[unit]
+        return self.runs.get(unit)
+
+    def unit_limit(self, unit):
+        return self.limits[unit]
+
+    def keep_running(self, path):
+        with open(path, encoding='utf-8') as f:
+            self.kept.append(f.read())
+
+    def forget(self, unit):
+        self.forgot.append(unit)
+
+
+class HostPause(CopyBase):
+    def setUp(self):
+        super().setUp()
+        self.units = Units(**{'window.service': 'run-1'})
+        self.marker = pause.marker_path(self.m.state)
+        self.clock = 1_800_000_000
+        for target, name, value in ((osadapter, 'for_this_os', lambda: self.units), (pause, 'WAIT_POLL', 0),
+                                    (pause, '_now', lambda: self.clock)):
+            patcher = mock.patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def main(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        return check.main(list(args), out=out, err=err), out.getvalue(), err.getvalue()
+
+    def pause(self, *args, code=0):
+        got, out, err = self.main('pause', '--reason', 'a planned switch', *args)
+        self.assertEqual(got, code, (out, err))
+        return out + err
+
+    def facts(self):
+        with open(self.marker) as f:
+            return json.load(f)
+
+    def watch(self, looks=1):
+        """The watch for so many looks; True when it ended by itself."""
+        class Enough(Exception):
+            pass
+        seen = []
+
+        def sleep(_):
+            seen.append(1)
+            if len(seen) >= looks:
+                raise Enough
+        try:
+            self.assertEqual(pause.watch(config.load(), self.units, lambda p: coldcopy._run_command(p, self.m.home, 60),
+                                         self.said.append, sleep), 0)
+            return True
+        except Enough:
+            return False
+
+    def log(self):
+        with open(os.path.join(self.m.state, pause.LOG)) as f:
+            return [json.loads(line) for line in f]
+
+    def test_a_held_pause_lasts_until_resume_and_a_t3_file_wait_reads_its_end(self):
         # #2627 S3: whoever waits for the end of a pause registers this T3 wait instead of a shell loop, which
         # counts as background work and so holds the switch it waits for.
-        marker = pause.marker_path(self.m.state)
-        wait = json.dumps({'kind': 'file', 'file': {'path': marker, 'until': 'gone'}})
-        code, out, err = self.main('pause', '--reason', 'a planned switch')
-        self.assertEqual(code, 0, err)
-        self.assertIn(wait, out)
-        with open(marker) as f:
-            first = f.read()
-        self.assertEqual(json.loads(first)['reason'], 'a planned switch')
-        self.assertEqual(self.main('pause', '--reason', 'again')[0], 0)  # set twice: the first pause stays
-        with open(marker) as f:
-            self.assertEqual(f.read(), first)
-        # A run pauses with the same hooks around its stop; its post hooks end the pause, whoever set it.
+        wait = json.dumps({'kind': 'file', 'file': {'path': self.marker, 'until': 'gone'}})
+        self.assertIn(wait, self.pause())
+        first = self.facts()
+        self.assertEqual(first['reason'], 'a planned switch')
+        self.pause()  # set twice: the first pause stays
+        self.assertEqual(self.facts(), first)
+        # A run inside it pauses with the same hooks around its stop, and neither ends the pause nor resumes the jobs.
         self.copy(owner_says_go=True)
-        self.assertFalse(os.path.exists(marker))
+        self.assertEqual(self.facts(), first)
+        done = {s['step']: s['data'] for s in self.last_run()['steps'] if s['phase'] == 'done'}
+        started = {s['step']: s['data'] for s in self.last_run()['steps'] if s['phase'] == 'started'}
+        self.assertEqual(started['pre-hooks'], {'heldBefore': True})
+        self.assertIn('stays on', done['post-hooks']['kept'])
         # A post hook that fails leaves the pause on (jobs may still be paused); resume again ends it.
-        self.assertEqual(self.main('pause', '--reason', 'r')[0], 0)
         self.codes('post', 1, 0)
         code, _, err = self.main('resume')
         self.assertEqual(code, 1)
         self.assertIn('the pause stays on', err)
-        self.assertTrue(os.path.exists(marker))
+        self.assertTrue(os.path.exists(self.marker))
         self.assertEqual(self.main('resume')[0], 0)
-        self.assertFalse(os.path.exists(marker))
+        self.assertFalse(os.path.exists(self.marker))
         self.assertEqual(self.main('resume')[0], 0)  # nothing paused: the hooks are safe to run again
-        self.assertEqual(self.calls(), ['pre', 'pre', 'run_detached', 'pre', 'stop', 'start', 'post',
-                                        'pre', 'post', 'post', 'post'])
+        self.assertEqual(self.calls(), ['pre', 'pre', 'run_detached', 'pre', 'stop', 'start', 'post', 'post', 'post'])
+        self.assertEqual(self.units.kept, [])  # no owner, no longest time: nothing watches it
+
+    def test_a_copy_killed_inside_a_held_pause_leaves_it_on_and_resume_then_ends_it(self):
+        self.pause()
+        run = self.killed("on['start'] = kill")
+        self.assertEqual(self.main('resume')[0], 1)  # between its pre and post hooks: its guard comes first
+        for journal_whole in (True, False):  # the marker says whose pause it is, also when the journal cannot be read
+            with self.subTest(journal_whole=journal_whole):
+                path = os.path.join(self.m.state, 'journal.jsonl')
+                with open(path, 'rb') as f:
+                    whole = f.read()
+                if not journal_whole:
+                    self.m.write('kit-state/journal.jsonl', b'{}\n' + whole)
+                did = coldcopy.guard(config.load(), self.adapter, run['id'])
+                self.m.write('kit-state/journal.jsonl', whole)
+                self.assertIn('stays on', did[-1])
+                self.assertTrue(os.path.exists(self.marker))
+        self.assertNotIn('post', self.calls())
+        code, _, err = self.main('resume')  # the run still needs settling, but its guard is done with the jobs
+        self.assertEqual((code, os.path.exists(self.marker)), (0, False), err)
+
+    def test_a_marker_a_killed_run_left_is_not_a_held_pause(self):
+        self.killed("on['stop'] = kill")
+        journal.settle(self.m.state, 'looked at it')
+        self.assertFalse(pause.held(pause.read(self.m.state)))
+        self.adapter.start()
+        self.distinct_stamps()
+        self.copy(owner_says_go=True)  # it takes the marker over, and its post hooks end it
+        self.assertFalse(os.path.exists(self.marker))
+        self.m.write('kit-state/paused.json', '')  # one that cannot be read may be anyone's: kept until `resume`
+        self.copy(owner_says_go=True)
+        self.assertTrue(os.path.exists(self.marker))
+        self.assertEqual(self.main('resume')[0], 0)
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_an_owned_pause_ends_by_itself_when_its_owner_is_gone_or_its_time_is_up(self):
+        self.assertIn('no such user unit', self.pause('--owner', 'never-was', code=1))
+        self.assertFalse(os.path.exists(self.marker))
+        self.assertEqual(self.calls(), [])  # an owner that never existed: nothing paused
+        ends = {'gone': lambda: self.units.runs.clear(),
+                'restarted (a reboot too)': lambda: self.units.runs.update({'window.service': 'run-2'}),
+                'time up': lambda: setattr(self, 'clock', self.clock + 600)}
+        for name, end in ends.items():
+            with self.subTest(name):
+                self.units.runs['window.service'] = 'run-1'
+                for _ in range(2):  # paused again by the same owner: the same pause
+                    self.pause('--owner', 'window', '--max-seconds', '600')
+                self.assertIn('pause-watch', self.units.kept[-1])
+                self.assertFalse(self.watch(looks=2))
+                self.units.runs['window.service'], real = osadapter.AdapterError('no answer'), 'run-1'
+                self.assertFalse(self.watch())  # cannot tell: not gone
+                self.units.runs['window.service'] = real
+                end()
+                self.codes('post', 1, 0)
+                before = len(self.calls())
+                self.assertTrue(self.watch(looks=5))  # a post hook that fails is run again
+                self.assertEqual(self.calls()[before:], ['post', 'post'])
+                self.assertFalse(os.path.exists(self.marker))
+                last = self.log()[-1]
+                self.assertEqual((last['what'], last['owner'], last['reason']),
+                                 ('resumed', 'window.service', 'a planned switch'))
+                self.assertIn('time is up' if name == 'time up' else 'is gone', last['why'])
+                self.assertEqual(self.units.forgot[-1], pause.WATCH_UNIT)
+                self.assertTrue(self.watch())  # started again (a kill after the marker went, a boot): nothing to do
+                self.assertEqual(len(self.calls()), before + 2)
+
+    def test_the_watch_leaves_a_pause_alone_that_is_not_its_to_end(self):
+        self.pause('--owner', 'window')
+        run = self.killed("on['stop'] = kill")  # the owner's copy dies with it, T3 stopped
+        self.units.runs.clear()
+        self.assertFalse(self.watch(looks=3))
+        self.assertEqual([r['what'] for r in self.log()], ['not resumed yet'])  # said once
+        coldcopy.guard(config.load(), self.adapter, run['id'])
+        self.assertTrue(self.watch())
+        self.assertEqual(self.calls().count('post'), 1)
+        # A way back that stopped T3 holds the jobs on purpose, although that run ended.
+        journal.settle(self.m.state, 'looked at it')
+        self.units.runs['window.service'] = 'run-1'
+        self.pause('--owner', 'window')
+        self.units.runs.clear()
+        with self.assertRaises(RuntimeError), journal.run(self.m.state, 'back') as r, r.step('stop-service'):
+            raise RuntimeError('half-restored')
+        self.assertFalse(self.watch())
+        self.assertTrue(os.path.exists(self.marker))
+        self.pause()  # someone wants it on whatever became of the owner: as a pause without one
+        journal.settle(self.m.state, 'looked at it')
+        self.assertTrue(self.watch())
+        self.assertTrue(os.path.exists(self.marker))
+        self.units.runs['window.service'] = 'run-1'
+        self.assertIn('only `t3-golive resume` ends it', self.pause('--owner', 'window'))  # and an owner cannot take it
+        self.assertNotIn('owner', self.facts())
+
+    def test_a_pause_handed_on_outlives_its_owner_but_not_the_next_step(self):
+        self.assertEqual(self.main('pause-hand-over', '--next', 'x', '--max-seconds', '60')[0], 1)  # none is on
+        self.pause('--owner', 'window', '--max-seconds', '600')
+        self.units.runs['other.service'] = 'run-7'
+        self.assertIn('which still runs', self.pause('--owner', 'other', code=1))
+        self.assertEqual(self.main('pause-hand-over', '--to', 'never-was')[0], 1)
+        self.assertEqual(self.main('pause-hand-over', '--next', 'the switch')[0], 1)  # it could outlive everything
+        self.assertEqual(self.facts()['owner']['unit'], 'window.service')
+        self.assertEqual(self.main('pause-hand-over', '--next', 'the switch', '--max-seconds', '900')[0], 0)
+        del self.units.runs['window.service']
+        self.assertFalse(self.watch())
+        self.pause('--owner', 'other')  # the next step takes it
+        self.assertEqual(self.main('pause-hand-over', '--to', 'other', '--max-seconds', '60')[0], 0)
+        self.assertFalse(self.watch())
+        self.clock += 60
+        self.assertEqual(self.main('pause-hand-over', '--to', 'other')[0], 1)  # its time is up already
+        self.assertTrue(self.watch())
+        self.assertEqual([r['what'] for r in self.log()], ['handed on', 'handed on', 'resumed'])
+
+    def test_pause_waits_for_a_job_that_still_runs_as_long_as_systemd_lets_it(self):
+        self.m.write('bin/busy', f'''#!{sys.executable} -I
+import os
+with open({self.m.path("busy.left")!r}, 'r+') as f:
+    left = int(f.read()) - 1
+    f.seek(0); f.truncate(); f.write(str(left))
+if left >= 0:
+    print('still-running: job.service')
+    raise SystemExit(75)
+''', mode=0o755)
+        self.configure(preHooks=[self.m.path('bin/busy')])
+        now = [0.0]
+        self.units.limits['job.service'] = ('activating', 900)
+        with mock.patch.object(pause.time, 'monotonic', side_effect=lambda: now.__setitem__(0, now[0] + 100) or now[0]):
+            self.m.write('busy.left', '3')
+            self.assertIn('waiting for a job that still runs: job.service', self.pause())
+            self.assertEqual(self.main('resume')[0], 0)
+            self.m.write('busy.left', '999')
+            self.assertIn('job.service still runs after 960 s', self.pause(code=1))
+        self.assertTrue(os.path.exists(self.marker))  # some jobs may be paused: `resume` ends it
+        self.assertEqual(self.main('resume')[0], 0)
+        self.m.write('busy.left', '1')  # inside a run the wait is one hook's: it refuses, T3 is not stopped
+        with self.assertRaises(journal.Refused):
+            self.copy(owner_says_go=True)
+        self.assertNotIn('stop', self.calls())
+        self.assertFalse(os.path.exists(self.marker))
+
+    def test_what_systemd_says_of_a_unit(self):
+        a = osadapter.SystemdUser()
+        said = {'TimeoutStartUSec': '1h 15min', 'RuntimeMaxUSec': 'infinity', 'TimeoutStopUSec': '1min 30s',
+                'InvocationID': 'abc'}
+        for state, run, limit in (('activating', 'abc', 4500), ('active', 'abc', None), ('deactivating', 'abc', 90),
+                                  ('inactive', None, 0), ('failed', None, 0)):
+            with self.subTest(state):
+                self.m.write('service.json', json.dumps({**said, 'ActiveState': state}))
+                self.assertEqual((a.unit_run('job'), a.unit_limit('job')), (run, (state, limit)))
+        self.assertIn('job.service', self.m.calls('systemctl-calls.jsonl')[-1])
+        with self.assertRaises(osadapter.AdapterError):
+            a.unit_run('--now')
 
 
 class WalBeginsWith(unittest.TestCase):

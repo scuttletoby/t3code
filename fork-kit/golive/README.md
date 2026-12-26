@@ -17,6 +17,7 @@ fork build), with a cold copy of the data first and a way back. It is built in s
 | `back`, `status`  | `lib/golive/back.py`        | the way back (W1-W3); read only: is T3 up and right?         |
 | kept runtime      | `lib/golive/keptruntime.py` | the old build's runtime, kept for W1 (upstream prunes it)    |
 | strays            | `lib/golive/strays.py`      | servers the boot service did not start; their SSH clients    |
+| `pause`, `resume` | `lib/golive/pause.py`       | the machine's jobs paused, by hand or around a stop          |
 | prune             | `lib/golive/prune.py`       | old copies beyond `keepCopies`, one journaled step each      |
 | `switch`, verify  | `lib/golive/switch.py`      | the move itself, verify, the automatic way back, the guard   |
 | installer         | `sbin/t3-golive-install`    | the version folder, the links, the install record            |
@@ -1008,7 +1009,8 @@ stopping or restarting T3 kills a T3 terminal), `--here` in the calling process 
 - **W3, an upstream stable newer than the base**: the same, with that stable.
 
 **The pre and post hooks** (`preHooks`, `postHooks` of the machine file) run around stopping and starting T3 as in
-the copy run: a failed pre hook runs the post hooks and refuses before T3 is touched; the post hooks run after the
+the copy run (post hooks: not inside a held [pause](#pause-new-starts-t3-golive-pause---reason-why-t3-golive-resume)):
+a failed pre hook runs the post hooks and refuses before T3 is touched; the post hooks run after the
 verify. After a failure they run for W2 and W3 (T3 was never stopped) and for a W1 that never stopped T3; once a W1
 stopped T3, they do not run until a back ends ok (background jobs stay paused while T3 is down on a half-restored
 home; the error and `status` say so), and that holds for a W2 or W3 that follows that W1 too. A killed back runs
@@ -1159,9 +1161,16 @@ key for every command that reads the machine file, `back` included.
 ## Pause new starts: `t3-golive pause --reason "<why>"`, `t3-golive resume`
 
 `pause` runs the machine file's `preHooks` (the jobs that start agents on this machine) and keeps the marker
-`<stateDir>/paused.json` (`by`, `since`, `reason`) while the pause is on. It ends with `resume`, which runs the
-`postHooks` and removes the marker once every one ran ok, or with the post hooks of a golive run: a switch, copy or
-back runs the same hooks around its stop, and its pre hooks write the same marker. A thread that must go on only
+`<stateDir>/paused.json` (`by`, `since`, `reason`, and `owner`, `until`) while the pause is on. `resume` ends it: it
+runs the `postHooks` and removes the marker once every one ran ok.
+
+**A golive run inside a pause does not end it.** A switch, copy or back runs the same hooks around its stop. Without
+a pause its pre hooks write the marker and its post hooks remove it. When `pause` set the marker first (or while the
+run went), the run's post hooks, its guard and its W1 keep the marker and resume nothing; the journal says
+`heldBefore` in the pre-hooks step and `kept` in the post-hooks step. So **a script that holds a window calls
+`t3-golive resume` itself at its end**: before, the first run in the window ended the pause.
+
+A thread that must go on only
 after the pause registers a T3 wait on the marker and ends its turn; `pause` prints it:
 
 ```
@@ -1170,21 +1179,51 @@ wait_for {"kind": "file", "file": {"path": "<stateDir>/paused.json", "until": "g
 
 Never wait with a shell loop: a running command is background work, so the quiet check counts it and the switch
 waits for the command while the command waits for the switch. A T3 wait is not counted while it waits (#2627 S3).
-Neither command takes the run lock (a rollout that waits for its quiet point holds it, and the pause is what lets
-that wait end); the hooks and the marker share `<stateDir>/pause.lock`. Exit 0 ok; 1 no `preHooks`, a hook failed
-(the marker stays: some jobs may be paused, `resume` ends it), or `resume` while a golive run is between its own pre
-and post hooks (its post hooks, or its guard, end the pause then).
 
-The state question. _Paused twice:_ the hooks run again (each must be safe to run twice) and the first marker stays.
-_The pause ends while nobody waits:_ the marker is gone; a wait registered later is met at once, and so is one
-registered when no pause was ever on. _T3 restarts during the wait:_ waits are kept in T3's own store, so the wait
-goes on after the restart; the marker goes only with post hooks that run after T3 runs again, so it never ends
-while T3 is stopped. A wait whose pause never ends (a run that needs settling, a W1 that keeps the jobs paused)
-ends at its deadline with a timeout message, never silently. _An older kit:_ it has no `pause` and writes no
-marker, so its runs' post hooks end the jobs' pause but not the marker: install this kit before using `pause`.
-The file wait itself is in every T3 build that has `wait_for`. _Another machine:_ the marker is this machine's
-file and a file wait reads only its own machine, so the waiting thread runs here; an offline machine elsewhere
-neither holds nor ends this pause.
+**A pause that cannot outlive its owner.** A script that holds a pause should name itself, and a longest time:
+
+```
+t3-golive pause --reason "<why>" --owner <its user unit> --max-seconds 7200
+t3-golive resume                                           # at its end
+t3-golive pause-hand-over --to <unit> [--max-seconds N]    # or: a user unit that runs now owns it from here
+t3-golive pause-hand-over --next "<step>" --max-seconds N  # or: a step with no unit yet; its `pause --owner` takes it
+```
+
+When the owner is gone (stopped, killed, restarted as another run, a reboot) or the time is up, starts are resumed by
+themselves; `<stateDir>/pause.log` says when, why and whose pause it was. The user unit `t3-golive-pause-watch.service`
+does that (`pause` writes it into `stateDir`, enables and starts it; it removes itself once the pause is over). It
+never resumes while a golive run is between its pre and post hooks, nor while a way back holds the jobs on purpose:
+it says so in the log once and goes on looking. An owner with no such unit running is refused, with nothing paused. A
+pause without `--owner` and `--max-seconds` has no watch: only `resume` ends it. Set over an owned one it takes its
+place; an owned one never takes the place of a pause without an owner, nor of one whose owner still runs.
+
+**A paused job that still runs.** A pre hook that stopped a job's timer but sees its run still going exits 75 and
+prints `still-running: <user unit>` for each. `pause` then calls the pre hooks again until none says so, for each unit
+at most as long as systemd lets it run in its state (`TimeoutStartSec` for a oneshot's run, `RuntimeMaxSec`,
+`TimeoutStopSec` while it stops) plus 60 s; an hour where there is no limit or no name. Any other exit code fails at
+once. Inside a run 75 is a failure like any other: the wait is the hook's own, the run refuses and T3 is not stopped.
+
+None of these commands takes the run lock (a rollout that waits for its quiet point holds it, and the pause is what
+lets that wait end); the hooks and the marker share `<stateDir>/pause.lock`. Exit 0 ok; 1 refused, no `preHooks`, a
+hook failed or a job ran too long (the marker stays: some jobs may be paused, `resume` ends it), or `resume` while a
+golive run is between its own pre and post hooks (wait for them, or its guard).
+
+The state question. _Paused twice:_ the hooks run again (each must be safe to run twice) and the first marker stays;
+the same owner's newer run and time replace the older. _Killed half-way:_ the watch starts under the lock before the
+marker is written and looks only after it, so no owned marker is ever without a watch; killed between the post hooks
+and the marker's end, it runs the hooks again. _A run killed inside a held pause:_ its guard keeps the pause, and
+`resume` works once the guard is done, also before `settle`. _A marker a killed run left:_ the next run takes it over
+and its post hooks end it. _An empty or damaged marker:_ it counts as held, so no run ends it; `resume` does. _A
+reboot:_ the marker stays, but systemd starts the paused units that are enabled again, so the jobs run although the
+marker says paused. An owned pause is then ended by its watch, which starts at boot (its owner's run is gone). One
+without an owner stays as it is: run `pause` again to stop the jobs again, or `resume`. _The pause ends while nobody
+waits:_ the marker is gone; a wait registered later is met at once, and so is one registered when no pause was ever
+on. _T3 restarts during the wait:_ waits are kept in T3's own store, so the wait goes on after the restart. A wait
+whose pause never ends ends at its deadline with a timeout message, never silently. _An older kit:_ one without
+`pause` ends the jobs' pause with its runs' post hooks but not the marker; one from before `--owner` ends a held pause
+with its runs. The file wait itself is in every T3 build that has `wait_for`. _Another machine:_ the marker is this
+machine's file and a file wait reads only its own machine, so the waiting thread runs here; an offline machine
+elsewhere neither holds nor ends this pause.
 
 ## Lock and journal
 
