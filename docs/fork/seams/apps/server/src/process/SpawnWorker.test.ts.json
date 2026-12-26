@@ -1,0 +1,6 @@
+{
+  "why": "Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Remove an obsolete suppression.",
+  "added": [
+    "// oxlint-disable effecttsgo/node-builtin-import -- fixtures need real temp paths and the live environment."
+  ]
+}
