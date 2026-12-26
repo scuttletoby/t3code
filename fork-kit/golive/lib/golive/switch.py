@@ -505,6 +505,8 @@ def _blind(cfg, adapter, server):
 def _prechecks(cfg, adapter, owner_says_go, say, run, ssh_clients_ok=False):
     """Every refusal before the first step. Returns what the switch needs."""
     code, result = check_mod.run_check(cfg, adapter, own_run=run, ssh_clients_ok=ssh_clients_ok)
+    if result.get('moveNeedsTarget') and code == 0:  # follow mode, no --target, the pin behind the live build (#2622)
+        raise journal.Refused(f'{result["moveNeedsTarget"]}; nothing was changed')
     if code == 0 and result.get('nothing') == 'already-on-target':
         return None
     if code != 0 or result.get('nothing'):
