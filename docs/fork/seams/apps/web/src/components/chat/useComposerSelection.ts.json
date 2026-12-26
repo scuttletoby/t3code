@@ -1,0 +1,12 @@
+{
+  "why": "Fork issue 879 (S10 item 1): the composer's model picker shows a provider that cannot run the thread's MCP profile as not available, with a short reason, through upstream's own getModelDisabledReason. Three lines: an import; one hook call after upstream's reason, which returns upstream's own function while no profile is known (a draft, or not read yet); and one spread after upstream's field in the result, so upstream's line stays. Code in components/fork/mcpProfile/mcpProfilePick.ts.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-22",
+    "added": [
+      "import * as ForkMcpPick from \"../fork/mcpProfile/mcpProfilePick\"; // Fork (MCP profiles)",
+      "const forkReason = ForkMcpPick.useReason(activeThread, providerStatuses, getModelDisabledReason); // Fork (MCP profiles)",
+      "...ForkMcpPick.reasonProps(forkReason), // Fork (MCP profiles): after upstream's own"
+    ]
+  }
+}
