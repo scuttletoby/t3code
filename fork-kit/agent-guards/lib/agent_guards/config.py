@@ -42,6 +42,7 @@ problem in its answer (systemMessage, and additionalContext where the event take
                        "t3Binaries": ["/opt/t3/bin/t3"], "issueLabels": {"owner/name": ["type:", "size:"]},
                        "issueDuplicates": ["owner/name"],
                        "issueCheckedRepos": [{"repo": "owner/name", "use": "proj issue new"}],
+                       "wideSearchRoots": ["/", "/home", "/Users"],
                        "sharedUnits": ["ci.slice", "heavy.slice", "*runner*", "*merge-queue*"],
                        "heavyCommands": [{"words": ["vp", "test"], "scopedBy": [], "why": "the whole suite"}, ...],
                        "testJobs": false, "testKind": "test", "testMb": 768,
@@ -159,6 +160,12 @@ def _repos(value):
     return None
 
 
+def _search_roots(value):
+    if not value or any(not isinstance(v, str) or not v.startswith('/') or '\0' in v for v in value):
+        return 'must be a non-empty list of absolute search roots'
+    return None
+
+
 def _units(value):
     for v in value:
         if not isinstance(v, str) or not re.fullmatch(r'[A-Za-z0-9@:._*?\[\]-]{1,128}', v):
@@ -227,7 +234,8 @@ READ_ONLY_COMMANDS = ['cat', 'head', 'tail', 'sed', 'grep', 'egrep', 'fgrep', 'r
 # taken and does nothing, so a machine file that lists it stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
-         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume')
+         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch')
+SEARCH_ROOTS = ['/', '/home', '/Users']
 # rule-guard's sharedUnits (unitFreeze, 12-19): systemd units and slices no agent may freeze or stop in place, as globs
 # over unit names: the CI runners, heavy and the merge queues every agent's work runs in. A machine lists its own
 SHARED_UNITS = ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*']
@@ -479,6 +487,7 @@ SPEC = {
         'issueDuplicates': (list, [], _exact_repos),
         'directMergeRepos': (list, [], _exact_repos),   # retired: see RETIRED
         'issueCheckedRepos': (list, [], _issue_checked),
+        'wideSearchRoots': (list, SEARCH_ROOTS, _search_roots),
         'sharedUnits': (list, SHARED_UNITS, _units),
         'heavyCommands': (list, HEAVY_COMMANDS, None),
         'testJobs': (bool, False, None),
