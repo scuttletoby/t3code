@@ -245,15 +245,16 @@ class QueueTests(unittest.TestCase):
         facts = self.host.box.facts(self.cfg)
         self.assertEqual(facts['used'], 1500 * MB)
         self.assertEqual(facts['budget'], (5120 - 512) * MB)
-        # #2732: the one reading of every reader (capacity_readings.cgroup_held): half the active cache and half the
-        # reclaimable slab are free too (the numbers of the issue: 8325 MB current, 2634 held), plus the swap
+        # #2732, #2773: the one reading of every reader (capacity_readings.cgroup_held): the clean active cache and
+        # the reclaimable slab are free too, all of them as MemAvailable counts them (8325 MB current less clean
+        # file 4688 and slab 2394: 1243 held, not the 2634 of half of them), plus the swap
         stat = (f'anon {1094 * MB}\ninactive_file {4196 * MB}\nactive_file {596 * MB}\nfile_mapped {100 * MB}\n'
                 f'file_dirty {4 * MB}\nfile_writeback 0\nslab_reclaimable {2394 * MB}\n')
         folder = self.host.cg_root + SLICE_CG
         for name, text in (('memory.current', str(8325 * MB)), ('memory.stat', stat)):
             with open(os.path.join(folder, name), 'w') as f:
                 f.write(text)
-        self.assertEqual(self.host.box.facts(self.cfg)['used'], (2634 + 500) * MB)
+        self.assertEqual(self.host.box.facts(self.cfg)['used'], (1243 + 500) * MB)
         # a memory.stat cut short (no inactive_file line): all of memory.current is held, never room not known
         with open(os.path.join(folder, 'memory.stat'), 'w') as f:
             f.write(f'anon {1094 * MB}\n')

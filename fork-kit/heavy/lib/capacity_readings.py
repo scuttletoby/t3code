@@ -109,13 +109,14 @@ def cgroup_held(current, stat, v1=False):
     cgroup's use (the container root here, a box's limits, heavy facts' caps, heavy's queue; capacityReadings.ts
     cgroupHeldBytes the same).
 
-    Given back, counted as free: all of inactive_file (cold page cache the kernel drops first, as before), half of
-    the clean active file cache and half of slab_reclaimable (dentries and inodes). Not all of those two: part of
-    them is what the running work uses right now (open files, a build's sources), and dropping it means reading it
-    again, so the kernel's own MemAvailable keeps up to half of page cache and reclaimable slab back for the same
-    reason; a cgroup has no watermark to size that part, so half it is. File cache that is mapped, dirty or being
-    written back is never free (at most the clean cache counts). A line that is missing (an older kernel, cgroup
-    v1 has no slab line) adds nothing: the reading of before it, never more room."""
+    Given back, counted as free, as the kernel's own MemAvailable counts the machine (#2773): all of the clean file
+    cache (inactive_file and active_file less what is mapped, dirty or being written back: that is never free) and
+    all of slab_reclaimable (dentries and inodes). MemAvailable holds back only min(half, the low watermark) of page
+    cache and of reclaimable slab, tens of MB (83 MB on a 16 GB machine), which the capacity rule's margin covers.
+    Holding back half of a cgroup's (#2732) read a user slice with 3.4 GB of slab, most of it left by ended agents,
+    2 GB fuller than the kernel has it, and its jobs waited 40 minutes while the machine had 12 GB available. A line
+    that is missing (an older kernel; cgroup v1 has no slab line; no active_file, file_mapped, file_dirty or
+    file_writeback line) adds nothing: only inactive_file of the file cache, no slab, never more room."""
     now = _one_number(current)
     if now is None or stat is None:
         return None
@@ -126,10 +127,10 @@ def cgroup_held(current, stat, v1=False):
     free = inactive
     active, mapped, dirty, wb = (_stat_bytes(stat, k) for k in (active_k, mapped_k, dirty_k, wb_k))
     if None not in (active, mapped, dirty, wb):
-        free = min(inactive + active // 2, max(0, inactive + active - mapped - dirty - wb))
+        free = max(0, inactive + active - mapped - dirty - wb)
     slab = _stat_bytes(stat, slab_k) if slab_k else None
     if slab is not None:
-        free += slab // 2
+        free += slab
     return max(0, now - free)
 
 

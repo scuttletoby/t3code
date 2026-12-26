@@ -11,9 +11,9 @@ need more (never less). It is admitted when
   reservation <= budget - used - owed     and     reservation <= MemAvailable - vmReserveMb - owed
 
 budget   the slice's memory.high (else memory.max, else machine-file budgetMb) minus headroomMb
-used     the slice's memory that cannot simply be given back, plus its swap: memory.current less its inactive
-         file cache, half its clean active file cache and half its reclaimable slab (#2732: the one reading of
-         every reader, capacity_readings.cgroup_held, which says why half)
+used     the slice's memory that cannot simply be given back, plus its swap: memory.current less its clean
+         file cache and its reclaimable slab, as the kernel's MemAvailable counts them (#2732, #2773: the one
+         reading of every reader, capacity_readings.cgroup_held)
 owed     for every admitted job: the part of its reservation it has not used yet (its scope's own `used`, plus
          the `used` of the containers it labelled, below), so a job that has not grown yet still holds its room,
          and a job that has grown is counted once
