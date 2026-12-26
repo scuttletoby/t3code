@@ -212,6 +212,86 @@
   border-bottom-right-radius: 5px;
 }
 
+/* The share the weekly limit blocks (fork issue 2781): one striped block at the far right. The
+   pattern carries the meaning, so it also reads without the red. */
+[data-fork-ul="blocked"],
+[data-fork-ul="blocked-swatch"] {
+  /* The theme's danger colour, softened with its own grey. */
+  --fork-ul-blocked: color-mix(in srgb, var(--destructive) 68%, var(--muted-foreground));
+  background:
+    repeating-linear-gradient(
+      135deg,
+      transparent 0 5px,
+      color-mix(in srgb, var(--fork-ul-blocked) 62%, transparent) 5.5px 6.5px,
+      transparent 7px 8px
+    ),
+    color-mix(in srgb, var(--fork-ul-blocked) 13%, var(--muted));
+}
+
+[data-fork-ul="blocked"] {
+  height: 100%;
+  margin-left: auto;
+  flex-shrink: 0;
+  border-left: 1.5px solid color-mix(in oklab, var(--background) 92%, transparent);
+  border-radius: 0 6px 6px 0;
+  pointer-events: auto;
+  cursor: default;
+}
+
+[data-fork-ul="blocked"]:first-child {
+  border-left: none;
+}
+
+[data-fork-ul="slice"]:has(+ [data-fork-ul="blocked"]) {
+  border-right: none;
+  border-top-right-radius: 5px;
+  border-bottom-right-radius: 5px;
+}
+
+[data-fork-ul="slice"]:has(+ [data-fork-ul="blocked"][data-flush="true"]) {
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+}
+
+[data-fork-ul="bar"][data-blocked="true"] [data-fork-ul="reset-pill"] {
+  background: color-mix(in oklab, var(--background) 94%, transparent);
+}
+
+[data-fork-ul="foot"] {
+  display: contents;
+}
+
+[data-fork-ul="foot"][data-blocked="true"] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+}
+
+[data-fork-ul="foot"][data-blocked="true"] [data-fork-ul="rail"][data-grid="true"] {
+  flex: 1 0 100%;
+}
+
+[data-fork-ul="blocked-legend"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 0;
+  font-size: 11px;
+  line-height: 15px;
+  text-align: start;
+  color: var(--muted-foreground);
+  font-variant-numeric: tabular-nums;
+  cursor: default;
+}
+
+[data-fork-ul="blocked-swatch"] {
+  width: 14px;
+  height: 11px;
+  border-radius: 2px;
+  flex-shrink: 0;
+}
+
 [data-fork-ul="bar"][data-highlight="true"] [data-fork-ul="slice"] {
   opacity: 0.7;
 }
@@ -475,6 +555,21 @@
   text-transform: uppercase;
   letter-spacing: 0.05em;
   white-space: nowrap;
+}
+
+[data-fork-ul="pop-cap"] {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 260px;
+  max-height: 240px;
+  overflow-y: auto;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+[data-fork-ul="pop-cap"] span {
+  color: var(--muted-foreground);
 }
 
 [data-fork-ul="pop-kv"] {

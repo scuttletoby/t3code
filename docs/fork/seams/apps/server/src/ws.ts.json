@@ -5,19 +5,12 @@
     "\"fork.fleetUsage\": (input) => ForkFleetUsage.read(input), // Fork (fleet usage)",
     "import * as ForkMcpProfileFacts from \"./fork/mcpProfileFacts.ts\"; // Fork (MCP profile facts)",
     "\"fork.mcpProfileFacts\": (input) => ForkMcpProfileFacts.read(input), // Fork (MCP profile facts)",
-    "import * as AccountThreadRulesPrune from \"./fork/accountThreadRulesPrune.ts\"; // Fork",
-    "Layer.provide(AccountThreadRulesPrune.layerPruningSettings), // Fork: settings saves",
     "import * as ForkOwnerViews from \"./fork/ownerViews/ownerViewsRpc.ts\"; // Fork (owner views)",
     "\"fork.ownerRead\": (input) => ForkOwnerViews.read(input), // Fork (owner views)",
     "\"fork.ownerAct\": (input) => ForkOwnerViews.act(input), // Fork (owner views)",
     "import * as ForkUpdateCommand from \"./golive/updateCommand.ts\"; // Fork",
-    "Layer.provide(ForkUpdateCommand.layer), // Fork: updates go to updateCommand"
-  ],
-  "announced": {
-    "since": "2026-12-26",
-    "added": [
-      "import * as ForkConnectionLayers from \"./fork/connectionLayers.ts\"; // Fork",
-      "Layer.provide(ForkConnectionLayers.layer), // Fork: settings saves, weekly cost"
-    ]
-  }
+    "Layer.provide(ForkUpdateCommand.layer), // Fork: updates go to updateCommand",
+    "import * as ForkConnectionLayers from \"./fork/connectionLayers.ts\"; // Fork",
+    "Layer.provide(ForkConnectionLayers.layer), // Fork: settings saves, weekly cost"
+  ]
 }

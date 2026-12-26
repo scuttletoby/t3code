@@ -14,6 +14,7 @@ import {
   type ForkUsageReading,
   type ForkUsageSnapshot,
 } from "@t3tools/contracts";
+import { withKnownWeeklyCosts } from "@t3tools/shared/usageLimits";
 
 /** Older than this, a reading is not shown (the usage pacer's limit too: six missed UI checks). */
 export const STALE_AFTER_MS = FORK_FLEET_USAGE_STALE_AFTER_MS;
@@ -125,7 +126,10 @@ const accountOf = (key: string, seen: ReadonlyArray<Seen>): ForkFleetUsageAccoun
       state: "known",
       readFrom: fresh.machine,
       ageMs: Math.round(fresh.ageMs),
-      windows: fresh.reading.windows,
+      windows: byAge.reduce(
+        (windows, entry) => withKnownWeeklyCosts(windows, entry.reading.windows),
+        fresh.reading.windows,
+      ),
     };
   }
   const unavailable = byAge.find((entry) => entry.current && entry.reading.unavailable);

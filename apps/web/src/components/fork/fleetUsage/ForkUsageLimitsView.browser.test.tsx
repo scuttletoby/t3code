@@ -347,4 +347,59 @@ describe("ForkUsageLimitsView (1, 2, 8, and 32 plans)", () => {
     await expect.element(screen.getByText("Upcoming resets (32)")).toBeVisible();
     expect(popover.element().querySelector('[data-fork-ul="pop-scroll"]')).not.toBeNull();
   });
+
+  it("draws the share the weekly limit blocks as one striped block at the right end, and says why", async () => {
+    const capped = (id: string, weeklyUsed: number, cost?: number) =>
+      makeProvider({
+        id,
+        driver: "antigravity",
+        displayName: id,
+        email: `${id}@example.com`,
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session",
+            label: "Session",
+            usedPercent: 0,
+            resetsAt: new Date(NOW + 5 * HOUR).toISOString(),
+            windowDurationMins: 300,
+            ...(cost === undefined ? {} : { weeklyCostPercent: cost }),
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly",
+            label: "Weekly",
+            usedPercent: weeklyUsed,
+            resetsAt: new Date(NOW + 90 * HOUR).toISOString(),
+            windowDurationMins: 7 * 24 * 60,
+          },
+        ],
+      });
+    const view = (providers: readonly ServerProvider[]) => (
+      <ForkUsageLimitsView
+        presentations={presentationsOf(providers)}
+        now={NOW}
+        settingsOverride={{ showUsed: false, timestampFormat: "24-hour", timeZone: "UTC" }}
+      />
+    );
+    await using screen = await render(view([capped("plan-1", 97, 25), capped("plan-2", 87, 25)]));
+
+    const bar = document.querySelector("[data-testid=fork-usage-bar]")!.getBoundingClientRect();
+    const blocked = document
+      .querySelector("[data-testid=fork-usage-blocked]")!
+      .getBoundingClientRect();
+    expect(Math.abs(blocked.right - bar.right)).toBeLessThan(1);
+    expect(blocked.width / bar.width).toBeCloseTo(0.68, 1);
+    await expect.element(screen.getByText("68% blocked by the weekly limit")).toBeVisible();
+
+    await userEvent.hover(document.querySelector("[data-testid=fork-usage-slice]")!);
+    const popover = screen.getByTestId("fork-weekly-cap-popover");
+    await expect.element(popover).toBeVisible();
+    expect(popover.element().textContent).toContain("3% of its week left");
+    expect(popover.element().textContent).toContain("100% left");
+
+    await screen.rerender(view([capped("plan-1", 97), capped("plan-2", 87)]));
+    expect(document.querySelector("[data-testid=fork-usage-blocked]")).toBeNull();
+    expect(document.querySelector("[data-testid=fork-blocked-legend]")).toBeNull();
+  });
 });

@@ -17,6 +17,7 @@ export const ServerProviderUsageWindow = Schema.Struct({
   /** When present, this limit applies only to these provider model IDs. */
   modelIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
   providerIds: Schema.optional(Schema.Array(TrimmedNonEmptyString)),
+  weeklyCostPercent: Schema.optional(Schema.Number), // Fork: % of the week one full window costs
   usedPercent: Schema.Number.check(Schema.isBetween({ minimum: 0, maximum: 100 })),
   resetsAt: Schema.optional(IsoDateTime),
   /** The account keeps working past this limit, at extra cost. */

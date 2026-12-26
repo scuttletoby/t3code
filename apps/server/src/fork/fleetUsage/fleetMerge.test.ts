@@ -53,6 +53,31 @@ const machine = (
 };
 
 describe("mergeFleet", () => {
+  it("keeps the weekly cost one machine learned when another has the fresher reading", () => {
+    const session = { id: "session", kind: "session", label: "Session", usedPercent: 40 } as const;
+    const answer = mergeFleet({
+      answeredAt: NOW,
+      linked: true,
+      machines: [
+        machine("here", {
+          here: true,
+          snapshot: snapshot([reading({ windows: [{ ...session, weeklyCostPercent: 16 }] })]),
+        }),
+        machine("b", {
+          snapshot: snapshot([
+            reading({
+              checkedAt: iso(NOW - 5 * 1000),
+              windows: [{ ...session, usedPercent: 70 }],
+            }),
+          ]),
+        }),
+      ],
+    });
+    expect(answer.accounts[0]?.windows).toEqual([
+      { ...session, usedPercent: 70, weeklyCostPercent: 16 },
+    ]);
+  });
+
   it("shows an account two machines use once, from the fresher reading, naming both machines", () => {
     const answer = mergeFleet({
       answeredAt: NOW,

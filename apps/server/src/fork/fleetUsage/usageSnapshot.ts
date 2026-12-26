@@ -23,6 +23,7 @@ import * as Schema from "effect/Schema";
 import { ProviderRegistry } from "../../provider/ProviderRegistry.ts";
 import { UsageLimitSources } from "../../usage/UsageLimitSources.ts";
 import { sharedKeyResolver } from "./fleetMerge.ts";
+import { attachWeeklyCosts } from "./weeklyCost.ts";
 
 /** One account a source found, before its id is hashed. Nothing here leaves the machine. */
 export interface FleetUsageSourceAccount {
@@ -93,7 +94,9 @@ export const providerSource: FleetUsageSource = {
   read: Effect.gen(function* () {
     const registry = yield* Effect.serviceOption(ProviderRegistry);
     if (Option.isNone(registry)) return [];
-    const providers: ReadonlyArray<ServerProvider> = yield* registry.value.getProviders;
+    const providers: ReadonlyArray<ServerProvider> = yield* attachWeeklyCosts(
+      yield* registry.value.getProviders,
+    );
     return providersWithLimits(providers).flatMap((provider) => {
       const limits = provider.usageLimits;
       if (limits === undefined) return [];
