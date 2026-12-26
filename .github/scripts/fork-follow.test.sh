@@ -1956,6 +1956,15 @@ report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=failure ADVANCE_RESULT=s
   BASE_TAG=v0.1.11 PREVIOUS_HEAD="$prev" CANDIDATE="$(git -C "$root/work" rev-parse HEAD~1)"
 check "report: a failed release with no tag -> 'none published', read from the repository" \
   eval 'failed_run && has "none published" "$root/summary.md" && has "A job failed without writing a reason" "$root/summary.md"'
+# A release whose macOS job GitHub found no hosted Mac for ends red, yet published (with the macOS part
+# before it) and main moved: the run did its job.
+reset_api false
+echo '{"draft":false}' > "$root/api/release-v0.1.10-fork.2"
+work git push -q --force origin "$cand:refs/heads/main"
+report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=failure RELEASE_PUBLISHED=true ADVANCE_RESULT=success \
+  BASE_TAG=v0.1.10 PREVIOUS_TAG=v0.1.9 PREVIOUS_HEAD="$prev" CANDIDATE="$cand"
+check "report: a release that published though a macOS job got no runner, and main moved -> no failure" \
+  eval '! failed_run && has "moved to" "$root/summary.md" && has "v0.1.10-fork.2 \*\*published\*\*" "$root/summary.md"'
 
 # Minor: an issue opened by a failure closes once a run finds nothing to do (fixed by hand).
 reset_api true
