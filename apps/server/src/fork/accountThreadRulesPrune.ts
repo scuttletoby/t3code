@@ -1,7 +1,7 @@
 /**
  * Fork: a save of `accountThreadRules` also drops the rule of every thread that no longer exists,
- * so rules of gone threads do not fill the cap. Archived threads keep theirs. Wired in ws.ts by one
- * layer line ({@link layerPruningSettings}), so no other upstream file changes.
+ * so rules of gone threads do not fill the cap. Archived threads keep theirs. Wired in ws.ts by
+ * connectionLayers.ts's one layer line, so no other upstream file changes.
  */
 import type { ServerSettings, ServerSettingsError, ServerSettingsPatch } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";

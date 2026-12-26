@@ -17,6 +17,7 @@ import {
 import {
   claudeScopedWindowId,
   displayLimitWindows,
+  findParentWeeklyWindow,
   type LimitAccount,
   type LimitPool,
   type LimitPoolMember,
@@ -207,55 +208,22 @@ export function isWindowHidden(
   return false;
 }
 
-function windowFamilyKey(
-  driver: ServerProvider["driver"],
-  window: Pick<ServerProviderUsageWindow, "id" | "label">,
-): string | null {
-  const dotted = window.label.indexOf(" · ");
-  if (dotted > 0) return window.label.slice(0, dotted).trim().toLowerCase();
-  if (driver === "antigravity") {
-    const idPrefix = /^([^-]+)-/u.exec(window.id)?.[1]?.toLowerCase();
-    if (idPrefix) return idPrefix;
-    const spaced = /^(.+?)\s+(?:session|weekly)$/iu.exec(window.label.trim())?.[1];
-    if (spaced) return spaced.trim().toLowerCase();
-  }
-  return null;
-}
-
-function findParentWeeklyWindow(
-  account: LimitAccount,
-  rawShortWindow: ServerProviderUsageWindow,
-): ServerProviderUsageWindow | undefined {
-  const weeklyWindows = account.limits.windows.filter(
-    (candidate) => candidate.kind === "weekly" && candidate.id !== "individual",
+/**
+ * An account's share as shown and what the weekly limit takes off it (fork issue 2781): `usable` is
+ * the pool's number, `reported` the provider's own share left, `blocked` the difference.
+ */
+function memberShares(member: LimitPoolMember, showUsed: boolean) {
+  const usable = remainingPercent(member.window);
+  const reported = Math.max(
+    usable,
+    remainingPercent(findRawAccountWindow(member.account, member.window)),
   );
-  if (weeklyWindows.length === 0) return undefined;
-
-  const shortFamily = windowFamilyKey(account.driver, rawShortWindow);
-  if (account.driver === "antigravity" && shortFamily !== null) {
-    return weeklyWindows.find(
-      (candidate) => windowFamilyKey(account.driver, candidate) === shortFamily,
-    );
-  }
-  if (account.driver === "claudeAgent") {
-    if (shortFamily !== null) {
-      const sameFamily = weeklyWindows.find(
-        (candidate) => windowFamilyKey(account.driver, candidate) === shortFamily,
-      );
-      if (sameFamily) return sameFamily;
-    }
-    return (
-      weeklyWindows.find((candidate) => candidate.id === "seven_day") ??
-      weeklyWindows.find((candidate) => !candidate.id.startsWith("seven_day_"))
-    );
-  }
-  if (shortFamily !== null) {
-    const sameFamily = weeklyWindows.find(
-      (candidate) => windowFamilyKey(account.driver, candidate) === shortFamily,
-    );
-    if (sameFamily) return sameFamily;
-  }
-  return weeklyWindows[0];
+  return {
+    usable,
+    reported,
+    blocked: reported - usable,
+    displayed: showUsed ? usageLimitDisplayPercent(reported, true) : usable,
+  };
 }
 
 /**
@@ -273,7 +241,11 @@ export function shouldAutoHideShortWindow(poolWindow: LimitPoolWindow): boolean 
         : rawShort.kind === "session";
     if (!isShort) return false;
     if (remainingPercent(member.window) > 0) return false;
-    const parentWeekly = findParentWeeklyWindow(member.account, rawShort);
+    const parentWeekly = findParentWeeklyWindow(
+      member.account.driver,
+      member.account.limits.windows,
+      rawShort,
+    );
     if (!parentWeekly || remainingPercent(parentWeekly) > 0) return false;
   }
   return true;
@@ -548,11 +520,20 @@ export interface BarSlice {
   readonly shorthand: string;
   readonly accountName: string;
   readonly remainingPercent: number;
+  /** Set when the weekly limit stops this account first. */
+  readonly weeklyCap: {
+    /** The provider's own share left of this window. */
+    readonly reportedPercent: number;
+    readonly weekRemainingPercent: number;
+  } | null;
   readonly displayedPercent: number;
   readonly weightSharePercent: number;
   readonly widthPercent: number;
   readonly active: boolean;
 }
+
+/** A thinner blocked part would be a sliver, not a readable pattern. */
+const MIN_BLOCKED_PERCENT = 1;
 
 function computeBarSlices(
   poolWindow: LimitPoolWindow,
@@ -564,6 +545,8 @@ function computeBarSlices(
   readonly activeSlices: readonly BarSlice[];
   readonly isDense: boolean;
   readonly weightedRemainingPercent: number;
+  readonly blockedPercent: number;
+  readonly blockedWidthPercent: number;
 } {
   const capacities = poolWindow.members.map((member) =>
     memberPlanCapacity(member.account, poolWindow.kind, resolvedPlans.get(member.account.key)),
@@ -575,18 +558,30 @@ function computeBarSlices(
   const totalWeight = weights.reduce((sum, value) => sum + value, 0) || 1;
 
   let weightedRemainingSum = 0;
+  let blockedWidthPercent = 0;
   const slices: Array<BarSlice> = poolWindow.members.map((member, index) => {
-    const rem = remainingPercent(member.window);
-    const displayed = usageLimitDisplayPercent(rem, showUsed);
+    const { usable: rem, reported, blocked, displayed } = memberShares(member, showUsed);
+    const weekly =
+      blocked > 0
+        ? findParentWeeklyWindow(
+            member.account.driver,
+            member.account.limits.windows,
+            findRawAccountWindow(member.account, member.window),
+          )
+        : undefined;
     const weight = weights[index]!;
     const weightSharePercent = (weight / totalWeight) * 100;
     const widthPercent = (weight / totalWeight) * displayed;
     weightedRemainingSum += (weight / totalWeight) * rem;
+    blockedWidthPercent += (weight / totalWeight) * blocked;
     return {
       accountKey: member.account.key,
       shorthand: shorthands.get(member.account.key) ?? "?",
       accountName: accountDisplayName(member.account),
       remainingPercent: rem,
+      weeklyCap: weekly
+        ? { reportedPercent: reported, weekRemainingPercent: remainingPercent(weekly) }
+        : null,
       displayedPercent: displayed,
       weightSharePercent,
       widthPercent,
@@ -595,11 +590,18 @@ function computeBarSlices(
   });
 
   const activeSlices = slices.filter((slice) => slice.active);
+  const weightedRemainingPercent = Math.round(Math.max(0, Math.min(100, weightedRemainingSum)));
+  const showBlocked = blockedWidthPercent >= MIN_BLOCKED_PERCENT;
   return {
     slices,
     activeSlices,
     isDense: activeSlices.length >= 12,
-    weightedRemainingPercent: Math.round(Math.max(0, Math.min(100, weightedRemainingSum))),
+    weightedRemainingPercent,
+    // From the rounded sums, so left, used and blocked always add up to 100.
+    blockedPercent: showBlocked
+      ? Math.round(weightedRemainingSum + blockedWidthPercent) - weightedRemainingPercent
+      : 0,
+    blockedWidthPercent: showBlocked ? blockedWidthPercent : 0,
   };
 }
 
@@ -703,8 +705,7 @@ export function buildResetPopoverModel(
     const parsedAt = member.window.resetsAt ? Date.parse(member.window.resetsAt) : Number.NaN;
     const resetsAtMs = Number.isFinite(parsedAt) ? parsedAt : null;
     const hoursUntil = resetsAtMs === null ? null : (resetsAtMs - now) / HOUR_MS;
-    const rem = remainingPercent(member.window);
-    const displayed = usageLimitDisplayPercent(rem, showUsed);
+    const { usable: rem, displayed } = memberShares(member, showUsed);
     const tier: ResetUrgencyTier =
       hoursUntil === null ? "far" : hoursUntil < 24 ? "soon" : hoursUntil < 72 ? "mid" : "far";
     const date = resetsAtMs === null ? null : new Date(resetsAtMs);
@@ -797,6 +798,10 @@ export interface PreparedPoolWindow {
   readonly activeSlices: readonly BarSlice[];
   readonly isDense: boolean;
   readonly headlineRemainingPercent: number;
+  readonly headlineDisplayedPercent: number;
+  /** Share of the pool the weekly limit blocks, as named and as drawn; 0 when none is. */
+  readonly blockedPercent: number;
+  readonly blockedWidthPercent: number;
   readonly resetModel: ResetPopoverModel;
 }
 
@@ -887,6 +892,11 @@ export function prepareProviderPool(input: {
         activeSlices: sliceResult.activeSlices,
         isDense: sliceResult.isDense,
         headlineRemainingPercent,
+        headlineDisplayedPercent: showUsed
+          ? 100 - headlineRemainingPercent - sliceResult.blockedPercent
+          : headlineRemainingPercent,
+        blockedPercent: sliceResult.blockedPercent,
+        blockedWidthPercent: sliceResult.blockedWidthPercent,
         resetModel,
       } satisfies PreparedPoolWindow,
     ];
