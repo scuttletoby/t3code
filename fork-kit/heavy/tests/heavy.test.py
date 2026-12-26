@@ -1735,6 +1735,88 @@ class Parts(unittest.TestCase):
         watch.done()
         self.assertFalse(os.path.exists(note))
 
+    def test_pid_labels_count_only_for_the_live_owners_job_and_never_trigger_removal(self):
+        import io
+        from unittest import mock
+
+        sweep = load_sweep_of_wrapper()
+        hq = self.mod.queue_module()
+        unit, other = 'heavy-t-0a1b2c3d.scope', 'heavy-t-0a1b2c3e.scope'
+        uid = os.getuid()
+        root = self.mod.RUNTIME_ROOT = sweep.RUNTIME_ROOT = os.path.join(self.dir, 'run')
+        self.mod.STATE_ROOT = sweep.STATE_ROOT = os.path.join(self.dir, 'state')
+        os.makedirs(os.path.join(root, str(uid)), 0o700)
+        marks = self.mod.marks_dirs()
+        label = io.StringIO()
+        with mock.patch.dict(os.environ, HEAVY_SCOPE=unit, HEAVY_MARKS=self.mod.marks_ids(marks)):
+            self.assertEqual(sweep.label_main(['--value', '--owner-pid', str(os.getpid())], out=label), 0)
+        value = label.getvalue().strip()
+        self.assertFalse(self.mod.labelled(marks, unit), 'no cleanup note')
+        proc = self.mod.PROC = os.path.join(self.dir, 'proc')
+        owner = os.path.join(proc, str(os.getpid()))
+        os.makedirs(owner)
+        for file in ('stat', 'status'):
+            shutil.copyfile('/proc/self/' + file, os.path.join(owner, file))
+        with open(os.path.join(owner, 'cgroup'), 'w') as f:
+            f.write(f'0::/heavy.slice/{unit}/child\n')
+        rows = []
+        for pid, candidate in enumerate(
+            (value, value.split(',start=')[0], value + '0', None, value.replace(f'uid={uid}', f'uid={uid + 1}')),
+            10000000,
+        ):
+            cid = secrets.token_hex(32)
+            os.makedirs(os.path.join(proc, str(pid)))
+            with open(os.path.join(proc, str(pid), 'cgroup'), 'w') as f:
+                f.write(f'0::/docker/{cid}\n')
+            rows.append(
+                {
+                    'Id': cid,
+                    'State': {'Running': True, 'Pid': pid},
+                    'Config': {'Labels': {LABEL: candidate} if candidate else {}},
+                }
+            )
+        state = os.path.join(self.dir, 'docker.json')
+        with open(state, 'w') as f:
+            json.dump({'containers': rows + [rows[0]]}, f)  # the same result twice
+        docker = os.path.join(self.dir, 'docker')
+        with open(docker, 'w') as f:
+            f.write(f'#!/bin/sh\nexec "{sys.executable}" -I -B "{FAKE_TOOLS}" "{state}" docker "$@"\n')
+        os.chmod(docker, 0o755)
+        box = hq.Box(
+            'heavy.slice', '', None, queue_root=os.path.join(self.dir, 'queue'), resolve=lambda: '/heavy.slice'
+        )
+        os.makedirs(os.path.dirname(os.path.dirname(box.queue_dir)), exist_ok=True)
+        watch = self.mod.ContainerWatch(hq, box, docker, unit, marks)
+        watch.look()
+        self.assertEqual(hq.container_cgroups(box.queue_dir, unit), ['/docker/' + rows[0]['Id']])
+        self.assertFalse(self.mod.container_cgroups(docker, other, box.slice_cg))
+        marker = os.path.join(marks[0], unit + '.pid')
+        os.unlink(marker)
+        watch.look()
+        self.assertFalse(hq.container_cgroups(box.queue_dir, unit), 'lost the marker')
+        open(marker, 'w').close()
+        watch.look()
+        self.assertEqual(hq.container_cgroups(box.queue_dir, unit), ['/docker/' + rows[0]['Id']])
+        rows[1]['Config']['Labels'][LABEL] = self.mod.owner_value(unit)
+        rows[2]['goneBeforeInspect'] = True
+        with open(state, 'w') as f:
+            json.dump({'containers': rows}, f)
+        watch.look()
+        self.assertEqual(hq.container_cgroups(box.queue_dir, unit), sorted('/docker/' + r['Id'] for r in rows[:2]))
+        with open(state, 'w') as f:
+            json.dump({'dockerDown': True}, f)
+        watch.look()
+        self.assertEqual(hq.container_cgroups(box.queue_dir, unit), ['/docker/' + rows[1]['Id']])
+        os.unlink(os.path.join(owner, 'stat'))  # the container outlives the process
+        with open(state, 'w') as f:
+            json.dump({'containers': rows[:1]}, f)
+        watch.look()
+        self.assertEqual(hq.container_cgroups(box.queue_dir, unit), [])
+        with mock.patch.object(self.mod, 'remove_containers') as remove:
+            self.mod.clean_containers(docker, unit, marks)
+            remove.assert_not_called()
+        self.assertFalse(self.mod.labelled(marks, unit + '.pid'))
+
     def test_docker_through_a_context_counts_as_reachable(self):
         # rootless Docker picked with `docker context use`: no DOCKER_HOST, no DOCKER_CONTEXT, no usable default socket
         from unittest import mock
