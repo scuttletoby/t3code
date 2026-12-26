@@ -5,5 +5,11 @@
     "[], // Fork: claudeModelDowngrade refuses the fallback, the thread keeps its model",
     "{ model: \"claude-opus-5-5\" }, // Fork: claudeModelDowngrade sets the asked model again",
     "{ effortLevel: \"medium\", fastMode: false, ultracode: null }, // Fork: and its effort"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-26",
+    "added": [
+      "Object.assign(opus, { model: \"gateway-opus\" }); // Fork: only follow an unlisted model"
+    ]
+  }
 }
