@@ -11,7 +11,7 @@
 #
 # Environment (from the run): REPOSITORY, SERIES_BRANCH, RUN_URL, ACTION, GUARD_RESULT,
 # GUARD_ATTEMPT (the run attempt the guard passed in), RUN_ATTEMPT, PLAN_RESULT, RELEASE_RESULT,
-# ADVANCE_RESULT, BASE_TAG, PREVIOUS_TAG, PREVIOUS_HEAD, CANDIDATE, RELEASED_TAG, UPSTREAM_TAG (the
+# RELEASE_PUBLISHED (the release job's `published` output), ADVANCE_RESULT, BASE_TAG, PREVIOUS_TAG, PREVIOUS_HEAD, CANDIDATE, RELEASED_TAG, UPSTREAM_TAG (the
 # newer upstream tag the plan step stopped on; empty when it did not stop) and UPSTREAM_COMMIT (its
 # commit), DROPPED, SERIES_REF and SERIES_SHA (the prepared branch the plan took as the candidate, if any, and its approved head), DISABLED,
 # CANCELLED, FINISHED, UNREGISTERED, UNREGISTERED_OLD (from the workflow sweeps), SWEEP_RESULT,
@@ -33,7 +33,11 @@ title="Fork cannot follow upstream"
 short() { [[ -n "$1" ]] && echo "\`${1:0:12}\`" || echo "(none)"; }
 
 failed=false
-for result in "${GUARD_RESULT:-success}" "${PLAN_RESULT:-}" "${RELEASE_RESULT:-skipped}" "${ADVANCE_RESULT:-skipped}"; do
+# A release that published went out whole (fork-release.yml's guards all passed); its result is red
+# when GitHub had no hosted Mac for a macOS job, which the macOS follow-up adds later (#2699).
+release_result="${RELEASE_RESULT:-skipped}"
+[[ "${RELEASE_PUBLISHED:-}" != true ]] || release_result=success
+for result in "${GUARD_RESULT:-success}" "${PLAN_RESULT:-}" "$release_result" "${ADVANCE_RESULT:-skipped}"; do
   [[ "$result" == success || "$result" == skipped ]] || failed=true
 done
 [[ "${PLAN_RESULT:-}" == success ]] || failed=true

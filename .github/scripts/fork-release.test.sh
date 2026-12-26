@@ -597,6 +597,23 @@ echo '{"jobs":[{"name":"Desktop macOS arm64 / Build macOS arm64","conclusion":"f
   {"name":"Verify macOS signatures","conclusion":"skipped","runner_name":null,"steps":[]}]}' > "$root/api/jobs.json"
 expect_refused "mac-lost: a macOS build that failed in its own code still stops the release" \
   "failed in its own code" "$root/work" mac-lost
+# Called from fork-follow.yml, every job name starts with the caller's job name (run 51868285391: the Mac
+# build ran, GitHub found no hosted Mac for the signature check and cancelled it).
+echo '{"jobs":[{"name":"Release / Route macOS jobs","conclusion":"success","runner_name":"r","steps":[{}]},
+  {"name":"Release / Desktop macOS arm64 / Build macOS arm64","conclusion":"success","runner_name":"r","steps":[{}]},
+  {"name":"Release / Verify macOS signatures","conclusion":"cancelled","runner_name":"","steps":[]},
+  {"name":"Release / Desktop macOS arm64 / Verify","conclusion":"skipped","runner_name":null,"steps":[]},
+  {"name":"Release / Add macOS to the release","conclusion":"skipped","runner_name":null,"steps":[]},
+  {"name":"Release / Hand the follow-up'"'"'s end to macos_follow","conclusion":"skipped","runner_name":null,"steps":[]}]}' > "$root/api/jobs.json"
+if run "$root/work" mac-lost; then pass "mac-lost: a called run's (prefixed) macOS job no runner took lets the release go"; else fail "mac-lost: a called run's (prefixed) macOS job no runner took lets the release go"; fi
+echo '{"jobs":[{"name":"Release / Desktop macOS arm64 / Build macOS arm64","conclusion":"success","runner_name":"r","steps":[{}]},
+  {"name":"Release / Verify macOS signatures","conclusion":"failure","runner_name":"mac","steps":[{},{}]}]}' > "$root/api/jobs.json"
+expect_refused "mac-lost: a called run's (prefixed) macOS check that failed on a runner still stops the release" \
+  "Release / Verify macOS signatures ended failure" "$root/work" mac-lost
+echo '{"jobs":[{"name":"Release / Route macOS jobs","conclusion":"cancelled","runner_name":"","steps":[]},
+  {"name":"Release / Add macOS to the release","conclusion":"skipped","runner_name":null,"steps":[]}]}' > "$root/api/jobs.json"
+expect_refused "mac-lost: route and the follow-up's jobs are no macOS build or check" \
+  "lists no macOS job" "$root/work" mac-lost
 unset GITHUB_RUN_ID
 
 # The newest release lost its feed in a stopped swap: the one before it is carried, whole and checked.
