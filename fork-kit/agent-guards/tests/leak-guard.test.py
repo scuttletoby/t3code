@@ -755,6 +755,54 @@ class PushTest(Repo):
         self.git('push', '-q', 'origin', ':side')
         self.refused('git push -f origin main', cwd=part, says='does not have')
 
+    def test_a_missing_advertised_tip_does_not_read_the_partial_clones_packs(self):
+        self.git('config', 'uploadpack.allowFilter', 'true', cwd=self.remote)
+        part = os.path.join(self.dir, 'part')
+        self.git('clone', '-q', '-b', 'main', '--filter=blob:none', f'file://{self.remote}', part, cwd=self.dir)
+        self.g.SETTINGS['publicRepos'] = ['o/up']
+        self.g.PUBLIC_URL = self.remote
+        main = self.git('rev-parse', 'main').strip()
+        self.g.EXACT_AFTER = 1
+        self.commit_in(part, 'new.txt', f'by {FAKE_NAME}\n', 'private')
+        self.refused('git push origin main', cwd=part)
+        self.commit('other.txt', 'other work\n', 'other')
+        self.git('push', '-q', 'origin', 'HEAD:refs/heads/other')
+        self.refused('git push origin main', cwd=part)
+
+        # Trace the actual object reads even when the lookup runs with a clean environment.
+        trace = self.write('reads', '')
+        run = subprocess.run
+
+        def traced(cmd, **kwargs):
+            if 'cat-file' in cmd:
+                kwargs['env'] = dict(kwargs['env'], GIT_TRACE_PACK_ACCESS=trace)
+            return run(cmd, **kwargs)
+
+        with unittest.mock.patch.object(self.g.subprocess, 'run', side_effect=traced):
+            self.assertEqual(self.g.public_tips(part), [main])
+        with open(trace) as f:
+            self.assertLessEqual(len(f.readlines()), 1)   # at most the one requested commit, never its tree
+
+    def test_advertised_tips_in_a_worktree_and_a_clone_borrowing_its_objects(self):
+        self.git('tag', '-a', 'v1', '-m', 'release')
+        self.git('push', '-q', 'origin', 'v1')
+        self.g.PUBLIC_URL = self.remote
+        self.g.SETTINGS['publicRepos'] = ['o/up']
+        tips = sorted(self.git('rev-parse', 'main', 'v1').split())
+        work, shared = os.path.join(self.dir, 'work'), os.path.join(self.dir, 'shared:clone')
+        self.git('worktree', 'add', '-q', '--detach', work)
+        self.git('clone', '-q', '--shared', self.repo, shared, cwd=self.dir)
+        for repo in (work, shared):
+            with self.subTest(repo=repo):
+                self.assertEqual(self.g.public_tips(repo), tips)
+
+    def test_a_push_is_refused_when_the_temporary_folder_cannot_be_made(self):
+        self.g.EXACT_AFTER = 1
+        self.commit('new.txt', f'by {FAKE_NAME}\n', 'private')
+        with unittest.mock.patch.object(tempfile, 'mkdtemp', side_effect=OSError('no room')):
+            self.refused('git push origin main', cwd=self.repo, says='could not be read')
+        self.refused('git push origin main', cwd=self.repo)
+
     def commit_in(self, where, name, text, msg):
         with open(os.path.join(where, name), 'w') as f:
             f.write(text)
