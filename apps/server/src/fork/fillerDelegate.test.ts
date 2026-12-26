@@ -57,13 +57,15 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
+import * as McpHttpServer from "../mcp/McpHttpServer.ts";
+import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
 import { OrchestratorToolkit } from "../mcp/toolkits/orchestrator/tools.ts";
 import { ServerActivation } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as WorkAdmission from "../workAdmission.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
-import * as FillerParentRun from "./fillerParentRun.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
 
 const parentId = ThreadId.make("thread:filler-parent");
@@ -383,8 +385,6 @@ interface Store {
   wakeFailsLate?: boolean;
   /** Runs inside each delegate_task call, before its answer. */
   during?: Effect.Effect<void>;
-  /** The tasks run on a linked machine: the filler's own start needs no active run there. */
-  linked?: boolean;
   /** delegate_task refuses with this code even under a run. */
   refuse?: string;
   /** Tasks delegate_task started, by request id (their ids derived as the server derives them). */
@@ -422,6 +422,8 @@ const liveChild = {
 
 const earlierRun = {
   id: "run:earlier",
+  threadId: parentId,
+  rootNodeId: "node:earlier",
   status: "completed",
   startedAt: "2026-11-30T00:00:00.000Z",
   userMessageId: "message:earlier",
@@ -441,12 +443,14 @@ const layerStore = (store: Store) =>
                 archivedAt: store.shell.archived === true ? "2026-11-30T00:00:00.000Z" : null,
                 providerInstanceId: "claudeAgent",
                 activeRunId: store.shell.activeRunId,
+                id: parentId,
                 settledOverride: store.shell.settled === true ? "settled" : null,
               } as never),
         ),
       getThreadRecords: () =>
         Effect.succeed({
           thread: { worktreePath: null },
+          turnItems: [],
           runs: [...(store.earlier ?? [earlierRun]), ...(store.runs ?? [])],
           subagents: [
             liveChild,
@@ -573,9 +577,7 @@ const fakeMcp = (store: Store): FillerDelegate.FillerMcp => ({
         : ({ content: [], structuredContent: answer } as never);
     }
     store.calls.push(request.arguments);
-    const underEndedRun = store.linked === true && (yield* FillerParentRun.FillerStart);
-    const code =
-      store.shell?.activeRunId == null && !underEndedRun ? "parent_not_active" : store.refuse;
+    const code = store.shell?.activeRunId == null ? "parent_not_active" : store.refuse;
     if (code !== undefined) {
       // The MCP server's shape for a "return"-mode failure: no structuredContent, the encoded failure as text.
       return {
@@ -909,24 +911,57 @@ describe("the slot filler routes in the server's router", () => {
     ),
   );
 
-  it.effect("a linked start and its repeat under an idle parent send the parent nothing", () =>
+  it.effect("full parent: only a linked start passes the MCP caller check, once per request", () =>
     provided(
       Effect.gen(function* () {
         const store: Store = {
           shell: { activeRunId: null },
           dispatched: [],
           calls: [],
-          linked: true,
-          refuse: "orchestration_error",
+          slotsFull: true,
         };
-        const server = yield* serve(store);
-        // An older filler still sends a text for the parent.
-        const body = { ...input, wake: "[slot filler] About to start" };
-        expect((yield* server.post(operate, body)).status).toBe(409);
-        delete store.refuse;
-        expect((yield* server.post(operate, body)).status).toBe(200);
-        expect((yield* server.post(operate, body)).status).toBe(200);
-        expect(store.tasks?.size).toBe(1);
+        const services = Layer.merge(layerStore(store), layerGate(store));
+        // Use the real caller check before the remote handler, which accepts an ended run.
+        const probe = Toolkit.make(
+          Tool.make("delegate_task", {
+            parameters: OrchestratorToolkit.tools.delegate_task.parametersSchema,
+            success: Schema.Struct({ taskId: Schema.String, childThreadId: Schema.Null }),
+            failure: OrchestratorMcpFailure,
+            failureMode: "return",
+            dependencies: [
+              McpInvocationContext.McpInvocationContext,
+              ThreadManagement.ThreadManagementService,
+            ],
+          }).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients),
+        );
+        const taskId = FillerDelegate.fillerCommands(parentId, input.requestId)[1]!.taskId;
+        let starts = 0;
+        const layer = McpHttpServer.toolkitRegistration(
+          probe,
+          McpToolAccess.toLayer(probe, {
+            delegate_task: McpToolAccess.actsAsCaller(() =>
+              Effect.sync(() => {
+                starts++;
+                store.tasks = new Map([[input.requestId, taskId]]);
+                return { taskId, childThreadId: null };
+              }),
+            ),
+          }),
+        ).pipe(Layer.provideMerge(McpHttpServer.layerInProcessMcpServer), Layer.provide(services));
+        const mcp = Context.get(yield* Layer.build(layer), McpServer.McpServer);
+        const server = yield* serveWith(services, mcp);
+        for (const environmentId of [undefined, "local"]) {
+          const local = { ...input, task: { ...task, target: { environmentId } } };
+          expect(JSON.parse((yield* server.post(operate, local)).text).code).toBe("slots_full");
+        }
+        const body = { ...input, task: { ...task, target: { environmentId: "env-far" } } };
+        for (let n = 0; n < 2; n++) {
+          expect(JSON.parse((yield* server.post(operate, body)).text)).toMatchObject({
+            state: "started",
+            taskId,
+          });
+        }
+        expect(starts).toBe(1);
         expect(store.dispatched).toEqual([]);
       }),
     ),

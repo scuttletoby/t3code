@@ -1246,7 +1246,8 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
   (refused, reset, 5xx) stops the run.
 - **Machine offline or environment unlinked:** T3 refuses the start (`environment_*`, `slots_full`, ...). The filler
   logs the refusal once, removes the marker (nothing was started), keeps the item, and tries the next allowed machine
-  or the next run. Each clear refusal doubles that item's wait on that machine (1 minute, then 2, 4, ... up to 15),
+  or the next run. A machine that reports `slots_full` is skipped for the rest of this pass and tried again on
+  the next pass if it has room. Other clear refusals double that item's wait on that machine (1 minute, then 2, 4, ... up to 15),
   logged as "<machine> backing off after N refusal(s) (last: code) until T", so a refusal the server checks after the
   wake does not wake the parent every minute, and a machine that keeps refusing does not hold back a free one. A
   wait more than 15 minutes ahead (the clock was set back) is cut to 15 minutes. A child on an environment no machine names still counts, under no machine.

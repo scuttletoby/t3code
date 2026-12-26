@@ -896,6 +896,13 @@ class Caps(Base):
         self.assertTrue(os.path.exists(os.path.join(self.q, 'w1.json')))
         self.assertEqual(os.listdir(os.path.join(self.state, 'inflight')), [])
         self.assertEqual(sum('refused w1 on north: slots_full' in l for l in self.log_lines()), 1)
+        self.assertFalse(any('fix or remove' in line for line in self.log_lines()))
+        self.assertTrue(any('retry on the next pass' in line for line in self.log_lines()))
+        del self.w.api.refuse['env-north']
+        self.run_filler()  # still inside the usual one-minute backoff
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(len(self.w.api.starts), 3)
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)
 
     def test_refusals_back_off_doubling_under_one_request_id(self):
         self.cfg['machines']['local']['maxAgents'] = 0
