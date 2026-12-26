@@ -480,6 +480,11 @@ jobs:
       ref: ${{ needs.plan.outputs.candidate }}
       publish: true
 
+  # After a rebase, the release's own `published` decides, not its result: a macOS job no GitHub-hosted
+  # runner took ends cancelled, which leaves the called workflow (and so needs.release.result) red even
+  # though the release went out with the macOS part before it (#2699). published is true only after
+  # Preflight, Tests, Assemble (the mac-lost guard) and Publish all passed, and the published release is
+  # the candidate's, so main follows it.
   advance:
     name: Move the series branch
     environment: fork-push
@@ -489,8 +494,7 @@ jobs:
       !cancelled() && needs.plan.result == 'success' &&
       needs.guard.outputs.attempt == github.run_attempt &&
       (needs.plan.outputs.action == 'advance' ||
-       (needs.plan.outputs.action == 'rebase' && needs.release.result == 'success' &&
-        needs.release.outputs.published == 'true'))
+       (needs.plan.outputs.action == 'rebase' && needs.release.outputs.published == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -781,6 +785,7 @@ jobs:
           RUN_ATTEMPT: ${{ github.run_attempt }}
           PLAN_RESULT: ${{ needs.plan.result }}
           RELEASE_RESULT: ${{ needs.release.result }}
+          RELEASE_PUBLISHED: ${{ needs.release.outputs.published }}
           ADVANCE_RESULT: ${{ needs.advance.result }}
           SWEEP_RESULT: ${{ steps.sweep.outcome }}
           BASE_TAG: ${{ needs.plan.outputs.base_tag }}

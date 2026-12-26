@@ -510,10 +510,13 @@ mac_temp() {
   trap "rm -rf -- $(printf '%q' "$mac_work")" EXIT
 }
 
+# A run of fork-release.yml called from another workflow (fork-follow.yml's `Release` job) shows each
+# job with the caller's job name before it ("Release / Verify macOS signatures"), so any such prefix
+# is taken; route, publish_macos and follow_up_end ("Route macOS jobs", ...) never match.
 cmd_mac_lost() {
   local jobs conclusion runner steps name found=0
   jobs="$(gh api "repos/$REPOSITORY/actions/runs/${GITHUB_RUN_ID:?}/jobs?filter=latest" --paginate \
-    --jq '.jobs[] | select(.name | test("^(Desktop macOS arm64( / .*)?|Verify macOS signatures)$")) | "\(.conclusion)|\(.runner_name // "")|\(.steps | length)|\(.name)"')" \
+    --jq '.jobs[] | select(.name | test("^(.+ / )?(Desktop macOS arm64( / .*)?|Verify macOS signatures)$")) | "\(.conclusion)|\(.runner_name // "")|\(.steps | length)|\(.name)"')" \
     || die "Could not read this run's jobs, so nothing tells whether macOS failed in its own code."
   while IFS="|" read -r conclusion runner steps name; do
     [[ -n "$name" ]] || continue
