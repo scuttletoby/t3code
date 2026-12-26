@@ -116,6 +116,61 @@ describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(
       }),
     );
 
+    it.live(
+      "pending starts by kind once the kit says it accepts them; their sum in --mb before, and again at once when an older kit refuses them",
+      () =>
+        Effect.gen(function* () {
+          const dir = scratch();
+          const calls = NodePath.join(dir, "calls");
+          // A new kit: every answer says it accepts --pending.
+          const newKit = `echo "$@" >> "${calls}"\nprintf '{"v":1,"free":true,"at":"%s","accepts":["pending"]}' "$now"`;
+          // A kit before it: --pending is an option it does not know (usage, exit 2).
+          const oldKit = [
+            `echo "$@" >> "${calls}"`,
+            `case "$*" in *--pending*) echo 'usage: heavy facts [--kind KIND [--step KEY]] [--mb MB] [--fresh]' >&2; exit 2 ;; esac`,
+            `printf '{"v":1,"free":true,"at":"%s"}' "$now"`,
+          ].join("\n");
+          const path = kitIn(dir, newKit);
+          const ask = {
+            kind: "agent-writer",
+            mb: 1664,
+            pending: [
+              { kind: "agent-writer", count: 2, mb: 1664 },
+              { kind: "agent-light", count: 1, mb: 512 },
+              { kind: "agent-light-gone", count: 0, mb: 512 },
+            ],
+          };
+          const form: KitFacts.KitForm = { pending: false };
+          const askWith = KitFacts.askKit(path, UID, ask, form).pipe(Effect.provide(realRunner));
+          const answers = [yield* askWith, yield* askWith];
+          kitIn(dir, oldKit); // an older kit put back
+          answers.push(yield* askWith, yield* askWith);
+          // A new kit again: its costs reading teaches the form before any ask.
+          kitIn(dir, newKit);
+          yield* KitFacts.readKit(path, UID, ["agent-writer"], form).pipe(
+            Effect.provide(realRunner),
+          );
+          assert.isTrue(form.pending);
+          answers.push(yield* askWith);
+          assert.deepStrictEqual(
+            answers.map((answer) => answer.type),
+            ["free", "free", "free", "free", "free"],
+          );
+          const summed = "facts --kind agent-writer --mb 5504"; // 1664 + 2 x 1664 + 512
+          const byKind =
+            "facts --kind agent-writer --mb 1664 --pending agent-writer=2,agent-light=1";
+          assert.deepStrictEqual(NodeFS.readFileSync(calls, "utf8").trim().split("\n"), [
+            summed, // the form is not known yet: the form every kit reads
+            byKind, // its answer said it accepts them
+            byKind, // the older kit refuses them: asked again at once, by sum
+            summed,
+            summed, // no longer tried on that kit
+            "facts --kind agent-writer",
+            byKind,
+          ]);
+        }),
+    );
+
     it.live("busy: the kit's reason and its numbers; an older kit's missing ones are null", () =>
       Effect.gen(function* () {
         const dir = scratch();

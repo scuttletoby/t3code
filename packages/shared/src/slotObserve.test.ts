@@ -10,6 +10,7 @@ import {
   AGENT_PEAK_WINDOW_MS,
   AGENT_RUNS_TO_LOWER,
   type AgentPeaks,
+  agentCostMb,
   agentUnitName,
   makeAgentUnitKinds,
   ENFORCE_START,
@@ -394,6 +395,26 @@ describe("enforce: costs come from the rule file", () => {
       [LIGHT_KIND]: { mb: 500 },
       [WRITER_KIND]: { mb: 1000 },
     });
+  });
+
+  it("the host kit's learned cost replaces the server's own, held to the rule's bounds and raised the same", () => {
+    // The server's own: a light cost learned from its runs (1152); the kit gives none for light.
+    const peaks = recordAgentPeak(recordAgentPeak({}, LIGHT_KIND, 5000, AT), LIGHT_KIND, 1000, AT);
+    expect(enforceCosts(CAPACITY_RULE, 0, peaks, AT, { [WRITER_KIND]: 1664 })).toEqual({
+      [LIGHT_KIND]: { mb: 1152 },
+      [WRITER_KIND]: { mb: 1664 },
+    });
+    // The rule's bounds hold (50 %..400 % of the start cost); one raise is 25 % on top.
+    expect(
+      enforceCosts(CAPACITY_RULE, 1, {}, AT, { [LIGHT_KIND]: 1, [WRITER_KIND]: 99_999 }),
+    ).toEqual({
+      [LIGHT_KIND]: { mb: Math.ceil(Math.ceil(LIGHT_MB / 2) * 1.25) },
+      [WRITER_KIND]: { mb: Math.ceil(WRITER_MB * 4 * 1.25) },
+    });
+    // Not a whole cost above 0: the server's own.
+    for (const bad of [0, -5, 1.5, Number.NaN]) {
+      expect(agentCostMb(CAPACITY_RULE, peaks, LIGHT_KIND, AT, { [LIGHT_KIND]: bad })).toBe(1152);
+    }
   });
 });
 
