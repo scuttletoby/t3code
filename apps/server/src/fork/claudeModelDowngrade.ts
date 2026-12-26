@@ -1,13 +1,13 @@
 /**
- * Fork: a Claude run never finishes on another model than it asked for. Claude Code's refusal
- * fallback is turned off, and a turn fails when a downgrade still happens or a refusal ends it.
- * The adapter calls `turnFallbackOff`, `make`, `observe` and `settle`, one seam line each;
- * text generation (`claude -p`) calls `fallbackOffEnv`.
+ * Fork: a Claude run never finishes on another model than it asked for. The refusal fallback is off;
+ * a downgrade, an organization's model restriction (a downgrade or outside the model policy) or a
+ * refusal fails the turn. Text generation (`claude -p`) calls `fallbackOffEnv`.
  */
 import type { SDKMessage } from "@anthropic-ai/claude-agent-sdk";
-import type { OrchestrationV2ProviderFailure } from "@t3tools/contracts";
+import type { ModelSelection, OrchestrationV2ProviderFailure } from "@t3tools/contracts";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as Effect from "effect/Effect";
+import type * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 
 import type { ClaudeAgentSdkQueryRunnerError } from "../orchestration-v2/Adapters/ClaudeAdapter.ts";
@@ -15,6 +15,8 @@ import {
   type ClaudeModelCatalog,
   resolveClaudeCatalogModel,
 } from "../provider/ClaudeModelCatalog.ts";
+import type * as ServerSettings from "../serverSettings.ts";
+import { modelSwitchRefusal } from "./modelPolicyPick.ts";
 
 /** Claude Code's switch that turns the refusal fallback off. */
 const NO_REFUSAL_FALLBACK_ENV = "CLAUDE_CODE_DISABLE_REFUSAL_FALLBACK";
@@ -105,6 +107,23 @@ function claudeModelDowngradeFailure(input: {
   });
 }
 
+function claudeModelRestrictionFailure(input: {
+  readonly requested: string;
+  readonly effective: string;
+  readonly policy?: string | undefined;
+}): OrchestrationV2ProviderFailure {
+  return makeProviderFailure({
+    class: "provider_error",
+    code: "model_downgrade_refused",
+    retryable: false,
+    message:
+      `Refused: model downgrade. Your organization's settings restrict ${input.requested}, and ` +
+      `Claude switched to ${input.effective}, so this run stopped instead of finishing on another ` +
+      `model. The thread keeps ${input.requested}: pick another model or provider on purpose, or ` +
+      `have the restriction lifted.${input.policy === undefined ? "" : ` ${input.policy}`}`,
+  });
+}
+
 function claudeModelRefusalFailure(input: {
   readonly model: string;
   readonly category?: string | null | undefined;
@@ -122,7 +141,7 @@ function claudeModelRefusalFailure(input: {
 
 /** The adapter's turn context, as far as this file reads it. */
 interface TurnLike {
-  readonly input: { readonly modelSelection: { readonly model: string } };
+  readonly input: { readonly modelSelection: ModelSelection };
 }
 
 /** The adapter's live query; `selection` is what T3 last set on the process. */
@@ -162,7 +181,8 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     C,
     { readonly model: string; readonly category?: string | null | undefined }
   >();
-  // Processes that had a refusal: their later replies from an unasked model are downgrades.
+  // Processes that had a refusal or a refused restriction: their later replies from an unasked
+  // model are downgrades.
   const refusedProcesses = new WeakSet<LiveLike>();
   // Turns this guard sent an interrupt; any other interrupted turn was a user Stop.
   const stopped = new WeakSet<C>();
@@ -264,6 +284,41 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
   };
 
   /**
+   * Whether the organization's restriction of the live model (`from`, run as `to`) is refused: `to`
+   * is a downgrade, or the model policy does not allow it. The turn then settles failed and the
+   * thread keeps its model; the adapter follows the restriction only on `false`.
+   */
+  const refuses = Effect.fn("ClaudeModelDowngrade.refuses")(function* (
+    context: C,
+    live: LiveLike,
+    from: string,
+    to: string,
+    settings: Option.Option<ServerSettings.ServerSettingsService["Service"]>,
+  ) {
+    const { modelSelection } = context.input;
+    const check = claudeModelDowngradeCheck(
+      catalog(),
+      [modelSelection.model, live.selection.apiModelId],
+      to,
+    );
+    const downgrade = "downgrade" in check && check.downgrade;
+    const policy = downgrade
+      ? undefined
+      : yield* modelSwitchRefusal(settings, "claudeAgent", Effect.undefined, {
+          ...modelSelection,
+          model: to,
+        });
+    if (!downgrade && policy === undefined) return false;
+    refusedProcesses.add(live);
+    yield* refuse(
+      context,
+      live,
+      claudeModelRestrictionFailure({ requested: from, effective: to, policy }),
+    );
+    return true;
+  });
+
+  /**
    * The turn's settlement: a downgraded turn never completes, and a refused one that would
    * complete is blocked. A cancelled turn and a user Stop keep their outcome.
    */
@@ -288,5 +343,5 @@ export const make = Effect.fn("ClaudeModelDowngrade.make")(function* <C extends 
     return failure === undefined ? requested : { ...requested, status: "failed", failure };
   };
 
-  return { observe, settle };
+  return { observe, refuses, settle };
 });
