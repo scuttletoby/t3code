@@ -213,6 +213,8 @@ class FakeWorld:
         self.probes.append(machine)
         return self.probe_answer
 
+    pc_state = staticmethod(sf.pc_in_use.read)      # the real rule, on a real record file
+
     def memory(self):
         self.memory_reads += 1
         if isinstance(self.local_memory, Exception):
@@ -382,6 +384,17 @@ class Base(unittest.TestCase):
         self.meter('claude-north', 40)
 
     # --- helpers ---
+    def pc_says(self, state, settled=True):
+        """The record `pc-in-use receive` would hold now for the host `desk`, whose two machines the config has."""
+        path = os.path.join(self.tmp, 'desk.json')
+        r = sf.pc_in_use.Receiver(path)
+        if settled:
+            r.free_since = r.boot() - 9999
+        r.line(json.dumps({'v': 1, 'state': state, 'up': 1000}))
+        for m in self.cfg['machines'].values():
+            m['host'] = 'desk'
+        return path
+
     def write(self, rel, text):
         path = os.path.join(self.tmp, rel)
         os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -4625,6 +4638,15 @@ class IdleAlarm(Base):
         self.runs(3, start=10)
         self.assertEqual(len(self.w.api.notified), 1)
 
+    def test_never_for_a_pc_in_use(self):
+        path = self.pc_says('in use')
+        self.cfg['hosts'] = {'desk': {'inUse': {'file': path}}}
+        self.runs(6)
+        self.assertEqual(self.w.api.notified, [])
+        self.pc_says('free')
+        self.runs(3, start=6)
+        self.assertEqual(len(self.w.api.notified), 1)
+
     def test_a_ready_item_that_fits_is_waiting_not_idle_nor_writers_that_wait_for_a_writer_slot(self):
         self.cfg['machines']['local']['capacity'] = {}
         self.meter('claudeAgent', 99)                       # the item is ready and fits, its account is full
@@ -7388,6 +7410,19 @@ MUTATIONS = {
     'the alarm debounce': (
         "0 <= now.timestamp() - last < every", "False",
         'IdleAlarm.test_three_idle_runs_send_one_message_per_idle_streak'),
+    'no start on a PC in use': (
+        "        why = self.pc_refuses(name, it) or self.lacks_system(name, it) or self.lacks_gate(name, it)\n",
+        "        why = self.lacks_system(name, it) or self.lacks_gate(name, it)\n",
+        'Memory.test_a_pc_in_use_takes_no_writer_on_any_of_its_machines_and_light_agents_only_by_its_config'),
+    'someone sat down during the pass': (
+        "        if in_use and not retry:\n", "        if False:\n",
+        'Memory.test_a_pc_that_someone_sits_down_at_during_the_pass_gets_no_start'),
+    'an unclear start on a PC in use is only looked up': (
+        "            hold = in_use\n", "",
+        'Memory.test_an_unclear_start_on_a_pc_in_use_is_looked_up_never_started'),
+    'no idle alarm for a PC in use': (
+        "            if self.pc_refuses(name, {'kind': 'other'}):\n", "            if False:\n",
+        'IdleAlarm.test_never_for_a_pc_in_use'),
     'no alarm without usage': (
         "            if self.capacity(name, 'other') or self.startable(name):\n",
         "            if self.capacity(name, 'other'):\n",
@@ -7656,6 +7691,57 @@ class Memory(Base):
         self.assertEqual(self.started_ids(), ['o1', 'r0', 'w1'])            # 3 agents there, 1 of them a writer
         self.assertTrue(any('waiting w2' in l and 'its host desk has no writer slot' in l for l in self.log_lines()))
 
+    def test_a_pc_in_use_takes_no_writer_on_any_of_its_machines_and_light_agents_only_by_its_config(self):
+        path = self.pc_says('in use')
+        self.cfg['hosts'] = {'desk': {'inUse': {'file': path, 'lightAgents': True}}}
+        self.item('w1')
+        self.item('big', kind='other', capacityMb=2000)      # not a writer, but heavy
+        self.item('o1', kind='other', priority=-2)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['o1'])
+        why = [l for l in self.log_lines() if 'waiting w1' in l]
+        self.assertTrue('local: its host desk is in use' in why[0] and 'north: its host desk is in use' in why[0], why)
+
+        self.cfg['hosts']['desk']['inUse'] = {'file': path}    # lightAgents is off unless the config says so
+        self.item('o2', kind='other')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['o1'])
+
+        # nobody can tell (no report, a broken one) and free for a moment only: as in use, light agents too
+        for spoil in (lambda: os.unlink(path), lambda: open(path, 'w').close(), lambda: self.pc_says('unknown'),
+                      lambda: self.pc_says('free', settled=False)):
+            spoil()
+            self.run_filler()
+            self.assertEqual(self.started_ids(), ['o1'])
+        self.pc_says('free')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['big', 'o1', 'o2', 'w1'])
+
+    def test_a_pc_that_someone_sits_down_at_during_the_pass_gets_no_start(self):
+        path = self.pc_says('free')
+        self.cfg['hosts'] = {'desk': {'inUse': {'file': path}}}
+        self.item('w1')
+        with patch.object(sf.Filler, 'gate', lambda f, name, it: self.pc_says('in use') and None):
+            self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'inflight', 'w1.json')))     # no marker: any machine next
+
+    def test_an_unclear_start_on_a_pc_in_use_is_looked_up_never_started(self):
+        path = self.pc_says('free')
+        self.cfg['hosts'] = {'desk': {'inUse': {'file': path}}}
+        self.w.api.refuse_next = [('orchestration_error', 'stopped answering')]
+        self.item('w1')
+        self.run_filler()
+        self.pc_says('in use')
+        self.w.now = lambda: NOW + datetime.timedelta(hours=1)      # past its backoff
+        self.run_filler()
+        self.assertEqual([bool(b.get('lookupOnly')) for b in self.w.api.starts], [False, True])
+        self.assertEqual(self.started_ids(), [])
+        self.pc_says('free')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(len({b['requestId'] for b in self.w.api.starts}), 1)      # one request: never twice
+
     def test_an_unclear_writer_takes_a_writer_slot_of_its_host(self):
         for m in self.cfg['machines'].values():
             m['host'] = 'desk'
@@ -7674,7 +7760,9 @@ class Memory(Base):
         path = self.write('cfg.json', json.dumps(ok))
         self.assertEqual(sf.load_config(path)['wake']['files'], [os.path.expanduser('~/ended.json')])
         for bad in ({'hosts': {'dsk': {'maxWriters': 2}}}, {'hosts': {'desk': {'maxWriter': 2}}},
-                    {'hosts': {'desk': {'maxAgents': '2'}}}, {'machines': {'local': {'host': ''}}, 'hosts': {}},
+                    {'hosts': {'desk': {'maxAgents': '2'}}}, {'hosts': {'desk': {'inUse': None}}},
+                    {'hosts': {'desk': {'inUse': {'file': 'desk.json'}}}},
+                    {'hosts': {'desk': {'inUse': {'file': '/x', 'lightAgent': True}}}}, {'machines': {'local': {'host': ''}}, 'hosts': {}},
                     {'wake': []}, {'wake': {'files': ['ended.json']}}, {'wake': {'waitSeconds': 0}}):
             with self.subTest(bad), self.assertRaises(sf.ConfigError):
                 sf.load_config(self.write('cfg.json', json.dumps(dict(ok, **bad))))

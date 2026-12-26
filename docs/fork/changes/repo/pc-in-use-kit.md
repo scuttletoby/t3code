@@ -1,0 +1,5 @@
+- Change: pc-in-use kit: a reporter on a shared Windows PC says `free`, `in use` (a game or a full-screen program, in the background too) or `unknown` (as in use). The slot filler starts no writer or heavy item on that `host` unless it is free (`hosts.<host>.inUse`), and `pc-agents` caps T3's CPU there meanwhile (`giveWay`).
+- Why: the PC's people come first; agent and CI work steps aside while they play.
+- Setting: none
+- Default: not installed; off until the slot filler's config and the PC's machine file turn it on
+- PR: [#2822](https://github.com/scuttletoby/t3code/pull/2822)

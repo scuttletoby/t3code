@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""pc-in-use: is a shared PC free for work? (fork-kit/pc-in-use/README.md)
+
+  pc-in-use receive NAME [--settle S] [--stale S]   the reporter's end of its ssh connection: its lines (stdin) become
+                                                    NAME's record. Pin the PC's key to this command.
+  pc-in-use state NAME                              prints "free", "in use" or "unknown", a tab and why.
+                                                    Exit 0 free, 3 in use, 4 unknown (counts as in use).
+Both take --dir DIR (default ~/.local/state/pc-in-use): the record is DIR/NAME.json."""
+import argparse, os, signal, sys
+
+_kit = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+_common = os.path.join(_kit, 'common')
+sys.path.insert(0, _common if os.path.isdir(_common) else os.path.join(os.path.dirname(_kit), 'common'))
+import pc_in_use  # noqa: E402
+
+EXIT = {pc_in_use.FREE: 0, pc_in_use.IN_USE: 3, pc_in_use.UNKNOWN: 4}
+
+
+def name(text):
+    if not pc_in_use.NAME.fullmatch(text):
+        raise argparse.ArgumentTypeError('letters, digits, ".", "_" and "-", at most 64')
+    return text
+
+
+def seconds(text):
+    if not text.isascii() or not text.isdigit() or not 1 <= int(text) <= 3600:
+        raise argparse.ArgumentTypeError('1 to 3600 seconds')
+    return int(text)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog='pc-in-use', description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument('command', choices=('receive', 'state'))
+    p.add_argument('name', type=name)
+    p.add_argument('--dir', default='~/.local/state/pc-in-use')
+    p.add_argument('--settle', type=seconds, default=pc_in_use.SETTLE_S)
+    p.add_argument('--stale', type=seconds, default=pc_in_use.STALE_S)
+    a = p.parse_args(argv)
+    path = os.path.join(os.path.abspath(os.path.expanduser(a.dir)), a.name + '.json')
+    if a.command == 'state':
+        state, why = pc_in_use.read(path)
+        print(f'{state}\t{why}')
+        return EXIT[state]
+    for s in (signal.SIGTERM, signal.SIGHUP):      # sshd ends the command: the record says so on the way out
+        signal.signal(s, lambda *_: sys.exit(0))
+    pc_in_use.receive(sys.stdin.buffer, pc_in_use.Receiver(path, a.settle, a.stale))
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
