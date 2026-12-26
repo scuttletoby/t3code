@@ -242,9 +242,21 @@ its scope as a job).
   it, so a later job that fits (and that the command admits) starts; once it is reserved it holds them by the
   pass-limit rule below, as any job that does not fit. `heavy queue --json` shows the setting
   (`settings.admitCommand`), so a caller can tell whether the machine's own check already runs here.
-- **Order:** first come, first served. A job that does not fit lets later jobs that do fit now pass (backfill) until
-  it is reserved: it has waited `passLimitSeconds` (10 min, on the monotonic clock) or `passLimitJobs` later jobs
-  (10) have passed it (#2742). A reserved job is passed by nothing while that helps it: while queued jobs run (or are
+- **Order.** Jobs marked `--first` go before all other waiters. Next come CI jobs together with jobs that have
+  waited `ciFirstSeconds` (30 min), then the remaining jobs. Each group goes by arrival.
+  Setting `ciFirstSeconds` to 0 puts everyone after the `--first` group in arrival order.
+- **When a person is waiting.** List exact kind names in `heavy.queue.firstKinds`, for example
+  `"firstKinds": ["server.wake"]`. The default is an empty list. Use
+  `heavy --first --kind server.wake --mb 8000 -- wake-command` for a person and omit `--first` for an automatic
+  wake. Heavy refuses an unlisted kind immediately. Listing `server` does not allow `server.wake`.
+  The flag reserves the job immediately. Running jobs keep running and all memory, pressure, capacity and class
+  limits still apply. The reservation belongs to the waiting ticket. A timeout or death releases the place and
+  a repeat call gets a new place. `heavy queue` and the wait log show the origin as `first`.
+  Existing version 1 tickets keep their places within their group. An older reader counts a new ticket as an
+  ordinary job. Update the kit before adding the setting, since old versions reject unknown machine keys.
+- **Passing a waiting job.** A job that does not fit lets later jobs that fit pass until it is reserved.
+  Jobs without `--first` become reserved after `passLimitSeconds` (10 min on the monotonic clock) or after
+  `passLimitJobs` later jobs (10) pass them (#2742). A reservation holds later jobs only while queued jobs run (or are
   about to) whose end would make room for it, by the queue's figures and, for a job the capacity check refused, by
   that check's own: the end of the running queued jobs (each its reservation, or its use when that is more) must
   cover the MB the check found short on its last look (`capShortMb` in its ticket). A job that would not fit even
@@ -258,17 +270,14 @@ its scope as a job).
   queued job runs,
   later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
   refused with none running (a 20 s hold of that check is no such refusal), for 30 s at most.
-- **CI first (#2673):** a CI job goes before agents' own jobs. A job is CI only when heavy runs in a CI runner's job
+- **CI priority (#2673).** A job without `--first` counts as CI only when heavy runs in a CI runner's job
   (`GITHUB_ACTIONS=true` and any non-empty `RUNNER_TRACKING_ID`, `GITHUB_RUN_ID` or `RUNNER_NAME`, so wrappers that
   strip `RUNNER_TRACKING_ID` to avoid runner job-end `SIGKILL` still count) **and** its caller is outside every T3
   agent scope (an `app-t3code*` slice or a `t3code-*.scope`: a command an agent runs cannot leave its cgroup by setting
   a variable);
-  its ticket then says `origin: ci`. Every other job (an agent's, a person's, a ticket of an older kit) is not CI.
-  The order is by rank, then arrival: CI jobs, and every other job that has waited `ciFirstSeconds` (30 min), come
-  first; the others after them. So a CI job takes no room after an agent's waiting job, and an agent's job past its
-  pass limit does not hold a CI job that fits; once an agent's job has waited `ciFirstSeconds` it is first by its
-  arrival, and its pass limit holds CI jobs too, so it always gets in under steady CI load. The memory checks do not
-  change. `ciFirstSeconds: 0` is arrival order only. The wait log names each job's `origin` (`ci` or `other`). Why
+  its ticket then says `origin: ci`. CI can pass an ordinary job even after its pass limit until that job has waited
+  `ciFirstSeconds`. At that point its earlier arrival and reservation count against CI too, so steady CI traffic
+  cannot keep it waiting forever. The wait log names each job's `origin` (`first`, `ci` or `other`). Why
   30 min: the waits of the last days were p90 10.5 min, p95 17 min, p99 34 min (all jobs, 2506 admissions); above
   the 10 min pass limit, so an agent's job between 10 and 30 min does not hold CI, and about where only the 1-2 %
   slowest waits are today.
@@ -316,6 +325,7 @@ The optional `queue` object in the machine file's `heavy` section; without the f
       "pressureSome60": 10,
       "passLimitSeconds": 600,
       "passLimitJobs": 10,
+      "firstKinds": [],
       "ciFirstSeconds": 1800,
       "pollSeconds": 2,
       "budgetMb": 0,

@@ -159,7 +159,7 @@ q = hq.Queue(box, cfg, out=lambda m: None)
 while time.time() < a['start']:
     time.sleep(0.001)
 try:
-    t = q.enter(a['kind'], a['mb'], a['scope'], 'x', a['wait'])
+    t = q.enter(a['kind'], a['mb'], a['scope'], 'x', a['wait'], origin=a['origin'])
 except hq.GaveUp:
     print('gave-up', flush=True); sys.exit(3)
 print('admitted', t.seq, flush=True)
@@ -427,14 +427,64 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn('big (3500 MB) has waited past the pass limit', why)
 
+    def test_first_precedes_ci_and_aged_jobs_and_keeps_arrival_order(self):
+        self.other('old', 3000, since=self.clock.now() - 1801)  # v1 without an origin
+        self.other('build', 3000, origin='ci')
+        wake = self.other('server.wake', 3000, origin='first')
+        with self.q:
+            ok, why, fig = self.q.look(wake)
+        self.assertTrue(ok, why)
+        self.assertEqual(fig['position'], 1)
+        ok, _, fig = self.decide(3000, origin='first', ciFirstSeconds=0)
+        self.assertFalse(ok)
+        self.assertEqual(fig['position'], 2)
+        jobs = self.hq().status(self.q)['jobs']
+        self.assertEqual([j['origin'] for j in jobs], ['first', 'first', 'other', 'ci'])
+        self.assertEqual([j['state'] for j in jobs], ['waiting'] * 4)
+
+    def test_first_reserves_at_once_only_while_running_jobs_can_make_room(self):
+        running = self.other('running', 2000, 'admitted')
+        self.host.set_scope(running.scope, 2000)
+        self.host.set_slice(used_mb=2000)
+        wake = self.other('server.wake', 4000, origin='first')
+        with self.q:
+            ok, why, fig = self.q.look(wake)
+        self.assertFalse(ok, why)
+        self.assertIn('--first', fig['reserved'])
+        for origin in ('ci', 'first'):
+            self.assertFalse(self.decide(512, origin=origin, keep=False)[0])
+        self.host.set_avail(2500)    # even 2500 + 2000 - 1024 is short
+        self.assertTrue(self.decide(512, origin='ci', keep=False)[0])
+        self.assertEqual(self.live()[0].state, 'admitted')
+
+    def test_first_gets_its_share_before_older_waiters_and_leaves_the_rest_free(self):
+        self.other('build', 3000, origin='ci')
+        self.other('wake', 4000, origin='first')
+        ok, why, fig = self.decide(512)
+        self.assertTrue(ok, why)
+        self.assertEqual(fig['roomMb'], 608)   # 4608 - 4000, the build cannot fit beside the wake
+
+    def test_first_still_needs_pressure_class_and_capacity_clearance(self):
+        self.other('server', 1000, 'admitted')
+        self.host.set_slice(used_mb=0, full10=99)
+        self.assertFalse(self.decide(500, origin='first', keep=False)[0])
+        self.host.set_slice(used_mb=0)
+        classes = {'servers': {'kinds': ['server', 'me'], 'maxJobs': 1}}
+        self.assertFalse(self.decide(500, origin='first', keep=False, classes=classes)[0])
+        self.q.capacity = lambda *a: (False, 'busy', 'ok', 2000)
+        ok, why, _ = self.decide(500, origin='first', look=True)
+        self.assertFalse(ok)
+        self.assertIn('capacity check', why)
+        self.assertTrue(self.decide(500, origin='ci')[0], '1000 MB back cannot cover the capacity shortfall')
+
     def test_only_a_ci_ticket_says_so(self):
         # #2673: the mark is a ticket's origin 'ci'; any other origin, or none (an older kit's ticket), is not CI.
         # The wait log names each job's origin, so CI jobs' waits can be counted apart.
         for origin, want in (('ci', 'ci'), ('agent', None), (None, None)):
             t = self.other(f'o{origin}', 100, origin=origin)
             self.assertEqual(t.data.get('origin'), want)
-            self.assertEqual(self.q.first(t), want == 'ci')
-        for origin, logged in (('ci', 'ci'), (None, 'other')):
+            self.assertEqual(self.q.priority(t), 1 if want == 'ci' else 2)
+        for origin, logged in (('ci', 'ci'), (None, 'other'), ('first', 'first')):
             t = self.q.enter('gradle', 100, 'heavy-gradle-1.scope', 'gradlew', 60, origin=origin)
             self.hq().release(self.q, t)
             self.assertEqual(self.host.log()[-1]['origin'], logged)
@@ -961,10 +1011,20 @@ class QueueTests(unittest.TestCase):
             hq.capacity_wait(lambda: self.fail('asked'), 3, 2, out=self.lines.append, monotonic=self.clock.monotonic,
                              sleep=self.clock.sleep, lock=self.q)
         self.assertIn('in ci.slice has waited past the pass limit', str(e.exception))
+        self.assertTrue(self.decide(1000, origin='first', keep=False)[0])
         x.data['hookNo'] = False                   # its own slice's room holds it: no other slice's job does
         with ci:
             ci.write(x)
         self.assertTrue(self.decide(1000, keep=False)[0])
+        older = self.other('build', 1000, origin='ci')
+        self.clock.sleep(1)
+        with ci:
+            x.data.update(origin='first', since=self.clock.now(), sinceMono=self.clock.now(), hookNo=True)
+            ci.write(x)
+        with self.q:
+            self.assertFalse(self.q.look(older)[0], 'a new --first holds even older CI in another slice')
+        self.clock.sleep(1)
+        self.assertFalse(self.decide(1000, origin='first', keep=False)[0], 'two --first jobs go by arrival')
 
     def test_a_real_admit_command_whose_leftover_holds_its_output_is_not_now(self):
         hq = self.hq()
@@ -1126,6 +1186,19 @@ class QueueTests(unittest.TestCase):
 
     # ---------- the state question ----------
 
+    def test_first_give_up_and_kill_release_the_place_on_each_run(self):
+        self.other('running', 2000, 'admitted')
+        with self.assertRaises(self.hq().GaveUp):
+            self.q.enter('wake', 4000, 'heavy-wake-0.scope', 'x', 2, origin='first')
+        self.assertEqual(self.host.log()[-1]['origin'], 'first')
+        self.assertTrue(self.decide(512, keep=False)[0])
+        p = self.caller('wake', 4000, origin='first')
+        self.wait_for(lambda: len(self.live()) == 2)
+        self.assertFalse(self.decide(512, keep=False)[0])
+        p.kill()
+        p.wait(timeout=60)
+        self.assertTrue(self.decide(512, keep=False)[0])
+
     def test_a_waiter_killed_with_9_frees_its_place(self):
         self.host.set_slice(used_mb=4500)
         p = self.caller('dies', 1000, wait=60)
@@ -1246,10 +1319,11 @@ class QueueTests(unittest.TestCase):
 
     # helpers for real processes
 
-    def caller(self, kind, mb, wait=60, start=0):
+    def caller(self, kind, mb, wait=60, start=0, origin=None):
         args = {'module': QUEUE, 'slice_cg': SLICE_CG, 'budget': 5120, 'cg_root': self.host.cg_root,
                 'meminfo': self.host.meminfo, 'queue_root': self.host.queue_root, 'state': self.host.state,
-                'kind': kind, 'mb': mb, 'scope': f'heavy-{kind}-0.scope', 'wait': wait, 'start': start}
+                'kind': kind, 'mb': mb, 'scope': f'heavy-{kind}-0.scope', 'wait': wait, 'start': start,
+                'origin': origin}
         p = subprocess.Popen([sys.executable, '-I', '-B', '-c', CALLER, json.dumps(args)], stdin=subprocess.PIPE,
                              stdout=subprocess.PIPE, text=True)
         self.addCleanup(self.stop, p)
@@ -1790,7 +1864,8 @@ class QueueTests(unittest.TestCase):
         path = self.machine({'version': 1, 'heavy': {'queue': {'headroomMb': 256, 'passLimitSeconds': 300}}})
         cfg = hq.settings(path, os.getuid())
         self.assertEqual((cfg['headroomMb'], cfg['passLimitSeconds'], cfg['vmReserveMb']), (256, 300, 1024))
-        for bad in ({'headroom': 1}, {'headroomMb': -1}, {'pollSeconds': 0}, {'headroomMb': True}):
+        for bad in ({'headroom': 1}, {'headroomMb': -1}, {'pollSeconds': 0}, {'headroomMb': True},
+                    {'firstKinds': 'wake'}, {'firstKinds': ['server.*']}, {'firstKinds': [1]}):
             with self.subTest(bad=bad), self.assertRaises(hq.Refused):
                 hq.settings(self.machine({'version': 1, 'heavy': {'queue': bad}}), os.getuid())
 
@@ -2043,7 +2118,8 @@ class CommandLine(unittest.TestCase):
             with self.subTest(bad=bad):
                 self.assertEqual(jo(bad)[0], 'usage')
 
-    def started(self, argv, job=None, nested=False, check_on=True, answers=((True, 'free'),), broken=None):
+    def started(self, argv, job=None, nested=False, check_on=True, answers=((True, 'free'),), broken=None,
+                first_kinds=None):
         """bin/heavy's run() up to the scope, with fakes for systemd and the capacity check: (exit code, the checks
         asked, whether the command was started, what heavy said). broken: why the machine file's heavy.queue is
         refused (hq.settings raises Refused). The queue (the plain wait's lock) is a private one."""
@@ -2064,7 +2140,10 @@ class CommandLine(unittest.TestCase):
         def settings(*a):
             if broken:
                 raise heavy.Refused(broken)
-            return hq.machine_file.fields({'capacityCheck': check_on, 'pollSeconds': 0.2}, hq.SETTINGS, 'test')
+            cfg = {'capacityCheck': check_on, 'pollSeconds': 0.2}
+            if first_kinds is not None:
+                cfg['firstKinds'] = first_kinds
+            return hq.machine_file.fields(cfg, hq.SETTINGS, 'test')
         hq.settings = settings
         heavy.queue_module = lambda: hq
         heavy.capacity_check = lambda *a: check
@@ -2121,13 +2200,32 @@ class CommandLine(unittest.TestCase):
         with self.assertRaises(self.heavy.Refused):
             self.started(['gradle'], job={'kind': 'build', 'mb': 2048, 'wait': 10}, broken=why)
 
+    def test_first_needs_an_exact_allowed_kind_and_is_explicit_even_for_that_kind(self):
+        jo = self.heavy.job_options
+        for args in (['--first'], ['--first', '--kind='], ['--first=yes', '--kind=x'],
+                     ['--kind=x', '--first', '--first']):
+            self.assertEqual(jo(args + ['cmd'])[0], 'usage')
+        job, argv = jo(['--first', '--kind', 'server.wake', '--mb', '8000', 'cmd'])
+        for kinds in (None, ['server'], ['build']):
+            with self.assertRaisesRegex(self.heavy.Refused, '--first.*server.wake.*firstKinds'):
+                self.started(argv, job=job, first_kinds=kinds)
+        queue = mock.Mock()
+        queue.reservation.return_value = (8000, 'start')
+        queue.enter.side_effect = TimeoutError('stop here')
+        self.heavy.queue_for = lambda *a, **kw: queue
+        self.heavy.ci_origin = lambda: 'ci'
+        for args, origin in ((['--first'], 'first'), ([], 'ci')):
+            job, argv = jo(args + ['--kind=server.wake', '--mb=8000', 'cmd'])
+            self.started(argv, job=job, first_kinds=['server.wake'])
+            self.assertEqual(queue.enter.call_args.kwargs['origin'], origin)
+
     def test_a_queued_job_gets_the_capacity_check_in_its_queue(self):
         got = []
 
         class Stop(Exception):
             pass
 
-        def queue_for(*a, capacity=None):
+        def queue_for(*a, capacity=None, settings=None):
             got.append(capacity)
             raise Stop()
         self.heavy.queue_for = queue_for
@@ -2150,7 +2248,7 @@ class CommandLine(unittest.TestCase):
             def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, origin=None):
                 got.append(('enter', kind, mb, step))
                 raise Stop()
-        self.heavy.queue_for = lambda *a, capacity=None: FakeQueue()
+        self.heavy.queue_for = lambda *a, capacity=None, settings=None: FakeQueue()
         hq = load_module('heavy_queue_steps', QUEUE)
         derived = hq.step_key(['node', 'engine.js'])
         with self.assertRaises(Stop):
@@ -2234,6 +2332,12 @@ MUTATIONS = {
     'CI first': ('ahead = [t for t in waiting if self.rank(t) < self.rank(me)]',
                  'ahead = [t for t in waiting if t.seq < me.seq]',
                  'test_a_ci_job_passes_waiting_agent_jobs_that_fit_or_are_past_their_pass_limit'),
+    '--first outranks CI': ("if t.origin == 'first':\n            return 0", "if False:\n            return 0",
+                            'test_first_precedes_ci_and_aged_jobs_and_keeps_arrival_order'),
+    '--first reserves immediately': ("return 'is reserved by --first'", 'return None',
+                                     'test_first_reserves_at_once_only_while_running_jobs_can_make_room'),
+    'shares follow priority': ('ahead.sort(key=self.rank)', 'pass',
+                               'test_first_gets_its_share_before_older_waiters_and_leaves_the_rest_free'),
     'an agent job gets in under steady CI load': ("or self.waited(t) >= limit", "or False",
                                                   'test_a_ci_job_is_not_held_by_an_agent_job_past_its_pass_limit_until_the_bound'),
     'the pass limit': ('if aged and holding_helps(t, shares):', 'if False:',
