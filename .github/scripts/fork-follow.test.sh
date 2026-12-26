@@ -65,6 +65,9 @@ case "$method $path" in
     [[ "&$query" != *"&status="* ]] || { st="${query#*status=}"; st="${st%%&*}"; }
     body="$(jq --arg sha "$sha" --arg st "$st" \
       '.workflow_runs |= map(select(($sha == "" or .head_sha == $sha) and ($st == "" or .status == $st)))' "$api/runs.json")" ;;
+  "GET repos/me/t3code/actions/runs/"*"/attempts/"*"/jobs?"*)
+    [[ "$path" == *"/runs/77/attempts/2/jobs?"* ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    body="$(cat "$api/jobs.json")" ;;
   "GET repos/me/t3code/contents/.github/workflows?ref="*) body="$(cat "$api/files.json")" ;;
   "GET repos/me/t3code/environments/fork-push")
     [[ -f "$api/environment.json" ]] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
@@ -1868,6 +1871,77 @@ touch "$root/api/fail_workflows"
 OWN_WORKFLOWS=.github/workflows/fork-follow.yml sweep
 check "workflows: a failed listing fails with a reason" has "Could not list the workflows" "$root/report.md"
 
+# --- landed: fork-follow-landed.sh, and the landing it lets through -----------------------------
+# Run 51876286663 (#2699): the release went out, GitHub had no Mac for the macOS check, and the caller
+# got `abandoned` with no outputs. The answer comes from the run's own publish job and the release.
+new_upstream
+new_fork v0.1.10
+prev="$(series)"
+work git commit -q --allow-empty -m "fork: rebased"
+cand="$(work_head)"
+work git commit -q --allow-empty -m "fork: another run's"
+other="$(work_head)"
+work git push -q origin "$cand:refs/heads/fork-follow/candidate"
+landed() { # landed [ENV...]: the check in attempt 2 of run 77; output in $root/landed.out, reason in $root/report.md
+  rm -f "$root/landed.out" "$root/report.md"
+  (cd "$root/work" && env GITHUB_RUN_ID=77 GITHUB_RUN_ATTEMPT=2 LANDED_WAITS=0 CANDIDATE="$cand" ORIGIN="$root/gh/me/t3code.git" \
+    REPORT="$root/report.md" GITHUB_OUTPUT="$root/landed.out" "$@" bash "$dir/fork-follow-landed.sh") > "$root/out" 2>&1
+}
+published_is() { landed && grep -qx "published=$1" "$root/landed.out"; }
+unknown() { ! landed && [[ ! -s "$root/landed.out" ]] && has "is not known" "$root/report.md"; }
+run_jobs() { # run_jobs CONCLUSION [NAME]: the run's jobs, its publish job (started 01:48:10) with CONCLUSION (a jq value)
+  jq -n --argjson c "$1" --arg n "${2:-Release / Publish release}" '{jobs: [
+    {name: "Release / Verify macOS signatures", conclusion: "cancelled", started_at: "2026-12-26T01:29:47Z"},
+    {name: $n, conclusion: $c, started_at: "2026-12-26T01:48:10Z"}]}' > "$root/api/jobs.new"
+  mv "$root/api/jobs.new" "$root/api/jobs.json" # whole or not at all: a look may be reading it
+}
+release_at() { echo "{\"draft\":${2:-false},\"published_at\":${3:-\"2026-12-26T01:50:00Z\"}}" > "$root/api/release-$1"; }
+reset_api
+run_jobs '"success"'
+check "landed: a publish job that succeeded with no release at the candidate is an error, never a guess" unknown
+fork_tag v0.1.10-fork.1 "$other"
+release_at v0.1.10-fork.1
+check "landed: a release of another commit does not count" unknown
+fork_tag someone-else "$cand"
+release_at someone-else
+check "landed: a tag that is no fork release does not count" unknown
+fork_tag v0.1.10-fork.2 "$cand"
+check "landed: a tag at the candidate without a release does not count" unknown
+release_at v0.1.10-fork.2 true null
+check "landed: a draft does not count" unknown
+release_at v0.1.10-fork.2 false '"2026-12-26T01:40:00Z"'
+check "landed: a release at the candidate published before this run's publish job began does not count" unknown
+release_at v0.1.10-fork.2
+check "landed: this run's own published release at the candidate counts, its macOS job lost" \
+  eval 'published_is true && grep -qx tag=v0.1.10-fork.2 "$root/landed.out" && [[ ! -e "$root/report.md" ]]'
+work git tag -f -a -m annotated v0.1.10-fork.2 "$cand"
+work git push -q --force origin refs/tags/v0.1.10-fork.2
+check "landed: ... also with an annotated tag" published_is true
+for end in failure cancelled skipped abandoned; do
+  run_jobs "\"$end\""
+  check "landed: a publish job that ended $end published nothing, whatever release is there; the reason says so" \
+    eval 'published_is false && has "ended $end), so main was not moved" "$root/report.md"'
+done
+run_jobs null
+check "landed: a publish job with no end yet is an error, never a guess" unknown
+run_jobs '"success"' "Release / Assemble release files"
+check "landed: a run without a publish job published nothing" published_is false
+run_jobs '"success"' "Publish release"
+check "landed: the publish job is found without the caller's name before it too" published_is true
+check "landed: another attempt's jobs are not read" eval '! landed GITHUB_RUN_ATTEMPT=1 && [[ ! -s "$root/landed.out" ]]'
+for broken in attempts releases; do
+  touch "$root/api/fail_$broken"
+  check "landed: GitHub not answering ($broken) is an error, never 'not published'" unknown
+  rm -f "$root/api/fail_$broken"
+done
+check "landed: unreadable tags are an error, never 'not published'" eval '! landed ORIGIN="$root/gone.git" && [[ ! -s "$root/landed.out" ]]'
+check "landed: no candidate is an error" eval '! landed CANDIDATE= && [[ ! -s "$root/landed.out" ]]'
+# GitHub shows the end of the job a moment later: the next look finds it.
+run_jobs null
+(sleep 1; run_jobs '"success"') &
+check "landed: an end GitHub shows late is found by a later look" eval 'landed LANDED_WAITS="2 2 2" && grep -qx published=true "$root/landed.out"'
+wait
+
 # --- report: fork-follow-report.sh -----------------------------------------------------------
 new_upstream
 new_fork v0.1.10
@@ -1961,10 +2035,23 @@ check "report: a failed release with no tag -> 'none published', read from the r
 reset_api false
 echo '{"draft":false}' > "$root/api/release-v0.1.10-fork.2"
 work git push -q --force origin "$cand:refs/heads/main"
-report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=failure RELEASE_PUBLISHED=true ADVANCE_RESULT=success \
-  BASE_TAG=v0.1.10 PREVIOUS_TAG=v0.1.9 PREVIOUS_HEAD="$prev" CANDIDATE="$cand"
-check "report: a release that published though a macOS job got no runner, and main moved -> no failure" \
-  eval '! failed_run && has "moved to" "$root/summary.md" && has "v0.1.10-fork.2 \*\*published\*\*" "$root/summary.md"'
+for end in abandoned failure; do
+  report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=$end LANDED_RESULT=success RELEASE_PUBLISHED=true ADVANCE_RESULT=success \
+    BASE_TAG=v0.1.10 PREVIOUS_TAG=v0.1.9 PREVIOUS_HEAD="$prev" CANDIDATE="$cand"
+  check "report: a release that published though a macOS job got no runner (result $end), and main moved -> no failure" \
+    eval '! failed_run && has "moved to" "$root/summary.md" && has "v0.1.10-fork.2 \*\*published\*\*" "$root/summary.md"'
+done
+report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=abandoned LANDED_RESULT=success RELEASE_PUBLISHED=false ADVANCE_RESULT=skipped \
+  BASE_TAG=v0.1.10 PREVIOUS_HEAD="$prev" CANDIDATE="$(git -C "$root/work" rev-parse HEAD~1)"
+check "report: an abandoned release that published nothing fails the run" eval 'failed_run && has "none published" "$root/summary.md"'
+work git push -q --force origin "$prev:refs/heads/main"
+report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=success LANDED_RESULT=success RELEASE_PUBLISHED=true ADVANCE_RESULT=skipped \
+  BASE_TAG=v0.1.10 PREVIOUS_HEAD="$prev" CANDIDATE="$cand"
+check "report: published, but the move was skipped -> fails, says main was not moved and what to do" \
+  eval 'failed_run && has "was not moved to it" "$root/summary.md" && has "Start a new run the same way" "$root/summary.md"'
+report ACTION=rebase PLAN_RESULT=success RELEASE_RESULT=abandoned LANDED_RESULT=failure ADVANCE_RESULT=skipped \
+  BASE_TAG=v0.1.10 PREVIOUS_HEAD="$prev" CANDIDATE="$cand"
+check "report: an unreadable answer whether it published fails the run" failed_run
 
 # Minor: an issue opened by a failure closes once a run finds nothing to do (fixed by hand).
 reset_api true
@@ -2027,7 +2114,7 @@ grep -vxF "$FORK_GH_STUB_MARKER" "$root/bin/gh" > "$root/nomarker/gh" && chmod +
 # Every script here that sources the guard (fork-contracts.test.py requires it of each that calls gh).
 mapfile -t gh_scripts < <(cd "$dir" && grep -lxF '. "$(dirname "${BASH_SOURCE[0]}")/fork-gh-guard.sh"' fork-*.sh | grep -v '\.test\.sh$' | sort)
 check "gh: the refusal tests cover the scripts that source the guard" \
-  eval '(for s in fork-follow-guard.sh fork-follow-report.sh fork-release.sh fork-workflows.sh; do [[ " ${gh_scripts[*]} " == *" $s "* ]] || exit 1; done)'
+  eval '(for s in fork-follow-guard.sh fork-follow-landed.sh fork-follow-report.sh fork-release.sh fork-workflows.sh; do [[ " ${gh_scripts[*]} " == *" $s "* ]] || exit 1; done)'
 refuses() { # refuses ENV...: every gh script, run with ENV, fails, says why, and calls no gh
   local s
   for s in "${gh_scripts[@]}"; do
@@ -2077,7 +2164,7 @@ plan_head="$(sed -n "/^  plan:$/,/^    steps:$/p" "$workflow")"
 advance_head="$(sed -n "/^  advance:$/,/^    steps:$/p" "$workflow")"
 attempt_check="needs.guard.outputs.attempt == github.run_attempt"
 check "workflow: the plan (the first job with the token) waits for the guard; advance waits for the guard and the plan" \
-  eval 'grep -qx "    needs: \[guard\]" <<< "$plan_head" && grep -qx "    needs: \[guard, plan, release\]" <<< "$advance_head"'
+  eval 'grep -qx "    needs: \[guard\]" <<< "$plan_head" && grep -qx "    needs: \[guard, plan, landed\]" <<< "$advance_head"'
 # Round 3: the plan's only job-level condition is this attempt's guard, with the implied success():
 # always(), !cancelled() or failure() there would let it run after the guard refused.
 check "workflow: the plan runs only after a guard that passed in this attempt (no always/cancelled/failure)" \
@@ -2113,8 +2200,8 @@ check "workflow: the jobs that read FORK_PUSH_TOKEN, and only they, run in the E
   eval '[[ -n "$token_jobs" && "$token_jobs" == "$env_jobs" ]] && grep -qx "  FORK_PUSH_ENVIRONMENT: fork-push" "$workflow"'
 # actions/checkout fails on upstream's gitlinks without .gitmodules once it cleans up credentials;
 # every job uses the shared plain-git step (fork-contracts.test.py runs it end to end).
-check "workflow: no job uses actions/checkout; four plain-git checkouts, none with a token" \
-  eval '! grep -q "actions/checkout@" "$workflow" && [[ $(grep -c "^          git init -q$" "$workflow") == 4 ]]'
+check "workflow: no job uses actions/checkout; five plain-git checkouts, none with a token" \
+  eval '! grep -q "actions/checkout@" "$workflow" && [[ $(grep -c "^          git init -q$" "$workflow") == 5 ]]'
 check "workflow: every action is pinned by commit" \
   eval '[[ -z "$(grep -E "^\s*-?\s*uses: [^.][^@]*@" "$workflow" | grep -vE "@[0-9a-f]{40}( |$)")" ]]'
 check "workflow: the report runs on every run (also action none), in this repository only" \

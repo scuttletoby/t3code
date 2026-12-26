@@ -708,8 +708,8 @@ follow_jobs = {j for n, j, _ in shared if n == "fork-follow.yml"}
 check("checkout: fork-release.yml's preflight, route, release_watch, build_bundle, assemble, publish and publish_macos use it",
       release_jobs == {"preflight", "route", "release_watch", "build_bundle", "assemble", "publish", "publish_macos"},
       ", ".join(sorted(release_jobs)))
-check("checkout: fork-follow.yml's guard, plan, advance and report use it",
-      follow_jobs == {"guard", "plan", "advance", "report"}, ", ".join(sorted(follow_jobs)))
+check("checkout: fork-follow.yml's guard, plan, landed, advance and report use it",
+      follow_jobs == {"guard", "plan", "landed", "advance", "report"}, ", ".join(sorted(follow_jobs)))
 
 
 def checkout_mutant(mutate):
