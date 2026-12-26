@@ -1941,6 +1941,7 @@ class Filler:
         self.run_cache = {}   # (repo, head, check name) -> the newest run, read once per run (newest_run)
         self.known_repos_cache = None   # known_repos(), read once per run
         self.codex_usage = {}   # (environment, instance) -> usage answer, read once per pass
+        self.shared_codex_usage = t3_codex_usage.SharedUsage()   # every machine's Codex readings of this pass
         self.reserve = False    # usage reserve mode, read once per pass (reserve_state)
         self.reserve_ok = {}    # item id -> (kind, reason): important in reserve mode, logged when it starts
         self.reserve_cfg = None   # the guard config's checked `reserve` object, read with self.reserve
@@ -5653,7 +5654,7 @@ class Filler:
                    else self.cfg['machines'][name].get('environmentId'))
             key = (env, account)
             if key not in self.codex_usage:
-                self.codex_usage[key] = t3_codex_usage.usage_problem(u, env, account, self.w.now())
+                self.codex_usage[key] = self.shared_codex_usage.problem(u, env, account, self.w.now())
             return self.codex_usage[key]
         if eff_provider == 'antigravity':
             return self.antigravity_usage_problem(u, name, account, model)

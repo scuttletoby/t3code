@@ -1144,6 +1144,105 @@ class Usage(Base):
         self.assertEqual(len(self.w.api.by_request), 1)
         self.assertEqual(self.started_ids(), ['codex-item'])
 
+    def codex_cache(self, home, instance, used, age_min=5, workspace='ws-1', email='dev@example.com', **limits):
+        """One machine's T3 cache file of a Codex instance, below `home`/caches."""
+        checked = (NOW - datetime.timedelta(minutes=age_min)).isoformat()
+        week = {'id': 'primary', 'kind': 'weekly', 'label': 'Weekly', 'usedPercent': used,
+                'windowDurationMins': 10080, 'resetsAt': '2026-11-27T12:00:00Z'}
+        self.write(f'{home}/caches/{instance}.json', json.dumps({
+            'driver': 'codex', 'auth': {'status': 'authenticated', 'email': email, 'workspaceId': workspace},
+            'usageLimits': {'checkedAt': checked, 'windows': [week], **limits}}))
+
+    def codex_reader(self, home, *drop):
+        """The reader command of the machine at `home`; `drop`: answer keys an older copy does not send."""
+        wrap = self.write('old-reader.py', (
+            'import json, subprocess, sys\n'
+            'out = json.loads(subprocess.run(sys.argv[2:], input=sys.stdin.read(), capture_output=True, text=True,'
+            ' check=True).stdout)\n'
+            'print(json.dumps({k: v for k, v in out.items() if k not in sys.argv[1].split(",")}))\n'))
+        reader = [sys.executable, '-I', '-B', sf.t3_codex_usage.__file__, '--t3-home', os.path.join(self.tmp, home)]
+        return [sys.executable, '-I', wrap, ','.join(drop), *reader] if drop else reader
+
+    def shared_usage(self, **readers):
+        """What one pass answers for `codex` on this machine (None) and on each machine in `readers`."""
+        cfg = {**self.cfg['usage'], 'remoteCodexUsage': readers}
+        shared = sf.t3_codex_usage.SharedUsage()
+        return {env: shared.problem(cfg, env, 'codex', NOW) for env in (None, *readers)}
+
+    def test_the_newest_reading_of_a_codex_account_decides_on_every_machine(self):
+        """An early reset is seen first by the machine that reads the account; the others hold an old 97%."""
+        self.codex_cache('.', 'codex', 97, age_min=60)
+        self.codex_cache('north', 'codex_other_name', 1, age_min=2, email=' Dev@Example.com')
+        self.codex_cache('north', 'codex', 97, age_min=80)
+        north = self.codex_reader('north')
+        self.assertEqual(self.shared_usage(north=north), {None: None, 'north': None})
+        self.codex_cache('north', 'codex_other_name', 98, age_min=2)     # and a newer full reading holds them all
+        self.codex_cache('.', 'codex', 1, age_min=60)
+        full = 'codex is full (Weekly 98%)'
+        self.assertEqual(self.shared_usage(north=north), {None: full, 'north': full})
+        self.assertEqual(self.shared_usage(north=north), {None: full, 'north': full})   # runs again: the same
+
+    def test_the_filler_starts_codex_where_only_the_machines_old_reading_is_full(self):
+        self.codex_cache('.', 'codex', 1, age_min=2)
+        self.codex_cache('north', 'codex', 97, age_min=60)
+        self.cfg['usage']['remoteCodexUsage'] = {'env-north': self.codex_reader('north')}
+        self.cfg['machines']['north']['providers'] = {'codex': 'codex'}
+        self.item('codex-item', machines=['north'], provider='codex', model='test-model')
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['codex-item'])
+
+    def test_codex_readings_not_shown_to_be_one_account_stay_per_machine(self):
+        self.codex_cache('.', 'codex', 97, age_min=60)
+        for label, login in (('another workspace', {'workspace': 'ws-2'}), ('no workspace', {'workspace': None}),
+                             ('another email', {'email': 'ops@example.com'}), ('no email', {'email': None})):
+            with self.subTest(label):
+                self.codex_cache('north', 'codex', 1, age_min=2, **login)
+                self.assertEqual(self.shared_usage(north=self.codex_reader('north')),
+                                 {None: 'codex is full (Weekly 97%)', 'north': None})
+
+    def test_an_unusable_codex_reading_holds_its_machine_and_decides_for_no_other(self):
+        north = self.codex_reader('north')
+        for label, limits, why in (
+                ('future', {'checkedAt': '2026-11-21T12:10:00Z'}, 'ahead of clock'),
+                ('no windows', {'windows': []}, 'no usage reading'),
+                ('corrupt', {'windows': [{'id': 'primary', 'usedPercent': '1'}]}, 'corrupt usage reading'),
+                ('failed probe', {'windows': [], 'unavailable': {'reason': 'probeFailed'}}, 'no usage reading')):
+            with self.subTest(label):
+                self.codex_cache('.', 'codex', 97, age_min=60)
+                self.codex_cache('north', 'codex', 1, age_min=2, **limits)
+                got = self.shared_usage(north=north)
+                self.assertEqual(got[None], 'codex is full (Weekly 97%)')
+                self.assertIn(why, got['north'])
+                self.codex_cache('.', 'codex', 1, age_min=2)             # another machine's good one lifts no hold
+                self.assertIn(why, self.shared_usage(north=north)['north'])
+        for label, text in (('half-written', '{"driver": "codex", "usageLi'), ('empty', ''), ('missing', None)):
+            with self.subTest(label):
+                path = self.write('north/caches/codex.json', text or '')
+                if text is None:
+                    os.remove(path)
+                got = self.shared_usage(north=north)
+                self.assertEqual((got[None], got['north']), (None, 'no usage reading for codex'))
+
+    def test_a_codex_reader_of_another_version_keeps_the_per_machine_answer(self):
+        self.codex_cache('.', 'codex', 1, age_min=2)
+        self.codex_cache('north', 'codex', 97, age_min=60)
+        full = 'codex is full (Weekly 97%)'
+        self.assertEqual(self.shared_usage(north=self.codex_reader('north', 'readings')), {None: None, 'north': full})
+        # an old filler reads only `hold` of a new reader's answer
+        self.assertEqual(sf.t3_codex_usage.usage_problem({'remoteCodexUsage': {'north': self.codex_reader('north')}},
+                                                         'north', 'codex', NOW), full)
+
+    def test_a_machine_that_does_not_answer_is_asked_once_and_changes_no_other_answer(self):
+        self.codex_cache('.', 'codex', 1, age_min=2)
+        self.codex_cache('.', 'codex_b', 2, age_min=2)
+        asked = os.path.join(self.tmp, 'asked')
+        down = self.write('down.py', 'import sys\nopen(sys.argv[1], "a").write("x")\nsys.exit(255)\n')
+        cfg = {**self.cfg['usage'], 'remoteCodexUsage': {'down': [sys.executable, '-I', down, asked]}}
+        shared = sf.t3_codex_usage.SharedUsage()
+        self.assertEqual([shared.problem(cfg, None, i, NOW) for i in ('codex', 'codex_b')], [None, None])
+        with open(asked) as f:
+            self.assertEqual(f.read(), 'x')
+
     def test_full_or_old_meters_skip_the_machine(self):
         self.meter('claudeAgent', 95)
         self.meter('claude-north', 10, age_min=91)
@@ -7642,6 +7741,10 @@ MUTATIONS = {
     'the readyWhen refusal names pr-red': (
         '"pr-green"|"pr-merged"|"pr-red","pr":<n>}', '"pr-green"|"pr-merged","pr":<n>}',
         'FixRed.test_the_ready_when_refusal_names_pr_red'),
+    'the newest reading of a Codex account decides': (
+        'self.shared_codex_usage.problem(u, env, account, self.w.now())',
+        't3_codex_usage.usage_problem(u, env, account, self.w.now())',
+        'Usage.test_the_filler_starts_codex_where_only_the_machines_old_reading_is_full'),
 }
 
 
