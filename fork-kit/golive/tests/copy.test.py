@@ -976,15 +976,33 @@ class Guard(CopyBase):
 
     def test_the_guard_says_it_waits_then_waits_for_the_run_and_leaves_a_finished_one_alone(self):
         done = []
-        with journal.run(self.m.state, 'copy') as r:
-            with r.step('stop-service'):
-                pass
-            t = threading.Thread(target=lambda: done.append(coldcopy.guard(config.load(), self.adapter, r.id)))
-            t.start()
-            self.assertTrue(coldcopy._guard_waiting(self.m.state, r.id), 'the run cannot see the guard waiting')
-            time.sleep(0.3)
-            self.assertTrue(t.is_alive(), 'the guard did not wait for the run to end')
-        t.join(10)
+        checking, resume = threading.Event(), threading.Event()
+        service = self.adapter.service
+
+        def slow_check():
+            checking.set()
+            resume.wait(10)
+            return service()
+
+        with mock.patch.object(self.adapter, 'service', slow_check):
+            with journal.run(self.m.state, 'copy') as r:
+                with r.step('stop-service'):
+                    pass
+                t = threading.Thread(target=lambda: done.append(coldcopy.guard(config.load(), self.adapter, r.id)))
+                t.start()
+                self.assertTrue(coldcopy._guard_waiting(self.m.state, r.id), 'the run cannot see the guard waiting')
+                self.assertFalse(checking.wait(0.3), 'the guard checked the service before the run ended')
+                self.assertTrue(t.is_alive(), 'the guard did not wait for the run to end')
+            try:
+                # The guard woke first and is still checking T3 when rollout starts its rehearsal.
+                self.assertTrue(checking.wait(10))
+                with journal.run(self.m.state, 'rehearse', scratch=True):
+                    with self.assertRaises(journal.Busy):
+                        with journal.run(self.m.state, 'switch'):
+                            self.fail('a second writer ran alongside rehearsal')
+            finally:
+                resume.set()
+                t.join(10)
         self.assertEqual(done, [[]])
         self.assertEqual(self.calls(), [])
 
