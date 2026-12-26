@@ -14,10 +14,13 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
@@ -29,11 +32,13 @@ import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import type { StepRecord } from "./needsYou/needsYouSteps.ts";
+import * as LocalTaskPrompts from "./localTaskPrompts.ts";
 import * as PromptIndex from "./promptIndex.ts";
 import * as ThreadStarters from "./threadStarters.ts";
 
@@ -128,7 +133,9 @@ const records = (world: World, threadId: ThreadId) => ({
 
 const layers = (world: World) =>
   Layer.mergeAll(
+    NodeSqliteClient.layer({ filename: ":memory:" }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      ensureLegacyTranscript: () => Effect.void,
       getThreadShell: (threadId) =>
         Effect.succeed(
           SHELLS[threadId] === undefined
@@ -181,26 +188,29 @@ const layers = (world: World) =>
   );
 
 const reader = (world: World) =>
-  PromptIndex.makeReader({
-    candidates: Effect.sync(() => {
-      world.listed += 1;
-      return [
-        ...new Set([
-          ...Object.keys(world.questions),
-          ...Object.keys(world.secrets),
-          ...Object.keys(world.links),
-        ]),
-      ].map((id) => ThreadId.make(id));
-    }),
-    steps: Effect.sync(() => world.steps),
-    readPeer: () =>
-      Effect.sync(() => {
-        world.boxAsks += 1;
-        return world.box === null
-          ? ({ type: "unreachable" } as const)
-          : ({ type: "known", prompts: world.box } as const);
+  Effect.gen(function* () {
+    const context = yield* Layer.build(layers(world));
+    return yield* PromptIndex.makeReader({
+      candidates: Effect.sync(() => {
+        world.listed += 1;
+        return [
+          ...new Set([
+            ...Object.keys(world.questions),
+            ...Object.keys(world.secrets),
+            ...Object.keys(world.links),
+          ]),
+        ].map((id) => ThreadId.make(id));
       }),
-  }).pipe(Effect.provide(layers(world)));
+      steps: Effect.sync(() => world.steps),
+      readPeer: () =>
+        Effect.sync(() => {
+          world.boxAsks += 1;
+          return world.box === null
+            ? ({ type: "unreachable" } as const)
+            : ({ type: "known", prompts: world.box } as const);
+        }),
+    }).pipe(Effect.provide(context));
+  });
 
 /** The cards the orchestrator shows (no task cards), as [machine, thread, prompt, status]. */
 const orchestratorCards = (index: ReadonlyArray<PromptIndex.IndexEntry>) =>
@@ -230,6 +240,125 @@ const makeWorld = (): World => ({
 });
 
 describe("the prompt index", () => {
+  it.effect("answers and run completion between lookups cannot produce a partial prompt set", () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const filename = `${dir}/prompts.sqlite`;
+      const writer = Context.get(
+        yield* Layer.build(NodeSqliteClient.layer({ filename })),
+        SqlClient.SqlClient,
+      );
+      yield* writer`PRAGMA journal_mode = WAL`;
+      yield* writer`CREATE TABLE pending (id TEXT, answered INTEGER, finished INTEGER)`;
+      yield* writer`INSERT INTO pending VALUES ('a', 0, 0), ('b', 0, 0)`;
+      const sql = Context.get(
+        yield* Layer.build(NodeSqliteClient.layer({ filename, readonly: true })),
+        SqlClient.SqlClient,
+      );
+      const read = (
+        _thread: ThreadId,
+        fields: readonly string[],
+        filter?: ProjectionRecordFilter,
+      ) =>
+        sql.withTransaction(
+          Effect.gen(function* () {
+            const rows = yield* sql<{
+              id: string;
+              answered: number;
+              finished: number;
+            }>`SELECT * FROM pending ORDER BY id`;
+            if (fields.includes("runtimeRequests")) {
+              yield* writer`UPDATE pending SET answered = 1 WHERE id = 'a'`;
+              return {
+                runtimeRequests: rows
+                  .filter((row) => !row.answered)
+                  .map(({ id }) => ({
+                    id,
+                    nodeId: `node:${id}`,
+                    kind: "user_input",
+                    responseCapability: { type: "live" },
+                    status: "pending",
+                  })),
+                turnItems: [],
+              };
+            }
+            if (fields.includes("nodes")) {
+              expect(filter?.nodeIds).toEqual(["node:a", "node:b"]);
+              yield* writer`UPDATE pending SET answered = 1, finished = 1 WHERE id = 'b'`;
+              return { nodes: rows.map(({ id }) => ({ id: `node:${id}`, runId: `run:${id}` })) };
+            }
+            expect(filter?.runIds).toEqual(["run:a", "run:b"]);
+            return {
+              runs: rows.map(({ id, finished }) => ({
+                id: `run:${id}`,
+                status: finished ? "completed" : "running",
+              })),
+            };
+          }),
+        );
+      const questions = () =>
+        Effect.gen(function* () {
+          const rows = yield* PromptIndex.readPromptRecords(
+            { ensureLegacyTranscript: () => Effect.void, getThreadRecords: read as never },
+            sql,
+            LAUNCHED,
+          );
+          return LocalTaskPrompts.promptsInRuns(
+            rows,
+            LocalTaskPrompts.openRuns(rows),
+          ).questions.map((q) => q.requestId);
+        });
+      // Committed sets are AB, B and empty. Split snapshots would return A alone.
+      expect(yield* questions()).toEqual(["a", "b"]);
+      expect(yield* questions()).toEqual([]);
+    }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
+  );
+
+  it.effect(
+    "filtered child prompts match a full read with missing rows and a pairing after its run",
+    () =>
+      Effect.gen(function* () {
+        const world = makeWorld();
+        world.questions[SUBAGENT] = ["question", "approval", "missing-node", "missing-run"];
+        world.links[SUBAGENT] = ["pairing"];
+        const full = records(world, SUBAGENT);
+        full.runtimeRequests[1]!.kind = "command";
+        full.runtimeRequests[2]!.nodeId = NodeId.make("node:gone");
+        full.runtimeRequests[3]!.nodeId = NodeId.make("node:orphan");
+        full.nodes.push({ id: NodeId.make("node:orphan"), runId: RunId.make("run:gone") });
+        const secretRun = RunId.make("run:secret");
+        full.runs.push({ id: secretRun, status: "running" });
+        full.turnItems[0]!.runId = secretRun;
+        const read = (
+          _thread: ThreadId,
+          _fields: readonly string[],
+          filter?: ProjectionRecordFilter,
+        ) =>
+          Effect.succeed({
+            ...full,
+            nodes: full.nodes.filter((node) => filter?.nodeIds?.includes(node.id)),
+            runs: full.runs.filter((run) => filter?.runIds?.includes(run.id)),
+          });
+        const threads = {
+          ensureLegacyTranscript: () => Effect.void,
+          getThreadRecords: read as never,
+        };
+        const filtered = yield* PromptIndex.readPromptRecords(
+          threads,
+          yield* SqlClient.SqlClient,
+          SUBAGENT,
+        );
+        const prompts = (rows: typeof filtered) =>
+          LocalTaskPrompts.promptsInRuns(rows, LocalTaskPrompts.openRuns(rows));
+        const actual = prompts(filtered);
+        expect(actual).toEqual(prompts(full as never));
+        expect(actual.questions.map((q) => q.requestId)).toEqual(["question"]);
+        expect(actual.approvals.map((a) => a.requestId)).toEqual(["approval"]);
+        expect(actual.secrets.map((s) => s.itemId)).toEqual(["item:subagent-secret"]);
+        expect(actual.pairings.map((p) => p.itemId)).toEqual(["pairing"]);
+      }).pipe(Effect.provide(NodeSqliteClient.layer({ filename: ":memory:" }))),
+  );
+
   it.effect("a launched thread's and its sub-agent's prompts show once in the launcher", () =>
     Effect.gen(function* () {
       const world = makeWorld();

@@ -352,33 +352,92 @@ export const threadsWithOpenPrompts = Effect.fn("PromptIndex.threadsWithOpenProm
 
 type Threads = Pick<
   ThreadManagement.ThreadManagementService["Service"],
-  "getThreadShell" | "getThreadRecords"
+  "getThreadShell" | "getThreadRecords" | "ensureLegacyTranscript"
 >;
 
-/** A thread's open prompts here (every run not ended); none for a thread archived or deleted. */
-const promptsOfThread = (threads: Threads, threadId: ThreadId) =>
-  threads
-    .getThreadRecords(threadId, ["runs", "nodes", "runtimeRequests", "turnItems"], {
-      turnItemTypes: ["secret_request", "link_request"],
-      runtimeRequestStatuses: ["pending"],
-    })
-    .pipe(
-      Effect.map((records) =>
-        records.thread.archivedAt !== null || records.thread.deletedAt !== null
-          ? []
-          : indexedPrompts(
-              records.thread,
-              LocalTaskPrompts.promptsInRuns(records, LocalTaskPrompts.openRuns(records)),
-            ),
-      ),
-      // One thread that cannot be read leaves the others' cards.
-      Effect.catchCause((cause) =>
-        Effect.logWarning("prompt index: a thread's prompts cannot be read", {
-          threadId,
-          cause,
-        }).pipe(Effect.as([] as ReadonlyArray<IndexedPrompt>)),
-      ),
+/** Resolve request nodes and their runs in the same snapshot as the pending cards. */
+export const readPromptRecords = (
+  threads: Pick<Threads, "getThreadRecords" | "ensureLegacyTranscript">,
+  sql: SqlClient.SqlClient | undefined,
+  threadId: ThreadId,
+) => {
+  const filter = {
+    runtimeRequestStatuses: ["pending"],
+    turnItemTypes: ["secret_request", "link_request"],
+    turnItemStatuses: ["pending", "running", "waiting"],
+  } as const;
+  // A reader with custom candidates and no SQL service can only take a single snapshot.
+  if (sql === undefined) {
+    return threads.getThreadRecords(
+      threadId,
+      ["runs", "nodes", "runtimeRequests", "turnItems"],
+      filter,
     );
+  }
+  const read = Effect.gen(function* () {
+    const records = yield* threads.getThreadRecords(
+      threadId,
+      ["runtimeRequests", "turnItems"],
+      filter,
+    );
+    const nodeIds = [
+      ...new Set(
+        records.runtimeRequests
+          .filter((request) => request.responseCapability.type === "live")
+          .map((request) => request.nodeId),
+      ),
+    ];
+    const nodes =
+      nodeIds.length === 0
+        ? []
+        : (yield* threads.getThreadRecords(threadId, ["nodes"], { nodeIds })).nodes;
+    // A pairing outlives its run. Only pending secrets need their item's run, and the
+    // card's own status (also on older rows) is what promptsInRuns checks.
+    const runIds = new Set(nodes.map((node) => node.runId).filter((id) => id !== null));
+    for (const item of records.turnItems) {
+      if (
+        item.type === "secret_request" &&
+        item.secretStatus === "pending" &&
+        item.runId !== null
+      ) {
+        runIds.add(item.runId);
+      }
+    }
+    const runs =
+      runIds.size === 0
+        ? []
+        : (yield* threads.getThreadRecords(threadId, ["runs"], { runIds: [...runIds] })).runs;
+    return { ...records, nodes, runs };
+  });
+  // A legacy transcript may need writes before the first read.
+  return threads
+    .ensureLegacyTranscript(threadId)
+    .pipe(Effect.andThen(sql.withTransaction(read).pipe(NodeSqliteClient.readOnly)));
+};
+
+/** A thread's open prompts here (every run not ended); none for a thread archived or deleted. */
+const promptsOfThread = (
+  threads: Threads,
+  sql: SqlClient.SqlClient | undefined,
+  threadId: ThreadId,
+) =>
+  readPromptRecords(threads, sql, threadId).pipe(
+    Effect.map((records) =>
+      records.thread.archivedAt !== null || records.thread.deletedAt !== null
+        ? []
+        : indexedPrompts(
+            records.thread,
+            LocalTaskPrompts.promptsInRuns(records, LocalTaskPrompts.openRuns(records)),
+          ),
+    ),
+    // One thread that cannot be read leaves the others' cards.
+    Effect.catchCause((cause) =>
+      Effect.logWarning("prompt index: a thread's prompts cannot be read", {
+        threadId,
+        cause,
+      }).pipe(Effect.as([] as ReadonlyArray<IndexedPrompt>)),
+    ),
+  );
 
 /**
  * The open steps here as prompts, oldest first; none for a thread archived, deleted or not here
@@ -422,6 +481,7 @@ const stepPrompts = (threads: Threads, steps: Effect.Effect<ReadonlyArray<StepRe
 /** Every open prompt here, the steps after the others. */
 const localPrompts = (
   threads: Threads,
+  sql: SqlClient.SqlClient | undefined,
   candidates: Effect.Effect<ReadonlyArray<ThreadId>>,
   steps: Effect.Effect<ReadonlyArray<StepRecord>>,
 ) =>
@@ -429,7 +489,7 @@ const localPrompts = (
     [
       candidates.pipe(
         Effect.flatMap((ids) =>
-          Effect.forEach(ids, (threadId) => promptsOfThread(threads, threadId), {
+          Effect.forEach(ids, (threadId) => promptsOfThread(threads, sql, threadId), {
             concurrency: READ_CONCURRENCY,
           }),
         ),
@@ -771,7 +831,7 @@ export const makeReader = Effect.fn("PromptIndex.makeReader")(function* (options
     linked: ReadonlySet<EnvironmentId> | "any",
     peers: ReadonlyArray<PeerFound>,
   ) {
-    const local = yield* localPrompts(threads, candidates, steps);
+    const local = yield* localPrompts(threads, Option.getOrUndefined(sqlRead), candidates, steps);
     const world = yield* loadWorld(
       yield* sourcesFor(linked),
       local.map((prompt) => prompt.threadId),
