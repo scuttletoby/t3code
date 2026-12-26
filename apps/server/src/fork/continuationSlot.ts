@@ -166,7 +166,7 @@ export const layerOver = Layer.effectContext(
     const untilSlot = waitForSlot(gate, threadOf);
     const worker = ThreadManagement.ThreadManagementService.of({
       ...threads,
-      dispatch: (command) => {
+      dispatch: Effect.fn("ContinuationSlot.dispatch")((command) => {
         if (
           Option.isNone(gate) ||
           command.type !== "message.dispatch" ||
@@ -182,7 +182,7 @@ export const layerOver = Layer.effectContext(
           () => threads.dispatch(command),
           (end) => (end === undefined ? Effect.void : end(command.threadId)),
         );
-      },
+      }),
     });
     return Context.make(ProviderContinuationRequests.ProviderContinuationRequests, queue).pipe(
       Context.add(ThreadManagement.ThreadManagementService, worker),
