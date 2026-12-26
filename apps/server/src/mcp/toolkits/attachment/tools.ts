@@ -78,5 +78,4 @@ export const AttachmentToolkit = Toolkit.make(
   AttachmentUploadTool,
   AttachmentDiscardTool,
   AttachmentSendTool,
-  Linked.receiveTool,
 );

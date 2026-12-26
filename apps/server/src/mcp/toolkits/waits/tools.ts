@@ -62,6 +62,7 @@ import {
   HostStatToolResult,
   hostToolsCallersOnly,
 } from "../../../hostTools/hostReadTools.ts";
+import { receiveOptions } from "../../../fork/linkedAttachmentTool.ts";
 import { HandoffNowToolResult } from "./handoffNow.ts";
 import { StateNowToolResult } from "./stateNow.ts";
 import {
@@ -513,6 +514,11 @@ const UpdateBarrierSafePointTool = Tool.make(CODEX_SAFE_POINT_TOOL, {
   .annotate(Tool.OpenWorld, false)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
 
+const ReceiveAttachmentsTool = Tool.make("t3_thread_receive_attachments", receiveOptions)
+  .annotate(Tool.Title, "Receive attachments")
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
+
 export const WaitsToolkit = Toolkit.make(
   WaitForTool,
   WaitListTool,
@@ -537,4 +543,5 @@ export const WaitsToolkit = Toolkit.make(
   HostStatTool,
   HostListTool,
   UpdateBarrierSafePointTool,
+  ReceiveAttachmentsTool,
 );

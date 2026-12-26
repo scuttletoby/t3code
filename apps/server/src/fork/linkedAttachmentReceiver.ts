@@ -1,43 +1,60 @@
-import { type CommandId, type MessageId, OrchestratorMcpFailure } from "@t3tools/contracts";
-import type * as Digest from "effect/crypto/Digest";
-import type * as SecureRandom from "effect/crypto/SecureRandom";
+import { MessageId, OrchestratorMcpFailure } from "@t3tools/contracts";
+import { stableStringify } from "@t3tools/shared/relaySigning";
+import * as Digest from "effect/crypto/Digest";
 import * as Effect from "effect/Effect";
-import type { Tool } from "effect/ai";
+import * as Hex from "effect/encoding/Hex";
 
-import type * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
+import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import * as McpToolAccess from "../mcp/McpToolAccess.ts";
-import { isThreadManagementError, threadManagementFailure } from "../mcp/OrchestratorMcpService.ts";
-import { assertSendableThread, dispatchFailure, readThread } from "../mcp/threadAccess.ts";
-import type { resolveAttachmentReferences } from "../mcp/toolkits/attachment/handlers.ts";
-import type { AttachmentToolkit } from "../mcp/toolkits/attachment/tools.ts";
+import {
+  isThreadManagementError,
+  stableCommandId,
+  threadManagementFailure,
+} from "../mcp/OrchestratorMcpService.ts";
+import {
+  assertSendableThread,
+  dispatchFailure,
+  newCommandId,
+  readThread,
+  unavailable,
+} from "../mcp/threadAccess.ts";
+import { resolveAttachmentReferences } from "../mcp/toolkits/attachment/handlers.ts";
 import * as Claims from "../orchestration-v2/AttachmentClaims.ts";
-import type * as ThreadMessageIntake from "../orchestration-v2/ThreadMessageIntake.ts";
+import * as ThreadMessageIntake from "../orchestration-v2/ThreadMessageIntake.ts";
 import * as AgentSlotRoutes from "./agentSlotRoutes.ts";
-import type { receiveTool } from "./linkedAttachmentTool.ts";
+import type { receiveOptions } from "./linkedAttachmentTool.ts";
 
-type SendIds = (
+type Input = typeof receiveOptions.parameters.Type;
+
+// Match attachmentSendIds on the original request, before the peer replaces pending upload ids.
+const receiveIds = Effect.fn("LinkedAttachmentReceiver.receiveIds")(function* (
   scope: McpInvocationContext.McpInvocationScope,
-  threadId: string,
-  input: Tool.Parameters<typeof AttachmentToolkit.tools.t3_thread_send_attachments>,
-) => Effect.Effect<
-  { commandId: CommandId; messageId: MessageId },
-  OrchestratorMcpFailure,
-  Digest.Digest | SecureRandom.SecureRandom
->;
+  { threadId, clientRequestId, message, files }: Input,
+) {
+  if (clientRequestId === undefined) {
+    const commandId = yield* newCommandId();
+    return { commandId, messageId: MessageId.make(commandId) };
+  }
+  const commandId = stableCommandId({
+    scope,
+    requestKey: clientRequestId,
+    operation: "thread-send-attachments",
+  });
+  const crypto = yield* Digest.Digest;
+  const bytes = new TextEncoder().encode(
+    stableStringify([commandId, threadId, message ?? "", files]),
+  );
+  const digest = yield* crypto.digest(Digest.sha256, bytes).pipe(Effect.mapError(unavailable));
+  return { commandId, messageId: MessageId.make(`message:mcp:attachments:${Hex.encode(digest)}`) };
+});
 
 const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
 
-export function linkedReceiver(
-  send: Effect.Success<typeof ThreadMessageIntake.makeAttachmentSender>,
-  owners: PendingUploadOwners.PendingUploadOwners["Service"],
-  sendIds: SendIds,
-  resolveReferences: typeof resolveAttachmentReferences,
-) {
-  const receive = Effect.fn("LinkedAttachmentReceiver.receive")(function* (
-    input: Tool.Parameters<typeof receiveTool>,
-  ) {
+export const make = Effect.gen(function* () {
+  const send = yield* ThreadMessageIntake.makeAttachmentSender;
+  const receive = Effect.fn("LinkedAttachmentReceiver.receive")(function* (input: Input) {
     const { threadId, files, uploadIds, clientRequestId, message } = input;
     const { scope, projection, threads } = yield* readThread(
       threadId,
@@ -52,16 +69,11 @@ export function linkedReceiver(
     yield* assertSendableThread(projection.thread, undefined);
     if (projection.thread.archivedAt !== null)
       return yield* invalid("Unarchive the target thread before sending attachments.");
-    const requested = yield* resolveReferences(
+    const requested = yield* resolveAttachmentReferences(
       files,
       projection.messages.flatMap((m) => m.attachments),
     );
-    const { commandId, messageId } = yield* sendIds(scope, threadId, {
-      threadId,
-      clientRequestId,
-      message,
-      attachments: files,
-    });
+    const { commandId, messageId } = yield* receiveIds(scope, input);
     const projectId = projection.thread.projectId;
     if (uploadIds === undefined) {
       // A retry can outlive the sender's pending file. Check its receipt before asking for bytes.
@@ -83,6 +95,7 @@ export function linkedReceiver(
       );
       return { ready: true as const };
     }
+    const owners = yield* PendingUploadOwners.PendingUploadOwners;
     const owner = McpInvocationContext.pendingUploadOwner(scope);
     if (
       requested.filter(Claims.attachmentIsPendingUpload).length !== uploadIds.length ||
@@ -126,8 +139,8 @@ export function linkedReceiver(
   });
   return {
     t3_thread_receive_attachments: McpToolAccess.writesThreads(
-      (input: Tool.Parameters<typeof receiveTool>) => [input.threadId],
+      (input: Input) => [input.threadId],
       receive,
     ),
   };
-}
+});

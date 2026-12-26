@@ -13,17 +13,16 @@ import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import { resolveAttachmentPathById } from "../attachmentStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import { WaitsToolkit } from "../mcp/toolkits/waits/tools.ts";
 import { AttachmentToolkit } from "../mcp/toolkits/attachment/tools.ts";
 import { attachmentIsPendingUpload } from "../orchestration-v2/AttachmentClaims.ts";
 import * as PeerForwarding from "../peer/PeerForwarding.ts";
 import * as PeerUpload from "./linkedAttachmentUpload.ts";
 
-const {
-  t3_thread_send_attachments: sendTool,
-  t3_thread_receive_attachments: receiveTool,
-  t3_attachment_discard: discardTool,
-} = AttachmentToolkit.tools;
+const { t3_thread_send_attachments: sendTool, t3_attachment_discard: discardTool } =
+  AttachmentToolkit.tools;
 
+const receiveTool = WaitsToolkit.tools.t3_thread_receive_attachments;
 const decodeUpload = Schema.decodeUnknownEffect(AgentAttachmentCreateUploadUrlInput);
 const invalid = (message: string) =>
   new OrchestratorMcpFailure({ code: "invalid_request", message });
@@ -111,5 +110,5 @@ const make = Effect.gen(function* () {
 });
 
 export const layer = Layer.effect(PeerForwarding.PeerForwarding, make).pipe(
-  Layer.provide(PendingUploadOwners.layer),
+  Layer.provideMerge(PendingUploadOwners.layer),
 );

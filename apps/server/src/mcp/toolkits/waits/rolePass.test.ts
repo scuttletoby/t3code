@@ -27,7 +27,7 @@ import { ProjectService } from "../../../project/ProjectService.ts";
 import * as ProviderRegistry from "../../../provider/ProviderRegistry.ts";
 import { ServerSettingsService } from "../../../serverSettings.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
-import * as McpHttpServer from "../../McpHttpServer.ts";
+import * as ForkToolsTestkit from "./forkTools.testkit.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import { BackgroundPolicy } from "../../../background/BackgroundPolicy.ts";
@@ -145,8 +145,7 @@ const toolsLayer = (
     assistant: { enabled: options.assistantEnabled ?? false },
     threadRoles: { assistant: options.assistant ?? null, orchestrators: { [PROJECT]: holder } },
   });
-  return McpHttpServer.layerForkTools.pipe(
-    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
+  return ForkToolsTestkit.layer.pipe(
     Layer.provideMerge(
       Layer.mergeAll(
         Layer.effect(

@@ -22,7 +22,7 @@ import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
-import { McpSchema, McpServer } from "effect/ai";
+import { McpSchema, McpServer, Toolkit } from "effect/ai";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
 import * as AssetSigner from "../assets/AssetSigner.ts";
@@ -37,6 +37,8 @@ import * as ServerConfig from "../config.ts";
 import * as ServerHttp from "../http.ts";
 import * as McpHttpServer from "../mcp/McpHttpServer.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
+import * as McpToolAccess from "../mcp/McpToolAccess.ts";
+import { WaitsToolkit } from "../mcp/toolkits/waits/tools.ts";
 import { idleThreadProjection, liveThreadShell } from "../mcp/McpToolAccess.testkit.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
@@ -50,13 +52,19 @@ import {
   servePeer,
 } from "../peer/PeerLinks.testkit.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
+import * as LinkedAttachmentReceiver from "./linkedAttachmentReceiver.ts";
 import * as PeerAttachments from "./linkedAttachmentForwarding.ts";
 
 const laptop = descriptorOf("source", "Source");
 const box = descriptorOf("destination", "Destination");
 const inbox = ThreadId.make("thread:inbox");
 const sender = "thread:sender";
+const receiver = Toolkit.make(WaitsToolkit.tools.t3_thread_receive_attachments);
 const tools = Layer.mergeAll(
+  McpHttpServer.toolkitRegistration(
+    receiver,
+    McpToolAccess.toLayer(receiver, LinkedAttachmentReceiver.make),
+  ),
   McpHttpServer.layerAttachmentToolkit,
   McpHttpServer.layerOrchestratorToolkit,
   McpHttpServer.layerThreadToolkit,
@@ -268,6 +276,13 @@ it.effect("a linked attachment send replays the receipt after its upload is disc
       yield* a.call(sender, "t3_attachment_discard", { attachmentId: input.attachments[0]!.id });
       expect(yield* fs.readDirectory(a.attachmentsDir)).toEqual([]);
       expect((yield* send()).structuredContent).toEqual(sent.structuredContent);
+      const conflict = yield* a.call(sender, "t3_thread_send_attachments", {
+        ...input,
+        message: "changed",
+      });
+      expect(failureOf(conflict)).toMatchObject({
+        message: expect.stringContaining("already used"),
+      });
       const read = yield* a.call(sender, "t3_thread_read", {
         environmentId: box.environmentId,
         threadId: inbox,

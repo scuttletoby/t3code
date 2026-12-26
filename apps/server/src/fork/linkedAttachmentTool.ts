@@ -12,8 +12,8 @@ import * as Digest from "effect/crypto/Digest";
 import * as FileSystem from "effect/FileSystem";
 import * as SecureRandom from "effect/crypto/SecureRandom";
 import * as Schema from "effect/Schema";
-import { McpSchema, Tool } from "effect/ai";
 
+import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import * as ServerConfig from "../config.ts";
 import * as McpInvocationContext from "../mcp/McpInvocationContext.ts";
 import { McpAttachmentInput } from "../mcp/toolkits/attachment/input.ts";
@@ -22,7 +22,7 @@ import * as DocumentText from "../provider/DocumentText.ts";
 
 export const target = { environmentId: OrchestratorMcpEnvironmentTarget };
 
-export const receiveTool = Tool.make("t3_thread_receive_attachments", {
+export const receiveOptions = {
   description: "Check a linked send before upload, then commit it with the uploaded ids.",
   parameters: Schema.Struct({
     threadId: ThreadId,
@@ -42,16 +42,15 @@ export const receiveTool = Tool.make("t3_thread_receive_attachments", {
     Schema.Struct({ ready: Schema.Literal(true) }),
   ]),
   failure: OrchestratorMcpFailure,
-  failureMode: "return",
+  failureMode: "return" as const,
   dependencies: [
     McpInvocationContext.McpInvocationContext,
     ThreadManagement.ThreadManagementService,
+    PendingUploadOwners.PendingUploadOwners,
     ServerConfig.ServerConfig,
     FileSystem.FileSystem,
     SecureRandom.SecureRandom,
     DocumentText.DocumentText,
     Digest.Digest,
   ],
-})
-  .annotate(Tool.Destructive, true)
-  .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
+};

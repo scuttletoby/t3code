@@ -1,6 +1,7 @@
 import type { ThreadId } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 
+import * as LinkedAttachmentReceiver from "../../../fork/linkedAttachmentReceiver.ts";
 import { parentOf } from "../../../waits/WaitDelivery.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
 import { assertSameLink } from "../../linkOrigin.ts";
@@ -162,6 +163,12 @@ const handlers = {
   update_barrier_safe_point: McpToolAccess.readsAsCaller(() =>
     safePointCall(callingThread().pipe(Effect.map(({ caller }) => caller.id))),
   ),
-} satisfies McpToolAccess.Handlers<typeof WaitsToolkit.tools>;
+} satisfies Omit<
+  McpToolAccess.Handlers<typeof WaitsToolkit.tools>,
+  keyof Effect.Success<typeof LinkedAttachmentReceiver.make>
+>;
 
-export const layer = McpToolAccess.toLayer(WaitsToolkit, handlers);
+export const layer = McpToolAccess.toLayer(
+  WaitsToolkit,
+  Effect.map(LinkedAttachmentReceiver.make, (receiver) => ({ ...handlers, ...receiver })),
+);
