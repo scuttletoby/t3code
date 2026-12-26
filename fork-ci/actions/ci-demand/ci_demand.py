@@ -428,8 +428,19 @@ def saved_ok(body, kind):
     return True
 
 
+# What the counting and the jobs reads take from a run. A run in the API's list is about 13 KB of JSON; a busy week has
+# thousands, so nothing else of it is kept.
+RUN_FIELDS = ('id', 'node_id', 'status', 'run_attempt', 'conclusion', 'created_at', 'path', 'name')
+
+
+def kept(run):
+    """The run with its RUN_FIELDS only (one it does not have stays missing)."""
+    return {k: run[k] for k in RUN_FIELDS if k in run}
+
+
 def list_runs(api, repo, start, end, out):
-    """Every run created in [start, end] into `out` (by id). A window over the API's 1000-run cap is split in two."""
+    """Every run created in [start, end] into `out` (by id, see kept). A window over the API's 1000-run cap is split in
+    two."""
     base = f'repos/{repo}/actions/runs?created={iso(start)}..{iso(end)}&per_page={PAGE}'
     settled = end < dt.datetime.fromtimestamp(now(), dt.timezone.utc) - dt.timedelta(hours=1)
     page, seen = 1, 0
@@ -449,7 +460,7 @@ def list_runs(api, repo, start, end, out):
             return
         runs = body.get('workflow_runs', [])
         for r in runs:
-            out[r['id']] = r
+            out[r['id']] = kept(r)
         seen += len(runs)
         api.check()
         if not runs or seen >= total:
@@ -465,7 +476,7 @@ def one_run(api, repo, rid, out):
         raise ApiError(f'{ep}: the answer is run {body["id"]}')
     if saved_ok(body, 'run'):
         api.save(f'{ep}#attempt={body.get("run_attempt") or 1}', body)
-    out[body['id']] = body
+    out[body['id']] = kept(body)
     api.check()
 
 
@@ -488,9 +499,9 @@ def run_jobs(api, repo, run):
 
 
 def batch_jobs(api, repo, runs, out):
-    """--jobs batch: the jobs of many runs per GraphQL query (BATCH runs) into `out`, as check runs: their times and
-    results, without queue time or runner. A run whose jobs page run_jobs saved is read from there. The runs it
-    leaves for run_jobs: a re-run (a check run does not say its attempt), a run without `node_id`, one GraphQL does
+    """--jobs batch: the jobs of many runs per GraphQL query (BATCH runs) into `out` (their tally), as check runs: their
+    times and results, without queue time or runner. A run whose jobs page run_jobs saved is read from there. The runs
+    it leaves for run_jobs: a re-run (a check run does not say its attempt), a run without `node_id`, one GraphQL does
     not find, and one with more than PAGE jobs."""
     rest, todo = [], []
     for r in runs:
@@ -501,7 +512,7 @@ def batch_jobs(api, repo, runs, out):
             continue
         body = api.cached(batch_key(repo, r['id']), 'checkruns')
         if body is not None:
-            out[r['id']] = body['jobs']
+            out[r['id']] = tally(body['jobs'])
         else:
             todo.append(r)
     for i in range(0, len(todo), BATCH):
@@ -514,7 +525,7 @@ def batch_jobs(api, repo, runs, out):
             if page is None:
                 rest.append(r)
                 continue
-            out[r['id']] = page['jobs']
+            out[r['id']] = tally(page['jobs'])
             if r.get('status') == 'completed' and saved_ok(page, 'checkruns'):
                 api.save(batch_key(repo, r['id']), page)
         api.check()
@@ -560,8 +571,34 @@ def label_key(job):
     return ','.join(job.get('labels') or []) or '(none)'
 
 
-def summarize(runs, jobs_by_run):
-    """{day: {...}} from runs and the jobs of the runs that have them (a run without jobs is counted as missing)."""
+def tally(jobs):
+    """The numbers one run's jobs add to its day. Taken as soon as the jobs are read, so that the pages of only one run
+    (one query with --jobs batch) are in memory at a time, not those of the whole range."""
+    t = {'seconds': 0, 'waits': {}, 'never_started': 0, 'still_queued': 0, 'no_queue_time': 0}
+    for j in jobs:
+        if j.get('conclusion') == 'skipped':
+            continue
+        created, started, completed = ts(j.get('created_at')), ts(j.get('started_at')), ts(j.get('completed_at'))
+        batched = 'runner_name' not in j   # a check run of batch_jobs: no runner and no queue time
+        if batched and started:
+            t['no_queue_time'] += 1
+        # Never reached a runner: cancelled while queued, or queued now.
+        if not (started if batched else j.get('runner_name')):
+            if j.get('status') == 'completed':
+                t['never_started'] += 1
+            else:
+                t['still_queued'] += 1
+            continue
+        if created and started:
+            t['waits'].setdefault(label_key(j), []).append(max(0, (started - created).total_seconds()))
+        if started and completed:
+            t['seconds'] += max(0, (completed - started).total_seconds())
+    return t
+
+
+def summarize(runs, tallies):
+    """{day: {...}} from runs and the tally of the runs whose jobs were read (a run without one is counted as
+    missing)."""
     days = {}
     for r in runs.values():
         day = r['created_at'][:10]
@@ -575,28 +612,14 @@ def summarize(runs, jobs_by_run):
             d['completed'] += 1
             d['cancelled'] += r.get('conclusion') == 'cancelled'
             d['failed'] += r.get('conclusion') in ('failure', 'timed_out', 'startup_failure')
-        jobs = jobs_by_run.get(r['id'])
-        if jobs is None:
+        t = tallies.get(r['id'])
+        if t is None:
             d['jobs_missing'] += r.get('conclusion') != 'skipped'
             continue
-        for j in jobs:
-            if j.get('conclusion') == 'skipped':
-                continue
-            created, started, completed = ts(j.get('created_at')), ts(j.get('started_at')), ts(j.get('completed_at'))
-            batched = 'runner_name' not in j   # a check run of batch_jobs: no runner and no queue time
-            if batched and started:
-                d['no_queue_time'] += 1
-            # Never reached a runner: cancelled while queued, or queued now.
-            if not (started if batched else j.get('runner_name')):
-                if j.get('status') == 'completed':
-                    d['never_started'] += 1
-                else:
-                    d['still_queued'] += 1
-                continue
-            if created and started:
-                d['waits'].setdefault(label_key(j), []).append(max(0, (started - created).total_seconds()))
-            if started and completed:
-                d['seconds'] += max(0, (completed - started).total_seconds())
+        for k in ('seconds', 'never_started', 'still_queued', 'no_queue_time'):
+            d[k] += t[k]
+        for lab, values in t['waits'].items():
+            d['waits'].setdefault(lab, []).extend(values)
     return days
 
 
@@ -768,7 +791,7 @@ def main(argv=None):
         for r in need:
             before = api.requests
             try:
-                jobs[r['id']] = run_jobs(api, repo, r)
+                jobs[r['id']] = tally(run_jobs(api, repo, r))
             except ApiError as e:
                 if e.status is None or e.status < 500:
                     raise
