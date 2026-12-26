@@ -3,7 +3,7 @@
  * from the queued runs so a prompt that ended while the server was down still has its wake
  * cancelled. A wake stays until its cancel went through.
  */
-import { CommandId, MessageId, type RunId, ThreadId } from "@t3tools/contracts";
+import { CommandId, MessageId, type NodeId, type RunId, ThreadId } from "@t3tools/contracts";
 import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";
@@ -88,6 +88,36 @@ export const queuedWakeRuns = Effect.fn("PromptWakeRecord.queuedWakeRuns")(funct
     taskId: typeof row.task_id === "string" && row.task_id !== "" ? row.task_id : null,
   }));
 }, NodeSqliteClient.readOnly);
+
+/** The run belongs to the task as read, even if both finish between the two lookups. */
+export const readParent = (
+  threads: Pick<
+    ThreadManagement.ThreadManagementService["Service"],
+    "getThreadRecords" | "ensureLegacyTranscript"
+  >,
+  sql: SqlClient.SqlClient,
+  parentThreadId: ThreadId,
+  taskId: NodeId,
+) => {
+  const read = Effect.gen(function* () {
+    const { thread, subagents } = yield* threads.getThreadRecords(parentThreadId, ["subagents"], {
+      subagentIds: [taskId],
+    });
+    const task = subagents.find((row) => row.id === taskId && row.origin === "app_owned");
+    const runId = task?.runId;
+    const runs =
+      runId == null
+        ? []
+        : (yield* threads.getThreadRecords(parentThreadId, ["runs"], {
+            runIds: [runId],
+          })).runs;
+    return { thread, task, runs };
+  });
+  // Hydrating an old transcript can write. Do it before pinning the reader.
+  return threads
+    .ensureLegacyTranscript(parentThreadId)
+    .pipe(Effect.andThen(sql.withTransaction(read).pipe(NodeSqliteClient.readOnly)));
+};
 
 export const taskKeyOf = (parentThreadId: ThreadId, taskId: string) =>
   `${parentThreadId}:${taskId}`;

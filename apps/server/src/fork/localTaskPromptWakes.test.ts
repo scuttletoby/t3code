@@ -4,6 +4,7 @@
  * engine keeps both threads and the command receipts (a command id already accepted changes
  * nothing again, as the engine's receipts do), so a read again and a restart see the same state.
  */
+import * as NodeFileSystem from "@effect/platform-node/NodeFileSystem";
 import { assert, describe, it } from "@effect/vitest";
 import {
   type CommandId,
@@ -15,14 +16,20 @@ import {
   ThreadId,
   TurnItemId,
 } from "@t3tools/contracts";
+import * as NodeSqliteClient from "@t3tools/shared/nodeSqliteClient";
+import * as Context from "effect/Context";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
+import type { ProjectionRecordFilter } from "../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
+import * as PromptWakeRecord from "./promptWakeRecord.ts";
 
 const parentThreadId = ThreadId.make("thread:local-wakes-parent");
 const taskId = NodeId.make("node:local-wakes-task");
@@ -176,7 +183,9 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
               }) as never,
           );
   const layer = Layer.mergeAll(
+    NodeSqliteClient.layer({ filename: ":memory:" }),
     Layer.mock(ThreadManagement.ThreadManagementService)({
+      ensureLegacyTranscript: () => Effect.void,
       getThreadRecords: records as never,
       dispatch: dispatch as never,
     }),
@@ -215,7 +224,10 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
         ),
   );
   /** A start of the server: a new watcher on the same threads and receipts. */
-  const start = LocalTaskPromptWakes.make(openTasks, queuedWakes).pipe(Effect.provide(layer));
+  const start = Effect.gen(function* () {
+    const context = yield* Layer.build(layer);
+    return yield* LocalTaskPromptWakes.make(openTasks, queuedWakes).pipe(Effect.provide(context));
+  });
   const of = <T extends Command["type"]>(type: T) =>
     world.accepted.filter(
       (command): command is Extract<Command, { type: T }> => command.type === type,
@@ -224,6 +236,63 @@ const makeWorld = (options: { readonly blockingWait?: boolean } = {}) => {
 };
 
 describe("a parent whose task's thread here waits on a person", () => {
+  it.effect("a task ending between reads never pairs an open task with its finished run", () =>
+    Effect.gen(function* () {
+      const dir = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+      const filename = `${dir}/tasks.sqlite`;
+      const writer = Context.get(
+        yield* Layer.build(NodeSqliteClient.layer({ filename })),
+        SqlClient.SqlClient,
+      );
+      yield* writer`PRAGMA journal_mode = WAL`;
+      yield* writer`CREATE TABLE parent (status TEXT, run_id TEXT)`;
+      yield* writer`INSERT INTO parent VALUES ('running', ${parentRun})`;
+      const restart = () =>
+        Effect.gen(function* () {
+          const sql = Context.get(
+            yield* Layer.build(NodeSqliteClient.layer({ filename, readonly: true })),
+            SqlClient.SqlClient,
+          );
+          const records = (
+            _thread: ThreadId,
+            fields: readonly string[],
+            filter?: ProjectionRecordFilter,
+          ) =>
+            sql.withTransaction(
+              Effect.gen(function* () {
+                const [row] = yield* sql<{
+                  status: string;
+                  run_id: RunId | null;
+                }>`SELECT * FROM parent`;
+                if (fields.includes("subagents")) {
+                  assert.deepStrictEqual(filter?.subagentIds, [taskId]);
+                  yield* writer`UPDATE parent SET status = 'completed'`;
+                  return {
+                    subagents: [
+                      { id: taskId, origin: "app_owned", status: row!.status, runId: row!.run_id },
+                    ],
+                  };
+                }
+                assert.deepStrictEqual(filter?.runIds, [parentRun]);
+                return { runs: [{ id: parentRun, status: row!.status }] };
+              }),
+            );
+          return yield* PromptWakeRecord.readParent(
+            { ensureLegacyTranscript: () => Effect.void, getThreadRecords: records as never },
+            sql,
+            parentThreadId,
+            taskId,
+          );
+        }).pipe(Effect.scoped);
+      const first = yield* restart();
+      assert.deepStrictEqual([first.task?.status, first.runs[0]?.status], ["running", "running"]);
+      const next = yield* restart();
+      assert.deepStrictEqual([next.task?.status, next.runs[0]?.status], ["completed", "completed"]);
+      yield* writer`UPDATE parent SET status = 'running', run_id = NULL`;
+      assert.deepStrictEqual((yield* restart()).runs, []);
+    }).pipe(Effect.scoped, Effect.provide(NodeFileSystem.layer)),
+  );
+
   it.effect("an approval wakes it once, however often it is read", () =>
     Effect.gen(function* () {
       const { world, start, of } = makeWorld();
