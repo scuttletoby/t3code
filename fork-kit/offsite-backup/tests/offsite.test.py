@@ -145,6 +145,22 @@ class Run(Temp):
             self.assertEqual(f.read().splitlines()[::2], [f'--bind {self.snap} {self.data}',
                                                          f'--bind {snapshot} {child}'])
 
+    def test_recovery_checks_all_entries_before_removing_only_our_read_only_snapshots(self):
+        names = ['offsite-' + x * 32 for x in 'ab']
+        source, other = b's' * 16, b'x' * 16
+        good = (1, other, source)
+        with mock.patch.object(os, 'listdir', return_value=names), mock.patch.object(os, 'open', return_value=9), \
+                mock.patch.object(os, 'close'), mock.patch.object(os, 'fstat', return_value=mock.Mock(st_ino=256)), \
+                mock.patch.object(cli, 'subvolume_info') as info, mock.patch.object(cli, 'destroy_snapshot') as drop:
+            for bad in ((0, other, source), (1, other, other)):
+                info.side_effect = [(0, source, other), good, bad]
+                with self.assertRaises(SystemExit):
+                    cli.recover_snapshots(7, 8, self.tmp)
+                drop.assert_not_called()
+            info.side_effect = [(0, source, other), good, good]
+            cli.recover_snapshots(7, 8, self.tmp)
+            self.assertEqual(drop.call_args_list, [mock.call(7, n) for n in names])
+
     def test_the_run_never_forgets_prunes_or_creates_a_repository(self):
         self.run_cmd('run')
         for call in self.calls():

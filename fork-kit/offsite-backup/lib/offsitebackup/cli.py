@@ -83,9 +83,45 @@ def cmd_run(cfg):
         return run_locked(cfg)
 
 
+def subvolume_info(fd):
+    # linux/btrfs.h: GET_SUBVOL_INFO returns on-disk root flags, UUID and parent UUID.
+    info = bytearray(504)
+    fcntl.ioctl(fd, 0x81f8943c, info)
+    return struct.unpack_from('=Q16s16s', info, 288)
+
+
+def destroy_snapshot(parent, name):
+    # SNAP_DESTROY, vol_args (unused fd, name). Never resolve a path supplied by the data owner.
+    args = bytearray(4096)
+    struct.pack_into('=8x64s', args, 0, name.encode())
+    fcntl.ioctl(parent, 0x5000940f, args)
+
+
+def recover_snapshots(parent, src, folder):
+    """Under the run lock, validate the entire private directory before removing any leftovers."""
+    names = os.listdir(parent)
+    if not names:
+        return
+    _, source_uuid, _ = subvolume_info(src)
+    for name in names:
+        if not re.fullmatch(r'offsite-[0-9a-f]{32}', name):
+            raise SystemExit(f'offsite-backup: unexpected entry in {folder}, refusing cleanup')
+        fd = os.open(name, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY, dir_fd=parent)
+        try:
+            flags, _, origin = subvolume_info(fd)
+            # BTRFS_ROOT_SUBVOL_RDONLY (1), distinct from the create ioctl's SUBVOL_RDONLY (2).
+            if os.fstat(fd).st_ino != 256 or not flags & 1 or origin != source_uuid or not any(source_uuid):
+                raise SystemExit(f'offsite-backup: {folder}/{name} is not a read-only snapshot of this source')
+        finally:
+            os.close(fd)
+    for name in names:
+        say(f'removing interrupted backup snapshot {folder}/{name}')
+        destroy_snapshot(parent, name)
+
+
 @contextlib.contextmanager
 def temporary_snapshot(snap):
-    """Pin the source by fd. Only remove the snapshot this run made in its private staging directory."""
+    """Pin the source by fd. Recover prior runs before taking a fresh snapshot."""
     mount, folder = snap['mount'], snap['dir']
     name = 'offsite-' + os.urandom(16).hex()
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
@@ -94,12 +130,11 @@ def temporary_snapshot(snap):
         st = os.fstat(parent)
         if st.st_uid != 0 or st.st_mode & 0o077 or os.path.realpath(folder) != folder:
             raise SystemExit(f'offsite-backup: {folder} must be a private root-owned directory')
-        if os.listdir(parent):
-            raise SystemExit(f'offsite-backup: {folder} is not empty, inspect the previous run before retrying')
         src = os.open(mount, flags)
         try:
             if os.readlink(f'/proc/self/fd/{src}') != mount or os.fstat(src).st_ino != 256:
                 raise SystemExit(f'offsite-backup: {mount} must be a btrfs subvolume root without links')
+            recover_snapshots(parent, src, folder)
             # linux/btrfs.h: SNAP_CREATE_V2, vol_args_v2 (fd, transid, SUBVOL_RDONLY, unused, name)
             args = bytearray(4096)
             struct.pack_into('=qQQ32x64s', args, 0, src, 0, 2, name.encode())
@@ -109,10 +144,7 @@ def temporary_snapshot(snap):
         try:
             yield name, os.path.join(folder, name)
         finally:
-            # SNAP_DESTROY, vol_args (unused fd, name). Never resolve a path supplied by the data owner.
-            args = bytearray(4096)
-            struct.pack_into('=8x64s', args, 0, name.encode())
-            fcntl.ioctl(parent, 0x5000940f, args)
+            destroy_snapshot(parent, name)
     finally:
         os.close(parent)
 

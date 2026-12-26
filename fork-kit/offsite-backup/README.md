@@ -36,10 +36,11 @@ its `-wal` and `-shm` out of all exclusions. Use real directories without links.
 0700 root-owned staging directory on the same filesystem under trusted parents, outside all snapshot mounts.
 
 The run takes a read-only snapshot of that subvolume, checks its required files and binds it **after** its parent.
-The parent and child can have different capture times. Keep all files of a database together. The run removes
-only its own temporary snapshot on success or error. If a hard kill leaves one behind, the next run refuses.
-With the service stopped, check `btrfs subvolume show` and the logged name, then use `btrfs subvolume delete`
-on that exact staging snapshot and run again. Never clear the staging directory recursively.
+The parent and child can have different capture times. Keep all files of a database together. After a hard kill, the next run
+checks every staging entry under the backup lock. Each must have the kit's exact name (`offsite-` and 32 lowercase
+hex digits) and be a read-only Btrfs snapshot with the configured source's UUID as its parent UUID. Any other
+entry stops the run before cleanup. The job logs and removes verified leftovers, takes a fresh snapshot and removes
+it after success or error. If cleanup is interrupted, the next run checks the remaining entries again.
 
 After cleanup, `verify` can check the restored content but cannot compare hashes with the deleted source.
 Include the database and its sidecars in the same verification, or restore the whole directory.
