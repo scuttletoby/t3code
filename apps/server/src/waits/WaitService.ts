@@ -268,10 +268,12 @@ const slotJudgement = (
             ? "Call delegate_task now."
             : atRegister
               ? `A slot is free and held for this thread for ${seconds} s: call delegate_task now.`
-              : `Call delegate_task within ${seconds} s; the slot is held for this thread.`,
+              : `Try delegate_task or t3_thread_send now. The ${seconds} s hold starts at message dispatch and may have expired in the queue.`,
       };
     case "full":
       return { type: "notYet", detail: `No free slot yet: ${slotRefusalReason(grant.decision)}.` };
+    case "busy":
+      return { type: "notYet", detail: "Waiting for this thread to finish its current turn." };
     case "sameThread":
       return { type: "notYet", detail: "This thread's other slot wait was just given a slot." };
     case "unread":

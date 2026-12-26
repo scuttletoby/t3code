@@ -236,6 +236,36 @@ describe("WaitService slot waits", () => {
       }),
   );
 
+  it.effect("a long turn cannot use up the hold before the slot wake reaches its thread", () =>
+    Effect.gen(function* () {
+      yield* TestClock.setTime(NOW);
+      const world = newWorld();
+      world.running = ["busy-1", "busy-2"];
+      const store = disk();
+      const send = fakeDelivery();
+      yield* Effect.gen(function* () {
+        const { register, gate, service } = yield* startService(store.fs, send.delivery);
+        waitingId(yield* register(T1));
+        world.running = [T1];
+        yield* service.runDue();
+        yield* TestClock.adjust("3 minutes");
+        yield* service.runDue();
+        assert.strictEqual(send.sent.length, 0);
+        assert.strictEqual(stored(store.files)[0]?.state, "waiting");
+        world.running = [];
+        yield* service.runDue();
+        assert.strictEqual(send.sent.length, 1);
+        assert.include(send.sent[0]!.text, "t3_thread_send");
+        world.running = [T1];
+        const start = (callerThreadId: ThreadId) =>
+          gate.acquire({ callerThreadId, intoThreadId: T2, targetInstanceId: MAIN });
+        assert.strictEqual((yield* start(OUTSIDER)).type, "refuse");
+        assert.strictEqual((yield* start(T1)).type, "allow");
+        assert.isUndefined(stored(store.files)[0]?.reservedUntil);
+      }).pipe(Effect.provide(serverLayer(world, slotsOn(2))));
+    }),
+  );
+
   it.effect("two waits for one free slot: only the oldest is woken; no double start", () =>
     Effect.gen(function* () {
       yield* TestClock.setTime(NOW);

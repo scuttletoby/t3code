@@ -178,6 +178,8 @@ export type SlotGrant =
    * slot it already held moves to this request once the grant is kept (`keep`), never added to.
    */
   | { readonly type: "granted"; readonly untilMs: number }
+  /** A queued wake would spend its hold behind the current turn. Ask again once idle. */
+  | { readonly type: "busy" }
   /** An earlier request of the same thread was granted in this call: asked again next time. */
   | { readonly type: "sameThread" }
   | { readonly type: "full"; readonly decision: Extract<SlotDecision, { readonly type: "refuse" }> }
@@ -205,6 +207,8 @@ export interface SlotPlace {
   readonly staleAfter?: Duration.Input | undefined;
   /** How long a free slot is kept for it while it does not ask (default `LINE_HOLD`). */
   readonly holdFor?: Duration.Input | undefined;
+  /** A longer offer only after a retry shows this caller comes back for its slot. */
+  readonly retryHoldFor?: Duration.Input | undefined;
   /** When it became due (a scheduled run's due time, a stored delivery's): its age; else now. */
   readonly sinceMs?: number | undefined;
 }
@@ -404,8 +408,12 @@ const kindOf = (input: SlotAcquireInput) => (input.kind === undefined ? {} : { k
 
 const staleMsOf = (place: SlotPlace) =>
   Duration.toMillis(Duration.fromInputUnsafe(place.staleAfter ?? LINE_STALE));
-const holdMsOf = (place: SlotPlace) =>
-  Duration.toMillis(Duration.fromInputUnsafe(place.holdFor ?? LINE_HOLD));
+const holdMsOf = (place: SlotPlace, retry: boolean) =>
+  Duration.toMillis(
+    Duration.fromInputUnsafe(
+      (retry ? place.retryHoldFor : undefined) ?? place.holdFor ?? LINE_HOLD,
+    ),
+  );
 
 /**
  * A count refusal says how many of its `used` are waiters in line ahead of it (`inLine`), as
@@ -1479,7 +1487,7 @@ const make = Effect.gen(function* () {
               sinceMs: place.sinceMs ?? nowMs,
               nowMs,
               staleMs: staleMsOf(place),
-              holdMs: holdMsOf(place),
+              holdMs: holdMsOf(place, line.has(place.key)),
             });
       const allowed = (outcome: SlotAcquire, used: ReadonlyArray<string>) => {
         if (place !== undefined) line.delete(place.key);
@@ -1711,6 +1719,12 @@ const make = Effect.gen(function* () {
         // One wake per thread in a call: its other slot waits ask again next time.
         if (grantedThreads.has(request.threadId)) {
           grants.push({ type: "sameThread" });
+          continue;
+        }
+        // A direct answer goes to the current run. A swept wait would queue a message
+        // behind it and the hold could expire before the next run sees it.
+        if (request.awake !== true && reserveMs > 0 && read?.visible.has(request.threadId)) {
+          grants.push({ type: "busy" });
           continue;
         }
         const own = limitsFor(request);

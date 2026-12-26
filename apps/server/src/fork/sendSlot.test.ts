@@ -294,6 +294,35 @@ describe.each(TOOLS)("%s through the agent slot gate (#711)", (tool) => {
     }),
   );
 
+  it.effect("a retrying external wake gets the next free slot before a newer send", () =>
+    Effect.gen(function* () {
+      const world = slotWorld([BUSY]);
+      const { sent, send } = harness({ caller: false, slots: world });
+      expect(refusal(yield* send(tool))).toMatch(/^slots_full:/);
+      yield* TestClock.adjust("5 minutes");
+      expect(refusal(yield* send(tool))).toMatch(/^slots_full:/);
+      world.running = [];
+      expect(refusal(yield* send(tool, OTHER))).toContain("waiting in line ahead");
+      yield* TestClock.adjust("5 minutes");
+      expect(refusal(yield* send(tool, OTHER))).toContain("waiting in line ahead");
+      expect(refusal(yield* send(tool))).toBeUndefined();
+      expect(sent).toEqual([TARGET]);
+    }),
+  );
+
+  it.effect("an abandoned external send releases its offer after the short hold", () =>
+    Effect.gen(function* () {
+      const world = slotWorld([BUSY]);
+      const { sent, send } = harness({ caller: false, slots: world });
+      expect(refusal(yield* send(tool))).toMatch(/^slots_full:/);
+      world.running = [];
+      expect(refusal(yield* send(tool, OTHER))).toContain("waiting in line ahead");
+      yield* TestClock.adjust("16 seconds");
+      expect(refusal(yield* send(tool, OTHER))).toBeUndefined();
+      expect(sent).toEqual([OTHER]);
+    }),
+  );
+
   it.effect("no thread here asks (the owner's client, a linked machine): told what happened", () =>
     Effect.gen(function* () {
       const { sent, send } = harness({ caller: false, slots: slotWorld([BUSY]) });
