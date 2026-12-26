@@ -62,6 +62,7 @@ import { ServerActivation } from "../serverActivation.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import * as WorkAdmission from "../workAdmission.ts";
+import { memoryKey, sampleAgentMemory } from "./agentMemory.ts";
 import * as FillerDelegate from "./fillerDelegate.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
@@ -344,12 +345,12 @@ describe("the children list", () => {
           id: "c",
           origin: "app_owned",
           status: "completed",
-          remoteChild: { environmentId: "env-far" },
+          remoteChild: { environmentId: "env-far", threadId: "remote" },
         },
-      ]).map((c) => [c.taskId, c.live, c.environmentId]),
+      ]).map((c) => [c.taskId, c.live, c.environmentId, c.memoryKey]),
     ).toEqual([
-      ["a", true, null],
-      ["c", false, "env-far"],
+      ["a", true, null, undefined],
+      ["c", false, "env-far", memoryKey("remote")],
     ]);
   });
 });
@@ -690,6 +691,48 @@ const operate = { authorization: "Bearer operate" };
 describe("a machine's memory from its t3_environment_read answer", () => {
   const answer = (structuredContent: unknown) =>
     ({ content: [], structuredContent }) as unknown as McpSchema.CallToolResult;
+  it("matches only a private scope and reports room below both slice limits", async () => {
+    const mb = 1024 ** 2;
+    const files: Record<string, string> = {
+      "/proc/meminfo": "MemAvailable: 8192000 kB",
+      "/sys/fs/cgroup/agents/memory.current": String(3000 * mb),
+      "/sys/fs/cgroup/agents/memory.high": String(6000 * mb),
+      "/sys/fs/cgroup/agents/memory.max": String(7000 * mb),
+      "/sys/fs/cgroup/agents/own/memory.stat": `anon ${512 * mb + 1}\nfile ${700 * mb}`,
+      "/sys/fs/cgroup/agents/shared/memory.stat": `anon ${100 * mb}`,
+    };
+    const sample = () =>
+      sampleAgentMemory(
+        {
+          readFile: async (path) => {
+            const text = files[path];
+            return text === undefined ? { error: "missing" } : { text };
+          },
+        },
+        {
+          slice: "/agents",
+          scopes: ["own", "missing", "shared"].map((id) => ({
+            agent: "worker",
+            threadId: id === "shared" ? undefined : id,
+            path: `/agents/${id}`,
+          })),
+        },
+      );
+    const agentMemory = await sample();
+    const hostResources = { availableMemoryBytes: 8100 * mb };
+    expect(
+      FillerDelegate.memoryOf("e", answer({ hostResources, agentMemory })).agentMemory,
+    ).toEqual({
+      availableMb: 8000,
+      sliceFreeMb: 3000,
+      residentMb: { [memoryKey("own")]: 512 },
+    });
+    files["/sys/fs/cgroup/agents/memory.high"] = "max";
+    expect((await sample())?.sliceFreeMb).toBe(4000);
+    delete files["/sys/fs/cgroup/agents/memory.max"];
+    expect(await sample()).toBeUndefined();
+  });
+
   it("reads bytes first, else an older build's GB, and marks an answer without either as no memory", () => {
     const bytes = { hostResources: { availableMemoryBytes: 2048 * 1024 * 1024 } };
     expect(FillerDelegate.memoryOf("e", answer(bytes))).toEqual({

@@ -40,6 +40,7 @@ import { forkParked } from "../serverActivation.ts";
 import { ServerSettingsService } from "../serverSettings.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { WorkAdmission } from "../workAdmission.ts";
+import { AgentMemory, memoryKey } from "./agentMemory.ts";
 import { admitSend } from "./agentSlotRoutes.ts";
 import * as FillerParentRun from "./fillerParentRun.ts";
 import * as GuardApprovalsRoutes from "./guardApprovals/guardApprovalsRoutes.ts";
@@ -510,6 +511,7 @@ export interface FillerChild {
   /** The linked machine it runs on; null: this one. */
   readonly environmentId: string | null;
   readonly childThreadId: string | null;
+  readonly memoryKey?: string;
   readonly providerInstanceId: string;
   readonly model: string | null;
 }
@@ -524,7 +526,9 @@ export const childrenOf = (
     readonly childThreadId: string | null;
     readonly providerInstanceId: string;
     readonly model: string | null;
-    readonly remoteChild?: { readonly environmentId: string } | undefined;
+    readonly remoteChild?:
+      | { readonly environmentId: string; readonly threadId?: string }
+      | undefined;
   }>,
 ): ReadonlyArray<FillerChild> =>
   subagents
@@ -536,6 +540,7 @@ export const childrenOf = (
       live: !SETTLED.has(task.status),
       environmentId: task.remoteChild?.environmentId ?? null,
       childThreadId: task.childThreadId,
+      ...(task.remoteChild?.threadId ? { memoryKey: memoryKey(task.remoteChild.threadId) } : {}),
       providerInstanceId: task.providerInstanceId,
       model: task.model,
     }));
@@ -741,6 +746,7 @@ export interface MachineMemory {
   /** Its placement labels (placement.labels and its factsCommand lines): e.g. a token scope it reports. */
   readonly labels?: ReadonlyArray<string>;
   readonly sampledAt?: number;
+  readonly agentMemory?: typeof AgentMemory.Type;
   /**
    * That machine's learned memory cost per agent start, by capacity kind (its `agentCostMb`): whole numbers above 0 only. Left out when it gives none (no kit there, an older T3).
    */
@@ -759,6 +765,7 @@ export interface MachineMemory {
 }
 
 const MB = 1024 * 1024;
+const decodeAgentMemory = Schema.decodeUnknownOption(AgentMemory);
 const record = (value: unknown): Record<string, unknown> | undefined =>
   typeof value === "object" && value !== null && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -797,6 +804,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
   const pressure = record(machine?.pressure)?.memory;
   const labels = record(content.placement)?.labels;
   const sampledAt = count(host?.sampledAt);
+  const agentMemory = decodeAgentMemory(content.agentMemory);
   const learned = Object.entries(record(content.agentCostMb) ?? {}).filter(
     (entry): entry is [string, number] =>
       typeof entry[1] === "number" && Number.isInteger(entry[1]) && entry[1] > 0,
@@ -814,6 +822,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
       ? { labels: labels.filter((label): label is string => typeof label === "string") }
       : {}),
     ...(sampledAt === undefined ? {} : { sampledAt }),
+    ...(Option.isSome(agentMemory) ? { agentMemory: agentMemory.value } : {}),
     ...(learned.length === 0 ? {} : { learnedCostMb: Object.fromEntries(learned) }),
     ...(typeof content.capacityTier === "string"
       ? { capacityTier: content.capacityTier.slice(0, 40) }

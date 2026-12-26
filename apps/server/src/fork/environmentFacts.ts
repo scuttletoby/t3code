@@ -27,6 +27,7 @@ import * as Settings from "../serverSettings.ts";
 import type { KitReading } from "../slots/KitFacts.ts";
 import * as SlotGate from "../slots/SlotGate.ts";
 import { WorkAdmission } from "../workAdmission.ts";
+import { AgentMemory, readAgentMemory } from "./agentMemory.ts";
 import { type FactsCommandResult, FactsCommands } from "./factsCommand.ts";
 import { drainingReason } from "./machineDrain.ts";
 import { readPlacementForThisOs } from "./placementRead.ts";
@@ -78,6 +79,7 @@ export const ResultFields = {
    * machine. Left out with no kit, or before the kit's first answer.
    */
   agentCostMb: Schema.optionalKey(Schema.Record(Schema.String, PositiveInt)),
+  agentMemory: Schema.optionalKey(AgentMemory),
   /**
    * The tier of this machine's capacity gate, from the same answers: `full`, `machine` or `macos`
    * can say OK, `basic` never does, `none`: no kit read here, `unknown`: not read yet or not said.
@@ -210,15 +212,16 @@ export const read = Effect.gen(function* () {
         Effect.option,
         Effect.catchCause(() => Effect.succeedNone),
       );
-  const [hostResources, slots, self, usage, kit] = yield* Effect.all(
+  const [hostResources, slots, self, usage, kit, agentMemory] = yield* Effect.all(
     [
       hostRead,
       slotFacts(settings),
       selfFacts(settings),
       FleetUsageSnapshot.readSnapshot(),
       kitReading,
+      readAgentMemory,
     ],
-    { concurrency: 5 },
+    { concurrency: 6 },
   );
   const drain = yield* (yield* WorkAdmission).drain;
   // Not available if any says so; each "no" keeps its reason, a drain first, then slots.
@@ -240,15 +243,17 @@ export const read = Effect.gen(function* () {
     fileLinks: ENVIRONMENT_FILE_LINK_AGENT_HINT,
     ...(usage === null ? {} : { usage }),
     ...(Object.keys(kit.costs).length === 0 ? {} : { agentCostMb: kit.costs }),
+    ...(agentMemory === undefined ? {} : { agentMemory }),
     capacityTier: kit.tier,
   };
 }).pipe(Effect.withSpan("EnvironmentFacts.read"));
 
-// Placement's decode leaves `usage`, `agentCostMb` and `capacityTier` out: an answer it cannot read
+// Placement leaves usage and filler-only readings out: an answer it cannot read
 // there never refuses a machine (the slot filler reads them on its own).
 const {
   usage: _usage,
   agentCostMb: _agentCostMb,
+  agentMemory: _agentMemory,
   capacityTier: _capacityTier,
   ...PlacementResultFields
 } = ResultFields;

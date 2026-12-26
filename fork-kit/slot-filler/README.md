@@ -1465,13 +1465,22 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
   the kit is missing, slow or does not say (or a linked T3 is older), the config or default cost stands. Pending
   starts are priced when asked, after the machine's reading, so they count at the same cost as a new start there.
 - `pending`: the cost of each start on that machine whose task is still live, until that task ends (a task that
-  runs on under the old parent after a handover too). A writer's memory comes late (its tests run minutes after it
-  starts) and the reading cannot tell which task uses what, so its early use counts twice, the safe side. A live child counts twice on purpose: its cost stays pending and its
-  own use is in the reading too. So after the first fill (about `(available - floor) / cost` writers), refills run
-  at about half that rate until counted tasks end: slow, not a stall. A start whose task T3 does not show yet (its started record or
+  runs on under the old parent after a handover too). By default the filler reserves the full price
+  even when the reading already includes the child's memory. A start whose task T3 does not show yet (its record or
   in-flight marker) counts for `memory.settleSeconds` (default 120). A record whose task ended, one older than that
   whose task T3 does not show live, and one more than 60 s in the future (a wrong clock) count for nothing, so a
   crash never leaves a reservation that blocks for good.
+- Set `"reserveGrowth": true` on an individual linked Linux machine to reserve only the growth still possible
+  within each settled child's price. The incoming start and each discounted reservation must each cost at most
+  1536 MB, including learned costs and `capacityMb`. Larger starts see all reservations at full price.
+  Until `memory.settleSeconds` elapses, including starts in the current pass, the full price counts.
+  For each eligible live child the filler subtracts its private scope's resident anonymous MB once, down to zero.
+  Shared scopes, missing readings, host mates and unmatched tasks keep their full price. Both servers need the
+  updated memory reporting. The linked server sends a digest of each thread ID with its measurement.
+  The host must still keep the floor, using the lower of the normal and fresh host readings. Pending growth and the
+  new start must also fit below both `memory.high` and `memory.max` of the agents slice, including its current cache.
+  Without a readable slice limit the original full-price rule applies. Remove the setting or set it to `false` to
+  restore full reservations on the next pass. No state migration is needed.
 - `floor`: `memoryFloorMb` of the machine, else `memory.floorMb` (default 1024): memory every start leaves. Swap
   (where the machine has swap: free swap at least the floor or half the swap) counts only with memory pressure, as
   the machine rule says: low swap beside this machine's level ok is cold pages and starts go on; low swap with the

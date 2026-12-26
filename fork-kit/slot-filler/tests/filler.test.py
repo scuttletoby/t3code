@@ -7871,6 +7871,66 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(new(), ['w1', 'w2'])                # 8000 - 2 x 1536 - 1536 - 1024 = 2368, then 832
 
+    def test_only_a_settled_live_child_gets_its_own_resident_memory_back_once(self):
+        machine = self.cfg['machines']['north']
+        self.old_record('old', 120, machine='north')
+        self.old_record('young', 119, task='task-young', machine='north')
+        children = self.w.api.live
+        for key in ('old', 'young'):
+            children.append(
+                {
+                    'taskId': 'task-' + key,
+                    'status': 'running',
+                    'live': True,
+                    'environmentId': 'env-north',
+                    'memoryKey': key,
+                }
+            )
+        f = sf.Filler(self.cfg, self.w)
+        f.read_pending(children)
+        item = {'kind': 'writer'}
+        probe = {'availableMb': 6000, 'sliceFreeMb': 8000, 'residentMb': {'old': 500, 'young': 900, 'other': 2000}}
+        f.readings['north'] = {'availableMb': 6000, 'agentMemory': probe}
+        # 6000 - 1024 - 1536 - 2 * 1536 = 368 before any credit.
+        self.assertEqual(f.mem_room('north', item), (368, None))
+        machine['reserveGrowth'] = True
+        self.assertEqual(f.mem_room('north', item), (868, None))
+        probe['residentMb']['old'] = 9999
+        self.assertIsNone(f.mem_room('north', dict(item, capacityMb=3072))[0])
+        self.assertEqual(f.mem_room('north', item), (1904, None))
+        self.old_record('duplicate', 180, task='second-task', machine='north')
+        children.append(dict(children[0], taskId='second-task'))
+        f = sf.Filler(self.cfg, self.w)  # a new pass reads the updated child list
+        f.readings['north'] = {'availableMb': 6000, 'agentMemory': probe}
+        f.read_pending(children)
+        self.assertEqual(f.mem_room('north', item), (368, None))
+        f.add_pending('north', item)
+        self.assertIsNone(f.mem_room('north', item)[0])
+
+    def test_growth_requires_readable_memory_and_room_in_both_host_and_slice(self):
+        self.cfg['machines']['north']['reserveGrowth'] = True
+        f = sf.Filler(self.cfg, self.w)
+        f.pending = [('north', {'kind': 'writer'}, 'old')]
+        item = {'kind': 'writer'}
+        f.readings['north'] = r = {'availableMb': 4000}
+        self.assertIsNone(f.mem_room('north', item)[0])
+        r['agentMemory'] = probe = {'availableMb': 4000, 'residentMb': {'old': 512}}
+        self.assertIsNone(f.mem_room('north', item)[0])
+        probe['sliceFreeMb'] = 2559
+        self.assertIn('agent slice', f.mem_room('north', item)[1])
+        probe['sliceFreeMb'] = 2560
+        self.assertEqual(f.mem_room('north', item), (0, None))
+        probe['availableMb'] = 3583
+        self.assertIsNone(f.mem_room('north', item)[0])
+        probe['availableMb'] = 4000
+        for bad in (None, True, -1, 200.5, '512'):
+            probe['residentMb']['old'] = bad
+            self.assertIsNone(f.mem_room('north', item)[0])
+        probe.update(sliceFreeMb=8000, availableMb=6000, residentMb={'old': 3000})
+        r['availableMb'] = 6000
+        f.pending = [('north', dict(item, capacityMb=3072), 'old')]
+        self.assertEqual(f.mem_room('north', item), (368, None))
+
     def test_a_live_writer_under_the_old_parent_still_reserves_its_cost_after_a_handover(self):
         self.w.api.mem = {}
         self.cfg['machines']['north']['offline'] = True
@@ -8363,7 +8423,7 @@ class Memory(Base):
         self.assertEqual(self.machine_of('w1'), 'local')
 
     def test_bad_memory_settings_and_needs_are_refused(self):
-        for bad in ({'maxAgents': -1}, {'maxAgents': 'many'}, {'memoryFloorMb': 'x'}):
+        for bad in ({'maxAgents': -1}, {'maxAgents': 'many'}, {'memoryFloorMb': 'x'}, {'reserveGrowth': 'yes'}):
             with self.subTest(bad):
                 cfg = json.loads(json.dumps(self.cfg))
                 cfg['machines']['local'].update(bad)

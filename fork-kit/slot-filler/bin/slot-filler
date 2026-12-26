@@ -1272,6 +1272,13 @@ def load_config(path):
                 if k in free and (whole_mb(free[k]) is None or free[k] < 0):
                     raise ConfigError(f'config {path}: "{where}.{k}" must be a whole number of MB, 0 or more '
                                       f'(not {json.dumps(free[k])})')
+        if 'reserveGrowth' in m and (
+            type(m['reserveGrowth']) is not bool or (m['reserveGrowth'] and not m.get('environmentId'))
+        ):
+            raise ConfigError(
+                f'config {path}: "machines.{name}.reserveGrowth" must be a boolean '
+                '(only a linked machine reports its agent scopes)'
+            )
         for k in ('maxAgents', 'maxWriters', 'memoryFloorMb'):
             if k in m and (whole_mb(m[k]) is None or m[k] < 0):
                 raise ConfigError(f'config {path}: "machines.{name}.{k}" must be a whole number, 0 or more (or left '
@@ -1943,7 +1950,7 @@ class Filler:
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.mem_bars = {}      # machine -> (MB, item id, kind): the least its capacity gate refused this pass (gate)
         self.slow = {}          # machine -> why: a start there got no answer in time; nothing more is asked there
-        self.pending = []       # (machine, item, item id): starts whose own memory may not show in a reading yet
+        self.pending = []       # (machine, item, memory key or None): a key only for a settled-in live child
         self.run_rooms = {}     # repo -> [hosted jobs the run cap still allows, hosted jobs in 10 minutes, in the
         #                         hour, writers started in 10 minutes], or why the count failed; one count a pass (run_room)
         self.uncounted = []     # (machines with room, why): ready writers held by a failed count (the idle alarm)
@@ -4772,9 +4779,7 @@ class Filler:
 
     def read_pending(self, children):
         """The starts whose cost still counts on their machine:
-        - a start record whose task is a live child: its whole cost, until the task ends. A writer's memory comes
-          late (its tests run minutes after it starts) and live memory cannot tell which task uses what, so its early
-          use is counted twice, the safe side;
+        - a live child until the task ends. Only after settling can a matching private scope reduce its cost;
         - a start record whose task T3 does not show yet, or an unanswered intent marker, at most settleSeconds old
           (memory.settleSeconds).
         One whose task ended, one older than settleSeconds that T3 does not show live, and one with a start time more
@@ -4803,10 +4808,17 @@ class Filler:
             t = parse_time(at)
             return t is not None and -FUTURE_SKEW_S <= now - t.timestamp() < settle
 
+        keys = {
+            (c.get('environmentId'), c.get('taskId')): c.get('memoryKey')
+            for c in children
+            if c.get('taskId') and c.get('environmentId')
+        }
         for rec in (self.recs if self.recs is not None else self.started_records()).values():
             if (isinstance(rec, dict) and rec.get('taskId') not in ended and rec.get('machine') in self.cfg['machines']
                     and (young(rec.get('startedAt')) or (sane(rec.get('startedAt')) and live(rec)))):
-                out.append((rec['machine'], rec, rec.get('id')))
+                env = self.cfg['machines'][rec['machine']].get('environmentId')
+                key = None if young(rec['startedAt']) else keys.get((env, rec.get('taskId')))
+                out.append((rec['machine'], rec, key))
         for path in self.markers():
             try:
                 intent = read_json(path)
@@ -4814,19 +4826,38 @@ class Filler:
                 continue
             if (isinstance(intent, dict) and not intent.get('stopped') and intent.get('machine') in self.cfg['machines']
                     and isinstance(intent.get('item'), dict) and young(intent.get('at'))):
-                out.append((intent['machine'], intent['item'], intent['item'].get('id')))
+                out.append((intent['machine'], intent['item'], None))
         self.pending = out
 
-    def pending_mb(self, name):
+    def pending_mb(self, name, resident=None):
         """The pending starts' cost there and on the other machines of its host (one memory), priced when asked: after
         the machine's reading, which may carry its learned costs."""
         mates = self.host_mates(name)
-        return sum(self.cost_mb(it, m) for m, it, _ in self.pending if m in mates)
+        total, credited = 0, set()
+        for m, it, key in self.pending:
+            if m not in mates:
+                continue
+            cost = self.cost_mb(it, m)
+            # Never spend one scope twice, across hosts, or against a larger reservation.
+            if (
+                resident
+                and m == name
+                and cost <= COLD_COST_MB['writer']
+                and isinstance(key, str)
+                and key
+                and key not in credited
+            ):
+                used = whole_mb(resident.get(key))
+                if used is not None and used > 0:
+                    cost = max(0, cost - used)
+                    credited.add(key)
+            total += cost
+        return total
 
     def add_pending(self, name, it):
         """After a start: its cost counts there now, and this machine is read again before the next start here. A
         writer also takes hostedJobsPerWriter of its repository's run-cap room for this pass."""
-        self.pending.append((name, it, it.get('id')))
+        self.pending.append((name, it, None))
         room = self.run_rooms.get(self.item_repo(it)) if it.get('kind') == 'writer' else None
         if isinstance(room, list):
             if room[0] <= 0:     # only run_cap_hold's longest hold lets a writer get here without room
@@ -4958,8 +4989,27 @@ class Filler:
             return None, r
         if r.get('pressure') in ('elevated', 'severe'):
             return None, f'{name} memory pressure {r["pressure"]}'
-        floor, pend, cost = self.floor_mb(name), self.pending_mb(name), self.cost_mb(it, name)
+        floor, cost = self.floor_mb(name), self.cost_mb(it, name)
+        # Bigger starts always face the original full reservations. Never grant credit from a
+        # cached host reading alone: the scopes, host and slice must come from the same probe.
+        probe = r.get('agentMemory')
+        growth = (
+            self.cfg['machines'][name].get('reserveGrowth') is True
+            and cost <= COLD_COST_MB['writer']
+            and isinstance(probe, dict)
+            and isinstance(probe.get('residentMb'), dict)
+            and all(whole_mb(probe.get(k)) is not None and probe[k] >= 0 for k in ('availableMb', 'sliceFreeMb'))
+        )
+        pend = self.pending_mb(name, probe['residentMb'] if growth else None)
         left = int(r['availableMb']) - pend - cost - floor
+        if growth:
+            left = min(left, probe['availableMb'] - pend - cost - floor)
+            if probe['sliceFreeMb'] < pend + cost:
+                return None, (
+                    f'{name} agent slice low on memory ({probe["sliceFreeMb"]} MB free, '
+                    f'{pend} MB pending, {cost} MB needed)'
+                )
+            left = min(left, probe['sliceFreeMb'] - pend - cost)
         if left < 0:
             return None, (f'{name} low on memory ({r["availableMb"]} MB available, {pend} MB pending, {cost} MB '
                           f'needed, {floor} MB kept free)')
