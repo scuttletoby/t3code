@@ -297,7 +297,7 @@ class Publish(PublishBase):
         self.assertRaisesRegex(M.Refused, 'test', M.run_gh, ['gh', 'release', 'list'])
 
 
-class Issue2807ReleaseConflict(PublishBase):
+class ReleaseConflict(PublishBase):
     def test_a_rebuilt_pom_is_refused_before_even_the_jar_is_uploaded(self):
         self.lock([])
         old = b'<original/>'
