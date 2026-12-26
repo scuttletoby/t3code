@@ -284,7 +284,15 @@ export const checkSendSlot = Effect.fn("AgentSlotRoutes.checkSendSlot")(function
   );
   if (shell === null || shell.deletedAt !== null || shell.archivedAt !== null) return;
   const caller = callerThreadId ?? null;
+  // External wake senders have no thread to register a slot wait. Keep one place per
+  // receiver across five-minute retries, with room for the read and send. A one-off
+  // gets only the usual short offer. Local agents use their own slot waits.
+  const retryWindow = Duration.minutes(6);
   const slot = yield* admitSend(gate, {
+    place:
+      caller === null
+        ? { key: `external-send:${threadId}`, staleAfter: retryWindow, retryHoldFor: retryWindow }
+        : undefined,
     callerThreadId: caller,
     threadId,
     instanceId: shell.modelSelection.instanceId,

@@ -72,6 +72,11 @@ These routes start a new agent run and go through the same gate, with the same c
   retry with the same `clientRequestId` into a thread that has gone idle, on a full host, is
   refused although upstream would answer it as the earlier send: this call sends nothing, and the
   earlier call's message stays sent (the refusal says "this call", not that nothing was ever sent).
+  An external sender without a local thread (including the CLI) cannot register a slot wait.
+  A refusal keeps one place per receiver in the same line for six minutes. The first free slot
+  offer lasts 15 seconds. If the sender retries while still in line, the offer can last until
+  six minutes after its last attempt so a five-minute retry can use it. The sender still owns
+  the message and must retry. Local agents can use their own slot hold to send to an idle thread.
   A `mode: "restart"` send into a thread whose run waits in `t3_thread_wait` is let through as a
   message into a running thread (that run is not counted while it waits), so the run it starts can
   go one over the limit until it ends.
@@ -90,6 +95,10 @@ These routes start a new agent run and go through the same gate, with the same c
   lives in the gate's memory only: a wake-up that itself waits for a slot keeps it for
   `reserveSeconds` at most, and a restart drops it, so that wake-up then asks like any other start
   (late, never over the limit). A receiver found stopped frees its held slot at once.
+  A slot sweep defers a timed reservation when the count shows the receiver still running.
+  The wait keeps its place. An immediate answer to the current run needs no wake and can still
+  grant a slot. The stored hold runs from acceptance of the wake message, including any time it
+  spends queued if another turn wins the race. Starting an agent consumes the hold once.
 - The fork's delegated-result reminder and its orphan scan (a parent that is idle and still owed a
   child's result is sent one reminder) take a slot the same way. Refused, nothing is sent: the
   reminder is asked again every 5 s, however long it takes, and a refusal is not counted as a
@@ -124,13 +133,13 @@ These routes start a new agent run and go through the same gate, with the same c
   wake-up that asks again while refused keeps a place in the gate's line from its first ask (the
   PR-watch wake-up, the usage-limit resume, a wait's message, a waiting scheduled run or webhook
   delivery, and the four below), and so does every slot wait, at its own age. A slot that frees
-  goes to the oldest waiter that can use it: a start without a place (`delegate_task`, a send,
+  goes to the oldest waiter that can use it: a start without a place (`delegate_task`, a local agent send,
   "run now") and every younger waiter count the waiters ahead of them as starts. A thread with two
   places (a question wake and a continuation) counts from its oldest. A waiter whose own account is
   full (the account of its last ask: its thread may have moved) holds nothing from the others, a
   thread that shows a run only queues, and a thread with a held slot starts on it. A free slot is kept for the oldest waiter for 15 s (a slot wait: 2
   sweeps) without it asking; if it does not come back by then, the waiters behind it go first until
-  it asks again, still in its place. So a waiter that asks seldom (the PR-watch wake-up, at
+  it asks again, still in its place. So a waiter on the default offer that asks seldom (the PR-watch wake-up, at
   upstream's 2-minute sweep) or that died leaves a slot idle 15 s at most; the PR-watch wake-up
   gets a slot only when one is free as it asks, as before the line. The fork could hold a refused
   PR-watch wake-up and ask every 5 s itself (as it does for idle compaction); it does not, because
