@@ -523,7 +523,7 @@ cmd_mac_lost() {
     found=1
     case "$conclusion" in
       success | skipped) continue ;;
-      cancelled | failure) [[ -z "$runner" && "$steps" == 0 ]] && continue ;;
+      cancelled | failure | abandoned) [[ -z "$runner" && "$steps" == 0 ]] && continue ;;
     esac
     die "$name ended $conclusion on runner '${runner:-none}' after $steps steps: macOS failed in its own code, so nothing is published."
   done <<< "$jobs"
