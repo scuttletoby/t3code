@@ -352,32 +352,26 @@ approval_file=.github/fork-follow-approved.txt
 # approval_at COMMIT WHERE: sets approved to "<approved head> <series commit>" from $approval_file at
 # COMMIT: the line naming the prepared head, else the nearest unlanded branch= line of SERIES_REF
 # whose head the prepared one descends from ("" when none). WHERE names the commit, for the reports.
-approved=""
+# The check itself is fork-fleet.py's (approval): the Mac's three doors (its route, dispatcher and gate) ask the same
+# one. It also sets approval_merges (merge commits on top of the approved head) and approval_current (1 when the
+# series contains the line's series commit).
+approved="" approval_merges="" approval_current=""
 approval_at() {
-  local list bad head commit count nearest=""
-  list="$(git show "$1:$approval_file" 2> /dev/null)" || list=""
-  bad="$(sed -e 's/#.*//' -e '/^[[:space:]]*$/d' <<< "$list" | grep -vE '^[0-9a-f]{40}[[:space:]]+[0-9a-f]{40}([[:space:]]|$)' || true)"
+  local out bad
+  out="$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/fork-fleet.py" approval "$approval_file" "$1" "$main_head" "$prepared" "$SERIES_REF")" \
+    || fail "Whether $approval_file (at $2 ${1:0:12}) approves the prepared series $SERIES_REF (${prepared:0:12}) could not be checked: fork-fleet.py approval failed (see the log). Nothing was moved."
+  bad="$(sed -n 's/^bad //p' <<< "$out")"
   [[ -z "$bad" ]] || fail "$approval_file (at $2 ${1:0:12}) has lines that are not \"<prepared head> <series commit> <note>\" (two full commit ids):" \
     "$(quoted "$bad")" "" "It cannot be read, so the prepared series $SERIES_REF was not approved. Nothing was moved."
-  approved="$(sed 's/#.*//' <<< "$list" | awk -v s="$prepared" '$1 == s { print $1, $2 }' | sort -u)"
-  if [[ -z "$approved" ]]; then
-    while read -r head commit; do
-      git merge-base --is-ancestor "$head" "$prepared" 2> /dev/null || continue
-      ! git merge-base --is-ancestor "$head" "$main_head" 2> /dev/null || continue
-      count="$(git rev-list --count "$head..$prepared")"
-      if [[ -z "$nearest" ]] || ((count < nearest)); then
-        nearest="$count" approved="$head $commit"
-      elif ((count == nearest)); then
-        approved+=$'\n'"$head $commit"
-      fi
-    done < <(sed 's/#.*//' <<< "$list" | awk -v b="branch=$SERIES_REF" '$3 == b { print $1, $2 }' | sort -u)
-  fi
+  approved="$(sed -n 's/^approved //p' <<< "$out")"
+  approval_merges="$(sed -n 's/^merge //p' <<< "$out")"
+  approval_current="$(sed -n 's/^current$/1/p' <<< "$out")"
   [[ "$approved" != *$'\n'* ]] || fail "$approval_file (at $2 ${1:0:12}) approves the prepared series $SERIES_REF (${prepared:0:12}) on more than one line, with different series commits:" \
     "$(quoted "$approved")" "" "Which one the review approved cannot be told, so nothing was moved. Keep one line for it (by a pull request), then start the follow workflow again."
 }
 approved_head="" branch_wide=""
 approved_series() {
-  local at_run merges
+  local at_run
   have_run_sha
   approval_at "$run_sha" "this run's commit"
   at_run="$approved"
@@ -395,11 +389,10 @@ approved_series() {
     "\`gh workflow run fork-follow.yml --repo $REPOSITORY -f series_ref=$SERIES_REF -f series_sha=$prepared\`"
   approved_head="${at_run%% *}" synced="${at_run#* }"
   branch_wide="$(git show "$main_head:$approval_file" | sed 's/#.*//' | awk -v h="$approved_head" -v b="branch=$SERIES_REF" '$1 == h && $3 == b { print 1; exit }')"
-  merges="$(git rev-list --merges "$approved_head..$prepared")"
-  [[ -z "$merges" ]] || fail "The prepared series $SERIES_REF (${prepared:0:12}) rides on the approval of its head ${approved_head:0:12} (branch=$SERIES_REF), but adds merge commits on top of it:" \
-    "$(quoted "$(git log --no-walk --format='%h %s' $merges)")" "" \
+  [[ -z "$approval_merges" ]] || fail "The prepared series $SERIES_REF (${prepared:0:12}) rides on the approval of its head ${approved_head:0:12} (branch=$SERIES_REF), but adds merge commits on top of it:" \
+    "$(quoted "$(git log --no-walk --format='%h %s' $approval_merges)")" "" \
     "A merge can bring in upstream code the approval did not cover, so nothing was moved. Push fixes as plain commits on top of the approved head, or approve the new head by a pull request."
-  git cat-file -e "$synced^{commit}" 2> /dev/null && git merge-base --is-ancestor "$synced" "$main_head" \
+  [[ -n "$approval_current" ]] \
     || fail "The approval of the prepared series $SERIES_REF (${prepared:0:12}) says it is up to date with the series at ${synced:0:12}, which the series (at ${main_head:0:12}) does not contain." \
       "The series was rewritten since, or the line names a wrong commit. Bring the branch up to date with the series again and approve its new head. Nothing was moved."
 }

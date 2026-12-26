@@ -32,8 +32,16 @@ The upstream sync (`fork-follow.yml`, with `fork-checks.yml` and the sweep
 self-hosted ones, whatever `CI_RUNNERS` says. This is enforced, not just written
 down: `test_the_upstream_sync_runs_on_github_hosted_runners_only` in
 `fork-fleet.test.py` fails when any job of those workflows gets a `runs-on`
-other than a fixed GitHub-hosted image, or when the release they call could
-route.
+other than a fixed GitHub-hosted image, or when another job than the two below
+could route.
+
+**Owner decision (2026-12-26, #2780): an approved landing may use the owner's
+Mac.** This changes the rule above for one case only: the two macOS jobs (the
+build and its signature check) of a landing whose prepared series a line of
+`.github/fork-follow-approved.txt` on `main` approves. Every other job of the
+sync, and every landing without an approval, stays GitHub-hosted. A job on that
+Mac runs as the owner's own user with no containment, so the approval is all
+that protects it: see The release pool, An approved landing.
 
 ## The setting: `CI_RUNNERS`
 
@@ -90,7 +98,8 @@ gate ([Gate trust](../docs/fork/gate-trust.md)). The gate always runs
 GitHub-hosted, so its App key is never on a fleet host.
 
 **The upstream sync's push runs GitHub-hosted.** Owner decision: upstream's
-code runs on GitHub-hosted runners only. The daily sync (`fork-follow.yml`)
+code runs on GitHub-hosted runners only (but for an approved landing's macOS
+jobs, 2026-12-26). The daily sync (`fork-follow.yml`)
 moves `main` with `FORK_PUSH_TOKEN`, the owner's own token, so the push run that
 follows has the owner as actor and would pass every check above. So
 `fork-follow-push.sh advance` first pushes the tag
@@ -1064,7 +1073,8 @@ sync made (its tag, as for fork-tests) is refused. One re-run by
 re-run (step 4: failed jobs, GitHub-hosted; step 6: from `route`). It builds the same pushed commit
 from the same workflow file; who asked for the re-run changes nothing that runs.
 Everything else is refused: the upstream sync's release (a `workflow_call`: the
-workflow ref is `fork-follow.yml`), a pull request, a run of another branch or a
+workflow ref is `fork-follow.yml`) unless it is an approved landing (below), a
+pull request, a run of another branch or a
 tag, a stranger's run, any other re-run by `github-actions` (a manual run's, a
 push run's attempt 3). All three lines of defence check it: `route-release`
 (no Mac labels), the dispatcher (GitHub's run record) and the gate hook in the
@@ -1079,6 +1089,28 @@ an anonymous commits-only fetch of that commit and `main`, then `git merge-base
 containment on the Mac: a job runs as the owner's user. That is the price of
 building and signing there, and why the rule is this narrow.
 
+**An approved landing (owner decision 2026-12-26, #2780).** The macOS jobs of a
+`fork-follow.yml` run may use the Mac when the run is a manual one on `main`,
+started and triggered by a trusted actor, with a `series_ref` and `series_sha`
+that main's approval list names. The check is `approval` in `fork-fleet.py`; the
+sync's plan asks the same one (`fork-follow.sh`). `landing_refused` reads `main`
+from GitHub each time it is asked, never the run's commit, the series or a pull
+request, so an approval withdrawn after the run began counts at once. It also
+refuses a series that `main` has already (the sync then skips it and rebases
+onto new upstream code that nobody read), and a commit that is not the series
+head plus plain commits. A missing, malformed or unreadable list, and any other
+doubt, is GitHub-hosted. Each door asks on its own:
+
+| Door            | Which series                                                               | Which commit                                |
+| --------------- | -------------------------------------------------------------------------- | ------------------------------------------- |
+| `route-release` | the event's inputs                                                         | preflight's resolved commit (`RELEASE_SHA`) |
+| the dispatcher  | the run's title (`Landing SHA of BRANCH`, `fork-follow.yml`'s `run-name`)  | the branch `fork-follow/candidate`          |
+| the gate hook   | the event's inputs; only on a release-pool runner (the name of the runner) | the branch `fork-follow/candidate`          |
+
+The heartbeat says `"landing": 1` when the dispatcher's kit knows this rule.
+Without it, or with a `kit` note (the Mac's kit is behind the host's), `route`
+sends a landing GitHub-hosted, so an older kit never costs a landing its wait.
+
 **Flow.**
 
 1. `route` (hosted, beside `build_bundle`) runs `fork-fleet.py route-release`.
@@ -1092,8 +1124,15 @@ building and signing there, and why the rule is this narrow.
    nothing either (`continue-on-error`). A heartbeat older than
    `beacon_fresh_seconds` is unknown, not "Mac away": GitHub fixes a run's
    `vars` when it creates the run, and a push run can wait in its concurrency
-   group long after that. Then route outputs `defer`, the run builds no macOS,
-   and step 7's follow-up decides with a live heartbeat.
+   group long after that; a called workflow gets the vars of its caller's start
+   (landing run 51876286663: 5 s old then, 361 s old at `route`). So `route` reads
+   it fresh first (`live_beacon`): no token of a job may read a variable, but a
+   run's title may hold one, so it starts `fork-fleet.yml` with `report_for`,
+   whose `run-name` is the heartbeat as it is then and whose jobs are all
+   skipped, and reads that title. The limit of 180 s counts from that moment.
+   When that fails too, route outputs `defer`, the run builds no macOS,
+   and step 7's follow-up decides with a live heartbeat. A landing never
+   defers: it is GitHub-hosted then.
 2. The jobs' `runs-on` uses the route only for the attempt it was made for: a
    re-run is GitHub-hosted.
 3. `release_watch` (hosted, only when the Mac was chosen, and only in route's
@@ -1116,6 +1155,12 @@ building and signing there, and why the rule is this narrow.
    shard), only the first unfinished Mac job and the jobs after it are re-run
    (`actions/jobs/<id>/rerun`): that red is a person's to look at, never retried
    only because the Mac's job failed too.
+   A landing is re-run as a whole, once (`rescue_landing`): the sync moves `main`
+   only when its guard passed in the same attempt, so its failed jobs alone
+   would publish and not land. The re-run is `github-actions`', so it is
+   GitHub-hosted, and its plan reads the approval and `main` again. It is left to
+   a person when another job failed on its own, the owner cancelled it, or the
+   approval no longer holds.
 5. GitHub's own hosted runners can be missing too (#2573: on 2026-12-22 GitHub
    took no `macos-26` runner for 17 of 28 hosted macOS jobs and ended each after
    15 minutes). A job with no runner, no step that ran and GitHub's annotation
@@ -1435,6 +1480,10 @@ dispatcher keeps only pacing in memory, so a restart starts over cleanly.
 | Route       | Re-run of failed jobs                                                                                                         | `route` does not run again. `auto` (attempt differs): GitHub-hosted. `fleet`: the old labels, while the setting is still `fleet`. `github` now: GitHub-hosted.                                                                                                                                            |
 | Route       | Re-run of all jobs                                                                                                            | `route` runs again with a new label: fleet as in a new run if the owner re-ran it, GitHub-hosted if the sweep or someone else did.                                                                                                                                                                        |
 | Route       | Re-run of a run from before this change                                                                                       | That commit's workflow has no `Route`: GitHub-hosted.                                                                                                                                                                                                                                                     |
+| Route       | A landing: its approval is missing, withdrawn, malformed or unreadable on `main`, or its series is on `main` already          | GitHub-hosted, with a `::notice::`. The dispatcher starts no runner and the gate kills the job, each by its own read.                                                                                                                                                                                     |
+| Route       | A landing: the report is old, empty or says no slot, or nobody can be asked for a fresh one                                   | GitHub-hosted at once.                                                                                                                                                                                                                                                                                    |
+| Release     | A landing: the Mac sleeps before it takes a job, or goes away or fails in one                                                 | The watch cancels the run after 180 s, or GitHub ends the job; the rescue re-runs the landing once, GitHub-hosted. Nothing was published and `main` did not move.                                                                                                                                         |
+| Release     | A landing re-run by hand after its approval was withdrawn                                                                     | "Re-run all": the plan stops. "Re-run failed jobs": the labels are of an older attempt, so GitHub-hosted.                                                                                                                                                                                                 |
 | Watch       | A job waits past the bound                                                                                                    | The run is cancelled with an error naming the job. `auto`: the sweep re-runs it GitHub-hosted within 10 minutes.                                                                                                                                                                                          |
 | Watch       | A routed job never shows up (a matrix job skipped)                                                                            | After 2 minutes, the watch counts only the jobs it saw.                                                                                                                                                                                                                                                   |
 | Watch       | GitHub truncated, garbled or failed a reply                                                                                   | A warning. It tries again in 30 s, and after the bound it stops watching without turning red. The sweep is the fallback.                                                                                                                                                                                  |

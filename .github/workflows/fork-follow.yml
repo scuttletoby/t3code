@@ -1,4 +1,6 @@
 name: Fork follow upstream
+# The Mac's dispatcher reads the prepared series here (fork-fleet.py LANDING_TITLE), as it is given none.
+run-name: ${{ inputs.series_sha && format('Landing {0} of {1}', inputs.series_sha, inputs.series_ref) || '' }}
 
 # Daily: keeps this fork's patch series on upstream's newest tag of one channel and publishes it.
 # The channel is the variable FORK_FOLLOW_CHANNEL: nightly (the default; tags
