@@ -17,6 +17,11 @@ _GAP = r'[^.;:!?\n]{0,40}?'     # the rest of the clause between the condition a
 _CMP = (r'(?:below|under|above|over|beneath|less than|more than|lower than|higher than|at least|at most|low|high|'
         r'<=?|>=?)')
 _MACHINE = r'(?:the\s+)?(?:machine|host|system|computer|box|fleet|cpu|cores?)(?:\'s)?'
+_SIZE = r'\d+(?:[.,]\d+)?\s*(?:[kmgt]i?b|[mg])\s+'
+_FREE = r'(?:is\s+|are\s+)?(?:free|available|spare)\b'
+_DISK = r'(?:disk(?: space)?|storage|space)\b'
+_DISK_AMOUNT = re.compile(
+    rf'\b(?:{_SIZE}{_FREE} (?:on (?:the )?)?{_DISK}|{_DISK} (?:has |is |with )?(?:{_CMP} )?{_SIZE}{_FREE})', re.I)
 _TERMS = (
     rf'load\s*averages?|loadavg|/proc/(?:loadavg|pressure|meminfo)|memavailable',
     rf'(?:(?:system|cpu|machine|host)(?:\'s)?\s+)?load\s+(?:is\s+|gets\s+|goes\s+|drops\s+|falls\s+|stays\s+)?{_CMP}',
@@ -25,7 +30,7 @@ _TERMS = (
     rf'(?:free|available|spare|unused)\s+(?:memory|ram|cpus?|cores?){_GAP}{_CMP}',
     rf'(?:memory|ram|cpu|io)\s+(?:pressure|usage|use)\s+(?:is\s+)?{_CMP}',
     rf'(?:memory|ram)\s+(?:is\s+|gets\s+|runs\s+)?(?:low|tight|short|scarce)',
-    r'\d+(?:[.,]\d+)?\s*(?:[kmgt]i?b|[mg])\s+(?:of\s+)?(?:ram\s+|memory\s+)?(?:is\s+|are\s+)?(?:free|available|spare)',
+    rf'{_SIZE}(?:of\s+)?(?:ram\s+|memory\s+)?{_FREE}',
 )
 GATE = re.compile(rf'\b{_COND}\b{_GAP}(?:\b|(?=/))(?:{"|".join(_TERMS)})', re.I)
 QUOTED = re.compile(r'```.*?(?:```|$)|`[^`\n]*`', re.S)
@@ -35,8 +40,10 @@ def found(text):
     """The first load condition in `text` (its words, spaces folded), or None. Code spans and fences are skipped."""
     if not isinstance(text, str):
         return None
-    m = GATE.search(' '.join(QUOTED.sub(' ', text).split()))
-    return m.group(0) if m else None
+    text = ' '.join(QUOTED.sub(' ', text).split())
+    # Mask just the disk reading so a memory gate in the same clause still matches at its original distance.
+    m = GATE.search(_DISK_AMOUNT.sub(lambda match: ' ' * len(match[0]), text))
+    return text[m.start():m.end()] if m else None
 
 
 def refusal(what, phrase):
