@@ -646,7 +646,9 @@ class Refusals(CheckBase):
         self.m.config(freeFloorMb=0)
         db = 4096 + 16 + 1024  # the fixture's database with its WAL
         with mock.patch.object(coldcopy, 'supports_reflink', return_value=False):
-            with self.free_disk(lambda path: 2 * db - 1):
+            # Two btrfs subvolumes with distinct st_dev can still fill one disk together.
+            with self.free_disk(lambda path: 2 * db - 1, backups_elsewhere=True), \
+                    mock.patch.object(coldcopy, '_btrfs_fsid', return_value=b'x' * 16):
                 self.refused('free disk', 'need')
             with self.free_disk(lambda path: 2 * db):
                 self.assertEqual(self.check()[0], 0)
@@ -696,7 +698,8 @@ class Refusals(CheckBase):
         os.unlink(ext)
         self.refused('free disk', 'cannot read disk reserve config')
 
-    def test_backups_on_another_disk_need_the_database_on_each(self):
+    @mock.patch('golive.coldcopy._btrfs_fsid', return_value=None)
+    def test_backups_on_another_disk_need_the_database_on_each(self, _fsid):
         self.m.standard()
         self.m.config(freeFloorMb=0)
         db = 4096 + 16 + 1024

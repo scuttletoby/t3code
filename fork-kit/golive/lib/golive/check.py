@@ -1,8 +1,8 @@
 """The command line (`check`, `settle`, `copy`, `rehearse`; coldcopy.py and rehearse.py have the last two) and
 `t3-golive check`: may this T3 home move to the target build now?
 
-check is read only: it never stops, starts or writes to a T3 home, never opens its database (the target build's
-read-only report does that) and never runs a `t3` from PATH. It writes only the kit's own lock file.
+check is read only: it never stops, starts or writes to a T3 home, only probes file metadata and reflink support
+(the target build reads the database in its read-only report) and never runs a `t3` from PATH. It writes only the kit's own lock file.
 Exit 0: ready (the plan is printed), or nothing to do (the live server already runs the target; no database and
 nothing ever ran here as a service), and only when no check failed. Exit 1: refused, with every reason.
 Exit 2: the kit cannot run here (no config, no adapter for this OS).
@@ -272,7 +272,9 @@ def _disk(cfg, db_bytes, add):
     backup_parent = cfg.backup_dir
     while not os.path.isdir(backup_parent) and os.path.dirname(backup_parent) != backup_parent:
         backup_parent = os.path.dirname(backup_parent)
-    home_fs, backup_fs = os.stat(cfg.home).st_dev, os.stat(backup_parent).st_dev
+    # Nested subvolumes have different st_dev values but draw on the same free space.
+    data = coldcopy._existing(os.path.join(cfg.home, 'userdata'))
+    home_fs, backup_fs = coldcopy._device(data), coldcopy._device(backup_parent)
 
     def free(path):
         st = os.statvfs(path)
@@ -280,21 +282,21 @@ def _disk(cfg, db_bytes, add):
 
     if home_fs == backup_fs:
         try:
-            floor, floor_why = coldcopy.floor_bytes(cfg, cfg.home)
+            floor, floor_why = coldcopy.floor_bytes(cfg, data)
         except journal.Refused as e:
             add('free disk', False, str(e))
             return
-        reflink = coldcopy.supports_reflink(os.path.join(cfg.home, 'userdata'), backup_parent)
+        reflink = coldcopy.supports_reflink(data, backup_parent)
         if reflink:
             overhead = coldcopy.reflink_overhead(db_bytes)
-            need, have = db_bytes + overhead + floor, free(cfg.home)
+            need, have = db_bytes + overhead + floor, free(data)
             add('free disk', have >= need,
                 f'{have // MB} MB free, need {need // MB} MB (reflink copy + database growth + {floor_why})')
         else:
-            need, have = 2 * db_bytes + floor, free(cfg.home)
+            need, have = 2 * db_bytes + floor, free(data)
             add('free disk', have >= need, f'{have // MB} MB free, need {need // MB} MB (2 x database + {floor_why})')
     else:
-        for label, path in (('free disk (home)', cfg.home), ('free disk (backups)', backup_parent)):
+        for label, path in (('free disk (home)', data), ('free disk (backups)', backup_parent)):
             try:
                 floor, floor_why = coldcopy.floor_bytes(cfg, path)
             except journal.Refused as e:

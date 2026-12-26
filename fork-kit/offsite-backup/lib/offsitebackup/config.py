@@ -53,12 +53,13 @@ def _positive(v):
 
 
 def _snapshot(obj, where):
-    s = machine_file.fields(obj, {
-        'mount': (str, REQ, _abs),
-        'dir': (str, REQ, _abs),
-        'prefix': (str, REQ, lambda v: None if PREFIX_RE.match(v) else 'must be letters, digits, @ . _ -'),
-        'maxAgeHours': (int, 3, _positive),
-    }, where)
+    fields = {'mount': (str, REQ, _abs), 'dir': (str, REQ, _abs)}
+    if isinstance(obj, dict) and obj.get('onDemand') is True:
+        fields['onDemand'] = (bool, REQ, None)
+    else:
+        fields['prefix'] = (str, REQ, lambda v: None if PREFIX_RE.fullmatch(v) else 'must be letters, digits, @ . _ -')
+        fields['maxAgeHours'] = (int, 3, _positive)
+    s = machine_file.fields(obj, fields, where)
     if s['mount'] == '/':
         raise MachineFileError(f'{where}.mount: "/" cannot be bound over')
     return s
@@ -96,6 +97,16 @@ def load(section=None):
     if len(set(mounts)) != len(mounts):
         raise MachineFileError(f'{where}.snapshots: a mount is given twice')
     s['mustExist'] = [_must(o, f'{where}.mustExist[{i}]') for i, o in enumerate(s['mustExist'])]
+    for snap in s['snapshots']:
+        if not snap.get('onDemand'):
+            continue
+        mount = snap['mount']
+        if ',' in mount or '=' in mount:
+            raise MachineFileError(f'{where}: snapshot tag cannot represent {mount}')
+        if mount not in s['paths'] or not any(mount_of(m['path'], s['snapshots']) == snap for m in s['mustExist']):
+            raise MachineFileError(f'{where}: {mount} needs its own paths entry and a mustExist file inside it')
+        if mount_of(snap['dir'], s['snapshots']):
+            raise MachineFileError(f'{where}: {snap["dir"]} would be hidden by a snapshot mount')
     s['passwordFile'] = s['passwordFile'][5:]
     return s
 
