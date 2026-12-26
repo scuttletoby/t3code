@@ -428,7 +428,9 @@ from the machine's available memory at once, while the job's scope uses a few MB
 counted as "reserved, not yet used" on top, so its memory was counted twice and other jobs waited for room that was
 there (one measured job: 3072 MB reserved, 11 MB shown in use, its container 1.67 GiB).
 
-A container the command labels with `heavy docker-label` (below: the same label heavy removes it by) is the job's.
+A container labelled with the job's scope counts toward the job's memory use. For `heavy docker-label --owner-pid`,
+heavy also counts the container while the labelled process is in the job's scope or a child cgroup. The user and
+process start time must match. Only a scope label lets heavy remove a container when the job ends.
 While the command runs, its heavy looks up the cgroups of those that run every 10 s, once the scope is noted as
 labelled (a run that labelled nothing never asks Docker), and notes them in
 `/run/user/<uid>/heavy-queue/<slice>/c-<scope>.json`. The queue (owed, `heavy queue`'s `using N MB (M in its
@@ -457,7 +459,7 @@ Containers started any other way (a script, a test, a compose file: `docker comp
 | a container that outlives its job (`HEAVY_KEEP=1`, a failed removal) | the job's note goes when it ends: the container's memory is in the machine's reading only, counted once         |
 | `heavy docker run --rm`, its docker CLI killed (container runs on)   | labelled by heavy: removed when the job ends, or by heavy's guard after a `kill -9` of heavy                    |
 | `HEAVY_KEEP=1 heavy docker run --rm ...`; Docker missing for heavy   | not labelled by heavy (a kept scope's containers are not the job's; no Docker: nothing to count)                |
-| Docker missing, stopped or slow (5 s per call)                       | no note, or the last one stands (a container that stopped reads as nothing)                                     |
+| Docker missing, stopped or slow (5 s per call)                       | only previously seen scope labels keep their credit until the next successful lookup                            |
 | the container's pid ended and was reused                             | only a cgroup that names the container's id counts: nothing credited                                            |
 | a noted cgroup that is the job's scope, part of it or above it       | not counted again                                                                                               |
 | containers already running when this version is installed            | a job started by the older heavy writes no note: counted twice until it ends, as before                         |
