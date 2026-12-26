@@ -10,6 +10,7 @@ import golive_fixture as fx  # noqa: E402
 from golive import check, coldcopy, config, journal, live, rehearse  # noqa: E402
 
 OLD_HEAD, NEW_HEAD = 81, 83
+CODEX_LINKS = ['sessions', 'archived_sessions', 'sqlite', 'skills', 'cache']  # some of KNOWN_SHARED_DIRECTORIES
 
 # The stub t3. Its version and migration head are fixed per copy; <root>/stub-mode.json (keyed by version) makes it
 # misbehave: "noHoldWork" (help without the flag), "neverReady", "dieInReport" (the report kills the server: dying
@@ -21,6 +22,8 @@ OLD_HEAD, NEW_HEAD = 81, 83
 # "lockedInstances" (provider instances the policy locks, whatever the file says). What its server does at start that
 # --hold-work does not hold, as T3 decides it from settings.json: "keeper" (the assistant keeper, on by default) and
 # "acts", a list of {do, project, folder, scripts} (ACTS below), each leaving its mark in a folder of the live home.
+# Always, as T3 does at its start: it links a Codex shadow home to its shared one (materializeCodexShadowHome in
+# CodexHomeLayout.ts, also of a provider that is off), signs in to each provider home and makes its worktrees folder.
 STUB = r'''#!{python} -I
 import json, os, signal, socket, sqlite3, sys, time
 VERSION, HEAD, ROOT = {version!r}, {head!r}, {root!r}
@@ -163,6 +166,28 @@ elif a[0] == 'serve':
             st = json.load(f)
     except FileNotFoundError:
         st = {{}}
+    def at(path):  # expandHomePath, then resolved from the working folder
+        return os.path.abspath(os.path.expanduser(path))
+    def write(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            f.write('by the rehearsal server')
+    kinds = st.get('providerInstances') or []
+    for one in kinds.values() if isinstance(kinds, dict) else kinds:
+        conf = one.get('config', {{}})
+        env = {{v['name']: v['value'] for v in one.get('environment', [])}}
+        shared = conf.get('homePath') or env.get('CODEX_HOME') or env.get('CLAUDE_CONFIG_DIR')
+        for home in [shared, conf.get('shadowHomePath')]:
+            if home:
+                write(os.path.join(at(home), 'auth.json'))
+        for name in {links!r} if conf.get('shadowHomePath') else []:
+            link = os.path.join(at(conf['shadowHomePath']), name)
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.makedirs(os.path.join(at(shared or '~/.codex'), name), exist_ok=True)
+            os.symlink(os.path.join(at(shared or '~/.codex'), name), link)
+    if st.get('worktreesDirectory'):
+        write(os.path.join(at(st['worktreesDirectory']), 'made'))
     if M.get('keeper') and st.get('assistant', {{}}).get('enabled', True):
         c = sqlite3.connect(os.path.join(ud, 'statev2.sqlite'))
         c.execute('INSERT INTO projects VALUES (900)')
@@ -327,7 +352,8 @@ class Base(unittest.TestCase):
             f.write('%d 22 0:44 /x %s rw,relatime - tmpfs tmpfs rw\n' % (next(self.ids), escaped(path)))
 
     def stub(self, version, head):
-        return STUB.format(python=sys.executable, version=version, head=head, root=self.m.root)
+        return STUB.format(python=sys.executable, version=version, head=head, root=self.m.root,
+                           links=CODEX_LINKS)
 
     def db(self, path):
         os.unlink(path)
@@ -400,6 +426,25 @@ class Base(unittest.TestCase):
         self.assertFalse(journal.needs_settling(last), 'a rehearsal changes only its own clone')
         self.assertFalse(self.server_left())
         return str(e.exception)
+
+    def with_settings(self, text):
+        self.m.write('home/userdata/settings.json', text)
+        self.copy_dir = self.make_copy(name=f't3-copy-20990102T000000Z-{fx.LIVE}')
+
+    def clone_settings(self):
+        return os.path.join(self.root(), 'home', 'userdata', 'settings.json')
+
+    def served_with(self):
+        """Runs the rehearsal; returns it and the clone's settings.json as the R3 server found it."""
+        real, seen = rehearse._serve, []
+
+        def serve(p, empty):
+            with open(self.clone_settings(), 'rb') as f:
+                seen.append(f.read())
+            return real(p, empty)
+        with mock.patch.object(rehearse, '_serve', serve):
+            result = self.rehearse(copy_dir=self.copy_dir)
+        return result, seen[0]
 
     def server_left(self):
         """A rehearsal server still runs (every serve the stub started logs its pid)."""
@@ -1829,25 +1874,6 @@ class FeaturesOff(Base):
     deliver waits or send messages. The rehearsal switches every feature on off in the clone's settings.json only
     (never the home's or the copy's), says so in its facts, and R4 still wants all off."""
 
-    def with_settings(self, text):
-        self.m.write('home/userdata/settings.json', text)
-        self.copy_dir = self.make_copy(name=f't3-copy-20990102T000000Z-{fx.LIVE}')
-
-    def clone_settings(self):
-        return os.path.join(self.root(), 'home', 'userdata', 'settings.json')
-
-    def served_with(self):
-        """Runs the rehearsal; returns it and the clone's settings.json as the R3 server found it."""
-        real, seen = rehearse._serve, []
-
-        def serve(p, empty):
-            with open(self.clone_settings(), 'rb') as f:
-                seen.append(f.read())
-            return real(p, empty)
-        with mock.patch.object(rehearse, '_serve', serve):
-            result = self.rehearse(copy_dir=self.copy_dir)
-        return result, seen[0]
-
     def test_features_on_in_the_copy_are_off_in_the_clone_only_every_run(self):
         self.with_settings(json.dumps(SETTINGS_ON))
         live, copy = self.m.snapshot(), self.m.snapshot(self.copy_dir)
@@ -1859,7 +1885,7 @@ class FeaturesOff(Base):
                     'featuresOn': ['agentSlots', 'waitFor', 'handoff'],
                     'where': 'agentSlots (server), waitFor (server), handoff (project:p1)',
                     'switchedOff': ['agentSlots', 'waitFor', 'project:p1/handoff'],
-                    'alwaysOff': list(ALWAYS_OFF)})
+                    'alwaysOff': list(ALWAYS_OFF), 'movedPaths': []})
                 [step] = [s['data'] for s in self.runs()[-1]['steps'] if s['step'] == 'features-off'
                           and s['phase'] == 'done']
                 self.assertEqual(step['switchedOff'], result['featuresOff']['switchedOff'])
@@ -1974,7 +2000,7 @@ class FeaturesOff(Base):
                 self.assertEqual(json.loads(served), {**(settings or {}), **ALWAYS_OFF})
                 self.assertEqual(result['featuresOff'], {
                     'featuresOn': [], 'where': '', 'switchedOff': [],
-                    'alwaysOff': [name for name in ALWAYS_OFF if name not in (settings or {})]})
+                    'alwaysOff': [name for name in ALWAYS_OFF if name not in (settings or {})], 'movedPaths': []})
                 self.assertNotIn('switched off', ' '.join(self.said))
                 self.assertEqual(self.m.snapshot(), home)
                 self.assertEqual(self.m.snapshot(self.copy_dir), copy)
@@ -2038,7 +2064,7 @@ class FeaturesOff(Base):
         # A locked value wins over settings.json, so only these stop; a value that does nothing there does not.
         path = self.m.path('policy.json')
         settle, setup = {'runOnSettle': True, 'command': 'x'}, {'runOnWorktreeCreate': True, 'command': 'x'}
-        command = {'source': 'command', 'command': ['/x']}
+        command = {'source': 'command', 'command': ['x']}
         cases = [({'defaultProjectScripts': [setup, settle]}, True), ({'defaultProjectScripts': [setup]}, False),
                  ({'projectSettingsFolded': False}, True), ({'projectSettingsFolded': True}, False),
                  ({'handoff': command}, True), ({'handoff': {**command, 'roles': 'off'}}, False),
@@ -2059,6 +2085,16 @@ class FeaturesOff(Base):
             self.m.write('policy.json', json.dumps({'settings': {  # only a default: the clone's own value wins
                 'defaultProjectScripts': {'value': [settle], 'locked': False}}}))
             self.rehearse()
+            # A path in the policy is out of the kit's reach, locked or not (a default fills an empty setting).
+            pinned = {'codex': {'locked': False, 'environment': [{'name': 'CODEX_HOME', 'value': '/live/.codex'}]}}
+            for policy, at in (({'settings': {'worktreesDirectory': {'value': '/live/w', 'locked': False}}},
+                                'settings.worktreesDirectory'),
+                               ({'limits': {'providers': {'instances': pinned}}},
+                                'limits.providers.instances.codex.environment.0.value')):
+                with self.subTest(at):
+                    self.m.write('policy.json', json.dumps(policy))
+                    self.assertIn(at, self.failed('names a path outside the rehearsal'))
+                    self.assertNotIn(('serve', 'started'), self.steps())
             for text in ('{', '[]', '{"settings": {"handoff": 1}}'):
                 with self.subTest(text):
                     self.m.write('policy.json', text)
@@ -2130,12 +2166,12 @@ class FeaturesOff(Base):
     def test_missing_settings_with_a_policy_feature_on_fails(self):
         # Missing state: no settings.json in the clone, a feature on by the policy alone: no value of the kit's
         # switches it off, so it fails, named.
-        p = {'home': self.m.path('nohome')}
+        p = {'home': self.m.path('nohome'), 'root': self.m.path('noroot')}
         os.makedirs(os.path.join(p['home'], 'userdata'))
         report = {'fork': {'featuresOn': ['waitFor'], 'featuresWhere': {'waitFor': ['policy']}}}
         with mock.patch.object(rehearse, '_report', lambda p: report):
             with self.assertRaises(rehearse.Failed) as cm:
-                rehearse._features_off(p, report)
+                rehearse._features_off(config.load(), p, report)
         self.assertIn('waitFor (policy)', str(cm.exception))
         self.assertEqual(read_json(os.path.join(p['home'], 'userdata', 'settings.json')), ALWAYS_OFF)
 
@@ -2157,6 +2193,77 @@ class FeaturesOff(Base):
                 result, served = self.served_with()
                 self.assertEqual(json.loads(served), SETTINGS_OFF)
                 self.assertEqual(result['featuresOff']['featuresOn'], ['agentSlots', 'waitFor', 'handoff'])
+
+
+class LiveFolders(Base):
+    """12-26: the clone kept the absolute `shadowHomePath` of a live Codex account, and the rehearsal server linked that
+    live folder to its own temporary HOME, which then went away: every run on that account failed."""
+
+    def accounts(self):
+        """Fake live account and worktree folders, and settings.json texts that name them in every way T3 reads."""
+        for name in CODEX_LINKS:
+            self.m.write(f'accounts/.codex/{name}/kept', name)
+            os.makedirs(self.m.path('accounts/shadow'), exist_ok=True)
+            os.symlink(self.m.path(f'accounts/.codex/{name}'), self.m.path(f'accounts/shadow/{name}'))
+        for home in ('.codex', 'shadow', 'second', 'env', 'claude'):
+            self.m.write(f'accounts/{home}/auth.json', f'signed in: {home}')
+        self.m.write('accounts/worktrees/w/file', 'work')
+        live = self.m.path('accounts')
+        return live, {
+            'providerInstances': [
+                # Off, too: T3 makes the home of a provider before it looks whether it is on.
+                {'id': 'codex', 'driver': 'codex', 'enabled': False, 'config': {'shadowHomePath': f'{live}/shadow'}},
+                {'id': 'codex_2', 'driver': 'codex', 'config': {'homePath': f'{live}/second'}},
+                {'id': 'codex_3', 'driver': 'codex',
+                 'environment': [{'name': 'CODEX_HOME', 'value': f'{live}/env'}]},
+                {'id': 'codex_4', 'driver': 'codex', 'config': {'homePath': '~/.codex'}},
+                {'id': 'claude', 'driver': 'claude', 'config': {'homePath': f'{live}/w/../claude'}}],
+            'worktreesDirectory': f'{live}/worktrees'}
+
+    def test_a_rehearsal_leaves_the_live_account_folders_as_they_are(self):
+        live, settings = self.accounts()
+        self.with_settings(json.dumps(settings))
+        before = self.m.snapshot(live)
+        code = KILLED.format(paths=[os.path.join(fx.KIT, 'lib'), fx.COMMON], machine=config.MACHINE_FILE, at='checks')
+        p = subprocess.run([sys.executable, '-I', '-B', '-c', code], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=60)
+        self.assertEqual(p.returncode, -9, p.stderr)
+        self.assertEqual(self.m.snapshot(live), before, 'killed with its server up')
+        for run in (1, 2):  # runs again, over what the killed run and then a whole one left in the rehearsal folder
+            with self.subTest(run=run):
+                result, _ = self.served_with()
+                self.assertEqual(self.m.snapshot(live), before, 'byte for byte and link for link the same')
+                self.assertEqual(result['featuresOff']['movedPaths'], [
+                    'providerInstances.0.config.shadowHomePath', 'providerInstances.1.config.homePath',
+                    'providerInstances.2.environment.0.value', 'providerInstances.4.config.homePath',
+                    'worktreesDirectory'])
+                moved = os.path.join(self.root(), 'outside') + live
+                self.assertTrue(os.path.islink(f'{moved}/shadow/sessions'), 'the server ran on the moved folders')
+                self.assertTrue(os.path.isfile(f'{moved}/worktrees/made'))
+
+    def test_every_absolute_path_in_a_setting_is_moved_whatever_its_name(self):
+        for text, want in (
+                ('/a/b', '/R/a/b'), ('/a:/b', '/R/a:/R/b'), ('--dir /a --to=/b -C/c', '--dir /R/a --to=/R/b -C/R/c'),
+                ('{"home":"/a"}', '{"home":"/R/a"}'), ('file:///a', 'file:///R/a'), ('//a', '/R//a'),
+                ('file://localhost/a', 'file://localhost/R/a'), ('unix:///a', 'unix:///R/a'),
+                ('../../a', '_up_/_up_/a'), ('~/../a', '~/_up_/a'), ('/a/..', '/R/a/_up_'),
+                *((same, same) for same in ('codex', '~/.codex', 'a/b', './a', '$HOME/a', 'main..HEAD', '',
+                                            'https://host.example/a/b', 'http://127.0.0.1:4318/v1/traces'))):
+            with self.subTest(text):
+                self.assertEqual(rehearse._move_paths({'later': [{'x': text}]}, '/R', set())[0],
+                                 {'later': [{'x': want}]})
+        self.assertEqual(rehearse._move_paths({'/a': 1, 'n': None}, '/R', set())[0], {'/R/a': 1, 'n': None})
+
+    def test_a_live_path_the_kit_cannot_move_fails_before_any_server(self):
+        glued, encoded = f'${{NONE}}{self.m.home}/x', self.m.home.replace('/', '%2F')
+        for text in (glued, encoded):
+            with self.subTest(text):
+                self.with_settings(json.dumps({'providerInstances': INSTANCES, 'later': {'home': text}}))
+                self.assertIn('later.home', self.failed('cannot move', copy_dir=self.copy_dir))
+                self.assertNotIn(('serve', 'started'), self.steps())
+                shutil.rmtree(self.copy_dir)
+        with self.assertRaisesRegex(rehearse.Failed, 'use another backupDir'):
+            rehearse._move_paths({'home': '/a'}, '/with space', set())
 
 
 class StoppedHalfWay(Base):

@@ -856,6 +856,16 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   when it cannot be read. The run also stops when the target cannot read the clone's `settings.json`, before the write
   (an off value could hide the bad one) and after it (the server would use its defaults).
 
+  **Moved paths** (`_move_paths`, the fact `movedPaths`: the places, not the paths): the server makes, links and signs
+  in to each provider's home at its start, also of a provider that is off, and its `HOME` is a temporary one. With the
+  live `shadowHomePath` left in, it linked that live account folder to its own `HOME`, gone after the run. So every
+  absolute path in the clone's `settings.json`, whatever the setting, goes under `<backupDir>/t3-rehearsal/outside/`
+  (`/a/b` -> `.../outside/a/b`; a `..` becomes `_up_`): provider homes and programs, their environment, commands,
+  `worktreesDirectory`. The folder starts empty, so nothing there is signed in, and the next run removes it. `~/` paths
+  stay (they lead into the temporary `HOME`), and so do URLs with a host. The run stops before any server when the live
+  home is still named in a form the kit cannot move, when a space in `backupDir` would split a moved path in a command
+  line, or when the machine's policy names an absolute path. So a rehearsal says nothing about the providers.
+
   **Not switched off**, as no setting does it: at start T3 deletes the checkpoint refs (`refs/t3/...`) of threads the
   copy has as deleted, in the real repositories. The live T3 does the same at its own start and every hour.
 
@@ -872,10 +882,9 @@ and nothing else from the environment, and dies with the run (`PR_SET_PDEATHSIG`
   preflight on the migrated clone says `blocked` (`ready` when there were no migrations; its reason is journalled);
   `coldcopy.restore` puts the copy back into the clone and the old build's preflight says `ready`.
 
-Apart from its fork features and what is always off, the clone keeps `settings.json` as it is (R5 checks it is
-unchanged from then on), so the R3 server reads the live provider settings: the provider program paths and homes (`binaryPath`, `homePath`)
-and any trace address. Its provider status checks may start those provider programs against the live provider
-homes (a login refresh, for example) and send traces to the same collector. No T3 data of the live home is reached.
+Apart from its fork features, what is always off and the moved paths, the clone keeps `settings.json` as it is (R5
+checks it is unchanged from then on), so the R3 server still reads any trace address and sends traces to the same
+collector.
 
 The result (from and target version, copy, SHA256 of its manifest, migrations, seconds, growth, port) is the
 journal's last step, `result`, of a run that ended `ok`. A rehearsal is a **scratch run**
@@ -887,6 +896,7 @@ reusing one half-migrated. A run that needs settling still blocks it.
 | --------------------------------------------------------- | ----------------------------------------------------------------------------- |
 | Runs again after a good or failed rehearsal               | The old clone (it bears the mark) is removed and redone from the copy         |
 | Killed at any step (R0-R5, mid-restore)                   | The server dies with the run; nothing to settle; the next run redoes it       |
+| A temporary `HOME` left in `/tmp` by a killed run         | Never used again (each run makes its own); no live folder links into it       |
 | Killed while it removes the old folder                    | The mark goes last: the folder still bears it (or is empty); next run ends it |
 | A mount (or a swap to a link) after R0, before removal    | The guard runs again in the clone step: the run fails, nothing is removed     |
 | A swap (link, other folder) after that check              | The run fails; what is at the path now is never removed                       |

@@ -331,7 +331,7 @@ class Machine:
             return []
 
     def snapshot(self, top=None):
-        """Every file and folder under the T3 home: bytes hash, size, mtime, mode."""
+        """Every file and folder under the T3 home: bytes hash (a link: where it leads), size, mtime, mode."""
         out = {}
         top = top or self.home
         for d, dirs, names in os.walk(top):
@@ -339,6 +339,7 @@ class Machine:
                 p = os.path.join(d, n)
                 st = os.lstat(p)
                 digest = hashlib.sha256(open(p, 'rb').read()).hexdigest() if os.path.isfile(p) else None
+                digest = os.readlink(p) if os.path.islink(p) else digest
                 out[os.path.relpath(p, top)] = (digest, st.st_size, st.st_mtime_ns, st.st_mode)
         return out
 
