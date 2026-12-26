@@ -1087,6 +1087,14 @@ fields can be set directly in the filler's `usage` object. When the instance's c
 usage with no windows, a typed usage-limit failure on that instance holds new starts until the cooldown
 expires. The cooldown uses the failed run's completion time and works without a reported reset time.
 
+When several machines use one Codex account, the newest valid reading of that account decides on all of them, full
+or free: T3 does not read an idle Codex account again by itself, so one machine can keep a reading from before a
+reset. Each pass asks this machine and every `remoteCodexUsage` reader once. Machines share an account only when
+both cache files name the same email and workspace; the reader sends a hash of them, never the email. Everything
+else keeps the machine's own answer: an unknown account, a missing, corrupt or future-dated reading (a hold), a
+reader that does not answer, and an installed `t3_codex_usage.py` from before this rule. The filler stores nothing
+for this, so a run that repeats or stops half-way reads again. The usage guard still uses each machine's own answer.
+
 A pending Codex start keeps its original target across filler restarts and mapping edits. While the
 instance is held, the filler can recover an already-started task by its request ID and waits to dispatch
 any start that T3 has yet to record.

@@ -1165,14 +1165,15 @@ def left():
     return BUDGET - (time.monotonic() - START)
 
 
-def git(where, *args, data=None, raw=False):
+def git(where, *args, data=None, raw=False, env=None):
     """stdout of a git command that runs no program of the repo (no pager, no external diff, no textconv, no
     fsmonitor), within the time left; raises on failure or when it is out of time. data: its stdin (bytes); raw:
     the bytes, not text."""
     # the repo's config shapes nothing read: paths unquoted, text in UTF-8, every path (not those under the folder)
     cmd = ['git', '-C', where, '-c', 'core.fsmonitor=false', '-c', 'core.pager=cat', '-c', 'core.quotePath=false',
            '-c', 'i18n.logOutputEncoding=UTF-8', '-c', 'diff.relative=false', '--no-pager', *args]
-    env = {k: v for k, v in os.environ.items() if k not in ('GIT_EXTERNAL_DIFF', 'GIT_PAGER', 'PAGER')}
+    if env is None:
+        env = {k: v for k, v in os.environ.items() if k not in ('GIT_EXTERNAL_DIFF', 'GIT_PAGER', 'PAGER')}
     env['GIT_NO_LAZY_FETCH'] = '1'   # a partial clone's missing object fails the read (refused), never a fetch
     # read the objects a push sends: pack transfer ignores replace refs, and no graft file rewrites the history
     env.update(GIT_NO_REPLACE_OBJECTS='1', GIT_GRAFT_FILE=os.devnull)
@@ -1195,33 +1196,50 @@ def public_tips(where):
     a ref a fetch refspec, a set-url or `update-ref` wrote counts only when its commit is one of those tips. Each
     repo is asked as anyone would ask it (see advertised()); no network, a failure or no answer in time: that repo
     proves nothing, so more is read (fail closed)."""
-    tips = set()
-    for repo in sorted(public_repo_list()):
-        tips |= advertised(PUBLIC_URL.format(repo))
-    return present(where, tips)
+    return advertised_tips(where, [PUBLIC_URL.format(repo) for repo in sorted(public_repo_list())])
 
 
-def present(where, ids):
+def advertised_tips(where, urls):
+    """Ask outside any repo, then use the same empty folder to check which tips the clone has."""
+    import tempfile   # here: most calls never ask, and the hook starts on every command
+    with tempfile.TemporaryDirectory(prefix='leak-guard-') as home:
+        env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'SSH_')) and k != 'XDG_CONFIG_HOME'}
+        env.update(HOME=home, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0',
+                   GIT_CEILING_DIRECTORIES=os.path.dirname(home), GIT_NO_REPLACE_OBJECTS='1', GIT_GRAFT_FILE=os.devnull)
+        tips = set()
+        for url in urls:
+            tips |= advertised(url, home, env)
+        return present(where, tips, home, env)
+
+
+def present(where, ids, home, env):
     """Those of `ids` that are commits or tags in this clone, sorted."""
     if not ids:
         return []
-    out = git(where, 'cat-file', '--batch-check=%(objectname) %(objecttype)', data='\n'.join(sorted(ids)).encode())
-    return sorted(oid for oid, _, kind in (x.partition(' ') for x in out.splitlines()) if kind in ('commit', 'tag'))
+    # In a partial clone a missing id can make Git scan every promisor pack even with lazy fetching off.
+    # A plain repo borrowing the same objects answers the same question without checking promises.
+    info = git(where, 'rev-parse', '--show-object-format', '--path-format=absolute', '--git-path', 'objects', raw=True)
+    fmt, _, path = info.partition(b'\n')
+    objects = os.fsdecode(path.removesuffix(b'\n'))
+    if not os.path.isabs(objects) or not os.path.isdir(objects):
+        return []
+    git(home, 'init', '--bare', '--template=', '--object-format=' + fmt.decode('ascii'), env=env)
+    # Git accepts C-quoted alternate paths, including a literal path separator.
+    env['GIT_ALTERNATE_OBJECT_DIRECTORIES'] = json.dumps(objects, ensure_ascii=False)
+    out = git(home, 'cat-file', '--batch-check=%(objectname) %(objecttype)', data='\n'.join(sorted(ids)).encode(),
+              env=env)
+    return sorted(oid for oid, _, kind in (x.partition(' ') for x in out.splitlines())
+                  if oid in ids and kind in ('commit', 'tag'))
 
 
 def public_repo_list():
     return {r for r in (repo_arg(x) for x in SETTINGS.get('publicRepos') or [] if isinstance(x, str)) if r}
 
 
-def advertised(url):
+def advertised(url, home, env):
     """The object ids `git ls-remote --heads --tags URL` lists, asked as anyone would: outside every repo, with no
     git config (no URL rewrite, no credential helper), no home folder (no .netrc) and no prompt, so only a repo
     anyone may read answers. An empty set when it fails or runs out of time."""
-    import shutil, tempfile   # here: most calls never ask, and the hook starts on every command
-    home = tempfile.mkdtemp(prefix='leak-guard-')
-    env = {k: v for k, v in os.environ.items() if not k.startswith(('GIT_', 'SSH_')) and k != 'XDG_CONFIG_HOME'}
-    env.update(HOME=home, GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL=os.devnull, GIT_TERMINAL_PROMPT='0',
-               GIT_CEILING_DIRECTORIES=os.path.dirname(home), GIT_NO_REPLACE_OBJECTS='1', GIT_GRAFT_FILE=os.devnull)
     try:
         r = subprocess.run(['git', 'ls-remote', '--heads', '--tags', url], cwd=home, env=env, capture_output=True,
                            stdin=subprocess.DEVNULL, timeout=max(min(left() - 5, LS_REMOTE_TIME), 0.1))
@@ -1229,8 +1247,6 @@ def advertised(url):
             else set()
     except (OSError, subprocess.SubprocessError):
         return set()
-    finally:
-        shutil.rmtree(home, True)
 
 
 def push_args(args):
@@ -1377,7 +1393,7 @@ def push_reason(where, args, pats, sure=True, plain=False):
                 return f'commit {sha[:12]} adds a file path that matches line {n} of the pattern file'
         del names
         def proven():   # asked only on the exact walk: the one network call of a push
-            return sorted({*public, *(present(where, advertised(dest)) if dest else [])})
+            return sorted({*public, *(advertised_tips(where, [dest]) if dest else [])})
         return blob_reason(where, (span, feed), proven, pats, landing) if sent else None
     except subprocess.TimeoutExpired:
         return (f'the commits to push could not be read within {BUDGET:g} s; push in parts, oldest first (`git push '

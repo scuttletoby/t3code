@@ -10,30 +10,38 @@ Windows: pc-in-use.exe --ssh--> the machine with the slot filler: `pc-in-use rec
              `--wsl.exe--> the agents' distro: `pc-agents give-way` -> caps the CPU of T3 and its agents
 ```
 
-`unknown` counts as in use: no report, one older than 60 s, a reporter that ended or crashed, a locked or signed-out
-PC, another signed-in user, a clock jump, a broken record. After a game, `free` is said only after 2 minutes of `free`
-without a gap, so a game that restarts does not flip the PC back and forth. The rule is one file,
-[`common/pc_in_use.py`](../common/pc_in_use.py); the times are `receive`'s `--stale` and `--settle`, kept in the record.
+`unknown` counts as in use. This includes a missing or broken record, a report older than 60 seconds, a stopped
+reporter, a clock jump, a signed-out PC and another signed-in user. A lock or screen saver also counts as
+`unknown` by default. To allow work then, see [On the PC](#on-the-pc).
+
+The reader waits for 2 minutes of uninterrupted `free` before allowing work. A game, an uncertain reading or a gap
+longer than 60 seconds restarts the wait. Every reader uses [the same rule](../common/pc_in_use.py).
+The receiver saves its `--stale` and `--settle` times in the record.
 
 The wall between Windows and WSL stays ([pc-agents](../pc-agents/README.md)): Windows starts a command in the distro
 and writes to it. Nothing of Windows is mounted, started or reachable inside.
 
 ## What it sees
 
-It looks every 5 seconds, and sends a line when the answer changes and every 15 seconds. The line holds one of the three
-words and Windows' running time, never a program's name or a window's title.
+The reporter checks every 5 seconds. It sends a line when the state or rule changes and every 15 seconds.
+Each line contains the state, Windows uptime and a fixed rule name in `why`. Program names, paths and window
+titles stay on the PC. Both `pc-in-use state` and `slot-filler status` show the reason. For example,
+`in use (GameWindow)` means the reporter saw a game engine window. A detected game takes precedence over
+an uncertain reading.
 
-| Case                                  | How                                                                                                                                                                                                                                                                     |
-| ------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Full screen, in front                 | `SHQueryUserNotificationState`: a full-screen program, Direct3D full screen, a presentation                                                                                                                                                                             |
-| Borderless, or behind other windows   | every visible window without a title bar that covers a whole screen, on any monitor; not the desktop, the taskbar or an overlay that clicks go through                                                                                                                  |
-| A game in the background or minimized | a running program below a game store's folder (Steam, Epic, Xbox, GOG, EA, Ubisoft, Riot, Rockstar, Battle.net), Minecraft's own Java, or in Windows' own list of games (the Game Bar's); or a window of a game engine (Unreal, Unity, GLFW, LWJGL, SDL), minimized too |
-| Locked, a screen saver, signed out    | the same notification state; signed out, the reporter ends and the record goes old                                                                                                                                                                                      |
-| Another user signed in                | their session is there; their programs cannot be read, so `unknown`                                                                                                                                                                                                     |
+| Rule                                    | What matched                                                                                                                                      |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `GameProcess`                           | A configured game, a path on Windows' Game Bar list, a game store folder or Minecraft's bundled Java. Includes minimized and background programs. |
+| `GameWindow`                            | An Unreal, Unity, GLFW, LWJGL or SDL window, including a minimized one.                                                                           |
+| `FullScreen`                            | A window covering any monitor without a title bar, even behind another window. Excludes desktop surfaces and click-through overlays.              |
+| `Busy`, `Direct3D`, `Presentation`      | Windows notification states 2, 3 and 4 respectively.                                                                                              |
+| `Locked`, `ScreenSaver`                 | Windows confirms a locked console session or a running screen saver.                                                                              |
+| `NotPresent`, `OtherUser`, `Unreadable` | Windows reports absence without proof of a lock or saver, another user is signed in, or a required check failed.                                  |
+| `Clear`                                 | No rule blocked work. The reader still applies the two-minute wait.                                                                               |
 
-**It cannot see:** a game that is in no such folder or list and runs minimized, or in a window, with an engine it does
-not know (add `game name.exe`); a game whose anti-cheat hides its path, unless its window or full screen gives it away;
-a game streamed in a browser tab that is not full screen; heavy work that is no game and not full screen. It takes too
+The reporter can miss a game outside those folders and lists if it runs minimized or uses an engine it does
+not recognize. Add `game name.exe` for that case. Other blind spots include a game whose anti-cheat hides its path,
+a game streamed in a browser tab outside full screen, and other heavy work in a window. It takes too
 much for a game now and then: a tool in Steam's folder, the Unreal editor, a full-screen video. `notgame name.exe`
 takes one out.
 
@@ -91,22 +99,47 @@ The one with the slot filler (and, for a CI runner, the one its loop asks).
    game mygame.exe
    gamefolder D:\Games\
    notgame blender.exe
+   lockedfree off
    ```
    `ssh`: ssh's arguments; `wsl`: a distro whose `pc-agents` has `giveWay` (one that is off stays off); `slow`: the
    program whose children go to the lowest priority. A line it does not know stops it, so a typo is not missed.
 3. `powershell -ExecutionPolicy Bypass -File windows\setup.ps1` builds it from source with the compiler that ships with
-   Windows, prints what it sees, starts it, and starts it at every sign-in. `-Look` says which rule fires (this stays
-   on the PC), `-Uninstall` takes it away.
+   Windows, prints what it sees, starts it, and starts it at every sign-in. Run setup again after editing the config.
+   `-Look` shows local details without sending them. `-Uninstall` removes the reporter and keeps the config.
 
 For the agents' distro, once its `pc-agents` knows the key, add `"giveWay": { "cpuQuota": "50%" }` there
 ([pc-agents](../pc-agents/README.md#give-way-opt-in)).
 
-**To check on the real PC** (nothing here has run there):
+### Exceptions
+
+`notgame` excludes that executable from process and window matches. It also clears `Busy` only when the reporter
+can confirm that the foreground window still belongs to that executable. An unreadable owner or a focus change
+keeps `Busy` in use. Direct3D and presentation mode always count. A different game or full-screen window still
+counts immediately, even in the background.
+
+T3 Code (Beta), T3 Code (Nightly) and Snipping Tool have this exception by default. Use `game SnippingTool.exe`,
+for example, to count that program as a game instead. An explicit `notgame` wins if both are set.
+
+### Allow work while locked
+
+Set `lockedfree on` to allow work while the reporter's own session is active at the physical console and Windows
+confirms a lock through session information or confirms a running screen saver. The notification state alone
+cannot establish either. Another signed-in user, a session switch, an incomplete scan or an unreadable path
+for a non-exempt program belonging to the reporting user keeps the PC unavailable.
+
+While away, the reporter ignores ordinary full-screen windows but still checks for game processes and engine
+windows behind the lock or saver. A paused game still counts. Unlocking or dismissing the saver restores the
+ordinary window rules on the next reading. The same two-minute wait applies throughout. Remove the setting or
+use `lockedfree off` to restore the default.
+
+### Check on the real PC
 
 1. `setup.ps1 -Look` on the empty desktop says `free`; with each game you play, in front, minimized and borderless,
    `in use`; with a maximized browser `free`.
 2. `pc-in-use state <name>` follows within 10 seconds, and is `free` again 2 minutes after the game ends.
-3. Lock the PC, sign out, end `pc-in-use.exe`, pull the network: each is `unknown` within a minute or so.
+3. With no game open, lock the PC or start the saver. Expect `unknown` by default and `free` after the wait with
+   `lockedfree on`. Repeat with a paused game and expect `in use`. Unlock with a full-screen window and check
+   the next reading. Sign out, stop the reporter or disconnect the network and expect `unknown` within a minute.
 4. Frame times and Task Manager with a game running: no visible difference, no lost focus.
 5. In the agents' distro, `cat /sys/fs/cgroup/system.slice/t3code-agents.service/cpu.max` drops with a game and comes
    back; `pc-agents check` still passes.
@@ -122,7 +155,9 @@ For the agents' distro, once its `pc-agents` knows the key, add `"giveWay": { "c
   `unknown` after 60 s. A `pc-agents give-way` that is killed: the 2-minute walls check sets the cap from the record's
   age. Programs the reporter slowed before a crash get their priority back once the next one has seen 2 free minutes.
 - **Old or empty state:** no record, an empty or broken one, one from before the last boot or of a later version:
-  `unknown`. A line that comes late (a stalled link that wakes up) is `unknown` too, not news.
+  `unknown`. Existing configs keep the lock exception off. Older reporters omit `why`. Missing or unfamiliar rule
+  names leave the state unchanged. Older receivers ignore the extra field. Update the shared reader on both
+  the receiver and the filler to see the rule in status. A delayed line from a stalled link counts as `unknown`.
 - **Turned off:** without `inUse` the filler asks nothing. Without `giveWay` the next walls check gives T3 its own
   CPU share back.
 

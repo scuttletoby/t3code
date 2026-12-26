@@ -1,6 +1,6 @@
 """Is a shared PC free for work, or do its people use it? The one rule for everything that asks (fork-kit/pc-in-use).
 
-A reporter on the PC sends one line now and then: {"v": 1, "state": "free" | "in use" | "unknown", "up": <ms>}.
+A reporter sends an optional fixed rule (why) with {"v": 1, "state": "free" | "in use" | "unknown", "up": <ms>}.
 `receive` turns the lines of one connection into a record file; `read` says what a record means now. Both run on the
 machine that holds the file, so the PC's own clock decides nothing.
 
@@ -12,6 +12,8 @@ seconds of `free` without a gap, so a game that restarts does not flip the PC ba
 import contextlib, fcntl, json, os, re, tempfile, time
 
 FREE, IN_USE, UNKNOWN = 'free', 'in use', 'unknown'
+RULES = ('Clear', 'GameProcess', 'GameWindow', 'FullScreen', 'Busy', 'Direct3D', 'Presentation', 'NotPresent',
+         'Locked', 'ScreenSaver', 'OtherUser', 'Unreadable')
 SETTLE_S, STALE_S = 120, 60
 JUMP_S = 5             # the wall clock moved this much against the time since boot: a clock jump
 LATE_S = 10            # a line this much later than the quickest ones of its connection says nothing about now
@@ -47,14 +49,16 @@ def meaning(rec, wall, boot, this_boot):
     if abs((wall - rec['wall']) - age) > JUMP_S:
         return UNKNOWN, 'the clock jumped since the last report'
     if rec['state'] != FREE:
-        return rec['state'], 'a game or a full-screen program is open' if rec['state'] == IN_USE else \
-            str(rec.get('why') or 'the PC cannot tell')[:120]
+        why = rec.get('why')
+        if rec['state'] == IN_USE:
+            return IN_USE, why if why in RULES else 'a game or a full-screen program is open'
+        return UNKNOWN, str(why or 'the PC cannot tell')[:120]
     since = rec.get('freeSince')
     if not number(since) or since > rec['boot']:
         return UNKNOWN, 'the report is not one'
     if boot - since < rec['settle']:
         return IN_USE, f'free for {boot - since:.0f} s, not yet for {rec["settle"]:.0f} s'
-    return FREE, 'free'
+    return FREE, rec['why'] if rec.get('why') in ('Locked', 'ScreenSaver') else 'free'
 
 
 def read(path, wall=time.time, boot=boot_clock, this_boot=boot_id):
@@ -105,6 +109,8 @@ class Receiver:
             state, why = UNKNOWN, 'the PC sent a line that is not a report'
         else:
             state = got['state']
+            if got.get('why') in RULES:
+                why = got['why']
             if self.late(got['up'], now):
                 state, why = UNKNOWN, 'the report came late'
         # A gap longer than `stale` was `unknown` to every reader: what came before it does not count as free time.
