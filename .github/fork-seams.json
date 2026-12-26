@@ -327,6 +327,62 @@
     "apps/web/src/components/usage/UsageLimitsPooled.browser.test.tsx": {
       "lines": 6,
       "gone": 6
+    },
+    ".github/workflows/mobile-eas-preview.yml": {
+      "lines": 4,
+      "gone": 4
+    },
+    ".github/workflows/mobile-eas-production.yml": {
+      "lines": 2,
+      "gone": 2
+    },
+    ".github/workflows/mobile-fingerprint-check.yml": {
+      "lines": 2,
+      "gone": 2
+    },
+    ".github/workflows/mobile-showcase-screenshots.yml": {
+      "lines": 4,
+      "gone": 4
+    },
+    "apps/mobile-nitro/src/features/newChat/useDraftGitMenu.ts": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/mobile/vite.config.ts": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/server/src/process/SpawnWorker.test.ts": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/web/src/components/chat/ChatComposer.tsx": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/web/src/components/chat/ChatHeader.tsx": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/web/src/components/chat/ComposerStashMenu.tsx": {
+      "lines": 1,
+      "gone": 1
+    },
+    "apps/web/src/components/chat/ModelPickerSidebar.tsx": {
+      "lines": 1,
+      "gone": 1
+    },
+    "package.json": {
+      "lines": 1,
+      "gone": 1
+    },
+    "pnpm-lock.yaml": {
+      "lines": 477,
+      "gone": 477
+    },
+    "pnpm-workspace.yaml": {
+      "lines": 20,
+      "gone": 20
     }
   }
 }

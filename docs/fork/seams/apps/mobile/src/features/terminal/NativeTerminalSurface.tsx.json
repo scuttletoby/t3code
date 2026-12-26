@@ -1,0 +1,6 @@
+{
+  "why": "Backport of https://github.com/pingdotgg/t3code/pull/65247 for Oxlint 1.99. Keep the upstream explanations for intentional code flagged by the new rules.",
+  "added": [
+    "{/* oxlint-disable-next-line react/static-components -- resolves to one native view for the app's lifetime */}"
+  ]
+}
