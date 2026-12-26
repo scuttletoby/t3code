@@ -475,7 +475,7 @@ class SecretGate(Fixture):
 
 
 class Sparse(unittest.TestCase):
-    """checked_out(): a non-cone sparse checkout, as git reads one (gitignore rules; the last match decides)."""
+    """in_checkout(): a non-cone sparse checkout, as git reads one (gitignore rules; the last match decides)."""
 
     def test_patterns(self):
         fts = load_script()
@@ -484,14 +484,19 @@ class Sparse(unittest.TestCase):
         everything = pats('/*', '!/.repos/', '!/apps/mobile/Vendor/**/*.a')
         for path, want in (('README.md', True), ('apps/web/x.ts', True), ('.repos/a/b', False),
                            ('apps/mobile/Vendor/x/y/lib.a', False), ('apps/mobile/Vendor/x/y/lib.h', True)):
-            self.assertEqual(fts.checked_out(everything, path), want, path)
+            self.assertEqual(fts.in_checkout(everything)(path), want, path)
         narrow = pats('/.github/', '/*/package.json', '/*/*/package.json', '/packages/shared/src/model.ts')
         for path, want in (('.github/a/b.yml', True), ('.github', False), ('apps/package.json', True),
                            ('apps/web/package.json', True), ('apps/web/src/package.json', False),
                            ('packages/shared/src/model.ts', True), ('packages/shared/src/model.tsx', False),
                            ('package.json', False), ('x/.github/a', False)):
-            self.assertEqual(fts.checked_out(narrow, path), want, path)
-        self.assertTrue(fts.checked_out([], 'any/path'), 'no list: the whole tree')
+            self.assertEqual(fts.in_checkout(narrow)(path), want, path)
+        # A line of the other sign only changes what the lines before it said; a folder line is not a file of its name.
+        again = pats('/a/', '/b', '!/a/x/', '!/b/x', '/a/x/keep/')
+        for path, want in (('a/y', True), ('b', True), ('a/x/y', False), ('b/x', False), ('b/xy', True),
+                           ('a/x/keep/y', True), ('a/x/keep', False), ('a', False)):
+            self.assertEqual(fts.in_checkout(again)(path), want, path)
+        self.assertTrue(fts.in_checkout([])('any/path'), 'no list: the whole tree')
 
     def test_a_blank_line_in_a_sparse_list(self):
         # A `|` block keeps the lines after a blank one, and actions/checkout uses every pattern: so does the parser
@@ -505,9 +510,9 @@ class Sparse(unittest.TestCase):
         with open(os.path.join(root, '.github/workflows/fork-tests.yml'), 'w') as f:
             f.write(text)
         got = fts.checkouts(root)
-        self.assertTrue(fts.checked_out(got['tooling_tests'], 'scripts/new-tool.sh'))
-        self.assertTrue(fts.checked_out(got['tooling_tests'], 'packages/shared/src/capacity/x.ts'))
-        self.assertFalse(fts.checked_out(got['workflows'], 'scripts/new-tool.sh'))
+        self.assertTrue(fts.in_checkout(got['tooling_tests'])('scripts/new-tool.sh'))
+        self.assertTrue(fts.in_checkout(got['tooling_tests'])('packages/shared/src/capacity/x.ts'))
+        self.assertFalse(fts.in_checkout(got['workflows'])('scripts/new-tool.sh'))
 
 
 class MapCheck(Fixture):

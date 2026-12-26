@@ -1753,6 +1753,14 @@ def load_config(root, path, tracked=None):
             {'mode': mode, 'no_test_reads': pairs['no_test_reads'], 'include': include})
 
 
+def named_by(glob, tracked):
+    """An iterator of the files of the set `tracked` that a glob names, in no order. One without a wildcard is a path:
+    a look in the set, not a match against every file (most of the config's reads are paths)."""
+    if '*' not in glob and '?' not in glob:   # the only wildcards of docs_scope.glob_re
+        return iter([glob] if glob in tracked else [])
+    return filter(docs_scope.glob_re(glob).match, tracked)
+
+
 def declared_gaps(every, declared, no_test_reads, tracked):
     """Declared mode: what the config misses, one line each (empty: none). Every test needs an inputs entry (a new test
     file without one is a gap, not a test that never runs), and every read or no_test_reads glob must name a file of
@@ -1764,12 +1772,10 @@ def declared_gaps(every, declared, no_test_reads, tracked):
         for g in declared.get(t, ((), ''))[0]:
             if g not in seen:
                 seen.add(g)
-                rx = docs_scope.glob_re(g)
-                if not any(rx.match(f) for f in tracked):
+                if not any(named_by(g, tracked)):
                     lines.append(f'the read {g!r} (inputs) names no file of the repository')
     for g, _ in no_test_reads:
-        rx = docs_scope.glob_re(g)
-        if not any(rx.match(f) for f in tracked):
+        if not any(named_by(g, tracked)):
             lines.append(f'the no_test_reads {g!r} names no file of the repository')
     return lines
 
@@ -1822,8 +1828,7 @@ def check_config(root, config_path, runs):
     if extra['mode'] == 'declared':
         lines += declared_gaps(every, declared, extra['no_test_reads'], tracked)
     for g in runs:
-        rx = docs_scope.glob_re(g)
-        hits = sorted(f for f in tracked if rx.match(f))
+        hits = sorted(named_by(g, tracked))
         if not hits:
             lines.append(f'the full run\'s {g!r} matches no file of the repository')
         full += [h for h in hits if h not in full]
