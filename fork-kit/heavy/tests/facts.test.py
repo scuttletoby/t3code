@@ -2112,6 +2112,15 @@ class State(Case):
             return types.SimpleNamespace(pw_name=e.pw_name, pw_dir=home, pw_uid=e.pw_uid) if uid == UID else e
         return mock.patch.object(pwd, 'getpwuid', entry)
 
+    def test_a_swappable_home_gets_no_agent_or_growth_history(self):
+        home = self.loose_home()
+        self.m.agent(None, 200, unit='t3code-claude-writer-00000001.scope')
+        # The safe password database home can hold a cache but cannot vouch for the state path under HOME.
+        _, d = self.facts('--kind', 'test', '--fresh', env={'HOME': home})
+        with mock.patch.dict(os.environ, HOME=home):
+            hf.record_decision(os.path.join(home, '.local', 'state', 'heavy'), 'test', d)
+        self.assertEqual(os.listdir(home), [])
+
     def test_a_taken_temporary_cache_name_falls_back_to_a_private_folder_in_the_home(self):
         # #951 point 2: another user can make <tmp>/heavy-facts-<uid> (or a file of that name) before this user
         # does; heavy refused it and ran without a cache, so every call started "elevated" and a --mb ask was never
@@ -2737,6 +2746,45 @@ class AgentCosts(Case):
         self.assertEqual(self.file()['runs'][WRITER][-1], {'mb': 224, 'atMs': LATER_S * 1000})
         self.assertEqual(d['memory']['costMb'], learned_mb([320] + [200] * (RUNS_TO_LOWER - 1) + [224], WRITER))
 
+    def test_the_first_job_records_both_answers_and_later_facts_sample_the_queue(self):
+        state = os.path.dirname(self.state())
+        _, d = self.facts('--kind', 'test', '--fresh')
+        self.assertFalse(os.path.exists(state))
+        self.assertIs(hf.record_decision(state, 'test', d), False)
+        self.assertEqual(os.stat(state).st_mode & 0o777, 0o700)
+        _, again = self.facts('--kind', 'test', '--fresh')
+        hf.record_decision(state, 'test', again)
+        with open(os.path.join(state, 'growth-decisions.jsonl')) as f:
+            rows = [json.loads(line) for line in f]
+        self.assertEqual(
+            [(r['on'], r['admit'], r['otherAdmit'], r['owedMb'], r['otherOwedMb']) for r in rows],
+            [(False, True, True, 0, 0)] * 2,
+        )
+        self.assertEqual(read_json(os.path.join(state, 'agent-growth.jsonl'))['waiting'], 0)
+
+    def test_growth_blocks_switch_on_the_same_reading_with_a_live_job(self):
+        for i in range(2):
+            self.m.agent(None, 200, unit=self.unit(i))
+        self.m.job('test', 768, demand_mb=400)
+        self.m.job('test', 1600, state='waiting')
+        self.m.write('/proc/meminfo', self.m.meminfo(15720, 9128))
+        state = os.path.dirname(self.state())
+        os.makedirs(state, exist_ok=True)
+        with open(self.state(), 'w') as f:
+            json.dump({'v': 3, 'runs': {WRITER: timed([3000] * 2)}, 'live': {}}, f)
+        for value in (None, True, 1, 'true', [], False, True, None):
+            cap = {} if value is None else {'growthBlocks': value}
+            self.machine_file({'version': 1, 'heavy': {'capacity': cap}})
+            code, d = self.facts('--kind', 'test', '--mb', '1600')
+            on = value is True
+            self.assertEqual((code, d['memory']['owedMb']), (0, 5856) if on else (75, 6112), d)
+            self.assertEqual(d['growth'], {'on': on, 'otherAdmit': not on, 'otherOwedMb': 6112 if on else 5856})
+            self.assertEqual(hf.record_decision(state, 'test', d), on)
+        with open(os.path.join(state, 'growth-decisions.jsonl')) as f:
+            checks = [json.loads(line) for line in f]
+        self.assertEqual(len(checks), 8)
+        self.assertEqual([(c['admit'], c['otherAdmit']) for c in checks[-2:]], [(True, False), (False, True)])
+
     def test_agents_above_their_usual_use_at_once_are_recorded_every_15_seconds(self):
         # #1816 item 6: agentsPerKeptGrowth needs how many agents are above their usual use at the same time, which
         # the runs' peaks cannot show. A reading writes one line every 15 s at most: the live agents, the tagged ones,
@@ -2760,6 +2808,7 @@ class AgentCosts(Case):
                          [{'atS': NOW_S + d, 'agents': 4, 'tagged': 3, 'growMb': [500, 40], 'untagged': 1,
                            'otherGrowMb': [200]} for d in (0, 16)])
         for x in lines:
+            self.assertEqual((x['level'], x['waiting']), ('ok', 0))
             self.assertEqual(x['agentsMb'], 3 * usual + 440)
             self.assertIsInstance(x['availableMb'], int)
 
