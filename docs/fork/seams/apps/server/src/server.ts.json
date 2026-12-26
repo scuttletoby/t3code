@@ -20,5 +20,9 @@
     "Layer.provide(ForkLayers.handoffThreadsSkipIdleCompaction),",
     "ForkLayers.mcpProfileTurnCheck.pipe(",
     "), // Fork: MCP profiles"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-26",
+    "added": ["Layer.provide(ForkLayers.linkedAttachmentForwarding),"]
+  }
 }
