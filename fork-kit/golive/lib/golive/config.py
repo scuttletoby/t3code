@@ -93,7 +93,10 @@ def _absolute_list(value):
 
 SPEC = {
     'home': (str, machine_file.REQUIRED, _absolute),
-    'targetVersion': (str, machine_file.REQUIRED, _exact_version),
+    # The build this machine moves to. Pinned mode (no releaseBaseUrl): required, and every command's target. Follow
+    # mode: optional, only the target of a command without --target; once the live build is at or past it, it asks
+    # for nothing (#2622: no one writes it back after a move).
+    'targetVersion': (str, None, _exact_version),
     # Optional https:// release download base URL (<url>/v<version>/SHA256SUMS and t3-<version>-<platform>.tar.gz).
     # When set, `t3-golive update-request` (updateCommand) follows newer releases T3 asks for (stage -> copy ->
     # rehearse -> switch) instead of refusing everything but targetVersion.
@@ -139,8 +142,12 @@ class Config:
         values = machine_file.fields(section, SPEC, where)
         disk_values = machine_file.fields(disk, DISK_SPEC, disk_where) if disk is not None else {
             'minFreePct': 0, 'minFreeGb': 0}
+        if values['targetVersion'] is None and values['releaseBaseUrl'] is None:
+            raise machine_file.MachineFileError(f'{where}: "targetVersion" is missing (only a machine that follows '
+                                                'releases, with releaseBaseUrl, may leave it out)')
         self.home = os.path.normpath(values['home'])
         self.target_version = values['targetVersion']
+        self.target_asked = False  # True once a command named its target (with_target)
         self.release_base_url = values['releaseBaseUrl']
         self.stage_dir = os.path.normpath(values['stageDir'])
         self.backup_dir = os.path.normpath(values['backupDir'])
@@ -169,7 +176,22 @@ class Config:
             raise ValueError(f'{version!r} is not an exact version')
         cloned = copy.copy(self)
         cloned.target_version = version
+        cloned.target_asked = True
         return cloned
+
+    def names_no_move(self, live_version):
+        """Follow mode, no --target, and the machine file's pin is unset or older than the live build: why the pin asks
+        for no move (what to do instead). None when there is a target to judge, as always in pinned mode."""
+        from golive.live import compare_versions  # it uses this module
+        if self.release_base_url is None or self.target_asked:
+            return None
+        if self.target_version is None:
+            pin = 'the machine file pins no golive.targetVersion'
+        elif compare_versions(self.target_version, live_version) < 0:
+            pin = f'golive.targetVersion {self.target_version} is behind t3 {live_version}'
+        else:
+            return None
+        return f'{pin}; this machine follows releases, so a move names its build: --target <version>'
 
 
 def load():
