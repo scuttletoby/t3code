@@ -1507,13 +1507,19 @@ def restore(run, copy_dir, home, *, from_home, version, names=DEFAULT_RESTORE, f
 
 def _run_command(path, home, timeout, env_extra=None):
     """(ok, detail) of running an absolute command with no arguments in the T3 home."""
+    code, detail, _ = _run_hook(path, home, timeout, env_extra)
+    return code == 0, detail
+
+
+def _run_hook(path, home, timeout, env_extra=None):
+    """_run_command, told in full: (exit code, or None when it did not run or was killed at timeout; detail; stdout)."""
     try:
         p = subprocess.run([path], cwd=home, capture_output=True, text=True, timeout=timeout, errors='replace',
                            stdin=subprocess.DEVNULL, env={**os.environ, **(env_extra or {})})
     except (OSError, subprocess.TimeoutExpired) as e:
-        return False, f'{path}: {e}'
+        return None, f'{path}: {e}', ''
     detail = (p.stdout.strip() or p.stderr.strip())[-300:]
-    return p.returncode == 0, f'{path} exited {p.returncode}' + (f': {detail}' if detail else '')
+    return p.returncode, f'{path} exited {p.returncode}' + (f': {detail}' if detail else ''), p.stdout
 
 
 def quiet_now(cfg, live_version):
@@ -1933,9 +1939,15 @@ def wait_quiet(cfg, live_version, say):
 
 def _hooks(run, name, paths, home):
     """A run's pre or post hooks, in one step. They keep the host pause's marker (pause.py): the pre hooks set it
-    before the first runs, the post hooks remove it once every one ran ok."""
-    with pause.hooks_lock(run.state_dir), run.step(name) as facts:
+    before the first runs, the post hooks remove it once every one ran ok. A pause that was held before the run (or
+    set by hand while it ran) is not the run's to end: the pre hooks journal it (`heldBefore`) and run, the post
+    hooks do not run and it stays on."""
+    with pause.hooks_lock(run.state_dir), run.step(name, **(
+            {'heldBefore': pause.held(pause.read(run.state_dir))} if name == 'pre-hooks' else {})) as facts:
         facts['ran'] = []
+        if name == 'post-hooks' and (why := pause.kept(run.state_dir)):
+            facts['kept'] = why
+            return None
         if name == 'pre-hooks' and paths:
             pause.mark(run.state_dir, f't3-golive {run.command}', 'its stop of T3')
         for path in paths:

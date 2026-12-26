@@ -967,7 +967,8 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                 if w1_holds(steps):
                     did.append(f'no post hook ran: {W1_HOLDS}')
                 elif not _resumed(mine):
-                    did.append(coldcopy._hooks(r, 'post-hooks', cfg.post_hooks, cfg.home) or 'post hooks ran')
+                    did.append(coldcopy._hooks(r, 'post-hooks', cfg.post_hooks, cfg.home) or pause.kept(cfg.state_dir)
+                               or 'post hooks ran')
                 r._append('end', result='failed', detail=f'stopped half-way; the guard: {"; ".join(did)}'[:500])
     except journal.Busy as e:
         did.append(f'nothing done: {e}')

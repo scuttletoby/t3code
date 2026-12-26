@@ -49,7 +49,9 @@ file for both; do not replace it). Upstream's `update` still installs that build
 it is already in the home, so W2 and W3 need the network.
 
 `preHooks` and `postHooks` pause and resume background jobs that use T3. The kit runs them around every stop
-of T3: the copy, the switch and every way back. Each must be safe to run twice.
+of T3: the copy, the switch and every way back. Each must be safe to run twice. When you hold the jobs paused
+yourself for a longer window (`t3-golive pause --reason "<why>"`), no run inside it resumes them: run
+`t3-golive resume` at the end.
 
 ## Day 0: the switch
 
