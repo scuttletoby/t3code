@@ -410,8 +410,10 @@ MB, since when and the reason it waits (never its command line), how often later
 reserved (#2742: `passed`, `reserved`; an entry of an older kit has neither), renewed with each waiting line and
 removed when it is admitted, gives up or stops. `heavy queue` lists other users' entries (`other users' waiting
 jobs: N`, each with user, kind, MB, age and reason; `--json`: `others`). An entry counts only when it is a plain
-file of the user its name says and that user's process of its pid still runs; one of a process that is gone is
-skipped (its own user's `heavy queue` removes it; the board is empty after a boot). No board (an older install):
+file of the user its name says and that user's process of its pid still runs and started before the entry was
+last written (a pid used again later is not it); one of a process that is gone is skipped, and its own user's next
+waiting heavy or `heavy queue` removes it (a waiter killed with -9 cannot remove its own; the board is empty after a
+boot). No board (an older install):
 nothing is put, and `heavy queue` says other users' waiting jobs cannot be seen. A job waits on two limits, and its
 waiting line names the one that holds it: `held by heavy.slice budget` (the queue's own slice) or `held by the
 machine's available memory`, and in the capacity rule's reason `held by the memory cap of <user slice>` or the

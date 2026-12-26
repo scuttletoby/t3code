@@ -474,6 +474,7 @@ def board_put(folder, t, why, passed=0, reserved=None):
     reserved (#2742; None: not). Never fails the job: visibility only."""
     if not board_ok(folder):
         return
+    board_sweep(folder)
     uid, pid = os.getuid(), os.getpid()
     name = f'{uid}-{pid}.json'
     tmp = os.path.join(folder, f'.{name}.tmp')
@@ -504,22 +505,66 @@ def _quiet_unlink(path):
         pass
 
 
-def _alive(pid, uid):
-    """Whether process pid runs and is user uid's (a pid used again by another user's process is not it)."""
+START_SLACK = 2                     # seconds: /proc/stat's btime is whole seconds
+
+
+def _started(pid):
+    """When process pid started (epoch seconds), or None when /proc cannot tell."""
     try:
-        return os.stat(f'/proc/{pid}').st_uid == uid
+        with open(f'/proc/{pid}/stat', encoding='utf-8', errors='replace') as f:
+            ticks = int(f.read().rsplit(')', 1)[1].split()[19])
+        with open('/proc/stat', encoding='ascii') as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith('btime '))
+        return btime + ticks / os.sysconf('SC_CLK_TCK')
+    except (OSError, ValueError, IndexError, StopIteration):
+        return None
+
+
+def _alive(pid, uid, written=None):
+    """Whether process pid runs and is user uid's (a pid used again by another user's process is not it) and, given
+    when its entry was last written, started before then (a pid the same user's later process got again is not it;
+    a start /proc cannot tell counts as alive)."""
+    try:
+        if os.stat(f'/proc/{pid}').st_uid != uid:
+            return False
     except OSError:
         return False
+    started = None if written is None else _started(pid)
+    return started is None or started <= written + START_SLACK
+
+
+def board_sweep(folder):
+    """Remove this user's entries of processes that are gone. A waiter killed with -9 (or by the OOM killer) never
+    takes its own entry off, and only its user may remove it (sticky folder): every waiting heavy and every
+    `heavy queue` of that user does it here, so a dead entry never stays until the next boot."""
+    uid, me = os.getuid(), os.getpid()
+    try:
+        names = os.listdir(folder)[:BOARD_ENTRIES * 4]
+    except OSError:
+        return
+    for name in names:
+        m = BOARD_NAME_RE.match(name)
+        if not m or int(m.group(1)) != uid or int(m.group(2)) == me:
+            continue
+        path = os.path.join(folder, name)
+        try:
+            written = os.lstat(path).st_mtime
+        except OSError:
+            continue
+        if not _alive(int(m.group(2)), uid, written):
+            _quiet_unlink(path)
 
 
 def board_read(folder, now, skip_uid=None):
     """Every live entry on the board but skip_uid's, oldest first: [{'user', 'kind', 'mb', 'waitedS', 'origin', 'why',
     'passed', 'reserved'}] (#2742; an entry of an older kit has neither: 0 and None); None
     when the board is not there (or not the installer's). An entry counts only when its file is a plain file of the
-    user its name says and that user's process of its pid still runs; one of a process that is gone is the caller's
-    own to remove, else skipped (the folder is emptied at each boot)."""
+    user its name says and that user's process of its pid still runs and started before the entry was last written;
+    one of a process that is gone is the caller's own to remove (board_sweep), else skipped (the folder is emptied at
+    each boot)."""
     if not board_ok(folder):
         return None
+    board_sweep(folder)
     try:
         names = sorted(os.listdir(folder))[:BOARD_ENTRIES * 4]
     except OSError:
@@ -533,9 +578,11 @@ def board_read(folder, now, skip_uid=None):
         if uid == skip_uid:
             continue
         path = os.path.join(folder, name)
-        if not _alive(pid, uid):
-            if uid == os.getuid():
-                _quiet_unlink(path)
+        try:
+            written = os.lstat(path).st_mtime
+        except OSError:
+            continue
+        if not _alive(pid, uid, written):
             continue
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)

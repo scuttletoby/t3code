@@ -310,6 +310,14 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(os.path.exists(gone))
         self.assertEqual(hq.board_read(board, self.clock.now()), [])            # admitted: off the board
         self.assertEqual(hq.status(self.q)['others'], [])
+        # A waiter killed with -9 leaves its entry, and only its own user may remove it: that user's `heavy queue`
+        # does, also when the pid runs again in a process that started after the entry was written (#2773 laptop).
+        reused = os.path.join(board, f'{os.getuid()}-{os.getppid()}.json')
+        with open(reused, 'w') as f:
+            f.write(json.dumps({'v': 1, 'kind': 'old', 'mb': 1, 'since': 0}))
+        os.utime(reused, (1, 1))
+        self.assertEqual(hq.status(self.q)['others'], [])
+        self.assertFalse(os.path.exists(reused))
 
     def test_a_waiting_line_is_printed_again_once_a_minute(self):
         self.host.set_slice(used_mb=4000)
