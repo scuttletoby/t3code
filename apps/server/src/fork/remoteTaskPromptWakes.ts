@@ -17,6 +17,7 @@ import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
+import * as SqlClient from "effect/sql/SqlClient";
 import { HttpClient } from "effect/http";
 
 import * as CommandReceiptStore from "../orchestration-v2/CommandReceiptStore.ts";
@@ -102,6 +103,7 @@ export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* <E, R>(
 ) {
   const projections = yield* ProjectionStore.ProjectionStoreV2;
   const threads = yield* ThreadManagement.ThreadManagementService;
+  const sql = yield* SqlClient.SqlClient;
   const receipts = yield* CommandReceiptStore.CommandReceiptStoreV2;
   const gate = yield* Effect.serviceOption(SlotGate.SlotGate);
   const placeOf = (id: string) => `remote-task-prompt:${id}`;
@@ -205,11 +207,9 @@ export const make = Effect.fn("RemoteTaskPromptWakes.make")(function* <E, R>(
     /** Machines that did not answer this round: not asked again until the next one. */
     down: Set<EnvironmentId>,
   ) {
-    const parent = yield* threads.getThreadRecords(parentThreadId, ["subagents", "runs"]);
+    const parent = yield* PromptWakeRecord.readParent(threads, sql, parentThreadId, taskId);
     if (parent.thread.archivedAt !== null || parent.thread.deletedAt !== null) return;
-    const task = parent.subagents.find(
-      (candidate) => candidate.id === taskId && candidate.origin === "app_owned",
-    );
+    const { task } = parent;
     if (
       task === undefined ||
       task.remoteChild === undefined ||
