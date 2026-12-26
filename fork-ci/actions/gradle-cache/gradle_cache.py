@@ -301,6 +301,27 @@ def release_assets(run, repo, tag):
     return {a['name']: a for a in map(json.loads, filter(None, lines.splitlines()))}
 
 
+def check_new_assets(lock, new, listed):
+    # The asset name omits the group and directory. Only a locked path on that release can explain another SHA.
+    explained = {(release_of(lock, row), asset_name(row)) for row in lock['files']}
+    by_name = {}
+    for row in new:
+        by_name.setdefault(os.path.basename(row['path']), []).append(row)
+    for tag, assets in listed.items():
+        for name in assets or {}:
+            digest, _, filename = name.partition('-')
+            digest = digest.lower()
+            if not SHA_OK.fullmatch(digest) or (tag, name) in explained:
+                continue
+            for row in by_name.get(filename, ()):
+                if digest != row['sha256']:
+                    raise Refused(
+                        f'{row["path"]}: release {tag} already lists {name}, ~/.m2 has {row["sha256"]}. '
+                        'A version is never reused. Retry with the original bytes or publish a new version. '
+                        'If the asset belongs to another path, restore its lock row first.'
+                    )
+
+
 def publish(lock_file, coords, repo, m2=M2, run=None, say=print, max_assets=MAX_ASSETS):
     """Upload first, then the lock: a crash in between leaves assets nobody pins, and the next run only writes the rows.
     Every row is written with its release, so a later change of the lock's "release" moves only new uploads."""
@@ -347,6 +368,9 @@ def publish(lock_file, coords, repo, m2=M2, run=None, say=print, max_assets=MAX_
                       f'{", ".join(unnamed[:10])}{" ..." if len(unnamed) > 10 else ""}. Write into each row the tag '
                       'that holds its asset ("release": "<tag>"), or set the lock\'s "release" back and publish a '
                       'locked version first (README.md "A full release"). Nothing was uploaded and the lock is unchanged')
+    new = [row for row, _, _ in want if row['path'] not in have]
+    if new:
+        check_new_assets(lock, new, listed)
     uploads = []
     for row, src, size in want:
         a = (listed[row['release']] or {}).get(asset_name(row))
@@ -370,7 +394,6 @@ def publish(lock_file, coords, repo, m2=M2, run=None, say=print, max_assets=MAX_
             shutil.copyfile(src, named)
             run(['gh', 'release', 'upload', row['release'], '-R', repo, *(['--clobber'] if clobber else []), named])
             say(f'uploaded {asset_name(row)} to {row["release"]}' + (' (replaced an unfinished or other one)' if clobber else ''))
-    new = [row for row, _, _ in want if row['path'] not in have]
     for row in lock['files']:
         row.setdefault('release', tag)
     lock['files'].extend(new)
