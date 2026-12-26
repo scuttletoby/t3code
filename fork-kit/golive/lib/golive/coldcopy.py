@@ -2305,6 +2305,8 @@ def _run_copy(cfg, adapter, owner_says_go, say, ssh_clients_ok=False, rollout_co
         if code != 0:
             raise journal.Refused('; '.join(failed + result['info']) or 'check refused')
         if result.get('nothing') == 'already-on-target':  # "nothing to do" is the switch's answer, not a copy's
+            if result.get('moveNeedsTarget'):  # follow mode, the pin behind (#2622): a copy moves nothing, so it is
+                cfg = cfg.with_target(result['target'])  # judged as a copy of a T3 that runs its target
             _live_target_problem(cfg, adapter, run)
         elif result.get('nothing'):  # e.g. no database: no live server, nothing to protect
             raise journal.Refused('; '.join(result['info']) or f'nothing to copy ({result["nothing"]})')
@@ -2492,10 +2494,11 @@ def guard(cfg, adapter, run_id):
         return did
 
 
-def main_copy(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False):
+def main_copy(cfg, adapter, here, owner_says_go, out=sys.stdout, err=sys.stderr, ssh_clients_ok=False, target=None):
     if not here:
         unit = f't3-golive-copy-{_stamp().lower()}'
-        argv = ([KIT_BIN, 'copy', '--here'] + (['--owner-says-go'] if owner_says_go else [])
+        argv = ([KIT_BIN, 'copy', '--here'] + (['--target', target] if target is not None else [])
+                + (['--owner-says-go'] if owner_says_go else [])
                 + (['--ssh-clients-ok'] if ssh_clients_ok else []))
         try:
             adapter.run_detached(unit, argv)
