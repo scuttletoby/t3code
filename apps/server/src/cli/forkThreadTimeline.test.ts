@@ -21,6 +21,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
@@ -849,7 +850,8 @@ it.layer(
       yield* show.pipe(
         connect((tool, args) =>
           Effect.gen(function* () {
-            assert.deepEqual((yield* store.verify(tokens[0]!)).scopes, ["orchestration:read"]);
+            const session = yield* store.verify(tokens[0]!).pipe(Effect.orDie);
+            assert.deepEqual(session.scopes, ["orchestration:read"]);
             return yield* server.sessionCall(tool, args);
           }),
         ),
@@ -886,23 +888,24 @@ it.layer(
         peerLink: false,
         client: { deviceType: "bot" },
       });
-      let nested = false;
-      yield* show.pipe(
+      const started = yield* Deferred.make<void>();
+      const resume = yield* Deferred.make<void>();
+      const first = yield* show.pipe(
         connect((tool, args) =>
           Effect.gen(function* () {
-            if (!nested) {
-              nested = true;
-              yield* show.pipe(connect());
-              yield* store.verify(tokens[0]!);
-              assert.equal(
-                (yield* Effect.flip(store.verify(tokens[1]!)))._tag,
-                "SessionTokenRevokedError",
-              );
-            }
+            yield* Deferred.succeed(started, undefined);
+            yield* Deferred.await(resume);
             return yield* server.sessionCall(tool, args);
           }),
         ),
+        Effect.forkChild,
       );
+      yield* Deferred.await(started);
+      yield* show.pipe(connect());
+      yield* store.verify(tokens[0]!);
+      assert.equal((yield* Effect.flip(store.verify(tokens[1]!)))._tag, "SessionTokenRevokedError");
+      yield* Deferred.succeed(resume, undefined);
+      yield* Fiber.join(first);
       yield* TestClock.adjust("29 days");
       yield* store.verify(old.token);
     }),
