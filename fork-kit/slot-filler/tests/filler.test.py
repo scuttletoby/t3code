@@ -6958,6 +6958,12 @@ MUTATIONS = {
     'memory: a live start counts until its task ends': (
         " or (sane(rec.get('startedAt')) and live(rec))", "",
         'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
+    'memory: only a settled Claude child is left to the kit': (
+        "claude and not young(rec.get('startedAt'))", "not young(rec.get('startedAt'))",
+        'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
+    'memory: only a kit of tier full holds a settled child\'s growth': (
+        "and isinstance(r, dict) and r.get('kitTier') == 'full')", ")",
+        'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
     'memory: an older linked T3 with no memory is placed by its count': (
         "elif a.get('noMemory') is True:", "elif False:",
         'Memory.test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count'),
@@ -6972,13 +6978,13 @@ MUTATIONS = {
         "            d.pop('needsUnsure', None)\n", "",
         'FixRed.test_a_guessed_workflow_push_need_that_gh_confirms_is_kept_for_good'),
     'memory: this machine\'s pressure is the capacity rule\'s level': (
-        "'swapTotalMb': vals.get('SwapTotal'), 'pressure': heavy_level(heavy, timeout)}", "'swapTotalMb': vals.get('SwapTotal'), 'pressure': 'none'}",
+        "'pressure': pressure, 'kitTier': tier}", "'pressure': 'none', 'kitTier': tier}",
         'Memory.test_this_machine_is_read_from_meminfo_and_the_capacity_rules_level'),
     'memory: the level is the agent group\'s': (
         "[path, 'facts', '--kind', HEAVY_KINDS['writer']]", "[path, 'facts']",
         'Memory.test_this_machines_level_is_the_agent_groups_not_a_jobs'),
     'memory: a kit that could not answer gives no level': (
-        "    if r.returncode not in (0, 75):\n        return None\n", "",
+        "    if r.returncode not in (0, 75):\n        return None, None\n", "",
         'Memory.test_this_machine_is_read_from_meminfo_and_the_capacity_rules_level'),
     'memory: no level from the kit reads this machine\'s PSI': (
         "        r['pressure'] = psi_level(psi)\n", "        pass\n",
@@ -7648,10 +7654,11 @@ class Memory(Base):
         with open(os.path.join(self.q, 'started', iid + '.json')) as f:
             return json.load(f)['machine']
 
-    def old_record(self, iid, seconds_ago, task='task-old', kind='writer', machine='local'):
+    def old_record(self, iid, seconds_ago, task='task-old', kind='writer', machine='local', provider=None):
         at = NOW - datetime.timedelta(seconds=seconds_ago)
-        self.write(f'queue/started/{iid}.json', json.dumps({
-            'id': iid, 'kind': kind, 'taskId': task, 'machine': machine, 'startedAt': sf.iso(at)}))
+        self.write(f'queue/started/{iid}.json', json.dumps(dict({
+            'id': iid, 'kind': kind, 'taskId': task, 'machine': machine, 'startedAt': sf.iso(at)},
+            **({'chosenModel': {'provider': provider}} if provider else {}))))
 
     def test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start(self):
         for i in range(1, 9):
@@ -7958,6 +7965,33 @@ class Memory(Base):
             c.update(status='completed', live=False)
         self.run_filler()
         self.assertEqual(new(), ['w1', 'w2'])                # 8000 - 2 x 1536 - 1536 - 1024 = 2368, then 832
+
+        # The host kit keeps room for a settled Claude child's growth, so its cost counts 0 there; else in full
+        rule = {'capacity': {'writer': {'command': ['cap', '1536']}}}
+        host, linked = dict(rule, host='desk'), {'environmentId': 'env-north', 'host': 'desk'}
+        for case, provider, ago, tier, machines, name, kind, mb in (
+                ('Claude, tier full', 'claude', 130, 'full', {'local': rule}, 'local', 'writer', 0),
+                ('young', 'claude', 30, 'full', {'local': rule}, 'local', 'writer', 1536),
+                ('Codex: one scope for all', 'codex', 130, 'full', {'local': rule}, 'local', 'writer', 1536),
+                ('Antigravity: no scope', 'antigravity', 130, 'full', {'local': rule}, 'local', 'writer', 1536),
+                ('an old record without its provider', None, 130, 'full', {'local': rule}, 'local', 'writer', 1536),
+                ('no kit, or it is slow', 'claude', 130, None, {'local': rule}, 'local', 'writer', 1536),
+                ('another tier', 'claude', 130, 'machine', {'local': rule}, 'local', 'writer', 1536),
+                ('no capacity rule', 'claude', 130, 'full', {'local': {}}, 'local', 'writer', 1536),
+                ('no rule for the kind that starts', 'claude', 130, 'full', {'local': rule}, 'local', 'lens', 1536),
+                ('a linked machine', 'claude', 130, 'full', {'north': dict(rule, **linked)}, 'north', 'writer', 1536),
+                ('a start on a linked machine of the same host', 'claude', 130, 'full',
+                 {'local': host, 'north': linked}, 'north', 'writer', 1536)):
+            with self.subTest(case):
+                self.cfg['machines'] = machines
+                self.w.local_memory['kitTier'] = tier
+                self.w.api.mem = {'env-north': {'availableMb': 8000, 'pressure': 'none', 'kitTier': 'full'}}
+                shutil.rmtree(os.path.join(self.q, 'started'))
+                self.old_record('old', ago, provider=provider, machine=next(iter(machines)))
+                self.w.api.live = [{'taskId': 'task-old', 'status': 'running', 'live': True}]
+                f = sf.Filler(self.cfg, self.w)
+                f.read_pending(f.children())
+                self.assertEqual(f.pending_mb(name, kind), mb)
 
     def test_a_live_writer_under_the_old_parent_still_reserves_its_cost_after_a_handover(self):
         self.w.api.mem = {}
@@ -8365,9 +8399,11 @@ class Memory(Base):
     def test_this_machine_is_read_from_meminfo_and_the_capacity_rules_level(self):
         mi = self.write('proc/meminfo', 'MemTotal:       16384000 kB\nMemFree:  100 kB\nMemAvailable:    8192000 kB\n'
                         'SwapTotal:       4194304 kB\nSwapFree:        2097152 kB\n')
-        heavy = self.heavy('[ "$*" = "facts --kind agent-writer" ] || exit 2\necho \'{"level": "ok"}\'\n')
+        heavy = self.heavy('[ "$*" = "facts --kind agent-writer" ] || exit 2\n'
+                           'echo \'{"level": "ok", "tier": "full"}\'\n')
         self.assertEqual(sf.read_local_memory(mi, heavy), {'availableMb': 8000, 'totalMb': 16000, 'swapFreeMb': 2048,
-                                                           'swapTotalMb': 4096, 'pressure': 'none'})
+                                                           'swapTotalMb': 4096, 'pressure': 'none',
+                                                           'kitTier': 'full'})
         for level in ('elevated', 'severe'):                  # heavy exits 75 when busy: its level still holds
             heavy = self.heavy(f"echo '{{\"level\": \"{level}\"}}'; exit 75\n")
             self.assertEqual(sf.read_local_memory(mi, heavy)['pressure'], level)
@@ -8377,8 +8413,9 @@ class Memory(Base):
         psi = self.write('proc/pressure/memory', 'some avg10=12.00 avg60=1.00 avg300=0.00 total=9\n'
                          'full avg10=0.00 avg60=0.00 avg300=0.00 total=1\n')
         for body in ("echo '{}'", 'echo \'{"level": "calm"}\'', 'echo []', 'echo not json', 'exit 1',
-                     'echo \'{"level": "ok"}\'; exit 1'):     # 1: it could not answer, whatever it printed
+                     'echo \'{"level": "ok", "tier": "full"}\'; exit 1'):     # 1: it could not answer
             with self.subTest(body):
+                self.assertIsNone(sf.read_local_memory(mi, self.heavy(body + '\n'), gone)['kitTier'])
                 self.assertIsNone(sf.read_local_memory(mi, self.heavy(body + '\n'), gone)['pressure'])
                 self.assertEqual(sf.read_local_memory(mi, self.heavy(body + '\n'), psi)['pressure'], 'elevated')
         self.assertIsNone(sf.read_local_memory(mi, gone, gone)['pressure'])

@@ -1432,6 +1432,9 @@ Default kinds in the fork kit (`normal-review`, `critical-review-second`, `write
 - **A pending reservation left by a crash:** it is read from the record's or marker's own time, so it ends after
   settleSeconds (or at once when the task has ended, or when its time is more than 60 s ahead); it never blocks for
   good.
+- **The host kit stops answering, or its tier is not `full`:** settled Claude children count their full cost again
+  from that reading on, and 0 again once it answers. Nothing is stored, so a restart or a stop half-way changes
+  nothing; a start record without its provider (an old one) counts in full.
 - **A reading that fails** (this machine's `/proc/meminfo`, or one linked machine's): that machine is skipped for
   that run only; the others still fill.
 
@@ -1472,12 +1475,16 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
   starts are priced when asked, after the machine's reading, so they count at the same cost as a new start there.
 - `pending`: the cost of each start on that machine whose task is still live, until that task ends (a task that
   runs on under the old parent after a handover too). A writer's memory comes late (its tests run minutes after it
-  starts) and the reading cannot tell which task uses what, so its early use counts twice, the safe side. A live child counts twice on purpose: its cost stays pending and its
-  own use is in the reading too. So after the first fill (about `(available - floor) / cost` writers), refills run
-  at about half that rate until counted tasks end: slow, not a stall. A start whose task T3 does not show yet (its started record or
-  in-flight marker) counts for `memory.settleSeconds` (default 120). A record whose task ended, one older than that
-  whose task T3 does not show live, and one more than 60 s in the future (a wrong clock) count for nothing, so a
-  crash never leaves a reservation that blocks for good.
+  starts) and the reading cannot tell which task uses what, so its cost stays pending while its own use is in the
+  reading too: counted twice, the safe side. One exception: a live child older than `memory.settleSeconds` counts 0
+  where the host kit already keeps room for its growth (its usual use, and the largest growths of all agents) and the
+  start must pass that kit too. All of these must hold, else its full cost counts as before: it runs on this machine;
+  the machine has a `capacity` rule for the kind that would start; `heavy facts` answered for this reading with tier
+  `full`; and its start record says it is a Claude child (Codex children share one scope, so the kit keeps one growth
+  for all of them, and Antigravity children have no scope, so it keeps none). A start whose task T3 does not show
+  yet (its started record or in-flight marker) counts for `memory.settleSeconds` (default 120). A record whose task
+  ended, one older than that whose task T3 does not show live, and one more than 60 s in the future (a wrong clock)
+  count for nothing, so a crash never leaves a reservation that blocks for good.
 - `floor`: `memoryFloorMb` of the machine, else `memory.floorMb` (default 1024): memory every start leaves. Swap
   (where the machine has swap: free swap at least the floor or half the swap) counts only with memory pressure, as
   the machine rule says: low swap beside this machine's level ok is cold pages and starts go on; low swap with the
