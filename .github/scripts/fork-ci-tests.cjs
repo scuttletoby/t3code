@@ -421,6 +421,61 @@ function expectedSeconds(files, weights, jobs) {
   return Math.max(each.reduce((total, seconds) => total + seconds, 0) / jobs, ...each, 0);
 }
 
+// Replay the two ordinary parts only. Keep scripts in workflows and charge each tooling test
+// in start order, even a pinned one. Compare total work before estimating four-worker wall time.
+function shadowPlan(tooling, scripts, entries, canMove) {
+  const weights = new Map(entries.map(({ file, weight }) => [file, weight ?? UNWEIGHTED]));
+  const kit = [];
+  const workflow = [...scripts];
+  const pinned = [];
+  let kitLoad = 0;
+  let workflowLoad = scripts.reduce((sum, file) => sum + weights.get(file), 0);
+  for (const file of order(tooling, entries)) {
+    const movable = canMove(file);
+    if (!movable) pinned.push(file);
+    if (movable && kitLoad > workflowLoad) {
+      workflow.push(file);
+      workflowLoad += weights.get(file);
+    } else {
+      kit.push(file);
+      kitLoad += weights.get(file);
+    }
+  }
+  const side = (before, after) => ({
+    files: order(after, entries),
+    currentSeconds: expectedSeconds(before, weights, 4),
+    shadowSeconds: expectedSeconds(after, weights, 4),
+  });
+  return { tooling_tests: side(tooling, kit), workflows: side(scripts, workflow), pinned };
+}
+
+// Observations only, after the real records are written. No other job or attempt supplies state.
+// Use this call's prefixes and their complement, so a change to just one call shows up as disagreement.
+function logShadow(to, sha, parts, entries, present, selected) {
+  if (to.job !== "tooling_tests" && to.job !== "workflows") return;
+  try {
+    const tooling = [];
+    const scripts = [];
+    for (const { file, runBy } of entries) {
+      if (runBy || !present.includes(file) || (selected && !selected.has(file))) continue;
+      const isTooling = inPart(file, parts) === (to.job === "tooling_tests");
+      (isTooling ? tooling : scripts).push(file);
+    }
+    // A new or edited test stays pinned until this version has passed in the other checkout.
+    const proven = new Set((readFile(".github/fork-ci-workflows.sha256") ?? "").split("\n"));
+    const plan = shadowPlan(tooling, scripts, entries, (file) => {
+      const digest = crypto
+        .createHash("sha256")
+        .update(fs.readFileSync(path.join(ROOT, file)))
+        .digest("hex");
+      return proven.has(`${digest}  ${file}`);
+    });
+    console.log("Tooling shadow " + JSON.stringify({ sha, attempt: to.run_attempt, ...plan }));
+  } catch {
+    console.log("Tooling shadow unavailable");
+  }
+}
+
 // A warning (null: none) when a shard took more than twice its expected time and over a minute more. Each weight is
 // judged at the shard's own speed (runSpeed()), so a slowdown all its tests share (a slow runner, or a change that
 // slows them all) is no stale weight: without this, only the job's time limit would show it. A runner can be slow,
@@ -1600,14 +1655,16 @@ async function main(
       }
     // `every`: what a full run records; `all`: what this run must (the selected ones). fork-ci-result checks both.
     const every = expectedKeys(listed, everyPresent, readFile);
+    const sha = headSha();
     writeRecords(to, `part-${index}of${count}-${parts.join("_") || "all"}`, {
-      sha: headSha(),
+      sha,
       call: { parts, shard: `${index}/${count}` },
       every,
       all: selected ? every.filter((key) => selected.has(keyFile(key))) : every,
       owed: mine.map((file) => runKey(file)).toSorted(),
       results: records,
     });
+    logShadow(to, sha, parts, listed, everyPresent, selected);
   }
   for (const { file, note } of judged.stale)
     console.log(`::warning file=${file}::${note} in ${entryFile(file)}`);
@@ -1703,6 +1760,7 @@ module.exports = {
   judge,
   prChanges,
   expectedSeconds,
+  shadowPlan,
   slowNote,
   findTests,
   presentTests,
