@@ -329,6 +329,7 @@
       "default": "./src/state/revisionedQuery.ts"
     },
     "./state/thread-roles": "./src/state/threadRoles.ts",
+    "./fork/mcp-profile-pick": "./src/fork/mcpProfilePick.ts",
     "./state/auth": {
       "types": "./src/state/auth.ts",
       "default": "./src/state/auth.ts"

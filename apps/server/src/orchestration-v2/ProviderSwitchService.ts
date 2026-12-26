@@ -12,6 +12,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
+import * as ForkMcpProfileSwitch from "../fork/mcpProfileSwitchCheck.ts"; // Fork (MCP profiles)
 import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import {
   decideProviderSessionTransition,
@@ -60,6 +61,7 @@ export const layer: Layer.Layer<
   ProviderSwitchServiceV2,
   Effect.gen(function* () {
     const adapters = yield* ProviderAdapterRegistry.ProviderAdapterRegistryV2;
+    const forkSwitch = yield* ForkMcpProfileSwitch.switchCheck; // Fork (MCP profiles): never onto a provider that cannot run the thread's profile
     return ProviderSwitchServiceV2.of({
       plan: Effect.fn("ProviderSwitchService.plan")(
         function* ({ projection, targetModelSelection }) {
@@ -83,6 +85,7 @@ export const layer: Layer.Layer<
           const currentInstance = yield* Effect.option(getMetadata(current.instanceId));
           const targetInstance = yield* Effect.option(getMetadata(targetModelSelection.instanceId));
           const targetAdapter = yield* Effect.option(adapters.get(targetModelSelection.instanceId));
+          yield* forkSwitch(projection, currentInstance, targetInstance, targetModelSelection); // Fork (MCP profiles)
           const currentSessions = projection.providerSessions
             .filter((session) => session.providerInstanceId === current.instanceId)
             .toSorted(

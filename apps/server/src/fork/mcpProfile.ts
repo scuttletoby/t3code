@@ -1,23 +1,24 @@
 /**
  * Fork: which MCP profile a thread gets. The pure resolver lives in
- * packages/contracts/src/mcpProfileResolve.ts (re-exported here). This file keeps what only the
- * server needs: each T3 toolkit's group and the drivers that apply a profile's outside servers.
+ * packages/contracts/src/mcpProfileResolve.ts and the drivers that can run a profile in
+ * mcpProfileDrivers.ts (both re-exported here, the clients' model pickers read the same rule).
+ * This file keeps what only the server needs: each T3 toolkit's group.
  * The adapters, the turn check and the T3 tool filter (mcpT3ToolRule.ts) use it.
  */
 import {
-  MCP_BUILTIN_TOOLS_NONE,
-  MCP_PROFILE_ALL,
   MCP_T3_UNGROUPED_TOOLS,
-  type McpProfileResolved,
   type McpT3ToolGroup,
   ProviderDriverKind,
 } from "@t3tools/contracts";
 
 export {
+  MCP_PROFILE_DRIVERS,
   MCP_PROFILE_MAX_LINEAGE,
+  builtinToolsNoneRefusal,
   carryMcpProfile,
   isEveryMcpTool,
   isWithinMcpProfile,
+  mcpProfileDriverRefusal,
   mcpProfileWiderParts,
   mcpStarterPickWithin,
   readCarried,
@@ -191,57 +192,6 @@ export function mcpT3ToolGroup(
     ? MCP_T3_TOOLKIT_GROUPS[toolkit]
     : undefined;
   return group ?? MCP_T3_TOOL_NOT_ALLOWED;
-}
-
-/**
- * The drivers that apply a profile's outside servers: Claude (fork/claudeMcpProfile.ts) and Codex
- * (fork/codexMcpProfile.ts). Any other provider would give a thread every outside MCP server, so a
- * turn there whose profile leaves one out is refused as it starts (fork/mcpProfileTurnCheck.ts).
- * T3 tool groups apply on every driver (mcpT3ToolRule.ts).
- */
-export const MCP_PROFILE_DRIVERS: ReadonlySet<ProviderDriverKind> = new Set([
-  ProviderDriverKind.make("claudeAgent"),
-  ProviderDriverKind.make("codex"),
-]);
-
-/**
- * The refusal of a turn whose profile has `builtinTools: "none"` on a driver that cannot drop its
- * built-in tools: only Claude does (claudeMcpProfile.ts), so every other driver refuses, never
- * runs the thread with its shell, file and web tools.
- */
-export const builtinToolsNoneRefusal = (profileName: string, driver: string): string =>
-  `This thread's MCP profile "${profileName}" has builtinTools "${MCP_BUILTIN_TOOLS_NONE}" (no shell, file or web tools), and ${driver} cannot run a thread without its built-in tools (only Claude can), so this turn was not started. Switch the thread to a Claude instance, or pick a profile without builtinTools "${MCP_BUILTIN_TOOLS_NONE}" (such as "${MCP_PROFILE_ALL}") for this thread in Settings.`;
-
-const outsideServersRefusal = (
-  resolved: McpProfileResolved,
-  driver: ProviderDriverKind,
-  instanceId: string,
-): string => {
-  // A parent's profile (here, or the one another machine carried) can cut even `all` down.
-  const profile = resolved.narrowedByParent
-    ? `("${resolved.name}", cut down to its parent thread's)`
-    : `"${resolved.name}"`;
-  return `This thread's MCP profile ${profile} leaves out some outside MCP servers, and ${driver} (provider instance ${instanceId}) does not apply a profile's outside servers (only Claude and Codex do), so this turn was not started: it would get every outside MCP server. Switch the thread to a Claude or Codex instance, or pick "${MCP_PROFILE_ALL}" (or a profile whose servers are "all") for this thread in Settings.`;
-};
-
-/**
- * Why a turn of a thread with this profile cannot run on `driver`, or null when it can. One rule
- * for the turn check (mcpProfileTurnCheck.ts) and the handoff's pick of a new session's provider
- * (handoff/handoffOwner.ts), so a handoff never moves a thread where every turn is refused.
- */
-export function mcpProfileDriverRefusal(
-  resolved: McpProfileResolved,
-  driver: ProviderDriverKind,
-  instanceId: string,
-): string | null {
-  if (
-    resolved.profile.builtinTools === MCP_BUILTIN_TOOLS_NONE &&
-    driver !== ProviderDriverKind.make("claudeAgent")
-  ) {
-    return builtinToolsNoneRefusal(resolved.name, driver);
-  }
-  if (MCP_PROFILE_DRIVERS.has(driver) || resolved.profile.servers === "all") return null;
-  return outsideServersRefusal(resolved, driver, instanceId);
 }
 
 /**

@@ -130,6 +130,7 @@ export * from "./forkUsageLimitsDisplay.ts";
 export * from "./handoff.ts";
 export * from "./mcpProfile.ts";
 export * from "./mcpProfileResolve.ts";
+export * from "./mcpProfileDrivers.ts";
 export * from "./modelPolicy.ts";
 export * from "./placement.ts";
 export * from "./playtest.ts";

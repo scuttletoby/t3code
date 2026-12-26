@@ -6,6 +6,7 @@ import type { Dispatch } from "react";
 import type { ComposerThreadTarget, DraftSessionState } from "../../composerDraftStore";
 import { useStableCallback } from "../../hooks/useStableCallback";
 import { useApplyThreadModelPick } from "./useApplyThreadModelPick";
+import * as ForkMcpPick from "../fork/mcpProfile/mcpProfilePick"; // Fork (MCP profiles)
 import {
   type EnvironmentId,
   type ModelSelection,
@@ -131,6 +132,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
       : null,
     messages,
   );
+  const forkReason = ForkMcpPick.useReason(activeThread, providerStatuses, getModelDisabledReason); // Fork (MCP profiles)
 
   const onProviderModelSelect = (
     instanceId: ProviderInstanceId,
@@ -296,6 +298,7 @@ export function useComposerSelection(input: ComposerSelectionInput) {
   };
   return {
     getModelDisabledReason,
+    ...ForkMcpPick.reasonProps(forkReason), // Fork (MCP profiles): after upstream's own
     handleRuntimeModeChangeStable,
     onEnvModeChangeStable,
     onProviderModelSelectStable,

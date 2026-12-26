@@ -42,6 +42,7 @@ import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LimitResumeAccount from "./limitResumeAccount.ts";
+import * as McpProfileSwitchCheck from "./mcpProfileSwitchCheck.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
@@ -174,9 +175,13 @@ export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot.layer.pipe(
 /**
  * Right below upstream's orchestration layer in server.ts, so every turn reads its adapter from it
  * (fork/mcpProfileTurnCheck.ts): off Claude it refuses a profile that leaves out an outside server
- * and fixes the turn's T3 tool groups. holdWork.boot.test.ts checks the reads go through it.
+ * and fixes the turn's T3 tool groups. holdWork.boot.test.ts checks the reads go through it. The
+ * provider switch plan built there reads the switch check (fork/mcpProfileSwitchCheck.ts) too.
  */
-export const mcpProfileTurnCheck = McpProfileTurnCheck.layer;
+export const mcpProfileTurnCheck = Layer.merge(
+  McpProfileTurnCheck.layer,
+  McpProfileSwitchCheck.layer,
+);
 
 /** In the routes, after upstream's follower of tasks in linked environments. */
 export const layerRoutes = Layer.mergeAll(
