@@ -6,9 +6,8 @@ itself (a pass), the full hook passes too; everywhere else it runs the hook file
 
   node .github/scripts/fork-ci-tests.cjs fork-kit/agent-guards/tests/fast.test.py
 """
-import importlib, importlib.machinery, importlib.util, json, marshal, os, py_compile, re, shutil, subprocess, sys
+import importlib, importlib.machinery, importlib.util, json, marshal, os, py_compile, shutil, subprocess, sys
 import signal, tempfile, threading, time, types, unittest
-from unittest import mock
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -122,6 +121,8 @@ class RuleContractTest(unittest.TestCase):
             self.assertFalse(fast.rule(event(cmd), {}), cmd)
         self.assertTrue(fast.rule(event('git stash', 'Read'), {}))
         self.assertTrue(fast.rule(event('ls -la'), {}))
+        self.assertTrue(fast.rule(event('rg needle src/lib', cwd='/work/project'), {}))
+        self.assertFalse(fast.rule(event('find .', cwd='/home/'), {}))
 
     def test_a_read_or_grep_naming_a_secret_file_goes_to_the_hook(self):
         """#870: rule-guard reads Read and Grep too; the fast path passes only a path that names no secret file."""
@@ -172,6 +173,7 @@ class RuleContractTest(unittest.TestCase):
     def test_the_fast_read_words_hold_every_program_the_guard_reads_with(self):
         fx.use_machine(fx.NO_MACHINE)
         g = fx.load_hook('rule-guard')
+        self.assertEqual(fast.SEARCH_WORDS, g.SEARCHES)
         for word in sorted(g.READERS | g.STDIN_READERS | {'cp', 'dd'}):
             with self.subTest(word=word):
                 self.assertTrue(fast.READ_WORDS.search(f'{word} x*'), word)
@@ -179,9 +181,11 @@ class RuleContractTest(unittest.TestCase):
     def test_the_machines_names_are_words_too(self):
         with tempfile.TemporaryDirectory() as d:
             fx.use_machine(fx.machine_file(d, {'ruleGuard': {
+                'wideSearchRoots': ['/', '/home', '/Users', '/mnt/shared'],
                 't3Names': ['t3dev'], 'heavyCommands': [{'words': ['make'], 'scopedBy': [], 'why': 'all'}],
                 'testJobs': True, 'typecheckJobs': True}}))
             try:
+                self.assertFalse(fast.rule(event('find shared', cwd='/mnt'), {}))
                 self.assertFalse(fast.rule(event('t3dev serve'), {}))
                 self.assertFalse(fast.rule(event('make'), {}))
                 self.assertFalse(fast.rule(event('cd a && pytest -q'), {}))   # testJobs on: test runs go to the hook

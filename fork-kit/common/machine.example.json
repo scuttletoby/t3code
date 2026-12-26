@@ -166,6 +166,7 @@
       "issueLabels": { "example-owner/repo": ["type:", "size:", "area:"] },
       "issueDuplicates": ["example-owner/repo"],
       "issueCheckedRepos": [{ "repo": "example-owner/repo", "use": "example issue new" }],
+      "wideSearchRoots": ["/", "/home", "/Users"],
       "sharedUnits": [
         "ci.slice",
         "heavy.slice",

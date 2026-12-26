@@ -129,6 +129,7 @@ def leak(data, env):
 # cgroup.freeze file: unitFreeze (12-19). sed: sedLink, sedVar; mv: mvMode (#2389); docker: dbVolume (#2646)
 RULE_WORDS = ('git', 'gh', 'curl', 'wget', 'npx', 'bunx', 'pnpm', 'npm', 'bun', 'yarn', 'vp', 'rm', 'systemctl',
               'busctl', 'gdbus', 'dbus-send', 'cgroup.freeze', 'sed', 'mv', 'docker')
+SEARCH_WORDS = {'find', 'bfs', 'grep', 'egrep', 'fgrep', 'rg', 'fd', 'ag'}
 # secretRead (#870): a command or a Read/Grep path with none of these in it (any case) names no secrets or key file
 # by its name; a glob or a brace (`.e*`, `{.env,x}`) may name one, in a path or with a program that reads files
 SECRET_HINT = re.compile(r'\.env|\.ssh|id_|\.pem|\.key|\.p12|\.pfx|\.ppk|\.jks|keystore|netrc|credentials|pgpass|'
@@ -176,6 +177,12 @@ def rule(data, env):
     if settings['typecheckJobs']:   # type checks too, where they must run as heavy jobs
         words |= {r['words'][0] for r in settings['typecheckCommands']}
     plain = cmd.replace('\\\n', '').replace('\\', '').replace("'", '').replace('"', '')
+    # wideSearch (#2783): include the search programs in the same scan only for a possible wide start.
+    # A custom root could be a relative child of the working directory.
+    if (settings['wideSearchRoots'] != config.SEARCH_ROOTS or '..' in plain
+            or ('/' in plain and re.search(r'(?<![\w.-])/', plain))
+            or os.path.normpath(ev.get('cwd') or '.').replace('//', '/') in config.SEARCH_ROOTS):
+        words.update(SEARCH_WORDS)
     found = re.compile(r'(?<![A-Za-z0-9_.-])(' + '|'.join(re.escape(w) for w in sorted(words)) + r')(?![A-Za-z0-9_-])')
     return ('<<' not in plain and not found.search(plain) and not SECRET_HINT.search(plain)
             and not (GLOB.search(plain) and READ_WORDS.search(plain)))

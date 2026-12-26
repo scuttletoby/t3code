@@ -88,7 +88,7 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             `/build` and `"$WT"` the folder rm runs in.
   secretRead (#870) a program that prints a file's text (READERS: cat, head, less, grep, sed, awk, jq, base64, rev,
             zcat, ...; `grep -q|-c|-l|-L` print none of it) given a secrets or key file as a file operand (not the
-            pattern, program or filter of a grep, sed, awk or jq: reader_files) or a `<` (also tee and tr), `cp
+            pattern, program or filter of a grep, sed, awk or jq: reader_args) or a `<` (also tee and tr), `cp
             FILE /dev/stdout`, `dd if=FILE` and `$(< FILE)` (secret_file, in any case and as a backup copy like
             `.env~`, `x.key.bak`: `.env`, `.env.*`, `*.env` but not a template like `.env.example` or a `.d.ts`; a
             private ssh key, `id_*` or any file in `.ssh` but `*.pub`, known_hosts, config, authorized_keys;
@@ -149,6 +149,9 @@ written with an unquoted heredoc each happened once). One pattern each, every re
             Read in the text of each start: the Agent tool's prompt, delegate_task's task, t3_thread_launch's message,
             create_threads' prompts and schedule_task's prompt. The rule is fork-kit/common/load_gate.py, which the
             slot filler's item check uses too; a code span or a fenced block is a quote and passes.
+  wideSearch (#2783) find, bfs, recursive grep, rg, fd or ag starting at a ruleGuard.wideSearchRoots folder
+            (/, /home or /Users by default), locally or over ssh. A maximum depth of 0 to 3 passes for find, bfs,
+            rg and fd. A timeout or a filesystem boundary still leaves the disk busy.
   dbVolume  (#2646) `docker run|create` (also `docker container run|create`) of a MariaDB or MySQL image (`mariadb`,
             `mysql`, `mysql/mysql-server`, any registry or tag) whose /var/lib/mysql becomes an anonymous volume: no
             mount there, `-v /var/lib/mysql`, or `--mount type=volume` without a source. The image declares the
@@ -206,7 +209,7 @@ NAME = 'rule-guard'
 # ruleGuard.directMergeRepos are still taken and do nothing, so a machine file that lists them stays valid
 RULES = ('ciSkip', 'gitStash', 't3Cli', 'upstream', 'heavy', 'heredoc', 'prMerge', 'rmVar', 'secretRead',
          'issueLabels', 'issueDuplicates', 'unitFreeze', 'issueFiling', 'ciRerun', 'runCancel',
-         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume')
+         'sedLink', 'sedVar', 'mvMode', 'loadGate', 'dbVolume', 'wideSearch')
 
 
 # the built-in defaults, for a copy without the kit's lib (config.SPEC['ruleGuard'] is the same: rule-guard.test.py)
@@ -224,6 +227,7 @@ FALLBACK = {'off': [], 'upstreamRepos': [], 't3Names': ['t3'], 't3Binaries': [],
     {'words': ['vp', 'run', '--recursive', 'typecheck'], 'scopedBy': ['--filter'], 'why': 'a whole-repo typecheck'},
     {'words': ['vp', 'check'], 'scopedBy': [], 'why': 'a whole-repo check'}],
     'issueLabels': {}, 'issueDuplicates': [], 'directMergeRepos': [], 'issueCheckedRepos': [],
+    'wideSearchRoots': ['/', '/home', '/Users'],
     'sharedUnits': ['ci.slice', 'heavy.slice', '*runner*', '*merge-queue*'],
     'testJobs': False, 'testKind': 'test', 'testMb': 768,
     'testCommands': [{'words': [w]} for w in ('vitest', 'jest', 'mocha', 'pytest', 'py.test')] + [
@@ -259,6 +263,8 @@ if _NO_HEAVY:
     SETTINGS_PROBLEM = '; '.join(filter(None, [SETTINGS_PROBLEM, ', '.join(f'ruleGuard.{p}' for p in _NO_HEAVY)
                                                + ' is on, but no `heavy` is on PATH, so its fix cannot run: off']))
 OFF = set(SETTINGS['off'])
+SEARCH_ROOTS = {'/' + os.path.normpath(p).lstrip('/')
+                for p in SETTINGS.get('wideSearchRoots', FALLBACK['wideSearchRoots'])}
 HID = '\x00'   # text the guard cannot know ($X, ${..}, the output of $(..)), as part of a word
 MAX_DEPTH = 20
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh', 'su', 'runuser'}
@@ -280,6 +286,9 @@ WRAPPERS = {   # a command follows them; value: their one-letter flags that take
     'flock': 'wEc', 'numactl': 'CNmpiu', 'doas': 'uCa', 'runuser': 'ugGwsc', 'systemd-run': 'puEMH', 'unbuffer': '',
     'chronic': '', 'heavy': '', 'xargs': 'adEILnPs'}
 LONG_VALUES = {'heavy': {'--wait', '--kind', '--mb', '--measure', '--stall', '--step'}, 'env': {'--unset', '--chdir'},
+               'timeout': {'--signal', '--kill-after'}, 'nice': {'--adjustment'},
+               'ionice': {'--class', '--classdata', '--pid', '--pgid', '--uid'},
+               'sudo': {'--user', '--group', '--host', '--chdir', '--prompt', '--command-timeout'},
                'systemd-run': {'--unit', '--slice', '--description', '--property', '--setenv', '--uid', '--gid',
                                '--working-directory', '--nice', '--host', '--machine', '--service-type',
                                '--on-active', '--on-boot', '--on-startup', '--on-unit-active', '--on-unit-inactive',
@@ -358,7 +367,11 @@ PATTERN_FIRST = {
     **dict.fromkeys(('grep', 'egrep', 'fgrep', 'zgrep'), ('ABCDdefm', 'ef', 'f', _GREP_LONG, {'--regexp', '--file'},
                                                           {'--file'})),
     'rg': ('ABCdEefgjMmrTt', 'ef', 'f', _RG_LONG, {'--regexp', '--file'}, {'--file'}),
-    'ag': ('ABCGgmp', '', '', _RG_LONG, set(), set()),
+    'ag': ('ABCGgmp', 'g', '', _RG_LONG | {'--depth', '--ignore', '--ignore-dir', '--ignore-file', '--file-search-regex'},
+           {'--file-search-regex'}, set()),
+    'fd': ('dEeSjtc', '', '', {'--max-depth', '--min-depth', '--exact-depth', '--extension', '--exclude', '--size',
+                               '--threads', '--type', '--color', '--base-directory', '--search-path', '--ignore-file',
+                               '--changed-within', '--changed-before', '--format'}, set(), set()),
     'ack': ('ABCm', '', '', _GREP_LONG, set(), set()),
     'sed': ('efl', 'ef', 'f', {'--expression', '--file', '--line-length'}, {'--expression', '--file'}, {'--file'}),
     **dict.fromkeys(('awk', 'gawk', 'mawk'), ('Fefiv', 'ef', 'f', {'--field-separator', '--assign', '--file',
@@ -1033,8 +1046,8 @@ class Reader:
                     made = c
                     if cmd[0] in ('cd', 'pushd', 'popd'):
                         if cmd[0] == 'cd' and len(cmd) == 2 and HID not in cmd[1] and cmd[1] != '-':
-                            if self.cwd:
-                                self.cwd = os.path.normpath(os.path.join(self.cwd, os.path.expanduser(cmd[1])))
+                            if self.cwd or os.path.isabs(cmd[1]):
+                                self.cwd = os.path.normpath(os.path.join(self.cwd or '', os.path.expanduser(cmd[1])))
                         else:   # a folder it cannot know: judged with what it sees, as unknown
                             self.unknown = True
                     else:   # what the commands after it get in their environment
@@ -2893,34 +2906,43 @@ SECRET_REASON = (f'Refused by {NAME}: {{}} prints the secret file `{{}}` into th
                  'see. Templates (`.env.example`) and public keys (`*.pub`) pass.')
 
 
-def reader_files(prog, args):
-    """The words of `prog ARGS` (a READERS program) that name a file it reads: its operands, but not the pattern,
-    program or filter of a grep, sed, awk or jq (its first operand, unless a flag like -e or -f gave it), nor a
-    flag's value, but a file given as one (`grep -f FILE`, `jq --rawfile NAME FILE`)."""
+def reader_args(prog, args):
+    """Return operands, files read by flags, and options in order. Operands exclude the pattern,
+    program or filter (the first operand unless a flag gave it). A file read by a flag such as `grep -f FILE`
+    matters to secretRead but isn't a search root."""
     if prog not in PATTERN_FIRST:
-        return [a for a in args if not a.startswith('-')]
+        return [a for a in args if not a.startswith('-')], [], []
     shorts, pattern_shorts, file_shorts, longs, pattern_longs, file_longs = PATTERN_FIRST[prog]
-    pos, files, given, i, flags = [], [], False, 0, True
+    pos, files, options, given, i, flags = [], [], [], False, 0, True
     while i < len(args):
         a = args[i]
         if flags and a == '--':
             flags = False
         elif flags and a.startswith('--'):
             name, eq, value = a.partition('=')
+            if prog == 'fd' and name in ('--exec', '--exec-batch'):
+                break
             if name in longs:
                 n = 2 if name in TWO_VALUES else 1
                 values = ([value] + args[i + 1:i + n]) if eq else args[i + 1:i + 1 + n]
                 i += len(values) - (1 if eq else 0)
                 given = given or name in pattern_longs
                 files += values[-1:] if name in file_longs else []
+                value = values[-1] if values else ''
+            options.append((name, value))
+            given = given or (prog == 'rg' and name == '--files')
         elif flags and a.startswith('-') and len(a) > 1:
+            if prog == 'fd' and a in ('-x', '-X'):
+                break
             for j, ch in enumerate(a[1:], 1):
                 if ch in shorts:
                     value = a[j + 1:] or (args[i + 1] if i + 1 < len(args) else '')
                     i += 0 if a[j + 1:] else 1
                     given = given or ch in pattern_shorts
                     files += [value] if ch in file_shorts else []
+                    options.append(('-' + ch, value))
                     break
+                options.append(('-' + ch, ''))
         else:
             pos.append(a)
         i += 1
@@ -2928,7 +2950,68 @@ def reader_files(prog, args):
         pos = pos[1:]
     if not given and not (prog == 'yq' and len(pos) == 1):   # yq FILE alone reads FILE
         pos = pos[1:]
-    return pos + files
+    return pos, files, options
+
+
+SEARCHES = {'find', 'bfs', 'grep', 'egrep', 'fgrep', 'rg', 'fd', 'ag'}
+
+
+def find_roots(args):
+    """Only paths before the expression are starts. In particular -path and -exec take data of their own."""
+    roots, depth, i = [], None, 0
+    while i < len(args):
+        a = args[i]
+        if a in ('-D', '-f', '-j', '-S'):
+            if a == '-f':
+                roots += args[i + 1:i + 2]
+            i += 1
+        elif a in ('--', '-H', '-L', '-P', '-E', '-X', '-x', '-s') or a.startswith(('-O', '-j')):
+            pass
+        elif a in ('!', '(') or a.startswith('-'):
+            break
+        else:
+            roots.append(a)
+        i += 1
+    while i < len(args):
+        if args[i] in FIND_EXEC:
+            while i < len(args) and args[i] not in (';', '+'):
+                i += 1
+        elif args[i] == '-maxdepth' and i + 1 < len(args):
+            depth = args[i + 1]
+            i += 1
+        i += 1
+    return roots, depth
+
+
+def wide_search_reason(prog, args, cwd):
+    depth = None
+    if prog in ('find', 'bfs'):
+        roots, depth = find_roots(args)
+    else:
+        roots, _, options = reader_args(prog, args)
+        if prog.endswith('grep') and not any(
+                flag in ('-r', '-R', '--recursive', '--dereference-recursive') or
+                (flag in ('-d', '--directories') and value == 'recurse') for flag, value in options):
+            return None
+        for flag, value in options:
+            if prog in ('rg', 'fd') and flag in ('-d', '--max-depth'):
+                depth = value
+            elif prog == 'fd' and flag == '--search-path':
+                roots.append(value)
+            elif prog == 'fd' and flag == '--base-directory':
+                cwd = os.path.join(cwd or '', value)
+    if depth and re.fullmatch(r'0*[0-3]', depth):
+        return None
+    # POSIX normpath preserves exactly two leading slashes. Here // and / name the same start.
+    for root in roots or ['.']:
+        path = os.path.join(cwd or '', root)
+        if HID in path or not path.startswith('/'):
+            continue
+        start = '/' + os.path.normpath(path).lstrip('/')
+        if start in SEARCH_ROOTS:
+            return (f'Refused by {NAME}: `{prog}` would search all of `{start}`. '
+                    'Search the folder that can hold the file, or use `git grep` or `git ls-files` in the checkout.')
+    return None
 
 
 def secret_read_reason(cmd, ws, p):
@@ -2939,7 +3022,8 @@ def secret_read_reason(cmd, ws, p):
         if prog in GREPS and any(a in GREP_QUIET or (len(a) > 1 and a[0] == '-' and a[1] != '-' and
                                                      set(a[1:]) & set('qclL')) for a in args):
             return None
-        words = reader_files(prog, args)
+        operands, files, _ = reader_args(prog, args)
+        words = operands + files
     elif prog in STDIN_READERS:
         words = []
     elif prog == 'cp':
@@ -3242,6 +3326,10 @@ def reasons(cmd, ctx, depth=0):
     if name == 'rm' and 'rmVar' not in OFF:
         piped = cmd.pipe_in if any(base(w) == 'xargs' for w in ws[:k]) else None
         why = ctx.run(rm_var_reason, ws[k + 1:], raws[k + 1:], ctx.safe, piped)
+        if why:
+            return why
+    if name in SEARCHES and 'wideSearch' not in OFF:
+        why = ctx.run(wide_search_reason, name, ws[k + 1:], cmd.cwd)
         if why:
             return why
     if 'secretRead' not in OFF:   # also on another machine: its text lands in this transcript
