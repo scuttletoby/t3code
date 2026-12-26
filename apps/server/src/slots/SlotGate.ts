@@ -244,9 +244,9 @@ export const KIT_RETRY_AFTER = Duration.seconds(30);
  */
 export const KIT_COSTS_FRESH = Duration.seconds(60);
 /**
- * Fork: the gate's own rule prices agents at the kit's learned costs while its last reading
- * of them is at most this old; older (reads that stopped coming, a clock that went back): the
- * gate's own learned costs, as with no kit.
+ * Fork: the gate's own rule prices an agent kind at the kit's learned cost while the last reading
+ * that gave it is at most this old; older (reads that stopped coming, a clock that went back): the
+ * gate's own learned cost, as with no kit. While reads fail, the last good tier is kept as long.
  */
 export const KIT_COSTS_MAX_AGE = Duration.minutes(5);
 const UNREAD_KIT: KitFacts.KitReading = { costs: {}, tier: "unknown" };
@@ -348,7 +348,8 @@ export class SlotGate extends Context.Service<
     /**
      * Fork: the host kit's learned cost per start of each agent kind and its tier (`heavy facts`),
      * as last read; no costs and tier `unknown` before its first answer. Never waits on the kit: a
-     * read older than `KIT_COSTS_FRESH` wakes a read in the background, which the next call gets.
+     * read older than `KIT_COSTS_FRESH`, or one that failed, wakes a read in the background, which
+     * the next call gets. A failed read replaces nothing good for `KIT_COSTS_MAX_AGE`.
      */
     readonly kitReading: Effect.Effect<KitFacts.KitReading>;
   }
@@ -817,16 +818,50 @@ const make = Effect.gen(function* () {
     );
   }
 
-  /** The kit's reading as last read, and when (`kitReading`); null: not read yet. */
-  let kitLast: { readonly atMs: number; readonly reading: KitFacts.KitReading } | null = null;
-  /** How old the last reading is at `nowMs`; null: none, or one from a later time (a clock that went back). */
-  const kitAge = (nowMs: number) => {
-    const age = kitLast === null ? -1 : nowMs - kitLast.atMs;
-    return age >= 0 ? age : null;
-  };
-  const kitFresh = (nowMs: number) => {
-    const age = kitAge(nowMs);
-    return age !== null && age < Duration.toMillis(KIT_COSTS_FRESH);
+  /** The last tier the kit named, and when; null: none yet. */
+  let kitTier: { readonly atMs: number; readonly tier: string } | null = null;
+  /** The last cost the kit gave each kind, and when: one kind's cut answer keeps its earlier cost. */
+  let kitCostsGiven: Readonly<Record<string, { readonly atMs: number; readonly mb: number }>> = {};
+  /** When a read last counted as an answer (asked again after `KIT_COSTS_FRESH`); null: ask at once. */
+  let kitReadAtMs: number | null = null;
+  /** Whether the last read named no tier. */
+  let kitMissed = false;
+  /** Whether `atMs` is at most `KIT_COSTS_MAX_AGE` before `nowMs` (no: a clock that went back). */
+  const kitHolds = (atMs: number, nowMs: number) =>
+    nowMs >= atMs && nowMs - atMs <= Duration.toMillis(KIT_COSTS_MAX_AGE);
+  const kitFresh = (nowMs: number) =>
+    kitReadAtMs !== null &&
+    nowMs >= kitReadAtMs &&
+    nowMs - kitReadAtMs < Duration.toMillis(KIT_COSTS_FRESH);
+  const kitCostsHeld = (nowMs: number): KitFacts.KitReading["costs"] =>
+    Object.fromEntries(
+      Object.entries(kitCostsGiven).flatMap(([kind, { atMs, mb }]) =>
+        kitHolds(atMs, nowMs) ? [[kind, mb] as const] : [],
+      ),
+    );
+  /**
+   * An old tier with no failed read after it is still given: nobody asked for a while, and
+   * `unknown` would refuse the first ask after every quiet time.
+   */
+  const kitTierHeld = (nowMs: number) =>
+    kitTier !== null && (!kitMissed || kitHolds(kitTier.atMs, nowMs))
+      ? kitTier.tier
+      : UNREAD_KIT.tier;
+  const keepKitReading = (reading: KitFacts.KitReading, nowMs: number) => {
+    kitMissed = reading.tier === UNREAD_KIT.tier;
+    if (!kitMissed) kitTier = { atMs: nowMs, tier: reading.tier };
+    kitCostsGiven = {
+      // `none` is an answer: the kit is gone, and its costs with it.
+      ...(reading.tier === "none" ? {} : kitCostsGiven),
+      ...Object.fromEntries(
+        Object.entries(reading.costs).map(([kind, mb]) => [kind, { atMs: nowMs, mb }] as const),
+      ),
+    };
+    // A kit too old to name a tier has answered when it gives costs.
+    const answered =
+      !kitMissed ||
+      (kitTierHeld(nowMs) === UNREAD_KIT.tier && Object.keys(reading.costs).length > 0);
+    kitReadAtMs = answered ? nowMs : null;
   };
   const wakeKitReading = yield* Queue.sliding<void>(1);
   if (kit !== undefined) {
@@ -836,9 +871,11 @@ const make = Effect.gen(function* () {
     // One read at a time; wakes while it runs fold into one, and a fresh answer is not read again.
     const readKitReading = Effect.gen(function* () {
       if (kitFresh(yield* Clock.currentTimeMillis)) return;
-      const reading = yield* kit.reading(agentKinds);
-      kitLast = { atMs: yield* Clock.currentTimeMillis, reading };
-    }).pipe(Effect.ignoreCause);
+      const reading = yield* kit
+        .reading(agentKinds)
+        .pipe(Effect.catchCause(() => Effect.succeed(UNREAD_KIT)));
+      keepKitReading(reading, yield* Clock.currentTimeMillis);
+    });
     yield* Queue.take(wakeKitReading).pipe(
       Effect.andThen(readKitReading),
       Effect.forever,
@@ -847,17 +884,14 @@ const make = Effect.gen(function* () {
   }
 
   /**
-   * The kit's learned agent costs for a decision at `nowMs`, never waiting for the kit: its
-   * last reading while at most `KIT_COSTS_MAX_AGE` old, else none (the gate's own costs). A reading
-   * older than `KIT_COSTS_FRESH` wakes a new one in the background, which a later decision gets.
+   * The kit's learned agent costs for a decision at `nowMs`, never waiting for the kit: each kind's
+   * last one while at most `KIT_COSTS_MAX_AGE` old, else none (the gate's own cost). A reading older
+   * than `KIT_COSTS_FRESH` or failed wakes a new one in the background, which a later decision gets.
    */
   const kitCostsAt = Effect.fn("SlotGate.kitCostsAt")(function* (nowMs: number) {
     if (kit === undefined) return undefined;
     if (!kitFresh(nowMs)) yield* Queue.offer(wakeKitReading, undefined);
-    const age = kitAge(nowMs);
-    return age !== null && age <= Duration.toMillis(KIT_COSTS_MAX_AGE)
-      ? (kitLast?.reading.costs satisfies KitAgentCosts | undefined)
-      : undefined;
+    return kitCostsHeld(nowMs) satisfies KitAgentCosts;
   });
 
   /**
@@ -1967,8 +2001,9 @@ const make = Effect.gen(function* () {
     ),
     kitReading: Effect.gen(function* () {
       if (kit === undefined) return UNREAD_KIT;
-      if (!kitFresh(yield* Clock.currentTimeMillis)) yield* Queue.offer(wakeKitReading, undefined);
-      return kitLast?.reading ?? UNREAD_KIT;
+      const nowMs = yield* Clock.currentTimeMillis;
+      if (!kitFresh(nowMs)) yield* Queue.offer(wakeKitReading, undefined);
+      return { costs: kitCostsHeld(nowMs), tier: kitTierHeld(nowMs) };
     }),
     attachReservations: Effect.fn("SlotGate.attachReservations")((source: StoredReservations) =>
       Effect.sync(() => {
