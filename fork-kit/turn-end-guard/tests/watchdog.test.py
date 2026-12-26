@@ -336,10 +336,32 @@ class Watchdog(unittest.TestCase):
         self.assertEqual(self.run_once(), (0, ['another watchdog run is going: this one ends']))
         self.assertEqual(self.client.sent, [])
 
+    def test_a_nonzero_exit_with_a_wait_list_serves_both_the_hook_and_watchdog(self):
+        cmd = ['sh', '-c', 'cat "$1"; exit 4', 'list', self.waits_file]
+        self.config(projects={'proj': {'waitListCommand': cmd}})
+        records = [self.wait('w_aaaaaaaaaa')]
+        self.waits(records)
+        self.assertEqual(guard.wait_records({'waitListCommand': [cmd]}), (records, None))
+        code, log = self.run_once()
+        self.assertEqual(code, 0, log)
+        self.assertEqual(len(self.client.sent), 1)
+        self.assertEqual(watchdog.read_strikes(self.paths), ({}, {}))
+
+    def test_stuck_delivery_is_a_fault_without_a_read_failure_or_a_second_sender(self):
+        self.waits([{'id': 'w_aaaaaaaaaa', 'thread': THREAD, 'status': 'firing',
+                     'fired_at': NOW, 'last_error': 'slots_full'}])
+        self.assertEqual(self.run_once(now=NOW + 60)[0], 0)
+        code, log = self.run_once(now=NOW + 900)
+        self.assertEqual(code, 1, log)
+        self.assertIn(f'{THREAD}: wait w_aaaaaaaaaa delivery pending for 900 s, last error: slots_full', log)
+        self.assertEqual(watchdog.read_strikes(self.paths), ({}, {}))
+        self.assertEqual(self.client.sent, [])
+        self.waits([])
+        self.assertEqual(self.run_once(now=NOW + 960)[0], 0)
+
     def test_a_wait_list_that_fails_is_said_and_tried_again(self):
-        with open(self.paths.config, 'w') as f:
-            json.dump({'version': 1, 'threads': {THREAD: 'proj'}, 'projects': {'proj': {'waitListCommand': ['false']}}},
-                      f)
+        cmd = ['sh', '-c', 'echo {} ; exit 4']
+        self.config(projects={'proj': {'waitListCommand': cmd}})
         code, log = self.run_once()                 # one failed list (a timeout on a loaded disk) is no fault yet
         self.assertEqual(code, 0)
         self.assertIn('waits not read', log[0])
