@@ -161,7 +161,7 @@ lock of its own (the run holds it exclusively, so there is no gap) and does not 
 A run that does not hold the lock on this `stateDir` is refused (`ValueError`), so this opens the lock to no one
 else.
 
-## `t3-golive copy [--owner-says-go]`: the practice stop
+## `t3-golive copy [--owner-says-go] [--target <version>]`: the practice stop
 
 The first change the kit makes, and a rehearsal of the stop the switch will need. It runs detached (a transient
 user unit, printed with how to follow it), because stopping T3 kills everything inside its service, a T3
@@ -471,7 +471,9 @@ was switched from (it took no copy): the switch before it still counts.
 copy's). Its restart puts the main process on the target, and its `verify` records the build it restarted, as it
 does for any live build. So when no golive run verified that target yet, the copy first asks the same checks as
 the adopt above (all but the main process, which the restart puts right) and refuses, changing nothing, if one
-fails. After it, `switch` says nothing to do.
+fails. After it, `switch` says nothing to do. The same rule holds for a copy without `--target` on a machine that
+follows releases, when the pin is behind the live build (see [the pin](#the-pin-targetversion)): it is judged as a
+copy of a T3 that runs its target. `copy --target <version>` judges that build instead, and hands it to its unit.
 
 ### In-app updates go through the switch (`updateCommand`, `bin/t3-golive-update`, #1656)
 
@@ -1105,6 +1107,17 @@ There is no flag or environment variable to point elsewhere. Placeholder values:
   }
 }
 ```
+
+### The pin (`targetVersion`)
+
+- **Pinned mode (`releaseBaseUrl` unset):** required. It is the build this machine moves to and every command judges;
+  the owner changes it for each move.
+- **Follow mode (`releaseBaseUrl` set):** optional, only the target of a command without `--target`. Nothing writes it
+  back after a move, so it falls behind at the next release. Behind the live build, or left out, it asks for nothing:
+  `check` says so in a note and answers "nothing to do", and `copy` runs, as it moves nothing. `rehearse`, `switch` and
+  `rollout` refuse without `--target <version>` (and `stage` without a version when no pin is set). A build asked for
+  with `--target` is always judged: one older than the live build is refused by all of them. An older kit needs the
+  pin: update the kit before leaving it out.
 
 `stageDir` holds `SHA256SUMS`, the archive `t3-<version>-<platform>.tar.gz`, and the archive extracted into
 `<stageDir>/<version>/` (`tar -xzf <archive> -C <stageDir>/<version> --strip-components=1`). `releaseBaseUrl` is
