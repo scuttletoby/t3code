@@ -2579,7 +2579,7 @@ def main(argv=None, env=None):
                                           'its release-pool jobs did not finish or GitHub had no '
                                           'hosted runner for a job (a push run\'s macOS jobs: from route, '
                                           'for the release pool when it has a free slot)')
-    app = sub.add_parser('approval', help="fork-follow.sh's check of the approval list FILE at commit AT")
+    app = sub.add_parser('approval', help="the upstream sync's check of the approval list FILE at commit AT")
     for name in ('file', 'at', 'main', 'prepared', 'branch'):
         app.add_argument(name)
     sub.add_parser('macos-follow', help='start a macOS follow-up of the latest release while it waits for its macOS '

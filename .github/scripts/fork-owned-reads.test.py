@@ -90,6 +90,10 @@ NOT_SCANNED = (
 # Names that are not reads, each with its reason. A stale entry fails too, so this list cannot grow quietly.
 NOT_READS = {
     ("vite.config.ts", ".gitleaks.toml"): "vp fmt's ignore list: Lint, which runs on every pull request, skips the file",
+    # Only a question about the release pool asks for the list (fork-fleet.py landing_refused: route-release, the release
+    # pool's dispatcher and gate, the rescue), and it fetches main's copy; fork-tests.yml's `route` and `watch` never do.
+    (".github/fork-fleet.json", ".github/fork-follow-approved.txt"):
+        "the release pool's setting: read from main on GitHub, never from the checkout, and by no app job",
     (".github/secret_scanning.yml", ".gitleaks.toml"): "GitHub's secret scanning settings, read by GitHub, not a job",
     # The server reads `.t3code/issues.json` in each project's workspace root (fork issue 887 row 2); its tests write
     # their own copy in temporary folders, so no app job reads this repository's copy.
