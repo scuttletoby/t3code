@@ -1,0 +1,13 @@
+{
+  "added": [],
+  "why": "Only the ingestor has the current selection under the thread lock and its private domain event builder. Bind providerModelSwitch.ts to that builder and the layer's services once, then call it before applying a provider's model and option changes. The fork helper returns a refusal event in place of a disallowed switch. Tested in apps/server/src/fork/providerModelSwitch.test.ts.",
+  "announced": {
+    "since": "2026-12-26",
+    "added": [
+      "import * as ProviderModelSwitch from \"../fork/providerModelSwitch.ts\"; // Fork: model policy",
+      "const checkSwitch = yield* ProviderModelSwitch.make(makeDomainEvent); // Fork: model policy",
+      "const refused = yield* checkSwitch(input, current, modelChange); // Fork: model policy",
+      "if (refused !== undefined) return refused; // Fork: model policy"
+    ]
+  }
+}
