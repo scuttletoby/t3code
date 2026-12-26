@@ -821,7 +821,7 @@ the owner as gone).
 
 ## Facts: may one more piece of work start?
 
-`heavy facts [--kind KIND [--step KEY]] [--mb MB] [--fresh]` answers with one free/v1 object
+`heavy facts [--kind KIND [--step KEY] [--pending KIND=N,...]] [--mb MB] [--fresh]` answers with one free/v1 object
 (`fork-kit/common/FREE.md`): exit 0 free, 75 busy, anything else not available (`--step` charges the asked job by its
 step, "Capacity rule" above; without `--kind`, or a name outside `--step`'s letters, it is a usage error, exit 2).
 It runs the capacity rule (`packages/shared/src/capacity`, installed
@@ -889,9 +889,24 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   is not a booking. A job that starts two servers starts them one after another (each asks once its first one is
   running), or asks once for the sum.
 - **T3 down or not installed:** no agent scopes, still an answer from the kernel.
-- **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode, each agent start T3's own rule lets
-  through also needs `heavy facts --kind <kind> --mb <MB>` from `current/bin/heavy` (run from `/`, 5 s) to answer
-  free; `--mb` is what T3 counts that the kit cannot see yet, as the cost of one piece. No answer: T3's own rule
+- **--pending KIND=N,...** (with `--kind`, #2523): starts the caller has allowed that run nowhere yet, N of each
+  kind (at most 16 kinds, N up to 999). The ask also costs each of them at its own kind's price: the cost one ask of
+  that kind alone is charged here (an agent's: its project's learned cost, else the machine-wide one, else its start
+  cost; a job's: its learned peak, else its start cost; a kind the rule does not know: `unknownKinds.job`). So three
+  pending writers and a writer asked cost four writers, never one (`--mb` alone would be a floor of the one piece's
+  cost). `--mb` with it stays the asked piece's own declared size. The sum is never above the rule's largest machine
+  (a larger declared size would be dropped as a unit slip). `memory.costMb` is the whole charge, `memory.pendingMb`
+  the pending part. `fits` does not count them. Every answer says `"accepts": ["pending"]`; a kit before it refuses
+  the option (usage, exit 2).
+- **T3's slot gate asks it too** (#882 D8): in `agentSlots` `enforce` mode (and beside the gate in `observe`), each
+  agent start T3's own rule lets through also needs `heavy facts --kind <kind> --mb <its cost> --pending <its pending
+  starts>` from `current/bin/heavy` (run from `/`, 5 s) to answer free: the pending starts are what T3 counts that the
+  kit cannot see yet (starts that show no run, held slots, the rest of a batch). T3 passes `--pending` only once an
+  answer of this kit said `accepts`; before that (a kit before #2523, or T3's first ask after a start) it passes their
+  sum with the asked piece as `--mb`, priced at the kit's learned costs as below, as a T3 before #2523 did at its own;
+  a kit that refuses `--pending` anyway (one replaced by an older one) is asked again at once in that form. T3's own
+  rule prices agents at the kit's learned costs (`heavy facts --kind K`'s `memory.costMb`, read at most once a minute
+  in the background, at most 5 minutes old; a kind without one: T3's own learned cost). No answer: T3's own rule
   decides, with a warning, and T3 does not ask again for 30 s (docs/fork/settings/server.agentSlots.md, "The host kit").
 - **Tiers:** full with cgroup v2 and a systemd user manager. Machine with cgroup v2 and `user.slice` but no user
   manager of the caller's (a CI runner's user without lingering or a login session): it has no agents or heavy

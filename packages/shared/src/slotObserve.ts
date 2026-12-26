@@ -634,19 +634,53 @@ export function shortAgentRunCounts(
 }
 
 /**
- * The agent costs after `raises` raises at `nowMs`: each kind's cost learned from its runs of the
- * last 24 hours (`peaks`; none: the rule file's start cost), raised 25 % per raise (the rule clamps them at its `learnedBounds`).
- * No cost lives in code.
+ * Fork: the host kit's learned cost per start of each agent kind (`heavy facts --kind K`'s
+ * `memory.costMb`), where a kit answered. The kit reads every agent scope at every ask; the server
+ * reads an agent's memory only at its own readings and misses its peaks, so the kit's is the better
+ * number. Only the agents' price: heavy's jobs, other agents and reservations stay counted in the kit.
+ */
+export type KitAgentCosts = Readonly<Record<string, number>>;
+
+/**
+ * An agent kind's cost per start before raises: the kit's learned cost where it gives a whole one
+ * above 0 (held to the rule's `learnedBounds`, as any learned cost), else the server's own
+ * (`learnedAgentMb`).
+ */
+export function agentCostMb(
+  rule: CapacityRule,
+  peaks: AgentPeaks,
+  kind: string,
+  nowMs: number | undefined,
+  kitCosts?: KitAgentCosts,
+): number {
+  const kit = kitCosts !== undefined && Object.hasOwn(kitCosts, kind) ? kitCosts[kind] : undefined;
+  if (kit === undefined || !Number.isSafeInteger(kit) || kit <= 0) {
+    return learnedAgentMb(rule, peaks, kind, nowMs);
+  }
+  const startMb = rule.kinds[kind]!.startMb;
+  const { minPercent, maxPercent } = rule.learnedBounds;
+  return Math.min(
+    Math.max(kit, Math.ceil((startMb * minPercent) / 100)),
+    Math.floor((startMb * maxPercent) / 100),
+  );
+}
+
+/**
+ * The agent costs after `raises` raises at `nowMs`: each kind's cost per start (`agentCostMb`: the
+ * kit's where it gives one, else learned from its runs of the last 24 hours, `peaks`; none: the rule
+ * file's start cost), raised 25 % per raise (the rule clamps them at its `learnedBounds`). No cost
+ * lives in code.
  */
 export function enforceCosts(
   rule: CapacityRule,
   raises: number,
   peaks: AgentPeaks = {},
   nowMs?: number,
+  kitCosts?: KitAgentCosts,
 ): CapacityLearned {
   const factor = (RAISE_PERCENT / 100) ** Math.min(Math.max(0, raises), maxRaises(rule));
   const raised = (kind: string) => ({
-    mb: Math.ceil(learnedAgentMb(rule, peaks, kind, nowMs) * factor),
+    mb: Math.ceil(agentCostMb(rule, peaks, kind, nowMs, kitCosts) * factor),
   });
   return { [LIGHT_KIND]: raised(LIGHT_KIND), [WRITER_KIND]: raised(WRITER_KIND) };
 }
@@ -889,6 +923,8 @@ export interface EnforceInput {
   readonly nowMs: number;
   /** The peaks of finished runs the costs are learned from (absent: the rule's start costs). */
   readonly peaks?: AgentPeaks;
+  /** The host kit's learned agent costs, which replace those of `peaks` (`agentCostMb`). */
+  readonly kitCosts?: KitAgentCosts;
 }
 
 /**
@@ -897,7 +933,13 @@ export interface EnforceInput {
  * after `UNREADABLE_FIXED_MS` the fixed ceiling counts alone (an admit with reason `unreadable`).
  */
 export function enforceDecision(rule: CapacityRule, input: EnforceInput): CapacityDecision {
-  const learned = enforceCosts(rule, input.state.fallback.raises, input.peaks, input.nowMs);
+  const learned = enforceCosts(
+    rule,
+    input.state.fallback.raises,
+    input.peaks,
+    input.nowMs,
+    input.kitCosts,
+  );
   const inUseMb = rule.kinds[LIGHT_KIND]!.startMb;
   const pieces: Array<CapacityPiece> = [
     ...input.running.map((piece): CapacityPiece => {
