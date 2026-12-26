@@ -582,6 +582,54 @@ check("fork-follow calls fork-release only on rebase (upstream catch-up, never s
       follow["jobs"]["release"].get("if") == "needs.plan.outputs.action == 'rebase'",
       str(follow["jobs"]["release"].get("if")))
 
+
+# fork-follow's jobs after the release call. When a macOS job of the call gets no hosted Mac, GitHub gives
+# the caller the result `abandoned` and no outputs, also when the release was published (#2699, run
+# 51876286663). `released` is what fork-follow-landed.sh finds on GitHub (fork-follow.test.sh tests it).
+def follow_run(result, released, status="success", action="rebase", plan="success", attempt="1", outputs=None):
+    """{job: ran} for landed and advance."""
+    needs = {"guard": {"result": "success", "outputs": {"attempt": "1"}},
+             "plan": {"result": plan, "outputs": {"action": action}},
+             "release": {"result": result, "outputs": outputs or {}}}
+    ran = {}
+    for job_id in ("landed", "advance"):
+        job = follow["jobs"].get(job_id, {"if": "false", "needs": []})
+        ctx = {"github": {"repository_id": "1455037189", "run_attempt": attempt}, "status": status,
+               "needs": {n: needs[n] for n in job["needs"]}}
+        ran[job_id] = bool(gh_eval(job["if"], ctx))
+        needs[job_id] = {"result": "success" if ran[job_id] else "skipped",
+                         "outputs": {"published": "true" if released else "false"} if ran[job_id] else {}}
+    return ran
+
+
+for result in ("abandoned", "failure", "cancelled", "success"):
+    check(f"fork-follow: this run's published release moves main when the call's result is {result} and its outputs are empty",
+          follow_run(result, True) == {"landed": True, "advance": True}, str(follow_run(result, True)))
+    # An output of the call that says published is no proof either.
+    said = follow_run(result, False, outputs={"published": "true"})
+    check(f"fork-follow: no published release of this run, result {result} -> main stays", not said["advance"], str(said))
+off = {"a cancelled run": dict(status="cancelled"), "a failed plan": dict(plan="failure"),
+       "an earlier attempt's guard": dict(attempt="2"), "a staged candidate": dict(action="stage")}
+for name, case in off.items():
+    check(f"fork-follow: {name} never moves main", not any(follow_run("abandoned", True, **case).values()))
+check("fork-follow: a plan that only advances needs no release of this run",
+      follow_run("skipped", False, action="advance") == {"landed": False, "advance": True})
+landed = follow["jobs"].get("landed", {})
+check("fork-follow: the job that reads the release only reads, in no Environment and without the push token",
+      landed.get("permissions") == {"actions": "read", "contents": "read"} and "environment" not in landed
+      and "FORK_PUSH_TOKEN" not in str(landed), str(landed.get("permissions")))
+report_env = follow["jobs"]["report"]["steps"][-1]["env"]
+check("fork-follow: nothing decides on the release call's outputs; the report reads the same answer as the move",
+      "needs.release.outputs" not in str(follow["jobs"])
+      and report_env.get("RELEASE_PUBLISHED") == "${{ needs.landed.outputs.published }}"
+      and report_env.get("LANDED_RESULT") == "${{ needs.landed.result }}"
+      and set(follow["jobs"]["report"]["needs"]) == {"guard", "plan", "release", "landed", "advance"},
+      str(report_env))
+# fork-follow-landed.sh finds the publish job by its name.
+check("fork-follow: the publish job has the name fork-follow-landed.sh looks for",
+      jobs["publish"]["name"] == "Publish release"
+      and '(.+ / )?Publish release$' in (root / ".github/scripts/fork-follow-landed.sh").read_text())
+
 if failures:
     print(f"{len(failures)} failed")
     sys.exit(1)

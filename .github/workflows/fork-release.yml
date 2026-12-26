@@ -111,8 +111,6 @@ on:
         value: ${{ jobs.preflight.outputs.version }}
       tag:
         value: ${{ jobs.preflight.outputs.tag }}
-      published:
-        value: ${{ jobs.publish.outputs.published == 'true' }}
 
 concurrency:
   # A macOS follow-up has a group of its own: it never holds up, nor waits for, a release.
@@ -1177,8 +1175,6 @@ jobs:
       contents: write
       id-token: write
       attestations: write
-    outputs:
-      published: ${{ steps.publish.outputs.published }}
     steps:
       # Plain git, not actions/checkout: upstream's tree has gitlinks under .repos/ and no
       # .gitmodules, and checkout's credential cleanup (persist-credentials: false) runs `git

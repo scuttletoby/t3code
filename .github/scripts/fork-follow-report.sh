@@ -11,7 +11,8 @@
 #
 # Environment (from the run): REPOSITORY, SERIES_BRANCH, RUN_URL, ACTION, GUARD_RESULT,
 # GUARD_ATTEMPT (the run attempt the guard passed in), RUN_ATTEMPT, PLAN_RESULT, RELEASE_RESULT,
-# RELEASE_PUBLISHED (the release job's `published` output), ADVANCE_RESULT, BASE_TAG, PREVIOUS_TAG, PREVIOUS_HEAD, CANDIDATE, RELEASED_TAG, UPSTREAM_TAG (the
+# LANDED_RESULT and RELEASE_PUBLISHED (the landed job and its `published` output: this run's own release of the
+# candidate, fork-follow-landed.sh), ADVANCE_RESULT, BASE_TAG, PREVIOUS_TAG, PREVIOUS_HEAD, CANDIDATE, RELEASED_TAG, UPSTREAM_TAG (the
 # newer upstream tag the plan step stopped on; empty when it did not stop) and UPSTREAM_COMMIT (its
 # commit), DROPPED, SERIES_REF and SERIES_SHA (the prepared branch the plan took as the candidate, if any, and its approved head), DISABLED,
 # CANCELLED, FINISHED, UNREGISTERED, UNREGISTERED_OLD (from the workflow sweeps), SWEEP_RESULT,
@@ -33,13 +34,21 @@ title="Fork cannot follow upstream"
 short() { [[ -n "$1" ]] && echo "\`${1:0:12}\`" || echo "(none)"; }
 
 failed=false
-# A release that published went out whole (fork-release.yml's guards all passed); its result is red
-# when GitHub had no hosted Mac for a macOS job, which the macOS follow-up adds later (#2699).
+# A release that published went out whole (fork-release.yml's guards all passed). The release call's
+# own result is not success (`abandoned`) when GitHub had no hosted Mac for a macOS job, which the
+# macOS follow-up adds later (#2699). Any result but success and skipped is a failure, also a word
+# GitHub's docs do not name.
 release_result="${RELEASE_RESULT:-skipped}"
 [[ "${RELEASE_PUBLISHED:-}" != true ]] || release_result=success
-for result in "${GUARD_RESULT:-success}" "${PLAN_RESULT:-}" "$release_result" "${ADVANCE_RESULT:-skipped}"; do
+for result in "${GUARD_RESULT:-success}" "${PLAN_RESULT:-}" "$release_result" "${LANDED_RESULT:-skipped}" "${ADVANCE_RESULT:-skipped}"; do
   [[ "$result" == success || "$result" == skipped ]] || failed=true
 done
+# A plan to move the series is done only once it moved: a skipped move is no success.
+not_moved=false
+if [[ "${PLAN_RESULT:-}" == success && ( "$ACTION" == advance || "$ACTION" == rebase ) && "${ADVANCE_RESULT:-skipped}" != success ]]; then
+  failed=true
+  [[ "$ACTION" == rebase && "${RELEASE_PUBLISHED:-}" != true ]] || not_moved=true
+fi
 [[ "${PLAN_RESULT:-}" == success ]] || failed=true
 [[ "$ACTION" != stage ]] || failed=true
 [[ "${SWEEP_RESULT:-success}" != failure ]] || failed=true
@@ -157,6 +166,9 @@ reasons=""
 if [[ "$stale_guard" == true ]]; then
   reasons+="This is attempt $RUN_ATTEMPT of the run, but the guard passed in attempt $GUARD_ATTEMPT: \"Re-run failed jobs\" and \"Re-run job\" keep the guard's earlier result without checking again, so the jobs that get FORK_PUSH_TOKEN were skipped. Use \"Re-run all jobs\", or start a new run (\`gh workflow run fork-follow.yml --repo $REPOSITORY\`)."$'\n\n'
 fi
+if [[ "$not_moved" == true && "$stale_guard" != true ]]; then
+  reasons+="The release is out, but \`$SERIES_BRANCH\` was not moved to it (move ${ADVANCE_RESULT:-skipped}). Until it is, a push to \`$SERIES_BRANCH\` cannot release: its version is below the published one. Start a new run the same way (with the same series_ref and series_sha, if it had them)."$'\n\n'
+fi
 if [[ -n "$REPORTS" && -d "$REPORTS" ]]; then
   for file in "$REPORTS"/*.md; do
     [[ -f "$file" ]] && reasons+="$(cat "$file")"$'\n\n'
@@ -205,7 +217,7 @@ trap 'rm -f "$body"' EXIT
     if [[ -n "$reasons" ]]; then
       printf '%s' "$reasons"
     else
-      echo "A job failed without writing a reason (results: guard ${GUARD_RESULT:-success}, plan ${PLAN_RESULT:-?}, release ${RELEASE_RESULT:-skipped}, advance ${ADVANCE_RESULT:-skipped}); see the run."
+      echo "A job failed without writing a reason (results: guard ${GUARD_RESULT:-success}, plan ${PLAN_RESULT:-?}, release ${RELEASE_RESULT:-skipped}, landed ${LANDED_RESULT:-skipped}, advance ${ADVANCE_RESULT:-skipped}); see the run."
       echo
     fi
   fi
