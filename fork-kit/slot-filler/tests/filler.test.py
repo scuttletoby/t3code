@@ -384,13 +384,13 @@ class Base(unittest.TestCase):
         self.meter('claude-north', 40)
 
     # --- helpers ---
-    def pc_says(self, state, settled=True):
+    def pc_says(self, state, settled=True, **extra):
         """The record `pc-in-use receive` would hold now for the host `desk`, whose two machines the config has."""
         path = os.path.join(self.tmp, 'desk.json')
         r = sf.pc_in_use.Receiver(path)
         if settled:
             r.free_since = r.boot() - 9999
-        r.line(json.dumps({'v': 1, 'state': state, 'up': 1000}))
+        r.line(json.dumps({'v': 1, 'state': state, 'up': 1000, **extra}))
         for m in self.cfg['machines'].values():
             m['host'] = 'desk'
         return path
@@ -7807,6 +7807,13 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['o1', 'r0', 'w1'])            # 3 agents there, 1 of them a writer
         self.assertTrue(any('waiting w2' in l and 'its host desk has no writer slot' in l for l in self.log_lines()))
+
+    def test_status_shows_which_rule_holds_the_host(self):
+        path = self.pc_says('in use', why='GameWindow')
+        self.cfg['hosts'] = {'desk': {'inUse': {'file': path}}}
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('host desk in use (GameWindow)', out.getvalue())
 
     def test_a_pc_in_use_takes_no_writer_on_any_of_its_machines_and_light_agents_only_by_its_config(self):
         path = self.pc_says('in use')
