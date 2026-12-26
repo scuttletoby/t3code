@@ -606,6 +606,8 @@ echo '{"jobs":[{"name":"Release / Route macOS jobs","conclusion":"success","runn
   {"name":"Release / Add macOS to the release","conclusion":"skipped","runner_name":null,"steps":[]},
   {"name":"Release / Hand the follow-up'"'"'s end to macos_follow","conclusion":"skipped","runner_name":null,"steps":[]}]}' > "$root/api/jobs.json"
 if run "$root/work" mac-lost; then pass "mac-lost: a called run's (prefixed) macOS job no runner took lets the release go"; else fail "mac-lost: a called run's (prefixed) macOS job no runner took lets the release go"; fi
+sed -i 's/"cancelled"/"abandoned"/' "$root/api/jobs.json"
+if run "$root/work" mac-lost; then pass "mac-lost: ... also when GitHub calls that end abandoned"; else fail "mac-lost: ... also when GitHub calls that end abandoned"; fi
 echo '{"jobs":[{"name":"Release / Desktop macOS arm64 / Build macOS arm64","conclusion":"success","runner_name":"r","steps":[{}]},
   {"name":"Release / Verify macOS signatures","conclusion":"failure","runner_name":"mac","steps":[{},{}]}]}' > "$root/api/jobs.json"
 expect_refused "mac-lost: a called run's (prefixed) macOS check that failed on a runner still stops the release" \
