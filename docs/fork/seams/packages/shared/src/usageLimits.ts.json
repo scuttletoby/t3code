@@ -1,5 +1,5 @@
 {
-  "why": "providerAccountIdentity (one account counted once, read by the usage pacing gate and the account order) and the exported paceOfShares (read by the UsagePacer) predate seam counting. New thread drafts follow the account order (#881): resolveNewThreadModelSelection asks fork/accountOrderSelection.ts first, so a default pick on a spent account starts on the first account in the order that applies (the project's own, else the server's) with room and the same model, and the composer's existing fallback banner names the move; the fork step returns null otherwise and upstream's single fallback runs as before.",
+  "why": "providerAccountIdentity (one account counted once, read by the usage pacing gate and the account order) and the exported paceOfShares (read by the UsagePacer) predate seam counting. New thread drafts follow the account order (#881): resolveNewThreadModelSelection asks fork/accountOrderSelection.ts first, so a default pick on a spent account starts on the first account in the order that applies (the project's own, else the server's) with room and the same model, and the composer's existing fallback banner names the move; the fork step returns null otherwise and upstream's single fallback runs as before. A 5-hour window is capped by what the same account's week still allows (#2781): poolMember asks fork/weeklyCap.ts first, whose null leaves the member to upstream, so the bars, the phone apps and the widgets agree; the re-export gives the server and web the window pairing without a new package export.",
   "added": [
     "export function paceOfShares(usedPercent: number, elapsed: number): LimitPace {",
     "/**",
@@ -16,5 +16,14 @@
     "import { forkAccountOrderSelection } from \"./fork/accountOrderSelection.ts\"; // Fork (account order)",
     "const forkOrdered = forkAccountOrderSelection(input, providerAccountIdentity); // Fork (account order)",
     "if (forkOrdered !== null) return forkOrdered; // Fork (account order)"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-26",
+    "added": [
+      "import { weeklyCappedMember } from \"./fork/weeklyCap.ts\"; // Fork (weekly cap)",
+      "export * from \"./fork/weeklyCap.ts\"; // Fork (weekly cap)",
+      "const weeklyCapped = weeklyCappedMember(account, reported, now); // Fork (weekly cap)",
+      "if (weeklyCapped !== null) return weeklyCapped; // Fork (weekly cap)"
+    ]
+  }
 }
