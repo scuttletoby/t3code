@@ -2,7 +2,7 @@
 
   heavy [--first | --restartable] --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
   heavy queue [--json]            what is admitted and what waits, and the memory figures behind it
-  heavy waits [--days N] [--json] [--growth] daily waits or growth trial report
+  heavy waits [--days N] [--json] [--growth | --tiny] daily waits or trial report
 
 A job with --kind reserves memory before its scope starts: --mb (the project's start value; without it the kind's
 start cost in the capacity rule, test.unit: job-test's, else 3072 MB), or more once a run of the kind was seen to
@@ -27,9 +27,10 @@ machine without swap), and then the optional admitCommand
 exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it by
 the jobs behind it until it is admitted; the pass limit still holds for it). A job that does not fit lets later
 jobs that fit now pass. Once it is reserved (--first, or it has waited passLimitSeconds, or
-passLimitJobs later jobs passed it: #2742), nothing passes it while that helps it: while a queued job runs whose end
+passLimitJobs later jobs passed it: #2742), by default nothing passes it while a queued job runs whose end
 would make room for it, by the queue's figures and by the MB the capacity rule found short for it (capShortMb:
-memory outside the queue, such as agents', is not given back by holding the queue). Jobs marked --first go first
+memory outside the queue, such as agents', is not given back by holding the queue). With tinyPass on, one job of
+at most 256 MB can pass if the reservation still fits beside its full allowance. Jobs marked --first go first
 (origin 'first', only for firstKinds), then CI (#2673: origin 'ci') and jobs that waited ciFirstSeconds, then the rest,
 each group by arrival. Every slice's jobs share the machine's memory: a job the capacity rule (or the admit command)
 refused that is reserved is not passed by a job of another slice, nor by a job without --kind, while a queued job
@@ -119,6 +120,8 @@ STEPS_KEEP = 200            # steps kept per kind in peaks.json (the least recen
 WAITS_KEEP_LINES = 5000
 WAITS_MAX_BYTES = 1 << 20
 MAX_RESTARTS = 2
+TINY_MB = 256
+TINY_CHARGE_MB = 1024       # includes the capacity rule's minimum and any learned price
 SAMPLE_SECONDS = 3
 CAPACITY_SECONDS = 7        # one `heavy facts` answer (heavy_facts.ANSWER_SECONDS, 5) and its hold (HOLD_LOCK_SECONDS,
                             # 2) under the queue lock
@@ -229,6 +232,7 @@ SETTINGS = {
     'swapFreeMinMb': (int, 1024, _at_least(0)),             # 0: no swap check; skipped on a machine without swap
     'pressureFull10': ((int, float), 5, _at_least(0, 100)),
     'pressureSome60': ((int, float), 10, _at_least(0, 100)),
+    'tinyPass': (str, 'off', lambda v: None if v in ('off', 'log', 'on') else 'expected off, log or on'),
     'passLimitSeconds': ((int, float), 600, _at_least(0)),
     'passLimitJobs': (int, 10, _at_least(0)),               # #2742: or once this many later jobs passed it
     'firstKinds': (list, [], _exact_kinds),                # exact kinds allowed to request --first
@@ -791,6 +795,10 @@ class Queue:
         self.capacity = capacity if cfg.get('capacityCheck', True) else None
         self.yielding = {}          # (my ticket, one ahead of it): since when mine lets it go first (yields)
         self.passers = {}           # #2742: my waiting ticket -> the names of the later jobs admitted while it waited
+        self.tiny = cfg.get('tinyPass', 'off')
+        self.memory = {}
+        self.record_sample = None
+        self.last_block = None
         self.short = None           # #2742: the MB the capacity check found short on its last answer (ask_capacity)
         self.lock_fd = None
         self.sigs = None            # the stop signals, while enter() keeps them blocked
@@ -969,6 +977,13 @@ class Queue:
             data['step'] = step
         if origin in ('first', 'ci'):      # v1 readers ignore an origin they don't know
             data['origin'] = origin
+        if self.tiny != 'off':
+            data.update(ticketId=os.urandom(16).hex(), tinyMode=self.tiny)
+            # Issue one credit only at creation. Never recreate it on a missing or damaged file.
+            try:
+                _replace(self.credit(name), json.dumps({'id': data['ticketId']}))
+            except OSError:
+                pass
         t = Ticket(name, data, fd)
         self.write(t)
         return t
@@ -977,6 +992,21 @@ class Queue:
         raw = json.dumps(t.data, sort_keys=True).encode()
         os.ftruncate(t.fd, 0)
         os.pwrite(t.fd, raw, 0)
+
+    def credit(self, name):
+        return os.path.join(self.box.queue_dir, 'tiny-' + name)
+
+    def trace(self, t, event, **fields):
+        if self.tiny == 'off' or not t.data.get('ticketId'):
+            return
+        try:
+            if self.record_sample is None:
+                self.record_sample = kit_load.load('heavy_facts', 'lib/heavy_facts.py', __file__).record_sample
+            self.record_sample(os.path.join(self.box.state_dir, 'tiny-passes.jsonl'),
+                               dict(event=event, mode=self.tiny, at=self.now(), mono=self.monotonic(),
+                                    id=t.ticketId, **fields), make_state=True)
+        except (OSError, ImportError, ValueError):
+            pass                        # a broken recorder never changes the ordinary decision
 
     # ----- the decision -----
 
@@ -1069,7 +1099,7 @@ class Queue:
             return self.monotonic() - mono
         return self.now() - t.since
 
-    def decide(self, me, live, facts, readings=None):
+    def decide(self, me, live, facts, readings=None, trial=None):
         """(admit?, reason, figures) for ticket `me` among the live tickets, by the queue's own rule (the admit
         command, when there is one, is asked after this)."""
         cfg = self.cfg
@@ -1174,7 +1204,25 @@ class Queue:
                 continue
             aged = self.aged(t)
             if aged and holding_helps(t, shares):
-                return False, f'{t.kind} ({t.mb} MB) {aged}; nothing passes it', fig
+                if trial is None:
+                    if self.tiny != 'off' and me.mb <= TINY_MB:
+                        fig['blockedBy'] = t.data.get('ticketId')
+                        fig['sharesMb'] = _mb(shares)
+                    return False, f'{t.kind} ({t.mb} MB) {aged}; nothing passes it', fig
+                # A second walk for tiny jobs only. Keep assigning all earlier shares and class places.
+                # No credit for those shares, other slices, or a previous pass when proving room.
+                c, spec = class_of(cfg, t.kind)
+                if (t.origin == 'first' or need(t) + TINY_CHARGE_MB * MB > room_after
+                        or (c and spec.get('maxJobs') and c == class_of(cfg, me.kind)[0])):
+                    return False, 'reservation needs its room or class', fig
+                if refused:
+                    short = t.data.get('capShortMb')
+                    if (type(short) is not int or short <= 0 or t.data.get('tinyBudget') is not True
+                            or (short + TINY_CHARGE_MB) * MB > self.given_back(admitted)):
+                        return False, 'reservation needs its capacity', fig
+                trial.append(t)
+        if trial is not None:
+            fig['sharesMb'] = _mb(shares)
         fig['roomMb'] = int((room - shares) // MB)
         across = self.held_across(self.waited(me), admitted, me=me)
         if across:
@@ -1233,6 +1281,7 @@ class Queue:
         broken answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked.
         #2742: a check may answer a 4th item, the MB it found short (its cost less its free memory; None: not known):
         kept as self.short for look(). A sixth item identifies a budget refusal for restart planning."""
+        self.memory = {}
         self.short = self.trial_only = None
         self.capacity_memory = False
         if self.capacity is None:
@@ -1243,6 +1292,8 @@ class Queue:
             short = answer[3] if len(answer) > 3 else None
             if len(answer) > 4 and type(answer[4]) is bool:
                 self.trial_only = answer[4]
+            if len(answer) > 6 and isinstance(answer[6], dict):
+                self.memory = answer[6]
             self.short = short if type(short) is int and short > 0 else None
             self.capacity_memory = level == 'ok' and (len(answer) < 6 or answer[5] is True)
         except Exception as e:          # the check itself failed: never a yes
@@ -1263,6 +1314,50 @@ class Queue:
             return False, f'{low} and the machine memory pressure is {level} (the capacity rule)'
         return True, 'fits'
 
+    def tiny_pass(self, me, live, facts, blocked):
+        # Never probe a custom command. A run-alone job, --first, unknown state or a pass still
+        # outstanding anywhere in this slice closes the exception.
+        if (self.cfg.get('admitCommand') or not any(t.state != 'waiting' for t in live)
+                or any(t.origin == 'first' or t.data.get('tinyMode') != self.tiny or not t.data.get('ticketId')
+                       or t.data.get('tinyClaim') or t.mb * MB > facts['budget'] for t in live)):
+            return False
+        held = []
+        fits, _, fig = self.decide(me, live, facts, trial=held)
+        if not fits or not held or held[0].ticketId != blocked or fig.get('swapLow'):
+            return False
+        if any(queue_note(self.credit(t.name)).get('id') != t.ticketId for t in held):
+            return False
+        if self.capacity is not None:
+            # No extra machine checks in log mode: they can set the shared NOT OK hold. Use the
+            # refusing job's latest budget quote, charge the full ceiling and check actual cost at start.
+            if not any(t.data.get('tinyRoom') is True for t in held):
+                return False
+            if self.tiny == 'on':
+                ok, _, level = self.ask_capacity(me.kind, me.mb, me.data.get('step'))
+                cost, free = self.memory.get('costMb'), self.memory.get('freeMb')
+                if (not ok or level[0] != 'ok' or type(cost) is not int or not 0 < cost <= TINY_CHARGE_MB
+                        or type(free) is not int or free < TINY_CHARGE_MB):
+                    return False
+                back = self.given_back([t for t in live if t.state != 'waiting']) // MB
+                if any(type(t.data.get('tinyCost', 0)) is not int
+                       or t.data.get('tinyCost', 0) + TINY_CHARGE_MB > free + back for t in held):
+                    return False
+        # Under the normal queue lock, before admission. A crash or partial write can only lose a pass.
+        try:
+            for t in held:
+                os.unlink(self.credit(t.name))
+        except OSError:
+            return False
+        me.data['tinyClaim'] = True
+        self.write(me)
+        self.trace(me, 'pass', held=[t.ticketId for t in held], roomMb=fig['roomMb'], blockedBy=blocked,
+                   order=[t.ticketId for t in sorted(live, key=self.rank) if t.state == 'waiting'],
+                   running=[t.ticketId for t in live if t.state != 'waiting'],
+                   sharesMb=fig['sharesMb'], full10=facts['full10'], some60=facts['some60'],
+                   classes=self.cfg.get('classes'), capacity=bool(self.capacity),
+                   shortMb=[t.data.get('capShortMb') for t in held])
+        return self.tiny == 'on'
+
     def look(self, t, stop_until=None):
         """One look for waiting ticket t (under the lock): the queue's rule, the machine's capacity rule, then the
         admit command. Whether one of the last two refused it goes into its ticket (hookNo), so the jobs behind it do
@@ -1279,7 +1374,10 @@ class Queue:
         plan = (stop_until is not None and t.origin == 'first' and self.cfg.get('restartableKinds')
                 and any(o.data.get('restartable') is True and o.state == 'admitted' for o in live))
         readings = [] if plan else None
-        ok, why, fig = self.decide(t, live, self.box.facts(self.cfg), readings)
+        facts = self.box.facts(self.cfg)
+        self.memory = {}
+        self.trial_only = None
+        ok, why, fig = self.decide(t, live, facts, readings)
         shortages = fig.pop('shortages', None)
         refused = False
         short = None
@@ -1300,8 +1398,23 @@ class Queue:
                 if ok:
                     ok, why = self.ask_hook(t.mb)
                     refused = not ok
+        blocked = fig.pop('blockedBy', None)
+        if blocked and blocked != self.last_block:
+            self.trace(t, 'blocked', blockedBy=blocked, sharesMb=fig['sharesMb'], full10=facts['full10'],
+                       some60=facts['some60'], classes=self.cfg.get('classes'),
+                       order=[o.data.get('ticketId') for o in sorted(live, key=self.rank) if o.state == 'waiting'])
+        self.last_block = blocked
+        if blocked and self.tiny_pass(t, live, facts, blocked):
+            ok, why = True, 'fits beside the reservation'
         marks = {'hookNo': refused, 'idleNo': refused and idle and HELD not in why, 'capShortMb': short,
                  'passed': len(passers)}
+        if self.tiny != 'off':
+            budget = bool(short and self.capacity_memory and HELD not in why)
+            free = self.memory.get('freeMb')
+            cost = self.memory.get('costMb')
+            marks.update(tinyBudget=budget and type(cost) is int and cost > 0,
+                         tinyCost=cost if budget and type(cost) is int else 0,
+                         tinyRoom=budget and type(free) is int and free >= TINY_CHARGE_MB)
         if any(t.data.get(k, None if k == 'capShortMb' else 0 if k == 'passed' else False) != v
                for k, v in marks.items()):
             t.data.update(marks)
@@ -1340,6 +1453,7 @@ class Queue:
         try:
             with _Locked(self, lock_deadline):
                 t = self.create(kind, mb, scope, cmd, step, origin)
+            self.trace(t, 'wait', kind=kind, step=step, mb=mb, origin=t.origin)
             last, last_print = None, None
             best_pos = best_room = None
             while True:
@@ -1361,6 +1475,8 @@ class Queue:
                         if restart and not origin and restartable(self.cfg, kind, cmd):
                             t.data['restartable'] = True
                         self.write(t)
+                        self.trace(t, 'start', spareMb=fig['roomMb'] - mb, costMb=self.memory.get('costMb'),
+                                   freeMb=self.memory.get('freeMb'))
                         self.log(kind, mb, waited, 'admitted', origin=origin or 'other',
                                  trial_only=self.trial_only)
                         # said only after a look that said not now (#981): a slow first look is no wait, and a
@@ -1678,6 +1794,8 @@ def release(queue, t):
         return
     _unlink(os.path.join(queue.box.queue_dir, t.name))
     close(t)
+    if t.data.get('ticketId'):
+        queue.trace(t, 'end', ran=t.state == 'admitted')
 
 
 def _unlink(path):
@@ -1692,6 +1810,10 @@ def live_tickets(d, prune):
     folder's lock); else read only."""
     out = []
     for name in os.listdir(d):
+        if prune and name.startswith('tiny-') and TICKET_RE.match(name[5:]):
+            if not os.path.exists(os.path.join(d, name[5:])):
+                _unlink(os.path.join(d, name))
+            continue
         if not TICKET_RE.match(name):
             continue
         path = os.path.join(d, name)
@@ -2204,22 +2326,74 @@ def growth_report(state_dir, days, now):
             'starts': starts, 'comparedStarts': compared, 'trialOnlyStarts': only if compared else None}
 
 
+def tiny_report(state_dir, days, now):
+    """Match the actual run to the proposed start. Count each held ticket once. A missing end, a
+    dropped event or an unverified price is unknown. An overlap is a possible delay, never proof."""
+    events = {}
+    for suffix in ('.1', ''):
+        for row in _records(state_dir, 'tiny-passes.jsonl' + suffix):
+            if (isinstance(row.get('id'), str) and row.get('event') in ('pass', 'start', 'end')
+                    and type(row.get('mono')) in (int, float) and type(row.get('at')) in (int, float)):
+                events.setdefault(row['id'], {})[row['event']] = row
+    report = {'proposed': 0, 'passed': 0, 'earlierSeconds': 0, 'unknown': 0, 'possibleDelays': 0, 'clear': 0}
+    for job in events.values():
+        p = job.get('pass')
+        if not p or p['at'] < now - days * 86400 or not isinstance(p.get('held'), list):
+            continue
+        shadow = p.get('mode') == 'log'
+        report['proposed' if shadow else 'passed'] += 1
+        start, end = job.get('start'), job.get('end')
+        priced = start and (not p.get('capacity') or (type(start.get('costMb')) is int
+                                                     and 0 < start['costMb'] <= TINY_CHARGE_MB))
+        complete = priced and end and end.get('ran') is True and end['mono'] >= start['mono'] >= p['mono']
+        if shadow and complete:
+            report['earlierSeconds'] += round(start['mono'] - p['mono'])
+        for key in p['held']:
+            head = events.get(key, {}).get('start') if isinstance(key, str) else None
+            if not complete or not head:
+                report['unknown'] += 1
+                continue
+            if shadow:
+                overlap = p['mono'] + end['mono'] - start['mono'] > head['mono']
+                room = head.get('spareMb')
+                if p.get('capacity'):
+                    cost, free = head.get('costMb'), head.get('freeMb')
+                    if type(cost) is not int or type(free) is not int or type(room) is not int:
+                        report['unknown'] += 1
+                        continue
+                    room = min(room, free - cost)
+                risk = overlap and (type(room) is not int or room < TINY_CHARGE_MB)
+            else:
+                # The held job might have waited for the passer if it outlived all original blockers.
+                running = p.get('running')
+                ends = [events.get(k, {}).get('end') for k in (running if isinstance(running, list) else [])
+                        if isinstance(k, str)]
+                if not ends or not all(ends):
+                    report['unknown'] += 1
+                    continue
+                risk = min(head['mono'], end['mono']) > max(e['mono'] for e in ends)
+            report['possibleDelays' if risk else 'clear'] += 1
+    return report
+
+
 def waits_main(state_dir, argv, now=None):
-    days, as_json, growth, args = 7, False, False, list(argv)
+    days, as_json, growth, tiny, args = 7, False, False, False, list(argv)
     while args:
         a = args.pop(0)
         if a == '--json':
             as_json = True
-        elif a == '--growth':
+        elif a == '--growth' and not tiny:
             growth = True
+        elif a == '--tiny' and not growth:
+            tiny = True
         elif a == '--days' and args and args[0].isdigit() and 1 <= int(args[0]) <= 366:
             days = int(args.pop(0))
         else:
-            print('usage: heavy waits [--days N] [--json] [--growth]', file=sys.stderr)
+            print('usage: heavy waits [--days N] [--json] [--growth | --tiny]', file=sys.stderr)
             return 2
     now = time.time() if now is None else now
-    if growth:
-        report = growth_report(state_dir, days, now)
+    if growth or tiny:
+        report = (tiny_report if tiny else growth_report)(state_dir, days, now)
         if as_json:
             print(json.dumps(report))
         else:
