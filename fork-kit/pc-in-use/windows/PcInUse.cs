@@ -110,7 +110,8 @@ public static class PcInUse
         public bool Program(string path, string name, ICollection<string> listed, bool own)
         {
             bool game = IsGame(path, name, listed, config.Games, config.Folders, config.NotGames);
-            if (Away && own && !game && string.IsNullOrEmpty(path) && !config.NotGames.Contains(Bare(name)))
+            if (game) Says(InUse, Rule.GameProcess, name);
+            else if (Away && own && string.IsNullOrEmpty(path) && !config.NotGames.Contains(Bare(name)))
                 Says(Unknown, Rule.Unreadable, "program path");
             return game;
         }
@@ -123,11 +124,11 @@ public static class PcInUse
 
         public void Shell(int state, string foreground)
         {
-            if (state == 1) { if (!Away) Says(Unknown, Rule.NotPresent); }
-            else if (state == 2) { if (!config.NotGames.Contains(foreground)) Says(InUse, Rule.Busy); }
+            if (state < 1 || state > 7) Says(Unknown, Rule.Unreadable, "Windows' notification state");
+            else if (state == 1 && !Away) Says(Unknown, Rule.NotPresent);
+            else if (state == 2 && !config.NotGames.Contains(foreground)) Says(InUse, Rule.Busy);
             else if (state == 3) Says(InUse, Rule.Direct3D);
             else if (state == 4) Says(InUse, Rule.Presentation);
-            else if (state < 5 || state > 7) Says(Unknown, Rule.Unreadable, "Windows' notification state");
         }
     }
 
@@ -392,7 +393,9 @@ public static class PcInUse
             for (int i = 0; i < count; i++)
             {
                 ProcessInfo one = (ProcessInfo)Marshal.PtrToStructure(IntPtr.Add(list, i * size), typeof(ProcessInfo));
-                if (one.Sid != IntPtr.Zero && user.Equals(new SecurityIdentifier(one.Sid))) ids.Add(one.Id);
+                if (one.Session == 0) continue;
+                if (one.Sid == IntPtr.Zero) return null;
+                if (user.Equals(new SecurityIdentifier(one.Sid))) ids.Add(one.Id);
             }
             return ids.Contains(Process.GetCurrentProcess().Id) ? ids : null;
         }
@@ -420,8 +423,8 @@ public static class PcInUse
                 bool verify = own != null && own.Remove(pid);
                 if (verify || !seen.TryGetValue(key, out game))
                     game = look.Program(pid > 4 ? PathOf(pid) : null, entry.Name, known, verify);
+                else if (game) look.Says(InUse, Rule.GameProcess, entry.Name);
                 now[key] = game;
-                if (game) look.Says(InUse, Rule.GameProcess, entry.Name);
             }
             if (Marshal.GetLastWin32Error() != 18) look.Says(Unknown, Rule.Unreadable, "incomplete process list");
         }

@@ -44,7 +44,7 @@ $out.shell = @(0..8 | ForEach-Object {
 function Foreground($program, $state, $background = '') {
   $look = [PcInUse+Look]::new($c, 'Clear')
   $look.Window($program, $false, $true)
-  if ($background -eq 'process' -and (Game $null 'MyGame.exe')) { $look.Says('in use', 'GameProcess') }
+  if ($background -eq 'process') { [void]$look.Program($null, 'MyGame.exe', $set::new(), $true) }
   if ($background -eq 'engine') { $look.Window('other', $true, $false) }
   if ($background -eq 'full') { $look.Window('other', $false, $true) }
   $look.Shell($state, $program)
@@ -74,12 +74,8 @@ function Reading($config, $session, $shell = 1, $match = '') {
   $listed = $set::new([string[]]@('c:\odd\known.exe'))
   if ($match -eq 'protected') { [void]$look.Program($null, 'app.exe', $listed, $true) }
   if ($match -eq 'system') { [void]$look.Program($null, 'service.exe', $listed, $false) }
-  if ($match -eq 'store' -and $look.Program('D:\Steam\steamapps\common\x\app.exe', 'app.exe', $listed, $true)) {
-    $look.Says('in use', 'GameProcess')
-  }
-  if ($match -eq 'listed' -and $look.Program('C:\Odd\Known.exe', 'Known.exe', $listed, $true)) {
-    $look.Says('in use', 'GameProcess')
-  }
+  if ($match -eq 'store') { [void]$look.Program('D:\Steam\steamapps\common\x\app.exe', 'app.exe', $listed, $true) }
+  if ($match -eq 'listed') { [void]$look.Program('C:\Odd\Known.exe', 'Known.exe', $listed, $true) }
   $look.Shell($shell, $null)
   "$($look.State) $($look.Reason)"
 }
