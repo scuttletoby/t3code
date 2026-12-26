@@ -67,8 +67,11 @@ export interface CapacityRule {
   /** A safety stop for a broken reading, not a limit (README.md "Ceilings"). */
   readonly ceilings: CapacityPerGroup;
   readonly pressure: PressureRule;
+  /** Machine opt-in. Absent on the server observer. */
+  readonly growthBlocks?: boolean;
   /** What live agents are still likely to grow, counted in owed (README.md "The rule"). */
   readonly growthRoom: {
+    readonly trialCapMb: number;
     readonly keptGrowths: number;
     readonly agentsPerKeptGrowth: number;
   };
@@ -558,7 +561,9 @@ function owedOf(
     return Math.min(debts[index]!, Math.max(0, usualMbOf(rule, piece.kind) - piece.demandMb));
   });
   const rests = debts.map((mb, index) => mb - usual[index]!).sort((a, b) => b - a);
-  return { owedMb: sumOf(usual) + sumOf(rests.slice(0, growths)), debts };
+  const growth = sumOf(rests.slice(0, growths));
+  const kept = rule.growthBlocks === true ? Math.min(growth, room.trialCapMb) : growth;
+  return { owedMb: sumOf(usual) + kept, debts };
 }
 
 export interface CapacityFillStep {

@@ -2,7 +2,7 @@
 
   heavy [--first] --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
   heavy queue [--json]            what is admitted and what waits, and the memory figures behind it
-  heavy waits [--days N] [--json] minutes waited for memory per day (from the wait log)
+  heavy waits [--days N] [--json] [--growth] daily waits or growth trial report
 
 A job with --kind reserves memory before its scope starts: --mb (the project's start value; without it the kind's
 start cost in the capacity rule, test.unit: job-test's, else 3072 MB), or more once a run of the kind was seen to
@@ -1121,13 +1121,15 @@ class Queue:
         broken answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked.
         #2742: a check may answer a 4th item, the MB it found short (its cost less its free memory; None: not known):
         kept as self.short for look()."""
-        self.short = None
+        self.short = self.trial_only = None
         if self.capacity is None:
             return True, 'fits', None
         try:
             answer = self.capacity(kind, mb, step)
             ok, why, level = answer[:3]
             short = answer[3] if len(answer) > 3 else None
+            if len(answer) > 4 and type(answer[4]) is bool:
+                self.trial_only = answer[4]
             self.short = short if type(short) is int and short > 0 else None
         except Exception as e:          # the check itself failed: never a yes
             ok, why, level = False, f'{e.__class__.__name__}: {e}', None
@@ -1228,7 +1230,8 @@ class Queue:
                         self.stop_pending()             # a stop that came while deciding wins over the admission
                         t.data.update(state='admitted', admittedAt=self.now())
                         self.write(t)
-                        self.log(kind, mb, waited, 'admitted', origin=origin or 'other')
+                        self.log(kind, mb, waited, 'admitted', origin=origin or 'other',
+                                 trial_only=self.trial_only)
                         # said only after a look that said not now (#981): a slow first look is no wait, and a
                         # job that waited for nothing prints nothing of the queue's
                         if waited >= 1 and last is not None:
@@ -1303,7 +1306,7 @@ class Queue:
 
     # ----- wait log -----
 
-    def log(self, kind, mb, waited, outcome, prune=True, origin=None):
+    def log(self, kind, mb, waited, outcome, prune=True, origin=None, trial_only=None):
         """One line per job in the wait log (serialized via waits.lock so unlocked lock-timeout appends never race
         with pruning). origin: 'first', 'ci' or 'other', so waits can be told apart (lines of kits before #2673
         have none)."""
@@ -1313,8 +1316,9 @@ class Queue:
             path = os.path.join(d, 'waits.log')
             lock_path = os.path.join(d, 'waits.lock')
             line = json.dumps(dict({'at': _iso(self.now()), 'kind': kind, 'mb': mb, 'waitedS': round(waited, 1),
-                                    'outcome': outcome}, **({'origin': origin} if origin else {})),
-                              sort_keys=True) + '\n'
+                                    'outcome': outcome}, **({'origin': origin} if origin else {}),
+                                   **({'trialOnly': trial_only} if trial_only is not None else {})),
+                              sort_keys=True, separators=(',', ':')) + '\n'
             lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
                 locked = False
@@ -1968,17 +1972,10 @@ def queue_main(queue, argv, rule=None):
 
 def waits(state_dir, days, now):
     """Per UTC day (newest first): jobs, minutes waited, longest wait, gave-ups, minutes per kind."""
-    path = os.path.join(state_dir, 'waits.log')
     first = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date() - datetime.timedelta(days=days - 1)
     out = {}
-    try:
-        with open(path, encoding='utf-8', errors='replace') as f:
-            lines = f.readlines()
-    except FileNotFoundError:
-        lines = []
-    for line in lines:
+    for e in _records(state_dir, 'waits.log'):
         try:
-            e = json.loads(line)
             day = datetime.date.fromisoformat(e['at'][:10])
             kind, waited, outcome = str(e['kind']), float(e['waitedS']), str(e['outcome'])
         except (ValueError, KeyError, TypeError):
@@ -2003,18 +2000,102 @@ def waits(state_dir, days, now):
     return rows
 
 
+def _records(state_dir, name):
+    try:
+        with open(os.path.join(state_dir, name), encoding='utf-8', errors='replace') as f:
+            for line in f:
+                try:
+                    row = json.loads(line)
+                    if isinstance(row, dict):
+                        yield row
+                except ValueError:
+                    continue
+    except FileNotFoundError:
+        pass
+
+
+def _earlyoom(start, end):
+    """Count confirmed exits once, including a TERM followed by KILL. No readable journal means unknown."""
+    try:
+        result = subprocess.run(['journalctl', '--no-pager', '-q', '-u', 'earlyoom.service', '-o', 'cat',
+                                 '--since', f'@{start}', '--until', f'@{end}'],
+                                capture_output=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if result.returncode or not result.stdout.strip():
+        return None
+    return sum(line.startswith(b'process exited after ') for line in result.stdout.splitlines())
+
+
+def growth_report(state_dir, days, now):
+    """Same UTC days as waits. Count a pressure interval only between nearby, labelled observations."""
+    import statistics
+    start, end = (int(now) // 86400 - days + 1) * 86400, int(now)
+    times, starts, compared, only = [], 0, 0, 0
+    for row in _records(state_dir, 'waits.log'):
+        try:
+            if not isinstance(row.get('at'), str) or not isinstance(row.get('outcome'), str):
+                continue
+            at = datetime.datetime.fromisoformat(row['at'].replace('Z', '+00:00'))
+            waited = float(row['waitedS'])
+            if at.tzinfo is None or not start <= at.timestamp() <= end or not math.isfinite(waited) or waited < 0:
+                continue
+        except (KeyError, TypeError, ValueError, OverflowError):
+            continue
+        times.append(waited)
+        if row.get('outcome') == 'admitted':
+            starts += 1
+            if type(row.get('trialOnly')) is bool:
+                compared += 1
+                only += row['trialOnly']
+    times.sort()
+    durations = dict.fromkeys(LEVELS, 0)
+    previous = peak = latest = None
+    for name in ('agent-growth.jsonl.1', 'agent-growth.jsonl'):
+        for row in _records(state_dir, name):
+            at, level = row.get('atS'), row.get('level')
+            if type(at) is not int or not start <= at <= end or level not in LEVELS:
+                previous = None
+                continue
+            if previous and 0 < at - previous[0] <= 30:
+                durations[previous[1]] += at - previous[0]
+            previous = at, level
+            if type(row.get('waiting')) is int:
+                latest = row['waiting']
+                peak = max(peak or 0, latest)
+    covered = sum(durations.values())
+    return {'from': _iso(start), 'to': _iso(end), 'jobs': len(times), 'peakWaiting': peak,
+            'lastWaiting': latest,
+            'waitMedianS': round(statistics.median(times), 2) if times else None,
+            'waitP95S': times[math.ceil(.95 * len(times)) - 1] if times else None,
+            'observedS': covered, 'elevatedS': durations['elevated'] if covered else None,
+            'severeS': durations['severe'] if covered else None, 'earlyoomKills': _earlyoom(start, end),
+            'starts': starts, 'comparedStarts': compared, 'trialOnlyStarts': only if compared else None}
+
+
 def waits_main(state_dir, argv, now=None):
-    days, as_json, args = 7, False, list(argv)
+    days, as_json, growth, args = 7, False, False, list(argv)
     while args:
         a = args.pop(0)
         if a == '--json':
             as_json = True
+        elif a == '--growth':
+            growth = True
         elif a == '--days' and args and args[0].isdigit() and 1 <= int(args[0]) <= 366:
             days = int(args.pop(0))
         else:
-            print('usage: heavy waits [--days N] [--json]', file=sys.stderr)
+            print('usage: heavy waits [--days N] [--json] [--growth]', file=sys.stderr)
             return 2
-    rows = waits(state_dir, days, time.time() if now is None else now)
+    now = time.time() if now is None else now
+    if growth:
+        report = growth_report(state_dir, days, now)
+        if as_json:
+            print(json.dumps(report))
+        else:
+            for key, value in report.items():
+                print(key, value if value is not None else 'unknown')
+        return 0
+    rows = waits(state_dir, days, now)
     if as_json:
         print(json.dumps({'v': VERSION, 'days': rows}, sort_keys=True))
         return 0
