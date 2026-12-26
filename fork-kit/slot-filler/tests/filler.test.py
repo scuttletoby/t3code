@@ -7728,6 +7728,10 @@ MUTATIONS = {
     'the readyWhen refusal names pr-red': (
         '"pr-green"|"pr-merged"|"pr-red","pr":<n>}', '"pr-green"|"pr-merged","pr":<n>}',
         'FixRed.test_the_ready_when_refusal_names_pr_red'),
+    'the newest reading of a Codex account decides': (
+        'self.shared_codex_usage.problem(u, env, account, self.w.now())',
+        't3_codex_usage.usage_problem(u, env, account, self.w.now())',
+        'Usage.test_the_filler_starts_codex_where_only_the_machines_old_reading_is_full'),
 }
 
 

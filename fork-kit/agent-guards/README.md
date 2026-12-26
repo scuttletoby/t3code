@@ -145,7 +145,8 @@ cache and database. T3 opens `statev2.sqlite` in WAL mode. With `mode=ro`, the r
 access to the `-wal` and `-shm` sidecar files. SQLite may need to write to `-shm` or create the
 sidecars in `userdata/` if they are missing. See [SQLite's WAL permissions](https://sqlite.org/wal.html#read_only_databases).
 Use `--t3-home` to give the reader a different T3 base directory. The command
-receives the target instance on stdin and returns the usage decision as JSON. It must complete
+receives the target instance on stdin and returns the usage decision as JSON, with the machine's Codex readings by
+hashed account, which only the [slot filler](../slot-filler/README.md#codex-queue-items) uses. It must complete
 within five seconds. The command can use any transport that passes stdin and stdout through.
 
 Name the Codex `target.providerInstanceId` when starting work. The hook recognises the built-in
