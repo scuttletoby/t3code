@@ -37,12 +37,12 @@ $out.notFull = @(
   [PcInUse]::IsFullScreen('Editor', $false, $true, @(-8, -8, 2568, 1448), $m),                      # its own title bar
   [PcInUse]::IsFullScreen('Player', $false, $false, @(0, 0, 1280, 720), $m))
 $out.shell = @(0..8 | ForEach-Object {
-  $look = [PcInUse+Look]::new($c)
+  $look = [PcInUse+Look]::new($c, 'Clear')
   $look.Shell($_, $null)
   "$($look.State) $($look.Reason)"
 })
 function Foreground($program, $state, $background = '') {
-  $look = [PcInUse+Look]::new($c)
+  $look = [PcInUse+Look]::new($c, 'Clear')
   $look.Window($program, $false, $true)
   if ($background -eq 'process' -and (Game $null 'MyGame.exe')) { $look.Says('in use', 'GameProcess') }
   if ($background -eq 'engine') { $look.Window('other', $true, $false) }
@@ -58,18 +58,58 @@ $out.otherFull = Foreground 'blender' 2 'full'
 $out.direct = Foreground 'blender' 3
 $out.presentation = Foreground 'blender' 4
 $out.busy = @('other', $null | ForEach-Object {
-  $look = [PcInUse+Look]::new($c)
+  $look = [PcInUse+Look]::new($c, 'Clear')
   $look.Shell(2, $_)
   "$($look.State) $($look.Reason)"
 })
+$on = [PcInUse]::Read(@('lockedfree on'))
+function Session($flag, $saver = 0, $console = 7, $id = 7, $connection = 0) {
+  [PcInUse]::SessionRule(7, $console, $id, $connection, $flag, $saver)
+}
+function Reading($config, $session, $shell = 1, $match = '') {
+  $look = [PcInUse+Look]::new($config, $session)
+  if ($match -eq 'engine') { $look.Window('other', $true, $true) }
+  if ($match -eq 'full') { $look.Window('other', $false, $true) }
+  if ($match -eq 'failed') { $look.Says('unknown', 'Unreadable') }
+  $listed = $set::new([string[]]@('c:\odd\known.exe'))
+  if ($match -eq 'protected') { [void]$look.Program($null, 'app.exe', $listed, $true) }
+  if ($match -eq 'system') { [void]$look.Program($null, 'service.exe', $listed, $false) }
+  if ($match -eq 'store' -and $look.Program('D:\Steam\steamapps\common\x\app.exe', 'app.exe', $listed, $true)) {
+    $look.Says('in use', 'GameProcess')
+  }
+  if ($match -eq 'listed' -and $look.Program('C:\Odd\Known.exe', 'Known.exe', $listed, $true)) {
+    $look.Says('in use', 'GameProcess')
+  }
+  $look.Shell($shell, $null)
+  "$($look.State) $($look.Reason)"
+}
+$locked = Session 0
+$saver = Session 1 1
+$out.off = Reading $c $locked
+$out.explicitOff = Reading ([PcInUse]::Read(@('lockedfree off'))) $saver
+$out.locked = Reading $on $locked
+$out.saver = Reading $on $saver
+$out.unproved = Reading $on (Session 1)
+$out.ambiguous = @((Session -1), (Session 1 -1), (Session 0 0 -1), (Session 0 0 9), (Session 0 0 7 9),
+                   (Session 0 0 7 7 4) | ForEach-Object { Reading $on $_ })
+$out.other = Reading $on 'OtherUser'
+$out.protected = Reading $on $locked 1 'protected'
+$out.system = Reading $on $locked 1 'system'
+$out.failure = Reading $on $locked 1 'failed'
+$out.shellFailure = Reading $on $locked 0
+$out.store = Reading $on $locked 1 'store'
+$out.listed = Reading $on $locked 1 'listed'
+$out.lockedEngine = Reading $on $locked 1 'engine'
+$out.saverEngine = Reading $on $saver 1 'engine'
+$out.unlock = @((Reading $on $locked 1 'full'), (Reading $on (Session 1) 5 'full'), (Reading $on (Session 1) 5))
 $out.both = @([PcInUse]::Both('free', 'free'), [PcInUse]::Both('free', 'unknown'), [PcInUse]::Both('unknown', 'in use'))
-$look = [PcInUse+Look]::new($c)
+$look = [PcInUse+Look]::new($c, 'Clear')
 $look.Shell(1, $null)
 $look.Says('in use', 'GameProcess', 'private.exe')
 $look.Shell(2, $null)
 $out.line = [PcInUse]::Line($look.State, $look.Reason, 12)
 $out.sends = @($c.Sends | ForEach-Object { $_ -join '|' })
-$out.refused = @('gmae x', 'game', 'wsl a -- evil' | ForEach-Object { try { [void][PcInUse]::Read(@($_)); 'taken' } catch { 'refused' } })
+$out.refused = @('gmae x', 'game', 'wsl a -- evil', 'lockedfree maybe' | ForEach-Object { try { [void][PcInUse]::Read(@($_)); 'taken' } catch { 'refused' } })
 # T3 (10) runs its window (11) and a shell (12) with a build (13); 20 is someone's own shell; 30 says its parent is 12,
 # but started before it: an old number.
 $parents = [System.Collections.Generic.Dictionary[int, int]]::new(); $names = [System.Collections.Generic.Dictionary[int, string]]::new()
@@ -106,7 +146,7 @@ class Reporter(unittest.TestCase):
         self.assertEqual((wsl[0], wsl[2]), ('wsl.exe', 'agents'))
         self.assertTrue(wsl[1].endswith('/sbin/pc-agents give-way'))
         self.assertTrue(ssh[0] == 'ssh.exe' and 'BatchMode=yes' in ssh[1] and ssh[1].endswith(' -p 2222 me@host'))
-        self.assertEqual(got['refused'], ['refused'] * 3)
+        self.assertEqual(got['refused'], ['refused'] * 4)
         self.assertEqual(got['below'], [12, 13])          # never T3 itself, its window, or another program's
 
     def test_shell_rules_are_distinguishable(self):
@@ -137,6 +177,52 @@ class Reporter(unittest.TestCase):
 
     def test_busy_counts_for_unknown_or_unreadable_foreground(self):
         self.assertEqual(self.got['busy'], ['in use Busy'] * 2)
+
+    def test_locked_free_is_opt_in(self):
+        self.assertEqual(self.got['off'], 'unknown Locked')
+        self.assertEqual(self.got['explicitOff'], 'unknown ScreenSaver')
+
+    def test_confirmed_console_lock_can_be_free(self):
+        self.assertEqual(self.got['locked'], 'free Locked')
+
+    def test_confirmed_screen_saver_can_be_free_without_locking(self):
+        self.assertEqual(self.got['saver'], 'free ScreenSaver')
+
+    def test_not_present_alone_cannot_prove_a_lock(self):
+        self.assertEqual(self.got['unproved'], 'unknown NotPresent')
+
+    def test_unreadable_or_mismatched_session_never_frees_the_pc(self):
+        self.assertEqual(self.got['ambiguous'], ['unknown Unreadable'] * 6)
+
+    def test_another_user_blocks_work(self):
+        self.assertEqual(self.got['other'], 'unknown OtherUser')
+
+    def test_unreadable_user_path_blocks_locked_work(self):
+        self.assertEqual(self.got['protected'], 'unknown Unreadable')
+
+    def test_protected_system_service_does_not_block_locked_work(self):
+        self.assertEqual(self.got['system'], 'free Locked')
+
+    def test_incomplete_game_scan_blocks_work(self):
+        self.assertEqual(self.got['failure'], 'unknown Unreadable')
+
+    def test_unreadable_shell_blocks_work(self):
+        self.assertEqual(self.got['shellFailure'], 'unknown Unreadable')
+
+    def test_locked_with_store_game_is_in_use(self):
+        self.assertEqual(self.got['store'], 'in use GameProcess')
+
+    def test_locked_with_listed_game_is_in_use(self):
+        self.assertEqual(self.got['listed'], 'in use GameProcess')
+
+    def test_locked_with_engine_window_is_in_use(self):
+        self.assertEqual(self.got['lockedEngine'], 'in use GameWindow')
+
+    def test_screen_saver_with_engine_window_is_in_use(self):
+        self.assertEqual(self.got['saverEngine'], 'in use GameWindow')
+
+    def test_unlock_restores_normal_window_rules_immediately(self):
+        self.assertEqual(self.got['unlock'], ['free Locked', 'in use FullScreen', 'free Clear'])
 
     def test_only_the_winning_rule_leaves_the_pc(self):
         self.assertEqual(json.loads(self.got['line']), {'v': 1, 'state': 'in use', 'why': 'GameProcess', 'up': 12})

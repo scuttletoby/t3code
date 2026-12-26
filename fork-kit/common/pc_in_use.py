@@ -13,7 +13,7 @@ import contextlib, fcntl, json, os, re, tempfile, time
 
 FREE, IN_USE, UNKNOWN = 'free', 'in use', 'unknown'
 RULES = ('Clear', 'GameProcess', 'GameWindow', 'FullScreen', 'Busy', 'Direct3D', 'Presentation', 'NotPresent',
-         'OtherUser', 'Unreadable')
+         'Locked', 'ScreenSaver', 'OtherUser', 'Unreadable')
 SETTLE_S, STALE_S = 120, 60
 JUMP_S = 5             # the wall clock moved this much against the time since boot: a clock jump
 LATE_S = 10            # a line this much later than the quickest ones of its connection says nothing about now
@@ -58,7 +58,7 @@ def meaning(rec, wall, boot, this_boot):
         return UNKNOWN, 'the report is not one'
     if boot - since < rec['settle']:
         return IN_USE, f'free for {boot - since:.0f} s, not yet for {rec["settle"]:.0f} s'
-    return FREE, 'free'
+    return FREE, rec['why'] if rec.get('why') in ('Locked', 'ScreenSaver') else 'free'
 
 
 def read(path, wall=time.time, boot=boot_clock, this_boot=boot_id):

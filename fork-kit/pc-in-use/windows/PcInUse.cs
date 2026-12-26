@@ -9,6 +9,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading;
 
@@ -68,7 +69,16 @@ public static class PcInUse
     }
 
     public enum Rule { Clear, GameProcess, GameWindow, FullScreen, Busy, Direct3D, Presentation, NotPresent,
-        OtherUser, Unreadable }
+        Locked, ScreenSaver, OtherUser, Unreadable }
+
+    // WTSActive = 0. A missing console, a session switch, or an unknown flag proves nothing.
+    public static Rule SessionRule(int mine, int console, int id, int connection, int flags, int saver)
+    {
+        if (mine <= 0 || mine != console || mine != id || connection != 0) return Rule.Unreadable;
+        if (flags == 0) return Rule.Locked;
+        if (flags != 1 || (saver != 0 && saver != 1)) return Rule.Unreadable;
+        return saver == 1 ? Rule.ScreenSaver : Rule.Clear;
+    }
 
     public class Look
     {
@@ -79,7 +89,17 @@ public static class PcInUse
         public readonly Dictionary<int, string> Names = new Dictionary<int, string>();
 
         readonly Config config;
-        public Look(Config config) { this.config = config; State = Free; }
+        public readonly bool Away;
+
+        public Look(Config config, Rule session)
+        {
+            this.config = config;
+            State = Free;
+            bool absent = session == Rule.Locked || session == Rule.ScreenSaver;
+            Away = absent && config.LockedFree;
+            if (Away) Reason = session;
+            else if (session != Rule.Clear) Says(Unknown, session);
+        }
 
         public void Says(string state, Rule reason, string detail = null)
         {
@@ -87,15 +107,23 @@ public static class PcInUse
             Why.Add(state + ": " + reason + (detail == null ? "" : " - " + detail));
         }
 
+        public bool Program(string path, string name, ICollection<string> listed, bool own)
+        {
+            bool game = IsGame(path, name, listed, config.Games, config.Folders, config.NotGames);
+            if (Away && own && !game && string.IsNullOrEmpty(path) && !config.NotGames.Contains(Bare(name)))
+                Says(Unknown, Rule.Unreadable, "program path");
+            return game;
+        }
+
         public void Window(string program, bool game, bool full)
         {
-            if ((!game && !full) || config.NotGames.Contains(program)) return;
+            if ((!game && (!full || Away)) || config.NotGames.Contains(program)) return;
             Says(InUse, game ? Rule.GameWindow : Rule.FullScreen, program);
         }
 
         public void Shell(int state, string foreground)
         {
-            if (state == 1) Says(Unknown, Rule.NotPresent);
+            if (state == 1) { if (!Away) Says(Unknown, Rule.NotPresent); }
             else if (state == 2) { if (!config.NotGames.Contains(foreground)) Says(InUse, Rule.Busy); }
             else if (state == 3) Says(InUse, Rule.Direct3D);
             else if (state == 4) Says(InUse, Rule.Presentation);
@@ -117,6 +145,7 @@ public static class PcInUse
 
     public class Config
     {
+        public bool LockedFree;
         public readonly List<string[]> Sends = new List<string[]>();      // {program, arguments, distro or null}
         public readonly HashSet<string> Games = new HashSet<string>(), NotGames = new HashSet<string>(),
             Folders = new HashSet<string>(), Slow = new HashSet<string>();
@@ -143,6 +172,7 @@ public static class PcInUse
             if (word == "game") c.Games.Add(Bare(rest));
             else if (word == "notgame") c.NotGames.Add(Bare(rest));
             else if (word == "gamefolder") c.Folders.Add(rest.ToLowerInvariant());
+            else if (word == "lockedfree" && (rest == "on" || rest == "off")) c.LockedFree = rest == "on";
             else if (word == "slow") c.Slow.Add(Bare(rest));
             else if (word == "ssh")
                 c.Sends.Add(new string[] { "ssh.exe", "-T -o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15 "
@@ -204,6 +234,9 @@ public static class PcInUse
     struct SessionInfo { public int Id; public IntPtr Station; public int State; }
 
     [StructLayout(LayoutKind.Sequential)]
+    struct ProcessInfo { public int Session, Id; public IntPtr Name, Sid; }
+
+    [StructLayout(LayoutKind.Sequential)]
     struct Throttle { public uint Version, Control, State; }
 
     delegate bool WindowProc(IntPtr window, IntPtr data);
@@ -231,9 +264,12 @@ public static class PcInUse
     [DllImport("kernel32.dll")] static extern bool SetProcessInformation(IntPtr process, int what, ref Throttle value, int size);
     [DllImport("kernel32.dll", EntryPoint = "SetProcessInformation")] static extern bool SetProcessMemory(IntPtr process, int what, ref uint value, int size);
     [DllImport("kernel32.dll")] static extern ulong GetTickCount64();
+    [DllImport("kernel32.dll")] static extern int WTSGetActiveConsoleSessionId();
+    [DllImport("user32.dll")] static extern bool SystemParametersInfoW(uint action, uint param, out int value, uint flags);
     [DllImport("kernel32.dll")] static extern bool ProcessIdToSessionId(int pid, out int session);
     [DllImport("wtsapi32.dll", SetLastError = true)] static extern bool WTSEnumerateSessionsW(IntPtr server, int reserved, int version, out IntPtr list, out int count);
     [DllImport("wtsapi32.dll", CharSet = CharSet.Unicode)] static extern bool WTSQuerySessionInformationW(IntPtr server, int session, int what, out IntPtr text, out int bytes);
+    [DllImport("wtsapi32.dll")] static extern bool WTSEnumerateProcessesW(IntPtr server, int reserved, int version, out IntPtr list, out int count);
     [DllImport("wtsapi32.dll")] static extern void WTSFreeMemory(IntPtr memory);
 
     const uint QueryLimited = 0x1000, SetInformation = 0x0200;
@@ -277,18 +313,17 @@ public static class PcInUse
         finally { CloseHandle(process); }
     }
 
-    // Whether each running program is a game, by pid and name: its path is read once, when it is new.
+    // Recheck the user's paths while away, including failed reads and reused PIDs from the interactive cache.
     static Dictionary<string, bool> seen = new Dictionary<string, bool>();
     static HashSet<string> known = new HashSet<string>();
     static ulong knownAt = 0;
 
     static Look Now(Config config)
     {
-        Look look = new Look(config);
+        Look look = new Look(config, Session());
         int shell;
-        OtherUsers(look);
         if (knownAt == 0 || GetTickCount64() - knownAt > GameListMs) { known = KnownGames(); knownAt = GetTickCount64(); seen.Clear(); }
-        Programs(look, config);
+        Programs(look);
         Windows(look);
         IntPtr front = GetForegroundWindow();
         if (SHQueryUserNotificationState(out shell) != 0) shell = 0;
@@ -297,35 +332,77 @@ public static class PcInUse
         return look;
     }
 
-    // Someone else signed in (fast user switching): their programs cannot be read, so nobody can tell.
-    static void OtherUsers(Look look)
+    static Rule Session()
     {
         IntPtr list;
         int count, mine;
-        if (!ProcessIdToSessionId(Process.GetCurrentProcess().Id, out mine) || !WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out list, out count))
-        {
-            look.Says(Unknown, Rule.Unreadable, "the signed-in users cannot be read");
-            return;
-        }
+        if (!ProcessIdToSessionId(Process.GetCurrentProcess().Id, out mine) || mine <= 0 ||
+            !WTSEnumerateSessionsW(IntPtr.Zero, 0, 1, out list, out count)) return Rule.Unreadable;
+        bool found = false;
         try
         {
             int size = Marshal.SizeOf(typeof(SessionInfo));
             for (int i = 0; i < count; i++)
             {
-                SessionInfo one = (SessionInfo)Marshal.PtrToStructure(new IntPtr(list.ToInt64() + i * size), typeof(SessionInfo));
+                SessionInfo one = (SessionInfo)Marshal.PtrToStructure(IntPtr.Add(list, i * size), typeof(SessionInfo));
+                if (one.Id == 0 || one.State == 6) continue;  // services and listeners have no signed-in user
                 IntPtr text;
                 int bytes;
-                if (one.Id == mine || one.Id == 0) continue;
-                if (!WTSQuerySessionInformationW(IntPtr.Zero, one.Id, 5, out text, out bytes)) continue;      // it just ended
-                try { if (Marshal.PtrToStringUni(text) != "") look.Says(Unknown, Rule.OtherUser); }
+                if (!WTSQuerySessionInformationW(IntPtr.Zero, one.Id, 5, out text, out bytes)) return Rule.Unreadable;
+                try
+                {
+                    if (text == IntPtr.Zero || bytes < 2) return Rule.Unreadable;
+                    bool signedIn = Marshal.ReadInt16(text) != 0;
+                    if (one.Id == mine) found = signedIn && one.State == 0;
+                    else if (signedIn) return Rule.OtherUser;
+                }
                 finally { WTSFreeMemory(text); }
             }
         }
         finally { WTSFreeMemory(list); }
+
+        // Windows 7 / Server 2008 R2 invert the lock flags. WTSINFOEXW's level-1 union is 8-byte aligned.
+        IntPtr info;
+        int length;
+        if (!found || Environment.OSVersion.Version < new Version(6, 2) ||
+            !WTSQuerySessionInformationW(IntPtr.Zero, mine, 25, out info, out length)) return Rule.Unreadable;
+        try
+        {
+            if (info == IntPtr.Zero || length < 20 || Marshal.ReadInt32(info) != 1) return Rule.Unreadable;
+            int flags = Marshal.ReadInt32(info, 16), saver = 0;
+            if (flags == 1 && !SystemParametersInfoW(0x72, 0, out saver, 0)) return Rule.Unreadable;
+            return SessionRule(mine, WTSGetActiveConsoleSessionId(), Marshal.ReadInt32(info, 8),
+                Marshal.ReadInt32(info, 12), flags, saver);
+        }
+        finally { WTSFreeMemory(info); }
     }
 
-    static void Programs(Look look, Config config)
+    // Protected system services routinely deny path access. Require readable paths for the reporting user.
+    static HashSet<int> UserPrograms()
     {
+        IntPtr list;
+        int count;
+        if (!WTSEnumerateProcessesW(IntPtr.Zero, 0, 1, out list, out count)) return null;
+        try
+        {
+            HashSet<int> ids = new HashSet<int>();
+            SecurityIdentifier user;
+            using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) user = identity.User;
+            int size = Marshal.SizeOf(typeof(ProcessInfo));
+            for (int i = 0; i < count; i++)
+            {
+                ProcessInfo one = (ProcessInfo)Marshal.PtrToStructure(IntPtr.Add(list, i * size), typeof(ProcessInfo));
+                if (one.Sid != IntPtr.Zero && user.Equals(new SecurityIdentifier(one.Sid))) ids.Add(one.Id);
+            }
+            return ids.Contains(Process.GetCurrentProcess().Id) ? ids : null;
+        }
+        finally { WTSFreeMemory(list); }
+    }
+
+    static void Programs(Look look)
+    {
+        HashSet<int> own = look.Away ? UserPrograms() : null;
+        if (look.Away && own == null) look.Says(Unknown, Rule.Unreadable, "program owners");
         Dictionary<string, bool> now = new Dictionary<string, bool>();
         IntPtr snap = CreateToolhelp32Snapshot(2, 0);
         if (snap == new IntPtr(-1)) { look.Says(Unknown, Rule.Unreadable, "the programs cannot be listed"); return; }
@@ -340,15 +417,17 @@ public static class PcInUse
                 look.Names[pid] = Bare(entry.Name);
                 string key = pid + " " + entry.Parent + " " + entry.Name;
                 bool game;
-                if (!seen.TryGetValue(key, out game))
-                    game = IsGame(pid > 4 ? PathOf(pid) : null, entry.Name, known, config.Games, config.Folders, config.NotGames);
+                bool verify = own != null && own.Remove(pid);
+                if (verify || !seen.TryGetValue(key, out game))
+                    game = look.Program(pid > 4 ? PathOf(pid) : null, entry.Name, known, verify);
                 now[key] = game;
                 if (game) look.Says(InUse, Rule.GameProcess, entry.Name);
             }
+            if (Marshal.GetLastWin32Error() != 18) look.Says(Unknown, Rule.Unreadable, "incomplete process list");
         }
         finally { CloseHandle(snap); }
         seen = now;
-        if (look.Names.Count < 5) look.Says(Unknown, Rule.Unreadable, "the programs cannot be listed");
+        if (look.Names.Count < 5 || (own != null && own.Count != 0)) look.Says(Unknown, Rule.Unreadable, "the programs cannot be listed");
     }
 
     // A snapshot PID can have been reused. Check the image of the live owner before granting an exception.
@@ -368,16 +447,17 @@ public static class PcInUse
         {
             if (!IsWindowVisible(window)) return true;
             int cloaked;
-            if (DwmGetWindowAttribute(window, 14, out cloaked, 4) == 0 && cloaked != 0) return true;   // a suspended app, another desktop
+            if (!look.Away && DwmGetWindowAttribute(window, 14, out cloaked, 4) == 0 && cloaked != 0) return true;   // a suspended app, another desktop
             visible++;
             StringBuilder name = new StringBuilder(256);
-            GetClassNameW(window, name, name.Capacity);
+            if (GetClassNameW(window, name, name.Capacity) == 0)
+                look.Says(Unknown, Rule.Unreadable, "window class");
             string windowClass = name.ToString();
             bool game = IsGameWindow(windowClass), full = false;
             Rect at;
             MonitorInfo monitor = new MonitorInfo();
             monitor.Size = Marshal.SizeOf(typeof(MonitorInfo));
-            if (!IsIconic(window) && GetWindowRect(window, out at) && GetMonitorInfoW(MonitorFromWindow(window, 2), ref monitor))
+            if (!look.Away && !IsIconic(window) && GetWindowRect(window, out at) && GetMonitorInfoW(MonitorFromWindow(window, 2), ref monitor))
                 full = IsFullScreen(windowClass, (GetWindowLong(window, -16) & 0x00C00000) == 0x00C00000, IsZoomed(window),
                     new int[] { at.Left, at.Top, at.Right, at.Bottom },
                     new int[] { monitor.Monitor.Left, monitor.Monitor.Top, monitor.Monitor.Right, monitor.Monitor.Bottom });

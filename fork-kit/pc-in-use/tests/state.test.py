@@ -67,6 +67,20 @@ class State(unittest.TestCase):
                     self.report(r, 'free', 120)
                 self.assertEqual(self.state(), state)
 
+    def test_locked_free_must_settle_and_a_game_restarts_the_wait(self):
+        r = self.receiver()
+        for attempt in range(2):
+            for _ in range(8):
+                r.line(self.line('free', why='Locked'))
+                self.assertEqual(self.state(), p.IN_USE)
+                self.c.tick(15)
+            if attempt == 0:
+                r.line(self.line('in use', why='GameProcess'))
+        r.line(self.line('free', why='Locked'))
+        with open(self.path) as f:
+            rec = json.load(f)
+        self.assertEqual(p.meaning(rec, self.c.wall, self.c.boot, self.c.id), (p.FREE, 'Locked'))
+
     def test_free_only_after_the_settle_time_without_a_gap(self):
         r = self.receiver()
         self.report(r, 'free', 105)
