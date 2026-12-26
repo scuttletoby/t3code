@@ -2,6 +2,8 @@
 import contextlib, ctypes, json, os, re, subprocess
 
 PROJECT_LABEL = 'com.docker.compose.project'
+STATS_TRIES = 3
+_STATS_UNITS = {'b': 1 / 2**20, 'kib': 1 / 1024, 'kb': 1 / 1024, 'mib': 1, 'mb': 1, 'gib': 1024, 'gb': 1024}
 
 
 class StackError(Exception):
@@ -63,18 +65,37 @@ class Docker:
         p = self.run(['network', 'ls', '-q', '--filter', f'label={PROJECT_LABEL}={project}'])
         return [n for n in p.stdout.split() if n]
 
-    def mem_used_mb(self, names):
-        """{container name: MB of memory it uses now} (docker stats); a container stats cannot read is left out."""
-        if not names:
-            return {}
-        p = self.run(['stats', '--no-stream', '--format', '{{.Name}} {{.MemUsage}}', *names], check=False)
-        units = {'b': 1 / 2**20, 'kib': 1 / 1024, 'kb': 1 / 1024, 'mib': 1, 'mb': 1, 'gib': 1024, 'gb': 1024}
+    def _parse_stats(self, text):
         out = {}
-        for line in p.stdout.splitlines():
+        for line in text.splitlines():
             m = re.match(r'^(\S+)\s+([\d.]+)\s*([A-Za-z]+)\s*/', line)
-            if m and m.group(3).lower() in units:
-                out[m.group(1)] = int(float(m.group(2)) * units[m.group(3).lower()])
+            if m and m.group(3).lower() in _STATS_UNITS:
+                out[m.group(1)] = int(float(m.group(2)) * _STATS_UNITS[m.group(3).lower()])
         return out
+
+    def mem_used_mb(self, names):
+        """{container name: MB of memory it uses now} (docker stats); gone containers are left out.
+        Raises StackError if docker fails or running containers still cannot be read after STATS_TRIES tries."""
+        pending = list(dict.fromkeys(names))
+        if not pending:
+            return {}
+        out = {}
+        last = None
+        for _ in range(STATS_TRIES):
+            last = self.run(['stats', '--no-stream', '--format', '{{.Name}} {{.MemUsage}}', *pending], check=False)
+            out.update(self._parse_stats(last.stdout))
+            missing = [n for n in pending if n not in out]
+            if not missing:
+                return out
+            # Docker prints nothing on stdout when any requested container is gone; ask again for those still running.
+            ps = self.run(['ps', '--format', '{{.Names}}'])
+            running = {line.strip() for line in ps.stdout.splitlines() if line.strip()}
+            pending = [n for n in missing if n in running]
+            if not pending:
+                return out
+        err = (last.stderr or '').strip()[-600:]
+        detail = f': {err}' if err else ''
+        raise StackError(f'docker stats could not read {", ".join(pending)} after {STATS_TRIES} tries{detail}')
 
     def projects(self, prefix):
         """Compose projects whose name starts with prefix and that have a container, a volume or a network."""
