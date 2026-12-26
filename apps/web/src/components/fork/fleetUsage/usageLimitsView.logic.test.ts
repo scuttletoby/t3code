@@ -773,3 +773,111 @@ describe("window naming, scoping, auto-hide, prefix stripping, hidden windows, a
     );
   });
 });
+
+describe("weekly cap on the 5-hour window (fork issue 2781)", () => {
+  const plan = (input: {
+    readonly id: string;
+    readonly weeklyUsed: number;
+    readonly fiveHourUsed?: number;
+    readonly cost?: number;
+    readonly weeklyResetHours?: number;
+  }) =>
+    makeProvider({
+      id: input.id,
+      driver: "antigravity",
+      displayName: input.id,
+      email: `${input.id}@example.com`,
+      windows: [
+        {
+          id: "gemini-5h",
+          kind: "session",
+          label: "Session",
+          usedPercent: input.fiveHourUsed ?? 0,
+          resetsAt: new Date(FRI_2300_UTC + 5 * HOUR).toISOString(),
+          windowDurationMins: 300,
+          ...(input.cost === undefined ? {} : { weeklyCostPercent: input.cost }),
+        },
+        {
+          id: "gemini-weekly",
+          kind: "weekly",
+          label: "Weekly",
+          usedPercent: input.weeklyUsed,
+          resetsAt: new Date(FRI_2300_UTC + (input.weeklyResetHours ?? 90) * HOUR).toISOString(),
+          windowDurationMins: 7 * 24 * 60,
+        },
+        // Another bucket's empty week never limits the Gemini window.
+        { id: "3p-weekly", kind: "weekly", label: "Claude and GPT Weekly", usedPercent: 100 },
+      ],
+    });
+  const fiveHour = (
+    providers: readonly ServerProvider[],
+    { showUsed = false, now = FRI_2300_UTC } = {},
+  ) => {
+    const [pool] = collectLimitPools(collectLimitAccounts(presentationsOf(providers)), now);
+    const window = prepareProviderPool({
+      pool: pool!,
+      now,
+      timestampFormat: "24-hour",
+      showUsed,
+      hiddenUsageWindows: [],
+      usagePlanLabels: {},
+      timeZone: "UTC",
+    }).windows.find((entry) => entry.poolWindow.id === "gemini-5h");
+    return (
+      window && {
+        headline: window.headlineDisplayedPercent,
+        blocked: window.blockedPercent,
+        shares: window.slices.map((slice) => slice.displayedPercent),
+        reported: window.slices.map((slice) => slice.weeklyCap?.reportedPercent),
+        widths: window.slices.map((slice) => slice.widthPercent),
+        paceLeft: window.pace?.remainingPercent,
+        restores: window.poolWindow.resets.map((reset) => reset.restoresPercent),
+      }
+    );
+  };
+
+  it("shows only what the week still allows, in the bar, the headline and the pace", () => {
+    const two = [
+      plan({ id: "a1", weeklyUsed: 97, cost: 25 }),
+      plan({ id: "a2", weeklyUsed: 87, cost: 25 }),
+    ];
+    expect(fiveHour(two)).toEqual({
+      headline: 32,
+      blocked: 68,
+      shares: [12, 52],
+      reported: [100, 100],
+      widths: [6, 26],
+      paceLeft: 32,
+      // A new 5-hour window gives nothing back while the week is what limits it.
+      restores: [0, 0],
+    });
+    // Nothing was used, so the used view says 0%, not the blocked share.
+    expect(fiveHour(two, { showUsed: true })).toMatchObject({
+      headline: 0,
+      blocked: 68,
+      shares: [0, 0],
+    });
+    // Partly used: usable 60 + 52, used 40 + 20, blocked 0 + 28, together the whole pool.
+    expect(
+      fiveHour([
+        plan({ id: "a1", weeklyUsed: 10, fiveHourUsed: 40, cost: 25 }),
+        plan({ id: "a2", weeklyUsed: 87, fiveHourUsed: 20, cost: 25 }),
+      ]),
+    ).toMatchObject({ headline: 56, blocked: 14, shares: [60, 52], reported: [undefined, 80] });
+  });
+
+  it("keeps the provider's own number without a learned cost, and once the week has reset", () => {
+    const uncapped = { headline: 100, blocked: 0, shares: [100], reported: [undefined] };
+    // An older linked server sends no cost.
+    expect(fiveHour([plan({ id: "a1", weeklyUsed: 97 })])).toMatchObject(uncapped);
+    const resetsSoon = [plan({ id: "a1", weeklyUsed: 97, cost: 25, weeklyResetHours: 2 })];
+    expect(fiveHour(resetsSoon)).toMatchObject({ headline: 12, blocked: 88, restores: [88] });
+    expect(fiveHour(resetsSoon, { now: FRI_2300_UTC + 2 * HOUR })).toMatchObject(uncapped);
+  });
+
+  it("leaves an account with a spent week nothing to use, with or without a learned cost", () => {
+    expect(
+      fiveHour([plan({ id: "a1", weeklyUsed: 100 }), plan({ id: "a2", weeklyUsed: 0, cost: 25 })]),
+    ).toMatchObject({ headline: 50, blocked: 50, shares: [100, 0] });
+  });
+});

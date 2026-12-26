@@ -19,6 +19,7 @@ import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Stream from "effect/Stream";
+import * as SubscriptionRef from "effect/SubscriptionRef";
 import * as TestClock from "effect/testing/TestClock";
 
 import * as ServerConfig from "../../config.ts";
@@ -30,6 +31,7 @@ import {
   paceInstance,
   UsagePacer,
 } from "../../usage/UsagePacer.ts";
+import { type HistoryReading, UsageReadingsHistory } from "../../usage/UsageReadingsHistory.ts";
 import { mergeFleet } from "./fleetMerge.ts";
 import { paceFileContents, USAGE_PACE_FILE, writeOnUsageReads } from "./usagePace.ts";
 import {
@@ -39,6 +41,12 @@ import {
   providerSource,
   readSnapshot,
 } from "./usageSnapshot.ts";
+import {
+  layer as weeklyCostLayer,
+  layerClientRegistry,
+  learnWeeklyCosts,
+  WeeklyWindowCosts,
+} from "./weeklyCost.ts";
 
 const limits = (over: Partial<ServerProviderUsageLimits> = {}): ServerProviderUsageLimits => ({
   checkedAt: "2026-11-27T11:59:00.000Z",
@@ -317,4 +325,129 @@ describe("usage-pace.json", () => {
       ),
     );
   });
+});
+
+describe("weekly cost of a 5-hour window", () => {
+  const START = Date.parse("2026-12-01T00:00:00Z");
+  const HOUR_MS = 3_600_000;
+  const at = (ms: number) => DateTime.formatIso(DateTime.makeUnsafe(ms));
+  /**
+   * Readings of `count` 5-hour windows, each used up to `top` at `cost` of the week per full window.
+   * The weekly meter runs on over the 5-hour resets and starts again when it would pass 100.
+   */
+  const windowsOf = (
+    count: number,
+    cost: number,
+    { from = 0, top = 80, plan = "Pro" as string | undefined } = {},
+  ): ReadonlyArray<HistoryReading> => {
+    let week = 0;
+    let weekly = 0;
+    return Array.from({ length: count }, (_, index) => {
+      if (weekly + (top * cost) / 100 > 100) {
+        week += 1;
+        weekly = 0;
+      }
+      const base = weekly;
+      weekly += (top * cost) / 100;
+      const start = START + (from + index) * 5 * HOUR_MS;
+      return [0, top / 2, top].map((used, step) => ({
+        checkedAt: at(start + step * HOUR_MS),
+        ...(plan === undefined ? {} : { plan }),
+        segment: 0,
+        windows: [
+          {
+            id: "gemini-5h",
+            kind: "session" as const,
+            label: "Session",
+            usedPercent: used,
+            resetsAt: at(start + 5 * HOUR_MS),
+          },
+          {
+            id: "gemini-weekly",
+            kind: "weekly" as const,
+            label: "Weekly",
+            usedPercent: base + (used * cost) / 100,
+            resetsAt: at(START + (from + week + 1) * 168 * HOUR_MS),
+          },
+          // Another bucket's week, which moves on its own.
+          { id: "3p-weekly", kind: "weekly" as const, label: "3p Weekly", usedPercent: used },
+        ],
+      }));
+    }).flat();
+  };
+  const provider = {
+    instanceId: "antigravity",
+    driver: "antigravity",
+    enabled: true,
+    installed: true,
+    auth: { status: "authenticated", label: "Pro" },
+    usageLimits: {
+      checkedAt: at(START),
+      windows: [
+        { id: "gemini-5h", kind: "session", label: "Session", usedPercent: 0 },
+        { id: "gemini-weekly", kind: "weekly", label: "Weekly", usedPercent: 97 },
+      ],
+    },
+  } as unknown as ServerProvider;
+  const costOf = (readings: ReadonlyArray<HistoryReading>) =>
+    learnWeeklyCosts(provider, readings).get("gemini-5h");
+
+  it("learns it over 5-hour and weekly resets, and not from too few windows", () => {
+    expect(costOf(windowsOf(12, 25))).toBe(25);
+    expect(costOf(windowsOf(4, 25))).toBeUndefined();
+    expect(costOf([])).toBeUndefined();
+  });
+
+  it("starts again after a plan change, named by the provider or only seen in the numbers", () => {
+    const change = (count: number, plan: string | undefined) => [
+      ...windowsOf(12, 25, plan === undefined ? { plan } : { plan: "Free" }),
+      ...windowsOf(count, 5, { from: 12, plan }),
+    ];
+    expect(costOf(change(4, "Pro"))).toBeUndefined();
+    expect(costOf(change(5, "Pro"))).toBe(5);
+    expect(costOf(change(3, undefined))).toBeUndefined();
+    expect(costOf(change(12, undefined))).toBe(5);
+  });
+
+  it.effect("reaches clients only: the registry the server decides on stays as reported", () =>
+    Effect.gen(function* () {
+      const raw = ProviderRegistry.of({
+        getProviders: Effect.succeed([provider]),
+        streamChanges: Stream.empty,
+        subscribeChanges: Effect.succeed(Stream.empty),
+      } as unknown as ProviderRegistry["Service"]);
+      const services = weeklyCostLayer.pipe(
+        Layer.provideMerge(
+          Layer.mergeAll(
+            Layer.succeed(ProviderRegistry, raw),
+            Layer.succeed(
+              UsageReadingsHistory,
+              UsageReadingsHistory.of({
+                record: () => Effect.void,
+                readings: () => Effect.succeed(windowsOf(12, 25)),
+                readingsOfAccount: () => Effect.succeed([]),
+                compact: Effect.void,
+              }),
+            ),
+          ),
+        ),
+      );
+      yield* Effect.gen(function* () {
+        const costs = yield* WeeklyWindowCosts;
+        const client = yield* ProviderRegistry.pipe(Effect.provide(layerClientRegistry));
+        // A client that connected before the cost was learned gets it without a new reading.
+        const [sent] = yield* client.streamChanges.pipe(
+          Stream.merge(Stream.fromEffect(client.getProviders)),
+          Stream.filter((list) => list[0]?.usageLimits?.windows[0]?.weeklyCostPercent === 25),
+          Stream.take(1),
+          Stream.runCollect,
+        );
+        expect(sent?.[0]?.usageLimits?.windows[1]).toEqual(provider.usageLimits?.windows[1]);
+        expect((yield* SubscriptionRef.get(costs.current)).size).toBe(1);
+        expect(yield* (yield* ProviderRegistry).getProviders).toEqual([provider]);
+        const snapshot = yield* readSnapshot([providerSource]);
+        expect(snapshot?.accounts[0]?.windows[0]?.weeklyCostPercent).toBe(25);
+      }).pipe(Effect.provide(services));
+    }),
+  );
 });
