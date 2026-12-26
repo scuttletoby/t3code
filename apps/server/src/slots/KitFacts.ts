@@ -8,6 +8,7 @@ import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
 
 import type { SlotKitObservation } from "@t3tools/contracts/waitFor";
+import { CAPACITY_RULE } from "@t3tools/shared/capacityRule";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -43,12 +44,43 @@ export type KitAnswer =
   /** A kit that gave no answer (unsafe path, timeout, a broken answer): the gate's rule decides. */
   | { readonly type: "unavailable"; readonly reason: string };
 
+/** Starts of one kind the gate counts that the kit cannot see yet (they run nowhere yet). */
+export interface KitPending {
+  readonly kind: string;
+  readonly count: number;
+  /** What one of them costs (MB), for a kit that cannot price them itself (`KitForm`). */
+  readonly mb: number;
+}
+
 export interface KitAsk {
   /** The capacity kind of the start (`agent-writer`, `agent-light`, ...). */
   readonly kind: string;
-  /** What the gate counts that the kit cannot see yet (this start and the starts before it, MB). */
+  /** What this start costs (MB): the asked piece's own declared size. */
   readonly mb: number;
+  /** The gate's starts before it that the kit cannot see yet (none: absent or empty). */
+  readonly pending?: ReadonlyArray<KitPending>;
 }
+
+/**
+ * What the kit in use accepts, learned from its answers (`"accepts"`): `pending` once one said
+ * `--pending`. Until then, and after an answer without it (an older kit), pending starts go as one
+ * sum in `--mb`, the form every kit reads. A restart forgets it: its first ask uses that form.
+ */
+export interface KitForm {
+  pending: boolean;
+}
+
+/** `--pending`'s limits in the kit (`heavy_facts.PENDING_KINDS`, `PENDING_MAX`): past them, `--mb`. */
+const PENDING_KINDS = 16;
+const PENDING_MAX = 999;
+/** The kit's own kind names (`heavy_facts.KIND_RE`). */
+const KIND_NAME = /^(?=.{1,60}$)[a-z0-9][a-z0-9_-]*(?:\.[a-z0-9][a-z0-9_-]*)*$/u;
+/** The usage line an older kit prints when it does not know an option (exit 2). */
+const KIT_USAGE = /^usage: heavy facts/u;
+
+/** Whether a kit's answer says it accepts `--pending` (`"accepts": ["pending", ...]`). */
+const acceptsPending = (facts: Readonly<Record<string, unknown>>): boolean =>
+  Array.isArray(facts.accepts) && facts.accepts.includes("pending");
 
 /**
  * What the kit's `heavy facts` answers say beyond one ask, for a slot filler on another machine.
@@ -146,11 +178,20 @@ const resolveTrusted = async (command: string, uid: number): Promise<Resolved> =
   }
 };
 
-/** `heavy facts --kind K --mb MB` from the kit at `heavyPath`, judged; never fails. */
+/** Whole MB for `--mb`, never above the rule's largest machine (a larger one reads as a unit slip). */
+const wholeAskMb = (mb: number) =>
+  Math.min(CAPACITY_RULE.readingBounds.maxTotalMb, Math.max(0, Math.ceil(mb)));
+
+/**
+ * `heavy facts --kind K --mb MB [--pending KIND=N,...]` from the kit at `heavyPath`, judged; never
+ * fails. `form` (`KitForm`) picks `--pending` or one `--mb` sum; a kit that refuses `--pending` (an
+ * older one put back) is asked again at once by sum, so no pending start goes uncounted.
+ */
 export const askKit = Effect.fn("KitFacts.askKit")(function* (
   heavyPath: string,
   uid: number,
   input: KitAsk,
+  form: KitForm = { pending: false },
 ) {
   const resolved = yield* Effect.promise(() => resolveTrusted(heavyPath, uid));
   if (resolved.type === "missing") return { type: "absent" } satisfies KitAnswer;
@@ -158,20 +199,59 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
     return { type: "unavailable", reason: `not run: ${resolved.reason}` } satisfies KitAnswer;
   }
   const runner = yield* ProcessRunner.ProcessRunner;
-  const mb = Math.min(9_999_999, Math.max(0, Math.ceil(input.mb)));
-  const result = yield* runner
-    .run({
-      // The file it leads to, judged above, so a link changed since is not followed.
-      command: resolved.path,
-      args: ["facts", "--kind", input.kind, "--mb", String(mb)],
-      cwd: "/",
-      timeout: KIT_FACTS_TIMEOUT,
-      timeoutBehavior: "timedOutResult",
-      // One byte past the limit, so a cut answer is one that was too long.
-      maxOutputBytes: FREE_MAX_BYTES + 1,
-      outputMode: "truncate",
-    })
-    .pipe(Effect.result);
+  const pending = (input.pending ?? []).filter((entry) => entry.count > 0);
+  const summed = [
+    "facts",
+    "--kind",
+    input.kind,
+    "--mb",
+    String(wholeAskMb(pending.reduce((sum, entry) => sum + entry.count * entry.mb, input.mb))),
+  ];
+  const byKind =
+    pending.length > 0 &&
+    pending.length <= PENDING_KINDS &&
+    new Set(pending.map((entry) => entry.kind)).size === pending.length &&
+    pending.every(
+      (entry) =>
+        KIND_NAME.test(entry.kind) &&
+        Number.isSafeInteger(entry.count) &&
+        entry.count <= PENDING_MAX,
+    )
+      ? [
+          "facts",
+          "--kind",
+          input.kind,
+          "--mb",
+          String(wholeAskMb(input.mb)),
+          "--pending",
+          pending.map((entry) => `${entry.kind}=${entry.count}`).join(","),
+        ]
+      : null;
+  const run = (args: ReadonlyArray<string>) =>
+    runner
+      .run({
+        // The file it leads to, judged above, so a link changed since is not followed.
+        command: resolved.path,
+        args: [...args],
+        cwd: "/",
+        timeout: KIT_FACTS_TIMEOUT,
+        timeoutBehavior: "timedOutResult",
+        // One byte past the limit, so a cut answer is one that was too long.
+        maxOutputBytes: FREE_MAX_BYTES + 1,
+        outputMode: "truncate",
+      })
+      .pipe(Effect.result);
+  let result = yield* run(form.pending && byKind !== null ? byKind : summed);
+  if (
+    form.pending &&
+    byKind !== null &&
+    result._tag === "Success" &&
+    result.success.code === 2 &&
+    KIT_USAGE.test(result.success.stderr.trim())
+  ) {
+    form.pending = false;
+    result = yield* run(summed);
+  }
   if (result._tag === "Failure") {
     return {
       type: "unavailable",
@@ -196,6 +276,7 @@ export const askKit = Effect.fn("KitFacts.askKit")(function* (
   }
   const nowMs = yield* Clock.currentTimeMillis;
   const judged = judgeFree(code, stdout, nowMs);
+  if (judged.verdict !== "unavailable") form.pending = acceptsPending(judged.facts);
   switch (judged.verdict) {
     case "free":
       return { type: "free" } satisfies KitAnswer;
@@ -257,6 +338,8 @@ const kitSaid = (reason: string, facts: Readonly<Record<string, unknown>>): Slot
 interface KindFacts {
   readonly cost?: number;
   readonly tier?: string;
+  /** Whether the answer says it accepts `--pending` (absent: no answer object). */
+  readonly accepts?: boolean;
 }
 
 const factsOf = (stdout: string): KindFacts => {
@@ -280,6 +363,7 @@ const factsOf = (stdout: string): KindFacts => {
     ...(typeof answer.tier === "string" && /^[a-z]{1,16}$/u.test(answer.tier)
       ? { tier: answer.tier }
       : {}),
+    ...(typeof answer.v === "number" ? { accepts: acceptsPending(answer) } : {}),
   };
 };
 
@@ -293,6 +377,7 @@ export const readKit = Effect.fn("KitFacts.readKit")(function* (
   heavyPath: string,
   uid: number,
   kinds: ReadonlyArray<string>,
+  form: KitForm = { pending: false },
 ) {
   const resolved = yield* Effect.promise(() => resolveTrusted(heavyPath, uid));
   if (resolved.type === "missing") return NO_KIT;
@@ -317,6 +402,9 @@ export const readKit = Effect.fn("KitFacts.readKit")(function* (
         Effect.map((facts) => [kind, facts] as const),
       );
   const answers = yield* Effect.forEach(kinds, one, { concurrency: "unbounded" });
+  // What this kit accepts, from the answers that are answers (none: as it was).
+  const said = answers.flatMap(([, { accepts }]) => (accepts === undefined ? [] : [accepts]));
+  if (said.length > 0) form.pending = said.every(Boolean);
   return {
     costs: Object.fromEntries(
       answers.flatMap(([kind, { cost }]) => (cost === undefined ? [] : [[kind, cost] as const])),
@@ -331,14 +419,16 @@ const layerAt = (heavyPath: string, uid: number) =>
     KitFacts,
     Effect.gen(function* () {
       const runner = yield* ProcessRunner.ProcessRunner;
+      /** One kit path, one form: learned from every answer it gives here (ask or reading). */
+      const form: KitForm = { pending: false };
       return KitFacts.of({
         ask: Effect.fn("KitFacts.ask")(function* (input: KitAsk) {
-          return yield* askKit(heavyPath, uid, input).pipe(
+          return yield* askKit(heavyPath, uid, input, form).pipe(
             Effect.provideService(ProcessRunner.ProcessRunner, runner),
           );
         }),
         reading: Effect.fn("KitFacts.reading")(function* (kinds: ReadonlyArray<string>) {
-          return yield* readKit(heavyPath, uid, kinds).pipe(
+          return yield* readKit(heavyPath, uid, kinds, form).pipe(
             Effect.provideService(ProcessRunner.ProcessRunner, runner),
           );
         }),

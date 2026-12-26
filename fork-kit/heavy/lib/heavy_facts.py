@@ -1,6 +1,6 @@
 """heavy facts: may this machine take one more piece of work? The capacity rule's answer as a free/v1 object.
 
-  heavy facts [--kind KIND] [--mb MB] [--fresh]
+  heavy facts [--kind KIND [--pending KIND=N,...]] [--mb MB] [--fresh]
 
 Prints one free/v1 object (fork-kit/common/FREE.md) and exits 0 free, 75 busy, 1 when it cannot answer. --kind asks
 for one piece of KIND: a kind of capacity-rule.json, a heavy job kind the rule knows as job-KIND (build: job-build),
@@ -9,7 +9,11 @@ history in peaks.json), else a heavy job of a kind the rule does not know (the r
 --mb alone asks for
 one job that costs exactly MB, without the rule's job floor; with --kind it is the piece's declared MB and must fit too. Neither: the rule's
 unknownKinds.job. "fits" says for every kind how many more pieces of it the rule admits now, one after another
-(capacityFill up to the group's ceiling).
+(capacityFill up to the group's ceiling). --pending (with --kind; #2523): starts the caller has allowed that run
+nowhere yet (T3's slot gate: starts that show no run, held slots, the rest of a batch), N of each KIND: the ask also
+costs each of them at its own kind's price, the cost one ask of that kind alone is charged (pending_mb), so three
+pending writers cost three writers, never one. Every answer says "accepts": ["pending"], so a caller knows it may
+pass them; an older kit refuses the option (exit 2), and its callers pass their sum as --mb instead.
 
 The ledger comes from the kernel only, so the answer stands with T3 down or not installed. Memory, swap, PSI, cores
 and container limits come from lib/capacity_readings.py (the shared reader's port: the same answers as
@@ -2371,10 +2375,39 @@ def own_job_room(facts, d, held_mb):
     return max(0, min(held_mb, math.floor(facts['availableMb']) - d['marginMb'] - d['reservedMb']))
 
 
-def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None, step_cost=None):
+def pending_mb(rule, learned, pending, project):
+    """#2523: what a caller's pending starts ((raw kind, count) pairs) cost, each at its own kind's price: the cost one
+    ask of that kind alone is charged here (an agent's: its project's learned cost, else the machine-wide one, else its
+    start cost; any other kind's: its learned peak, else its start cost). A kind the rule does not know is a job of
+    unknownKinds.job, never cheap (ask_kind)."""
+    total = 0
+    for raw, count in pending:
+        rk = ask_kind(rule, raw)
+        mb = own_agent_cost(rule, learned, rk, project) if rule['kinds'][rk]['group'] == 'agent' else None
+        if mb is None:
+            mb = cr.cost_of(rule, rk, kind_learned(rule, learned, raw, rk), None)['mb']
+        total += count * mb
+    return total
+
+
+def with_pending(rule, ask, learned, extra_mb):
+    """The ask with its pending starts' extra_mb added to its own cost (as `cr.decision` works it out from `learned`),
+    through its declared size: a floor of any kind's cost, the size a plusDeclared kind adds. Never above the rule's
+    largest machine: a larger declared size would be read as a unit slip and dropped, so a huge sum costs less."""
+    if not extra_mb:
+        return ask
+    spec = rule['kinds'][ask['kind']]
+    alone = cr.cost_of(rule, ask['kind'], learned, ask.get('declaredMb'))['mb']
+    top = rule['readingBounds']['maxTotalMb']
+    declared = min(alone + extra_mb, top + (spec['startMb'] if spec.get('plusDeclared') else 0))
+    return dict(ask, declaredMb=declared - spec['startMb'] if spec.get('plusDeclared') else declared)
+
+
+def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None, step_cost=None, pending=()):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job);
     project: the project of the agent the caller runs in (own_agent_project), whose cost a new agent is charged.
-    step_cost: the learned cost map of the asked job's step (step_learned, `--step`), which replaces its kind's."""
+    step_cost: the learned cost map of the asked job's step (step_learned, `--step`), which replaces its kind's.
+    pending: (raw kind, count) of the caller's starts that run nowhere yet (`--pending`): added to the ask's cost."""
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
     raw_kind = kind
     kind = ask_kind(rule, raw_kind) if raw_kind else (rule['unknownKinds']['job'] if need_mb is None else None)
@@ -2400,6 +2433,8 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
                                        need_mb)['mb']
     if not kind:
         eval_rule, ask, ask_learned = _mb_rule(rule, need_mb, facts_group.get('cpuCores')), {'kind': MB_KIND}, {}
+    extra_mb = pending_mb(rule, learned, pending, project) if kind and pending else 0
+    ask = with_pending(eval_rule, ask, dict(ask_learned, **agent_costs), extra_mb)
     d = cr.decision(eval_rule, facts_group, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
     mine = own_piece(readings, group, job)
     free_mb, own_room = d['freeMb'], None
@@ -2450,13 +2485,14 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
                       'holdMb': d['reservedMb'], 'costMb': d['costMb'],
                       'swapFreeMb': math.floor(swap['freeMb']) if swap else 0,
                       'swapUsedPercent': round(100 - 100 * swap['freeMb'] / swap['totalMb'], 1) if swap else None,
-                      'pressureFull10': facts['psi']['fullAvg10Pct'] if isinstance(facts['psi'], dict) else None},
+                      'pressureFull10': facts['psi']['fullAvg10Pct'] if isinstance(facts['psi'], dict) else None,
+                      **({'pendingMb': extra_mb} if pending else {})},
            'queue': readings['queue'], 'cpu': {'cores': facts['cpuCores'], 'load1': readings['load1'],
                                                'pressureSome10': (readings.get('cpu') or {}).get('pressureSome10')},
            'reservations': [{'name': r['name'], 'mb': r['mb'], 'useMb': math.floor(r['useMb']),
                              'owedMb': math.floor(r['owedMb']), 'own': own(r, cwds), 'until': r.get('until')}
                             for r in readings['reservations']],
-           'notes': list(readings['notes'])}
+           'notes': list(readings['notes']), 'accepts': list(ACCEPTS)}
     if mine is not None:
         # always said when the piece was left out, so the object says why it reads more free memory (heldMb None: the
         # rule could not read the machine, so nothing was counted toward the ask either)
@@ -2483,20 +2519,39 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     return (EXIT_FREE if free else EXIT_BUSY), out
 
 
+ACCEPTS = ('pending',)           # what a caller may pass that an older kit refuses (#2523: --pending)
+PENDING_KINDS, PENDING_MAX = 16, 999
+
+
+def pending_of(text):
+    """--pending's `KIND=N,...` as ((kind, N), ...), each kind once, N from 1 to PENDING_MAX; None when malformed."""
+    out = []
+    for part in text.split(','):
+        kind, eq, count = part.partition('=')
+        if not (eq and KIND_RE.match(kind) and re.match(r'^[1-9][0-9]{0,2}\Z', count)) or kind in dict(out):
+            return None
+        out.append((kind, int(count)))
+    return tuple(out) if len(out) <= PENDING_KINDS else None
+
+
 def options(argv):
     opts, rest = {}, list(argv)
     while rest:
         key, eq, value = rest.pop(0).partition('=')
         if key == '--fresh' and not eq and key not in opts:
             opts[key] = True
-        elif key in ('--kind', '--mb', '--step') and key not in opts and (eq or rest):
+        elif key in ('--kind', '--mb', '--step', '--pending') and key not in opts and (eq or rest):
             opts[key] = value if eq else rest.pop(0)
         else:
             return None
     if not KIND_RE.match(opts.get('--kind', 'x')) or not re.match(r'^[0-9]{1,7}\Z', opts.get('--mb', '0')):
         return None
-    if '--step' in opts and '--kind' not in opts:
+    if ('--step' in opts or '--pending' in opts) and '--kind' not in opts:
         return None                         # a step is one of a kind's (its name: heavy_queue.STEP_RE, facts_main)
+    if '--pending' in opts:                 # pending starts are added to a kind's ask, never to MB alone
+        opts['--pending'] = pending_of(opts['--pending'])
+        if opts['--pending'] is None:
+            return None
     return opts
 
 
@@ -3046,14 +3101,15 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         except (OSError, ValueError) as e:
             print(f'heavy facts: the capacity rule cannot be read: {e}', file=sys.stderr)
             return 1
-        print('usage: heavy facts [--kind KIND [--step KEY]] [--mb MB] [--fresh]\n  one free/v1 object: may one '
-              'more piece of work start? exit 0 free, 75 busy, other not available')
+        print('usage: heavy facts [--kind KIND [--step KEY] [--pending KIND=N,...]] [--mb MB] [--fresh]\n  one free/v1 '
+              'object: may one more piece of work start? exit 0 free, 75 busy, other not available')
         return 0
     opts = options(argv)
     if opts is not None and '--step' in opts and not hq.STEP_RE.match(opts['--step']):
         opts = None
     if opts is None:
-        print('usage: heavy facts [--kind KIND [--step KEY]] [--mb MB] [--fresh]', file=sys.stderr)
+        print('usage: heavy facts [--kind KIND [--step KEY] [--pending KIND=N,...]] [--mb MB] [--fresh]',
+              file=sys.stderr)
         return 2
     try:
         rule = cr.shipped_rule()
@@ -3136,7 +3192,7 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             if step_notes:
                 readings = dict(readings, notes=list(readings['notes']) + step_notes)
         asked = (opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None, (os.getcwd(),), job,
-                 own_agent_project(), step_cost)
+                 own_agent_project(), step_cost, opts.get('--pending', ()))
         box = os.environ.get(BOX_ENV)           # #1711: per call too, like the caps (the cache is the machine's); set
         code, out = answer(rule, readings, *asked) if box is None else \
             answer_in_box(rule, readings, box, *asked)                          # but empty is no slice's name: busy

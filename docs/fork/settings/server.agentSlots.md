@@ -304,13 +304,24 @@ warning), never no limit.
 
 **The host kit (#882 D8).** On Linux with the host kit installed (`fork-kit/heavy`: its release in use
 has `/usr/local/libexec/heavy/current/bin/heavy`), `"enforce"` asks it too, last, for a start the
-rule above lets through: `heavy facts --kind <kind> --mb <MB>`, from `/`, within 5 seconds. The kit
-counts what the server does not see (heavy's jobs and their reservations, other users' work and
-reservations, the CPU brake); `--mb` tells it what the server counts that the kit cannot see yet (this
-start, the starts before it that show no run yet and the held slots, at their learned costs). The
-kit takes `--mb` as the cost of one piece of `--kind`, so a count ceiling for that kind in the
-kit's rule sees one piece where the gate has several pending; the gate's own count ceiling still
-covers its own starts. A busy answer refuses the start (`slots_full`, with the kit's reason). A kit
+rule above lets through: `heavy facts --kind <kind> --mb <its cost> --pending <kind>=<n>,...`, from
+`/`, within 5 seconds. The kit counts what the server does not see (heavy's jobs and their
+reservations, other users' work and reservations, the CPU brake); `--pending` tells it what the
+server counts that the kit cannot see yet (the starts before it that show no run yet, the held slots
+and the rest of a batch, by kind), and the kit charges each at its own kind's price (#2523). A kit
+before #2523 does not know `--pending`: until an answer of the kit says it does (`"accepts":
+["pending"]`), the gate passes this start and those pending ones as one sum in `--mb`, at the kit's
+learned costs; a kit that refuses `--pending` (an older one put back) is asked again at once that way.
+A start that shows its run leaves the pending ones at that reading and counts as running from then on.
+Where the kit answers `heavy facts --kind <kind>` with a learned cost (`memory.costMb`), the gate's own
+rule prices that kind of agent at it, not at the server's own learned cost (#2523: the server reads an
+agent's memory only at its readings and misses its peaks; the kit reads every scope at every ask). It
+reads them in the background at most once a minute, never waiting for them; a cost more than 5
+minutes old, a kind the kit gives none for, or no kit: the server's own learned cost, as before. The
+cost raises after an OOM kill apply to either. The gate still counts only its own agents: heavy's
+jobs, other agents and reservations stay counted in the kit alone. The kit counts pending starts in
+the cost of one piece of `--kind`, so a count ceiling for that kind in the kit's rule sees one piece
+where the gate has several pending; the gate's own count ceiling still covers its own starts. A busy answer refuses the start (`slots_full`, with the kit's reason). A kit
 that gives no answer (a timeout, a broken answer, a path some other user could change, which is
 never run) leaves the gate's own rule to decide, with one warning in the log until it answers
 again, and is not asked again for 30 seconds. A start the rule refuses, `"observe"` and `"fixed"`

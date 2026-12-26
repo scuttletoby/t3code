@@ -2660,11 +2660,15 @@ describe("SlotGate enforce mode", () => {
   describe("the host kit (dynamic slots D8)", () => {
     const WRITER_MB = CAPACITY_RULE.kinds[WRITER_KIND]!.startMb;
     const LIGHT_MB = CAPACITY_RULE.kinds[LIGHT_KIND]!.startMb;
-    /** A kit that answers `answers` in turn (the last one again after), noting each ask. */
+    /**
+     * A kit that answers `answers` in turn (the last one again after), noting each ask. Its learned
+     * agent costs: `costs.of(n)` at its n-th read (none by default; `null`: that read never ends).
+     */
     const kitSaying = (...answers: ReadonlyArray<KitFacts.KitAnswer>) => {
       const asked: Array<KitFacts.KitAsk> = [];
       /** Each read of its learned agent costs: the kinds it was asked for. */
       const costsAsked: Array<ReadonlyArray<string>> = [];
+      const costs: { of: (read: number) => Record<string, number> | null } = { of: () => ({}) };
       const layer = Layer.succeed(
         KitFacts.KitFacts,
         KitFacts.KitFacts.of({
@@ -2674,13 +2678,14 @@ describe("SlotGate enforce mode", () => {
               return answers[Math.min(asked.length, answers.length) - 1]!;
             }),
           reading: (kinds) =>
-            Effect.sync(() => {
+            Effect.suspend((): Effect.Effect<KitFacts.KitReading> => {
               costsAsked.push(kinds);
-              return { costs: { [WRITER_KIND]: 2048 + costsAsked.length }, tier: "full" };
+              const read = costs.of(costsAsked.length);
+              return read === null ? Effect.never : Effect.succeed({ costs: read, tier: "full" });
             }),
         }),
       );
-      return { asked, costsAsked, layer };
+      return { asked, costsAsked, costs, layer };
     };
     const BUSY = {
       type: "busy",
@@ -2714,7 +2719,7 @@ describe("SlotGate enforce mode", () => {
             }
           }
           // Asked once, for the start that the gate's own rule let through (the warm-up was refused).
-          assert.deepStrictEqual(kit.asked, [{ kind: WRITER_KIND, mb: WRITER_MB }]);
+          assert.deepStrictEqual(kit.asked, [{ kind: WRITER_KIND, mb: WRITER_MB, pending: [] }]);
         }),
     );
 
@@ -2738,8 +2743,105 @@ describe("SlotGate enforce mode", () => {
           assert.strictEqual(first.type, "allow");
           assert.strictEqual(second.type, "allow");
           assert.deepStrictEqual(kit.asked, [
-            { kind: LIGHT_KIND, mb: LIGHT_MB },
-            { kind: WRITER_KIND, mb: WRITER_MB + LIGHT_MB },
+            { kind: LIGHT_KIND, mb: LIGHT_MB, pending: [] },
+            {
+              kind: WRITER_KIND,
+              mb: WRITER_MB,
+              pending: [{ kind: LIGHT_KIND, count: 1, mb: LIGHT_MB }],
+            },
+          ]);
+        }),
+    );
+
+    it.effect(
+      "pending starts go to the kit by kind, each once, and one that shows its run leaves them as it is counted running",
+      () =>
+        Effect.gen(function* () {
+          const world = enforceWorld(12_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying({ type: "free" });
+          const pieces = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp;
+              const light = yield* ask(LIGHT_KIND);
+              yield* gate.started(light.type === "allow" ? light.token : null, ThreadId.make("c1"));
+              yield* ask(LIGHT_KIND);
+              const named = (yield* status)?.last?.pieces;
+              yield* ask(); // two light starts that show no run yet
+              const both = (yield* status)?.last?.pieces;
+              world.threads = [...TWO_RUNNING, { id: "c1" }];
+              yield* ask();
+              return [named, both, (yield* status)?.last?.pieces] as const;
+            }),
+            null,
+            kit.layer,
+          );
+          const writer = { kind: WRITER_KIND, count: 1, mb: WRITER_MB };
+          assert.deepStrictEqual(
+            kit.asked.slice(-3).map((asked) => asked.pending),
+            [
+              [{ kind: LIGHT_KIND, count: 1, mb: LIGHT_MB }],
+              [{ kind: LIGHT_KIND, count: 2, mb: LIGHT_MB }],
+              // c1 runs now: it left the pending ones; the other light start and the writer stay.
+              [{ kind: LIGHT_KIND, count: 1, mb: LIGHT_MB }, writer],
+            ],
+          );
+          // The gate's own count: c1 once, pending before and running after (2 + 1, 2 + 2, 3 + 2).
+          assert.deepStrictEqual(pieces, [3, 4, 5]);
+        }),
+    );
+
+    it.effect(
+      "the kit's learned agent costs price the gate's own rule and its ask; none, or older than KIT_COSTS_MAX_AGE: the gate's own",
+      () =>
+        Effect.gen(function* () {
+          // Two writers running: room for a writer at the rule file's 768 MB, none at the kit's 3072.
+          const world = enforceWorld(6_000);
+          world.threads = TWO_RUNNING;
+          const kit = kitSaying({ type: "free" });
+          let costs: Record<string, number> | null = { [LIGHT_KIND]: 512 }; // no writer cost
+          kit.costs.of = () => costs;
+          const answers = yield* run(
+            world,
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              yield* warmUp; // its decision starts the first read
+              yield* settle;
+              const own = yield* ask();
+              const light = yield* ask(LIGHT_KIND);
+              yield* release(own);
+              yield* release(light);
+              costs = { [WRITER_KIND]: 3072 };
+              yield* TestClock.adjust(SlotGate.KIT_COSTS_FRESH);
+              yield* gate.kitReading; // stale: a new read behind it
+              yield* settle;
+              const kits = yield* ask();
+              // The next read never ends: the costs read grow old, and then are not used.
+              costs = null;
+              yield* TestClock.adjust(
+                Duration.sum(SlotGate.KIT_COSTS_MAX_AGE, Duration.seconds(1)),
+              );
+              const aged = yield* ask();
+              return [own.type, light.type, kits.type, aged.type] as const;
+            }),
+            null,
+            kit.layer,
+          );
+          assert.deepStrictEqual(answers, ["allow", "allow", "refuse", "allow"]);
+          // The kit is asked at the costs the gate's rule used: the kit's light cost, the gate's
+          // own writer cost where the kit gave none (the writer it refused was never asked).
+          assert.deepStrictEqual(kit.asked, [
+            { kind: WRITER_KIND, mb: WRITER_MB, pending: [] },
+            {
+              kind: LIGHT_KIND,
+              mb: 512,
+              pending: [{ kind: WRITER_KIND, count: 1, mb: WRITER_MB }],
+            },
+            { kind: WRITER_KIND, mb: WRITER_MB, pending: [] },
           ]);
         }),
     );
@@ -2861,6 +2963,7 @@ describe("SlotGate enforce mode", () => {
       () =>
         Effect.gen(function* () {
           const kit = kitSaying(BUSY);
+          kit.costs.of = (read) => ({ [WRITER_KIND]: 2048 + read });
           const [first, read, fresh, stale, again] = yield* run(
             enforceWorld(12_000),
             {},

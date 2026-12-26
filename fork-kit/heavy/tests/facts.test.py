@@ -1061,7 +1061,12 @@ class Ledger(Case):
                     self.assertIn(f': {why} (' if why else '', d.get('reason', ''))
 
     def test_wrong_calls(self):
-        for args in (['--kind'], ['--kind', 'Bad Kind'], ['--mb', 'x'], ['--mb', '1', '--mb', '2'], ['extra']):
+        pending = [['--pending', f'{WRITER}=1'], ['--kind', WRITER, '--pending', ''],
+                   ['--kind', WRITER, '--pending', f'{WRITER}=0'], ['--kind', WRITER, '--pending', f'{WRITER}=1000'],
+                   ['--kind', WRITER, '--pending', f'{WRITER}=1,{WRITER}=2'], ['--kind', WRITER, '--pending', 'Bad=1'],
+                   ['--kind', WRITER, '--pending', ','.join(f'k{i}=1' for i in range(hf.PENDING_KINDS + 1))]]
+        for args in (['--kind'], ['--kind', 'Bad Kind'], ['--mb', 'x'], ['--mb', '1', '--mb', '2'], ['extra'],
+                     *pending):
             self.assertEqual(self.facts(*args)[0], 2, args)
 
 
@@ -2646,6 +2651,34 @@ class AgentCosts(Case):
         # ...and a live light piece never changes what a light ask costs: its learned cost, below the start cost
         self.assertLess(light, self.cost(self.LIGHT))
         self.assertEqual(d['memory']['costMb'], light)
+
+    def test_pending_starts_each_cost_their_own_kinds_price_and_mb_alone_stays_a_floor(self):
+        # #2523: T3 passed its pending starts as one --mb, which is the asked piece's floor: max(1664, sum), so three
+        # pending writers cost one. With --pending each costs its own kind's learned price.
+        for i in range(RUNS_TO_LOWER):
+            self.finish(i, 1500)
+        writer, light, job = learned_mb([1504] * RUNS_TO_LOWER, WRITER), self.cost(self.LIGHT), \
+            self.cost(RULE['unknownKinds']['job'])
+        alone = self.facts('--kind', WRITER, '--fresh')[1]
+        self.assertEqual((alone['memory']['costMb'], alone['accepts']), (writer, ['pending']))
+        self.assertNotIn('pendingMb', alone['memory'])
+        code, d = self.facts('--kind', WRITER, '--pending', f'{WRITER}=3,{self.LIGHT}=1')
+        self.assertEqual(code, 0, d)
+        self.assertEqual((d['memory']['costMb'], d['memory']['pendingMb']), (4 * writer + light, 3 * writer + light))
+        self.assertEqual(d['memory']['freeMb'], alone['memory']['freeMb'], 'pending starts are no live pieces')
+        # --mb with it is the asked piece's own floor; a kind the rule does not know is a job of its unknown kind
+        d = self.facts('--kind', WRITER, '--mb', str(writer + 100), '--pending', f'{WRITER}=1,someday=2')[1]
+        self.assertEqual(d['memory']['costMb'], writer + 100 + writer + 2 * job)
+        # an old T3's form is read as before: one sum, a floor of the piece's cost (an ask below it costs the learned)
+        for mb, cost in ((4 * writer, 4 * writer), (100, writer)):
+            self.assertEqual(self.facts('--kind', WRITER, '--mb', str(mb))[1]['memory']['costMb'], cost)
+        # a sum past the largest machine is held there, never dropped as a unit slip: busy
+        many = ','.join(f'job-k{i}=999' for i in range(hf.PENDING_KINDS))
+        code, d = self.facts('--kind', WRITER, '--pending', many)
+        self.assertEqual((code, d['memory']['costMb']), (hf.EXIT_BUSY, RULE['readingBounds']['maxTotalMb']))
+        # a heavy job of a kind that adds a declared size still costs its own plus the pending ones
+        d = self.facts('--kind', 'job-server', '--mb', '1000', '--pending', f'{WRITER}=1')[1]
+        self.assertEqual(d['memory']['costMb'], self.cost('job-server') + 1000 + writer)
 
     def test_memory_peak_is_never_learned_only_anon_shmem_and_swap(self):
         # memory.peak counts page cache: an agent that used 300 MB but read 1.5 GB of files is a 320 MB run, and a
