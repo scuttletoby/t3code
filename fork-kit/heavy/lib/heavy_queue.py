@@ -1,6 +1,6 @@
 """heavy's memory queue: a job of a known kind starts only when its memory fits; the others wait in order.
 
-  heavy --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
+  heavy [--first] --kind <name> [--mb N] [--wait S] [--stall S] [--] <command> [args...]
   heavy queue [--json]            what is admitted and what waits, and the memory figures behind it
   heavy waits [--days N] [--json] minutes waited for memory per day (from the wait log)
 
@@ -25,12 +25,12 @@ pressure; low swap with that level unknown, or with no SwapFree or MemAvailable 
 machine without swap), and then the optional admitCommand
 (the machine's own check, argv with {mb} filled in, run under the queue lock with a time limit) exits 0; any other
 exit, or no answer in admitTimeoutSeconds, means not now and the job keeps its place (but no room is kept for it by
-the jobs behind it until it is admitted; the pass limit still holds for it). Waiting jobs go in order of arrival. A
-job that does not fit lets later jobs that fit now pass. Once it is reserved (it has waited passLimitSeconds, or
+the jobs behind it until it is admitted; the pass limit still holds for it). A job that does not fit lets later
+jobs that fit now pass. Once it is reserved (--first, or it has waited passLimitSeconds, or
 passLimitJobs later jobs passed it: #2742), nothing passes it while that helps it: while a queued job runs whose end
 would make room for it, by the queue's figures and by the MB the capacity rule found short for it (capShortMb:
-memory outside the queue, such as agents', is not given back by holding the queue). CI jobs go first (#2673: ticket
-origin 'ci', from bin/heavy ci_origin), and every other job once it has waited ciFirstSeconds; the rest after them,
+memory outside the queue, such as agents', is not given back by holding the queue). Jobs marked --first go first
+(origin 'first', only for firstKinds), then CI (#2673: origin 'ci') and jobs that waited ciFirstSeconds, then the rest,
 each group by arrival. Every slice's jobs share the machine's memory: a job the capacity rule (or the admit command)
 refused that is reserved is not passed by a job of another slice, nor by a job without --kind, while a queued job
 runs in any slice (#2624). A job that cannot fit even with every queued job ended (memory outside the queue is
@@ -157,6 +157,13 @@ def _argv(value):
     return None                     # that it can be run is checked per job (ask_hook): a missing one stops that job
 
 
+def _first_kinds(value):
+    for kind in value:
+        if not isinstance(kind, str) or not KIND_RE.match(kind):
+            return f'bad kind {kind!r}, expected an exact --kind name'
+    return None
+
+
 CLASS_KEYS = ('kinds', 'maxJobs', 'mb')
 
 
@@ -214,7 +221,8 @@ SETTINGS = {
     'pressureSome60': ((int, float), 10, _at_least(0, 100)),
     'passLimitSeconds': ((int, float), 600, _at_least(0)),
     'passLimitJobs': (int, 10, _at_least(0)),               # #2742: or once this many later jobs passed it
-    'ciFirstSeconds': ((int, float), 1800, _at_least(0)),   # #2673: CI jobs go first for this long; 0: arrival only
+    'firstKinds': (list, [], _first_kinds),                # exact kinds allowed to request --first
+    'ciFirstSeconds': ((int, float), 1800, _at_least(0)),   # 0: arrival order after --first
     'pollSeconds': ((int, float), 2, _at_least(0.2, 30)),
     'admitCommand': (list, [], _argv),                      # the machine's own check: exit 0 = admit now
     'admitTimeoutSeconds': ((int, float), 20, _at_least(1, 300)),
@@ -551,7 +559,8 @@ def board_read(folder, now, skip_uid=None):
         except KeyError:
             user = str(uid)
         out.append({'user': _printable(user, 32), 'kind': e['kind'], 'mb': e['mb'],
-                    'waitedS': max(0, int(now - e['since'])), 'origin': 'ci' if e.get('origin') == 'ci' else None,
+                    'waitedS': max(0, int(now - e['since'])),
+                    'origin': e.get('origin') if e.get('origin') in ('first', 'ci') else None,
                     'why': _printable(e.get('why') or '', BOARD_WHY),
                     'passed': e['passed'] if type(e.get('passed')) is int and e['passed'] >= 0 else 0,
                     'reserved': _printable(e['reserved'], BOARD_WHY) if isinstance(e.get('reserved'), str) else None})
@@ -655,6 +664,11 @@ class Ticket:
         self.name, self.data, self.fd, self.note = name, data, fd, note
         m = TICKET_RE.match(name)
         self.seq = int(m.group(1))
+
+    @property
+    def origin(self):
+        origin = self.data.get('origin')
+        return origin if origin in ('first', 'ci') else 'other'
 
     def __getattr__(self, key):
         try:
@@ -780,32 +794,43 @@ class Queue:
             out += [(name, t) for t in found if t.note is None]
         return out
 
-    def held_across(self, my_wait, admitted=(), own=False, first=False):
+    def held_across(self, my_wait, admitted=(), own=False, me=None):
         """#2624: why a job that has waited my_wait seconds must not start, or None: a job in another slice (own: in
         any slice) waited longer than it and past passLimitSeconds, and the machine's capacity rule or admit command
         refused it on its last look (hookNo; one its own slice's room holds is not held by others' jobs). As in the
         slice (decide: holding_helps), only while that helps it: while a queued job runs in some slice (admitted,
         and those of the other slices), whose end makes room. With none running the capacity rule's floor admits
-        it (the first job always starts), so the hold never outlasts the jobs that run. first (#2673): the job is in
-        the first rank (Queue.first), so only a job of the first rank holds it."""
+        it (the first job always starts), so the hold never outlasts the jobs that run. A --first reservation also
+        holds older ordinary and CI callers. Slice-local sequence numbers cannot order two slices."""
         found = self.other_slices(own)
         if not (any(True for _ in admitted) or any(t.state != 'waiting' for _, t in found)):
             return None
         back = None
         for name, t in found:
-            if t.state == 'waiting' and t.data.get('hookNo') is True and not (first and not self.first(t)):
-                aged = self.aged(t)
-                if aged and self.waited(t) > my_wait:
-                    if back is None:        # #2742: what every running queued job of this user gives back
-                        back = self.given_back(admitted) + sum(t.mb * MB for _, t in found if t.state != 'waiting')
-                    if self.short_covered(t, back):
-                        return f'{t.kind} ({t.mb} MB) in {name} {aged} for the machine\'s memory; nothing passes it'
+            if t.state != 'waiting' or t.data.get('hookNo') is not True:
+                continue
+            if me and self.priority(t) > self.priority(me):
+                continue
+            if t.origin != 'first' and self.waited(t) <= my_wait:
+                continue
+            if me and me.origin == 'first':   # both --first: compare fixed times, with the slice breaking ties
+                since = t.data.get('sinceMono')
+                if not isinstance(since, (int, float)) or (since, name) >= (me.sinceMono, self.box.slice_name):
+                    continue
+            aged = self.aged(t)
+            if aged:
+                if back is None:        # #2742: what every running queued job of this user gives back
+                    back = self.given_back(admitted) + sum(t.mb * MB for _, t in found if t.state != 'waiting')
+                if self.short_covered(t, back):
+                    return f'{t.kind} ({t.mb} MB) in {name} {aged} for the machine\'s memory; nothing passes it'
         return None
 
     def aged(self, t):
         """#2742: why waiting ticket t is reserved, or None. Reserved: nothing passes it any more while that helps it
         (decide: holding_helps). It has waited passLimitSeconds, or passLimitJobs later jobs have passed it (its own
         count, 'passed' in its ticket: look())."""
+        if t.origin == 'first':
+            return 'is reserved by --first'
         if self.waited(t) >= self.cfg['passLimitSeconds']:
             return 'has waited past the pass limit'
         n = t.data.get('passed')
@@ -842,8 +867,8 @@ class Queue:
                 'sinceMono': self.monotonic(), 'state': 'waiting', 'admittedAt': None, 'scope': scope, 'cmd': cmd}
         if step is not None:
             data['step'] = step
-        if origin == 'ci':                  # #2673: only a CI caller's ticket says so; any other has no origin
-            data['origin'] = 'ci'
+        if origin in ('first', 'ci'):      # v1 readers ignore an origin they don't know
+            data['origin'] = origin
         t = Ticket(name, data, fd)
         self.write(t)
         return t
@@ -870,16 +895,18 @@ class Queue:
     def owed(self, admitted):
         return self.use_of(admitted)[0]
 
-    def first(self, t):
-        """#2673: does ticket t go in the first rank (by arrival among them)? A CI job's (origin 'ci', bin/heavy
-        ci_origin), and any other once it has waited ciFirstSeconds (so it always gets in under steady CI load); with
-        ciFirstSeconds 0 every ticket (arrival order only). A ticket without an origin (an agent's, a person's, one
-        an older kit wrote) is not CI."""
+    def priority(self, t):
+        """--first, then CI and jobs old enough to compete with it (#2673), then ordinary arrivals.
+        With ciFirstSeconds 0 the last two groups are one. Pre-origin tickets are ordinary arrivals."""
+        if t.origin == 'first':
+            return 0
         limit = self.cfg['ciFirstSeconds']
-        return not limit or t.data.get('origin') == 'ci' or self.waited(t) >= limit
+        if not limit or t.origin == 'ci' or self.waited(t) >= limit:
+            return 1
+        return 2
 
     def rank(self, t):
-        return (0 if self.first(t) else 1, t.seq)
+        return self.priority(t), t.seq
 
     def waited(self, t):
         """How long ticket t has waited, on the monotonic clock (a wall clock step does not move the pass limit)."""
@@ -908,7 +935,8 @@ class Queue:
         used_after = max(0, used - admitted_used)
         fig = {'budgetMb': _mb(budget), 'usedMb': _mb(used), 'owedMb': _mb(owed), 'roomMb': int(room // MB),
                'availMb': None if avail is None else _mb(avail)}
-        ahead = [t for t in waiting if self.rank(t) < self.rank(me)]    # #2673: CI first, then arrival
+        ahead = [t for t in waiting if self.rank(t) < self.rank(me)]
+        ahead.sort(key=self.rank)      # assign shares and class places in the same order as admission
         fig['position'], fig['waiting'] = len(ahead) + 1, len(waiting)
         if facts['full10'] > cfg['pressureFull10'] or facts['some60'] > cfg['pressureSome60']:
             return False, (f'the slice is under memory pressure (full avg10 {facts["full10"]:.1f}%, '
@@ -994,7 +1022,7 @@ class Queue:
             if aged and holding_helps(t, shares):
                 return False, f'{t.kind} ({t.mb} MB) {aged}; nothing passes it', fig
         fig['roomMb'] = int((room - shares) // MB)
-        across = self.held_across(self.waited(me), admitted, first=self.first(me))
+        across = self.held_across(self.waited(me), admitted, me=me)
         if across:
             return False, across, fig
         if class_full(me):
@@ -1123,7 +1151,7 @@ class Queue:
         taking a lock and keeping its fd. keep_blocked: once admitted they stay blocked (heavy takes them itself,
         so a Ctrl-C just after the admission is no traceback); every other end restores the mask. alert: as in
         capacity_wait, a wait with no end sends one alert after STUCK_ALERT seconds (outside the lock) and goes on.
-        origin: 'ci' for a CI job (bin/heavy ci_origin, #2673: it goes first), else None."""
+        origin: 'first' for --first, 'ci' for other CI jobs (bin/heavy ci_origin), else None."""
         sigs = [s for s in STOP_SIGS if signal.getsignal(s) != signal.SIG_IGN]
         old_mask = signal.pthread_sigmask(signal.SIG_BLOCK, sigs)
         self.sigs = sigs
@@ -1230,7 +1258,7 @@ class Queue:
 
     def log(self, kind, mb, waited, outcome, prune=True, origin=None):
         """One line per job in the wait log (serialized via waits.lock so unlocked lock-timeout appends never race
-        with pruning). origin (#2673): 'ci' or 'other', so CI jobs' waits can be told apart (lines of kits before it
+        with pruning). origin: 'first', 'ci' or 'other', so waits can be told apart (lines of kits before #2673
         have none)."""
         d = self.box.state_dir
         try:
@@ -1798,7 +1826,7 @@ def status(queue, rule=None):
         facts = queue.box.facts(queue.cfg)
         owed = queue.owed([t for t in live if t.state != 'waiting'])
         rows = []
-        for t in live:
+        for t in sorted(live, key=queue.rank):
             used = outside = None
             if t.state != 'waiting':
                 used = queue.box.scope_used(t.data.get('scope'))
@@ -1807,6 +1835,7 @@ def status(queue, rule=None):
             waiting = t.state == 'waiting' and t.note is None
             passed = t.data.get('passed') if waiting and type(t.data.get('passed')) is int else 0
             rows.append({'kind': t.kind, 'step': t.data.get('step'), 'mb': t.mb, 'state': t.state,
+                         'origin': t.origin,
                          'pid': t.data.get('pid'), 'passed': passed,             # #2742
                          'reserved': queue.aged(t) if waiting else None,
                          'usedMb': None if used is None else _mb(used), 'since': t.data.get('since'),
@@ -1865,14 +1894,15 @@ def queue_main(queue, argv, rule=None):
     n = 0
     for r in st['jobs']:
         age = _dur(now - r['since']) if r['since'] else '?'
+        origin = '' if r['origin'] == 'other' else f' ({r["origin"]})'
         if r['state'] == 'waiting':
             n += 1
             print(f'  waiting #{n}  {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}'
-                  f'{passes_text(r["passed"], r["reserved"])}')
+                  f'{origin}{passes_text(r["passed"], r["reserved"])}')
         else:
             using = '' if r['usedMb'] is None else f'  using {r["usedMb"]} MB' + \
                 (f' ({r["containersMb"]} in its containers)' if r['containersMb'] else '')
-            print(f'  running     {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}{using}')
+            print(f'  running     {r["kind"]:<16} {r["mb"]:>6} MB  pid {r["pid"]}  for {age}{using}{origin}')
         if r['note']:
             print(f'    note: {r["note"]}')
     if not st['jobs']:
@@ -1883,8 +1913,8 @@ def queue_main(queue, argv, rule=None):
     elif others:
         print(f"  other users' waiting jobs: {len(others)}")
         for r in others:
-            ci = ' (ci)' if r['origin'] == 'ci' else ''
-            print(f'    {r["user"]:<12} {r["kind"]:<16} {r["mb"]:>6} MB{ci}  for {_dur(r["waitedS"])}: {r["why"]}'
+            origin = f' ({r["origin"]})' if r['origin'] else ''
+            print(f'    {r["user"]:<12} {r["kind"]:<16} {r["mb"]:>6} MB{origin}  for {_dur(r["waitedS"])}: {r["why"]}'
                   f'{passes_text(r["passed"], r["reserved"])}')
     return 0
 
