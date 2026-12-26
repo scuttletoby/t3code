@@ -66,6 +66,7 @@ one fails:
 
 Test: fork-tooling-select.test.py.
 """
+import itertools
 import json
 import os
 import posixpath
@@ -395,18 +396,20 @@ def runner_jobs(root):
     return out
 
 
-def checked_out(pats, path):
-    """Is `path` in a sparse checkout of these patterns ([]: the whole tree)? The last matching pattern decides; a
-    pattern matches the path or a folder above it (a folder-only one: only a folder above it)."""
+def in_checkout(pats):
+    """A function of one path: is it in a sparse checkout of these patterns ([]: the whole tree)? The last matching
+    pattern decides; a pattern matches the path or a folder above it (a folder-only one: only a folder above it).
+    Neighbours of the same sign are one regex, tried from the last group up: --check asks this of every tracked file."""
     if not pats:
-        return True
-    parts = path.split('/')
-    folders = ['/'.join(parts[:n]) for n in range(1, len(parts))]
-    got = False
-    for neg, rx, folder_only in pats:
-        if any(rx.fullmatch(x) for x in (folders if folder_only else folders + [path])):
-            got = not neg
-    return got
+        return lambda path: True
+    groups = []
+    for neg, group in itertools.groupby(pats, key=lambda p: p[0]):
+        # The pattern must end where a folder above the path ends (before a `/`), or at the path's own end.
+        any_of = '|'.join(f'(?:{rx.pattern})' + ('(?=/)' if folder_only else r'(?=/|\Z)')
+                          for _, rx, folder_only in group)
+        groups.append((not neg, re.compile(any_of)))
+    groups.reverse()
+    return lambda path: next((got for got, rx in groups if rx.match(path)), False)
 
 
 def names_of(reads):
@@ -433,9 +436,9 @@ def star_only(root, changed):
     named = {g for t in every for g in names_of(declared.get(t, ((), ''))[0])}
     named |= {g for g, _ in loaded[6]['no_test_reads']}   # the map's word that no test reads it: named too
     rxs = [ts.docs_scope.glob_re(g) for g in sorted(named)]
-    narrow = checkouts(root)
+    narrow = [in_checkout(p) for p in checkouts(root).values()]
     return [c for c in changed if c not in every and not any(r.match(c) for r in rxs)
-            and any(checked_out(p, c) for p in narrow.values())]
+            and any(has(c) for has in narrow)]
 
 
 def choose(root, event, base_ref, default_branch, switch, event_path, changed_path, verify_base=''):
@@ -562,6 +565,7 @@ def trace_gaps(root):
     except (OSError, ValueError):
         outs = {}   # check() reports it; every traced read counts then
     here, unseen_by = left_out(root), {}
+    has = {id(pats): in_checkout(pats) for pats in outs.values()}
     for t in every:
         reads = declared.get(t, ((), ''))[0]
         there = job_checkouts(t, runs, outs)
@@ -573,7 +577,7 @@ def trace_gaps(root):
         else:
             key = tuple(id(c) for c in there)
             if key not in unseen_by:
-                unseen_by[key] = frozenset(f for f in tracked if not any(checked_out(c, f) for c in there))
+                unseen_by[key] = frozenset(f for f in tracked if not any(has[id(c)](f) for c in there))
             unseen = unseen_by[key]
         rxs = [ts.docs_scope.glob_re(g) for g in reads] + always_rx
         untraced = [k for k in UNTRACED if ts.docs_scope.glob_re(k).match(t)]
@@ -607,7 +611,7 @@ def trace_gaps(root):
             for name, probe in sorted(seen):
                 if (key, name) in fixtures:
                     used.add((key, name))
-                elif there is not None and not any(checked_out(c, probe) for c in there):
+                elif there is not None and not any(has[id(c)](probe) for c in there):
                     continue   # no job that runs it checks the path out: in CI the test cannot read it
                 elif not any(r.match(probe) for r in rxs):
                     if t in TRACE_EXEMPT:
