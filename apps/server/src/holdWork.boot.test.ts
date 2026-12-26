@@ -400,6 +400,9 @@ const FORK_LAYER_SPANS = [
   "HeadlessUsageRefresher.make",
   "cloud.auto_update.make",
   "McpProfileTurnCheck.make",
+  // Upstream's provider switch plan found the MCP profile switch check (fork/mcpProfileSwitchCheck.ts).
+  // Without it the plan moves a thread onto a provider whose every turn the turn check refuses.
+  "McpProfileSwitchCheck.wired",
   // The MCP profile's T3 tool rule on /mcp (fork/mcpT3ToolRule.ts) in McpHttpServer's `layer`.
   "McpT3ToolRule.make",
   // The agent slot gate on scheduled runs: `Layer.provide(SlotGate.layer)` in runtimeLayer.ts.

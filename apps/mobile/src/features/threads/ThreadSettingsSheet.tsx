@@ -83,6 +83,7 @@ import { ChatGptSharingStatus } from "./ChatGptSharingStatus";
 import { environmentCatalog } from "../../connection/catalog";
 import { useEnvironmentQuery } from "../../state/query";
 import { scopedThreadKey } from "../../lib/scopedEntities";
+import * as ForkMcpPick from "../../fork/mcpProfilePick/mcpProfilePick"; // Fork (MCP profiles)
 import { useThreadReportedModelSelection } from "../../state/entities";
 import {
   setComposerDraftText,
@@ -1294,6 +1295,7 @@ export function ExistingThreadSettingsRouteScreen({
   const structure = useQuietThreadStructure(selectedThreadDetailRef);
   const reportedModelSelection = useThreadReportedModelSelection(selectedThreadDetailRef);
   const threadKey = scopedThreadKey(route.params.environmentId, route.params.threadId);
+  const forkMcpProfile = ForkMcpPick.useThreadProfile(threadKey); // Fork (MCP profiles)
   const queuedRunEdit = useQueuedRunEdit(threadKey);
   // A queued edit can end while the sheet is open; the prompt then belongs to the thread's draft.
   const draftKey = activeComposerDraftKey(threadKey, route.params.draftKey, queuedRunEdit);
@@ -1333,6 +1335,7 @@ export function ExistingThreadSettingsRouteScreen({
       cwd={selectedThreadCwd}
       {...(lockedProviderInstanceId ? { lockedProviderInstanceId } : {})}
       providerGroups={groupByProvider(modelOptions)}
+      {...ForkMcpPick.groupsProps(modelOptions, forkMcpProfile)} // Fork (MCP profiles): after upstream's own
       selectedModel={modelSelection}
       prompt={prompt}
       onPromptChange={(text) => setComposerDraftText(draftKey, text)}
