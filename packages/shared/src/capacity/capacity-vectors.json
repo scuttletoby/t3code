@@ -182,6 +182,109 @@
   },
   "vectors": [
     {
+      "name": "Uncapped growth keeps both rests",
+      "why": "Two writers each lack 184 usual and 2688 growth. The job still owes 368. Free 1444.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9128,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 200 },
+          { "kind": "agent-writer", "demandMb": 200 },
+          { "kind": "job-test", "demandMb": 400 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "shippedGrowthRoom": true,
+      "growthBlocks": false,
+      "expect": { "owedMb": 6112, "freeMb": 1444, "admit": false, "reason": "budget" }
+    },
+    {
+      "name": "The trial caps only the sum of rests",
+      "why": "Two usual shares of 184 and the job debt of 368 stay whole. Growth falls from 5376 to 5120. Free 1700.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9128,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 200 },
+          { "kind": "agent-writer", "demandMb": 200 },
+          { "kind": "job-test", "demandMb": 400 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "shippedGrowthRoom": true,
+      "growthBlocks": true,
+      "expect": { "owedMb": 5856, "freeMb": 1700, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "One small rest stays small",
+      "why": "One writer already uses 2500 of 3072. Its remaining 572 is below the cap.",
+      "facts": "idle-agents-16gb",
+      "patch": { "availableMb": 9128, "pieces": [{ "kind": "agent-writer", "demandMb": 2500 }] },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "shippedGrowthRoom": true,
+      "growthBlocks": true,
+      "expect": { "owedMb": 572, "freeMb": 6984, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "One large rest hits the cap",
+      "why": "A declared cost of 9500 less demand of 500 leaves a rest of 9000. Keep 5120.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9128,
+        "pieces": [{ "kind": "agent-writer", "demandMb": 500, "declaredMb": 9500 }]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "shippedGrowthRoom": true,
+      "growthBlocks": true,
+      "expect": { "owedMb": 5120, "freeMb": 2436, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "Three selected rests share the same limit",
+      "why": "Thirteen writers at usual use would retain three rests of 2688. The limit covers the sum.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9128,
+        "pieces": [
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 },
+          { "kind": "agent-writer", "demandMb": 384 }
+        ]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "shippedGrowthRoom": true,
+      "growthBlocks": true,
+      "expect": { "owedMb": 5120, "freeMb": 2436, "admit": true, "reason": "fits" }
+    },
+    {
+      "name": "Jobs alone keep every debt",
+      "why": "A job with 8000 declared and 1000 in use keeps all 7000.",
+      "facts": "idle-agents-16gb",
+      "patch": {
+        "availableMb": 9128,
+        "pieces": [{ "kind": "job-test", "demandMb": 1000, "declaredMb": 8000 }]
+      },
+      "ask": { "kind": "job-test", "declaredMb": 1600 },
+      "learned": { "agent-writer": { "mb": 3072 } },
+      "shippedGrowthRoom": true,
+      "growthBlocks": true,
+      "expect": { "owedMb": 7000, "freeMb": 556, "admit": false, "reason": "budget" }
+    },
+    {
       "name": "measured host: one light agent",
       "why": "Design section 3 worked example, with #882 S7's owed: each light agent owes its usual 352 MB less its demand (682 for the seven under it) and three of them (ceil(8 / 3)) their last 32 MB to the 384 cost: owed 778, free 7977 - 1209 - 778 - 1715 = 4275. The design rounds the margin to 1208, the rule rounds it up to 1209.",
       "facts": "measured-host-now",

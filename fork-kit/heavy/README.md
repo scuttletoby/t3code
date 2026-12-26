@@ -981,7 +981,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. **Growth at once (#1816 item 6):** a reading also writes,
   at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "untagged",
-  "otherGrowMb", "agentsMb", "availableMb"}`, the live agents, the tagged ones, how far each tagged one is above its
+  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting"}`, the live agents, the tagged ones, how far each tagged one is above its
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
   growth was not seen), the demand of T3's agents slice and the machine's MemAvailable. What agents start outside
   their scope (Docker containers, `systemd-run` units) is in none of these (2 MB, then it moves to `.1`). A run's peak has no duration, so the runs cannot show how many agents are above their
@@ -1273,6 +1273,7 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
 ```json
 "heavy": {
   "capacity": {
+    "growthBlocks": false,
     "holds": [
       { "label": "ci-slice", "cgroup": "ci.slice/ci-runners.slice", "users": ["ci-*"] },
       { "label": "ci-light", "cgroup": "user.slice/user-1000.slice/user@1000.service/ci.slice/ci-light.slice" }
@@ -1282,6 +1283,32 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
   }
 }
 ```
+
+**Growth trial.** Once the updated kit is installed, set `heavy.capacity.growthBlocks` to JSON `true` to limit
+the sum of selected agent growth debts to two 2560 MB blocks. The selected sum can be smaller. Jobs still owe
+their full remaining debt and agents still owe their usual use. The first job still checks the original whole
+debts for its special allowance. The margin, pressure brakes and other checks still apply.
+
+Remove the key or set it to `false` to undo the trial. Only literal `true` enables it. A bad value leaves it off.
+An unreadable or partial machine file still prevents admission because it can hide other safety settings.
+Replace the file atomically. Each capacity check reads it again, including while a job waits. A prior refusal
+can still hold a start for 20 seconds. Running jobs keep their reservations. T3's observer uses the uncapped
+rule because it does not read the kit's machine file.
+
+Every answered `heavy` start check writes both capacity decisions to `growth-decisions.jsonl` in the same
+state directory as `waits.log`. Compare `admit` and `owedMb` with `otherAdmit` and `otherOwedMb` for the
+same reading. `on` identifies the active rule. These are before the hold and optional admit command.
+The recorder rotates at 2 MiB and keeps one older file. Checks stopped by the queue before it asks for
+capacity have no comparison. Only real queued admissions get a `trialOnly` marker in the wait log.
+
+Run `heavy waits --growth --days 2` (optionally `--json`) for today and yesterday UTC. The report counts
+finished waits including stops and give-ups, their median and nearest-rank p95 in seconds, and actual starts
+with a comparison. Older admissions still count towards starts and waits. `trialOnlyStarts` counts admissions
+while enabled that the uncapped rule would have refused. The existing agent recorder supplies the latest
+and peak queue lengths and estimates job pressure time by carrying a level to the next sample only across
+gaps of at most 30 seconds. Compare `observedS` with the requested span. Missing intervals and short spikes
+are unknown. `earlyoomKills` counts confirmed process exits in the readable earlyoom journal. Missing
+sources show as unknown. Log rotation can shorten coverage.
 
 **`ceilings` (#882 S7):** this machine's safety stop for a broken reading, in place of the rule's `ceilings` (each
 key optional, a whole number 1 to 256). Not a limit: memory, pressure and CPU decide. Set it where the machine has

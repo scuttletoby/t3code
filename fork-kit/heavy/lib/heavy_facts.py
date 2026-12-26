@@ -886,16 +886,19 @@ def reserve_dir_spec(required):
 
 def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     """heavy.capacity of the machine file (mf: fork-kit/common/machine_file.py): {'holds': [...], 'reserveDirs': [...],
-    'ceilings': {group: n}}. A missing file, section or key is no holds and the rule's own ceilings; anything broken
+    'ceilings': {group: n}, 'growthBlocks': bool}. The trial requires literal true. A broken safety setting
     raises mf.MachineFileError naming the key. `ceilings` ({"agent": n, "job": n}, either may be left out) is this
     machine's safety stop for a broken reading (#882 S7), in place of the rule's; memory and pressure still decide."""
     where = path or mf.default_path()
     section = mf.read_section('heavy', path, owner_uid, optional=True)
     if section is None:
-        return {'holds': [], 'reserveDirs': [], 'ceilings': {}}
+        return {'holds': [], 'reserveDirs': [], 'ceilings': {}, 'growthBlocks': False}
     section = mf.fields(section, section_spec, f'{where}: heavy')
-    cap = mf.fields(section.get('capacity') or {}, {'holds': (list, [], None), 'reserveDirs': (list, [], None),
-                                                    'ceilings': (dict, {}, None)},
+    # A bad opt-in value cannot turn the trial on. Keep strict validation of every other setting.
+    raw = dict(section.get('capacity') or {})
+    blocks = raw.pop('growthBlocks', False) is True
+    cap = mf.fields(raw, {'holds': (list, [], None), 'reserveDirs': (list, [], None),
+                          'ceilings': (dict, {}, None)},
                     f'{where}: heavy.capacity')
     ceilings = {}
     for group, n in cap['ceilings'].items():
@@ -925,7 +928,7 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
         if any(d['user'] == o['user'] for o in dirs):
             raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs[{i}]: user {d["user"]!r} is there twice')
         dirs.append(d)
-    return {'holds': holds, 'reserveDirs': dirs, 'ceilings': ceilings}
+    return {'holds': holds, 'reserveDirs': dirs, 'ceilings': ceilings, 'growthBlocks': blocks}
 
 
 MAX_CEILING = 256       # a machine's own safety stop (heavy.capacity.ceilings) is at most this many pieces of a group
@@ -1496,6 +1499,7 @@ def answer_in_box(rule, readings, name, *ask):
     code, out = min(both, key=lambda a: (a[1]['free'], a[1]['memory']['freeMb'] or 0))
     levels = ('ok', 'elevated', 'severe')
     out['level'] = max((o['level'] for _, o in both), key=levels.index)
+    out['growth']['otherAdmit'] = all(o['growth']['otherAdmit'] for _, o in both)
     out['fits'] = {k: min(o['fits'][k] for _, o in both) for k in out['fits']}
     return code, out
 
@@ -1841,7 +1845,16 @@ def _write_agent_runs(path, runs, live):
     os.replace(tmp, path)
 
 
-def learn_agents(rule, path, seen, notes, now_s=None):
+def writable_state_home():
+    """State follows HOME. A safe fallback home for the cache cannot authorize writes to an unsafe HOME."""
+    fd, home = open_home()
+    if fd is None:
+        return False
+    os.close(fd)
+    return home == os.path.realpath(os.path.expanduser('~'))
+
+
+def learn_agents(rule, path, seen, notes, now_s=None, *, write=True):
     """#882 D5, the kit's half: this user's agents cost what agents here really use, learned as the server's slot
     gate learns them (cr.learned_agent_mb), each kind from its own runs. `seen`: {scope folder: {kind, mb}} of this
     read, only scopes whose unit names their kind (agent_unit: the units the gate learns from), mb the scope's
@@ -1854,7 +1867,7 @@ def learn_agents(rule, path, seen, notes, now_s=None):
     file that cannot be written learns nothing this time."""
     runs, live, writable = read_agent_runs(rule, path, notes)
     now_s = math.floor(time.time() if now_s is None else now_s)
-    if writable and (seen or live):
+    if write and writable and (seen or live):
         try:
             hfold.private_folders(os.path.dirname(path))
             lock = os.open(path + '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
@@ -1924,7 +1937,51 @@ def learn_agents(rule, path, seen, notes, now_s=None):
     return costs
 
 
-def record_growth(rule, path, seen, agents, now_s, agents_mb=None, available_mb=None, seen_other=None):
+def record_sample(path, record, now_s=None, *, make_state=False):
+    """Bounded growth recorder. Time-limit the periodic samples only, never a queue decision."""
+    try:
+        try:
+            st = os.stat(path, follow_symlinks=False)
+            if now_s is not None and now_s - st.st_mtime < AGENT_GROWTH_SECONDS:
+                return
+            if st.st_size > AGENT_GROWTH_MAX_BYTES:
+                os.replace(path, path + '.1')
+        except FileNotFoundError:
+            # Only a job check can initialize state. A periodic facts sample may use an existing folder.
+            if make_state:
+                hfold.private_folders(os.path.dirname(path))
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
+        try:
+            os.write(fd, (json.dumps(record, separators=(',', ':')) + '\n').encode())
+        finally:
+            os.close(fd)
+    except OSError:
+        pass
+
+
+def record_decision(state_dir, kind, d):
+    """Record both capacity answers before the caller's hold and external hook."""
+    if not isinstance(d, dict) or not isinstance(d.get('growth'), dict) or not isinstance(d.get('memory'), dict):
+        return None
+    growth = d['growth']
+    if writable_state_home():
+        record_sample(
+            os.path.join(state_dir, 'growth-decisions.jsonl'),
+            dict(
+                growth,
+                atS=int(time.time()),
+                kind=kind,
+                level=d.get('level'),
+                costMb=d['memory'].get('costMb'),
+                admit=d.get('free'),
+                owedMb=d['memory'].get('owedMb'),
+            ),
+            make_state=True,
+        )
+    return growth.get('on') is True and growth.get('otherAdmit') is False
+
+
+def record_growth(rule, path, seen, agents, now_s, agents_mb, available_mb, seen_other, level, waiting):
     """#1816 item 6: one line in agent-growth.jsonl, at most every AGENT_GROWTH_SECONDS: how many agents were live
     (`agents`, every agent piece), how many of them are tagged (`seen`, learn_agents' readings), and the largest
     `growMb` of the tagged ones: their demand above their kind's usual use (cr.usual_mb), the part owed_of keeps
@@ -1934,32 +1991,15 @@ def record_growth(rule, path, seen, agents, now_s, agents_mb=None, available_mb=
     machine's MemAvailable: so short dips show next to the agents' growth (None: unknown). seen_other: the untagged
     agents (#1816: `untagged`, their growth `otherGrowMb`, above the usual use of the kind they are charged as).
     Never read by the rule. Never blocks the answer: an error writes nothing this time."""
-    try:
-        try:
-            st = os.stat(path, follow_symlinks=False)
-            if now_s - st.st_mtime < AGENT_GROWTH_SECONDS:
-                return
-            if st.st_size > AGENT_GROWTH_MAX_BYTES:
-                os.replace(path, path + '.1')
-        except FileNotFoundError:
-            pass
-        def growths(readings):
-            return sorted((max(0, math.ceil(r['mb'] - cr.usual_mb(rule, r['kind']))) for r in readings.values()
-                           if r.get('kind') in rule['kinds']), reverse=True)
-        grow, other = growths(seen), growths(seen_other or {})
-        line = json.dumps({'atS': math.floor(now_s), 'agents': agents, 'tagged': len(grow),
-                           'growMb': [g for g in grow if g > 0][:AGENT_GROWTH_TOP], 'untagged': len(other),
-                           'otherGrowMb': [g for g in other if g > 0][:AGENT_GROWTH_TOP],
-                           'agentsMb': math.ceil(agents_mb) if cr.is_num(agents_mb) else None,
-                           'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None},
-                          separators=(',', ':'))
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            os.write(fd, (line + '\n').encode())
-        finally:
-            os.close(fd)
-    except OSError:
-        pass
+    def growths(readings):
+        grow = (math.ceil(r['mb'] - cr.usual_mb(rule, r['kind'])) for r in readings.values()
+                if r.get('kind') in rule['kinds'])
+        return sorted((g for g in grow if g > 0), reverse=True)[:AGENT_GROWTH_TOP]
+    record_sample(path, {'atS': math.floor(now_s), 'agents': agents, 'tagged': len(seen),
+                         'growMb': growths(seen), 'untagged': len(seen_other), 'otherGrowMb': growths(seen_other),
+                         'agentsMb': math.ceil(agents_mb) if cr.is_num(agents_mb) else None,
+                         'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None,
+                         'level': level, 'waiting': waiting}, now_s)
 
 
 def read_machine(rule, where, carry, now):
@@ -2084,17 +2124,24 @@ def read_machine(rule, where, carry, now):
     if empty:
         notes.append(f'{len(empty)} empty scope(s) not counted (no process left: cgroup.events populated 0; '
                      f"their owner's systemctl --user stop ends them), e.g. {os.path.basename(empty[0])[:80]}")
-    if mine and where.get('agentRuns'):         # #882 D5: what this user's agents really use (their own scopes)
-        learned = dict(learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes, now.timestamp()))
-        other = learn_agents(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_RUNS_OTHER_FILE),
-                             seen_other, learned_notes, now.timestamp())
+    write_history = False
+    if mine and where.get('agentRuns'):  # #882 D5: what this user's agents really use (their own scopes)
+        write_history = writable_state_home()
+        learned = dict(
+            learned, **learn_agents(rule, where['agentRuns'], seen, learned_notes, now.timestamp(), write=write_history)
+        )
+        other = learn_agents(
+            rule,
+            os.path.join(os.path.dirname(where['agentRuns']), AGENT_RUNS_OTHER_FILE),
+            seen_other,
+            learned_notes,
+            now.timestamp(),
+            write=write_history,
+        )
         for piece in untagged:
             own = ((other.get(piece['kind']) or {}).get('projects') or {}).get(piece.get('project'))
             if cr.is_num(own):          # only a project with AGENT_RUNS_TO_LOWER runs of its untagged agents
                 piece['untaggedMb'] = own
-        box_mb = scope_demand(host, agent_box) if agent_box else None
-        record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), seen, agents,
-                      now.timestamp(), box_mb if cr.is_num(box_mb) else None, m.get('availableMb'), seen_other)
     def size(kind):        # a reservation by kind (#861): the rule's cost of one piece of it, learned from peaks
         rk = ask_kind(rule, kind)
         return cr.cost_of(rule, rk, kind_learned(rule, learned, kind, rk), None)['mb']
@@ -2148,14 +2195,22 @@ def read_machine(rule, where, carry, now):
     # read by the shared reader: missing or broken is "unreadable".
     box_psi = {'job': rd.read_box_psi(host, m, cg(heavy_box)) if full and mine and own_jobs else None,
                'agent': rd.read_box_psi(host, m, cg(agent_box)) if full and agent_box and agents else None}
-    return {'v': CACHE_VERSION, 'key': where['key'], 'atMs': int(now.timestamp() * 1000),
-            'tier': tier,
-            'facts': {'totalMb': m['totalMb'], 'availableMb': m['availableMb'], 'cpuCores': m['cpuCores'],
-                      'pieceCaps': tier == 'full', 'swap': m['swap'], 'psi': m['psi'], 'osLevel': m['osLevel'],
-                      'capPsi': cap_psi(host, m) if full else None, 'pieces': pieces},
-            'boxPsi': box_psi, 'reservations': res, 'learned': learned, 'carry': carry,
-            'notes': notes, 'load1': load1(), 'cpu': cpu_reading(host),
-            'queue': {'running': running, 'waiting': waiting, 'agents': agents}}
+    readings = {'v': CACHE_VERSION, 'key': where['key'], 'atMs': int(now.timestamp() * 1000),
+                'tier': tier,
+                'facts': {'totalMb': m['totalMb'], 'availableMb': m['availableMb'], 'cpuCores': m['cpuCores'],
+                          'pieceCaps': tier == 'full', 'swap': m['swap'], 'psi': m['psi'], 'osLevel': m['osLevel'],
+                          'capPsi': cap_psi(host, m) if full else None, 'pieces': pieces},
+                'boxPsi': box_psi, 'reservations': res, 'learned': learned, 'carry': carry,
+                'notes': notes, 'load1': load1(), 'cpu': cpu_reading(host),
+                'queue': {'running': running, 'waiting': waiting, 'agents': agents}}
+    readings['pressure'] = {g: cr.level(rule, dict(readings['facts'], boxPsi=box_psi[g]),
+                                        (carry or {}).get(g), readings['atMs'])[1] for g in ('agent', 'job')}
+    if write_history:
+        box_mb = scope_demand(host, agent_box) if agent_box else None
+        record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), seen, agents,
+                      now.timestamp(), box_mb, m.get('availableMb'), seen_other, readings['pressure']['job']['level'],
+                      waiting)
+    return readings
 
 
 def no_carry():
@@ -2456,6 +2511,11 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     # the CPU brake (#1047; every kind since #882 S7), never past what memory refused
     busy_cpu = cpu_busy(rule, readings.get('cpu'), readings['load1'])
     free = roomy and not busy_cpu
+    # Compare one ask on the same facts. The unrelated fill projections, probes and hold run only once.
+    blocks = eval_rule.get('growthBlocks') is True
+    other = cr.decision(dict(eval_rule, growthBlocks=not blocks), facts_group, ask, dict(ask_learned, **agent_costs),
+                        carry.get(group), now_ms)
+    other_free = not basic and not busy_cpu and (within or other['admit'])
     fits = {}
     for k, spec in rule['kinds'].items():
         g = spec['group']
@@ -2478,6 +2538,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     avail = None if facts['availableMb'] is None else math.floor(facts['availableMb'])
     out = {'v': 1, 'free': free, 'at': datetime.datetime.fromtimestamp(now_ms / 1000, datetime.timezone.utc)
            .isoformat(timespec='seconds'), 'kind': kind, 'level': d['level'], 'tier': readings['tier'], 'fits': fits,
+           'growth': {'on': blocks, 'otherAdmit': other_free, 'otherOwedMb': other['owedMb']},
            'memory': {'availableMb': avail,
                       'budgetMb': None if d['marginMb'] is None or avail is None else avail - d['marginMb'],
                       'reservedMb': None if d['owedMb'] is None else d['owedMb'] + d['reservedMb'],
@@ -3144,7 +3205,8 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         settings = capacity_settings(mf, hq.SECTION, ROOT + mf.default_path() if ROOT else None,
                                      os.getuid() if ROOT else 0)
         where['holds'], where['reserveDirs'] = settings['holds'], settings['reserveDirs']
-        rule = dict(rule, ceilings=dict(rule['ceilings'], **settings['ceilings']))
+        rule = dict(rule, ceilings=dict(rule['ceilings'], **settings['ceilings']),
+                    growthBlocks=settings['growthBlocks'])
         where['user'] = user_name()
         where['key'] = '\n'.join((slice_name, where['queueDir'], where['reserveDir'], where['user'],
                                   json.dumps(where['holds'], sort_keys=True),
@@ -3167,8 +3229,6 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             before_job = readings is not None and job is not None and own_piece(readings, 'job', job) is None
             if readings is None or before_job or opts.get('--fresh'):
                 readings = read_machine(rule, where, carry, now)
-                readings['pressure'] = {g: cr.level(rule, dict(readings['facts'], boxPsi=readings['boxPsi'][g]),
-                                                    (carry or {}).get(g), now_ms)[1] for g in ('agent', 'job')}
                 if why:
                     readings['notes'].append(why)
                 if folder:

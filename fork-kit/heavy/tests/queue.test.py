@@ -1393,6 +1393,27 @@ class QueueTests(unittest.TestCase):
         self.assertIn('2025-11-18', out.getvalue())
         self.assertNotIn('2025-11-17', out.getvalue())
 
+    def test_growth_report_counts_only_real_starts_and_observed_pressure(self):
+        hq = self.hq()
+        answers = iter([(False, 'busy', 'ok', 1, False), (True, 'fits', 'ok', None, True)])
+        self.q.capacity = lambda *args: next(answers)
+        t = self.q.enter('test', 1024, 'heavy-test-1.scope', 'test', 60)
+        hq.release(self.q, t)
+        self.assertIs(self.host.log()[0]['trialOnly'], True)
+        now = int(self.clock.now())
+        self.q.log('test', 768, 60, 'admitted')  # old kit, no comparison
+        with open(os.path.join(self.host.state, 'agent-growth.jsonl'), 'w') as f:
+            for age, level in ((150, 'ok'), (120, 'elevated'), (104, 'severe'), (16, 'severe'), (0, 'ok')):
+                f.write(json.dumps({'atS': now - age, 'level': level, 'waiting': 2}) + '\n')
+            f.write('{"atS":')
+        journal = subprocess.CompletedProcess([], 0, stdout=b'sending SIGTERM to process 7\nprocess exited after 1s\n')
+        with mock.patch.object(hq.subprocess, 'run', return_value=journal):
+            report = hq.growth_report(self.host.state, 2, now)
+        self.assertEqual((report['starts'], report['comparedStarts'], report['trialOnlyStarts']), (2, 1, 1))
+        self.assertEqual((report['waitMedianS'], report['waitP95S']), ((60 + self.cfg['pollSeconds']) / 2, 60))
+        self.assertEqual((report['observedS'], report['elevatedS'], report['severeS']), (62, 16, 16))
+        self.assertEqual((report['peakWaiting'], report['earlyoomKills']), (2, 1))
+
     def test_no_wait_log_yet(self):
         self.assertEqual(self.hq().waits(self.host.state, 7, DAY), [])
 

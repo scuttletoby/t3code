@@ -402,7 +402,10 @@ def owed_of(rule, live):
         return min(debt, max(0, usual_mb(rule, p['kind']) - p['demandMb']))
     usual = [usual_of(p, debt) for p, debt in zip(live, debts)]
     rests = sorted((debt - u for debt, u in zip(debts, usual)), reverse=True)
-    return sum(usual) + sum(rests[:growths]), debts
+    growth = sum(rests[:growths])
+    if rule.get('growthBlocks') is True:
+        growth = min(growth, room['trialCapMb'])
+    return sum(usual) + growth, debts
 
 
 def decision(rule, facts, ask, learned=None, previous=None, now_ms=None):
@@ -552,9 +555,10 @@ def run_vector(rule, vectors, vector):
         facts = vectors['factSets'][facts]
     if ('ask' in vector) == ('fill' in vector):
         raise ValueError(f'{vector["name"]}: needs exactly one of ask and fill')
-    rule = dict(rule, floors=vector.get('floors', rule['floors']), ceilings=vector.get('ceilings', rule['ceilings']),
+    rule = dict(rule, growthBlocks=vector.get('growthBlocks') is True,
+                floors=vector.get('floors', rule['floors']), ceilings=vector.get('ceilings', rule['ceilings']),
                 growthRoom=rule['growthRoom'] if vector.get('shippedGrowthRoom') is True   # these hold the shipped one
-                else vectors.get('growthRoom', rule['growthRoom']))   # the room the file's cases were worked with
+                else {**rule['growthRoom'], **vectors.get('growthRoom', {})})
     facts = dict(facts, **vector.get('patch', {}))
     args = (vector.get('learned'), vector.get('previous'), vector.get('nowMs'))
     if 'fill' in vector:
