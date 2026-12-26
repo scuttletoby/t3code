@@ -1,0 +1,5 @@
+- Change: an account's 5-hour share on the Usage page is never larger than what its weekly limit still allows. The server learns from its saved usage readings how much of the week one full 5-hour window costs and sends that with the limits; the bar, the split, the headline, the pace pill, the phone apps and the widgets then show the usable share, and the web and desktop bar draws the part the weekly limit blocks as one striped block at the right end, named below it. Hovering a capped slice gives the provider's own number. With too few or unsteady readings, after a plan change, or from an older linked server, the provider's own number stays.
+- Why: an account with 3% of its week left still showed a full 5-hour window, so the pool looked twice as large as it was.
+- Setting: none
+- Default: on
+- PR: [#2781](https://github.com/scuttletoby/t3code/issues/2781)

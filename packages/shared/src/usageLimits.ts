@@ -21,6 +21,8 @@ import {
 import * as DateTime from "effect/DateTime";
 
 import { forkAccountOrderSelection } from "./fork/accountOrderSelection.ts"; // Fork (account order)
+import { weeklyCappedMember } from "./fork/weeklyCap.ts"; // Fork (weekly cap)
+export * from "./fork/weeklyCap.ts"; // Fork (weekly cap)
 import { isLocalLoopbackHost, isWildcardHost } from "./hostClassification.ts";
 
 const MINUTE = 60_000;
@@ -811,6 +813,8 @@ function poolKey(driver: ServerProvider["driver"], window: ServerProviderUsageWi
 }
 
 function poolMember(account: LimitAccount, reported: ServerProviderUsageWindow, now: number) {
+  const weeklyCapped = weeklyCappedMember(account, reported, now); // Fork (weekly cap)
+  if (weeklyCapped !== null) return weeklyCapped; // Fork (weekly cap)
   const spentWeekly =
     reported.kind === "session"
       ? account.limits.windows.find(
