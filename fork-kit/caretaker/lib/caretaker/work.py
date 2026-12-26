@@ -4,10 +4,10 @@ children whose title names the pull request. Read the same way catch-up-rebase a
 
 When T3 cannot be asked, nothing is known: `names()` answers "unknown", and the caretaker starts no writer for
 anybody (fail closed)."""
-import glob, json, os, re, time
+import glob, json, os, re
 
 QUEUE_DIRS = ('', 'held', 'held-pacing', 'held-neon', 'held-offline', 'held-after-writer', 'parked')
-STARTED_DAYS = 14
+EXTRA_PARENTS = 32
 BRIEF_MAX = 200_000
 
 
@@ -24,22 +24,31 @@ def _same(a, b):
 
 
 class Work:
-    def __init__(self, queue_dir=None, default_repo=None, parents=(), t3=None, now=time.time):
+    def __init__(self, queue_dir=None, default_repo=None, parents=(), t3=None):
         self.queue_dir = queue_dir
         self.default_repo = default_repo
         self.parents = list(parents)
         self.t3 = t3
-        self.now = now
         self.items = []        # (where, item)
-        self.started = []      # started records of the last STARTED_DAYS
+        self.started = []
+        self.starts = None
         self.live = None       # {taskId}: None = T3 could not be asked
         self.live_titles = []
         self.live_envs = set()     # linked machines (T3 environment ids) a live child runs on
         self.error = None
         self._briefs = {}
 
+    def start_stamp(self):
+        """The filler publishes a start by atomic rename into started/, even when reusing an item id."""
+        try:
+            st = os.stat(os.path.join(self.queue_dir, 'started'))
+        except FileNotFoundError:
+            return None
+        return st.st_ino, st.st_mtime_ns
+
     def load(self):
         if self.queue_dir and os.path.isdir(self.queue_dir):
+            self.starts = self.start_stamp()
             for sub in QUEUE_DIRS:
                 for p in sorted(glob.glob(os.path.join(self.queue_dir, sub, '*.json'))):
                     it = _read(p)
@@ -50,13 +59,7 @@ class Work:
                 it = _read(p)
                 if isinstance(it, dict):
                     self.items.append(('backlog', p, it))
-            cutoff = self.now() - STARTED_DAYS * 86400
             for p in glob.glob(os.path.join(self.queue_dir, 'started', '*.json')):
-                try:
-                    if os.path.getmtime(p) < cutoff:
-                        continue
-                except OSError:
-                    continue
                 it = _read(p)
                 if isinstance(it, dict):
                     self.started.append(it)
@@ -66,15 +69,40 @@ class Work:
             return self
         live, titles, envs = set(), [], set()
         try:
-            for parent in self.parents:
+            # A single parent can have thousands of starts. Ask once, newest extra parents first.
+            parents = list(dict.fromkeys(self.parents))
+            latest = {}
+            for it in self.started:
+                parent = it.get('parentThreadId')
+                if isinstance(parent, str) and parent and parent not in parents:
+                    latest[parent] = max(latest.get(parent, ''), str(it.get('startedAt') or ''))
+            extra = sorted(latest, key=latest.get, reverse=True)
+            parents.extend(extra[:EXTRA_PARENTS])
+            uncertain = set(extra[EXTRA_PARENTS:])
+            for parent in parents:
                 data = self.t3.children(parent)
-                for k in data.get('children') or []:
-                    if k.get('live'):
+                if data.get('state') == 'refused' and (
+                    data.get('code') != 'parent_missing' or not isinstance(data.get('children'), list)
+                ):
+                    uncertain.add(parent)
+                    continue
+                if not isinstance(data.get('children'), list):
+                    raise ValueError('missing child list')
+                for k in data['children']:
+                    if not isinstance(k.get('live'), bool) or not k.get('taskId'):
+                        raise ValueError('invalid child status')
+                    if k['live']:
                         live.add(k.get('taskId'))
                         titles.append(k.get('title') or '')
                         if k.get('environmentId'):
                             envs.add(k['environmentId'])
-        except Exception as e:      # T3 down, a token it refuses: nothing is known
+            # No answer for one parent: hold its own items without stopping unrelated work.
+            for it in self.started:
+                parent = it.get('parentThreadId')
+                if isinstance(parent, str) and parent in uncertain:
+                    live.add(it.get('taskId'))
+                    titles.append(it.get('title') or '')
+        except Exception as e:  # T3 down, a token it refuses: nothing is known
             self.error = f'T3 not readable: {e}'
             self.live = None
             return self
@@ -92,7 +120,7 @@ class Work:
                 self._briefs[path] = ''
         return self._briefs[path]
 
-    def _item_names(self, it, repo, n, read_brief=True):
+    def _item_names(self, it, repo, n):
         if not _same(it.get('repo') or self.default_repo, repo):
             return False
         ready = it.get('readyWhen') if isinstance(it.get('readyWhen'), dict) else {}
@@ -108,7 +136,7 @@ class Work:
         rx = _num_re(n)
         if rx.search(str(it.get('title') or '')):
             return True
-        return bool(read_brief and rx.search(self._brief(it.get('brief')) + str(it.get('prompt') or '')))
+        return bool(rx.search(self._brief(it.get('brief')) + str(it.get('prompt') or '')))
 
     def names(self, repo, n):
         """Why somebody works on repo#n: a list of short reasons ([] = nobody); ['unknown: ...'] when T3 could
@@ -122,7 +150,7 @@ class Work:
             if self._item_names(it, repo, n):
                 why.append(f'{where} item {it.get("id")}')
         for it in self.started:
-            if it.get('taskId') in self.live and it.get('kind') != 'lens' and self._item_names(it, repo, n, False):
+            if it.get('taskId') in self.live and it.get('kind') != 'lens' and self._item_names(it, repo, n):
                 why.append(f'live task {it.get("id")}')
         rx = _num_re(n)
         for t in self.live_titles:

@@ -31,6 +31,11 @@ names it. When T3 cannot be asked, nobody is known to be free and no writer is q
 resolver from the merge conveyor or catch-up-rebase is a queue item, so it goes first; the caretaker's grace is the
 fallback.
 
+The caretaker asks T3 once per configured parent and once per additional parent found in started items,
+up to 32 additional parents per pass, newest start first. It reads all retained starts, including long runs.
+A deleted or archived parent can still list running children. A parent refused without a usable list, or
+beyond the limit, keeps its own items in use. A server or authentication failure leaves all work unknown.
+
 Each queued writer names its PR and head (`pr`, `head`): the slot filler reads the PR again right before it starts it
 and drops it when the PR merged, closed or got a new head in the meantime, or holds it while someone else works on it
 (see the slot filler's `head` field).
@@ -227,7 +232,10 @@ How a delete happens:
    files are read again after the archive (it can take minutes): a branch checked out or a tag pinned meanwhile
    stays, and a pin source not read then keeps every tag it covers.
 5. Right before the DELETE it reads the ref again: same sha; for a tag no GitHub Release; for a branch no open PR
-   (here or in the parent or `prRepos`) and no Actions run that is not completed. A delete GitHub refuses (or an
+   (here or in the parent or `prRepos`) and no Actions run that is not completed. When the slot filler is
+   configured, the caretaker holds its lock through each branch delete. A busy lock, an unresolved launch or
+   a change in the started directory since the work read defers the delete to a later pass.
+   A delete GitHub refuses (or an
    archive miss) three times at one commit is held until the ref moves or its entry leaves `prune-held.json`. For a tag: no Release in the list read again (a `/` in the
    name is safe) and no Actions run on it that is not completed; in a `"releases": "delete"` family, the same
    Releases and file sha256s the plan judged (a Release made or changed since then stops it).
@@ -251,7 +259,7 @@ Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota),
   "maxPerPass": 25,
   "archiveDir": "~/.local/state/caretaker/archive",
   "worktrees": [
-    { "name": "this machine", "globs": ["<checkout dirs>/*"] },
+    { "name": "this machine", "globs": ["<checkout dirs>/*", "<agent checkout dirs>/*"] },
     { "name": "other machine", "command": ["ssh", "<host>", "caretaker", "worktrees", "<checkout dirs>/*"],
       "environments": ["<its T3 environment id>"] },
     { "name": "mac", "report": true, "environments": ["<its T3 environment id>"] }
@@ -264,6 +272,10 @@ Reads are REST with ETags (`If-None-Match`; an unchanged answer costs no quota),
   ]
 }
 ```
+
+List each folder where agents create independent clones. Git lists linked worktrees from any checkout
+of their shared repository, even outside the glob. An independent clone has its own list. For clones one
+level deeper, also include `<agent checkout dirs>/*/*`.
 
 **Other machines.** An agent machine the caretaker cannot reach (no inbound ssh) pushes its list instead: a
 `"report": true` source named after the machine reads `<stateDir>/machines/<name>/worktrees.json`. On the agent
