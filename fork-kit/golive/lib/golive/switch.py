@@ -8,7 +8,7 @@ server runs is still byte for byte that archive. Before any stop it keeps the ol
 (keptruntime.keep: the update prunes it); the way back is #397's W1, back.restore_and_downgrade(automatic=True).
 
 A guard (a second detached unit, `t3-golive switch-guard --run <id> --wait`, plus a timer that runs it again without
---wait) waits for the kit's lock and acts only on a switch run that was killed (no end line): it finishes what the
+--wait) takes the kit lock for recovery only after a switch was killed (no end line): it finishes what the
 journal says (the old build started again, or W1 once), runs the post hooks, and ends the run "failed". It never
 repeats a way back that ran: once W1 stopped T3, T3 stays stopped and is not started at boot until `t3-golive back
 --way w1` ends ok (#397's W1 contract). A reboot ends both units: the guard step journals the boot, and a guard run
@@ -900,8 +900,8 @@ def _needs_consent(cfg, run, lose_work_since):
 
 
 def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
-    """The switch's guard (`t3-golive switch-guard`). It waits for the kit's lock (beside the run, and as the timer:
-    a run, or a back, still going is waited for), then acts only on the switch run `run_id` if it is the last run
+    """The switch's guard (`t3-golive switch-guard`). Both the waiter and timer wait for the kit lock before
+    recovery (including for a running back), then act only on the switch run `run_id` if it is the last run
     and was killed (no end line; a run that ended put T3 back itself, or said loudly why not): it puts T3 back as
     _put_back says (W1 at most once: never after a W1 stopped T3; on another boot only with lose_work_since), runs
     the post hooks if the run paused the jobs and no W1 holds them, and ends the run "failed". A W1 it may not run
@@ -914,6 +914,8 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
             pass
     did = []
     try:
+        if journal.ended_run(cfg.state_dir, run_id):
+            return _guard_done(cfg, run_id, [f'nothing to do: run {run_id} ended'], say)
         with journal.lock(cfg.state_dir, 'switch-guard', exclusive=True, wait=True):
             try:
                 runs, _ = journal.read(cfg.state_dir)
@@ -972,6 +974,10 @@ def guard(cfg, adapter, run_id, wait, say=print, lose_work_since=None):
                 r._append('end', result='failed', detail=f'stopped half-way; the guard: {"; ".join(did)}'[:500])
     except journal.Busy as e:
         did.append(f'nothing done: {e}')
+    return _guard_done(cfg, run_id, did, say)
+
+
+def _guard_done(cfg, run_id, did, say):
     for line in did:
         say(line)
     try:

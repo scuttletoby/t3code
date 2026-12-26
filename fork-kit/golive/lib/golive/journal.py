@@ -152,7 +152,7 @@ def _fsync_dir(path):
 @contextlib.contextmanager
 def lock(state_dir, command, exclusive, wait=False, create=True):
     """Hold the kit's lock for a command; Busy when a changing run (or, for one, any command) holds it.
-    wait=True blocks until the lock is free instead (the guard waits for the run it watches to end).
+    wait=True blocks until the lock is free instead (a guard must not lose a recovery to another command).
     create=False (shared only; `status`, which writes nothing): no state folder or lock file is made; with no lock
     file no golive run has ever taken the lock here, so it goes on without one."""
     if exclusive and not create:
@@ -379,6 +379,25 @@ def _detail(error):
     return f'{type(error).__name__}: {error}{notes}'[:500]
 
 
+def ended_run(state_dir, run_id):
+    """Wait for a copy or switch without competing with its next command for the kit lock.
+
+    The run holds a separate flock on the journal from before it starts its guard through the end line (or
+    death). Drop that flock before doing any work, especially before taking the kit lock. Only a complete end
+    line for this exact run is conclusive in an unlocked snapshot of the append-only journal. For recovery,
+    including an older writer without this flock, take the kit lock and read again before changing anything.
+    """
+    if why := _not_roots(state_dir) or wrong_owner(state_dir):
+        raise WrongUser(why)
+    try:
+        with open(_paths(state_dir)[1], 'rb') as f:
+            fcntl.flock(f, fcntl.LOCK_SH)
+        runs, _ = read(state_dir)
+    except (Damaged, OSError):
+        return None
+    return next((r for r in reversed(runs) if r['id'] == run_id and r['end'] is not None), None)
+
+
 @contextlib.contextmanager
 def run(state_dir, command, may_follow=(), scratch=False):
     """Begin a changing run: take the lock (Busy), refuse a run that needs settling (Unfinished) unless its command
@@ -389,12 +408,16 @@ def run(state_dir, command, may_follow=(), scratch=False):
     Exception once the run set hold_end (its guard then acts). scratch=True: every step changes only the run's own
     throwaway folder (rehearse's clone), so a stop or an error needs no settling: the next run redoes it from the
     start."""
-    with lock(state_dir, command, exclusive=True):
+    with lock(state_dir, command, exclusive=True), contextlib.ExitStack() as held:
         last = unfinished(state_dir)
         if last is not None and last['command'] not in may_follow:
             raise Unfinished(last)
         r = Run(state_dir, command)
         r._append('begin', command=command, pid=os.getpid(), **({'scratch': True} if scratch else {}))
+        if command in ('copy', 'switch'):
+            # Arm the wait before launching either guard. Its shared lock lasts only until close, never across I/O.
+            f = held.enter_context(open(r._path, 'r+b'))
+            fcntl.flock(f, fcntl.LOCK_EX)
         r._holds_lock = True
         try:
             try:
