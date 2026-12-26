@@ -339,7 +339,10 @@ class Switch(SwitchBase):
         self.assertEqual(call[4], [coldcopy.KIT_BIN, 'switch-guard', '--run', rid])
         self.assertEqual(call[3], switch.guard_after(config.load(), switch.MIN_LIMIT))
         # The guard finds the run final and does nothing; a second switch says it is already on the target.
-        self.assertIn('nothing to do', ' '.join(self.guard(rid)))
+        # Neither the waiter nor its later timer can take the kit lock from an immediate back.
+        with mock.patch.object(journal, 'lock', side_effect=AssertionError('finished switch blocked back')):
+            self.assertIn('nothing to do', ' '.join(self.guard(rid, wait=True)))
+            self.assertIn('nothing to do', ' '.join(self.guard(rid)))
         n = len(self.calls())
         again = self.switch()
         self.assertEqual(again['nothing'], 'already-on-target')
