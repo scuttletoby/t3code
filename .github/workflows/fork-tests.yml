@@ -19,10 +19,9 @@ name: Fork tests
 # when upstream's ci.yml or release.yml test jobs change and this copy did not
 # follow (.github/scripts/fork-tests-drift.cjs). The fork's own script tests run
 # side by side in `workflows` and `tooling_tests`.
-# The owner's own pull requests block only on the build and typecheck, the tests of the changed code and the secret
-# scan (owner 12-18: a dev environment). So on such a pull request and its head runs (changes' `light` output) the
-# lints, the two upstream compares, the fork lines in upstream files and the fork-checks steps skip (their if:); they
-# run in every other run: the nightly audit dispatches Fork tests full (fork-tests-full.yml), which calls this file on
+# Every pull request checks the merge commit against its base's seam list (#2808). On the owner's own pull requests
+# and their head runs (changes' `light` output), the lints, two upstream compares and separate fork-checks steps
+# still skip. The nightly audit dispatches Fork tests full (fork-tests-full.yml), which calls this file on
 # main and also runs fork-checks.yml (schema, upstream files, fork lines in upstream files) over the main commits since
 # its last run whose fork checks passed. The repository is public, so `light` is the owner's only: the pull request's
 # author is the owner or one of the owner's App bots, and so is whoever pushed its head commit (by account id;
@@ -850,9 +849,8 @@ jobs:
       # fork-release-downloads.test.py). Upstream's own workflows use runner
       # labels this fork does not have, so only the fork's workflows are linted.
       # This step, the shellcheck one and the two upstream compares skip on the owner's own pull request and its head
-      # runs (changes' `light`; owner 12-18: such a pull request blocks only on build, tests of the changed code and
-      # the secret scan); every other run, Fork tests full's too, runs them. Test: fork-contracts.test.py
-      # (pr-checks-nightly).
+      # runs (changes' `light`). Every other run, including Fork tests full, runs them.
+      # Test: fork-contracts.test.py (pr-checks-nightly).
       - name: Lint fork workflows (actionlint)
         if: ${{ needs.changes.outputs.light != 'true' }}
         env:
@@ -950,13 +948,11 @@ jobs:
       # Fork lines in upstream files stay the seam lines pinned in .github/fork-seams.json (a fork
       # setting goes in forkSettings.ts, not upstream's settings.ts). A pull request's run checks out
       # its merge commit, whose first parent is the base: the lines the pull request adds. Its two
-      # commits have no upstream base, so the seam entries it changes are counted from upstream by
-      # fork-checks (the pull request's head, full history), not here: --no-upstream. A head run on a
-      # pull request's branch checks out that merge commit too (changes/resolve), so it checks the same
-      # lines; on main a head run is a release run of main's tip, which has no base here (as on a push).
-      # Skips on the owner's own pull request (`light`): Fork tests full's fork-checks covers it.
-      - name: Fork lines in upstream files
-        if: ${{ (github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch)) && needs.changes.outputs.light != 'true' }}
+      # commits have no upstream history. Fork checks counts changed entries from upstream separately
+      # (on main at night for light runs). Use a distinct name here because the conveyor treats the
+      # full-history step "Fork lines in upstream files" as night-only, even on older installations.
+      - name: Check pull request seams
+        if: ${{ github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch) }}
         run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD
 
   # Every other fork tooling test in one job: the composite actions' (fork-ci/), the fleet walls'
@@ -2945,8 +2941,7 @@ jobs:
       # 5 min for the steps around them (today 3 + 10 + 1 + 1 + 5 = 20 min of 20, #449). The checkout's timeout makes
       # a slow fetch fail as a timed-out step, not as a job cancelled before the script's message.
       # The checkout and the base fetch use no token, so this works only in a public repository.
-      # Since owner 12-18 (the owner's own pull request blocks only on build, tests of the changed code and the secret
-      # scan) neither step runs on such a pull request or its head runs (their if:, the guard and not `light`):
+      # Neither step runs on the owner's own pull request or its head runs (their if: checks the guard and light).
       # fork-checks.yml skips it; Fork tests full runs it over main instead. Any other author's pull request still
       # needs fork-checks green on its head here.
       - name: Checkout
