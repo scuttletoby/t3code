@@ -2662,13 +2662,17 @@ describe("SlotGate enforce mode", () => {
     const LIGHT_MB = CAPACITY_RULE.kinds[LIGHT_KIND]!.startMb;
     /**
      * A kit that answers `answers` in turn (the last one again after), noting each ask. Its learned
-     * agent costs: `costs.of(n)` at its n-th read (none by default; `null`: that read never ends).
+     * agent costs: `costs.of(n)` at its n-th read (none by default; `null`: that read never ends),
+     * and its tier then: `costs.tier(n)`.
      */
     const kitSaying = (...answers: ReadonlyArray<KitFacts.KitAnswer>) => {
       const asked: Array<KitFacts.KitAsk> = [];
       /** Each read of its learned agent costs: the kinds it was asked for. */
       const costsAsked: Array<ReadonlyArray<string>> = [];
-      const costs: { of: (read: number) => Record<string, number> | null } = { of: () => ({}) };
+      const costs: {
+        of: (read: number) => Record<string, number> | null;
+        tier: (read: number) => string;
+      } = { of: () => ({}), tier: () => "full" };
       const layer = Layer.succeed(
         KitFacts.KitFacts,
         KitFacts.KitFacts.of({
@@ -2681,7 +2685,8 @@ describe("SlotGate enforce mode", () => {
             Effect.suspend((): Effect.Effect<KitFacts.KitReading> => {
               costsAsked.push(kinds);
               const read = costs.of(costsAsked.length);
-              return read === null ? Effect.never : Effect.succeed({ costs: read, tier: "full" });
+              const tier = costs.tier(costsAsked.length);
+              return read === null ? Effect.never : Effect.succeed({ costs: read, tier });
             }),
         }),
       );
@@ -3001,6 +3006,62 @@ describe("SlotGate enforce mode", () => {
             SlotGate.SlotGate.pipe(Effect.flatMap((gate) => gate.kitReading)),
           );
           assert.deepStrictEqual(none, { costs: {}, tier: "unknown" });
+
+          // Reads in turn: each ask gets the last one and, unless it is fresh, wakes the next.
+          const W = WRITER_KIND;
+          const L = LIGHT_KIND;
+          const NO_ANSWER = { costs: {}, tier: "unknown" };
+          const turns: ReadonlyArray<KitFacts.KitReading> = [
+            NO_ANSWER, // just after a start
+            { costs: { [W]: 2048, [L]: 512 }, tier: "full" },
+            NO_ANSWER,
+            { costs: { [W]: 3072 }, tier: "full" }, // the light kind's answer was cut
+            NO_ANSWER,
+            NO_ANSWER,
+            { costs: { [W]: 3072 }, tier: "basic" },
+            { costs: {}, tier: "none" }, // the kit was removed
+          ];
+          const failing = kitSaying(BUSY);
+          failing.costs.of = (read) => turns[read - 1]!.costs;
+          failing.costs.tier = (read) => turns[read - 1]!.tier;
+          const said = yield* run(
+            enforceWorld(12_000),
+            {},
+            Effect.gen(function* () {
+              const gate = yield* SlotGate.SlotGate;
+              const said: Array<KitFacts.KitReading> = [];
+              const askAfter = Effect.fnUntraced(function* (wait: Duration.Duration) {
+                yield* TestClock.adjust(wait);
+                said.push(yield* gate.kitReading);
+                yield* settle;
+              });
+              const maxAge = Duration.toMillis(SlotGate.KIT_COSTS_MAX_AGE);
+              yield* askAfter(Duration.zero); // wakes read 1
+              yield* askAfter(Duration.zero); // no answer yet: asked again at once (read 2)
+              yield* askAfter(SlotGate.KIT_COSTS_FRESH); // the good one; read 3 fails
+              yield* askAfter(Duration.zero); // still the good one; read 4 is good again
+              yield* askAfter(Duration.millis(maxAge - 60_000)); // light at its limit; read 5 fails
+              yield* askAfter(Duration.millis(60_000)); // the writer's and the tier's limit; read 6 fails
+              yield* askAfter(Duration.millis(1)); // past it: nothing is kept; read 7 names another tier
+              yield* askAfter(SlotGate.KIT_COSTS_FRESH); // taken at once; read 8: no kit
+              yield* askAfter(Duration.zero); // taken at once, with no cost kept
+              return said;
+            }),
+            null,
+            failing.layer,
+          );
+          assert.deepStrictEqual(said, [
+            NO_ANSWER,
+            NO_ANSWER,
+            { costs: { [W]: 2048, [L]: 512 }, tier: "full" },
+            { costs: { [W]: 2048, [L]: 512 }, tier: "full" },
+            { costs: { [W]: 3072, [L]: 512 }, tier: "full" },
+            { costs: { [W]: 3072 }, tier: "full" },
+            NO_ANSWER,
+            { costs: { [W]: 3072 }, tier: "basic" },
+            { costs: {}, tier: "none" },
+          ]);
+          assert.strictEqual(failing.costsAsked.length, turns.length);
         }),
     );
 
