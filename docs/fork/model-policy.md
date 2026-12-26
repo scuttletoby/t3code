@@ -78,6 +78,17 @@ session's model instead ([handoff.md](handoff.md#the-new-sessions-model)).
   a model or a `t3_thread_transfer` fork sent to a linked machine is checked only there, and not at
   all while that machine's policy is `off`.
 
+### A model the provider switched to
+
+A provider can move a thread to another model by itself: Claude Code when the organization restricts
+the picked model, an ACP agent that keeps its own model. Nobody picked that model, so the policy
+decides whether the thread follows it, on every thread, a person's too. Each such switch passes the
+event ingestor (`apps/server/src/fork/providerModelSwitch.ts`): in `enforce` a model outside the rows
+is not saved, the thread keeps its pick, and it shows an error row. The turn already ran on the other
+model by then, so it is not failed. Claude's switch is checked earlier, in its adapter
+(`claudeModelDowngrade.ts`), which stops the run; it also refuses every switch to another model of
+Claude's own catalog, whatever the policy says. Route `model switch` in the log.
+
 ## An orchestrator's own effort
 
 An orchestrator thread runs with a model and an effort written in its own thread settings, never
