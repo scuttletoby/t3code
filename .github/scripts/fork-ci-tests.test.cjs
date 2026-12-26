@@ -47,6 +47,7 @@ const {
   judge,
   prChanges,
   expectedSeconds,
+  shadowPlan,
   slowNote,
   findTests,
   presentTests,
@@ -510,6 +511,32 @@ test("shards split the files by weight, heaviest first onto the lightest shard, 
   );
   // More shards than files: the extra ones get none (the run then fails: an empty part).
   assert.deepEqual(shard(["a.test.sh"], entries, 2, 2), []);
+});
+
+test("shadow placement starts with the scripts' load, charges pins and breaks ties toward tooling", () => {
+  const entries = readList(
+    "a.test.sh ~20s\nb.test.sh ~8s\nc.test.sh ~5s\nd.test.sh\nscript.test.sh ~10s",
+  );
+  const files = ["a.test.sh", "b.test.sh", "c.test.sh", "d.test.sh"];
+  // d goes first (unknown, 10 s), a ties, b is pinned even though workflows is lighter.
+  const split = shadowPlan(files, ["script.test.sh"], entries, (f) => f !== "b.test.sh");
+  assert.deepEqual(split, {
+    tooling_tests: {
+      files: ["d.test.sh", "a.test.sh", "b.test.sh"],
+      currentSeconds: 20,
+      shadowSeconds: 20,
+    },
+    workflows: { files: ["script.test.sh", "c.test.sh"], currentSeconds: 10, shadowSeconds: 10 },
+    pinned: ["b.test.sh"],
+  });
+  assert.deepEqual(
+    shadowPlan([], [], [], () => false),
+    {
+      tooling_tests: { files: [], currentSeconds: 0, shadowSeconds: 0 },
+      workflows: { files: [], currentSeconds: 0, shadowSeconds: 0 },
+      pinned: [],
+    },
+  );
 });
 
 // The tooling job in .github/workflows/fork-tests.yml: one job, so no shard matrix and no FORK_CI_TEST_SHARD (each
@@ -2489,6 +2516,74 @@ test("the tooling tests: parts' tests and the fork's own runs, never upstream's 
     "fork-ci/own.test.py",
     ".github/scripts/fork-secret-scan.test.sh",
   ]);
+});
+
+test("both jobs shadow exactly the original selection, even unmapped tests, and record their old parts", () => {
+  const kit = "fork-kit/a.test.sh";
+  const action = "fork-ci/b.test.sh";
+  const unmapped = "fork-ci/unmapped.test.sh";
+  const script = ".github/scripts/script.test.sh";
+  const own = "fork-kit/own.test.py";
+  const body = 'echo "ok one"\n' + END(1);
+  const digest = require("node:crypto").createHash("sha256").update(body).digest("hex");
+  const tests = {
+    [kit]: body,
+    [action]: body,
+    [unmapped]: body + "# changed\n",
+    [script]: body,
+    [own]: "# fork-ci: run as root only T\n",
+    "fork-ci/other.test.sh": "exit 1\n",
+    ".github/workflows/fork-tests.yml": `run: node .github/scripts/fork-ci-tests.cjs --run ${own}\n`,
+    ".github/fork-ci-workflows.sha256": [kit, action, unmapped]
+      .map((f) => `${digest}  ${f}`)
+      .join("\n"),
+  };
+  const list = [
+    `${kit} ~30s`,
+    `${action} ~20s`,
+    `${script} ~5s`,
+    unmapped,
+    "fork-ci/other.test.sh",
+    `${own} run by .github/workflows/fork-tests.yml unittest`,
+  ].join("\n");
+  const selection = [kit, action, unmapped, script, own];
+  const parts = ["fork-kit/", "fork-ci/", ".github/scripts/fork-fleet-walls"];
+  const observe = (job, args, attempt) => {
+    const { run, records, cleanup } = runRecording(tests, args, list, {
+      GITHUB_JOB: job,
+      GITHUB_RUN_ATTEMPT: attempt,
+      FORK_CI_TEST_SELECT: JSON.stringify(selection),
+    });
+    try {
+      assert.equal(run.status, 0, run.stdout + run.stderr);
+      const shadow = JSON.parse(run.stdout.match(/^Tooling shadow (.+)$/m)[1]);
+      const [part] = Object.values(readRecords(records));
+      const actual = part.results.map((r) => r.key).toSorted();
+      assert.deepEqual(part.owed, actual);
+      assert.equal(shadow.attempt, Number(attempt));
+      return { shadow, actual };
+    } finally {
+      cleanup();
+    }
+  };
+  const left = observe("tooling_tests", parts, "1");
+  const right = observe(
+    "workflows",
+    parts.map((p) => "!" + p),
+    "2",
+  );
+  assert.deepEqual(left.actual, [kit, action, unmapped].toSorted());
+  assert.deepEqual(right.actual, [script]);
+  assert.deepEqual(right.shadow, { ...left.shadow, attempt: 2 });
+  const { tooling_tests, workflows, pinned } = left.shadow;
+  assert.deepEqual(pinned, [unmapped]);
+  // The unweighted pin charges tooling 10 s first, more than the script's 5 s.
+  assert.deepEqual(workflows.files, [kit, script]);
+  // Compare arrays, not sets: the real two calls supply the independent list, including multiplicity.
+  assert.deepEqual(
+    [...tooling_tests.files, ...workflows.files].sort(),
+    [...left.actual, ...right.actual].sort(),
+  );
 });
 
 test("a selection runs only its tests of the part; records keep every test and the selected ones", () => {

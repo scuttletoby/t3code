@@ -35,6 +35,7 @@
           ".github/fork-ci-plan.json",
           ".github/fork-ci-release*.json",
           ".github/fork-ci-rerun.json",
+          ".github/fork-ci-workflows.sha256",
           ".github/fork-fleet.json",
           ".github/fork-follow-approved.txt",
           ".github/fork-follow.json",
