@@ -162,16 +162,18 @@ const queuedThread = Effect.fn(function* (name: string) {
     worktreePath: process.cwd(),
   });
   for (const type of ["start_immediately", "queue_after_active"] as const) {
-    if (name === "z idle" && type === "queue_after_active") {
-      // Both survive recovery. The later typed send must start first.
+    if ((name === "z idle" || name === "handoff pending") && type === "queue_after_active") {
+      // A handoff keeps the queue held for the new session. An ordinary agent report waits.
+      const id =
+        name === "handoff pending" ? HANDOFF_MESSAGE_PREFIX + threadId + ":source" : "older-agent";
       yield* orchestrator.dispatch({
         type: "message.dispatch",
         threadId,
-        commandId: CommandId.make("older-agent"),
-        messageId: MessageId.make("older-agent"),
+        commandId: CommandId.make(id),
+        messageId: MessageId.make(id),
         createdBy: "agent",
         creationSource: "server",
-        text: "Older agent report",
+        text: name,
         modelSelection,
         attachments: [],
         dispatchMode: { type },
@@ -231,6 +233,9 @@ const savedAtStop: Record<
     completedRun(first, now, ProviderInstanceId.make("other")),
   ],
   "queued two days ago": ({ first }, now) => [
+    { ...first, status: "completed", startedAt: now, completedAt: now },
+  ],
+  "handoff pending": ({ first }, now) => [
     { ...first, status: "completed", startedAt: now, completedAt: now },
   ],
   // Last in the order the threads are read, so once it starts the others were decided.
@@ -325,6 +330,14 @@ describe("QueuedRunsAtReady", () => {
         const held: Array<string> = [];
         for (const [name, { threadId, queued }] of threads) {
           const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+          if (name === "handoff pending") {
+            const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+            const pending = queuedRunsInDeliveryOrder({ runs, messages });
+            expect(pending.map((run) => [run.userMessageId, run.queueHeld])).toEqual([
+              [HANDOFF_MESSAGE_PREFIX + threadId + ":source", true],
+              [queued.userMessageId, true],
+            ]);
+          }
           if (name === "z idle")
             expect(runs.find((run) => run.userMessageId === "older-agent")?.status).toBe("queued");
           const run = runs.find((candidate) => candidate.id === queued.id)!;

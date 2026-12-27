@@ -1,3 +1,4 @@
+import { parseHandoffMessageId, parseHandoffWriteMessageId } from "./handoff/handoffFacts.ts";
 import { typed } from "./typedQueue.ts";
 import {
   type OrchestrationV2ConversationMessage as Message,
@@ -59,6 +60,17 @@ export function noticesLast(ordered: Run[], messages: readonly Message[]) {
     if (!queued.has(message.id)) continue;
     if (typed(message)) ranks.set(message.id, -1);
     else if (grouped(message)) ranks.set(message.id, 1);
+  }
+  // The handoff puts its own send first while preparing the new session. Moving it back
+  // would cancel it at the final check. Keep its saved position among the people it moves.
+  if (Array.from(ranks.values()).includes(-1)) {
+    for (const { threadId, userMessageId } of ordered) {
+      if (
+        parseHandoffMessageId(threadId, userMessageId) !== null ||
+        parseHandoffWriteMessageId(threadId, userMessageId) !== null
+      )
+        ranks.set(userMessageId, -1);
+    }
   }
   if (ranks.size)
     ordered.sort((a, b) => (ranks.get(a.userMessageId) ?? 0) - (ranks.get(b.userMessageId) ?? 0));

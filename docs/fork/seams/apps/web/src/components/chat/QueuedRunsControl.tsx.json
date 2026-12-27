@@ -12,8 +12,13 @@
     "setSendingId(null);",
     "const sending = sendingId !== null && sendingId === item.runId;",
     "const entry = queued[item.serverIndex ?? -1];",
-    "className=\"font-medium text-foreground\"",
     "aria-busy={sending}",
     "<ForkQueuedDeliveryNote entry={entry} sending={sending} />"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "className=\"font-medium text-foreground\""
+    ]
+  }
 }

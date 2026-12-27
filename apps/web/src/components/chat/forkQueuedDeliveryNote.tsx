@@ -79,6 +79,11 @@ export function ForkQueuedDeliveryNote({
       label={delivery.why}
     >
       {delivery.label}
+      {delivery.kind === "queued" && (
+        <span className="hidden text-foreground group-has-[button[aria-busy=false]:enabled]/queued:inline">
+          {" · Send now available"}
+        </span>
+      )}
     </SharedTooltipTrigger>
   );
 }

@@ -430,7 +430,6 @@ export function QueuedRunsControl({
                       <Button
                         size="xs"
                         variant="ghost-muted"
-                        className="font-medium text-foreground"
                         aria-busy={sending}
                         disabled={item.runId === null || busyRunId !== null}
                         onClick={() => {
