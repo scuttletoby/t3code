@@ -64,7 +64,10 @@ def load_config(path):
     cfg['stateDir'] = expand(cfg.get('stateDir') or '~/.local/state/caretaker')
     cfg['every'] = dict(EVERY, **(cfg.get('every') or {}))
     cfg.setdefault('maxClosingScale', 1)
-    cfg.setdefault('minRemaining', {'core': 1000, 'graphql': 1000})
+    cfg.setdefault('minRemaining', {'core': 1500, 'graphql': 1000})
+    apps = cfg.setdefault('actionsGhAs', [])
+    if not isinstance(apps, list) or not all(isinstance(x, str) and snapshot.NAME.fullmatch(x) for x in apps):
+        raise ConfigError('"actionsGhAs" must be a list of OWNER/NAME')
     cfg.setdefault('aliases', {})
     cfg['runnerAlert'] = dict({'hours': 6, 'jobs': 3}, **(cfg.get('runnerAlert') or {}))
     names, repos = set(), []
@@ -692,14 +695,14 @@ def main(argv=None):
         except OSError:
             print('caretaker: another run holds the lock', file=sys.stderr)
             return 0
-        gh = Gh(cfg.get('gh') or 'gh')
+        gh = Gh(cfg.get('gh') or 'gh', actions_apps=cfg['actionsGhAs'], reserve=cfg['minRemaining'].get('core', 0))
         now = time.time()
         try:
             left = gh.remaining()
         except GhError as e:
             print(f'caretaker: GitHub not readable ({e}); nothing done', file=sys.stderr)
             return 1
-        low = {k: v for k, v in left.items() if v < cfg['minRemaining'].get(k, 0)}
+        low = {k: v for k, v in left.items() if v <= cfg['minRemaining'].get(k, 0)}
         if low:
             print(f'caretaker: GitHub budget low ({low}); this run skipped', file=sys.stderr)
             _save(os.path.join(sd, 'skipped.json'), {'at': applymod.iso(now), 'left': left})
