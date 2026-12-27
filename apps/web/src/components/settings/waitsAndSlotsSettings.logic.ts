@@ -210,7 +210,7 @@ export function agentSlotsSummary(settings: AgentSlotsSettings): string {
   const parts = [
     ...(settings.maxPerMachine > 0 ? [`${settings.maxPerMachine} per machine`] : []),
     ...(accounts > 0 ? [`${accounts} ${accounts === 1 ? "account" : "accounts"} limited`] : []),
-    ...(settings.minFreeMemoryMb > 0 ? [`${settings.minFreeMemoryMb} MB floor`] : []),
+    ...(settings.minFreeMemoryMb > 0 ? [`${settings.minFreeMemoryMb} MB kept free`] : []),
     ...(enforce ? ["capacity rule"] : []),
   ];
   return parts.length === 0 ? "On, no limit set" : `On: ${parts.join(" · ")}`;

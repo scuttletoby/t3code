@@ -198,7 +198,7 @@ export function PlaytestSettings({ isProjectScope }: { readonly isProjectScope: 
         onResetOverride={() => clearScopedSettings(["playtest"])}
         description={`${
           !shown.enabled && missing.length > 0
-            ? `Set the steps below first (missing: ${missing.join(", ")}).`
+            ? `For projects you try out yourself, such as a game or an app on a test server: an agent puts its unfinished work there, and changes it while you try it. T3 needs your own commands for that first. Set them below (missing: ${missing.join(", ")}).`
             : `On: an agent can start a playtest with its playtest tool: T3 claims your test target, sends each round with your steps, and gives the target back at the end, so you can try unfinished work. While a session is on, its thread shows a Playtest chip above the composer; End there ends it. Off: no playtest starts. ${defaultIs("playtest")}`
         }${scopeNote}`}
         resetAction={

@@ -227,14 +227,15 @@ export function WaitingOnYouPage() {
             )}
           </EmptyTitle>
           <EmptyDescription>
-            No open owner question in any project's repository. {ruleText}
+            When an agent needs a decision, a sign-in or a step from you, it shows here. On GitHub:{" "}
+            {ruleText}
           </EmptyDescription>
         </EmptyHeader>
       </Empty>
     ) : (
       <Empty>
         <EmptyHeader>
-          <EmptyTitle>No owner question found in what was read</EmptyTitle>
+          <EmptyTitle>No question found in what was read</EmptyTitle>
           <EmptyDescription>
             Not every repository was read in full (see above), so a question may still be waiting.{" "}
             {ruleText}
@@ -292,7 +293,7 @@ export function WaitingOnYouPage() {
               <Button
                 size="icon"
                 variant="outline"
-                aria-label="Refresh owner questions"
+                aria-label="Refresh what waits on you"
                 onClick={refresh}
                 disabled={isPending}
               >
