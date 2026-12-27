@@ -643,6 +643,83 @@ class ClaudeLogin(Contract, fx.FakeHost):
 class Cleaner(Contract, fx.FakeHost):
     KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'cleaner'), KITS['cleaner']
 
+    def test_prune_versions_preserves_rollback_live_copies_and_newest(self):
+        cmd = ('prune-versions', '--keep-newest', '1')
+        third, busy, pending, newest = (c * 40 for c in 'cdef')
+        for sha in (SHA1, SHA2, third, busy, pending, newest):
+            self.assertEqual(self.install(sha=sha)[0], 0)
+        # Go back twice. Folder times cannot tell us which release to restore. A stop after switching
+        # must block cleanup, and a retry or same-version install must not forget the last good release.
+        self.assertEqual(self.install(sha=SHA2)[0], 0)
+        self.install(sha=third, stop_after='switch')
+        self.assertEqual(self.run_main(*cmd, '--apply')[0], 1)
+        for _ in range(2):
+            self.assertEqual(self.install(sha=third)[0], 0)
+        self.process(123, 'python', f'{self.m.VERSIONS}/{busy}/bin/tool')
+        os.makedirs(f'{self.m.PROC}/123/fd')
+        open(f'{self.m.PROC}/123/maps', 'w').close()
+        units = self.m.RUN + '/systemd/transient'
+        os.makedirs(units)
+        with open(units + '/pending.service', 'w') as f:
+            f.write(f'ExecStart={self.m.VERSIONS}/{pending}/bin/tool')
+        os.utime(self.version(newest), (2000000000, 2000000000))
+        before = self.snapshot()
+        code, out, err = self.run_main(*cmd)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(self.snapshot(), before)
+        self.assertEqual(out.count('would remove'), 1)
+        self.assertIn(f'would remove {SHA1}', out)
+        with mock.patch.object(shutil, 'rmtree', side_effect=OSError('interrupted')):
+            self.assertEqual(self.run_main(*cmd, '--apply')[0], 1)
+        self.assertFalse(os.path.exists(self.version(SHA1)))
+        for _ in range(2):
+            self.assertEqual(self.run_main(*cmd, '--apply')[0], 0)
+        self.assertEqual(sorted(os.listdir(self.path(self.m.VERSIONS))), [SHA2, third, busy, pending, newest])
+        self.assertEqual(self.run_main('self-check')[0], 0)
+
+    def test_install_prunes_only_with_a_valid_setting(self):
+        for sha in (SHA1, SHA2, 'c' * 40):
+            self.assertEqual(self.install(sha=sha)[0], 0)
+        setting = self.path(self.m.ETC + '/keep-newest')
+        for value in ('0', '1 extra', '1'):
+            with open(setting, 'w') as f:
+                f.write(value + '\n')
+            self.assertEqual(self.install(sha='c' * 40)[0], 0)
+            self.assertEqual(os.path.isdir(self.version(SHA1)), value != '1')
+            self.assertTrue(os.path.isdir(self.version(SHA2)))
+
+    def test_prune_versions_unknown_state(self):
+        cmd = ('prune-versions', '--keep-newest', '1', '--apply')
+        os.makedirs(self.path(self.m.VERSIONS))
+        self.assertEqual(self.run_main(*cmd)[0], 1)
+        for sha in (SHA1, SHA2, 'c' * 40):
+            self.assertEqual(self.install(sha=sha)[0], 0)
+        with mock.patch.object(os, 'listdir', side_effect=PermissionError('unreadable inventory')):
+            self.assertEqual(self.run_main(*cmd)[0], 1)
+        with mock.patch.object(self.m, '_live_paths', side_effect=PermissionError('unreadable')):
+            self.assertEqual(self.run_main(*cmd)[0], 1)
+        with mock.patch.object(self.m, '_live_paths', return_value=[b'/usr/local/bin/fork-cleaner']):
+            self.assertEqual(self.run_main(*cmd)[0], 0)
+        with self.m.install_lock():
+            self.assertEqual(self.run_main(*cmd)[0], 1)
+        # A legacy record does not say which was the previous version.
+        record = self.path(self.m.INSTALLED)
+        with open(record) as f:
+            old = [line for line in f if not line.startswith('# rollback ')]
+        with open(record, 'w') as f:
+            f.writelines(old)
+        self.assertEqual(self.run_main(*cmd)[0], 1)
+        self.assertTrue(os.path.isdir(self.version(SHA1)))
+        os.makedirs(self.version('d' * 40))  # no manifest: never a removal candidate
+        os.utime(self.version('d' * 40), (1, 1))
+        self.assertEqual(self.run_main(*cmd, '--keep-sha', SHA2)[0], 0)
+        self.assertTrue(os.path.isdir(self.version('d' * 40)))
+        self.assertFalse(os.path.exists(self.version(SHA1)))
+        os.remove(self.path(self.m.CURRENT))
+        os.symlink('versions/missing', self.path(self.m.CURRENT))
+        self.assertEqual(self.run_main(*cmd, '--keep-sha', SHA2)[0], 1)
+        self.assertTrue(os.path.isdir(self.version(SHA2)))
+
 
 class Clock(Contract, fx.FakeHost):
     KIT_DIR, INSTALLER = os.path.join(fx.FORK_KIT, 'clock'), KITS['clock']
