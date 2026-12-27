@@ -57,7 +57,10 @@ each `--limit 1000`); gh fetches 100 rows per GraphQL page, so one read costs ce
 GraphQL requests, at least 2 and at most 20. A run that deletes N worktrees
 and clones of one repository makes N + 1 reads. With [`mergedBranches`](#merged-branches) on, each clone's branches
 take one read for the plan and one before each branch delete. Each item's last check also runs `git ls-remote`
-against GitHub (git, not the API).
+against GitHub. For a clone, each tip left over after checking live refs costs one GitHub commit API request.
+The cleaner checks the full SHA and excludes that commit and its ancestors before looking for another tip.
+In a temp or scratch folder, a checkout with credential-looking files also needs a live API answer for HEAD.
+No answer carries over to the last check or the next run.
 
 **How a delete is done.** A temp entry or a clone is removed through open folder descriptors, one name at a
 time, never through a link: the entry must still be the folder (same device and inode) the last check judged,
@@ -247,7 +250,10 @@ off this list.
   `/proc/<pid>/mountinfo` the user can read (`in use`), anything owned by another user, a socket, pipe or device,
   and anything not directly in a configured root folder.
 - **Credential-looking names:** `.env`, `*.pem`, `*.key`, `id_rsa*`, names with `token`, `secret`, `password` or
-  `credential` and the like, as the entry itself or anywhere inside it.
+  `credential` and the like, in temp entries and agent scratch folders. The scan skips Git internals and the
+  contents of `node_modules`, `__pycache__` and `.pytest_cache`. In a checkout inside a temp or scratch folder,
+  each matching file must match the bytes in HEAD and GitHub must confirm that commit. A matching directory
+  needs the same proof for its contents. Ignored, untracked or changed files there keep the folder.
 - **No answer means keep.** If the process list, the mount list, a systemd unit, git, GitHub, Docker or the entry
   itself (a folder without read permission) cannot be read in full, what was asked about stays, the line says
   `could not read`, and the command ends with exit code 1.
@@ -285,7 +291,7 @@ clone **of that GitHub repository** (by the `origin` URL in the folder's own git
 | `commits only in its reflog`   | worktree: a commit made with no branch checked out, that no branch ever held                                                                                           |
 | `worktrees hang off it`        | clone: git still lists a worktree whose folder is there (anywhere), or locked                                                                                          |
 | `stash entries`                | clone: `git stash list` is not empty                                                                                                                                   |
-| `commits GitHub does not have` | clone: a commit on any branch, tag or reflog that no ref on GitHub (`git ls-remote`) or listed pull request holds                                                      |
+| `commits GitHub does not have` | clone: a branch, tag or reflog names a commit that neither live GitHub refs nor the commit API confirm                                                                 |
 | `tags GitHub does not have`    | clone: a tag GitHub does not have with the same name and object                                                                                                        |
 | `origin on this machine`       | clone, or `pushedToDefault`: a URL git really uses for `origin` (after `insteadOf`) is a folder or host here                                                           |
 | `git: unpushed commits`, ...   | a submodule repository in its git folder (also after `git submodule deinit`) holds work that is only here                                                              |
@@ -304,9 +310,9 @@ the tip is on GitHub.
 
 A pull request closed without a merge finishes its branch's worktree as a merged one does (#982): GitHub keeps
 its head (`refs/pull/<n>/head`), and the branch stays in the clone, so the same checks show nothing is only there.
-A full clone still goes only when GitHub has every commit in it, and a closed pull request's head counts as on
-GitHub: when its branch was deleted there, the clone's branch lives on GitHub only in `refs/pull/<n>/head`, and the
-clone is removed. The [merged branches](#merged-branches) step
+A full clone still goes only when GitHub has every commit in it. The pull request list shows when work ended.
+After a branch is deleted or a pull request changes head, GitHub can still confirm the old commit by SHA.
+The [merged branches](#merged-branches) step
 takes merged pull requests only.
 
 A repository whose work also lands on its default branch by a direct push, with no pull request, sets
@@ -401,7 +407,8 @@ HEAD, or a remote branch its upstream names that is gone from GitHub; a finished
 | `in use`, `KEEP file`, ...      | every refusal of the list above; a process with its cwd or an open file inside is `in use`                                                                                                                                    |
 | `could not read`                | git, GitHub or T3's database gave no full answer, or an alternates file of a clone in a root cannot be read                                                                                                                   |
 
-`regenerable` (per root) frees ignored build folders on top of `node_modules`, `__pycache__` and `.pytest_cache`.
+Both cleanup tools recognize ignored files under `.vite-hooks/_` as generated hooks. The cleaner also recognizes
+`node_modules`, `__pycache__`, `.pytest_cache` and any folders the root names in `regenerable`.
 T3's databases (`~/.t3*/userdata/state*.sqlite`) are always read, read-only; `workspaces` adds more of them. A
 thread's folder is `worktreePath` in `orchestration_v2_projection_threads.payload_json` (the current T3) or
 `projection_threads.worktree_path` (an older one); a project's is `projection_projects.workspace_root`. Archived and
@@ -409,8 +416,7 @@ deleted rows do not count. A database that cannot be read, has a row whose JSON 
 thread table (an empty file, a layout this code does not know) keeps every clone (`could not read`). A clone two
 roots would both see is refused when the machine file is read. Only clones directly in a clones root are asked
 whether they borrow another's objects: a clone elsewhere that borrows from one in a root is not seen. The working files go first and `.git` last, each only as the last check saw it. A
-clone that GitHub cannot answer for is never finished: only the long wait (`usedHours`) and the commit checks,
-against what `git ls-remote` says, can take it, and when that fails too it is kept.
+clone stays when GitHub cannot answer, even after `usedHours`.
 
 ### `docker`
 
@@ -1370,8 +1376,7 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
 
 - Processes of other users are seen only as far as the kernel shows them (usually the command line). Files of
   other users are never deleted anyway.
-- The credential-name check is by name only. A temp folder holding a clone with a tracked file called
-  `token.py` is kept; inside `.git`, `node_modules` and the like, names are not checked.
+- The worktree and clone rules use Git's status and their own ignored-file checks. They do not scan every file for credential names.
 - A worktree with a submodule or any nested git folder is kept.
 - Bind mounts are seen only as far as this user can read them. Not seen: the mount namespaces of processes of
   other users and of root (a rootful Docker container's volumes, a service's `PrivateTmp`); a bind mount whose
