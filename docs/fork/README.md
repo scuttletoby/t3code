@@ -406,11 +406,6 @@ set `T3CODE_HOME` to a new absolute folder in the environment that launches the 
 quit the fork and use the original folder with the original build. If you shared the folder, keep
 the newer data aside and restore the backup first. Work since the backup won't be in that copy.
 
-On a Mac, both desktop builds still share a profile and allow only one running copy per
-macOS account, even with separate `T3CODE_HOME` folders. Opening a second copy can bring
-the first window forward. For an isolated trial, use a separate macOS account and copy the
-app to a folder in that account's home. Leave the original app in Applications.
-
 ### Choose a desktop app
 
 Download one file and compare its SHA-256 with that file's line in **SHA256SUMS** on the same
@@ -423,9 +418,10 @@ hash matches. Stop if your computer reports malware or damage, or your administr
   may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
 - **Mac with Apple silicon** — Choose `-arm64.dmg`. In Terminal, type `shasum -a 256` followed
   by a space, drag the downloaded disk image into Terminal and press Return. After checking the
-  hash, open the disk image, drag **T3 Code (Beta)** to Applications (or your separate trial
-  folder) and open it there. The disk image is unsigned and the app uses a self-signed
-  certificate. macOS may say **“T3 Code (Beta)” Not Opened**
+  hash, open the disk image. For a first install, drag **T3 Code (Beta)** to Applications
+  and open it there. For a [separate trial](#trying-the-fork-on-a-mac), leave the existing app in place.
+  The disk image is unsigned and the app uses a self-signed certificate.
+  macOS may say **“T3 Code (Beta)” Not Opened**
   because Apple could not verify the app is free of malware. For that warning only, if you
   trust the download, choose **Done**. Within about an hour, go to
   [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac)
@@ -437,14 +433,20 @@ hash matches. Stop if your computer reports malware or damage, or your administr
 There is no Intel Mac, Linux ARM or native Windows ARM desktop build here. Skip the source archives,
 blockmaps, YAML files and Mac updater ZIP.
 
-### First start
+### Trying the fork on a Mac
+
+Both desktop builds share a profile and allow only one running copy per macOS account,
+even with separate `T3CODE_HOME` folders. Opening a second copy can bring the first window
+forward. For an isolated trial, use a separate macOS account and copy the app to a folder
+in that account's home. Open the copy from there.
 
 The Mac app includes its own server. You can open it and
 [connect to another computer](#reach-a-server-from-other-devices) without installing Node.js,
 Homebrew or developer tools. If your agents run there, choose **Start without an agent** on
 the Mac's Welcome page.
 
-**Running agents locally?** The app checks for provider tools such as `codex` and `claude`.
+### First start
+
 Choose one provider on the Welcome page or in **Settings → Providers**, install it if needed and
 sign in with your own account. Open a local folder and check the permission mode before sending a
 message. New threads default to **Full access**. To approve commands and edits first, select
