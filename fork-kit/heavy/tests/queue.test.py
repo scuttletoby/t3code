@@ -618,6 +618,57 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.q.requested(ending))
         self.assertEqual(sum(self.q.requested(t) for t in (a, b)), 1)
 
+    def test_mode_real_small_jobs_pass_a_reserved_job_but_never_its_room(self):
+        # A job admitted before the big one arrived runs (1000 MB used); the budget is 4608: the big one (4000) fits
+        # once it ends, and until then 608 MB of that room is not its own
+        running = self.other('running', 1000, 'admitted', scope='heavy-run.scope')
+        running.data['admittedAt'] = self.clock.now() - 700
+        with self.q:
+            self.q.write(running)
+        self.host.set_scope('heavy-run.scope', 1000)
+        self.host.set_slice(used_mb=1000)
+        big = self.other('big', 4000, since=self.clock.now() - 601)
+        ok, why, _ = self.decide(512, keep=False)
+        self.assertFalse(ok)
+        self.assertIn('pass limit', why, 'mode reserve: held, as before')
+        real = self.queue(modeReal=True)
+        me = self.other('me', 512)
+        with real:
+            ok, why, _ = real.decide(me, real.tickets(), self.host.box.facts(real.cfg))
+        self.assertTrue(ok, why)
+        me.data.update(state='admitted', admittedAt=self.clock.now())
+        with real:
+            real.write(me)
+        self.host.set_scope(me.scope, 512)
+        self.host.set_slice(used_mb=1512)
+        later = self.other('later', 512)
+        with real:
+            ok, why, _ = real.decide(later, real.tickets(), self.host.box.facts(real.cfg))
+        self.assertFalse(ok, 'a second pass would take the big job\'s room')
+        self.assertIn('pass limit', why)
+        # not starved: once the job that ran before it ends, the big one fits beside its passer
+        self.hq().close(later)
+        self.hq().close(running)
+        self.host.drop_scope('heavy-run.scope')
+        self.host.set_slice(used_mb=512)
+        with real:
+            ok, why, _ = real.decide(big, real.tickets(), self.host.box.facts(real.cfg))
+        self.assertTrue(ok, why)
+        # the capacity rule's shortfall must come back from the jobs before it alone, beside the passer's charge
+        big.data.update(hookNo=True, capShortMb=300)
+        self.assertTrue(real.passes(big, [running], 512 * MB))
+        self.assertFalse(real.passes(big, [running], 800 * MB))
+        late = self.other('late', 300, 'admitted')
+        late.data['admittedAt'] = self.clock.now()
+        big.data['shortAt'] = self.clock.now() - 1
+        self.assertFalse(real.passes(big, [running, late], 512 * MB), 'a passer since its last figure counts too')
+        big.data['shortAt'] = self.clock.now() + 1
+        self.assertTrue(real.passes(big, [running, late], 512 * MB))
+        big.data.update(capShortMb=None)
+        self.assertFalse(real.passes(big, [running], 0), 'refused with no figure: held')
+        big.data['origin'] = 'first'
+        self.assertFalse(real.passes(big, [], 0, 10 ** 12), 'never past --first')
+
     # ---------- giving back (#2850, mode real) ----------
 
     def measured(self, kind, runs, end='exited', **more):
@@ -2908,6 +2959,9 @@ MUTATIONS = {
     'a running job holds what it can still grow (#2850)': (
         'return max(0, _learned(max(later)) - max(0, used_mb or 0))', 'return 0',
         'test_mode_real_gives_back_what_a_running_job_no_longer_grows'),
+    'passers never take a reserved job\'s room (#2850)': (
+        'if spare is not None and self.given_back(passers) + mine > spare:', 'if False:',
+        'test_mode_real_small_jobs_pass_a_reserved_job_but_never_its_room'),
     'one look under the margin is a dip (#2850)': (
         'if now - self.tight_since < TIGHT_SECONDS:', 'if False:',
         'test_mode_real_newest_restartable_job_gives_way_when_memory_stays_tight'),
