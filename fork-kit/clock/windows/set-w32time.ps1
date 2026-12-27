@@ -42,6 +42,27 @@ function Invoke-Checked([string]$Exe, [string[]]$Arguments) {
   return $out.Trim()
 }
 
+# The service's triggers as the service manager has them (sc.exe qtriggerinfo). Every trigger line names its subtype
+# GUID, in any display language, so the GUIDs are the count. `sc.exe triggerinfo w32time delete` fails (exit 87) when
+# there is none, so the script deletes only when there are some.
+function Get-TriggerCount {
+  $out = Invoke-Checked 'sc.exe' @('qtriggerinfo', 'w32time')
+  return ([regex]::Matches($out, '[0-9A-Fa-f]{8}(-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}')).Count
+}
+
+# Wait until w32time is in one of the given states; a clear error after $Seconds s
+function Wait-W32Time([string[]]$Want, [int]$Seconds) {
+  $end = (Get-Date).AddSeconds($Seconds)
+  while ($true) {
+    $status = "$((Get-Service w32time).Status)"
+    if ($Want -contains $status) { return $status }
+    if ((Get-Date) -ge $end) {
+      throw "w32time is $status, not $($Want -join ' or '), after $Seconds s"
+    }
+    Start-Sleep -Milliseconds 500
+  }
+}
+
 if (-not (Test-Elevated)) {
   [Console]::Error.WriteLine('set-w32time: run this in an elevated PowerShell (Run as administrator); nothing changed')
   exit 1
@@ -56,10 +77,18 @@ $peerList = $Peers -join ' '
 
 try {
   # Automatic start, and no trigger start: with a trigger w32time starts only on domain join or network events and
-  # then stops again, so a home PC drifts
-  Invoke-Checked 'sc.exe' @('config', 'w32time', 'start=', 'auto') | Out-Null
-  Invoke-Checked 'sc.exe' @('triggerinfo', 'w32time', 'delete') | Out-Null
-  Write-Output 'w32time: start Automatic, trigger start removed'
+  # then stops again, so a home PC drifts. Each step reads first and changes only what differs, so a second run, or
+  # one after a run that stopped half-way, does the same as the first.
+  if ("$((Get-Service w32time).StartType)" -ne 'Automatic') {
+    Invoke-Checked 'sc.exe' @('config', 'w32time', 'start=', 'auto') | Out-Null
+  }
+  if ((Get-TriggerCount) -gt 0) {
+    Invoke-Checked 'sc.exe' @('triggerinfo', 'w32time', 'delete') | Out-Null
+    if ((Get-TriggerCount) -gt 0) {
+      throw 'w32time still has a trigger start after sc.exe triggerinfo w32time delete'
+    }
+  }
+  Write-Output 'w32time: start Automatic, no trigger start'
 
   $client = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\TimeProviders\NtpClient'
   $config = 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Config'
@@ -70,14 +99,19 @@ try {
 
   # Always restart: a running w32time may be the one-shot run of the SynchronizeTime task
   # (`sc start w32time task_started`), which stops by itself after its next sync. A plain start runs until stopped.
+  # A service still starting or stopping cannot take a stop, so wait for it to settle first; stopping a stopped
+  # service does nothing.
+  Wait-W32Time @('Running', 'Stopped') 60 | Out-Null
   Stop-Service w32time -Force
+  Wait-W32Time @('Stopped') 60 | Out-Null
   Start-Service w32time
+  Wait-W32Time @('Running') 60 | Out-Null
   Write-Output 'w32time: restarted'
+  # w32tm /config /update hands the settings to the running service; the same settings again change nothing
   Invoke-Checked 'w32tm' @('/config', "/manualpeerlist:$peerList", '/syncfromflags:manual', '/update') | Out-Null
   Write-Output "w32time: peers $peerList (manual)"
-  Invoke-Checked 'w32tm' @('/config', '/update') | Out-Null
 } catch {
-  [Console]::Error.WriteLine("set-w32time: $($_.Exception.Message) (each step is safe to run again)")
+  [Console]::Error.WriteLine("set-w32time: $($_.Exception.Message) (safe to run again: each step reads first)")
   exit 1
 }
 

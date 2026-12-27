@@ -1,0 +1,5 @@
+- Change: a fork build reads its own update track, whatever stock T3 Code saved, and choosing Nightly explains that the fork has one track. The two pages shown when the app cannot start link to this fork's releases.
+- Why: Nightly offered stock T3 Code's build, then looked for it among the fork's releases, and the app stopped updating. A person whose app would not start was sent to stock T3 Code's downloads.
+- Setting: none. A Nightly choice saved by stock T3 Code stays in the file for stock T3 Code.
+- Default: always.
+- PR: [#3023](https://github.com/scuttletoby/t3code/issues/3023)

@@ -481,7 +481,8 @@ and explicit choices. Check permissions before sending a message in an existing 
 
 ### Updates
 
-Keep the default update track. The fork publishes many builds a day. A new install's desktop app
+This fork has one update track, shown as Stable in **Settings → About**. Nightly belongs to stock
+T3 Code. The fork publishes many builds a day. A new install's desktop app
 offers you at most one in 24 hours, downloads it and lets you choose when to install and restart.
 **Settings → About → Check for Updates** always looks at once. To be offered every build, turn off
 [**Settings → Fork → Offer app updates once a day**](settings/client.desktopUpdatesOncePerDay.md). An app
