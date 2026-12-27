@@ -106,8 +106,9 @@ def load_host(path):
         seen.add(p['name'])
         if not re.match(r'^[\w.-]+/[\w.-]+$', str(p.get('repo', ''))):
             raise Problem(f'{path}: project {p["name"]} needs "repo": "owner/name"')
-        if not isinstance(p.get('item', {}), dict):
-            raise Problem(f'{path}: project {p["name"]}: "item" must be an object (fields added to every queued item)')
+        for key in ('item', 'writerItem'):
+            if not isinstance(p.get(key, {}), dict):
+                raise Problem(f'{path}: project {p["name"]}: "{key}" must be an object')
     authors = cfg.get('reportAuthors')
     if authors is not None and (not isinstance(authors, list) or not authors
                                 or not all(isinstance(a, str) and a for a in authors)):
@@ -1304,6 +1305,7 @@ class Audit:
         if w.get('capacityMb'):
             item['capacityMb'] = w['capacityMb']
         item.update(p.get('item', {}))
+        item.update(p.get('writerItem', {}))
         self.add_item(p, item)
         cur['work'].append(wid)
         self.save(p, st)

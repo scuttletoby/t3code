@@ -287,6 +287,22 @@ class Night(unittest.TestCase):
         self.assertEqual(self.state()['markers']['lastPassed'], new)
         self.assertEqual([i['state'] for i in self.gh.issues if 'nightly-audit: demo' in i['body']], ['closed'] * 2)
 
+    def test_writer_fields_override_shared_fields_only_for_writers(self):
+        host = na.load_host(self.host)
+        project = host['projects'][0]
+        project['item']['priority'] = 4
+        project['writerItem'] = {'machines': ['build'], 'priority': 7}
+        na.write_json(self.host, host)
+        self.commit('app/a.py', 'Add app (#1)')
+        self.tick()
+        lens, = self.queued()
+        self.report(lens, major='app/a.py:1 wrong -> right')
+        self.tick()
+        review, fix = (self.job(i)[0] for i in self.queued())
+        self.assertNotIn('machines', review)
+        self.assertEqual((review['priority'], fix['priority']), (4, 7))
+        self.assertEqual((fix['repo'], fix['machines']), (REPO, ['build']))
+
     def test_red_or_stopped_suites_never_advance_the_passed_marker(self):
         head = self.commit('app/a.py', 'Add app (#1)')
         self.tick()

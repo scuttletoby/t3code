@@ -135,7 +135,9 @@ Read at the target commit; no file means the project is off. See [project.exampl
 
 See [nightly-audit.example.json](nightly-audit.example.json). `projects[]`: `name`, `repo`, optional `checkout` (a
 path the briefs name), `item` (fields added to every queued item, such as the slot filler's `repo` or
-`parentThreadId`), `config` (another path of the project config). `slotFiller`: the filler command (argv, without
+`parentThreadId`), `writerItem` (overrides `item` field by field for writers only), `config` (another path of the
+project config). Put `"writerItem": {"machines": ["build"]}` beside `item` and omit `item.machines` to let any
+eligible machine review while only `build` writes. `slotFiller`: the filler command (argv, without
 `add`). `reportAuthors` (optional): the GitHub logins the lenses post as, when that is not the login `gh api user`
 names (an App's `name[bot]`).
 
