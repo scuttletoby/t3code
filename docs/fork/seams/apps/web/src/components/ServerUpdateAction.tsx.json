@@ -1,0 +1,11 @@
+{
+  "why": "An update that finds nothing newer says so (fork issue 2828; components/fork/perMachineUpdate/newestBuild.ts): one import and one return in useServerUpdate, before upstream's toast, which would say the desktop app relaunched. Every update button of the web and desktop app goes through this hook, which shows its own toast.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { isNothingNewer, sayNothingNewer } from \"./fork/perMachineUpdate/newestBuild\"; // Fork",
+      "if (isNothingNewer(result.value)) return sayNothingNewer(target, result.value, quiet); // Fork"
+    ]
+  }
+}
