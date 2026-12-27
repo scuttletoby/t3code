@@ -6,7 +6,7 @@ Fork only ([#879](https://github.com/scuttletoby/t3code/issues/879)). The workfl
 app, not over it:
 
 - Its own application id, `com.t3tools.t3code.fork` (the stock id plus `.fork`), and its own name,
-  **T3 Code Fork**. The stock app keeps its id, its data and its T3 Connect push.
+  **T3 Code Fork**. The stock app keeps its id and its data.
 - Over-the-air updates off (`T3CODE_MOBILE_UPDATES_ENABLED=0`): the fork app runs exactly the code it
   was built from and never downloads upstream's JavaScript updates.
 - Signed with the fork's own key. A run without the key is refused; nothing is ever signed with a
@@ -115,6 +115,7 @@ must uninstall the fork app before they can install a build signed with it.
 - The fork app uses the same link scheme (`t3code://`) as the stock app: with both installed, Android
   asks which one opens a link. Verified web links do not verify for the fork's id, so they open in the
   browser or the stock app.
-- No push notifications: the build has no Firebase file. The stock app keeps them.
-- It signs in with the public Clerk and relay defaults the stock source builds with.
+- Use [direct pairing](README.md#pair-a-phone). The workflow supplies no Clerk or relay configuration
+  for T3 Connect and no Firebase file for push notifications. The stock app can still receive push
+  from other hosts configured for T3 Connect.
 - Android only; an iPhone build needs an Apple developer account.
