@@ -986,9 +986,8 @@ jobs:
   # Before balancing, this job owns the composite actions' (fork-ci/), the fleet walls'
   # (.github/scripts/fork-fleet-walls*), the host kits' (fork-kit/), the kits' that need root, and the secret scan's
   # own. Only proven ordinary files may move to workflows. Changes skips this job when the original
-  # selection has nothing for it. One job, no shards (#1858): apart, each paid its own set-up. The tests are CPU-bound (all at once on
-  # the runner's cores), longest first by the weights in docs/fork/ci-tests/; those that change the machine (users,
-  # sudoers, linger) come after them.
+  # selection has nothing for it. One job, no shards (#1858). The ordinary tests start longest first by the
+  # weights in docs/fork/ci-tests/. Those that change the machine (users, sudoers, linger) come after them.
   tooling_tests:
     name: Fork tooling tests
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.tooling_tests != 'false' && !needs.changes.outputs.warmed_by) }}
@@ -2921,7 +2920,8 @@ jobs:
                       if assigned:
                           expected = prefixes if job == 'tooling_tests' else ['!' + p for p in prefixes]
                           if (job not in assigned or job in parts_seen or call['parts'] != expected
-                                  or body.get('split') != split or body.get('owed') != assigned[job]
+                                  or json.dumps(body.get('split'), sort_keys=True) != json.dumps(split, sort_keys=True)
+                                  or body.get('owed') != assigned[job]
                                   or body.get('every') != inventory):
                               problems.append(f'{where}: wrong tooling split, inventory or assignment')
                           parts_seen.add(job)

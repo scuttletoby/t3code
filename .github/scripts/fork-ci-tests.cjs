@@ -1,7 +1,8 @@
 // Fork only: every `*.test.*` under .github/scripts, fork-ci and fork-kit is listed (LIST, or ENTRIES below) and runs
 // here by extension (RUNNER, Python through fork-ci-unittest.py), FORK_CI_TEST_JOBS at once, or `run by <file>`
 // (only fork-tests.yml, or as RUN_ELSEWHERE says). Unlisted, runner-less, or gone-once-listed tests fail.
-// Arguments pick a part by path prefix (`fork-kit/`, `!fork-kit/`); FORK_CI_TEST_SHARD, FORK_CI_TEST_SELECT narrow it.
+// Arguments pick a part by path prefix. In Actions, FORK_CI_TEST_SPLIT transfers proven files between the
+// ordinary parts before FORK_CI_TEST_SELECT and FORK_CI_TEST_SHARD narrow them.
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
@@ -490,6 +491,7 @@ function readSplit(to, parts, entries, present, selected, count) {
     split.selection !== process.env.FORK_CI_TEST_SELECT ||
     !["fixed", "balanced"].includes(split.mode) ||
     !ordinary.length ||
+    !Array.isArray(split.own) ||
     JSON.stringify(split.ordinary) !== JSON.stringify(ordinary) ||
     JSON.stringify(split.moved) !==
       JSON.stringify(split.mode === "fixed" ? [] : plannedMoves(ordinary, entries, selected))

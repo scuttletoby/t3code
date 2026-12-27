@@ -5282,7 +5282,7 @@ check("records: the record check's script is read from its step", CHECK_SCRIPT i
       and "raise SystemExit" in CHECK_SCRIPT)
 
 # The names of each module the record check's script may use, and where it may write: only the step summary.
-SCRIPT_NAMES = {"json": {"load", "loads"}, "re": {"fullmatch"}, "os": {"environ", "listdir", "path", "devnull"},
+SCRIPT_NAMES = {"json": {"load", "loads", "dumps"}, "re": {"fullmatch"}, "os": {"environ", "listdir", "path", "devnull"},
                 "os.path": {"isdir", "join"}}
 SUMMARY = "os.environ.get('GITHUB_STEP_SUMMARY', os.devnull)"
 
@@ -5529,7 +5529,7 @@ check("records: the check reads the Changes job's selection and the jobs' result
       CHECK_STEP["env"].get("TOOLING") == "${{ needs.changes.outputs.tooling }}"
       and CHECK_STEP["env"].get("RESULTS") == "${{ toJSON(needs) }}", CHECK_STEP["env"])
 
-def split_check(*, again_jobs=(), mutate=None, selection=None, fixed=False):
+def split_check(*, again_jobs=(), mutate=None, selection=None, fixed=False, skip_kit=False, planned=1):
     jobs = REAL_RECORD_JOBS
     records = good_records()
     left = leg(records, "workflows")[0]
@@ -5540,7 +5540,7 @@ def split_check(*, again_jobs=(), mutate=None, selection=None, fixed=False):
     records["fork-test-records-tooling_tests-0-1"] = [kit]
     kit["job"] = "tooling_tests"
     tooling = "all" if selection is None else json.dumps(selection)
-    split = {"v": 1, "attempt": 1, "mode": "fixed" if fixed else "balanced", "selection": tooling,
+    split = {"v": 1, "attempt": planned, "mode": "fixed" if fixed else "balanced", "selection": tooling,
              "sha": FIX_SHA, "run_id": FIX_RUN, "own": [], "ordinary": files, "moved": [] if fixed else action["owed"]}
     (kit if fixed else left)["results"] += action["results"]
     results = {"changes": {"result": "success", "outputs": {"split": json.dumps(split), "tooling": tooling}}}
@@ -5559,6 +5559,10 @@ def split_check(*, again_jobs=(), mutate=None, selection=None, fixed=False):
         c["owed"] = sorted(r[0] for r in c["results"])
         if job in again_jobs:
             again(records, job)
+    if skip_kit:
+        results["changes"]["outputs"]["tooling_tests"] = "false"
+        results["tooling_tests"] = {"result": "skipped"}
+        del records["fork-test-records-tooling_tests-0-1"]
     if mutate:
         mutate(records, results)
     return run_check(records, attempt=2, tooling=tooling, results=results, jobs=jobs)
@@ -5567,7 +5571,15 @@ def split_check(*, again_jobs=(), mutate=None, selection=None, fixed=False):
 for rerun in [(), ("workflows",), ("tooling_tests",), ("workflows", "tooling_tests")]:
     status, out = split_check(again_jobs=rerun)
     check(f"split: rerun {rerun} on the unchanged Changes plan", status == 0, out)
-status, out = split_check(selection=[], fixed=True)
+status, out = split_check(again_jobs=tuple(REAL_RECORD_JOBS), planned=2)
+check("split: all jobs rerun on a new plan", status == 0, out)
+status, out = split_check(again_jobs=("workflows",), planned=2)
+check("split: one job from a previous plan cannot stand in", status == 1 and "Re-run all jobs" in out, out)
+status, out = split_check(selection=["fork-a.test.py"], fixed=True, skip_kit=True)
+check("split: only a script selected, no tooling job", status == 0, out)
+status, out = split_check(selection=["fork-kit/k1.test.py"], fixed=True, skip_kit=True)
+check("split: cannot skip a job with an assignment", status == 1 and "Re-run all jobs" in out, out)
+status, out = split_check(selection=[], fixed=True, skip_kit=True)
 check("split: explicitly empty selection", status == 0, out)
 status, out = split_check(fixed=True)
 check("split: shared rollback", status == 0, out)
@@ -5583,6 +5595,9 @@ def lose_from_both(records, results):
 
 for label, mutate in {
     "both omit the same file": lose_from_both,
+    "wrong plan version": lambda r, n: leg(r, "workflows", attempt=2)[0]["split"].update(v=True),
+    "malformed extra row": lambda r, n: leg(r, "workflows", attempt=2)[0]["results"].append(
+        [None, "fork-a.test.py", None, PY_OK, []]),
     "missing new upload": lambda r, n: r.pop("fork-test-records-workflows-0-2"),
     "cancelled": lambda r, n: n["workflows"].update(result="cancelled"),
     "old branch": lambda r, n: leg(r, "workflows", attempt=2)[0].pop("split"),

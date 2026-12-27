@@ -40,6 +40,8 @@ when every other test runs, and in every run that is no pull request (secret_gat
 without a record, which fails fork-ci-result (the records check), so a mistake here turns the run red, never green;
 the secret scan's tests leave no record, so anything unclear opens their gate.
 
+`--split` uses that original selection and gate. Only ordinary tests with a matching proof may move from
+tooling_tests to workflows. A closed gate or FORK_CI_TOOLING_BALANCE=off keeps the original parts.
 
 `--check` (the lint job, on the whole tree; its test also runs it in the sparse checkout of `workflows`), exit 1 when
 one fails:
@@ -234,9 +236,8 @@ def run_by(root):
 
 
 def tooling_tests(root):
-    """The tooling tests the full run runs: what `fork-ci-tests.cjs --tooling-tests` prints, from the git index (the
-    Changes job checks out neither the tests nor their entry files, so the runner would find none there). OSError or
-    ValueError when the list cannot be read. --check holds it to the runner's own list."""
+    """Read the unsplit inventory from the git index, independent of what either sparse checkout materializes.
+    --check compares it to the runner's own list."""
     tracked = load_ts(root).tracked_files(root)
     entries = sorted(f for f in tracked if f.startswith(ENTRIES) and f != ENTRIES + 'README.md')
     odd = [f for f in entries if not f.endswith('.txt')]
@@ -248,7 +249,7 @@ def tooling_tests(root):
 
 
 def in_tooling_job(t, runs):
-    """Does the tooling job run test t (else: the workflows or the lint job)?"""
+    """Does the original tooling part or a separate step in that job own t, before balancing?"""
     return (t == SECRET_TEST or t.startswith(KIT_PART) and runs.get(t, OWN_RUNNER) == OWN_RUNNER
             or t not in runs and t.startswith(ACTION_PART))
 

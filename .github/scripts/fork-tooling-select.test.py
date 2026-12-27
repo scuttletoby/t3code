@@ -716,6 +716,7 @@ class MapCheck(Fixture):
         self.track()
         rc, text = self.check()
         self.assertIn(f'{other}: the trace reads docs/other.md', text)
+        self.assertIn('fork-kit/alpha/tests/a.test.py: the trace reads docs/other.md', text)
 
     def test_a_file_a_sparse_checkout_leaves_out(self):
         # Red first: the trace gave up on a script that is in the index but not in the `workflows` job's checkout.

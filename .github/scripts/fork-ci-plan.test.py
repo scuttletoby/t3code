@@ -4,12 +4,10 @@
 The plan file is what the own CI lane (fork-kit/ci-lane, issue #1157 phase 2) runs: each part is one
 `node .github/scripts/fork-ci-tests.cjs ARGS` call of fork-tests.yml, with the job, the job's check name and the
 step it is in, and its shards. One plan, two runners: a call added, changed, moved or resharded in the workflow
-without the plan (or the other way round) fails here, so the lane can never run a different set of tests than
-Actions and still be compared with it. The lane reads the plan at the commit it tests, through the kit's own
-reader, which must accept this file too. Nothing else may change what a call runs either: a call step has only a
-name, its env (the records folder, the shard where the job is sharded, and the `changes` job's tooling selection,
-#1390: on a pull request run Actions may run only the tests the change can affect, the lane runs them all, so a
-narrowed run is never a false pass of the lane's) and the call; the job and the workflow
+without the plan (or the other way round) fails here. The lane runs the full prefix sets at the commit under
+test. Actions can narrow them to the Changes selection and move ordinary tests between the two jobs using that
+job's shared split. Only those two steps receive the split. A call step has only a name, its env (records folder,
+shard where sharded, selection and split where applicable) and the call. The job and the workflow
 set no env, defaults, container or services; words before the call (VAR=value) are only for a part the lane leaves
 to Actions. Run: python3 <this>.
 """
