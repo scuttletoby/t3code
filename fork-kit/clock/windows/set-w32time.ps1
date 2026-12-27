@@ -5,8 +5,9 @@
 
 .DESCRIPTION
   w32time starts automatically (no trigger start, which leaves it stopped on a PC outside a domain), polls the
-  given peers every 1024 s (SpecialPollInterval; the 0x9 flag on each peer), and resyncs once now. A WSL2 or
-  Hyper-V guest takes its clock from this host, so this host must be right.
+  given peers every 1024 s (SpecialPollInterval; the 0x9 flag on each peer), and resyncs once now. It exits 1 if
+  w32time does not still run 10 s later. A WSL2 or Hyper-V guest takes its clock from this host, so this host must
+  be right.
 
 .PARAMETER Peers
   NTP peers with their w32time flags. Default: time.cloudflare.com,0x9 time.windows.com,0x9.
@@ -67,10 +68,11 @@ try {
   Set-ItemProperty -Path $config -Name 'MaxPollInterval' -Value 10 -Type DWord
   Write-Output 'w32time: SpecialPollInterval 1024 s, MinPollInterval 6, MaxPollInterval 10'
 
-  if ((Get-Service w32time).Status -ne 'Running') {
-    Start-Service w32time
-    Write-Output 'w32time: started'
-  }
+  # Always restart: a running w32time may be the one-shot run of the SynchronizeTime task
+  # (`sc start w32time task_started`), which stops by itself after its next sync. A plain start runs until stopped.
+  Stop-Service w32time -Force
+  Start-Service w32time
+  Write-Output 'w32time: restarted'
   Invoke-Checked 'w32tm' @('/config', "/manualpeerlist:$peerList", '/syncfromflags:manual', '/update') | Out-Null
   Write-Output "w32time: peers $peerList (manual)"
   Invoke-Checked 'w32tm' @('/config', '/update') | Out-Null
@@ -103,4 +105,17 @@ try {
 } catch {
   Write-Output "no sample: $($_.Exception.Message)"
 }
+
+# The end state that matters: w32time still runs a while after the last step
+for ($i = 0; $i -lt 10; $i++) {
+  Start-Sleep -Seconds 1
+  $status = (Get-Service w32time).Status
+  if ($status -ne 'Running') {
+    [Console]::Error.WriteLine(
+      "set-w32time: FAILED: w32time is $status, not Running, $($i + 1) s after the last step; the clock drifts")
+    exit 1
+  }
+}
+Write-Output ''
+Write-Output 'w32time: still running 10 s after the last step'
 exit 0
