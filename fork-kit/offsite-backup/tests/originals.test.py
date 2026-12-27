@@ -282,26 +282,30 @@ class Archive(unittest.TestCase):
                     )
         self.assertTrue(any(item["path"].endswith(".db") for item, _ in result))
 
-    def test_ordered_events_bindings_and_independent_expectations(self):
+    def t3(self):
         self.claude()
         root = self.source("t3", accounts={"assistant": "one"})
         db = sqlite3.connect(root / "statev2.sqlite")
         self.addCleanup(db.close)
         db.executescript("""
-        CREATE TABLE orchestration_events(sequence,event_id,application_event_version,payload_json,event_type);
-        CREATE TABLE orchestration_v2_projection_messages(message_id,payload_json,role);
+        CREATE TABLE orchestration_events(sequence INTEGER PRIMARY KEY,event_id,application_event_version,
+            payload_json,event_type,aggregate_kind DEFAULT 'thread',stream_id DEFAULT 't');
+        CREATE TABLE orchestration_v2_projection_metadata(projection_name,last_sequence);
+        CREATE TABLE orchestration_v2_projection_messages(message_id,payload_json,role,thread_id DEFAULT 't');
         CREATE TABLE orchestration_v2_projection_runs(run_id,payload_json);
         CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id,payload_json);
         """)
         for seq, text in [(8, "last"), (2, "first")]:
             msg = json.dumps({"id": "m", "threadId": "t", "role": "user", "text": text})
             db.execute(
-                "INSERT INTO orchestration_events VALUES(?,?,2,?,'message.updated')",
+                """INSERT INTO orchestration_events
+                   (sequence,event_id,application_event_version,payload_json,event_type)
+                   VALUES(?,?,2,?,'message.updated')""",
                 (seq, str(seq), msg),
             )
             if seq == 8:
                 db.execute(
-                    "INSERT INTO orchestration_v2_projection_messages VALUES('m',?,'user')",
+                    "INSERT INTO orchestration_v2_projection_messages VALUES('m',?,'user','t')",
                     (msg,),
                 )
         db.execute(
@@ -331,6 +335,85 @@ class Archive(unittest.TestCase):
             ),
         )
         db.commit()
+        return db
+
+    def test_prune_between_capture_and_check_and_interrupted_rescan(self):
+        db = self.t3()
+        db.execute(
+            "INSERT INTO orchestration_events VALUES(9,'9',2,'{}','node.updated','thread','t')"
+        )
+        db.commit()
+        before = self.capture()
+        db.executescript("""
+            INSERT INTO orchestration_v2_projection_metadata VALUES('event-log-pruned-through',8);
+            DELETE FROM orchestration_events WHERE sequence=8;
+        """)
+        # Boundary published, deletion only partly complete. The last update
+        # is archived while the first one is still in the source.
+        result = self.check()
+        self.assertEqual((result["missing"], result["prunedEvents"]), (0, 1))
+        self.assertFalse(any(result[k] for k in vault.FAILURES))
+        db.executescript("DELETE FROM orchestration_events WHERE sequence=2;")
+        with (
+            patch.object(vault.Inventory, "save_scan", side_effect=InterruptedError),
+            self.assertRaises(InterruptedError),
+        ):
+            self.capture()
+        for result in (self.capture(), self.check()):
+            self.assertEqual(result["prunedEvents"], 2)
+            self.assertEqual(result["verifiedRevisions"], before["revisions"])
+            self.assertFalse(any(result[k] for k in vault.FAILURES))
+        db.executescript("DELETE FROM orchestration_v2_projection_messages;")
+        result = self.check()
+        self.assertEqual((result["missing"], result["prunedEvents"]), (3, 0))
+
+    def test_prune_never_excuses_other_losses(self):
+        db = self.t3()
+        self.capture()
+        db.executescript("""
+            DELETE FROM orchestration_events WHERE sequence=2;
+            INSERT INTO orchestration_v2_projection_metadata VALUES('event-log-pruned-through',2);
+            DELETE FROM orchestration_v2_projection_runs;
+        """)
+        result = self.capture()
+        self.assertEqual((result["missing"], result["prunedEvents"]), (1, 1))
+        self.assertEqual([k for k in vault.FAILURES if result[k]], ["missing"])
+        for sql in (
+            "UPDATE orchestration_v2_projection_metadata SET last_sequence=1",
+            "UPDATE orchestration_v2_projection_metadata SET last_sequence='bad'",
+            "DELETE FROM orchestration_v2_projection_metadata",
+            "DROP TABLE orchestration_v2_projection_metadata",
+        ):
+            with self.subTest(sql=sql):
+                db.executescript(sql)
+                result = self.check()
+                self.assertEqual((result["missing"], result["prunedEvents"]), (2, 0))
+
+    def test_prune_requires_successor_and_matching_prompt(self):
+        db = self.t3()
+        self.capture()
+        db.executescript("""
+            DELETE FROM orchestration_events WHERE sequence=8;
+            INSERT INTO orchestration_v2_projection_metadata VALUES('event-log-pruned-through',8);
+        """)
+        for sql in (
+            "INSERT INTO orchestration_events VALUES(9,'9',2,'{}','node.updated','thread','other')",
+            """INSERT INTO orchestration_events VALUES(10,'10',2,'{"promptSequence":8}',
+               'subagent.updated','thread','t')""",
+            """DELETE FROM orchestration_events WHERE sequence=10;
+               INSERT INTO orchestration_events VALUES(11,'11',2,'{}','node.updated','thread','t');
+               UPDATE orchestration_v2_projection_messages SET thread_id='other'""",
+            """UPDATE orchestration_v2_projection_messages SET thread_id='t',
+               payload_json=replace(payload_json,'last','changed')""",
+        ):
+            with self.subTest(sql=sql):
+                db.executescript(sql)
+                result = self.check()
+                self.assertEqual((result["missing"], result["prunedEvents"]), (1, 0))
+                self.assertTrue(result["promptGaps"])
+
+    def test_ordered_events_bindings_and_independent_expectations(self):
+        db = self.t3()
         history = sqlite3.connect(self.source("history") / "history.sqlite")
         self.addCleanup(history.close)
         history.executescript(
