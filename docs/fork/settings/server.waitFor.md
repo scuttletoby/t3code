@@ -50,8 +50,8 @@ on a tick that read every source; its step then leaves the list, and marking the
 it. Each event is told once, also across restarts (`supervisor-ledger.json`); a send cut off by a stop
 is sent again with the same ids, so it lands once. Its message about an undelivered report counts for
 the reminder above, so the parent is not reminded of that task again. A message held for a free agent
-slot waits, as the reminder's does. `wait_list` shows each event, the level it reached and the threads
-told.
+slot waits, as the reminder's does. `wait_list` gives the number of events about the thread;
+with `supervisor: true` it lists each one, the level it reached and the threads told.
 
 The server makes a thread in a linked environment before it records the task here, so a server that
 stops in between leaves a thread there that no task here follows. At start (a few minutes after,

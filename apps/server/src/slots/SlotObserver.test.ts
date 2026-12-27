@@ -74,6 +74,8 @@ interface World {
   host: "ok" | "hang" | "throw";
   /** No agent scopes of their own (Linux without systemd, macOS, Windows). */
   noScopes?: boolean;
+  /** A Windows machine with this much free memory (Node's `freemem`, in MB): no files to read. */
+  windowsFreeMb?: number;
   /** The next this many scope lookups crash (a defect, not a failure). */
   scopeDies?: number;
   /** What the gate told the agent scopes (`markKind`), in order. */
@@ -110,7 +112,7 @@ const scopeFiles = (world: World, unit: string, mb: number) => {
 };
 
 const hostOf = (world: World): CapacityHost => ({
-  platform: "linux",
+  platform: world.windowsFreeMb === undefined ? "linux" : "win32",
   readFile: (path) => {
     world.hostReads += 1;
     if (world.host === "hang") return new Promise<CapacityFileRead>(() => {});
@@ -120,7 +122,7 @@ const hostOf = (world: World): CapacityHost => ({
   },
   run: () => Promise.resolve(null),
   totalMemBytes: () => 16 * 1024 * MB,
-  freeMemBytes: () => 8 * 1024 * MB,
+  freeMemBytes: () => (world.windowsFreeMb ?? 8 * 1024) * MB,
   cpuCount: () => 8,
 });
 
@@ -2304,6 +2306,47 @@ describe("SlotGate enforce mode", () => {
       assert.deepInclude(shown?.last, { rule: "refuse", reason: "unreadable", level: "elevated" });
       assert.strictEqual(calming.type, "refuse");
       assert.strictEqual(back.type, "allow");
+    }),
+  );
+
+  it.effect("Windows: its free memory decides, starts count each other, no reading refuses", () =>
+    Effect.gen(function* () {
+      const world: World = {
+        ...newWorld(),
+        files: new Map(),
+        noScopes: true,
+        windowsFreeMb: 12_000,
+      };
+      world.threads = TWO_RUNNING;
+      const answers = yield* run(
+        world,
+        {},
+        Effect.gen(function* () {
+          yield* warmUp;
+          const roomy = yield* ask(WRITER_KIND);
+          yield* SlotGate.SlotGate.pipe(
+            Effect.flatMap((gate) => gate.release(roomy.type === "allow" ? roomy.token : null)),
+          );
+          world.windowsFreeMb = 3_800; // as "two starts in one second", on Windows
+          const first = yield* ask(LIGHT_KIND);
+          const second = yield* ask(LIGHT_KIND);
+          yield* SlotGate.SlotGate.pipe(
+            Effect.flatMap((gate) => gate.release(first.type === "allow" ? first.token : null)),
+          );
+          world.windowsFreeMb = Number.NaN;
+          return { roomy, first, second, unread: yield* ask(LIGHT_KIND) };
+        }),
+      );
+      assert.strictEqual(answers.roomy.type, "allow");
+      assert.strictEqual(answers.first.type, "allow");
+      assert.strictEqual(answers.second.type, "refuse");
+      if (answers.second.type === "refuse") {
+        assert.include(answers.second.message, "of memory is free for new work");
+      }
+      assert.strictEqual(answers.unread.type, "refuse");
+      if (answers.unread.type === "refuse") {
+        assert.include(answers.unread.message, "cannot be read now");
+      }
     }),
   );
 

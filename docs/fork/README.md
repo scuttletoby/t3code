@@ -95,7 +95,8 @@ browser request (one with `Origin`) gets a plain `404`.
   the parent thread (concurrently, 3 s each; past that, or on a refusal, that machine is an `error`). `pressure` is
   that machine's memory pressure level, `labels` its placement labels, `learnedCostMb` its
   `agentCostMb` (whole numbers above 0 only; left out when it gives none), `capacityTier` its own. A machine whose read carries no memory (an
-  older T3 there) is an `error` with `noMemory: true`: the slot filler places it by its count cap, if it has one.
+  older T3 there) is an `error` with `noMemory: true` (and its `capacityTier`, when it gives one): the slot filler
+  places it by its count cap, if it has one, but never a `windows` one.
   It starts nothing and needs no parent run;
   `404` (`parent_missing`) when the parent is gone. The slot filler places by memory with it.
 
@@ -300,10 +301,13 @@ upstream's, for this machine and for a linked one (the read is forwarded there a
   Placement never reads it either; the slot filler gets it through the memory route above.
 - `capacityTier` (#2459): the tier of this machine's capacity gate, from the same `heavy facts`
   answers: `full`, `machine` or `macos` (t3-capacity can say OK; `macos`: the kit installed per user
-  on a Mac, fork-kit/heavy/README.md "macOS, per user"), `basic` (it never does), `none` (no kit
-  read here: a server on Windows, or no kit installed), `unknown` (no answer yet, or none names a
-  tier). The slot filler sends a writer, or an item with `capacityMb`, only where it is `full`,
-  `machine` or `macos`: elsewhere its tests would wait on a gate that never opens.
+  on a Mac, fork-kit/heavy/README.md "macOS, per user"), `windows` (no capacity kit exists for
+  Windows, by design; constant, so also the first read after a restart gives it), `basic` (it never
+  says OK), `none` (the kit is missing on a system that has one: a fault), `unknown` (no answer yet,
+  or none names a tier). The slot filler sends a writer, or an item with `capacityMb`, only where it
+  is `full`, `machine` or `macos`, or `windows` with a fresh memory reading: there free memory alone
+  decides, by the filler's own check and then this server's slot rule. Elsewhere its tests would wait
+  on a gate that never opens.
 
 When the slot gate cannot be read (its count read fails or takes longer than its own limit, the
 gate is not running, or the settings cannot be read), `placement` says `available: false` with a

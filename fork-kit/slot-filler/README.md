@@ -899,10 +899,11 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   `hosts` (optional, top level) `{"<host>": {"maxAgents": N, "maxWriters": N}}` caps them together, beside each
   machine's own caps. The linked machine's T3 checks its own model policy, usage pacing and slot gate again when the
   start arrives; it does not know `hosts`, which only this filler applies.
-- `hosts.<host>.inUse` (optional): `{"file": "<absolute or ~/ path>", "lightAgents": false}`, the record that
-  [pc-in-use](../pc-in-use/README.md) keeps for a computer its people also play on. Unless it says `free` (no record, an
-  old or a broken one counts as in use), no writer and no item with a `capacityMb` above a light start's begins on any
-  machine of that host; other items only with `lightAgents: true`. It is read again right before each start. A start
+- `hosts.<host>.inUse` (optional): `{"file": "<absolute or ~/ path>", "lightAgents": false, "alsoStartWhen": []}`, the
+  record that [pc-in-use](../pc-in-use/README.md) keeps for a computer its people also play on. Unless it says `free`, no
+  writer and no item with a `capacityMb` above a light start's begins on any machine of that host; other items only with
+  `lightAgents: true`. `alsoStartWhen` lists the states that take starts as `free` does: `"settling"` (a game closed
+  less than 2 minutes ago), `"unknown"` (no record, an old or a broken one), or both. `in use` never does. It is read again right before each start. A start
   there without a clear answer is only looked up meanwhile, and asked again once the computer is free. Running agents
   go on. `status` prints the state and why.
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
@@ -1504,9 +1505,18 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
 - The capacity gate (#2459): a writer, or an item with `capacityMb`, goes to a linked machine only when its reading's
   `capacityTier` (its T3's facts: its kit's tier) is `full`, `machine` or `macos` (a Mac with the kit installed per
   user: heavy README, "macOS, per user"). Elsewhere (`basic`, also a reading there that failed; `none`: no kit read
-  there; `unknown`: no answer yet) it waits ("`<machine>`'s capacity gate cannot pass (its kit's tier:
-  ...)"), as its tests would wait there on a t3-capacity that never says OK. Other items go as before. A T3 too old
+  though the system has one; `unknown`: no answer yet) it waits ("`<machine>`'s capacity gate cannot pass (its
+  kit's tier: ...)"), as its tests would wait there on a t3-capacity that never says OK. Other items go as before. A T3 too old
   to say (no `capacityTier`) is placed as before. This machine's gate is its `capacity` rule (below).
+- Windows (tier `windows`): no kit exists for it, by design, so no gate waits there and free memory alone decides, for
+  writers too. The check above runs on its reading as on any other (no `memoryFloorMb`: `memory.floorMb`; no
+  `capacityMb`: the kind's cost, so no start goes unpriced), then that machine's T3 asks its own slot rule. The reading
+  must be fresh: one older than 120 s by its own time (`sampledAt`), with no time, or from a clock more than 60 s ahead
+  starts no writer and no `capacityMb` item, and one with no memory is never placed by count. T3's memory rule there is
+  full only in `agentSlots.mode: "enforce"`; the other modes know only `minFreeMemoryMb`. A new child there is told,
+  after its brief, that `t3-capacity` and `heavy` do not exist, to run only the tests it touched, one at a time, and to leave
+  whole-repo checks to CI. An item whose brief cannot do without a Linux command must say so with `needs: ["os:linux"]`:
+  the filler never guesses it from the text. A Windows T3 from before this tier says `none`, and stays refused.
 
 The item goes to the machine with the most memory left after its start (ties: the item's or the config's order),
 the machine is read again after each start here, and the run goes on until no ready item fits. A machine whose

@@ -40,6 +40,25 @@ const kitIn = (dir: string, body: string) => {
 const realRunner = ProcessRunner.layer.pipe(Layer.provide(NodeServices.layer));
 const askReal = (path: string) => KitFacts.askKit(path, UID, ASK).pipe(Effect.provide(realRunner));
 
+it.effect(
+  "Windows has a tier of its own and no kit; a system whose kit is missing keeps none",
+  () =>
+    Effect.gen(function* () {
+      const readOn = (platform: NodeJS.Platform) =>
+        KitFacts.KitFacts.use((kit) =>
+          Effect.all({ reading: kit.reading(["agent-writer"]), answer: kit.ask(ASK) }),
+        ).pipe(
+          Effect.provide(KitFacts.layer.pipe(Layer.provide(NodeServices.layer))),
+          Effect.provideService(HostProcess.Platform, platform),
+        );
+      assert.deepStrictEqual(yield* readOn("win32"), {
+        reading: { costs: {}, tier: "windows" },
+        answer: { type: "absent" },
+      });
+      assert.strictEqual((yield* readOn("freebsd")).reading.tier, "none");
+    }),
+);
+
 // quarantine: #1838 the host kit is a Linux program: the server asks it there only (KitFacts.layer),
 // and Windows has neither the owners and modes these tests set nor `#!/bin/sh` programs.
 describe.skipIf(HostProcess.Platform.defaultValue() === "win32")(

@@ -524,6 +524,7 @@ export type WaitForResult = typeof WaitForResult.Type;
 export const WaitListInput = Schema.Struct({
   scope: Schema.optionalKey(Schema.Literals(["thread", "project"])),
   includeEnded: Schema.optionalKey(Schema.Boolean),
+  supervisor: Schema.optionalKey(Schema.Boolean),
 });
 export type WaitListInput = typeof WaitListInput.Type;
 
@@ -670,7 +671,11 @@ export const WaitListResult = Schema.Struct({
       pullRequests: Schema.Array(WaitArmedPullRequest),
     }),
   ),
-  /** Fork (issue 1627): what the supervisor judged about this thread (its project's, with scope "project") and whom it told. */
+  /** Fork (issue 2849): how many rows `supervisor` would hold; `stale` as there. */
+  supervisorRows: Schema.optionalKey(
+    Schema.Struct({ count: NonNegativeInt, stale: Schema.optionalKey(Schema.Boolean) }),
+  ),
+  /** Fork (issue 1627): what the supervisor judged about this thread (its project's, with scope "project") and whom it told. Only when asked for (`supervisor: true`). */
   supervisor: Schema.optionalKey(ForkSupervisorDryRun),
 });
 export type WaitListResult = typeof WaitListResult.Type;
