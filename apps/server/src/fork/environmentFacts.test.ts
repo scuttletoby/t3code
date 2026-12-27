@@ -209,6 +209,8 @@ it.effect("on Windows hostResources is Node's available memory, and when it was 
           Layer.succeed(WindowsFixedDrives.NativeModulePath, null),
           Layer.succeed(HostResources.HostSystemProbes, {
             ...HostResources.HostSystemProbes.defaultValue(),
+            statfs: () => Promise.resolve({ blocks: 4, bsize: 4096, bavail: 2 }),
+            realpath: (path) => Promise.resolve(path),
             totalmem: () => 16 * 1024 ** 3,
             freemem: () => 3 * 1024 ** 3,
           }),
@@ -223,11 +225,11 @@ it.effect("on Windows hostResources is Node's available memory, and when it was 
         ),
       ),
     );
-    const sample = yield* Effect.forkChild(
-      HostResources.HostResources.use((resources) => resources.read).pipe(Effect.provide(windows)),
-    );
-    yield* TestClock.adjust(Duration.seconds(3));
-    const read = yield* Fiber.join(sample);
+    const read = yield* Effect.gen(function* () {
+      const sample = yield* Effect.forkChild((yield* HostResources.HostResources).read);
+      yield* TestClock.adjust(Duration.millis(200)); // its two CPU readings
+      return yield* Fiber.join(sample);
+    }).pipe(Effect.provide(windows));
     expect(read.availableMemoryBytes).toBe(3 * 1024 ** 3);
     expect(read.sampledAt).toBeGreaterThanOrEqual(1_800_000_000_000);
   }),

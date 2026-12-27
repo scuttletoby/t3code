@@ -83,11 +83,9 @@ const acceptsPending = (facts: Readonly<Record<string, unknown>>): boolean =>
   Array.isArray(facts.accepts) && facts.accepts.includes("pending");
 
 /**
- * What the kit's `heavy facts` answers say beyond one ask, for a slot filler on another machine.
- * `tier`: the capacity rule's tier there (`full`, `machine`, or `basic`, where t3-capacity never
- * says OK, or `macos`); `windows` on Windows, which has no kit by design: there free memory alone
- * decides (the slot filler's own check, then this gate's rule); `none` where the kit is missing (a
- * fault on Linux and macOS); `unknown` when no answer says it (a kit not run, broken or older).
+ * What `heavy facts` says beyond one ask, for a filler elsewhere. `tier`: the capacity rule's (`full`,
+ * `machine`, `macos`, or `basic`: never OK); `windows`: no kit by design, free memory alone decides;
+ * `none`: the kit is missing; `unknown`: no answer says it (a kit not run, broken or older).
  */
 export interface KitReading {
   readonly costs: Readonly<Record<string, number>>;
