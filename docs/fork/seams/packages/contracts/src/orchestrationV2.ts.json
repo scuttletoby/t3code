@@ -3,13 +3,8 @@
   "added": [
     "mcpProfile: Schema.optionalKey(Schema.Record(Schema.String, Schema.Unknown)), // Fork: the parent's MCP profile",
     "if (isAssistantSender(message)) return withAssistantNote(message, text); // Fork: assistant",
-    "import { isAssistantSender, withAssistantNote } from \"./forkAssistantSender.ts\"; // Fork: the assistant sender note"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "facts: Schema.optional(Schema.Record(Schema.String, Schema.String)), // Fork: watch changes by kind",
-      "queuedWaits: Schema.optional(Schema.Array(Schema.String)), // Fork: grouped busy thread notices"
-    ]
-  }
+    "import { isAssistantSender, withAssistantNote } from \"./forkAssistantSender.ts\"; // Fork: the assistant sender note",
+    "facts: Schema.optional(Schema.Record(Schema.String, Schema.String)), // Fork: watch changes by kind",
+    "queuedWaits: Schema.optional(Schema.Array(Schema.String)), // Fork: grouped busy thread notices"
+  ]
 }

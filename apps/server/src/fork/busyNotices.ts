@@ -1,0 +1,261 @@
+import {
+  type OrchestrationV2ConversationMessage as Message,
+  type OrchestrationV2DomainEvent,
+  type OrchestrationV2ExecutionNode,
+  type OrchestrationV2Notification as Notification,
+  type OrchestrationV2Run as Run,
+  type OrchestrationV2RunAttempt,
+  type OrchestrationV2ServerCommand,
+  type OrchestrationV2ThreadProjection,
+  type OrchestrationV2TurnItem,
+  PROVIDER_SEND_TURN_MAX_INPUT_CHARS,
+  type PullRequestDetail,
+  type ThreadPullRequestLink,
+} from "@t3tools/contracts";
+import { expandAssistantCitationsForProvider } from "@t3tools/shared/assistantCitations";
+import type { OrchestratorDispatchError } from "../orchestration-v2/Orchestrator.ts";
+import type * as DateTime from "effect/DateTime";
+import * as Effect from "effect/Effect";
+import {
+  changeLines,
+  combinePullRequestWatchWakes,
+  type PullRequestWatchReport,
+  type PullRequestWatchWake,
+  WATCHING_CLOSING,
+} from "../orchestration-v2/pullRequestWatch.ts";
+import { threadPullRequestKeysEqual } from "../sourceControl/threadPullRequests.ts";
+
+type Monitor = Extract<Notification["source"], { kind: "monitor" }>;
+type Stamp = NonNullable<Monitor["pullRequest"]>;
+type Group = Message & {
+  notification: Notification & { source: Monitor & { queuedWaits: readonly string[] } };
+};
+type Projection = Pick<OrchestrationV2ThreadProjection, "messages" | "thread">;
+type Emit = (
+  event: Omit<OrchestrationV2DomainEvent, "id">,
+) => Effect.Effect<unknown, OrchestratorDispatchError>;
+
+export function grouped(message: Message | undefined): message is Group {
+  const source = message?.notification?.source;
+  return source?.kind === "monitor" && source.queuedWaits !== undefined;
+}
+
+export function isWatch(notification: Notification | undefined) {
+  return notification?.source.kind === "monitor" && notification.source.pullRequest !== undefined;
+}
+
+export function hasWaits(projection: Projection, run: Run) {
+  const message = projection.messages.find((item) => item.id === run.userMessageId);
+  return grouped(message) && message.notification.source.queuedWaits.length > 0;
+}
+
+export function noticesLast(ordered: Run[], messages: readonly Message[]) {
+  const ids = new Set(messages.filter(grouped).map((message) => message.id));
+  if (ids.size)
+    ordered.sort((a, b) => Number(ids.has(a.userMessageId)) - Number(ids.has(b.userMessageId)));
+}
+
+const oneLine = (text: string) => text.replace(/\s+/gu, " ").trim();
+
+// A watch reports deltas. A conflict can arrive while a failed check still needs fixing.
+export function watchSection(
+  link: Pick<ThreadPullRequestLink, "number" | "url">,
+  detail: Pick<PullRequestDetail, "baseBranch" | "checks">,
+  report: PullRequestWatchReport,
+) {
+  const { next, changes, exhausted } = report;
+  const context = {
+    baseBranch: detail.baseBranch,
+    commit: next.headSha ? ` on ${next.headSha.slice(0, 7)}` : "",
+  };
+  const facts: Record<string, string> = {};
+  for (const change of changes)
+    facts[change.kind] = oneLine(changeLines(change, context).join(" "));
+  if (next.failedChecks.length && !facts["checks-finished"]) {
+    const failed = detail.checks.filter(
+      (check) => check.status === "failure" || check.status === "cancelled",
+    );
+    facts["checks-failed"] = oneLine(
+      changeLines({ kind: "checks-failed", failed }, context).join(" "),
+    );
+  }
+  if (next.conflicting) facts.conflicting = `Conflicts with ${detail.baseBranch}.`;
+  if (next.rebaseRequired) facts["needs-rebase"] = `Rebase onto ${detail.baseBranch} required.`;
+  if (next.awaitingApproval?.length && !facts["checks-awaiting-approval"]) {
+    facts["checks-awaiting-approval"] = `Awaiting approval: ${next.awaitingApproval.join(", ")}`;
+  }
+  if (exhausted)
+    facts.ended = "Stopped watching after repeated comments. Call watch_pull_request to resume.";
+  const failed =
+    next.failedChecks.length > 0 ||
+    next.conflicting ||
+    next.rebaseRequired ||
+    facts["merge-queue-removed"];
+  return {
+    facts,
+    text: `Pull request #${link.number} (${link.url})`,
+    summary: `#${link.number}: ${Object.keys(facts).join(", ").replaceAll("-", " ")}`,
+    outcome: failed
+      ? ("failed" as const)
+      : next.passed
+        ? ("completed" as const)
+        : ("updated" as const),
+  };
+}
+
+function stamps(source: Monitor) {
+  return source.pullRequest ? [source.pullRequest, ...(source.otherPullRequests ?? [])] : [];
+}
+
+function render(requests: readonly Stamp[], queuedWaits: readonly string[]) {
+  const wakes: PullRequestWatchWake[] = requests.map(({ section }) => {
+    const { text, summary, outcome, facts } = section!;
+    return {
+      text: oneLine([text, ...Object.values(facts ?? {})].join(" ")),
+      notification: { source: { kind: "monitor" }, summary, outcome },
+    };
+  });
+  const watching = requests.findLastIndex((stamp) => !stamp.watchEnded);
+  if (watching >= 0) {
+    const wake = wakes[watching]!;
+    wakes[watching] = { ...wake, text: `${wake.text} ${WATCHING_CLOSING}` };
+  }
+  if (queuedWaits.length)
+    wakes.push({
+      text: queuedWaits.join("\n"),
+      notification: { source: { kind: "monitor" }, summary: "Wait ended", outcome: "completed" },
+    });
+  const [first, ...others] = requests;
+  const combined = combinePullRequestWatchWakes([wakes[0]!, ...wakes.slice(1)]);
+  return {
+    text: combined.text.replaceAll("\n\n", "\n"),
+    notification: {
+      ...combined.notification,
+      source: {
+        kind: "monitor" as const,
+        queuedWaits,
+        ...(first && { pullRequest: first }),
+        ...(others.length && { otherPullRequests: others }),
+      },
+    },
+  };
+}
+
+export function queued(notification: Notification | undefined, text: string) {
+  const source = notification?.source;
+  if (!notification || source?.kind !== "monitor") return {};
+  if (source.queuedWaits?.length && !source.pullRequest) return render([], source.queuedWaits);
+  if (!source.pullRequest) return {};
+  const { outcome, summary } = notification;
+  const requests = stamps(source);
+  if (requests.length > 1 && requests.some((stamp) => !stamp.section)) return {};
+  return render(
+    requests.map((stamp) => ({ ...stamp, section: stamp.section ?? { text, outcome, summary } })),
+    [],
+  );
+}
+
+export function refresh(
+  message: Group,
+  projection: Projection,
+  stale: (projection: Projection, stamp: Stamp) => boolean,
+) {
+  const source = message.notification.source;
+  const requests = stamps(source);
+  const current = requests.filter((stamp) => !stale(projection, stamp));
+  if (current.length === requests.length) return undefined;
+  return { ...message, ...render(current, source.queuedWaits) };
+}
+
+export const fold = Effect.fn("BusyNotices.fold")(function* (
+  projection: Pick<OrchestrationV2ThreadProjection, "messages" | "runs">,
+  incoming: Message,
+  emit: Emit,
+) {
+  if (!grouped(incoming)) return false;
+  const queuedIds = new Set(
+    projection.runs.filter((run) => run.status === "queued").map((run) => run.userMessageId),
+  );
+  const target = projection.messages.findLast(
+    (message) => queuedIds.has(message.id) && grouped(message),
+  );
+  if (!grouped(target)) return false;
+  const source = incoming.notification.source;
+  const previous = target.notification.source;
+  const requests = stamps(previous);
+  for (const stamp of stamps(source)) {
+    const index = requests.findIndex((other) => threadPullRequestKeysEqual(other, stamp));
+    if (index < 0) {
+      requests.push(stamp);
+      continue;
+    }
+    const old = requests[index]!;
+    const prior = old.section?.facts;
+    const section = stamp.section!;
+    const facts = { ...section.facts };
+    if (old.watchStartedAt === stamp.watchStartedAt && prior) {
+      if (prior.remarks) facts.remarks = [prior.remarks, facts.remarks].filter(Boolean).join(" ");
+      if (!stamp.watchEnded && prior["merge-queue-removed"])
+        facts["merge-queue-removed"] ??= prior["merge-queue-removed"];
+    }
+    requests[index] = {
+      ...stamp,
+      ...(facts.remarks && { headSha: null }),
+      section: { ...section, facts },
+    };
+  }
+  const updated = render(requests, [...previous.queuedWaits, ...source.queuedWaits]);
+  // Spill into another queued run rather than lose an action at the provider's input limit.
+  if (expandAssistantCitationsForProvider(updated.text).length > PROVIDER_SEND_TURN_MAX_INPUT_CHARS)
+    return false;
+  yield* emit({
+    type: "message.updated",
+    threadId: target.threadId,
+    runId: target.runId!,
+    occurredAt: incoming.createdAt,
+    payload: { ...target, ...updated, updatedAt: incoming.createdAt },
+  });
+  return true;
+});
+
+type Send = Extract<OrchestrationV2ServerCommand, { type: "message.dispatch" }>;
+export const silentStart = (command: Send) =>
+  command.creationSource === "server" &&
+  command.dispatchMode.type === "defer_start" &&
+  command.messageId.startsWith("message:slot-filler-start:");
+
+// An idle local parent needs a run to own the child. Finish that run at release without starting a provider.
+export const finishStart = Effect.fn("BusyNotices.finishStart")(function* (
+  state: {
+    run: Run;
+    attempt: OrchestrationV2RunAttempt;
+    rootNode: OrchestrationV2ExecutionNode;
+    preparationItem: Extract<OrchestrationV2TurnItem, { type: "command_execution" }>;
+  },
+  now: DateTime.Utc,
+  emit: Emit,
+) {
+  const { run, attempt, rootNode, preparationItem } = state;
+  if (
+    run.workspacePreparation ||
+    !run.userMessageId.startsWith(`message:slot-filler-start:${run.threadId}:`)
+  )
+    return false;
+  const event = {
+    threadId: run.threadId,
+    runId: run.id,
+    nodeId: rootNode.id,
+    providerInstanceId: run.providerInstanceId,
+    occurredAt: now,
+  };
+  const done = { status: "completed" as const, completedAt: now };
+  yield* emit({ ...event, type: "run-attempt.updated", payload: { ...attempt, ...done } });
+  yield* emit({ ...event, type: "node.updated", payload: { ...rootNode, ...done } });
+  yield* emit({
+    ...event,
+    type: "turn-item.updated",
+    payload: { ...preparationItem, ...done, title: "Slot filler", exitCode: 0, updatedAt: now },
+  });
+  yield* emit({ ...event, type: "run.updated", payload: { ...run, ...done } });
+  return true;
+});

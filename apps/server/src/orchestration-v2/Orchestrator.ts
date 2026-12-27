@@ -273,6 +273,7 @@ import { planThreadDeletion } from "./ThreadDeletion.ts";
 import type * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
 import * as ServerSettings from "../serverSettings.ts";
 import { limitRecoveryCommand } from "./usageLimitRecovery.ts";
+import * as Notices from "../fork/busyNotices.ts";
 import * as ForkRemoteParentRunRecord from "../fork/remoteParentRunRecord.ts"; // Fork: a remote task under the settled run
 import * as ForkLimitReport from "../fork/limitReportDelivery.ts"; // Fork: a usage limit stop is reported once
 import * as ForkThreadQueueGate from "../fork/threadQueueGate.ts"; // Fork: an owner's sends run first and alone
@@ -1410,6 +1411,7 @@ function pullRequestWatchWakeAwaitsRead(
   run: OrchestrationV2Run,
 ): boolean {
   // Sections already stale are dropped when the wake starts, so only the others decide.
+  if (Notices.hasWaits(projection, run)) return false;
   const stamps = monitorPullRequestStamps(
     projection.messages.find((message) => message.id === run.userMessageId)?.notification?.source,
   ).filter((stamp) => !isStalePullRequestWatchStamp(projection, stamp));
@@ -1435,6 +1437,7 @@ function isStalePullRequestWatchWake(
   projection: Pick<OrchestrationV2ThreadProjection, "thread" | "messages">,
   run: OrchestrationV2Run,
 ): boolean {
+  if (Notices.hasWaits(projection, run)) return false;
   const stamps = monitorPullRequestStamps(
     projection.messages.find((message) => message.id === run.userMessageId)?.notification?.source,
   );
@@ -1453,6 +1456,8 @@ function currentPullRequestWatchWake(
 ): OrchestrationV2ConversationMessage | undefined {
   const message = projection.messages.find((candidate) => candidate.id === run.userMessageId);
   const stamps = monitorPullRequestStamps(message?.notification?.source);
+  if (Notices.grouped(message))
+    return Notices.refresh(message, projection, isStalePullRequestWatchStamp);
   if (message === undefined || stamps.length < 2) return undefined;
   const current = stamps.filter((stamp) => !isStalePullRequestWatchStamp(projection, stamp));
   const [first, ...rest] = current;
@@ -5200,6 +5205,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         watchStartedAt: entry.startedAt,
         headSha: entry.includesRemarks === true ? null : (entry.watch?.headSha ?? null),
         ...(entry.watch === null ? { watchEnded: true } : {}),
+        ...(sections?.[index]?.facts && { section: sections[index] }),
         ...(entries.length > 1 && sections?.[index] !== undefined
           ? { section: sections[index] }
           : {}),
@@ -9312,6 +9318,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         (command.notification?.source.kind === "monitor" &&
           command.notification.source.pullRequest !== undefined));
     if (
+      !Notices.isWatch(command.notification) &&
       !freshContext &&
       // A steer follow-up was declined by the active turn; steering it again loses it.
       command.steerFollowUpOfRunId === undefined &&
@@ -9628,6 +9635,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
           cause: `Thread ${command.threadId} has a pending merge-back transfer; queued merge-back consumption is not implemented yet.`,
         });
       }
+      if (Notices.silentStart(command)) return;
       const queueProviderThread =
         activeProviderThread ??
         projection.providerThreads.find(
@@ -9887,7 +9895,9 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         updatedAt: now,
         ...(delegatedCompletion === undefined ? {} : { delegatedCompletion }),
         ...(notification === undefined ? {} : { notification }),
+        ...Notices.queued(notification, dispatchText),
       };
+      if (yield* Notices.fold(projection, message, emit(events, command))) return;
       const emitEvent = emit(events, command);
       if (targetProviderThread === undefined) {
         yield* emitEvent({
@@ -15091,6 +15101,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         });
       }
       const now = yield* DateTime.now;
+      if (yield* Notices.finishStart(state, now, emit(events, command))) return;
       const checkpointCwd = yield* resolveCheckpointCwd(
         projection.thread,
         state.run.modelSelection,
@@ -19625,6 +19636,7 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
       Effect.filterOrFail(
         (planned) =>
           planned.events.length > 0 ||
+          (command.type === "message.dispatch" && Notices.silentStart(command)) ||
           // A pending restart may already have a stop marker from another command.
           pendingRestartStop !== undefined ||
           isUnobservedAcknowledgement(command) ||
