@@ -1957,6 +1957,26 @@ def live_tickets(d, prune):
     return out
 
 
+def held_for(queue_dir, scope):
+    """`heavy reservation`: (the live ticket that holds memory for the job in `scope`, or None, and then why). Read only,
+    without the lock. Only an admitted ticket a process still holds, of this version, that names the scope, in a
+    folder only this user can change: anything else is no reservation, never a guess."""
+    try:
+        for folder in (os.path.dirname(queue_dir), queue_dir):
+            st = os.lstat(folder)
+            if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid() or st.st_mode & 0o022:
+                return None, 'the queue folder is not one that only this user can change'
+        found = live_tickets(queue_dir, prune=False)
+    except FileNotFoundError:
+        return None, 'no queue folder: no queued job runs'
+    except OSError as e:
+        return None, f'the queue cannot be read ({e.strerror})'
+    for t in found:
+        if t.note is None and t.state == 'admitted' and t.data.get('scope') == scope:
+            return t, None
+    return None, '; '.join(['no live ticket names this scope'] + [t.note for t in found if t.note])
+
+
 def _parse(name, raw):
     try:
         data = json.loads(raw.decode('utf-8'))
