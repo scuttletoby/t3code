@@ -1,0 +1,11 @@
+{
+  "why": "For #2809, bundle the test archive’s real SSH helper once per fixture so every ownership poll can run it without loading the entire source dependency tree. Remove these lines with forkBundleHelper.ts when the upstream launcher fixture no longer needs bundling.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "const bundle = NodeURL.fileURLToPath(new URL(\"./forkBundleHelper.ts\", import.meta.url));",
+      "NodeChildProcess.execFileSync(process.execPath, [bundle], { cwd: home });"
+    ]
+  }
+}
