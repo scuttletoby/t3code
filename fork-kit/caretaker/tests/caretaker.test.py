@@ -1068,7 +1068,10 @@ class UserInstall(unittest.TestCase):
         self.assertIn('still running', self.out.getvalue())
         self.assertIn('(pid 77)', self.out.getvalue())
         self.assertIn(['systemctl', '--user', 'start', '--no-block', 'caretaker-report.service'], self.calls)
-        self.assertTrue(os.path.exists(os.path.join(self.m.UNITS, 'caretaker-report.timer')))
+        timer_path = os.path.join(self.m.UNITS, 'caretaker-report.timer')
+        self.assertTrue(os.path.exists(timer_path))
+        with open(timer_path, encoding='utf-8') as f:
+            self.assertIn('OnUnitInactiveSec=3min\n', f.read())
         # run again once the key is pinned: the old run's state is not taken for the new run; the key is made once
         self.answers[('systemctl', '--user', 'show')] = [
             (0, unit('failed', 'exit-code', 255, 0, 'a')), (0, unit('failed', 'exit-code', 255, 0, 'a')),
