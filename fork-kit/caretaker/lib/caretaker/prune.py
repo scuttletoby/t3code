@@ -356,24 +356,50 @@ def tag_date(gh, repo, sha, typ, dates):
     return dates[sha]
 
 
+def _pin_paths(pattern):
+    """Like glob (non-recursive), but a directory we cannot list must not silently lose some of the pins."""
+    folder, part = os.path.split(pattern)
+    parents = _pin_paths(folder) if glob.has_magic(folder) else [folder]
+    for parent in parents:
+        if not glob.has_magic(part):
+            path = os.path.join(parent, part)
+            try:
+                os.lstat(path)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            yield path
+            continue
+        try:
+            entries = os.listdir(parent or '.')
+        except NotADirectoryError:
+            continue
+        for name in sorted(fnmatch.filter(entries, part)):
+            if part.startswith('.') or not name.startswith('.'):
+                yield os.path.join(parent, name)
+
+
 def local_pin_text(globs, names=(), max_age_s=None, now=None):
     """The pinned text on this machine: each file a glob in `globs` matches, whole, and the path of each entry a
-    glob in `names` matches (a kit installer keeps every installed release in <libexec>/versions/<sha>/, so the
+    glob in `names` matches (a kit installer keeps installed releases in <libexec>/versions/<sha>/, so the
     folder name is the pin). Raises OSError when any one glob matches nothing (a moved file or a typo must not read
     as "nothing pinned there"), a `globs` match is a folder (only its name would be read, not what it holds), a
     file is not read, or, with max_age_s, a file is older than that (a machine that stopped reporting)."""
-    texts, n, now = [], 0, time.time() if now is None else now
+    texts, n, name_bytes = [], 0, 0
+    now = time.time() if now is None else now
     for g, whole in [(g, True) for g in globs] + [(g, False) for g in names]:
-        paths = sorted(glob.glob(os.path.expanduser(g)))
-        if not paths:
-            raise OSError(f'{g} matched nothing')
-        for path in paths:
+        matched = False
+        for path in _pin_paths(os.path.expanduser(g)):
+            matched = True
+            if not whole:
+                # The file cap bounds opens and whole-file reads. Names cost only their text, like command output.
+                name_bytes += len(os.fsencode(path)) + 1
+                if name_bytes > MAX_PIN_FILES * MAX_BLOB:
+                    raise OSError('too much pinned path text')
+                texts.append(path)
+                continue
             n += 1
             if n > MAX_PIN_FILES:
                 raise OSError(f'more than {MAX_PIN_FILES} pinned files')
-            if not whole:
-                texts.append(path)
-                continue
             if os.path.isdir(path):
                 raise OSError(f'{path} is a folder (list its files, or name it under "names")')
             st = os.stat(path)
@@ -383,6 +409,8 @@ def local_pin_text(globs, names=(), max_age_s=None, now=None):
                 raise OSError(f'{path} is older than {max_age_s // 3600:g} hours')
             with open(path, encoding='utf-8', errors='replace') as f:
                 texts.append(f.read())
+        if not matched:
+            raise OSError(f'{g} matched nothing')
     return '\n'.join(texts)
 
 

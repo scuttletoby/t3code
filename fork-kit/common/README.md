@@ -167,7 +167,7 @@ SHA`, as root:
 4. **record**: `installed.tsv`, what `self-check` compares.
 
 Safe to run again (nothing changes), and to stop at any step (the next run finishes it); one installer at a time
-(`<etc>/install.lock`, `uninstall` too). Old version folders stay: a run of the kit may still be using one
+(`<etc>/install.lock`, `uninstall` too). Old version folders stay by default because a run may still be using one
 (installing the same release over a changed copy swaps in the same code). `uninstall` puts back what `KEEP_OLD`
 kept last (`replaced/order`) over its link in one step, with the mode and owner the old file had, then removes the
 other links, the libexec folder, the installer's own link and the etc folder. Stopped before the libexec folder
@@ -185,6 +185,32 @@ locks. Updates go through the bootstrap.
 
 `bootstrap.sh --kit agent-guards|cleaner|clock|delegate-prepare|gardener|golive|heartbeat|playtest-web|schedule-kick|services|turn-end-guard|unit-watch|update-policy --repo OWNER/REPO --sha SHA [kit options]` checks the commit is on the protected
 release branch, downloads exactly that commit and runs the kit's installer; it passes on only the kit's own options.
+
+### Preview and limit installed versions on Linux
+
+The shared installers and the root `heavy-install` keep all releases by default. For example, run
+`fork-cleaner-install prune-versions --keep-newest 3` as root to list what would stay and go.
+Add `--apply` for one cleanup. For automatic cleanup after each successful install, put the positive
+integer alone in `<etc>/keep-newest` (for example `/etc/fork-cleaner/keep-newest`), a regular file owned
+by root and writable only by root. Remove that file to turn automatic cleanup off. A bad setting or
+failed cleanup prints a warning and leaves the completed install in place.
+
+Each run keeps the newest N folders by modification time, the current release and the last distinct
+release recorded in `installed.tsv`. An interrupted switch leaves the old record until installation
+finishes. Reinstalling the same release preserves its rollback. For an older record without a rollback,
+wait for an upgrade or pass `--keep-sha SHA` for the known rollback on that invocation. Repeat it to
+keep additional releases. Each retained folder still pins its release in caretaker.
+
+Only complete, unmodified installer copies qualify. Missing or inconsistent current and rollback state,
+an unreadable inventory or failure to inspect running processes or transient systemd units stops cleanup.
+The scan checks command lines, working directories, executables, open files and memory maps. A reference
+to a specific version keeps it. A command link or `current/` can refer to an older release after a
+switch, so an ambiguous reference keeps all versions of that kit. Run cleanup on the host with full
+process visibility and avoid starting jobs directly from old folders during cleanup.
+
+Apply takes the installer lock and makes a fresh plan. Each unused folder is renamed out of service
+before removal. A later apply finishes an interrupted removal. An install without the setting leaves
+published releases alone.
 
 ## Tests
 
