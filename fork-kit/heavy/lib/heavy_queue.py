@@ -2133,8 +2133,8 @@ def step_runs(steps, kind, step):
 
 # ---------- giving back (#2850) ----------
 
-GROWTH_MIN_RUNS = 5         # a step or kind needs this many ended runs before its history says what a job still grows
-UNKNOWN_SETTLE_SECONDS = 1200   # a job without such a history holds its whole charge this long, then nothing more:
+GROWTH_MIN_RUNS = 5         # a step or kind needs this many successful runs to predict growth
+UNKNOWN_SETTLE_SECONDS = 1200   # with some successful runs but no prediction, hold the charge this long:
                                 # 95 % of the measured runs that used 1 GB or more had ended (and so peaked) by then
 _growth_cache = {}
 _declared_cache = {}
@@ -2143,10 +2143,11 @@ _margin_cache = {}
 
 def growth_runs(state_dir):
     """{kind: [(seconds, MB), ...], (kind, step): [...]}: every run in the measured history (heavy_measure.read_history,
-    lib/heavy_measure.py) that ended by itself (end "exited", any exit code), with the seconds until its peak (peakAtS
+    lib/heavy_measure.py) that exited successfully, with the seconds until its peak (peakAtS
     where the row has it, else the run's whole length: its peak came no later than its end) and the most it needed
-    (needMb, else peakMb). A stopped run is left out: it may have been stopped before its peak. None when the history
-    cannot be read or is not trusted. Kept per process while the files do not change."""
+    (needMb, else peakMb). A failed or stopped run can end before its peak. A holder for work outside its scope
+    deliberately exits nonzero. None when the history cannot be read or is not trusted.
+    Kept per process while the files do not change."""
     try:
         hm = kit_load.load('heavy_measure', 'lib/heavy_measure.py', __file__)
         stamp = []
@@ -2166,7 +2167,7 @@ def growth_runs(state_dir):
         return None
     out = {}
     for r in records:
-        if r.get('end') != 'exited':
+        if r.get('end') != 'exited' or r.get('code') != 0:
             continue
         mb = r.get('needMb') or r.get('peakMb')
         at = r.get('peakAtS') if type(r.get('peakAtS')) in (int, float) else r.get('seconds')
@@ -2184,16 +2185,17 @@ def still_owes(runs, age_s, used_mb, plain=True):
     """#2850: the MB a running job can still grow by its measured history (growth_runs: its step's runs when it has
     GROWTH_MIN_RUNS, else its kind's), or None: it owes its whole charge. At age_s seconds after its admission it
     can still reach the highest peak of the runs whose peak came later than that, x 1.15 rounded up to 128 MB (the
-    margin of every learned charge); less what it uses now. Without such a history, for a job older than every run of
-    it that peaked (it is no longer like them), or for a job whose memory its scope does not show (plain False: a
-    server kind charged by its declared size, or a job with labelled containers): its whole charge until
-    UNKNOWN_SETTLE_SECONDS, then nothing. An age that is not
-    known, or below 0 (a clock set back), is 0. A job that grows after it gave its part back shows that in the
-    machine's available memory at the next look (the margin, the pressure level and restartable jobs: README
-    "Giving back")."""
+    margin of every learned charge), less what it uses now. With no successful runs the job may only hold a place
+    for work elsewhere, so keep its charge until it exits. With some successes but too few, or past every peak,
+    keep the charge until UNKNOWN_SETTLE_SECONDS, then nothing. The same timeout applies when plain is False
+    (a server charged by its declared size or a job with labelled containers) and there are successful runs.
+    An unknown or negative age counts as 0. Growth after a job gives memory back shows up in the machine's
+    available memory at the next look (see README "Giving back")."""
+    if not runs:
+        return None
     if type(age_s) not in (int, float) or isinstance(age_s, bool) or not age_s > 0:
         age_s = 0
-    later = [mb for at, mb in runs if at > age_s] if plain and runs and len(runs) >= GROWTH_MIN_RUNS else []
+    later = [mb for at, mb in runs if at > age_s] if plain and len(runs) >= GROWTH_MIN_RUNS else []
     if later:
         return max(0, _learned(max(later)) - max(0, used_mb or 0))
     return 0 if age_s >= UNKNOWN_SETTLE_SECONDS else None

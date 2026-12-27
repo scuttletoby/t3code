@@ -1452,14 +1452,16 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
 
 - **Giving back (mode `real`, #2850).** A running job no longer holds its whole charge for its whole life, only what it
   can still grow at its age (the rule's `owesMb`, packages/shared/src/capacity/README.md), in the capacity check and
-  in the queue's own figures alike. The history is `measured.jsonl`: the runs of the job's step once it has 5 that
-  ended by themselves, else those of its kind (stopped runs never count: they may have ended before their peak). At
-  age A the job can still reach the highest peak (`needMb`) of the runs whose peak came after A (`peakAtS` where a
+  in the queue's own figures alike. Only runs in `measured.jsonl` that exited 0 count. The rule uses the job's step
+  once it has 5 such runs, else its kind. A job with no successful measurements keeps its charge until it exits.
+  To hold a place for work outside the job's scope, use a dedicated kind and exit nonzero. The holder's small
+  peak then never stands in for the work, even after 20 minutes or with an empty history.
+  At age A the job can still reach the highest peak (`needMb`) of the runs whose peak came after A (`peakAtS` where a
   row has it, else the run's whole length, since a peak never comes after the end), x 1.15 rounded up to 128 MB as
-  every learned charge, less what it uses now. A job with fewer runs, one older than every run of it that peaked, a
-  server kind charged by its declared size (its memory is mostly outside its scope) and a job with labelled
-  containers hold their whole charge for 20 minutes, then nothing: 95 % of the measured runs that used 1 GB or more
-  on the always-on host had ended, and so peaked, by then. A job just admitted, or not read yet, holds its whole
+  every learned charge, less what it uses now. With 1 to 4 successful runs, the job holds its whole charge for
+  20 minutes, then nothing. The same applies with 5 or more successes when the job is past every peak, is a server
+  charged by its declared size or has labelled containers. By 20 minutes, 95 % of the measured runs that used 1 GB
+  or more on the always-on host had ended and so had peaked. A job just admitted, or not read yet, holds its whole
   charge, so starts in a row never share one room. What protects the machine when a job grows after it gave its part
   back: the margin stays (no start ever takes available memory below it), the pressure level refuses every start once
   memory runs short, and the newest admitted job marked `--restartable` (a kind in `queue.restartableKinds`) gives way
