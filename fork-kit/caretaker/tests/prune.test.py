@@ -639,6 +639,66 @@ class Prune(unittest.TestCase):
         # a pass with nothing new reads its lists again with ETags and its tag dates from state: nothing is paid
         self.assertEqual(self.hub.calls['rest'] - before, 0)
 
+    def test_tag_pins_are_indexed_once_and_match_literal_suffixes(self):
+        # No left boundary. Only an ASCII letter or digit to the right disqualifies a name.
+        self.hub.tags = {f'v{i}': (sha(i), 'commit') for i in range(100)}
+        self.hub.tags.update({n: (sha(n), 'commit') for n in ('v1.2', 'v1.2/v3', 'v3+end!')})
+        text = ('prefixv1.2/v3! v4a v50 v6_ v7é V8 v9- ' + sha(10).upper() + ' a' + sha(11) + ' '
+                + sha(12) + 'F ' + 'AB' * 32 + ' v3+end!')
+        self.hub.pinned = {'.github/pins': text}
+        self.hub.released = []
+        c = self.cfg()
+        rp = c['repos'][0]['prune']
+        rp['branches'] = False
+        rp['tags'][0].update(order='name', keep=1)
+        search = prune.re.search
+        scans = []
+
+        def counted(pattern, value, *args, **kwargs):
+            if value == text:
+                scans.append(pattern)
+            return search(pattern, value, *args, **kwargs)
+
+        with mock.patch.object(prune.re, 'search', counted):
+            s = self.run_pass(cfg=c, write=False)
+        self.assertEqual(s['errors'], [])
+        self.assertLessEqual(len(scans), 2)
+        self.assertEqual(set(s['kept']), {'tag ' + n for n in (
+            'v1', 'v1.2', 'v1.2/v3', 'v3', 'v50', 'v6', 'v7', 'v9', 'v10', 'v3+end!', 'v99')})
+        self.assertEqual(len(s['planned']), len(self.hub.tags) - len(s['kept']))
+        self.hub.pinned = {}
+        self.assertEqual(len(self.run_pass(cfg=c, write=False)['planned']), len(self.hub.tags) - 1)
+
+    def test_tag_planning_timeout_discards_candidates_and_keeps_progress(self):
+        self.hub.tags['v0'] = (sha('t0'), 'tag')
+        c = self.cfg()
+        c['repos'][0]['prune']['tags'][0]['order'] = 'name'
+        self.run_pass(cfg=c)
+        # Cold cache. Expire during an annotated tag read, after another tag was already planned.
+        state = os.path.join(self.sd, 'prune-state.json')
+        data = prune._load(state, {})
+        data['peeled'] = {}
+        prune._save(state, data)
+        rest, current = self.hub.rest, [0]
+
+        def slow(method, path, *args, **kwargs):
+            if path.endswith('/git/tags/' + sha('t0')):
+                current[0] += 10000
+            return rest(method, path, *args, **kwargs)
+
+        with mock.patch.object(self.hub, 'rest', slow), mock.patch.object(
+                prune, 'monotonic', side_effect=lambda: current[0]):
+            s = self.run_pass(cfg=c)
+        self.assertIn('time limit', ' '.join(s['errors']))
+        self.assertTrue(any(x.startswith('heads/') for x in self.hub.deletes))
+        self.assertFalse(any(x.startswith('tags/') for x in self.hub.deletes))
+        self.assertFalse(any(x['ref'].startswith('tags/') for x in s['planned']))
+        self.assertIn(sha('t0'), prune._load(state, {})['peeled'])
+        self.run_pass(cfg=c)
+        self.assertIn('v0', self.hub.tags)
+        self.run_pass(cfg=c)
+        self.assertNotIn('v0', self.hub.tags)
+
     def test_machine_pins_sha_pins_and_releases_that_go(self):
         # pins on this machine: a rollback pin.json names v2's commit; an installed kit keeps versions/<commit>
         # of the annotated v0; a release family that deletes its Releases takes v1 and its Release
