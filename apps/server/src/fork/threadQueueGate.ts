@@ -67,6 +67,13 @@ export interface ThreadQueueGateShape {
     options?: { readonly heldFor?: RunId | undefined; readonly settles?: RunId | undefined },
   ) => Effect.Effect<void>;
   readonly isHeld: (threadId: ThreadId) => boolean;
+  /**
+   * The owner's queued send `messageId` is not ready: a held queue does not start it yet. One per
+   * thread, in memory: a restart forgets it, and the send then starts as it is.
+   */
+  readonly park: (threadId: ThreadId, messageId: string) => Effect.Effect<void>;
+  /** The parked send, if any, may start: the queue is asked again. */
+  readonly unpark: (threadId: ThreadId) => Effect.Effect<void>;
 }
 
 export const make = Effect.sync((): ThreadQueueGateShape => {
@@ -81,12 +88,14 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
   let owner: ThreadQueueOwner<never> | undefined;
   let startQueue: ((threadId: ThreadId) => Effect.Effect<void>) | undefined;
 
+  const parked = new Map<ThreadId, string>();
+
   const bump = (threadId: ThreadId) => {
     generation.set(threadId, (generation.get(threadId) ?? 0) + 1);
   };
 
   const passes: ThreadQueueGateShape["passes"] = (threadId, send, runs) =>
-    owner?.passes(threadId, send, runs) === true;
+    parked.get(threadId) !== send.userMessageId && owner?.passes(threadId, send, runs) === true;
 
   const holds = Effect.fn("ThreadQueueGate.holds")(function* (
     threadId: ThreadId,
@@ -95,7 +104,7 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     latest: OrchestrationV2Run | undefined,
   ) {
     const current = owner;
-    if (current === undefined || current.passes(threadId, send, runs)) return false;
+    if (current === undefined || passes(threadId, send, runs)) return false;
     if (held.has(threadId)) return true;
     const ended =
       latest !== undefined &&
@@ -128,6 +137,14 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     return held.has(threadId);
   });
 
+  // Off the caller: the start takes the thread's lock, and the caller may be an event handler.
+  const askQueue = (threadId: ThreadId) =>
+    Effect.suspend(() =>
+      startQueue === undefined
+        ? Effect.void
+        : Effect.asVoid(Effect.forkDetach(startQueue(threadId))),
+    );
+
   const release = Effect.fn("ThreadQueueGate.release")(function* (
     threadId: ThreadId,
     options?: { readonly heldFor?: RunId | undefined; readonly settles?: RunId | undefined },
@@ -146,9 +163,7 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
     held.delete(threadId);
     bump(threadId);
     if (options?.settles !== undefined) decided.set(threadId, options.settles);
-    const start = startQueue;
-    // Off the caller: the start takes the thread's lock, and the caller may be an event handler.
-    if (start !== undefined) yield* Effect.forkDetach(start(threadId));
+    yield* askQueue(threadId);
   });
 
   const onBlocked = Effect.fn("ThreadQueueGate.onBlocked")(function* (
@@ -218,6 +233,9 @@ export const make = Effect.sync((): ThreadQueueGateShape => {
       }),
     release,
     isHeld: (threadId) => held.has(threadId),
+    park: (threadId, messageId) => Effect.sync(() => void parked.set(threadId, messageId)),
+    unpark: (threadId) =>
+      Effect.suspend(() => (parked.delete(threadId) ? askQueue(threadId) : Effect.void)),
   };
 });
 
