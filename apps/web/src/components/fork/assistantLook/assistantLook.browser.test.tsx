@@ -511,6 +511,28 @@ describe("assistant texting look", () => {
     expect(assistantBox.right).toBeLessThan(rowBox.right);
   });
 
+  it("with a color theme chosen, the bubbles take the theme's colors", async () => {
+    const root = document.documentElement;
+    const theme = {
+      "--app-theme-surface-raised": "rgb(1, 2, 3)",
+      "--app-theme-message-surface": "rgb(4, 5, 6)",
+    };
+    root.dataset.themeId = "ocean";
+    for (const [name, color] of Object.entries(theme)) root.style.setProperty(name, color);
+    try {
+      const id = thread("assistant");
+      await using screen = await renderTimeline(id, id, true);
+      expect(getComputedStyle(bubble(screen.container, ASSISTANT_ROW)).backgroundColor).toBe(
+        "rgb(1, 2, 3)",
+      );
+      const own = screen.container.querySelector(`${USER_ROW} [data-user-message-bubble]`)!;
+      expect(getComputedStyle(own).backgroundColor).toBe("rgb(4, 5, 6)");
+    } finally {
+      delete root.dataset.themeId;
+      for (const name of Object.keys(theme)) root.style.removeProperty(name);
+    }
+  });
+
   it("sits the cards the assistant shows (a visual, a plan) in its column with the face, without a bubble", async () => {
     const id = thread("assistant");
     await using screen = await renderTimeline(id, id, true);
