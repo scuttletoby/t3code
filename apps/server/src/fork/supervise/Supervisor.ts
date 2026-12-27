@@ -25,6 +25,7 @@ import * as ProviderSessionManager from "../../orchestration-v2/ProviderSessionM
 import * as ProjectionStore from "../../orchestration-v2/ProjectionStore.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
 import * as PeerLinks from "../../peer/PeerLinks.ts";
+import * as ProcessRunner from "../../processRunner.ts";
 import * as PullRequestService from "../../pullRequest/PullRequestService.ts";
 import { forkParked } from "../../serverActivation.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -99,6 +100,50 @@ const HEARTBEAT_FILE = "supervisor-heartbeat.json";
 export const REPORT_CHECK_FILE = "supervisor-report-check.json";
 /** Pages of older comments read to find a named one; one not found by then is not called missing. */
 const COMMENT_PAGES = 10;
+// The issue tracker asks repository.issue (NOT_FOUND for a PR), and PR activity hides
+// minimized comments. Read just the unfiltered conversation metadata, including the viewer.
+const PULL_COMMENTS = `query ReportComments($owner: String!, $name: String!, $number: Int!, $before: String) {
+  viewer { login }
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      comments(last: 100, before: $before) {
+        totalCount
+        pageInfo { hasPreviousPage startCursor }
+        nodes { url createdAt author { login } }
+      }
+    }
+  }
+}`;
+const encodePullQuery = Schema.encodeEffect(Schema.fromJsonString(Schema.Json));
+const Login = Schema.Struct({ login: Schema.NonEmptyString });
+const PullComments = Schema.Struct({
+  viewer: Login,
+  repository: Schema.Struct({
+    pullRequest: Schema.Struct({
+      comments: Schema.Struct({
+        totalCount: Schema.Number,
+        pageInfo: Schema.Struct({
+          hasPreviousPage: Schema.Boolean,
+          startCursor: Schema.NullOr(Schema.NonEmptyString),
+        }),
+        nodes: Schema.Array(
+          Schema.Struct({
+            url: Schema.String.check(Schema.isPattern(/#issuecomment-\d+$/u)),
+            createdAt: Schema.NonEmptyString,
+            author: Schema.NullOr(Login),
+          }),
+        ),
+      }),
+    }),
+  }),
+});
+const decodePullComments = Schema.decodeUnknownOption(
+  Schema.fromJsonString(
+    Schema.Struct({ data: PullComments, errors: Schema.optional(Schema.Tuple([])) }),
+  ),
+);
+type PullPages = Map<string, typeof PullComments.Type | undefined>;
+
 /** The oldest owner events in the alerts file: fork-kit/heartbeat reads at most 64 KiB of it. */
 const MAX_ALERTS = 40;
 /** The heartbeat's promise: a tick at most this many intervals apart (a slow tick is no stop). */
@@ -165,6 +210,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const headLedger = yield* HeadLedger.HeadLedger;
   const pullRequestService = yield* PullRequestService.PullRequestService;
   const issues = yield* IssueService.IssueService;
+  const runner = yield* ProcessRunner.ProcessRunner;
   const promptIndex = yield* Effect.serviceOption(PromptIndex.PromptIndexService);
   // The server's one gate (`SlotGate.layer` memoizes): a wake of an idle thread takes a slot.
   const delivery = yield* WaitDelivery.make(yield* Effect.serviceOption(SlotGate.SlotGate));
@@ -484,6 +530,67 @@ export const make = Effect.fn("Supervisor.make")(function* (
     } satisfies PullRequestFacts;
   });
 
+  const readPullComment = Effect.fn("Supervisor.readPullComment")(function* (
+    ref: { readonly host: string; readonly scope: string; readonly key: string },
+    id: string,
+    pages: PullPages,
+  ) {
+    const [owner, name] = ref.scope.split("/");
+    const number = Number(ref.key);
+    if (!owner || !name || !Number.isSafeInteger(number) || number < 1) return undefined;
+    let before: string | null = null;
+    const seen = new Set<string>();
+    let expected: number | undefined;
+    for (let read = 0; read <= COMMENT_PAGES; read += 1) {
+      const stdin = yield* encodePullQuery({
+        query: PULL_COMMENTS,
+        variables: { owner, name, number, before },
+      });
+      const key = ref.host + stdin;
+      if (!pages.has(key)) {
+        const out = yield* runner.run({
+          command: "gh",
+          args: ["api", "graphql", "--hostname", ref.host, "--input", "-"],
+          cwd: config.stateDir,
+          timeout: Duration.seconds(15),
+          stdin,
+        });
+        const answer =
+          out.code === 0 && !out.timedOut && !out.stdoutTruncated && !out.stdoutInvalidUtf8
+            ? Option.getOrUndefined(decodePullComments(out.stdout))
+            : undefined;
+        pages.set(key, answer?.data);
+      }
+      const data = pages.get(key);
+      if (data === undefined) return undefined;
+      const login = data.viewer.login;
+      const { nodes, pageInfo, totalCount } = data.repository.pullRequest.comments;
+      expected ??= totalCount;
+      if (totalCount !== expected) return undefined;
+      for (const entry of nodes) {
+        if (entry.url.endsWith(`#issuecomment-${id}`)) {
+          return {
+            facts: {
+              found: true,
+              author: entry.author?.login ?? null,
+              createdAt: entry.createdAt,
+            } satisfies CommentFacts,
+            login,
+          };
+        }
+        seen.add(entry.url);
+      }
+      if (!pageInfo.hasPreviousPage) {
+        return seen.size === totalCount
+          ? { facts: { found: false } satisfies CommentFacts, login }
+          : undefined;
+      }
+      if (pageInfo.startCursor === null || pageInfo.startCursor === before) return undefined;
+      before = pageInfo.startCursor;
+    }
+    return undefined;
+  });
+
   /**
    * A comment the report names by URL, and the login this machine reads it as. A URL no tracker
    * here reads, or a comment beyond the pages read, gives no facts.
@@ -491,25 +598,33 @@ export const make = Effect.fn("Supervisor.make")(function* (
   const readComment = Effect.fn("Supervisor.readComment")(function* (
     projectId: string,
     comment: { readonly id: string; readonly url: string },
+    pages: PullPages,
   ) {
-    // GitHub keeps a pull request's conversation as its issue's comments.
-    const issueUrl = comment.url.split("#")[0]!.replace(/\/pull\/(\d+)/u, "/issues/$1");
+    const parent = comment.url.split("#")[0]!;
+    const issueUrl = parent.replace(/\/pull\/(\d+)/u, "/issues/$1");
     const resolved = yield* Effect.option(issues.resolveUrl(issueUrl, ProjectId.make(projectId)));
     if (Option.isNone(resolved)) return undefined;
     const { projectId: owner, tracker, host, scope, key } = resolved.value;
     const ref = { projectId: owner, tracker, host, scope, key };
+    if (tracker === "github" && parent !== issueUrl) {
+      return yield* readPullComment(ref, comment.id, pages);
+    }
     const detail =
       resolved.value.issue ??
-      (yield* issues.detail(ref).pipe(
+      (yield* issues.detail({ ...ref, refresh: true }).pipe(
         Effect.catchIf(
           (error) => error._tag === "IssueOperationError" && error.reason === "not-found",
           () => Effect.succeed(null),
         ),
       ));
-    if (detail === null) return { facts: { found: false } satisfies CommentFacts, login: null };
+    // GitHub also links PRs through /issues/N. A parent miss alone says nothing about a comment.
+    if (detail === null) {
+      return tracker === "github" ? yield* readPullComment(ref, comment.id, pages) : undefined;
+    }
     if (detail.commentsUnavailable === true) return undefined;
     const named = (entry: { readonly id: string; readonly url: string | null }) =>
       entry.id === comment.id || entry.url?.endsWith(`#issuecomment-${comment.id}`) === true;
+    const seen = new Set<string>();
     let page = { comments: detail.comments, nextCursor: detail.commentsCursor };
     for (let read = 0; ; read += 1) {
       const found = page.comments.find(named);
@@ -523,7 +638,9 @@ export const make = Effect.fn("Supervisor.make")(function* (
           login: detail.viewer,
         };
       }
+      for (const entry of page.comments) seen.add(entry.id);
       if (page.nextCursor === null) {
+        if (seen.size !== detail.commentCount) return undefined;
         return { facts: { found: false } satisfies CommentFacts, login: detail.viewer };
       }
       if (read === COMMENT_PAGES) return undefined;
@@ -570,9 +687,10 @@ export const make = Effect.fn("Supervisor.make")(function* (
       if (report.trim() === "" || projectId === undefined) return skip();
       const pr = claims.pr === undefined ? undefined : yield* readPullRequest(projectId, claims.pr);
       const comments = new Map<string, CommentFacts>();
+      const pages: PullPages = new Map();
       let login: string | null = null;
       for (const comment of claims.comments) {
-        const read = yield* readComment(projectId, comment);
+        const read = yield* readComment(projectId, comment, pages);
         if (read === undefined) continue;
         comments.set(comment.id, read.facts);
         login ??= read.login;
