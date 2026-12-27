@@ -1730,6 +1730,7 @@ const OrchestrationV2NotificationOutcome = Schema.Literals([
 ]);
 /** One pull request's part of a wake, which stands alone once the others are outdated. */
 const PullRequestWakeSection = Schema.Struct({
+  facts: Schema.optional(Schema.Record(Schema.String, Schema.String)), // Fork: watch changes by kind
   text: Schema.String,
   outcome: OrchestrationV2NotificationOutcome,
   summary: TrimmedNonEmptyString,
@@ -1790,6 +1791,7 @@ export const OrchestrationV2NotificationSource = kindUnionWithFallback(
       ),
       /** The other pull requests one wake covers; outdated ones leave it before it starts. */
       otherPullRequests: Schema.optional(Schema.Array(MonitorPullRequestStamp)),
+      queuedWaits: Schema.optional(Schema.Array(Schema.String)), // Fork: grouped busy thread notices
     }),
     Schema.Struct({ kind: Schema.Literal("background_task") }),
     Schema.Struct({

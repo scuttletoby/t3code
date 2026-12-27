@@ -329,7 +329,7 @@ REFUSED_TEXT = ('**No report for head {head}:** git-clean refused the checkout\'
 
 
 def render(items, reason, why, merge_base, head, refused=False):
-    lines = [MARKER, '### Existing tests this pull request deletes, skips or weakens', '']
+    lines = [MARKER, '<!-- t3:report-only -->', '### Existing tests this pull request deletes, skips or weakens', '']
     if refused:
         lines += [REFUSED_TEXT.format(head=code(head[:12])), '', 'Report only: this never fails the pull request.']
         return '\n'.join(lines) + '\n'

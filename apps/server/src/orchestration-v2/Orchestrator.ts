@@ -15326,47 +15326,6 @@ const makeOrchestrator = Effect.fn("orchestrationV2.Orchestrator.layer")(functio
         now,
       });
     }
-    // A run whose attempt already ended has no turn left to take a steer, and nothing would end
-    // it: a parked steer would wait forever. Sending now closes it and starts this message.
-    // The command's read keeps live attempts only, so the ended one is read by its id.
-    const targetAttempt =
-      command.unattended !== true &&
-      target?.status === "running" &&
-      target.activeAttemptId !== null &&
-      !projection.providerTurns.some(
-        (turn) => turn.runAttemptId === target.activeAttemptId && turn.status === "running",
-      )
-        ? (yield* loadProjectionForCommand(command, ["attempts"], {
-            attemptIds: [target.activeAttemptId],
-          })).attempts[0]
-        : undefined;
-    if (
-      target !== undefined &&
-      targetAttempt !== undefined &&
-      targetAttempt.status !== "pending" &&
-      targetAttempt.status !== "running"
-    ) {
-      yield* emitEvent({
-        type: "run.updated",
-        threadId: command.threadId,
-        runId: queuedRun.id,
-        nodeId: queuedRootNode.id,
-        providerInstanceId: queuedRun.providerInstanceId,
-        occurredAt: now,
-        payload: { ...queuedRun, queuePosition: 1 },
-      });
-      const stops = !(yield* stopReachedRun(command, command.threadId, target.id));
-      return yield* stopRunForQueuedCommand({
-        command,
-        events,
-        effects,
-        projection,
-        queuedRunId: queuedRun.id,
-        targetRunId: stops ? target.id : undefined,
-        reason: "Closed a turn that had already ended to send a queued message",
-        now,
-      });
-    }
     // Skipping compaction starts the message as its own turn; steering would join the current one.
     if (queuedRun.freshContext === true) {
       return yield* new OrchestratorDispatchError({

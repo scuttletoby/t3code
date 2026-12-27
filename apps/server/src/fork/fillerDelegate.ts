@@ -1,7 +1,7 @@
 /**
  * Fork: POST/GET /api/fork/delegate start and list a parent's children for the slot filler through delegate_task
  * (docs/fork/README.md). A requestId is looked up before any refusal, so a retry returns its task. A start on a linked
- * machine wakes nobody (fillerParentRun.ts); one here wakes an idle parent, its run held until the child is in.
+ * machine wakes nobody (fillerParentRun.ts); a local start holds a run until the child is in.
  */
 import {
   AuthOrchestrationOperateScope,
@@ -81,7 +81,7 @@ const fillerNamespace = (threadId: string) => `slot_filler:${threadId}`;
 export const PARENT_RUN_TRIES = 20;
 /** The window the wake limits count in: a parent idle again in a later one can be woken again. */
 const WAKE_WINDOW_MS = 30 * 60 * 1000;
-/** The most wakes one start request sends in a window (each costs the parent a whole turn). The second is only sent
+/** The most wakes one start request sends in a window (an explicit wake costs a parent turn). The second is only sent
  * when the first one's run ended and nothing started. A message (notify) is always sent once. */
 export const START_WAKES_MAX = 2;
 
@@ -249,8 +249,9 @@ export interface FillerWorld {
     parent: FillerParent,
     requestId: string,
     text: string,
+    silent: boolean,
   ) => Effect.Effect<StartWake>;
-  /** Lets a held run take its turn. */
+  /** Releases the held run after delegation. */
   readonly release: (parent: FillerParent, runId: RunId) => Effect.Effect<void>;
   readonly pause: Effect.Effect<void>;
 }
@@ -339,7 +340,7 @@ export const runFillerStart = Effect.fn("FillerDelegate.start")(function* (
     }
     const idle = answer;
     const next = yield* Effect.acquireUseRelease(
-      world.wakeForStart(parent, input.requestId, wakeTextOf(input)),
+      world.wakeForStart(parent, input.requestId, wakeTextOf(input), !input.wake?.trim()),
       (woke) =>
         woke.type === "awake"
           ? Effect.map(delegate(), (given) => ({ given, again: true }))
@@ -995,11 +996,21 @@ const heldRunId = (run: { readonly id: RunId; readonly status: string } | undefi
 const wakeMessagePrefix = (threadId: ThreadId) => `message:slot-filler:${threadId}:`;
 
 /** A wake's ids: one per request and window, with a suffix for a start's later wakes. */
-const wakeIds = (parent: FillerParent, requestId: string, window: number, nth: number) => {
+const wakeIds = (
+  parent: FillerParent,
+  requestId: string,
+  window: number,
+  nth: number,
+  silent = false,
+) => {
   const key = `${requestId}:${window}${nth === 0 ? "" : `:again-${nth}`}`;
   return {
     commandId: CommandId.make(`slot-filler:wake:${parent.threadId}:${key}`),
-    messageId: MessageId.make(`${wakeMessagePrefix(parent.threadId)}${key}`),
+    messageId: MessageId.make(
+      silent
+        ? `message:slot-filler-start:${parent.threadId}:${key}`
+        : `${wakeMessagePrefix(parent.threadId)}${key}`,
+    ),
   };
 };
 
@@ -1108,7 +1119,8 @@ const letGoLeftHeld = (threads: Threads, inUse: InUse, threadId: ThreadId) =>
           (run) =>
             heldRunId(run) !== null &&
             run.workspacePreparation === undefined &&
-            run.userMessageId.startsWith(wakeMessagePrefix(threadId)) &&
+            (run.userMessageId.startsWith(wakeMessagePrefix(threadId)) ||
+              run.userMessageId.startsWith(`message:slot-filler-start:${threadId}:`)) &&
             !inUse.has(run.userMessageId) &&
             !inUse.has(run.id),
         ),
@@ -1269,19 +1281,23 @@ const makeWorld = (
     Effect.orElseSucceed(() => "failed" as const),
   ),
   wakeForStart: Effect.fn("FillerDelegate.wakeForStart")(
-    function* (parent: FillerParent, requestId: string, text: string) {
+    function* (parent: FillerParent, requestId: string, text: string, silent: boolean) {
       const window = Math.floor((yield* Clock.currentTimeMillis) / WAKE_WINDOW_MS);
       const { thread, runs } = yield* threads.getThreadRecords(parent.threadId, ["runs"]);
       // A wake of the window before that still queues or runs is this start's wake: no second one beside it.
       for (let nth = 0; nth < START_WAKES_MAX; nth += 1) {
-        const { messageId } = wakeIds(parent, requestId, window - 1, nth);
-        const run = runs.find((candidate) => candidate.userMessageId === messageId);
+        const { messageId } = wakeIds(parent, requestId, window - 1, nth, silent);
+        const legacy = wakeIds(parent, requestId, window - 1, nth).messageId;
+        const run = runs.find(
+          (candidate) =>
+            candidate.userMessageId === messageId || candidate.userMessageId === legacy,
+        );
         if (run !== undefined && !ENDED_RUNS.has(run.status)) {
           return { type: "awake", heldRunId: null } as const;
         }
       }
       for (let nth = 0; nth < START_WAKES_MAX; nth += 1) {
-        const ids = wakeIds(parent, requestId, window, nth);
+        const ids = wakeIds(parent, requestId, window, nth, silent);
         const sent = yield* receipts.getByCommandId(ids.commandId);
         if (Option.isSome(sent)) {
           // Rejected: that id can never send. Ended (or ended by a restart) with no child: the next wake may go.
@@ -1292,16 +1308,14 @@ const makeWorld = (
         }
         // The same request, asked twice at once: the other call is sending this wake, and lets its run go.
         if (inUse.has(ids.messageId)) return { type: "awake", heldRunId: null } as const;
-        // A held start skips T3's wait for a worktree that is still being made or failed to be, so a parent that
-        // never ran, or has such a run, is woken the plain way.
-        const holds =
-          runs.some((run) => run.startedAt !== null) &&
-          !(
-            thread.worktreePath === null &&
-            runs.some(
-              (run) => run.startedAt === null && run.workspacePreparation?.type === "worktree",
-            )
+        // A deferred start must never bypass worktree preparation. Retry after it finishes.
+        const needsWorktree =
+          thread.worktreePath === null &&
+          runs.some(
+            (run) => run.startedAt === null && run.workspacePreparation?.type === "worktree",
           );
+        if (silent && needsWorktree) return { type: "limit" } as const;
+        const holds = silent || (!needsWorktree && runs.some((run) => run.startedAt !== null));
         inUse.add(ids.messageId);
         const given = yield* sendWake(
           threads,

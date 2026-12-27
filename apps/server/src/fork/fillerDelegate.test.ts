@@ -1116,7 +1116,7 @@ describe("the slot filler routes in the server's router", () => {
   );
 
   it.effect(
-    "a parent that never ran, or still waits for its worktree, is woken without a hold",
+    "an explicit wake for a parent that never ran or still waits for its worktree goes without a hold",
     () =>
       provided(
         Effect.gen(function* () {
@@ -1135,7 +1135,9 @@ describe("the slot filler routes in the server's router", () => {
               earlier,
             };
             const server = yield* serve(store);
-            expect((yield* server.post(operate, input)).status).toBe(200);
+            expect(
+              (yield* server.post(operate, { ...input, wake: "Please review the child." })).status,
+            ).toBe(200);
             expect(store.dispatched).toMatchObject([
               { type: "message.dispatch", dispatchMode: { type: "queue_after_active" } },
             ]);
@@ -1897,7 +1899,7 @@ describe("a slot filler start on the real orchestrator", () => {
     ),
   );
 
-  it.effect("the child goes under the woken run before its turn starts, then the turn starts", () =>
+  it.effect("the default start records the child without a parent turn", () =>
     provided(
       Effect.gen(function* () {
         const orchestrator = yield* Orchestrator.OrchestratorV2;
@@ -1953,8 +1955,8 @@ describe("a slot filler start on the real orchestrator", () => {
           "prepared-run.release",
         ]);
         const woken = (yield* runs).at(-1)!;
-        expect(woken.status).toBe("starting");
-        expect(yield* turnStarts(woken.id)).toHaveLength(1);
+        expect(woken.status).toBe("completed");
+        expect(yield* turnStarts(woken.id)).toHaveLength(0);
         const { subagents } = yield* orchestrator.getThreadRecords(parentId, ["subagents"]);
         expect(subagents.map((child) => child.runId)).toEqual([woken.id]);
       }).pipe(Effect.provide(layerReal)),

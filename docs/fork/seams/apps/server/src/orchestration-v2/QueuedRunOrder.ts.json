@@ -1,11 +1,7 @@
 {
   "why": "#2880: Deliver ordinary messages before the grouped notice while preserving the order of other runs.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { noticesLast } from \"../fork/busyNotices.ts\";",
-      "if (next === undefined) noticesLast(ordered, projection.messages);"
-    ]
-  }
+  "added": [
+    "import { noticesLast } from \"../fork/busyNotices.ts\";",
+    "if (next === undefined) noticesLast(ordered, projection.messages);"
+  ]
 }

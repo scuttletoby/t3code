@@ -4,6 +4,7 @@ import type {
   OrchestrationV2Run,
   OrchestrationV2ThreadProjection,
 } from "@t3tools/contracts/orchestrationV2";
+import { noticesLast } from "../fork/busyNotices.ts";
 import * as DateTime from "effect/DateTime";
 
 // Stored queue positions only order runs within one of these lanes; nothing keeps them comparable
@@ -81,6 +82,8 @@ export function queuedRunsInDeliveryOrder(
   }
   queued.sort(byQueuePosition);
   const laneOf = (run: OrchestrationV2Run) => laneByMessageId.get(run.userMessageId) ?? "message";
+  // Fork: scheduled prompts and agent messages also use the ordinary message lane.
+  if (queued.every((run) => laneOf(run) === "message")) noticesLast(queued, projection.messages);
   if (queued.every((run) => laneOf(run) === "message")) return queued;
   const lanes = LANES.map((lane) => ({
     runs: queued.filter((run) => laneOf(run) === lane),
@@ -103,6 +106,7 @@ export function queuedRunsInDeliveryOrder(
         next = { lane, run };
       }
     }
+    if (next === undefined) noticesLast(ordered, projection.messages);
     if (next === undefined) return ordered;
     ordered.push(next.run);
     next.lane.index += 1;

@@ -1,3 +1,5 @@
+import { watchSection } from "../fork/busyNotices.ts";
+import { passingReports } from "../fork/reportOnly.ts"; // Fork: marked bot reports wake nobody
 import { CommandId, MessageId, type ThreadId } from "@t3tools/contracts/baseSchemas";
 import {
   isOrchestrationV2WorkActive,
@@ -156,6 +158,7 @@ interface ReadPlan {
 }
 
 interface Wake {
+  readonly sections?: ReadonlyArray<ReturnType<typeof watchSection>>;
   readonly text: string;
   readonly notification: OrchestrationV2Notification;
   readonly includesRemarks?: boolean;
@@ -328,6 +331,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
   const random = yield* SecureRandom.SecureRandom;
   const bootedAt = yield* Clock.currentTimeMillis;
   const lives = new Map<string, WatchLife>();
+  const evaluatePassingReports = passingReports(evaluatePullRequestWatch);
 
   const lifeOf = (target: WatchTarget): WatchLife => {
     const existing = lives.get(lifeKey(target));
@@ -588,6 +592,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
           text: wake.text,
           outcome: wake.notification.outcome,
           summary: wake.notification.summary,
+          ...wake.sections?.[0],
         })),
         messageId: MessageId.make(`message:pr-watch:${uuid}`),
       },
@@ -920,6 +925,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
       remarks: fingerprint?.remarks ?? null,
     });
     yield* eachTarget({ ...group, targets }, (target) => {
+      const evaluatePullRequestWatch = evaluatePassingReports; // Fork: upstream's call stays as is
       const report = evaluatePullRequestWatch(target.watch, detail, remarks, now);
       if (report.changes.length > 0) {
         const wake = {
@@ -930,6 +936,7 @@ export const makeWithSource = Effect.fn("PullRequestWatchReactor.makeWithSource"
             headSha: report.next.headSha,
             report,
           }),
+          sections: [watchSection(target.link, detail, report)],
           includesRemarks: report.changes.some((change) => change.kind === "remarks"),
         };
         // An ending watch keeps what this pass saw, so watching again starts from it.

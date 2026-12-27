@@ -184,35 +184,54 @@ export const make = Effect.fn("WaitDelivery.make")(function* (
       place: { key: `wait-delivery:${message.commandId}` },
     });
     if (slot.type === "refuse") return { type: "waitsForSlot", detail: reasonHere(slot.refusal) };
-    return yield* threads
-      .sendToThread({
-        projectId,
-        commandId: CommandId.make(message.commandId),
-        threadId: message.threadId,
-        messageId: MessageId.make(message.messageId),
-        text: message.text,
-        attachments: [],
-        mode: "queue",
-        createdBy: "agent",
-        creationSource: "mcp",
-      })
-      .pipe(
-        Effect.as<WaitDeliveryResult>({ type: "delivered" }),
-        Effect.catchTags({
-          ThreadManagementThreadArchivedError: () =>
-            Effect.succeed<WaitDeliveryResult>({ type: "gone", parentThreadId: parentOf(shell!) }),
-          // Moved to another project, or gone, since the shell was read.
-          ThreadManagementThreadNotFoundError: (error) =>
-            shellOf(message.threadId).pipe(
-              Effect.map((again): WaitDeliveryResult => {
-                if (again === undefined) return { type: "retry", detail: error.message };
-                const now = receiverOf(again);
-                return now.type === "gone" ? now : { type: "retry", detail: error.message };
-              }),
-            ),
-        }),
-        Effect.catch((error) => settle(message, error)),
-      );
+    const send = {
+      commandId: CommandId.make(message.commandId),
+      threadId: message.threadId,
+      messageId: MessageId.make(message.messageId),
+      text: message.text,
+      attachments: [],
+      createdBy: "agent",
+      creationSource: "mcp",
+    } as const;
+    // A folded delivery has a receipt but no new message id for sendToThread to look up.
+    const sent = message.messageId.startsWith("wait:")
+      ? threads
+          .dispatch({
+            ...send,
+            type: "message.dispatch",
+            creationSource: "server",
+            dispatchMode: { type: "queue_after_active" },
+            explicitQueue: true,
+            notification: {
+              source: {
+                kind: "monitor",
+                queuedWaits: message.text
+                  .split(/\n(?=\[wait )/)
+                  .map((line) => line.replaceAll("\n", " ")),
+              },
+              summary: "Wait ended",
+              outcome: "completed",
+            },
+          })
+          .pipe(Effect.asVoid)
+      : threads.sendToThread({ ...send, projectId, mode: "queue" }).pipe(Effect.asVoid);
+    return yield* sent.pipe(
+      Effect.as<WaitDeliveryResult>({ type: "delivered" }),
+      Effect.catchTags({
+        ThreadManagementThreadArchivedError: () =>
+          Effect.succeed<WaitDeliveryResult>({ type: "gone", parentThreadId: parentOf(shell!) }),
+        // Moved to another project, or gone, since the shell was read.
+        ThreadManagementThreadNotFoundError: (error) =>
+          shellOf(message.threadId).pipe(
+            Effect.map((again): WaitDeliveryResult => {
+              if (again === undefined) return { type: "retry", detail: error.message };
+              const now = receiverOf(again);
+              return now.type === "gone" ? now : { type: "retry", detail: error.message };
+            }),
+          ),
+      }),
+      Effect.catch((error) => settle(message, error)),
+    );
   });
 
   return { receiver, deliver } satisfies WaitDelivery;
