@@ -1255,6 +1255,27 @@ class QueueTests(unittest.TestCase):
         self.addCleanup(os.close, fd)
         return fd
 
+    def test_status_and_unknown_commands_answer_while_the_queue_lock_is_taken(self):
+        self.hold_lock()
+        heavy = load_module('heavy_bin', HEAVY)
+        heavy.load_config = lambda: heavy.DEFAULTS
+        heavy.tool = lambda name: '/bin/false'
+        heavy.check_slice = lambda *a: SLICE_CG
+        heavy.in_heavy_scope = lambda *a: False
+        hq = heavy.queue_module()
+        hq.settings = lambda: self.cfg
+        heavy.queue_module = lambda: hq
+        heavy.checker = lambda *a: lambda *args: (False, 'busy')
+        heavy.queue_for = lambda *a, **kw: self.q
+        self.q.monotonic = time.monotonic
+        self.q.pause = lambda seconds: self.fail('waited for the queue lock')
+        os.symlink(sys.executable, os.path.join(self.host.dir, 'status'))
+        with mock.patch.dict(os.environ, {'PATH': self.host.dir}):
+            for args in (['status'], ['--status'], ['qeue', '--json'], ['--kind', 'test', '--typo']):
+                with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertNotEqual(heavy.main(args), 0)
+                    self.assertIn('heavy queue', err.getvalue())
+
     def test_a_finished_job_deletes_its_ticket_while_the_lock_is_taken(self):
         t = self.q.enter('gradle', 2048, 's.scope', 'x', 60)
         self.hold_lock()                            # a slow admit command, or a stuck process
@@ -2511,6 +2532,13 @@ class CommandLine(unittest.TestCase):
                            timeout=60)
         self.assertEqual(r.returncode, 2)
         self.assertIn('usage: heavy --kind', r.stderr)
+
+    def test_explicit_commands_and_program_arguments_are_not_heavy_options(self):
+        with mock.patch.object(self.heavy, 'load_config', return_value=self.heavy.DEFAULTS), \
+                mock.patch.object(self.heavy, 'run', return_value=42) as run:
+            for args in (['--', 'status'], ['--', '--status'], ['--', '--help'], ['sh', '--status']):
+                self.assertEqual(self.heavy.main(args), 42)
+                self.assertEqual(run.call_args.args[0], args[1:] if args[0] == '--' else args)
 
     def test_queue_help(self):
         r = subprocess.run([sys.executable, '-I', '-B', HEAVY, 'queue', '--help'], capture_output=True, text=True,
