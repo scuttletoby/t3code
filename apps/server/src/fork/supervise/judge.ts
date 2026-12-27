@@ -3,6 +3,8 @@
  * Episodes come only from records, so the same snapshot always gives the same dedupe keys.
  */
 
+import { isPullRequestHeldOnPurpose, type EffectivePullRequestHold } from "@t3tools/contracts";
+
 import { detectLoop, type PushedHead } from "../budgets/loopDetector.ts";
 
 /** The PR comment line by which a parent lets a looping task go on past a head. */
@@ -102,6 +104,13 @@ export interface PullRequestRecord {
   readonly pushes?: ReadonlyArray<PushedHead>;
   /** The parent let its task go on past this head (a `loop: go on after <head>` comment). */
   readonly continuedAfter?: string;
+  /**
+   * The PR's labels as last read from the forge; absent when labels were not read (or could not be
+   * read), in which case the hold rule never hides a failure.
+   */
+  readonly labels?: ReadonlyArray<string>;
+  /** The project's pull request hold rule; absent when the project configures none. */
+  readonly hold?: EffectivePullRequestHold;
 }
 
 /** A target the judge cannot read itself (a shell, an owner prompt, a slot, a usage reset). */
@@ -258,6 +267,14 @@ function headChecks(pr: PullRequestRecord) {
 
 const red = (run: CheckRun) => run.status === "failure";
 
+const prHeldOnPurpose = (pr: PullRequestRecord, failing: ReadonlyArray<string>): boolean =>
+  pr.state === "open" &&
+  isPullRequestHeldOnPurpose({
+    hold: pr.hold,
+    prLabels: pr.labels,
+    failedChecks: failing,
+  });
+
 /**
  * CI will move the PR on its own: some newest check on the head is still running, or no check has
  * started on a freshly pushed head yet (the writer pushed and waits on CI). A head that conflicts,
@@ -277,6 +294,16 @@ const checksPending = (pr: PullRequestRecord | undefined) =>
  */
 function cancelBlocked(pr: PullRequestRecord) {
   if (pr.state !== "open" || pr.blocked !== "checks" || checksPending(pr)) return undefined;
+  if (
+    prHeldOnPurpose(
+      pr,
+      headChecks(pr)
+        .newest.filter(red)
+        .map((run) => run.name),
+    )
+  ) {
+    return undefined;
+  }
   if (judgePullRequest(pr.id, pr) !== undefined) return undefined;
   const newest = new Map<string, CheckRun>();
   for (const run of pr.checks.filter((entry) => entry.head === pr.head)) {
@@ -321,7 +348,7 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
       : { kind: "target_gone", episode: `${id}@${pr.head}:merged`, why: `PR ${id} is merged` };
   }
   if (newest.some((run) => run.status === "pending")) return undefined;
-  if (failing.length > 0) {
+  if (failing.length > 0 && !prHeldOnPurpose(pr, failing)) {
     return {
       kind: "target_failed",
       episode: `${id}@${pr.head}:red:${runs(newest)}`,
@@ -346,7 +373,7 @@ function judgePullRequest(id: string, pr: PullRequestRecord | undefined): Verdic
   // The newest run of every check passed, yet the forge's check rollup still blocks the PR on an
   // older failed run of the same head; nothing will move on its own. Blocked for a review: no.
   const stale = [...new Set(older.filter(red).map((run) => run.name))].toSorted();
-  if (pr.blocked === "checks" && stale.length > 0) {
+  if (pr.blocked === "checks" && stale.length > 0 && !prHeldOnPurpose(pr, stale)) {
     return {
       kind: "target_failed",
       episode: `${id}@${pr.head}:stale-failed-run:${runs(older)}`,
@@ -440,7 +467,14 @@ export function judgeSupervision(snapshot: SupervisorSnapshot): SupervisorJudgme
       return (
         judgePullRequest(edge.target.id, pr) !== undefined ||
         checksPending(pr) ||
-        (pr !== undefined && cancelBlocked(pr) !== undefined)
+        (pr !== undefined &&
+          (cancelBlocked(pr) !== undefined ||
+            prHeldOnPurpose(
+              pr,
+              headChecks(pr)
+                .newest.filter(red)
+                .map((run) => run.name),
+            )))
       );
     });
   };

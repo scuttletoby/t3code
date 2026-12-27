@@ -5,6 +5,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import { ProjectId } from "./baseSchemas.ts";
 import {
+  DEFAULT_PULL_REQUEST_SKIP_LABELS,
   FORK_AGENT_WRITABLE_KEYS,
   FORK_INLINE_SERVER_KEYS,
   FORK_PATCH_RULES,
@@ -15,6 +16,8 @@ import {
   ForkProjectOverrideFields,
   ForkServerSettingsFields,
   ForkServerSettingsPatchFields,
+  effectivePullRequestHold,
+  isPullRequestHeldOnPurpose,
 } from "./forkSettings.ts";
 // The source texts, to pin the fork's lines in upstream's file and keep forkSettings.ts its own.
 import FORK_SOURCE from "./forkSettings.ts?raw";
@@ -165,7 +168,13 @@ describe("fork settings seam", () => {
   it("reads a project's hand-written null as left out (the server's), never as off or null", () => {
     // `null` is the save's "clear", so a file that holds it means the same thing. It reads as the
     // key left out: a `null` kept would reach readers as the project's own value.
-    for (const key of ["playtest", "handoff", "reviewRules", "placementNeeds"] as const) {
+    for (const key of [
+      "playtest",
+      "handoff",
+      "reviewRules",
+      "placementNeeds",
+      "pullRequestHold",
+    ] as const) {
       const project = decodeProjectOverrides({ [key]: null, defaultAutoPull: false });
       expect(Object.hasOwn(project, key), key).toBe(false);
       const settings = decodeServerSettings({
@@ -186,7 +195,13 @@ describe("fork settings seam", () => {
 
   it("never writes a project's null to the file, while a patch's null (the clear) goes over the wire", () => {
     const encodePatch = Schema.encodeSync(ServerSettingsPatch);
-    for (const key of ["playtest", "handoff", "reviewRules", "placementNeeds"] as const) {
+    for (const key of [
+      "playtest",
+      "handoff",
+      "reviewRules",
+      "placementNeeds",
+      "pullRequestHold",
+    ] as const) {
       // No path puts a `null` in memory today; if one ever did, the save drops it (the same
       // meaning: the server's value), so it never reaches the file to be read back.
       const inMemory = (entry: Record<string, unknown>) =>
@@ -243,6 +258,54 @@ describe("fork settings seam", () => {
     expect(personOnlyKeysFromRepoFile({}, { waitChecks: { field: "scripts" } })).toEqual([
       "waitChecks",
     ]);
+  });
+
+  it("reads and validates pullRequestHold, keeping bad values off and matching hold rules", () => {
+    const valid = decodeProjectOverrides({
+      pullRequestHold: { check: "hold-check", labels: ["hold"] },
+    });
+    expect(valid.pullRequestHold).toEqual({ check: "hold-check", labels: ["hold"] });
+    const hold = effectivePullRequestHold(valid.pullRequestHold);
+    expect(hold).toEqual({
+      check: "hold-check",
+      labels: [...DEFAULT_PULL_REQUEST_SKIP_LABELS, "hold"],
+    });
+    expect(
+      isPullRequestHeldOnPurpose({ hold, prLabels: ["Hold"], failedChecks: ["hold-check"] }),
+    ).toBe(true);
+    expect(
+      isPullRequestHeldOnPurpose({
+        hold,
+        prLabels: ["hold"],
+        failedChecks: ["hold-check", "test"],
+      }),
+    ).toBe(false);
+    expect(isPullRequestHeldOnPurpose({ hold, prLabels: [], failedChecks: ["hold-check"] })).toBe(
+      false,
+    );
+    expect(
+      isPullRequestHeldOnPurpose({ hold, prLabels: undefined, failedChecks: ["hold-check"] }),
+    ).toBe(false);
+    expect(
+      isPullRequestHeldOnPurpose({
+        hold: undefined,
+        prLabels: ["hold"],
+        failedChecks: ["hold-check"],
+      }),
+    ).toBe(false);
+
+    const bad = decodeProjectOverrides({ pullRequestHold: { check: "" } });
+    expect(effectivePullRequestHold(bad.pullRequestHold)).toBeUndefined();
+    expect(() =>
+      decodePatch({ projectSettingsOverrides: { [PROJECT]: { pullRequestHold: { check: "" } } } }),
+    ).toThrow();
+    expect(
+      decodePatch({
+        projectSettingsOverrides: {
+          [PROJECT]: { pullRequestHold: { check: "hold-check", labels: ["hold"] } },
+        },
+      }).projectSettingsOverrides?.[PROJECT]?.pullRequestHold,
+    ).toEqual({ check: "hold-check", labels: ["hold"] });
   });
 
   it("pins the fork's lines in settings.ts", () => {

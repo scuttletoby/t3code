@@ -1,0 +1,5 @@
+- Change: A project can name its pull request hold check and skip labels (`pullRequestHold`): while an open pull request carries one of those skip labels (always including `do-not-touch`) and its only failed check is that hold check (cancelled checks ignored), neither the supervisor (`target_failed`) nor a pull request watch's failed-check wake fires. Removing the label, another failed check beside it, or unreadable labels report as today; `/api/fork/pr-steps` also merges the project's skip labels.
+- Why: Watched pull requests put on hold on purpose with a label and hold check were waking agents and escalating up the supervisor ladder with nothing to do.
+- Setting: `projectOverride.pullRequestHold`
+- Default: not set
+- PR: [#3058](https://github.com/scuttletoby/t3code/issues/3058)
