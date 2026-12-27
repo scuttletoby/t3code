@@ -50,6 +50,7 @@ import * as IpcChannels from "../ipc/channels.ts";
 import * as DesktopAppSettings from "../settings/DesktopAppSettings.ts";
 import * as DesktopSshEnvironment from "../ssh/DesktopSshEnvironment.ts";
 import * as DesktopUpdatePolicy from "./DesktopUpdatePolicy.ts";
+import * as ForkUpdatePace from "./forkUpdatePace.ts"; // Fork: at most one offer a day
 import {
   normalizeDesktopUpdateReleaseNotes,
   releaseNotesOfOfferedVersion,
@@ -476,6 +477,7 @@ export const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const desktopSettings = yield* DesktopAppSettings.DesktopAppSettings;
   const policy = yield* DesktopUpdatePolicy.DesktopUpdatePolicy;
+  const forkUpdatePace = yield* ForkUpdatePace.make; // Fork: at most one offer a day
   // Any user can set the mock flag, so it never replaces an administrator's update source.
   const mockUpdates = config.mockUpdates && policy.message === null;
 
@@ -1358,6 +1360,7 @@ export const make = Effect.gen(function* () {
   const pollForUpdates = Effect.fn("desktop.updates.pollForUpdates")(function* (
     poller: DesktopUpdatePollerError["poller"],
   ) {
+    if (yield* forkUpdatePace.holds(yield* Ref.get(updateStateRef))) return; // Fork: at most one offer a day
     if (!(yield* checkForUpdates(poller))) return;
     if (yield* Ref.get(lastCheckFailedRef)) {
       yield* Effect.sleep(AUTO_UPDATE_RETRY_DELAY);
@@ -1366,6 +1369,7 @@ export const make = Effect.gen(function* () {
         return;
     }
     const state = yield* Ref.get(updateStateRef);
+    yield* forkUpdatePace.noteOffer(state); // Fork: at most one offer a day
     if (state.status !== "available" || state.availableVersion === previousInstallTarget) return;
     // The offer stays on screen, so the user can still download it by hand.
     if (!(yield* alwaysOn.isAlwaysOn())) {

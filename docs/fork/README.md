@@ -473,8 +473,11 @@ to Claude models. They don't start a review just because you installed the app.
 
 ### Updates
 
-Keep the default update track. The desktop app checks the fork's releases at startup, after wake
-and hourly. It can download several updates a day. Choose when to install and restart. To disable
+Keep the default update track. The fork publishes many builds a day. A new install's desktop app
+offers you at most one in 24 hours, downloads it and lets you choose when to install and restart.
+**Settings → About → Check for Updates** always looks at once. To be offered every build, turn off
+[**Settings → Fork → Offer app updates once a day**](settings/client.desktopUpdatesOncePerDay.md). An app
+that already ran a fork build before this setting existed keeps being offered every build. To disable
 desktop checks, launch with `T3CODE_DISABLE_AUTO_UPDATE=true` in the app's environment.
 **Settings → Fork → Automatic updates** controls a separate background service and starts off.
 To opt out of product analytics, set `T3CODE_TELEMETRY_ENABLED=false` before launch.
