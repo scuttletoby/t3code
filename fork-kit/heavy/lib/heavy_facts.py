@@ -1325,12 +1325,12 @@ def scope_demand(host, folder, empty=None):
     return d['demandMb']
 
 
-def other_users(rule, host, uid, heavy_rel, owners, base, empty=None, orphaned=None):
+def other_users(rule, host, uid, heavy_rel, owners, base, errors, empty=None, orphaned=None):
     """The other users' heavy jobs and T3 agent scopes, from their user managers' cgroups (readable by every user):
-    (pieces, jobs, agents, blind, notes). A folder that exists but cannot be listed is a note and 'blind'. owners gets
+    (pieces, jobs, agents by scope, blind, notes). Agent walk failures go to errors as for the caller. owners gets
     {pid: base + the piece's index} for their processes (count_in_reservations); `empty` the scopes with no process
     left (scope_demand); `orphaned` the heavy scopes whose heavy is gone (heavy_gone: their memory only, no job)."""
-    pieces, jobs, agents, blind, notes = [], 0, 0, [], []
+    pieces, jobs, agents, blind, notes = [], 0, {}, [], []
     orphaned = [] if orphaned is None else orphaned
     try:
         names = sorted(os.listdir(ROOT + USERS))
@@ -1359,7 +1359,7 @@ def other_users(rule, host, uid, heavy_rel, owners, base, empty=None, orphaned=N
                 owners.update(dict.fromkeys(scope_pids(f'{box}/{n}'), base + len(pieces)))
                 pieces.append({'kind': rule['unknownKinds']['job'], 'demandMb': demand})
                 jobs += 1
-        found, _box, more = agent_scopes(manager)
+        found, agent_box, more = agent_scopes(manager, errors)
         notes += [f'user {m.group(1)}: {n}' for n in more]
         for s in found:
             demand = scope_demand(host, s, empty)
@@ -1367,7 +1367,7 @@ def other_users(rule, host, uid, heavy_rel, owners, base, empty=None, orphaned=N
                 owners.update(dict.fromkeys(scope_pids(s), base + len(pieces)))
                 # #882 D5: this user's runs are no evidence about another's agents: the start cost, never learned
                 pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': demand, 'unlearned': True})
-                agents += 1
+                agents[s] = (agent_unit(os.path.basename(s)), demand, agent_box)
     return pieces, jobs, agents, blind, notes
 
 
@@ -2050,8 +2050,8 @@ def growth_amounts(rule, rows, now_s):
     """#2850: ([{agents, mb}] or None, seconds seen) from the recorder's lines, oldest first: for each number of agents
     with AGENT_AMOUNT_COUNT_SECONDS of readings the p99 of how much all agents together grew within
     AGENT_AMOUNT_SECONDS from there, each counted up to its charge (`usedMb`), never less than for fewer agents
-    (cr.agent_growth_mb reads it). None, so today's rule, below a day of time with agents in it. A line that saw no
-    agent of this user (#2841: a recorder blind to them looks the same as a machine without any) is no evidence and
+    (cr.agent_growth_mb reads it). None, so today's rule, below a day of time with agents in it. A line with no
+    measured agent (including older logs blind to agents of other users, #2841) is no evidence and
     ends the stretch, as a gap or a clock that went back does. A line of a kit before `usedMb` counts the agents'
     whole use less what each of its growths has above the largest charge the rule allows, so an update does not start
     the day again."""
@@ -2277,26 +2277,35 @@ def asker(kind, mb):
     return named if JOB_ID_RE.match(named) else f'ask:{caller_id()}:{kind or ""}:{mb}'
 
 
-def record_growth(rule, path, seen, agents, now_s, agents_mb, available_mb, seen_other, level, waiting, used_mb):
-    """#1816 item 6: one line in agent-growth.jsonl, at most every AGENT_GROWTH_SECONDS: how many agents were live
-    (`agents`, every agent piece), how many of them are tagged (`seen`, learn_agents' readings), and the largest
-    `growMb` of the tagged ones: their demand above their kind's usual use (cr.usual_mb), the part owed_of keeps
-    room for in whole growths (max(keptGrowths, ceil(agents / agentsPerKeptGrowth)) of them). That many agents
-    above their usual at once is what tunes agentsPerKeptGrowth; the runs' peaks do not show it (a peak has no
-    duration). agents_mb: the demand of T3's agents slice (all agents, tool children too); available_mb: the
-    machine's MemAvailable: so short dips show next to the agents' growth (None: unknown). seen_other: the untagged
-    agents (#1816: `untagged`, their growth `otherGrowMb`, above the usual use of the kind they are charged as).
-    used_mb: used_to_charge, which growth_amounts reads for the rule's one amount for all agents (#2850).
-    Never blocks the answer: an error writes nothing this time."""
-    def growths(readings):
-        grow = (math.ceil(r['mb'] - cr.usual_mb(rule, r['kind'])) for r in readings.values()
-                if r.get('kind') in rule['kinds'])
-        return sorted((g for g in grow if g > 0), reverse=True)[:AGENT_GROWTH_TOP]
-    record_sample(path, {'atS': math.floor(now_s), 'agents': agents, 'tagged': len(seen),
-                         'growMb': growths(seen), 'untagged': len(seen_other), 'otherGrowMb': growths(seen_other),
-                         'agentsMb': math.ceil(agents_mb) if cr.is_num(agents_mb) else None,
-                         'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None,
-                         'level': level, 'waiting': waiting, 'usedMb': used_mb}, now_s)
+def record_growth(rule, path, host, scopes, complete, now_s, available_mb, level, waiting, used_mb):
+    """#1816, #2841: record the growth of every user's live scopes counted by capacity. Only this user's
+    agents enter learn_agents. Never store another user's scope name or project in the log."""
+    row = {'atS': math.floor(now_s), 'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None,
+           'level': level, 'waiting': waiting}
+    units = agent_units()
+    if not complete or units.get('problem') or any(mb is None for _, mb, _ in scopes.values()):
+        row.update(agents=len(scopes) if complete else None, tagged=None, untagged=None, growMb=None,
+                   otherGrowMb=None, agentsMb=None, usedMb=None, agentError='cannot read all agent scopes or tags')
+    else:
+        tagged, untagged, boxes = [], [], collections.Counter()
+        for scope, (unit, mb, box) in scopes.items():
+            boxes[box if box and scope.startswith(box + '/') else None] += mb
+            if unit and unit[0] in units['agents']:
+                kind = unit[1] if unit[1] in rule['kinds'] else rule['unknownKinds']['other']
+                (tagged if unit[1] else untagged).append(math.ceil(mb - cr.usual_mb(rule, kind)))
+
+        # Include each outer slice once, falling back to its scopes if it disappeared between reads.
+        total = 0
+        for box, mb in boxes.items():
+            demand = scope_demand(host, box) if box else None
+            total += demand if cr.is_num(demand) else mb
+
+        def largest(values):
+            return sorted((v for v in values if v > 0), reverse=True)[:AGENT_GROWTH_TOP]
+
+        row.update(agents=len(scopes), tagged=len(tagged), untagged=len(untagged), growMb=largest(tagged),
+                   otherGrowMb=largest(untagged), agentsMb=math.ceil(total), usedMb=used_mb)
+    record_sample(path, row, now_s)
 
 
 def owes_of(where, ticket, demand, now, heavy_box, scope):
@@ -2389,9 +2398,10 @@ def read_machine(rule, where, carry, now):
                 pieces.append({'kind': unknown_job, 'demandMb': demand, 'declaredMb': unknown_job_mb, 'scope': n})
                 running += 1
     own_jobs = running
-    agents, agent_box, seen, seen_other, untagged = 0, None, {}, {}, []
+    agent_box, seen, seen_other, untagged = None, {}, {}, []
+    growth, errors = {}, []
     if mine:
-        scopes, agent_box, more = agent_scopes(manager)
+        scopes, agent_box, more = agent_scopes(manager, errors)
         notes += more
         if agent_units().get('problem'):
             notes.append(f"agent-units.json cannot be read ({agent_units()['problem']}): agent costs are not learned "
@@ -2403,10 +2413,10 @@ def read_machine(rule, where, carry, now):
                 # #882 D5: a unit that names its kind costs that kind's cost (a light agent its learned light cost);
                 # any other agent scope (untagged, shared, a terminal) a writer, the safe side
                 unit = agent_unit(os.path.basename(s))
+                growth[s] = (unit, demand, agent_box)
                 kind = unit[1] if unit and unit[1] in rule['kinds'] else rule['unknownKinds']['other']
                 project = agent_project(s)
                 pieces.append(dict({'kind': kind, 'demandMb': demand}, **({'project': project} if project else {})))
-                agents += 1
                 # Learned only from units that name their kind (the gate's runs), from their real use (anon + shmem
                 # + swap, memory.stat). Never memory.peak: it counts page cache, so one agent that read files learns
                 # a writer near the cap. No or an unreadable memory.stat: nothing learned (the cost stays).
@@ -2417,6 +2427,7 @@ def read_machine(rule, where, carry, now):
                     # its own runs, in a file of its own (AGENT_RUNS_OTHER_FILE): never the tagged writers' cost
                     seen_other[s] = dict({'kind': kind, 'mb': demand}, **({'project': project} if project else {}))
                     untagged.append(pieces[-1])
+    agents = len(growth)
     if tier == 'macos':
         found = darwin_agents(host, uid)
         if found is None:
@@ -2426,19 +2437,24 @@ def read_machine(rule, where, carry, now):
             pieces.append({'kind': rule['unknownKinds']['other'], 'demandMb': found[thread]})
             agents += 1
     if full:
-        more, jobs, other_agents, blind, more_notes = other_users(rule, host, uid, heavy_rel, owners, len(pieces),
-                                                                  empty, orphaned)
+        more, jobs, other_agents, blind, more_notes = other_users(
+            rule, host, uid, heavy_rel, owners, len(pieces), errors, empty, orphaned)
+        growth.update(other_agents)
         notes += more_notes
         for p in more:
             if p['kind'] == unknown_job and unknown_job_mb is not None:
                 p['declaredMb'] = unknown_job_mb
         pieces += more
-        running, agents = running + jobs, agents + other_agents
+        running, agents = running + jobs, agents + len(other_agents)
         if jobs or other_agents:
-            notes.append(f'other users: {jobs} heavy job(s), {other_agents} agent(s) (counted)')
+            notes.append(f'other users: {jobs} heavy job(s), {len(other_agents)} agent(s) (counted)')
         if blind:
             full, tier = False, 'basic'
             notes += blind
+    # Missing managers and scopes that ended during the walk are normal. A closed subtree can hide agents.
+    unreadable = next((e for e in errors if e.errno != errno.ENOENT), None)
+    if unreadable:
+        notes.append(f'cannot list all agent scopes ({unreadable.strerror}): agent count may be incomplete')
     if orphaned:
         notes.append(f'{len(orphaned)} heavy scope(s) whose heavy is gone counted by the memory they use only (no job, '
                      f'no debt; heavy sweep stops them), e.g. {orphaned[0][:80]}')
@@ -2537,10 +2553,9 @@ def read_machine(rule, where, carry, now):
             record_sample(os.path.join(where['stateDir'], 'pressure.jsonl'),
                           {'atMs': at_ms, 'group': group, 'from': old, 'to': level, 'signal': signal}, make_state=True)
     if write_history:
-        box_mb = scope_demand(host, agent_box) if agent_box else None
-        record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), seen, agents,
-                      now.timestamp(), box_mb, m.get('availableMb'), seen_other, readings['pressure']['job']['level'],
-                      waiting, used_to_charge(rule, readings['facts'], learned))
+        record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), host, growth,
+                      full and not unreadable, now.timestamp(), m.get('availableMb'),
+                      readings['pressure']['job']['level'], waiting, used_to_charge(rule, readings['facts'], learned))
     return readings
 
 
