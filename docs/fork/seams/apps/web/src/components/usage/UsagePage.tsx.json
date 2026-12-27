@@ -1,0 +1,14 @@
+{
+  "why": "The Usage page keeps its answers readable while a computer is still reading its usage. Upstream fades every figure to 40% until the slowest connected computer has answered again, so one slow or silent computer leaves the whole page dark. The fork fades only figures that are not an answer yet (usageFiguresToFade) and names what is still being read (UsageUpdatingNote): two imports, one line that derives what to fade, and one element. Upstream's `loading` line now names its value `reading`. Drop this seam if upstream stops fading settled answers.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { usageFiguresToFade } from \"../fork/usageUpdating/usageUpdating.logic\"; // Fork (usage updating)",
+      "import { UsageUpdatingNote } from \"../fork/usageUpdating/UsageUpdatingNote\"; // Fork (usage updating)",
+      "const reading = usageLoading(showingKept, selectedEnvironments, refreshingUsage, hiddenProviders);",
+      "const loading = usageFiguresToFade(reading, showingKept, merged.providers); // Fork (usage updating)",
+      "<UsageUpdatingNote {...{ selectedEnvironments, hiddenProviders, refreshingUsage }} />"
+    ]
+  }
+}
