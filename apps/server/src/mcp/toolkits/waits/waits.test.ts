@@ -28,7 +28,7 @@ import type { WaitDelivery } from "../../../waits/WaitDelivery.ts";
 import * as WaitService from "../../../waits/WaitService.ts";
 import { Waits } from "../../../waits/WaitWorker.ts";
 import { WAIT_STORE_FILE } from "../../../waits/WaitStore.ts";
-import * as McpHttpServer from "../../McpHttpServer.ts";
+import * as ForkToolsTestkit from "./forkTools.testkit.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../McpToolAccess.testkit.ts";
 import * as McpToolExposure from "../../McpToolExposure.ts";
@@ -127,11 +127,7 @@ const toolsLayer = (input: {
       ? made
       : made.pipe(Effect.provideService(FileSystem.FileSystem, input.fs)),
   );
-  return McpHttpServer.layerForkTools.pipe(
-    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provideMerge(waits),
-    Layer.provideMerge(base),
-  );
+  return ForkToolsTestkit.layer.pipe(Layer.provideMerge(waits), Layer.provideMerge(base));
 };
 
 const call = (
@@ -741,6 +737,7 @@ it.layer(NodeServices.layer)("wait tools", (it) => {
               "host_stat",
               "host_list",
               "update_barrier_safe_point",
+              "t3_thread_receive_attachments",
             ],
           );
           // task_list, playtest, the lens tools, t3_thread_roles, role_pass, the lane tools, handoff_now, state_now, needs_you_step, owner_device and the host read tools share the toolkit; their budget is ForkAgentContextBudget's. The update barrier's Codex hook is never listed (mcpT3ToolRule.ts).
