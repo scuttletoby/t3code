@@ -64,11 +64,17 @@ The defaults cover `.ruff_cache`, `.pytest_cache` and `.mypy_cache` even when th
 list each entry separately. If you replace `regenerable`, include both the folder name and its contents
 (for example, `".ruff_cache"` and `".ruff_cache/*"`). A plain name such as `build` still covers only that entry.
 
-Use `regenerableByRepository` to add ignored build folders for a single GitHub repository. Replace
-`example/t3code` in the example with the lowercase owner and repository from its `origin`. Each folder is a
-literal, case-sensitive path from the checkout root, with no trailing slash. The rule covers that folder and
-its ignored contents only. It requires a single matching GitHub origin URL, checked again after the rename.
-Omit the setting for no additions. Older versions refuse the new key.
+Use `regenerableByRepository` to add ignored build output of a single GitHub repository. Replace
+`example/t3code` in the example with the lowercase owner and repository from its `origin`. Each entry is the
+literal, case-sensitive path of one folder or one file from the checkout root, with no trailing slash. A folder's
+entry covers all it holds, unread; a file's entry covers that file only, never the same name deeper in the tree.
+A link at a listed path keeps the checkout. The list requires a single matching GitHub origin URL, checked again after
+the rename. Omit the setting for no additions. Older versions refuse the new key.
+
+Git names an ignored folder as one entry, so the tool looks inside one that no rule covers: the checkout may go only
+when every file in it is at or below a listed path. With `.data/browser-tests` listed, `.data/notes.txt` keeps the
+checkout and is named in the log. Only listed paths count in there, not the names in `regenerable`. An ignored folder
+that holds no file keeps nothing, in any repository. A link or a folder that cannot be read keeps the checkout.
 
 The low-disk warning (`low-disk`) and what needs a person (`needs-a-person`) go to the log, and through the machine
 file's [alert channel](../common/README.md#the-alert-channel) when there is one (with `--config`: that file's own
