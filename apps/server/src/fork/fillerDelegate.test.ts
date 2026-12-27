@@ -728,6 +728,13 @@ describe("a machine's memory from its t3_environment_read answer", () => {
       error: "no memory in its answer",
       noMemory: true,
     });
+    // One that names its tier is no older T3: the filler can tell them apart.
+    expect(FillerDelegate.memoryOf("e", answer({ capacityTier: "windows" }))).toEqual({
+      environmentId: "e",
+      error: "no memory in its answer",
+      noMemory: true,
+      capacityTier: "windows",
+    });
     expect(
       FillerDelegate.memoryOf("e", {
         isError: true,
