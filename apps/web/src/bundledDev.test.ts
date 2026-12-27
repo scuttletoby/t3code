@@ -10,6 +10,8 @@ import react from "@vitejs/plugin-react";
 import { createServer } from "vite-plus";
 import { expect, it } from "vite-plus/test";
 
+import { copyLocalImports } from "./forkBootstrapSources"; // Fork: bootError.ts imports a fork file
+
 const execFile = NodeUtil.promisify(NodeChildProcess.execFile);
 
 it("initializes React refresh before a shared UI chunk runs in bundled dev", async () => {
@@ -34,6 +36,7 @@ it("initializes React refresh before a shared UI chunk runs in bundled dev", asy
     ]) {
       await NodeFSP.copyFile(new URL(`../${file}`, import.meta.url), NodePath.join(root, file));
     }
+    await copyLocalImports(root, ["src/bootstrap.ts"], new URL("../", import.meta.url)); // Fork: copy their imports too
     await NodeFSP.writeFile(
       NodePath.join(root, "src/shared.tsx"),
       "export function Shared() { return <div>ready</div>; }",
