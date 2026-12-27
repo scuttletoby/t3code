@@ -220,7 +220,8 @@ export const make = Effect.fn("LostBackgroundRuns.make")(function* (
   // Written at once: the first start's own cursor must outlive a stop before any event.
   yield* saveCursor;
 
-  const see = Effect.fn("LostBackgroundRuns.see")(function* (stored: OrchestrationV2StoredEvent) {
+  // Untraced: it sees every stored event of the server.
+  const see = Effect.fnUntraced(function* (stored: OrchestrationV2StoredEvent) {
     seen = Math.max(seen, stored.sequence);
     const ending = endingOf(stored);
     if (ending === null) {
