@@ -1375,6 +1375,10 @@ def load_config(path):
             k in KINDS and isinstance(v, str) and v.strip() == v and v for k, v in roles.items())):
         raise ConfigError(f'config {path}: "roleProfiles" must map item kinds ({", ".join(KINDS)}) to the name of an '
                           'MCP profile from T3\'s Settings (each child of that kind starts with it: narrowMcpProfile)')
+    labels = c.get('issueLabel', {})
+    if not isinstance(labels, dict) or not all(
+            ITEM_REPO_RE.fullmatch(repo) and isinstance(label, str) and label.strip() for repo, label in labels.items()):
+        raise ConfigError(f'config {path}: "issueLabel" must map owner/name to a label name')
     apps = c.get('hostedJobsGhAs', [])
     if not isinstance(apps, list) or not all(isinstance(r, str) and ITEM_REPO_RE.fullmatch(r) for r in apps):
         raise ConfigError(f'config {path}: "hostedJobsGhAs" must list repositories as owner/name')
@@ -1506,11 +1510,13 @@ class Api(t3_api.Client):
                 if isinstance(m, dict) and isinstance(m.get('environmentId'), str)}
 
 
-def gh_json(cfg, args, fresh=False, partial=False):
+def gh_json(cfg, args, fresh=False, partial=False, *, login=False):
     """gh's JSON answer. `fresh`: past a gh cache wrapper (GH_CACHE=off: GitHub itself answers). `partial`: a
     GraphQL answer that has errors (gh exits 1) still gives its `data`, so one bad node spoils only itself."""
     cmd = list(cfg.get('gh') or ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN', 'gh']) + args
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+    if login and cfg.get('gh'):    # Label events must reach workflows, even with a custom gh command.
+        cmd = ['env', '-u', 'GH_TOKEN', '-u', 'GITHUB_TOKEN'] + cmd
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=10 if login else 60,
                        env=dict(os.environ, GH_CACHE='off') if fresh else None)
     if r.returncode != 0:
         if partial:
@@ -1940,6 +1946,7 @@ class World:
         self.sleep = time.sleep
         self.gh = lambda args: gh_json(cfg, args)
         self.gh_fresh = lambda args: gh_json(cfg, args, fresh=True)
+        self.gh_label = lambda args: gh_json(cfg, args, fresh=True, login=True)
         self.gh_partial = lambda args: gh_json(cfg, args, partial=True)
         self.gh_text = lambda args: gh_text(cfg, args)
         self.run = run_cmd
@@ -4641,6 +4648,97 @@ class Filler:
             return f'\n{run.get("name")}: the log was unreadable ({str(e)[:160]}); read it yourself\n'
         lines = [ANSI_RE.sub('', x)[:300] for x in text.splitlines() if LOG_LINE_RE.search(x)][:LOG_LINES_MAX]
         return f'\n{run.get("name")} (job {m.group(1)}), its error lines:\n' + '\n'.join(lines) + '\n'
+
+    # --- issue labels ----------------------------------------------------------------------------------------
+    def issue_label(self, repo, number, name, remove=None):
+        """Return the two GitHub node ids only after our add succeeded. An existing label is never ours."""
+        owner, project = repo.split('/')
+        query = """query($owner:String!, $project:String!, $number:Int!, $name:String!) {
+          repository(owner:$owner, name:$project) {
+            label(name:$name) { id }
+            issueOrPullRequest(number:$number) {
+              __typename
+              ... on Issue {
+                id number closed repository { nameWithOwner }
+                labels(first:100) { nodes { id } pageInfo { hasNextPage } }
+              }
+            }
+          }
+        }"""
+        data = self.w.gh_label(['api', 'graphql', '-f', 'query=' + query, '-f', 'owner=' + owner,
+                                '-f', 'project=' + project, '-F', f'number={number}', '-f', 'name=' + name])
+        result = data['data']['repository']
+        issue = result['issueOrPullRequest']
+        if (not issue or issue['__typename'] != 'Issue' or issue['number'] != number
+                or not same_repo(issue['repository']['nameWithOwner'], repo) or (not remove and issue['closed'])):
+            return None
+        if not result['label']:
+            if remove:
+                return None
+            raise ValueError(f'no label {name!r} in {repo}')
+        ids = [issue['id'], result['label']['id']]
+        if remove and ids != remove:
+            return None   # a different issue or a replacement label
+        labels = issue['labels']
+        present = any(node['id'] == ids[1] for node in labels['nodes'])
+        if not present and labels['pageInfo']['hasNextPage']:
+            raise ValueError('incomplete issue label list')
+        if present != bool(remove):
+            return None
+        action = 'removeLabelsFromLabelable' if remove else 'addLabelsToLabelable'
+        mutation = ('mutation($issue:ID!, $label:ID!) { ' + action +
+                    '(input:{labelableId:$issue, labelIds:[$label]}) { labelable { ... on Issue { id } } } }')
+        answer = self.w.gh_label(['api', 'graphql', '-f', 'query=' + mutation, '-f', 'issue=' + ids[0],
+                                  '-f', 'label=' + ids[1]])
+        if answer['data'][action]['labelable']['id'] != ids[0]:
+            raise ValueError('unconfirmed label change')
+        return ids
+
+    def sync_issue_labels(self, children):
+        labels = {repo.lower(): name for repo, name in self.cfg['issueLabel'].items()}
+        path = os.path.join(self.state, 'issue-labels.json')
+        try:
+            state = read_json(path)
+        except FileNotFoundError:
+            state = {'version': 1, 'issues': {}}
+        if state.get('version') != 1 or not isinstance(state.get('issues'), dict):
+            raise ValueError('unknown issue-labels.json format')
+        rows = state['issues']
+        ended = {c['taskId'] for c in children if not c.get('live', c.get('status') not in SETTLED)}
+        active = {}
+        # The children snapshot predates new starts. Batch members have separate issues but share a task.
+        for iid, rec, _ in self.raw_items(self.started_dir):
+            tid, n = rec.get('taskId'), rec.get('issue')
+            repo = (self.item_repo(rec) or '').lower()
+            if (repo in labels and pr_number_ok(n) and tid and tid not in ended
+                    and (tid in self.live_tasks or (rec.get('batchOf') or iid) in self.began)):
+                active.setdefault(f'{repo}#{n}', set()).add(tid)
+        for key in sorted(rows.keys() | active.keys()):
+            try:
+                repo, number = key.rsplit('#', 1)
+                if repo not in labels:
+                    continue
+                old = rows.get(key)
+                tasks = active.get(key, set())
+                if old:
+                    tasks |= set(old['tasks']) - ended   # a missing child is not a confirmed settlement
+                if tasks:
+                    if old:
+                        row = dict(old, tasks=sorted(tasks))
+                    else:
+                        name = labels[repo]
+                        owned = self.issue_label(repo, int(number), name)
+                        row = dict(name=name, owned=owned, tasks=sorted(tasks))
+                    if row == old:
+                        continue
+                    rows[key] = row
+                else:
+                    if old['owned']:
+                        self.issue_label(repo, int(number), old['name'], remove=old['owned'])
+                    del rows[key]
+                write_json(path, state)
+            except Exception as e:  # noqa: BLE001 - retry one issue independently of the rest
+                self.note(f'issueLabel/{key}', f'issueLabel {key}: {str(e)[:200]}; will retry')
 
     # --- slots -----------------------------------------------------------------------------------------------
     def worktree_ok(self, name):
@@ -7988,6 +8086,11 @@ class Filler:
         self.save_blocked()
         self.idle_check(counts, wanted)
         self.save_areas()
+        if self.cfg.get('issueLabel'):
+            try:
+                self.sync_issue_labels(children)
+            except Exception as e:  # noqa: BLE001 - label or state failures must never fail a start
+                self.note('issueLabel/error', f'issueLabel: {str(e)[:200]}; will retry')
 
 
 ROOM_CONTINUE = ('You were stopped in the middle of your work because the people at this computer needed its memory. '

@@ -923,6 +923,19 @@ comes after about three minutes instead of 45 seconds.
 }
 ```
 
+To show work on an issue before a pull request opens, set a top-level
+`"issueLabel": { "owner/repo": "status:in-progress" }` and give the queue item an explicit `"issue": 42`.
+Create the label in that repository first. Only listed repositories participate (the item's `repo` or the
+config's default). Leaving out the setting turns off both adding and removing labels. A `pr` alone never
+selects an issue.
+
+After placement, the filler uses its signed-in `gh` account to label open issues with confirmed starts.
+It leaves existing labels alone. It records ownership in `<stateDir>/issue-labels.json` and removes its
+label once T3 confirms the last task ended, even if the issue has since closed. A requeued item counts
+again when it starts. GitHub errors are logged and retried on later passes. A lost add response or a stop
+before ownership was saved can leave a label for manual cleanup. To turn this off cleanly, let the jobs
+finish and the filler run once more before removing the setting.
+
 A queue item for a linked machine names it:
 
 ```json
