@@ -24,7 +24,7 @@ const KIT_HEAVY_PATH = "/usr/local/libexec/heavy/current/bin/heavy";
 
 /**
  * The kit this server asks: root's on Linux, this user's own on macOS (no root there: README,
- * "macOS, per user"); none elsewhere. A path with nothing there is "no kit" (tier `none`).
+ * "macOS, per user"); no path elsewhere. A path with nothing there is "no kit" (tier `none`).
  */
 const kitHeavyPath = (platform: string, home: string): string | null =>
   platform === "linux"
@@ -83,9 +83,9 @@ const acceptsPending = (facts: Readonly<Record<string, unknown>>): boolean =>
   Array.isArray(facts.accepts) && facts.accepts.includes("pending");
 
 /**
- * What the kit's `heavy facts` answers say beyond one ask, for a slot filler on another machine.
- * `tier`: the capacity rule's tier there (`full`, `machine`, or `basic`, where t3-capacity never
- * says OK); `none` with no kit; `unknown` when no answer says it (a kit not run, broken or older).
+ * What `heavy facts` says beyond one ask, for a filler elsewhere. `tier`: the capacity rule's (`full`,
+ * `machine`, `macos`, or `basic`: never OK); `windows`: no kit by design, free memory alone decides;
+ * `none`: the kit is missing; `unknown`: no answer says it (a kit not run, broken or older).
  */
 export interface KitReading {
   readonly costs: Readonly<Record<string, number>>;
@@ -93,6 +93,11 @@ export interface KitReading {
 }
 
 const NO_KIT: KitReading = { costs: {}, tier: "none" };
+const WINDOWS: KitReading = { costs: {}, tier: "windows" };
+
+/** The reading of a system no kit exists for: constant, so known before any read; else null. */
+export const fixedReading = (platform: string): KitReading | null =>
+  platform === "win32" ? WINDOWS : null;
 
 export class KitFacts extends Context.Service<
   KitFacts,
@@ -451,7 +456,7 @@ export const layer = Layer.unwrap(
               return yield* Effect.succeed({ type: "absent" } satisfies KitAnswer);
             }),
             reading: Effect.fn("KitFacts.noKit")(function* () {
-              return yield* Effect.succeed(NO_KIT);
+              return yield* Effect.succeed(fixedReading(platform) ?? NO_KIT);
             }),
           }),
         );
