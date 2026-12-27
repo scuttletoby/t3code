@@ -98,16 +98,17 @@ Where the effort is read:
   reads its reasoning level from, and a test reads every one of them, and the list of built-in drivers, from T3's
   code, so a driver T3 adds or changes fails the test until the guard is updated:
 
-  | Driver kind   | Effort id         | Read in                                                             |
-  | ------------- | ----------------- | ------------------------------------------------------------------- |
-  | `claudeAgent` | `effort`          | `apps/server/src/claudeModelOptions.ts`                             |
-  | `codex`       | `reasoningEffort` | `apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts`         |
-  | `fx`          | `effort`          | `packages/provider-fx/src/server/constants.ts`                      |
-  | `grok`        | `reasoningEffort` | Retired built-in, kept for older linked servers                     |
-  | `kiro`        | `reasoningEffort` | `packages/provider-kiro/src/server/adapter.ts`                      |
-  | `muse`        | `reasoningEffort` | `packages/provider-muse/src/server/adapter.ts`                      |
-  | `opencode`    | `variant`         | `packages/provider-opencode/src/server/adapter.ts`, `v2/adapter.ts` |
-  | `pi`          | `thinking`        | `packages/provider-pi/src/server/adapter.ts`                        |
+  | Driver kind     | Effort id         | Read in                                                             |
+  | --------------- | ----------------- | ------------------------------------------------------------------- |
+  | `claudeAgent`   | `effort`          | `apps/server/src/claudeModelOptions.ts`                             |
+  | `codex`         | `reasoningEffort` | `apps/server/src/orchestration-v2/Adapters/CodexAdapter.ts`         |
+  | `fx`            | `effort`          | `packages/provider-fx/src/server/constants.ts`                      |
+  | `githubCopilot` | `reasoningEffort` | `packages/provider-copilot/src/server/models.ts`                    |
+  | `grok`          | `reasoningEffort` | Retired built-in, kept for older linked servers                     |
+  | `kiro`          | `reasoningEffort` | `packages/provider-kiro/src/server/adapter.ts`                      |
+  | `muse`          | `reasoningEffort` | `packages/provider-muse/src/server/adapter.ts`                      |
+  | `opencode`      | `variant`         | `packages/provider-opencode/src/server/adapter.ts`, `v2/adapter.ts` |
+  | `pi`            | `thinking`        | `packages/provider-pi/src/server/adapter.ts`                        |
 
   `cursor`, `antigravity` and `acpRegistry` have no fixed id: the model (a Cursor model's parameter) or the agent
   (an ACP agent's `thought_level` config option) names it. A row of one of them, or of any driver not built into
@@ -718,7 +719,7 @@ once the kit is gone: take that entry out too.
   id other than the five effort ids and `ultracode` is refused in `enforce` (noted in `advise`); the refusal names
   `effortOptionIds` and `otherOptionIds`. Since #629 an old policy still parses, but some picks it passed are
   refused, each time the same, naming the key or option to add (advise notes it; the self-check names the rows):
-  - a row of `codex`, `opencode`, `pi`, `grok`, `kiro`, `muse` or `fx` wants the effort under its driver's id (the
+  - a row of `codex`, `githubCopilot`, `opencode`, `pi`, `grok`, `kiro`, `muse` or `fx` wants the effort under its driver's id (the
     table above): `{"effort": "low"}` for a Codex row, which Codex ignores, is refused; name `reasoningEffort`. A
     row that already lists that id in `effortOptionIds` (the old advice for Codex) works as before;
   - a row with `efforts` of `cursor`, `antigravity`, `acpRegistry` or a driver not built into T3, without

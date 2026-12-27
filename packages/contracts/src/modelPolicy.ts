@@ -171,6 +171,7 @@ const MODEL_POLICY_DRIVER_EFFORT_IDS: Readonly<Record<string, string>> = {
   claudeAgent: "effort",
   codex: "reasoningEffort",
   fx: "effort",
+  githubCopilot: "reasoningEffort",
   grok: "reasoningEffort",
   kiro: "reasoningEffort",
   muse: "reasoningEffort",

@@ -2309,7 +2309,7 @@ class Contract(unittest.TestCase):
         general = set(re.findall(r'"([^"]+)"', general.group(1)))
         drivers = dict(re.findall(r'(\w+): "([^"]+)"', drivers.group(1)))
         self.assertIn('effort', general)
-        self.assertEqual(len(model_guard.DRIVER_EFFORT_IDS), 8)
+        self.assertEqual(len(model_guard.DRIVER_EFFORT_IDS), 9)
         # Every entry, both ways: the server requires the effort under its entry, so each must be the guard's.
         self.assertEqual(drivers, model_guard.DRIVER_EFFORT_IDS,
                          'MODEL_POLICY_DRIVER_EFFORT_IDS and the guard\'s DRIVER_EFFORT_IDS differ: keep them in step')
@@ -2424,6 +2424,8 @@ class Contract(unittest.TestCase):
             ('packages/provider-fx/src/server/constants.ts', r'const FX_EFFORT_CONFIG_ID = "{}";'),
             ('packages/provider-fx/src/server/acpSupport.ts',
              r'getModelSelectionStringOptionValue\(modelSelection, FX_EFFORT_CONFIG_ID\)')]),
+        'CopilotDriver': ('packages/provider-copilot/src/client.ts',
+                          [('packages/provider-copilot/src/server/models.ts', READ)]),
         'KiroDriver': ('packages/provider-kiro/src/client.ts', [('packages/provider-kiro/src/server/adapter.ts', READ)]),
         'MuseDriver': ('packages/provider-muse/src/client.ts', [('packages/provider-muse/src/server/adapter.ts', READ)]),
         # OpenCode reads its effort in one helper, openCodeVariant, which both adapters call
