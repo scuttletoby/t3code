@@ -211,6 +211,40 @@ class Cache(unittest.TestCase):
                 f.write(json.dumps(old) if old else '{')
             self.assertEqual(self.run_gh(bulk).returncode, 0)
 
+    def test_single_job_lists_yield_only_for_a_busy_caller_in_the_same_low_window(self):
+        def jobs(i, **env):
+            path = 'repos/o/r/actions/runs/%d/jobs?per_page=100' % i
+            return self.run_gh(['api', path], **dict({'GH_CACHE_CALLER': 'sweep'}, **env))
+
+        self.put('reset', str(int(time.time()) + 600))
+        self.put('left', '1500')
+        for i in range(4):
+            self.assertEqual(jobs(i).returncode, 0)
+        for _ in range(2):
+            self.assertEqual(jobs(0).returncode, 0)  # free conditional reads
+        self.assertEqual(jobs(40, GH_CACHE_CALLER='other').returncode, 0)
+        self.assertEqual(jobs(41, GH_TOKEN='app').returncode, 0)
+        self.assertEqual(jobs(4).returncode, 0)
+        folder = os.path.join(self.env['XDG_CACHE_HOME'], 'gh-cache')
+        stats = os.path.join(folder, 'stats.jsonl')
+        os.replace(stats, stats + '.1')
+        with open(stats, 'w') as f:
+            f.write('{"route":"actions/jobs"}\n{"route":"actions/jobs"\n')
+        held = jobs(5)
+        self.assertEqual(held.returncode, 75)
+        self.assertIn(b'five job lists', held.stderr)
+        self.assertEqual(len(self.calls()), 9)
+        self.assertEqual(jobs(5, GH_CACHE_PRIORITY='1').returncode, 0)
+        self.assertEqual(self.run_gh(['api', 'repos/o/r/pulls/3'], GH_CACHE_CALLER='sweep').returncode, 0)
+        with open(stats + '.1') as f:
+            rows = [json.loads(line) for line in f]
+        rows[0]['t'] -= 61
+        rows[1]['reset'] -= 1
+        with open(stats + '.1', 'w') as f:
+            for row in rows:
+                print(json.dumps(row), file=f)
+        self.assertEqual(jobs(6).returncode, 0)
+
     def test_callers_joins_headers_and_unique_native_spans_without_command_arguments(self):
         api = ['api', 'repos/o/private/actions/runs/123/jobs?secret=hush']
         for argv in (api, api, api + ['--include']):
