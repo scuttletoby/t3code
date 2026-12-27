@@ -31,7 +31,10 @@ Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library 
 | `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too)                                                   |
 | `heavy --measure K <cmd>`    | runs it as usual and records its peak memory under the kind K (below)                              |
 | `heavy capacity ...`         | the front of the machine's capacity check: a kind becomes its measured MB (below)                  |
-| `heavy -- <command>`         | runs a command named like one of the words above                                                   |
+| `heavy -- <command>`         | runs a program named like a heavy command, `status` or a flag                                      |
+
+Use `heavy queue` or `heavy queue --json` for status. Heavy refuses `status`, unknown flags and bare names it
+cannot find on `PATH` before waiting for capacity. To run a program called `status`, use `heavy -- status`.
 
 The command gets the same folder, environment, stdin, stdout, stderr and open files. heavy exits with the command's
 exit code, or dies of the same signal (a shell sees `128+N`), so scripts and `make` see what they saw before. The
