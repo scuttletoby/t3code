@@ -1,4 +1,13 @@
 {
-  "why": "#3023 (messages check): the existing dispatch-mode test also expects explicitQueue on an explicit Queue send (commands.ts entry).",
-  "added": ["...(mode === \"queue\" ? { explicitQueue: true } : {}),"]
+  "why": "#3023 (messages check): the existing dispatch-mode test also expects explicitQueue on an explicit Queue send (commands.ts entry). Typed messages steer (#3062): the dispatch-mode test tells a chosen queue from one the app picked. Replaces the line #3023 added.",
+  "added": ["...(mode === \"queue\" ? { explicitQueue: true } : {}),"],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "[\"queue\", \"queue_after_active\" as const], // Fork: a queue the app picked itself",
+      "explicitQueue: commands.length < 5, // Fork",
+      "const chosen = mode === \"queue\" && commands.length < 6; // Fork",
+      "expect(\"explicitQueue\" in commands.at(-1)!).toBe(chosen); // Fork"
+    ]
+  }
 }

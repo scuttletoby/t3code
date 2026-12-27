@@ -1,0 +1,10 @@
+{
+  "why": "Typed messages steer (#3062): a send records explicitQueue only when the person chose Wait until done, not for /compact or a queue the app picks.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "explicitQueue: dispatchMode === \"queue\" && !input.compactFirst && input.canSteer !== false, // Fork"
+    ]
+  }
+}

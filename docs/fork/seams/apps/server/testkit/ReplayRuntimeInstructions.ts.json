@@ -1,5 +1,5 @@
 {
-  "why": "Replay current shared runtime guidance in ACP and Muse fixtures while preserving provider-specific request fields and partial text matchers.",
+  "why": "Replay current shared runtime guidance in ACP and Muse fixtures while preserving provider-specific request fields and partial text matchers. Typed messages steer (#3062): the recorded steering sessions are older than that note, so their steer frame expects it.",
   "added": [
     "import { materializeMuseReplayRuntimeInstructions } from \"./forkMuseReplayRuntimeInstructions.ts\";",
     "if (runtime.driver === \"muse\") return materializeMuseReplayRuntimeInstructions(transcript);",
@@ -9,5 +9,12 @@
     "const refreshedParams = { ...frame.params, prompt: refreshedPrompt };",
     "return { ...entry, frame: { ...frame, params: refreshedParams } };",
     "} // Fork: retain wildcard patterns for intentionally partial recordings."
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { withTypedSteerNote } from \"./forkTypedSteerReplay.ts\"; // Fork (typed steer)",
+      "transcript = withTypedSteerNote(transcript); // Fork (typed steer)"
+    ]
+  }
 }

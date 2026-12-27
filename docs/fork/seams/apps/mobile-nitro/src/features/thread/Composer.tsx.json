@@ -1,0 +1,11 @@
+{
+  "why": "Typed messages steer (#3062): the send menu says Send now and Wait until done, from the fork's shared text.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { forkFollowUpText } from \"@t3tools/client-runtime/state/thread-workflows\"; // Fork",
+      "...forkFollowUpText(action), // Fork (typed steer)"
+    ]
+  }
+}
