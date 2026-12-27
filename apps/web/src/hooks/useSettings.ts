@@ -50,6 +50,7 @@ import { primaryServerSettingsAtom, serverEnvironment } from "~/state/server";
 import { useEnvironments, usePrimaryEnvironment } from "~/state/environments";
 import { useAtomCommand } from "~/state/use-atom-command";
 import { useTheme } from "./useTheme";
+import * as FollowUpReset from "~/components/fork/typedSteer/followUpDefaultReset"; // Fork
 import { type M, useMessages, msg } from "gt-react";
 import { readEnvironmentScope, useEnvironmentScope } from "~/state/session";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
@@ -149,6 +150,7 @@ async function hydrateClientSettings(): Promise<void> {
         refreshClientSettingsFromOtherTab,
       );
       setClientSettingsHydrationStatus("ready");
+      void FollowUpReset.resetOldDefault(persistedSettings, persistClientSettingsPatch); // Fork
     } catch (error) {
       if (hydrationGeneration === clientSettingsHydrationGeneration) {
         setClientSettingsHydrationStatus("failed");
@@ -201,6 +203,7 @@ export function persistClientSettingsPatch(
   patch: ClientSettingsPatch,
   persist: (settings: ClientSettings) => Promise<void> = defaultClientSettingsPersistence,
 ): Promise<void> {
+  FollowUpReset.noteFollowUpPick(patch); // Fork (typed steer)
   // Patches queued before hydration must publish before newer optimistic patches.
   const deferPatch =
     clientSettingsHydrationStatus !== "ready" || deferredClientSettingsPatchCount > 0;
