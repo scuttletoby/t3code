@@ -671,6 +671,51 @@ export const PullRequestMergeRules = Schema.Struct({
 })
 export interface PullRequestMergeRules extends Schema.Struct.Type<typeof PullRequestMergeRules.fields> {}
 
+/** Required status check */
+export const StatusCheckConfiguration = Schema.Struct({
+  /** The status check context name that must be present on the commit. */
+  context: Schema.String
+})
+export interface StatusCheckConfiguration extends Schema.Struct.Type<typeof StatusCheckConfiguration.fields> {}
+
+/**
+ * Choose which status checks must pass before the ref is updated. When enabled,
+ * commits must first be pushed to another ref where the checks pass.
+ */
+export const RequiredStatusChecksParameters = Schema.Struct({
+  __typename: Schema.Literal("RequiredStatusChecksParameters"),
+  /** Status checks that are required. */
+  requiredStatusChecks: Schema.Array(StatusCheckConfiguration)
+})
+export interface RequiredStatusChecksParameters extends Schema.Struct.Type<typeof RequiredStatusChecksParameters.fields> {}
+
+/** Types which can be parameters for `RepositoryRule` objects. */
+export const PullRequestRequiredChecksNodesParametersRuleParametersOther = Schema.Struct({
+  __typename: GraphQL.otherTypename<Shared.Typename.RuleParameters>()(["RequiredStatusChecksParameters"])
+})
+export interface PullRequestRequiredChecksNodesParametersRuleParametersOther extends Schema.Struct.Type<typeof PullRequestRequiredChecksNodesParametersRuleParametersOther.fields> {}
+
+/** A repository rule. */
+export const PullRequestRequiredChecksNodesRepositoryRule = Schema.Struct({
+  /** The parameters for this rule. */
+  parameters: Schema.NullOr(Schema.Union([
+    RequiredStatusChecksParameters,
+    PullRequestRequiredChecksNodesParametersRuleParametersOther
+  ]))
+})
+export interface PullRequestRequiredChecksNodesRepositoryRule extends Schema.Struct.Type<typeof PullRequestRequiredChecksNodesRepositoryRule.fields> {}
+
+/**
+ * `fragment PullRequestRequiredChecks on RepositoryRuleConnection`
+ *
+ * The connection type for RepositoryRule.
+ */
+export const PullRequestRequiredChecks = Schema.Struct({
+  /** A list of nodes. */
+  nodes: Schema.NullOr(Schema.Array(Schema.NullOr(PullRequestRequiredChecksNodesRepositoryRule)))
+})
+export interface PullRequestRequiredChecks extends Schema.Struct.Type<typeof PullRequestRequiredChecks.fields> {}
+
 /** The connection type for Commit. */
 export const CommitConnection = Schema.Struct({
   /** Identifies the total count of items in the connection. */
@@ -2896,17 +2941,6 @@ export declare namespace PullRequestMergeMessage {
   export type Result = typeof PullRequestMergeMessage.result.Type
 }
 
-/** Represents a Git reference. */
-export const PullRequestActionStateRepositoryPullRequestBaseRefRef = Schema.Struct({
-  /** Compares the current ref as a base ref to another head ref, if the comparison can be made. */
-  compare: Schema.NullOr(Comparison),
-  /** A list of rules from active Repository and Organization rulesets that apply to this ref. */
-  rules: Schema.optionalKey(Schema.NullOr(PullRequestMergeRules)),
-  /** Branch protection rules that are viewable by non-admins */
-  refUpdateRule: Schema.optionalKey(Schema.NullOr(PullRequestLinearHistoryRefUpdateRuleRefUpdateRule))
-})
-export interface PullRequestActionStateRepositoryPullRequestBaseRefRef extends Schema.Struct.Type<typeof PullRequestActionStateRepositoryPullRequestBaseRefRef.fields> {}
-
 /** A repository pull request. */
 export const PullRequestMergeMessageLegacyRepositoryPullRequestPullRequest = Schema.Struct({
   /** Identifies the oid of the head ref associated with the pull request, even if the ref has been deleted. */
@@ -2960,7 +2994,7 @@ export const PullRequestActionStateRepositoryPullRequestBaseRefRef = Schema.Stru
   /** A list of rules from active Repository and Organization rulesets that apply to this ref. */
   rules: Schema.optionalKey(Schema.NullOr(PullRequestMergeRules)),
   /** Branch protection rules that are viewable by non-admins */
-  refUpdateRule: Schema.optionalKey(Schema.NullOr(RefUpdateRule))
+  refUpdateRule: Schema.optionalKey(Schema.NullOr(PullRequestLinearHistoryRefUpdateRuleRefUpdateRule))
 })
 export interface PullRequestActionStateRepositoryPullRequestBaseRefRef extends Schema.Struct.Type<typeof PullRequestActionStateRepositoryPullRequestBaseRefRef.fields> {}
 
