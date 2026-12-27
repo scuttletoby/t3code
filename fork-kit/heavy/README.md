@@ -177,8 +177,9 @@ its scope as a job).
   in `peaks.json` continue working unchanged.
 - **One kind, many steps:** a kind that many small commands share (every light CI step under one `ci-light`
   kind with `--mb 1536`) would make each of them wait for room for its largest one. So each job also has a
-  **step**: `--step KEY` (letters, digits, `_ . : -`, at most 80), else its command line (the program's name and a
-  hash of its arguments, for example `node-3f2a9c01b4e7`). A step keeps its own last 20 peaks in `peaks.json`, next
+  **step**: `--step KEY` (letters, digits, `_ . : -`, at most 80), else the script file it runs in a
+  git checkout, as `file:<repository>:<script>` (for example `file:shop:engine.test.js`), whatever its other
+  arguments. A step keeps its own last 20 peaks in `peaks.json`, next
   to its kind's (every run still goes into the kind's history too). A step's peak is the job's need from the
   kernel's `memory.peak` (its high-water mark, so a spike between two samples counts), at least the highest sample.
   Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own highest peak
@@ -189,11 +190,11 @@ its scope as a job).
   1536 MB would wait. At most 200 steps per kind are kept (the least recently run go first). The capacity rule
   charges the job by the same step (#2650, "Capacity rule" below), so it is not charged its kind's largest job
   there either. Things to know:
-  - The derived key is the command line only. The same command in two folders (`pnpm test` in two packages, one
-    build in two worktrees) shares one step, and a value that changes every run (a deadline, a temporary path, a
-    SHA) makes a new step each run (the kind's value, no learning: in the queue and in the capacity rule). A caller
-    whose command line changes every run must pass a stable `--step`, the job's name and not its run
-    (`heavy --kind build --step app:jar -- ./gradlew jar --deadline 1767000000`); give `--step` in both cases.
+  - The key is never made from the command line (kits before #2850 hashed it, so nearly every run was a step of its
+    own; such a history moves to the job's step the next time that command ends). Two runs of one script share a
+    history with different arguments too, so a `file:` step counts only from 4 runs on. Inline code (`sh -c ...`), a
+    command with no script and a script outside every checkout have no step: the kind's value. A caller that runs such
+    a job again and again names it: `heavy --kind build --step app:jar -- ./gradlew jar --deadline 1767000000`.
   - The highest of the last 20 runs decides, so a step that is usually small and sometimes big (a cache hit vs a
     cold run) drops to its small value after 20 small runs, and its next big run reserves too little. Give the big
     case its own `--step` (for example `build:cold`).
@@ -346,8 +347,8 @@ its scope as a job).
   that comes in between stops heavy before the command starts, with one line. After a stop signal heavy tries for
   the lock only 2 s (the wait-log line, the peak), so a second Ctrl-C ("stop now") never waits on the queue. The
   admit command is the one thing run under the lock, and `admitTimeoutSeconds` bounds it.
-- **Minutes waited:** each admission, give-up and stop is one JSON line in `~/.local/state/heavy/waits.log`;
-  `heavy waits` sums it per UTC day (jobs, minutes waited, longest wait, give-ups, minutes per kind). That figure
+- **Minutes waited:** each admission, give-up and stop is one JSON line in `~/.local/state/heavy/waits.log`
+  (what it holds and how long it stays: [The log files](#the-log-files)); `heavy waits` sums it per UTC day (jobs, minutes waited, longest wait, give-ups, minutes per kind). That figure
   decides whether a machine needs more memory.
 - **Nested:** a `heavy --kind` inside a heavy command does not queue again: the outer job holds the memory.
 - **Limits:** the queue is per user and slice. It does not cap a job at its reservation (a job that grows past it
@@ -546,7 +547,7 @@ Containers started any other way (a script, a test, a compose file: `docker comp
 - **heavy itself is killed** (`kill -9`) after its job was admitted: the command inherits the ticket's lock, so the
   job keeps its reservation until the processes it started are gone, which heavy's guard sees to at once. (Those
   processes have one more open file than before: the ticket; the guard holds none.)
-- **Stops half-way through a write:** `peaks.json` and `waits.log` are written to `<file>.<pid>.tmp` and renamed;
+- **Stops half-way through a write:** `peaks.json` is written to `<file>.<pid>.tmp` and renamed;
   a failed write removes its temporary file, and the next writer removes ones whose process is gone.
 - **The admit command's program is missing** (removed or not yet installed): settings still load, `heavy queue`
   works and marks it, and jobs the queue's own rule holds keep waiting. A job that reaches the admit command stops
@@ -589,7 +590,8 @@ line is appended to `~/.local/state/heavy/measured.jsonl` (the home folder comes
 `end` is `exited` (the command ended by itself) or `stopped` (heavy was signalled and stopped it); `code` is the
 command's exit code (negative: the signal it died of; `null` when heavy stopped a command that was still running,
 since the record is written before the scope stop), so fast failures can be told apart later. A nested heavy and
-`HEAVY_KEEP=1` record nothing. A failed write is one `heavy:` line on stderr, never a failed job.
+`HEAVY_KEEP=1` record nothing. A failed write is one `heavy:` line on stderr, never a failed job. The fields that
+name and explain the job are in [The log files](#the-log-files).
 
 **What the need can miss** (the margin is the only cover for these):
 
@@ -685,18 +687,56 @@ case "${1-}" in *[!0-9]*) echo "NOT OK: '$1' is not a number of MB (a kind needs
 - **Corrupt history:** a line that is not a record of this version is skipped. More than one such line and more
   than 1 in 10: the whole history is not trusted (fallback for every kind) until rotation drops the bad lines.
 - **Two writers at once:** each record is one `write` of one line to a file opened with `O_APPEND`, so lines of
-  jobs that end at the same instant never mix and none is lost.
+  jobs that end at the same instant never mix and none is lost, also while the file gets a new name.
 - **A writer cut off half-way** (a line with no newline): the next writer starts on a new line, so only the cut
   line is lost.
 - **A job killed before it records** (heavy killed with -9): no line, and the history is as before; the guard
   still stops the scope. A job stopped by a signal to heavy is recorded as `stopped` and counts.
-- **Runs again forever:** past 256 KiB the file is renamed to `measured.jsonl.1` (the older one goes), under a lock
-  nobody waits for, after checking the size again under the lock; at most two files, 512 KiB. A lock file that
-  cannot be opened does not stop the rotation (the history stays bounded); a rotation that fails is a note, the
-  record is kept. A reader reads at most the last MiB of each file.
-- **A read during a rotation:** the reader opens the current file, then the rotated one, then checks the current
+- **Runs again forever:** rows go by age ([The log files](#the-log-files)). A reader takes the newest pieces that
+  hold 2,000 lines, at most the last MiB of each, so 60 days of rows cost a start nothing.
+- **A read during a rotation:** the reader opens the current file, then the older ones, then checks the current
   name is still the file it opened; if a rotation came in between it reads again (at most 5 times, then the
-  history is not trusted: fallback), so it never sees one file twice or misses the older one.
+  history is not trusted: fallback), so it never sees one file twice or misses one.
+
+## The log files
+
+In `~/.local/state/heavy/`, one JSON object per line (`lib/heavy_history.py`):
+
+| File                     | Stays at least | A row                                                |
+| ------------------------ | -------------- | ---------------------------------------------------- |
+| `measured.jsonl`         | 60 days        | one run of a `--kind` or `--measure` job             |
+| `waits.log`              | 60 days        | one admission, give-up or stop of a `--kind` job     |
+| `agent-growth.jsonl`     | 30 days        | the agents above their usual use, at most every 15 s |
+| `growth-decisions.jsonl` | 14 days        | the capacity rule's two answers to one start check   |
+| `tiny-passes.jsonl`      | 14 days        | the tiny pass trial                                  |
+| `capacity-shadow.jsonl`  | 14 days        | both capacity modes' answers to one job              |
+
+**How long.** A full file gets a new name with the time of its last row (`measured.jsonl.20261226T085801Z`; the
+newest one is also `measured.jsonl.1`, one file with two names, for readers that know only that). It goes once that
+last row is too old. No row is rewritten and no size drops one, with one exception: a guard for the disk (256 MiB
+of old pieces per log, 512 MiB for the 14 day ones; 60 days of the first two are 10 to 25 MB each). When it takes
+a piece early it first writes that down in `history-dropped.jsonl`. `heavy waits` then prints a `WARNING`, and
+`heavy waits --json` has it under `history.dropped`, beside each log's size and how far back it goes. Where it
+cannot be written down, nothing is dropped.
+
+**Joining.** `id` is one heavy call: the same in its `waits.log` row and its `measured.jsonl` row. A job that gave way
+and started again (`--restartable`) keeps it, with `attempt` 1, 2 on the later rows and `gaveWay` on the run that was
+ended. A call that gave up or was stopped while it waited has its wait row only.
+
+**What a row holds.** No command line, argument, environment value or path, only these names:
+
+- wait rows: `refused`, for each reason the looks that ended with it and the seconds it held the job:
+  `memory`, `queue` (its place: jobs ahead of it take or keep the room), `pressure` (memory pressure), `cpu` (the CPU
+  brake), `cores` (the sum of the jobs' cores), `class`, `count` (the ceiling), `hold` (a NOT OK of the last 20 s),
+  `command` (the admit command), `lock` and `unknown`. `lastRefusal` is there when it never got in.
+- measured rows: `job` (the program's name), `step`, `project` (the repository's name, from its origin remote) and
+  `commit` (HEAD of the folder heavy was called in; it does not show uncommitted changes), `cpuS` (processor
+  seconds of the job without its containers), `peakAtS` (seconds until it first held 95 % of the most it ever held),
+  `endMb` (what it held at the last look before its end), and, when containers it labelled were seen, `containersMb`
+  (the most they held together) and `mostMb` (the most of both together). No `containersMb` says that none was seen,
+  not that there was none: a container without the label cannot be told from anyone else's.
+
+A field that is not known is left out. Rows of older kits have none of these.
 
 ## Leftover sweep
 
@@ -1031,7 +1071,7 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb"}`, the live agents, the tagged ones, how far each tagged one is above its
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
   growth was not seen), the demand of T3's agents slice and the machine's MemAvailable. What agents start outside
-  their scope (Docker containers, `systemd-run` units) is in none of these (2 MB, then it moves to `.1`). A run's peak has no duration, so the runs cannot show how many agents are above their
+  their scope (Docker containers, `systemd-run` units) is in none of these (kept 30 days: [The log files](#the-log-files)). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
   follow. `usedMb` is what all agents use, each counted up to its charge: `heavy.capacity.mode` (below) measures
   their growth together from it. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
@@ -1347,7 +1387,7 @@ rule because it does not read the kit's machine file.
 Every answered `heavy` start check writes both capacity decisions to `growth-decisions.jsonl` in the same
 state directory as `waits.log`. Compare `admit` and `owedMb` with `otherAdmit` and `otherOwedMb` for the
 same reading. `on` identifies the active rule. These are before the hold and optional admit command.
-The recorder rotates at 2 MiB and keeps one older file. Checks stopped by the queue before it asks for
+Rows stay 14 days ([The log files](#the-log-files)). Checks stopped by the queue before it asks for
 capacity have no comparison. Only real queued admissions get a `trialOnly` marker in the wait log.
 
 Run `heavy waits --growth --days 2` (optionally `--json`) for today and yesterday UTC. The report counts
@@ -1488,8 +1528,8 @@ limit options. A user's own unit in `~/.config/systemd/user/` wins over the one 
 | `/etc/fork-kit/machine.json`                               | written by the owner, never the kit: sweep and queue settings             |
 | `~/.local/state/heavy-sweep/`                              | each user's sweep log, last report and lock                               |
 | `/run/user/<uid>/heavy-queue/<slice>/`                     | the memory queue: its lock and one ticket per queued job (tmpfs)          |
-| `~/.local/state/heavy/`                                    | the queue's wait log (`waits.log`) and peak history (`peaks.json`),       |
-|                                                            | measured runs for `heavy capacity` (`measured.jsonl`, `.1`, `.lock`)      |
+| `~/.local/state/heavy/`                                    | the queue's peak history (`peaks.json`) and the log files (above),        |
+|                                                            | each with older pieces and a `.lock`                                      |
 | `/run/user/<uid>/heavy-facts-*.json`                       | `heavy facts`' 5 s cache (tmpfs), one per version and settings            |
 | `/tmp/heavy-facts-<uid>/heavy-facts-*.json`                | the same, for a user without `/run/user/<uid>` (no user manager)          |
 | `~/.cache/heavy-facts-<host>-<machine>/heavy-facts-*.json` | the same, when the temporary one is taken or cannot be written            |
