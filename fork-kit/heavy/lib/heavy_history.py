@@ -111,9 +111,13 @@ def _name(path, old):
     if not stat.S_ISREG(st.st_mode):
         return
     stamp = datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).strftime('.%Y%m%dT%H%M%SZ')
-    if any(os.path.samestat(st, other) for _, other in dated(path)):
+    found = dated(path)
+    if any(os.path.samestat(st, other) for _, other in found):
         return
-    for n in range(1000):                       # one more in the same second: -001, so names sort by age
+    # one more in the same second: -001 and on, so names sort by age. On from the highest one there: a lower number the
+    # disk guard freed would make this newest piece look like the oldest, the next one to drop
+    same = [p[len(path + stamp) + 1:] for p, _ in found if p.startswith(path + stamp)]
+    for n in range(max(int(n or 0) for n in same) + 1 if same else 0, 1000):
         try:
             os.link(old, path + stamp + (f'-{n:03}' if n else ''), follow_symlinks=False)
             return
