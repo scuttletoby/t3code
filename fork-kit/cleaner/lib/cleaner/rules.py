@@ -5,7 +5,7 @@ may go at all is the guard's answer (guard.py), and every rule asks it.
 `plan` reads and decides, and changes nothing. `recheck` reads everything about one item again, just before its
 delete. `delete` is the only code in the kit that removes anything.
 """
-import bisect, calendar, errno, fnmatch, hashlib, json, os, re, shutil, stat, sys, tempfile, time
+import bisect, calendar, errno, fnmatch, hashlib, heapq, json, os, re, shutil, stat, sys, tempfile, time
 
 import branch_work  # fork-kit/common, on the path beside machine_file
 
@@ -64,6 +64,7 @@ class Plan:
     def __init__(self):
         self.items, self.kept = [], []
         self.notes = []         # lines the plan and the run print before the items
+        self.temp_deadline = None  # only a bounded hourly temp pass
         self.after = []         # called after a real run; each returns a problem line or None
         self.skip = frozenset()  # paths the journal names half deleted: the tmp rule judges none (the engine keeps)
 
@@ -88,8 +89,10 @@ def days_text(n):
     return f'{n} day' if n == 1 else f'{n} days'
 
 
-def _entries(root):
+def _entries(root, shared=False):
     """The names directly in a rule's folder. (None, None): the folder is not there, and so there is nothing to do."""
+    if not shared and guard.foreign(root):
+        return None, Refusal("not this user's", 'skipped')
     try:
         return sorted(os.listdir(root)), None
     except (FileNotFoundError, NotADirectoryError):
@@ -234,10 +237,10 @@ def plan_tmp(cfg, facts, plan, measure):
     done: the next run starts at the first such entry, not after it (_tmp_next_start)."""
     if not cfg.tmp_patterns and not cfg.tmp_tests:
         return
-    names, problem = _entries(cfg.tmp_root)
+    names, problem = _entries(cfg.tmp_root, shared=True)
     if problem:
         plan.kept.append(Kept(cfg.tmp_root, 'tmp', problem.code, problem.detail))
-    cap = cfg.tmp_max_entries
+    cap = cfg.tmp_max_entries if plan.temp_deadline is None else min(cfg.tmp_max_entries, TEMP_BATCH)
     kept, items = [], []
     taken = {True: 0, False: 0}                         # deletes, report-only entries
     held = 0                                            # deletable entries judged that do not go
@@ -246,6 +249,10 @@ def plan_tmp(cfg, facts, plan, measure):
     start = _tmp_start(cfg)
     judged = []                                         # (key, its item or None), deletable entries in judged order
     for deletable, key, path in _old_tmp_entries(cfg, facts, names or (), plan.skip, start):
+        if plan.temp_deadline is not None and time.monotonic() >= plan.temp_deadline:
+            left[deletable] += 1
+            plan.notes.append('tmp: planning budget reached, more entries for the next start')
+            break
         if taken[deletable] >= cap or deletable and held >= cap:
             left[deletable] += 1
             continue
@@ -259,7 +266,8 @@ def plan_tmp(cfg, facts, plan, measure):
             held += deletable
             if answer is not None:
                 look = answer[1]
-                kept.append(Kept(path, 'tmp', look.refusal.code, look.refusal.detail, guard.measure(path) if measure else None))
+                size = guard.measure(path) if measure and look.refusal.code != 'another owner' else None
+                kept.append(Kept(path, 'tmp', look.refusal.code, look.refusal.detail, size))
             continue
         why, look, enforced = answer
         if not enforced:
@@ -791,7 +799,11 @@ def scratch_answer(cfg, facts, path, started=None):
     return f'{why}; {first}', look
 
 
-def plan_scratch(cfg, facts, plan, measure):
+TEMP_BATCH = 128
+SCRATCH_CURSOR = 'last-scratch.json'
+
+
+def _sessions(cfg, plan):
     if not cfg.scratch_enabled:
         return
     projects, problem = _entries(cfg.scratch_root)
@@ -812,15 +824,49 @@ def plan_scratch(cfg, facts, plan, measure):
         if problem:
             plan.kept.append(Kept(folder, SCRATCH, problem.code, problem.detail))
         for name in names or ():
-            path = os.path.join(folder, name)
-            answer = scratch_answer(cfg, facts, path)
-            if answer is None:
-                continue
-            why, look = answer
-            if look.refusal is not None:
-                plan.kept.append(Kept(path, SCRATCH, look.refusal.code, look.refusal.detail, guard.measure(path) if measure else None))
-            else:
-                plan.items.append(Item('session', path, SCRATCH, why, look.size, look))
+            if SESSION_NAME.match(name):
+                yield os.path.join(folder, name)
+
+
+def plan_scratch(cfg, facts, plan, measure):
+    paths = _sessions(cfg, plan)
+    if plan.temp_deadline is not None:
+        from . import daily
+        start = daily.read_status(cfg, SCRATCH_CURSOR).get('after')
+        # Store only a batch of paths, even with many projects. Wrap past the last name.
+        start = start if isinstance(start, str) else ''
+        paths = heapq.nsmallest(min(TEMP_BATCH, cfg.tmp_max_entries) + 1,
+                                (p for p in paths if p not in plan.skip), key=lambda p: (p <= start, p))
+        judged = []
+
+        def save():
+            if judged:
+                after = _tmp_next_start(judged, start, judged[-1][0])
+                try:
+                    daily.write_json(cfg.daily_dir, SCRATCH_CURSOR, {'after': after})
+                except OSError as ex:
+                    return f'agent-scratch: could not record progress ({ex.strerror})'
+
+        plan.after.append(save)
+    for path in paths:
+        if path in plan.skip:
+            continue
+        if plan.temp_deadline is not None:
+            if len(judged) >= min(TEMP_BATCH, cfg.tmp_max_entries) or time.monotonic() >= plan.temp_deadline:
+                plan.notes.append('agent-scratch: more sessions for the next start')
+                break
+            judged.append((path, None))
+        answer = scratch_answer(cfg, facts, path)
+        if answer is None:
+            continue
+        why, look = answer
+        if look.refusal is not None:
+            plan.kept.append(Kept(path, SCRATCH, look.refusal.code, look.refusal.detail,
+                                  guard.measure(path) if measure else None))
+        else:
+            plan.items.append(Item('session', path, SCRATCH, why, look.size, look))
+            if plan.temp_deadline is not None:
+                judged[-1] = (path, plan.items[-1])
 
 
 def finish_scratch(cfg, facts, entry):
@@ -1459,6 +1505,9 @@ def plan_worktrees(cfg, facts, plan, measure):
             plan.kept.append(Kept(repo.root, 'worktrees', problem.code, problem.detail))
         for name in names or ():
             path = os.path.join(repo.root, name)
+            if guard.foreign(path):
+                plan.kept.append(Kept(path, 'worktrees', "not this user's", 'skipped'))
+                continue
             answer = tree_answer(cfg, facts, repo, path)
             if answer is None:
                 continue
@@ -1470,6 +1519,9 @@ def plan_worktrees(cfg, facts, plan, measure):
             if kind == 'clone' and repo.merged_branches and refusal is not None:   # a clone that goes takes its branches
                 plan_branches(cfg, facts, repo, path, plan)
         for clone in repo.clones:
+            if guard.foreign(clone):
+                plan.kept.append(Kept(clone, 'worktrees', "not this user's", 'skipped'))
+                continue
             plan_clone_branches(cfg, facts, repo, clone, plan)
 
 
@@ -1906,6 +1958,9 @@ def plan_clones(cfg, facts, plan, measure):
             plan.kept.append(Kept(croot.root, CLONES, problem.code, problem.detail))
         for name in names or ():
             path = os.path.join(croot.root, name)
+            if guard.foreign(path):
+                plan.kept.append(Kept(path, CLONES, "not this user's", 'skipped'))
+                continue
             refusal, why, look = clone_answer(cfg, facts, croot, path)
             if refusal is not None:
                 plan.kept.append(Kept(path, CLONES, refusal.code, refusal.detail, guard.measure(path) if measure else None))

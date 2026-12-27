@@ -145,6 +145,9 @@ def candidates(cfg, root, names, started, now=None):
             continue
         try:
             st = os.lstat(path)
+            if st.st_uid != os.getuid():
+                kept.append((path, Refusal("not this user's", 'skipped')))
+                continue
             if not matches_holds(path, folder, st):
                 continue
             top, ident = guard.changed(st), (st.st_dev, st.st_ino)

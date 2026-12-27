@@ -29,7 +29,7 @@ fork-cleaner compare  what plan would delete next to what the old tools' dry run
 fork-cleaner daily    what the timer runs: plan, report and compare (cleaner.daily.mode "compare", the default),
                       or run and report ("run", refused while a timer in cleaner.daily.oldTimers is on or unknown)
                       --hourly (the timer, every hour): in run mode, run all rules on low space or to resume,
-                      otherwise only configured checkpoints once per UTC day. Any failure sends an alert
+                      otherwise daily checkpoints or a bounded temp batch. Any failure sends an alert
 
 What may go is decided by five rules (worktrees, clones, docker, tmp, agent-scratch) and the "cleaner" section of the
 machine file; three more delete no content: compress-cold replaces cold files in the folders it names by a checked
@@ -357,7 +357,7 @@ def _groups(things, key):
     return sorted(groups.items())
 
 
-def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False):
+def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False, temp_only=False):
     def out(line):
         line = one_line(line)
         say(line)
@@ -381,11 +381,24 @@ def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False):
         plan = rules.Plan()
         rules.checkpoints.plan_checkpoints(cfg, facts, plan, measure=not really)
     else:
-        half, journal, finish = half_deleted(cfg, entries, facts)
+        pending = [e for e in entries if not temp_only or e['rule'] in rules.FINISH]
+        half, journal, finish = half_deleted(cfg, pending, facts)
+        if temp_only:
+            journal += [e for e in entries if e['rule'] not in rules.FINISH]
         if really and journal != entries:
             write_journal(cfg, journal)
         halves = {kept.path for kept in half} | {item.path for item in finish}
-        plan = rules.plan(cfg, facts, measure=not really, skip=halves)
+        if temp_only:
+            halves.update(e['path'] for e in journal)
+            plan = rules.Plan()
+            plan.skip = halves
+            # Reserve time for both planners and the fresh checks before deletion.
+            plan.temp_deadline = time.monotonic() + budget.seconds / 4
+            rules.plan_tmp(cfg, facts, plan, measure=False)
+            plan.temp_deadline += budget.seconds / 4
+            rules.plan_scratch(cfg, facts, plan, measure=False)
+        else:
+            plan = rules.plan(cfg, facts, measure=not really, skip=halves)
         plan.items += finish
     if unread_journal:              # a plan only: anything may be half deleted, so nothing would be deleted
         plan.kept += [rules.Kept(item.label, item.rule, 'could not read', 'the journal of deletes in progress cannot '
@@ -452,7 +465,7 @@ def _execute(cfg, facts, really, say, log, budget=None, checkpoints_only=False):
     return 1 if unread_journal or unread or failed else 0
 
 
-def execute(cfg, facts, really, say=print, budget=None, *, checkpoints_only=False, day=None):
+def execute(cfg, facts, really, say=print, budget=None, *, checkpoints_only=False, day=None, temp_only=False):
     """One plan (really=False) or one run. Returns the exit code. `budget` (a Budget, a run only): when it runs out,
     the run starts no new delete and says what it left (budget.left); stopping early is no failure."""
     if not really:
@@ -472,6 +485,17 @@ def execute(cfg, facts, really, say=print, budget=None, *, checkpoints_only=Fals
         say(f'fork-cleaner: cannot open the log {cfg.log_file} or its lock ({ex.strerror}): nothing deleted')
         return 1
     try:
+        if temp_only:
+            from . import daily
+            try:
+                # A crash can drop the number of entries below the trigger before the cursors are saved.
+                daily.write_json(cfg.daily_dir, 'temp-batch.json', {'pending': True})
+                code = _execute(cfg, facts, really, say, log, budget, temp_only=True)
+                daily.write_json(cfg.daily_dir, 'temp-batch.json', {'pending': bool(budget.left)})
+                return code
+            except OSError as ex:
+                say(f'fork-cleaner: could not record temp progress ({ex.strerror})')
+                return 1
         code = _execute(cfg, facts, really, say, log, budget, checkpoints_only)
         if really and cfg.checkpoint_repos and not code and not (budget and budget.left):
             # Record both full and checkpoint-only runs under the run lock. Plans and partial runs never count.

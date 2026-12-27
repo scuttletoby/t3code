@@ -1,6 +1,6 @@
 # cleaner kit: written by fork-cleaner-install. Do not edit: run the installer again.
 [Unit]
-Description=fork-cleaner, every hour: runs only on a low disk, the safety net (fork-kit/cleaner)
+Description=fork-cleaner, every hour: low disk, checkpoint retention and temporary files (fork-kit/cleaner)
 
 [Timer]
 OnCalendar=*-*-* *:30:00
