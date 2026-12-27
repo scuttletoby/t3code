@@ -62,7 +62,7 @@ const ask = (harness: ReturnType<typeof makeHarness>, targetVersions: ReadonlyAr
   ).pipe(Effect.provide(Layer.merge(TestClock.layer(), harness.layer)));
 
 // The answers apps/server/src/fork/newestSystemBuild.ts relies on: it asks for the running version
-// after "found no build".
+// after "found no build", and after "already in progress" to get back what that prepared.
 describe("a release without a build for this system", () => {
   it.effect("offers the newest build that exists once asked from the running version", () => {
     const harness = makeHarness({
@@ -71,8 +71,10 @@ describe("a release without a build for this system", () => {
       downloadUpdate: Effect.sync(() => harness.emit("update-downloaded", { version: build(15) })),
     });
     return Effect.gen(function* () {
-      assert.deepEqual(yield* ask(harness, [build(16), RUNNING]), [
+      assert.deepEqual(yield* ask(harness, [build(16), RUNNING, build(16), RUNNING]), [
         ["failed", `The desktop app found no build of ${build(16)}.`],
+        ["ready-to-install", build(15)],
+        ["failed", "A prepared desktop update is already in progress."],
         ["ready-to-install", build(15)],
       ]);
       assert.equal(harness.downloadCount(), 1);

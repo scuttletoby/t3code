@@ -52,7 +52,14 @@ const makeHost = Effect.fn("test.make_host")(function* (options: {
     canRetry: false,
     omittedReleaseCount: 0,
   };
+  let preparedFor: string | undefined;
   const answer = (targetVersion: string) => {
+    if (preparedFor !== undefined && preparedFor !== targetVersion) {
+      return {
+        outcome: "failed" as const,
+        reason: "A prepared desktop update is already in progress.",
+      };
+    }
     if (options.downloadFailure !== undefined) {
       return { outcome: "failed" as const, reason: options.downloadFailure };
     }
@@ -62,7 +69,9 @@ const makeHost = Effect.fn("test.make_host")(function* (options: {
         reason: `The desktop app found no build of ${targetVersion}.`,
       };
     }
-    return { outcome: hasNewer ? ("ready-to-install" as const) : ("up-to-date" as const) };
+    if (!hasNewer) return { outcome: "up-to-date" as const };
+    preparedFor = targetVersion;
+    return { outcome: "ready-to-install" as const };
   };
   const config = yield* ServerConfig.ServerConfig.pipe(
     Effect.provide(

@@ -10,8 +10,14 @@ import * as Layer from "effect/Layer";
 import packageJson from "../../package.json" with { type: "json" };
 import { ServerSelfUpdate } from "../cloud/selfUpdate.ts";
 
-/** The refusal in apps/desktop's DesktopRemoteUpdates.ts; forkRemoteUpdateNoBuild.test.ts pins it. */
-const noBuildOf = (version: string) => `The desktop app found no build of ${version}.`;
+/**
+ * The refusals in apps/desktop's DesktopRemoteUpdates.ts that a second request can answer;
+ * forkRemoteUpdateNoBuild.test.ts pins them. The desktop app keeps a prepared update for the target
+ * it was asked for, so a repeated request finds the second request's one "in progress".
+ */
+const asksAgain = (reason: string, version: string) =>
+  reason === `The desktop app found no build of ${version}.` ||
+  reason === "A prepared desktop update is already in progress.";
 
 export const installsNewestSystemBuild = (
   inner: ServerSelfUpdate["Service"],
@@ -23,10 +29,10 @@ export const installsNewestSystemBuild = (
     return yield* inner.update(input, reportProgress, onHandoffAccepted).pipe(
       Effect.catchIf(
         // A track switch checked the database against its own release only, so it stays refused.
-        (error) => input.channel === undefined && error.reason === noBuildOf(input.targetVersion),
-        Effect.fnUntraced(function* () {
-          yield* Effect.logInfo("No desktop build of the requested version; taking the newest.", {
-            requestedVersion: input.targetVersion,
+        (error) => input.channel === undefined && asksAgain(error.reason, input.targetVersion),
+        Effect.fnUntraced(function* (error) {
+          yield* Effect.logInfo("Desktop update refused; asking for the newest build there is.", {
+            reason: error.reason,
             runningVersion,
           });
           // The target is the oldest build the desktop app accepts, so the running version takes
