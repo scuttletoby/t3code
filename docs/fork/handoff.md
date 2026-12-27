@@ -502,7 +502,8 @@ before any handoff:
 
 - An agent, or a command the agent said it waits for, gets 30 minutes. Any other command or monitor
   gets 10, as it is often a dev server. The time counts for each task from when the handoff first
-  waited for it, and a later turn does not restart it.
+  waited for it, also while more messages run in the old session, and a later turn does not
+  restart it.
 - Then T3 ends the old session with the work that is left and sends the handoff, which names that
   work. A provider whose one process serves several threads keeps its process.
 - While the handoff waits for background work, from the size backstop on, a call that starts more
