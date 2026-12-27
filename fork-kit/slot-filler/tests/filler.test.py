@@ -3647,7 +3647,7 @@ class AddItem(Base):
         return sorted(os.listdir(d)) if os.path.isdir(d) else []
 
     def test_a_good_item_is_written_as_given_and_the_timer_starts_it(self):
-        it = self.spec('w1', priority=3, readyWhen={'type': 'none'}, delivery='bundle')
+        it = self.spec('w1', priority=3, machines=['local', 'north'], readyWhen={'type': 'none'}, delivery='bundle')
         rc, out, err = self.add(it)
         self.assertEqual((rc, err), (0, ''))
         self.assertIn('w1: added to the queue', out)
@@ -3656,6 +3656,26 @@ class AddItem(Base):
         self.cfg['machines']['north']['maxAgents'] = 0
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1'])
+
+    def test_add_names_each_machine_that_cannot_read_the_brief_and_allows_an_explicit_exception(self):
+        self.cfg['serverOnlyPaths'] = [self.tmp]
+        self.cfg['machines']['east'] = {'environmentId': 'env-east'}
+        it = self.spec('w1', machines=['local', 'north', 'east'])
+        self.write('briefs/w1.md', f'Read {self.rules}.\n')
+        rc, out, err = self.add(it)
+        self.assertEqual((rc, out), (3, ''))
+        for detail in ('north', 'east', self.rules, '--allow-brief-refusal'):
+            self.assertIn(detail, err)
+        self.assertEqual(self.queue_names(), [])
+        self.assertEqual(self.add(dict(it, id='here', machines=['local']))[0], 0)
+        rc, out, err = self.add(it, allow_brief_refusal=True, as_json=True)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn(self.rules, json.loads(out)['warning'])
+        self.assertEqual(sf.read_json(os.path.join(self.q, 'w1.json')), it)
+        rc, out, err = self.add(it)
+        self.assertEqual((rc, err), (0, ''))
+        self.assertIn('already in the queue', out)
+        self.assertIn(self.rules, out)
 
     def test_the_item_fields_the_timer_takes_are_known_to_add(self):
         it = self.spec('w2', parentThreadId='thread-sub', excludeFamilies=['openai'], soleReviewer=True,
@@ -3716,6 +3736,11 @@ class AddItem(Base):
                 rc, out, err = self.add(bad)
                 self.assertEqual((rc, out), (3, ''), err)
                 self.assertIn(why, err)
+        self.assertEqual(self.queue_names(), [])
+        self.cfg['serverOnlyPaths'] = [self.tmp]
+        rc, _, err = self.add(dict(it, vars={'issues': self.rules}), check=True)
+        self.assertEqual(rc, 3)
+        self.assertIn(self.rules, err)
         self.assertEqual(self.queue_names(), [])
         self.assertEqual(self.add(it)[0], 0)
         self.assertEqual(sf.read_json(os.path.join(self.q, 't1.json')), it)
@@ -4062,6 +4087,15 @@ class AddItem(Base):
                            capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertEqual(sf.read_json(os.path.join(self.q, 'w1.json')), it)
+        self.cfg['machines']['north']['inlinePreamble'] = {'writer': self.write('pre.md', 'x' * sf.MAX_INLINE)}
+        self.write('cfg.json', json.dumps(self.cfg))
+        cmd = [sys.executable, '-I', '-B', BIN, 'add', '-', '--config', path, '--check']
+        for flags, expected in (([], 3), (['--allow-brief-refusal'], 0)):
+            r = subprocess.run(cmd + flags, input=json.dumps(self.spec('long')), capture_output=True, text=True,
+                               timeout=60)
+            self.assertEqual(r.returncode, expected, r.stderr)
+            self.assertIn(f'over {sf.MAX_INLINE} characters for north', r.stderr or r.stdout)
+        self.assertEqual(self.queue_names(), ['w1.json'])
         f = self.write('item.json', json.dumps(dict(self.spec('w2'), kind='nope')))
         r = subprocess.run([sys.executable, '-I', '-B', BIN, 'add', f, '--config', path], capture_output=True,
                            text=True, timeout=60)
@@ -6108,6 +6142,15 @@ class AnyMachine(Base):
         self.item('w2', machines=['north'], mtime=1001)
         with open(os.path.join(self.tmp, 'briefs', 'w2.md'), 'w') as fh:   # no file here: fine there
             fh.write(f'Clone into {self.tmp}/work/<name>, see https://example.com/a/b and /no/such/file.md.\n')
+        before = self.snapshot()
+        for show in (sf.status, lambda cfg, w, out: sf.parent_status(cfg, 'thread-orch', w, out)):
+            out = io.StringIO()
+            self.assertEqual(show(self.cfg, self.w, out), 0)
+            warnings = [line for line in out.getvalue().splitlines() if self.rules in line]
+            self.assertEqual(len(warnings), 1)
+            self.assertIn('w1', warnings[0])
+            self.assertIn('north', warnings[0])
+        self.assertEqual(self.snapshot(), before)
         self.run_filler()
         self.assertEqual([(b['task']['title'], b['task']['target'].get('environmentId')) for b in self.w.api.starts],
                          [('Task w1', None), ('Task w2', 'env-north')])
@@ -7990,8 +8033,8 @@ MUTATIONS = {
         "        for iid, name in self.pinned().items():\n",
         'AnyMachine.test_a_stopped_marker_holds_no_slot'),
     'status shows a stopped marker as stopped': (
-        "    inflight = sorted(f.pinned(stopped=False).items())\n",
-        "    inflight = sorted(f.pinned().items())\n",
+        "    inflight = f.pinned(stopped=False)\n",
+        "    inflight = f.pinned()\n",
         'AnyMachine.test_status_shows_a_stopped_marker_with_its_reason_and_file'),
     'the idle alarm names stopped markers': (
         "                return text + self.stopped_text(NOTIFY_MAX - len(text) - keep)\n",

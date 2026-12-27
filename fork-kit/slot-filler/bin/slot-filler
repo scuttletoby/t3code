@@ -1971,10 +1971,11 @@ class World:
 # ---------------------------------------------------------------------------------------------------------------
 
 class Filler:
-    def __init__(self, cfg, world):
+    def __init__(self, cfg, world, *, preview=False):
         self.cfg, self.w = cfg, world
         self.q = cfg['queueDir']
-        self.write_briefs = True    # a template item's rendered brief; `add` writes none (a run renders it)
+        self.preview = preview    # add and status check items without writing rendered briefs or run logs
+        self.preview_briefs = {}
         self.state = cfg['stateDir']
         self.started_dir = os.path.join(self.q, 'started')
         self.held_dir = os.path.join(self.q, 'held')    # queue items outside the focus (hold_unfocused)
@@ -2063,6 +2064,8 @@ class Filler:
 
     # --- log -------------------------------------------------------------------------------------------------
     def log(self, line):
+        if self.preview:
+            return
         text = f'{iso(self.w.now())} {line}'
         os.makedirs(os.path.dirname(self.cfg['log']) or '.', exist_ok=True)
         with open(self.cfg['log'], 'a', errors='backslashreplace') as f:
@@ -2304,7 +2307,9 @@ class Filler:
         if why:
             return None, why
         brief = os.path.join(self.q, 'briefs', f'{it["id"]}.{hashlib.sha256(text.encode()).hexdigest()[:12]}.md')
-        if self.write_briefs and not os.path.isfile(brief):
+        if self.preview:
+            self.preview_briefs[brief] = text[:MAX_INLINE + 1]
+        elif not os.path.isfile(brief):
             try:
                 os.makedirs(os.path.dirname(brief), exist_ok=True)
                 with open(f'{brief}.tmp-{os.getpid()}', 'w', encoding='utf-8') as f:
@@ -6227,31 +6232,18 @@ class Filler:
                 target['model'] = it.get('model') or d.get('model', 'claude-opus-5-5')
         return self.place_target(target, name, it)
 
-    def body(self, it, name, request_id, parent, lookup=False, prompt=None, target=None):
-        """The POST body. `prompt`: the task text a left-over marker kept (its first try checked and sent it, and may
-        have made the task), sent again unchanged: the brief and preamble are not read again, so an edited brief
-        never rides a marker past the checks, and the text is never longer than the first try's."""
-        if target is None:
-            target = self.target(it, name)
-        if lookup:
-            # only asks what this id started; the task text is not used
-            return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
-                    'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': target}}
+    def brief_parts(self, it, name):
+        """Check exactly what a new start would inline, without choosing an account or asking the machine."""
         m = self.cfg['machines'][name]
-        # A kept prompt already holds the format (never appended twice); a new one gets it here, after the brief.
-        fmt = self.lens_post_format(it) if prompt is None else ''
-        # A new lens task says, before its format, that CI runs the tests (a kept prompt already says it).
-        no_tests = f'\n\n{LENS_NO_TESTS}\n' if it['kind'] == 'lens' and prompt is None else ''
-        no_kit = self.no_kit_note(name, it) if prompt is None else ''
+        fmt = self.lens_post_format(it)
         inline = m.get('inlineBrief', bool(m.get('environmentId')))
-        bundle = prompt is None and it['kind'] == 'writer' and it.get('delivery') == 'bundle'
-        result = '' if bundle else RESULT_RULE
-        if prompt is not None:
-            pass
-        elif inline or it.get('template'):
+        if inline or it.get('template'):
             # another machine cannot read this machine's files: the brief goes in the task text (a template's always)
-            with open(it['brief'], encoding='utf-8') as f:
-                text = f.read(MAX_INLINE + 1)
+            if self.preview and it.get('template'):
+                text = self.preview_briefs[it['brief']]
+            else:
+                with open(it['brief'], encoding='utf-8') as f:
+                    text = f.read(MAX_INLINE + 1)
             fmt = lens_format_tail(fmt, text)
             pre = (m.get('inlinePreamble') or {})
             pre = pre.get(it['kind'], pre.get('default'))
@@ -6266,6 +6258,27 @@ class Filler:
                 raise BriefTooLong(f'brief {it["brief"]} names files only this machine has ({", ".join(local[:3])}'
                                    f'{", ..." if len(local) > 3 else ""}), which {name} cannot read: put their text in '
                                    'the brief')
+            return inline, preamble, text, fmt
+        return inline, '', None, fmt
+
+    def brief_refusals(self, it):
+        machines = it.get('machines') or [m for m in self.cfg['machines'] if self.takes(m, it['kind'])]
+        reasons = []
+        for name in dict.fromkeys(machines):
+            try:
+                self.brief_parts(it, name)
+            except (OSError, UnicodeError, BriefTooLong) as e:
+                reasons.append(f'{name} refuses the brief: {e}')
+        return '; '.join(reasons)
+
+    def new_prompt(self, it, name):
+        inline, preamble, text, fmt = self.brief_parts(it, name)
+        # A new lens task says, before its format, that CI runs the tests (a kept prompt already says it).
+        no_tests = f'\n\n{LENS_NO_TESTS}\n' if it['kind'] == 'lens' else ''
+        no_kit = self.no_kit_note(name, it)
+        bundle = it['kind'] == 'writer' and it.get('delivery') == 'bundle'
+        result = '' if bundle else RESULT_RULE
+        if text is not None:
             head = TEMPLATE_TASK if it.get('template') else INLINE_TASK
             prompt = (head.format(kind=it['kind'], brief=it['brief'], preamble=preamble, text=text)
                       + result + no_tests + no_kit + fmt)
@@ -6282,6 +6295,20 @@ class Filler:
                 prompt += lens_format_tail(fmt, text + prompt)
         if bundle:
             prompt += BUNDLE_DELIVERY
+        return prompt
+
+    def body(self, it, name, request_id, parent, lookup=False, prompt=None, target=None):
+        """The POST body. `prompt`: the task text a left-over marker kept (its first try checked and sent it, and may
+        have made the task), sent again unchanged: the brief and preamble are not read again, so an edited brief
+        never rides a marker past the checks, and the text is never longer than the first try's."""
+        if target is None:
+            target = self.target(it, name)
+        if lookup:
+            # only asks what this id started; the task text is not used
+            return {'parentThreadId': parent, 'requestId': request_id, 'lookupOnly': True,
+                    'task': {'task': 'lookup only', 'title': it['title'][:120], 'target': target}}
+        if prompt is None:
+            prompt = self.new_prompt(it, name)
         task = {'task': prompt, 'title': it['title'][:120], 'target': target}
         if it.get('role'):
             task['role'] = it['role']
@@ -8282,7 +8309,7 @@ def status(cfg, world=None, out=None):
     """Read-only: live counts from T3, the queue, backlog and in-flight starts, and the idle state of the last run.
     Takes no lock and writes nothing. 0, or 1 when T3 did not answer (the rest is still printed)."""
     out = out or sys.stdout
-    f = Filler(cfg, world or World(cfg))
+    f = Filler(cfg, world or World(cfg), preview=True)
     rc = 0
     try:
         children = f.children()
@@ -8369,10 +8396,19 @@ def status(cfg, world=None, out=None):
               f'{", ".join(held) or "none"}', file=out)
     for k, row in sorted(f.read_left_out()['issues'].items(), key=lambda x: int(x[0])):
         print(f'left out #{k}: {row.get("why")}; {f.pick_again(row) or "the next pick may take it"}', file=out)
-    inflight = sorted(f.pinned(stopped=False).items())
-    print(f'queue: {len(f.queue_files())} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
-          f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in inflight) or "none"}', file=out)
-    for iid, (m, s, p) in sorted(f.pinned(stopped=True).items()):
+    inflight = f.pinned(stopped=False)
+    stopped = f.pinned(stopped=True)
+    queue = f.queue_files()
+    print(f'queue: {len(queue)} item(s); backlog: {len(f.queue_files(f.backlog_dir))} item(s) in '
+          f'{f.backlog_dir}; in flight: {", ".join(f"{i} on {m}" for i, m in sorted(inflight.items())) or "none"}', file=out)
+    for path in queue:
+        iid = os.path.basename(path)[:-5]
+        if iid in inflight or iid in stopped:
+            continue
+        it, bad = f.read_item(path)
+        if not bad and (warning := f.brief_refusals(it)):
+            print(f'queued {iid}: {warning}', file=out)
+    for iid, (m, s, p) in sorted(stopped.items()):
         why, then = f.stop_words(s)
         print(f'stopped: {iid} on {m}: {why}; check {m}\'s children, then delete {p}{then}', file=out)
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError, OverflowError):
@@ -8409,7 +8445,7 @@ def parent_status(cfg, parent, world=None, out=None):
     backlog items with why each waits at the last run (notes.json), its held items, its starts in flight or stopped,
     and its started items T3 lists live. Takes no lock and writes nothing; a T3 that does not answer is a line. 0."""
     out = out or sys.stdout
-    f = Filler(cfg, world or World(cfg))
+    f = Filler(cfg, world or World(cfg), preview=True)
     lines = []
     pinned = {}
     for path in f.markers():
@@ -8433,6 +8469,9 @@ def parent_status(cfg, parent, world=None, out=None):
                 continue
             note = f.notes.get(f'{key}/{os.path.basename(path)}')
             why = WAITING_RE.sub('waits: ', note) if isinstance(note, str) else 'nothing noted at the last run'
+            checked, bad = f.check_item(it, iid, backlog=d == f.backlog_dir)
+            if not bad and (warning := f.brief_refusals(checked)):
+                why += f'; {warning}'
             lines.append(f'{label} {iid}: {why}')
     lines += [f'held {iid}: outside the focus' for iid, it, _ in f.raw_items(f.held_dir) if f.parent_of(it) == parent]
     started = [r for r in f.started_records().values() if f.parent_of(r) == parent]
@@ -8929,7 +8968,7 @@ def receipt(out, err, as_json, state, iid, line, **more):
 
 
 def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, say_every_s=ADD_SAY_EVERY_S,
-        as_json=False):
+        as_json=False, allow_brief_refusal=False):
     """`slot-filler add`: check one item with the timer's own rules and write it as <queueDir>/<id>.json (or the
     backlog's), never over a file that is there. 0 queued (or the same item is queued already; --check: it would
     be), 3 refused (nothing written). While a filler run holds the lock it waits, however long (#1891): a run's calls
@@ -8940,7 +8979,7 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, s
     nothing (no stateDir, no lock file): it writes nothing, so a run in between can only make its answer stale."""
     out, err = out or sys.stdout, err or sys.stderr
     if check:
-        return add_locked(cfg, text, backlog, check, world, out, err, as_json)
+        return add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal)
     os.makedirs(cfg['stateDir'], exist_ok=True)
     fd = os.open(os.path.join(cfg['stateDir'], 'filler.lock'), os.O_RDWR | os.O_CREAT, 0o600)
     try:
@@ -8957,14 +8996,13 @@ def add(cfg, text, backlog=False, check=False, world=None, out=None, err=None, s
                           'if interrupted.', file=err, flush=True)
                     said = now
                 time.sleep(0.2)
-        return add_locked(cfg, text, backlog, check, world, out, err, as_json)
+        return add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal)
     finally:
         os.close(fd)
 
 
-def add_locked(cfg, text, backlog, check, world, out, err, as_json=False):
-    f = Filler(cfg, world or World(cfg))
-    f.write_briefs = False
+def add_locked(cfg, text, backlog, check, world, out, err, as_json, allow_brief_refusal):
+    f = Filler(cfg, world or World(cfg), preview=True)
     where = 'backlog' if backlog else 'queue'
 
     iid = None
@@ -8973,7 +9011,12 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json=False):
         receipt(out, err, as_json, 'refused', iid, f'slot-filler add: refused: {why}; nothing written', why=why)
         return 3
 
+    warning = ''
+
     def answer(state, line, **more):
+        if warning:
+            line += f'; warning: {warning}'
+            more['warning'] = warning
         receipt(out, err, as_json, state, iid, f'{iid}: {line}', **more)
         return 0
 
@@ -9006,10 +9049,13 @@ def add_locked(cfg, text, backlog, check, world, out, err, as_json=False):
     why = why or add_problem(f, it, backlog)
     if why:
         return refuse(f'{iid}: {why}')
+    warning = f.brief_refusals(it)
     if os.path.exists(path):
         if same_item(path, raw):
             return answer('queued', f'already in the {where}, the same item ({path})', path=path, where=where)
         return refuse(f'{iid}: {path} exists with other content: use a new id, or change that file')
+    if warning and not allow_brief_refusal:
+        return refuse(f'{iid}: {warning}; use --allow-brief-refusal if intentional')
     if check:
         return answer('ok', f'ok, would be added to the {where} ({path})', path=path, where=where)
     os.makedirs(folder, exist_ok=True)
@@ -9147,6 +9193,8 @@ def main(argv=None):
                                                  'roomFloorMb)')
     ap.add_argument('--repo-dir', default='.', help='restore: a checkout of the repo (default: here)')
     ap.add_argument('--backlog', action='store_true', help='add: into the backlog folder, not the queue')
+    ap.add_argument('--allow-brief-refusal', action='store_true',
+                    help='add: accept an item even when a listed machine will refuse its brief')
     ap.add_argument('--check', action='store_true', help='add: check only, write nothing')
     ap.add_argument('--json', action='store_true', help='add: one JSON receipt (or refusal) on stdout')
     ap.add_argument('--if-due', action='store_true', help='run: only when something changed or the next run is due')
@@ -9167,6 +9215,8 @@ def main(argv=None):
     ap.add_argument('--parent', nargs='?', const='', help='status: only this parent thread\'s items (no value: '
                                                          '$T3CODE_THREAD_ID, which T3 gives its state sources)')
     a = ap.parse_args(argv)
+    if a.allow_brief_refusal and a.command != 'add':
+        ap.error('--allow-brief-refusal is for add')
     if a.command == 'restore':
         if not (a.file and ID_RE.match(a.file)):
             ap.error('restore takes one item id')
@@ -9216,7 +9266,8 @@ def main(argv=None):
             if a.json:
                 receipt(sys.stdout, sys.stderr, True, 'refused', None, '', why=f'cannot read {a.file}')
             return 2
-        return add(cfg, text, backlog=a.backlog, check=a.check, as_json=a.json)
+        return add(cfg, text, backlog=a.backlog, check=a.check, as_json=a.json,
+                   allow_brief_refusal=a.allow_brief_refusal)
     if parent is not None:
         return parent_status(cfg, parent)
     return status(cfg) if a.command == 'status' else run_once(cfg, if_due=a.if_due)
