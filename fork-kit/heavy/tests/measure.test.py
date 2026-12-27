@@ -14,6 +14,7 @@ it records, the rotation bound, and a kinds file that is missing or wrong. Again
 """
 import importlib.machinery, importlib.util, json, os, shutil, signal, stat, subprocess, sys, tempfile, time
 import unittest
+from unittest import mock
 
 KIT = os.environ.get('HEAVY_TEST_KIT') or os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 MEASURE = os.path.join(KIT, 'lib', 'heavy_measure.py')
@@ -67,6 +68,18 @@ class Base(unittest.TestCase):
         with open(path, 'w') as f:
             f.write(data if isinstance(data, str) else json.dumps(data))
         return path
+
+    def piece(self, size, days=60, most=256 * MB):
+        """Pieces of `size` bytes for this test (heavy_history.KEEP)."""
+        p = mock.patch.dict(self.m.hist.KEEP, {'measured.jsonl': (days, size, most)})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def dated(self):
+        return [p for p, _ in self.m.hist.dated(self.history)]
+
+    def rows(self):
+        return [r['usedMb'] for r in self.m.hist.rows(self.history)]
 
     def add(self, *records):
         for r in records:
@@ -165,6 +178,7 @@ class History(Base):
         code = (f'import importlib.machinery, importlib.util, sys\n'
                 f'l = importlib.machinery.SourceFileLoader("hm", {MEASURE!r})\n'
                 f's = importlib.util.spec_from_loader("hm", l); m = importlib.util.module_from_spec(s); l.exec_module(m)\n'
+                f'm.hist.KEEP["measured.jsonl"] = (60, 8192, 1 << 28)\n'     # new pieces all the time
                 f'sys.stdin.read()\n'
                 f'for i in range({each}):\n'
                 f'    m.append({self.state!r}, {{"v": 1, "at": "x", "kind": "w" + sys.argv[1], "end": "exited", '
@@ -175,39 +189,87 @@ class History(Base):
             p.stdin.close()
         for p in procs:
             self.assertEqual(p.wait(timeout=120), 0)
-        self.assertLess(os.path.getsize(self.history), self.m.MAX_BYTES)   # no rotation in this test
+        self.assertGreater(len(self.dated()), 3)
         records, note = self.m.read_history(self.state)
         self.assertIsNone(note)
         for k in range(n):
             self.assertEqual([r['usedMb'] for r in records if r['kind'] == f'w{k}'], list(range(1, each + 1)))
 
-    def test_rotation_keeps_the_history_bounded_and_the_newest_records(self):
-        self.m.MAX_BYTES = 4096
+    def test_every_row_stays_and_a_reader_takes_only_the_newest_pieces(self):
+        self.piece(4096)
         for i in range(400):
             self.add(rec('node-tests', i + 1))
+        self.assertEqual(self.rows(), list(range(1, 401)))         # nothing dropped by size, oldest first, each once
+        self.assertGreater(len(self.dated()), 3)
+        self.assertTrue(os.path.samefile(self.history + '.1', self.dated()[-1]))    # what an older kit's reader opens
         self.assertLessEqual(os.path.getsize(self.history), 4096 + 200)
-        self.assertLessEqual(os.path.getsize(self.history + '.1'), 4096 + 200)
-        self.assertEqual(sorted(os.listdir(self.state)), ['measured.jsonl', 'measured.jsonl.1', 'measured.lock'])
-        records, note = self.m.read_history(self.state)
+        with mock.patch.object(self.m, 'READ_LINES', 50):
+            records, note = self.m.read_history(self.state)
         self.assertIsNone(note)
-        used = [r['usedMb'] for r in records]
-        self.assertEqual(used[-1], 400)
-        self.assertEqual(used, sorted(used))       # oldest first, across the two files
+        used = [x['usedMb'] for x in records]
+        self.assertEqual(used, list(range(401 - len(used), 401)))
+        self.assertTrue(50 <= len(used) < 100, len(used))
+
+    def test_a_piece_goes_by_the_age_of_its_last_row(self):
+        self.piece(4096)
+        for i in range(100):
+            self.add(rec('node-tests', i + 1))
+        first, second = self.dated()[:2]
+        now = time.time()
+        os.utime(first, (now - 60 * 86400 - 60,) * 2)
+        os.utime(second, (now - 60 * 86400 + 3600,) * 2)
+        for i in range(100, 150):
+            self.add(rec('node-tests', i + 1))
+        self.assertFalse(os.path.exists(first))
+        self.assertTrue(os.path.exists(second))
+        self.assertFalse(os.path.exists(os.path.join(self.state, 'history-dropped.jsonl')))    # its time was over
+
+    def test_the_disk_guard_says_what_it_drops_before_it_drops_it(self):
+        self.piece(1024, most=4096)
+        for i in range(100):
+            self.add(rec('node-tests', i + 1))
+        report = self.m.hist.report(self.state)
+        self.assertEqual(report['logs']['measured.jsonl']['keepDays'], 60)
+        gone = {e['file'] for e in report['dropped']}
+        self.assertTrue(gone)
+        self.assertFalse(gone & set(os.listdir(self.state)))
+        self.assertEqual({e['keepDays'] for e in report['dropped']}, {60})
+        kept = self.rows()
+        self.assertEqual(kept, list(range(101 - len(kept), 101)))
+        # nowhere to write it down: nothing is dropped
+        os.unlink(os.path.join(self.state, 'history-dropped.jsonl'))
+        os.mkdir(os.path.join(self.state, 'history-dropped.jsonl'))
+        for i in range(100, 150):
+            self.add(rec('node-tests', i + 1))
+        self.assertEqual(self.rows(), list(range(kept[0], 151)))
+
+    def test_an_older_kits_rotated_file_and_a_rotation_cut_off_half_way_keep_every_row(self):
+        os.makedirs(self.state)
+        with open(self.history + '.1', 'w') as f:               # an older kit's: no dated name
+            f.write(json.dumps(rec('node-tests', 1)) + '\n')
+        self.piece(1024)
+        with mock.patch.object(os, 'replace', side_effect=OSError(5, 'killed here')):       # after the first name
+            for i in range(2, 20):
+                self.add(rec('node-tests', i))
+        self.assertEqual(self.rows(), list(range(1, 20)))
+        for i in range(20, 60):
+            self.add(rec('node-tests', i))
+        self.assertEqual(self.rows(), list(range(1, 60)))
 
     def test_a_rotation_rechecks_the_size_under_its_lock(self):
         # two writers both saw a big file; the first rotated it. The second must not rotate the new small file over
         # the full .1 (that would drop the whole older history)
-        self.m.MAX_BYTES = 4096
+        self.piece(4096)
         for i in range(200):
             self.add(rec('node-tests', i + 1))
         before = os.path.getsize(self.history + '.1')
         self.assertLess(os.path.getsize(self.history), 4096)
-        self.m.rotate(self.state)
+        self.m.hist.rotate(self.history)
         self.assertEqual(os.path.getsize(self.history + '.1'), before)
         self.assertEqual(self.m.read_history(self.state)[0][-1]['usedMb'], 200)
 
     def test_a_lock_that_cannot_be_opened_still_rotates_and_records(self):
-        self.m.MAX_BYTES = 4096
+        self.piece(4096)
         os.makedirs(os.path.join(self.state, 'measured.lock'))      # a folder where the lock should be
         notes = [self.m.append(self.state, rec('node-tests', i + 1)) for i in range(400)]
         self.assertEqual([n for n in notes if n], [])               # every line written, no "could not" note
@@ -216,30 +278,27 @@ class History(Base):
         self.assertEqual(self.m.read_history(self.state)[0][-1]['usedMb'], 400)
 
     def test_a_rotation_that_fails_is_a_note_not_a_lost_record(self):
-        self.m.MAX_BYTES = 1024
-        real = self.m._rotate_if_big
-        self.m._rotate_if_big = lambda path: (_ for _ in ()).throw(PermissionError(13, 'Permission denied'))
-        self.addCleanup(setattr, self.m, '_rotate_if_big', real)
-        notes = [self.m.append(self.state, rec('node-tests', i + 1)) for i in range(30)]
+        self.piece(1024)
+        with mock.patch.object(self.m.hist, 'rotate', side_effect=PermissionError(13, 'Permission denied')):
+            notes = [self.m.append(self.state, rec('node-tests', i + 1)) for i in range(30)]
         self.assertIn('could not be rotated', notes[-1])
         self.assertEqual(len(self.m.read_history(self.state)[0]), 30)
 
     def test_a_read_during_a_rotation_never_sees_a_file_twice(self):
-        self.m.MAX_BYTES = 4096
+        self.piece(4096)
         for i in range(200):
             self.add(rec('node-tests', i + 1))
-        real, calls = self.m._open_ro, []
+        real, calls = self.m.hist.open_ro, []
 
         def open_then_rotate(path):         # a writer rotates right after the reader opened the current file
             fd = real(path)
             calls.append(path)
             if len(calls) == 1:
-                os.replace(self.history, self.history + '.1')
+                self.piece(0)
+                self.m.hist.rotate(self.history)
             return fd
-        self.m._open_ro = open_then_rotate
-        self.addCleanup(setattr, self.m, '_open_ro', real)
-        records, note = self.m.read_history(self.state)
-        self.m._open_ro = real
+        with mock.patch.object(self.m.hist, 'open_ro', open_then_rotate):
+            records, note = self.m.read_history(self.state)
         used = [r['usedMb'] for r in records]
         self.assertEqual(used, sorted(set(used)))           # no file read twice
         self.assertEqual(used, [r['usedMb'] for r in self.m.read_history(self.state)[0]])
@@ -248,7 +307,7 @@ class History(Base):
 
     def test_a_rotation_held_by_another_writer_is_skipped_not_waited_for(self):
         import fcntl
-        self.m.MAX_BYTES = 1024
+        self.piece(1024)
         os.makedirs(self.state)
         fd = os.open(os.path.join(self.state, 'measured.lock'), os.O_RDWR | os.O_CREAT, 0o600)
         self.addCleanup(os.close, fd)
@@ -585,6 +644,58 @@ class Recording(Base):
                 m.status = status
                 m.record()
                 self.assertEqual([r['code'] for r in self.m.read_history(self.state)[0]], [code])
+
+    def test_a_record_says_whose_it_is_and_when_the_job_was_near_its_peak(self):
+        clock, holds = [0.0], [0]
+        folder = self.scope(100, 120)
+        m = self.measurer()
+        m.start, m.monotonic, m.containers = 0.0, lambda: clock[0], lambda: holds[0] * MB
+        m.row = {'id': 'abc', 'step': 'unit', 'kind': 'never replaces the kind'}
+        for at, used, outside in ((1, 100, 0), (20, 940, 0), (30, 600, 380), (40, 1000, 0), (50, 300, 0)):
+            clock[0], holds[0] = at, outside
+            self.scope(used, 1000)
+            with open(os.path.join(folder, 'cpu.stat'), 'w') as f:
+                f.write(f'usage_usec {at * 100000}\nuser_usec 1\n')
+            m.sample()
+        m.ended(5.5, True)                                      # the kernel's figure is the higher one
+        self.scope(7, 1000)                                     # what a leftover holds is not the job's end
+        m.sample()
+        m.record_soon()
+        with open(self.history) as f:
+            row = json.loads(f.read())
+        self.assertEqual({k: row.get(k) for k in ('id', 'step', 'kind', 'gaveWay', 'peakAtS', 'endMb', 'cpuS',
+                                                  'containersMb', 'mostMb', 'usedMb', 'end')},
+                         {'id': 'abc', 'step': 'unit', 'kind': 'node-tests', 'gaveWay': True, 'peakAtS': 30,
+                          'endMb': 300, 'cpuS': 5.5, 'containersMb': 380, 'mostMb': 1000, 'usedMb': 1000,
+                          'end': 'stopped'})
+        self.assertEqual(len(self.m.read_history(self.state)[0]), 1)
+
+    def test_the_names_in_a_row_are_never_a_path_or_an_address(self):
+        hist, top = self.m.hist, os.path.join(self.dir, 'checkout')
+        git = os.path.join(top, '.git')
+        os.makedirs(os.path.join(git, 'refs', 'heads', 'fix'))
+        self.assertEqual(hist.repository(self.dir), (None, None))
+
+        def put(name, text):
+            with open(os.path.join(top, name), 'w') as f:
+                f.write(text)
+        put('.git/HEAD', 'ref: refs/heads/fix/one\n')
+        self.assertEqual(hist.repository(top), ('checkout', None))          # no remote, no commit yet
+        put('.git/config', '[remote "origin"]\n\turl = https://user:secret@host.example/owner/project.git\n')
+        put('.git/packed-refs', f'# pack-refs\n{"b" * 40} refs/heads/fix/one\n')
+        self.assertEqual(hist.repository(top), ('project', 'b' * 40))
+        put('.git/refs/heads/fix/one', 'c' * 40 + '\n')
+        self.assertEqual(hist.repository(top), ('project', 'c' * 40))
+        tree = os.path.join(self.dir, 'tree')                                # a linked worktree
+        os.makedirs(os.path.join(git, 'worktrees', 'tree'))
+        os.makedirs(os.path.join(tree, 'src'))
+        put('.git/worktrees/tree/HEAD', 'd' * 40 + '\n')
+        put('.git/worktrees/tree/commondir', '../..\n')
+        with open(os.path.join(tree, '.git'), 'w') as f:
+            f.write(f'gitdir: {git}/worktrees/tree\n')
+        self.assertEqual(hist.repository(os.path.join(tree, 'src')), ('project', 'd' * 40))
+        put('.git/config', '[remote "origin"]\n\turl = https://token@host.example\n')
+        self.assertIsNone(hist.repository(top)[0])
 
     def test_a_job_never_seen_records_nothing(self):
         m = self.measurer()

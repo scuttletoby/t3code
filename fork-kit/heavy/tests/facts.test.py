@@ -2761,6 +2761,12 @@ class AgentCosts(Case):
             [(False, True, True, 0, 0)] * 2,
         )
         self.assertEqual(read_json(os.path.join(state, 'agent-growth.jsonl'))['waiting'], 0)
+        with mock.patch.object(hf.hist, 'KEEP_OTHER', (14, 500, 1 << 20)):         # full pieces: every row stays
+            for _ in range(20):
+                hf.record_decision(state, 'test', again)
+        path = os.path.join(state, 'growth-decisions.jsonl')
+        self.assertGreater(len(hf.hist.dated(path)), 2)
+        self.assertEqual(sum(1 for _ in hf.hist.rows(path)), 22)
 
     def test_growth_blocks_switch_on_the_same_reading_with_a_live_job(self):
         for i in range(2):

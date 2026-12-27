@@ -1656,30 +1656,61 @@ class QueueTests(unittest.TestCase):
     def test_no_wait_log_yet(self):
         self.assertEqual(self.hq().waits(self.host.state, 7, DAY), [])
 
-    def test_the_wait_log_stays_small(self):
+    def test_the_wait_log_keeps_old_rows_and_a_report_reads_all_its_pieces(self):
+        """A log an older kit left over the piece size: the first row starts the next piece, every old row stays, and
+        a held lock costs that rename only, never a row or a wait."""
         hq = self.hq()
         os.makedirs(self.host.state)
         path = os.path.join(self.host.state, 'waits.log')
+        old = {'at': '2025-11-18T00:00:00Z', 'kind': 'gradle', 'mb': 1, 'waitedS': 60, 'outcome': 'admitted'}
         with open(path, 'w') as f:
-            f.write('x' * (hq.WAITS_MAX_BYTES + 10) + '\n' + ('{}\n' * (hq.WAITS_KEEP_LINES + 5)))
-        with self.q:
-            self.q.log('gradle', 1, 0, 'admitted')
-        with open(path) as f:
-            lines = f.readlines()
-        self.assertEqual(len(lines), hq.WAITS_KEEP_LINES)
-        self.assertIn('gradle', lines[-1])
-
-    def test_a_wait_log_line_waits_for_a_held_lock_on_the_real_clock(self):
-        """bin/heavy builds its Queue with no sleep: a waits.lock another heavy holds is waited out in real time,
-        then the line is written anyway (not a TypeError that kills the job)."""
-        hq = self.hq()
-        os.makedirs(self.host.state)
+            f.write((json.dumps(old) + '\n') * 20)
+        p = mock.patch.dict(hq.hist.KEEP, {'waits.log': (60, 1000, 1 << 28)})
+        p.start()
+        self.addCleanup(p.stop)
         fd = os.open(os.path.join(self.host.state, 'waits.lock'), os.O_RDWR | os.O_CREAT, 0o600)
-        self.addCleanup(os.close, fd)
         fcntl.flock(fd, fcntl.LOCK_EX)
-        hq.Queue(self.host.box, self.cfg, out=self.lines.append).log('gradle', 1, 0, 'admitted')
-        self.assertEqual([e['outcome'] for e in self.host.log()], ['admitted'])
+        self.q.log('gradle', 1, 0, 'admitted')
+        self.assertFalse(os.path.exists(path + '.1'))
+        os.close(fd)
+        self.q.log('gradle', 1, 0, 'admitted')
+        self.q.log('gradle', 1, 0, 'admitted')
+        self.assertEqual(len(self.host.log()), 1)
+        self.assertEqual(sum(d['jobs'] for d in hq.waits(self.host.state, 7, self.clock.now())), 23)
         self.assertEqual(self.lines, [])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hq.waits_main(self.host.state, ['--json'], now=self.clock.now())
+        self.assertEqual(json.loads(out.getvalue())['history']['logs']['waits.log']['keepDays'], 60)
+
+    def test_a_wait_row_has_the_calls_id_and_what_refused_it(self):
+        hq = self.hq()
+        self.q.row = {'id': 'abc', 'attempt': 1}
+        answers = iter([(False, 'x: cpu pressure 90%', 'ok', None, None, False, {}, 'cpu')] * 2
+                       + [(True, 'fits', 'ok', None, None, False, {}, None)])
+        self.q.capacity = lambda *args: next(answers)
+        self.host.set_slice(0, full10=50)
+        looks, real = [], self.q.look
+
+        def look(*args):
+            looks.append(1)
+            if len(looks) == 2:
+                self.host.set_slice(0)
+            return real(*args)
+        self.q.look = look
+        hq.release(self.q, self.q.enter('test', 1024, 'heavy-test-1.scope', 'test', 60))
+        poll = float(self.cfg['pollSeconds'])
+        row = self.host.log()[-1]
+        self.assertEqual((row['id'], row['attempt'], row['outcome']), ('abc', 1, 'admitted'))
+        self.assertEqual(row['refused'], {'pressure': {'looks': 1, 's': poll}, 'cpu': {'looks': 2, 's': 2 * poll}})
+        self.assertNotIn('lastRefusal', row)
+        self.q.capacity = None
+        self.other('big', 5000, 'admitted')
+        with self.assertRaises(hq.GaveUp):
+            self.q.enter('test', 4000, 'heavy-test-2.scope', 'test', 10)
+        row = self.host.log()[-1]
+        self.assertEqual((row['outcome'], row['lastRefusal'], list(row['refused'])), ('gave-up', 'memory', ['memory']))
+        self.assertAlmostEqual(row['refused']['memory']['s'], row['waitedS'], delta=0.1)
 
     def test_queue_status_has_the_free_v1_memory_and_queue_fields(self):
         self.other('a', 1000, 'admitted')
@@ -1949,18 +1980,45 @@ class QueueTests(unittest.TestCase):
         self.assertEqual(self.q.reservation('ci-light', 1536, step='s5')[0], 1536,
                          'its one finished run fell out of the last 20: the shared value again')
 
-    def test_a_step_key_is_stable_per_command_line(self):
+    def test_a_job_without_a_step_gets_its_scripts_name_never_its_command_line(self):
         hq = self.hq()
-        a = hq.step_key(['/usr/bin/node', 'scripts/engine.js', '--quick'])
-        self.assertEqual(a, hq.step_key(['/usr/bin/node', 'scripts/engine.js', '--quick']))
-        self.assertNotEqual(a, hq.step_key(['/usr/bin/node', 'scripts/lint.js']))
-        self.assertTrue(a.startswith('node-'), a)
-        for argv in (['.hidden x'], ['/'], ['ünï'], ['a' * 200]):
+        step = hq.hist.script_step
+        folder = tempfile.mkdtemp(prefix='heavy-step-test-')
+        self.addCleanup(shutil.rmtree, folder, True)
+        top = os.path.join(folder, 'project')
+        os.makedirs(os.path.join(top, '.git'))
+        script, scratch = os.path.join(top, 'engine.test.js'), os.path.join(folder, 'run.sh')
+        for path in (script, scratch):
+            with open(path, 'w'):
+                pass
+        name = 'file:project:engine.test.js'
+        for argv in (['/usr/bin/node', script], ['node', '--quick', script, '--token=x', 'secret'],
+                     ['timeout', '60', 'node', script], [script, 'all']):
             with self.subTest(argv=argv):
-                self.assertEqual(hq.check_step(hq.step_key(argv)), hq.step_key(argv))
+                self.assertEqual(step(argv), name)
+        self.assertEqual(hq.check_step(name), name)
+        for argv in (['sh', '-c', f'node {script}'], ['bash', '-lc', script], ['docker', 'run', 'image'],
+                     ['bash', scratch], ['node', 'gone.js'], ['ünï']):
+            with self.subTest(argv=argv):
+                self.assertIsNone(step(argv))
         for bad in ('', 'a b', 'x' * 81, '-x', 'a/b'):
             with self.subTest(bad=bad), self.assertRaises(hq.Refused):
                 hq.check_step(bad)
+
+    def test_runs_of_one_script_share_a_history_and_an_older_kits_runs_move_to_it(self):
+        hq = self.hq()
+        step, old = 'file:project:x.py', hq.old_step_key(['python3', 'x.py', '-k', 'one'])
+
+        def steps():
+            return {k: [mb for mb, _ in v['runs']] for k, v in hq.read_steps(self.host.state)['ci-light'].items()}
+        hq.record_peak(self.q, 'ci-light', 900, step=old, ok=True)                   # an older kit's run
+        self.assertEqual(self.q.reservation('ci-light', 1536, step=old)[0], 1152)    # still readable
+        hq.record_peak(self.q, 'ci-light', 100, step=step, ok=True, old_step=old)
+        self.assertEqual(steps(), {step: [900, 100]})
+        hq.record_peak(self.q, 'ci-light', 100, step=step, ok=True)
+        self.assertEqual(self.q.reservation('ci-light', 1536, step=step)[0], 1536, 'too few runs to go below')
+        hq.record_peak(self.q, 'ci-light', 100, step=step, ok=True, old_step=old)
+        self.assertEqual(self.q.reservation('ci-light', 1536, step=step)[0], 1152)
 
     # ---------- classes: at most N jobs of a class at once (heavy.queue.classes) ----------
 
@@ -2539,11 +2597,18 @@ class CommandLine(unittest.TestCase):
                 raise Stop()
         self.heavy.queue_for = lambda *a, capacity=None, settings=None: FakeQueue()
         hq = load_module('heavy_queue_steps', QUEUE)
-        derived = hq.step_key(['node', 'engine.js'])
+        folder = tempfile.mkdtemp(prefix='heavy-step-test-')
+        self.addCleanup(shutil.rmtree, folder, True)
+        script = os.path.join(folder, 'engine.js')
+        os.makedirs(os.path.join(folder, '.git'))
+        with open(script, 'w'):
+            pass
+        derived = hq.hist.script_step(['node', script])
+        self.assertTrue(derived.endswith(':engine.js'), derived)
         with self.assertRaises(Stop):
-            self.started(['node', 'engine.js'], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10})
+            self.started(['node', script], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10})
         self.assertEqual(got, [('reservation', 'ci-light', 1536, derived), ('enter', 'ci-light', 384, derived)],
-                         'no --step: the key comes from the command line')
+                         'no --step: the key is the script it runs')
         got.clear()
         with self.assertRaises(Stop):
             self.started(['node', 'engine.js'], job={'kind': 'ci-light', 'mb': 1536, 'wait': 10, 'step': 'engine'})

@@ -56,14 +56,15 @@ waited for blocking: a waiter gives up on it with the rest of --wait (at least 5
 (+ admitTimeoutSeconds with an admit command), after a stop signal after 2 s; a finished job needs no lock. INT,
 TERM and HUP are blocked while waiting and taken with sigtimedwait, so a stop never cuts a lock take in half.
 
-Wait log: every admission, give-up and stop is one JSON line in ~/.local/state/heavy/waits.log (kept to the last
-few thousand lines); `heavy waits` sums it per day. Peaks: while an admitted job runs, its scope's `used` is
+Wait log: every admission, give-up and stop is one JSON line in ~/.local/state/heavy/waits.log, with the call's id
+(the same as in measured.jsonl) and what refused it for how long, kept 60 days (lib/heavy_history.py); `heavy waits`
+sums it per day. Peaks: while an admitted job runs, its scope's `used` is
 sampled every few seconds and once more when it ends; the highest sample of every run (failed and killed runs too)
 goes into ~/.local/state/heavy/peaks.json (the last 20 per kind). The reservation is the highest of those x 1.15,
 rounded up to 128 MB, never below the start value, at most the capacity rule's learnedBounds.maxPercent of it
 (400: 4x), and a learned value at most the budget minus vmReserveMb (one leaky run must not learn a value that is
 never admitted while other jobs use the slice). Each
-job's step (--step, else its command line) has its own last 20 runs too (the Measurer's memory.peak-based need):
+job's step (--step, else the script it runs) has its own last 20 runs too (the Measurer's memory.peak-based need):
 once one of them exited 0 with that figure, that step reserves its own highest x 1.15, below the start value too; a
 new step gets the kind's value. Sampling can miss a spike shorter than the
 interval, so a kind with short spikes should get a start value above its spikes.
@@ -117,8 +118,8 @@ LEARN_ROUND_MB = 128
 LEARN_MAX_PERCENT = 400     # learnedBounds.maxPercent when the capacity rule cannot be read (its shipped value)
 MAX_PEAK_MB = 1 << 30       # discard impossible/corrupt peak samples in peaks.json before float conversion
 STEPS_KEEP = 200            # steps kept per kind in peaks.json (the least recently run go first)
-WAITS_KEEP_LINES = 5000
-WAITS_MAX_BYTES = 1 << 20
+SCRIPT_RUNS = 4             # a step heavy named after its script counts from this many runs on: other arguments may
+                            # need more memory, so one small run must not set the size of the next one
 MAX_RESTARTS = 2
 TINY_MB = 256
 TINY_CHARGE_MB = 1024       # includes the capacity rule's minimum and any learned price
@@ -142,6 +143,7 @@ machine_file = kit_load.load('fork_kit_machine_file', 'common/machine_file.py', 
 wait_signal = kit_load.load('heavy_signals', 'lib/heavy_signals.py', __file__).wait_signal
 # its state folders, 0700 with the folders above them (lib/heavy_folders.py, #2189)
 private_folders = kit_load.load('heavy_folders', 'lib/heavy_folders.py', __file__).private_folders
+hist = kit_load.load('heavy_history', 'lib/heavy_history.py', __file__)     # the log files, kept by age (#2850)
 # #2732: a cgroup's use read the one way every reader reads it (capacity_readings.cgroup_held)
 cgroup_held = kit_load.load('capacity_readings', 'lib/capacity_readings.py', __file__).cgroup_held
 
@@ -308,9 +310,9 @@ def check_step(step):
     return step
 
 
-def step_key(argv):
-    """The step of a queued job without --step: its program's name and a hash of its whole command line, so one CI
-    step that runs the same command every time learns its own peak, and any other command line is a new step."""
+def old_step_key(argv):
+    """The key of kits before #2850 for a job without --step: a hash of its whole command line, so nearly every run was
+    a step of its own. Only read now: _record_peak moves such a history to the job's step."""
     name = re.sub(r'[^A-Za-z0-9_.-]', '_', os.path.basename(argv[0]))[:40].lstrip('._-') or 'cmd'
     return f'{name}-{hashlib.sha256(json.dumps(list(argv)).encode()).hexdigest()[:12]}'
 
@@ -800,6 +802,9 @@ class Queue:
         self.record_sample = None
         self.last_block = None
         self.short = None           # #2742: the MB the capacity check found short on its last answer (ask_capacity)
+        self.row = {}               # what each waits.log row of this call carries too (its id: bin/heavy)
+        self.refusals = None        # enter(): what refused the job so far (Refusals)
+        self.because = None         # look(): the word for its refusal
         self.lock_fd = None
         self.sigs = None            # the stop signals, while enter() keeps them blocked
 
@@ -1118,11 +1123,13 @@ class Queue:
             room_after = min(room_after, avail + admitted_used + admitted_outside - reserve)
         used_after = max(0, used - admitted_used)
         fig = {'budgetMb': _mb(budget), 'usedMb': _mb(used), 'owedMb': _mb(owed), 'roomMb': int(room // MB),
-               'availMb': None if avail is None else _mb(avail)}
+               'availMb': None if avail is None else _mb(avail),
+               'because': 'queue'}      # why not, in one word for the wait log: its place, unless said below
         ahead = [t for t in waiting if self.rank(t) < self.rank(me)]
         ahead.sort(key=self.rank)      # assign shares and class places in the same order as admission
         fig['position'], fig['waiting'] = len(ahead) + 1, len(waiting)
         if facts['full10'] > cfg['pressureFull10'] or facts['some60'] > cfg['pressureSome60']:
+            fig['because'] = 'pressure'
             return False, (f'the slice is under memory pressure (full avg10 {facts["full10"]:.1f}%, '
                            f'some avg60 {facts["some60"]:.1f}%)'), fig
         # Low swap alone is cold pages of idle processes (swapped out once, never touched again): it holds jobs
@@ -1138,10 +1145,12 @@ class Queue:
         low = None
         if floor and swap_total != 0:       # SwapTotal 0: a machine without swap; missing: unknown, so checked
             if swap_free is None:
+                fig['because'] = 'unknown'
                 return False, 'swap free unknown (no SwapFree figure in meminfo): cannot tell free swap', fig
             if swap_free < floor:
                 low = f'swap free {_mb(swap_free)} MB is under swapFreeMinMb {cfg["swapFreeMinMb"]} MB'
                 if box_room is None:
+                    fig['because'] = 'unknown'
                     return False, f'{low} and available memory is unknown (no MemAvailable figure in meminfo)', fig
 
         def admit(reason):
@@ -1229,6 +1238,7 @@ class Queue:
             return False, across, fig
         if class_full(me):
             c, spec = class_of(cfg, me.kind)
+            fig['because'] = 'class'
             return False, (f'class {c}: {taken[c]} of maxJobs {spec["maxJobs"]} jobs run or go first; it waits for '
                            f'one to end'), fig
         if readings and not ahead and box_room is not None:
@@ -1239,10 +1249,12 @@ class Queue:
         if me.mb * MB > budget:
             if alone_fits(me, shares):
                 return admit('larger than the budget: runs alone')
+            fig['because'] = 'memory'
             return False, (f'{me.mb} MB is larger than the budget ({fig["budgetMb"]} MB): it runs alone once it is '
                            f'first, nothing else runs, the slice is near empty and the machine has the budget free'), fig
         if need(me) <= room - shares:
             return admit('fits')
+        fig['because'] = 'memory' if need(me) > room else 'queue'   # room that jobs ahead take: its place
         # #2732: which limit holds it, the slice's own budget or the memory the whole machine has left
         held = f'{self.box.slice_name} budget' if box_room is None or slice_room <= box_room else \
             "the machine's available memory"
@@ -1280,8 +1292,9 @@ class Queue:
         learned is charged its own peak there, as here). Anything but a clear "free" is not now: busy, no answer, a
         broken answer. The level is the one in that same answer (None: unknown); no capacity check: None, nothing asked.
         #2742: a check may answer a 4th item, the MB it found short (its cost less its free memory; None: not known):
-        kept as self.short for look(). A sixth item identifies a budget refusal for restart planning."""
-        self.memory = {}
+        kept as self.short for look(). A sixth item identifies a budget refusal for restart planning, an eighth is the
+        refusal in one word (self.because, for the wait log)."""
+        self.memory, self.because = {}, None
         self.short = self.trial_only = None
         self.capacity_memory = False
         if self.capacity is None:
@@ -1294,6 +1307,7 @@ class Queue:
                 self.trial_only = answer[4]
             if len(answer) > 6 and isinstance(answer[6], dict):
                 self.memory = answer[6]
+            self.because = answer[7] if len(answer) > 7 else None
             self.short = short if type(short) is int and short > 0 else None
             self.capacity_memory = level == 'ok' and (len(answer) < 6 or answer[5] is True)
         except Exception as e:          # the check itself failed: never a yes
@@ -1379,6 +1393,7 @@ class Queue:
         self.trial_only = None
         ok, why, fig = self.decide(t, live, facts, readings)
         shortages = fig.pop('shortages', None)
+        because = fig.pop('because', None)
         refused = False
         short = None
         if ok or (shortages and self.monotonic() < stop_until):
@@ -1392,12 +1407,14 @@ class Queue:
             if ok:
                 ok, why = free, reason
                 refused = not ok
+                because = self.because or 'unknown'
                 short = self.short if refused else None
                 if ok and fig.get('swapLow'):   # the queue's own rule, as the room: not a refusal (hookNo)
                     ok, why = self.swap_level(fig['swapLow'], level)
+                    because = 'pressure'
                 if ok:
                     ok, why = self.ask_hook(t.mb)
-                    refused = not ok
+                    refused, because = not ok, 'command'
         blocked = fig.pop('blockedBy', None)
         if blocked and blocked != self.last_block:
             self.trace(t, 'blocked', blockedBy=blocked, sharesMb=fig['sharesMb'], full10=facts['full10'],
@@ -1420,6 +1437,7 @@ class Queue:
             t.data.update(marks)
             self.write(t)
         fig['passed'], fig['reserved'] = len(passers), self.aged(t)
+        self.because = None if ok else because
         return ok, why, fig
 
     def reservation(self, kind, start_mb, step=None):
@@ -1448,6 +1466,7 @@ class Queue:
         lock_deadline = max(start + min(wait_limit, LOCK_STUCK), start + LOCK_MIN)
         t = None
         admitted = False
+        self.refusals = Refusals(self.monotonic)
         progress_at = start
         stuck = StuckAlert(wait_s if stall_s is None else min(wait_s, stall_s), self.out, alert)
         try:
@@ -1469,6 +1488,7 @@ class Queue:
                     ok, why, fig = self.look(t, stop_until)
                     now = self.monotonic()
                     waited = now - start
+                    self.refusals.look(self.because)
                     if ok:
                         self.stop_pending()             # a stop that came while deciding wins over the admission
                         t.data.update(state='admitted', admittedAt=self.now())
@@ -1537,7 +1557,8 @@ class Queue:
             waited = now - start
             stalled = now - progress_at
             is_stalled = stall_s is not None and waited < wait_s and stalled >= stall_s
-            self.log(kind, mb, waited, 'stalled' if is_stalled else 'gave-up', prune=False, origin=origin or 'other')
+            self.refusals.look('lock')
+            self.log(kind, mb, waited, 'stalled' if is_stalled else 'gave-up', origin=origin or 'other')
             if is_stalled:
                 raise GaveUp(f'gave up after waiting {_dur(waited)} (stalled {_dur(stalled)}): {e}') from None
             raise GaveUp(f'gave up after waiting {_dur(waited)}: {e}') from None
@@ -1553,50 +1574,48 @@ class Queue:
 
     # ----- wait log -----
 
-    def log(self, kind, mb, waited, outcome, prune=True, origin=None, trial_only=None):
-        """One line per job in the wait log (serialized via waits.lock so unlocked lock-timeout appends never race
-        with pruning). origin: 'first', 'ci' or 'other', so waits can be told apart (lines of kits before #2673
-        have none)."""
+    def log(self, kind, mb, waited, outcome, origin=None, trial_only=None):
+        """One line per job in the wait log (heavy_history.append: no lock, no row is ever rewritten). origin: 'first',
+        'ci' or 'other', so waits can be told apart (lines of kits before #2673 have none). Lines of kits before #2850
+        have no id, attempt, refused and lastRefusal."""
         d = self.box.state_dir
         try:
             private_folders(d)
-            path = os.path.join(d, 'waits.log')
-            lock_path = os.path.join(d, 'waits.lock')
-            line = json.dumps(dict({'at': _iso(self.now()), 'kind': kind, 'mb': mb, 'waitedS': round(waited, 1),
-                                    'outcome': outcome}, **({'origin': origin} if origin else {}),
-                                   **({'trialOnly': trial_only} if trial_only is not None else {})),
-                              sort_keys=True, separators=(',', ':')) + '\n'
-            lfd = os.open(lock_path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-            try:
-                locked = False
-                wait_until = self.monotonic() + 2.0
-                while True:
-                    try:
-                        fcntl.flock(lfd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                        locked = True
-                        break
-                    except BlockingIOError:
-                        if self.monotonic() >= wait_until:
-                            break
-                        (self.sleep or time.sleep)(0.02)
-                fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-                try:
-                    os.write(fd, line.encode())
-                    size = os.fstat(fd).st_size
-                finally:
-                    os.close(fd)
-                if locked and prune and size > WAITS_MAX_BYTES:
-                    with open(path, encoding='utf-8', errors='replace') as f:
-                        keep = f.readlines()[-WAITS_KEEP_LINES:]
-                    _replace(path, ''.join(keep))
-            finally:
-                try:
-                    fcntl.flock(lfd, fcntl.LOCK_UN)
-                except OSError:
-                    pass
-                os.close(lfd)
-        except OSError as e:
+            note = hist.append(os.path.join(d, 'waits.log'), {
+                'at': _iso(self.now()), 'kind': kind, 'mb': mb, 'waitedS': round(waited, 1), 'outcome': outcome,
+                **self.row, **(self.refusals.row() if self.refusals else {}), **({'origin': origin} if origin else {}),
+                **({'trialOnly': trial_only} if trial_only is not None else {})})
+            if note:
+                self.out(note)
+        except (OSError, ValueError) as e:
             self.out(f'could not write the wait log ({e})')
+
+
+class Refusals:
+    """What refused a waiting job, for its wait log row: per word (memory, pressure, cpu, cores, queue, class, count,
+    hold, command, lock, unknown) the looks that ended with it and the seconds until the next look."""
+
+    def __init__(self, monotonic):
+        self.monotonic, self.found, self.last, self.at = monotonic, {}, None, None
+
+    def look(self, word):
+        """The answer of a look; None: not refused."""
+        now = self.monotonic()
+        if self.last is not None:
+            self.found[self.last][1] += now - self.at
+        if word is not None:
+            self.found.setdefault(word, [0, 0.0])[0] += 1
+        self.last, self.at = word, now
+
+    def row(self):
+        out = {}
+        if self.last is not None:
+            self.found[self.last][1] += self.monotonic() - self.at
+            self.at = self.monotonic()
+            out['lastRefusal'] = self.last          # it never got in
+        if self.found:
+            out['refused'] = {word: {'looks': n, 's': round(s, 1)} for word, (n, s) in self.found.items()}
+        return out
 
 
 class _Locked:
@@ -1988,8 +2007,11 @@ def step_runs(steps, kind, step):
     counts, in the queue (reservation) and in the capacity check (heavy_facts: a job's charge, #2650). A step counts
     once one of its last 20 runs exited 0 by itself; a new step, one with only failed or stopped runs (which may have
     ended before their real peak), no step (None) or one in no history (read_steps of an older heavy's file): None.
+    A step heavy named after its script (heavy_history.script_step) counts from SCRIPT_RUNS runs on.
     steps: read_steps()."""
     own = ((steps.get(kind) or {}).get(step) or {}).get('runs', []) if step and isinstance(steps, dict) else []
+    if own and step.startswith('file:') and len(own) < SCRIPT_RUNS:
+        return None
     return [mb for mb, _ok in own] if any(ok for _mb, ok in own) else None
 
 
@@ -2028,11 +2050,12 @@ def reservation(kind, start_mb, state_dir, out=say, cap_mb=None, step=None, max_
     return mb, how
 
 
-def record_peak(queue, kind, peak_mb, wait=None, step=None, ok=False):
+def record_peak(queue, kind, peak_mb, wait=None, step=None, ok=False, old_step=None):
     """Add a run's peak to the kind's history, and to its step's when it has one (ok: the command exited 0 by
     itself), under the queue lock and the lock of peaks.json's folder (one file per user, one queue lock per slice):
     two jobs ending together keep both, in one slice or two. wait: how long to try for the locks (default
-    Queue.lock_wait(); after a stop signal STOP_LOCK_WAIT)."""
+    Queue.lock_wait(); after a stop signal STOP_LOCK_WAIT). old_step: the step's key in older kits (old_step_key);
+    runs found under it become the step's own."""
     d = queue.box.state_dir
     try:
         deadline = queue.monotonic() + (queue.lock_wait() if wait is None else wait)
@@ -2040,14 +2063,14 @@ def record_peak(queue, kind, peak_mb, wait=None, step=None, ok=False):
             private_folders(d)
             fd = queue.flock(os.path.join(d, 'peaks.lock'), deadline, 'the lock of peaks.json')
             try:
-                _record_peak(queue, d, kind, peak_mb, step, ok)
+                _record_peak(queue, d, kind, peak_mb, step, ok, old_step)
             finally:
                 os.close(fd)
     except Exception as e:          # OSError, LockBusy, Refused (heavy's own class)
         queue.out(f'could not record the peak of {kind} ({e})')
 
 
-def _record_peak(queue, d, kind, peak_mb, step, ok):
+def _record_peak(queue, d, kind, peak_mb, step, ok, old_step=None):
     kinds, steps, writable = load_peaks(d, queue.out)
     if not writable:
         return
@@ -2055,7 +2078,7 @@ def _record_peak(queue, d, kind, peak_mb, step, ok):
     data = {'v': VERSION, 'kinds': kinds}
     if step:
         mine = steps.setdefault(kind, {})
-        runs = (mine.get(step) or {}).get('runs', [])
+        runs = (mine.pop(old_step, None) or {}).get('runs', []) + (mine.get(step) or {}).get('runs', [])
         mine[step] = {'runs': (runs + [[int(peak_mb), int(bool(ok))]])[-LEARN_KEEP:], 'at': queue.now()}
         if len(mine) > STEPS_KEEP:
             keep = sorted(mine, key=lambda k: mine[k]['at'], reverse=True)[:STEPS_KEEP]
@@ -2075,6 +2098,7 @@ class Sampler:
         self.queue, self.ticket, self.peak = queue, ticket, 0
         self.status = None              # the command's wait status, which heavy sets before record()
         self.high_water = False         # the peak includes the kernel's high-water mark (no spike missed)
+        self.old_step = None            # the step's key in older kits (old_step_key), whose runs move to it
         self.outside = False            # its labelled containers were seen using memory (#2698)
 
     def sample(self):
@@ -2099,7 +2123,8 @@ class Sampler:
                     os.waitstatus_to_exitcode(self.status) == 0
             except ValueError:
                 ok = False
-            record_peak(self.queue, self.ticket.kind, _mb(self.peak), wait, step=self.ticket.data.get('step'), ok=ok)
+            record_peak(self.queue, self.ticket.kind, _mb(self.peak), wait, step=self.ticket.data.get('step'), ok=ok,
+                        old_step=self.old_step)
 
     def record_soon(self):
         """record() after a stop signal: a short try for the lock, so a "stop now" never waits on the queue. A
@@ -2227,7 +2252,7 @@ def waits(state_dir, days, now):
     """Per UTC day (newest first): jobs, minutes waited, longest wait, gave-ups, minutes per kind."""
     first = datetime.datetime.fromtimestamp(now, datetime.timezone.utc).date() - datetime.timedelta(days=days - 1)
     out = {}
-    for e in _records(state_dir, 'waits.log'):
+    for e in _history(state_dir, 'waits.log', now - (days + 1) * 86400):
         try:
             day = datetime.date.fromisoformat(e['at'][:10])
             kind, waited, outcome = str(e['kind']), float(e['waitedS']), str(e['outcome'])
@@ -2267,6 +2292,11 @@ def _records(state_dir, name):
         pass
 
 
+def _history(state_dir, name, since):
+    """The rows of a log over all its pieces (heavy_history), without the pieces that end before `since`."""
+    return hist.rows(os.path.join(state_dir, name), since)
+
+
 def _earlyoom(start, end):
     """Count confirmed exits once, including a TERM followed by KILL. No readable journal means unknown."""
     try:
@@ -2285,7 +2315,7 @@ def growth_report(state_dir, days, now):
     import statistics
     start, end = (int(now) // 86400 - days + 1) * 86400, int(now)
     times, starts, compared, only = [], 0, 0, 0
-    for row in _records(state_dir, 'waits.log'):
+    for row in _history(state_dir, 'waits.log', start):
         try:
             if not isinstance(row.get('at'), str) or not isinstance(row.get('outcome'), str):
                 continue
@@ -2304,18 +2334,17 @@ def growth_report(state_dir, days, now):
     times.sort()
     durations = dict.fromkeys(LEVELS, 0)
     previous = peak = latest = None
-    for name in ('agent-growth.jsonl.1', 'agent-growth.jsonl'):
-        for row in _records(state_dir, name):
-            at, level = row.get('atS'), row.get('level')
-            if type(at) is not int or not start <= at <= end or level not in LEVELS:
-                previous = None
-                continue
-            if previous and 0 < at - previous[0] <= 30:
-                durations[previous[1]] += at - previous[0]
-            previous = at, level
-            if type(row.get('waiting')) is int:
-                latest = row['waiting']
-                peak = max(peak or 0, latest)
+    for row in _history(state_dir, 'agent-growth.jsonl', start):
+        at, level = row.get('atS'), row.get('level')
+        if type(at) is not int or not start <= at <= end or level not in LEVELS:
+            previous = None
+            continue
+        if previous and 0 < at - previous[0] <= 30:
+            durations[previous[1]] += at - previous[0]
+        previous = at, level
+        if type(row.get('waiting')) is int:
+            latest = row['waiting']
+            peak = max(peak or 0, latest)
     covered = sum(durations.values())
     return {'from': _iso(start), 'to': _iso(end), 'jobs': len(times), 'peakWaiting': peak,
             'lastWaiting': latest,
@@ -2338,16 +2367,15 @@ def shadow_report(state_dir, days, now):
     import bisect
     start, end = (int(now) // 86400 - days + 1) * 86400, int(now)
     rows, samples = [], []
-    for suffix in ('.1', ''):
-        for row in _records(state_dir, 'agent-growth.jsonl' + suffix):
-            if type(row.get('atS')) is int and type(row.get('availableMb')) is int:
-                samples.append((row['atS'], row['availableMb']))
-        for row in _records(state_dir, 'capacity-shadow.jsonl' + suffix):
-            if (all(isinstance(row.get(k), str) for k in ('kind', 'id'))
-                    and all(type(row.get(k)) is bool for k in ('reserveAdmit', 'realAdmit'))
-                    and all(type(row.get(k)) is int for k in ('atS', 'untilS', 'chargeMb', 'marginMb', 'severeMb'))
-                    and row['atS'] <= end):
-                rows.append(row)
+    for row in _history(state_dir, 'agent-growth.jsonl', start):
+        if type(row.get('atS')) is int and type(row.get('availableMb')) is int:
+            samples.append((row['atS'], row['availableMb']))
+    for row in _history(state_dir, 'capacity-shadow.jsonl', start - 86400):
+        if (all(isinstance(row.get(k), str) for k in ('kind', 'id'))
+                and all(type(row.get(k)) is bool for k in ('reserveAdmit', 'realAdmit'))
+                and all(type(row.get(k)) is int for k in ('atS', 'untilS', 'chargeMb', 'marginMb', 'severeMb'))
+                and row['atS'] <= end):
+            rows.append(row)
     samples.sort()
     holds = []                                          # [from, until, MB, id] of each shadow start
     for row in rows:
@@ -2388,11 +2416,10 @@ def tiny_report(state_dir, days, now):
     """Match the actual run to the proposed start. Count each held ticket once. A missing end, a
     dropped event or an unverified price is unknown. An overlap is a possible delay, never proof."""
     events = {}
-    for suffix in ('.1', ''):
-        for row in _records(state_dir, 'tiny-passes.jsonl' + suffix):
-            if (isinstance(row.get('id'), str) and row.get('event') in ('pass', 'start', 'end')
-                    and type(row.get('mono')) in (int, float) and type(row.get('at')) in (int, float)):
-                events.setdefault(row['id'], {})[row['event']] = row
+    for row in _history(state_dir, 'tiny-passes.jsonl', now - days * 86400):
+        if (isinstance(row.get('id'), str) and row.get('event') in ('pass', 'start', 'end')
+                and type(row.get('mono')) in (int, float) and type(row.get('at')) in (int, float)):
+            events.setdefault(row['id'], {})[row['event']] = row
     report = {'proposed': 0, 'passed': 0, 'earlierSeconds': 0, 'unknown': 0, 'possibleDelays': 0, 'clear': 0}
     for job in events.values():
         p = job.get('pass')
@@ -2461,8 +2488,9 @@ def waits_main(state_dir, argv, now=None):
                 print(key, value if value is not None else 'unknown')
         return 0
     rows = waits(state_dir, days, now)
+    kept = hist.report(state_dir)
     if as_json:
-        print(json.dumps({'v': VERSION, 'days': rows}, sort_keys=True))
+        print(json.dumps({'v': VERSION, 'days': rows, 'history': kept}, sort_keys=True))
         return 0
     print('day (UTC)    jobs  waited-min  longest-min  gave-up  by kind (minutes)')
     for d in rows:
@@ -2472,4 +2500,7 @@ def waits_main(state_dir, argv, now=None):
               f'{d["gaveUp"]:>7}  {kinds}')
     if not rows:
         print(f'(no queued jobs in the last {days} days)')
+    for e in kept['dropped']:
+        print(f'WARNING: {e["file"]} (last row {e.get("lastRow")}) went before its {e.get("keepDays")} days: the log '
+              f'was over its disk guard of {e.get("limitBytes")} bytes')
     return 0
