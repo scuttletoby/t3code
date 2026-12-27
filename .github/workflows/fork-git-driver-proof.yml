@@ -104,6 +104,23 @@ jobs:
             expect(err.reason._tag).toBe("NotFound");
           }));
 
+          it("keeps the direct driver separate from the file launcher", () => {
+            const direct = Effect.gen(function* () {
+              const driver = yield* Git.GitVcsDriver;
+              const result = yield* driver.execute({
+                operation: "proof", cwd: process.cwd(),
+                args: ["-c", "alias.parent-pid=!awk '{print $4}' /proc/$PPID/stat", "parent-pid"]
+              });
+              expect(Number(result.stdout.trim())).toBe(process.pid);
+            }).pipe(Effect.provide(Git.layer, { local: true }));
+            const fixture = Git.layer.pipe(
+              Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "git-direct-" })),
+              Layer.provide(launcher),
+              Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+            );
+            return Effect.runPromise(Effect.provide(direct, fixture));
+          });
+
           it("interrupts a live command without losing the launcher", () => run(function* () {
             const started = yield* Deferred.make<number>();
             const task = yield* Effect.gen(function* () {

@@ -1,0 +1,50 @@
+name: Git driver comparison
+on:
+  pull_request:
+    types: [opened, synchronize]
+    paths:
+      - .github/workflows/fork-git-driver-measure.yml
+permissions:
+  contents: read
+jobs:
+  compare:
+    if: github.repository == 'scuttletoby/t3code' && github.head_ref == 'perf/git-test-file-launcher' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        pair: [1, 2, 3]
+    steps:
+      - uses: scuttletoby/t3code/fork-ci/actions/checkout@a18f6e2f2b09993f0510b3b09cfb780bcc7f7433 # ci/v107
+        with:
+          fetch-depth: 2
+          sparse-checkout: |
+            /*
+            !/.repos/
+          sparse-checkout-cone-mode: false
+      - uses: ./.github/actions/fork-setup-ci-deps
+        with:
+          save-pnpm-store: false
+      - name: Time both full files with each spawner
+        working-directory: apps/server
+        env:
+          T3_CACHED_TEST_INCLUDE: "1"
+          PAIR: ${{ matrix.pair }}
+        run: |
+          git version
+          node --version
+          lscpu | grep 'Model name'
+          run_files() {
+            git restore --source="$1" -- src/vcs/GitVcsDriver{Core,}.test.ts src/vcs/testing/VcsDriverContractHarness.ts
+            for file in src/vcs/GitVcsDriver{Core,}.test.ts; do
+              echo "Comparing $2 $file"
+              /usr/bin/time -f 'elapsed=%e user=%U sys=%S peak_kib=%M' vp test run "$file"
+            done
+          }
+          if [[ $PAIR == 2 ]]; then
+            run_files HEAD launcher
+            run_files HEAD^1 baseline
+          else
+            run_files HEAD^1 baseline
+            run_files HEAD launcher
+          fi

@@ -3008,7 +3008,7 @@ itWithDriver("GitVcsDriver core integration", (it) => {
           yield* fileSystem.exists(markerPath),
           "the timed-out git command kept running until it finished on its own",
         );
-      }).pipe(Effect.provide(GitVcsDriver.layer)),
+      }).pipe(Effect.provide(GitVcsDriver.layer, { local: true })),
   );
   describe("structured errors", () => {
     it.effect("does not retain git arguments or stderr in command failures", () =>
