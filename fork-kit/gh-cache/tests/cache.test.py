@@ -183,6 +183,84 @@ class Cache(unittest.TestCase):
         self.put('fail', '')
         self.assertEqual(self.run_gh(['api', 'repos/o/r/x']).stdout, b'{"name":"changed","items":[]}')
 
+    def test_bulk_yields_only_to_its_own_real_unexpired_response(self):
+        self.put('reset', str(int(time.time()) + 600))
+        self.put('left', '990')
+        read = ['api', 'repos/o/r/actions/runs']
+        self.assertEqual(self.run_gh(read).returncode, 0)
+        self.put('left', '4990')
+        self.assertEqual(self.run_gh(['api', 'rate_limit']).returncode, 0)
+        bulk = ['run', 'view', '1', '--log-failed']
+        held = self.run_gh(bulk)
+        self.assertEqual(held.returncode, 75)
+        self.assertIn(b'990 core requests left', held.stderr)
+        self.assertEqual(self.run_gh(read + ['--paginate']).returncode, 75)
+        self.assertEqual(self.run_gh(read, GH_CACHE_BULK='1').returncode, 75)
+        self.assertEqual(self.run_gh(['run', 'view', '1']).returncode, 75)
+        self.assertEqual(self.run_gh(['run', 'watch', '1']).returncode, 75)
+        self.assertEqual(len(self.calls()), 2)
+        self.assertEqual(self.run_gh(bulk, GH_TOKEN='app').returncode, 0)
+        self.assertEqual(self.run_gh(bulk, GH_CACHE_PRIORITY='1').returncode, 0)
+        self.assertEqual(self.run_gh(['pr', 'merge', '12'], GH_CACHE_BULK='1').returncode, 0)
+        folder = os.path.join(self.env['XDG_CACHE_HOME'], 'gh-cache')
+        path = os.path.join(folder, next(f for f in os.listdir(folder) if f.startswith('quota-')))
+        with open(path) as f:
+            q = json.load(f)
+        for old in (dict(q, real=False), dict(q, reset=1), dict(q, login='other'), None):
+            with open(path, 'w') as f:
+                f.write(json.dumps(old) if old else '{')
+            self.assertEqual(self.run_gh(bulk).returncode, 0)
+
+    def test_callers_joins_headers_and_unique_native_spans_without_command_arguments(self):
+        api = ['api', 'repos/o/private/actions/runs/123/jobs?secret=hush']
+        for argv in (api, api, api + ['--include']):
+            result = self.run_gh(argv, GH_CACHE_CALLER='worker')
+            self.assertEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, self.direct(api + ['--include']))
+        write = ['api', 'repos/o/private/issues', '-X', 'POST', '--input', '-']
+        posted = self.run_gh(write, stdin=b'{"text":"hush"}')
+        self.assertEqual(posted.stdout, b'{"name":"one","items":[1,"two"]}')
+        self.assertEqual(self.calls()[-1]['stdin'], '{"text":"hush"}')
+        self.assertEqual(len(self.calls()), 5)
+        logs = self.mkdir('.t3/userdata/logs')
+        span = {
+            'spanId': 'one',
+            'endTimeUnixNano': str(time.time_ns()),
+            'attributes': {
+                'github.kind': 'rest',
+                'github.operation': 'runs',
+                'http.response.status_code': 200,
+                'github.ratelimit.remaining': 123,
+                'url.full': 'private',
+            },
+        }
+        with open(os.path.join(logs, 'server.trace.ndjson'), 'w') as f:
+            f.write((json.dumps(span) + '\n') * 2 + '{')
+        path = os.path.join(self.env['XDG_CACHE_HOME'], 'gh-cache', 'stats.jsonl')
+        with open(path, 'a') as f:
+            f.write(json.dumps({'t': time.time(), 'k': 'read', 'r': 'pass', 'c': 'run view'}) + '\nnull\n{')
+        cmd = [sys.executable, '-IB', WRAPPER, 'callers', '--no-journal']
+        log = subprocess.check_output(cmd + ['--jsonl'], env=self.env)
+        self.assertNotIn(b'private', log)
+        self.assertNotIn(b'hush', log)
+        rows = [json.loads(line) for line in log.splitlines()]
+        self.assertEqual(len(rows), 6)
+        self.assertEqual([r['status'] for r in rows if r['k'] == 'write'], [200])
+        self.assertEqual(
+            [(r['status'], r['route']) for r in rows if r.get('u') == 'worker'],
+            [(200, 'actions/jobs'), (304, 'actions/jobs'), (200, 'actions/jobs')],
+        )
+        self.assertEqual([r['remaining'] for r in rows if r.get('u') == 't3-server'], [123])
+        self.assertIn(b'worker actions/jobs', subprocess.check_output(cmd, env=self.env))
+        ssh = os.path.join(self.tmp, 'fake-bin', 'ssh')
+        with open(ssh, 'w') as f:
+            f.write('#!/bin/sh\nexit 255\n')
+        os.chmod(ssh, 0o755)
+        partial = subprocess.run(cmd + ['--ssh', 'offline'], capture_output=True, env=self.env)
+        self.assertEqual(partial.returncode, 1)
+        self.assertIn(b'offline', partial.stderr)
+        self.assertIn(b'worker actions/jobs', partial.stdout)
+
     def test_watchers_poll_no_faster_than_the_floor(self):
         cases = [(['run', 'watch', '5'], ['run', 'watch', '5', '--interval=60']),
                  (['run', 'watch', '5', '-i', '3', '--exit-status'], ['run', 'watch', '5', '--exit-status', '--interval=60']),
