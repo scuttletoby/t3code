@@ -18,12 +18,12 @@ interface FailureRow {
 const mergedProjects = new WeakMap<object, ReadonlyArray<ProjectId | null>>();
 
 /**
- * Merges, in place, the agent-config failures of one provider instance and server name into the
- * first one's place (the panel's list is its own copy, made each render). A server that failed in
- * more than one project gets no project of its own (upstream's label stays hidden) and its
- * projects listed by `projectsOf`; the row keeps a sign-in when any of them asks for one.
+ * The rows with the agent-config failures of one provider instance and server name merged into
+ * the first one's place, as a new list (upstream's list can be the atom's own). A server that
+ * failed in more than one project gets no project of its own (upstream's label stays hidden) and
+ * its projects listed by `projectsOf`; the row keeps a sign-in when any of them asks for one.
  */
-export function onePerServer<Row extends FailureRow>(rows: Row[]): void {
+export function onePerServer<Row extends FailureRow>(rows: ReadonlyArray<Row>): Row[] {
   const merged: Row[] = [];
   const seen = new Set<string>();
   for (const row of rows) {
@@ -50,7 +50,7 @@ export function onePerServer<Row extends FailureRow>(rows: Row[]): void {
     mergedProjects.set(one, projects);
     merged.push(one);
   }
-  rows.splice(0, rows.length, ...merged);
+  return merged;
 }
 
 /**

@@ -64,6 +64,7 @@ import { Switch } from "../ui/switch";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { PROVIDER_PRESENTATION } from "../usage/usageProviders";
 import { AcpSessionManagementSection } from "./AcpSessionManagementSection";
+import { CodexSharedSignInNotice } from "./fork/CodexSharedSignInNotice"; // Fork: shared Codex sign-in
 import {
   type CustomModelSave,
   customModelsKey,
@@ -534,6 +535,7 @@ export function ProviderInstanceDetail({
           </Alert>
         ) : null}
 
+        <CodexSharedSignInNotice environmentId={environmentId} instanceId={instanceId} />
         {advisory ? (
           <Alert variant={strongAdvisory ? "warning" : "info"} role="status">
             {strongAdvisory ? (

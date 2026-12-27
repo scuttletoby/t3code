@@ -62,3 +62,17 @@ export const recordsUnderSettledRun = <E>(
   runs: ReadonlyArray<OrchestrationV2Run>,
 ): Effect.Effect<boolean> =>
   settledRunQualifies(store, run, runs).pipe(Effect.orElseSucceed(() => false));
+
+/**
+ * The parent's runs for the record: upstream reads its active runs only, so a run settled since the
+ * task was chosen is not among them. Then every run is read (a newer run decides whether its
+ * subagent counts); otherwise `runs` as they are.
+ */
+export const withSettledRun = <E>(
+  store: Pick<RecordStore<E>, "getThreadRecords">,
+  command: { readonly parentThreadId: ThreadId; readonly parentRunId: string },
+  runs: ReadonlyArray<OrchestrationV2Run>,
+): Effect.Effect<ReadonlyArray<OrchestrationV2Run>, E> =>
+  runs.some((run) => run.id === command.parentRunId)
+    ? Effect.succeed(runs)
+    : Effect.map(store.getThreadRecords(command.parentThreadId, ["runs"]), ({ runs }) => runs);

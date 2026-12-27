@@ -67,7 +67,16 @@ export function decodeSettingsFile<A, E>(
 ): Effect.Effect<Exit.Exit<A, E | Schema.SchemaError>> {
   const parsed = parseSettingsFileJsonExit(raw);
   if (Exit.isFailure(parsed)) return Effect.succeed(Exit.failCause(parsed.cause));
-  const { settings, dropped } = readSettingsFile(parsed.value);
+  return decodeSettingsValue(parsed.value, withDefaults, decode);
+}
+
+/** {@link decodeSettingsFile} from the parsed file on (upstream's load drops bad instance ids first). */
+function decodeSettingsValue<A, E>(
+  parsed: unknown,
+  withDefaults: (persisted: unknown) => unknown,
+  decode: (persisted: unknown) => Effect.Effect<A, E>,
+): Effect.Effect<Exit.Exit<A, E | Schema.SchemaError>> {
+  const { settings, dropped } = readSettingsFile(parsed);
   const persisted = withDefaults(settings);
   return Effect.exit(Effect.andThen(warnUnusableIntervals(dropped), decode(persisted)));
 }
@@ -96,4 +105,17 @@ export const decodeSettingsFileSilently = <A, E>(
 ): Exit.Exit<A, E | Schema.SchemaError> =>
   Effect.runSync(
     decodeSettingsFile(raw, withDefaults, decode).pipe(Effect.provide(layerNoLoggers)),
+  );
+
+/**
+ * {@link decodeSettingsFileSilently} of a file serverSettings.ts has parsed and cleaned already
+ * (upstream's load drops provider instances whose ids do not decode before it decodes the rest).
+ */
+export const decodeSettingsValueSilently = <A, E>(
+  parsed: unknown,
+  withDefaults: (persisted: unknown) => unknown,
+  decode: (persisted: unknown) => Effect.Effect<A, E>,
+): Exit.Exit<A, E | Schema.SchemaError> =>
+  Effect.runSync(
+    decodeSettingsValue(parsed, withDefaults, decode).pipe(Effect.provide(layerNoLoggers)),
   );

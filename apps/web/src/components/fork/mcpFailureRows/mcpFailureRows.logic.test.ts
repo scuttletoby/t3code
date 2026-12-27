@@ -20,7 +20,7 @@ const row = (
 describe("MCP Needs attention rows", () => {
   it("shows one global agent server failing in several projects once, with its projects", () => {
     const signIn = { threadId: "thread-2" };
-    const failures = [
+    const reported = [
       row("global_mcp", "agent", null),
       { ...row("global_mcp", "agent", app), signIn },
       row("global_mcp", "agent", site),
@@ -30,7 +30,8 @@ describe("MCP Needs attention rows", () => {
       row("docs_mcp", "project", site),
       row("search_mcp", "settings", null),
     ];
-    onePerServer(failures);
+    const failures = onePerServer(reported);
+    expect(reported).toHaveLength(7);
     expect(
       failures.map(({ instanceId, name, projectId }) => [instanceId, name, projectId]),
     ).toEqual([

@@ -139,12 +139,19 @@ export interface BeforeCreateThreadInput {
   readonly parent: Parent;
   /** The target the caller asked for, before the parent's options were laid under it. */
   readonly requested: OrchestratorMcpTarget | undefined;
-  readonly target: DelegateTarget;
+  /**
+   * The resolved target. A retry of an accepted creation has none: upstream resolves no target
+   * for it and the thread keeps the model its first try saved.
+   */
+  readonly target: DelegateTarget | undefined;
 }
+
+/** A creation that resolved its target: every one that is not a retry. */
+type FreshCreateThreadInput = BeforeCreateThreadInput & { readonly target: DelegateTarget };
 
 /** The target the thread is created on: a later check (model policy, placement) may change it. */
 export interface BeforeCreateThreadResult {
-  readonly target: DelegateTarget;
+  readonly target: DelegateTarget | undefined;
 }
 
 export interface DelegateChecks {
@@ -722,7 +729,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     ReadonlyMap<number, PlannedThread>
   >();
   const planBatch = Effect.fn("DelegateChecks.planBatch")(function* (
-    input: BeforeCreateThreadInput,
+    input: FreshCreateThreadInput,
     settings: Option.Option<ServerSettingsValue>,
   ) {
     const known = batchPlans.get(input.child.batch);
@@ -766,7 +773,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
   });
 
   const orderCreateThread = Effect.fn("DelegateChecks.orderCreateThread")(function* (
-    input: BeforeCreateThreadInput,
+    input: FreshCreateThreadInput,
     target: DelegateTarget,
     settings: Option.Option<ServerSettingsValue>,
     plan: ReadonlyMap<number, PlannedThread>,
@@ -952,7 +959,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
     // The slot is last, on the final target; a retry of an accepted creation starts nothing new.
     beforeCreateThread: (input) => {
       const slot = (
-        target: DelegateTarget,
+        targetInstanceId: DelegateTarget["modelSelection"]["instanceId"],
         retry: AgentSlotRoutes.CreateThreadSlot["retry"],
         plan: ReadonlyMap<number, PlannedThread> = new Map(),
       ) =>
@@ -961,7 +968,7 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
           threadId: input.child.threadId,
           index: input.child.index,
           batch: input.child.batch,
-          targetInstanceId: target.modelSelection.instanceId,
+          targetInstanceId,
           defaultInstanceId: input.parent.thread.modelSelection.instanceId,
           plannedInstanceIds: new Map(
             [...plan].map(([index, planned]) => [index, planned.target.modelSelection.instanceId]),
@@ -975,8 +982,22 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
         Effect.map((records) => records.runs.length > 0),
         Effect.orElseSucceed(() => false),
       );
-      return input.isRetry
-        ? slot(input.target, { hasRun }).pipe(Effect.as({ target: input.target }))
+      // A retry's thread runs on the model its first try saved, when no target was resolved.
+      const savedInstanceId = Effect.suspend(() =>
+        threadManagement.getThreadRecords(input.child.threadId, []),
+      ).pipe(
+        Effect.map((records) => records.thread.modelSelection.instanceId),
+        Effect.orElseSucceed(() => input.parent.thread.modelSelection.instanceId),
+      );
+      const fresh = input.target;
+      return input.isRetry || fresh === undefined
+        ? (input.target === undefined
+            ? savedInstanceId
+            : Effect.succeed(input.target.modelSelection.instanceId)
+          ).pipe(
+            Effect.flatMap((instanceId) => slot(instanceId, { hasRun })),
+            Effect.as({ target: input.target }),
+          )
         : launchMcpProfile(input.parent.thread, {
             threadId: input.child.threadId,
             projectId: input.parent.thread.projectId,
@@ -992,14 +1013,19 @@ export const make = Effect.fnUntraced(function* (host: DelegateChecksHost) {
             Effect.andThen(serverSettings.getSettings.pipe(Effect.option)),
             Effect.flatMap((settings) =>
               Effect.gen(function* () {
-                const own = ownTargetOn(input.target, input.requested, settings);
+                const own = ownTargetOn(fresh, input.requested, settings);
                 // The order's decision for the later threads, made once, before the slot check.
-                const plan = yield* planBatch(input, settings);
+                const plan = yield* planBatch({ ...input, target: fresh }, settings);
                 // The account order: a thread on a spent account starts on the next one with room.
-                const target = yield* orderCreateThread(input, own, settings, plan);
+                const target = yield* orderCreateThread(
+                  { ...input, target: fresh },
+                  own,
+                  settings,
+                  plan,
+                );
                 // The model policy (advice goes to the log: the reply has no place for a note).
                 yield* policyCheck("create_threads", target, input.requested);
-                yield* slot(target, null, plan);
+                yield* slot(target.modelSelection.instanceId, null, plan);
                 return { target };
               }),
             ),
