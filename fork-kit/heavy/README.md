@@ -702,18 +702,18 @@ case "${1-}" in *[!0-9]*) echo "NOT OK: '$1' is not a number of MB (a kind needs
 
 In `~/.local/state/heavy/`, one JSON object per line (`lib/heavy_history.py`):
 
-| File                     | Stays at least | A row                                                            |
-| ------------------------ | -------------- | ---------------------------------------------------------------- |
-| `measured.jsonl`         | 60 days        | one run of a `--kind` or `--measure` job                         |
-| `waits.log`              | 60 days        | one admission, give-up or stop of a `--kind` job                 |
-| `agent-growth.jsonl`     | 30 days        | the agents above their usual use, at most every 15 s             |
-| `growth-decisions.jsonl` | 14 days        | the capacity rule's two answers to one start check               |
-| `tiny-passes.jsonl`      | 14 days        | the tiny pass trial                                              |
+| File                     | Stays at least | A row                                                |
+| ------------------------ | -------------- | ---------------------------------------------------- |
+| `measured.jsonl`         | 60 days        | one run of a `--kind` or `--measure` job             |
+| `waits.log`              | 60 days        | one admission, give-up or stop of a `--kind` job     |
+| `agent-growth.jsonl`     | 30 days        | the agents above their usual use, at most every 15 s |
+| `growth-decisions.jsonl` | 14 days        | the capacity rule's two answers to one start check   |
+| `tiny-passes.jsonl`      | 14 days        | the tiny pass trial                                  |
 
 **How long.** A full file gets a new name with the time of its last row (`measured.jsonl.20261226T085801Z`; the
 newest one is also `measured.jsonl.1`, one file with two names, for readers that know only that). It goes once that
 last row is too old. No row is rewritten and no size drops one, with one exception: a guard for the disk (256 MiB
-of old pieces per log, 512 MiB for the 14 day ones; 60 days of the first two are about 15 MB each). When it takes
+of old pieces per log, 512 MiB for the 14 day ones; 60 days of the first two are 10 to 25 MB each). When it takes
 a piece early it first writes that down in `history-dropped.jsonl`. `heavy waits` then prints a `WARNING`, and
 `heavy waits --json` has it under `history.dropped`, beside each log's size and how far back it goes. Where it
 cannot be written down, nothing is dropped.
@@ -1485,7 +1485,7 @@ limit options. A user's own unit in `~/.config/systemd/user/` wins over the one 
 | `/etc/fork-kit/machine.json`                               | written by the owner, never the kit: sweep and queue settings             |
 | `~/.local/state/heavy-sweep/`                              | each user's sweep log, last report and lock                               |
 | `/run/user/<uid>/heavy-queue/<slice>/`                     | the memory queue: its lock and one ticket per queued job (tmpfs)          |
-| `~/.local/state/heavy/`                                    | the queue's peak history (`peaks.json`) and [the log files](#the-log-files), |
+| `~/.local/state/heavy/`                                    | the queue's peak history (`peaks.json`) and the log files (above),        |
 |                                                            | each with older pieces and a `.lock`                                      |
 | `/run/user/<uid>/heavy-facts-*.json`                       | `heavy facts`' 5 s cache (tmpfs), one per version and settings            |
 | `/tmp/heavy-facts-<uid>/heavy-facts-*.json`                | the same, for a user without `/run/user/<uid>` (no user manager)          |
