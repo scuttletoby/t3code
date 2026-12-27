@@ -101,6 +101,7 @@ class Fake:
                'repository': {'nameWithOwner': x['repo']}}
         if x['kind'] == 'PullRequest':
             out.update(baseRefName=x['base'], headRefOid=x['head'], isCrossRepository=x['cross'],
+                       closedAt=x.get('closed', self.now) if x['state'] != 'OPEN' else None,
                        mergedAt='2026-12-19T10:00:00Z' if x['state'] == 'MERGED' else None,
                        authorAssociation=x['author'],
                        closingIssuesReferences={'nodes': [{'number': n, 'repository': {'nameWithOwner': REPO}}
@@ -144,9 +145,7 @@ class Fake:
             page = found[start:start + self.page]
             conn = {'totalCount': len(found), 'pageInfo': {'hasNextPage': start + self.page < len(found),
                                                            'endCursor': str(start + self.page)},
-                    'nodes': [{'id': x['id'], 'number': x['number'], 'state': x['state'],
-                               **({'isCrossRepository': x['cross']} if kind == 'PullRequest' else {}),
-                               'labels': {'nodes': [{'name': n} for n in x['labels']]}} for x in page]}
+                    'nodes': [self.node(x) for x in page]}
             return {'repository': {'issues' if kind == 'Issue' else 'pullRequests': conn}}
         m = re.search(r'states: (CLOSED|MERGED)', q)
         if m:   # newest-updated first; `at` is when it closed or merged, `updated` its last change (default `at`)
@@ -399,11 +398,74 @@ class Runs(unittest.TestCase):
         self.assertRegex(self.gh.items[4]['body'], r'^## Current state\n\n- \d\d-\d\d: #9 merged \(Pull 9\)\n\nPlan')
         self.assertIsNone(self.gh.card_of('P9'))
         self.assertIsNone(self.gh.card_of('I3'))
-        self.assertEqual(self.card('I4')['Status'], 'In progress')  # #9 set it, and a person may hold it: it stays
+        self.assertEqual(self.card('I4')['Status'], 'Todo')
         self.assertEqual(self.run('pr', 9), (0, 0))                   # a rerun: nothing more
         self.gh.items[3].update(state='OPEN', reopened='2026-12-19T11:00:00Z')   # a person reopens it after the merge
         self.assertEqual(self.run('pr', 9)[0], 0)
         self.assertEqual(self.gh.items[3]['state'], 'OPEN')
+
+    def test_last_pull_merged_then_a_person_sets_working(self):
+        self.gh.issue(3)
+        self.gh.pull(9, 'Part of #3: work', state='MERGED')
+        self.gh.card('I3', Status='In progress')
+        self.assertEqual(self.run('pr', 9)[0], 0)
+        self.assertEqual(self.card('I3')['Status'], 'Todo')
+        self.card('I3')['Status'] = 'In progress'
+        self.gh.card_of('I3')['updated']['Status'] = '2026-12-19T13:00:00Z'
+        self.assertEqual(self.run('pr', 9), (0, 0))
+
+    def test_merge_with_another_open_pull_then_that_pull_closes(self):
+        for n in (3, 4):
+            self.gh.issue(n)
+            self.gh.card(f'I{n}', Status='In progress')
+        self.gh.pull(9, 'Part of #3: work\nPart of #4: work', state='MERGED')
+        other = self.gh.pull(10, 'Part of #3: more', closing=[4])
+        self.gh.pull(11, 'Fixes #3', cross=True)
+        self.gh.pull(12, 'Fixes #4', author='CONTRIBUTOR')
+        self.assertEqual(self.run('pr', 9)[0], 0)
+        self.assertEqual([self.card(f'I{n}')['Status'] for n in (3, 4)], ['In progress'] * 2)
+        self.assertEqual(sum('states: OPEN' in q for _, q in self.gh.calls), 2)  # two pages shared by both issues
+        other.update(state='CLOSED')
+        self.assertEqual(self.run('pr', 10)[0], 0)
+        self.assertEqual([self.card(f'I{n}')['Status'] for n in (3, 4)], ['Todo'] * 2)
+
+    def test_working_label_holds_the_card_without_a_pull_scan(self):
+        self.gh.issue(3, ['status:in-progress'])
+        self.gh.card('I3', Status='In progress')
+        self.gh.pull(9, 'Part of #3: work', state='CLOSED')
+        self.assertEqual(self.run('pr', 9)[0], 0)
+        self.assertEqual(self.card('I3')['Status'], 'In progress')
+        self.assertFalse(any('states: OPEN' in q for _, q in self.gh.calls))
+
+    def test_label_only_status_without_its_label(self):
+        status = {**CONFIG['board']['status'], 'labelOnly': ['Needs owner']}
+        run = Run(self.gh, {'board': {**CONFIG['board'], 'status': status}})
+        for n in (3, 4):
+            self.gh.issue(n)
+            self.gh.card(f'I{n}', Status='Needs owner')
+        self.gh.pull(9, '')['title'] = 'Change (Part of #3)'
+        self.assertEqual(run('issue', 3)[0], 0)
+        self.assertEqual(self.card('I3')['Status'], 'In progress')
+        self.assertEqual(run('backfill')[0], 0)
+        self.assertEqual(self.card('I4')['Status'], 'Todo')
+        self.assertFalse(any('UNLABELED_EVENT' in q for _, q in self.gh.calls))
+        for bad in ('Needs owner', ['Typo']):
+            with self.assertRaises(bs.ConfigError):
+                cfg(status={**status, 'labelOnly': bad})
+
+    def test_title_references_only_change_cards(self):
+        for n in (3, 4):
+            self.gh.issue(n, body='Plan')
+        pr = self.gh.pull(9, '')
+        pr['title'] = 'Work (Part of #3, Fixes #4)'
+        self.assertEqual(self.run('pr', 9)[0], 0)
+        self.assertEqual([self.card(f'I{n}')['Status'] for n in (3, 4)], ['In progress'] * 2)
+        pr['state'] = 'MERGED'
+        self.assertEqual(self.run('pr', 9)[0], 0)
+        for n in (3, 4):
+            self.assertEqual(self.card(f'I{n}')['Status'], 'Todo')
+            self.assertEqual((self.gh.items[n]['state'], self.gh.items[n]['body']), ('OPEN', 'Plan'))
+        self.assertEqual(self.gh.comments, {})
 
     def test_a_run_stopped_after_the_comment_is_finished_by_the_next_without_a_second_comment(self):
         self.gh.issue(3)
