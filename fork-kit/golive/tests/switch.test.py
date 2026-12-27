@@ -1345,6 +1345,48 @@ class Follow(Published, SwitchBase):
         self.assertEqual(self.follow(f'v{newest}')[0], switch.FOLLOW_LATER)  # the next release is followed
         self.assertEqual(self.detached(), [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', newest]])
 
+    def test_a_release_that_runs_the_same_starts_no_switch_and_any_doubt_does(self):
+        self.configure(releaseBaseUrl='https://releases.example.test/download')
+        same, other = f'{"a" * 64}\n', f'{"b" * 64}\n'
+        published = {}  # version -> its runtime.sha256, as its SHA256SUMS lists that file
+
+        def sums(url, max_bytes):
+            text = published.get(url.rsplit('/', 2)[-2][1:])
+            if isinstance(text, Exception):
+                raise text
+            version = url.rsplit('/', 2)[-2][1:]
+            stamp = '' if text is None else f'{hashlib.sha256(text.encode()).hexdigest()}  runtime.sha256\n'
+            return f'{"0" * 64}  t3-{version}-{live.platform_key()}.tar.gz\n{stamp}'.encode()
+
+        kits = [f'0.2.0-nightly.20261221.{n}.fork.1' for n in (9001, 9002, 9003)]
+        real = '0.2.0-nightly.20261221.9004.fork.1'
+        mine = f'home/runtime/versions/{fx.LIVE}/client/runtime.sha256'
+        with mock.patch.object(stage, '_download_bytes', side_effect=sums):
+            self.m.write(mine, same)
+            published.update({v: same for v in kits}, **{real: other})
+            for version in [*kits, kits[-1]]:  # several in a row, and one seen twice
+                code, line = self.follow(f'v{version}')
+                self.assertEqual(code, 0, line)
+                self.assertIn(f't3 {version} runs the same code as t3 {fx.LIVE}', line)
+            self.assertEqual(self.detached(), [])
+            self.assertEqual(self.follow(f'v{real}')[0], switch.FOLLOW_LATER)  # against what runs, not the last skipped
+            moved = [[coldcopy.KIT_BIN, 'rollout', '--here', '--target', real]]
+            self.assertEqual(self.detached(), moved)
+
+            none = 'none: no source map\n'
+            for running, release in ((None, same), (none, none), ('', ''), (same, None),
+                                     (same, journal.Refused('download failed'))):
+                with self.subTest(running=running, release=release):
+                    if running is None:
+                        os.unlink(self.m.path(mine))
+                    else:
+                        self.m.write(mine, running)
+                    published[kits[0]] = release
+                    # update_request reads the same sums, so a failed read would stop it: only the asking counts here
+                    with mock.patch.object(switch, 'update_request', return_value=0) as asked:
+                        self.assertEqual(self.follow(f'v{kits[0]}')[0], switch.FOLLOW_LATER)
+                    asked.assert_called_once()
+
 
 class StageAndRollout(SwitchBase):
     """`stage.ensure_staged` and `switch.run_rollout`: safe checksum staging + copy/rehearse/switch pipeline."""

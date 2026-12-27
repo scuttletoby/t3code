@@ -1,10 +1,18 @@
 const assert = require("node:assert/strict");
+const { execFileSync } = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
 
-const { STAMP_FILE, contractsStamp, writeStamp } = require("./fork-contracts-stamp.cjs");
+const {
+  RUNTIME_FILE,
+  STAMP_FILE,
+  contractsStamp,
+  runtimeStamp,
+  writeRuntimeStamp,
+  writeStamp,
+} = require("./fork-contracts-stamp.cjs");
 
 test("the stamp follows what the contracts say, not their tests or line ends", (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "contracts-stamp-"));
@@ -23,6 +31,74 @@ test("the stamp follows what the contracts say, not their tests or line ends", (
   put("index.html", "<html></html>");
   const stamp = writeStamp(dir, dir);
   assert.equal(fs.readFileSync(path.join(dir, STAMP_FILE), "utf8"), `${stamp}\n`);
+});
+
+test("the runtime stamp follows what the server and the web app run, and nothing else", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "runtime-stamp-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const git = (...args) =>
+    execFileSync("git", ["-c", "user.name=t", "-c", "user.email=t@example.test", ...args], {
+      cwd: root,
+      encoding: "utf8",
+    });
+  const put = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  const commit = (file, text) => {
+    put(file, text);
+    git("add", "-A");
+    git("commit", "-qm", file);
+    return runtimeStamp(root);
+  };
+  git("init", "-q");
+  let last = commit("apps/server/src/bin.ts", "1");
+  for (const file of [
+    "fork-kit/golive/lib/golive/switch.py",
+    "docs/fork/go-live.md",
+    ".github/workflows/fork-tests.yml",
+    ".github/scripts/fork-fleet.py",
+    "apps/server/src/bin.test.ts",
+    "apps/mobile/src/App.tsx",
+    "README.md",
+  ])
+    assert.equal(commit(file, "changed"), last, file);
+  for (const file of [
+    "apps/server/src/bin.ts",
+    "apps/server/src/persistence/Migrations/099_New.ts",
+    "apps/server/package.json",
+    "apps/web/src/main.tsx",
+    "packages/shared/src/model.ts",
+    "packages/new-package/src/index.ts",
+    "native/resource-monitor/src/main.rs",
+    "patches/some.patch",
+    "pnpm-lock.yaml",
+    ".pnpmfile.cjs",
+    ".github/workflows/release-desktop.yml",
+    "a-new-folder/file.ts",
+  ]) {
+    const next = commit(file, "changed");
+    assert.notEqual(next, last, file);
+    last = next;
+  }
+  // A release rewrites package versions in its checkout: only what is committed counts.
+  put("apps/server/package.json", "version 2");
+  assert.equal(runtimeStamp(root), last);
+
+  // The bundler's own source lists: one file the stamp leaves out, or no list, and there is no stamp.
+  const web = path.join(root, "apps/server/dist/client");
+  const map = (file, ...sources) => put(file, JSON.stringify({ sources }));
+  const written = () => {
+    writeRuntimeStamp(web, root);
+    return fs.readFileSync(path.join(web, RUNTIME_FILE), "utf8");
+  };
+  put("apps/server/dist/client/index.html", "<html></html>");
+  map("apps/server/dist/bin.mjs.map", "../src/bin.ts", "../../../node_modules/x/index.js");
+  assert.match(written(), /^none: /);
+  map("apps/server/dist/client/assets/main.js.map", "../../src/main.tsx?tsr-split=component");
+  assert.equal(written(), `${last}\n`);
+  map("apps/server/dist/bin.mjs.map", "../src/bin.ts", "../../../docs/fork/go-live.md");
+  assert.match(written(), /^none: .*docs\/fork\/go-live\.md/);
 });
 
 test("the release stamps its web build before it uploads it, under the name the server reads", () => {
