@@ -314,9 +314,15 @@ def _run_view(r):
             'conclusion': r.get('conclusion'), 'attempt': int(r.get('run_attempt') or 1), 'head': r.get('head_sha')}
 
 
-def _cached(entry):
+def _scope(gh, repo, path):
+    return [gh.actions_scope(repo) if hasattr(gh, 'actions_scope') else repo, path]
+
+
+def _cached(entry, scope):
     """A cache entry of head_runs as the state file holds it, or None when it is not one (old or hand-edited state)."""
-    if not isinstance(entry, dict) or not isinstance(entry.get('etag'), str) or not entry['etag']:
+    if not isinstance(entry, dict) or entry.get('scope') != scope:
+        return None
+    if not isinstance(entry.get('etag'), str) or not entry['etag']:
         return None
     runs = entry.get('runs')
     keys = ('id', 'name', 'workflow', 'status', 'conclusion', 'attempt', 'head')
@@ -336,7 +342,7 @@ def head_runs(gh, repo, sha, cache=None):
     if cache is None:
         data = gh.rest('GET', path)
     else:
-        old = _cached(cache.get(sha))
+        old = _cached(cache.get(sha), _scope(gh, repo, path))
         data, etag = gh.get_if_changed(path, old['etag'] if old else None)
         if old and data is None and etag == old['etag']:
             return [dict(r) for r in old['runs']]
@@ -353,7 +359,7 @@ def head_runs(gh, repo, sha, cache=None):
     views = [_run_view(r) for r in newest.values()]
     if cache is not None:
         if etag:
-            cache[sha] = {'etag': etag, 'runs': [dict(r) for r in views]}
+            cache[sha] = {'scope': _scope(gh, repo, path), 'etag': etag, 'runs': [dict(r) for r in views]}
         else:
             cache.pop(sha, None)
     return views
@@ -367,7 +373,7 @@ def branch_runs(gh, repo, workflow, branch, cache, page=20):
     path = (f'repos/{repo}/actions/workflows/{workflow}/runs?branch={urllib.parse.quote(branch, safe="")}'
             f'&per_page={int(page)}'
             '&exclude_pull_requests=true')
-    old = _cached(cache.get(workflow))
+    old = _cached(cache.get(workflow), _scope(gh, repo, path))
     data, etag = gh.get_if_changed(path, old['etag'] if old else None)
     if old and data is None and etag == old['etag']:
         return [dict(r) for r in old['runs']]
@@ -378,7 +384,7 @@ def branch_runs(gh, repo, workflow, branch, cache, page=20):
                     for r in runs if isinstance(r, dict) and isinstance(r.get('id'), int)),
                    key=lambda v: v['id'], reverse=True)
     if etag:
-        cache[workflow] = {'etag': etag, 'runs': [dict(v) for v in views]}
+        cache[workflow] = {'scope': _scope(gh, repo, path), 'etag': etag, 'runs': [dict(v) for v in views]}
     else:
         cache.pop(workflow, None)
     return views

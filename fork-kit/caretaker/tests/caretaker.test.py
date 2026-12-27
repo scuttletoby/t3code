@@ -3,13 +3,13 @@
 it meets old or empty state or a partial answer). A fake GitHub (World) answers the same queries the kit sends.
 
   python3 -I -B fork-kit/caretaker/tests/caretaker.test.py"""
-import json, os, re, sys, tempfile, time, unittest, urllib.parse
+import json, os, re, subprocess, sys, tempfile, time, unittest, urllib.parse
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), 'lib'))
 sys.dont_write_bytecode = True
 from caretaker import apply, cli, docs, prune, report, rules, snapshot  # noqa: E402
-from caretaker.gh import GhError  # noqa: E402
+from caretaker.gh import Gh, GhError  # noqa: E402
 
 NOW = 1_800_000_000.0
 REPO = 'o/r'
@@ -250,6 +250,64 @@ def view(p):
     w = World()
     w.prs[p['number']] = p
     return snapshot.pr_view(w._pr_node(p))
+
+
+class Budget(unittest.TestCase):
+    def test_only_real_headers_allow_start_and_the_next_low_answer_stops_the_pass(self):
+        calls = []
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if 'graphql' in cmd:
+                return subprocess.CompletedProcess(cmd, 0, '{"data":{"rateLimit":{"remaining":3200}}}')
+            remaining = 1980 if len(calls) == 1 else 1400
+            return subprocess.CompletedProcess(
+                cmd, 0, f'HTTP/2 200 OK\r\nX-RateLimit-Resource: core\r\nX-RateLimit-Remaining: {remaining}\r\n\r\n{{}}'
+            )
+
+        gh = Gh(run=run, reserve=1500)
+        self.assertEqual(gh.remaining(), {'core': 1980, 'graphql': 3200})
+        self.assertNotIn('rate_limit', calls[0])
+        gh.get_if_changed('repos/o/r/releases/latest')
+        with self.assertRaisesRegex(GhError, '1400 core'):
+            gh.rest('DELETE', 'repos/o/r/git/refs/heads/old')
+        self.assertEqual(len(calls), 3)
+        self.assertEqual(gh.remaining(), {'core': 1400})
+        gh = Gh(run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, 'HTTP/2 200 OK\n\n{}'))
+        with self.assertRaisesRegex(GhError, 'without core'):
+            gh.remaining()
+
+    def test_actions_app_never_reuses_owner_answer_or_falls_back_on_failure(self):
+        calls, cache = [], {}
+
+        def run(cmd, **kwargs):
+            calls.append(cmd)
+            if '-i' not in cmd and '--include' not in cmd:
+                return subprocess.CompletedProcess(cmd, 0, '{}')
+            if len(calls) == 3:
+                return subprocess.CompletedProcess(cmd, 1, '', 'no installation token')
+            return subprocess.CompletedProcess(
+                cmd, 0, 'HTTP/2 200 OK\nETag: "v1"\n\n{"workflow_runs":[],"total_count":0}'
+            )
+
+        user = Gh(run=run)
+        gh = Gh(run=run, actions_apps=['o/r'])
+        for reader in (user, gh):
+            self.assertEqual(snapshot.head_runs(reader, REPO, 'a' * 40, cache), [])
+        self.assertEqual(calls[1][:4], ['gh-as', '--repo', REPO, 'gh'])
+        self.assertNotIn('-H', calls[1])
+        with self.assertRaisesRegex(GhError, 'no installation token'):
+            snapshot.head_runs(gh, REPO, 'a' * 40, cache)
+        self.assertIn('If-None-Match: "v1"', calls[2])
+        path = 'repos/o/r/actions/runs?status=queued'
+        old = {prune.CACHE_V + path: {'etag': '"owner"', 'value': []}}
+        self.assertEqual(prune.CachedGet(gh, old).get(path)['workflow_runs'], [])
+        self.assertEqual(calls[-1][0], 'gh-as')
+        self.assertNotIn('-H', calls[-1])
+        gh.rest('POST', 'repos/o/r/actions/runs/1/rerun')
+        gh.rest('GET', 'repos/o/other/actions/runs/1')
+        gh.get_if_changed('repos/o/r/releases/latest')
+        self.assertEqual([cmd[0] for cmd in calls], ['gh', 'gh-as', 'gh-as', 'gh-as', 'gh', 'gh', 'gh'])
 
 
 class Rules(unittest.TestCase):
