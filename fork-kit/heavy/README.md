@@ -290,7 +290,14 @@ its scope as a job).
   writes its ticket); its waiting line, its board entry and `heavy queue` say how often it was passed and when it is
   reserved. Every slice's jobs share the machine's memory: a job that the capacity check or the admit command refused
   and that is reserved is not passed by a job of another slice, nor by a job without `--kind`, while a queued job runs
-  in any of the user's slices (#2624; with none running, the capacity rule's first-job floor admits it). While no
+  in any of the user's slices (#2624; with none running, the capacity rule's first-job floor admits it).
+  **In `heavy.capacity.mode` `real` (#2850) a later job that fits now may still pass a reserved one, but only room
+  the reserved job could not use anyway.** Its passers are the jobs admitted after it arrived. A job passes when the
+  reserved one still fits once every other admitted job has ended, with all its passers (and this job) still
+  running: by the queue's figures, and by the capacity check's, where what it was found short of (`capShortMb`), plus
+  the charge of each passer admitted after that figure (`shortAt`), must come back from those other jobs alone. So
+  the reserved job starts no later than the jobs that ran before it end, however many pass. Never past `--first`,
+  past a job larger than the budget, or past one the admit command refused without a figure. While no
   queued job runs,
   later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
   refused with none running (a 20 s hold of that check is no such refusal), for 30 s at most.

@@ -945,6 +945,9 @@ class Queue:
             if aged:
                 if back is None:        # #2742: what every running queued job of this user gives back
                     back = self.given_back(admitted) + sum(t.mb * MB for _, t in found if t.state != 'waiting')
+                if me is not None and self.passes(t, list(admitted) + [o for _, o in found if o.state != 'waiting'],
+                                                  me.mb * MB):
+                    continue            # #2850: as in the slice (decide), me takes none of t's room
                 if self.short_covered(t, back):
                     return f'{t.kind} ({t.mb} MB) in {name} {aged} for the machine\'s memory; nothing passes it'
         return None
@@ -973,6 +976,34 @@ class Queue:
             scope = t.data.get('scope')
             back += max(t.mb * MB, (self.box.scope_used(scope) or 0) + self.box.containers_used(scope))
         return back
+
+    def passes(self, t, admitted, mine, spare=None):
+        """#2850, mode real: whether a later job that takes `mine` bytes may start past reserved ticket t without
+        delaying it. Its passers are the admitted jobs that were not yet admitted when t arrived (a ticket with no
+        admission time counts as one). The bound: t still fits once every other admitted job has ended, with its
+        passers and me still running: by the queue's figures (spare: the room t leaves once every admitted job has
+        ended; None: not known, so not checked) and by the capacity rule's (what t was found short of, capShortMb, and
+        the charge of each passer admitted after that figure, must come back from the others alone). So passers only ever take room t could not use before those jobs end, and t
+        starts no later than they end: they are a fixed set, and every later job is a passer. Never past a --first
+        job, past one refused with no figure (the admit command), or in another mode."""
+        if not self.cfg.get('modeReal') or t.origin == 'first':
+            return False
+        since = t.data.get('since')
+        if type(since) not in (int, float):
+            return False
+        before = [o for o in admitted
+                  if type(o.data.get('admittedAt')) in (int, float) and o.data['admittedAt'] < since]
+        passers = [o for o in admitted if o not in before]
+        if spare is not None and self.given_back(passers) + mine > spare:
+            return False
+        short = t.data.get('capShortMb')
+        if type(short) is int and short > 0:
+            # passers admitted after t's last figure (or with no time to tell) are not in it yet: their charge too
+            at = t.data.get('shortAt')
+            late = sum(o.mb * MB for o in passers if not (type(at) in (int, float) and type(
+                o.data.get('admittedAt')) in (int, float) and o.data['admittedAt'] < at))
+            return self.given_back(before) >= short * MB + late + mine
+        return t.data.get('hookNo') is not True and spare is not None
 
     def short_covered(self, t, back):
         """#2742: can `back` bytes (what running queued jobs give back when they end) make the room the capacity rule
@@ -1265,6 +1296,9 @@ class Queue:
                     taken[c] = taken.get(c, 0) + 1  # ahead: it takes a place of its class
                 continue
             aged = self.aged(t)
+            if aged and trial is None and t.mb * MB <= budget and holding_helps(t, shares) \
+                    and self.passes(t, admitted, need(me) + shares, room_after - need(t)):
+                continue            # #2850: me fits now and takes no room t gets once the jobs before it end
             if aged and holding_helps(t, shares):
                 if trial is None:
                     if self.tiny != 'off' and me.mb <= TINY_MB:
@@ -1482,6 +1516,8 @@ class Queue:
             ok, why = True, 'fits beside the reservation'
         marks = {'hookNo': refused, 'idleNo': refused and idle and HELD not in why, 'capShortMb': short,
                  'passed': len(passers), 'checkError': self.check_error if refused else None}
+        if short != t.data.get('capShortMb'):
+            marks['shortAt'] = self.now()       # #2850 (passes): the jobs admitted after this are not in that figure
         if self.tiny != 'off':
             budget = bool(short and self.capacity_memory and HELD not in why)
             free = self.memory.get('freeMb')
