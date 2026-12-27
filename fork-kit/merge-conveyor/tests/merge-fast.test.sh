@@ -180,23 +180,27 @@ jq '.checks.nightTests="^night/only[.]test[.]js$"' "$FORK_CFG" >"$T/night.json";
 echo '{"jobs":[]}' >"$FAKE/mainjobs.json"
 job 3101 failure "Lint fork workflows (actionlint)"
 job 3501 failure "Check pull request seams"
+job 3601 failure "Check pull request upstream approvals"
 job 3301 failure "Fork script tests"; printf 'x\n##[error]night/only.test.js failed (exit 1)\n' >"$FAKE/jobs/3301.log"
 job 3401 failure "Fork script tests"; printf '##[error]night/only.test.js failed (exit 1)\n##[error]day/other.test.js failed (exit 1)\n' >"$FAKE/jobs/3401.log"
 jq -s . <(pr 30 green MERGEABLE '[]' false "No database schema changes" 3001) \
   <(pr 31 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3101) \
   <(pr 32 green MERGEABLE '[]' false "Secret scan" 3201) <(pr 33 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3301) \
   <(pr 34 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3401) \
-  <(pr 35 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3501) >"$FAKE/prs.json"
+  <(pr 35 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3501) \
+  <(pr 36 green MERGEABLE '[]' false "Workflow lint and upstream drift" 3601) >"$FAKE/prs.json"
 fast >/dev/null
-ok "night: only daytime test and PR seam failures are retried" "$(tr '\n' ' ' <"$FAKE/reruns")" "134 135 "
-ok "night: only night failures bypassed, secrets and PR seams stay red" "$(tr '\n' ' ' <"$FAKE/merge_calls")" "30 head30 admin 31 head31 admin 33 head33 admin "
+ok "night: only daytime test, seam and approval failures are retried" "$(tr '\n' ' ' <"$FAKE/reruns")" "134 135 136 "
+ok "night: only night failures bypassed, secrets and PR guards stay red" "$(tr '\n' ' ' <"$FAKE/merge_calls")" "30 head30 admin 31 head31 admin 33 head33 admin "
 ok "night: recorded in the PR as night-only" "$(grep -c 'CI bypass (owner, unrelated failure).*Workflow lint and upstream drift.: night-only step (Lint fork workflows' <(tr '\n' ' ' <"$FAKE/comments"))" "1"
 ok "night: follow-up issue titles" "$(jq -r '[.[].title]|join("|")' "$FAKE/issues.json")" "Night-only check failed at a fast-lane merge: No database schema changes|Night-only check failed at a fast-lane merge: Workflow lint and upstream drift"
 job 3502 failure "Check pull request seams"
-jq 'map(if .number == 35 then .statusCheckRollup |= map(.detailsUrl |= sub("/3501$"; "/3502")) else . end)' "$FAKE/prs.json" >"$T/next.json"
+job 3602 failure "Check pull request upstream approvals"
+jq 'map(if .number >= 35 then .statusCheckRollup |= map(.detailsUrl |= sub("01$"; "02")) else . end)' "$FAKE/prs.json" >"$T/next.json"
 mv "$T/next.json" "$FAKE/prs.json"
 fast >/dev/null
 ok "night: repeated seam failure stays red" "$(grep -c '#35 fast: red at .* caused by the change' "$T/s/conveyor.log")" "1"
+ok "night: repeated approval failure stays red" "$(grep -c '#36 fast: red at .* caused by the change' "$T/s/conveyor.log")" "1"
 ok "night: run again: no second merge" "$(wc -l <"$FAKE/merge_calls")" "3"
 
 # 5b3. Superseded run (12-18, #2124/#2126): opened run 140 (cancelled matrix job, a failed job of its own), labeled

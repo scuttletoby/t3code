@@ -889,6 +889,7 @@ test("the command line takes the route tree as generated only while the proof is
       refused.stderr,
       /routeTree\.gen\.ts: upstream file with 3 fork lines.*is not main's/,
     );
+    assert.equal(run("--no-upstream", "--config-ref", weak, main, weak).status, 1);
     // Main tightened the proof after the branch: judged line by line until updated from main.
     git("checkout", "-q", "-B", "main2", main);
     const main2 = commit({ [PROOF]: "stricter test\n" }, "main: a stricter proof");
@@ -920,7 +921,7 @@ test("the command line judges the lines a branch adds since the merge-base", () 
   });
 });
 
-// The list that judges a pull request is its base's (or --config-ref's), never its own.
+// Only the light lane explicitly selects the merge commit's own list.
 test("a pull request that widens or drops its own list is judged by main's list", () => {
   withRepo(({ dir, git, commit, run }) => {
     const main = commit({ ...seams({ files: SEAM }), ...BASE }, "main");
@@ -941,6 +942,11 @@ test("a pull request that widens or drops its own list is judged by main's list"
       assert.match(result.stderr, /list from the base/);
       assert.match(result.stdout, /this change edits \.github\/fork-seams\.json/);
     }
+    const light = (head) => run("--no-upstream", "--config-ref", head, main, head);
+    const recorded = light(widened);
+    assert.equal(recorded.status, 0, recorded.stderr);
+    assert.equal(light(dropped).status, 1);
+    assert.equal(light(deleted).status, 3);
     // The working tree is never read: a widened list on disk changes nothing.
     fs.mkdirSync(path.join(dir, ".github"), { recursive: true });
     fs.writeFileSync(path.join(dir, CONFIG), JSON.stringify(widen));
@@ -3063,6 +3069,8 @@ test("the command line refuses a pull request that shrinks a pending file but ke
     const lowered = commit(seams({ files: {}, pending: { "p.ts": 1 } }), "lower it");
     const result = run(main, lowered);
     assert.equal(result.status, 0, result.stderr);
+    const light = run("--no-upstream", "--config-ref", lowered, main, lowered);
+    assert.equal(light.status, 0, light.stderr);
   });
 });
 
@@ -4533,7 +4541,7 @@ test("this repository names upstream in one place, its follow config, as a GitHu
 // fork-checks counts from upstream (main's tip with its full history) when Fork tests full calls it, and checks
 // another author's pull request (owner 12-18: the owner's own pull request blocks only on build, the tests of the
 // changed code and the secret scan). Fork tests' runs check out two commits, so their one seam step is the
-// --no-upstream form (fork-contracts.test.py pr-checks-nightly: another author's pull request only).
+// --no-upstream form (fork-contracts.test.py pr-checks-nightly: pull requests and their head runs).
 test("fork-checks checks fork lines counted from upstream on main's full history; Fork tests only the --no-upstream form", () => {
   const read = (file) => fs.readFileSync(path.join(REPO_ROOT, ".github/workflows", file), "utf8");
   const runs = (text) => text.split("\n").filter((line) => line.includes("fork-seam-check.cjs "));
@@ -4548,7 +4556,7 @@ test("fork-checks checks fork lines counted from upstream on main's full history
   assert.equal(tipFetch.length, 1);
   assert.doesNotMatch(tipFetch[0], /--depth/);
   assert.deepEqual(runs(read("fork-tests.yml")), [
-    "        run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD",
+    '        run: node .github/scripts/fork-seam-check.cjs --config-ref "$SEAM_REF" --no-upstream HEAD^1 HEAD',
   ]);
   // Fork tests full calls it.
   assert.match(
