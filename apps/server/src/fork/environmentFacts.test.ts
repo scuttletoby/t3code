@@ -17,6 +17,7 @@ import * as Deferred from "effect/Deferred";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Schema from "effect/Schema";
 import * as Stream from "effect/Stream";
@@ -192,6 +193,24 @@ const readFacts = (world: World) =>
       ),
     ),
   );
+
+it.effect("a Linux machine says how much of its available memory is file cache", () =>
+  Effect.gen(function* () {
+    const read = (meminfo: string) =>
+      readFactsAlone({}).pipe(
+        Effect.provide(
+          FileSystem.layerNoop({
+            readFileString: (path) =>
+              path === "/proc/meminfo" ? Effect.succeed(meminfo) : Effect.die(path),
+          }),
+        ),
+        Effect.map((facts) => facts.fileCacheMb),
+      );
+    const wsl = "MemTotal: 16252928 kB\nMemFree:  2097152 kB\nMemAvailable:  9879552 kB\n";
+    expect(yield* read(wsl)).toBe(7600);
+    expect(yield* read("MemTotal: 1 kB\n")).toBeUndefined();
+  }),
+);
 
 it.effect("this machine's read carries hostResources, placement and its kit's costs and tier", () =>
   Effect.gen(function* () {
