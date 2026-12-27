@@ -57,16 +57,19 @@ yourself for a longer window (`t3-golive pause --reason "<why>"`), no run inside
 
 1. **Check.** `t3-golive check`. Read only. It must say "Ready" with a plan; any `FAIL` line is a reason
    to stop here. Nothing has changed yet.
-2. **Copy.** `t3-golive copy` (or `--owner-says-go` when no quiet command is set). The practice stop: at a
-   quiet point T3 stops, its data is copied to a new folder in `backupDir`, read back, and T3 starts again.
+2. **Copy.** `t3-golive copy` (or `--owner-says-go` when T3 is too old for the pause below and no quiet command is set).
+   The practice stop: every agent run pauses between two steps, then T3 stops, its data is copied to a new folder in `backupDir`, read back, and T3 starts again.
    This copy is practice. The way back W1 uses the newest finished copy, which after the switch is the
    switch's own, so do not note this copy's time: `t3-golive back` prints the time W1 needs.
 3. **Rehearse.** `t3-golive rehearse`. The target build runs on a clone of the newest copy, in its own home and
    port, never the live home. The rehearsal names the staged archive by its SHA256: the switch installs exactly
    that build and refuses if the staged release changed since (rehearse again then).
-4. **Switch.** `t3-golive switch` (or `--owner-says-go`). It runs detached and prints how to follow it. At a
-   quiet point T3 stops, its data is copied to a new `t3-switch-*` folder, the rehearsed build is installed
-   from `stageDir` (upstream's `update` downloads nothing) and T3 is updated to it. If the new build does not
+4. **Switch.** `t3-golive switch` (or `--owner-says-go`). It runs detached and prints how to follow it. T3
+   pauses every agent run between two steps and starts nothing new (the update barrier); once all are paused it
+   stops, its data is copied to a new `t3-switch-*` folder, the rehearsed build is installed
+   from `stageDir` (upstream's `update` downloads nothing) and T3 is updated to it. The runs go on where they were
+   once the new build is verified. A run that is still busy after 10 minutes is named, nothing is cut off and T3 is
+   not stopped; `--owner-says-go` stops it anyway. If the new build does not
    come up, the switch takes the way back W1 on its own, once. If that W1 fails after it stopped T3, T3 stays
    down and disabled:
    follow **A killed or failed W1 leaves T3 down** below. Before its update, the switch keeps the old
@@ -139,9 +142,9 @@ no kept runtime; `status` lists them with their sizes, to remove by hand once su
 ## Following main
 
 Main publishes a release on every push. Once the switch above has verified, a machine follows: set
-`golive.releaseBaseUrl` and `quietCommand` in the machine file, and give the caretaker of the user T3 runs as an
+`golive.releaseBaseUrl` (and, for a T3 without the update barrier, `quietCommand`) in the machine file, and give the caretaker of the user T3 runs as an
 `onRelease` entry for the fork with the command `t3-golive follow --target`. Each new release then goes through the
-same stage, copy, rehearse and switch at a quiet point, with the way back; a build that went back is not tried
+same stage, copy, rehearse and switch once every run is paused, with the way back; a build that went back is not tried
 again on its own. The kit's page, section "Following releases as they land", says what happens when releases
 overlap a run, a run stops half-way, or the machine was offline.
 

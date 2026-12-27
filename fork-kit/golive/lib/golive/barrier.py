@@ -1,0 +1,280 @@
+"""The live T3's update pause barrier (#886; apps/server/src/fork/updateBarrier.ts) around a stop by this kit.
+
+While it is up T3 starts no new work and every run waits between two steps; a T3 started with it up holds what it
+would continue until the lift. So a copy or switch raises it after its pre-copy, waits until every run is paused, stops
+T3, and lifts it only once a T3 is verified again. A timeout lifts it and names the busy runs: nothing is cut off.
+`by` names the run that raised it, so a guard lifts only its own run's barrier. One nobody lifts lifts itself (2 h).
+
+A live build without the route (older than #2505) has no barrier: the caller waits for a quiet point as before.
+"""
+import base64, datetime, http.client, json, os, time
+
+from golive import journal, live, osadapter
+
+ROUTE = '/api/fork/update-barrier'
+TOKEN = os.path.join('userdata', 'secrets', 'update-barrier-token.bin')
+BY = 't3-golive'
+TIMEOUT = 60     # one answer; a lift first starts what an update held
+POLL = 1.0       # between two looks at the runs
+LIFT_WAIT = 60   # a T3 that was just started may not answer yet
+NAMED = 5        # busy runs named in one line
+
+
+class Missing(Exception):
+    """The live build has no update barrier."""
+
+
+class Unanswered(Exception):
+    """The live T3 did not answer about its barrier, or not in a way this kit knows."""
+
+
+def _call(home, server, method, path='', body=None):
+    """(HTTP status, the JSON answer) of the live server's own barrier route, asked on loopback first (the route
+    answers only local callers). The token goes to no process but the live server."""
+    try:
+        with open(os.path.join(home, TOKEN), 'rb') as f:
+            token = base64.urlsafe_b64encode(f.read()).decode().rstrip('=')
+    except FileNotFoundError:
+        token = ''
+    except OSError as e:
+        raise Unanswered(f'its token cannot be read: {e}') from None
+    port, said = server['port'], []
+    if type(port) is not int or not 0 < port < 65536:
+        raise Unanswered(f'the server recorded no port to ask ({port})')
+    for address in dict.fromkeys([live.LOOPBACK, *live._own_addresses(server['host'])]):
+        conn = http.client.HTTPConnection(address, port, timeout=TIMEOUT)
+        try:
+            conn.connect()
+            if not live._listens(server['pid'], address, port):
+                said.append(f'{address}:{port} is not the live server')
+                continue
+            headers = {'content-type': 'application/json', **({'authorization': f'Bearer {token}'} if token else {})}
+            conn.request(method, ROUTE + path, None if body is None else json.dumps(body), headers)
+            answer = conn.getresponse()
+            status, raw = answer.status, answer.read(1 << 24)
+        except (OSError, http.client.HTTPException) as e:
+            said.append(f'{address}:{port} does not answer: {e or type(e).__name__}')
+            continue
+        finally:
+            conn.close()
+        if status == 404:
+            raise Missing
+        try:
+            answer = json.loads(raw)
+        except ValueError:
+            answer = None
+        if status not in (200, 409) or not isinstance(answer, dict):
+            why = answer.get('error') if isinstance(answer, dict) else None
+            raise Unanswered(f'HTTP {status}{f": {why}" if why else ""}')
+        return answer
+    raise Unanswered('; '.join(said))
+
+
+def status(home, server):
+    """{'raised', 'barrier', 'paused', 'startingWork', 'notPaused'}, as the live server says it."""
+    got = _call(home, server, 'GET')
+    if not isinstance(got.get('raised'), bool) or not isinstance(got.get('paused'), bool):
+        raise Unanswered('its status is not one this kit knows')
+    return got
+
+
+def there(cfg, server):
+    """Whether the live build has a barrier. Refused when that cannot be told."""
+    try:
+        status(cfg.home, server)
+    except Missing:
+        return False
+    except Unanswered as e:
+        raise journal.Refused(f'the update barrier of the live T3 cannot be read: {e}; nothing was changed') from None
+    return True
+
+
+NO_QUIET = ('the live T3 has no update barrier (an older build) and the machine file has no golive.quietCommand: set '
+            'one, or pass --owner-says-go')
+
+
+def usable(cfg, server, owner_says_go, say):
+    """there(), for a run about to stop T3: with the owner's go, one that cannot be read does not refuse."""
+    try:
+        return there(cfg, server)
+    except journal.Refused as e:
+        if not owner_says_go:
+            raise
+        say(f'{e}; going on without it, on the owner\'s go')
+        return False
+
+
+def _by(run_id, command=''):
+    return f'{BY} {run_id} {command}'.rstrip()
+
+
+def _raised_by(got):
+    by = (got.get('barrier') or {}).get('by') if got['raised'] else None
+    return by if isinstance(by, str) else None
+
+
+def busy(got):
+    """The runs that are not paused, in words."""
+    rows = got.get('notPaused') or []
+    said = [f'"{r.get("title")}" ({r.get("why")}{f", since {r["since"]}" if r.get("since") else ""})'
+            for r in rows[:NAMED]]
+    if len(rows) > NAMED:
+        said.append(f'{len(rows) - NAMED} more')
+    if got.get('startingWork'):
+        said.append(f'{got["startingWork"]} piece(s) of work still starting')
+    return '; '.join(said) or 'nothing it names'
+
+
+def hold(run, cfg, server, owner_says_go, say, stopped=lambda: False):
+    """Raise the barrier and wait until every run is paused, in one step. None, or why T3 must not be stopped (the
+    caller lifts: let_go). With the owner's go the runs still busy are named, and it does not wait for them."""
+    with run.step('barrier', by=_by(run.id, run.command), target=cfg.target_version, throwaway=True) as facts:
+        why = _hold(run, cfg, server, owner_says_go, say, stopped, facts)
+        if why is not None:
+            facts['failed'] = why
+    return why
+
+
+def _hold(run, cfg, server, owner_says_go, say, stopped, facts):
+    began = time.monotonic()
+    try:
+        left = _raised_by(status(cfg.home, server))
+        if left is not None and not left.startswith(BY):
+            return f'the update barrier is already up, raised by {left}'
+        if left is not None:  # a killed run's (this run holds the kit's lock): a fresh one, with its full two hours
+            _call(cfg.home, server, 'POST', '/lift')
+        got = _call(cfg.home, server, 'POST', '/raise',
+                    {'by': _by(run.id, run.command), 'targetVersion': cfg.target_version or server['version']})
+    except (Missing, Unanswered) as e:
+        got = {'state': 'refused', 'reason': str(e) or 'the live build has none'}
+    if got.get('state') != 'raised':
+        why = f'the update barrier could not be raised: {got.get("reason")}'
+        if not owner_says_go:
+            return why
+        say(f'{why}; going on without it, on the owner\'s go')
+        facts['without'] = why
+        return None
+    say('update barrier up: no new work starts, and every run stops between two steps')
+    last = None
+    while True:
+        try:
+            got = status(cfg.home, server)
+            if _raised_by(got) != _by(run.id, run.command):
+                return 'the update barrier was lifted by something else'
+            if got['paused']:
+                facts['pausedAfterSeconds'] = round(time.monotonic() - began, 1)
+                say(f'every run is paused after {facts["pausedAfterSeconds"]} s')
+                return None
+            now = busy(got)
+        except (Missing, Unanswered) as e:
+            now = f'the live T3 could not say: {e}'
+        if owner_says_go:
+            facts['cut'] = now
+            say(f'not waiting, on the owner\'s go, for: {now}')
+            return None
+        if stopped():
+            return 'stopped while waiting for the runs to pause'
+        if time.monotonic() - began >= cfg.pause_wait_seconds:
+            return (f'not every run paused within {cfg.pause_wait_seconds} s: {now}. Nothing was cut off and all work '
+                    f'goes on; `t3-golive {run.command} --owner-says-go` stops them anyway')
+        if now != last:
+            say(f'waiting for: {now}')
+            last = now
+        time.sleep(POLL)
+
+
+def still_paused(run, cfg, server):
+    """The last look before the stop: None while this run's barrier is up and every run is paused."""
+    try:
+        got = status(cfg.home, server)
+    except (Missing, Unanswered) as e:
+        return f'the update barrier cannot be read any more: {str(e) or "no such route"}'
+    if _raised_by(got) != _by(run.id, run.command):
+        return 'the update barrier is not up any more'
+    return None if got['paused'] else f'not paused any more: {busy(got)}'
+
+
+def changed(run, cfg, server, with_barrier, quiet_now):
+    """The last look at the work before the stop: None, or why T3 must not be stopped. quiet_now: an older T3's."""
+    if with_barrier:
+        return still_paused(run, cfg, server)
+    ok, detail = quiet_now()
+    return None if ok else f'not quiet any more: {detail}'
+
+
+def refusal(run, cfg, adapter, why, say):
+    """The error that ends a run before the stop, its barrier lifted (one that stays up is not a clean refusal)."""
+    held = let_go(run, cfg, adapter, say) if needs_lift(_mine(run)) else None
+    return RuntimeError(f'{why}; T3 was not stopped; then {held}') if held else journal.Refused(
+        f'{why}; T3 was not stopped')
+
+
+def _mine(run):
+    return next(r for r in journal.read(run.state_dir)[0] if r['id'] == run.id)
+
+
+def needs_lift(run):
+    """A journalled run began to raise the barrier and no lift by it was answered."""
+    done = [s for s in run['steps'] if (s['step'], s['phase']) == ('barrier-lift', 'done')]
+    return (any(s['step'] == 'barrier' for s in run['steps'])
+            and not any('failed' not in (s['data'] or {}) for s in done))
+
+
+def release(cfg, adapter, run_id=None):
+    """Lift the barrier run `run_id` raised (None: any this kit raised) on the T3 that runs. {'state': 'lifted' (with
+    'runs', 'heldRuns' and 'seconds' it was up), 'none', or 'failed' with 'why'}. Safe to run again."""
+    end = time.monotonic() + LIFT_WAIT
+    while True:
+        try:
+            svc = adapter.service()
+            if not svc['active']:
+                return {'state': 'failed', 'why': f'{osadapter.UNIT} does not run'}
+            server = live.live_server(cfg.home, svc['mainPid'])
+            got = status(cfg.home, server)
+            by = _raised_by(got)
+            if by is None or not (by.startswith(f'{_by(run_id)} ') if run_id else by.startswith(BY)):
+                return {'state': 'none'}
+            answer = _call(cfg.home, server, 'POST', '/lift')
+            if answer.get('state') in ('lifted', 'none'):
+                return {**answer, 'seconds': _since(got['barrier'].get('raisedAt'))}
+            why = answer.get('reason')
+        except Missing:
+            return {'state': 'none'}
+        except (Unanswered, live.NotLive, osadapter.AdapterError) as e:
+            why = str(e)
+        if time.monotonic() >= end:
+            return {'state': 'failed', 'why': why}
+        time.sleep(min(POLL, 1))
+
+
+def _since(at):
+    try:
+        raised = datetime.datetime.fromisoformat(str(at).replace('Z', '+00:00'))
+        return round((datetime.datetime.now(datetime.timezone.utc) - raised).total_seconds(), 1)
+    except (ValueError, TypeError):
+        return None
+
+
+def told(got):
+    """release()'s answer in words, or None when no barrier was up."""
+    if got['state'] == 'none':
+        return None
+    if got['state'] == 'failed':
+        return f'the update barrier could not be lifted: {got["why"]}; held work waits until it lifts itself (2 h)'
+    runs = got.get('runs') or []
+    lost = [f'{r.get("runId")}: {r.get("why")}' for r in runs if r.get('outcome') == 'not-continued']
+    return (f'update barrier lifted after {got["seconds"]} s: {len(runs) - len(lost)} of {len(runs)} runs go on'
+            + (f'; not continued: {"; ".join(lost)}' if lost else ''))
+
+
+def let_go(run, cfg, adapter, say):
+    """Lift this run's barrier, in a step. None when it is down, else why it is not."""
+    with run.step('barrier-lift', throwaway=True) as facts:
+        got = release(cfg, adapter, run.id)
+        facts.update(got)
+        if got['state'] == 'failed':
+            facts['failed'] = got['why']
+    line = told(got)
+    if line:
+        say(line)
+    return line if got['state'] == 'failed' else None

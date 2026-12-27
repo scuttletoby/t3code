@@ -1,0 +1,5 @@
+- Change: `t3-golive` pauses agent runs instead of waiting for a quiet moment. A copy or switch raises T3's update barrier after its pre-copy, waits until every run is between two steps (at most `golive.pauseWaitSeconds`, 10 min), then stops, switches and checks T3, and lifts the barrier. A run still busy then is named and nothing is cut off. The guard lifts the barrier on every other end. A live build without the barrier is stopped at a quiet point as before.
+- Why: a busy agent machine is almost never quiet, so updates gave up after two hours (#886, #2198).
+- Setting: none (machine file: `golive.pauseWaitSeconds`).
+- Default: always.
+- PR: [#3097](https://github.com/scuttletoby/t3code/pull/3097)
