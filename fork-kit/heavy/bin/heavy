@@ -6,8 +6,9 @@
                                   wait (with --wait up to S seconds, then exit 76) until the machine's capacity
                                   rule (`heavy facts`) says free, unless heavy.queue.capacityCheck is false
   HEAVY_KEEP=1 heavy <command>    the same, but processes the command leaves running are kept (a daemon)
-  heavy --self-check              check the config, the slice and the installed files (exit 1 on a problem), and
-                                  warn when the t3-capacity on PATH is not this kit's
+  heavy --self-check              check the config, the slice, the installed files and the waiting jobs (exit 1 on
+                                  a problem: a waiter whose capacity check gives an error), and warn when the
+                                  t3-capacity on PATH is not this kit's or a waiter runs another kit (#2886)
   heavy sweep [--dry-run|--json]  stop or report what commands left behind outside heavy (lib/heavy_sweep.py)
   heavy leftovers [--older-than AGE] [--json]
                                   look only: what is left behind (processes, heavy scopes, containers) older
@@ -1387,9 +1388,10 @@ def queue_for(hq, cfg, systemctl, slice_cg, limits, capacity=None, settings=None
 
 
 def rule_answer():
-    """This kit's `heavy facts` for a new job of no kind, judged by free/v1's reader: (verdict, why, object or None)."""
+    """The installed kit's `heavy facts` (#2886) for a new job of no kind, judged by free/v1's reader: (verdict, why,
+    object or None)."""
     hf = facts_module()
-    return hf.ask(hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__))
+    return hf.ask(hf.test_env('HEAVY_CHECK_HEAVY') or hf.installed_heavy())
 
 
 def level_of(d):
@@ -1407,8 +1409,8 @@ def machine_level():
 
 
 def capacity_check(slice_name=None):
-    """(kind, mb, step) -> (free?, why, level, short, trial only?): this kit's `heavy facts --fresh` for the job
-    (#866), judged by free/v1's reader, with the same 20 s hold of a NOT OK as t3-capacity (lib/heavy_facts.py checked: one source); busy,
+    """(kind, mb, step) -> (free?, why, level, short, trial only?): `heavy facts --fresh` for the job (#866) of the
+    kit installed at each call (#2886: a waiter outlives the kit it started with; none installed: this one), judged by free/v1's reader, with the same 20 s hold of a NOT OK as t3-capacity (lib/heavy_facts.py checked: one source); busy,
     no answer within 5 s or a broken answer is not free. Raises CheckCannotRun when this kit's facts can never answer
     free (the capacity rule not installed with it, a broken machine file, a basic tier machine: #981): waiting would
     only end at --wait. slice_name: heavy's slice (its folder must be listable). level: the capacity rule's pressure
@@ -1416,9 +1418,9 @@ def capacity_check(slice_name=None):
     short_of. Then whether the rule refused for memory alone (for --restartable), its memory figures, and the refusal
     in one word for the wait log (refusal_of)."""
     hf = facts_module()
-    heavy = hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__)     # tests: a fake `heavy facts`
+    fake = hf.test_env('HEAVY_CHECK_HEAVY')     # tests: a fake `heavy facts`
     hq = queue_module()
-    if heavy == os.path.realpath(__file__):
+    if (fake or hf.installed_heavy()) == os.path.realpath(__file__):
         why = hf.ready(hq, slice_name)
         if why:
             raise CheckCannotRun(why)
@@ -1426,7 +1428,9 @@ def capacity_check(slice_name=None):
     state_dir = hq.Box(slice_name or 'heavy.slice', '', None).state_dir
 
     def check(kind, mb, step=None):
-        verdict, why, d = hf.checked(heavy, kind, mb, fresh=True, step=step, job=hf.job_id())
+        # #2886: the kit installed at this look, not the one this heavy started with: a waiter outlives its kit, and
+        # an older kit refuses a machine-file key a newer one added (an error at every look, for good)
+        verdict, why, d = hf.checked(fake or hf.installed_heavy(), kind, mb, fresh=True, step=step, job=hf.job_id())
         budget = isinstance(d, dict) and ': budget (' in str(d.get('reason'))
         memory = d.get('memory') if isinstance(d, dict) else None
         return (verdict == 'free', why, level_of(d), short_of(d), hf.record_decision(state_dir, kind, d), budget,
@@ -1443,6 +1447,8 @@ def refusal_of(verdict, d):
     brake; cores: the sum of the jobs' cores; hold: free now, but a NOT OK of the last seconds still holds."""
     if verdict == 'free':
         return None
+    if verdict == 'unavailable':    # #2886: an error, not an answer: the queue does not hold others for it
+        return 'error'
     if not isinstance(d, dict):
         return 'unknown'
     if d.get('free') is True:
@@ -1951,6 +1957,13 @@ def self_check():
         print(f'installed files: {len(rows)} checked')
     warning = capacity_on_path()
     print(f'WARNING: {warning}' if warning else 't3-capacity on PATH: this kit\'s')
+    try:            # #2886: waiters of an older kit, and waiters whose capacity check gives an error
+        older, errors = queue_module().waiter_notes(queue_root())
+    except Exception as e:
+        older, errors = [], [f'the waiting jobs cannot be read: {e}']
+    for line in older:
+        print(f'WARNING: {line}')
+    problems += errors
     for p in problems:
         print(f'PROBLEM: {p}')
     print('self-check: ' + ('OK' if not problems else f'{len(problems)} problems'))
