@@ -1683,6 +1683,7 @@ def run_once(argv, cfg, job, attempt=0, call=None):
         # The command inherits the ticket's flock: a heavy killed with -9 keeps the job's reservation until the
         # processes it started are gone (a normal end deletes the ticket, so a process that lives on holds nothing).
         os.set_inheritable(ticket.fd, True)
+    properties = []
     measure_kind = (job or {}).get('measure') or (job or {}).get('kind')
     if measure_kind and not hold and not keep and not nested:     # a kept scope outlives the command: nothing to record
         try:
@@ -1696,6 +1697,9 @@ def run_once(argv, cfg, job, attempt=0, call=None):
             sampler = hm.Measurer(box, unit, measure_kind, hm.state_dir(), hq.cgroup_used, inner=sampler, out=say,
                                   row=job_row(argv, step, call, attempt),
                                   containers=lambda: box.containers_used(unit))
+            # The delegated service has no systemd scope of its own. Always shadow there.
+            real = systemd_run is not None and (settings or {}).get('softLimit') == 'real'
+            properties = sampler.plan_limit(systemctl if real else None)
         except Exception as e:      # the measurement is never a reason not to run the job
             say(f'not recording the memory of {measure_kind}: {e}')
     watch_box = None
@@ -1716,7 +1720,7 @@ def run_once(argv, cfg, job, attempt=0, call=None):
                 admission.drop()
     try:
         return run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask, started,
-                         watch_box=watch_box, hq=hq if watch_box is not None else None,
+                         properties=properties, watch_box=watch_box, hq=hq if watch_box is not None else None,
                          queued=(queue, ticket) if ticket and not keep and settings.get('restartableKinds') else None)
     finally:
         if admission is not None:
@@ -1726,7 +1730,7 @@ def run_once(argv, cfg, job, attempt=0, call=None):
 
 
 def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler, child_mask=None, started=None,
-              watch_box=None, hq=None, queued=None):
+              watch_box=None, hq=None, queued=None, properties=()):
     signal_waits()      # a kit that cannot load it fails here, before any signal is blocked or a guard exists
     ignored = [s for s in WATCH + FORWARD if signal.getsignal(s) == signal.SIG_IGN]
     watch = [s for s in WATCH if s not in ignored]
@@ -1742,7 +1746,7 @@ def run_scope(argv, cfg, env, systemctl, systemd_run, keep, unit, grace, sampler
         argv = own_label(argv, owner_value(unit), lambda: note_own(marks, unit))
     cmd = argv if systemd_run is None else [
         systemd_run, '--user', '--scope', '--quiet', '--collect', f'--slice={cfg["slice"]}', f'--unit={unit}',
-        '-p', f'TimeoutStopSec={grace:g}s', '--', *argv]
+        '-p', f'TimeoutStopSec={grace:g}s', *properties, '--', *argv]
     containers = None
     if docker and watch_box is not None:
         containers = sampler = ContainerWatch(hq, watch_box, docker, unit, marks, inner=sampler)
