@@ -88,8 +88,9 @@ import sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
-CACHE_VERSION = 7                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
+CACHE_VERSION = 8                               # 3: reservations owedMb (#923); 4: full-tier pieceCaps (#951); 5: cpu (#1047)
 #                                                 6: reservations until/ends; 7: dotted sub-kind resolution and learned costs
+#                                                 8: a running job's owesMb (#2850)
 AGENT_SCOPE_RE = re.compile(r'^t3code-[A-Za-z0-9_.:\\-]+\.scope\Z')
 SCOPE_RE = re.compile(r'^[A-Za-z0-9_.:@-]{1,200}\.scope\Z')
 TICKET_RE = re.compile(r'^t-[0-9]{1,15}-[0-9]{1,10}\.json\Z')
@@ -2284,6 +2285,22 @@ def record_growth(rule, path, seen, agents, now_s, agents_mb, available_mb, seen
                          'level': level, 'waiting': waiting, 'usedMb': used_mb}, now_s)
 
 
+def owes_of(where, ticket, demand, now, heavy_box, scope):
+    """#2850: heavy_queue.job_owes (where['jobOwes']) for one admitted ticket's job read now (demand: its use,
+    containers included), or None: its whole debt. Its memory is all in its scope (plain) only when it labelled no
+    containers."""
+    state_dir = where.get('stateDir')
+    if not state_dir:
+        return None
+    plain = not (where.get('containers') and isinstance(scope, str) and SCOPE_RE.match(scope)
+                 and where['containers'](scope, cg(heavy_box + '/' + scope)))
+    try:
+        owes = where['jobOwes'](state_dir, ticket, demand, now.timestamp(), plain)
+    except Exception:           # never a traceback in the capacity check: the whole debt, as before
+        return None
+    return owes if cr.is_num(owes) and owes >= 0 else None
+
+
 def read_machine(rule, where, carry, now):
     """This machine's readings now: what the cache keeps (the same for every caller with these settings)."""
     notes = []
@@ -2326,6 +2343,12 @@ def read_machine(rule, where, carry, now):
             fl = step_learned(rule, by_step, t['kind'], t.get('step')) or kind_learned(rule, learned, t['kind'], rk)
             decl = cr.cost_of(rule, rk, fl, decl)['mb']
         piece = {'kind': rk, 'demandMb': demand, 'declaredMb': decl}
+        if cr.is_num(demand) and where.get('jobOwes'):
+            # #2850: what it can still grow at its age by its measured runs (answer() uses it in mode real only);
+            # not read yet, or a queue module without it: its whole debt
+            owes = owes_of(where, t, demand, now, heavy_box, scope)
+            if owes is not None:
+                piece['owesMb'] = owes
         if mine and isinstance(scope, str) and SCOPE_RE.match(scope):
             piece['scope'] = scope              # its caller's own job when it asks from inside it (own_job)
         pieces.append(piece)
@@ -2742,6 +2765,15 @@ def with_pending(rule, ask, learned, extra_mb):
     return dict(ask, declaredMb=declared - spec['startMb'] if spec.get('plusDeclared') else declared)
 
 
+def without_owes(readings):
+    """The readings with no running job's owesMb (#2850): every job owes its whole debt, as before mode real."""
+    pieces = readings['facts'].get('pieces')
+    if not isinstance(pieces, list) or not any(isinstance(p, dict) and 'owesMb' in p for p in pieces):
+        return readings
+    pieces = [{k: v for k, v in p.items() if k != 'owesMb'} if isinstance(p, dict) else p for p in pieces]
+    return dict(readings, facts=dict(readings['facts'], pieces=pieces))
+
+
 def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None, step_cost=None, pending=(),
            mode='reserve', points=None, shadow=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job);
@@ -2753,6 +2785,9 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     no start's ask, so only one answer."""
     if mode == 'real' and points:
         rule = dict(rule, agentGrowth=points)
+    given = readings                # #2850: with each running job's owesMb, which only mode real decides by
+    if mode != 'real':
+        readings = without_owes(readings)
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
     raw_kind = kind
     kind = ask_kind(rule, raw_kind) if raw_kind else (rule['unknownKinds']['job'] if need_mb is None else None)
@@ -2813,10 +2848,14 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
         # The starts held are not there yet: each owes just its charge, and counts as one more of its group.
         kinds = {f'held-{i}': {k: v for k, v in dict(rule['kinds'][cr.capacity_kind(rule, h['kind'])], startMb=max(
             1, h['mb'])).items() if k != 'plusDeclared'} for i, h in enumerate(shadow)}
+        real_group = facts_group if given is readings else per_project(
+            rule, facts_for(given, group, cwds, job), learned)[0]
+        reserve_group = facts_group if given is not readings else per_project(
+            rule, facts_for(without_owes(given), group, cwds, job), learned)[0]
         for name, by_rule, facts_by in (
-                ('reserve', dict(eval_rule, agentGrowth=None), facts_group),
+                ('reserve', dict(eval_rule, agentGrowth=None), reserve_group),
                 ('real', dict(eval_rule, agentGrowth=points, kinds=dict(eval_rule['kinds'], **kinds)),
-                 dict(facts_group, pieces=facts_group['pieces'] + [{'kind': k, 'demandMb': None} for k in kinds]))):
+                 dict(real_group, pieces=real_group['pieces'] + [{'kind': k, 'demandMb': None} for k in kinds]))):
             by = cr.decision(by_rule, facts_by, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
             growth[name + 'Admit'] = not basic and not busy_cpu and (within or by['admit'])
             growth[name + 'OwedMb'] = by['owedMb']
@@ -3500,7 +3539,8 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         def step_cost_map(notes):
             return step_costs(hq, rule, hq.read_steps(state_dir, out=notes.append))
         where = {'slice': slice_name, 'learned': learned, 'stepCosts': step_cost_map,
-                 'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE),
+                 'agentRuns': os.path.join(state_dir, AGENT_RUNS_FILE), 'stateDir': state_dir,
+                 'jobOwes': getattr(hq, 'job_owes', None),
                  'queueDir': os.path.join(queue_root or run + '/heavy-queue', slice_name),
                  'reserveDir': reserve_dir()}
         if hasattr(hq, 'container_cgroups'):    # #2698: what each job's labelled containers hold counts as its use

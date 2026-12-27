@@ -618,6 +618,85 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(self.q.requested(ending))
         self.assertEqual(sum(self.q.requested(t) for t in (a, b)), 1)
 
+    # ---------- giving back (#2850, mode real) ----------
+
+    def measured(self, kind, runs, end='exited', **more):
+        """Runs (seconds, needMb) of kind in the measured history, as heavy_measure writes them."""
+        os.makedirs(self.host.state, exist_ok=True)
+        with open(os.path.join(self.host.state, 'measured.jsonl'), 'a') as f:
+            for seconds, need in runs:
+                f.write(json.dumps(dict({'v': 1, 'at': '2025-11-18T00:00:00Z', 'kind': kind, 'end': end, 'code': 0,
+                                         'needMb': need, 'peakMb': need, 'usedMb': need, 'seconds': seconds},
+                                        **more)) + '\n')
+
+    def running(self, kind, mb, used, age):
+        t = self.other(kind, mb, 'admitted', scope=f'heavy-{kind}-run.scope')
+        t.data['admittedAt'] = self.clock.now() - age
+        with self.q:
+            self.q.write(t)
+        self.host.set_scope(t.scope, used)
+        return t
+
+    def test_mode_real_gives_back_what_a_running_job_no_longer_grows(self):
+        # Four runs peaked by 60 s at 1000 MB, one at 300 s at 2000: at 100 s the job can still reach 2000 x 1.15,
+        # 2304; less the 500 it uses, it owes 1804 of its 4492 unused
+        self.measured('gradle', [(60, 1000)] * 4 + [(300, 2000)])
+        self.measured('gradle', [(900, 9000)], end='stopped')        # a stopped run never counts
+        t = self.running('gradle', 4992, 500, 100)
+        self.assertEqual(self.q.owed([t]), 4492 * MB, 'mode reserve: the whole unused charge')
+        real = self.queue(modeReal=True)
+        self.assertEqual(real.owed([t]), 1804 * MB)
+        mode = {'version': 1, 'heavy': {'capacity': {'mode': 'real'}}}
+        self.assertIs(self.hq().settings(self.machine(mode), os.getuid()).get('modeReal'), True, 'mode real')
+        for age, owed in ((299, 1804), (300, 4492), (1199, 4492), (1200, 0)):
+            # older than every run that peaked: no longer like them, so its whole charge until 20 minutes
+            t.data['admittedAt'] = self.clock.now() - age
+            self.assertEqual(real.owed([t]), owed * MB, age)
+        # fewer than 5 runs, a server charged by its declared size, labelled containers: unknown, 20 minutes
+        self.measured('few', [(600, 100)] * 4)
+        self.measured('server.x', [(600, 100)] * 5)
+        self.measured('boxed', [(600, 100)] * 5)
+        for kind in ('few', 'server.x', 'boxed'):
+            job = self.running(kind, 3000, 200, 100)
+            if kind == 'boxed':
+                path = '/docker/boxed'
+                self.host._cg(self.host.cg_root + path, 300)
+                self.hq().note_containers(self.host.box, job.scope, [path])
+            self.assertEqual(real.owed([job]), (2800 if kind != 'boxed' else 2500) * MB, kind)
+            job.data['admittedAt'] = self.clock.now() - 1200
+            self.assertEqual(real.owed([job]), 0, kind)
+        # a ticket without an admission time (an older kit's) is age 0; never above the unused charge
+        t.data['admittedAt'] = None
+        self.assertEqual(real.owed([t]), 1804 * MB)
+        t.data['mb'] = 1000
+        self.assertEqual(real.owed([t]), 500 * MB)
+
+    def test_mode_real_newest_restartable_job_gives_way_when_memory_stays_tight(self):
+        old = self.rig('test.old', 500)
+        new = self.rig('test.new', 500)
+        plain = self.running('test.plain', 600, 500, 10)
+        old.data['admittedAt'], new.data['admittedAt'] = self.clock.now() - 60, self.clock.now() - 30
+        with self.q:
+            self.q.write(old)
+            self.q.write(new)
+        hq = self.hq()
+        tight = hq.tight_mb(hq.meminfo_figures(self.host.meminfo))
+        self.assertEqual(tight, 4688, 'the rule\'s margin of 32000000 kB without swap')
+        q = self.queue(modeReal=True, restartableKinds=['test.old', 'test.new', 'test.plain'])
+        self.host.set_avail(tight)
+        self.assertFalse(q.gives_way(new), 'at the margin is not under it')
+        self.host.set_avail(tight - 1)
+        self.assertFalse(q.gives_way(new), 'one look is a dip')
+        self.clock.t += 4.9
+        self.assertFalse(q.gives_way(new))
+        self.host.set_avail(tight)
+        self.assertFalse(q.gives_way(new))
+        self.host.set_avail(tight - 1)
+        self.assertFalse(q.gives_way(new), 'a break starts the time again')
+        self.clock.t += 5
+        self.assertEqual([q.gives_way(t) for t in (new, old, plain)], [True, False, False])
+        self.assertFalse(self.queue(restartableKinds=['test.old', 'test.new']).gives_way(new), 'mode reserve')
+
     def test_first_precedes_ci_and_aged_jobs_and_keeps_arrival_order(self):
         self.other('old', 3000, since=self.clock.now() - 1801)  # v1 without an origin
         self.other('build', 3000, origin='ci')
@@ -2821,11 +2900,17 @@ MUTATIONS = {
                                          '                continue\n',
                                          '            else:\n                pass\n',
                                          'test_a_crashed_job_frees_its_reservation'),
-    'owed counts unused reservations': ('owed += max(0, t.mb * MB - used - outside)', 'owed += 0',
+    'owed counts unused reservations': ('debt = max(0, t.mb * MB - used - outside)', 'debt = 0',
                                         'test_admitted_jobs_hold_what_they_have_not_used_yet'),
-    'a job\'s containers are its use (#2698)': ('owed += max(0, t.mb * MB - used - outside)',
-                                                'owed += max(0, t.mb * MB - used)',
+    'a job\'s containers are its use (#2698)': ('debt = max(0, t.mb * MB - used - outside)',
+                                                'debt = max(0, t.mb * MB - used)',
                                                 'test_a_jobs_labelled_containers_count_as_its_use'),
+    'a running job holds what it can still grow (#2850)': (
+        'return max(0, _learned(max(later)) - max(0, used_mb or 0))', 'return 0',
+        'test_mode_real_gives_back_what_a_running_job_no_longer_grows'),
+    'one look under the margin is a dip (#2850)': (
+        'if now - self.tight_since < TIGHT_SECONDS:', 'if False:',
+        'test_mode_real_newest_restartable_job_gives_way_when_memory_stays_tight'),
     'the VM check': ('box_room = None if avail is None else avail - reserve - owed', 'box_room = None',
                      'test_the_machines_free_memory_limits_too'),
     'the pressure brake': ("if facts['full10'] > cfg['pressureFull10'] or facts['some60'] > cfg['pressureSome60']:",
