@@ -140,6 +140,8 @@ sparse or compacted.
   (and puts it back on a change); looked at, it removes the rest. The renamed folder is never read as a checkout. One
   with no journal (an older version's) is named and exits 1 until a person deletes it.
 - **a thread takes a checkout during a run:** the look after the rename reads T3 again and puts the folder back.
+- **another job removes a checkout during a run:** logged as `gone during the scan`, exit code unchanged. Only when the
+  folder it was listed in is still there; a missing parent folder or an unmounted disk stays a failure.
 - **a root is missing or empty:** named and skipped; the other roots run.
 - **a checkout or a root is a btrfs subvolume** (a folder kept out of snapshots that way): it is renamed and
   deleted like a plain folder; the kernel lets its owner delete an emptied subvolume. A subvolume or mount further

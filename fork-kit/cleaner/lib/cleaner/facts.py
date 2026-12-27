@@ -1681,11 +1681,11 @@ class Facts:
         return self._give(self._checkpoints[0])
 
     def present(self, cwd, oids, bare=False, *, required=()):
-        """Only these local commits and tags can prove work is pushed. A fresh local tip missing from the
-        inventory means it is incomplete or predates the tip, even if a PR names that exact commit."""
+        """Only these local commits and tags can prove work is pushed. A local tip (`required`) newer than the
+        inventory is looked up; one that is still missing means keep, even if a PR names that exact commit."""
         if not oids and not required:
             return set()
-        local = self.local.objects(cwd, bare=bare)
+        local = self.local.with_tips(cwd, required, bare=bare)
         if any(oid not in local for oid in required):
             raise Unreadable('git cat-file: local tip missing from the object list')
         return local.intersection(oids)

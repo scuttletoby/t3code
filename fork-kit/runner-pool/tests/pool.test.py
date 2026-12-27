@@ -6,7 +6,7 @@ the wipe, the scan, quarantine) is proven live by proof/runner-pool-proof.py.
 
   python3 -I -B fork-kit/runner-pool/tests/pool.test.py
 """
-import os, re, sys, tempfile, unittest
+import inspect, os, re, sys, tempfile, unittest
 
 sys.dont_write_bytecode = True   # the CI runner has no -B; keep the kit folder free of __pycache__
 
@@ -196,7 +196,8 @@ class Walls(unittest.TestCase):
 
 class Delete(unittest.TestCase):
     def test_deep_tree_and_links(self):
-        """A job can nest folders deeper than Python's stack; a link in the tree is removed, never followed."""
+        """A job can nest folders deeper than Python's stack; a link in the tree is removed, never followed. The stack
+        is made small, not the tree deep: whatever stops this test, any tool can still delete what it leaves."""
         with tempfile.TemporaryDirectory() as tmp:
             keep = os.path.join(tmp, 'keep')
             os.mkdir(keep)
@@ -204,7 +205,7 @@ class Delete(unittest.TestCase):
             top = os.path.join(tmp, 'job')
             os.mkdir(top)
             fd = os.open(top, os.O_RDONLY)
-            for i in range(sys.getrecursionlimit() + 100):
+            for i in range(200):
                 os.mkdir('d', dir_fd=fd)
                 nfd = os.open('d', os.O_RDONLY, dir_fd=fd)
                 os.close(fd)
@@ -212,8 +213,12 @@ class Delete(unittest.TestCase):
             os.symlink(keep, 'link', dir_fd=fd)
             os.mkdir('.rp-up-1', dir_fd=fd)
             os.close(fd)
-            evidence = []
-            pool.delete([top], evidence)
+            evidence, limit = [], sys.getrecursionlimit()
+            sys.setrecursionlimit(len(inspect.stack(0)) + 100)
+            try:
+                pool.delete([top], evidence)
+            finally:
+                sys.setrecursionlimit(limit)
             self.assertEqual(evidence, [])
             self.assertFalse(os.path.lexists(top))
             self.assertEqual(read(os.path.join(keep, 'f')), 'x')
