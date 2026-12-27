@@ -50,7 +50,8 @@ export function runVcsDriverContractSuite<R, E>(input: VcsDriverContractSuiteInp
       return yield* fileSystem.makeTempDirectoryScoped({ prefix });
     });
 
-  it.layer(input.layer)(`${input.name} VCS driver contract`, (it) => {
+  const itWithDriver = it.layer(input.layer, { buildPerTest: input.kind === "git" });
+  itWithDriver(`${input.name} VCS driver contract`, (it) => {
     describe("repository detection", () => {
       it.effect("returns null outside a repository", () =>
         Effect.gen(function* () {

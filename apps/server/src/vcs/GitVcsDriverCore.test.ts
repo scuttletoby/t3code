@@ -46,6 +46,7 @@ import {
   type WorktreeSubmodules,
 } from "@t3tools/contracts";
 import { symlinksSupported } from "@t3tools/shared/testing/symlinks";
+import { makeGitTestLauncher } from "../../testkit/ForkGitTestLauncher.ts";
 import * as ServerConfig from "../config.ts";
 import {
   defaultCheckoutWorkers,
@@ -65,6 +66,7 @@ const layerServerConfig = ServerConfig.layerTest(process.cwd(), {
 });
 const layerTest = GitVcsDriver.layer.pipe(
   Layer.provideMerge(layerServerConfig),
+  Layer.provide(makeGitTestLauncher()),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 // Status relaxes its stat check only on a WSL drive mount, so these pin the platform and mounts.
@@ -2968,7 +2970,8 @@ describe("rejected git refs", () => {
   );
 });
 
-it.layer(layerTest)("GitVcsDriver core integration", (it) => {
+const itWithDriver = it.layer(layerTest, { buildPerTest: true });
+itWithDriver("GitVcsDriver core integration", (it) => {
   // regression: #26577 a timed-out git that outlives its timeout holds a process permit
   it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
     "kills a timed-out git command that ignores SIGTERM",
@@ -3005,7 +3008,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           yield* fileSystem.exists(markerPath),
           "the timed-out git command kept running until it finished on its own",
         );
-      }),
+      }).pipe(Effect.provide(GitVcsDriver.layer)),
   );
   describe("structured errors", () => {
     it.effect("does not retain git arguments or stderr in command failures", () =>
@@ -11908,7 +11911,7 @@ describe("Windows long path configuration", () => {
   );
 });
 
-it.layer(layerTest)("branch change totals after a failed read", (it) => {
+itWithDriver("branch change totals after a failed read", (it) => {
   it.effect("do not list untracked files again on every status read", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
