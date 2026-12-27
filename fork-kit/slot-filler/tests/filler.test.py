@@ -5910,12 +5910,18 @@ class AnyMachine(Base):
         self.assertEqual(self.inflight(), [])
 
     def test_a_retry_is_never_bigger_than_its_first_try(self):
+        self.check_retry_size(sf.RESULT_RULE + sf.writer_safety('w1'))
+
+    def test_a_bundle_retry_fits_the_server_limit(self):
+        self.check_retry_size(sf.BUNDLE_DELIVERY, delivery='bundle')
+
+    def check_retry_size(self, footer, **fields):
         # The first try made the task and its answer was lost; then a 30k preamble is added and the brief grows.
         # The retry resends the same text, so the server's 120,000 limit (checked before the id) never refuses it.
         self.cfg['machines']['local']['maxAgents'] = 0
         self.server_limit()
-        self.item('w1', machines=['north'])
-        self.brief('w1', 'x' * (sf.MAX_INLINE - 10))
+        self.item('w1', machines=['north'], **fields)
+        self.brief('w1', 'x' * sf.MAX_INLINE)
         self.w.api.crash_after_start = True
         with self.assertRaises(Crash):
             self.run_filler()
@@ -5926,7 +5932,8 @@ class AnyMachine(Base):
         sent = [b['task']['task'] for b in self.w.api.starts if not b.get('lookupOnly')]
         self.assertEqual(len(sent), 2)
         self.assertEqual(sent[0], sent[1])
-        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + len(sf.writer_safety('w1')) + 200)
+        self.assertTrue(sent[1].endswith(footer))
+        self.assertLessEqual(len(sent[1]), sf.MAX_INLINE + len(sf.INLINE_TASK) + len(footer) + 200)
         self.assertEqual(len(self.w.api.by_request), 1)
         self.assertEqual(self.started_ids(), ['w1'])
         self.assertEqual(self.inflight(), [])
