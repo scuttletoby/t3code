@@ -183,7 +183,9 @@ A built-in MCP profile, like `all` and `t3-only`:
 
 **It acts only on what you tell it.** With every prompt, T3 gives the assistant thread and every
 thread it started this rule, whatever profile each one is on (a narrower one of your own too), and
-also any thread on the profile `assistant` (a Claude hook, so it holds after a compaction too). A
+also any thread on the profile `assistant`: on Claude a prompt hook, on Codex a context entry of
+each turn T3 starts, so it holds after a compaction too. Antigravity threads and the sub-agents Codex
+starts itself do not get it yet ([#3041](https://github.com/scuttletoby/t3code/issues/3041)). A
 task delegated by the assistant (or a thread it started) to another machine is carried as
 `assistant-work` (or `assistant` when explicitly narrowed to `assistant`), so updated peers apply
 the owner rule while keeping the task's profile intact. The rule: act only on what the

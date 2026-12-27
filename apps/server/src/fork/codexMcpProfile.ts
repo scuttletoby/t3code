@@ -18,9 +18,11 @@ import type { CodexAppServerClientFactoryShape } from "../orchestration-v2/Adapt
 import { AGENT_THREAD_ENV } from "../preview/PortScanner.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
 import {
+  ASSISTANT_OWNER_RULE,
   ClaudeMcpProfileError,
   isNotInStore,
   makeThreadMcpProfilesById,
+  ownerRuleApplies,
 } from "./claudeMcpProfile.ts";
 import {
   type McpProfileResolved,
@@ -44,6 +46,8 @@ type Client = CodexClient.CodexAppServerClient["Service"];
 type RoleNote = (threadId: ThreadId) => Effect.Effect<string | undefined>;
 /** The turn context entry a role thread's note goes in. */
 const ROLE_CONTEXT_KEY = "t3_code_role";
+/** The turn context entry the assistant's owner rule goes in (Claude gets it from a prompt hook). */
+const OWNER_RULE_CONTEXT_KEY = "t3_code_owner_rule";
 type Send = (
   method: string,
   params: unknown,
@@ -471,7 +475,10 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
       }),
     );
 
-  /** The turn's checks: its profile (`fix`: see {@link profileStep}), then its live servers. */
+  /**
+   * The turn's checks: its profile (`fix`: see {@link profileStep}), then its live servers. The
+   * profile it passed, or none for a thread T3 did not load.
+   */
   const check = Effect.fn("CodexMcpProfile.check")(function* (
     method: string,
     nativeId: string | undefined,
@@ -479,33 +486,42 @@ export const withCodexMcpProfiles = Effect.fn("CodexMcpProfile.wrap")(function* 
   ) {
     const threadId = nativeId === undefined ? undefined : known.get(nativeId);
     if (nativeId === undefined || threadId === undefined) {
-      if (!narrowed) return;
+      if (!narrowed) return undefined;
       return yield* notLoadedHere(method);
     }
     const turn = fix && !children.has(nativeId) ? nextT3ToolSetTurn() : undefined;
     const resolved = yield* profileStep(method, threadId, turn);
     yield* serverStep(method, nativeId, resolved);
+    return resolved;
   });
 
   /**
    * T3's own turn: checked, then remembered so its `turn/started` is not checked again. A role
-   * thread's turn carries its role note, as Claude's first prompt does; Codex sends a context entry
-   * again only when it changes.
+   * thread's turn carries its role note, as Claude's first prompt does, and the assistant's thread
+   * and every thread it started carry the owner rule, as Claude's prompt hook gives it; Codex sends
+   * a context entry again only when it changes.
    */
   const turnStart = Effect.fn("CodexMcpProfile.turnStart")(function* (send: Send, params: unknown) {
     const nativeId = stringField(params, "threadId");
-    yield* check("turn/start", nativeId, true);
+    const resolved = yield* check("turn/start", nativeId, true);
     if (nativeId === undefined) return yield* send("turn/start", params);
     const threadId = children.has(nativeId) ? undefined : known.get(nativeId);
     const note = threadId === undefined ? undefined : yield* roleNote(threadId);
+    const ownerRule = resolved !== undefined && ownerRuleApplies(resolved);
+    const added = {
+      ...(note === undefined ? {} : { [ROLE_CONTEXT_KEY]: { kind: "application", value: note } }),
+      ...(ownerRule
+        ? { [OWNER_RULE_CONTEXT_KEY]: { kind: "application", value: ASSISTANT_OWNER_RULE } }
+        : {}),
+    };
     const sent =
-      note === undefined || !isRecord(params)
+      Object.keys(added).length === 0 || !isRecord(params)
         ? params
         : {
             ...params,
             additionalContext: {
               ...(isRecord(params.additionalContext) ? params.additionalContext : {}),
-              [ROLE_CONTEXT_KEY]: { kind: "application", value: note },
+              ...added,
             },
           };
     starting.add(nativeId);

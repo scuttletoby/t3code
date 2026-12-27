@@ -43,7 +43,11 @@ import * as ServerConfig from "../config.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ServerSettingsService from "../serverSettings.ts";
-import { ClaudeMcpProfileError, threadNotInStore } from "./claudeMcpProfile.ts";
+import {
+  ASSISTANT_OWNER_RULE,
+  ClaudeMcpProfileError,
+  threadNotInStore,
+} from "./claudeMcpProfile.ts";
 import {
   CODEX_ADOPT_WAIT_MS,
   afterStoreLag,
@@ -606,6 +610,30 @@ describe("withCodexMcpProfiles", () => {
       });
       assert.deepStrictEqual(second, { threadId: other, input: [] });
     }),
+  );
+
+  // Does the assistant's thread, and a thread it started, get the owner rule on Codex as Claude's
+  // prompt hook gives it, while a thread outside its lineage is sent as the adapter sent it?
+  it.effect(
+    "the assistant's lineage carries the owner rule on each turn; another thread does not",
+    () =>
+      Effect.gen(function* () {
+        const fake = makeFakeCodex({ servers: [] });
+        const { profileFor } = makeProfiles({
+          assistant: resolved("assistant", []),
+          started: { ...resolved("all", "all"), assistantLineage: true },
+        });
+        const client = yield* withCodexMcpProfiles(fake.client, profileFor);
+        const ids = [
+          (yield* start(client, "assistant")).thread.id,
+          (yield* start(client, "started")).thread.id,
+          (yield* start(client, "other")).thread.id,
+        ];
+        for (const id of ids) yield* turn(client, id);
+        const rule = { t3_code_owner_rule: { kind: "application", value: ASSISTANT_OWNER_RULE } };
+        const sent = fake.sent("turn/start").map((call) => call.params.additionalContext);
+        assert.deepStrictEqual(sent, [rule, rule, undefined]);
+      }),
   );
 
   it.effect.each([
