@@ -2566,8 +2566,8 @@ jobs:
           }
           # Every `changes` output: the ones above, and those that do not narrow what a job tests.
           KNOWN = {gate for _, full in PARTS.values() for gate in full} | {
-              'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main', 'tested_tree',
-              'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify', 'split'}
+              'sha', 'pr_number', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main',
+              'tested_tree', 'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify', 'split'}
 
           try:
               needs = json.loads(os.environ.get('RESULTS') or 'null')
