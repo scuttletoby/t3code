@@ -76,14 +76,14 @@ def _strings(value):
     return None if all(isinstance(x, str) and x for x in value) else 'must be a list of strings'
 
 
-def _repository_folders(value):
-    for repo, folders in value.items():
+def _repository_paths(value):
+    for repo, paths in value.items():
         if not re.fullmatch(r'[a-z0-9_.-]+/[a-z0-9_.-]+', repo):
             return 'each key must be a lowercase GitHub owner/repository'
-        if not isinstance(folders, list) or _strings(folders) or any(
-                any(c in folder for c in '*?[]\\') or any(part in ('', '.', '..') for part in folder.split('/'))
-                for folder in folders):
-            return f'{repo} must list literal folder paths relative to the checkout'
+        if not isinstance(paths, list) or _strings(paths) or any(
+                any(c in path for c in '*?[]\\') or any(part in ('', '.', '..') for part in path.split('/'))
+                for path in paths):
+            return f'{repo} must list literal file or folder paths relative to the checkout'
     return None
 
 
@@ -106,7 +106,7 @@ SPEC = {
     'githubCommand': (list, ['gh'], lambda v: _strings(v) or (None if v else 'must name a program')),
     't3Databases': (list, ['~/.t3/userdata/statev2.sqlite'], _strings),
     'regenerable': (list, REGENERABLE, _strings),
-    'regenerableByRepository': (dict, {}, _repository_folders),
+    'regenerableByRepository': (dict, {}, _repository_paths),
     'minFreeGB': ((int, float), 50, lambda v: None if v >= 0 else 'must be 0 or more'),
     'diskPaths': (list, None, _strings),
     'stateDir': (str, '~/.local/state/fork-kit/checkout-cleanup', None),
@@ -199,7 +199,7 @@ class Settings:
                 raise Refused(f'{where}.roots: {path} is on a Windows drive: run this tool on Windows for it')
             self.roots.append((real, root['depth'], root['match']))
         self.regenerable, self.min_free, self.github = values['regenerable'], values['minFreeGB'], values['githubCommand']
-        self.repository_folders = values['regenerableByRepository']
+        self.repository_paths = values['regenerableByRepository']
         self.databases = [expand(p, f'{where}.t3Databases') for p in values['t3Databases']]
         self.state = expand(values['stateDir'], f'{where}.stateDir')
         if values['diskPaths'] is None:
@@ -353,6 +353,36 @@ def git_state(path, kind, git_dir):
     return head, git(path, 'for-each-ref') if kind == 'clone' else ''
 
 
+def only_here(top, name, listed):
+    """The first file at or below `name`, an ignored entry as git prints it (a folder ends in '/'), that no path in
+    `listed` covers; '' when there is none, so also for a folder that holds no file. A listed path is a plain file or a
+    real folder at exactly that place, and a listed folder is not read. A link or anything else counts as a file of its
+    own and is never entered. The walk ends at the first such file."""
+    here = name.rstrip('/')
+    if any(here.startswith(path + '/') for path in listed):
+        return ''
+    todo = [here]
+    try:
+        while todo:
+            here = todo.pop()
+            full = os.path.join(top, *here.split('/'))
+            st = os.lstat(full)
+            folder = stat.S_ISDIR(st.st_mode)
+            if is_link(st) or not folder and not (here in listed and stat.S_ISREG(st.st_mode)):
+                return here
+            if here in listed:
+                continue
+            with os.scandir(full) as entries:
+                for entry in entries:
+                    inside = f'{here}/{entry.name}'
+                    if inside not in listed and not entry.is_dir(follow_symlinks=False):
+                        return inside
+                    todo.append(inside)
+    except OSError as ex:
+        raise Unreadable(f'ignored {here}: {ex.strerror}') from None
+    return ''
+
+
 def no_changes(path, cfg):
     """Keep for an uncommitted, untracked, hidden or precious ignored file."""
     changed, ignored = [], []
@@ -367,15 +397,16 @@ def no_changes(path, cfg):
     if changed:
         raise Keep(f'uncommitted or untracked changes ({len(changed)}: {changed[0]}, ...)')
     precious = [name for name in ignored if not made_again(name, cfg.regenerable)]
-    if precious and cfg.repository_folders:
+    listed = ()
+    if precious and cfg.repository_paths:
         urls = git(path, 'config', '--null', '--get-all', 'remote.origin.url').split('\0')
         if len(urls) != 2 or urls[1]:
             raise Unreadable('expected one origin URL')
         origin = GITHUB.fullmatch(urls[0])
         if origin:
             repo = '/'.join(origin.groups()).lower()
-            prefixes = tuple(folder + '/' for folder in cfg.repository_folders.get(repo, ()))
-            precious = [name for name in precious if not name.startswith(prefixes)]
+            listed = cfg.repository_paths.get(repo, ())
+    precious = [found for found in (only_here(path, name, listed) for name in precious) if found]
     if precious:
         raise Keep(f'ignored files that are only here ({len(precious)}: {precious[0]}, ...)')
     for field in git(path, 'ls-files', '-v', '-z').split('\0'):

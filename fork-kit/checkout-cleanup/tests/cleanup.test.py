@@ -431,6 +431,64 @@ class Deletes(Case):
                 code, text = self.run_tool()
                 self.assertEqual((code, os.path.exists(path)), (0, False), text)
 
+    def test_an_ignored_folder_goes_only_when_listed_paths_cover_every_file_in_it(self):
+        path = self.clone()
+        self.github(path, [])
+        self.write(os.path.join(path, '.git', 'info', 'exclude'), '.data/\nnext-env.d.ts\n')
+        listed = {'o/r': ['.data/browser-tests', '.data/deep/er/cache', 'next-env.d.ts']}
+        data, outside = os.path.join(path, '.data'), self.at('outside')
+        self.write(os.path.join(outside, 'theirs'), 'x')
+        self.write(os.path.join(data, 'browser-tests', 'run', 'log'), 'x')
+        self.write(os.path.join(data, 'deep', 'er', 'cache', 'x'), 'x')
+        self.write(os.path.join(path, 'next-env.d.ts'), 'x')
+        os.makedirs(os.path.join(data, 'empty', 'too'))
+        self.assertIn('!! .data/\n', self.git(path, 'status', '--porcelain', '--ignored=matching') + '\n')
+        self.kept(path, 'only here')                            # nothing listed
+        self.section['regenerableByRepository'] = {'other/r': listed['o/r']}
+        self.kept(path, 'only here')
+        self.section['regenerableByRepository'] = listed
+        # One file of a person's keeps it, by its own name: beside, deeper, a listed or default name elsewhere.
+        for name in ('.data/notes.txt', '.data/deep/er/notes.txt', '.data/browser-tests-mine/x', '.data/next-env.d.ts',
+                     '.data/build/x', '.data/x.pyc', 'pkg/next-env.d.ts', 'pkg/.data/browser-tests/x'):
+            with self.subTest(name):
+                mine = self.write(os.path.join(path, name), 'mine')
+                self.kept(path, f'1: {name}, ...')
+                os.unlink(mine)
+        # A link is never followed, to a folder with nothing in it either, nor taken for the listed path it stands at.
+        os.makedirs(self.at('nothing'))
+        for name, target in (('.data/link', self.at('nothing')), ('.data/deep/er/link', outside),
+                             ('.data/browser-tests', outside), ('next-env.d.ts', os.path.join(outside, 'theirs'))):
+            with self.subTest(link=name):
+                link, aside = os.path.join(path, name), self.at('aside')
+                if os.path.lexists(link):
+                    os.rename(link, aside)
+                os.symlink(target, link)
+                self.kept(path, f'1: {name}, ...')
+                os.unlink(link)
+                if os.path.lexists(aside):
+                    os.rename(aside, link)
+        # The walk ends at the first file that is not listed, and reads no listed folder.
+        for number in range(50):
+            self.write(os.path.join(data, 'many', str(number), 'x'), 'x')
+        read, scandir = [], os.scandir
+        with mock.patch.object(tool.os, 'scandir', lambda top: read.append(top) or scandir(top)):
+            self.assertRegex(tool.only_here(path, '.data/', listed['o/r']), r'^\.data/many/\d+/x$')
+            self.assertLess(len(read), 10)
+            shutil.rmtree(os.path.join(data, 'many'))
+            read.clear()
+            self.assertEqual(tool.only_here(path, '.data/', listed['o/r']), '')
+        self.assertFalse({'browser-tests', 'cache'} & {os.path.basename(top) for top in read}, read)
+        code, text = self.run_tool()
+        self.assertEqual((code, os.path.exists(path)), (0, False), text)
+        self.assertTrue(os.path.isfile(os.path.join(outside, 'theirs')))
+
+    def test_an_ignored_folder_with_no_file_keeps_nothing_in_any_repository(self):
+        path = self.clone()
+        os.makedirs(os.path.join(path, '_', 'empty', 'too'))
+        self.assertIn('!! _/', self.git(path, 'status', '--porcelain', '--ignored=matching'))
+        code, text = self.run_tool()
+        self.assertEqual((code, os.path.exists(path)), (0, False), text)
+
     def test_a_worktree_that_is_a_btrfs_subvolume_goes_and_its_subvolume_root_stays(self):
         os.rmdir(self.root)                 # the root a subvolume too
         if not subvolume(self.root):
@@ -746,6 +804,25 @@ class Stops(Case):
             self.kept(path, 'uncommitted or untracked')
         self.assertEqual(os.listdir(self.root), ['one'])
         os.unlink(os.path.join(path, 'late.txt'))
+        # The same inside an ignored folder that held no file at the check, or that cannot be read any more.
+        folder = os.path.join(path, '_', 'empty')
+        os.makedirs(folder)
+
+        def fill(run, checkout, borrowed):
+            judge(run, checkout, borrowed)
+            self.write(os.path.join(folder, 'late.txt'), 'mine')
+        with mock.patch.object(tool.Run, 'judge', fill):
+            self.kept(path, '1: _/empty/late.txt, ...')
+        os.unlink(os.path.join(folder, 'late.txt'))
+        scandir = os.scandir
+
+        def refuse(top):
+            if os.path.basename(top) == 'empty' and tool.DELETING in top:
+                raise PermissionError(13, 'Permission denied', top)
+            return scandir(top)
+        with mock.patch.object(tool.os, 'scandir', refuse):
+            self.kept(path, 'could not read: ignored _/empty: Permission denied', code=1)
+        self.assertEqual(os.listdir(self.root), ['one'])
 
         def taken(run, checkout, borrowed):
             judge(run, checkout, borrowed)
