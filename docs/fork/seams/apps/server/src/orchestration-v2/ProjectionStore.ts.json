@@ -3,15 +3,10 @@
   "added": [
     "import * as ForkHandoffShell from \"../fork/handoff/handoffShell.ts\"; // Fork: quiet handoff runs",
     "...ForkHandoffShell.quietHandoffShellMark(projection, latestRun), // Fork: reads as stopped",
-    "${ForkHandoffShell.quietHandoffRunOrSql(sql, \"presented\")}"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "AND (thread_id IS NOT ${event.threadId} OR active_provider_thread_id IS NOT ${event.payload.id})",
-      "SELECT 1 WHERE ( -- A scalar subquery keeps SQLite's newest-first order.",
-      "ORDER BY later.ordinal DESC LIMIT 1",
-      ") = 1"
-    ]
-  }
+    "${ForkHandoffShell.quietHandoffRunOrSql(sql, \"presented\")}",
+    "AND (thread_id IS NOT ${event.threadId} OR active_provider_thread_id IS NOT ${event.payload.id})",
+    "SELECT 1 WHERE ( -- A scalar subquery keeps SQLite's newest-first order.",
+    "ORDER BY later.ordinal DESC LIMIT 1",
+    ") = 1"
+  ]
 }
