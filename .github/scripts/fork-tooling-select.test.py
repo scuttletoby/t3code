@@ -970,7 +970,7 @@ class RealMap(unittest.TestCase):
         roots = json.loads((ROOT / '.github/fork-test-names.json').read_text())['roots']
         self.assertTrue(roots)
         for root in roots:
-            changed = next(t for t in self.tracked if t.startswith(root) and t.endswith('.test.py'))
+            changed = min(t for t in self.tracked if t.startswith(root) and t.endswith('.test.py'))
             with self.subTest(changed=changed):
                 chosen = self.pick(self.cfg, [changed])
                 self.assertIsNotNone(chosen)
