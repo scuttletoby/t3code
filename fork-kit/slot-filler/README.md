@@ -295,7 +295,7 @@ only find out later:
 
 - a field the README does not list for an item (a misspelt `machine` or `readywhen` is otherwise ignored without a
   word), and the fields the filler writes itself (`fixRed`, `autostep`, `backlog`); `repeat` and `expires` only with
-  `--backlog`;
+  `--backlog`, `head` only without it;
 - `model`, `effort` or `role` that is not a non-empty string, and an `isolation` other than `shared` or `worktree`;
 - a `kind` that no allowed machine takes (`machines`, else every machine, and their `kinds`);
 - a `provider`, `jobKind` or `account` that none of those machines has an account for (their `providers` and

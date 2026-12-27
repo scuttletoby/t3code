@@ -505,15 +505,34 @@ class Apply(unittest.TestCase):
         self.assertEqual(self.w.writes, [('delete', 'fix#2?x')])
 
     def test_filler_call_matches_the_slot_filler_cli(self):
-        # the real slot filler of this repository reads the call; a missing config is its answer, not a usage error
+        """The real slot filler of this repository reads the call and takes the items the caretaker really makes, with
+        every field a writer config can set (#3071: `add` refused `head`, so no stuck PR ever got a writer)."""
         filler = os.path.join(os.path.dirname(os.path.dirname(HERE)), 'slot-filler', 'bin', 'slot-filler')
         ap = apply.Applier(self.w, self.j, True, {'command': [sys.executable, '-I', '-B', filler, '--config',
                                                               os.path.join(self.tmp, 'none.json')]},
                            self.tmp, now=lambda: NOW)
         got, why = ap._add('care-x', {'id': 'care-x', 'kind': 'writer'})
-        self.assertEqual(got, 'error')
+        self.assertEqual(got, 'error')                          # a missing config is its answer, not a usage error
         self.assertNotIn('usage', why)
         self.assertNotIn('unrecognized', why)
+        queue, conf = os.path.join(self.tmp, 'queue'), os.path.join(self.tmp, 'none.json')
+        with open(conf, 'w') as f:
+            json.dump({'queueDir': queue, 'stateDir': os.path.join(self.tmp, 'filler'), 'parentThreadId': 't1',
+                       'repo': REPO, 'machines': {'here': {'maxAgents': 1, 'maxWriters': 1}}}, f)
+        ap.filler['localMachine'] = 'here'
+        cfg = rcfg(writer={'parentThreadId': 't1', 'priority': 5, 'model': 'claude-opus-5-5', 'effort': 'high',
+                           'machines': ['here'], 'account': 'claudeAgent', 'capacityMb': 1536})
+        self.w.prs[5] = pr(5, mergeable='CONFLICTING')
+        p = view(self.w.prs[5])
+        plan, _, _ = rules.plan_prs(cfg, [p], Nobody(), {f'conflict:5:{p["head"][:12]}': NOW - 3600}, {}, NOW)
+        doc = {'type': 'queue.doc', 'name': 'HANDOFF.md', 'path': 'docs/HANDOFF.md', 'fileKey': 'handoff',
+               'digest': 'abcdef1234', 'lines': [{'line': 3, 'refs': ['#7'], 'text': 'working on #7'}]}
+        for a, n in ((plan[0], 1), (plan[0], 1), (doc, 2)):     # the same one again: still one item, no refusal
+            got = getattr(ap, '_' + a['type'].replace('.', '_'))(a, self.ctx(cfg=cfg))
+            self.assertEqual(got[0], 'done', got[1])
+            self.assertEqual(len([x for x in os.listdir(queue) if x.endswith('.json')]), n)
+        with open(os.path.join(queue, f'care-r-conflict-5-{p["head"][:7]}.json')) as f:
+            self.assertEqual({k: v for k, v in json.load(f).items() if k in ('pr', 'head')}, {'pr': 5, 'head': p['head']})
 
     def test_a_tidy_writer_runs_at_the_writers_effort_never_a_fixed_medium(self):
         """#2468: a tidy writer takes the configured writer's effort, as a PR writer does; without one the slot
