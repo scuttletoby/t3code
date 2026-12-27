@@ -222,8 +222,8 @@ class Cache(unittest.TestCase):
             self.assertEqual(jobs(i).returncode, 0)
         for _ in range(2):
             self.assertEqual(jobs(0).returncode, 0)  # free conditional reads
-        self.assertEqual(jobs(4, GH_CACHE_CALLER='other').returncode, 0)
-        self.assertEqual(jobs(4, GH_TOKEN='app').returncode, 0)
+        self.assertEqual(jobs(40, GH_CACHE_CALLER='other').returncode, 0)
+        self.assertEqual(jobs(41, GH_TOKEN='app').returncode, 0)
         self.assertEqual(jobs(4).returncode, 0)
         folder = os.path.join(self.env['XDG_CACHE_HOME'], 'gh-cache')
         stats = os.path.join(folder, 'stats.jsonl')
