@@ -2,4 +2,4 @@
 - Why: Open tabs move to a new build without anyone pressing reload ([#3042](https://github.com/scuttletoby/t3code/issues/3042)).
 - Setting: none
 - Default: always
-- PR: #PRC
+- PR: [#3066](https://github.com/scuttletoby/t3code/pull/3066)
