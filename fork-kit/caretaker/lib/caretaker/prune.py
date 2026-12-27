@@ -20,6 +20,7 @@ Reads go through `CachedGet`: REST with ETags (a 304 costs no rate limit) and no
 import base64, calendar, concurrent.futures, fnmatch, glob, json, math, os, re, signal, subprocess, tempfile, time
 import urllib.parse
 from contextlib import ExitStack
+from time import monotonic
 
 from .gh import GhError
 
@@ -27,6 +28,7 @@ ACTIVE_RUNS = ('in_progress', 'queued', 'waiting', 'requested', 'pending')
 CACHE_V = 'v4 '          # bump when a projection below changes: a 304 must never return an old shape
 MAX_PAGES = 30
 MAX_PIN_FILES = 500
+TAG_PLAN_SECONDS = 120    # shared across repositories, checked between reads (each has its own timeout)
 MAX_BLOB = 1_000_000
 FAIL_LIMIT = 3            # GitHub refused a delete this often at one commit: stop trying until it moves
 GONE_CAP = 2000           # deleted refs remembered per repository (a ref put back at the same commit stays)
@@ -271,7 +273,7 @@ def _refs(data, prefix):
             if isinstance(x, dict) and str(x.get('ref', '')).startswith(prefix)}
 
 
-def read_repo(cg, repo, rp):
+def read_repo(cg, repo, rp, tags):
     """What GitHub says now about one repository. Raises GhError on any part not read (nothing is planned)."""
     info = cg.get(f'repos/{repo}', lambda d: {
         'default': d.get('default_branch'), 'name': d.get('full_name'), 'pages': bool(d.get('has_pages')),
@@ -297,7 +299,7 @@ def read_repo(cg, repo, rp):
     out = {'default': info['default'], 'heads': heads, 'protected': protected, 'prs': prs, 'runs': runs,
            'prRepos': pr_repos}
     if rp['tags']:
-        out['tags'] = cg.get(f'repos/{repo}/git/matching-refs/tags/', lambda d: _refs(d, 'refs/tags/'))
+        out['tags'] = tags
         out['files'] = {}
         out['releaseIds'] = releases(cg, repo, out['files'])
         out['released'] = set(out['releaseIds'])
@@ -823,13 +825,41 @@ def par(fn, items, n=8):
         return list(ex.map(fn, items))
 
 
-def tag_named(text, tag):
-    return re.search(re.escape(tag) + r'(?![A-Za-z0-9])', text or '') is not None
+PIN_HEX = re.compile(r'(?<![0-9a-fA-F])(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})(?![0-9a-fA-F])')
 
 
-def sha_named(text, sha):
-    """A full 40-hex sha in the text (a workflow's `uses: ...@<sha>`, a pin.json "sha", a versions/<sha> folder)."""
-    return re.search(r'(?<![0-9a-fA-F])' + re.escape(sha) + r'(?![0-9a-fA-F])', text or '', re.I) is not None
+class TagPins:
+    """One index per read of the pinned files, including the fresh read after an archive."""
+
+    def __init__(self, text, names):
+        self.hashes = {m[0].lower() for m in PIN_HEX.finditer(text)}
+        self.names = set()
+        # A name may start anywhere, even inside another name. Walk backwards from each possible end
+        # through a tree of reversed names, recording every match (e.g. both v1 and kit/v1).
+        ends = {}
+        for name in names:
+            node = ends
+            for char in reversed(name):
+                node = node.setdefault(char, {})
+            node[None] = name
+        if not ends:
+            return
+        boundary = '[' + re.escape(''.join(ends)) + '](?![A-Za-z0-9])'
+        for match in re.finditer(boundary, text):
+            i = match.start()
+            node = ends[match[0]]
+            while node:
+                if None in node:
+                    self.names.add(node[None])
+                if not i:
+                    break
+                i -= 1
+                node = node.get(text[i])
+
+    def has_sha(self, sha):
+        if not PIN_HEX.fullmatch(sha):
+            raise GhError('invalid pin hash')
+        return sha.lower() in self.hashes
 
 
 HEX64 = re.compile(r'(?<![0-9a-f])[0-9a-f]{64}(?![0-9a-f])')
@@ -860,15 +890,15 @@ def peel(gh, repo, sha, typ, cache, hashes=None):
 def pin_why(pins, gh, repo, name, sha, typ, peeled, files):
     """Why pinned text keeps this tag, or None: its name, its sha or its commit's, the sha256 of a file of its
     Release, or a sha256 its tag message names. Raises when its commit is not read (a sha pin could hold it)."""
-    if tag_named(pins, name):
+    if name in pins.names:
         return 'named in a pinned file'
     hashes = set()
     commit = peel(gh, repo, sha, typ, peeled, hashes)
-    if sha_named(pins, sha) or sha_named(pins, commit):
+    if pins.has_sha(sha) or pins.has_sha(commit):
         return 'its sha is in a pinned file'
-    if any(x and sha_named(pins, x) for x in files):
+    if any(x and pins.has_sha(x) for x in files):
         return 'a file of its GitHub Release is in a pinned file (by sha256)'
-    if any(sha_named(pins, x) for x in sorted(hashes)):
+    if any(pins.has_sha(x) for x in sorted(hashes)):
         return 'a sha256 its tag message names is in a pinned file'
     return None
 
@@ -979,7 +1009,12 @@ def plan_branches(r, seen, cg, live, why_cache=None, held=None):
     return out, kept
 
 
-def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
+def plan_tags(gh, r, seen, pins, dates, deadline, held=None, peeled=None):
+    def check_time():
+        if monotonic() >= deadline:
+            raise TimeoutError('tag planning time limit reached')
+
+    check_time()
     rp, repo = r['prune'], r['repo']
     held = held or {}
     peeled = {} if peeled is None else peeled
@@ -1004,6 +1039,7 @@ def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
             for same in ties.values():
                 for t in same if len(same) > 1 else ():
                     try:
+                        check_time()
                         when[t[0]] = tag_date(gh, repo, t[1], t[2], dates)
                     except (GhError, ValueError, TypeError) as e:     # unknown age: kept, not counted (see below)
                         kept[t[0]] = f'date not read ({e})'
@@ -1014,12 +1050,14 @@ def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
         else:
             when = {}
             for t in tags:
+                check_time()
                 try:
                     when[t[0]] = tag_date(gh, repo, t[1], t[2], dates)
                 except (GhError, ValueError, TypeError) as e:     # unknown age: kept, and it does not count
                     kept[t[0]] = f'date not read ({e})'           # towards the newest N (more is kept, never less)
             tags = sorted([t for t in tags if t[0] in when], key=lambda t: (when[t[0]], _natural(t[0])), reverse=True)
         for k, (name, sha, typ) in enumerate(tags):
+            check_time()
             hold = _held(name, sha, 'tags', held)
             released = name in seen['released']
             if released and f['releases'] == 'keep':
@@ -1032,7 +1070,7 @@ def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
                 kept[name] = f'newest {f["keep"]} of {label}'
             elif pins is None:
                 kept[name] = 'pinned files not read'
-            elif tag_named(pins, name):
+            elif name in pins.names:
                 kept[name] = 'named in a pinned file'
             elif hold:
                 kept[name] = hold
@@ -1051,6 +1089,7 @@ def plan_tags(gh, r, seen, pins, dates, held=None, peeled=None):
                     gone.append((name, sha, f'older than the newest {f["keep"]} of {label}, not pinned' + (
                         ', its GitHub Release goes too' if released else ', no release')))
         out += reversed(gone)
+    check_time()
     return out, kept
 
 
@@ -1170,6 +1209,19 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
     except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
         perr = f'pinned files: {e}; nothing is deleted'
     live = {'worktrees': trees, 'agents': agent_text(work), 'pins': pins}
+    # Collect tag names before matching so all repositories share one scan. Use exactly these refs
+    # to plan: a name first seen after the scan would not have been checked for pins.
+    refs, ref_errors = {}, {}
+    for r in cfg['repos']:
+        if not (r.get('prune') or {}).get('tags') or (only and r['name'] != only):
+            continue
+        repo = r['repo']
+        try:
+            refs[repo] = cg.get(f'repos/{repo}/git/matching-refs/tags/', lambda d: _refs(d, 'refs/tags/'))
+        except (GhError, ValueError, KeyError, TypeError) as e:
+            ref_errors[repo] = e
+    tag_pins = None
+    remaining = TAG_PLAN_SECONDS
     out, tag_shas, read_all = {}, set(), only is None
     for r in cfg['repos']:
         if not r.get('prune') or (only and r['name'] != only):
@@ -1186,7 +1238,9 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 hf[k][repo] = {}
         held = {'gone': hf['gone'][repo], 'failed': hf['failed'][repo]}
         try:
-            seen = read_repo(cg, repo, rp)
+            if repo in ref_errors:
+                raise ref_errors[repo]
+            seen = read_repo(cg, repo, rp, refs.get(repo))
         except (GhError, ValueError, KeyError, TypeError) as e:
             s['errors'].append(f'read: {e}; nothing planned')
             read_all = False
@@ -1216,12 +1270,17 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
         if rp['tags'] and why_unread:
             s['errors'].append(f'{why_unread}; no tag is deleted this pass')
         elif rp['tags'] and pins is not None:
+            started = monotonic()
             try:
-                t, kept = plan_tags(gh, r, seen, pins, st['dates'], held, st['peeled'])
+                if tag_pins is None:
+                    tag_pins = TagPins(pins, (n for tags in refs.values() for n in tags))
+                t, kept = plan_tags(gh, r, seen, tag_pins, st['dates'], started + remaining, held, st['peeled'])
                 cands += [('tags', n, sha, why) for n, sha, why in t]
                 s['kept'].update({f'tag {k}': v for k, v in kept.items()})
-            except (GhError, ValueError, KeyError, TypeError) as e:
-                s['errors'].append(f'tags: {e}; no tag planned')
+            except (GhError, ValueError, KeyError, TypeError, TimeoutError) as e:
+                s['errors'].append(f'tags: {e}; no tag planned or deleted this pass')
+            finally:
+                remaining -= monotonic() - started
         prev = st['plans'].get(name)
         before = {}
         if isinstance(prev, dict) and prev.get('repo') == repo and isinstance(prev.get('at'), (int, float)) and \
@@ -1263,6 +1322,8 @@ def run_pass(cfg, gh, work, now, write, only=None, max_n=None, run_cmd=subproces
                 again, _n, unread2 = pin_texts(gh, cg, p['pins'], os.path.join(sd, 'blobs'), run_cmd, machines,
                                                since, latest)    # pushed pins too
                 why2 = unread2.get('*') or unread2.get(repo.lower())
+                if not why2:
+                    again = TagPins(again, (c[1] for c in tags_ready))
             except (GhError, OSError, ValueError, KeyError, TypeError, subprocess.TimeoutExpired) as e:
                 again, why2 = None, f'pinned files: {e}'
             for c in tags_ready:
