@@ -474,6 +474,8 @@
     "ignoreContainers": ["example-dev-db"],
     "heavySlice": "heavy.slice",
     "busyScripts": ["/srv/example/bin/busy-while-running"],
+    "runners": [{ "unit": "example-runner.service", "user": "example-agent" }],
+    "holdMinutes": 45,
     "baseline": {
       "ports": ["tcp/22@100.64.0.0/10", "udp/41641", "tcp/3773@100.64.0.0/10"],
       "ignoreLoopback": true,
