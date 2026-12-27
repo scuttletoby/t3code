@@ -711,6 +711,14 @@ class QueueTests(unittest.TestCase):
         self.assertFalse(real.passes(big, [running, late], 512 * MB), 'a passer since its last figure counts too')
         big.data['shortAt'] = self.clock.now() + 1
         self.assertTrue(real.passes(big, [running, late], 512 * MB))
+        # Now let the older ticket start after the big job joined the queue.
+        # If the shortfall includes that job, its exit also frees room.
+        running.data['admittedAt'] = self.clock.now() - 10
+        big.data['shortAt'] = self.clock.now() - 5
+        self.assertTrue(real.passes(big, [running], 512 * MB, 608 * MB))
+        self.assertFalse(real.passes(big, [running], 609 * MB, 608 * MB))
+        big.data['shortAt'] = self.clock.now() - 15
+        self.assertFalse(real.passes(big, [running], 512 * MB), 'a stale quote cannot credit a later start')
         big.data.update(capShortMb=None)
         self.assertFalse(real.passes(big, [running], 0), 'refused with no figure: held')
         big.data['origin'] = 'first'
@@ -1970,7 +1978,8 @@ class QueueTests(unittest.TestCase):
         with mock.patch.object(hq.subprocess, 'run', return_value=journal):
             report = hq.growth_report(self.host.state, 2, now)
         self.assertEqual((report['starts'], report['comparedStarts'], report['trialOnlyStarts']), (2, 1, 1))
-        self.assertEqual((report['waitMedianS'], report['waitP95S']), ((60 + self.cfg['pollSeconds']) / 2, 60))
+        self.assertEqual((report['waitMedianS'], report['waitP95S'], report['waitMaxS']),
+                         ((60 + self.cfg['pollSeconds']) / 2, 60, 60))
         self.assertEqual((report['observedS'], report['elevatedS'], report['severeS']), (62, 16, 16))
         self.assertEqual((report['peakWaiting'], report['earlyoomKills']), (2, 1))
 
