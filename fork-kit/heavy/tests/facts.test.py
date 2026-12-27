@@ -1935,6 +1935,28 @@ class State(Case):
                                    'from': 'ok', 'to': 'severe', 'signal': 'box full 12%'})
         self.assertEqual(rows[1]['signal'], f'severe clear {wait}s')
 
+    def test_an_empty_slice_recovers_one_job_only_after_raw_calm(self):
+        box = MANAGER + '/heavy.slice'
+        self.m.write(box + '/cgroup.events', 'populated 0\n')
+        os.utime(self.m.root + box, (1, 1))
+        self.m.write('/proc/pressure/memory', psi(13, 11.26))
+
+        def at(seconds, kind='job-test'):
+            return self.facts('--fresh', '--kind', kind, now=NOW + datetime.timedelta(seconds=seconds))[1]['level']
+
+        self.assertEqual(at(0), 'severe')
+        self.m.write('/proc/pressure/memory', CALM)
+        wait = RULE['pressure']['elevatedConfirmSeconds']
+        self.assertEqual(at(5), 'severe')
+        self.m.write(box + '/cgroup.events', 'populated 1\n')
+        self.assertEqual(at(5 + wait), 'severe')
+        self.m.write(box + '/cgroup.events', 'populated 0\n')
+        self.assertEqual(at(10 + wait), 'severe')
+        self.assertEqual(at(10 + 2 * wait), 'elevated')
+        self.assertEqual(at(10 + 2 * wait, WRITER), 'severe')
+        self.m.write('/proc/pressure/memory', psi(13, 11.26))
+        self.assertEqual(at(15 + 2 * wait), 'severe')
+
     def test_pressure_carries_from_the_last_reading(self):
         self.m.write('/proc/pressure/memory', psi(50))
         self.assertEqual(self.facts('--mb', '64')[1]['level'], 'elevated')

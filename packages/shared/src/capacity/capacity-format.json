@@ -84,6 +84,7 @@
         "boxPsi?": "any",
         "capPsi?": "any",
         "boxCapAtMs?": "any",
+        "idleJobBox?": "bool",
         "osLevel?": "any",
         "pieces?": "any",
         "reservations?": "any"
@@ -100,6 +101,7 @@
         "boxPsi?": "any",
         "capPsi?": "any",
         "boxCapAtMs?": "any",
+        "idleJobBox?": "bool",
         "osLevel?": "any",
         "pieces?": "any",
         "reservations?": "any"
@@ -110,6 +112,7 @@
         "level": "@level",
         "calmSinceMs": "number|null",
         "swapFreeMb?": "number|null",
+        "idleSinceMs?": "number|null",
         "elevatedSeenMs?": "number|null"
       }
     },
