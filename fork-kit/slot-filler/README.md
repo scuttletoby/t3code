@@ -911,7 +911,8 @@ comes after about three minutes instead of 45 seconds.
     "wsl": {
       "environmentId": "<linked environment id>",
       "projectId": "<that machine's project id>",
-      "memoryFloorMb": 2048
+      "memoryFloorMb": 2048,
+      "diskFloor": { "mount": "/work", "oneAgentMb": 4096, "stopMb": 2048 }
     },
     "mac": {
       "environmentId": "<linked environment id>",
@@ -980,6 +981,15 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   none and memory decides ([Placement by memory](#placement-by-memory)). With `maxAgents`, a start also needs a free
   count slot (`maxWriters`, default `maxAgents`, for writers); memory is still checked when it can be read.
 - `memoryFloorMb` (optional): this machine's safety floor instead of `memory.floorMb`.
+- `diskFloor` (optional) protects the volume holding this machine's worktrees. Set `mount` to the exact mount point
+  reported in `t3_environment_read` under `hostResources.disks` (for example `/work` or the Windows drive root
+  `"D:\\"` in JSON). Locally the filler checks that mount directly. Update it if you move the worktrees.
+  Set both floors in whole MiB with `0 < stopMb < oneAgentMb`. Below `oneAgentMb` only one agent may run at a
+  time. Below `stopMb` no agent starts. Running agents always continue. At either floor the less restrictive rule
+  applies. The parent gets one message when the limit changes, including recovery.
+  A missing mount, unreadable sample, missing timestamp or linked reading older than 120 seconds or more than 60
+  seconds ahead holds starts. This includes an older server without per-mount readings. `status` shows the reason
+  and both floors. Without `diskFloor`, placement ignores disk space.
 - `host` (optional): a name for the computer this machine runs on, the same for each machine of the config on it (two
   WSL systems, a VM and its host). Starts count against the shared memory. When the filler knows which machine reads
   the whole computer (see below), starts there count against the computer's memory only, outside the guest's budget.
