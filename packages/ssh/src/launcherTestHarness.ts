@@ -239,6 +239,8 @@ import { sshHelperCommand } from ${JSON.stringify(NodePath.join(root, "apps/serv
 await Effect.runPromise(Command.runWith(sshHelperCommand, { version: "1.2.3" })(process.argv.slice(2)).pipe(Effect.provide(NodeServices.layer)));
 `,
       );
+      const bundle = NodeURL.fileURLToPath(new URL("./forkBundleHelper.ts", import.meta.url));
+      NodeChildProcess.execFileSync(process.execPath, [bundle], { cwd: home });
       NodeFS.writeFileSync(
         NodePath.join(version, "t3"),
         `#!/bin/sh
