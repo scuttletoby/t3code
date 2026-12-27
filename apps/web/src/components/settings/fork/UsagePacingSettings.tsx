@@ -49,6 +49,7 @@ import {
   usagePacingAccountRows,
   usagePacingAccountSummary,
 } from "./usagePacingSettings.logic";
+import { accountsInUse } from "./forkAccountsInUse.logic";
 import { defaultIs } from "./forkDefaultText.logic";
 
 type UpdateSettings = ReturnType<typeof useUpdateScopedSettings>;
@@ -118,7 +119,7 @@ function GateRow({ updateSettings }: { readonly updateSettings: UpdateSettings }
           MIXED
         ) : (
           <OptionLines
-            lead="What happens when an agent starts a sub-agent while an account is using its plan faster than an even pace."
+            lead="What happens when an agent starts a sub-agent while an account is using up its plan faster than it would last until the reset."
             options={USAGE_PACING_GATE_OPTIONS}
             selected={gate}
             tail={defaultIs("usagePacingGate")}
@@ -187,7 +188,11 @@ function AccountOrderRows({
       ? " This project's order replaces the environment's whole: it decides which account a task moves to by order, and an empty one moves nothing by order. Usage pacing, when on, can still move a task to another account with room."
       : " A change here gives this project its own order, starting from the environment's.";
   const rows = accountOrderRows(providers, order);
-  const addable = accountOrderAddable(providers, order);
+  const { rows: addable, note } = accountsInUse(
+    accountOrderAddable(providers, order),
+    providers,
+    () => false,
+  );
   const save = (next: ReadonlyArray<ProviderInstanceId>) =>
     updateSettings({ accountOrder: [...next] });
 
@@ -202,7 +207,7 @@ function AccountOrderRows({
       description={
         mixed
           ? MIXED
-          : `When the account a sub-agent would start on is at its limit (its share kept for you included), the sub-agent starts on the first account below that has room instead. An account whose usage was not read recently takes no work; with no room anywhere the sub-agent starts as asked. Works with pacing off too. ${defaultIs("accountOrder")}${scopeNote}`
+          : `For people with more than one account. When the account a sub-agent would start on is at its limit (the share kept for you included), the sub-agent starts on the first account below that has room. An account whose usage was not read recently takes no work; with no room anywhere the sub-agent starts as asked. Works with pacing off too. ${defaultIs("accountOrder")}${note === null ? "" : ` ${note}`}${scopeNote}`
       }
       resetAction={
         !isProjectScope && !mixed && order.length > 0 ? (
@@ -461,7 +466,11 @@ function AccountRows({ updateSettings }: { readonly updateSettings: UpdateSettin
   const { targets } = useSettingsScope();
   const providers = useSelectedProviders();
   const mixed = targetsDiffer(targets, (settings) => settings.usagePacing);
-  const rows = usagePacingAccountRows(providers, usagePacing);
+  const { rows, note } = accountsInUse(
+    usagePacingAccountRows(providers, usagePacing),
+    providers,
+    (row) => row.stored,
+  );
   const patch = (instanceId: string, value: UsagePacingInstanceSettingsPatch | null) =>
     ({ usagePacing: { [instanceId]: value } }) satisfies ServerSettingsPatch;
 
@@ -477,8 +486,8 @@ function AccountRows({ updateSettings }: { readonly updateSettings: UpdateSettin
           mixed
             ? MIXED
             : rows.length === 0
-              ? "No provider accounts on this server yet."
-              : `Per account: how much of each usage window agents leave free for you (handed back over the window's last 12 hours), whether agents should use this account first, and whether it has no limits at all. Only used while pacing is on. ${defaultIs("usagePacingAccount")}`
+              ? (note ?? "No provider accounts on this server yet.")
+              : `Per account: how much of your plan agents leave free for you (handed back over the last 12 hours before it resets), whether agents should use this account first, and whether it has no limits at all. Only used while "Pace agents by plan usage" is on. ${defaultIs("usagePacingAccount")}${note === null ? "" : ` ${note}`}`
         }
       />
       {mixed

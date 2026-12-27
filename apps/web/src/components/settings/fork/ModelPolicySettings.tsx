@@ -144,8 +144,8 @@ function AllowDialog({
           <div className="grid gap-3">
             {modelPolicyStartsFromStartRows(value) ? (
               <p className="text-xs text-muted-foreground">
-                No rows are saved, so this starts from the fork&apos;s start rows (Opus 5.5, Opus
-                5.6, Fable 5.2 and Gemini 4 Neon). Save them as they are, or change them first.
+                No rows are saved, so this starts from an example with Claude and Gemini models.
+                Remove the ones you do not have and add your own before you save.
               </p>
             ) : null}
             {unreadableText !== null ? (
@@ -364,7 +364,7 @@ export function ModelPolicySettings() {
         lockPaths={["modelPolicy"]}
         description={
           shown.allow.length === 0
-            ? "No model is allowed yet. With Enforce, every agent pick is refused. Edit allowed models starts from the fork's start rows."
+            ? "No model is allowed yet. With Enforce, every agent pick is refused. Edit allowed models starts from an example list."
             : "The models agents may pick, per provider driver."
         }
         control={

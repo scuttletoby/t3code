@@ -17,7 +17,7 @@ export function OwnerQuestionsRow() {
     <SettingsRow
       {...searchableSetting("owner-questions-page")}
       devicePreference
-      description={`On: Issues opens Waiting on you, the open owner questions of every project. Off: upstream's Issues page. ${ownerQuestionRuleText(DEFAULT_OWNER_QUESTION_RULE)} This device only.`}
+      description={`On: Issues opens Waiting on you, with every question, sign-in and step your agents need from you. Off: it opens the normal list of issues. ${ownerQuestionRuleText(DEFAULT_OWNER_QUESTION_RULE)} This device only.`}
       control={
         <Switch
           checked={enabled}

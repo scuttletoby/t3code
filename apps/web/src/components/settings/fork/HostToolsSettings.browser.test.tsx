@@ -102,6 +102,18 @@ function setup(hostTools: unknown, changes: { targets?: number; links?: Links } 
 }
 
 describe("HostToolsSettings", () => {
+  it("is one row with no linked computer and nothing set, and lists a stored entry in full", async () => {
+    setup(undefined, { links: [] });
+    {
+      await using screen = await render(<HostToolsSettings />);
+      await expect.element(screen.getByText(/For a second computer/)).toBeInTheDocument();
+      expect(screen.getByText("Game").query()).toBeNull();
+    }
+    setup({ computers: { pc: "off" }, projects: [] }, { links: [] });
+    await using screen = await render(<HostToolsSettings />);
+    await expect.element(screen.getByText("Game")).toBeInTheDocument();
+  });
+
   it("lists the machine's linked computers, on by default, and its own projects, off by default", async () => {
     setup(undefined);
     {

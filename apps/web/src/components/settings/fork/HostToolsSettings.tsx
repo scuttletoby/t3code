@@ -56,6 +56,10 @@ export function HostToolsSettings() {
   const environmentId = targets.length === 1 ? (targets[0]?.environmentId ?? null) : null;
   const save: Save = (next) => updateSettings({ hostTools: next });
   const unreadableText = hostToolsUnreadableText(shown);
+  const links = useEnvironmentQuery(
+    environmentId === null ? null : peerLinkEnvironment.list({ environmentId, input: {} }),
+    useMessages(),
+  );
 
   if (environmentId === null) {
     return (
@@ -70,13 +74,25 @@ export function HostToolsSettings() {
       </SettingsSection>
     );
   }
+  if (links.data?.links.length === 0 && unreadableText === null && hostToolsIsDefault(shown)) {
+    return (
+      <SettingsSection id="host-tools-section" title="Host tools">
+        <ForkRow
+          serverScoped
+          {...searchableSetting("host-tools")}
+          lockPaths={LOCK}
+          description="For a second computer: which linked computers agents here may reach. Not ready yet, so there is nothing to set. The switches show here once you link a computer in Settings → Environments."
+        />
+      </SettingsSection>
+    );
+  }
   return (
     <SettingsSection id="host-tools-section" title="Host tools">
       <ForkRow
         serverScoped
         {...searchableSetting("host-tools")}
         lockPaths={LOCK}
-        description={`Whether agents on this machine may use host tools on a linked computer (read its files and run named commands there, coming with later parts of #885). These are switches only: what a computer allows is set on that computer, and its own pause and kill switch win. Nothing uses them yet. ${defaultIs("hostTools")}`}
+        description={`Whether agents on this machine may read files and run named commands on a linked computer. That part is not ready yet, so these switches change nothing today. What a computer allows is set on that computer, and its own pause and kill switch win. ${defaultIs("hostTools")}`}
         resetAction={
           hostToolsIsDefault(shown) ? null : (
             <SettingResetButton
@@ -140,7 +156,7 @@ function ComputersRow({
         ? "Loading linked computers…"
         : null
       : rows.length === 0
-        ? "No linked computer. Link one under Linked environments."
+        ? "No linked computer. Link one in Settings → Environments."
         : null;
   return (
     <ForkRow
