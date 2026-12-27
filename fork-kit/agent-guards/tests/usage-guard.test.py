@@ -831,6 +831,66 @@ runpy.run_path(sys.argv[1], run_name="__main__")
             self.assertIn('providerInstanceId', r_both.stderr)
             self.assertFalse(approvals[('usage-guard', 'thread-override', both_sha)]['used'])
 
+            # #3070: the owner is asked only when their click is the only way on.
+            def cards():
+                return sorted(json.loads(json.loads(p.read_text())['command'])['input']['title']
+                              for p in (approvals_dir / 'requests').glob('*.json'))
+
+            def neon(body):
+                (caches / 'antigravity.json').write_text(json.dumps(body))
+
+            def start(title, prov='claudeAgent', task=None, tool=delegate):
+                call = {'title': title, 'task': task or f'{title}: do it', 'target': {'providerInstanceId': prov}}
+                return run_call(tool, call, f'tu_{title}_{prov}')
+
+            for p in (approvals_dir / 'requests').glob('*.json'):
+                p.unlink()
+            policy = root / 'model-policy.json'
+            policy.write_text(json.dumps({'mode': 'enforce', 'allow': [
+                {'driver': 'claudeAgent', 'model': 'claude-opus-5-5', 'defaultEffort': 'high'},
+                {'driver': 'antigravity', 'model': 'gemini-4-neon', 'defaultEffort': 'high'}]}))
+            cfg.write_text(json.dumps(dict(json.loads(cfg.read_text()), modelPolicyFile=str(policy))))
+            window = {'id': 'gemini-weekly', 'usedPercent': 10,
+                      'resetsAt': (NOW + datetime.timedelta(hours=9)).isoformat()}
+            room = {'usageLimits': {'checkedAt': NOW.isoformat(), 'windows': [window]}}
+            full = {'usageLimits': {'checkedAt': NOW.isoformat(), 'windows': [dict(window, usedPercent=100)]}}
+
+            # usage %, Neon's snapshot (None: no file, so nothing shows it is there), is a card filed
+            for name, pct, snapshot, asked in (
+                    ('full-room', 96, room, False), ('reserve-room', 85, room, False),
+                    ('full-unknown', 96, {'usageLimits': {}}, False), ('full-absent', 96, None, True),
+                    ('full-full', 96, full, True), ('reserve-full', 85, full, True)):
+                with self.subTest(name):
+                    write_usage(pct)
+                    neon(snapshot) if snapshot else (caches / 'antigravity.json').unlink(missing_ok=True)
+                    r = start(name)
+                    self.assertEqual(r.returncode, 2, r.stderr)
+                    self.assertEqual('Allow this once?' in r.stderr, asked, r.stderr)
+                    self.assertEqual(name in cards(), asked)
+
+            # The owner asked for this model and the call says so: a card, other route or not.
+            write_usage(96)
+            neon(room)
+            r = start('asked', task='Asked work.\n[owner-asked-model] "use opus for this one"')
+            self.assertEqual(r.returncode, 2)
+            self.assertIn('asked', cards())
+
+            # An approval given while no route was open still counts once one is.
+            ok = {'title': 'late', 'task': 'Late work.', 'target': {'providerInstanceId': 'claudeAgent'}}
+            late_sha = guard_override.input_sha256(guard_override.canonical_payload(delegate, ok))
+            approvals[('usage-guard', 'thread-override', late_sha)] = {
+                'id': 'abababababababab', 'guard': 'usage-guard', 'title': 'late', 'expired': False, 'used': False}
+            self.assertEqual(run_call(delegate, ok, 'tu_late').returncode, 0)
+
+            # A card goes when its thread starts the same work another way, or is refused again with a route open.
+            before = cards()
+            self.assertEqual(start('Other name', 'antigravity', task='full-full:  do it').returncode, 0)
+            self.assertEqual(start('new work', 'antigravity').returncode, 0)
+            self.assertEqual(start('asked', 'antigravity', task='Asked work.').returncode, 0)
+            self.assertEqual(start('full-absent').returncode, 2)
+            self.assertEqual(cards(), ['reserve-full'])
+            self.assertEqual(before, ['asked', 'full-absent', 'full-full', 'reserve-full'])
+
     def test_pace_mode(self):
         """#2388: with `pacing` set, a start whose account is ahead of its weekly pace counts as reserve mode (only
         important or read-only work starts), with no reserve line needed. Behind pace, a reset week, pacing off for

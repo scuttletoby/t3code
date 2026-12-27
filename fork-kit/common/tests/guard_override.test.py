@@ -185,6 +185,29 @@ class GuardOverrideTests(unittest.TestCase):
         )
         self.assertEqual(st4, 'pending')
 
+    def test_not_asking_files_nothing_and_withdraw_takes_only_the_threads_own_requests(self):
+        def call(guard, thread, **kw):
+            return guard_override.check_or_request(
+                guard, 'Agent', {'prompt': 'work'}, 'full', {'cwd': self.tmp.name},
+                dict(self.env, T3CODE_THREAD_ID=thread), machine_path=self.machine, owner_uid=os.getuid(), **kw)
+
+        folder = os.path.join(self.approvals_dir, 'requests')
+        self.assertEqual(call('usage-guard', 'thread-1', ask_owner=False), ('not-asked', None, None))
+        self.assertFalse(os.path.exists(folder))
+        _, _, mine = call('usage-guard', 'thread-1')
+        kept = {call('usage-guard', 'thread-2')[2], call('model-guard', 'thread-1')[2]}
+        broken = 'f' * 16
+        with open(os.path.join(folder, f'{broken}.json'), 'w', encoding='utf-8') as f:
+            json.dump({'version': 1, 'id': broken, 'kind': 'override', 'guard': 'usage-guard',
+                       'threadId': 'thread-1', 'command': 'not json'}, f)
+        kept.add(broken)
+
+        guard_override.withdraw_requests('usage-guard', lambda inp: False, self.env)
+        self.assertEqual({n[:-5] for n in os.listdir(folder)}, kept | {mine})
+        for _ in range(2):   # again: nothing left to take
+            guard_override.withdraw_requests('usage-guard', lambda inp: inp == {'prompt': 'work'}, self.env)
+            self.assertEqual({n[:-5] for n in os.listdir(folder)}, kept)
+
     def test_agent_cannot_self_grant_via_disk_files_or_runtime_redirect(self):
         canonical = guard_override.canonical_payload('mcp__t3-code__delegate_task', self.tool_input)
         sha = guard_override.input_sha256(canonical)
