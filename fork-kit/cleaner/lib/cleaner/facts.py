@@ -4,7 +4,7 @@ One rule for every reader here: no answer means keep. A reader that cannot give 
 and whoever asked keeps the thing it asked about. Nothing in this file changes anything, except remove_worktree,
 remove_branch and remove_volume, which the engine calls after every check has passed again.
 """
-import calendar, errno, fnmatch, ipaddress, json, os, pwd, re, socket, stat, subprocess, time
+import calendar, errno, fnmatch, ipaddress, json, os, pwd, re, signal, socket, stat, subprocess, time
 
 UNIT_DIRS = ('/etc/systemd/system', '/run/systemd/system', '/run/systemd/transient', '/etc/systemd/user',
              '~/.config/systemd/user', '/run/user/{uid}/systemd/user', '/run/user/{uid}/systemd/transient')
@@ -784,9 +784,32 @@ def read_units(dirs=None, home=None):
 
 
 # --- commands -----------------------------------------------------------------------------------------------------
+def stop_group(proc):
+    """Stop the private process group, including helpers still holding our pipes open."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def run_command(argv, *, timeout, capture_output, input=None, **options):
+    """Like subprocess.run for captured commands. A timeout must also stop their children."""
+    if capture_output:
+        options.update(stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    if input is not None:
+        options['stdin'] = subprocess.PIPE
+    with subprocess.Popen(argv, start_new_session=True, **options) as proc:
+        try:
+            stdout, stderr = proc.communicate(input, timeout=timeout)
+        except BaseException:
+            stop_group(proc)
+            raise
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+
+
 def _run(argv, what, cwd=None, env=None, stdin=None):
     try:
-        return subprocess.run(argv, cwd=cwd, env=env, input=stdin, capture_output=True, text=True,
+        return run_command(argv, cwd=cwd, env=env, input=stdin, capture_output=True, text=True,
                               errors='surrogateescape', timeout=COMMAND_SECONDS,
                               stdin=subprocess.DEVNULL if stdin is None else None)
     except FileNotFoundError:

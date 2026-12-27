@@ -24,7 +24,7 @@ import hashlib, os, re, secrets, stat, subprocess, tarfile, tempfile, threading,
 
 from . import guard
 from .compress import ZSTD, deadline, free_bytes, zstd
-from .facts import Unreadable, Untouched
+from .facts import Untouched, stop_group
 from .guard import Refusal
 
 RULE = 'pack-backups'
@@ -235,7 +235,7 @@ class _Pipe:
             for argv in argvs:
                 err = tempfile.TemporaryFile()
                 self.errs.append(err)
-                proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=err, close_fds=True)
+                proc = subprocess.Popen(argv, stdin=stdin, stdout=subprocess.PIPE, stderr=err, start_new_session=True)
                 if stdin is not None and self.procs:
                     self.procs[-1].stdout.close()   # the next one reads it now
                 self.procs.append(proc)
@@ -251,13 +251,13 @@ class _Pipe:
     def _stop(self):
         self.late = True
         for proc in self.procs:
-            proc.kill()
+            stop_group(proc)
 
     def kill(self):
         if getattr(self, 'timer', None) is not None:
             self.timer.cancel()
         for proc in self.procs:
-            proc.kill()
+            stop_group(proc)
             proc.wait()
         for err in self.errs:
             err.close()
