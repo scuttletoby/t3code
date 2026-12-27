@@ -39,6 +39,8 @@ export interface QueuedDeliveryContext {
   readonly pausedWhy: string | null;
 }
 
+export const sendNowAvailable = "Send now available";
+
 export const awaitingDelivery = (sending: boolean) =>
   sending
     ? "Waiting for the server to confirm. If the turn ends first, your message keeps its place ahead of automatic updates."

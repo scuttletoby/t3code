@@ -13,6 +13,7 @@ import {
   awaitingDelivery,
   queuedDelivery,
   queuePauseReason,
+  sendNowAvailable,
   type QueuedDeliveryContext,
 } from "./forkQueuedDelivery";
 
@@ -81,7 +82,8 @@ export function ForkQueuedDeliveryNote({
       {delivery.label}
       {delivery.kind === "queued" && (
         <span className="hidden text-foreground group-has-[button[aria-busy=false]:enabled]/queued:inline">
-          {" · Send now available"}
+          {" · "}
+          {sendNowAvailable}
         </span>
       )}
     </SharedTooltipTrigger>
