@@ -7187,20 +7187,23 @@ MUTATIONS = {
         "a.get('noMemory') is True and a.get('capacityTier') != WINDOWS_TIER", "a.get('noMemory') is True",
         'Memory.test_a_windows_machine_without_a_fresh_memory_reading_takes_nothing_that_needs_memory'),
     'memory: a reservation expires': (
-        "return t is not None and -FUTURE_SKEW_S <= now - t.timestamp() < settle", "return t is not None",
+        "age is not None and age < settle", "age is not None",
         'Memory.test_a_reservation_counts_until_it_settles_and_a_crash_left_one_expires'),
     'memory: a start cut off before its record still counts': (
         "isinstance(intent.get('item'), dict) and young(intent.get('at'))):", "False):",
         'Memory.test_a_start_with_no_clear_answer_counts_as_pending_on_its_machine'),
     'memory: a live start counts until its task ends': (
-        " or (sane(rec.get('startedAt')) and live(rec))", "",
+        "if (age is not None and age < settle) or live(rec):", "if age is not None and age < settle:",
         'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
-    'memory: only a settled Claude child is left to the kit': (
-        "claude and not young(rec.get('startedAt'))", "not young(rec.get('startedAt'))",
-        'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
-    'memory: only a kit of tier full holds a settled child\'s growth': (
-        "and isinstance(r, dict) and r.get('kitTier') == 'full')", ")",
-        'Memory.test_a_live_writer_past_settle_still_reserves_its_cost_until_its_task_ends'),
+    'memory: only settled starts are left to the kit': (
+        "age is not None and age >= settle", "True",
+        'Memory.test_local_gate_covers_only_settled_children_of_any_provider'),
+    'memory: only a local kit of tier full covers settled children': (
+        "r.get('kitTier') == 'full' and cap.get", "cap.get",
+        'Memory.test_local_gate_covers_only_settled_children_of_any_provider'),
+    'memory: one shared allowance without a linked gate': (
+        "shared = max(shared, cost)", "shared += cost",
+        'Memory.test_linked_children_share_one_allowance_only_while_the_reading_is_fresh'),
     'memory: an older linked T3 with no memory is placed by its count': (
         "elif a.get('noMemory') is True and a.get('capacityTier') != WINDOWS_TIER:", "elif False:",
         'Memory.test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count'),
@@ -7664,7 +7667,7 @@ MUTATIONS = {
         "            hold = in_use\n", "",
         'Memory.test_an_unclear_start_on_a_pc_in_use_is_looked_up_never_started'),
     'a start in WSL leaves the floor of the whole PC': (
-        "        on_host, why = self.host_room(name, it)\n", "        on_host, why = None, None\n",
+        "        on_host, why = self.host_room(name, it, pend)\n", "        on_host, why = None, None\n",
         'Memory.test_a_start_in_wsl_leaves_the_pcs_own_floor_free_and_its_file_cache_counts_as_free'),
     'make-room lets nothing start on its host': (
         "        why = self.room_holds(name)\n", "",
@@ -7915,11 +7918,12 @@ class Memory(Base):
         with open(os.path.join(self.q, 'started', iid + '.json')) as f:
             return json.load(f)['machine']
 
-    def old_record(self, iid, seconds_ago, task='task-old', kind='writer', machine='local', provider=None):
+    def old_record(self, iid, seconds_ago, task='task-old', kind='writer', machine='local', provider=None, **extra):
         at = NOW - datetime.timedelta(seconds=seconds_ago)
-        self.write(f'queue/started/{iid}.json', json.dumps(dict({
-            'id': iid, 'kind': kind, 'taskId': task, 'machine': machine, 'startedAt': sf.iso(at)},
-            **({'chosenModel': {'provider': provider}} if provider else {}))))
+        rec = dict(id=iid, kind=kind, taskId=task, machine=machine, startedAt=sf.iso(at), **extra)
+        if provider:
+            rec['chosenModel'] = {'provider': provider}
+        self.write(f'queue/started/{iid}.json', json.dumps(rec))
 
     def test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start(self):
         for i in range(1, 9):
@@ -7956,6 +7960,9 @@ class Memory(Base):
         self.assertEqual(why('wsl'), 4000 - 3072)
         self.old_record('r0', 5, task='t0', machine='win')      # a start on the Windows side still to come
         self.assertIn('1536 MB pending', why('wsl'))
+        win['availableMb'], wsl['availableMb'] = 8000, 3000
+        self.assertEqual(why('wsl'), 3000 - 1536 - 1024)       # Windows starts do not use the distro's memory
+        win['availableMb'], wsl['availableMb'] = 4000, 9000
         os.remove(os.path.join(self.q, 'started', 'r0.json'))
         self.assertIn('win low on memory', why('win'))          # Windows has nothing of that cache
         # which machine reads the whole PC: its label or tier (then a fresh reading), or memoryOf, which must give one
@@ -8297,32 +8304,70 @@ class Memory(Base):
         self.run_filler()
         self.assertEqual(new(), ['w1', 'w2'])                # 8000 - 2 x 1536 - 1536 - 1024 = 2368, then 832
 
-        # The host kit keeps room for a settled Claude child's growth, so its cost counts 0 there; else in full
-        rule = {'capacity': {'writer': {'command': ['cap', '1536']}}}
-        host, linked = dict(rule, host='desk'), {'environmentId': 'env-north', 'host': 'desk'}
-        for case, provider, ago, tier, machines, name, kind, mb in (
-                ('Claude, tier full', 'claude', 130, 'full', {'local': rule}, 'local', 'writer', 0),
-                ('young', 'claude', 30, 'full', {'local': rule}, 'local', 'writer', 1536),
-                ('Codex: one scope for all', 'codex', 130, 'full', {'local': rule}, 'local', 'writer', 1536),
-                ('Antigravity: no scope', 'antigravity', 130, 'full', {'local': rule}, 'local', 'writer', 1536),
-                ('an old record without its provider', None, 130, 'full', {'local': rule}, 'local', 'writer', 1536),
-                ('no kit, or it is slow', 'claude', 130, None, {'local': rule}, 'local', 'writer', 1536),
-                ('another tier', 'claude', 130, 'machine', {'local': rule}, 'local', 'writer', 1536),
-                ('no capacity rule', 'claude', 130, 'full', {'local': {}}, 'local', 'writer', 1536),
-                ('no rule for the kind that starts', 'claude', 130, 'full', {'local': rule}, 'local', 'lens', 1536),
-                ('a linked machine', 'claude', 130, 'full', {'north': dict(rule, **linked)}, 'north', 'writer', 1536),
-                ('a start on a linked machine of the same host', 'claude', 130, 'full',
-                 {'local': host, 'north': linked}, 'north', 'writer', 1536)):
-            with self.subTest(case):
-                self.cfg['machines'] = machines
+    def test_local_gate_covers_only_settled_children_of_any_provider(self):
+        self.cfg['machines']['local']['capacity'] = {'writer': {'command': ['cap', '1536']}}
+        self.w.api.live = [{'taskId': 'task-old', 'status': 'running', 'live': True}]
+        for provider, ago, tier, kind, mb in (
+            ('claude', 130, 'full', 'writer', 0),
+            ('codex', 130, 'full', 'writer', 0),
+            ('antigravity', 130, 'full', 'writer', 0),
+            (None, 130, 'full', 'writer', 0),
+            ('codex', 30, 'full', 'writer', 1536),
+            ('claude', 130, None, 'writer', 1536),
+            ('claude', 130, 'machine', 'writer', 1536),
+            ('claude', 130, 'full', 'lens', 1536),
+        ):
+            with self.subTest(provider=provider, ago=ago, tier=tier, kind=kind):
                 self.w.local_memory['kitTier'] = tier
-                self.w.api.mem = {'env-north': {'availableMb': 8000, 'pressure': 'none', 'kitTier': 'full'}}
-                shutil.rmtree(os.path.join(self.q, 'started'))
-                self.old_record('old', ago, provider=provider, machine=next(iter(machines)))
-                self.w.api.live = [{'taskId': 'task-old', 'status': 'running', 'live': True}]
+                self.old_record('old', ago, provider=provider)
                 f = sf.Filler(self.cfg, self.w)
                 f.read_pending(f.children())
-                self.assertEqual(f.pending_mb(name, kind), mb)
+                self.assertEqual(f.pending_mb('local', kind), mb)
+        self.write('queue/started/old.json', json.dumps({'machine': 'local', 'kind': 'writer', 'taskId': 'task-old'}))
+        f = sf.Filler(self.cfg, self.w)
+        f.read_pending(f.children())
+        self.assertEqual(f.pending_mb('local'), 1536)  # no start time, so it cannot be known to have settled
+
+    def test_linked_children_share_one_allowance_only_while_the_reading_is_fresh(self):
+        self.cfg['machines']['north']['memoryFloorMb'] = 2048
+        self.w.api.mem['env-north'].update(availableMb=5646, sampledAt=int(NOW.timestamp() * 1000))
+        for task in ('a', 'b'):
+            self.old_record(task, 130, task=task, machine='north')
+            self.w.api.live.append({'taskId': task, 'status': 'running', 'live': True})
+
+        def restart():
+            f = sf.Filler(self.cfg, self.w)
+            f.read_pending(f.children())
+            return f
+
+        f = restart()
+        self.assertEqual(f.mem_room('north', {'kind': 'writer'}), (526, None))  # 5646 - 1536 - 1536 - 2048
+        self.old_record('a', 130, task='a', machine='north', capacityMb=3072)
+        self.old_record('new', 30, task='new', machine='north')
+        self.assertEqual(restart().pending_mb('north'), 3072 + 1536)  # largest settled cost plus a recent start
+        r = self.w.api.mem['env-north']
+        r['capacityTier'] = 'full'
+        self.assertEqual(restart().pending_mb('north'), 1536)
+        del r['capacityTier']
+        self.assertEqual(restart().pending_mb('north'), 3072 + 1536)
+        r.update(capacityTier='full', sampledAt=r['sampledAt'] - 600_000)
+        self.assertEqual(restart().pending_mb('north'), 6144)
+        del r['sampledAt']
+        self.assertEqual(restart().pending_mb('north'), 6144)
+
+    def test_linked_gate_uses_the_reading_for_all_settled_providers(self):
+        self.cfg['machines']['north']['memoryFloorMb'] = 3072
+        for task, cost in (('claude', 3072), ('codex', 1536), ('antigravity', 1536), ('other', 1536)):
+            self.old_record(task, 130, task=task, machine='north', provider=task, capacityMb=cost)
+            self.w.api.live.append({'taskId': task, 'status': 'running', 'live': True})
+        for tier in sf.GATE_TIERS:
+            with self.subTest(tier=tier):
+                self.w.api.mem['env-north'].update(
+                    availableMb=11471, capacityTier=tier, sampledAt=int(NOW.timestamp() * 1000)
+                )
+                f = sf.Filler(self.cfg, self.w)
+                f.read_pending(f.children())
+                self.assertEqual(f.mem_room('north', {'kind': 'writer'}), (6863, None))  # 11471 - 1536 - 3072
 
     def test_a_live_writer_under_the_old_parent_still_reserves_its_cost_after_a_handover(self):
         self.w.api.mem = {}

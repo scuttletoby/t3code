@@ -1603,7 +1603,7 @@ def psi_level(path=PSI_PATH):
 
 def read_local_memory(meminfo='/proc/meminfo', heavy=HEAVY_PATH, psi=PSI_PATH, timeout=HEAVY_TIMEOUT_S):
     """This machine's memory now: {'availableMb', 'totalMb', 'swapFreeMb', 'swapTotalMb', 'pressure', 'kitTier'},
-    meminfo read in-process, pressure ('none' | 'elevated' | 'severe') and kitTier (kit_holds_growth asks it) from
+    meminfo read in-process, pressure ('none' | 'elevated' | 'severe') and kitTier from
     heavy_level(); where the kit gives no level (missing, slow, broken) psi_level() stands in, so a kit that fails
     under memory pressure never leaves this machine without a brake; None when neither says: unknown. Raises OSError,
     KeyError or ValueError when /proc/meminfo cannot be read: the machine is then skipped for this pass."""
@@ -2023,7 +2023,7 @@ class Filler:
         self.full_why = {}      # machine -> why not even a light start fits there this pass
         self.mem_bars = {}      # machine -> (MB, item id, kind): the least its capacity gate refused this pass (gate)
         self.slow = {}          # machine -> why: a start there got no answer in time; nothing more is asked there
-        self.pending = []       # (machine, item, item id, settled Claude child): starts whose cost may still count
+        self.pending = []       # (machine, item, item id, settled child): starts whose cost may still count
         self.run_rooms = {}     # repo -> [hosted jobs the run cap still allows, hosted jobs in 10 minutes, in the
         #                         hour, writers started in 10 minutes], or why the count failed; one count a pass (run_room)
         self.count_errors = {}  # repo -> one diagnostic for the whole queue
@@ -4752,7 +4752,7 @@ class Filler:
         return None
 
     def host_mates(self, name):
-        """The machines on the same computer (`host`), this one included: they share its memory and its `hosts` caps."""
+        """The machines on the same computer (`host`), this one included: they share its `hosts` caps."""
         host = (self.cfg['machines'].get(name) or {}).get('host')
         return [n for n, m in self.cfg['machines'].items() if n == name or (host and m.get('host') == host)]
 
@@ -4894,9 +4894,8 @@ class Filler:
 
     def read_pending(self, children):
         """The starts whose cost still counts on their machine:
-        - a start record whose task is a live child: its whole cost, until the task ends (its memory comes late, so
-          its early use is counted twice, the safe side). A Claude child older than settleSeconds is marked: pending_mb
-          leaves it out where the host kit holds its growth already;
+        - a live child, marked settled once its start is at least settleSeconds old. Without a usable start time
+          it stays at full cost while live. The machine's current reading decides what a settled child costs;
         - a start record whose task T3 does not show yet, or an unanswered intent marker, at most settleSeconds old
           (memory.settleSeconds).
         One whose task ended, one older than settleSeconds that T3 does not show live, and one with a start time more
@@ -4917,20 +4916,23 @@ class Filler:
             except ApiError:
                 return True
 
-        def sane(at):
-            t = parse_time(at)
-            return t is not None and -FUTURE_SKEW_S <= now - t.timestamp()
-
         def young(at):
             t = parse_time(at)
             return t is not None and -FUTURE_SKEW_S <= now - t.timestamp() < settle
 
         for rec in (self.recs if self.recs is not None else self.started_records()).values():
-            if (isinstance(rec, dict) and rec.get('taskId') not in ended and rec.get('machine') in self.cfg['machines']
-                    and (young(rec.get('startedAt')) or (sane(rec.get('startedAt')) and live(rec)))):
-                chosen = rec.get('chosenModel')
-                claude = isinstance(chosen, dict) and chosen.get('provider') == 'claude'
-                out.append((rec['machine'], rec, rec.get('id'), claude and not young(rec.get('startedAt'))))
+            if (
+                not isinstance(rec, dict)
+                or rec.get('taskId') in ended
+                or rec.get('machine') not in self.cfg['machines']
+            ):
+                continue
+            at = parse_time(rec.get('startedAt'))
+            age = now - at.timestamp() if at else None
+            if age is not None and age < -FUTURE_SKEW_S:
+                continue
+            if (age is not None and age < settle) or live(rec):
+                out.append((rec['machine'], rec, rec.get('id'), age is not None and age >= settle))
         for path in self.markers():
             try:
                 intent = read_json(path)
@@ -4942,21 +4944,31 @@ class Filler:
         self.pending = out
 
     def pending_mb(self, name, kind='writer'):
-        """The pending starts' cost there and on the other machines of its host (one memory) for a start of `kind`,
-        priced when asked: after the machine's reading, which may carry its learned costs and the kit's tier."""
-        mates, held = self.host_mates(name), self.kit_holds_growth(name, kind)
-        return sum(self.cost_mb(it, m) for m, it, _, settled in self.pending
-                   if m in mates and not (settled and held and m == name))
+        """Host starts use no guest memory. host_room checks them against the whole computer separately."""
+        host = self.host_machine(name)
+        return sum(self.machine_pending_mb(n, kind) for n in self.host_mates(name) if n != host)
 
-    def kit_holds_growth(self, name, kind):
-        """Whether the host kit already keeps room for what a settled Claude child on `name` may still grow, and a
-        start of `kind` there must pass it: this machine, with a capacity rule for the kind, and `heavy facts`
-        answered for this reading with tier full. Only Claude children run in a scope of their own, which the kit
-        counts one by one: Codex ones share one scope, and Antigravity ones have none."""
-        m = self.cfg['machines'][name]
-        cap, r = m.get('capacity') or {}, self.reading(name)
-        return bool(not m.get('environmentId') and cap.get(kind, cap.get('default'))
-                    and isinstance(r, dict) and r.get('kitTier') == 'full')
+    def machine_pending_mb(self, name, kind):
+        """Price starts on one machine. A fresh reading already includes settled children of every provider.
+        Where a linked machine has no gate, keep one shared allowance for growth."""
+        m, r = self.cfg['machines'][name], self.reading(name)
+        linked = m.get('environmentId')
+        fresh = isinstance(r, dict) and (not linked or not self.stale_reading(name, r))
+        if linked:
+            gated = fresh and r.get('capacityTier') in GATE_TIERS
+        else:
+            cap = m.get('capacity') or {}
+            gated = fresh and r.get('kitTier') == 'full' and cap.get(kind, cap.get('default'))
+        pending = shared = 0
+        for machine, it, _, settled in self.pending:
+            if machine != name or (settled and gated):
+                continue
+            cost = self.cost_mb(it, name)
+            if settled and linked and fresh:
+                shared = max(shared, cost)
+            else:
+                pending += cost
+        return pending + shared
 
     def add_pending(self, name, it):
         """After a start: its cost counts there now, and this machine is read again before the next start here. A
@@ -5141,7 +5153,7 @@ class Filler:
                 and sf < min(floor, st // 2)):
             return None, (f'{name} low on swap ({sf} of {st} MB free, {min(floor, st // 2)} MB kept free) and its '
                           'memory pressure is not known to be calm')
-        on_host, why = self.host_room(name, it)
+        on_host, why = self.host_room(name, it, pend)
         if why:
             return None, why
         return left if on_host is None else min(left, on_host), None
@@ -5159,7 +5171,7 @@ class Filler:
                         or LABEL_OS + 'windows' in (self.reading(n).get('labels') or []))]
         return windows[0] if windows and name not in windows else None
 
-    def host_room(self, name, it):
+    def host_room(self, name, it, pend):
         """(MB left on the computer around a WSL distro after the item's start there, None), (None, why it cannot start),
         or (None, None): `name` is no such machine, or nobody says which one reads the whole computer. The distro's
         starts use its file cache first, which Windows already counts as used, so only what goes beyond that cache
@@ -5173,8 +5185,8 @@ class Filler:
         why = self.stale_reading(of, r) if r.get('capacityTier') == WINDOWS_TIER else None
         if why:
             return None, f'{name}: {why}'
-        pend, own = self.pending_mb(name, it['kind']), sum(self.cost_mb(i, m) for m, i, _, _ in self.pending if m == of)
-        more, floor = max(0, pend - own + self.cost_mb(it, name) - cache), self.floor_mb(of)
+        own = self.machine_pending_mb(of, it['kind'])
+        more, floor = max(0, pend + self.cost_mb(it, name) - cache), self.floor_mb(of)
         left = int(r['availableMb']) - own - more - floor
         if left < 0:
             return None, (f'{name}: its computer is low on memory ({of}: {r["availableMb"]} MB available, {own} MB '
