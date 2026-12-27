@@ -1,3 +1,4 @@
+import * as Linked from "../../../fork/linkedAttachmentTool.ts";
 import { McpAttachmentInput } from "./input.ts";
 import {
   AgentAttachmentCreateUploadUrlInput,
@@ -56,6 +57,7 @@ const AttachmentSendTool = Tool.make("t3_thread_send_attachments", {
   description:
     "Send attachments to a thread within your mode limits. Retry with the same `clientRequestId`. Success confirms T3 accepted it.",
   parameters: Schema.Struct({
+    ...Linked.target,
     threadId: Schema.optional(ThreadId),
     clientRequestId: Schema.optional(OrchestratorMcpClientRequestId),
     message: Schema.optional(Schema.String.check(Schema.isMaxLength(120000))),

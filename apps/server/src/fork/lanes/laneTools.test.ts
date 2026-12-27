@@ -16,7 +16,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import { McpSchema, McpServer } from "effect/ai";
 
-import * as McpHttpServer from "../../mcp/McpHttpServer.ts";
+import * as ForkToolsTestkit from "../../mcp/toolkits/waits/forkTools.testkit.ts";
 import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
 import * as McpToolAccessTestkit from "../../mcp/McpToolAccess.testkit.ts";
 import * as ThreadManagement from "../../orchestration-v2/ThreadManagementService.ts";
@@ -120,11 +120,7 @@ const toolsLayerWith = <E>(directory: string, settings: Layer.Layer<ServerSettin
     Layer.mock(ProviderRegistry)({}),
   );
   const store = Layer.effect(LaneStore.LaneStore, LaneStore.make({ directory }));
-  return McpHttpServer.layerForkTools.pipe(
-    Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
-    Layer.provideMerge(store),
-    Layer.provideMerge(base),
-  );
+  return ForkToolsTestkit.layer.pipe(Layer.provideMerge(store), Layer.provideMerge(base));
 };
 
 const toolsLayer = (directory: string, settings: object) =>

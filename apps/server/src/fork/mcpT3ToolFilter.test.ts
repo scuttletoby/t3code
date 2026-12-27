@@ -52,6 +52,7 @@ import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as PendingUploadOwners from "../assets/PendingUploadOwners.ts";
 import * as DocumentText from "../provider/DocumentText.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as PullRequestReviewGuideService from "../pullRequest/PullRequestReviewGuideService.ts";
@@ -184,7 +185,7 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
   // An outside MCP client of this machine: no thread, so no profile.
   scopes.set("outside", { ...scopeFor("outside"), thread: undefined });
   // Another environment over its link: the only outside caller offered
-  // t3_thread_import and the host tools.
+  // t3_thread_import, the attachment receiver and the host tools.
   scopes.set("linked", {
     ...scopeFor("linked"),
     thread: undefined,
@@ -267,6 +268,7 @@ const serverLayer = <S>(shared: Layer.Layer<S>) => {
         Layer.mock(ManagedProjectFolders.ManagedProjectFolders)({ namedProjectsRoot: "/p" }),
         Layer.mock(GitVcsDriver.GitVcsDriver)({}),
         Layer.mock(SourceControlRepositoryService.SourceControlRepositoryService)({}),
+        PendingUploadOwners.layer,
         DocumentText.layer.pipe(Layer.provide(NodeServices.layer)),
         ServerConfig.layerTest(process.cwd(), { prefix: "t3-tool-filter-" }).pipe(
           Layer.provide(NodeServices.layer),
@@ -441,6 +443,21 @@ describe("the T3 tool filter on /mcp", () => {
         expect(ran.result?.isError).not.toBe(true);
         expect(listed).toBe(1);
       }),
+    ),
+  );
+
+  it.effect("only a peer link can discover or call the attachment receiver", () =>
+    withServer(
+      ({ list, call }) =>
+        Effect.gen(function* () {
+          const receiver = "t3_thread_receive_attachments";
+          expect(yield* list("linked")).toContain(receiver);
+          for (const token of ["outside", "all"]) {
+            expect(yield* list(token)).not.toContain(receiver);
+            expect((yield* call(token, receiver)).error?.message).toContain("not found");
+          }
+        }),
+      { ...SETTINGS, linkedEnvironmentsEnabled: true },
     ),
   );
 
