@@ -1,0 +1,13 @@
+{
+  "why": "HostResources reads the worktreesDirectory setting (#3073), so this file's shared layer also gives it test settings and Path, and the mount parser's case has a writable loop mount that must stay hidden. The behaviour itself is tested in the fork file fork/worktreesDisk.test.ts.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import * as Path from \"effect/Path\"; // Fork: the worktrees folder's disk",
+      "import * as ServerSettings from \"../serverSettings.ts\"; // Fork: the worktrees folder's disk",
+      "Layer.merge(Layer.merge(ServerSettings.layerTest(), Path.layer)), // Fork: the worktrees folder's disk",
+      "\"61 48 7:1 / /mnt/image rw,nodev - ext4 /dev/loop1 rw\", // Fork: a loop mount without T3's folders"
+    ]
+  }
+}
