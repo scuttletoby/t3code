@@ -715,6 +715,32 @@ class Caps(Base):
                 self.assertEqual(len(counts), 1)          # one count a pass, only once a writer is ready
                 self.assertTrue(counts[0][1].startswith('repos/example/app/actions/runs?'))
 
+    def test_an_app_counts_only_its_repositories_and_never_falls_back_to_the_users_budget(self):
+        self.cfg['hostedJobsGhAs'] = ['Example/App']
+        self.cfg['runCap'] = {'maxHostedJobsPer10Minutes': 1}
+        cfg = sf.load_config(self.write('cfg.json', json.dumps(self.cfg)))
+        app_world = FakeWorld()
+        app_world.runs = self.w.runs = [sf.iso(NOW)]
+        calls = []
+
+        def app(argv, **kwargs):
+            calls.append(argv)
+            if len(calls) == 2:    # interrupted between the list and the jobs
+                return subprocess.CompletedProcess(argv, 1, '', 'HTTP 403')
+            result = app_world.gh(argv[4:])
+            return subprocess.CompletedProcess(argv, 0, json.dumps(result), '')
+
+        with patch.object(sf.subprocess, 'run', side_effect=app):
+            self.assertIn('HTTP 403', sf.Filler(cfg, self.w).run_room('example/app'))
+            self.assertEqual(sf.Filler(cfg, self.w).run_room('example/app')[:3], [0, 1, 1])
+            self.assertEqual(self.w.gh_calls, [])
+            self.assertEqual(len(calls), 4)
+            for cmd in calls:
+                self.assertEqual(cmd[:5], ['/usr/local/bin/gh-as', '--repo', 'example/app', 'gh', 'api'])
+                self.assertTrue(cmd[5].startswith('repos/example/app/actions/runs'))
+            self.assertEqual(sf.Filler(cfg, self.w).run_room('other/repo')[:3], [0, 1, 1])
+            self.assertEqual(len(self.w.gh_calls), 2)
+
     def test_a_bundle_writer_neither_waits_for_nor_reserves_hosted_jobs(self):
         self.busy(0)
         self.item('push', priority=2)
@@ -863,15 +889,54 @@ class Caps(Base):
         self.run_filler()
         self.assertEqual(self.started_ids(), ['w1', 'w2'])
 
+    def test_an_uncertain_push_reserves_fallback_room_but_a_bundle_does_not(self):
+        self.cfg['runCap'] = {'maxHostedJobsPer10Minutes': 20}
+        self.assertEqual(sf.Filler(self.cfg, self.w).run_room('example/app')[0], 20)
+        self.w.runs_down = True
+        self.busy(3)
+        for delivery in ('bundle', 'push'):
+            self.write(f'state/inflight/{delivery}.json', json.dumps({'item': {'kind': 'writer', 'delivery': delivery}}))
+        filler = sf.Filler(self.cfg, self.w)
+        self.assertEqual(filler.run_room('example/app')[0], 10)
+        self.busy(5)
+        self.assertIn('could not count', filler.run_room('example/app'))
+
+    def test_a_failed_refresh_reserves_starts_across_passes_and_expires_at_the_original_deadline(self):
+        self.cfg['runCap'] = {'maxHostedJobsPerHour': 29}
+        self.w.runs = [sf.iso(NOW - datetime.timedelta(minutes=20))] * 5
+        self.item('w1')
+        self.run_filler()    # complete count, then one start
+        self.w.runs_down = True
+        self.item('w2', priority=2)
+        self.item('w3', priority=1)
+        self.busy(3)
+        self.run_filler()    # room for 14 more jobs, only one whole writer
+        self.assertEqual(sorted(self.started_ids()), ['w1', 'w2'])
+        self.assertIn('using the last complete count until 2026-11-21T12:05:00Z', self.status())
+        self.busy(4)
+        self.run_filler()    # the previous pass's start still counts
+        self.assertEqual(sorted(self.started_ids()), ['w1', 'w2'])
+        self.cfg['runCap'] = {'maxHostedJobsPerHour': 100}
+        self.busy(5)
+        self.run_filler()    # the old count would have room, but expired
+        self.assertEqual(sorted(self.started_ids()), ['w1', 'w2'])
+        self.assertEqual(len([l for l in self.log_lines() if 'could not count its hosted jobs' in l]), 2)
+        self.w.runs_down = False
+        self.busy(6, runs=0)
+        self.run_filler()
+        self.assertEqual(sorted(self.started_ids()), ['w1', 'w2', 'w3'])
+
     def test_a_failed_run_count_holds_writer_starts(self):
         self.w.runs_down = True
         self.item('w1')
+        self.item('w2')
         self.item('l1', kind='lens')
         self.run_filler()
         self.assertEqual(self.started_ids(), ['l1'])
-        self.assertTrue(any(l.endswith('waiting w1: the run cap holds writer starts: example/app: could not count '
-                                       'its hosted jobs (runs of example/app: gh: HTTP 502)') for l in self.log_lines()),
-                        self.log_lines())
+        holds = [l for l in self.log_lines() if 'could not count its hosted jobs' in l]
+        self.assertEqual(len(holds), 1)
+        self.assertIn('example/app: could not count its hosted jobs (runs of example/app: gh: HTTP 502); '
+                      'no complete count under 5 minutes old', holds[0])
         before = self.log_lines()
         self.w.runs_down = 'gh: HTTP 403\n(request id 7F:21)'    # another error text: the same hold, not logged again
         self.run_filler()
@@ -3107,6 +3172,7 @@ class BrokenQueueFiles(Base):
                     {'parents': [dict(lib, ciCheck=' ')]},
                     {'parents': [lib, dict(lib, id='thread-lib2', ciCheck='build')]},         # one repo, two names
                     {'parents': [dict(lib, repo='Example/App')]},                      # not the config's own name
+                    {'hostedJobsGhAs': 'example/app'}, {'hostedJobsGhAs': ['*']},
                     {'runCap': 5}, {'runCap': {'maxHostedJobsPerHour': 0}},
                     {'runCap': {'maxHostedJobsPer10Minutes': 5001}}, {'runCap': {'hostedJobsPerWriter': 501}},
                     {'runCap': {'maxHostedJobsPerHour': '40'}}, {'runCap': {'perHour': 40}},

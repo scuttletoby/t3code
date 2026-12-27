@@ -1003,12 +1003,18 @@ class ETagCache:
             return
         try:
             text = body.decode()
+        except UnicodeError:
+            return
+        self.write(self.path(url), {'url': url, 'etag': etag, 'body': text})
+
+    def write(self, path, record):
+        try:
             os.makedirs(self.folder, mode=0o700, exist_ok=True)
             fd, tmp = tempfile.mkstemp(dir=self.folder, prefix='.new-')
             try:
                 with os.fdopen(fd, 'w', encoding='utf-8') as f:
-                    json.dump({'url': url, 'etag': etag, 'body': text}, f, separators=(',', ':'))
-                os.replace(tmp, self.path(url))
+                    json.dump(record, f, separators=(',', ':'))
+                os.replace(tmp, path)
             except BaseException:
                 try:
                     os.unlink(tmp)
@@ -2229,6 +2235,39 @@ def once(state, key, msg):
         say(msg)
 
 
+def dispatch_queue(cfg, gh, state, now):
+    """Share only a complete scan that found no fleet work, for at most one poll from its start. The next
+    dispatcher still asks GitHub for registrations. With any runner or outstanding attempt, read every job:
+    a stale answer must never start or stop a runner, miss a rival or reset a job's retry limit."""
+    cache = getattr(gh, 'cache', None)
+    if cache:
+        start = now()
+        # A different installation, login, config or API cannot vouch for this queue. Only the digest goes to disk.
+        key = cache.path(json.dumps(['idle-v1', API, gh.token, cfg], sort_keys=True))
+        if not state['tries'] and not state['idle']:
+            try:
+                with open(key, encoding='utf-8') as f:
+                    stamp = json.load(f)
+            except (OSError, ValueError):
+                stamp = None
+            if (isinstance(stamp, dict) and stamp.get('empty') is True and type(stamp.get('at')) in (int, float)
+                    and 0 <= start - stamp['at'] < min(20, cfg['dispatch']['every_seconds'])):
+                runners = gh.pages('actions/runners', 'runners')
+                if not runners:
+                    return [], runners
+
+    runs = {}
+    for status in ('queued', 'in_progress'):
+        for run in gh.pages(f'actions/runs?status={status}', 'workflow_runs', most=3):
+            runs[run['id']] = run
+    queued = [(run, j) for run in runs.values() for j in gh.pages(f'actions/runs/{run["id"]}/jobs?filter=latest', 'jobs')
+              if j.get('status') == 'queued' and not j.get('runner_name')]
+    if cache:
+        empty = not any(fleet_job(cfg, j.get('labels')) for _, j in queued)
+        cache.write(key, {'at': start, 'empty': empty})
+    return queued, None
+
+
 def dispatch_pass(cfg, gh, hosts, state, now=time.time):
     """One pass for the pools in `hosts`. GitHub trouble stops the pass. A pool whose host fails (HostError) is left
     alone for the rest of the pass, with a warning and a heartbeat of 0 free slots; the other pools go on."""
@@ -2245,12 +2284,7 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
             say_down(state, p['name'], str(e), now())
             return None
 
-    runs = {}
-    for status in ('queued', 'in_progress'):
-        for run in gh.pages(f'actions/runs?status={status}', 'workflow_runs', most=3):
-            runs[run['id']] = run
-    queued = [(run, j) for run in runs.values() for j in gh.pages(f'actions/runs/{run["id"]}/jobs?filter=latest', 'jobs')
-              if j.get('status') == 'queued' and not j.get('runner_name')]
+    queued, registrations = dispatch_queue(cfg, gh, state, now)
     queued_ids = {j['id'] for _, j in queued}
     state['said'] = {k for k in state['said'] if k[0] in queued_ids or k[0] in ('ready', 'net')}
     state['tries'] = {k: v for k, v in state['tries'].items() if k in queued_ids}
@@ -2277,7 +2311,9 @@ def dispatch_pass(cfg, gh, hosts, state, now=time.time):
             once(state, ('net', p['name'], str(e)), f'::warning::fork-fleet: {e}; no runner starts on pool '
                                                     f'{p["name"]} until it answers (the last block stays)')
     ours, old = {}, {}   # registrations under a pool's label now; under one it had before (offline ones are deleted)
-    for r in gh.pages('actions/runners', 'runners'):
+    if registrations is None:
+        registrations = gh.pages('actions/runners', 'runners')
+    for r in registrations:
         for p in pools:
             if hosts[p['name']].mine.fullmatch(r.get('name') or ''):
                 ours[r['name']] = (p, r)

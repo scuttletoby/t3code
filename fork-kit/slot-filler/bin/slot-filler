@@ -130,6 +130,7 @@ PATH_SPACES = 8
 MAX_INLINE = 100_000
 AGE_RE = re.compile(r'is \d+ min old')
 PCT_RE = re.compile(r'\b\d+(?:\.\d+)?%')
+COUNT_GRACE = datetime.timedelta(minutes=5)  # includes the normal two-minute cache window
 NO_COUNT = 'could not count its hosted jobs'
 NO_COUNT_RE = re.compile(NO_COUNT + r' \(.*\)')
 
@@ -1364,6 +1365,9 @@ def load_config(path):
             k in KINDS and isinstance(v, str) and v.strip() == v and v for k, v in roles.items())):
         raise ConfigError(f'config {path}: "roleProfiles" must map item kinds ({", ".join(KINDS)}) to the name of an '
                           'MCP profile from T3\'s Settings (each child of that kind starts with it: narrowMcpProfile)')
+    apps = c.get('hostedJobsGhAs', [])
+    if not isinstance(apps, list) or not all(isinstance(r, str) and ITEM_REPO_RE.fullmatch(r) for r in apps):
+        raise ConfigError(f'config {path}: "hostedJobsGhAs" must list repositories as owner/name')
     rc = c.get('runCap')
     if rc is not None and not (isinstance(rc, dict) and all(
             k in RUN_CAP_GONE or k in RUN_CAP and type(v) is int and 1 <= v <= RUN_CAP_MOST[k]
@@ -2022,6 +2026,8 @@ class Filler:
         self.pending = []       # (machine, item, item id, settled Claude child): starts whose cost may still count
         self.run_rooms = {}     # repo -> [hosted jobs the run cap still allows, hosted jobs in 10 minutes, in the
         #                         hour, writers started in 10 minutes], or why the count failed; one count a pass (run_room)
+        self.count_errors = {}  # repo -> one diagnostic for the whole queue
+        self.count_expiry = {}  # repo -> when a last-good fallback stops, even within a long pass
         self.uncounted = []     # (machines with room, why): ready writers held by a failed count (the idle alarm)
         self.run_cap_path = os.path.join(self.state, 'run-cap.json')
         self.holds, self.past_cap = self.read_run_cap()   # item id -> when the run cap first held it; the last writer
@@ -5031,21 +5037,56 @@ class Filler:
         str: writers wait, the longest hold still goes). room: how many more hosted jobs the caps leave. A writer pushes
         minutes after its start, so each one started in the last 10 minutes takes hostedJobsPerWriter too (from
         started/), else passes 15 s apart would each get the full room. save=False (status): the cache is only read."""
+        if repo in self.count_expiry and self.w.now() >= self.count_expiry[repo]:
+            del self.count_expiry[repo]
+            self.run_rooms[repo] = self.count_errors[repo]
         if repo not in self.run_rooms:
             now, cap = self.w.now(), self.run_cap()
+            path = os.path.join(self.state, hosted_jobs.cache_name(repo))
+            # Only these two Actions GETs use an installed App, never PR operations or writes. A failed
+            # App read is a failed count: do not switch identities or spend the user's budget on retries.
+            app = any(same_repo(repo, r) for r in self.cfg.get('hostedJobsGhAs', []))
+
+            def read(endpoint):
+                args = ['api', endpoint]
+                if app:
+                    return gh_json({'gh': ['/usr/local/bin/gh-as', '--repo', repo, 'gh']}, args)
+                return self.w.gh(args)
+
             try:
-                recent, hour = hosted_jobs.count(lambda path: self.w.gh(['api', path]), repo, now,
-                                                 os.path.join(self.state, hosted_jobs.cache_name(repo)), save=save)
-            except hosted_jobs.CountError as e:     # GitHub down, or a repo gh cannot read: writers wait (fail closed)
-                self.run_rooms[repo] = f'{NO_COUNT} ({" ".join(str(e).split())[:160]})'
-                return self.run_rooms[repo]
+                recent, hour = hosted_jobs.count(read, repo, now, path, save=save)
+            except hosted_jobs.CountError as e:
+                self.count_errors[repo] = f'{NO_COUNT} ({" ".join(str(e).split())[:160]})'
+                now = self.w.now()   # a slow failed read also spends the grace period
+                last = hosted_jobs.last_complete(path, repo, now, COUNT_GRACE)
+                if last is None:
+                    self.run_rooms[repo] = self.count_errors[repo]
+                    return self.run_rooms[repo]
+                recent, hour, at = last
+                self.count_expiry[repo] = at + COUNT_GRACE
             since = now - datetime.timedelta(minutes=10)
             begun = [parse_time(rec.get('startedAt'))
                      for rec in (self.recs if self.recs is not None else self.started_records()).values()
                      if push_writer(rec) and self.item_repo(rec) == repo]
             begun = sum(t is not None and since <= t <= now for t in begun)
+            if repo in self.count_expiry:
+                # A start interrupted before started/ was written may also be running.
+                for marker in self.markers():
+                    try:
+                        intent = read_json(marker)
+                    except (OSError, ValueError):
+                        intent = None
+                    item = intent.get('item') if isinstance(intent, dict) else None
+                    if not isinstance(item, dict) or (push_writer(item) and self.item_repo(item) == repo):
+                        begun += 1
             self.run_rooms[repo] = [min(cap['maxHostedJobsPer10Minutes'] - recent, cap['maxHostedJobsPerHour'] - hour)
                                     - begun * cap['hostedJobsPerWriter'], recent, hour, begun]
+            if repo in self.count_expiry:
+                # Require room for the entire next writer, including after each same-pass start.
+                self.run_rooms[repo][0] -= self.run_rooms[repo][0] % cap['hostedJobsPerWriter']
+                if save:
+                    self.note(f'count/{repo}', f'run cap: {repo}: {self.count_errors[repo]}; using the last complete '
+                              f'count until {iso(self.count_expiry[repo])}, reserving recent writer starts')
         return self.run_rooms[repo]
 
     def run_cap_hold(self, it):
@@ -7198,7 +7239,11 @@ class Filler:
                 if name not in blind:
                     wanted.setdefault(name, set()).add(it['kind'])
             if why:
-                self.note(key, f'waiting {it["id"]}: {why}')
+                repo = self.item_repo(it)
+                if repo not in self.count_errors:
+                    self.note(key, f'waiting {it["id"]}: {why}')
+                elif isinstance(self.run_rooms[repo], str):
+                    self.note(f'count/{repo}', f'{why}; no complete count under 5 minutes old')
                 continue
             if job_kind_of(it) is not None:
                 self.fill_tiered(it, key, src, keep, ranked, counts, full, reasons, backing, backed)
@@ -8112,6 +8157,9 @@ def status(cfg, world=None, out=None):
           f'{cap["maxHostedJobsPer10Minutes"]}) and {room[2]} in the last hour (at most {cap["maxHostedJobsPerHour"]}), '
           f'{room[3]} writers started in the last 10 minutes ({cap["hostedJobsPerWriter"]} jobs each): writers '
           f'{"start" if room[0] > 0 else "wait"}', file=out)
+    if repo in f.count_expiry:
+        print(f'run cap: {repo}: {f.count_errors[repo]}; using the last complete count until '
+              f'{iso(f.count_expiry[repo])}', file=out)
     if f.holds:
         oldest = min(f.holds, key=lambda i: (f.holds[i], i))
         print(f'run cap: holds {len(f.holds)} writer(s) (last run), the oldest {oldest} for {f.held_minutes(oldest)} '
