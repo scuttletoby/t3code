@@ -477,8 +477,14 @@ class World:
         return r
 
     def gh_read(self, a, poster=False):
-        if a[:2] == ('pr', 'list'):
-            return ok(json.dumps([self.render(p) for p in self.prs.values() if p.state == 'OPEN']))
+        if a[:2] == ('api', 'graphql') and a[3].startswith('query=query OpenPRs('):
+            prs = [self.render(p) for p in self.prs.values() if p.state == 'OPEN']
+            for pr in prs:
+                checks = {'nodes': pr.pop('statusCheckRollup'), 'pageInfo': {'hasNextPage': False}}
+                commit = {'id': 'commit', 'oid': pr['headRefOid'], 'statusCheckRollup': {'contexts': checks}}
+                pr['commits'] = {'nodes': [{'commit': commit}]}
+            page = {'nodes': prs, 'totalCount': len(prs), 'pageInfo': {'hasNextPage': False}}
+            return ok(json.dumps({'data': {'repository': {'pullRequests': page}}}))
         if a[:2] == ('pr', 'view'):
             p = self.prs.get(int(a[2]))
             return ok(json.dumps(self.render(p, poster))) if p else failed('no such PR')

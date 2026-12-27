@@ -50,7 +50,7 @@ does not match itself as a pattern, and the queue then refuses to start.
 | `head_check`               | no       | The required check that fails a head no lens read; it must be one of `required_checks`. The queue acts only on pull requests that are behind: without this check there is no head gate, and a push to an armed pull request that is already up to date merges unread.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                       |
 | `wait_seconds`             | no       | How long to wait for GitHub to show the updated head, and how long to keep trying to turn auto-merge back on while GitHub says a required check of that head is still queued (default 60).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                  |
 | `poll_seconds`             | no       | How often to look meanwhile (default 5).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
-| `list_limit`               | no       | How many open pull requests to read (default 50).                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
+| `list_limit`               | no       | Open pull requests per page (1–100, default 50). Both queues read every page.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               |
 | `update_when_base_was_red` | no       | `true` updates a behind pull request whose required checks failed only because the base commit they tested failed them too (section "The base was red"). Set it only when the job of every required check runs the `tested-base` action. Default `false`.                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                   |
 | `head_check_app`           | no       | The id of the GitHub App that alone posts `head_check` (the head gate, `../head-check/README.md`, "The gate"). The queue then counts only that App's newest check run of that name and ignores a job or commit status of the same name from anyone else; it skips a pull request whose gate check it cannot read. Add it only after every queue that reads this config runs a release that knows it: an older release refuses an unknown key.                                                                                                                                                                                                                                                                                                                               |
 | `head_check_dispatch`      | no       | Only beside `head_check_app`: the file name of the head gate's caller workflow in `.github/workflows` (say `head-gate.yml`), whose `workflow_dispatch` input `pr` it passes to the gate. The queue dispatches it with a pull request's number to judge its head again once the default branch's config changed ([Config changes](#config-changes)); the queue's token needs `actions: write`. Without it such a head is only told. Add it only after every queue that reads this config runs a release that knows it.                                                                                                                                                                                                                                                       |
@@ -842,6 +842,19 @@ off it prints a `::warning::` that merged branches stay. A read that fails or
 gives no clear answer is a warning too. Neither changes what the run does or
 its exit code.
 
+Both the queue and the fast lane read all pages of open pull requests before
+choosing what to do. `list_limit` still works in old configs and now sets the
+page size. A full last page counts as complete when GitHub says there is no
+next page and the number of distinct pull requests matches its count.
+
+If a page fails, a cursor stalls, a pull request appears twice or the count
+changes, the run handles the pull requests it could read once each under the
+usual rules, skips record cleanup and fails. Pages are held in memory. A run
+stopped between pages has taken no action on that list and the next run
+starts at the beginning. GitHub does not freeze the list while it is read.
+A new pull request can wait for the next run, and a closed one can still be
+in this run's list.
+
 One run looks at the open, non-draft pull requests with auto-merge on, oldest
 first (by when the pull request was opened, not when it was armed; with
 `priority_labels`, in the order of section "Priority"), and acts on the first
@@ -1041,8 +1054,8 @@ by others) is not used, and every note is read from GitHub. "Once" is per state
 file: a project that runs the queue with two `--state-file` paths gets up to one
 request per state file (still bounded); the reusable workflow refuses a run on
 any branch but the default one, whose config is the one the check reads. Each
-run that lists every open pull request (fewer than `list_limit`, the fast lane
-too) drops the keys and marks of heads that are no open pull request's head any
+run that lists every open pull request (the fast lane too) drops the keys
+and marks of heads that are no open pull request's head any
 more, and the notes of jobs no open pull request's checks link, so neither file
 grows for ever; a pull request closed and opened again at the same head can so
 get one more request per config.
@@ -1309,9 +1322,8 @@ stops one that is already updating or running its checks, and a plan in
   pull request list each run, never kept.
 - Re-arming a pull request does not move it: the order is by when it was
   opened, with or without priority.
-- A config without the key, or with `[]`: the order and the `gh pr list` call
-  are exactly those of the release before the key (the list asks for `labels`
-  only when the key names one).
+- Without the key or with `[]`, the queue keeps its usual order and leaves
+  labels out of the query. The fast lane always reads labels for its own rules.
 - A label that does not exist in the repository is not an error: the queue
   reads no label list, so no pull request carries it and it never matches. A
   typo is therefore silent, and so is a label renamed or deleted later: its

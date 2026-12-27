@@ -43,7 +43,6 @@ finished first (pr_queue.Queue.main).
 """
 import json, os, re, urllib.parse
 
-import lens
 import review_glob
 
 BASE_EVENTS = ('push', 'schedule')   # the runs of a base commit that are the base's own result (base_red)
@@ -55,8 +54,6 @@ ACTIONS_APP = 15368   # GitHub Actions' App id: the App of every workflow's chec
 # Events that name the pull requests they can change (sweep_scope): a run on one of them sweeps only those.
 SCOPED_EVENTS = ('pull_request_target', 'workflow_run', 'check_suite', 'status')
 RED = ('FAILURE', 'ERROR', 'TIMED_OUT', 'STARTUP_FAILURE', 'ACTION_REQUIRED')
-FIELDS = ('number,title,isDraft,autoMergeRequest,mergeStateStatus,createdAt,statusCheckRollup,headRefOid,'
-          'baseRefName,labels,author,url,isCrossRepository,reviewDecision')
 RECHECK = 'state,headRefOid,isDraft,autoMergeRequest,mergeStateStatus,statusCheckRollup,labels,author,reviewDecision'
 # A failed merge call that is no refusal: the head or the base moved (HTTP 409, or 405 "Base branch was modified"),
 # GitHub failed, or the call gave no answer (pr_queue.run_gh's "(stuck)").
@@ -650,19 +647,8 @@ class FastLane:
 
     def sweep(self, dry=False, env=None):
         self.q.dry = dry   # as Queue.run: only a real run writes the NOTES cache (rejudge's job notes and marks)
-        r = self.q.gh('pr', 'list', '--repo', self.repo, '--state', 'open', '--limit', str(self.cfg.list_limit),
-                      '--json', FIELDS)
-        try:
-            prs = json.loads(r.stdout) if r.returncode == 0 else None
-        except ValueError:
-            prs = None
-        if not isinstance(prs, list):
-            print(f'gh pr list failed: {r.stderr.strip()[:300] or "no JSON list"}')
-            return 1
-        if len(prs) >= self.cfg.list_limit:
-            print(f'WARNING: gh listed {len(prs)} open PRs, the list_limit: GitHub lists the newest first, so the '
-                  'oldest ones may be missing. Raise list_limit (at most 100) or close old PRs')
-        elif not dry:   # every open PR is listed: rejudge's records of heads none has any more go (prune_records)
+        prs, complete = self.q.open_prs()
+        if complete and not dry:
             self.q.prune_records(prs)
         scope = self.sweep_scope(prs, os.environ if env is None else env)
         if scope is not None:
@@ -771,4 +757,4 @@ class FastLane:
             if not dry and self.bypass(p, reds, judged):
                 merged += 1
         print(f'fast lane: {merged} merged')
-        return 0
+        return int(not complete)
