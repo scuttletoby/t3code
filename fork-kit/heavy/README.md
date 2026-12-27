@@ -221,7 +221,7 @@ its scope as a job).
   git checkout, as `file:<repository>:<script>` (for example `file:shop:engine.test.js`), whatever its other
   arguments. A step keeps its own last 20 peaks in `peaks.json`, next
   to its kind's (every run still goes into the kind's history too). A step's peak is the job's need from the
-  kernel's `memory.peak` (its high-water mark, so a spike between two samples counts), at least the highest sample.
+  kernel's `memory.peak` (a new high can reveal a spike between samples), at least the highest sample.
   Once one of a step's last 20 runs exited 0 by itself with such a figure, that step reserves its own highest peak
   x 1.15, rounded up to 128 MB, **below the start value too**, with the same `maxPercent` and budget caps; a new step, or one
   with only failed or stopped runs (they may have ended before their real peak) or runs without `memory.peak` (an
@@ -244,12 +244,8 @@ its scope as a job).
 - **Sampling limits:** a spike shorter than a second can be missed, and a job that is killed for memory is seen at its
   last sample, not at the moment it was killed. That is why a kind's reservation keeps a margin and never drops
   under the start value: set the start value from a real peak, not a typical run. A step may drop under it because
-  it learns from the kernel's `memory.peak`, which keeps those spikes, and only from a run that has that figure.
-  Two cases still come out a little low for a step (see "What the need can miss"): a spike shorter than a second
-  right after which file cache grows by about as much (the cache hides the drop from the spike), and growth in the
-  last second before the scope ends (its `memory.peak` is gone by heavy's last look). Both are rare and small, the
-  highest of the last 20 runs covers them once one run's look sees the spike, and the slice's
-  `memory.high`/`memory.max` still stop a real overrun.
+  it learns only from a successful run with a kernel high-water mark. The highest of the last 20 runs covers a
+  spike once one run sees it. See [Measured need](#measured-need-and-the-capacity-front) for the sampling limits.
 - **When it fits:** reservation <= budget - used - owed, and <= MemAvailable - `vmReserveMb` - owed, the slice is
   not under memory pressure, and swap free is at least `swapFreeMinMb` or, short of that, the machine's memory
   pressure level is ok by the capacity rule (the level `heavy facts` and t3-capacity give, with its hold-down: one
@@ -635,9 +631,10 @@ runs, stopped ones included, always count.
 **Recording.** `heavy --measure <kind> <command>` (and `heavy --kind <kind> ...`, which queues; `--measure` there
 names another kind for the record) looks at the job's scope every second while it runs (every 0.2 s until the
 scope is seen). Each look reads `memory.current`, `memory.peak` (the kernel's high-water mark since the scope
-began) and `used` (what the queue counts: `memory.current` less file cache the kernel can drop, at least the anon
-memory, plus swap). The job's **need** is the highest, over all looks, of `used + (memory.peak - memory.current)`:
-what it holds that cannot be dropped, plus how far above its current size it ever was. When the command ends one
+began) and `used` (what the queue counts, including swap, after subtracting reclaimable cache and slab using
+`memory.stat`). The job's **need** is at least the highest `used`. The first time heavy sees a new high, it also
+counts `used + max(0, memory.peak - memory.current)` at that look. If a later look sees the same high and less
+cache, the drop adds nothing. With no matching sample, heavy keeps the full new high. When the command ends one
 line is appended to `~/.local/state/heavy/measured.jsonl` (the home folder comes from the password database, not
 `$HOME`; `HEAVY_STATE_DIR` names another absolute folder for `--measure`, for tests):
 
@@ -655,6 +652,8 @@ name and explain the job are in [The log files](#the-log-files).
 
 - growth after the last look: the scope's files fail with `ENODEV` as soon as its last process ends, so up to one
   second at the very end of a job;
+- a spike between looks below an earlier high that included cache. The kernel reports only the lifetime high.
+  Likewise, cache that grows and drops between looks can look like a spike if it sets a new high.
 - a spike followed by growth of droppable file cache before the next look: the need subtracts the cache held at
   that look, so it is short of the spike by the cache that grew after it (`memory.peak` counts anon memory and
   file cache together; the kernel keeps no peak of anon memory alone);

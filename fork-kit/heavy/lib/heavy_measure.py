@@ -7,10 +7,11 @@
 Recording: a job run with --measure (or queued with --kind, unless --measure names another kind) has its scope
 looked at every second while it runs (every 0.2 s until the scope is seen). Each look reads memory.current,
 memory.peak (the kernel's high-water mark since the scope began) and `used` (memory.current less file cache the
-kernel can drop, at least its anon, plus its swap). The job's `need` is the highest over all looks of
-used + (memory.peak - memory.current): a spike between two looks still counts, less only the droppable file cache
-that grew after it. The scope's files are gone (ENODEV) as soon as its last process ends, so growth after the last
-look (under a second) is missed. When the command ends one JSON line goes to ~/.local/state/heavy/measured.jsonl
+kernel can drop, plus swap). The job's need is at least its highest used. Only when the kernel reports a new
+high do we add the gap above current to that look's used, to catch a spike between looks. An old high includes
+cache the kernel may since have dropped. The scope's files are gone (ENODEV) as soon as its last process ends,
+so growth after the last look (under a second) is missed. When the command ends one JSON line goes to
+~/.local/state/heavy/measured.jsonl
 (the user's home from the password database; HEAVY_STATE_DIR names another folder for --measure, for tests): the
 kind, usedMb, peakMb, needMb, how long it ran, how it ended (exited or stopped) and its exit code, and what joins and
 explains it (README, What a row holds): the call's id, as in waits.log, its program, step, repository and commit,
@@ -428,9 +429,7 @@ class Measurer:
                 self.highs.pop(0)
 
     def _look(self):
-        """One look: memory.current, then memory.peak, then `used` (in this order a figure read later is never the
-        smaller for it). The job's need at this look is used + (peak - current): what it holds now that cannot be
-        dropped, plus how far it was above its current size at its high-water mark."""
+        """Use the cache reported at the first sight of each new high."""
         try:
             cg = self.box.folder(self.scope)
             if cg is None and self.tries < FIRST_TRIES:
@@ -443,16 +442,21 @@ class Measurer:
                     self.peak_fd = os.open(os.path.join(cg, 'memory.peak'), os.O_RDONLY | os.O_CLOEXEC)
                     self.current_fd = os.open(os.path.join(cg, 'memory.current'), os.O_RDONLY | os.O_CLOEXEC)
                 except OSError:
-                    pass                # no scope yet, or a kernel without memory.peak: `used` alone
-            current = _read_int(self.current_fd) if self.current_fd is not None else None
-            peak = _read_int(self.peak_fd) if self.peak_fd is not None else None     # None once the scope is gone
-            if peak:
-                self.peak = max(self.peak, peak)
+                    pass  # no scope yet, or a kernel without memory.peak: `used` alone
+            peak = _read_int(self.peak_fd) if self.peak_fd is not None else None  # None once the scope is gone
+            new_high = peak and peak > self.peak
+            current = _read_int(self.current_fd) if new_high and self.current_fd is not None else None
             used = self.used_of(cg)
-            if used:
+            if used is not None:
                 self.used = max(self.used, used)
-                above = peak - current if peak and current is not None and peak > current else 0
-                self.need = max(self.need, used + above)
+                self.need = max(self.need, used)
+            if new_high:
+                self.peak = peak
+                # A later drop in current may just be eviction. Count this gap once. Without a matching
+                # sample we cannot discount any cache. A cache-only sample rounds up to the smallest
+                # booking: a missing need would make history readers fall back to the raw peak.
+                estimate = peak if current is None or used is None else used + max(0, peak - current)
+                self.need = max(self.need, estimate, 1)
             self.cpu_s = max(self.cpu_s, _cpu_seconds(cg))
             outside = (self.containers() if self.containers is not None else 0) or 0
             self.outside = max(self.outside, outside)
@@ -475,11 +479,11 @@ class Measurer:
 
     def _hand_on(self):
         """Give the queue's sampler the command's status (a step learns only from a run that exited 0) and this
-        job's need from the kernel's memory.peak, which keeps a spike between two of the sampler's looks."""
+        job's need including new highs between two of the sampler's looks."""
         self.inner.status = self.status
         if not self.done:
             self._look()
-        self.inner.peak = max(self.inner.peak, self.need, self.used)
+        self.inner.peak = max(self.inner.peak, self.need)
         self.inner.high_water = bool(self.peak)
 
     def _append(self, end):
@@ -499,7 +503,7 @@ class Measurer:
             code = None
         rec = {'v': VERSION, 'at': _iso(self.now()), 'kind': self.kind, 'end': end,
                'seconds': round(self.monotonic() - self.start, 1), 'code': code,
-               'usedMb': mb(self.used), 'peakMb': mb(self.peak), 'needMb': mb(max(self.need, self.used))}
+               'usedMb': mb(self.used), 'peakMb': mb(self.peak), 'needMb': mb(self.need)}
         if rec['usedMb'] is None and rec['peakMb'] is None:
             return                      # the scope was never seen (a very short job): nothing to learn
         more = dict(self.row, cpuS=round(self.cpu_s, 2) or None, endMb=mb(self.last),

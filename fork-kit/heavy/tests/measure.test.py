@@ -602,13 +602,46 @@ class Recording(Base):
         records, _ = self.m.read_history(self.state)
         self.assertEqual([(r['kind'], r['usedMb'], r['peakMb'], r['end']) for r in records],
                          [('node-tests', 400, 450, 'exited')])
-        self.assertEqual(records[0]['needMb'], 450)         # at the last look: used 200 + (peak 450 - current 200)
+        self.assertEqual(records[0]['needMb'], 450)  # when the peak rose: used 400 + (450 - 400)
+
+    def test_dropping_cache_does_not_turn_an_old_peak_into_a_spike(self):
+        inner = FakeInner()
+        m = self.measurer(inner)
+        self.scope(300, 5000, current_mb=5000)
+        m.sample()
+        self.scope(390, 5000, current_mb=390)  # cache gone, more held, same high-water mark
+        m.sample()
+        self.scope(200, 5000)
+        m.record()
+        records, _ = self.m.read_history(self.state)
+        self.assertEqual([(r['usedMb'], r['peakMb'], r['needMb']) for r in records], [(390, 5000, 390)])
+        self.assertEqual(inner.peak, 390 * MB)
+
+    def test_cache_alone_does_not_fall_back_to_the_raw_peak(self):
+        m = self.measurer()
+        self.scope(0, 5000, current_mb=5000)
+        m.sample()
+        m.record()
+        records, _ = self.m.read_history(self.state)
+        self.assertEqual(records[0]['needMb'], 1)  # smallest positive amount in the history
+
+    def test_a_new_high_without_a_matching_sample_keeps_the_whole_spike(self):
+        m = self.measurer()
+        folder = self.scope(100, 100)
+        m.sample()
+        self.scope(100, 900)
+        os.unlink(os.path.join(folder, 'used'))
+        m.record()
+        records, _ = self.m.read_history(self.state)
+        self.assertEqual(records[0]['needMb'], 900)
 
     def test_the_peak_seen_while_the_scope_lived_is_kept_after_it_is_gone(self):
         m = self.measurer()
         folder = self.scope(100, 300)
         m.sample()
         self.scope(150, 900, current_mb=250)    # a spike between two looks: the kernel's high-water mark keeps it
+        m.sample()
+        self.scope(120, 900)                    # dropping the cache cannot change the spike we already counted
         m.sample()
         shutil.rmtree(folder)                   # the scope is gone when heavy records: its files fail (ENODEV)
         real = self.m._read_int
