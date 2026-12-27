@@ -231,8 +231,8 @@ it.effect("a busy thread keeps one line for the latest PR state and one for the 
             : [{ kind: "checks-failed", failed: [check] }],
       };
       const input = { number: 7, url, baseBranch: "main", headSha: next.headSha, report };
-      yield* orchestrator.dispatch({
-        type: "thread.pull-request-watch.sync",
+      const sync = {
+        type: "thread.pull-request-watch.sync" as const,
         commandId: CommandId.make(state),
         threadId,
         ...key,
@@ -250,7 +250,11 @@ it.effect("a busy thread keeps one line for the latest PR state and one for the 
                 includesRemarks: state === "conflict",
               }),
         },
-      });
+      };
+      yield* orchestrator.dispatch(sync);
+      const folded = yield* queued();
+      yield* orchestrator.dispatch(sync);
+      assert.deepEqual(yield* queued(), folded);
       if (state === "conflict")
         assert.deepEqual(yield* delivery.deliver(wait), { type: "delivered" });
       const messages = yield* queued();
