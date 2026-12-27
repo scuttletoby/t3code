@@ -9,13 +9,14 @@ reboot (empty folders), old-format or garbled tickets, two callers at the same i
 admission and clean-up rule in a copy of lib/heavy_queue.py and shows the test for that rule fails.
 """
 import contextlib, ctypes, errno, fcntl, importlib.machinery, importlib.util, io, json, math, os, shutil, signal
-import subprocess, sys, tempfile, threading, time, types, unittest
+import shlex, subprocess, sys, tempfile, threading, time, types, unittest
 from unittest import mock
 
 KIT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QUEUE = os.path.join(KIT, 'lib', 'heavy_queue.py')
 SWEEP = os.path.join(KIT, 'lib', 'heavy_sweep.py')
 HEAVY = os.path.join(KIT, 'bin', 'heavy')
+INSTALLER = os.path.join(KIT, 'sbin', 'heavy-install')
 MEASURE = os.path.join(KIT, 'lib', 'heavy_measure.py')
 MB = 1 << 20
 SLICE_CG = '/user.slice/user-1.slice/user@1.service/heavy.slice'
@@ -1177,6 +1178,163 @@ class QueueTests(unittest.TestCase):
         self.assertIn('big (3072 MB) was passed 1 time (passLimitJobs 1); nothing passes it', why)
         status = hq.status(q)['jobs'][1]
         self.assertEqual((status['passed'], status['reserved']), (1, 'was passed 1 time (passLimitJobs 1)'))
+
+    def installed_kits(self):
+        """#2886: an install's folders in the test's folder: versions/old, a copy of this kit by heavy-install's own
+        copy, its bin/heavy loaded as a module, and kit(name, free) for versions/<name>, whose `heavy facts` answers
+        free (or busy, exit 75) and notes each call. Returns (base, old module, kit, calls)."""
+        base = os.path.join(self.host.dir, 'libexec')
+        versions = os.path.join(base, 'versions')
+        os.makedirs(versions)
+        load_module('heavy_install_kits', INSTALLER).copy_tool(KIT, 'old', versions=versions)
+        old = load_module('heavy_old_kit', os.path.join(versions, 'old', 'bin', 'heavy'))
+        calls = os.path.join(self.host.dir, 'calls')
+        body = ('import datetime, json, sys; at = datetime.datetime.now(datetime.timezone.utc).isoformat(); '
+                'free = sys.argv[1] == "free"; print(json.dumps({"v": 1, "free": free, "at": at, "notes": [], '
+                '"reason": "test", "level": "ok"})); sys.exit(0 if free else 75)')
+
+        def kit(name, free):
+            os.makedirs(os.path.join(versions, name, 'bin'))
+            path = os.path.join(versions, name, 'bin', 'heavy')
+            with open(path, 'w') as f:
+                f.write(f'#!/bin/sh\necho {name} >> {shlex.quote(calls)}\nexec "{sys.executable}" -I -c '
+                        f'{shlex.quote(body)} {"free" if free else "busy"}\n')
+            os.chmod(path, 0o755)
+
+        return base, old, kit, calls
+
+    def test_a_waiter_asks_the_kit_installed_now_and_keeps_its_place(self):
+        """#2886: a waiter keeps the code of the kit it started with while each look reads the machine file again, so
+        a key a newer kit added (heavy.capacity.mode) made an older waiter's check fail at every look, for good. Its
+        check now asks the kit installed at that look: through two replacements both waiters keep their tickets and
+        their order, and none asks the kit it started with."""
+        hq = self.hq()
+        base, old, kit, calls = self.installed_kits()
+        current = os.path.join(base, 'current')
+        kit('new', False)                               # installed while they wait: the machine is busy
+        kit('newer', True)
+        kit('newest', True)
+        os.symlink('versions/new', current)
+        hold = os.path.join(self.host.dir, 'facts')
+        os.mkdir(hold, 0o700)
+        env = {k: v for k, v in os.environ.items() if k != 'HEAVY_CHECK_HEAVY'}
+        env.update(HEAVY_TESTING='1', HOME=self.host.dir, HEAVY_FACTS_CACHE=os.path.join(hold, 'facts.json'),
+                   HEAVY_HOLD_NOW_MS=str(DAY * 1000))
+        own = os.path.join(base, 'versions', 'old', 'bin', 'heavy')
+
+        def switch(name):
+            os.environ['HEAVY_HOLD_NOW_MS'] = str(int(os.environ['HEAVY_HOLD_NOW_MS']) + 60_000)  # past the NOT OK
+            os.symlink(f'versions/{name}', current + '.new')
+            os.replace(current + '.new', current)       # as heavy-install switches it: one rename
+
+        def asked():
+            with open(calls) as f:
+                return f.read().split()
+
+        with mock.patch.dict(os.environ, env, clear=True):
+            q = hq.Queue(self.host.box, self.cfg, now=self.clock.now, sleep=self.clock.sleep,
+                         monotonic=self.clock.monotonic, out=self.lines.append, capacity=old.capacity_check())
+            a, b = self.other('a', 3072), self.other('b', 3072)     # one fits the 4608 MB budget at a time
+            for t in (a, b):
+                with q:
+                    ok, why, fig = q.look(t)
+                self.assertFalse(ok)
+                self.assertIn('not now (test)', why)
+            self.assertEqual(asked(), ['new', 'new'])
+            switch('newer')
+            with q:
+                ok, why, fig = q.look(a)
+            self.assertTrue(ok, why)
+            self.assertEqual((fig['position'], asked()[-1]), (1, 'newer'))
+            a.data['state'] = 'admitted'
+            q.write(a)
+            with q:
+                ok, why, fig = q.look(b)
+            self.assertFalse(ok, 'a runs: no room for b yet')
+            self.assertEqual(fig['position'], 1)
+            switch('newest')
+            hq.close(a)                                 # a ended
+            with q:
+                ok, why, fig = q.look(b)
+            self.assertTrue(ok, why)
+            self.assertEqual(asked()[-1], 'newest')
+            self.assertEqual([t.name for t in self.live()], [b.name], 'b keeps the ticket it started with')
+            # current gone, or naming no kit: the waiter's own kit is the one there is
+            hf = old.facts_module()
+            self.assertNotEqual(hf.installed_heavy(), os.path.realpath(own))
+            os.makedirs(os.path.join(base, 'versions', 'empty'))
+            switch('empty')
+            self.assertEqual(hf.installed_heavy(), os.path.realpath(own))
+            os.unlink(current)
+            self.assertEqual(hf.installed_heavy(), os.path.realpath(own))
+
+    def test_a_waiter_whose_check_gives_an_error_never_starts_and_holds_nobody(self):
+        """#2886: an older kit's waiter whose check refused a newer machine-file key said "not now" at every look and,
+        past the pass limit, held every job behind it for half an hour. An error is no answer: it never starts on one
+        (a broken safety setting still refuses), and nobody waits for it. A real "no" still holds the queue (#2742)."""
+        hq = self.hq()
+        error = (False, "heavy facts: exit 1 (MachineFileError: heavy.capacity: unknown key 'mode')", None, None,
+                 None, False, {}, 'error')
+        answer = [error]
+        self.other('running', 1000, 'admitted', scope='heavy-run.scope')
+        self.host.set_scope('heavy-run.scope', 1000)
+        self.host.set_slice(used_mb=1000)
+        q = hq.Queue(self.host.box, self.cfg, now=self.clock.now, sleep=self.clock.sleep,
+                     monotonic=self.clock.monotonic, out=self.lines.append,
+                     capacity=lambda kind, mb, step=None: answer[0])
+        old = self.other('old', 3072, since=self.clock.now() - 601)    # past passLimitSeconds (600), and it fits
+        with q:
+            ok, why, fig = q.look(old)
+        self.assertFalse(ok, 'an error is never a yes')
+        self.assertIsNone(fig['reserved'])
+        self.assertIn("unknown key 'mode'", self.live()[1].data['checkError'])
+        self.assertTrue(self.decide(512, keep=False)[0], 'a job that fits does not wait for it')
+        answer[0] = (False, 'busy', 'ok', None)
+        with q:
+            q.look(old)
+        self.assertIsNone(self.live()[1].data['checkError'])
+        ok, why, _ = self.decide(512, keep=False)
+        self.assertFalse(ok)
+        self.assertIn('old (3072 MB) has waited past the pass limit; nothing passes it', why)
+
+        def broken(kind, mb, step=None):
+            raise OSError('no such kit')
+        q.capacity = broken
+        with q:
+            self.assertFalse(q.look(old)[0])
+        self.assertEqual(self.live()[1].data['checkError'], 'OSError: no such kit')
+        self.assertTrue(self.decide(512, keep=False)[0])
+
+    def test_heavy_queue_and_the_self_check_name_older_kits_and_check_errors(self):
+        """#2886: the self-check and `heavy facts` were clean while the queue stood still: only the waiters' own output
+        showed the error. `heavy queue` and the self-check name each waiter of another kit (a ticket of a kit before
+        #2886 names none) and each whose check gives an error, which never starts while it does."""
+        hq = self.hq()
+        self.other('mine', 1000)
+        for name, data in (('before', {'kit': None}), ('other', {'kit': '/x/versions/0a1b2c3d',
+                                                                  'checkError': 'heavy facts: exit 1 (broken)'})):
+            t = self.other(name, 1000)
+            t.data.update(data)
+            if t.data['kit'] is None:
+                del t.data['kit']
+            self.q.write(t)
+        rows = {r['kind']: r for r in hq.status(self.q)['jobs']}
+        self.assertEqual({k: (r['olderKit'], r['checkError']) for k, r in rows.items()},
+                         {'mine': (None, None), 'before': ('an older kit', None),
+                          'other': ('kit 0a1b2c3d', 'heavy facts: exit 1 (broken)')})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            hq.queue_main(self.q, [])
+        self.assertIn('    runs kit 0a1b2c3d, not the one installed now', out.getvalue())
+        self.assertIn('    its capacity check gives an error, not an answer: heavy facts: exit 1 (broken)',
+                      out.getvalue())
+        lines, problems = hq.waiter_notes(self.host.queue_root)
+        self.assertEqual(lines, ['heavy.slice: waiting before (1000 MB, pid %d) runs an older kit, not the one '
+                                 'installed now' % os.getpid(),
+                                 'heavy.slice: waiting other (1000 MB, pid %d) runs kit 0a1b2c3d, not the one '
+                                 'installed now' % os.getpid()])
+        self.assertEqual(problems, ['heavy.slice: waiting other (1000 MB, pid %d): its capacity check gives an '
+                                    'error, not an answer: heavy facts: exit 1 (broken)' % os.getpid()])
 
     def test_past_the_pass_limit_no_job_of_another_slice_passes_while_a_job_runs(self):
         """#2624: the pass limit was kept per slice, but every slice's jobs share the machine's memory: jobs of one
@@ -2706,8 +2864,10 @@ MUTATIONS = {
                                                   'test_a_ci_job_is_not_held_by_an_agent_job_past_its_pass_limit_until_the_bound'),
     'the pass limit': ('if aged and holding_helps(t, shares):', 'if False:',
                        'test_a_small_job_passes_a_big_one_until_the_pass_limit'),
-    'the pass count': ("'passed': len(passers)}", "'passed': 0}",
+    'the pass count': ("'passed': len(passers),", "'passed': 0,",
                        'test_a_job_passes_a_refused_big_one_until_it_is_reserved_and_holding_helps'),
+    'a check error holds nobody': ("        if t.data.get('checkError'):\n            return None\n", '',
+                                   'test_a_waiter_whose_check_gives_an_error_never_starts_and_holds_nobody'),
     'holding helps only when the end covers the capacity shortfall': (
         'return type(short) is not int or short <= 0 or back >= short * MB', 'return True',
         'test_a_job_passes_a_refused_big_one_until_it_is_reserved_and_holding_helps'),
