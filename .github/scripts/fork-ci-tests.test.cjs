@@ -2518,7 +2518,7 @@ test("the tooling tests: parts' tests and the fork's own runs, never upstream's 
   ]);
 });
 
-test("both jobs shadow exactly the original selection, even unmapped tests, and record their old parts", () => {
+test("both jobs execute the shared split exactly once, including unmapped tests and pins", () => {
   const kit = "fork-kit/a.test.sh";
   const action = "fork-ci/b.test.sh";
   const unmapped = "fork-ci/unmapped.test.sh";
@@ -2548,42 +2548,61 @@ test("both jobs shadow exactly the original selection, even unmapped tests, and 
   ].join("\n");
   const selection = [kit, action, unmapped, script, own];
   const parts = ["fork-kit/", "fork-ci/", ".github/scripts/fork-fleet-walls"];
-  const observe = (job, args, attempt) => {
+  const split = {
+    v: 1,
+    attempt: 1,
+    selection: JSON.stringify(selection),
+    mode: "balanced",
+    ordinary: [kit, action, unmapped, script, "fork-ci/other.test.sh"].sort(),
+    moved: [kit],
+  };
+  const observe = (job, attempt, plan) => {
+    const args = job === "workflows" ? parts.map((p) => "!" + p) : parts;
     const { run, records, cleanup } = runRecording(tests, args, list, {
       GITHUB_JOB: job,
       GITHUB_RUN_ATTEMPT: attempt,
-      FORK_CI_TEST_SELECT: JSON.stringify(selection),
+      FORK_CI_TEST_SELECT: split.selection,
+      FORK_CI_TEST_SPLIT: JSON.stringify(plan),
     });
     try {
       assert.equal(run.status, 0, run.stdout + run.stderr);
-      const shadow = JSON.parse(run.stdout.match(/^Tooling shadow (.+)$/m)[1]);
       const [part] = Object.values(readRecords(records));
       const actual = part.results.map((r) => r.key).toSorted();
       assert.deepEqual(part.owed, actual);
-      assert.equal(shadow.attempt, Number(attempt));
-      return { shadow, actual };
+      assert.deepEqual(part.split, plan);
+      return actual;
     } finally {
       cleanup();
     }
   };
-  const left = observe("tooling_tests", parts, "1");
-  const right = observe(
-    "workflows",
-    parts.map((p) => "!" + p),
-    "2",
-  );
-  assert.deepEqual(left.actual, [kit, action, unmapped].toSorted());
-  assert.deepEqual(right.actual, [script]);
-  assert.deepEqual(right.shadow, { ...left.shadow, attempt: 2 });
-  const { tooling_tests, workflows, pinned } = left.shadow;
-  assert.deepEqual(pinned, [unmapped]);
-  // The unweighted pin charges tooling 10 s first, more than the script's 5 s.
-  assert.deepEqual(workflows.files, [kit, script]);
-  // Compare arrays, not sets: the real two calls supply the independent list, including multiplicity.
+  const left = observe("tooling_tests", "1", split);
+  const right = observe("workflows", "2", split);
+  assert.deepEqual(left, [action, unmapped].sort());
+  assert.deepEqual(right, [kit, script].sort());
+  const fixed = { ...split, mode: "fixed", moved: [] };
   assert.deepEqual(
-    [...tooling_tests.files, ...workflows.files].sort(),
-    [...left.actual, ...right.actual].sort(),
+    [...left, ...right].sort(),
+    [...observe("tooling_tests", "1", fixed), ...observe("workflows", "1", fixed)].sort(),
   );
+  for (const bad of [
+    null,
+    { ...split, moved: [unmapped] },
+    { ...split, ordinary: [] },
+    { ...split, selection: "all" },
+    { ...split, attempt: 3 },
+  ]) {
+    const { run, cleanup } = runRecording(tests, parts, list, {
+      GITHUB_JOB: "tooling_tests",
+      FORK_CI_TEST_SELECT: split.selection,
+      FORK_CI_TEST_SPLIT: JSON.stringify(bad),
+    });
+    try {
+      assert.notEqual(run.status, 0);
+      assert.match(run.stderr, /Re-run all jobs/);
+    } finally {
+      cleanup();
+    }
+  }
 });
 
 test("a selection runs only its tests of the part; records keep every test and the selected ones", () => {
