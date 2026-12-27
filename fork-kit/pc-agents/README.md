@@ -486,6 +486,19 @@ Until they are there, every run refuses (exit 2), deletes nothing, and the unit 
 unit-watch's alert where it runs). Its log is the tool's own, under the agent's home. Remove the key and run setup:
 the units go, the settings and the log stay.
 
+## Running heavy on WSL
+
+On WSL the T3 service delegates memory control below its own cgroup. Use systemd with `DelegateSubgroup`
+support (as on Ubuntu 24.04) and cgroup v2. T3 and the agents start in `heavy-agents`, leaving the service
+root empty. [heavy](../heavy/README.md#inside-a-delegated-service) can put jobs in sibling groups. Only this
+service's subtree is writable. The service's own CPU and memory limits remain root's, including changes by
+`giveWay`. Stopping T3 ends every job. The agent's user manager stays masked. No Docker service is needed.
+
+After updating the kit, rerun setup and check the walls. Install heavy separately without a user timer.
+From a T3 terminal, check `heavy --self-check`, `heavy facts --fresh` (full tier), `heavy queue --json` and
+`heavy --kind test -- cat /proc/self/cgroup`. The last path must be under the same service's `heavy.slice`.
+The separate `as-agent` helper has no delegation. Plain Linux units are unchanged.
+
 ## Give way (opt-in)
 
 For a PC its people also play on: `"giveWay": { "cpuQuota": "50%" }` in the machine file's `pc-agents` section (less
