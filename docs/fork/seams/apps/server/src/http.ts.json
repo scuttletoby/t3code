@@ -1,0 +1,11 @@
+{
+  "why": "Web-only updates (#3042): a newer build's web files are served beside a running server. The static file handler gets one more wrapper, from the fork file fork/liveWeb.ts, which hands it the folder to serve through ServerConfig. One import and one argument; with no link in the base dir's runtime folder the handler runs as upstream's. Drop both when upstream can swap web files by itself.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { serveLiveWeb } from \"./fork/liveWeb.ts\"; // Fork: web-only updates",
+      "serveLiveWeb(loadImmutableBuildAssets), // Fork: web-only updates"
+    ]
+  }
+}

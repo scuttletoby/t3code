@@ -51,7 +51,7 @@ class Install(fx.FakeHost):
         self.assertIn('[Unit]\nOnFailure=\n', mask)        # the same file name: it replaces the drop-in for the scan
         self.assertEqual(os.path.basename(UNITS[2]), os.path.basename(UNITS[3]))
         self.assertIn('Unit=unit-watch@timer.service\n', timer)
-        self.assertIn('OnUnitActiveSec=2min\n', timer)
+        self.assertIn('OnUnitActiveSec=5min\n', timer)
         self.assertEqual(self.run_main('self-check')[0], 0)
 
     def test_runs_again_and_changes_nothing(self):

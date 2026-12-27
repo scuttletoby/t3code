@@ -50,7 +50,7 @@ refuses any job but the run and attempt its runner was made for, or one that bre
 Runner.Worker, so no later step runs, `if: always()` ones included.
 Standard library only: a fleet host copies this file and CONFIG, nothing else.
 """
-import argparse, calendar, hashlib, http.client, json, os, re, secrets, signal, socket, subprocess, sys, tempfile, time
+import argparse, atexit, calendar, hashlib, http.client, json, os, re, secrets, signal, socket, subprocess, sys, tempfile, time
 import urllib.error, urllib.parse, urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -1053,23 +1053,97 @@ class ETagCache:
         return gone
 
 
-def journal_response(status, headers, route):
+SUMMARY_304_EVERY = 300   # seconds between a dispatcher's 304 summary lines to the journal
+
+
+def _send_journal(row):
+    """Send one JSON telemetry row to /dev/log. A missing or busy journal cannot block a request."""
+    if not os.environ.get('JOURNAL_STREAM'):
+        return
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.setblocking(False)
+            sock.sendto(b'<14>fork-github: ' + json.dumps(row).encode(), '/dev/log')
+    except (AttributeError, OSError, TypeError, ValueError):
+        pass
+
+
+def journal_response(status, headers, route, caller='fleet', now=time.time):
     """Fixed labels and numeric counters only. A missing or busy journal cannot block a request."""
     if not os.environ.get('JOURNAL_STREAM'):
         return
     try:
-        row = {'t': time.time(), 'k': 'rest', 'u': 'fleet', 'route': route, 'status': status}
+        row = {'t': now(), 'k': 'rest', 'u': caller, 'route': route, 'status': status}
         if (headers or {}).get('x-ratelimit-resource') == 'core':
             row['resource'] = 'core'
         for key in ('limit', 'remaining', 'used', 'reset'):
             value = (headers or {}).get('x-ratelimit-' + key)
             if value and str(value).isascii() and str(value).isdigit():
                 row[key] = int(value)
-        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
-            sock.setblocking(False)
-            sock.sendto(b'<14>fork-github: ' + json.dumps(row).encode(), '/dev/log')
+        _send_journal(row)
     except (AttributeError, OSError, TypeError, ValueError):
         pass
+
+
+class Summary304:
+    """Rolls free cached 304 responses into one fork-github summary line per `every` seconds (default 5 min),
+    with counts per caller and per (caller, route, resource, reset). Flush on stop so the last window is not lost."""
+
+    def __init__(self, caller='fleet', every=SUMMARY_304_EVERY, now=time.time):
+        self.caller = caller
+        self.every = every
+        self.now = now
+        self.counts = {}
+        self.since = None
+
+    def record(self, caller, route, headers=None, t=None):
+        t = self.now() if t is None else t
+        resource = 'core' if (headers or {}).get('x-ratelimit-resource') == 'core' else None
+        raw_reset = (headers or {}).get('x-ratelimit-reset')
+        reset = int(raw_reset) if raw_reset and str(raw_reset).isascii() and str(raw_reset).isdigit() else None
+        if self.since is None:
+            self.since = t
+        key = (caller, route, resource, reset)
+        self.counts[key] = self.counts.get(key, 0) + 1
+        self.flush(force=False, t=t)
+
+    def flush(self, force=False, t=None):
+        if not self.counts:
+            self.since = None
+            return False
+        t = self.now() if t is None else t
+        since = t if self.since is None else self.since
+        if not force and 0 <= t - since < self.every:
+            return False
+        pending = self.counts
+        self.counts = {}
+        self.since = None
+        if not os.environ.get('JOURNAL_STREAM'):
+            return False
+        callers = {}
+        entries = []
+        for (caller, route, resource, reset), count in sorted(
+            pending.items(), key=lambda kv: (kv[0][0], kv[0][1], kv[0][2] or '', kv[0][3] or 0)
+        ):
+            callers[caller] = callers.get(caller, 0) + count
+            entry = {'u': caller, 'route': route, 'count': count}
+            if resource:
+                entry['resource'] = resource
+            if reset is not None:
+                entry['reset'] = reset
+            entries.append(entry)
+        row = {
+            't': t,
+            'k': 'rest-304-summary',
+            'u': self.caller,
+            'status': 304,
+            'since': since,
+            'total': sum(callers.values()),
+            'callers': callers,
+            'entries': entries,
+        }
+        _send_journal(row)
+        return True
 
 
 class Tally:
@@ -1080,8 +1154,11 @@ class Tally:
 
 
 class GitHub:
-    def __init__(self, token, repo, cache=None, tally=None):
+    def __init__(self, token, repo, cache=None, tally=None, caller='fleet', summary_304=None, now=time.time):
         self.token, self.repo, self.cache, self.tally = token, repo, cache, tally
+        self.caller = caller
+        self.now = now
+        self.summary_304 = summary_304 if summary_304 is not None else Summary304(caller=caller, now=now)
 
     def call(self, path, method='GET', data=None):
         """path: below /repos/<repo>/, or from the API's root when it starts with /. With a cache, a GET asks with
@@ -1104,15 +1181,16 @@ class GitHub:
             route = 'actions/jobs'
         try:
             with urllib.request.urlopen(req, timeout=30) as r:
-                journal_response(getattr(r, 'status', 200), r.headers, route)
+                journal_response(getattr(r, 'status', 200), r.headers, route, caller=self.caller, now=self.now)
                 got, etag = r.read(), r.headers.get('ETag')
         except urllib.error.HTTPError as e:
-            journal_response(e.code, e.headers, route)
             if e.code == 304 and stored:
+                self.summary_304.record(self.caller, route, e.headers)
                 if self.tally:
                     self.tally.free += 1
                 self.cache.touch(url)
                 return json.loads(stored[1])
+            journal_response(e.code, e.headers, route, caller=self.caller, now=self.now)
             if self.tally:
                 self.tally.counted += 1
             raise   # a 304 to a request that sent no ETag is no answer: the pass stops, the next one reads in full
@@ -2594,32 +2672,56 @@ def cmd_dispatch(cfg, args, sleep=time.sleep, now=time.time):
     locks = take_locks(args.lock_dir, names)
     cache = ETagCache(os.path.join(args.lock_dir, 'github-cache'))
     tally = Tally(now())
-    gh = GitHub(token, cfg['repository'], cache=cache, tally=tally)
+    summary_304 = Summary304(now=now)
+    gh = GitHub(token, cfg['repository'], cache=cache, tally=tally, summary_304=summary_304, now=now)
     hosts = {p['name']: Host(p) for p in launched(cfg) if p['name'] in names}
     state = new_state()
-    while True:
-        try:
-            dispatch_pass(cfg, gh, hosts, state)
-        except (*TROUBLE, HostError) as e:
-            say_stopped(state, e, args.token_file, now())
+
+    def flush_on_exit():
+        summary_304.flush(force=True)
+
+    atexit.register(flush_on_exit)
+    prev_sigterm = None
+    sigterm_installed = False
+    try:
+        prev_sigterm = signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+        sigterm_installed = True
+    except ValueError:
+        pass
+    try:
+        while True:
+            try:
+                dispatch_pass(cfg, gh, hosts, state)
+            except (*TROUBLE, HostError) as e:
+                say_stopped(state, e, args.token_file, now())
+                if args.once:
+                    return 1
+            else:
+                say_through(state)
+            summary_304.flush(force=False, t=now())
+            say_calls(tally, cache, names, now())
             if args.once:
-                return 1
-        else:
-            say_through(state)
-        say_calls(tally, cache, names, now())
-        if args.once:
-            for fd in locks:
+                return 0
+            sleep(cfg['dispatch']['every_seconds'])
+            now_marks = file_marks(watched)
+            if now_marks != marks:
+                changed = [path for path, a, b in zip(watched, marks, now_marks) if a != b]
+                say(f'fork-fleet: {", ".join(changed)} changed since this dispatcher started: it exits so that its unit '
+                    '(Restart=always) starts it again with the new files')
+                return 0
+    finally:
+        summary_304.flush(force=True, t=now())
+        atexit.unregister(flush_on_exit)
+        if sigterm_installed:
+            try:
+                signal.signal(signal.SIGTERM, prev_sigterm)
+            except ValueError:
+                pass
+        for fd in locks:
+            try:
                 os.close(fd)
-            return 0
-        sleep(cfg['dispatch']['every_seconds'])
-        now_marks = file_marks(watched)
-        if now_marks != marks:
-            changed = [path for path, a, b in zip(watched, marks, now_marks) if a != b]
-            say(f'fork-fleet: {", ".join(changed)} changed since this dispatcher started: it exits so that its unit '
-                '(Restart=always) starts it again with the new files')
-            for fd in locks:
-                os.close(fd)
-            return 0
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------- main

@@ -7,7 +7,7 @@
                                              an agent machine: send its worktree list (and its pins: the text of
                                              each --pins file, the path of each --pin-names match) to the
                                              caretaker's machine
-                                             every minute (`caretaker report`; Linux systemd user timer, macOS
+                                             every 3 minutes (`caretaker report`; Linux systemd user timer, macOS
                                              launchd, Windows scheduled task); makes ~/.ssh/caretaker-report and
                                              prints the line that pins its key to `caretaker receive NAME` there
   caretaker-user-install --report-uninstall  stop and remove that reporter
@@ -270,7 +270,7 @@ def report_install(name, ssh, globs, pins=(), pin_names=()):
                '"http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>'
                f'<key>Label</key><string>{LABEL}</string>'
                f'<key>ProgramArguments</key><array>{pw}</array>'
-               '<key>StartInterval</key><integer>60</integer><key>RunAtLoad</key><true/>'
+               '<key>StartInterval</key><integer>180</integer><key>RunAtLoad</key><true/>'
                f'<key>StandardErrorPath</key><string>{_xml(log)}</string></dict></plist>\n')
         dom = f'gui/{os.getuid()}'
         call(['launchctl', 'bootout', dom, PLIST], must=False)
@@ -278,8 +278,8 @@ def report_install(name, ssh, globs, pins=(), pin_names=()):
         call(['launchctl', 'bootstrap', dom, PLIST])
         where, (code, why) = f'launchd {PLIST}', first_run_launchd(py, since)
     elif os.name == 'nt':
-        pyw = os.path.join(os.path.dirname(py), 'pythonw.exe')       # no console window every minute
-        call(['schtasks', '/Create', '/F', '/SC', 'MINUTE', '/MO', '1', '/TN', TASK,
+        pyw = os.path.join(os.path.dirname(py), 'pythonw.exe')       # no console window every 3 minutes
+        call(['schtasks', '/Create', '/F', '/SC', 'MINUTE', '/MO', '3', '/TN', TASK,
               '/TR', subprocess.list2cmdline([pyw if os.path.exists(pyw) else py, '-I', '-B', entry, 'report'])])
         where, (code, why) = f'scheduled task "{TASK}"', first_run_task()
     else:
@@ -290,8 +290,8 @@ def report_install(name, ssh, globs, pins=(), pin_names=()):
                f'[Service]\nType=oneshot\nExecStart={py} -I -B {entry} report\nNice=10\nUMask=0077\n')
         _write(os.path.join(UNITS, REPORT_UNITS[1]),
                '# caretaker reporter (fork-kit/caretaker): written by caretaker-user-install --report.\n'
-               '[Unit]\nDescription=caretaker reporter every minute\n\n'
-               '[Timer]\nOnBootSec=30s\nOnUnitInactiveSec=1min\nAccuracySec=5s\n\n'
+               '[Unit]\nDescription=caretaker reporter every 3 minutes\n\n'
+               '[Timer]\nOnBootSec=30s\nOnUnitInactiveSec=3min\nAccuracySec=5s\n\n'
                '[Install]\nWantedBy=timers.target\n')
         call(['systemctl', '--user', 'daemon-reload'])
         call(['systemctl', '--user', 'enable', '--now', REPORT_UNITS[1]])
@@ -301,7 +301,7 @@ def report_install(name, ssh, globs, pins=(), pin_names=()):
                  f'FAILED: {why or f"exit {code}"}. Nothing reaches the caretaker until that is fixed (pin the key '
                  f'there first; its log: {os.path.join(HOME, "Library", "Logs", "caretaker-report.log")} on macOS, '
                  '`journalctl --user -u caretaker-report` on Linux); then run this again')
-    print(f'caretaker reporter {name} installed: {where}, every minute; its first scheduled run succeeded.')
+    print(f'caretaker reporter {name} installed: {where}, every 3 minutes; its first scheduled run succeeded.')
 
 
 def report_uninstall():

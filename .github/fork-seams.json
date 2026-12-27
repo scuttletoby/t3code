@@ -12,7 +12,6 @@
     "apps/server/src/cloud/selfUpdate.ts": 4,
     "apps/server/src/config.ts": 2,
     "apps/server/src/mcp/McpHttpServer.ts": 14,
-    "apps/server/src/mcp/toolkits/project/handlers.test.ts": 38,
     "apps/server/src/orchestration-v2/EffectWorker.ts": 27,
     "apps/server/src/orchestration-v2/runtimeLayer.test.ts": 261,
     "apps/server/src/processRunner.ts": 8,
