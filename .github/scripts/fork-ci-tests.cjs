@@ -1,8 +1,7 @@
 // Fork only: every `*.test.*` under .github/scripts, fork-ci and fork-kit is listed (LIST, or ENTRIES below) and runs
 // here by extension (RUNNER, Python through fork-ci-unittest.py), FORK_CI_TEST_JOBS at once, or `run by <file>`
 // (only fork-tests.yml, or as RUN_ELSEWHERE says). Unlisted, runner-less, or gone-once-listed tests fail.
-// Arguments pick a part by path prefix. In Actions, FORK_CI_TEST_SPLIT transfers proven files between the
-// ordinary parts before FORK_CI_TEST_SELECT and FORK_CI_TEST_SHARD narrow them.
+// FORK_CI_TEST_SPLIT moves proven files between the two prefix sets before selection and sharding.
 const childProcess = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
