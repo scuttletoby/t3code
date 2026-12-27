@@ -47,6 +47,22 @@ The optional `growthBlocks` trial caps only the sum of the K largest rests at `g
 (two 2560 MB blocks). It never increases that sum. The kit reads the switch from `heavy.capacity` on
 each check. The server observer uses the default off. The first-job allowance still uses whole debts.
 
+**One amount for all agents (`agentGrowth`, #2850).** With measured points `[{agents, mb}]` (both rising) the two
+agent lines of `owed` become one:
+
+```
+owed     = sum over jobs and over agents with no reading yet: debt
+         + min(sum of the other agents' debts, amount(agents))
+amount(n) = mb of the first point with agents >= n; above the last point: ceil(last.mb x n / last.agents)
+```
+
+Ten idle agents hold one amount, not ten. The points are measured on the machine (the host kit: p99 of how much
+all agents together grew in 10 minutes, each counted up to its cost). An agent with no reading yet (`demandMb`
+null: just started) still owes its whole debt, so starts in a row never share one room. The rule file has no
+points: the kit passes them in its mode `real` (`heavy.capacity.mode`, fork-kit/heavy/README.md), the server takes
+them from the kit's answer, and without them the rule is today's. Margin, costs, the severe line, pressure and the
+first-job allowance do not change.
+
 A piece is admitted, in this order:
 
 1. **Refused at once:** unreadable readings; its group's ceiling reached; level `severe`.
@@ -207,7 +223,8 @@ container's. Process-tree demand for macOS and Windows comes with the basic tier
 - `floors` / `ceilings` replace the rule's for this vector. The file's `growthRoom` replaces the rule's for every
   vector: the growth room the cases were worked with, so tuning the shipped one does not change them. A vector with
   `shippedGrowthRoom: true` runs with the rule's own instead: those few hold the shipped value, so a change to it
-  still turns a vector red. Set `growthBlocks: true` on a vector to exercise the trial.
+  still turns a vector red. Set `growthBlocks: true` on a vector to exercise the trial, and `agentGrowth`
+  (`[{agents, mb}]`) to run it with one amount for all agents.
 - `ask: {kind, declaredMb?}` runs one decision. `expect` may hold `admit`, `reason`, `level`, `calmSinceMs`,
   `elevatedSeenMs`, `freeMb`, `marginMb`, `owedMb`, `reservedMb`, `costMb` (`null` for the numbers when unreadable); only the keys
   given are compared.

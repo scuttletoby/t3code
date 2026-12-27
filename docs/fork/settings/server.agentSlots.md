@@ -330,7 +330,11 @@ rule prices that kind of agent at it, not at the server's own learned cost (#252
 agent's memory only at its readings and misses its peaks; the kit reads every scope at every ask). It
 reads them in the background at most once a minute, never waiting for them; a cost more than 5
 minutes old, a kind the kit gives none for, or no kit: the server's own learned cost, as before. The
-cost raises after an OOM kill apply to either. The gate still counts only its own agents: heavy's
+cost raises after an OOM kill apply to either. The same background read takes over the kit's one growth
+amount for all agents while its `heavy.capacity.mode` is `real` (#2850, `agentGrowth`): the gate's own
+rule then holds that amount in place of room for each agent, so it does not refuse what the kit would
+allow. An older kit, another mode, no amount measured yet, or an answer more than 5 minutes old: the
+gate's rule as before. The gate still counts only its own agents: heavy's
 jobs, other agents and reservations stay counted in the kit alone. The kit counts pending starts in
 the cost of one piece of `--kind`, so a count ceiling for that kind in the kit's rule sees one piece
 where the gate has several pending; the gate's own count ceiling still covers its own starts. A busy answer refuses the start (`slots_full`, with the kit's reason). A kit

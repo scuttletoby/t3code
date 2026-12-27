@@ -1287,11 +1287,12 @@ os.read(0, 1)
 
     def test_two_waiters_without_kind_are_admitted_one_at_a_time(self):
         """Both see room for one more job: without the admission lock both checks answer before either scope can be
-        counted, and both start (#866). The fake check writes how many of this test's scopes it can see."""
+        counted, and both start (#866). The fake check writes how many of this test's scopes it can see, and which
+        job asks (#2850: mode shadow keeps one start per heavy process)."""
         tag = 'w' + os.urandom(4).hex()
         log = os.path.join(self.dir, 'checks.log')
         count = (f'cg=$(systemctl --user show {SLICE} -p ControlGroup --value); '
-                 f'n=$(ls "/sys/fs/cgroup$cg" 2>/dev/null | grep -c "^heavy-{tag}-"); echo "$n" >> {log}; sleep 0.5')
+                 f'n=$(ls "/sys/fs/cgroup$cg" 2>/dev/null | grep -c "^heavy-{tag}-"); echo "$n $HEAVY_FACTS_FOR" >> {log}; sleep 0.5')
         env = dict(self.env, HEAVY_CHECK_HEAVY=self.check_script('counting-check', True, count))
         cmd = self.script(tag, f'exec {self.sleeper}')
         cg = '/sys/fs/cgroup' + subprocess.run(['systemctl', '--user', 'show', SLICE, '-p', 'ControlGroup', '--value'],
@@ -1306,10 +1307,12 @@ os.read(0, 1)
         try:
             wait_for(lambda: len(scopes()) == 2, timeout=30, what='both commands\' scopes')
             with open(log) as f:
-                seen = sorted(int(n) for n in f.read().split())
+                rows = [line.split() for line in f]
         finally:
             self.stop(a, b)
-        self.assertEqual(seen, [0, 1], 'the second check ran before the first job could be counted')
+        self.assertEqual(sorted(int(n) for n, _ in rows), [0, 1],
+                         'the second check ran before the first job could be counted')
+        self.assertEqual({who.rpartition('-')[0] for _, who in rows}, {f'job:{a.pid}', f'job:{b.pid}'})
 
     def test_a_waiter_killed_while_it_holds_the_admission_lock_lets_the_next_one_in(self):
         """Stops half-way: the lock is an flock that no child of heavy keeps, so a waiter killed in its check frees it
