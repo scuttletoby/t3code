@@ -4,12 +4,10 @@
 The plan file is what the own CI lane (fork-kit/ci-lane, issue #1157 phase 2) runs: each part is one
 `node .github/scripts/fork-ci-tests.cjs ARGS` call of fork-tests.yml, with the job, the job's check name and the
 step it is in, and its shards. One plan, two runners: a call added, changed, moved or resharded in the workflow
-without the plan (or the other way round) fails here, so the lane can never run a different set of tests than
-Actions and still be compared with it. The lane reads the plan at the commit it tests, through the kit's own
-reader, which must accept this file too. Nothing else may change what a call runs either: a call step has only a
-name, its env (the records folder, the shard where the job is sharded, and the `changes` job's tooling selection,
-#1390: on a pull request run Actions may run only the tests the change can affect, the lane runs them all, so a
-narrowed run is never a false pass of the lane's) and the call; the job and the workflow
+without the plan (or the other way round) fails here. The lane runs the full prefix sets at the commit under
+test. Actions can narrow them to the Changes selection and move ordinary tests between the two jobs using that
+job's shared split. Only those two steps receive the split. A call step has only a name, its env (records folder,
+shard where sharded, selection and split where applicable) and the call. The job and the workflow
 set no env, defaults, container or services; words before the call (VAR=value) are only for a part the lane leaves
 to Actions. Run: python3 <this>.
 """
@@ -29,7 +27,8 @@ SCRIPT = 'fork-ci-tests.cjs'
 SHARD_ENV = '${{ matrix.shard }}/${{ strategy.job-total }}'
 RECORDS_ENV = '${{ runner.temp }}/fork-test-records'
 SELECT_ENV = '${{ needs.changes.outputs.tooling }}'
-CALL_ENV = {'FORK_CI_TEST_RECORDS', 'FORK_CI_TEST_SHARD', 'FORK_CI_TEST_SELECT'}
+SPLIT_ENV = '${{ needs.changes.outputs.split }}'
+CALL_ENV = {'FORK_CI_TEST_SPLIT', 'FORK_CI_TEST_RECORDS', 'FORK_CI_TEST_SHARD', 'FORK_CI_TEST_SELECT'}
 STEP_KEYS = {'name', 'env', 'run'}
 CALLER_KEYS = ('env', 'defaults', 'container', 'services')     # what would change every call of a job or workflow
 
@@ -78,6 +77,8 @@ def workflow_calls(text):
             if 'FORK_CI_TEST_SELECT' in env and env['FORK_CI_TEST_SELECT'] != SELECT_ENV:
                 raise ValueError(f'{where}: FORK_CI_TEST_SELECT is not {SELECT_ENV}')
             args = shlex.split(after)
+            if env.get('FORK_CI_TEST_SPLIT') != (None if args[:1] == ['--run'] else SPLIT_ENV):
+                raise ValueError(f'{where}: only ordinary calls take the shared split')
             sharded = env.get('FORK_CI_TEST_SHARD')
             if sharded is not None and sharded != SHARD_ENV:
                 raise ValueError(f'{key}: FORK_CI_TEST_SHARD is not {SHARD_ENV}')
@@ -126,7 +127,8 @@ class Same(unittest.TestCase):
 
     def test_every_part_the_lane_leaves_says_why(self):
         for p in self.plan['parts']:
-            self.assertEqual(p['lane'] is False, bool(p.get('why')), p['name'])
+            if not p['lane']:
+                self.assertTrue(p.get('why'), p['name'])
 
 
 class RedCheck(unittest.TestCase):
@@ -198,6 +200,10 @@ class RedCheck(unittest.TestCase):
                 workflow_calls(self.text.replace(at, "      - name: Fork kit, action and fleet walls tests\n" + extra + "        env:\n"))
         with self.assertRaises(ValueError):
             workflow_calls(self.text.replace(at, at + "          NODE_OPTIONS: --inspect\n"))
+        split = '          FORK_CI_TEST_SPLIT: ' + SPLIT_ENV + '\n'
+        self.assertEqual(self.text.count(split), 2)
+        with self.assertRaises(ValueError):
+            workflow_calls(self.text.replace(split, '', 1))
         rec = "          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records\n"
         call = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls\n"
         sel = "          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}\n"

@@ -41,10 +41,14 @@ fork-cleaner compare # its plan next to the old tools' dry runs; deletes nothing
 fork-cleaner daily   # what the timer runs (cleaner.daily.mode)
 ```
 
-`plan` writes no file, takes no lock and makes no log. `run` takes a lock (one run at a time), plans, then reads
-everything about each item **again** just before its delete, dropping every answer the plan read: the files
-themselves, git, `git ls-remote`, the process list (with command lines and file locks), the mount list, the
-systemd unit files, the pull request lists and Docker's list.
+`plan` prints each checkout's result as it goes. It writes no file, takes no lock and makes no log. `run` takes
+a lock (one run at a time), plans, then checks each item **again** just before its delete. It rereads the files,
+git refs, `git ls-remote`, the process list (with command lines and file locks), the mount list, the systemd
+unit files, the pull request lists and Docker's list.
+
+Worktrees share one list of local commits and tags for the run. This avoids looking up missing pull request
+heads in a partial clone. If the list fails or a local tip is newer than the list, the checkout stays. The
+next run builds a fresh list.
 
 **When GitHub is asked.** The pull request lists of a repository are read once for the plan, and again before
 every worktree or clone delete of that repository (never for a temp entry or a volume). Each read is two `gh pr
@@ -55,8 +59,8 @@ and clones of one repository makes N + 1 reads. With [`mergedBranches`](#merged-
 take one read for the plan and one before each branch delete. Each item's last check also runs `git ls-remote`
 against GitHub. For a clone, each tip left over after checking live refs costs one GitHub commit API request.
 The cleaner checks the full SHA and excludes that commit and its ancestors before looking for another tip.
-A checkout with credential-looking files also needs a live API answer for HEAD. No answer carries over to the
-last check or the next run.
+In a temp or scratch folder, a checkout with credential-looking files also needs a live API answer for HEAD.
+No answer carries over to the last check or the next run.
 
 **How a delete is done.** A temp entry or a clone is removed through open folder descriptors, one name at a
 time, never through a link: the entry must still be the folder (same device and inode) the last check judged,
@@ -246,9 +250,10 @@ off this list.
   `/proc/<pid>/mountinfo` the user can read (`in use`), anything owned by another user, a socket, pipe or device,
   and anything not directly in a configured root folder.
 - **Credential-looking names:** `.env`, `*.pem`, `*.key`, `id_rsa*`, names with `token`, `secret`, `password` or
-  `credential` and the like, as the entry itself or anywhere inside it. A checkout can pass when every such file
-  matches the bytes in HEAD and GitHub confirms that commit. For a matching folder this includes every file inside.
-  An ignored, untracked or changed file keeps the folder even if git status hides it.
+  `credential` and the like, in temp entries and agent scratch folders. The scan skips Git internals and the
+  contents of `node_modules`, `__pycache__` and `.pytest_cache`. In a checkout inside a temp or scratch folder,
+  each matching file must match the bytes in HEAD and GitHub must confirm that commit. A matching directory
+  needs the same proof for its contents. Ignored, untracked or changed files there keep the folder.
 - **No answer means keep.** If the process list, the mount list, a systemd unit, git, GitHub, Docker or the entry
   itself (a folder without read permission) cannot be read in full, what was asked about stays, the line says
   `could not read`, and the command ends with exit code 1.
@@ -1371,7 +1376,7 @@ The installer writes no machine file: the `cleaner` section is the owner's, writ
 
 - Processes of other users are seen only as far as the kernel shows them (usually the command line). Files of
   other users are never deleted anyway.
-- The credential-name check covers working files. It leaves Git's internal files under `.git` to the repository checks.
+- The worktree and clone rules use Git's status and their own ignored-file checks. They do not scan every file for credential names.
 - A worktree with a submodule or any nested git folder is kept.
 - Bind mounts are seen only as far as this user can read them. Not seen: the mount namespaces of processes of
   other users and of root (a rootful Docker container's volumes, a service's `PrivateTmp`); a bind mount whose

@@ -8244,6 +8244,107 @@ class Memory(Base):
         self.assertEqual(self.w.memory_reads, 5)          # once, then again after each of the 4 local starts
         self.assertEqual(self.w.api.mem_asked, [['env-north']])     # one call for the linked machines per pass
 
+    def test_disk_floor_limits_live_agents_and_alerts_only_when_the_level_changes(self):
+        self.cfg['idleAlarm'] = {'enabled': False}
+        self.cfg['machines']['north']['diskFloor'] = {'mount': '/work', 'oneAgentMb': 4096, 'stopMb': 2048}
+        r = self.w.api.mem['env-north']
+        r.update(sampledAt=int(NOW.timestamp() * 1000), diskFreeMb={'/': 90000, '/work': 2048})
+        for i in range(3):
+            self.item(f'w{i}', machines=['north'], mtime=1000 + i)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w0'])
+        self.assertIn('limited to one agent', self.w.api.notified[0][2])
+        r['diskFreeMb']['/work'] = 3000
+        self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertEqual(self.started_ids(), ['w0'])
+        out = io.StringIO()
+        sf.status(self.cfg, self.w, out)
+        self.assertIn('0 more agents / 0 writers', out.getvalue())
+        self.assertIn('one agent below 4096 MB, no starts below 2048 MB', out.getvalue())
+        self.assertIn('3000 MB free, limited to one agent; slot taken, starts held', out.getvalue())
+        r['diskFreeMb']['/work'] = 2047
+        self.run_filler()
+        self.assertTrue(self.w.api.live[0]['live'])
+        self.assertEqual(self.w.api.room_asks, [])
+        self.w.api.live[0]['live'] = False
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w0'])
+        self.assertEqual(len(self.w.api.notified), 2)
+        self.assertIn('below stop floor', self.w.api.notified[-1][2])
+        r['diskFreeMb']['/work'] = 2048
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w0', 'w1'])
+        r['diskFreeMb']['/work'] = 4096
+        self.run_filler()
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w0', 'w1', 'w2'])
+        self.assertEqual(len(self.w.api.notified), 4)
+        self.assertTrue(all('recovered' in text for _, _, text in self.w.api.notified[2:]))
+
+    def test_disk_floor_needs_a_fresh_reading_of_the_requested_mount_even_with_a_count_cap(self):
+        self.cfg['idleAlarm'] = {'enabled': False}
+        m = self.cfg['machines']['north']
+        m.update(maxAgents=3, diskFloor={'mount': '/work', 'oneAgentMb': 4096, 'stopMb': 2048})
+        self.item('w1', machines=['north'])
+        for age, disks, reason in ((0, None, 'missing or unreadable'), (0, {'/': 90000}, 'missing or unreadable'),
+                                   (0, {'/work': 'bad'}, 'missing or unreadable'), (None, {'/work': 5000}, 'no time'),
+                                   (121, {'/work': 5000}, 'last 120 s'), (-61, {'/work': 5000}, 'clock is wrong')):
+            with self.subTest(age=age, disks=disks):
+                self.windows_north(age=age, diskFreeMb=disks, capacityTier='full')
+                self.run_filler()
+                self.assertEqual(self.w.api.starts, [])
+                out = io.StringIO()
+                sf.status(self.cfg, self.w, out)
+                line = next(l for l in out.getvalue().splitlines() if l.startswith('north:'))
+                self.assertIn('0 agent / 0 writer slots free', line)
+                self.assertIn(reason, line)
+        self.w.api.mem = None
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
+        del m['diskFloor']
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(self.w.api.notified, [])
+
+    def test_disk_hold_only_looks_up_an_interrupted_start_and_retries_the_alert(self):
+        self.cfg['idleAlarm'] = {'enabled': False}
+        self.cfg['machines']['north']['diskFloor'] = {'mount': '/work', 'oneAgentMb': 4096, 'stopMb': 2048}
+        self.windows_north(age=120, diskFreeMb={'/work': 5000})
+        self.item('w1', machines=['north'])
+        with patch.object(self.w.api, 'start', side_effect=Crash), self.assertRaises(Crash):
+            self.run_filler()
+        self.write('state/disk.json', '')
+        self.windows_north(diskFreeMb={'/work': 0})
+        self.w.api.notify_refuse = 'busy'
+        self.run_filler()
+        self.assertTrue(self.w.api.starts[-1]['lookupOnly'])
+        self.assertEqual(self.started_ids(), [])
+        self.w.api.notify_refuse = None
+        self.run_filler()
+        self.windows_north(age=121, diskFreeMb={'/work': 5000})
+        self.run_filler()
+        self.assertEqual(len(self.w.api.notified), 1)
+        self.assertEqual(self.started_ids(), [])
+        self.windows_north(diskFreeMb={'/work': 5000})
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['w1'])
+        self.assertEqual(len(self.w.api.notified), 2)
+
+    def test_local_disk_floor_never_uses_the_volume_under_a_missing_mount(self):
+        self.cfg['machines']['local']['diskFloor'] = {'mount': '/work', 'oneAgentMb': 4096, 'stopMb': 2048}
+        self.item('w1', machines=['local'])
+        with patch('os.path.ismount', return_value=False):
+            self.run_filler()
+        self.assertEqual(self.started_ids(), [])
+        with patch('os.path.ismount', return_value=True), patch('shutil.disk_usage') as usage:
+            usage.return_value.free = 2048 * 1024 * 1024 - 1
+            self.run_filler()
+            self.assertEqual(self.started_ids(), [])
+            usage.return_value.free += 1
+            self.run_filler()
+            self.assertEqual(self.started_ids(), ['w1'])
+
     def test_a_start_in_wsl_leaves_the_pcs_own_floor_free_and_its_file_cache_counts_as_free(self):
         self.cfg['machines'] = {'wsl': {'environmentId': 'env-wsl', 'host': 'pc'},
                                 'win': {'environmentId': 'env-win', 'host': 'pc', 'memoryFloorMb': 3072}}
@@ -9292,7 +9393,9 @@ class Memory(Base):
         self.assertEqual(self.machine_of('w1'), 'local')
 
     def test_bad_memory_settings_and_needs_are_refused(self):
-        for bad in ({'maxAgents': -1}, {'maxAgents': 'many'}, {'memoryFloorMb': 'x'}):
+        for bad in ({'maxAgents': -1}, {'maxAgents': 'many'}, {'memoryFloorMb': 'x'}, {'diskFloor': {}},
+                    {'diskFloor': {'mount': '/work', 'stopMb': 4000, 'oneAgentMb': 4000}},
+                    {'diskFloor': {'mount': '/work', 'stopMb': True, 'oneAgentMb': 4000}}):
             with self.subTest(bad):
                 cfg = json.loads(json.dumps(self.cfg))
                 cfg['machines']['local'].update(bad)

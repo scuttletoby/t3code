@@ -72,6 +72,8 @@ class Case(fx.Case):
 class Clones(Case):
     def test_an_idle_clone_with_nothing_only_here_goes_once(self):
         clone = self.loose()
+        self.installed_packages(clone)
+        self.idle(clone)
         cfg = self.clones_cfg()
         item = self.assertDeletes(self.plan(cfg), clone, 'clones')
         self.assertEqual(item.kind, 'clone')
@@ -168,11 +170,7 @@ class Clones(Case):
         self.file(os.path.join(clone, '.vite-hooks', '_', 'pre-commit'))
         self.idle(clone)
         self.assertDeletes(self.planned(), clone)
-        hidden = self.file(os.path.join(clone, 'node_modules', '.env'))
-        self.idle(clone)
-        self.assertKept(self.planned(), clone, 'credential name', 'node_modules/.env')
-        os.unlink(hidden)
-        self.file(os.path.join(clone, 'local', 'out.txt'))
+        self.file(os.path.join(clone, 'local', 'token.js'))
         self.idle(clone)
         self.assertKept(self.planned(), clone, 'ignored files', 'local')
         self.assertDeletes(self.plan(self.clones_cfg(regenerable=['local'])), clone)

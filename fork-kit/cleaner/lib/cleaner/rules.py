@@ -13,7 +13,7 @@ from checkout_files import GENERATED_HOOKS, made_again
 from . import checkpoints, compress, dedupe, guard, idle, pack
 from .config import matches, must_keep_match
 from .facts import (DELETED, GITHUB_URL, Unreadable, Untouched, default_branch, elsewhere, git, git_code, local_branches, local_tags,
-                    lonely, merged_seconds, origin_url, orphaned_worktree, present, reflog, remote_refs, remote_urls,
+                    lonely, merged_seconds, origin_url, orphaned_worktree, reflog, remote_refs, remote_urls,
                     remove_branch, remove_volume, remove_worktree, symbolic_refs, unconfirmed, worktree_list)
 from .guard import CREDENTIAL_NAMES, Refusal
 
@@ -60,12 +60,18 @@ class Kept:
 
 
 class Plan:
-    def __init__(self):
+    def __init__(self, progress=None):
+        self.progress = progress
         self.items, self.kept = [], []
         self.notes = []         # lines the plan and the run print before the items
         self.temp_deadline = None  # only a bounded hourly temp pass
         self.after = []         # called after a real run; each returns a problem line or None
         self.skip = frozenset()  # paths the journal names half deleted: the tmp rule judges none (the engine keeps)
+
+    def checkout(self, result):
+        (self.kept if isinstance(result, Kept) else self.items).append(result)
+        if self.progress and result.path not in self.skip:
+            self.progress(result)
 
 
 def human(n):
@@ -1172,6 +1178,19 @@ def tree_kind(path):
     return 'clone' if stat.S_ISDIR(dot.st_mode) else 'worktree' if stat.S_ISREG(dot.st_mode) else None
 
 
+def missing_age(cfg, facts, ended, here):
+    """A missing head cannot prove ancestry, but might be the newest PR that holds the tip. It must not
+    shorten the wait by leaving only an older PR to judge."""
+    for row, word in ended:
+        if row['headRefOid'] not in here:
+            when = merged_seconds(row, 'mergedAt' if word == 'merged' else 'closedAt')
+            if when is None:
+                return Refusal('could not read', f'GitHub (no end time for {numbers([row])})')
+            if facts.now - when < cfg.merged_hours * 3600:
+                return Refusal(f'{word} under {cfg.merged_hours} h ago', f'{numbers([row])}: head missing here')
+    return None
+
+
 def ended_refusal(cfg, facts, path, head, here, ended, out):
     """Why a worktree or clone whose branch some merged or closed pull request (`ended`: [(row, word)]) has stays;
     None when one of them finishes it, with `out['why']` naming it. `here`: the listed heads this folder has."""
@@ -1187,6 +1206,9 @@ def ended_refusal(cfg, facts, path, head, here, ended, out):
     if not holding:
         word = 'merged' if any(w == 'merged' for _, w in ended) else 'closed'
         return Refusal(f'commits not in the {word} PR', f'HEAD is not in {numbers([r for r, _ in ended])}')
+    doubt = missing_age(cfg, facts, ended, here)
+    if doubt:
+        return doubt
     times = [merged_seconds(row, 'mergedAt' if word == 'merged' else 'closedAt') for row, word in holding]
     if None in times:
         late = [(r, w) for (r, w), t in zip(holding, times) if t is None]
@@ -1219,7 +1241,7 @@ def on_github(url, github):
     return bool(found) and found.group(1).lower() == github.lower()
 
 
-def pushed_refusal(path, github, branch, head, default):
+def pushed_refusal(facts, path, github, branch, head, default):
     """`pushedToDefault` (#855): why a branch no pull request ended stays, or None when GitHub's default branch holds
     its HEAD right now. GitHub's answer is live (`git ls-remote`): the clone's remote-tracking ref may be stale, and a
     commit this folder does not have cannot be compared (a fetch brings it). `ls-remote` asks the first URL git uses
@@ -1238,7 +1260,7 @@ def pushed_refusal(path, github, branch, head, default):
     main = remote_refs(path, 'origin', '--heads').get('refs/heads/' + default)
     if main is None:
         raise Unreadable(f'ls-remote: origin has no branch {default}')
-    if main not in present(path, [main]):
+    if main not in facts.present(path, [main]):
         return Refusal('not in the default branch', f'no pull request has {branch}, and {default} on GitHub '
                        f'({main[:10]}) is a commit this folder does not have (git fetch)')
     if git_code(path, 'merge-base', '--is-ancestor', head, main) != 0:
@@ -1315,7 +1337,8 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
                'its tip is no merged or closed pull request\'s head' if named else
                'no pull request has the branch (pushedToDefault counts no other pull request\'s head)')
         return Refusal('no commits of its own', f'{branch} was only made, rebased or moved here, and {tip}')
-    here = present(path, [row['headRefOid'] for row in prs['merged'] + prs['closed'] + prs['open']])
+    tips = [e['HEAD'] for e in entries if e.get('HEAD', '').strip('0')]
+    here = facts.present(path, [row['headRefOid'] for row in prs['merged'] + prs['closed'] + prs['open']], required=tips)
     # Only a pull request from this repository: a fork's "main" is not this repository's main. One closed without a
     # merge finishes it too (#982): its head stays on GitHub (refs/pull/<n>/head) and `git worktree remove` leaves the
     # branch in the clone; every check below still keeps what is only here.
@@ -1324,7 +1347,7 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         # request at all (#855). Such a branch is finished when GitHub's default branch holds its HEAD right now.
         if not repo.pushed_to_default:
             return Refusal('no merged PR', f'no merged or closed pull request of this repository has the branch {branch}')
-        refusal = pushed_refusal(path, repo.github, branch, head, default)
+        refusal = pushed_refusal(facts, path, repo.github, branch, head, default)
         if refusal is not None:
             return refusal
         out['why'] = f'its HEAD is in {default} on GitHub (pushed there, no pull request), nothing in it that is only here'
@@ -1333,7 +1356,7 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
         if refusal is not None:
             return refusal
 
-    refusal, git_dir = only_here(repo, path, kind, repo.github)
+    refusal, git_dir = only_here(facts, repo, path, kind, repo.github)
     if refusal is not None:
         return refusal
 
@@ -1350,7 +1373,7 @@ def tree_refusal(cfg, facts, repo, path, kind, prs, out):
     return None
 
 
-def only_here(repo, path, kind, github):
+def only_here(facts, repo, path, kind, github):
     """(refusal, git_dir): why the folder holds something that is only here (a change, an ignored file that is no
     build output, a hidden change, an unfinished git operation, refs of its own, a submodule's history; for a clone
     also a stash, a local origin, a commit or tag GitHub does not have); refusal None when it holds nothing of that.
@@ -1383,7 +1406,7 @@ def only_here(repo, path, kind, github):
         return Refusal('refs of its own', some(own)), git_dir
     # A submodule's history is in the git folder (a worktree's own one too), and stays there after `git submodule
     # deinit`: removing the clone or the worktree removes it.
-    modules = guard.modules_refusal(path, git_dir)
+    modules = guard.modules_refusal(facts, path, git_dir)
     if modules is not None:
         return modules, git_dir
 
@@ -1405,7 +1428,7 @@ def only_here(repo, path, kind, github):
         if not on_github(git(path, 'remote', 'get-url', 'origin'), github):
             return Refusal('origin not this repository', 'origin does not fetch from this repository on GitHub'), git_dir
         refs = remote_refs(path, 'origin', '--heads', '--tags')
-        has = sorted(present(path, refs.values()))
+        has = sorted(facts.present(path, refs.values()))
         alone = unconfirmed(path, has, github)
         if alone:  # clone
             return Refusal('commits GitHub does not have', f'{alone[:10]} (git log --all --reflog)'), git_dir
@@ -1500,25 +1523,25 @@ def plan_worktrees(cfg, facts, plan, measure):
     for repo in cfg.repos:
         names, problem = _entries(repo.root)
         if problem:
-            plan.kept.append(Kept(repo.root, 'worktrees', problem.code, problem.detail))
+            plan.checkout(Kept(repo.root, 'worktrees', problem.code, problem.detail))
         for name in names or ():
             path = os.path.join(repo.root, name)
             if guard.foreign(path):
-                plan.kept.append(Kept(path, 'worktrees', "not this user's", 'skipped'))
+                plan.checkout(Kept(path, 'worktrees', "not this user's", 'skipped'))
                 continue
             answer = tree_answer(cfg, facts, repo, path)
             if answer is None:
                 continue
             kind, refusal, why, look = answer
             if refusal is not None:
-                plan.kept.append(Kept(path, 'worktrees', refusal.code, refusal.detail, guard.measure(path) if measure else None))
+                plan.checkout(Kept(path, 'worktrees', refusal.code, refusal.detail, guard.measure(path) if measure else None))
             else:
-                plan.items.append(Item(kind, path, 'worktrees', why, look.size, look))
+                plan.checkout(Item(kind, path, 'worktrees', why, look.size, look))
             if kind == 'clone' and repo.merged_branches and refusal is not None:   # a clone that goes takes its branches
                 plan_branches(cfg, facts, repo, path, plan)
         for clone in repo.clones:
             if guard.foreign(clone):
-                plan.kept.append(Kept(clone, 'worktrees', "not this user's", 'skipped'))
+                plan.checkout(Kept(clone, 'worktrees', "not this user's", 'skipped'))
                 continue
             plan_clone_branches(cfg, facts, repo, clone, plan)
 
@@ -1661,6 +1684,9 @@ def branch_refusal(cfg, facts, clone, git_dir, branch, oid, prs, default, on_git
         holding, where = finished, f'its tip is in {default} on GitHub'     # a squash or rebase merge
     if not holding:
         return Refusal('commits not in the merged PR', f'{oid[:10]} is in neither {numbers(finished)} nor {default} on GitHub'), ''
+    doubt = missing_age(cfg, facts, [(row, 'merged') for row in finished], on_github)
+    if doubt:
+        return doubt, ''
     times = [merged_seconds(row) for row in holding]
     if None in times:
         return Refusal('could not read', f'GitHub (no merge time for {numbers(holding)})'), ''
@@ -1701,7 +1727,8 @@ def branch_answers(cfg, facts, repo, clone, only=None):
     prs = facts.prs(repo.github)
     default = default_branch(clone)
     refs = remote_refs(clone, 'origin', '--heads', '--tags')
-    on_github = present(clone, [row['headRefOid'] for row in prs['merged'] + prs['open']] + list(refs.values()))
+    remote = [row['headRefOid'] for row in prs['merged'] + prs['open']] + list(refs.values())
+    on_github = facts.present(clone, remote, required=branches.values())
     main = refs.get('refs/heads/' + default)
     aliases = {}
     for ref, target in symbolic_refs(clone).items():
@@ -1853,7 +1880,7 @@ def borrow_refusal(cfg, path):
     return None
 
 
-def clone_finished(path, branch, head, prs, github):
+def clone_finished(path, branch, head, prs, github, here):
     """What finishes the clone's branch ('' when nothing does): a pull request of this repository from the branch,
     merged or closed, whose head holds HEAD; or the remote branch its upstream names is no longer on GitHub. Raises
     Unreadable when git cannot answer."""
@@ -1861,7 +1888,6 @@ def clone_finished(path, branch, head, prs, github):
         return ''
     rows = [(row, word) for word in ('merged', 'closed') for row in prs[word]
             if row['headRefName'] == branch and not row['isCrossRepository']]
-    here = present(path, [row['headRefOid'] for row, _ in rows])
     for row, word in rows:
         oid = row['headRefOid']
         if oid == head or (oid in here and git_code(path, 'merge-base', '--is-ancestor', head, oid) == 0):
@@ -1920,10 +1946,12 @@ def clone_answer(cfg, facts, croot, path):
         if not head.strip('0'):
             return Refusal('no commit', 'HEAD has no commit: what is in it is in no commit anywhere'), '', None
         prs = facts.prs(github)
-        refusal, git_dir = only_here(croot, path, 'clone', github)
+        heads = [row['headRefOid'] for word in ('merged', 'closed') for row in prs[word]]
+        here = facts.present(path, heads, required=[head])
+        refusal, git_dir = only_here(facts, croot, path, 'clone', github)
         if refusal is not None:
             return refusal, '', None
-        finished = clone_finished(path, branch, head, prs, github)
+        finished = clone_finished(path, branch, head, prs, github, here)
     except Unreadable as ex:
         return Refusal('could not read', f'git: {ex}'), '', None
     look = guard.examine(cfg, facts, path, 'clone')
@@ -1948,17 +1976,17 @@ def plan_clones(cfg, facts, plan, measure):
     for croot in cfg.clone_roots:
         names, problem = _entries(croot.root)
         if problem:
-            plan.kept.append(Kept(croot.root, CLONES, problem.code, problem.detail))
+            plan.checkout(Kept(croot.root, CLONES, problem.code, problem.detail))
         for name in names or ():
             path = os.path.join(croot.root, name)
             if guard.foreign(path):
-                plan.kept.append(Kept(path, CLONES, "not this user's", 'skipped'))
+                plan.checkout(Kept(path, CLONES, "not this user's", 'skipped'))
                 continue
             refusal, why, look = clone_answer(cfg, facts, croot, path)
             if refusal is not None:
-                plan.kept.append(Kept(path, CLONES, refusal.code, refusal.detail, guard.measure(path) if measure else None))
+                plan.checkout(Kept(path, CLONES, refusal.code, refusal.detail, guard.measure(path) if measure else None))
             else:
-                plan.items.append(Item('clone', path, CLONES, why, look.size, look))
+                plan.checkout(Item('clone', path, CLONES, why, look.size, look))
 
 
 def recheck_clone(cfg, facts, item):
@@ -1990,10 +2018,10 @@ NOUNS = {'compress': 'file', 'part': 'part file', 'branch': 'branch', 'dedupe': 
 KEEPS_CONTENT = ('compress', 'dedupe', 'pack')
 
 
-def plan(cfg, facts, measure=False, skip=frozenset()):
+def plan(cfg, facts, measure=False, skip=frozenset(), progress=None):
     """What every rule wants gone (items) and what it looked at and keeps (kept). `measure` also sizes the kept.
     `skip`: the paths the journal names half deleted (engine.py)."""
-    out = Plan()
+    out = Plan(progress)
     out.skip = frozenset(skip)
     for planner in RULES.values():
         planner(cfg, facts, out, measure)

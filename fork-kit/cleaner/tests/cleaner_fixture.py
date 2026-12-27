@@ -399,6 +399,10 @@ class Case(unittest.TestCase):
         self.git(clone, 'worktree', 'add', '-q', '-b', branch or name, path)
         return path
 
+    def installed_packages(self, tree):
+        self.file(os.path.join(tree, 'node_modules', 'js-tokens', 'index.js'))
+        self.file(os.path.join(tree, 'node_modules', '.pnpm', 'js-tokens@4.0.0', 'package.json'), '{}')
+
     def commit(self, tree, name='work.txt', text=None):
         self.file(os.path.join(tree, name), text or f'{name} {next(_count)}\n')
         self.git(tree, 'add', '-A')

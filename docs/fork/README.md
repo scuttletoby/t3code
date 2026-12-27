@@ -92,13 +92,15 @@ browser request (one with `Origin`) gets a plain `404`.
   addresses or access; `503` when the links cannot be read. The slot filler skips an offline machine with it.
 - `GET /api/fork/delegate/memory?parentThreadId=...&environmentId=...` (`orchestration:read`, one to 32
   `environmentId`s) answers `{machines: [{environmentId, availableMb, totalMb, pressure, labels, sampledAt,
-  learnedCostMb, capacityTier, fileCacheMb} |
-  {environmentId, error}]}`: each linked machine's memory now, read with `t3_environment_read` over its link as
+  learnedCostMb, capacityTier, fileCacheMb, diskFreeMb} |
+  {environmentId, error}]}`: each linked machine's memory and disk space, read with `t3_environment_read` over its link as
   the parent thread (concurrently, 3 s each; past that, or on a refusal, that machine is an `error`). `pressure` is
   that machine's memory pressure level, `labels` its placement labels, `learnedCostMb` its
   `agentCostMb` (whole numbers above 0 only; left out when it gives none), `capacityTier` its own. A machine whose read carries no memory (an
   older T3 there) is an `error` with `noMemory: true` (and its `capacityTier`, when it gives one): the slot filler
-  places it by its count cap, if it has one, but never a `windows` one.
+  can still place it by count unless it needs a fresh reading. When the host reports volumes, `diskFreeMb` maps
+  each mount to its free space in whole MiB at `sampledAt`. A configured `diskFloor` requires a fresh reading for
+  its exact mount even when the machine has a count cap.
   It starts nothing and needs no parent run;
   `404` (`parent_missing`) when the parent is gone. The slot filler places by memory with it.
 
@@ -281,7 +283,7 @@ comes back. Its parents get the machine-lost notice as before (P10).
 Placement design row P3 ("facts out"). `t3_environment_read` returns two optional fields beside
 upstream's, for this machine and for a linked one (the read is forwarded there as before):
 
-- `hostResources`: CPU load, cores and memory, the snapshot the app's load balancing already
+- `hostResources`: CPU load, cores, memory and disk space, the snapshot the app's load balancing already
   samples. This is the result field of upstream PR #34293, which was closed upstream without
   merging; the fork carries the field (same name and schema) from its own file,
   `apps/server/src/fork/environmentFacts.ts`. Not carried as it was: its export in

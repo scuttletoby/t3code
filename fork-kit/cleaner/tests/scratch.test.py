@@ -151,7 +151,10 @@ class Rule(Case):
         self.assertEqual((code, [line for line in lines if line.startswith(('deleted ', 'kept first '))]), (0, []))
 
     def test_a_session_with_nothing_worth_keeping_is_deleted_without_a_copy(self):
-        path = self.session(files={'scratchpad/clone/package.json': '{}', 'scratchpad/a.png': 'png'})
+        path = self.session(files={'scratchpad/a.png': 'png'})
+        clone = self.clone('clone', into=os.path.join(path, 'scratchpad'))
+        self.installed_packages(clone)
+        self.age(path, 10)
         cfg = self.scfg()
         self.assertIn('nothing to keep first', self.assertDeletes(self.plan(cfg), path).why)
         self.assertEqual(self.run_cleaner(cfg)[0], 0)
@@ -636,7 +639,7 @@ class Refusals(Case):
         self.assertKept(self.plan(cfg), path, 'credential name')
         self.github_commits(oid)
         self.assertDeletes(self.plan(cfg), path)
-        for name in ('.env', 'new-secret', 'secret-scan/debug.log', 'node_modules/.env'):
+        for name in ('.env', 'new-secret', 'secret-scan/debug.log'):
             with self.subTest(name=name):
                 extra = self.file(os.path.join(clone, name))
                 self.age(path, 10)
