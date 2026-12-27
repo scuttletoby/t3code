@@ -263,6 +263,20 @@ class Daily(Case):
         self.assertEqual(read(run), before)
         self.assertTrue(os.path.isfile(self.path('state', 'daily', f'run-{self.today()}.3.txt')))
 
+    def test_roomy_disk_checks_temp_entry_count_without_scratch(self):
+        cfg = self.daily_cfg('run')
+        self.assertEqual(self.daily(cfg, hourly=True)[0], 0)
+        jobs = [self.old_dir(f'job-{n}') for n in range(64)]
+        code, lines = self.daily(cfg, hourly=True, budget=self.budget(1))
+        self.assertEqual(code, 0, lines)
+        self.assertEqual(sum(os.path.exists(path) for path in jobs), 63)
+        code, lines = self.daily(cfg, hourly=True)
+        self.assertEqual(code, 0, lines)
+        self.assertFalse(any(os.path.exists(path) for path in jobs))
+        self.assertEqual(self.c.daily.read_status(cfg), {})
+        os.rmdir(self.tmp)
+        self.assertEqual(self.daily(cfg, hourly=True)[0], 0)
+
     def test_an_hourly_start_runs_only_on_a_low_disk(self):
         """The timer starts it every hour as the low-disk safety net: no whole run once a day (finished checkouts go
         on their events, fork-kit/checkout-cleanup). It deletes only while the disk has less than lowFreeGB free,

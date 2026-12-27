@@ -18,7 +18,7 @@ again, and two lines in the file then name overlapping "freed" figures. The mark
 """
 import errno, fcntl, fnmatch, json, os, re, socket, stat, tempfile, time
 
-from . import idle, rules
+from . import guard, idle, rules
 from .config import CLASSES
 from .engine import count, log_problem
 from .facts import Unreadable, docker_volume_sizes, read_mounts
@@ -139,8 +139,10 @@ class Sized:
         return sum(self.by_dev.values())
 
 
-def _names(root, sized):
+def _names(root, sized, shared=False):
     """The names in a rule's folder; none when it is not there; a problem when it cannot be read."""
+    if not shared and guard.foreign(root):
+        return []
     try:
         return sorted(os.listdir(root))
     except (FileNotFoundError, NotADirectoryError):
@@ -192,6 +194,8 @@ def measure(cfg, sizer, name, source, docker):
         for repo in cfg.repos:
             for entry in _names(repo.root, sized):
                 path = os.path.join(repo.root, entry)
+                if guard.foreign(path):
+                    continue
                 try:
                     kind = rules.tree_of(repo, path)
                 except Unreadable as ex:
@@ -203,6 +207,8 @@ def measure(cfg, sizer, name, source, docker):
         for croot in cfg.clone_roots:       # without roots the rule looks at nothing
             for entry in _names(croot.root, sized):
                 path = os.path.join(croot.root, entry)
+                if guard.foreign(path):
+                    continue
                 try:
                     kind = rules.tree_kind(path)
                 except Unreadable as ex:
@@ -211,26 +217,29 @@ def measure(cfg, sizer, name, source, docker):
                 if kind == 'clone':
                     sized.add(sizer.size(path))
     elif source == 'rule:pack-backups':
-        if cfg.backup_folder and os.path.lexists(cfg.backup_folder):    # its folders and the archives beside them
+        if cfg.backup_folder and not guard.foreign(cfg.backup_folder) and os.path.lexists(cfg.backup_folder):
             sized.add(sizer.size(cfg.backup_folder))
     elif source == 'rule:checkpoints':
         for repo in cfg.checkpoint_repos:
+            if guard.foreign(repo):
+                continue
             dotgit = os.path.join(repo, '.git')
             if os.path.lexists(dotgit):
                 sized.add(sizer.size(dotgit))
     elif source == 'rule:tmp':
         if cfg.tmp_patterns or cfg.tmp_tests:   # without a pattern the rule looks at nothing
-            taken = [entry for entry in _names(cfg.tmp_root, sized) if rules.tmp_match(cfg, entry) is not None]
+            taken = [entry for entry in _names(cfg.tmp_root, sized, shared=True) if rules.tmp_match(cfg, entry) is not None]
+            taken = [entry for entry in taken if not guard.foreign(os.path.join(cfg.tmp_root, entry))]
             for entry in taken[:cfg.tmp_max_entries]:   # a temp folder of 100,000 test folders is not walked daily
                 sized.add(sizer.size(os.path.join(cfg.tmp_root, entry)))
             sized.unsized = max(len(taken) - cfg.tmp_max_entries, 0)
     elif source == 'rule:compress-cold':
         for folder in cfg.cold_folders:     # without folders the rule looks at nothing
-            if os.path.lexists(folder.path):
+            if not guard.foreign(folder.path) and os.path.lexists(folder.path):
                 sized.add(sizer.size(folder.path))
     elif source == 'rule:dedupe':
         for folder in cfg.dedupe_folders:   # without folders the rule looks at nothing
-            if os.path.lexists(folder.path):
+            if not guard.foreign(folder.path) and os.path.lexists(folder.path):
                 sized.add(sizer.size(folder.path))
     elif source == 'rule:agent-scratch':
         if not cfg.scratch_enabled:
@@ -241,7 +250,7 @@ def measure(cfg, sizer, name, source, docker):
                 if os.path.islink(folder) or not os.path.isdir(folder):
                     continue
                 for entry in _names(folder, sized):
-                    if rules.SESSION_NAME.match(entry):
+                    if rules.SESSION_NAME.match(entry) and not guard.foreign(os.path.join(folder, entry)):
                         sized.add(sizer.size(os.path.join(folder, entry)))
     elif source == 'rule:idle':
         for root in sorted(cfg.idle_roots):     # without folders the rule looks at nothing
@@ -252,6 +261,8 @@ def measure(cfg, sizer, name, source, docker):
                 if folder is None:
                     continue
                 path = os.path.join(root, entry)
+                if guard.foreign(path):
+                    continue
                 try:
                     if folder.holds and not idle.matches_holds(path, folder, os.lstat(path)):
                         continue
