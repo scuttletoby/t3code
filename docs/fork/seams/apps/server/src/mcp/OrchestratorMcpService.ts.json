@@ -28,7 +28,6 @@
     "const task = yield* input.mode === \"wait\"",
     "return usagePacingNote === undefined ? task : { ...task, usagePacingNote };",
     "}, Effect.scoped), // Fork: closes the hold of a call that stops half-way (fork/delegateChecks.ts)",
-    "const resolvedTarget = yield* resolveTargetRechecking({",
     "const { target } = yield* delegateChecks.beforeCreateThread({",
     "isRetry: isRetryOfAcceptedCreation,",
     "child: { threadId, index, batch: input.threads },",
@@ -41,6 +40,7 @@
     "isolation: input.isolation, // Fork: placement advises only a worktree child",
     "...(yield* delegateChecks.remoteWorktree(scope, input)), // Fork: placement P7, a pushed worktree child",
     "if (waitTimedOut) return yield* delegateChecks.steerNote(scope, taskId, response); // Fork: a wait a steer ended says so",
-    "(effect, waiting, taskId) => delegateChecks.steerEndsWait(waiting, taskId, effect), // Fork: a person's steer ends the wait"
+    "(effect, waiting, taskId) => delegateChecks.steerEndsWait(waiting, taskId, effect), // Fork: a person's steer ends the wait",
+    "const resolvedTarget = isRetryOfAcceptedCreation"
   ]
 }

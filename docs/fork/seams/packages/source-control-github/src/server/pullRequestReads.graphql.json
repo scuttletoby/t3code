@@ -18,6 +18,23 @@
     "# Required checks of rulesets, read with the merge rules at no extra request.",
     "fragment PullRequestRequiredChecks on RepositoryRuleConnection {",
     "... on RequiredStatusChecksParameters {",
-    "requiredStatusChecks {"
+    "requiredStatusChecks {",
+    "}",
+    "}",
+    "}",
+    "}",
+    "}",
+    "refUpdateRule {",
+    "pageInfo {",
+    "hasNextPage",
+    "...PullRequestRequiredChecks",
+    "requiredStatusCheckContexts",
+    "rules(first: 100) {",
+    "...PullRequestRequiredChecks",
+    "# Fork (#2764): required checks, as PullRequestCore reads them.",
+    "refUpdateRule {",
+    "requiredStatusCheckContexts",
+    "# Fork (#2764): the checks the base requires, so one not started yet shows as pending.",
+    "baseRef @include(if: $required) {"
   ]
 }
