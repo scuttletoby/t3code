@@ -136,13 +136,27 @@ The one with the slot filler (and, for a CI runner, the one its loop asks).
    `ssh`: ssh's arguments; `wsl`: a distro whose `pc-agents` has `giveWay` (one that is off stays off); `slow`: the
    program whose children go to the lowest priority. A line it does not know stops it, so a typo is not missed.
 3. `powershell -ExecutionPolicy Bypass -File windows\setup.ps1` builds it from source with the compiler that ships with
-   Windows, prints what it sees, starts it, and starts it at every sign-in. Run setup again after editing the config.
-   Run it on the signed-in desktop; over ssh it refuses. The desktop starts the reporter through the sign-in shortcut,
-   so it goes on when the terminal or the agent that ran setup ends.
+   Windows, prints what it sees and starts it. Run setup again after editing the config or updating the kit, always
+   without administrator rights: a task that an administrator's setup made may refuse a later one without.
    `-Look` shows local details without sending them. `-Uninstall` removes the reporter and keeps the config.
 
 For the agents' distro, once its `pc-agents` knows the key, add `"giveWay": { "cpuQuota": "50%" }` there
 ([pc-agents](../pc-agents/README.md#give-way-opt-in)).
+
+### How it stays up
+
+Setup registers one scheduled task for the user, `pc-in-use <user name>`, and removes the sign-in shortcut of older
+versions. The task is the only way it starts: at sign-in, in that person's own desktop session, and again within a
+minute when it died or was killed. The Task Scheduler starts it, so it does not end with the terminal or agent that ran
+setup. This needs no administrator, no restart of the PC and none of T3.
+
+The task has a sign-in trigger and one that comes every minute and does nothing while a reporter runs. Windows'
+restart-on-failure is not used: it stops after a number of tries.
+
+`%LOCALAPPDATA%\pc-in-use\pc-in-use.log` (UTC) has each start with the version (the first 8 digits of the SHA-256 of
+`PcInUse.cs`), each normal end with its reason (sign-out, shutdown, setup, an error), and each connection that is up or
+lost, by number. It never has a program name, window title or address. At 64 KB it becomes `pc-in-use.old.log`, over the
+one before. After a kill or a power cut the next start says `the last one did not end normally`.
 
 ### Exceptions
 
@@ -171,8 +185,7 @@ use `lockedfree off` to restore the default.
 1. `setup.ps1 -Look` on the empty desktop says `free`; with each game you play, in front, minimized and borderless,
    `in use`; with a maximized browser `free`.
 2. `pc-in-use state <name>` follows within 10 seconds: `in use` with a game, `settling` when it ends, `free` 2 minutes
-   after. Run setup again from a terminal and close that: one `pc-in-use.exe` still runs, and the state is never
-   `in use` and soon `free`.
+   after.
 3. With no game open, lock the PC or start the saver. Expect `unknown` by default and `free` at once with
    `lockedfree on`. Repeat with a paused game and expect `in use`. Unlock with a full-screen window and check
    the next reading. Sign out, stop the reporter or disconnect the network and expect `unknown` within a minute.
@@ -181,14 +194,33 @@ use `lockedfree off` to restore the default.
    back; `pc-agents check` still passes.
 6. A build below the Windows T3 shows priority Low in Task Manager while a game runs, Normal 2 minutes after.
 7. `wsl --terminate` the distro: the reporter does not start it again.
+8. The task, in PowerShell without administrator rights, with no game open:
+   ```powershell
+   $task = "pc-in-use $env:USERNAME"; $log = "$env:LOCALAPPDATA\pc-in-use\pc-in-use.log"
+   (Get-ScheduledTask $task).State                             # Running
+   Get-Process pc-in-use | Select-Object Id, SessionId         # one, with the SessionId of: Get-Process explorer
+   Test-Path "$([Environment]::GetFolderPath('Startup'))\pc-in-use.lnk"      # False
+   Stop-Process -Name pc-in-use; Start-Sleep 75
+   Get-Process pc-in-use | Select-Object Id, SessionId         # one again, another Id
+   Get-Content $log -Tail 3                                    # start, ...; the last one did not end normally
+   ```
+   - Run setup again from a new terminal, close the terminal: still one, and `pc-in-use state <name>` goes `unknown`,
+     then `free`, never `in use`. The same from an agent's session that then ends.
+   - Sign out and in: within a minute one runs, and the log has `end: sign-out` and a start without `did not end
+     normally`. The same for a restart of the PC, with `end: shutdown`.
+   - Start `pc-in-use.exe` by hand: still one after a few seconds.
+   - Play a game full screen for a few minutes: the state is `in use`, so the task's reporter sees this desktop.
 
 ## Runs again, stops half-way, meets old or empty state
 
-- **Runs again:** a second reporter of the same user ends at once. A new connection takes the record over; an older
+- **Runs again:** a second reporter in the same session ends at once, and one without a desktop (ssh, a service) too. A new connection takes the record over; an older
   one that still hangs can neither write nor mark it ended. `setup.ps1` builds first and swaps after, so a failed
-  build changes nothing. It fails unless exactly one reporter runs at its end.
-- **Stops half-way:** a setup that ends after its build can leave no reporter running: `unknown` until setup runs again
-  or the next sign-in. A record is replaced whole. A reporter that is killed, or loses the network, leaves a record that is
+  build changes nothing. It stops every running copy, also
+  one started by hand or by the old shortcut, and fails unless exactly one runs at its end, the task's. A copy started by
+  hand later ends at once; one that was there first keeps the place until it ends, then the task's comes.
+- **Stops half-way:** a setup that ends before it registers the task has changed nothing. After that the task starts what
+  is installed within a minute, the old version or the new one; if it ended just between the two, run setup again. When
+  the old shortcut and the task are both there, the second to start ends at once. A record is replaced whole. A reporter that is killed, or loses the network, leaves a record that is
   `unknown` after 60 s. A `pc-agents give-way` that is killed: the 2-minute walls check sets the cap from the record's
   age. Programs the reporter slowed before a crash get their priority back once the next one has seen 2 free minutes.
 - **Old or empty state:** no record, an empty or broken one, one from before the last boot or of a later version:
@@ -202,5 +234,5 @@ use `lockedfree off` to restore the default.
 ## Tests
 
 `python3 -I -B fork-kit/pc-in-use/tests/state.test.py`: the record and the command, with a faked reporter.
-`python3 -I -B fork-kit/pc-in-use/tests/reporter.test.py`: the reporter's rules, compiled as C# 5 with `pwsh` (skipped
-without it). The calls into Windows are not tested here. The readers' tests are in their own kits.
+`python3 -I -B fork-kit/pc-in-use/tests/reporter.test.py`: the reporter's rules and log, compiled as C# 5 with `pwsh`
+(skipped without it), and `setup.ps1` against a made-up Windows. The calls into Windows are not tested here. The readers' tests are in their own kits.
