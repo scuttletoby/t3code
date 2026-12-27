@@ -6581,7 +6581,8 @@ class AnyMachine(Base):
         self.assertTrue(f.startable('north'))                     # no account can run there: never idle
 
     def test_bad_machine_fields_are_refused_in_the_config(self):
-        for field, value in (('accounts', ['claudeAgent']), ('accounts', {'a': 5}), ('kinds', ['lenses']),
+        for field, value in (('noKitByDesign', 'true'), ('noKitByDesign', 1), ('noKitByDesign', None),
+                             ('accounts', ['claudeAgent']), ('accounts', {'a': 5}), ('kinds', ['lenses']),
                              ('kinds', []), ('inlinePreamble', {'lens': ''}), ('inlinePreamble', {'x': '/a'})):
             with self.subTest(field=field, value=value):
                 self.cfg['machines']['north'][field] = value
@@ -6589,7 +6590,11 @@ class AnyMachine(Base):
                     sf.load_config(self.cfg_file())
                 del self.cfg['machines']['north'][field]
         self.cfg['machines']['north']['accounts'] = {'claude-anne': 'claudeAgent', 'neon': None}
+        self.cfg['machines']['north']['noKitByDesign'] = True
         sf.load_config(self.cfg_file())
+        self.cfg['machines']['local']['noKitByDesign'] = True
+        with self.assertRaisesRegex(sf.ConfigError, 'noKitByDesign'):
+            sf.load_config(self.cfg_file())
 
     def cfg_file(self):
         path = os.path.join(self.tmp, 'config.json')
@@ -7275,11 +7280,10 @@ MUTATIONS = {
         "                self.readings.pop(n, None)\n", "                pass\n",
         'Memory.test_fills_until_nothing_fits_on_the_machine_with_the_most_room_rereading_after_each_start'),
     'windows: only a fresh reading passes': (
-        "        if tier == WINDOWS_TIER:\n            return self.stale_reading(name, r)\n",
-        "        if tier == WINDOWS_TIER:\n            return None\n",
+        "            return self.stale_reading(name, r)\n", "            return None\n",
         'Memory.test_a_windows_machine_without_a_fresh_memory_reading_takes_nothing_that_needs_memory'),
     'windows: a reading with no memory is no older T3': (
-        "a.get('noMemory') is True and a.get('capacityTier') != WINDOWS_TIER", "a.get('noMemory') is True",
+        "a.get('noMemory') is True and a.get('capacityTier') is None", "a.get('noMemory') is True",
         'Memory.test_a_windows_machine_without_a_fresh_memory_reading_takes_nothing_that_needs_memory'),
     'memory: a reservation expires': (
         "age is not None and age < settle", "age is not None",
@@ -7300,7 +7304,7 @@ MUTATIONS = {
         "shared = max(shared, cost)", "shared += cost",
         'Memory.test_linked_children_share_one_allowance_only_while_the_reading_is_fresh'),
     'memory: an older linked T3 with no memory is placed by its count': (
-        "elif a.get('noMemory') is True and a.get('capacityTier') != WINDOWS_TIER:", "elif False:",
+        "elif a.get('noMemory') is True and a.get('capacityTier') is None:", "elif False:",
         'Memory.test_an_older_linked_t3_that_reports_no_memory_is_placed_by_its_count'),
     'workflowPush: unknown pull request files need it': (
         "        if t is not False:\n            it['needs'] = ['workflowPush']\n",
@@ -8443,6 +8447,9 @@ class Memory(Base):
         r = self.w.api.mem['env-north']
         r['capacityTier'] = 'full'
         self.assertEqual(restart().pending_mb('north'), 1536)
+        self.cfg['machines']['north']['noKitByDesign'] = True
+        r['capacityTier'] = 'none'
+        self.assertEqual(restart().pending_mb('north'), 3072 + 1536)
         del r['capacityTier']
         self.assertEqual(restart().pending_mb('north'), 3072 + 1536)
         r.update(capacityTier='full', sampledAt=r['sampledAt'] - 600_000)
@@ -8617,14 +8624,29 @@ class Memory(Base):
         self.assertTrue(any('waiting w1:' in l and "north's capacity gate cannot pass (its kit's tier: none)" in l
                             for l in self.log_lines()))
         self.assertTrue(any('waiting o1:' in l and "north's capacity gate cannot pass" in l for l in self.log_lines()))
+        self.cfg['machines']['north'].update(noKitByDesign=True, maxAgents=5)
+        r = self.w.api.mem['env-north']
+        r.update(sampledAt=int(NOW.timestamp() * 1000))
         for tier in ('basic', 'unknown'):                    # never OK; or not read yet: it cannot say
             self.w.api.mem['env-north']['capacityTier'] = tier
             self.run_filler()
             self.assertEqual(self.started_ids(), ['l1'])
-        self.w.api.mem['env-north']['capacityTier'] = 'macos'    # a Mac's kit (vm_stat, its pressure level): it can
+        r.update(capacityTier='none', sampledAt=r['sampledAt'] - 121_000)
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+        self.w.api.mem['env-north'] = {'capacityTier': 'none', 'noMemory': True, 'error': 'no memory'}
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1'])
+        self.w.api.mem['env-north'] = r
+        r.update(sampledAt=int(NOW.timestamp() * 1000))
+        self.run_filler()
+        self.assertEqual(self.started_ids(), ['l1', 'o1', 'w1'])
+        r['capacityTier'] = 'macos'
+        self.item('w2')
+        r['availableMb'] = 10000
         self.run_filler()
         self.assertEqual({i: self.machine_of(i) for i in self.started_ids()}, {'l1': 'north', 'w1': 'north',
-                                                                                'o1': 'north'})
+                                                                                'w2': 'north', 'o1': 'north'})
 
     def windows_north(self, **reading):
         """north runs Windows and says so; its memory was read `age` seconds ago (None: it does not say when)."""
