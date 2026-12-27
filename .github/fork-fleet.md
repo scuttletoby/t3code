@@ -445,7 +445,12 @@ does leave the marker, and that turns the test red.
    file per URL, each written whole), so a list that has not changed since
    any of them read it is a 304, which does not count against the token's
    hourly limit. An entry that cannot be read whole, or is another URL's, is
-   no entry: a full read. Once an hour each dispatcher says how many of its
+   no entry: a full read. When a complete scan finds no queued fleet job, another
+   dispatcher with the same configuration and login can use that result for
+   one polling interval (at most 20 seconds from the start of the scan). It
+   still reads runner registrations from GitHub. Any registration, pending
+   attempt or idle runner requires a full scan, including competing jobs.
+   Sharing an empty result never renews it. Once an hour each dispatcher says how many of its
    calls counted (`GitHub calls of the dispatcher for pool ...`) and drops
    entries nobody read for a day.
 4. On the runner, the job-started hook (`gate`) re-checks the run, the attempt
