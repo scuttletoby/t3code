@@ -48,6 +48,7 @@ import {
   supportsEnvironmentUpdate,
 } from "./environment-maintenance";
 import { environmentReleaseCheckAtom, releaseCheckValue } from "./environmentUpdateCheck";
+import { showNothingNewer } from "../../fork/newestBuild/newestBuild"; // Fork
 
 export function SettingsEnvironmentDetailRouteScreen({
   route,
@@ -183,6 +184,7 @@ function EnvironmentDetail({ environmentId }: { readonly environmentId: Environm
                 input: { targetVersion },
               });
               if (AsyncResult.isFailure(result)) throw squashAtomCommandFailure(result);
+              if (showNothingNewer(result.value, setNotice, checkRelease)) return; // Fork
               setNotice(gt`Updated to ${{ version: result.value.targetVersion }}.`);
             }),
         },

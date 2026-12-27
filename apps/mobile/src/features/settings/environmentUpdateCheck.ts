@@ -13,6 +13,7 @@ import * as Atom from "effect/reactivity/Atom";
 import { type M, msg } from "gt-react-native";
 
 import { findEnvironmentUpdate } from "./environment-maintenance";
+import { runsNewestBuildNow } from "../../fork/newestBuild/newestBuild"; // Fork
 
 export interface EnvironmentReleaseCheck {
   readonly fromVersion: string;
@@ -46,6 +47,7 @@ export const environmentReleaseCheckAtom = Atom.family((environmentId: Environme
   Atom.fn((readServerVersion: () => Promise<string>) =>
     Effect.gen(function* () {
       const fromVersion = yield* Effect.tryPromise({ try: readServerVersion, catch: asError });
+      if (runsNewestBuildNow(environmentId)) return { fromVersion, targetVersion: null }; // Fork
       const targetVersion = yield* Effect.tryPromise({
         try: (signal) => findEnvironmentUpdate(fromVersion, signal),
         catch: asError,

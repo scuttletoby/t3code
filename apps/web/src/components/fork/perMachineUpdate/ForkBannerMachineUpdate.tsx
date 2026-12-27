@@ -6,6 +6,7 @@ import { useAtomValue } from "@effect/atom-react";
 import { managedUpdatesDenial } from "@t3tools/client-runtime/contract-labels";
 import { settlePromise } from "@t3tools/client-runtime/state/runtime";
 import type { ServerUpdateState } from "@t3tools/client-runtime/state/server";
+import { runsNewestBuild } from "@t3tools/contracts";
 import { useMessages } from "gt-react";
 import { useRef, useState } from "react";
 
@@ -99,6 +100,7 @@ export function Action({
             if (state.status === "failed") {
               return !isServerUpdateFailureDismissed(state);
             }
+            if (runsNewestBuild(env.serverConfig)) return false;
             const mismatch =
               resolveServerConfigVersionMismatch(env.serverConfig, messages) ??
               resolveVersionMismatch(
