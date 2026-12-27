@@ -535,12 +535,21 @@ and `status` say so in a note, and the first switch to a build that has it is a 
 
 The fork publishes a release on every push to main (`.github/workflows/fork-release.yml`). `follow` is what a wake
 on "release published" runs, again on every wake until it exits 0: the caretaker's `onRelease` (its page) passes
-the newest release's tag. It needs `golive.releaseBaseUrl`. **0:** that build or a newer one is live (nothing
-started). **75:** a rollout or another golive run holds the lock, or this call started the move: `update-request`
-as an automatic update (`T3CODE_UPDATE_ORIGIN=automatic`), so the rollout stages, copies, rehearses and switches once
-every run is paused (a live build without the update barrier: at the quiet point, `quietCommand`), with the verify and W1. **1:** refused, its last line says why:
+the newest release's tag. It needs `golive.releaseBaseUrl`. **0:** that build or a newer one is live, or it
+runs the same code as the live one (nothing started; the line says which). **75:** a rollout or another golive run
+holds the lock, or this call started the move: `update-request` as an automatic update (`T3CODE_UPDATE_ORIGIN=automatic`),
+so the rollout stages, copies, rehearses and switches once every run is paused (a live build without the update barrier:
+at the quiet point, `quietCommand`), with the verify and W1. **1:** refused, its last line says why:
 a run needs settling, or a switch to this build began here and did not end ok (it went back, or stopped). That build
 is not tried again on its own; the next release is, or the owner runs `t3-golive rollout --target <version>`.
+
+A release that changes nothing T3 runs (kits, docs, CI, tests) is skipped without a restart. The release's
+`SHA256SUMS` lists its `runtime.sha256`, one hash of every file the server and its web files are built from, migrations
+and lockfile included (`.github/scripts/fork-contracts-stamp.cjs`), and the build that runs holds its own in `client/`.
+Equal means skipped. No stamp on either side, a stamp that says `none`, or sums that cannot be read: it restarts.
+The stamp is always the running build's, never that of a skipped release, so after a way back it is the old build's,
+and changes add up over skipped releases. Packages the archive installs without the lockfile are not in it: a newer
+one of those comes with the next release that restarts.
 
 The state question. _A release lands while a golive run is going:_ the wake gets 75 and asks again; the newest tag
 then is what it asks for, so a burst of releases is one move, to the newest. _golive stops half-way:_ in its copy or

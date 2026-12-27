@@ -22,7 +22,7 @@ which gives a stop time to put T3 back; the `t3` children die with the run (live
 
 Every change is made inside a journalled step (journal.py); the refusals all come first.
 """
-import contextlib, datetime, errno, fcntl, hashlib, json, math, os, re, shutil, signal, sys, time
+import contextlib, datetime, errno, fcntl, hashlib, http.client, json, math, os, re, shutil, signal, sys, time
 
 from golive import back as back_mod, check as check_mod, coldcopy, handoff, journal, keptruntime, live, osadapter, \
     prune, rehearse as rehearse_mod, stage as stage_mod
@@ -1564,9 +1564,30 @@ def _went_back_from(runs, version):
     return None
 
 
+RUNTIME_STAMP = 'runtime.sha256'  # written into every release by .github/scripts/fork-contracts-stamp.cjs
+
+
+def _runs_the_same(cfg, running, version):
+    """Whether release `version` runs the same code as the running build: the stamp file in the running build's own
+    folder is the file the release's SHA256SUMS lists. False for no stamp, an unreadable one or any doubt."""
+    path = os.path.join(os.path.dirname(running['binary']), 'client', RUNTIME_STAMP)
+    try:
+        with open(path, 'rb') as f:
+            stamp = f.read(1024)
+        if not re.fullmatch(rb'[0-9a-f]{64}\n', stamp):
+            return False
+        sums = stage_mod._download_bytes(stage_mod.asset_url(cfg.release_base_url, version, 'SHA256SUMS'),
+                                         stage_mod.MAX_SUMS_BYTES)
+        listed = stage_mod._parse_sums(sums.decode('utf-8'))
+    except (OSError, ValueError, http.client.HTTPException, journal.Refused):
+        return False
+    return listed.get(RUNTIME_STAMP) == hashlib.sha256(stamp).hexdigest()
+
+
 def follow(cfg, adapter, tag, out=sys.stdout, err=sys.stderr):
     """`t3-golive follow --target <tag>`: what a wake on "release published" runs (the caretaker's onRelease) until it
-    exits 0. 0: this build or a newer one is live. 75: a golive run is going, or this call started the rollout (as an
+    exits 0. 0: this build or a newer one is live, or it runs the same code as the live one (_runs_the_same: skipped,
+    no restart). 75: a golive run is going, or this call started the rollout (as an
     automatic update: it waits for the quiet point); ask again later. 1: refused (the first line says why), e.g. a run
     needs settling, or a switch to this build went back here before (the next release is followed; by hand:
     `t3-golive rollout --target <version>`)."""
@@ -1602,6 +1623,8 @@ def follow(cfg, adapter, tag, out=sys.stdout, err=sys.stderr):
     if gone_back is not None:
         return say(1, f'a switch to t3 {version} went back here ({journal.describe(gone_back)}): not tried again on '
                       f'its own; the next release is, or `t3-golive rollout --target {version}` by hand')
+    if running is not None and _runs_the_same(cfg, running, version):
+        return say(0, f't3 {version} runs the same code as t3 {running["version"]}, which runs here: skipped, no restart')
     asked = {'T3CODE_UPDATE_TARGET_VERSION': version, 'T3CODE_UPDATE_ORIGIN': 'automatic'}
     if update_request(cfg, adapter, asked, out, err) != 0:
         return 1

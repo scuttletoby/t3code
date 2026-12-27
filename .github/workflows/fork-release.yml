@@ -661,8 +661,9 @@ jobs:
             cp "$manifest" apps/server/dist/client/vite-manifest.release.json
           fi
 
-      # Lets a running server tell whether this build's web files fit it (apps/server/src/fork/liveWeb.ts).
-      - name: Stamp the web build with its contracts
+      # Lets a running server tell whether this build's web files fit it (apps/server/src/fork/liveWeb.ts), and
+      # `t3-golive follow` whether this release runs anything new (runtime.sha256).
+      - name: Stamp the web build with its contracts and what runs
         shell: bash
         run: node .github/scripts/fork-contracts-stamp.cjs apps/server/dist/client
 
@@ -1070,7 +1071,9 @@ jobs:
           for pattern in "*.dmg" "*.exe" "*.AppImage" "T3-Code-*.zip"; do
             compgen -G "$pattern" > /dev/null || { echo "::error::No desktop file matches $pattern." >&2; exit 1; }
           done
-          sha256sum -- t3-*.tar.gz *.zip *.dmg *.exe *.AppImage > SHA256SUMS
+          # What this release runs, as its server archive says it (fork-contracts-stamp.cjs).
+          tar -xzOf "t3-$VERSION-linux-x64.tar.gz" "t3-$VERSION-linux-x64/client/runtime.sha256" > runtime.sha256
+          sha256sum -- t3-*.tar.gz *.zip *.dmg *.exe *.AppImage runtime.sha256 > SHA256SUMS
           cat SHA256SUMS
 
       # The macOS files that ship are the ones verify_mac_signature checked: another job of this
@@ -1153,7 +1156,7 @@ jobs:
           sha256sum --check --quiet SHA256SUMS
           listed="$(cut -c67- SHA256SUMS)"
           missing=0
-          for file in *.dmg *.zip *.AppImage *.exe *.tar.gz; do
+          for file in *.dmg *.zip *.AppImage *.exe *.tar.gz runtime.sha256; do
             if ! grep -qxF -- "$file" <<< "$listed"; then
               echo "::error::$file is published but has no SHA256SUMS line." >&2
               missing=1
@@ -1331,6 +1334,7 @@ jobs:
             release-assets/*.blockmap
             release-assets/*.yml
             release-assets/*.tar.gz
+            release-assets/runtime.sha256
             release-assets/SHA256SUMS
 
       # Updaters skip drafts, so nobody sees a release until every file above is uploaded. The tag,

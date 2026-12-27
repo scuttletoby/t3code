@@ -261,8 +261,9 @@ check("preflight runs this shape test", "fork-release-workflow.test.py" in
 # assemble, which runs after every desktop build.
 sums = [s for s in steps(jobs["assemble"]) if "> SHA256SUMS" in str(s.get("run", ""))]
 sums_run = str(sums[0].get("run", "")) if len(sums) == 1 else ""
-check("assemble writes one SHA256SUMS over the server archives and the desktop files",
-      len(sums) == 1 and "sha256sum -- t3-*.tar.gz *.zip *.dmg *.exe *.AppImage > SHA256SUMS" in sums_run
+check("assemble writes one SHA256SUMS over the server archives, the desktop files and the archive's own stamp",
+      len(sums) == 1 and "sha256sum -- t3-*.tar.gz *.zip *.dmg *.exe *.AppImage runtime.sha256 > SHA256SUMS" in sums_run
+      and '"t3-$VERSION-linux-x64/client/runtime.sha256" > runtime.sha256' in sums_run
       and {"desktop_linux_x64", "desktop_win_x64", "desktop_mac_arm64"}
       <= set(jobs["assemble"].get("needs", [])))
 
