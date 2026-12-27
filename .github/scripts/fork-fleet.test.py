@@ -2254,6 +2254,44 @@ class Dispatch(unittest.TestCase):
     def name(self, jid, pool=WAITING):
         return f'{POOLS[pool]["label"]}-{jid}'
 
+    def test_an_idle_scan_is_shared_once_but_never_used_for_runner_decisions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.gh.cache, self.gh.token = ff.ETagCache(folder), 'fake'
+            self.gh.add(a_run(), a_job(10, ['ubuntu-latest']))
+            self.dispatch()   # empty cache, only hosted work
+            self.gh.calls.clear()
+            self.clock[0] += 12
+            self.dispatch(ff.new_state())   # a second dispatcher, still checks registrations
+            self.assertEqual([p for _, p, _ in self.gh.calls if p.startswith('actions/') and 'variables' not in p],
+                             ['actions/runners'])
+            self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
+            self.clock[0] += 8   # sharing did not extend the first scan
+            self.dispatch()
+            self.assertEqual(self.started(), [self.name(11)])
+            self.gh.runners[0]['status'] = 'online'
+            self.gh.jobs[5] = []
+            self.dispatch()   # writes an empty scan but this runner is still registered
+            self.gh.jobs[5] = [a_job(12, ['self-hosted'])]
+            self.dispatch(ff.new_state())
+            self.assertIn(self.name(11), self.fake[WAITING].stopped)
+
+    def test_an_interrupted_or_broken_scan_cannot_hide_work_from_the_next_dispatcher(self):
+        with tempfile.TemporaryDirectory() as folder:
+            self.gh.cache, self.gh.token = ff.ETagCache(folder), 'fake'
+            self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
+            self.gh.trouble.append((r'GET actions/runs/5/jobs.*', http_error(502)))
+            with self.assertRaises(urllib.error.HTTPError):
+                self.dispatch()
+            self.gh.trouble.clear()
+            self.assertEqual(os.listdir(folder), [])
+            self.gh.jobs[5] = []
+            self.dispatch()
+            with open(os.path.join(folder, os.listdir(folder)[0]), 'w') as f:
+                f.write('{"empty":true,')
+            self.gh.jobs[5] = [a_job(11, job_labels(WAITING, 'lint'))]
+            self.dispatch(ff.new_state())
+            self.assertEqual(self.started(), [self.name(11)])
+
     def test_a_trusted_job_gets_one_runner_made_for_it(self):
         self.gh.add(a_run(), a_job(11, job_labels(WAITING, 'lint')))
         self.dispatch()

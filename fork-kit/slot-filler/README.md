@@ -733,11 +733,20 @@ The log says "start of ... sent although the run cap is reached", with the count
 why live in `common/hosted_jobs.py`), and `catch-up-rebase` reads this same `runCap` object for its pushes (#1914): one
 setting for both. GitHub does not publish its limit, so the caps are a margin, not a guarantee.
 
-A count that fails (GitHub down, a repository gh cannot read, or one run's jobs that cannot be read: never a partial
-count, which would read low) holds the writers too, with the same longest hold: one held `maxHoldMinutes` still
-starts, one every 5 minutes (#2438: a count that keeps failing must not hold writers for good, nor open the cap). It
-is logged once for each held item, `status` prints the error, and the [idle alarm](#idle-alarm) tells the parent when
-the machines stand idle for it.
+To count jobs from a separate GitHub App budget, set the top-level `"hostedJobsGhAs": ["example/app"]`
+for repositories with [gh-apps](../gh-apps/README.md) installed and Actions read permission. The filler calls
+`/usr/local/bin/gh-as --repo OWNER/NAME gh api ...` for the runs and jobs of those repositories only. All other
+operations and unlisted repositories keep the configured `gh`. An App failure never falls back to the user login.
+A complete count, including zero, is valid for two minutes from the start of the read. An error never extends it.
+
+If a refresh fails, the filler can use the last complete count for up to five minutes from the original read,
+including the normal two-minute cache window. It keeps both totals, reserves any higher usage already seen,
+and subtracts the last ten minutes of writer starts, uncertain starts and starts in this pass. A new writer
+must fit in full under both caps. Starts outside the filler may still be invisible during that window.
+
+With no such count, writers for that repository wait. The log reports a failed count once per repository
+when the decision changes. `status` shows the error and any fallback deadline. The [idle alarm](#idle-alarm)
+still tells the parent when machines stand idle for it. The longest hold still applies in either case (#2438).
 
 ## Usage reserve mode
 
