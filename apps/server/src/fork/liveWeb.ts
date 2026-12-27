@@ -14,10 +14,9 @@ import * as ServerConfig from "../config.ts";
 import { requestUrl } from "../requestUrl.ts";
 
 /** Written into every released web build by .github/scripts/fork-contracts-stamp.cjs. */
-export const CONTRACTS_STAMP = "contracts.sha256";
+const CONTRACTS_STAMP = "contracts.sha256";
 
-export const liveWebLink = (path: Path.Path, baseDir: string) =>
-  path.join(baseDir, "runtime", "web-live");
+const liveWebLink = (path: Path.Path, baseDir: string) => path.join(baseDir, "runtime", "web-live");
 
 /** The web folder to serve instead of `ownDir`, or why there is none. */
 export const findLiveWeb = Effect.fn("fork.findLiveWeb")(function* (input: {
