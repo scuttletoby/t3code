@@ -7,7 +7,7 @@ machines and your subscriptions, and reviews agents start themselves.
 
 This page is the one list of what the fork adds and why. A feature with no tag is merged on `main`;
 _coming soon_ marks what is not, and [Coming soon](#coming-soon) lists the rest. Every setting with
-its default is in [README.md](README.md); every change, one file each, is listed from
+its default is in [Fork settings](settings/README.md). Every change, one file each, is listed from
 [FORK_CHANGES.md](../../FORK_CHANGES.md).
 
 ## What it is
@@ -22,19 +22,15 @@ after a usage limit are upstream's, and the fork builds on them.
   instead.
 - **Versions** are upstream's version plus `.fork.<n>`, for example
   `v0.1.12-nightly.20261121.5051.fork.1`: the first fork release built on that upstream release.
-- **Off by default.** A machine whose settings never name a fork setting behaves like upstream's
-  T3 Code, except that it looks for updates in the fork's releases. Every fork switch on the server
-  starts off; the exceptions only read usage limits. The settings table in
-  [README.md](README.md#settings) has each default.
+- **Defaults.** The Assistant, agent limits and several other features start on. See the
+  [first start guide](README.md#first-start) and [individual defaults](settings/README.md).
 - **Thin.** Fork code lives in its own files where it can, so following upstream stays cheap.
 
 ## Install and update
 
-See [Install the fork today](README.md#install-the-fork-today): a fork release (Linux x64 CLI
-archive with the install script, Windows x64 CLI archive, unsigned desktop apps), or a build from
-source. A release build's `t3 update` takes only the fork's releases. A server that starts with the
-computer (a boot service) can also update itself (**Settings → Fork → Automatic updates**, below). A machine that already runs
-T3 as a boot service moves over with the go-live kit ([go-live.md](go-live.md)).
+See [Install the fork today](README.md#install-the-fork-today) for desktop downloads, standalone
+servers, signature warnings and how to go back. [Desktop updates](README.md#updates) and automatic
+updates of a background service are separate.
 
 ## What it adds, and why
 
@@ -46,12 +42,11 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
 
 - **One thread for everything.** The assistant is one long-lived thread, one click away in the
   corner of every page, that you talk to across all your projects. It reads your threads and starts and messages
-  work in any project, so you ask in one place instead of hunting for the right thread. T3 makes and
-  keeps it once you switch it on: Settings → Fork → Assistant ([assistant.md](assistant.md)). Claude
-  only.
-- **It reaches everything and has few tools.** The assistant gets only T3's read, start and message
-  tools: no shell, no file tools, no web, and nothing that deletes, stops or reconfigures. The thread
-  that can see every project is also the one with the fewest tools.
+  work in any project, so you ask in one place instead of hunting for the right thread. T3 keeps it by
+  default, preferring Claude and falling back to Codex. See [Assistant settings](settings/server.assistant.md).
+- **What it can do.** Its [profile](assistant.md) limits T3 tools to reading, starting and
+  messaging work. It excludes outside MCP servers. The provider's built-in tools, including file
+  and shell tools, remain available subject to the thread's permissions.
 - **It finds your orchestrators.** With `t3_thread_roles` it lists each project's orchestrator and
   messages it, without guessing from thread titles. Always on (read only).
 - **It reads like a chat.** In the assistant's thread, replies are bubbles with a small face, on web

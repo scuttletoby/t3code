@@ -2,6 +2,8 @@
 
 T3 Fleet is a fork of [T3 Code](https://github.com/pingdotgg/t3code) that coordinates coding agents across the computers you own and the AI subscriptions you already pay for.
 
+[Download the fork](https://github.com/scuttletoby/t3code/releases/latest) · [Choose the right file and set up your first account](../docs/fork/README.md#install-the-fork-today)
+
 We built it because we kept running into the same problem. With five agents working across two computers, we'd wait twenty minutes for a change before spotting a question in another tab. The agent had been waiting for us the whole time.
 
 T3 Code already brings your agents together on desktop, web, and phone. In T3 Fleet, you talk to one assistant across all your projects. It passes your request to the right project and brings questions back to you in one place. While you're away, the fork assigns work to machines with room to spare, paces your subscriptions through the week, and merges pull requests as their checks pass.
@@ -33,9 +35,9 @@ T3 Code already brings your agents together on desktop, web, and phone. In T3 Fl
 
 ### Choose what to turn on
 
-The fork adds these features on top of T3 Code. They're all off by default. Turn on as many or as few as you like in **Settings → Fork**.
+Open **Settings → Fork** to see what's active. A fresh setup enables the Assistant, handoffs for long Assistant and orchestrator conversations, agent limits and **Waiting on you**. An orchestrator can use an extra model turn to write handoff notes. Automatic server installs, machine placement and account switching start off.
 
-Each day, the fork rebases onto the latest upstream release and runs the test suite. It ships an update only if the suite passes. Unattended servers can update themselves once all their threads are idle.
+The desktop app can download several updates a day. You choose when to restart. See [updates](../docs/fork/README.md#updates) to turn off desktop checks.
 
 ## How it stacks up
 
