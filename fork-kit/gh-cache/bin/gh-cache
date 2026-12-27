@@ -15,7 +15,7 @@ Installed as `gh` (a link named gh, first on PATH) it stands in for GitHub's gh:
   --watch`                         defaults, 3 s and 10 s, cost about 2400 and 360 requests an hour per watcher)
   everything else                  the real gh; a write drops the cached GraphQL reads of its repository
 
-Every REST answer's X-RateLimit-* headers are kept in the cache folder (`gh-cache stats` shows them): the account's
+Eligible REST answers' X-RateLimit-* headers are kept in the cache folder (`gh-cache stats` shows them): the account's
 real hourly REST budget, which `gh api rate_limit` may not show (it can report another counter).
 
 GH_CACHE=off (one call) or "enabled": false (config) is the real gh. Any cache error is the real gh. Only what the
@@ -29,12 +29,22 @@ Run under any other name (gh-cache):
                                    and the last rate-limit headers GitHub sent
   gh-cache prune                   delete entries older than a day
   gh-cache where                   the real gh, the config, the cache folder
+  gh-cache callers [--minutes N] [--ssh HOST] [--jsonl]  measured REST responses and unknown calls
 """
-import base64, errno, fcntl, hashlib, json, math, os, random, re, signal, subprocess, sys, tempfile, time
+import base64, errno, fcntl, glob, hashlib, json, math, os, random, re, signal, subprocess, sys, tempfile, time
 
 MARKER = b'GH_CACHE_WRAPPER_MARKER'
-DEFAULTS = {'enabled': True, 'real_gh': '', 'ttl_seconds': 20, 'stale_on_error_seconds': 120,
-            'lock_wait_seconds': 30, 'project_max_age_seconds': 600, 'stats': True, 'watch_min_interval_seconds': 60}
+DEFAULTS = {
+    'enabled': True,
+    'real_gh': '',
+    'ttl_seconds': 20,
+    'stale_on_error_seconds': 120,
+    'lock_wait_seconds': 30,
+    'project_max_age_seconds': 600,
+    'bulk_reserve': 1500,
+    'stats': True,
+    'watch_min_interval_seconds': 60,
+}
 PRUNE_AGE = 86400
 STATS_MAX = 20 * 1024 * 1024
 
@@ -131,6 +141,7 @@ LIST_VALUE = {'-R', '--repo', '--json', '-q', '--jq', '-t', '--template', '-A', 
 LIST_BOOL = {'-c', '--comments', '-d', '--draft', '--required'}
 TTL_COMMANDS = {('pr', 'view'), ('pr', 'list'), ('pr', 'checks'), ('issue', 'view'), ('issue', 'list')}
 READ_VERBS = {'view', 'list', 'status', 'checks', 'diff', 'download', 'watch', 'search', 'token', 'browse'}
+WRITE_VERBS = {'merge', 'create', 'edit', 'close', 'rerun', 'cancel', 'comment', 'review', 'delete'}
 PROJECT_COMMANDS = {'item-list', 'field-list'}
 PROJECT_VALUE = {'--format', '-q', '--jq', '-L', '--limit', '--owner', '--query', '-t', '--template', '--field',
                  '--field-id'}
@@ -293,7 +304,10 @@ def watch_floor(argv, floor):
 
 
 def caller():
-    """The systemd unit or scope this call runs in ('' when unknown): who spends the quota."""
+    """The configured name, systemd unit or scope (gh when unknown): who spends the quota."""
+    label = os.environ.get('GH_CACHE_CALLER', '')
+    if re.fullmatch(r'[A-Za-z][A-Za-z0-9._-]{0,62}', label):
+        return label
     try:
         with open('/proc/self/cgroup') as f:
             for line in f:
@@ -301,7 +315,7 @@ def caller():
                     return line.strip().rsplit('/', 1)[-1][:80]
     except OSError:
         pass
-    return ''
+    return 'gh'
 
 
 CALLER_IDS = r'[0-9]{3,}|(?<![0-9a-z])[0-9a-f]*[0-9][0-9a-f]*(?![0-9a-z])'   # run-u123, 6ee473ed; not t3code
@@ -319,19 +333,97 @@ def login_id(env):
                           .encode()).hexdigest()[:12]
 
 
-def note_quota(root, headers, who):
+def api_route(argv):
+    """Fixed route names only. Repo, ref, query, header and body are not log fields."""
+    try:
+        flags, plain = split_flags(argv[1:], API_VALUE, API_BOOL)
+    except Skip:
+        return 'other'
+    if len(plain) != 1 or any(
+        n in ('--hostname', '--cache')
+        or (n in ('-H', '--header') and v.partition(':')[0].strip().lower() == 'authorization')
+        for n, v in flags
+    ):
+        return 'other-host-or-login'
+    path = plain[0].split('?', 1)[0].strip('/')
+    if '://' in path or '..' in path.split('/') or '%' in path.split('/')[0]:
+        return 'other-host-or-login'
+    if path == 'graphql':
+        return 'other-host-or-login'
+    if path == 'rate_limit':
+        return 'rate_limit'
+    path = re.sub(r'^repos/[^/]+/[^/]+/', '', path)
+    if re.match(r'actions/runs/[^/]+/jobs', path):
+        return 'actions/jobs'
+    for name in (
+        'actions/runs',
+        'actions/runners',
+        'actions/workflows',
+        'actions',
+        'issues',
+        'pulls',
+        'commits',
+        'git',
+        'branches',
+        'releases',
+        'user',
+        'search',
+    ):
+        if path == name or path.startswith(name + '/'):
+            return name
+    return 'other'
+
+
+def valid_counters(doc):
+    return (
+        isinstance(doc, dict)
+        and doc.get('real') is True
+        and all(type(doc.get(k)) is int and doc[k] >= 0 for k in QUOTA_HEADERS)
+        and isinstance(doc.get('at'), (float, int))
+        and 0 < doc['at'] < 10**10
+        and 0 < doc['reset'] < 10**10
+        and doc['limit'] > 0
+        and doc['remaining'] + doc['used'] == doc['limit']
+    )
+
+
+def note_quota(root, headers, who, info):
     """Keep the X-RateLimit-* headers of a REST answer, one file per login and resource (the newest answer wins):
     another token (an app's, another host's) has a budget of its own."""
     tmp = None
     try:
+        if info['route'] in ('rate_limit', 'other-host-or-login') or info['status'] == 401:
+            return
         doc = {k: int(headers['x-ratelimit-' + k]) for k in QUOTA_HEADERS}
-        resource = re.sub(r'[^a-z_]', '', headers.get('x-ratelimit-resource', 'core'))[:32] or 'core'
-        doc.update(resource=resource, login=who, at=round(time.time(), 3))
+        resource = headers.get('x-ratelimit-resource', '')
+        if not re.fullmatch('[a-z_]{1,32}', resource):
+            return
+        doc.update(resource=resource, login=who)
+        info.update(doc)
+        doc.update(at=round(time.time(), 3), real=True)
         fd, tmp = tempfile.mkstemp(dir=root, prefix='.quota-')
         with os.fdopen(fd, 'w') as f:
             f.write(json.dumps(doc))
-        os.replace(tmp, os.path.join(root, 'quota-%s-%s.json' % (who, resource)))
-        tmp = None
+        target = os.path.join(root, 'quota-%s-%s.json' % (who, resource))
+        # Responses can finish out of order. An older response cannot refill the same window.
+        with open(os.path.join(root, '.quota.lock'), 'a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                with open(target) as f:
+                    old = json.load(f)
+                if (
+                    valid_counters(old)
+                    and old.get('login') == who
+                    and old.get('resource') == resource
+                    and old['at'] <= doc['at'] < old['reset'] <= old['at'] + 3600
+                    and old['reset'] == doc['reset']
+                    and old['used'] > doc['used']
+                ):
+                    return
+            except (OSError, ValueError):
+                pass
+            os.replace(tmp, target)
+            tmp = None
     except (KeyError, ValueError, OSError):
         pass
     finally:
@@ -351,10 +443,47 @@ def read_quota(root):
     for name in names:
         try:
             with open(os.path.join(root, name)) as f:
-                found.append(json.load(f))
+                q = json.load(f)
+                if valid_counters(q):
+                    found.append(q)
         except (OSError, ValueError):
             pass
     return found
+
+
+def bulk_hold(root, conf, argv, kind, env):
+    """Only bulk reads yield. A timer or sweep can mark its own reads. Never gate a write."""
+    if kind not in ('read', 'rest') or env.get('GH_CACHE_PRIORITY') == '1' or not argv:
+        return False
+    if not (
+        (env.get('GH_CACHE_BULK') == '1' and argv[0] in ('api', 'run', 'workflow', 'release'))
+        or argv[:2] in (['run', 'view'], ['run', 'watch'])
+        or (argv[:1] == ['api'] and '--paginate' in argv)
+    ):
+        return False
+    if argv[:1] == ['api'] and api_route(argv) in ('rate_limit', 'other-host-or-login'):
+        return False
+    try:
+        who = login_id(env)
+        with open(os.path.join(root, 'quota-%s-core.json' % who)) as f:
+            q = json.load(f)
+        now = time.time()
+        if (
+            valid_counters(q)
+            and q['login'] == who
+            and q['resource'] == 'core'
+            and 0 <= now - q['at'] <= 3600
+            and now < q['reset'] <= q['at'] + 3600
+            and q['remaining'] <= int(conf['bulk_reserve'])
+        ):
+            sys.stderr.write(
+                'gh-cache: bulk read paused until %s (%d core requests left for priority work)\n'
+                % (time.strftime('%H:%M:%SZ', time.gmtime(q['reset'])), q['remaining'])
+            )
+            return True
+    except (AttributeError, KeyError, OSError, TypeError, ValueError, OverflowError):
+        pass
+    return False
 
 
 def limit_note(headers):
@@ -471,7 +600,7 @@ class Store:
         return gone
 
 
-def stat(root, conf, kind, result, cmd):
+def stat(root, conf, kind, result, cmd, info=None):
     if not conf.get('stats', True):
         return
     try:
@@ -481,7 +610,10 @@ def stat(root, conf, kind, result, cmd):
                 os.replace(path, path + '.1')
         except FileNotFoundError:
             pass
-        line = json.dumps({'t': round(time.time(), 3), 'k': kind, 'r': result, 'c': cmd, 'u': caller()}) + '\n'
+        line = (
+            json.dumps({'t': round(time.time(), 3), 'k': kind, 'r': result, 'c': cmd, 'u': caller(), **(info or {})})
+            + '\n'
+        )
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
         try:
             os.write(fd, line.encode())
@@ -562,7 +694,7 @@ def rest_shape(argv):
             raise Skip('jq reads more than the response')
 
 
-def answer_rest(store, conf, gh, argv, key, who):
+def answer_rest(store, conf, gh, argv, key, who, info):
     """(code, out, err, result) of a REST GET: If-None-Match with the stored ETag; a 304 serves the stored output.
     Always asked: a 304 costs no budget, so serving without asking would only save calls whose answer changed."""
     entry = store.get(key)
@@ -572,8 +704,9 @@ def answer_rest(store, conf, gh, argv, key, who):
     try:
         status, headers, body = split_include(out)
     except ValueError:
-        return code or 1, out, err, 'fail'       # no answer from GitHub (no network): what gh said
-    note_quota(store.root, headers, who)
+        return code or 1, out, err, 'fail'  # no answer from GitHub (no network): what gh said
+    info.update(status=status, route=api_route(argv))
+    note_quota(store.root, headers, who, info)
     if status == 304 and entry:
         entry['at'] = started
         safe_put(store, key, entry)              # renews its age for stale_on_error and the pruner
@@ -823,6 +956,69 @@ def passthrough(gh, argv, data):
     sys.exit(run_child(gh, argv, data))
 
 
+def can_observe(argv, env):
+    """Single REST requests with a known command shape and no terminal or special output mode."""
+    if argv[:1] != ['api'] or os.isatty(1) or env.get('GH_FORCE_TTY'):
+        return False
+    try:
+        flags, plain = split_flags(argv[1:], API_VALUE, API_BOOL)
+    except Skip:
+        return False
+    if len(plain) != 1 or plain[0].strip('/') == 'graphql' or '/logs' in plain[0]:
+        return False
+    return not any(
+        k in ('--paginate', '--slurp', '--verbose', '--cache', '--silent', '-t', '--template') for k, _ in flags
+    )
+
+
+def observe_api(root, conf, gh, argv, kind, cmd, drop):
+    """Read only the header block. Keep stdin and stderr attached, stream the body, never replay a write."""
+    flags, _ = split_flags(argv[1:], API_VALUE, API_BOOL)
+    included = any(k in ('-i', '--include') for k, _ in flags)
+    info = {}
+    child = subprocess.Popen(
+        [gh, *argv, *([] if included else ['--include'])],
+        env=dict(os.environ, GH_CACHE_INNER='1'),
+        stdout=subprocess.PIPE,
+    )
+
+    def forward(sig, _frame):
+        try:
+            child.send_signal(sig)
+        except OSError:
+            pass
+
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, forward)
+    with child:
+        prefix = bytearray()
+        while len(prefix) < 65536:
+            line = child.stdout.readline(65536 - len(prefix))
+            prefix.extend(line)
+            if not line or line == b'\r\n' or not prefix.startswith(b'HTTP/'):
+                break
+        try:
+            status, headers, _ = split_include(bytes(prefix))
+            if not included:
+                prefix.clear()
+            info.update(status=status, route=api_route(argv))
+            note_quota(root, headers, login_id(os.environ), info)
+        except (ValueError, IndexError, OSError):
+            pass
+        stat(root, conf, kind, 'pass', cmd, info)
+        try:
+            sys.stdout.buffer.write(prefix)
+            sys.stdout.buffer.flush()
+            while chunk := child.stdout.read1(65536):
+                sys.stdout.buffer.write(chunk)
+                sys.stdout.buffer.flush()
+        except BrokenPipeError:
+            pass
+    if drop:
+        safe_drop(*drop)
+    sys.exit(128 - child.returncode if child.returncode < 0 else child.returncode)
+
+
 def main(argv):
     """The wrapper. Anything unexpected is the real gh."""
     try:
@@ -834,31 +1030,43 @@ def main(argv):
     if conf is None or not conf.get('enabled', True) or not gh or env.get('GH_CACHE_INNER') \
             or env.get('GH_CACHE', '').lower() in ('off', '0', 'false', 'no'):
         exec_real(gh, argv)
-    cmd = 'api graphql' if argv[:2] == ['api', 'graphql'] else 'api' if argv[:1] == ['api'] else ' '.join(argv[:2])
+    cmd = 'api graphql' if argv[:2] == ['api', 'graphql'] else 'api' if argv[:1] == ['api'] else 'other'
+    if len(argv) >= 2 and argv[0] in ('pr', 'issue', 'run', 'release', 'repo', 'workflow', 'project', 'search'):
+        cmd = argv[0] + ' ' + (argv[1] if argv[1] in READ_VERBS | PROJECT_COMMANDS | WRITE_VERBS else 'other')
     root, data, extra, store = cache_dir(), None, b'', None
     try:
         slowed = watch_floor(argv, float(conf.get('watch_min_interval_seconds', 60)))
     except Exception:
         slowed = None
     if slowed:
-        stat(root, conf, 'watch', 'slowed', cmd)
-        exec_real(gh, slowed)
+        argv = slowed
     try:
         kind, scope = classify(argv, env)
         if kind == 'graphql':
             kind, data, extra = classify_graphql(argv)
-        if kind != 'read':
+        if kind != 'read' or not os.path.isdir(root) or argv[:1] == ['api']:
             store = Store(root, conf)
             if random.random() < 0.01:
                 store.prune()
     except Exception:
         passthrough(gh, argv, data)
+    info = {}
+    if bulk_hold(root, conf, argv, kind, env):
+        stat(root, conf, kind, 'paused', cmd)
+        sys.exit(75)
+    if slowed:
+        stat(root, conf, 'watch', 'slowed', cmd)
+        exec_real(gh, argv)
     if kind == 'read':
-        stat(root, conf, 'read', 'pass', cmd)
+        if can_observe(argv, env):
+            observe_api(root, conf, gh, argv, kind, cmd, None)
+        stat(root, conf, kind, 'pass', cmd)
         passthrough(gh, argv, data)
     if kind == 'write':
         # dropped before (no read starting now keeps an old answer) and after (none fetched meanwhile survives)
         safe_drop(store, scope)
+        if data is None and can_observe(argv, env):
+            observe_api(root, conf, gh, argv, kind, cmd, (store, scope))
         code = run_child(gh, argv, data)
         safe_drop(store, scope)
         stat(root, conf, 'write', 'pass', cmd)
@@ -871,7 +1079,7 @@ def main(argv):
         if kind == 'rest':
             rest_shape(argv)
             key = make_key('rest', argv, env, b'', placeholders)
-            code, out, err, result = answer_rest(store, conf, gh, argv, key, login_id(env))
+            code, out, err, result = answer_rest(store, conf, gh, argv, key, login_id(env), info)
         elif kind == 'project':
             shape = project_shape(argv)
             key = make_key('project', argv, env, b'', False)
@@ -888,7 +1096,11 @@ def main(argv):
     except Exception as ex:
         stat(root, conf, kind, 'error:' + type(ex).__name__, cmd)
         passthrough(gh, argv, data)
-    stat(root, conf, kind, result, cmd)
+    stat(root, conf, kind, result, cmd, info)
+    emit(code, out, err)
+
+
+def emit(code, out, err):
     for stream, payload in ((sys.stdout, out), (sys.stderr, err)):
         try:
             stream.buffer.write(payload)
@@ -900,6 +1112,184 @@ def main(argv):
 
 # ---------------------------------------------------------------- gh-cache (management)
 
+def records(stream, since, spans, traces=False, journal=False):
+    for line in stream:
+        if traces and b'"github.kind"' not in line:
+            continue
+        try:
+            row = json.loads(line)
+            if journal:
+                unit = row.get('_SYSTEMD_USER_UNIT') or row.get('_SYSTEMD_UNIT')
+                row = json.loads(row['MESSAGE'])
+                if unit and row.get('u') in ('fleet', 'schedule-kick'):
+                    row['u'] += '/' + unit
+            if traces:
+                a = row['attributes']
+                stamp = int(row['endTimeUnixNano']) / 1e9
+                span = row['spanId']
+                if a.get('github.kind') != 'rest' or stamp < since or span in spans:
+                    continue
+                spans.add(span)
+                row = {
+                    't': stamp,
+                    'k': 'rest',
+                    'u': 't3-server',
+                    'route': a['github.operation'],
+                    'status': a['http.response.status_code'],
+                    **{
+                        k: a['github.ratelimit.' + k]
+                        for k in (*QUOTA_HEADERS, 'resource')
+                        if 'github.ratelimit.' + k in a
+                    },
+                }
+            if not isinstance(row, dict) or not since <= row['t'] <= time.time():
+                continue
+            if row.get('k') not in ('rest', 'read', 'write', 'watch'):
+                continue
+            yield row
+        except (ValueError, KeyError, TypeError, OverflowError, AttributeError):
+            continue
+
+
+def local_records(root, since, args):
+    spans = set()
+    for path in [os.path.join(root, f) for f in ('stats.jsonl.1', 'stats.jsonl')] + args.input:
+        try:
+            with open(path, 'rb') as f:
+                yield from records(f, since, spans)
+        except OSError as e:
+            if path in args.input:
+                print('gh-cache: log unavailable:', e, file=sys.stderr)
+    if not args.no_journal and os.path.isdir('/run/systemd/journal'):
+        try:
+            cmd = ['journalctl', '--quiet', '--no-pager', '-o', 'json', '-t', 'fork-github', '--since', '@%d' % since]
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+                yield from records(proc.stdout, since, spans, journal=True)
+            if proc.returncode:
+                print('gh-cache: service journal incomplete', file=sys.stderr)
+        except OSError as e:
+            print('gh-cache: service journal unavailable:', e, file=sys.stderr)
+    traces = os.path.expanduser(args.traces)
+    for path in glob.glob(os.path.join(traces, 'server.trace.ndjson*')):
+        try:
+            if os.stat(path).st_mtime >= since:
+                with open(path, 'rb') as f:
+                    yield from records(f, since, spans, True)
+        except OSError as e:
+            print('gh-cache: trace unavailable:', e, file=sys.stderr)
+    if args.archive:
+        try:
+            paths = [
+                p
+                for p in glob.glob(os.path.expanduser(args.archive) + '/*/server.trace.ndjson.*.zst')
+                if os.stat(p).st_mtime >= since
+            ]
+            if paths:
+                with subprocess.Popen(['zstdcat', '--', *paths], stdout=subprocess.PIPE) as proc:
+                    yield from records(proc.stdout, since, spans, True)
+                if proc.returncode:
+                    print('gh-cache: incomplete trace archive', file=sys.stderr)
+        except OSError as e:
+            print('gh-cache: archive unavailable:', e, file=sys.stderr)
+
+
+def show_callers(root, args):
+    """One local stream, optionally joined with the same command on named SSH hosts."""
+    if not math.isfinite(args.minutes) or not 0 < args.minutes <= 525600:
+        raise SystemExit('gh-cache: choose a positive interval up to one year')
+    since = time.time() - args.minutes * 60
+    counts = {}
+
+    def add(machine, rows):
+        found = False
+        for row in rows:
+            found = True
+            route = row.get('route')
+            if not route:
+                # Earlier versions saved arbitrary command words. Do not copy those to other hosts.
+                command = row.get('c')
+                route = command if command in ('api', 'run view', 'run watch', 'pr checks') else '?'
+                if isinstance(command, str) and re.fullmatch(
+                    r'(pr|issue|run|release|repo|workflow|project|search) [a-z-]+', command
+                ):
+                    verb = command.split()[1]
+                    if verb in READ_VERBS | PROJECT_COMMANDS | WRITE_VERBS:
+                        route = command
+            if not isinstance(route, str) or not re.fullmatch(r'[a-zA-Z][a-zA-Z0-9_ /.-]{0,80}', route):
+                route = '?'
+            status = row.get('status')
+            who = row.get('u') or '?'
+            if not isinstance(who, str) or not who.isprintable():
+                continue
+            if args.jsonl:
+                fields = {
+                    k: row[k]
+                    for k in ['t', 'u', 'k', 'r', 'route', 'status', 'login', 'resource', *QUOTA_HEADERS]
+                    if k in row
+                }
+                print(json.dumps(dict(fields, machine=machine, route=route)))
+                continue
+            key = (
+                machine,
+                who,
+                route,
+                str(row.get('resource', '?')),
+                str(row.get('login', '?')),
+                str(row.get('reset', '?')),
+            )
+            c = counts.setdefault(key, [0, 0, 0, 0, 0])
+            if row.get('r') == 'paused':
+                c[4] += 1
+            elif status == 304 or row.get('r') == '304':
+                c[1] += 1
+            elif route == 'rate_limit':
+                c[3] += 1
+            elif (isinstance(status, int) and 200 <= status < 300) or row.get('r') == 'miss':
+                c[0] += 1
+            elif status:
+                c[2] += 1
+            else:
+                c[3] += 1
+        if not found:
+            print('gh-cache: no recent records for', machine, file=sys.stderr)
+        return found
+
+    add('local', local_records(root, since, args))
+    incomplete = False
+    for host in args.ssh:
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.@-]*', host):
+            raise SystemExit('gh-cache: use an SSH host alias')
+        cmd = [
+            'ssh',
+            '-oBatchMode=yes',
+            '-oConnectTimeout=5',
+            host,
+            '~/.local/bin/gh-cache',
+            'callers',
+            '--minutes',
+            str(args.minutes),
+            '--jsonl',
+        ]
+        if args.archive:
+            cmd.append('--archive')
+        if args.no_journal:
+            cmd.append('--no-journal')
+        try:
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE) as proc:
+                received = add(host, records(proc.stdout, since, set()))
+            if not proc.returncode and received:
+                continue
+        except OSError:
+            pass
+        incomplete = True
+        print('gh-cache: incomplete or offline:', host, file=sys.stderr)
+    if not args.jsonl:
+        print(' 2xx   304 error unknown paused machine caller route resource login reset')
+        for key, c in sorted(counts.items(), key=lambda pair: -pair[1][0]):
+            print('%4d %5d %5d %7d %6d' % tuple(c), *key)
+    return int(incomplete)
+
+
 def manage(argv):
     import argparse
     parser = argparse.ArgumentParser(prog='gh-cache', description='Stats and upkeep of the gh-cache wrapper.')
@@ -908,11 +1298,21 @@ def manage(argv):
     p.add_argument('--minutes', type=float, default=60)
     p.add_argument('--json', action='store_true')
     p.add_argument('--by-caller', action='store_true', help='counts per systemd unit or scope')
+    p = sub.add_parser('callers', help='REST responses by caller and reset, plus unmeasured commands')
+    p.add_argument('--minutes', type=float, default=60)
+    p.add_argument('--no-journal', action='store_true', help='omit systemd service records')
+    p.add_argument('--traces', default='~/.t3/userdata/logs')
+    p.add_argument('--archive', nargs='?', const='~/.local/share/t3-log-archive/trace')
+    p.add_argument('--input', action='append', default=[], help='additional local stats file')
+    p.add_argument('--ssh', action='append', default=[], help='another host with gh-cache installed')
+    p.add_argument('--jsonl', action='store_true', help='emit the joined response log instead of counts')
     sub.add_parser('prune', help='delete entries older than a day')
     sub.add_parser('where', help='the real gh, the config and the cache folder')
     args = parser.parse_args(argv)
     conf = load_config()
     root = cache_dir()
+    if args.cmd == 'callers':
+        return show_callers(root, args)
     if args.cmd == 'where':
         print(json.dumps({'real_gh': real_gh(conf), 'config': config_path(), 'cache': root,
                           'enabled': bool(conf.get('enabled', True))}, indent=1))
@@ -930,12 +1330,12 @@ def manage(argv):
                         row = json.loads(line)
                     except ValueError:
                         continue
-                    if row.get('t', 0) < since:
+                    if not isinstance(row, dict) or not isinstance(row.get('t'), (float, int)) or row['t'] < since:
                         continue
                     first = row['t'] if first is None else min(first, row['t'])
                     k = '%s/%s' % (row.get('k'), row.get('r'))
                     counts[k] = counts.get(k, 0) + 1
-                    who = re.sub(CALLER_IDS, '*', row.get('u') or '?')     # one line per kind of scope
+                    who = re.sub(CALLER_IDS, '*', str(row.get('u') or '?'))  # one line per kind of scope
                     callers.setdefault(who, {})[k] = callers.setdefault(who, {}).get(k, 0) + 1
         except FileNotFoundError:
             pass
