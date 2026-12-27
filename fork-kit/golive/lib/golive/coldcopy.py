@@ -2499,8 +2499,9 @@ def guard(cfg, adapter, run_id):
             runs, _ = journal.read(cfg.state_dir)
             mine = [r for r in runs if r['id'] == run_id]
             stopped, paused = _guard_checks(mine[0]) if mine else (False, False)
+            raised = bool(mine) and barrier.needs_lift(mine[0])
         except (journal.Damaged, OSError) as e:  # Newer included
-            mine, stopped, paused = [], True, True
+            mine, stopped, paused, raised = [], True, True, True
             did.append(f'journal unreadable, so T3 is put back as if the run had stopped it: {e}')
         if stopped:
             try:
@@ -2519,7 +2520,7 @@ def guard(cfg, adapter, run_id):
                     did += [f'stopped a stray server: {strays.described(watch.all())}'] if watch.all() else []
             except osadapter.AdapterError as e:
                 did.append(f'could not start {osadapter.UNIT}: {e}')
-        if not mine or barrier.needs_lift(mine[0]):
+        if raised:
             did += [line] if (line := barrier.told(barrier.release(cfg, adapter, run_id))) else []
         if paused:
             did += pause.run_post_hooks(cfg.state_dir, cfg.post_hooks,

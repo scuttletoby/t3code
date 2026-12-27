@@ -417,7 +417,7 @@ class FakeAdapter(osadapter.SystemdUser):
 
 class FakeBarrier:
     """The update barrier of the live T3 (barrier.py): what its three routes answer, and the calls in the adapter's
-    log. It outlives the fake server, as the real one's marker does. busy(): the runs not paused now."""
+    log. It outlives the fake server, as the real one's marker does. busy(): the runs not paused, asked while it is up."""
 
     def __init__(self, machine):
         self.machine, self.barrier, self.busy, self.refuse = machine, None, lambda: [], None
@@ -433,7 +433,7 @@ class FakeBarrier:
         if headers.get('authorization') != 'Bearer ' + base64.urlsafe_b64encode(self.token).decode().rstrip('='):
             return 401, {'error': 'update barrier token missing or wrong'}
         if (method, path) == ('GET', ''):
-            busy = self.busy()
+            busy = self.busy() if self.barrier else []
             return 200, {'raised': self.barrier is not None, 'barrier': self.barrier, 'startingWork': 0,
                          'paused': self.barrier is not None and not busy, 'notPaused': busy}
         self._log(path[1:])

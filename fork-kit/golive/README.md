@@ -20,6 +20,7 @@ fork build), with a cold copy of the data first and a way back. It is built in s
 | `pause`, `resume` | `lib/golive/pause.py`       | the machine's jobs paused, by hand or around a stop          |
 | `stage-plan`      | `lib/golive/prune.py`       | preview staged release cleanup and bytes, read-only          |
 | prune             | `lib/golive/prune.py`       | old copies and optional staged releases after verification   |
+| update barrier    | `lib/golive/barrier.py`     | every run of the live T3 paused before a stop, and let go    |
 | `switch`, verify  | `lib/golive/switch.py`      | the move itself, verify, the automatic way back, the guard   |
 | installer         | `sbin/t3-golive-install`    | the version folder, the links, the install record            |
 

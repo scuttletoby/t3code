@@ -1146,7 +1146,7 @@ class Barrier(CopyBase):
 
     def test_a_copy_that_dies_while_it_waits_leaves_no_barrier_and_nothing_to_settle(self):
         self.barrier.busy = lambda: [{'title': 'Long build', 'why': 'tool call running'}]
-        with mock.patch.object(barrier.time, 'sleep', side_effect=KeyboardInterrupt), \
+        with mock.patch.object(barrier, 'busy', side_effect=KeyboardInterrupt), \
                 self.assertRaises(KeyboardInterrupt):
             self.copy()
         self.assertIsNotNone(self.barrier.barrier)

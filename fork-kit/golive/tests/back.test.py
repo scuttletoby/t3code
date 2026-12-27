@@ -1667,7 +1667,7 @@ class Status(BackBase):
         taken = socket.create_server(('127.0.0.1', 0))
         self.addCleanup(taken.close)
         picks, pick = iter([taken.getsockname()[1]]), fx.listener
-        with mock.patch.object(fx, 'listener', lambda host, says=None, port=0: pick(host, says, next(picks, port))):
+        with mock.patch.object(fx, 'listener', lambda host, says=None, port=0, **k: pick(host, says, next(picks, port), **k)):
             self.m.listen('127.0.0.2')
         self.assertNotEqual(self.m.port, taken.getsockname()[1])
         with socket.socket() as other, self.assertRaises(OSError):

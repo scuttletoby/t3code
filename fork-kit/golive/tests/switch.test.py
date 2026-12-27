@@ -843,6 +843,9 @@ class AlreadyLive(SwitchBase):
         # the main process's build is read from its binary: a runtime of this home, or nothing is claimed
         launcher = subprocess.Popen([self.m.path(f'home/runtime/versions/{fx.LIVE}/t3'), '60'])
         self.addCleanup(fx.kill, launcher)
+        until = time.monotonic() + 10  # just after Popen, /proc can still name this Python as the child's binary
+        while live.service_build(self.m.home, launcher.pid) is None and time.monotonic() < until:
+            time.sleep(0.01)
         self.assertEqual(live.service_build(self.m.home, launcher.pid), fx.LIVE)
         self.assertIsNone(live.service_build(self.m.home, os.getpid()))
 
@@ -1970,9 +1973,9 @@ class Guard(SwitchBase):
         self.assertTrue(switch.final(self.last_run()))
 
     def test_killed_before_or_mid_keep_nothing_live_changed_and_a_rerun_keeps_again(self):
+        self.rehearsed()
         for phase in ('started', 'done'):
             with self.subTest(phase):
-                self.rehearsed()
                 if phase == 'started':  # mid-keep: the kit's own unfinished copy is left
                     real = keptruntime._copy_tree
 
@@ -1994,9 +1997,7 @@ class Guard(SwitchBase):
                 self.assertEqual(self.server()['version'], fx.LIVE)
                 self.assertIn('T3 was never stopped', ' '.join(self.guard(run['id'])))
                 self.assertEqual(self.last_run()['end']['result'], 'failed')
-                with self.assertRaises(journal.Unfinished):
-                    self.switch()
-                journal.settle(self.m.state, 'test: killed before any stop')
+                self.assertIsNone(journal.unfinished(self.m.state))  # nothing to settle: the next run keeps it again
         self.assertEqual(self.switch()['verified'], fx.TARGET)
         self.assertEqual(keptruntime.check(config.load(), fx.LIVE)[0], keptruntime.kept_dir(config.load(), fx.LIVE))
         self.assertEqual([n for n in os.listdir(os.path.join(self.m.state, 'kept-runtimes'))
@@ -2266,7 +2267,7 @@ class Barrier(SwitchBase):
         return [c for c in self.calls() if c != 'run_detached']
 
     def test_it_waits_for_the_busy_run_and_lifts_only_after_the_verify(self):
-        looks = iter([self.BUSY, self.BUSY])
+        looks = iter([self.BUSY])
         self.barrier.busy = lambda: next(looks, [])
         up = []
         self.adapter.on['stop'] = lambda: up.append(self.barrier.barrier['by'])
@@ -2292,7 +2293,7 @@ class Barrier(SwitchBase):
             self.assertEqual(self.switch()['verified'], fx.TARGET)
 
     def test_a_run_busy_again_after_the_pre_hooks_is_not_cut(self):
-        looks = iter([[], []])  # the first look, then paused; busy at the last look
+        looks = iter([[]])  # paused; busy at the last look
         self.barrier.busy = lambda: next(looks, self.BUSY)
         self.refused('not paused any more: "Long build"')
         self.assertEqual(self.own_calls(), ['raise', 'pre', 'post', 'lift'])
@@ -2316,27 +2317,44 @@ class Barrier(SwitchBase):
         self.switch()
         self.assertEqual(self.own_calls(), ['lift', 'raise', 'pre', 'stop', 'lift', 'post'])
 
-    def test_a_kill_at_any_stage_ends_with_the_barrier_down_on_a_verified_t3(self):
-        stages = [('barrier', 'started', fx.LIVE), ('barrier', 'done', fx.LIVE), ('pre-hooks', 'done', fx.LIVE),
-                  ('cold-copy', 'started', fx.LIVE), ('install-target', 'done', fx.LIVE), ('update', 'done', fx.LIVE),
-                  ('verify', 'done', fx.TARGET), ('barrier-lift', 'started', fx.TARGET),
-                  ('barrier-lift', 'done', fx.TARGET)]
-        for step, phase, runs in stages:
-            with self.subTest(step=step, phase=phase):
-                case = type(self)('test_it_waits_for_the_busy_run_and_lifts_only_after_the_verify')
-                case.setUp()
-                try:
-                    run = case.kill_after(step, phase)
-                    case.guard(run['id'], wait=True)
-                    self.assertIsNone(case.barrier.barrier)
-                    self.assertEqual(case.server()['version'], runs)
-                    if step == 'barrier':
-                        self.assertIsNone(journal.unfinished(case.m.state))  # T3 untouched: nothing to settle
-                    calls = case.calls()
-                    case.guard(run['id'])  # the timer's guard: nothing twice
-                    self.assertEqual(case.calls(), calls)
-                finally:
-                    case.doCleanups()
+    def killed_at(self, step, phase, runs):
+        """A kill at any stage ends with the barrier down on a verified T3; the timer's guard does nothing twice."""
+        run = self.kill_after(step, phase)
+        self.guard(run['id'], wait=True)
+        self.assertIsNone(self.barrier.barrier)
+        self.assertEqual(self.server()['version'], runs)
+        if step == 'barrier':
+            self.assertIsNone(journal.unfinished(self.m.state))  # T3 untouched: nothing to settle
+        calls = self.calls()
+        self.guard(run['id'])
+        self.assertEqual(self.calls(), calls)
+
+    def test_killed_while_it_raises(self):
+        self.killed_at('barrier', 'started', fx.LIVE)
+
+    def test_killed_once_every_run_is_paused(self):
+        self.killed_at('barrier', 'done', fx.LIVE)
+
+    def test_killed_after_the_pre_hooks(self):
+        self.killed_at('pre-hooks', 'done', fx.LIVE)
+
+    def test_killed_while_t3_is_stopped(self):
+        self.killed_at('cold-copy', 'started', fx.LIVE)
+
+    def test_killed_after_the_install(self):
+        self.killed_at('install-target', 'done', fx.LIVE)
+
+    def test_killed_after_the_update(self):
+        self.killed_at('update', 'done', fx.LIVE)
+
+    def test_killed_after_the_verify(self):
+        self.killed_at('verify', 'done', fx.TARGET)
+
+    def test_killed_while_it_lifts(self):
+        self.killed_at('barrier-lift', 'started', fx.TARGET)
+
+    def test_killed_after_the_lift(self):
+        self.killed_at('barrier-lift', 'done', fx.TARGET)
 
     def test_a_rollback_lifts_on_the_old_build(self):
         self.mode = 'never'
