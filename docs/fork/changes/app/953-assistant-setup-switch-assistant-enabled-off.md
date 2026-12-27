@@ -1,5 +1,5 @@
-- Change: Assistant: with the switch `assistant.enabled` (off) on, T3 makes and keeps one assistant thread in the Scratch project (profile pick `assistant`, then the thread, then `threadRoles.assistant`; made again if missing, unarchived if archived). While on, the server refuses archiving, deleting, settling or renaming it and any save that moves its pointer; it sits at the top of the sidebar with the assistant's round face, its row naming no project and showing no provider logo, and hands off by default, small and without a write turn. Built-in MCP profile `assistant`: no outside servers, no shell, file or web tools; T3 tool groups `read`, `start` and `message`. Claude only.
-- Why: One permanent thread you talk to across projects, with only T3's tools, that runs for months without eating the usage limit.
+- Change: T3 keeps a single Assistant thread in Scratch. It waits for a usable Claude or Codex account before creation, applies the assistant profile first and adopts an existing thread after a restart. Outside MCP servers are excluded. The provider's built-in tools remain available and T3 tools are limited to read, start and message.
+- Why: Keep one thread across projects without choosing a missing provider during setup.
 - Setting: `server.assistant`, `server.mcpProfiles`
-- Default: off
+- Default: on
 - PR: [#953](https://github.com/scuttletoby/t3code/pull/953), [#1528](https://github.com/scuttletoby/t3code/issues/1528), [#1597](https://github.com/scuttletoby/t3code/issues/1597)
