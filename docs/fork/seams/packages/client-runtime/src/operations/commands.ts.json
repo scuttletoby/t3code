@@ -1,12 +1,8 @@
 {
   "why": "#3023 (messages check): a person's explicit Queue send from web or mobile records explicitQueue on its run, as an agent's queued thread send already does (ThreadManagementService.ts), so a queued typed message shows whether the person chose the queue. One spread line next to the deliveryIntent line of startThreadTurn's queued/auto dispatch. Typed messages steer (#3062): explicitQueue is the caller's word for a person's choice, no longer every queue send. Replaces the line #3023 added.",
-  "added": ["...(requestedMode === \"queue\" ? { explicitQueue: true as const } : {}),"],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "/** Fork: the person chose to wait for the turn's end; a queue the app picks itself leaves it out. */",
-      "readonly explicitQueue?: boolean;",
-      "...(requestedMode === \"queue\" && input.explicitQueue ? { explicitQueue: true as const } : {}),"
-    ]
-  }
+  "added": [
+    "/** Fork: the person chose to wait for the turn's end; a queue the app picks itself leaves it out. */",
+    "readonly explicitQueue?: boolean;",
+    "...(requestedMode === \"queue\" && input.explicitQueue ? { explicitQueue: true as const } : {}),"
+  ]
 }

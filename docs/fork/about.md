@@ -94,6 +94,12 @@ has no row yet: set it in `settings.json` ([where settings live](README.md#where
   soon), every open prompt of any thread (question, approval, secret or sign-in card, pairing card)
   with the thread that shows it, and the steps an agent says only you can take at its machine (an OS
   dialog, say), each with **Done**. Everything that waits on you is in one inbox.
+- **Typed messages go in at once.** A message you type while an agent works reaches it at its next
+  step, without stopping it; the agent first finishes a step that is unsafe to leave half done. For
+  something that is not urgent, **Wait until done** (beside Send, or in the phone's send menu) keeps
+  it for the next turn. Where a provider cannot take a message mid-turn, the message goes first in
+  line and the composer says so. Automatic notices always wait. Settings → Follow-ups → Follow-up
+  behavior picks the default.
 - **Prompts where you read.** A prompt opened by a thread an orchestrator launched, its sub-agents
   or a linked machine's thread shows as a card in the thread you read for it (up the chain of who
   started what, else the project's orchestrator, then the assistant), answered there: approvals and

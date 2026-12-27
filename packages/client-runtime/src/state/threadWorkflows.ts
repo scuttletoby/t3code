@@ -11,6 +11,9 @@ import type { M } from "gt-i18n";
 import { compactionBlocksSteering } from "./composerDispatch.ts";
 import type { ThreadStructure } from "./models.ts";
 import { addMachineSentMessageIds } from "./forkThreadQueue.ts"; // Fork (queued list)
+import { steersWithoutStopping } from "./forkTypedSteer.ts"; // Fork (typed steer)
+
+export * from "./forkTypedSteer.ts"; // Fork (typed steer)
 
 type Projection = ThreadStructure;
 type Run = Projection["runs"][number];
@@ -52,6 +55,8 @@ export interface ThreadQueueWorkflowState {
   readonly queuedRuns: ReadonlyArray<QueuedThreadRun>;
   readonly isHeld: boolean;
   readonly canPromoteToSteer: boolean;
+  /** Fork: a typed message reaches the agent between steps; else it goes in when the turn ends. */
+  readonly steersWithoutStopping: boolean;
   /** The active run is a compaction, so promoting a queued message stops it instead of steering. */
   readonly promoteSkipsCompaction: boolean;
   /** The active run's attempt already ended, so promoting closes the run and starts the message. */
@@ -145,11 +150,14 @@ export function threadCanSteer(
     readonly compactCommandIsActive: boolean;
     readonly compactionRunning: boolean;
     readonly activeRunId: Run["id"] | null | undefined;
+    /** Fork: false where a typed message would stop the agent's work instead of waiting its step. */
+    readonly withoutStopping?: boolean;
   },
 ): boolean {
   const turns = projection && resolveThreadProviderSession(projection)?.capabilities.turns;
   // A steer submitted before the session attaches can wait for its provider turn.
   if (turns && !supportsSteering(turns)) return false;
+  if (input.withoutStopping && turns && !steersWithoutStopping(turns)) return false; // Fork
   if (runStopRequested(projection, input.activeRunId)) return false;
   return !compactionBlocksSteering({
     compactCommandIsActive: input.compactCommandIsActive,
@@ -272,6 +280,7 @@ export function deriveThreadQueueWorkflowState(
       ((activeRun?.status === "preparing" || activeRun?.status === "starting") &&
         (capabilities === undefined || canSteer)) ||
       (hasSteerableProviderTurn && canSteer),
+    steersWithoutStopping: capabilities === undefined || steersWithoutStopping(capabilities), // Fork
     promoteSkipsCompaction,
     promoteEndsFinishedRun,
   };

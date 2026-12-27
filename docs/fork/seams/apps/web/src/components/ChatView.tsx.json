@@ -57,10 +57,8 @@
     "import { useForkOrchestratorLink } from \"./fork/lineagePins/useForkOrchestratorLink\"; // Fork (sub-orchestrator link)",
     "const forkLead = useForkOrchestratorLink(activeThread); // Fork (sub-orchestrator link)",
     "{...forkLead.header}",
-    "{...forkLead.row}"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": ["withoutStopping: true, // Fork (typed steer)", "canSteer, // Fork (typed steer)"]
-  }
+    "{...forkLead.row}",
+    "withoutStopping: true, // Fork (typed steer)",
+    "canSteer, // Fork (typed steer)"
+  ]
 }

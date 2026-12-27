@@ -1,3 +1,4 @@
+import { STEER_READ_SUFFIX, steerWasRead } from "@t3tools/client-runtime/state/thread-workflows"; // Fork
 import type { ProviderMentionSkill } from "@t3tools/client-runtime/providerSkills";
 import { copySnapshot as copySnapshotToClipboard } from "./copySnapshot";
 import { InlineAudioPreview } from "../files/InlineAudioPreview";
@@ -499,6 +500,7 @@ function AutomationMessageRow({
         <UserMessageIntentMarker
           intent={row.message.inputIntent}
           unread={row.projectedItem?.item.status === "pending"}
+          read={steerWasRead(row.projectedItem?.item)} // Fork (typed steer)
         />
       ) : null}
       <div
@@ -1164,6 +1166,7 @@ function UserTimelineRow({
         <UserMessageIntentMarker
           intent={row.message.inputIntent}
           unread={row.projectedItem?.item.status === "pending"}
+          read={steerWasRead(row.projectedItem?.item)} // Fork (typed steer)
         />
       ) : null}
       {mediaAboveText ? (
@@ -1398,9 +1401,11 @@ const ACTIONS_REVEAL_CLASS_NAME =
 function UserMessageIntentMarker({
   intent,
   unread,
+  read, // Fork (typed steer)
 }: {
   readonly intent: "steer" | "promoted_queued_to_steer";
   readonly unread: boolean;
+  readonly read: boolean; // Fork (typed steer)
 }) {
   const gt = useGT();
   return (
@@ -1423,6 +1428,7 @@ function UserMessageIntentMarker({
       {unread
         ? gt`Steer · waiting to be read`
         : gt({ context: "noun, a message that steers the running turn" })`Steer`}
+      {read && STEER_READ_SUFFIX}
     </SharedTooltipTrigger>
   );
 }
