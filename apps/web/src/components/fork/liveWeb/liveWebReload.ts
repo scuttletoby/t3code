@@ -31,7 +31,7 @@ export function pageIsBusy(view: Window = window): boolean {
   );
 }
 
-export interface LiveWebReloadDeps {
+interface LiveWebReloadDeps {
   readonly loaded: string | null;
   readonly fetchPage: () => Promise<string | null>;
   readonly busy: () => boolean;
