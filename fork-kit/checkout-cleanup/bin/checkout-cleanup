@@ -642,8 +642,25 @@ def working_folders():
 
 # --- one run --------------------------------------------------------------------------------------------------------
 class Checkout:
-    def __init__(self, path, root):
+    def __init__(self, path, root, parent=None):
         self.path, self.root, self.kind, self.git_dir, self.state, self.why = path, root, '', '', None, ''
+        self.parent = parent        # (device, inode) of the folder it was listed in
+
+    def gone(self):
+        """True when its own path is gone and the folder it was listed in is still there: another job removed it. A
+        missing parent, or another folder in its place (the disk was unmounted), says nothing about it: False."""
+        try:
+            os.lstat(self.path)
+            return False
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        try:
+            st = os.stat(os.path.dirname(self.path))
+        except OSError:
+            return False
+        return (st.st_dev, st.st_ino) == self.parent
 
 
 class Run:
@@ -665,6 +682,7 @@ class Run:
             while todo:
                 folder, level = todo.pop()
                 try:
+                    here = os.stat(folder)
                     entries = sorted(os.scandir(folder), key=lambda e: e.name)
                 except OSError as ex:
                     self.trouble.append(f'could not read {folder}: {ex.strerror}')
@@ -686,7 +704,7 @@ class Run:
                                             'check before, look at it and delete it by hand)')
                     elif os.path.lexists(os.path.join(entry.path, '.git')):
                         if named(entry.name, match):
-                            found.setdefault(same(entry.path), Checkout(entry.path, root))
+                            found.setdefault(same(entry.path), Checkout(entry.path, root, (here.st_dev, here.st_ino)))
                     elif level + 1 < depth:
                         todo.append((entry.path, level + 1))
         return [found[key] for key in sorted(found)]
@@ -906,23 +924,30 @@ class Run:
             self.trouble.append(f'could not read, every checkout kept: {ex}')
             self.kept, found = len(found) if pick is None else 0, []
         for checkout in found:
+            begun = False
             try:
                 self.judge(checkout, borrowed)
                 self.say(f'{"deleting" if self.really else "would delete"} {checkout.path} ({checkout.why})')
                 if self.really:
+                    begun = True
                     self.delete(checkout)
                     self.say(f'deleted {checkout.path}')
                 elif checkout.kind == 'worktree':
                     self.planned_worktrees.add((same(checkout.git_dir), same(checkout.path)))
                 self.deleted += 1
-            except Keep as ex:
+            except (Keep, OSError, ValueError) as ex:
+                # A git command that could not start in the missing folder raises Unreadable around the same error.
+                missing = isinstance(ex.__context__ if isinstance(ex, Unreadable) else ex, FileNotFoundError)
+                if missing and not begun and checkout.gone():
+                    self.say(f'gone during the scan: {checkout.path}')
+                    continue
                 self.kept += 1
+                if not isinstance(ex, Keep):
+                    self.trouble.append(f'FAILED {checkout.path}: {ex}')
+                    continue
                 self.say(f'kept {checkout.path}: {"could not read: " if isinstance(ex, Unreadable) else ""}{ex}')
                 if isinstance(ex, Unreadable):
                     self.unread.append(checkout.path)
-            except (OSError, ValueError) as ex:
-                self.kept += 1
-                self.trouble.append(f'FAILED {checkout.path}: {ex}')
         low = self.low_disks()
         for line in (*self.trouble, *low):
             self.say(line)
