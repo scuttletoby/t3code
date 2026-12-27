@@ -1,11 +1,7 @@
 {
   "why": "bundledDev.test.ts builds a copy of the bootstrap sources from a fixed list of files, and bootError.ts imports the fork file lib/forkReleases.ts (#3035), so the copy could not resolve it. One import of the fork file forkBootstrapSources.ts and one call after the list's copy, which copies every file the copied sources import by a relative path, so a new import cannot break the build again.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { copyLocalImports } from \"./forkBootstrapSources\"; // Fork: bootError.ts imports a fork file",
-      "await copyLocalImports(root, [\"src/bootstrap.ts\"], new URL(\"../\", import.meta.url)); // Fork: copy their imports too"
-    ]
-  }
+  "added": [
+    "import { copyLocalImports } from \"./forkBootstrapSources\"; // Fork: bootError.ts imports a fork file",
+    "await copyLocalImports(root, [\"src/bootstrap.ts\"], new URL(\"../\", import.meta.url)); // Fork: copy their imports too"
+  ]
 }
