@@ -2,3 +2,4 @@
 - Why: several agents share one Docker Desktop on a Mac; one that quits it or deletes the pinned test database image breaks the test runs of all the others.
 - Setting: the machine file's `agent-guards.ruleGuard.sharedImages` (`["postgres:16"]`); `ruleGuard.off` with `sharedDocker` turns the rule off
 - Default: on for Docker Desktop itself; no image is pinned
+- PR: [#2889](https://github.com/scuttletoby/t3code/pull/2889)
