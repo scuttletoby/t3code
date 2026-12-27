@@ -1,0 +1,12 @@
+{
+  "why": "The same two answers in the Nitro client (fork issue 2828; the logic is in packages/contracts/src/forkNewestBuild.ts): one import, one line after the release check and one after the update, both setting state only this component holds.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "import { runsNewestBuild, showNothingNewer } from \"@t3tools/contracts\"; // Fork: nothing newer",
+      "if (runsNewestBuild(config)) setCheck({ fromVersion, targetVersion: null }); // Fork: no offer",
+      "if (result._tag === \"Success\") showNothingNewer(result.value, setNotice, () => setCheck(null)); // Fork"
+    ]
+  }
+}
