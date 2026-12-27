@@ -224,6 +224,36 @@ class Classes(Case):
         code, lines = self.report(self.repo_cfg())
         self.assertEqual(code, 0, lines)
 
+    def test_shared_machine_skips_foreign_roots_and_temp_entries_but_reports_own_errors(self):
+        foreign = self.mkdir('other-home')
+        private = os.path.join(foreign, 'repo')
+        tmp = self.old_dir('job-other')
+        idle = self.mkdir('other-idle')
+        cfg = self.repo_cfg(checkpoints={'repos': [private]}, idle={'folders': [{'root': idle, 'days': 7}]},
+                            tmp={'root': self.tmp, 'patterns': {'job-*': 7}})
+        lstat = os.lstat
+
+        def owned(path, *args, **kwargs):
+            if path == private:
+                raise PermissionError(errno.EACCES, 'Permission denied', path)
+            st = lstat(path, *args, **kwargs)
+            if path in (foreign, tmp, idle, self.trees):
+                other = types.SimpleNamespace(**{k: getattr(st, k) for k in dir(st) if k.startswith('st_')})
+                other.st_uid += 1
+                return other
+            return st
+        with mock.patch.object(os, 'lstat', owned):
+            code, lines = self.run_cleaner(cfg, really=False)
+            self.assertEqual(code, 0, lines)
+            for path in (private, self.trees, idle):
+                self.assertTrue(any(path in line and "not this user's" in line for line in lines), lines)
+            self.assertEqual(self.classes(cfg)['temp'].total, 0)
+            self.assertEqual(self.report(cfg)[0], 0)
+            self.assertTrue(os.path.isdir(tmp))
+        with mock.patch.object(os, 'lstat', side_effect=lambda path, *a, **k:
+                               owned(path) if path == private else lstat(path, *a, **k)):
+            self.assertEqual(self.run_cleaner(cfg, really=False)[0], 1)
+
     def test_temp_is_the_entries_a_pattern_takes(self):
         self.big(self.path('tmp', 'job-1', 'a.bin'), 2)                # taken by the pattern, whatever its age
         self.big(self.path('tmp', 'other', 'a.bin'), 3)

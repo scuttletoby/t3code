@@ -1134,10 +1134,23 @@ early (below). On a healthy disk in `run` mode, the first successful pass each U
 `checkpoints` rule when `checkpoints.repos` is configured. This uses the same old-timer check, lock, log, database
 recheck and atomic ref transaction as a full run. It leaves unfinished deletes from other rules
 and the whole-run status alone. A complete, successful run (including a full `run` or `daily` in run mode) records the day
-in `last-checkpoints.json` in the daily output folder. A missing
-or unreadable marker, failure or interruption lets the next hourly start try again. Otherwise it exits without work.
+in `last-checkpoints.json` in the daily output folder. A missing or unreadable marker, failure or interruption
+lets the next hourly start try again.
 Checkpoint retention has no byte limit. Untracked files that Git does not ignore can remain in live snapshots
 even after they leave the working folder.
+
+On other healthy-disk starts in run mode, 64 direct entries in the configured temp folder, a session in this
+user's scratch folder or unfinished temp work triggers **only** `tmp` and `agent-scratch`. The trigger never
+walks a checkout. The timer already runs with reduced CPU priority and idle disk priority. Each batch checks at
+most 128 session folders and caps each temp queue at 128 (less if `tmp.maxEntries` is lower). It stops starting
+deletes after five minutes. A ten-minute limit also covers a single long operation. An interruption leaves
+`temp-batch.json` pending. Each start rechecks unfinished temp deletes and leaves unrelated journal entries
+alone. The temp cursor and `last-scratch.json` rotate past kept entries and return to deferred work. Missing
+cursors start fresh. The usual live-session and keep-first checks still apply.
+
+Each user runs their own timer with their own log and daily output directory. Configured roots belonging to
+another user are skipped, including paths blocked by that user's private directory. The report excludes other
+users' temp entries. Unexplained permission errors still fail the run.
 
 Finished checkouts go on their events ([checkout-cleanup](../checkout-cleanup/README.md) `event`, when
 a thread ends or a pull request closes), so list a repository's worktree folders in checkout-cleanup's `roots` too.

@@ -20,7 +20,7 @@ import base64, datetime, glob, hashlib, json, os, re, sqlite3, stat
 
 from .config import must_keep_match
 from .facts import Unreadable, git
-from .guard import Refusal
+from .guard import Refusal, foreign
 
 RULE = 'checkpoints'
 DAY = 86400
@@ -404,6 +404,8 @@ def _classify_ref(cfg, state, now, ref, ref_ts):
 
 def repo_answer(cfg, facts, repo):
     """(refusal, refs_to_prune, kept_counts, why) for one configured checkpoint repository."""
+    if foreign(repo):
+        return Refusal("not this user's", 'skipped'), (), {}, ''
     try:
         st = os.lstat(repo)
     except FileNotFoundError:

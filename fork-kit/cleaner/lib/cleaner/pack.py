@@ -140,6 +140,9 @@ def plan_pack(cfg, facts, plan, measure):
     folder = cfg.backup_folder
     if not folder:
         return
+    if guard.foreign(folder):
+        plan.kept.append(Kept(folder, RULE, "not this user's", 'skipped'))
+        return
     try:
         st = os.lstat(folder)
     except FileNotFoundError:
