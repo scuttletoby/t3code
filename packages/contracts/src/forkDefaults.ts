@@ -464,6 +464,15 @@ export const FORK_SETTING_DEFAULTS: ReadonlyArray<ForkSettingDefault> = [
     decidedIn: "#1731",
   },
   {
+    scope: "projectOverride",
+    key: "pullRequestHold",
+    default: undefined,
+    off: true,
+    reason:
+      "Not set: watched pull requests report every failed check as today, with no hold check or skip labels.",
+    decidedIn: "#3058",
+  },
+  {
     scope: "client",
     key: "calmSidebarEnabled",
     default: false,

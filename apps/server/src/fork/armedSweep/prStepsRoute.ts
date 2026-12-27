@@ -5,6 +5,7 @@
  * request, so callers that ask often still cost GitHub one sweep in that time.
  */
 import { AuthOrchestrationReadScope } from "@t3tools/contracts/auth";
+import { effectivePullRequestHold } from "@t3tools/contracts/settings";
 import * as Clock from "effect/Clock";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -167,6 +168,10 @@ export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
   repositories: Effect.Effect<ReadonlyArray<string>>,
   /** The armed sweep is on: it wakes the writer of a blocked or conflicting pull request. */
   sweepOn: Effect.Effect<boolean> = Effect.succeed(false),
+  /** Project-configured skip labels (`pullRequestHold.labels`) by lower-cased repository name. */
+  projectSkipLabels: Effect.Effect<ReadonlyMap<string, ReadonlyArray<string>>> = Effect.succeed(
+    new Map(),
+  ),
 ) {
   const one = yield* Semaphore.make(1);
   const cache = new Map<string, { readonly at: number; readonly answer: StepsAnswer }>();
@@ -199,9 +204,20 @@ export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
         message: `${input.repository} is no repository of this T3's projects`,
       });
     }
+    const extraSkip = (yield* projectSkipLabels).get(asked) ?? [];
+    const effectiveInput: StepsRequest =
+      extraSkip.length === 0
+        ? input
+        : {
+            ...input,
+            labels: {
+              ...input.labels,
+              skip: [...new Set([...input.labels.skip, ...extraSkip])],
+            },
+          };
     // Plain JSON data readStepsRequest built in one field order: its JSON is one key per request
     // (joined by a separator, a label holding that separator could name another request's key).
-    const key = requestKey(input);
+    const key = requestKey(effectiveInput);
     const answer = yield* one
       .withPermits(1)(
         Effect.gen(function* () {
@@ -210,7 +226,7 @@ export const makeHandler = Effect.fn("PrSteps.makeHandler")(function* (
           if (kept !== undefined && now - kept.at < CACHE_MS)
             return { at: kept.at, ...kept.answer };
           for (const [old, entry] of cache) if (now - entry.at >= CACHE_MS) cache.delete(old);
-          const swept = yield* sweepSteps(world, input, now);
+          const swept = yield* sweepSteps(world, effectiveInput, now);
           cache.set(key, { at: now, answer: swept });
           while (cache.size > CACHE_MAX) cache.delete(cache.keys().next().value!);
           return { at: now, ...swept };
@@ -422,6 +438,38 @@ const projectRepositories = Effect.gen(function* () {
   }).pipe(Effect.orElseSucceed((): ReadonlyArray<string> => []));
 });
 
+const projectSkipLabelsByRepo = Effect.gen(function* () {
+  const projects = yield* ProjectService.ProjectService;
+  const settings = yield* ServerSettingsService;
+  return Effect.gen(function* () {
+    const overrides = (yield* settings.getSettings).projectSettingsOverrides;
+    const byRepo = new Map<string, string[]>();
+    let cursor: number | null = 0;
+    while (cursor !== null) {
+      const page: Effect.Success<ReturnType<typeof projects.listPage>> = yield* projects.listPage({
+        cursor,
+        limit: PROJECT_PAGE,
+      });
+      for (const project of page.projects) {
+        const hold = overrides[project.id]?.pullRequestHold;
+        if (hold == null || effectivePullRequestHold(hold) === undefined) continue;
+        const identity = project.repositoryIdentity;
+        const repository = sweptRepoOf(
+          identity?.provider === "github" && identity.owner && identity.name
+            ? `${identity.owner}/${identity.name}`
+            : null,
+          overrides[project.id]?.reviewRulesRepo,
+        );
+        if (repository === null) continue;
+        const key = repository.toLowerCase();
+        byRepo.set(key, [...new Set([...(byRepo.get(key) ?? []), ...hold.labels])]);
+      }
+      cursor = page.nextCursor;
+    }
+    return byRepo as ReadonlyMap<string, ReadonlyArray<string>>;
+  }).pipe(Effect.orElseSucceed((): ReadonlyMap<string, ReadonlyArray<string>> => new Map()));
+});
+
 /** The route in the server's routes (fork/forkLayers.ts). */
 export const layer = Layer.unwrap(
   Effect.gen(function* () {
@@ -431,7 +479,13 @@ export const layer = Layer.unwrap(
       Effect.map((current) => current.armedSweep.mode === "on"),
       Effect.orElseSucceed(() => false),
     );
-    const handler = yield* makeHandler(auth, yield* liveWorld, yield* projectRepositories, sweepOn);
+    const handler = yield* makeHandler(
+      auth,
+      yield* liveWorld,
+      yield* projectRepositories,
+      sweepOn,
+      yield* projectSkipLabelsByRepo,
+    );
     return HttpRouter.add("POST", PR_STEPS_PATH, handler);
   }),
 );

@@ -58,6 +58,7 @@ import * as SourceControlProviderRegistry from "../sourceControl/SourceControlPr
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import { makeSlots } from "./delegatedResults/delegatedResults.testkit.ts";
+import * as PullRequestHold from "./pullRequestHold.ts";
 import {
   FORGET_WATCH_KEY_MS,
   gatePullRequestWatchWakes,
@@ -323,7 +324,7 @@ describe("pull request watch wake-ups take an agent slot", () => {
         );
         const forkLayers = yield* read("./forkLayers.ts");
         expect(forkLayers).toMatch(
-          /export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot\.layer\.pipe\(\s*Layer\.provide\(AssistantKeeper\.skipAutoSettleLayer\),\s*Layer\.provide\(HandoffOwner\.layer\),\s*Layer\.provide\(WorkerWakeSlots\.layer\),\s*\);/,
+          /export const handoffThreadsSkipIdleCompaction = Layer\.merge\(\s*PullRequestWatchSlot\.layer\.pipe\(\s*Layer\.provide\(AssistantKeeper\.skipAutoSettleLayer\),\s*Layer\.provide\(HandoffOwner\.layer\),\s*Layer\.provide\(WorkerWakeSlots\.layer\),\s*\),\s*PullRequestHold\.layer,\s*\);/,
         );
         expect(yield* read("./workerWakeSlots.ts")).toMatch(
           /export const layer = layerOver\.pipe\(\s*Layer\.provide\(Layer\.merge\(SlotGate\.layer, ProjectionStore\.layer\)\),\s*\);/,
@@ -604,6 +605,127 @@ it.layer(layerRuntimeTest)("upstream's watch reactor through the slot gate", (it
       assert.deepEqual(yield* summaries, ["#33: new comments"]);
       assert.deepEqual((yield* watch)?.remarkIds, ["report", "action"]);
     }),
+  );
+
+  it.effect(
+    "a watched PR on hold stays silent on its hold check, and wakes on a real failure, label removal, no setting, or unreadable labels",
+    () =>
+      Effect.gen(function* () {
+        const { orchestrator, projectId, threadId, summaries, watch } = yield* watchedThread(
+          "hold",
+          34,
+        );
+        const lastMessageText = Effect.map(
+          orchestrator.getThreadRecords(threadId, ["messages"]),
+          ({ messages }) => messages.at(-1)?.text ?? "",
+        );
+        let detail: PullRequestDetail = pullRequestDetail({
+          projectId,
+          number: 34,
+          passed: false,
+        });
+        const reactor = yield* PullRequestWatchReactor.make.pipe(
+          Effect.provide(
+            Layer.mergeAll(
+              NodeServices.layer,
+              NodeCrypto.layer,
+              Layer.mock(PullRequestService.PullRequestService)({
+                pollsChecks: () => false,
+                withSharedProjectReads: (effect) => effect,
+                watchFingerprint: () => Effect.succeed(null),
+                detail: () => Effect.succeed(detail),
+                activity: () => noActivity(),
+              }),
+              layerOver.pipe(Layer.provide(makeSlots().layer)),
+            ),
+          ),
+        );
+        const worker = yield* EffectWorker.OrchestrationEffectWorkerV2;
+        const sweep = TestClock.adjust("10 minutes").pipe(
+          Effect.andThen(reactor.sweep),
+          Effect.andThen(worker.drain()),
+        );
+        const check = (name: string, status: "failure" | "cancelled" | "success" | "pending") => ({
+          name,
+          status,
+          description: null,
+          url: null,
+          required: true,
+        });
+
+        yield* Effect.scoped(
+          Effect.gen(function* () {
+            yield* Layer.build(
+              PullRequestHold.layer.pipe(
+                Layer.provide(
+                  ServerSettings.layerTest({
+                    projectSettingsOverrides: {
+                      [projectId]: { pullRequestHold: { check: "hold-check", labels: ["hold"] } },
+                    },
+                  }),
+                ),
+              ),
+            );
+            // Baseline on head 1 while checks run.
+            yield* sweep;
+            assert.deepEqual(yield* summaries, []);
+
+            // Hold label + only hold check red (cancelled check ignored): silent, no recorded failure.
+            detail = {
+              ...detail,
+              labels: [{ name: "hold", color: null }],
+              checks: [check("hold-check", "failure"), check("ci", "cancelled")],
+            };
+            yield* sweep;
+            assert.deepEqual(yield* summaries, []);
+            assert.deepEqual((yield* watch)?.failedChecks, []);
+
+            // Label removed while hold-check is still red on the same head: wakes.
+            detail = {
+              ...detail,
+              labels: [],
+              checks: [check("hold-check", "failure")],
+            };
+            yield* sweep;
+            assert.deepEqual(yield* summaries, ["#34: checks failed"]);
+            assert.deepEqual((yield* watch)?.failedChecks, ["hold-check"]);
+
+            // New head with hold label + hold check + a real red check: wakes.
+            detail = {
+              ...detail,
+              headSha: "def5678abc",
+              labels: [{ name: "hold", color: null }],
+              checks: [check("hold-check", "failure"), check("test", "failure")],
+            };
+            yield* sweep;
+            assert.deepEqual(yield* summaries, ["#34: checks failed", "#34: checks failed"]);
+            assert.include(yield* lastMessageText, "def5678");
+            assert.deepEqual((yield* watch)?.failedChecks, ["hold-check", "test"]);
+
+            // New head with unreadable labels (absent): wakes as today (updates the queued busy notice).
+            const { labels: _omitted, ...withoutLabels } = detail;
+            detail = {
+              ...withoutLabels,
+              headSha: "ghi9012def",
+              checks: [check("hold-check", "failure")],
+            } as unknown as PullRequestDetail;
+            yield* sweep;
+            assert.include(yield* lastMessageText, "ghi9012");
+            assert.deepEqual((yield* watch)?.failedChecks, ["hold-check"]);
+          }),
+        );
+
+        // No project setting (scope closed, holds cleared): wakes as today even with hold label and hold check.
+        detail = {
+          ...pullRequestDetail({ projectId, number: 34, passed: false }),
+          headSha: "jkl3456ghi",
+          labels: [{ name: "hold", color: null }],
+          checks: [check("hold-check", "failure")],
+        };
+        yield* sweep;
+        assert.include(yield* lastMessageText, "jkl3456");
+        assert.deepEqual((yield* watch)?.failedChecks, ["hold-check"]);
+      }),
   );
 
   it.effect(

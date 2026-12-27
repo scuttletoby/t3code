@@ -52,6 +52,7 @@ import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
 import * as ModelPolicyRoutesMarker from "./modelPolicyRoutesMarker.ts";
 import * as NoticeDigestShadow from "./noticeDigest/noticeDigestShadow.ts";
 import * as OrchestratorEffortNotice from "./orchestratorEffortNotice.ts";
+import * as PullRequestHold from "./pullRequestHold.ts";
 import * as PullRequestWatchSlot from "./pullRequestWatchSlot.ts";
 import * as RemoteTaskPrompts from "./remoteTaskPrompts.ts";
 import * as LocalTaskPromptWakes from "./localTaskPromptWakes.ts";
@@ -181,10 +182,13 @@ export const layerRuntimeServices = Layer.mergeAll(
  * assistant thread, and a run into an idle thread from a pull request watch, idle compaction or a
  * delegated task's question takes an agent slot.
  */
-export const handoffThreadsSkipIdleCompaction = PullRequestWatchSlot.layer.pipe(
-  Layer.provide(AssistantKeeper.skipAutoSettleLayer),
-  Layer.provide(HandoffOwner.layer),
-  Layer.provide(WorkerWakeSlots.layer),
+export const handoffThreadsSkipIdleCompaction = Layer.merge(
+  PullRequestWatchSlot.layer.pipe(
+    Layer.provide(AssistantKeeper.skipAutoSettleLayer),
+    Layer.provide(HandoffOwner.layer),
+    Layer.provide(WorkerWakeSlots.layer),
+  ),
+  PullRequestHold.layer,
 );
 
 /**

@@ -18,6 +18,7 @@ import {
   isBuiltInMcpProfileName,
   isDefinableMcpProfileName,
   isKeptPlacementNeedsUnchanged,
+  isKeptPullRequestHoldUnchanged,
   isKeptReviewRulesUnchanged,
   isReviewRulesRepo,
   isPlaytestProgramFullyQualified,
@@ -531,6 +532,9 @@ export function forkSettingsWriteProblem(
       isKeptPlacementNeedsUnchanged(stored?.placementNeeds, overrides.placementNeeds)
         ? undefined
         : `Project ${projectId}'s placementNeeds sends back unreadable text that is not the one stored for it (it was changed elsewhere): reload the settings and save again, or set the project's needs anew.`,
+      isKeptPullRequestHoldUnchanged(stored?.pullRequestHold, overrides.pullRequestHold)
+        ? undefined
+        : `Project ${projectId}'s pullRequestHold sends back unreadable text that is not the one stored for it (it was changed elsewhere): reload the settings and save again, or set the project's pull request hold anew.`,
       // A stored bad value (a hand edit) comes back unchanged with the project's other settings.
       overrides.reviewRulesRepo == null ||
         overrides.reviewRulesRepo === stored?.reviewRulesRepo ||

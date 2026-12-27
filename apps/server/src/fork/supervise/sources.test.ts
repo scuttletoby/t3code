@@ -364,4 +364,77 @@ describe("supervisor sources", () => {
     assert.isUndefined(loopGoOnAfter({ author: null, comments }));
     assert.isUndefined(loopGoOnAfter({ author: { login: "writer" }, comments: [] }));
   });
+
+  it("suppresses target_failed only when confirmed labels and the project hold rule match", () => {
+    const watched: SourcePullRequest = {
+      thread: "w",
+      host: "github.com",
+      pr: "o/r#7",
+      source: "created",
+      state: "open",
+      syncedAt: "2026-12-05T00:00:00.000Z",
+      watch: {
+        headSha: "h1",
+        failedChecks: ["hold-check", "ci"],
+        passedChecks: [],
+        passed: false,
+        conflicting: false,
+        checksPending: false,
+      },
+    };
+    const hold = { check: "hold-check", labels: ["do-not-touch", "hold"] };
+    const pullRequestHolds = new Map([["proj", hold]]);
+    const base = { threads: [thread("w")], runs: [run("w-r1", "w")], pullRequestHolds };
+    const confirmed = (
+      labels: ReadonlyArray<{ readonly name: string }> | undefined,
+      checks: ReadonlyArray<{ readonly name: string; readonly status: string }>,
+    ) =>
+      withCurrent(
+        [watched],
+        new Map([
+          [
+            "o/r#7",
+            currentPullRequest({
+              state: "open",
+              headSha: "h1",
+              mergeability: "mergeable",
+              ...(labels === undefined ? {} : { labels }),
+              checks,
+            }),
+          ],
+        ]),
+      );
+
+    // Hold label + only hold check red (cancelled check ignored): silent.
+    assert.deepStrictEqual(
+      keys({
+        ...base,
+        pullRequests: confirmed(
+          [{ name: "hold" }],
+          [
+            { name: "hold-check", status: "failure" },
+            { name: "ci", status: "cancelled" },
+          ],
+        ),
+      }),
+      [],
+    );
+    // Labels omitted / unreadable: reported as today.
+    assert.deepStrictEqual(
+      keys({
+        ...base,
+        pullRequests: confirmed(undefined, [{ name: "hold-check", status: "failure" }]),
+      }),
+      ["target_failed:watch:w:o/r#7:o/r#7@h1:red:hold-check#1"],
+    );
+    // No hold setting for the project: reported as today.
+    assert.deepStrictEqual(
+      keys({
+        threads: [thread("w")],
+        runs: [run("w-r1", "w")],
+        pullRequests: confirmed([{ name: "hold" }], [{ name: "hold-check", status: "failure" }]),
+      }),
+      ["target_failed:watch:w:o/r#7:o/r#7@h1:red:hold-check#1"],
+    );
+  });
 });

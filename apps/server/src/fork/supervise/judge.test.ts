@@ -928,5 +928,86 @@ describe("judgeSupervision", () => {
     assert.deepStrictEqual(keys(withChecks(check("ci", 1, "failure"), check("ci", 2, "failure"))), [
       "target_failed:watch:watch-1:pr-9@h1:red:ci#2",
     ]);
+
+    // A watched PR held on purpose: hold label + only hold check red (cancelled checks ignored).
+    const hold = { check: "hold-check", labels: ["do-not-touch", "hold"] };
+    const heldPr = (
+      extra: {
+        readonly checks?: PullRequestRecord["checks"];
+        readonly labels?: ReadonlyArray<string> | undefined;
+        readonly hold?: PullRequestRecord["hold"] | undefined;
+      } = {},
+    ) => {
+      const labels = "labels" in extra ? extra.labels : ["hold"];
+      const prHold = "hold" in extra ? extra.hold : hold;
+      return snapshot({
+        threads: [thread("queue")],
+        runs: [run("queue-r1", "queue", { status: "completed" })],
+        prWatches: [{ id: "watch-1", watcher: "queue", pr: "pr-9" }],
+        pullRequests: [
+          {
+            id: "pr-9",
+            state: "open",
+            head: "h1",
+            blocked: "checks",
+            checks: extra.checks ?? [
+              check("hold-check", 1, "failure"),
+              check("ci", 1, "cancelled"),
+              check("lint", 1, "success"),
+            ],
+            ...(labels === undefined ? {} : { labels }),
+            ...(prHold === undefined ? {} : { hold: prHold }),
+          },
+        ],
+      });
+    };
+    assert.deepStrictEqual(keys(heldPr()), []);
+    // A real red check beside the hold check is reported as today.
+    assert.deepStrictEqual(
+      keys(
+        heldPr({
+          checks: [
+            check("hold-check", 1, "failure"),
+            check("test", 1, "failure"),
+            check("ci", 1, "cancelled"),
+          ],
+        }),
+      ),
+      ["target_failed:watch:watch-1:pr-9@h1:red:hold-check#1,test#1"],
+    );
+    // Label removed while the red check is still there: reported.
+    assert.deepStrictEqual(keys(heldPr({ labels: [] })), [
+      "target_failed:watch:watch-1:pr-9@h1:red:hold-check#1",
+    ]);
+    // No project setting: as today.
+    assert.deepStrictEqual(keys(heldPr({ hold: undefined })), [
+      "target_failed:watch:watch-1:pr-9@h1:red:hold-check#1",
+    ]);
+    // Labels unreadable (absent): reported.
+    assert.deepStrictEqual(keys(heldPr({ labels: undefined })), [
+      "target_failed:watch:watch-1:pr-9@h1:red:hold-check#1",
+    ]);
+    // A delegated child watching a held PR holds its wait: neither target_failed nor ended_no_report.
+    const childHeld = delegation(["w1"], {
+      waits: [],
+      prWatches: [{ id: "watch-7", watcher: "w1", pr: "pr-7" }],
+      runs: [
+        run("parent-r1", "parent", { status: "completed", finalMessage: true }),
+        run("w1-r1", "w1", { status: "completed" }),
+      ],
+      pullRequests: [
+        {
+          id: "pr-7",
+          owner: "w1",
+          state: "open",
+          head: "h1",
+          blocked: "no",
+          checks: [check("hold-check", 1, "failure"), check("ci", 1, "cancelled")],
+          labels: ["hold"],
+          hold,
+        },
+      ],
+    });
+    assert.deepStrictEqual(keys(childHeld), []);
   });
 });

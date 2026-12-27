@@ -567,6 +567,32 @@ describe("fork settings save check (a project's reviewRulesRepo)", () => {
       reviewRules: { preset: "off" },
     });
   });
+
+  it("keeps pullRequestHold when left out, clears it on null, and refuses stale unreadable text", () => {
+    const withHold = decodeServerSettings({
+      projectSettingsOverrides: {
+        [project]: { pullRequestHold: { check: "hold-check", labels: ["hold"] } },
+      },
+    });
+    const kept = save(withHold, entry({ defaultAutoPull: true }));
+    expect(kept.problem).toBeUndefined();
+    expect(kept.next.projectSettingsOverrides[project]?.pullRequestHold).toEqual({
+      check: "hold-check",
+      labels: ["hold"],
+    });
+    const cleared = save(withHold, entry({ pullRequestHold: null }));
+    expect(cleared.problem).toBeUndefined();
+    expect(cleared.next.projectSettingsOverrides[project]?.pullRequestHold).toBeUndefined();
+
+    const badStored = decodeServerSettings({
+      projectSettingsOverrides: { [project]: { pullRequestHold: { check: "" } } },
+    });
+    const stale = save(
+      badStored,
+      entry({ pullRequestHold: { check: "", labels: [], unreadable: { check: "   " } } }),
+    );
+    expect(stale.problem).toContain(`Project ${project}'s pullRequestHold`);
+  });
 });
 
 describe("a project's null for playtest, handoff and reviewRules resolves to the server's value", () => {

@@ -114,6 +114,7 @@ describe("settings saved by an older build", () => {
         "projectOverride.placementNeeds",
         "projectOverride.accountOrder",
         "projectOverride.reviewRulesRepo",
+        "projectOverride.pullRequestHold",
       ]),
     );
     // A project's saved overrides are read by these names: renaming one loses what projects saved.
@@ -124,6 +125,7 @@ describe("settings saved by an older build", () => {
       "mcpSubagentProfile",
       "placementNeeds",
       "playtest",
+      "pullRequestHold",
       "reviewRules",
       "reviewRulesRepo",
       "waitChecks",

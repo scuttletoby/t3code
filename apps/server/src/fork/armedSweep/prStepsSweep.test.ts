@@ -771,4 +771,32 @@ describe("pull request steps: the route", () => {
       expect(row).not.toHaveProperty("block");
     }).pipe(Effect.scoped),
   );
+
+  it.effect("merges project-configured skip labels into the pull request steps", () =>
+    Effect.gen(function* () {
+      const held = { labels: { totalCount: 1, nodes: [{ name: "hold" }] } };
+      const { world } = fakeGitHub([node(9, [run("ci-result", "FAILURE")], held)], {});
+      const handler = yield* makeHandler(
+        auth,
+        world,
+        Effect.succeed(["acme/app"]),
+        Effect.succeed(false),
+        Effect.succeed(new Map([["acme/app", ["hold"]]])),
+      );
+      const services = yield* Layer.build(
+        HttpRouter.serve(HttpRouter.add("POST", "/api/fork/pr-steps", handler), {
+          disableListenLog: true,
+          disableLogger: true,
+        }).pipe(Layer.provideMerge(NodeHttpServer.layerTest)),
+      );
+      const answer = yield* Context.get(services, HttpClient.HttpClient).execute(
+        HttpClientRequest.post("/api/fork/pr-steps").pipe(
+          HttpClientRequest.setHeaders({ authorization: `Bearer ${AuthOrchestrationReadScope}` }),
+          HttpClientRequest.bodyJsonUnsafe({ repository: "acme/app", configPath: "c.json" }),
+        ),
+      );
+      const [row] = ((yield* answer.json) as { steps: ReadonlyArray<object> }).steps;
+      expect(row).toMatchObject({ step: { type: "skip", why: "labelled hold" } });
+    }).pipe(Effect.scoped),
+  );
 });

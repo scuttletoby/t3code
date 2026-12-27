@@ -186,6 +186,7 @@ there, write it again with `vp test run packages/contracts/src/forkSettingClasse
 | `projectOverride.placementNeeds`                    | fleet           | harmless | none (#2400)           |
 | `projectOverride.playtest`                          | machine-meaning | risky    | none (#2400)           |
 | `projectOverride.providerInstances`                 | machine-meaning | risky    | none (#2400)           |
+| `projectOverride.pullRequestHold`                   | fleet           | guard    | none (#2400)           |
 | `projectOverride.pullRequestMergeMethod`            | fleet           | harmless | none (#2400)           |
 | `projectOverride.removeAgentCreditsOnMerge`         | fleet           | harmless | none (#2400)           |
 | `projectOverride.responseStreamingMode`             | fleet           | harmless | none (#2400)           |

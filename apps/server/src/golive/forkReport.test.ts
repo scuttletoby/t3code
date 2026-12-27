@@ -1219,6 +1219,8 @@ describe("__fork-report settings", () => {
     waitChecks: "named commands; only waitFor (counted) runs them",
     reviewRulesRepo:
       "names the repo the lens tools of reviewRules (counted) act on; switches nothing",
+    pullRequestHold:
+      "names a project's pull request hold check and skip labels; only narrows failure alerts",
     headlessUsageRefreshInterval: "on by default in every fork build; reads usage, changes no work",
     antigravityUsageLimits: "on by default in every fork build; reads usage, changes no work",
     limitResumeChildMaxAge:

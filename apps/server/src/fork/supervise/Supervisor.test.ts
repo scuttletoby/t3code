@@ -14,6 +14,7 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as TestClock from "effect/testing/TestClock";
 
 import { ServerConfig } from "../../config.ts";
 import * as IssueService from "../../issue/IssueService.ts";
@@ -581,6 +582,165 @@ it.layer(NodeServices.layer)("Supervisor", (it) => {
         );
         assert.deepStrictEqual(ladder(yield* read), [{ key: REPORT, level: 2, told: [P, "top"] }]);
       }).pipe(Effect.provide(Layer.merge(world(new Set(), undefined, state), reading)));
+    },
+  );
+
+  it.effect(
+    "suppresses target_failed while a watched PR is on hold, also across a restart, and reports when the hold lifts, another check fails, or labels are unreadable",
+    () => {
+      const state = threadsState();
+      state.delivered = true;
+      let prDetail: {
+        readonly labels?: ReadonlyArray<{ readonly name: string }>;
+        readonly checks: ReadonlyArray<{ readonly name: string; readonly status: string }>;
+      } | null = {
+        labels: [{ name: "hold" }],
+        checks: [
+          { name: "hold-check", status: "failure" },
+          { name: "ci", status: "cancelled" },
+        ],
+      };
+      const reading = Layer.succeed(PromptIndex.PromptIndexService, {
+        reader: {
+          here: "here" as never,
+          read: Effect.die("not read"),
+          readingOf: () =>
+            Effect.succeed({
+              type: "thread",
+              environmentId: "here" as never,
+              threadId: ThreadId.make("top"),
+              via: "chain",
+              broken: null,
+            }),
+        },
+        forPeer: () => Effect.succeed(null),
+      });
+      const holdWorld = Layer.mergeAll(
+        world(new Set(), undefined, state),
+        reading,
+        Layer.mock(ProjectionStore.ProjectionStoreV2)({
+          getThreadsWithPullRequests: () =>
+            Effect.succeed([
+              {
+                id: P,
+                pullRequests: [
+                  {
+                    ...PULL,
+                    source: "agent",
+                    snapshot: { state: "open", syncedAt: "2026-12-22T00:00:00.000Z" },
+                    watch: {
+                      headSha: sha("a"),
+                      failedChecks: ["hold-check", "ci"],
+                      passedChecks: [],
+                      passed: false,
+                      conflicting: false,
+                      checksPending: false,
+                    },
+                  },
+                ],
+              },
+            ] as never),
+        }),
+        Layer.mock(PullRequestService.PullRequestService)({
+          pollsChecks: () => false,
+          activity: () => Effect.succeed({ author: { login: "writer" }, comments: [] } as never),
+          invalidate: () => Effect.void,
+          detail: () =>
+            prDetail === null
+              ? Effect.fail("unreadable" as never)
+              : Effect.succeed({
+                  state: "open",
+                  headSha: sha("a"),
+                  mergeability: "mergeable",
+                  ...prDetail,
+                } as never),
+        }),
+        ServerSettingsService.layerTest({
+          waitFor: { enabled: true },
+          projectSettingsOverrides: {
+            [ProjectId.make("proj")]: {
+              pullRequestHold: { check: "hold-check", labels: ["hold"] },
+            },
+          },
+        }),
+      );
+      return Effect.gen(function* () {
+        const { read, ledger } = yield* files;
+        const supervisor = yield* Supervisor.make();
+        // Hold label + only hold check red (cancelled check ignored): silent.
+        yield* supervisor.tick();
+        yield* supervisor.tick();
+        assert.deepStrictEqual(rows(yield* read), []);
+        assert.deepStrictEqual(state.sent, []);
+
+        // Across a T3 restart: still silent.
+        const restarted = yield* Supervisor.make();
+        yield* restarted.tick();
+        yield* restarted.tick();
+        assert.deepStrictEqual(rows(yield* read), []);
+        assert.deepStrictEqual(state.sent, []);
+
+        // Hold label removed while the red check is still there: reported at the next fresh look.
+        prDetail = {
+          labels: [],
+          checks: [{ name: "hold-check", status: "failure" }],
+        };
+        yield* TestClock.adjust("2 minutes");
+        yield* restarted.tick();
+        yield* restarted.tick();
+        assert.deepStrictEqual(
+          state.sent.map((entry) => entry.threadId),
+          [P],
+        );
+        assert.deepStrictEqual(
+          (yield* read).rows.map((row) => row.kind),
+          ["target_failed"],
+        );
+
+        // Hold goes back on after the alert was sent: cleared so it does not climb to level 2.
+        prDetail = {
+          labels: [{ name: "hold" }],
+          checks: [
+            { name: "hold-check", status: "failure" },
+            { name: "ci", status: "cancelled" },
+          ],
+        };
+        state.runs.set(P, ["p-r2"]);
+        yield* TestClock.adjust("2 minutes");
+        yield* restarted.tick();
+        assert.deepStrictEqual(rows(yield* read), []);
+        assert.deepStrictEqual(
+          state.sent.map((entry) => entry.threadId),
+          [P],
+        );
+        assert.include(
+          yield* (yield* FileSystem.FileSystem).readFileString(ledger),
+          `"state":"cleared"`,
+        );
+
+        // A real red check beside the hold check is reported.
+        prDetail = {
+          labels: [{ name: "hold" }],
+          checks: [
+            { name: "hold-check", status: "failure" },
+            { name: "test", status: "failure" },
+          ],
+        };
+        yield* TestClock.adjust("2 minutes");
+        yield* restarted.tick();
+        assert.deepStrictEqual(
+          rows(yield* read).map((row) => row.key),
+          [`target_failed:watch:${P}:o/r#7:o/r#7@${sha("a")}:red:hold-check#1,test#1`],
+        );
+
+        // Forge read fails (labels unreadable): reported as unconfirmed.
+        prDetail = null;
+        yield* TestClock.adjust("2 minutes");
+        yield* restarted.tick();
+        const unreadable = (yield* read).rows.find((row) => row.kind === "target_failed");
+        assert.isDefined(unreadable);
+        assert.include(unreadable!.evidence, "Not confirmed:");
+      }).pipe(Effect.provide(holdWorld));
     },
   );
 });

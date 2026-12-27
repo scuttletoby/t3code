@@ -49,6 +49,7 @@ import {
   TICK_INTERVAL_MS,
 } from "./dryRun.ts";
 import { heldAtUpdateBarrier } from "../cleanPauseGate.ts";
+import { holdsFromSettings } from "../pullRequestHold.ts";
 import { judgeSupervision } from "./judge.ts";
 import {
   afterSend,
@@ -726,11 +727,9 @@ export const make = Effect.fn("Supervisor.make")(function* (
       Effect.flatMap((text) => writeFile(heartbeatPath, `${text}\n`)),
       Effect.ignore,
     );
-    const enabled = yield* settings.getSettings.pipe(
-      Effect.map((current) => current.waitFor.enabled),
-      quiet(false),
-    );
-    if (!enabled) return;
+    const currentSettings = yield* settings.getSettings.pipe(quiet(undefined));
+    if (currentSettings?.waitFor.enabled !== true) return;
+    const pullRequestHolds = holdsFromSettings(currentSettings);
     if (!seeded) {
       book.seed(
         yield* readMeasuredSilence(filePath).pipe(Effect.provideService(FileSystem.FileSystem, fs)),
@@ -1071,6 +1070,7 @@ export const make = Effect.fn("Supervisor.make")(function* (
       unreadThreads,
       reports,
       backgroundWaits,
+      ...(pullRequestHolds.size === 0 ? {} : { pullRequestHolds }),
     };
     let { snapshot, projectOf } = buildSnapshot(sourceInput);
     let judged = judgeSupervision(snapshot);
