@@ -189,6 +189,8 @@ export interface CapacityFacts {
   readonly capPsi?: CapacityPsi | null | "unreadable";
   /** Sample time when capPsi came from a descendant and this box had room. */
   readonly boxCapAtMs?: number | null;
+  /** True only for a job-group sample with no running job and a verified empty slice. */
+  readonly idleJobBox?: boolean;
   readonly osLevel?: CapacityLevel | null | "unreadable";
   readonly pieces?: ReadonlyArray<CapacityPiece> | null;
   readonly reservations?: ReadonlyArray<CapacityReservation> | null;
@@ -297,6 +299,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
     boxPsi: readPsi(facts.boxPsi),
     capPsi: capPsiOf(facts.capPsi),
     boxCapAtMs: facts.boxCapAtMs ?? null,
+    idleJobBox: facts.idleJobBox === true,
     osLevel,
   };
 }
@@ -381,7 +384,15 @@ function pressureOf(
   input: { readonly previous?: PressureState | null; readonly nowMs?: number },
 ): { readonly pressure: PressureState; readonly signals: ReadonlyArray<string> } {
   const raw = rawLevel(rule.pressure, readings, marginMb, input.previous?.swapFreeMb, input.nowMs);
-  const next = nextPressure(rule.pressure, raw, input.previous, input.nowMs);
+  const { psi } = readings;
+  const idle =
+    readings.idleJobBox === true &&
+    readings.boxPsi === null &&
+    psi !== null &&
+    psi !== "unreadable" &&
+    psi.someAvg10Pct < rule.pressure.calm.psiSomeAvg10Pct &&
+    psi.fullAvg10Pct < rule.pressure.calm.psiFullAvg10Pct;
+  const next = nextPressure(rule.pressure, raw, input.previous, input.nowMs, idle);
   // The swap free of this read, for the next one's trend (`swapFillingMb`).
   const swap = readings.swap;
   const pressure = {
@@ -403,6 +414,10 @@ function levelSignals(
 ): ReadonlyArray<string> {
   if (pressure.level === "ok") return [];
   if (tripped.length > 0) return tripped;
+  if (isFiniteNumber(pressure.idleSinceMs) && isFiniteNumber(nowMs)) {
+    const elapsed = Math.floor((nowMs - pressure.idleSinceMs) / 1000);
+    return [`held: empty job slice calm ${elapsed} s of ${rule.pressure.elevatedConfirmSeconds} s`];
+  }
   const clearSeconds =
     pressure.level === "severe"
       ? rule.pressure.severeClearSeconds

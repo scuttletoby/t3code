@@ -2312,6 +2312,50 @@
       }
     },
     {
+      "name": "#2850: an empty job slice recovers to the floor",
+      "why": "After 25 s empty with quiet raw PSI and ample available memory, one job can start. The general recovery timer has 65 s left.",
+      "facts": "host-12gb-idle",
+      "patch": { "idleJobBox": true },
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "severe", "calmSinceMs": 1000000, "idleSinceMs": 1030000 },
+      "nowMs": 1055000,
+      "expect": { "level": "elevated", "admit": true, "reason": "floor", "calmSinceMs": null }
+    },
+    {
+      "name": "#2850: idle recovery waits for a full confirmation interval",
+      "why": "24.999 seconds is still the same PSI sample. The first job must wait.",
+      "facts": "host-12gb-idle",
+      "patch": { "idleJobBox": true },
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "severe", "calmSinceMs": 1000000, "idleSinceMs": 1030000 },
+      "nowMs": 1054999,
+      "expect": { "level": "severe", "admit": false }
+    },
+    {
+      "name": "#2850: one quiet read cannot clear severe",
+      "why": "The older non-severe timer includes time with jobs running. It cannot count as time idle.",
+      "facts": "host-12gb-idle",
+      "patch": { "idleJobBox": true },
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "severe", "calmSinceMs": 1000000 },
+      "nowMs": 1055000,
+      "expect": { "level": "severe", "admit": false }
+    },
+    {
+      "name": "#2850: a cap discount cannot clear severe early",
+      "why": "Even when a capped cgroup explains the entire stall, the raw machine reading still has to be quiet.",
+      "facts": "host-12gb-idle",
+      "patch": {
+        "idleJobBox": true,
+        "psi": { "someAvg10Pct": 4, "fullAvg10Pct": 3 },
+        "capPsi": { "someAvg10Pct": 4, "fullAvg10Pct": 3 }
+      },
+      "ask": { "kind": "job-test" },
+      "previous": { "level": "severe", "calmSinceMs": 1000000, "idleSinceMs": 1030000 },
+      "nowMs": 1055000,
+      "expect": { "level": "severe", "admit": false }
+    },
+    {
       "name": "severe steps down after 120 s",
       "why": "No severe reading since 1000000 ms, now 1120000: 120 s, so one step down to elevated (not to ok).",
       "facts": "measured-host-now",

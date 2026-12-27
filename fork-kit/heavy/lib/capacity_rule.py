@@ -232,7 +232,7 @@ def raw_level(prule, r, margin, previous_swap_free=None, now_ms=None):
     return 'ok', quiet, trend_known, False, None
 
 
-def next_pressure(prule, raw, previous, now_ms):
+def next_pressure(prule, raw, previous, now_ms, idle=False):
     """capacityPressure.ts nextPressure: severe at once; from "ok" up to "elevated" only on the second elevated read
     in a row, at least elevatedConfirmSeconds after the first (elevatedSeenMs keeps when that was; reads closer to it,
     elevated or not, are the same sample), at once when a part
@@ -266,7 +266,17 @@ def next_pressure(prule, raw, previous, now_ms):
             return {'level': to, 'calmSinceMs': None}
         return {'level': previous['level'], 'calmSinceMs': since}
     if previous.get('level') == 'severe':
-        return step_down('elevated', prule['severeClearSeconds'])
+        normal = step_down('elevated', prule['severeClearSeconds'])
+        # Non-severe time may include busy or elevated samples. Only consecutive empty, quiet
+        # readings earn the shorter wait, and they release just the existing first-job floor.
+        if normal['level'] == 'severe' and idle and calm and is_num(now_ms):
+            since = previous.get('idleSinceMs')
+            if not (is_num(since) and normal['calmSinceMs'] <= since <= now_ms):
+                since = now_ms
+            if now_ms - since >= prule['elevatedConfirmSeconds'] * 1000:
+                return {'level': 'elevated', 'calmSinceMs': None}
+            normal['idleSinceMs'] = since
+        return normal
     if level == 'elevated' or not calm:
         return {'level': 'elevated', 'calmSinceMs': None}
     if not trend_known:       # an unknown swap trend starts or keeps the wait but never ends it
@@ -330,6 +340,7 @@ def _read_facts(rule, facts):
     return {'totalMb': total, 'availableMb': math.floor(avail), 'centiCores': math.floor(cores * 100),
             'pieces': pieces, 'reservedMb': reserved, 'unusedReservedMb': unused,
             'swap': swap, 'psi': read_psi(facts.get('psi')),
+            'idleJobBox': facts.get('idleJobBox') is True,
             'boxCapAtMs': facts.get('boxCapAtMs'), 'boxPsi': read_psi(facts.get('boxPsi')),
             'capPsi': _cap_psi(facts.get('capPsi')), 'osLevel': os_level}
 
@@ -383,7 +394,11 @@ def _pressure_of(rule, r, margin, previous, now_ms):
     """capacityRule.ts pressureOf: the next pressure state, with this read's swap free for the next read's trend."""
     prev_swap = previous.get('swapFreeMb') if isinstance(previous, dict) else None
     raw = raw_level(rule['pressure'], r, margin, prev_swap, now_ms)
-    p = next_pressure(rule['pressure'], raw, previous, now_ms)
+    calm = rule['pressure']['calm']
+    idle = (r['idleJobBox'] and r['boxPsi'] is None and isinstance(r['psi'], dict)
+            and r['psi']['someAvg10Pct'] < calm['psiSomeAvg10Pct']
+            and r['psi']['fullAvg10Pct'] < calm['psiFullAvg10Pct'])
+    p = next_pressure(rule['pressure'], raw, previous, now_ms, idle)
     return dict(p, swapFreeMb=r['swap']['freeMb'] if isinstance(r['swap'], dict) else None), raw[4]
 
 
@@ -402,6 +417,9 @@ def level_with_signal(rule, facts, previous=None, now_ms=None):
     if (old, p['level']) in (('severe', 'elevated'), ('elevated', 'ok')):
         seconds = rule['pressure'][old + 'ClearSeconds']
         signal = f'{old} clear {seconds}s'
+        since = previous.get('calmSinceMs')
+        if old == 'severe' and is_num(since) and now_ms - since < seconds * 1000:
+            signal = f"empty job slice calm {rule['pressure']['elevatedConfirmSeconds']}s"
     return p['level'], p, margin, signal
 
 
