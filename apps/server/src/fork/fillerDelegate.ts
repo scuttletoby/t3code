@@ -765,6 +765,8 @@ export interface MachineMemory {
   readonly capacityTier?: string;
   /** Its `fileCacheMb`; left out by a machine that is no Linux and by an older T3. */
   readonly fileCacheMb?: number;
+  /** Free MiB by mount, from the same host sample as availableMb. */
+  readonly diskFreeMb?: Readonly<Record<string, number>>;
   readonly error?: string;
   /** How long this read over its link took, in whole ms (a failed or timed-out read too): real-link latency. */
   readonly readMs?: number;
@@ -827,6 +829,16 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
   }
   const sampledAt = count(host?.sampledAt);
   const fileCacheMb = count(content.fileCacheMb);
+  const disks = Array.isArray(host?.disks) ? host.disks : [];
+  const diskFreeMb = Object.fromEntries(
+    disks.flatMap((entry) => {
+      const disk = record(entry);
+      const free = count(disk?.freeBytes);
+      return typeof disk?.mount === "string" && free !== undefined
+        ? [[disk.mount, Math.floor(free / MB)] as const]
+        : [];
+    }),
+  );
   const learned = Object.entries(record(content.agentCostMb) ?? {}).filter(
     (entry): entry is [string, number] =>
       typeof entry[1] === "number" && Number.isInteger(entry[1]) && entry[1] > 0,
@@ -844,6 +856,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
     ...(sampledAt === undefined ? {} : { sampledAt }),
     ...(learned.length === 0 ? {} : { learnedCostMb: Object.fromEntries(learned) }),
     ...capacityTier,
+    ...(Object.keys(diskFreeMb).length === 0 ? {} : { diskFreeMb }),
     ...(fileCacheMb === undefined ? {} : { fileCacheMb: Math.floor(fileCacheMb) }),
   };
 }

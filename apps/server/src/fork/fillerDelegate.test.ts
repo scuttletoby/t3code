@@ -1363,6 +1363,11 @@ describe("the slot filler routes in the server's router", () => {
               machine: { pressure: { memory: "none" }, memoryAvailableGb: 6.2, memoryTotalGb: 8 },
               hostResources: {
                 sampledAt: 1700000000000,
+                disks: [
+                  { mount: "/", freeBytes: 9 * 1024 * 1024 },
+                  { mount: "/work", freeBytes: 1024 * 1024 - 1 },
+                  { mount: "/missing", freeBytes: null },
+                ],
                 availableMemoryBytes: 6000 * 1024 * 1024,
                 totalMemoryBytes: 8192 * 1024 * 1024,
               },
@@ -1384,6 +1389,7 @@ describe("the slot filler routes in the server's router", () => {
               pressure: "none",
               labels: ["os:macos", "github-scope:workflow"],
               sampledAt: 1700000000000,
+              diskFreeMb: { "/": 9, "/work": 0 },
               readMs: expect.any(Number),
             },
             { environmentId: "env-gone", error: "unreachable", readMs: expect.any(Number) },

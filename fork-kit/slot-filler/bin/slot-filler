@@ -1300,6 +1300,13 @@ def load_config(path):
             if k in m and (whole_mb(m[k]) is None or m[k] < 0):
                 raise ConfigError(f'config {path}: "machines.{name}.{k}" must be a whole number, 0 or more (or left '
                                   f'out: {"no count cap, memory decides" if k != "memoryFloorMb" else "memory.floorMb"})')
+        if 'diskFloor' in m:
+            disk = m['diskFloor']
+            if not (isinstance(disk, dict) and isinstance(disk.get('mount'), str) and disk['mount'].strip()
+                    and whole_mb(disk.get('oneAgentMb')) is not None and whole_mb(disk.get('stopMb')) is not None
+                    and 0 < disk['stopMb'] < disk['oneAgentMb']):
+                raise ConfigError(f'config {path}: "machines.{name}.diskFloor" needs a mount and whole numbers of MB '
+                                  'with 0 < stopMb < oneAgentMb')
         if 'noKitByDesign' in m and (not m.get('environmentId') or m['noKitByDesign'] is not True):
             raise ConfigError(f'config {path}: "machines.{name}.noKitByDesign" must be true on a linked machine '
                               'or left out')
@@ -4875,6 +4882,9 @@ class Filler:
         without maxAgents (and maxWriters) there is none, and memory decides (mem_room)."""
         m = self.cfg['machines'][name]
         c = counts.get(name, {'agents': 0, 'writers': 0})
+        slots, why = self.disk_room(name, c['agents'])
+        if slots == 0:
+            return why
         if 'maxAgents' in m and c['agents'] >= int(m['maxAgents']):
             return f'{name} full ({c["agents"]}/{m["maxAgents"]} agents)'
         max_w = m.get('maxWriters', m.get('maxAgents'))
@@ -4923,6 +4933,85 @@ class Filler:
         said = {pc_in_use.IN_USE: 'is in use', pc_in_use.SETTLING: 'was in use a moment ago'}.get(
             got[1], 'does not say whether it is in use')
         return f'{name}: its host {self.cfg["machines"][name]["host"]} {said}'
+
+    # --- worktree volume -------------------------------------------------------------------------------------
+    def disk_state(self, name):
+        """The disk limit and its explanation. An unknown sample holds starts but never signals a crossing."""
+        m = self.cfg['machines'][name]
+        floor = m['diskFloor']
+        mount, one, stop = floor['mount'], floor['oneAgentMb'], floor['stopMb']
+        label = f'{name} disk {mount} (one agent below {one} MB, no starts below {stop} MB)'
+        if name in self.offline:
+            return 'unknown', f'{label}: offline, no reading; starts held'
+        if m.get('environmentId'):
+            r = self.reading(name)
+            disks = r.get('diskFreeMb') if isinstance(r, dict) else None
+            free = whole_mb(disks.get(mount)) if isinstance(disks, dict) else None
+            if free is None or free < 0:
+                return 'unknown', f'{label}: missing or unreadable disk reading; starts held'
+            stale = self.stale_reading(name, r, 'disk')
+            if stale:
+                return 'unknown', f'{label}: {free} MB free, {stale}; starts held'
+        else:
+            try:
+                # A detached drive can leave an empty directory on a different, roomy volume.
+                if not os.path.ismount(mount):
+                    return 'unknown', f'{label}: not mounted; starts held'
+                free = shutil.disk_usage(mount).free // (1024 * 1024)
+            except OSError:
+                return 'unknown', f'{label}: unreadable disk reading; starts held'
+        line = f'{label}: {free} MB free'
+        if free < stop:
+            return 'stop', f'{line}, below stop floor; starts held'
+        if free < one:
+            return 'one', f'{line}, limited to one agent'
+        return 'clear', f'{line}, both floors met'
+
+    def disk_room(self, name, agents):
+        """Additional starts allowed by disk alone, or None for no limit."""
+        if 'diskFloor' not in self.cfg['machines'][name]:
+            return None, ''
+        level, line = self.disk_state(name)
+        if level == 'one' and agents:
+            return 0, f'{line}; slot taken, starts held'
+        return (None if level == 'clear' else 1 if level == 'one' else 0), line
+
+    def disk_alerts(self):
+        """Keep the transition and its notify id together before sending. A retry reuses that id."""
+        path = os.path.join(self.state, 'disk.json')
+        floors = {n: m['diskFloor'] for n, m in self.cfg['machines'].items() if 'diskFloor' in m}
+        if not floors and not os.path.exists(path):
+            return
+        try:
+            old = read_json(path)
+        except (OSError, ValueError):
+            old = {}
+        old = old if isinstance(old, dict) else {}
+        state = {}
+        for name, floor in floors.items():
+            prev = old.get(name)
+            if not (isinstance(prev, dict) and prev.get('floor') == floor
+                    and prev.get('level') in ('clear', 'one', 'stop')):
+                prev = {}
+            level, line = self.disk_state(name)
+            before = prev.get('level', 'clear')
+            if level == 'unknown' or level == before:
+                if prev:
+                    state[name] = prev
+                continue
+            recovered = level == 'clear' or (level == 'one' and before == 'stop')
+            state[name] = {'floor': floor, 'level': level, 'requestId': 'disk-' + os.urandom(16).hex(),
+                           'text': f'[slot filler] {"Disk space recovered" if recovered else "Low disk space"}: {line}.'}
+        if state != old:
+            write_json(path, state)
+        sent = False
+        for rec in state.values():
+            if isinstance(rec.get('requestId'), str) and isinstance(rec.get('text'), str):
+                if self.tell(rec['requestId'], self.cfg['parentThreadId'], rec['text']):
+                    del rec['requestId'], rec['text']
+                    sent = True
+        if sent:
+            write_json(path, state)
 
     # --- memory ----------------------------------------------------------------------------------------------
     def capped(self, name):
@@ -5553,16 +5642,16 @@ class Filler:
             return None
         return f"{name}'s capacity gate cannot pass (its kit's tier: {str(tier)[:40]})"
 
-    def stale_reading(self, name, r):
-        """Why a linked machine's memory reading is too old to start on, or None: by its own time (sampledAt, ms, that
+    def stale_reading(self, name, r, resource='memory'):
+        """Why a linked machine's reading is too old to start on, or None: by its own time (sampledAt, ms, that
         machine's clock), so one with no time, or a clock more than FUTURE_SKEW_S ahead, is no fresh reading. The
         words stay the same while the age moves, so an item that waits logs once."""
         at = whole_mb(r.get('sampledAt'))
         if at is None:
-            return f'{name} memory reading has no time (sampledAt), and fresh free memory is required'
+            return f'{name} {resource} reading has no time (sampledAt), and fresh free {resource} is required'
         if not -FUTURE_SKEW_S <= self.w.now().timestamp() - at / 1000 <= READING_MAX_AGE_S:
-            return (f'{name} memory reading is not from the last {READING_MAX_AGE_S} s (or its clock is wrong), and '
-                    'fresh free memory is required')
+            return (f'{name} {resource} reading is not from the last {READING_MAX_AGE_S} s (or its clock is wrong), and '
+                    f'fresh free {resource} is required')
         return None
 
     def lacks_system(self, name, it):
@@ -6525,7 +6614,7 @@ class Filler:
         return intent.get('from') or os.path.join(self.q, intent['item']['id'] + '.json')
 
     def start(self, it, name, account=None, skipped=None, src=None, keep=False, hold=None, target=None,
-              tier_choice=None, asked=None):
+              tier_choice=None, asked=None, agents=0):
         """'started' | 'unknown' (no clear answer: the marker stays, pinned to its machine) | a refusal code |
         raises ApiError (no answer: the marker stays, the next run asks again). A new start runs as `account`
         (picked by usage); a left-over marker keeps the account it asked with, so a retry never moves the request
@@ -6571,8 +6660,12 @@ class Filler:
         parent = intent.get('parentThreadId') or current
         machine, rid = intent['machine'], intent['requestId']
         in_use = None if hold else self.room_holds(machine) or self.pc_refuses(machine, intent['item'])
+        if not hold and not in_use:
+            slots, why = self.disk_room(machine, agents)
+            if slots == 0:
+                in_use = why
         if in_use and not retry:
-            return 'in_use'         # someone sat down since the pass looked: nothing was asked, no marker
+            return 'in_use'         # conditions changed since ranking: nothing was asked, no marker
         if in_use:                  # its first try may have started it: looked up, never started now
             self.note(f'inflight/{it["id"]}', f'waiting {it["id"]}: its start on {machine} has no clear answer yet; '
                       f'{in_use}')
@@ -6975,6 +7068,7 @@ class Filler:
         paths = self.markers()
         if not paths:
             return False
+        counts = self.count(self.children_now)
         for path in paths:
             n = os.path.basename(path)
             try:
@@ -7045,7 +7139,10 @@ class Filler:
                     self.note(f'inflight/{iid}', f'waiting {iid}: its start on {machine} has no clear answer yet; '
                               f'{why}')
                     continue
-            if self.start(intent['item'], machine) == 'parent_missing':
+            result = self.start(intent['item'], machine, agents=counts[machine]['agents'])
+            if result in ('started', 'unknown'):
+                self.take_slot(counts, machine, intent['item'].get('kind'))
+            if result == 'parent_missing':
                 self.ask_parent(parent)['gone'] = True      # its other items wait too; other parents' go on
         return bool(paths)
 
@@ -7491,7 +7588,8 @@ class Filler:
                 if r:
                     reasons.append(r)
                     continue
-                got = self.start(it, name, account, skipped, src, keep, asked=asked if asked is not it else None)
+                got = self.start(it, name, account, skipped, src, keep, asked=asked if asked is not it else None,
+                                 agents=counts[name]['agents'])
                 if got in ('started', 'unknown'):     # no clear answer: it may run there
                     self.pr_started(it)
                     self.reserve_started(it)
@@ -7600,7 +7698,8 @@ class Filler:
                     tc = {'jobKind': jk, 'provider': prov, 'instance': inst, 'model': entry.get('model'),
                           'effort': entry.get('effort') or effort_of_target(tgt), 'family': entry['family']}
                     skipped_str = '; '.join(dict.fromkeys(skipped_entries + entry_reasons)) or None
-                    got = self.start(it, name, inst, skipped_str, src, keep, target=tgt, tier_choice=tc)
+                    got = self.start(it, name, inst, skipped_str, src, keep, target=tgt, tier_choice=tc,
+                                     agents=counts[name]['agents'])
                     if got in ('started', 'unknown'):     # no clear answer: it may run there
                         self.pr_started(it)
                         self.reserve_started(it)
@@ -7661,8 +7760,8 @@ class Filler:
         return (a.get('enabled', True), int(a.get('passes') or IDLE_PASSES),
                 float(a.get('everyMinutes') or IDLE_EVERY_S / 60) * 60)
 
-    def free(self, name, counts):
-        """(agent starts that fit there now, their most, writer starts that fit, their most). A count cap gives the
+    def free(self, name, counts, pinned=0):
+        """(agent starts that fit there now, their most, writer starts that fit, their most, disk status). A count cap gives the
         most; memory (when read) how many more light or writer starts fit, each at its cost. Without a cap the most
         is what runs plus what fits."""
         m = self.cfg['machines'][name]
@@ -7673,10 +7772,14 @@ class Filler:
         fit_a = 0 if light is None else light // self.cost_mb({'kind': 'other'}, name) + 1
         fit_w = 0 if writer is None else writer // self.cost_mb({'kind': 'writer'}, name) + 1
         host_a, host_w = self.host_free(name, counts)
+        slots, disk = self.disk_room(name, c['agents'] + pinned)
+        if slots is not None:
+            host_a = slots if host_a is None else min(host_a, slots)
+            host_w = slots if host_w is None else min(host_w, slots)
         fit_a = fit_a if host_a is None else min(fit_a, host_a)
         fit_w = fit_w if host_w is None else min(fit_w, host_w)
         if not self.capped(name):
-            return fit_a, c['agents'] + fit_a, min(fit_w, fit_a), c['writers'] + fit_w
+            return fit_a, c['agents'] + fit_a, min(fit_w, fit_a), c['writers'] + fit_w, disk
         max_a = int(m['maxAgents'])
         max_w = int(m.get('maxWriters', max_a))
         free_a = max(0, max_a - c['agents'])
@@ -7687,7 +7790,7 @@ class Filler:
             free_a = min(free_a, host_a)
         if host_w is not None:
             free_w = min(free_w, host_w, free_a)
-        return free_a, max_a, free_w, max_w
+        return free_a, max_a, free_w, max_w, disk
 
     def startable(self, name):
         """None when some account could start there now (usage), else why none can (reserve mode: only important
@@ -7775,7 +7878,7 @@ class Filler:
         for name in self.cfg['machines']:
             if name in self.offline:
                 continue                                    # offline: its slots are not free, nothing can start
-            free_a, max_a, free_w, max_w = self.free(name, counts)
+            free_a, max_a, free_w, max_w, _ = self.free(name, counts)
             if free_a == 0:
                 continue
             if wanted.get(name):
@@ -8133,6 +8236,7 @@ class Filler:
         for it in self.unjudged:
             self.waiting_work(it, wanted)
         self.save_blocked()
+        self.disk_alerts()
         self.idle_check(counts, wanted)
         self.save_areas()
         if self.cfg.get('issueLabel'):
@@ -8345,16 +8449,21 @@ def status(cfg, world=None, out=None):
         f.offline = offline       # an offline machine's memory is not asked
         for name in sorted(set(offline) - set(cfg['machines'])):
             print(f'{name}: offline (last run): {offline[name]}', file=out)
+        pinned = list(f.pinned(stopped=False).values())
         for name in cfg['machines']:
+            c = counts[name]
             if name in offline:
-                print(f'{name}: offline (last run): {offline[name]}; no free slots counted', file=out)
+                _, disk = f.disk_room(name, c['agents'])
+                print(f'{name}: offline (last run): {offline[name]}; no free slots counted'
+                      + (f'; {disk}' if disk else ''), file=out)
                 continue
-            free_a, max_a, free_w, max_w = f.free(name, counts)
-            c = counts.get(name, {'agents': 0, 'writers': 0})
+            free_a, max_a, free_w, max_w, disk = f.free(name, counts, pinned.count(name))
             r = f.reading(name)
             mem = (f'; memory {r["availableMb"]} MB available, {f.pending_mb(name)} MB pending, '
                    f'{f.floor_mb(name)} MB kept free, pressure {r.get("pressure") or "unknown"}' if isinstance(r, dict)
                    else f'; {r}' if r else '; no memory reading (count only)')
+            if disk:
+                mem += f'; {disk}'
             if cfg['machines'][name].get('environmentId'):
                 lat = latency_line(*link_latency(f.latency_file, name),
                                    whole_mb(r.get('readMs')) if isinstance(r, dict) else None)
