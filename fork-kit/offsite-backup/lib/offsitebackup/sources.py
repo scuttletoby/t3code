@@ -201,6 +201,72 @@ def readonly(path):
     return db
 
 
+def prune_candidates(db, scope, archive, fingerprint):
+    # ProjectionMaintenance publishes the inclusive boundary before deleting
+    # pages. Only consider absent user events, never the mark for the next pass.
+    prefix = (*scope, "event")
+    missing = [
+        name
+        for name in archive.latest
+        if len(name) == 6 and name[:5] == prefix and name not in archive.observed
+    ]
+    if not missing:
+        return {}
+    try:
+        [(through,)] = db.execute("""
+            SELECT last_sequence FROM orchestration_v2_projection_metadata
+            WHERE projection_name='event-log-pruned-through'""")
+        if type(through) is not int or through <= 0:
+            return {}
+        # Both prune paths retain stream heads and anchors borrowed by
+        # surviving subagent and turn item events.
+        anchors = {
+            row[0]
+            for row in db.execute(
+                """
+                SELECT json_extract(payload_json,'$.promptSequence')
+                FROM orchestration_events AS e
+                WHERE event_type IN ('subagent.updated','turn-item.updated')
+                  AND json_type(payload_json,'$.promptSequence')='integer'
+                  AND (sequence > ? OR sequence = (
+                    SELECT MAX(sequence) FROM orchestration_events
+                    WHERE aggregate_kind=e.aggregate_kind AND stream_id=e.stream_id
+                  ))""",
+                (through,),
+            )
+        }
+        candidates = {}
+        for name in missing:
+            seq, msg = archive.read_row(archive.latest[name])
+            if (
+                type(seq) is not int
+                or not 0 < seq <= through
+                or seq in anchors
+                or not isinstance(msg, dict)
+                or msg.get("role") != "user"
+                or not all(
+                    isinstance(msg.get(k), str) and msg[k] for k in ("threadId", "id")
+                )
+                or not isinstance(msg.get("text"), str)
+            ):
+                continue
+            thread = msg["threadId"]
+            if db.execute(
+                """
+                SELECT 1 FROM orchestration_events
+                WHERE aggregate_kind='thread' AND stream_id=? AND sequence>?
+                  AND NOT EXISTS (SELECT 1 FROM orchestration_events WHERE sequence=? OR event_id=?)
+                LIMIT 1""",
+                (thread, seq, seq, name[-1]),
+            ).fetchone():
+                candidates.setdefault((thread, msg["id"]), []).append(
+                    (name, seq, fingerprint(msg))
+                )
+        return candidates
+    except (sqlite3.Error, ValueError):
+        return {}
+
+
 def prompts(db, scope, accounts, archive):
     counts = archive.counts
 
@@ -232,19 +298,33 @@ def prompts(db, scope, accounts, archive):
         if not isinstance(msg.get("text"), str):
             counts["promptGaps"] += 1
         archive.row((*scope, "event", eid), [seq, msg])
-        events[msg["id"]] = fingerprint(msg)
+        events[msg["id"]] = (seq, fingerprint(msg))
         counts["promptEvents"] += 1
-    for mid, raw in db.execute(
-        "SELECT message_id,payload_json FROM orchestration_v2_projection_messages WHERE role='user'"
+    candidates = prune_candidates(db, scope, archive, fingerprint)
+    for mid, thread, raw in db.execute(
+        "SELECT message_id,thread_id,payload_json FROM orchestration_v2_projection_messages WHERE role='user'"
     ):
         msg = json.loads(raw)
         projected[mid] = msg["threadId"]
         if msg.get("runId"):
             message_runs.add(msg["runId"])
-        # Preserve imported prompts too. A missing event remains a gap in ordering.
+        # Compare the newest update even when only part of a prune has run.
         archive.row((*scope, "prompt", mid), msg)
-        if events.get(mid) != fingerprint(msg) or not isinstance(msg.get("text"), str):
+        updates = candidates.get((thread, mid), [])
+        latest = events.get(mid, (0, None))
+        for _, seq, digest in updates:
+            if seq > latest[0]:
+                latest = (seq, digest)
+        if (
+            latest[1] != fingerprint(msg)
+            or not isinstance(msg.get("text"), str)
+            or msg.get("id") != mid
+            or msg.get("threadId") != thread
+            or msg.get("role") != "user"
+        ):
             counts["promptGaps"] += 1
+        else:
+            archive.pruned.update(name for name, _, _ in updates)
     counts["prompts"] += len(projected)
     counts["eventOnly"] += len(events.keys() - projected.keys())
     if not projected:
