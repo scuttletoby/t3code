@@ -197,7 +197,9 @@ class Receiver:
 
 
 def receive(stream, receiver, each=lambda: None):
-    """Reads the reporter's lines (a binary stream) to their end. each() runs after every record written."""
+    """Reads the reporter's lines (a binary stream) to their end. each() runs after every record written.
+    False means the reader was turned off: leave its record removed instead of reporting a lost connection."""
+    active = True
     try:
         while raw := stream.readline(LINE_MAX + 2):
             text = raw.decode('utf-8', 'replace').strip()
@@ -205,7 +207,10 @@ def receive(stream, receiver, each=lambda: None):
                 continue
             if not receiver.line(text):
                 return
-            each()
+            active = each() is not False
+            if not active:
+                return
     finally:
-        receiver.end()
-        each()
+        if active:
+            receiver.end()
+            each()

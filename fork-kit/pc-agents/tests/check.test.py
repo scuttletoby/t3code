@@ -595,13 +595,15 @@ class GiveWay(Case):
     def caps(self):
         return [self.read(self.CPU % unit).split()[0] for unit in self.units]
 
-    def report(self, *states):
+    def report(self, *states, turn_off=False):
         """What T3's cap was after each state the reporter sends, and after its connection ended."""
         seen, real = [], k.give_way
 
         def give_way(c):
             why = real(c)
             seen.append(self.caps())
+            if turn_off and len(seen) == 1:
+                self.machine(CONFIG)
             return why
         lines = ''.join(f'{{"v":1,"state":"{s}","up":{int(pc_in_use.boot_clock() * 1000)}}}\n' for s in states)
         with mock.patch.object(k, 'give_way', give_way), \
@@ -624,6 +626,9 @@ class GiveWay(Case):
         self.assertEqual(self.caps(), ['400000'] * 2)
 
     def test_the_two_minute_check_caps_a_t3_started_since_and_undoes_it_when_turned_off(self):
+        self.assertEqual(self.report('in use', 'in use', 'free', turn_off=True), [['50000'] * 2, ['400000'] * 2])
+        self.assertFalse(os.path.exists(self.path(k.IN_USE)))
+        self.machine({**CONFIG, 'giveWay': {'cpuQuota': '50%'}})
         self.report('in use')                                # and its connection ends: unknown
         for unit in self.units:
             self.write(self.CPU % unit, '400000 100000\n')

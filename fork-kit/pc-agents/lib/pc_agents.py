@@ -1239,7 +1239,10 @@ def give_way(c):
                 if os.path.isdir(folder):      # else the unit just ended
                     bad.append(f'{os.path.basename(folder)}: {e}')
     if off and not bad and not silent:
-        os.unlink(record)
+        try:
+            os.unlink(record)
+        except FileNotFoundError:   # setup, the reporter and the walls check can all see giveWay turned off
+            pass
     if bad:
         return 'the CPU cap was not set: ' + '; '.join(bad)
     return None if off or not silent else 'giveWay is on, but no reporter has connected since this distro started: ' \

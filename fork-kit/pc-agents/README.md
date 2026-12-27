@@ -507,7 +507,14 @@ reporter ([pc-in-use](../pc-in-use/README.md)) starts `pc-agents give-way` in th
 whether someone plays. Unless the answer is `free` (so also for 2 minutes after a game: `settling`), T3's unit and every `as-agent` unit are held to that CPU share;
 nothing is paused or stopped. The cap is set in the running units' control groups (`cpu.max`), so the unit files and the
 walls stay as they are. The 2-minute walls check sets it too: for a T3 that started since, and when a reporter that had
-connected went silent (`unknown` caps too). Take the key out and the next check gives the full share back.
+connected went silent (`unknown` caps too). Take the key out and the next report or walls check gives the full share
+back. The reader exits when it sees the key is gone. While it stays off, the reporter backs off to one try every
+2 minutes.
+
+On a kit upgrade, setup switches to the complete new kit before ending the old reader. The Windows reporter connects
+again on its own. A fresh `free` report gets another 150 seconds before it goes stale, enough for the reporter's
+longest retry delay and two sends. The first new report restores the usual 60 seconds. A game or its settling time
+still counts across the change.
 
 While no reporter has connected since the distro started, T3 has its full `cpuQuota`, and the check says so in its
 journal every 2 minutes (`journalctl -u pc-agents-walls`): nothing would ever lift a cap set then. The price is that

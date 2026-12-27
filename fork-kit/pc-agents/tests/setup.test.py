@@ -804,6 +804,50 @@ class RestartPending(Case):
 
 
 class Signals(Case):
+    def test_setup_retires_only_the_installed_give_way_and_keeps_free_through_reconnect(self):
+        self.machine({**CONFIG, 'giveWay': {'cpuQuota': '50%'}})
+        self.ready()
+        script = self.path(k.OPT + '/current/sbin/pc-agents')
+        record = self.path(k.IN_USE)
+        use = cli.pc_in_use
+        # The installed reader, with an acknowledgement in place of writing the CPU limit.
+        with open(self.path(k.OPT + '/current/lib/pc_agents.py'), 'a') as f:
+            f.write("\ndef give_way(c): return 'received'\n")
+
+        def start(path):
+            p = subprocess.Popen([path, 'give-way'], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                 env={'PC_AGENTS_ROOT': self.root})
+            self.addCleanup(p.communicate)
+            p.stdin.write(b'{"v":1,"state":"free","up":1}\n')
+            p.stdin.flush()
+            self.assertEqual(p.stdout.readline(), b'pc-agents: received\n')
+            return p
+
+        other = start(shutil.copy(script, script + '-other'))
+        old = start(script)
+        put = cli.put
+
+        def interrupted(path, *args, **kwargs):
+            changed = put(path, *args, **kwargs)
+            if path == k.OPT + '/current':
+                raise KeyboardInterrupt
+            return changed
+
+        with mock.patch.object(cli, 'put', interrupted):
+            with self.assertRaises(KeyboardInterrupt):
+                self.setup_run(SHA2)
+        self.assertEqual(os.readlink(self.path(k.OPT + '/current')), SHA2)
+        self.assertIsNone(old.poll())
+        self.assertEqual(self.setup_run(SHA2)[0], 0)
+        self.assertIsNotNone(old.poll())
+        self.assertIsNone(other.poll())
+        self.assertEqual(use.read(record, wall=lambda: time.time() + 135, boot=lambda: use.boot_clock() + 135)[0],
+                         use.FREE)   # even at the reporter's longest backoff plus a send interval
+        self.assertEqual(use.read(record, wall=lambda: time.time() + 300, boot=lambda: use.boot_clock() + 300)[0],
+                         use.UNKNOWN)   # a reporter that never returns
+        use.Receiver(record).line('{"v":1,"state":"free","up":2}')
+        self.assertEqual(json.loads(self.read(k.IN_USE))['stale'], use.STALE_S)
+
     def test_sigterm_or_sighup_kills_the_running_download_too(self):
         for sig in (signal.SIGTERM, signal.SIGHUP):
             with self.subTest(signal=sig.name):
