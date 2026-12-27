@@ -17,6 +17,7 @@ same item finishes the work. Two tokens: the repository's own token reads and wr
 Common: --repo OWNER/NAME --config .t3code/issues.json [--dry-run]
 """
 import argparse, datetime, fnmatch, json, os, re, subprocess, sys, time
+from urllib.parse import urlencode
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'issue-state'))
@@ -405,7 +406,7 @@ class Repo:
         else:
             out.update(baseRefName=found['baseRefName'], headRefOid=found['headRefOid'],
                        cross=found['isCrossRepository'], mergedAt=found.get('mergedAt'),
-                       author=found.get('authorAssociation'), trusted=found.get('authorAssociation') in TRUSTED,
+                       author=found.get('authorAssociation'), trusted=not found['isCrossRepository'] and found.get('authorAssociation') in TRUSTED,
                        closing=[x['number'] for x in found['closingIssuesReferences']['nodes']
                                 if x['repository']['nameWithOwner'].lower() == self.repo.lower()])
         return out
@@ -464,15 +465,25 @@ class Repo:
         return {(x.get('label') or {}).get('name') for x in (found.get('timelineItems') or {}).get('nodes') or []
                 if x and (since is None or (x.get('createdAt') or '') > since)} - {None}
 
-    def pulls_of_commit(self, sha):
-        """The numbers of this repository's pull requests whose head is `sha` on a branch of this repository (a fork's
-        pull request can carry the same commit, and is never read here)."""
-        if not re.fullmatch(r'[0-9a-f]{40}', sha or ''):
+    def pulls_of_head(self, repository, branch, sha):
+        """The commit association can omit a closed PR or point to the PR that carried it to main.
+        Branch names can be reused, so require both the source repository and the exact head commit."""
+        if not repository or not branch or not re.fullmatch(r'[0-9a-f]{40}', sha or ''):
             return []
-        found = self.gh.rest('GET', f'repos/{self.repo}/commits/{sha}/pulls?per_page=100') or []
-        mine = lambda side: ((side or {}).get('repo') or {}).get('full_name', '').lower() == self.repo.lower()
-        return sorted({p['number'] for p in found if (p.get('head') or {}).get('sha') == sha
-                       and mine(p.get('base')) and mine(p.get('head'))})
+        head = repository.split('/')[0] + ':' + branch
+        numbers, page = set(), 1
+        while True:
+            query = urlencode(dict(state='all', head=head, per_page=100, page=page))
+            found = self.gh.rest('GET', f'repos/{self.repo}/pulls?{query}')
+            for pr in found:
+                source = pr['head']
+                if (source['sha'] == sha and source['ref'] == branch and
+                        (source.get('repo') or {}).get('full_name', '').lower() == repository.lower() and
+                        pr['base']['repo']['full_name'].lower() == self.repo.lower()):
+                    numbers.add(pr['number'])
+            if len(found) < 100:
+                return sorted(numbers)
+            page += 1
 
     def has_comment(self, number, marker):
         """Whether any comment of issue `number` (every page) holds `marker`."""
@@ -530,19 +541,30 @@ class Board:
         self.fields = [cfg['status']['field'], *cfg['fields']]
         q = ('query($login: String!, $n: Int!' + decl + ') { ' + META % ('u', 'user') + ' ' +
              META % ('o', 'organization') + ' ' + extra + ' }')
-        data = self.gh.graphql(q, login=self.owner, n=self.number, **variables)
-        try:
-            self._meta = self._meta_of(cfg, data)
-        except (Unclear, ConfigError) as e:
-            self._meta_error = e
-            raise
-        return data
+        for attempt in range(ATTEMPTS):
+            try:
+                data = self.gh.graphql(q, retry=False, login=self.owner, n=self.number, **variables)
+                project = (data.get('u') or {}).get('projectV2') or (data.get('o') or {}).get('projectV2')
+                if not project:
+                    raise Unclear(f'project {self.owner}#{self.number} is not readable with the board token '
+                                  '(check project access and scope)', transient=True)
+            except Unclear as e:
+                if not e.transient or attempt == ATTEMPTS - 1:
+                    if e.transient:
+                        self._meta_error = e
+                    raise
+                pause = 5 * 2 ** attempt
+                self.gh.log(f'board-sync: {e}; again in {pause}s')
+                self.gh.sleep(pause)
+                continue
+            try:
+                self._meta = self._meta_of(cfg, project)
+            except ConfigError as e:
+                self._meta_error = e
+                raise
+            return data
 
     def _meta_of(self, cfg, data):
-        data = (data.get('u') or {}).get('projectV2') or (data.get('o') or {}).get('projectV2')
-        if not data:
-            raise Unclear(f'project {self.owner}#{self.number} is not readable with the board token (it needs a '
-                          'personal token with the project scope, or one that can read this project)')
         fields = {f['name']: {'id': f['id'], 'options': {o['name']: o['id'] for o in f['options']}}
                   for f in data['fields']['nodes'] if f and f.get('options') is not None}
         wanted = {cfg['status']['field']: {cfg['status'][k] for k in ('new', 'working', 'done')}
@@ -736,13 +758,9 @@ class Sync:
         if not pr or pr['kind'] != 'PullRequest':
             self._say(f'#{number}: not a pull request of {self.repo.repo}; skipped')
             return None
-        if pr['cross']:
-            self._say(f'#{number}: from a fork; never read (its text is not trusted to move or close issues)')
-            return None
         named, fixes = touched(pr, self.repo.repo) if pr['trusted'] else ([], [])
         if not pr['trusted']:
-            self._say(f'#{number}: its author ({pr["author"]}) has no write access: its card only, the issues it '
-                      'names are left alone')
+            self._say(f'#{number}: fork or untrusted author: its card only, the issues it names are left alone')
         # The issue side first, then the board: a board error (an expired token, a renamed option) must not cost a
         # merge its closes and lines. Each step is tried on its own (one locked issue must not stop the others); the
         # first error makes the run red at the end.
@@ -899,13 +917,10 @@ def from_event(sync, name, payload, repo):
         run = payload.get('workflow_run') or {}
         if run.get('event') != 'pull_request':
             return sync._say(f'a {run.get("event")} run, not a pull request run; nothing to do')
-        if ((run.get('head_repository') or {}).get('full_name') or '').lower() != repo.lower():
-            return sync._say('a pull request from another repository; left to its own events')
-        numbers = {p['number'] for p in run.get('pull_requests') or []
-                   if ((p.get('base') or {}).get('repo') or {}).get('url', '').lower().endswith('/' + repo.lower())}
-        numbers |= set(sync.repo.pulls_of_commit(run.get('head_sha')))
+        head = run.get('head_repository') or {}
+        numbers = sync.repo.pulls_of_head(head.get('full_name'), run.get('head_branch'), run.get('head_sha'))
         if not numbers:
-            return sync._say(f'no pull request of {repo} has head {run.get("head_sha")}; nothing to do')
+            return sync._say(f'no matching pull request of {repo}; nothing to do')
         for n in sorted(numbers):
             sync.pr(n)
         return None

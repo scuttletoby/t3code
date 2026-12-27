@@ -2,6 +2,7 @@
 so reruns, half runs and old state act on real left-over state. Run: python3 fork-ci/actions/board-sync/board_sync.test.py
 """
 import datetime, json, os, re, subprocess, sys, tempfile, unittest
+from urllib.parse import parse_qs, urlsplit
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -55,10 +56,10 @@ class Fake:
         return self.items[n]
 
     def pull(self, n, body, state='OPEN', labels=(), closing=(), base='main', repo=REPO, cross=False,
-             author='MEMBER', head=None):
+             author='MEMBER', head=None, branch='topic'):
         self.items[n] = {'kind': 'PullRequest', 'id': f'P{n}', 'number': n, 'state': state, 'labels': list(labels),
                          'title': f'Pull {n}', 'body': body, 'repo': repo, 'base': base, 'closing': list(closing),
-                         'head': head or f'{n:040x}', 'cross': cross, 'author': author}
+                         'branch': branch, 'head': head or f'{n:040x}', 'cross': cross, 'author': author}
         return self.items[n]
 
     def card(self, content_id, archived=False, **values):
@@ -171,6 +172,8 @@ class Fake:
         if 'projectV2(number' in q:   # the login as a user (u) and as an organization (o) in one call
             assert 'u: user(' in q and 'o: organization(' in q, q
             self.meta_reads = getattr(self, 'meta_reads', 0) + 1
+            if self.meta_reads <= getattr(self, 'unreadable', 0):
+                return {'u': {'projectV2': None}, 'o': None, **card}
             user = None if v['n'] != 5 else {'projectV2': {'id': 'PROJ', 'closed': False, 'fields': {'nodes': [
                 {'id': f'F{k}', 'name': k, 'options': [{'id': f'{k}/{o}', 'name': o} for o in opts]}
                 for k, opts in OPTIONS.items()] + [{}]}}}
@@ -217,12 +220,16 @@ class Fake:
             self.items[int(m.group(1))].update({'state': 'CLOSED'} if data.get('state') == 'closed' else {}, **(
                 {'body': data['body']} if 'body' in data else {}))
             return {}
-        m = re.fullmatch(r'repos/o/r/commits/([0-9a-f]+)/pulls\?per_page=100', path)
-        if method == 'GET' and m:
+        if method == 'GET' and path.startswith('repos/o/r/pulls?'):
+            query = parse_qs(urlsplit(path).query)
+            assert query['state'] == ['all'] and query['per_page'] == ['100']
+            first = (int(query['page'][0]) - 1) * 100
             return [{'number': x['number'],
-                     'head': {'sha': x['head'], 'repo': {'full_name': 'x/fork' if x['cross'] else REPO}},
+                     'head': {'sha': x['head'], 'ref': x['branch'],
+                              'repo': {'full_name': 'x/fork' if x['cross'] else REPO}},
                      'base': {'repo': {'full_name': REPO}}}
-                    for x in self.items.values() if x['kind'] == 'PullRequest' and x['head'] == m.group(1)]
+                    for x in self.items.values() if x['kind'] == 'PullRequest'
+                    and query['head'] == [('x:' if x['cross'] else 'o:') + x['branch']]][first:first + 100]
         raise AssertionError(f'{method} {path}')
 
 
@@ -431,28 +438,62 @@ class Runs(unittest.TestCase):
         self.assertEqual(self.run('pr', 10)[0], 0)
         self.assertRegex(self.gh.items[5]['body'], r'- a person\n- \d\d-\d\d: #10 merged')
 
-    def test_workflow_run_event_finds_the_pull_request_and_skips_other_repositories(self):
+    def relay(self, pr, repository=REPO):
+        run = {'event': 'pull_request', 'head_sha': pr['head'], 'head_branch': pr['branch'],
+               'head_repository': {'full_name': repository}, 'pull_requests': []}
+        return self.run('event', event=('workflow_run', {'workflow_run': run}))
+
+    def test_closed_unmerged_on_a_reused_branch(self):
+        for n in range(100, 200):
+            self.gh.pull(n, '', branch='fix/a+b&c')
+        pr = self.gh.pull(9, '', state='CLOSED', branch='fix/a+b&c')
+        self.gh.card('P9', Status='In progress')
+        self.assertEqual(self.relay(pr), (0, 1))
+        self.assertEqual(self.gh.cards, {})
+
+    def test_merged_through_another_pull_request(self):
+        pr = self.gh.pull(9, '', state='MERGED')
+        self.gh.pull(10, '', state='MERGED', branch='integration')
+        self.gh.card('P9', Status='In progress')
+        self.gh.card('P10', Status='In progress')
+        self.assertEqual(self.relay(pr), (0, 1))
+        self.assertIsNone(self.card('P9'))
+        self.assertIsNotNone(self.card('P10'))
+
+    def test_conflicted_close_uses_the_number_only(self):
+        self.gh.pull(9, '', state='CLOSED')
+        self.gh.card('P9', Status='In progress')
+        event = ('pull_request_target', {'action': 'closed', 'pull_request': {'number': 9, 'mergeable': False}})
+        self.assertEqual(self.run('pr', 9, event=event), (0, 1))
+        self.assertIsNone(self.card('P9'))
+        self.assertEqual(self.run('event', event=event)[0], 1)
+        self.assertEqual(self.run('event', event=('pull_request', event[1]))[0], 1)
+
+    def test_unreadable_project_retries_then_caches_only_the_final_failure(self):
         self.gh.issue(3)
-        pr = self.gh.pull(9, 'Part of #3: nothing finished')
-        run = {'event': 'pull_request', 'head_sha': pr['head'], 'head_repository': {'full_name': REPO},
-               'pull_requests': []}
-        self.assertEqual(self.run('event', event=('workflow_run', {'workflow_run': run}))[0], 0)
-        self.assertEqual((self.card('P9')['Status'], self.card('I3')['Status']), ('In progress', 'In progress'))
-        foreign = {**run, 'head_repository': {'full_name': 'x/r'}}
-        self.assertEqual(self.run('event', event=('workflow_run', {'workflow_run': foreign})), (0, 0))
-        self.assertIn('another repository', ' '.join(self.run.out))
-        event = ('pull_request', {'pull_request': {'number': 9}})
-        self.assertEqual(self.run('event', event=event)[0], 1)           # never on a pull_request run's own config
+        self.gh.unreadable = 2
+        self.assertEqual(self.run('issue', 3)[0], 0)
+        self.assertEqual(self.run.sleeps, [5, 10])
+        self.assertEqual(self.card('I3')['Status'], 'Todo')
+        self.gh.pull(9, 'Part of #3: work')
+        self.gh.unreadable = 99
+        self.assertEqual(self.run('pr', 9)[0], 1)
+        self.assertEqual(self.gh.meta_reads, 3 + bs.ATTEMPTS)
+        self.assertIn('not readable', self.run.out[-1])
 
     def test_fork_and_outside_pull_requests_never_move_close_or_edit_issues(self):
         for n in (3, 4, 5):
             self.gh.issue(n, body='## Current state')
         own = self.gh.pull(9, 'Part of #3: S1', state='MERGED')
-        self.gh.pull(10, 'Fixes #4', state='MERGED', cross=True, head=own['head'])     # a fork with the same commit
+        fork = self.gh.pull(10, 'Fixes #4', cross=True, head=own['head'])
         self.gh.pull(11, 'Fixes #5', state='MERGED', author='CONTRIBUTOR', head=own['head'])   # a writer's branch
-        run = {'event': 'pull_request', 'head_sha': own['head'], 'head_repository': {'full_name': REPO},
-               'pull_requests': []}
-        self.assertEqual(self.run('event', event=('workflow_run', {'workflow_run': run}))[0], 0)
+        self.assertEqual(self.relay(own)[0], 0)
+        self.assertIsNone(self.card('P10'))
+        self.assertEqual(self.relay(fork, 'x/fork')[0], 0)
+        self.assertIsNotNone(self.card('P10'))
+        fork['state'] = 'MERGED'
+        self.assertEqual(self.relay(fork, 'x/fork'), (0, 1))
+        self.assertIsNone(self.card('P10'))
         self.assertIn('#9 merged', self.gh.items[3]['body'])
         for n in (4, 5):
             self.assertEqual((self.gh.items[n]['state'], self.gh.items[n]['body'], self.gh.card_of(f'I{n}')),
