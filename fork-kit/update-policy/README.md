@@ -175,7 +175,10 @@ restart is pending; `baseline` reports it).
     "ignoreContainers": ["dev-db"],
     "heavySlice": "heavy.slice",
     "busyScripts": ["/usr/local/lib/busy/game-running"],
-    "runners": [{ "unit": "ci-runner.service", "user": "agent" }, { "unit": "ci-runner@2.service" }],
+    "runners": [
+      { "unit": "ci-runner.service", "user": "agent" },
+      { "unit": "ci-runner@2.service" }
+    ],
     "holdMinutes": 45,
     "baseline": {
       "ports": ["tcp/22@100.64.0.0/10", "udp/41641", "tcp/3773@100.64.0.0/10"],
