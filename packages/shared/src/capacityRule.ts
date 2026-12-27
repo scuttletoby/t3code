@@ -150,7 +150,7 @@ export interface CapacityPiece {
   /** Seconds it has run (absent: just started, or the age is not known). Not used by the rule. */
   readonly runSeconds?: number;
   /**
-   * A job's: what its reader measured it can still grow at its age (#2850); it owes at most that,
+   * A job's: what its reader measured it can still grow at its age; it owes at most that,
    * never more than its debt. Absent or not a number from 0 to the machine's total: its whole debt.
    */
   readonly owesMb?: number;
@@ -592,7 +592,7 @@ function owedOf(
   const room = rule.growthRoom;
   const agents = live.filter((piece) => piece.group === "agent").length;
   const growths = Math.max(room.keptGrowths, ceilDiv(agents, room.agentsPerKeptGrowth));
-  // A job with `owesMb` (#2850: measured at its age) owes at most that, never more than its debt.
+  // A job with `owesMb` (measured at its age) owes at most that, never more than its debt.
   const debts = live.map((piece) => {
     const debt = Math.max(0, piece.cost.mb - piece.demandMb);
     return piece.group === "job" && piece.owesMb !== null ? Math.min(debt, piece.owesMb) : debt;
