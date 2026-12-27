@@ -67,7 +67,7 @@ LINKS = {WRAPPER: CURRENT + '/bin/heavy', INSTALLER: CURRENT + '/sbin/heavy-inst
 KEPT = {WRAPPER: (REPLACED, 'heavy'), CAPACITY: (KEPT_CAPACITY, 't3-capacity')}   # where a plain old file goes
 
 SOURCE_FILES = ('bin/heavy', 'sbin/heavy-install', 'sbin/t3-capacity-pack', 'sbin/heavy-pack', 'README.md', 'lib/heavy_sweep.py',
-                'lib/heavy_queue.py',
+                'lib/heavy_queue.py', 'lib/heavy_delegation.py',
                 'lib/heavy_measure.py', 'lib/kit_load.py', 'lib/heavy_signals.py', 'lib/heavy_folders.py', 'lib/heavy_history.py',
                 'common/machine_file.py', 'common/kit_install.py',
                 'common/alert.py',
