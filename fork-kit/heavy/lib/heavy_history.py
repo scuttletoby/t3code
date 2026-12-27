@@ -32,7 +32,7 @@ KEEP = {
     'capacity-shadow.jsonl': (14, 8 * MB, 512 * MB),
 }
 KEEP_OTHER = (14, 2 * MB, 512 * MB)                 # growth-decisions.jsonl and the trial logs
-STAMP_RE = re.compile(r'^\.[0-9]{8}T[0-9]{6}Z(?:-[0-9]{1,3})?\Z')
+STAMP_RE = re.compile(r'^\.[0-9]{8}T[0-9]{6}Z(?:-[0-9]{3})?\Z')
 
 
 def keep_of(path):
@@ -113,9 +113,9 @@ def _name(path, old):
     stamp = datetime.datetime.fromtimestamp(st.st_mtime, datetime.timezone.utc).strftime('.%Y%m%dT%H%M%SZ')
     if any(os.path.samestat(st, other) for _, other in dated(path)):
         return
-    for n in range(1000):
+    for n in range(1000):                       # one more in the same second: -001, so names sort by age
         try:
-            os.link(old, path + stamp + (f'-{n}' if n else ''), follow_symlinks=False)
+            os.link(old, path + stamp + (f'-{n:03}' if n else ''), follow_symlinks=False)
             return
         except FileExistsError:
             continue

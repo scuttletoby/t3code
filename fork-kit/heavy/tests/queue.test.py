@@ -2597,8 +2597,10 @@ class CommandLine(unittest.TestCase):
                 raise Stop()
         self.heavy.queue_for = lambda *a, capacity=None, settings=None: FakeQueue()
         hq = load_module('heavy_queue_steps', QUEUE)
-        script = os.path.join(self.dir, 'engine.js')
-        os.makedirs(os.path.join(self.dir, '.git'))
+        folder = tempfile.mkdtemp(prefix='heavy-step-test-')
+        self.addCleanup(shutil.rmtree, folder, True)
+        script = os.path.join(folder, 'engine.js')
+        os.makedirs(os.path.join(folder, '.git'))
         with open(script, 'w'):
             pass
         derived = hq.hist.script_step(['node', script])
