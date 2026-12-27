@@ -1,11 +1,7 @@
 {
   "why": "Typed messages steer (#3062): the story provider reads a steer without that note, so upstream's stories still match message texts.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import { withoutTypedSteerNote } from \"../../src/fork/typedSteer.ts\"; // Fork (typed steer)",
-      "...withoutTypedSteerNote(steer.message.text), // Fork (typed steer)"
-    ]
-  }
+  "added": [
+    "import { withoutTypedSteerNote } from \"../../src/fork/typedSteer.ts\"; // Fork (typed steer)",
+    "...withoutTypedSteerNote(steer.message.text), // Fork (typed steer)"
+  ]
 }

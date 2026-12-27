@@ -20,6 +20,7 @@ import * as Stream from "effect/Stream";
 
 import { CodexProviderCapabilities } from "../../src/orchestration-v2/Adapters/CodexAdapterSupport.ts";
 import type { Calls } from "./Calls.ts";
+import { withoutTypedSteerNote } from "../../src/fork/typedSteer.ts"; // Fork (typed steer)
 
 export interface StoryProviderConfig {
   readonly driver?: string;
@@ -277,6 +278,7 @@ export const make = (input: {
               providerTurnId: steer.providerTurnId,
               messageId: steer.message.messageId,
               text: steer.message.text,
+              ...withoutTypedSteerNote(steer.message.text), // Fork (typed steer)
               requeuedIfUnread: steer.requeuedIfUnread === true,
               raw: steer,
             })

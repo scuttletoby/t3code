@@ -15,6 +15,7 @@ import {
   MESSAGE_STEERING_STEER_PROMPT,
   projectionFor,
 } from "../shared.ts";
+import { withRecordedSteer } from "../../forkTypedSteerReplay.ts"; // Fork (typed steer)
 
 function frameField(frame: unknown, key: string): unknown {
   return typeof frame === "object" && frame !== null ? Reflect.get(frame, key) : undefined;
@@ -25,6 +26,7 @@ export function assertPiMessageSteeringOutput(
   result: OrchestratorV2ScenarioResult,
   transcript: ProviderReplayTranscript,
 ) {
+  transcript = withRecordedSteer(transcript); // Fork (typed steer)
   const outbound = transcript.entries.flatMap((entry) =>
     entry.type === "expect_outbound" ? [entry.frame] : [],
   );
