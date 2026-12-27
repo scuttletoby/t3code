@@ -23,7 +23,7 @@ export interface ManagedServerProvider {
   readonly getSnapshot: Effect.Effect<ServerProvider>;
   /** True while getSnapshot still returns the placeholder from before the first completed check. */
   readonly isAwaitingFirstCheck?: Effect.Effect<boolean>;
-  /** False while the interval loop skips this instance, such as a healthy OpenCode one. */
+  readonly retryTimedOutCheck?: (allowed: Effect.Effect<boolean>) => Effect.Effect<void>;
   readonly checksOnInterval?: Effect.Effect<boolean>;
   readonly refresh: Effect.Effect<ServerProvider>;
   /** `fresh` marks a user's refresh, which skips a provider's own limit on how often it reads. */
