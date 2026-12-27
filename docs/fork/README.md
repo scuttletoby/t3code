@@ -406,6 +406,11 @@ set `T3CODE_HOME` to a new absolute folder in the environment that launches the 
 quit the fork and use the original folder with the original build. If you shared the folder, keep
 the newer data aside and restore the backup first. Work since the backup won't be in that copy.
 
+On a Mac, both desktop builds still share a profile and allow only one running copy per
+macOS account, even with separate `T3CODE_HOME` folders. Opening a second copy can bring
+the first window forward. For an isolated trial, use a separate macOS account and copy the
+app to a folder in that account's home. Leave the original app in Applications.
+
 ### Choose a desktop app
 
 Download one file and compare its SHA-256 with that file's line in **SHA256SUMS** on the same
@@ -416,11 +421,15 @@ hash matches. Stop if your computer reports malware or damage, or your administr
   in PowerShell, using the downloaded filename. Run the installer. It's unsigned, so
   [SmartScreen](https://learn.microsoft.com/windows/apps/package-and-deploy/publish-first-app)
   may say **Windows protected your PC**. If offered, choose **More info → Run anyway**.
-- **Mac with Apple silicon** — Choose `-arm64.dmg`. Check with `shasum -a 256 filename.dmg`.
-  Open the disk image, drag **T3 Code (Beta)** to Applications and open it there. The fork uses its own
-  signature. If Apple can't verify the developer, try opening it once, then use
-  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/en-us/102445)
-  and confirm **Open**.
+- **Mac with Apple silicon** — Choose `-arm64.dmg`. In Terminal, type `shasum -a 256` followed
+  by a space, drag the downloaded disk image into Terminal and press Return. After checking the
+  hash, open the disk image, drag **T3 Code (Beta)** to Applications (or your separate trial
+  folder) and open it there. The disk image is unsigned and the app uses a self-signed
+  certificate. macOS may say **“T3 Code (Beta)” Not Opened**
+  because Apple could not verify the app is free of malware. For that warning only, if you
+  trust the download, choose **Done**. Within about an hour, go to
+  [System Settings → Privacy & Security → Open Anyway](https://support.apple.com/guide/mac-help/open-a-mac-app-from-an-unknown-developer-mh40616/mac)
+  for **T3 Code (Beta)** and confirm when prompted.
 - **Linux x86-64** — Choose `T3-Code-x86_64.AppImage`. Run `sha256sum T3-Code-x86_64.AppImage`,
   then `chmod +x T3-Code-x86_64.AppImage` and `./T3-Code-x86_64.AppImage`. Keep the original file
   for updates.
@@ -430,6 +439,12 @@ blockmaps, YAML files and Mac updater ZIP.
 
 ### First start
 
+The Mac app includes its own server. You can open it and
+[connect to another computer](#reach-a-server-from-other-devices) without installing Node.js,
+Homebrew or developer tools. If your agents run there, choose **Start without an agent** on
+the Mac's Welcome page.
+
+**Running agents locally?** The app checks for provider tools such as `codex` and `claude`.
 Choose one provider on the Welcome page or in **Settings → Providers**, install it if needed and
 sign in with your own account. Open a local folder and check the permission mode before sending a
 message. New threads default to **Full access**. To approve commands and edits first, select
@@ -470,9 +485,12 @@ sign-in or its managed tunnel. Keep the host awake and set up your provider on t
    on Windows from the extracted folder. Leave it running. This opens a network listener. Keep it
    behind a firewall and don't forward its port from the internet.
 2. In a second terminal in that folder, run `./t3 pair` or `.\t3.exe pair`. In the Mac app, choose
-   **Settings → Environments → Add environment → Remote link** and use the server's reachable
-   private address and pairing code. Use a fresh code for each device. The default code gives
-   broad access, including terminal and file access, and expires in five minutes.
+   **Settings → Environments → Add environment → Remote link**. Paste the entire **Pairing URL**
+   into **Host** to fill both fields. If entering them separately, keep the address prefix
+   (including `http://` when shown) and port. A bare host and port can make the app try HTTPS
+   on an HTTP server. Choose **Add environment** and check for **Connected** in **List**.
+   Keep the URL private. Use a fresh code for each device. The default code gives broad access,
+   including terminal and file access, and expires in five minutes.
 3. For an [unattended host](../user/background-service.md#platform-support), stop the foreground
    server first. From the same folder use `./t3 up --lan` or `.\t3.exe up --lan`. Linux needs
    systemd user services and lingering to stay up after logout. Windows uses Task Scheduler and
