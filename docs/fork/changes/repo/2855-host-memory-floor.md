@@ -2,4 +2,4 @@
 - Why: each side checked only its own memory, so starts in WSL could take the last memory of the Windows around it.
 - Setting: none
 - Default: on where the slot filler's config gives both machines one `host` and the Windows side reports `os:windows`, or `hosts.<host>.memoryOf` names it
-- PR: [#0000](https://github.com/scuttletoby/t3code/pull/0000)
+- PR: [#2870](https://github.com/scuttletoby/t3code/pull/2870)
