@@ -421,13 +421,16 @@ function expectedSeconds(files, weights, jobs) {
   return Math.max(each.reduce((total, seconds) => total + seconds, 0) / jobs, ...each, 0);
 }
 
-// Scripts stay put. Count a pin when it would start and break ties towards tooling.
-function moves(tooling, scripts, entries, canMove) {
+// Scripts stay put. A changed test that can move does. Count a pin when it would start and break ties towards tooling.
+// `serial`: the seconds each job's own steps take after its ordinary tests, one at a time while every slot waits.
+function moves(tooling, scripts, entries, canMove, { changed = [], serial = {} } = {}) {
   const weights = new Map(entries.map(({ file, weight }) => [file, weight ?? UNWEIGHTED]));
-  const moved = [];
-  let kitLoad = 0;
-  let workflowLoad = scripts.reduce((sum, file) => sum + weights.get(file), 0);
-  for (const file of order(tooling, entries)) {
+  const moved = order(tooling, entries).filter((file) => changed.includes(file) && canMove(file));
+  let kitLoad = SLOTS * (serial.tooling_tests ?? 0);
+  let workflowLoad =
+    SLOTS * (serial.workflows ?? 0) +
+    [...scripts, ...moved].reduce((sum, file) => sum + weights.get(file), 0);
+  for (const file of order(tooling, entries).filter((each) => !moved.includes(each))) {
     if (kitLoad > workflowLoad && canMove(file)) {
       moved.push(file);
       workflowLoad += weights.get(file);
@@ -439,21 +442,46 @@ function moves(tooling, scripts, entries, canMove) {
 }
 
 const TOOLING = ["fork-kit/", "fork-ci/", ".github/scripts/fork-fleet-walls"];
+// The tests both jobs run at once: ubuntu-24.04's cores. Fixed, because every job of a run must plan the same.
+const SLOTS = 4;
+// Usual seconds of each test a job runs in a step of its own after its ordinary ones. runOwn() warns when one is off;
+// the secret scan's is not run by this runner, so nothing checks its number.
+const SECRET_SCAN = ".github/scripts/fork-secret-scan.test.sh";
+const SERIAL = {
+  tooling_tests: {
+    "fork-kit/heavy/tests/heavy.test.py": 95,
+    "fork-kit/gh-apps/tests/root.test.py": 25,
+    [SECRET_SCAN]: 230,
+  },
+  workflows: { ".github/scripts/fork-fleet.test.py": 55 },
+};
 
-function plannedMoves(ordinary, entries, selected) {
+function serialSeconds(entries, selected, secret) {
+  const runs = ({ file }) =>
+    file === SECRET_SCAN ? secret : selected === null || selected.has(file);
+  const listed = new Set(entries.filter(runs).map(({ file }) => file));
+  return Object.fromEntries(
+    Object.entries(SERIAL).map(([job, tests]) => [
+      job,
+      Object.entries(tests).reduce((sum, [file, s]) => sum + (listed.has(file) ? s : 0), 0),
+    ]),
+  );
+}
+
+// Any ordinary tooling test can move, except one that declares a skip: what it skips depends on its job. The checkout
+// and set-up of `workflows` hold all of `tooling_tests`' (fork-contracts.test.py), and an undeclared skip is red.
+// A pull request that adds or changes such a test runs it in `workflows`, so it has passed there before it merges.
+function plannedMoves(ordinary, entries, selected, secret) {
   const files = ordinary.filter((file) => !selected || selected.has(file));
-  const proven = new Set((readFile(".github/fork-ci-workflows.sha256") ?? "").split("\n"));
+  const changed = prChanges();
+  if (changed === null && process.env.GITHUB_EVENT_NAME === "pull_request")
+    throw new Error("Cannot read which tests this pull request changes. Re-run all jobs.");
   return moves(
     files.filter((file) => inPart(file, TOOLING)),
     files.filter((file) => !inPart(file, TOOLING)),
     entries,
-    (file) => {
-      const digest = crypto
-        .createHash("sha256")
-        .update(fs.readFileSync(path.join(ROOT, file)))
-        .digest("hex");
-      return proven.has(`${digest}  ${file}`);
-    },
+    (file) => declarations(fs.readFileSync(path.join(ROOT, file), "utf8"), file).skips.length === 0,
+    { changed: changed ?? [], serial: serialSeconds(entries, selected, secret) },
   );
 }
 
@@ -489,11 +517,14 @@ function readSplit(to, parts, entries, present, selected, count) {
     split.attempt > to.run_attempt ||
     split.selection !== process.env.FORK_CI_TEST_SELECT ||
     !["fixed", "balanced"].includes(split.mode) ||
+    typeof split.secret !== "boolean" ||
     !ordinary.length ||
     !Array.isArray(split.own) ||
     JSON.stringify(split.ordinary) !== JSON.stringify(ordinary) ||
     JSON.stringify(split.moved) !==
-      JSON.stringify(split.mode === "fixed" ? [] : plannedMoves(ordinary, entries, selected))
+      JSON.stringify(
+        split.mode === "fixed" ? [] : plannedMoves(ordinary, entries, selected, split.secret),
+      )
   )
     fail();
   return split;
@@ -588,7 +619,7 @@ const RUN_ELSEWHERE = {
 };
 // Fork tests fork-tests.yml runs by a plain step with a gate of its own, so they leave no record: the secret scan's, which
 // run only when the scanner's own files change and in the daily run. fork-contracts.test.py pins that step whole.
-const PLAIN_STEP = new Set([".github/scripts/fork-secret-scan.test.sh"]);
+const PLAIN_STEP = new Set([SECRET_SCAN]);
 const DECLARATION = /^\s*(?:#|\/\/)\s*fork-ci:(.*)$/;
 // Only a test's own switches: a declaration cannot set PATH, NODE_OPTIONS, PYTHON* or LD_*.
 const SWITCH = /^[A-Z][A-Z0-9_]*_TESTS=[\w./:-]*$/;
@@ -1341,6 +1372,11 @@ async function runOwn(args, { runTest: run = runTest } = {}) {
     const result = await run(file, how, { limit: fileLimit(entry.weight) });
     results.push(record(runKey(file, how), file, how, result, [], entry.format));
   }
+  const usual = Object.values(SERIAL).find((tests) => tests[file])?.[file] ?? null;
+  const took = results.reduce((sum, r) => sum + Number(r.seconds), 0);
+  const note = results.every((r) => r.status === 0) && weightNote(file, usual, took);
+  if (note)
+    console.log(`::warning file=${file}::its own step ${note} (SERIAL in fork-ci-tests.cjs)`);
   let failed = results.filter((r) => r.status !== 0).length;
   if (to) {
     // A failed run has its error already; the others' problems fail the call here, before fork-ci-result.
@@ -1586,9 +1622,9 @@ async function main(
   const listed = readEntries();
   const selected = readSelect();
   if (parts[0] === "--partition") {
-    const { tests, ordinary, balance } = JSON.parse(fs.readFileSync(0, "utf8"));
+    const { tests, ordinary, balance, secret } = JSON.parse(fs.readFileSync(0, "utf8"));
     const own = expectedKeys(listed, tests, readFile).filter((key) => key.includes(" "));
-    const moved = balance ? plannedMoves(ordinary, listed, selected) : [];
+    const moved = balance ? plannedMoves(ordinary, listed, selected, secret) : [];
     console.log(JSON.stringify({ own, moved }));
     return;
   }
@@ -1795,6 +1831,7 @@ module.exports = {
   prChanges,
   expectedSeconds,
   moves,
+  serialSeconds,
   slowNote,
   findTests,
   presentTests,
