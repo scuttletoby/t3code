@@ -1,14 +1,23 @@
 #!/usr/bin/env node
-// Fork: writes which contracts a web build was built from, next to its page. A running server serves a
-// newer release's web files only when both stamps are equal (apps/server/src/fork/liveWeb.ts). One hash of the whole
-// folder, on purpose: a change that could have been harmless waits for the next server restart, it is not judged here.
+// Fork: writes two stamps next to the web page of a build, each one hash of source files: equal means the same.
 // Usage: node .github/scripts/fork-contracts-stamp.cjs <web build folder>
+const { execFileSync } = require("node:child_process");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
 
+// Which contracts the web build has. A running server serves a newer release's web files only when both stamps are equal
+// (apps/server/src/fork/liveWeb.ts). One hash of the whole folder, on purpose: a harmless change waits for a restart.
 const STAMP_FILE = "contracts.sha256";
-const CONTRACTS = path.resolve(__dirname, "../../packages/contracts/src");
+// What the server and its web files run: `t3-golive follow` skips a release whose stamp the running build carries too.
+// Every committed file counts, a new folder too, but for NOT_RUN and TEST_CODE. "none: <why>" matches nothing.
+const RUNTIME_FILE = "runtime.sha256";
+const ROOT = path.resolve(__dirname, "../..");
+const CONTRACTS = path.join(ROOT, "packages/contracts/src");
+// Kits, docs, CI, tools and the other apps. The two workflows and the actions that build the release do count.
+const NOT_RUN =
+  /^(\.(?!github\/workflows\/(fork-release|release-desktop)\.yml$|github\/actions\/|npmrc$|pnpmfile\.cjs$)|(docs|evals|fork-ci|fork-kit|infra|oxlint-plugin-t3code)\/|apps\/(desktop|docs|marketing|mobile|mobile-nitro)\/|[^/]+\.md$)/;
+const TEST_CODE = /\.(test|spec)\.[cm]?[jt]sx?$/;
 
 function contractsStamp(directory = CONTRACTS) {
   const files = fs
@@ -32,7 +41,62 @@ function writeStamp(webDir, directory = CONTRACTS) {
   return stamp;
 }
 
-module.exports = { STAMP_FILE, contractsStamp, writeStamp };
+const counts = (file) => !NOT_RUN.test(file) && !TEST_CODE.test(file);
+
+/** "<mode> blob <hash>\t<path>" of every file of the commit: not the checkout, where a release rewrites versions. */
+function committed(root) {
+  const args = ["-C", root, "ls-tree", "-r", "-z", "--full-tree", "HEAD"];
+  const listed = execFileSync("git", args, { encoding: "utf8", maxBuffer: 1 << 28 });
+  return listed.split("\0").filter(Boolean);
+}
+
+function runtimeStamp(root = ROOT) {
+  const lines = committed(root).filter((line) => counts(line.slice(line.indexOf("\t") + 1)));
+  if (lines.length === 0) throw new Error(`no files in ${root}`);
+  return crypto.createHash("sha256").update(lines.sort().join("\0")).digest("hex");
+}
+
+/**
+ * Why the stamp cannot be trusted for this build, or undefined: the bundler's source maps list what it really took in.
+ * `builtIn`: where the maps' relative paths start.
+ */
+function doubt(mapDir, builtIn, files) {
+  let own = 0;
+  for (const file of fs.readdirSync(mapDir, { recursive: true, encoding: "utf8" })) {
+    const name = file.replaceAll("\\", "/");
+    if (!name.endsWith(".map") || (builtIn === "apps/server/dist" && name.startsWith("client/")))
+      continue;
+    const map = JSON.parse(fs.readFileSync(path.join(mapDir, file), "utf8"));
+    for (const source of map.sources ?? []) {
+      if (!source || source.includes("node_modules/")) continue;
+      const from = [builtIn, path.posix.dirname(name), map.sourceRoot ?? "", source.split("?")[0]];
+      const at = path.posix.join(...from);
+      if (files.has(at) && !counts(at)) return `${at} is in the build, but not in the stamp`;
+      if (files.has(at)) own += 1;
+    }
+  }
+  return own === 0 ? `no source map of ${builtIn} names a file of this repository` : undefined;
+}
+
+function writeRuntimeStamp(webDir, root = ROOT) {
+  const files = new Set(committed(root).map((line) => line.slice(line.indexOf("\t") + 1)));
+  const why =
+    doubt(path.dirname(path.resolve(webDir)), "apps/server/dist", files) ??
+    // The web app is built in its own folder and copied, its maps unchanged, into the server's.
+    doubt(webDir, "apps/web/dist", files);
+  const stamp = why === undefined ? runtimeStamp(root) : `none: ${why}`;
+  fs.writeFileSync(path.join(webDir, RUNTIME_FILE), `${stamp}\n`);
+  return stamp;
+}
+
+module.exports = {
+  RUNTIME_FILE,
+  STAMP_FILE,
+  contractsStamp,
+  runtimeStamp,
+  writeRuntimeStamp,
+  writeStamp,
+};
 
 if (require.main === module) {
   if (process.argv.length !== 3) {
@@ -40,4 +104,6 @@ if (require.main === module) {
     process.exit(2);
   }
   console.log(`${STAMP_FILE}: ${writeStamp(process.argv[2])}`);
+  const stamp = writeRuntimeStamp(process.argv[2]);
+  console.log(`${stamp.startsWith("none") ? "::warning::" : ""}${RUNTIME_FILE}: ${stamp}`);
 }

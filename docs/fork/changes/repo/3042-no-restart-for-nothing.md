@@ -1,0 +1,5 @@
+- Change: each release carries `runtime.sha256`, one hash of the files the server and its web files are built from, and `t3-golive follow` skips a release whose hash is the running build's.
+- Why: more than half of the releases change only kits, docs, CI or tests, and each one still restarted T3.
+- Setting: none; a release or a running build without a readable hash restarts as before
+- Default: on
+- PR: [#3042](https://github.com/scuttletoby/t3code/issues/3042)
