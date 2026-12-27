@@ -1,0 +1,330 @@
+"""Read-only adapters for explicitly registered roots. Never recurse into an entire provider profile."""
+
+import json
+import os
+import re
+import shutil
+import sqlite3
+import stat
+import tempfile
+from contextlib import closing, contextmanager
+from pathlib import Path
+
+UUID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+CLAUDE = re.compile(rf"[^/]+/({UUID})\.jsonl")
+CODEX = re.compile(
+    rf"(?:sessions/\d{{4}}/\d{{2}}/\d{{2}}|archived_sessions)/rollout-[0-9T:-]+-({UUID})\.jsonl"
+)
+CONVERSATION = re.compile(rf"conversations/({UUID})\.db")
+MEDIA = re.compile(
+    r"media_cas/(?:[a-f0-9]{2}/)?[a-f0-9]{32,64}(?:\.(?:png|jpg|webp|gif|mp4|wav|pdf))?"
+)
+SIDECAR = re.compile(
+    rf"[^/]+/{UUID}/(?:custom-title\.json|"
+    r"subagents/(?:[^/]+/)*(?:agent-[a-zA-Z0-9_-]+\.(?:jsonl|meta\.json)|calls\.jsonl\.record|journal\.jsonl)|"
+    r"tool-results/(?:[\w-]+/)?[\w-]+\.(?:txt|jpg|jpeg|png|pdf|html|webp|gif))"
+)
+SECRET = re.compile(
+    r"(?:^|[_.-])(?:auth|credentials?|tokens?|secrets?|passwords?|private[-_]key)(?:[_.-]|$)",
+    re.IGNORECASE,
+)
+DRIVERS = {"claudeAgent": "claude", "codex": "codex", "antigravity": "neon"}
+ERRORS = (OSError, ValueError, KeyError, TypeError, sqlite3.Error)
+
+
+def signature(s):
+    if not stat.S_ISREG(s.st_mode) or s.st_nlink != 1:
+        raise ValueError("unsafe file")
+    return s.st_dev, s.st_ino, s.st_size, s.st_ctime_ns, s.st_mtime_ns
+
+
+@contextmanager
+def opened(directory, name):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        signature(os.fstat(fd))
+        yield stream
+
+
+def stamp(directory, name):
+    try:
+        return signature(os.stat(name, dir_fd=directory, follow_symlinks=False))
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def snapshot(directory, name):
+    # Stage a stable pair before SQLite opens it. No checkpoint, recovery, shm creation or
+    # symlink following on the source. A concurrent write/checkpoint invalidates the pair.
+    names = (name, name + "-wal", name + "-journal")
+    before = [stamp(directory, n) for n in names]
+    if before[2]:
+        raise ValueError("journal")
+    with tempfile.TemporaryDirectory() as tmp:
+        base = Path(tmp) / name
+        for n, exists in zip(names, before):
+            if exists:
+                with opened(directory, n) as src, (Path(tmp) / n).open("xb") as dst:
+                    shutil.copyfileobj(src, dst)
+        if before != [stamp(directory, n) for n in names]:
+            raise ValueError("changed")
+        target = Path(tmp) / "conversation.sqlite"
+        with (
+            closing(sqlite3.connect(base)) as src,
+            closing(sqlite3.connect(target)) as dst,
+        ):
+            src.execute("PRAGMA trusted_schema=OFF")
+            tables = {
+                r[0]
+                for r in src.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'"
+                )
+            }
+            if not {"steps", "trajectory_metadata_blob"} <= tables:
+                raise ValueError("unknown conversation")
+            src.backup(dst)
+            if dst.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise ValueError("integrity")
+        with target.open("rb") as result:
+            yield result
+
+
+def files(root, counts):
+    def failed(_):
+        counts["unverified"] += 1
+
+    for folder, dirs, names, fd in os.fwalk(
+        root, onerror=failed, follow_symlinks=False
+    ):
+        for d in dirs:
+            if not stat.S_ISDIR(os.stat(d, dir_fd=fd, follow_symlinks=False).st_mode):
+                counts["skipped"] += 1
+        for name in sorted(names):
+            yield fd, name, (Path(folder) / name).relative_to(root).as_posix()
+
+
+def collect(root, sub, scope, archive):
+    kind, origin, owner, account = scope
+    counts = archive.counts
+    if not stat.S_ISDIR((root / sub).lstat().st_mode):
+        raise ValueError("link")
+    sessions = 0
+    for directory, name, relative in files(root / sub, counts):
+        path = (Path(sub) / relative).as_posix()
+        match = {"claude": CLAUDE, "codex": CODEX, "neon": CONVERSATION}[
+            kind
+        ].fullmatch(path)
+        if match:
+            category, key = "session", match[1]
+        elif kind == "claude" and SIDECAR.fullmatch(path) and not SECRET.search(name):
+            category, key = "sidecar", path
+        elif kind == "neon" and MEDIA.fullmatch(path):
+            category, key = "media", path
+        elif kind == "neon" and re.fullmatch(
+            rf"conversations/{UUID}\.db-(?:wal|shm)", path
+        ):
+            if not stamp(directory, name.rsplit("-", 1)[0]):
+                counts["skipped"] += 1
+            continue
+        else:
+            counts["skipped"] += 1
+            continue
+        try:
+            before = stamp(directory, name)
+            database = kind == "neon" and match
+            with (snapshot if database else opened)(directory, name) as stream:
+                if match and not database:
+                    # Metadata can identify aliases. Never relabel a file on a guess.
+                    first = stream.readline(8 * 1024 * 1024)
+                    try:
+                        row = json.loads(first)
+                        native = (
+                            row.get("sessionId")
+                            if kind == "claude"
+                            else row["payload"]["id"]
+                        )
+                        if native and native != key:
+                            counts["unresolved"] += 1
+                    except (ValueError, KeyError, TypeError, AttributeError):
+                        counts["torn"] += 1
+                    if first:
+                        stream.seek(-1, os.SEEK_END)
+                    if stream.read(1) != b"\n":
+                        counts["torn"] += 1
+                    stream.seek(0)
+                archive.add((*scope, category, key), path, stream)
+                if stamp(directory, name) != before:
+                    counts["unverified"] += 1
+                if match:
+                    sessions += 1
+                    archive.native.add((kind, origin, owner, account, key))
+        except ERRORS:
+            counts["unverified"] += 1
+    return sessions
+
+
+def readonly(path):
+    for suffix in ("", "-wal", "-shm", "-journal"):
+        try:
+            signature(Path(str(path) + suffix).lstat())
+        except FileNotFoundError:
+            if not suffix:
+                raise
+    db = sqlite3.connect(path.absolute().as_uri() + "?mode=ro", uri=True)
+    db.execute("PRAGMA trusted_schema=OFF")
+    db.execute("BEGIN")
+    return db
+
+
+def prompts(db, scope, accounts, archive):
+    counts = archive.counts
+
+    def fingerprint(msg):
+        return archive.digest(
+            json.dumps(
+                [
+                    msg.get(k)
+                    for k in ("id", "threadId", "runId", "text", "attachments")
+                ],
+                sort_keys=True,
+            ).encode()
+        )
+
+    events = {}
+    projected = {}
+    message_runs = set()
+    bindings = {}
+    runs = set()
+    for seq, eid, version, raw in db.execute("""
+        SELECT sequence,event_id,application_event_version,payload_json FROM orchestration_events
+        WHERE event_type='message.updated' ORDER BY sequence"""):
+        if version != 2:
+            counts["unknownVersion"] += 1
+            continue
+        msg = json.loads(raw)
+        if msg["role"] != "user":
+            continue
+        if not isinstance(msg.get("text"), str):
+            counts["promptGaps"] += 1
+        archive.row((*scope, "event", eid), [seq, msg])
+        events[msg["id"]] = fingerprint(msg)
+        counts["promptEvents"] += 1
+    for mid, raw in db.execute(
+        "SELECT message_id,payload_json FROM orchestration_v2_projection_messages WHERE role='user'"
+    ):
+        msg = json.loads(raw)
+        projected[mid] = msg["threadId"]
+        if msg.get("runId"):
+            message_runs.add(msg["runId"])
+        # Preserve imported prompts too. A missing event remains a gap in ordering.
+        archive.row((*scope, "prompt", mid), msg)
+        if events.get(mid) != fingerprint(msg) or not isinstance(msg.get("text"), str):
+            counts["promptGaps"] += 1
+    counts["prompts"] += len(projected)
+    counts["eventOnly"] += len(events.keys() - projected.keys())
+    if not projected:
+        counts["empty"] += 1
+    for tid, raw in db.execute(
+        "SELECT provider_thread_id,payload_json FROM orchestration_v2_projection_provider_threads"
+    ):
+        t = json.loads(raw)
+        native = (t.get("nativeThreadRef") or {}).get("nativeId")
+        kind = DRIVERS.get(t["driver"])
+        account = accounts.get(t["providerInstanceId"])
+        bindings[tid] = t["appThreadId"]
+        archive.row(
+            (*scope, "binding", tid),
+            [t["appThreadId"], t["driver"], t["providerInstanceId"], account, native],
+        )
+        if not (native and account and kind):
+            counts["unresolved"] += 1
+        else:
+            archive.bound.add((kind, scope[1], scope[2], account, native))
+    for rid, raw in db.execute(
+        "SELECT run_id,payload_json FROM orchestration_v2_projection_runs"
+    ):
+        run = json.loads(raw)
+        runs.add(rid)
+        mid = run.get("userMessageId")
+        tid = run.get("providerThreadId")
+        thread = run["threadId"]
+        archive.row(
+            (*scope, "run", rid),
+            [thread, mid, tid, run.get("providerInstanceId"), run["ordinal"]],
+        )
+        if mid:
+            counts["runReferences"] += 1
+            if projected.get(mid) != thread:
+                counts["runGaps"] += 1
+        if tid and bindings.get(tid) != thread:
+            counts["runGaps"] += 1
+
+    counts["runGaps"] += len(message_runs - runs)
+
+
+def scan(config, archive):
+    counts = archive.counts
+    roots = {}
+    registered = set()
+    if not config["sources"]:
+        counts["empty"] += 1
+    for source in config["sources"]:
+        scope = tuple(source[k] for k in ("kind", "origin", "owner", "account"))
+        kind, origin, owner, _ = scope
+        if not all(isinstance(s, str) and s for s in scope):
+            raise ValueError("scope")
+        registered.add(scope)
+        # A registered but unreachable scope never falls back to a cache.
+        if not source.get("root"):
+            counts["unverified"] += 1
+            continue
+        root = Path(source["root"]).expanduser()
+        try:
+            info = root.lstat()
+            if root.resolve(strict=True) != root.absolute() or not stat.S_ISDIR(
+                info.st_mode
+            ):
+                raise ValueError("link")
+            identity = (kind, info.st_dev, info.st_ino)
+            if identity in roots:
+                counts["duplicates" if scope == roots[identity] else "conflicts"] += 1
+                continue
+            roots[identity] = scope
+            if kind == "t3":
+                with closing(readonly(root / "statev2.sqlite")) as db:
+                    prompts(db, scope, source["accounts"], archive)
+            elif kind == "history":
+                before = len(archive.expected)
+                with closing(readonly(root / "history.sqlite")) as db:
+                    for provider, label, native in db.execute(
+                        "SELECT source,account,session_id FROM sessions WHERE machine=? AND is_subagent=0",
+                        (origin,),
+                    ):
+                        archive.expected.add((provider, origin, owner, label, native))
+                if len(archive.expected) == before:
+                    counts["empty"] += 1
+            else:
+                found = 0
+                for sub in {
+                    "claude": [""],
+                    "codex": ["sessions", "archived_sessions"],
+                    "neon": ["conversations", "media_cas"],
+                }[kind]:
+                    try:
+                        found += collect(root, sub, scope, archive)
+                    except ERRORS:
+                        counts["unverified"] += 1
+                if not found:
+                    counts["empty"] += 1
+        except ERRORS:
+            counts["unverified"] += 1
+
+    # A missing configuration entry is still a gap even for a source which never
+    # returned a file. Its registration is independent of the source inventory.
+    if registered:
+        archive.row(
+            ("registry", "", "", "", "sources", ""),
+            sorted(registered | archive.registered),
+        )
+    counts["unverified"] += len(archive.registered - registered)
