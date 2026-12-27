@@ -42,7 +42,7 @@ Two ways, both running the same scan (`unit-watch@.service`, one scan at a time 
   service `OnFailure=unit-watch@%N.service`. A failed service starts a scan within seconds. The scan unit has a
   drop-in of the **same name** in `unit-watch@.service.d/` that replaces it (`OnFailure=` empty), so a failed
   scan never starts another (systemd.unit(5), "Top level drop-ins with template units").
-- **Every 2 minutes:** `unit-watch.timer` runs `unit-watch@timer.service`. It is needed anyway: it sends the
+- **Every 5 minutes:** `unit-watch.timer` runs `unit-watch@timer.service`. It is needed anyway: it sends the
   reminders and sees the recoveries (nothing fails then), retries messages T3 could not take, reads the
   **system** units (a user's drop-in cannot reach the system manager; reading it needs no rights), and catches
   what the drop-in misses (a unit with its own `OnFailure=` reset, a start merged into a running scan, systemd

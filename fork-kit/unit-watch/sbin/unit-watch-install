@@ -9,7 +9,7 @@ install copies bin/unit-watch, sbin/unit-watch-install, lib/unit_watch/, systemd
 fork-kit/common/{kit_install,machine_file,alert,t3_api}.py of one release into
 /usr/local/libexec/unit-watch/versions/<sha>/ (with MANIFEST.sha256), checks the copy, switches the link `current` to
 it and links /usr/local/bin/unit-watch and /usr/local/sbin/unit-watch-install to it. With --timer it also writes
-the kit's user units in /etc/systemd/user/: unit-watch@.service (one scan), unit-watch.timer (a scan every 2
+the kit's user units in /etc/systemd/user/: unit-watch@.service (one scan), unit-watch.timer (a scan every 5
 minutes), service.d/90-fork-unit-watch.conf (every failed user service starts a scan at once: OnFailure=) and
 unit-watch@.service.d/90-fork-unit-watch.conf (the same name, so a failed scan never starts another). Only a user
 who enables the timer (the one T3 runs as) scans; --no-timer removes them. The choice is kept in
@@ -40,7 +40,7 @@ ISOLATE_RE = re.compile(r'^\s*OnFailureJobMode\s*=\s*isolate\s*$', re.M)
 SKIP_TEXT = (f'{UNIT_HEADER} Do not edit: run the installer again.\n'
              '# This unit sets OnFailureJobMode=isolate: a second OnFailure= (the drop-in in service.d/ of the same\n'
              '# name) would make systemd refuse to load it. This file replaces that drop-in for this unit only; its\n'
-             '# own OnFailure= stays, and its failures are found by the unit-watch timer (every 2 minutes).\n')
+             '# own OnFailure= stays, and its failures are found by the unit-watch timer (every 5 minutes).\n')
 ENABLE = 'systemctl --user daemon-reload && systemctl --user enable --now unit-watch.timer'
 DISABLE = 'systemctl --user disable --now unit-watch.timer'
 
@@ -210,7 +210,7 @@ class UnitWatchInstaller(kit_install.Installer):
         self.remove_units()
 
     def installed_summary(self, plan):
-        return (', units written (a scan at each failed user service and every 2 minutes; the T3 user enables the '
+        return (', units written (a scan at each failed user service and every 5 minutes; the T3 user enables the '
                 'timer)' if plan['timer'] else ', no units')
 
 
