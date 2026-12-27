@@ -116,19 +116,42 @@ $out | ConvertTo-Json -Depth 4
 '''
 
 
+# setup.ps1's own functions against a made-up Windows: $reporters run after explorer.exe opened the shortcut.
+START = r'''
+$ErrorActionPreference = 'Stop'
+$ast = [Management.Automation.Language.Parser]::ParseFile($args[0], [ref]$null, [ref]$null)
+$ast.FindAll({ param($x) $x -is [Management.Automation.Language.FunctionDefinitionAst] }, $false) | ForEach-Object { . ([scriptblock]::Create($_.Extent.Text)) }
+$Exe = 'C:\here\pc-in-use.exe'; $Lnk = 'C:\Start Menu\pc-in-use.lnk'
+function Start-Sleep { }
+function Start-Process($file, $ArgumentList, [switch]$PassThru) { $script:opened += "$file $ArgumentList"; [pscustomobject]@{ Id = 50 } }
+function Get-Process($name) { $script:reporters }
+function Get-CimInstance { [pscustomobject]@{ ParentProcessId = $script:parent } }
+function Try-Start($count, $by) {
+  $script:opened = @(); $script:parent = $by
+  $script:reporters = @([pscustomobject]@{ Id = 9; Path = 'C:\other\pc-in-use.exe' }) + @(for ($i = 0; $i -lt $count; $i++) { [pscustomobject]@{ Id = 60 + $i; Path = $Exe } })
+  try { Start-Reporter; "ok $opened" } catch { $_.Exception.Message.Split(':')[0] }
+}
+@((Try-Start 1 70), (Try-Start 0 70), (Try-Start 2 70), (Try-Start 1 $PID), (Try-Start 1 50)) | ConvertTo-Json
+'''
+
+
+def pwsh(text, *args):
+    with tempfile.TemporaryDirectory() as d:
+        script = os.path.join(d, 'script.ps1')
+        with open(script, 'w', encoding='utf-8') as f:
+            f.write(text)
+        r = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', script, *args], capture_output=True,
+                           text=True, timeout=120)
+    if r.returncode:
+        raise AssertionError(r.stdout + r.stderr)
+    return json.loads(r.stdout)
+
+
 @unittest.skipUnless(shutil.which('pwsh'), 'pwsh is not installed')
 class Reporter(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        with tempfile.TemporaryDirectory() as d:
-            script = os.path.join(d, 'rules.ps1')
-            with open(script, 'w', encoding='utf-8') as f:
-                f.write(RULES)
-            r = subprocess.run(['pwsh', '-NoProfile', '-NonInteractive', '-File', script, SOURCE], capture_output=True,
-                               text=True, timeout=120)
-        if r.returncode:
-            raise AssertionError(r.stdout + r.stderr)
-        cls.got = json.loads(r.stdout)
+        cls.got = pwsh(RULES, SOURCE)
 
     def test_the_rules_as_windows_compiler_takes_them(self):
         got = self.got
@@ -225,6 +248,12 @@ class Reporter(unittest.TestCase):
 
 
 class Source(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('pwsh'), 'pwsh is not installed')
+    def test_the_setup_has_the_desktop_start_one_reporter_never_a_child_of_its_own(self):
+        child = 'the reporter runs, but may end with this session'
+        self.assertEqual(pwsh(START, SETUP), ['ok explorer.exe "C:\\Start Menu\\pc-in-use.lnk"', '0 reporters run, not 1',
+                                              '2 reporters run, not 1', child, child])
+
     def test_the_source_sends_no_name_and_the_setup_parses(self):
         with open(SOURCE, encoding='utf-8') as f:
             code = f.read()
