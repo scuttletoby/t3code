@@ -10,7 +10,7 @@ import type * as CloudLink from "../cloud/CloudLink.ts";
 import * as HoldWorkConnect from "../cloud/holdWorkConnect.ts";
 import type * as ServerConfig from "../config.ts";
 import type * as AgentAwarenessRelay from "../relay/AgentAwarenessRelay.ts";
-export { layer as linkedAttachmentForwarding } from "./linkedAttachmentForwarding.ts";
+import * as LinkedAttachmentForwarding from "./linkedAttachmentForwarding.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as PeerMcpClient from "../peer/PeerMcpClient.ts";
 import * as RemoteDelegation from "../peer/RemoteDelegation.ts";
@@ -42,6 +42,7 @@ import * as ForkFeatures from "./forkFeatures.ts";
 import * as HandoffOwner from "./handoff/handoffOwner.ts";
 import * as HandoffRoutes from "./handoff/handoffRoutes.ts";
 import * as HandoffService from "./handoff/HandoffService.ts";
+import * as OwnHandoffRead from "./handoff/ownHandoffRead.ts";
 import * as LaneStore from "./lanes/LaneStore.ts";
 import * as LimitResumeAccount from "./limitResumeAccount.ts";
 import * as McpProfileTurnCheck from "./mcpProfileTurnCheck.ts";
@@ -75,6 +76,12 @@ import * as ThreadStarters from "./threadStarters.ts";
 import * as MachineDrain from "./machineDrain.ts";
 import * as UpdateBarrier from "./updateBarrier.ts";
 import * as WorkerWakeSlots from "./workerWakeSlots.ts";
+
+/** What the MCP tools read through: linked attachments, and a self-read without its own handoff. */
+export const linkedAttachmentForwarding = Layer.merge(
+  LinkedAttachmentForwarding.layer,
+  OwnHandoffRead.layer,
+);
 
 /**
  * Wraps upstream's agent activity relay: a held server (`serve --hold-work`) publishes none. A

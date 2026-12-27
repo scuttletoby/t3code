@@ -75,6 +75,7 @@ const handlers = {
         projectId: caller.projectId,
         scope: input.scope,
         includeEnded: input.includeEnded,
+        supervisor: input.supervisor,
       });
       // Fork (issue 880): the armed PR sweep's not-green pull requests, while it is dry or on.
       const armedSweep = armedRowsFor({

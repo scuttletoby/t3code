@@ -1096,6 +1096,8 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
     readonly projectId: ProjectId;
     readonly scope?: "thread" | "project" | undefined;
     readonly includeEnded?: boolean | undefined;
+    /** The supervisor's rows themselves, not only their count. */
+    readonly supervisor?: boolean | undefined;
   }): Effect.fn.Return<WaitListResult, WaitToolFailure> {
     const settings = yield* readSettings;
     const checks = Object.entries(
@@ -1112,18 +1114,26 @@ export const make = Effect.fn("WaitService.make")(function* (input: {
       settings.waitFor.enabled && input.supervisor !== undefined
         ? yield* input.supervisor
         : undefined;
+    const supervisor =
+      dryRun === undefined
+        ? undefined
+        : rowsFor(
+            dryRun,
+            request.scope === "project"
+              ? { projectId: request.projectId }
+              : { threadId: request.threadId },
+          );
     const slots = {
       ...(usage === null ? {} : { slots: usage }),
       ...(slotRule === null ? {} : { slotRule }),
-      ...(dryRun === undefined
+      ...(supervisor === undefined
         ? {}
         : {
-            supervisor: rowsFor(
-              dryRun,
-              request.scope === "project"
-                ? { projectId: request.projectId }
-                : { threadId: request.threadId },
-            ),
+            supervisorRows: {
+              count: supervisor.rows.length,
+              ...(supervisor.stale === undefined ? {} : { stale: supervisor.stale }),
+            },
+            ...(request.supervisor === true ? { supervisor } : {}),
           }),
     };
     if (!loaded.ok) {

@@ -10,6 +10,7 @@ import {
   ScheduledTaskId,
   ThreadId,
 } from "@t3tools/contracts";
+import * as Effect from "effect/Effect";
 
 import {
   at,
@@ -19,6 +20,7 @@ import {
   run,
   runId,
   threadId,
+  turnItem,
 } from "./handoff.testkit.ts";
 import { handoffRecordMessageIds } from "./handoffDispatch.ts";
 import {
@@ -39,7 +41,10 @@ import {
   runUnderWay,
   threadAvailable,
 } from "./handoffFacts.ts";
+import * as McpInvocationContext from "../../mcp/McpInvocationContext.ts";
+import type { ThreadManagementService } from "../../orchestration-v2/ThreadManagementService.ts";
 import { threadScheduledTasks } from "../orchestratorState.ts";
+import * as OwnHandoffRead from "./ownHandoffRead.ts";
 import { HANDOFF_RULES, handoffMessageText } from "./handoffMessage.ts";
 
 const base = projection({ usedTokens: 160_000 });
@@ -608,19 +613,43 @@ describe("handoffMessageText", () => {
         nextRunAt: "2026-11-15T12:30:00.000Z",
         ...patch,
       }) as ScheduledTask;
+    const runAt = "2026-11-15T13:00:00.000Z";
+    const once = (patch: Partial<ScheduledTask>) =>
+      task({
+        title: "Look once",
+        schedule: { type: "once", runAt },
+        nextRunAt: null,
+        lastRunStatus: "succeeded",
+        ...patch,
+      });
     const bound = threadScheduledTasks(
       [
         task({}),
         task({ id: ScheduledTaskId.make("task-off"), enabled: false }),
         task({ id: ScheduledTaskId.make("task-other"), threadId: "other-thread" as ThreadId }),
         task({ id: ScheduledTaskId.make("task-new"), threadMode: "new_thread" }),
+        once({ id: ScheduledTaskId.make("task-spent") }),
+        once({ id: ScheduledTaskId.make("task-queued"), lastRunQueued: true }),
+        once({ id: ScheduledTaskId.make("task-failed"), lastRunStatus: "failed" }),
+        once({
+          id: ScheduledTaskId.make("task-later"),
+          lastRunStatus: "never",
+          nextRunAt: runAt,
+        }),
       ],
       threadId,
     );
-    expect(bound.map((each) => each.id)).toEqual(["task-a"]);
+    // A one-time task whose run was read brings nothing back; one still queued or failed is open.
+    expect(bound.map((each) => each.id)).toEqual([
+      "task-a",
+      "task-queued",
+      "task-failed",
+      "task-later",
+    ]);
     expect(text({}, undefined, [], bound)).toContain(
       "Scheduled tasks for this thread (their runs arrive here):\n- task-a Nightly check: every 30 min, next run 2026-11-15T12:30:00.000Z",
     );
+    expect(text({}, undefined, [], bound)).toMatch(/^- task-later Look once: once at \S+Z$/mu);
     const unread = text({});
     expect(unread).toContain("Open waits: unread; check wait_list before setting one.");
     expect(unread).toContain(
@@ -645,4 +674,62 @@ describe("handoffMessageText", () => {
       "Not waited for: a child result still landing; it arrives in this thread.",
     );
   });
+});
+
+describe("a thread's read of its own handoff message (#2849)", () => {
+  const oldRunId = RunId.make("run-old");
+  const row = (forRun: RunId, position: number, text: string) => {
+    const item = turnItem(forRun, 1, {
+      type: "user_message",
+      messageId: `handoff:${threadId}:source-of-${forRun}`,
+      text,
+    });
+    return {
+      position,
+      visibility: "local" as const,
+      sourceThreadId: threadId,
+      sourceItemId: item.id,
+      item,
+    };
+  };
+  const items = [
+    row(oldRunId, 1, "[T3 handoff 1] old facts"),
+    row(runId, 2, "[T3 handoff 2] facts"),
+  ];
+  const threads = OwnHandoffRead.withoutOwnHandoff({
+    getTimelinePage: () =>
+      Effect.succeed({ items, totalItems: 2, hasMore: false, hasEarlier: false }),
+    getThreadRecords: () =>
+      Effect.succeed({
+        ...base,
+        runs: [
+          run({ id: oldRunId, providerThreadId: ProviderThreadId.make("old-session") }),
+          run(),
+        ],
+      }),
+  } as unknown as ThreadManagementService["Service"]);
+  const read = (caller: string, itemId?: (typeof items)[number]["sourceItemId"]) =>
+    Effect.gen(function* () {
+      const page = yield* threads.getTimelinePage(threadId, {
+        limit: 10,
+        view: "messages",
+        ...(itemId === undefined ? {} : { itemId }),
+      });
+      return page.items.map(({ item }) => (item.type === "user_message" ? item.text : ""));
+    }).pipe(
+      Effect.provideService(McpInvocationContext.McpInvocationContext, {
+        thread: { threadId: ThreadId.make(caller) },
+      } as McpInvocationContext.McpInvocationScope),
+    );
+  const whole = items.map(({ item }) => (item.type === "user_message" ? item.text : ""));
+
+  it.effect("leaves out only the text this session started from, and gives it when asked", () =>
+    Effect.gen(function* () {
+      const own = yield* read(threadId);
+      expect(own[0]).toBe(whole[0]);
+      expect(own[1]).toMatch(/^\[The handoff message this session started from \(20 characters\)/u);
+      expect(yield* read(threadId, items[1]!.sourceItemId)).toEqual(whole);
+      expect(yield* read("another-thread")).toEqual(whole);
+    }),
+  );
 });

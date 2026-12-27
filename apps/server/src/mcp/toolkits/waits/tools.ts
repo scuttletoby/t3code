@@ -99,7 +99,7 @@ const WaitForTool = Tool.make("wait_for", {
 
 const WaitListTool = Tool.make("wait_list", {
   description:
-    'List this thread\'s waits (scope "project": every wait in the project), the configured checks, the current agent slot use and, while the armed PR sweep runs, the armed pull requests that are not green (`armedSweep`).',
+    'List this thread\'s waits (scope "project": every wait in the project), the configured checks, agent slot use and, while the armed PR sweep runs, its pull requests that are not green (`armedSweep`). Supervisor rows are only counted; `supervisor: true` lists them.',
   parameters: WaitListInput,
   success: WaitListResult,
   failure: WaitsToolFailure,
