@@ -18,7 +18,8 @@ fork build), with a cold copy of the data first and a way back. It is built in s
 | kept runtime      | `lib/golive/keptruntime.py` | the old build's runtime, kept for W1 (upstream prunes it)    |
 | strays            | `lib/golive/strays.py`      | servers the boot service did not start; their SSH clients    |
 | `pause`, `resume` | `lib/golive/pause.py`       | the machine's jobs paused, by hand or around a stop          |
-| prune             | `lib/golive/prune.py`       | old copies beyond `keepCopies`, one journaled step each      |
+| `stage-plan`      | `lib/golive/prune.py`       | preview staged release cleanup and bytes, read-only          |
+| prune             | `lib/golive/prune.py`       | old copies and optional staged releases after verification   |
 | `switch`, verify  | `lib/golive/switch.py`      | the move itself, verify, the automatic way back, the guard   |
 | installer         | `sbin/t3-golive-install`    | the version folder, the links, the install record            |
 
@@ -578,6 +579,29 @@ nothing.
 
 Kept files of restores (`*.golive-aside-*` in `userdata/`), incomplete copy folders and kept runtimes are never
 removed by the kit: `status` lists them, and a refusal for free disk names them, for the owner to remove by hand.
+
+### Staged releases (`golive.keepStaged`)
+
+Cleanup is off when the key is absent. Run `t3-golive stage-plan --keep 2` to see which paths would go with
+two extra releases kept. It prints each path's file bytes and a total. Actual space freed can differ on a
+compressed or shared filesystem. The preview uses the current backups and live version. Add `--target VERSION`
+to protect an upcoming target too. Without `--keep` it uses the machine setting. It writes no files.
+
+To opt in, install the updated kit first, then set `"keepStaged": 2` in the machine file's `golive` section.
+Any whole number at least zero is valid. Zero keeps only the protected releases. Remove the key to turn it off.
+
+Only a verified switch that took a copy runs this cleanup, after the post hooks and backup cleanup. It protects
+the live version, the machine pin, the requested target, the version switched from and each remaining backup's
+version (W1). It also keeps their upstream base nightlies (W2) and every stable release (W3). Of the remaining
+pairs it keeps the newest `keepStaged` by version order. Each pair is a version folder containing `t3` and
+the matching archive for this platform. An empty or missing stage needs no work. Unknown names, old unpaired
+files, checksum lists, links and mount points stay in place. This setting never removes kept runtimes.
+
+The switch takes the stage lock without waiting. If staging is busy, cleanup waits for the next verified switch.
+Each folder and archive has its own journal step and moves to `.removing-<name>` before deletion. After an
+interruption, settle the switch if needed. The next verified switch checks the protections again and finishes
+pending removals first. A cleanup error leaves verification intact. Running again with the same releases and
+settings has nothing further to remove.
 
 ## The gap: T3 stopped while a desktop app is connected (`lib/golive/handoff.py`)
 
@@ -1139,7 +1163,8 @@ kit's quiet command: thread ids, see [Quiet command](#quiet-command)), `preHooks
 lists of absolute paths, run with no arguments; each must be safe to run twice), `quietWaitSeconds` (default
 7200, at least 60: two samples 60 s apart) and `stopLimitSeconds` (default 1800). For `switch`:
 `rehearsalMaxAgeHours` (default 72) and `keepCopies` (default 1, at least 1: the known-good copies a verified
-switch keeps; 0, a negative number, a fraction, text or `true` is refused by name, never clamped). An unknown key, a
+switch keeps; 0, a negative number, a fraction, text or `true` is refused by name, never clamped). Optional `keepStaged` controls
+[staged releases](#staged-releases-golivekeepstaged). An unknown key, a
 missing key, a wrong type or a newer `version` is refused by name (the shared loader, `fork-kit/common`).
 
 ## Quiet command
