@@ -9,7 +9,7 @@ timer: a board that is brought up to date once a day is out of date the rest of 
 | issue opened, reopened, (un)labelled    | its card is added if missing; Status and the other configured fields follow its labels                                                                                                                                                                                                                |
 | pull request opened, edited, relabelled | its card (`pullRequests.add`); the issues it names get their card and move to the working status                                                                                                                                                                                                      |
 | pull request merged                     | its card goes (`pullRequests.onMerge`); every issue it fixes that is still open is closed with a comment naming it (what GitHub's own closing misses: another base branch, a form it does not read); every issue it names gets `- MM-DD: #PR merged (title)` in its "Current state"; their cards move |
-| pull request closed unmerged            | its card goes (`pullRequests.onClose`); the cards of the issues it named are brought in step (a working status stays: a person or another pull request may hold it)                                                                                                                                   |
+| pull request closed unmerged            | its card goes (`pullRequests.onClose`); the issues it named follow the same status rule as a merge                                                                                                                                                                                                    |
 | issue closed                            | its card goes, or moves to Done (`issues.onClose`)                                                                                                                                                                                                                                                    |
 
 An issue "named" by a pull request: a line of its body in [issue-state](../issue-state/README.md)'s forms (`Fixes #N`,
@@ -17,9 +17,15 @@ An issue "named" by a pull request: a line of its body in [issue-state](../issue
 reference. An issue with the owner-question label (`ownerLabel`) is never closed by it, only named in the log; nor is
 one a person reopened after the merge.
 
+For **cards only**, `Part of #N` and `Fixes #N` anywhere in a title also count. A title alone never closes an issue
+or adds a "Current state" line. On close or merge, an open issue goes from `working` to `new` unless another open,
+trusted pull request names it or it has `status:in-progress`. Mapped status labels still take precedence. A status
+set after the close survives a rerun, except where a label or `labelOnly` controls it. The comparison uses the Status
+field's update time and the pull request's close time. Changes in the same second count as preceding the close.
+
 Only a pull request from a branch of the repository whose author has write access (`OWNER`, `MEMBER`,
-`COLLABORATOR`) moves, closes or edits the issues it names. One from a fork is never read (backfill skips it too); one
-from an author without write access gets its own card only. Its text is not trusted: anyone can open a pull request on
+`COLLABORATOR`) moves, closes or edits the issues it names. A fork or an author without write access gets its own
+card only. Backfill skips adding missing fork cards. Its text is not trusted: anyone can open a pull request on
 an existing branch, and a body can be edited after the merge. The author check is GitHub's author association: in an
 organization, `MEMBER` is any member and a `COLLABORATOR` may have read access only, so it fits a user-owned repository
 or an organization whose members and collaborators all write. A pull request opened by an app or a bot is never trusted.
@@ -38,7 +44,8 @@ Every run reads the item as it is now (never the event's copy) and writes only w
   the new one. A dropped event (concurrency keeps one pending run) is caught by the next event of the same item, and
   `backfill` once catches up a whole board (a new board, or an outage). Archived cards and other repositories' cards are
   never touched. A board whose pages do not add up to its own count is never backfilled from. A label status is reset
-  only for a label taken off after the status was last set (a person may set it by hand later).
+  only for a label taken off after the status was last set, unless listed in `labelOnly`. Missing or transferred
+  items are skipped. Rerun a failed close by pull request number to recompute its issues.
 - **A broken board token** (expired, scope taken away): the issue side of the pull request (closes, lines) is done
   first; the run is red afterwards. Each issue is tried on its own: one that always fails (locked, a body too long)
   makes the run red but never stops the others.
@@ -46,7 +53,8 @@ Every run reads the item as it is now (never the event's copy) and writes only w
 GitHub refusing a call for load is tried again with a growing pause, at most six times, then the run fails red. Load is
 read from GitHub's own signals only: the HTTP status (429, 5xx, a 403 rate limit), a GraphQL `RATE_LIMITED` error or
 GitHub's fixed "Something went wrong while executing your query" timeout, or no answer at all; never from user text.
-A board that cannot be read fails once per run: its other cards get the same error without reading it again. A comment is never posted again without the marker check first, and a
+A missing project in the response gets the same retry budget. After the last attempt the other cards share the
+failure. A comment is never posted again without the marker check first, and a
 body write is never sent again with the text read before the pause: it is read and planned again.
 
 One limit: GitHub has no compare-and-set for an issue body, so a person or another tool (issue-state's merge, a second
@@ -57,26 +65,32 @@ taken off while a run is setting its status can leave that status on the card un
 
 ## Workflows
 
-Pull request code never runs: a pull request event gets a relay workflow without secrets or a checkout, and its
-`workflow_run` (which runs the default branch's workflow) does the work with the tokens. `issues` events always run the
-default branch's workflow. A `pull_request` or `pull_request_target` event given to the action itself is refused (red).
+Use a secret-free relay for open and edit events. Its `workflow_run` looks up all pull requests for the head
+repository owner and branch, then checks the exact repository, branch and SHA. A reused branch can have several pages.
+For closes use [`pull_request_target`](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#pull_request_target)
+because a conflict can suppress `pull_request`. Remove `closed` from the relay to avoid processing a close twice.
+
+Allow the board workflow in the repository's Actions event policy. Keep the environment restricted to the default
+branch. Use a fixed trusted checkout and pin the action to the full release commit. Pass only the numeric pull request
+number to `command: pr`. Never check out a pull request ref or evaluate its text in a shell. The generic `event`
+command still refuses both pull request event types.
 
 ```yaml
-# .github/workflows/board-pr.yml: the relay
+# .github/workflows/board-pr.yml
 name: board-pr
 on:
   pull_request:
-    types: [opened, reopened, edited, labeled, unlabeled, closed]
+    types: [opened, reopened, edited, labeled, unlabeled]
 permissions: {}
 jobs:
   relay:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "board-sync reads pull request ${{ github.event.pull_request.number }} in its workflow_run"
+      - run: echo "board-sync will read this pull request"
 ```
 
 ```yaml
-# .github/workflows/board.yml
+# .github/workflows/board.yml (default branch main)
 name: board
 on:
   issues:
@@ -84,29 +98,47 @@ on:
   workflow_run:
     workflows: [board-pr]
     types: [completed]
+  pull_request_target:
+    types: [closed]
+  workflow_dispatch:
+    inputs:
+      issue:
+        description: Issue number to sync
+        required: true
+        type: string
 permissions:
   contents: read
   issues: write
   pull-requests: read
 concurrency:
-  group: board-${{ github.event.issue.number || github.event.workflow_run.head_sha }}
+  group: board-${{ github.event.issue.number || inputs.issue || github.event.pull_request.number || github.event.workflow_run.head_sha }}
   cancel-in-progress: false
 jobs:
   sync:
-    if: github.event_name == 'issues' || (github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.head_repository.full_name == github.repository)
+    if: github.ref == 'refs/heads/main' && (github.event_name != 'workflow_run' || github.event.workflow_run.event == 'pull_request')
     runs-on: ubuntu-latest
-    environment: board # holds BOARD_TOKEN; deployment branches: the default branch only
+    environment: board
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          ref: refs/heads/main
+          persist-credentials: false
           sparse-checkout: .t3code/issues.json
           sparse-checkout-cone-mode: false
       - uses: scuttletoby/t3code/fork-ci/actions/board-sync@<sha> # ci/vN
         with:
+          command: ${{ github.event_name == 'pull_request_target' && 'pr' || github.event_name == 'workflow_dispatch' && 'issue' || 'event' }}
+          number: ${{ github.event.pull_request.number || inputs.issue || '' }}
           board-token: ${{ secrets.BOARD_TOKEN }}
 ```
 
-A pull request from a fork of the repository is never read by board-sync, here or in `backfill`.
+An issue closed with the workflow token starts no `issues` run. Give that job `actions: write` alongside its existing
+permissions. After a successful close, dispatch the board with the same token in `GH_TOKEN` and the issue number in
+`ISSUE`.
+
+```sh
+gh workflow run board.yml --repo "$GITHUB_REPOSITORY" --ref main -f issue="$ISSUE"
+```
 
 ## Token
 
@@ -163,6 +195,12 @@ A card's values are read by name, only the fields the config manages (`fieldValu
 card: GitHub counts a list under each of 100 cards as 100 more requests, which doubled the cost of a page. The project
 is asked for as a user's and as an organization's in the same call. Writes go 20 to a call.
 
+The table covers base reads. A relay adds one repository REST call per 100 branch matches. A direct close skips
+that lookup. When a close or a stale `labelOnly` status needs the other open pull requests, the run shares one
+repository GraphQL call per 100 open pull requests (at least one). Backfill reuses its open list when enabled.
+These calls include closing references and can cost multiple points. Label history, issue edits and card writes
+are additional.
+
 ## Config
 
 ```json
@@ -174,7 +212,8 @@ is asked for as a user's and as an organization's in the same call. Writes go 20
       "new": "Todo",
       "working": "In progress",
       "done": "Done",
-      "labels": { "status:blocked": "Blocked", "status:needs-owner-decision": "Needs owner" }
+      "labels": { "status:blocked": "Blocked", "status:needs-owner-decision": "Needs owner" },
+      "labelOnly": ["Needs owner", "Blocked"]
     },
     "fields": {
       "Priority": {
@@ -204,10 +243,12 @@ is asked for as a user's and as an organization's in the same call. Writes go 20
 | `currentState`   | the heading of the section a merged pull request adds its line to (the first heading that starts with it); `create` adds the section on top when missing. `null` or absent: no lines                           |
 | `ownerLabel`     | issues with it are never closed by a merge (default `status:needs-owner-decision`)                                                                                                                             |
 
-Status, item by item: a status label sets its option. Without one, an empty status, `done` on an open item, or a label
-option whose label was taken off (the item's label history says so: one more read, only in that case) becomes `working`
-(an open pull request names the issue) or `new`; `new` becomes `working` when a pull request names it; anything else,
-also a label option set by hand without that label ever, stays. `issue_comment` events are read too: a tool that
+`status.labelOnly` defaults to `[]`. List options from `status.labels` that must have a matching label. Without
+one they become `working` when an open trusted pull request names the issue, otherwise `new`. Other label options
+use label history to preserve manual changes. An empty status or `done` on an open item resets to `new` or
+`working`. An open pull request promotes `new` to `working`.
+
+`issue_comment` events are read too: a tool that
 changes labels with the workflow token starts no `issues` event, so a step after it in the same job brings the card in
 step. Unknown keys, field or option names the
 project lacks, and fields that are not single select are config errors (a red run, never a silent skip).
