@@ -23,6 +23,7 @@ import {
 import type { ProviderInstance } from "@t3tools/provider-core/server/driver";
 import { makeProviderFailure } from "@t3tools/provider-core/server/failure";
 import * as ProviderAdapter from "@t3tools/provider-core/server/ProviderAdapter";
+import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
@@ -34,6 +35,10 @@ import * as Stream from "effect/Stream";
 
 import * as ServerConfig from "../config.ts";
 import { makeTurnInput } from "../orchestration-v2/Adapters/AcpAdapter.testkit.ts";
+import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSwitch from "../orchestration-v2/ProviderSwitchService.ts";
+import { userFacingDispatchErrorMessage } from "../orchestration-v2/UserFacingErrors.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -284,6 +289,56 @@ describe("mcpProfileTurnCheck", () => {
           "start:opencode-work:own",
           "resume:opencode-work:own",
         ]);
+      }),
+    ),
+  );
+
+  it.effect("a switch onto a provider that cannot run the thread's profile is refused (#879)", () =>
+    withCheck({ mcpProfile: "t3-only" }, [], () =>
+      Effect.gen(function* () {
+        const thread = {
+          ...appThread("switching"),
+          modelSelection: { instanceId: CLAUDE, model: "claude-model" },
+        };
+        // Upstream's plan, built where server.ts builds it: below the fork's turn check layer.
+        const adapters = [CLAUDE, CODEX, OPENCODE].map(
+          (instanceId) =>
+            ({
+              instanceId,
+              driver: DRIVERS[instanceId]!,
+              getCapabilities: () => Effect.succeed(CodexProviderCapabilities),
+              planSelectionTransition: () => Effect.die("not used"),
+              openSession: () => Effect.die("not used"),
+            }) as ProviderAdapter.ProviderAdapter["Service"],
+        );
+        const plan = (instanceId: ProviderInstanceId) =>
+          Effect.gen(function* () {
+            const service = yield* ProviderSwitch.ProviderSwitchServiceV2;
+            return yield* service.plan({
+              projection: { thread, providerSessions: [], providerThreads: [] },
+              targetModelSelection: { instanceId, model: "model" },
+            });
+          }).pipe(
+            Effect.provide(
+              ProviderSwitch.layer.pipe(
+                Layer.provide(
+                  ProviderAdapterRegistry.layerFromAdapters(adapters, { continuationKeys: {} }),
+                ),
+              ),
+            ),
+            Effect.exit,
+            Effect.map((exit) =>
+              exit._tag === "Success"
+                ? "ok"
+                : userFacingDispatchErrorMessage(Cause.squash(exit.cause)),
+            ),
+          );
+        assert.match(
+          (yield* plan(OPENCODE)) ?? "",
+          /MCP profile "t3-only" leaves out some outside MCP servers, and opencode \(provider instance opencode-work\) does not apply a profile's outside servers \(only Claude and Codex do\), so the thread was not moved there and stays on its current provider/,
+        );
+        assert.strictEqual(yield* plan(CODEX), "ok");
+        assert.strictEqual(yield* plan(CLAUDE), "ok");
       }),
     ),
   );

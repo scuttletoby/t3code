@@ -1,8 +1,7 @@
 {
   "why": "The calm sidebar's shared logic (fork file src/state/threadRoles.ts) is exported for the web and phone lists with one line, added with the web sidebar that first imports it. One line, since the four-line form's closing brace is a line upstream already has. The model pickers' shared MCP profile atoms (fork file src/fork/mcpProfilePick.ts, fork issue 879) are exported the same way, one line, for the web and phone pickers.",
-  "added": ["\"./state/thread-roles\": \"./src/state/threadRoles.ts\","],
-  "announced": {
-    "since": "2026-12-27",
-    "added": ["\"./fork/mcp-profile-pick\": \"./src/fork/mcpProfilePick.ts\","]
-  }
+  "added": [
+    "\"./state/thread-roles\": \"./src/state/threadRoles.ts\",",
+    "\"./fork/mcp-profile-pick\": \"./src/fork/mcpProfilePick.ts\","
+  ]
 }
