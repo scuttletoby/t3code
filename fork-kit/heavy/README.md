@@ -1484,8 +1484,11 @@ slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
   can still grow at its age (the rule's `owesMb`, packages/shared/src/capacity/README.md), in the capacity check and
   in the queue's own figures alike. Only runs in `measured.jsonl` that exited 0 count. The rule uses the job's step
   once it has 5 such runs, else its kind. A job with no successful measurements keeps its charge until it exits.
-  To hold a place for work outside the job's scope, use a dedicated kind and exit nonzero. The holder's small
-  peak then never stands in for the work, even after 20 minutes or with an empty history.
+  For work outside the job's scope, use `heavy --hold --kind build.holder --mb 3072 -- command` with the
+  size the work needs. Keep the command alive until the work ends. The queue holds that amount even after
+  20 minutes and even with past successful runs. The holder's own size never trains the history. This needs
+  an outer, non-kept scope without `--step`, `--measure` or `--restartable`. Older readers ignore the ticket
+  flag, so use a dedicated kind with no successful measurements while updating the kit.
   At age A the job can still reach the highest peak (`needMb`) of the runs whose peak came after A (`peakAtS` where a
   row has it, else the run's whole length, since a peak never comes after the end), x 1.15 rounded up to 128 MB as
   every learned charge, less what it uses now. With 1 to 4 successful runs, the job holds its whole charge for

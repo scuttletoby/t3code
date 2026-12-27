@@ -1553,7 +1553,7 @@ class Queue:
     # ----- waiting -----
 
     def enter(self, kind, mb, scope, cmd, wait_s, keep_blocked=False, step=None, stall_s=None, alert=None,
-              origin=None, restart=False):
+              origin=None, restart=False, hold=False):
         """Wait until the job fits; returns its held Ticket. Raises GaveUp after wait_s (or after stall_s without
         improvement in queue position or available room by at least STALL_ROOM_MB), Stopped on INT/TERM/HUP.
         The stop signals stay blocked the whole time and are only taken in pause(), so no signal can land between
@@ -1595,6 +1595,8 @@ class Queue:
                     if ok:
                         self.stop_pending()             # a stop that came while deciding wins over the admission
                         t.data.update(state='admitted', admittedAt=self.now())
+                        if hold:
+                            t.data['hold'] = True
                         if restart and not origin and restartable(self.cfg, kind, cmd):
                             t.data['restartable'] = True
                         self.write(t)
@@ -2230,6 +2232,8 @@ def job_owes(state_dir, ticket, used_mb, now_s, plain=True):
     """still_owes for an admitted ticket's job (its kind, step and admittedAt), or None (its whole charge). plain False:
     its memory is not all in its scope (labelled containers). A server kind charged by its declared size (the rule's
     plusDeclared) is never plain either. A ticket with no admission time (an older kit's) is age 0."""
+    if ticket.get('hold') is True:     # the work is outside this scope, even if a past holder exited 0
+        return None
     kind, at = ticket.get('kind'), ticket.get('admittedAt')
     if not isinstance(kind, str):
         return None
