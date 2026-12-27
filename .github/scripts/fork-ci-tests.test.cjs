@@ -50,6 +50,7 @@ const {
   expectedSeconds,
   moves,
   slowNote,
+  speedNote,
   findTests,
   presentTests,
   runAll,
@@ -77,6 +78,7 @@ const {
   readSelect,
   keyFile,
 } = require("./fork-ci-tests.cjs");
+const { main: refreshWeights } = require("./fork-ci-weights.cjs");
 
 const ROOT = path.resolve(__dirname, "../..");
 const never = () => false;
@@ -619,21 +621,21 @@ test("a part is the files under its prefixes and under none of its `!` prefixes"
 test("a long test without a weight, or one far from its weight, gets a note with the weight to write", () => {
   assert.equal(weightNote("a.test.sh", null, 20), null);
   assert.match(weightNote("a.test.sh", null, 45), /no weight: add "~45s"/);
-  assert.equal(weightNote("a.test.sh", 100, 180), null); // load moves times this much
-  assert.equal(weightNote("a.test.sh", 100, 60), null);
+  assert.equal(weightNote("a.test.sh", 100, 140), null); // load moves times this much
+  assert.equal(weightNote("a.test.sh", 100, 68), null);
   assert.match(weightNote("a.test.sh", 100, 230), /weight is ~100s: make it "~230s"/);
   assert.equal(weightNote("a.test.sh", 10, 35), null);
   assert.match(weightNote("a.test.sh", 10, 45), /make it "~45s"/);
   assert.match(weightNote("a.test.sh", 200, 20), /make it "~20s"/);
-  // The edges: over 30 s (no weight), over 30 s off and over double or under half.
+  // The edges: over 30 s (no weight), over 30 s off and over 1.5 times or under two thirds.
   assert.equal(weightNote("a.test.sh", null, 30), null);
   assert.match(weightNote("a.test.sh", null, 31), /add "~31s"/);
   assert.equal(weightNote("a.test.sh", 10, 40), null);
   assert.match(weightNote("a.test.sh", 10, 41), /make it "~41s"/);
-  assert.equal(weightNote("a.test.sh", 100, 200), null);
-  assert.match(weightNote("a.test.sh", 100, 201), /make it "~201s"/);
-  assert.equal(weightNote("a.test.sh", 200, 100), null);
-  assert.match(weightNote("a.test.sh", 200, 99), /make it "~99s"/);
+  assert.equal(weightNote("a.test.sh", 100, 150), null);
+  assert.match(weightNote("a.test.sh", 100, 151), /make it "~151s"/);
+  assert.equal(weightNote("a.test.sh", 150, 100), null);
+  assert.match(weightNote("a.test.sh", 150, 99), /make it "~99s"/);
   // On a runner twice as slow as usual, times are read at half: a test that only took twice its weight is fine,
   // and the weight to write is the usual time.
   assert.equal(weightNote("a.test.sh", 100, 230, 2), null);
@@ -711,7 +713,7 @@ test("a shard over twice its expected time, and by over a minute, gets a warning
   assert.notEqual(slowNote(["e"], weights, 4, 70.5), null);
   assert.match(slowNote(["e"], weights, 4, 71), /took 71 s in all, ~10s expected/);
   assert.match(slowNote(files, weights, 1, 600), /~250s expected .*\(1 at once\)/);
-  // Every test 2.5 times its weight: the speed takes it all, no weight is stale, only the shard's time shows it.
+  // Every test 2.5 times its weight: the speed takes it all and no weight is stale; the speed and the shard's time show it.
   const runs = files.map((file) => ({
     file,
     seconds: String(2.5 * (weights.get(file) ?? 10)),
@@ -719,6 +721,9 @@ test("a shard over twice its expected time, and by over a minute, gets a warning
   }));
   assert.deepEqual(judge(runs, weights).stale, []);
   assert.notEqual(slowNote(files, weights, 4, 250), null);
+  assert.match(speedNote(judge(runs, weights).speed), /took 2\.5 times their weights.*refresh/);
+  assert.equal(speedNote(1.5), null); // the slowest runners stay under this
+  assert.match(speedNote(1.51), /refresh the weights/);
 });
 
 test("the runner's speed is the median of time over weight of the passed tests weighing 10 s or more", () => {
@@ -741,6 +746,96 @@ test("the runner's speed is the median of time over weight of the passed tests w
   );
   assert.equal(runSpeed([run("a", 200), run("b", 150), run("c", 20), run("f", 160)], weights), 2.5);
   assert.equal(runSpeed([run("a", 200), run("b", 150)], weights), 1); // too few to tell
+});
+
+// The refresh command (fork-ci-weights.cjs) on a small tree and made-up records.
+const refresh = (check) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "fork-ci-weights-"));
+  const put = (file, text) => {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), text);
+  };
+  const usual = { "s/a.test.py": 200, "s/b.test.sh": 60, "s/c.test.sh": 20, "s/d.test.sh": 6 };
+  const job = (i, times, status = 0) =>
+    put(
+      `rec/run${i}/part.json`,
+      JSON.stringify({
+        v: 1,
+        call: { parts: ["s/"] },
+        results: Object.entries(times).map(([test, seconds]) => ({ test, seconds, status })),
+      }),
+    );
+  // Runners 0.8, 1 and 1.3 times as slow as the usual one, 7 jobs of each.
+  for (let i = 0; i < 21; i += 1) {
+    const speed = [0.8, 1, 1.3][i % 3];
+    const times = { ...usual, ...(speed > 1 && { "s/slow-only.test.sh": 100 }) };
+    job(i, Object.fromEntries(Object.entries(times).map(([t, s]) => [t, String(s * speed)])));
+  }
+  put(".github/fork-ci-tests.txt", "");
+  // Every old weight is half of the real time: the shared error a runner's speed used to hide.
+  for (const [file, seconds] of Object.entries(usual)) {
+    const format = file.endsWith(".py") ? " unittest" : "";
+    put(entryFile(file), `~${seconds / 2}s${format}\n`);
+  }
+  const weight = (file) => fs.readFileSync(path.join(root, entryFile(file)), "utf8");
+  const log = console.log;
+  const said = [];
+  const run = () => {
+    said.length = 0;
+    console.log = (line) => said.push(line);
+    try {
+      refreshWeights(["--records", path.join(root, "rec")], root);
+    } finally {
+      console.log = log;
+    }
+    return said.join("\n");
+  };
+  try {
+    check({ root, usual, put, job, weight, run });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+test("a refresh finds the usual seconds, also when all old weights are wrong by the same factor", () => {
+  refresh(({ put, weight, run }) => {
+    put(entryFile("s/a.test.py"), "# Why it is slow.\n~100s unittest\n");
+    put(entryFile("s/slow-only.test.sh"), "");
+    assert.match(run(), /s\/a\.test\.py: ~100s -> ~200s/);
+    assert.equal(weight("s/a.test.py"), "# Why it is slow.\n~200s unittest\n");
+    assert.equal(weight("s/b.test.sh"), "~60s\n");
+    assert.equal(weight("s/c.test.sh"), "~20s\n");
+    assert.equal(weight("s/slow-only.test.sh"), "~100s\n"); // it only met slow runners, at 130 s
+    assert.equal(weight("s/d.test.sh"), "~3s\n"); // 3 s off is noise
+    assert.match(run(), /: 0 weights written/); // the same records again change nothing
+  });
+});
+
+test("a refresh leaves out bad records, failed and removed tests, and keeps a test it hardly saw", () => {
+  refresh(({ root, usual, put, job, weight, run }) => {
+    put("rec/broken/part.json", '{"v":1,"results":[');
+    put("rec/old/part.json", '{"v":0,"results":[]}');
+    job("failed", { "s/a.test.py": "9000" }, 1);
+    job("gone", { "s/gone.test.sh": "50" });
+    put(entryFile("s/new.test.sh"), "");
+    job("new", { ...usual, "s/new.test.sh": 300 });
+    const said = run();
+    assert.match(said, /not a readable record, left out: broken\/part\.json/);
+    assert.match(said, /not a readable record, left out: old\/part\.json/);
+    assert.match(said, /1 tests measured fewer than 3 times keep theirs \(s\/new\.test\.sh\)/);
+    assert.equal(weight("s/a.test.py"), "~200s unittest\n");
+    assert.equal(weight("s/new.test.sh"), "");
+    assert.equal(fs.existsSync(path.join(root, entryFile("s/gone.test.sh"))), false);
+  });
+});
+
+test("a refresh from too few jobs, or without a folder, writes nothing", () => {
+  refresh(({ root, weight, run }) => {
+    for (const i of [0, 1]) fs.rmSync(path.join(root, `rec/run${i}`), { recursive: true });
+    assert.throws(run, /19 jobs' records: at least 20 are needed; nothing written/);
+    assert.equal(weight("s/a.test.py"), "~100s unittest\n");
+    assert.throws(() => refreshWeights(["--records", path.join(root, "none")], root), /usage/);
+  });
 });
 
 test("finds every *.test.* file, subdirectories included", () => {
