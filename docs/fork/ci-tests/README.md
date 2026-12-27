@@ -49,6 +49,8 @@ A test's own `fork-ci:` comment lines say more (the runner reads them):
 - `fork-ci: may skip <test>`: its run in a part skips this test (`Class.test_method`,
   `module.Class.test_method` for a test of a module it loads, or an ok-lines test's skip name), one line
   each: it must skip exactly the named ones (`fork-contracts.test.py` pins them all).
+  Such a test always runs in the tooling job; every other test of that job may run in the workflows job
+  instead (`plannedMoves` in `fork-ci-tests.cjs`), and does in a pull request that adds or changes it.
 
 ## The rules
 
