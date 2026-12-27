@@ -83,6 +83,7 @@
         "psi?": "any",
         "boxPsi?": "any",
         "capPsi?": "any",
+        "boxCapAtMs?": "any",
         "osLevel?": "any",
         "pieces?": "any",
         "reservations?": "any"
@@ -98,6 +99,7 @@
         "psi?": "any",
         "boxPsi?": "any",
         "capPsi?": "any",
+        "boxCapAtMs?": "any",
         "osLevel?": "any",
         "pieces?": "any",
         "reservations?": "any"
