@@ -80,6 +80,18 @@ read-only subagent type, or an MCP start with `interactionMode: "plan"` (leaving
 it limits only T3 host tools and the thread keeps Edit, Write and Bash. `create_threads` starts only when every thread is important. Each decision in reserve mode
 is one JSON line in `log`, so marked starts can be audited afterwards.
 
+### When the owner is asked
+
+A refused start below 100% used can be allowed once by the owner ("Allow this once?" in T3). The guard files that
+request only when the click is the only way on: a refused start has no other route open now. A route is open when this
+guard would let a start on it through; one it lists as `try, unknown` but would refuse for want of a reading is not.
+When the owner asked for exactly this model, one line in the prompt files the request anyway:
+`[owner-asked-model] "<the owner's words>"` (at least 8 characters). It never allows the start.
+
+An open request is taken back when its thread starts the same work another way (the same prompt text; route, model,
+title and marker lines do not count), or is refused again while a route is open. Reworded work is not recognised: that
+card stays until it expires after 15 minutes. An approval already given still counts.
+
 ### Usage pace mode
 
 Reserve mode's line is fixed; pace mode's moves with the week. With `pacing` in the guard config (the same key, shape
