@@ -132,6 +132,7 @@ export function QueuedRunsControl({
   const queueListId = useId();
   const [busyRunId, setBusyRunId] = useState<RunId | null>(null);
   const steerInFlightRef = useRef(false);
+  const [sendingId, setSendingId] = useState<RunId | null>(null);
   // Run-only acknowledgements can resurrect pending rows after cancellation or startup.
   const acknowledgedMessageIds = new Set((projection?.messages ?? []).map((message) => message.id));
   const queuedImageAttachmentResources = queuedImageResources(projection);
@@ -204,6 +205,7 @@ export function QueuedRunsControl({
     );
     if (!canSendRun(startsOwnTurn) || steerInFlightRef.current) return;
     steerInFlightRef.current = true;
+    setSendingId(queuedRunId);
     setBusyRunId(queuedRunId);
     const result = workflow?.canSendNow
       ? await resume({
@@ -217,6 +219,7 @@ export function QueuedRunsControl({
           })
         : null;
     steerInFlightRef.current = false;
+    setSendingId(null);
     setBusyRunId(null);
     if (result?._tag === "Failure" && !isAtomCommandInterrupted(result)) {
       const error = squashAtomCommandFailure(result);
@@ -336,6 +339,8 @@ export function QueuedRunsControl({
                 ),
               );
           const lastCollapsedRow = collapsible && !showAll && position === visibleItems.length - 1;
+          const sending = sendingId !== null && sendingId === item.runId;
+          const entry = queued[item.serverIndex ?? -1];
           const isEditing = item.runId !== null && item.runId === props.editingRunId;
           // The server decides on the agent's text, and a goal command can stop the turn.
           const sentText = { text: item.message?.text ?? item.text, attachments: item.attachments };
@@ -417,6 +422,7 @@ export function QueuedRunsControl({
                       <Button
                         size="xs"
                         variant="ghost-muted"
+                        aria-busy={sending}
                         disabled={item.runId === null || busyRunId !== null}
                         onClick={() => {
                           if (item.runId !== null) {
@@ -524,7 +530,7 @@ export function QueuedRunsControl({
                   </>
                 )}
               </QueuedMessage>
-              <ForkQueuedDeliveryNote entry={queued[item.serverIndex ?? -1]} />
+              <ForkQueuedDeliveryNote entry={entry} sending={sending} />
             </li>
           );
         })}

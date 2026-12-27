@@ -188,29 +188,24 @@
     "...Notices.queued(notification, dispatchText),",
     "if (yield* Notices.fold(projection, message, emit(events, command))) return;",
     "if (yield* Notices.finishStart(state, now, emit(events, command))) return;",
-    "(command.type === \"message.dispatch\" && Notices.silentStart(command)) ||"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "import * as TypedQueue from \"../fork/typedQueue.ts\";",
-      "readonly beforeTypedSend?: boolean;",
-      "if (options?.beforeTypedSend && TypedQueue.automatic(projection, storedQueuedRun)) return;",
-      "// Fork: auto can be sent from an idle snapshot. Park it for the provider's first step",
-      "// just like Steer. Explicit Queue, Stop and maintenance commands retain their meaning.",
-      "const park = TypedQueue.parkOnStart(providerAdapters, command, dispatchMode, projection);",
-      "if (goalCommand === null && (yield* park))",
-      "dispatchMode = resolveMessageDispatch(projection, { ...command, deliveryIntent: \"steer\" });",
-      "// oxfmt-ignore",
-      "TypedQueue.promotionRecords(command,",
-      "), // Fork: use the same bounded history as a direct steer.",
-      "const typedSend = TypedQueue.typedSend(command);",
-      "if (typedSend && command.type === \"message.dispatch\") {",
-      "yield* mapDispatchError(command)(requeueUnreadSteers(command.threadId));",
-      "const earlier = startNextQueuedRun(command.threadId, TypedQueue.beforeSend);",
-      "yield* mapDispatchError(command)(earlier);",
-      "} // Fork: keep earlier typed sends ahead of this one.",
-      "!typedSend &&"
-    ]
-  }
+    "(command.type === \"message.dispatch\" && Notices.silentStart(command)) ||",
+    "import * as TypedQueue from \"../fork/typedQueue.ts\";",
+    "readonly beforeTypedSend?: boolean;",
+    "if (options?.beforeTypedSend && TypedQueue.automatic(projection, storedQueuedRun)) return;",
+    "// Fork: auto can be sent from an idle snapshot. Park it for the provider's first step",
+    "// just like Steer. Explicit Queue, Stop and maintenance commands retain their meaning.",
+    "const park = TypedQueue.parkOnStart(providerAdapters, command, dispatchMode, projection);",
+    "if (goalCommand === null && (yield* park))",
+    "dispatchMode = resolveMessageDispatch(projection, { ...command, deliveryIntent: \"steer\" });",
+    "// oxfmt-ignore",
+    "TypedQueue.promotionRecords(command,",
+    "), // Fork: use the same bounded history as a direct steer.",
+    "const typedSend = TypedQueue.typedSend(command);",
+    "if (typedSend && command.type === \"message.dispatch\") {",
+    "yield* mapDispatchError(command)(requeueUnreadSteers(command.threadId));",
+    "const earlier = startNextQueuedRun(command.threadId, TypedQueue.beforeSend);",
+    "yield* mapDispatchError(command)(earlier);",
+    "} // Fork: keep earlier typed sends ahead of this one.",
+    "!typedSend &&"
+  ]
 }

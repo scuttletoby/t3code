@@ -35,6 +35,7 @@ import * as ServerConfig from "../config.ts";
 import * as GitWorkflow from "../git/GitWorkflowService.ts";
 import * as McpSessionRegistryTestkit from "../mcp/McpSessionRegistry.testkit.ts";
 import { CodexProviderCapabilities } from "../orchestration-v2/Adapters/CodexAdapterSupport.ts";
+import { queuedRunsInDeliveryOrder } from "../orchestration-v2/QueuedRunOrder.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as Orchestrator from "../orchestration-v2/Orchestrator.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -160,15 +161,36 @@ const queuedThread = Effect.fn(function* (name: string) {
     branch: null,
     worktreePath: process.cwd(),
   });
+  const handoff = name === "handoff pending";
   for (const type of ["start_immediately", "queue_after_active"] as const) {
+    const write = handoff && type === "start_immediately";
+    if ((name === "z idle" || handoff) && type === "queue_after_active") {
+      // A handoff keeps the queue held for the new session. An ordinary agent report waits.
+      const id = handoff ? HANDOFF_MESSAGE_PREFIX + threadId + ":source" : "older-agent";
+      yield* orchestrator.dispatch({
+        type: "message.dispatch",
+        threadId,
+        commandId: CommandId.make("server:" + id),
+        ...(handoff ? { freshContext: true } : {}),
+        messageId: MessageId.make(id),
+        createdBy: "agent",
+        creationSource: "server",
+        text: name,
+        modelSelection,
+        attachments: [],
+        dispatchMode: { type },
+      });
+    }
     yield* orchestrator.dispatch({
       type: "message.dispatch",
-      ...(name === SERVER_START_CUT && type === "start_immediately"
+      ...(write || (name === SERVER_START_CUT && type === "start_immediately")
         ? { createdBy: "agent", creationSource: "server" }
         : { createdBy: "user", creationSource: "web" }),
       commandId: CommandId.make(`${threadId}:${type}`),
       threadId,
-      messageId: MessageId.make(`${threadId}:${type}`),
+      messageId: MessageId.make(
+        write ? handoffWriteIds(threadId, "source").messageId : `${threadId}:${type}`,
+      ),
       text: type,
       attachments: [],
       modelSelection,
@@ -176,10 +198,13 @@ const queuedThread = Effect.fn(function* (name: string) {
     });
   }
   const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+  if (handoff || name === "z idle") {
+    expect(runs.map((run) => run.status)).toEqual(["starting", "queued", "queued"]);
+  }
   return {
     threadId,
     first: runs.find((run) => run.status === "starting")!,
-    queued: runs.find((run) => run.status === "queued")!,
+    queued: runs.find((run) => run.userMessageId === `${threadId}:queue_after_active`)!,
   };
 });
 
@@ -217,6 +242,9 @@ const savedAtStop: Record<
   "queued two days ago": ({ first }, now) => [
     { ...first, status: "completed", startedAt: now, completedAt: now },
   ],
+  "handoff pending": ({ first }, now) => [
+    { ...first, status: "completed", startedAt: now, completedAt: now },
+  ],
   // Last in the order the threads are read, so once it starts the others were decided.
   "z idle": ({ first }, now) => [
     { ...first, status: "completed", startedAt: now, completedAt: now },
@@ -224,6 +252,36 @@ const savedAtStop: Record<
 };
 
 describe("QueuedRunsAtReady", () => {
+  it.each([
+    { extra: [] },
+    {
+      extra: [
+        { delegatedCompletion: { generation: 1 } },
+        { notification: { source: { kind: "background_task" } } },
+      ],
+    },
+  ])(
+    "puts people ahead of agents and schedules with or without older results (%#)",
+    ({ extra }) => {
+      const person = { createdBy: "user", creationSource: "web" };
+      const messages = [
+        ...extra,
+        { createdBy: "agent" },
+        { ...person, scheduledTaskId: "timer" },
+        person,
+        person,
+      ].map((fields, index) => ({ ...fields, id: String(index) }));
+      const runs = messages.map(({ id }, ordinal) => ({
+        ordinal,
+        userMessageId: id,
+        status: "queued",
+        requestedAt: DateTime.makeUnsafe(0),
+      }));
+      const order = queuedRunsInDeliveryOrder({ messages, runs } as never);
+      expect(order).toEqual([...runs.slice(-2), ...runs.slice(0, -2)]);
+    },
+  );
+
   it.effect.each(["crash", "clean stop"] as const)(
     "after a %s, starts the queue that only the restart held and leaves the others held",
     (stop) =>
@@ -232,6 +290,7 @@ describe("QueuedRunsAtReady", () => {
         const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
         const eventSink = yield* EventSink.EventSinkV2;
         const locks = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
         const old = yield* queuedThread("queued two days ago");
         yield* TestClock.adjust("2 days");
         const threads = new Map([["queued two days ago", old]]);
@@ -244,17 +303,28 @@ describe("QueuedRunsAtReady", () => {
           const now = yield* DateTime.now;
           for (const [name, thread] of threads) {
             const runs = savedAtStop[name]!(thread, now);
-            yield* eventSink.write({
-              events: runs.map((run, index) => ({
+            for (const [index, run] of runs.entries()) {
+              const event = {
                 id: EventId.make(`${thread.threadId}:saved:${index}`),
-                type: run.id.endsWith(":other") ? "run.created" : "run.updated",
                 threadId: thread.threadId,
                 runId: run.id,
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
                 payload: run,
-              })),
-            });
+              };
+              // A new server sees the completed turn in its projection. Re-emitting it here
+              // lets the old server's releaseUnattendedHolds run after recovery and start
+              // the agent report (or handoff) independently of the startup queue.
+              if (run.status === "completed" && run.id === thread.first.id) {
+                yield* projections.apply({ ...event, type: "run.updated" });
+              } else {
+                yield* eventSink.write({
+                  events: [
+                    { ...event, type: run.id.endsWith(":other") ? "run.created" : "run.updated" },
+                  ],
+                });
+              }
+            }
           }
           if (stop === "clean stop") yield* recovery.reconcile("shutdown");
           yield* recovery.recover;
@@ -269,7 +339,8 @@ describe("QueuedRunsAtReady", () => {
           Stream.filter(
             ({ event }) =>
               event.type === "run.updated" &&
-              event.payload.id === idle.queued.id &&
+              (event.payload.id === idle.queued.id ||
+                event.payload.userMessageId === "older-agent") &&
               event.payload.status === "starting",
           ),
           Stream.runHead,
@@ -278,6 +349,21 @@ describe("QueuedRunsAtReady", () => {
         const held: Array<string> = [];
         for (const [name, { threadId, queued }] of threads) {
           const { runs } = yield* orchestrator.getThreadRecords(threadId, ["runs"]);
+          if (name === "handoff pending") {
+            expect(runs.map((run) => [run.userMessageId, run.status])).toEqual([
+              [handoffWriteIds(threadId, "source").messageId, "completed"],
+              [HANDOFF_MESSAGE_PREFIX + threadId + ":source", "queued"],
+              [queued.userMessageId, "queued"],
+            ]);
+            const { messages } = yield* orchestrator.getThreadRecords(threadId, ["messages"]);
+            const pending = queuedRunsInDeliveryOrder({ runs, messages });
+            expect(pending.map((run) => [run.userMessageId, run.queueHeld])).toEqual([
+              [HANDOFF_MESSAGE_PREFIX + threadId + ":source", true],
+              [queued.userMessageId, true],
+            ]);
+          }
+          if (name === "z idle")
+            expect(runs.find((run) => run.userMessageId === "older-agent")?.status).toBe("queued");
           const run = runs.find((candidate) => candidate.id === queued.id)!;
           if (run.status === "queued" && run.queueHeld === true) held.push(name);
         }
@@ -435,8 +521,9 @@ describe("a held queue (threadQueueGate.ts)", () => {
     Effect.flatMap(Orchestrator.OrchestratorV2, (orchestrator) =>
       orchestrator.dispatch({
         type: "message.dispatch",
-        createdBy: "user",
-        creationSource: "web",
+        ...(name === "person"
+          ? { createdBy: "user", creationSource: "web" }
+          : { createdBy: "agent", creationSource: "server" }),
         commandId: CommandId.make(`${threadId}:${name}`),
         threadId,
         messageId: MessageId.make(name),
@@ -525,13 +612,13 @@ describe("a held queue (threadQueueGate.ts)", () => {
           Stream.filter(
             ({ event }) =>
               event.type === "run.updated" &&
-              event.payload.userMessageId === "wake" &&
+              event.payload.userMessageId === "person" &&
               event.payload.status === "starting",
           ),
           Stream.runHead,
         );
         run = yield* runsByMessage;
-        expect(run("person").status).toBe("queued");
+        expect(run("wake").status).toBe("queued");
         expect(decided).toEqual([run("turn").id]);
       }).pipe(Effect.scoped, Effect.provide(layerRuntime)),
   );

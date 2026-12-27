@@ -212,6 +212,34 @@ it.effect(
     }).pipe(Effect.provide(NodeServices.layer)),
 );
 
+it.effect(
+  "a typed send wins the gap before the run-end reaction starts an older agent message",
+  () =>
+    Effect.gen(function* () {
+      const threadId = ThreadId.make("thread:between-turns");
+      const orchestrator = yield* Orchestrator.OrchestratorV2;
+      yield* quietThread(threadId, () =>
+        orchestrator
+          .dispatch({
+            type: "message.dispatch",
+            commandId: CommandId.make("agent-send"),
+            threadId,
+            messageId: MessageId.make("agent"),
+            text: "A background task finished",
+            attachments: [],
+            dispatchMode: { type: "queue_after_active" },
+            createdBy: "agent",
+            creationSource: "server",
+          })
+          .pipe(Effect.asVoid),
+      );
+      yield* send(threadId, "second");
+      const after = yield* runs(threadId);
+      assert.equal(after.find((run) => run.userMessageId === "agent")?.status, "queued");
+      assert.equal(after.find((run) => run.userMessageId.endsWith(":second"))?.status, "starting");
+    }).pipe(Effect.provide(layerTest)),
+);
+
 it.effect("a user message that lands before the check wins and nothing is lost", () =>
   Effect.gen(function* () {
     const threadId = ThreadId.make("thread:handoff-race");

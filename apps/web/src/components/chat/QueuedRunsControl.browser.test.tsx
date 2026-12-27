@@ -222,7 +222,12 @@ it("keeps the send shortcut without sending while editing the first queued messa
   expect(state.commandCalls).toBe(0);
 
   await screen.rerender(<QueuedRunsControl {...baseProps} ref={ref} editingRunId={secondRunId} />);
+  const response = Promise.withResolvers<void>();
+  state.commandResult = response.promise;
+  await page.getByRole("button", { name: "Send now" }).click();
+  expect(page.getByRole("status").element().textContent).toContain("Waiting for the server");
   await act(async () => {
+    response.resolve();
     expect(ref.current?.steerNext(false)).toBe(true);
   });
   expect(state.commandCalls).toBe(1);
