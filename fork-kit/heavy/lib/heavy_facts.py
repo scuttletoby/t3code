@@ -270,6 +270,20 @@ def agent_scopes(manager, errors=None):
     return sorted(scopes), box, notes
 
 
+def waiter_notes(t, installed):
+    """#2886: notes on waiting ticket t: its heavy runs another kit than the one installed now (a ticket of a kit
+    before #2886 names none), or its capacity check gives an error instead of an answer."""
+    what = f'waiting job {str(t.get("kind"))[:40]} (pid {t.get("pid")})'
+    kit = t.get('kit')
+    out = []
+    if kit != installed:
+        name = os.path.basename(kit)[:64] if isinstance(kit, str) else None
+        out.append(f'{what} runs {f"kit {name}" if name else "an older kit"}, not the one installed now')
+    if isinstance(t.get('checkError'), str) and t['checkError']:
+        out.append(f'{what}: its capacity check gives an error, not an answer: {t["checkError"][:300]}')
+    return out
+
+
 def tickets(queue_dir):
     """heavy's live tickets, read only: a ticket no heavy holds is skipped (heavy itself removes it), a live one
     that cannot be read is an admitted job of an unknown kind."""
@@ -2290,11 +2304,13 @@ def read_machine(rule, where, carry, now):
     unknown_job_mb = None if rule['kinds'][unknown_job].get('plusDeclared') else \
         cr.cost_of(rule, unknown_job, kind_learned(rule, learned, unknown_job, unknown_job), None)['mb']
     pieces, running, waiting, owners, ticketed, empty, orphaned = [], 0, 0, {}, set(), [], []
+    installed = kit_load.installed_kit(__file__)
     for t in tickets(where['queueDir']):
         if isinstance(t.get('scope'), str):
             ticketed.add(t['scope'])
         if t['state'] == 'waiting':
             waiting += 1
+            notes += waiter_notes(t, installed)
             continue
         running += 1
         scope = t.get('scope')
@@ -3646,6 +3662,13 @@ def checked(heavy, kind=None, mb=None, fresh=False, timeout=ANSWER_SECONDS, step
     if note and d is not None and isinstance(d.get('notes'), list):     # another script's object may have none
         d['notes'].append(note)
     return verdict, held or why, d
+
+
+def installed_heavy():
+    """bin/heavy of the kit installed now (kit_load.installed_kit), read again at each call (#2886): heavy's capacity
+    check asks it, so a job that waits while a newer kit is installed asks the kit in use, which knows every key of
+    the machine file, keeping its own ticket and place."""
+    return os.path.join(kit_load.installed_kit(__file__), 'bin', 'heavy')
 
 
 def ready(hq, slice_name=None):
