@@ -1227,6 +1227,19 @@ class EfficiencyDone(Check):
                 'pageInfo': {{'hasNextPage': False, 'endCursor': None}}, 'nodes': nodes}}}}}}))
         """)
 
+    def test_owner_questions_are_not_efficiency_work(self):
+        gh = self.fake_gh([
+            dict(self.issue(41), labels={'nodes': [{'name': 'status:needs-owner-decision'}]}),
+            dict(self.issue(42), title="Approve #37's changes to the queue?"),
+            dict(self.issue(43), title='Why does the queue read each job twice?'),
+        ])
+        found = self.run_check('efficiency-done', {'labels': ['area:speed']}, gh=gh)
+        self.assertEqual([(f['id'], f['where']) for f in found],
+                         [('efficiency-done.not-merged', '#43'), ('efficiency-done.summary', '')])
+        self.assertIn('0 done of 1 closed', found[-1]['text'])
+        with open(self.calls) as f:
+            self.assertIn('labels(', json.loads(f.readline())[3])
+
     def test_closed_efficiency_issues_must_be_merged_installed_here_and_enforced(self):
         guard = 'Enforced by: `fork-kit/kit-a/tests/guard.test.py`'
         later = self.commit('fork-kit/kit-a/tool', 'v3')     # merged after the release this machine runs
@@ -1350,6 +1363,32 @@ class MachineTools(Check):
         self.assertIn(('machine-tools.source-unreadable', self.HOME + '/src/none'),
                       self.found(sources=[self.HOME + '/src/none'], **scan))
         self.run_check('machine-tools', {'sources': 'x'}, code=1)
+
+    def test_project_install_list_identifies_a_renamed_copy_even_after_drift(self):
+        path = '/usr/local/bin/queue'
+        opts = {'scan': ['/usr/local/bin'], 'installHost': 'example'}
+        self.write(path, 'old')
+        Check.write(self, 'tools/job.py', 'new')
+        Check.write(self, 'tools/installed.tsv', f'example {path} file:tools/job.py\nother {path} file:tools/other.py\n')
+        self.git(self.root, 'init', '-q')
+        self.git(self.root, 'add', 'tools')
+        self.git(self.root, 'commit', '-qm', 'tools')
+        Check.write(self, 'tools/job.py', 'old')   # compare against HEAD
+        listed = dict(opts, installList='tools/installed.tsv')
+        drift, = self.run_check('machine-tools', listed)
+        self.assertEqual((drift['id'], drift['where']), ('machine-tools.drift', path))
+        self.assertIn('install it again from the committed file', drift['fix'])
+        self.write(path, 'new')
+        self.assertEqual(self.found(**listed), [])
+        self.assertEqual(self.found(**opts), [('machine-tools.no-source', path)])
+        Check.write(self, 'installed.tsv', f'example {path} file:tools/job.py\n')
+        self.assertEqual(self.found(**opts), [])
+        Check.write(self, 'installed.tsv', '')
+        self.assertEqual(self.found(**opts), [('machine-tools.no-source', path)])
+        Check.write(self, 'installed.tsv', 'example /bad nonsense\n')
+        self.assertIn('machine-tools.install-list', self.ids(self.run_check('machine-tools', opts)))
+        missing = dict(opts, installList='gone')
+        self.assertIn('machine-tools.install-list', self.ids(self.run_check('machine-tools', missing)))
 
     def test_drift_matches_a_name_only_at_the_top_of_a_sources_folder(self):
         """#1283 code lens: a common name (install) deeper in a sources folder is an unrelated file, not the one a
