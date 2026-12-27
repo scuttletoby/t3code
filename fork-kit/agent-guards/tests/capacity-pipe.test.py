@@ -6,7 +6,7 @@ second check. Its settings entry (missing hook, failed hook) is tested in wiring
 
   python3 -I -B fork-kit/agent-guards/tests/capacity-pipe.test.py
 """
-import io, json, os, shutil, subprocess, sys, tempfile, time, unittest
+import io, json, os, select, shutil, subprocess, sys, tempfile, time, unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -286,21 +286,83 @@ NOT_COVERED = [
 ]
 
 
+DETACHED = [
+    'setsid ./cleanup',
+    'LOG=x env -u OLD nice -n 10 /usr/bin/setsid -f sh plan.sh </dev/null >log 2>&1',
+    'nohup ./cleanup >>log 2>&1 & echo $!',
+    'nohup ./cleanup | tee log &',
+    'nohup job && report &',
+    'run & disown -h %1',
+    "bash -lc 'exec nohup job &'",
+    "bash <<'END'\nsetsid ./cleanup\nEND",
+    'systemd-run --user --unit=other true && setsid job',
+    "systemd-run --user true; echo $(setsid job)",
+]
+
+
 class Reads(unittest.TestCase):
+    def test_only_detached_launches_on_systemd(self):
+        with mock.patch.object(os.path, 'isdir', return_value=False):
+            for cmd in DETACHED:
+                self.assertIsNone(G.refusal(cmd), cmd)
+        with mock.patch.object(os.path, 'isdir', return_value=True):
+            for cmd in DETACHED:
+                self.assertIn(G.EXAMPLE, G.refusal(cmd), cmd)
+            for cmd in ('nohup job &>log && echo done', 'nohup job; next &', 'command -v setsid', 'setsid --help',
+                        'echo setsid bash -c "disown"', 'rg "nohup .* &|setsid|disown" file', 'echo ok # disown',
+                        "cat <<'END'\nsetsid job\nnohup job &\ndisown\nEND", 'git commit -m "setsid job"',
+                        'env systemd-run --user --unit=cleanup --collect setsid job',
+                        "systemd-run --user --unit cleanup sh -c 'nohup job & disown'",
+                        "systemd-run --user sh <<'END'\nsetsid job\nEND"):
+                self.assertIsNone(G.refusal(cmd), cmd)
+            self.assertIn('LAST command', G.refusal("systemd-run --user sh -c 't3-capacity 1 | cat'"))
+
+    def test_recommended_service_survives_stopping_its_launch_scope(self):
+        with mock.patch.object(os.path, 'isdir', return_value=True):
+            example = G.refusal('setsid job').splitlines()[-1]
+            self.assertIsNone(G.refusal(example))
+            self.assertIn('systemd-run --user --unit=', example)
+            self.assertIn('--collect', example)
+            subprocess.run(['sh', '-n', '-c', example], check=True, timeout=10)
+        if not os.path.exists(os.path.join(os.environ.get('XDG_RUNTIME_DIR', '/nonexistent'), 'systemd/private')):
+            return  # No user manager on this host. The parser and hook tests still run.
+        ctl = ['systemctl', '--user']
+        with tempfile.TemporaryDirectory(prefix='guard-session-') as tmp:
+            scope = os.path.basename(tmp) + '.scope'
+            # The shell reports its PID only once --service-type=exec has started the service.
+            cmd = ['systemd-run', '--user', '--scope', '--quiet', '--unit=' + scope,
+                   'sh', '-ec', example + '\necho $$\nexec sleep 60']
+            with subprocess.Popen(cmd, cwd=tmp, stdout=subprocess.PIPE, text=True) as session:
+                units = [scope]
+                try:
+                    self.assertTrue(select.select([session.stdout], [], [], 15)[0])
+                    pid = int(session.stdout.readline())
+                    service = f'agent-job-{pid}.service'
+                    units.append(service)
+                    subprocess.run(ctl + ['is-active', '--quiet', scope], check=True, timeout=10)
+                    subprocess.run(ctl + ['stop', scope], check=True, timeout=10)
+                    session.wait(timeout=10)
+                    subprocess.run(ctl + ['is-active', '--quiet', service], check=True, timeout=10)
+                    self.assertTrue(os.path.isfile(os.path.join(tmp, 'job.log')))
+                finally:
+                    subprocess.run(ctl + ['stop', *units], stderr=subprocess.DEVNULL, timeout=10)
+                    if session.poll() is None:
+                        session.kill()
+
     def test_a_pipe_out_of_t3_capacity_is_refused(self):
         for cmd in REFUSED:
             with self.subTest(cmd):
-                self.assertTrue(G.piped(cmd))
+                self.assertTrue(G.refusal(cmd))
 
     def test_everything_else_passes(self):
         for cmd in ALLOWED:
             with self.subTest(cmd):
-                self.assertFalse(G.piped(cmd))
+                self.assertFalse(G.refusal(cmd))
 
     def test_what_it_does_not_cover_passes(self):
         for cmd in NOT_COVERED:
             with self.subTest(cmd):
-                self.assertFalse(G.piped(cmd))
+                self.assertFalse(G.refusal(cmd))
 
     def test_a_refused_command_stays_refused_inside_every_carrier(self):
         """Each refused one-line command again, as shell text: in $(..), in a ( ) group, in bash -c with both quotes."""
@@ -310,7 +372,7 @@ class Reads(unittest.TestCase):
             for form in ('echo "$(%s)"', 'x=$(%s) && y', '( %s )', '{ %s; }', "bash -c '%s'", 'bash -c "%s"',
                          "heavy bash -lc '%s'", "eval '%s'", 'true && %s', "bash <<'EOF'\n%s\nEOF"):
                 with self.subTest(form % cmd):
-                    self.assertTrue(G.piped(form % cmd))
+                    self.assertTrue(G.refusal(form % cmd))
 
     def test_an_allowed_command_stays_allowed_inside_every_carrier(self):
         for cmd in ALLOWED:
@@ -319,7 +381,7 @@ class Reads(unittest.TestCase):
             for form in ('echo "$(%s)"', 'x=$(%s) && y', "bash -c '%s'", 'bash -c "%s"', 'true && %s',
                          "bash <<'EOF'\n%s\nEOF", "cat <<'EOF'\n%s\nEOF"):
                 with self.subTest(form % cmd):
-                    self.assertFalse(G.piped(form % cmd))
+                    self.assertFalse(G.refusal(form % cmd))
 
     def test_the_real_shell_agrees_on_what_hides_the_status(self):
         """The rule's reason, on a real sh with a fake t3-capacity that answers NOT OK: every refused sample form runs
@@ -342,7 +404,7 @@ class Reads(unittest.TestCase):
             with self.subTest(cmd):
                 out = subprocess.run(['/bin/sh', '-c', cmd], env=env, capture_output=True, text=True, timeout=60).stdout
                 self.assertEqual('RAN' in out, hidden, out)
-                self.assertEqual(bool(G.piped(cmd)), hidden)
+                self.assertEqual(bool(G.refusal(cmd)), hidden)
         bash = shutil.which('bash')
         if bash:   # the keyword `time` before a group is bash's (sh has no such keyword)
             for cmd, hidden in {'time { t3-capacity 2048; } | tail -1 && echo RAN': True,
@@ -351,17 +413,17 @@ class Reads(unittest.TestCase):
                 with self.subTest(cmd):
                     out = subprocess.run([bash, '-c', cmd], env=env, capture_output=True, text=True, timeout=60).stdout
                     self.assertEqual('RAN' in out, hidden, out)
-                    self.assertEqual(bool(G.piped(cmd)), hidden)
+                    self.assertEqual(bool(G.refusal(cmd)), hidden)
 
     def test_deep_or_long_text_is_read_in_time_and_never_crashes(self):
         deep = '$(' * 3000 + 't3-capacity 1 | tail' + ')' * 3000
-        self.assertFalse(G.piped(deep), 'past 40 levels it stops reading: allowed, said in the docstring')
-        self.assertTrue(G.piped('$(' * 30 + 't3-capacity 1 | tail' + ')' * 30))
+        self.assertFalse(G.refusal(deep), 'past 40 levels it stops reading: allowed, said in the docstring')
+        self.assertTrue(G.refusal('$(' * 30 + 't3-capacity 1 | tail' + ')' * 30))
         start = time.monotonic()
-        self.assertTrue(G.piped('echo ' + 'word "q $x" \'s\' ; ' * 20000 + 't3-capacity 1 | tail'))
-        self.assertFalse(G.piped('(' * 50000 + 't3-capacity 1' + ')' * 50000))
-        self.assertFalse(G.piped('"' + 't3-capacity | ' * 50000))
-        self.assertTrue(G.piped('echo ' + '$(x) `y` "$(z)" <(w) ' * 20000 + '; t3-capacity 1 | tail'))
+        self.assertTrue(G.refusal('echo ' + 'word "q $x" \'s\' ; ' * 20000 + 't3-capacity 1 | tail'))
+        self.assertFalse(G.refusal('(' * 50000 + 't3-capacity 1' + ')' * 50000))
+        self.assertFalse(G.refusal('"' + 't3-capacity | ' * 50000))
+        self.assertTrue(G.refusal('echo ' + '$(x) `y` "$(z)" <(w) ' * 20000 + '; t3-capacity 1 | tail'))
         self.assertLess(time.monotonic() - start, 60)  # a quadratic read of these inputs takes far longer
 
     def test_broken_shell_text_is_read_without_a_crash(self):
@@ -370,8 +432,8 @@ class Reads(unittest.TestCase):
                     "t3-capacity $'", '| t3-capacity', 't3-capacity |', 't3-capacity &>', ';;;((()))&&&|||t3-capacity',
                     'case t3-capacity in', 't3-capacity\x00|x', 'bash -c', 'eval', 'ssh t3-capacity', 'sudo -u'):
             with self.subTest(cmd):
-                G.piped(cmd)   # any answer; no exception
-                G.piped(cmd + ' | tail')
+                G.refusal(cmd)   # any answer; no exception
+                G.refusal(cmd + ' | tail')
 
 
 class Hook(unittest.TestCase):
@@ -390,6 +452,17 @@ class Hook(unittest.TestCase):
         for said in ('`t3-capacity N && <cmd>`', 'LAST command', 'Every pipe out of t3-capacity is refused',
                      'nothing needs it'):
             self.assertIn(said, r.stderr)
+
+    def test_detach_hook_on_this_host(self):
+        for cmd in DETACHED:
+            with self.subTest(cmd):
+                r = self.bash(cmd)
+                if os.path.isdir('/run/systemd/system'):
+                    self.assertEqual((r.returncode, r.stdout), (2, ''))
+                    self.assertIn(G.EXAMPLE, r.stderr)
+                    self.assertIn('heavy', r.stderr)
+                else:
+                    self.assertEqual((r.returncode, r.stdout, r.stderr), (0, '', ''))
 
     def test_allowed_is_exit_0_and_silent(self):
         for cmd in ('t3-capacity 2048 && heavy ./gradlew build', 'ls -la', 'grep t3-capacity x | head', ''):

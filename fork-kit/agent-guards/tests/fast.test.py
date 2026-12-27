@@ -64,9 +64,9 @@ class CapacityContractTest(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 if fast.capacity_pipe(event(cmd), {}):
                     n += 1
-                    self.assertIsNone(g.piped(cmd), cmd)
+                    self.assertIsNone(g.refusal(cmd), cmd)
         self.assertGreater(n, 50)
-        for cmd in CAP.REFUSED:
+        for cmd in CAP.REFUSED + CAP.DETACHED:
             cmd = cmd if isinstance(cmd, str) else cmd[0]
             self.assertFalse(fast.capacity_pipe(event(cmd), {}), cmd)
         self.assertTrue(fast.capacity_pipe(event('t3-capacity 1 | tail', 'Read'), {}))
