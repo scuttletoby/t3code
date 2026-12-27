@@ -121,6 +121,7 @@ SPEC = {
     'quietWaitSeconds': (int, 7200, _quiet_wait),    # how long to wait for a quiet point, then give up
     'stopLimitSeconds': (int, 1800, _positive),      # longest T3 stays stopped for a copy; then it starts again
     'rehearsalMaxAgeHours': (int, 72, _positive),    # switch refuses a rehearsal older than this
+    'keepStaged': (int, None, _not_negative),       # extra releases after rollback pins; absent disables cleanup
     'keepCopies': (int, 1, _at_least_one),           # known-good copies kept for rollback (prune.py)
 }
 # Optional shared top-level "disk" section of the machine file: one reserve shared across kits on the host.
@@ -146,7 +147,7 @@ class Config:
             raise machine_file.MachineFileError(f'{where}: "targetVersion" is missing (only a machine that follows '
                                                 'releases, with releaseBaseUrl, may leave it out)')
         self.home = os.path.normpath(values['home'])
-        self.target_version = values['targetVersion']
+        self.pinned_version = self.target_version = values['targetVersion']
         self.target_asked = False  # True once a command named its target (with_target)
         self.release_base_url = values['releaseBaseUrl']
         self.stage_dir = os.path.normpath(values['stageDir'])
@@ -163,6 +164,7 @@ class Config:
         self.quiet_wait_seconds = values['quietWaitSeconds']
         self.stop_limit_seconds = values['stopLimitSeconds']
         self.rehearsal_max_age_hours = values['rehearsalMaxAgeHours']
+        self.keep_staged = values['keepStaged']
         self.keep_copies = values['keepCopies']
         for key in OWN_FOLDERS:
             if _inside(values[key], self.home):
