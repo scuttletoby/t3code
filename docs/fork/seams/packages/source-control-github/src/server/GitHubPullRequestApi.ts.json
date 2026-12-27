@@ -5,13 +5,8 @@
     "| { readonly requiresLinearHistory?: boolean | undefined }",
     "| null",
     "| undefined;",
-    "...pullRequestChecksFromContexts(all.contexts, core.requiredChecks),"
-  ],
-  "announced": {
-    "since": "2026-12-27",
-    "added": [
-      "// Revalidate each approval page with the same credential as the original read.",
-      "const restRead = revalidatedRestRead;"
-    ]
-  }
+    "...pullRequestChecksFromContexts(all.contexts, core.requiredChecks),",
+    "// Revalidate each approval page with the same credential as the original read.",
+    "const restRead = revalidatedRestRead;"
+  ]
 }
