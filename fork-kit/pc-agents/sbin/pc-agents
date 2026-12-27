@@ -20,7 +20,7 @@ an unprivileged user (fork-kit/pc-agents/README.md).
   pc-agents give-way                       as root, started by the PC's reporter (fork-kit/pc-in-use): with giveWay on,
                                            reads on stdin whether someone uses the PC and caps T3's unit meanwhile
 Standard library only."""
-import contextlib, fcntl, io, json, os, re, shutil, signal, stat, sys, tarfile, time, zlib
+import contextlib, fcntl, io, json, os, re, select, shutil, signal, stat, sys, tarfile, time, zlib
 
 HERE = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 LIB = os.path.join(HERE, 'lib')
@@ -566,6 +566,8 @@ def setup(source, sha):
         with open(os.path.join(installed, dst) if source is None else os.path.join(source, src), 'rb') as f:
             put(f'{version}/{dst}', f.read(), mode)
     put(f'{k.OPT}/current', sha, None, link=True)
+    if c['platform'] == 'wsl2' and (k.lstat(k.PENDING) or not c['giveWay']):
+        retire_give_way(c)
     done = k.record()
     # the reporter's, the cleanup's and the VM memory files: T3 does not run with them (no restart for them)
     quiet = {*k.report_files(c), *k.cleanup_files(c), *k.vm_files(c)}
@@ -1115,16 +1117,68 @@ def fleet_walls(c):
                          if w not in k.UNIT_WALLS]
 
 
+def give_way_readers():
+    """The reporter has always used the same command, including on kits that predate this check. Pin the process
+    before checking the exact shebang, arguments and owner so a reused PID cannot receive the signal."""
+    script = k.ROOT + k.OPT + '/current/sbin/pc-agents'
+    command = b'/usr/bin/python3\0-I\0' + os.fsencode(script) + b'\0give-way\0'
+    for pid in os.listdir('/proc'):
+        if not pid.isdecimal():
+            continue
+        proc = '/proc/' + pid
+        fd = None
+        try:
+            if os.stat(proc).st_uid != k.OWNER:
+                continue
+            fd = os.pidfd_open(int(pid))
+            with open(proc + '/cmdline', 'rb') as f:
+                if f.read(len(command) + 1) != command:
+                    continue
+            if os.stat(proc).st_uid == k.OWNER and os.path.samefile(proc + '/root', '/') and \
+                    os.readlink(proc + '/exe').removesuffix(' (deleted)') == os.path.realpath('/usr/bin/python3'):
+                yield fd
+        except (FileNotFoundError, ProcessLookupError):
+            pass   # already gone
+        finally:
+            if fd is not None:
+                os.close(fd)
+
+
+def retire_give_way(c):
+    """Only after current points to the complete kit. A pending switch is retried even if the link already changed."""
+    for fd in give_way_readers():
+        receiver = pc_in_use.Receiver(k.ROOT + k.IN_USE)
+        with receiver.locked():
+            # TERM runs the old receiver's finally, writing unknown and capping T3. Keep the last whole report
+            # instead. Allow a free PC the sender's 120 s backoff and two 15 s sends before declaring it silent.
+            rec = receiver.before()
+            state, _ = pc_in_use.meaning(rec, receiver.wall(), receiver.boot(), receiver.boot_id)
+            if c['giveWay'] and state == pc_in_use.FREE:
+                rec['stale'] = pc_in_use.STALE_S + 150
+                put(k.IN_USE, json.dumps(rec), 0o600, restart=False)
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                continue
+            poll = select.poll()
+            poll.register(fd, select.POLLIN)
+            poll.poll()
+    if not c['giveWay'] and k.lstat(k.IN_USE) and (why := k.give_way(c)):
+        say(why)
+
+
 def give_way():
     """The reporter's connection into this distro: each line is written down and applied. The machine file is read again
     each time, so turning giveWay off holds for a connection that is open."""
     def apply():
         try:
-            why = k.give_way(k.config())
+            c = k.config()
+            why = k.give_way(c)
         except machine_file.MachineFileError as e:
-            why = str(e)
+            return say(str(e))
         if why:
             say(why)
+        return bool(c['giveWay'])
     if not k.ROOT and os.geteuid() != 0:
         return say('run this as root') or 2
     try:
