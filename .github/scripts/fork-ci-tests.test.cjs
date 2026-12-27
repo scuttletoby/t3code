@@ -47,7 +47,7 @@ const {
   judge,
   prChanges,
   expectedSeconds,
-  shadowPlan,
+  moves,
   slowNote,
   findTests,
   presentTests,
@@ -513,29 +513,19 @@ test("shards split the files by weight, heaviest first onto the lightest shard, 
   assert.deepEqual(shard(["a.test.sh"], entries, 2, 2), []);
 });
 
-test("shadow placement starts with the scripts' load, charges pins and breaks ties toward tooling", () => {
+test("placement starts with the scripts' load, charges pins and breaks ties toward tooling", () => {
   const entries = readList(
     "a.test.sh ~20s\nb.test.sh ~8s\nc.test.sh ~5s\nd.test.sh\nscript.test.sh ~10s",
   );
   const files = ["a.test.sh", "b.test.sh", "c.test.sh", "d.test.sh"];
   // d goes first (unknown, 10 s), a ties, b is pinned even though workflows is lighter.
-  const split = shadowPlan(files, ["script.test.sh"], entries, (f) => f !== "b.test.sh");
-  assert.deepEqual(split, {
-    tooling_tests: {
-      files: ["d.test.sh", "a.test.sh", "b.test.sh"],
-      currentSeconds: 20,
-      shadowSeconds: 20,
-    },
-    workflows: { files: ["script.test.sh", "c.test.sh"], currentSeconds: 10, shadowSeconds: 10 },
-    pinned: ["b.test.sh"],
-  });
   assert.deepEqual(
-    shadowPlan([], [], [], () => false),
-    {
-      tooling_tests: { files: [], currentSeconds: 0, shadowSeconds: 0 },
-      workflows: { files: [], currentSeconds: 0, shadowSeconds: 0 },
-      pinned: [],
-    },
+    moves(files, ["script.test.sh"], entries, (f) => f !== "b.test.sh"),
+    ["c.test.sh"],
+  );
+  assert.deepEqual(
+    moves([], [], [], () => false),
+    [],
   );
 });
 
@@ -2526,7 +2516,11 @@ test("both jobs execute the shared split exactly once, including unmapped tests 
   const own = "fork-kit/own.test.py";
   const body = 'echo "ok one"\n' + END(1);
   const digest = require("node:crypto").createHash("sha256").update(body).digest("hex");
+  const sha = "a".repeat(40);
   const tests = {
+    ".git/HEAD": sha + "\n",
+    ".git/refs/heads/main": sha + "\n",
+    ".git/objects/info/packs": "",
     [kit]: body,
     [action]: body,
     [unmapped]: body + "# changed\n",
@@ -2551,6 +2545,9 @@ test("both jobs execute the shared split exactly once, including unmapped tests 
   const split = {
     v: 1,
     attempt: 1,
+    sha,
+    run_id: "4242",
+    own: [own + " --run only T"],
     selection: JSON.stringify(selection),
     mode: "balanced",
     ordinary: [kit, action, unmapped, script, "fork-ci/other.test.sh"].sort(),
@@ -2585,11 +2582,14 @@ test("both jobs execute the shared split exactly once, including unmapped tests 
     [...observe("tooling_tests", "1", fixed), ...observe("workflows", "1", fixed)].sort(),
   );
   for (const bad of [
+    undefined,
     null,
     { ...split, moved: [unmapped] },
     { ...split, ordinary: [] },
     { ...split, selection: "all" },
     { ...split, attempt: 3 },
+    { ...split, sha: "b".repeat(40) },
+    { ...split, run_id: "4243" },
   ]) {
     const { run, cleanup } = runRecording(tests, parts, list, {
       GITHUB_JOB: "tooling_tests",

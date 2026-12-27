@@ -4176,7 +4176,8 @@ RECORDS_VAR, RECORDS_DIR = "FORK_CI_TEST_RECORDS", "${{ runner.temp }}/fork-test
 # A runner step also always takes the Changes job's tooling selection (#1390; fork-ci-result checks each record against
 # it, so a step with another value turns the run red, never green).
 SELECT_VAR, SELECT_VALUE = "FORK_CI_TEST_SELECT", "${{ needs.changes.outputs.tooling }}"
-STEP_ENV = {"FORK_CI_TEST_SHARD": "${{ matrix.shard }}/${{ strategy.job-total }}", RECORDS_VAR: RECORDS_DIR,
+SPLIT_VAR, SPLIT_VALUE = "FORK_CI_TEST_SPLIT", "${{ needs.changes.outputs.split }}"
+STEP_ENV = {SPLIT_VAR: SPLIT_VALUE, "FORK_CI_TEST_SHARD": "${{ matrix.shard }}/${{ strategy.job-total }}", RECORDS_VAR: RECORDS_DIR,
             SELECT_VAR: SELECT_VALUE}
 STEP_IFS = {"matrix.shard == 1"}
 JOB_KEYS = {"name", "if", "needs", "runs-on", "timeout-minutes", "strategy", "permissions", "steps"}
@@ -4336,6 +4337,8 @@ def test_step_problems(step):
                 calls.append(found["parts"])
             if found["own"] is not None:
                 owns.append(found["own"])
+    if bool(calls) != (SPLIT_VAR in env):
+        problems.append("only the ordinary calls must take the shared tooling split")
     if (calls or owns) and env.get(RECORDS_VAR) != RECORDS_DIR:
         problems.append(f"calls the runner without env {RECORDS_VAR}: {RECORDS_DIR} (no records: fork-ci-result "
                         "would see none of its tests run)")
@@ -4409,7 +4412,12 @@ def quiet_problems(wf, tests=RUN_BY_HERE, own_runs=None):
                 problems.append(f"{where}: continue-on-error (its failure would pass)")
         if not any(is_test_step(st) for st in job_steps):
             continue
-        for key in sorted(set(job) - JOB_KEYS):
+        allowed = JOB_KEYS
+        if j in RUNNER_PARTS:
+            allowed = JOB_KEYS | {"outputs"}
+            if job.get("outputs") != {"record_attempt": "${{ github.run_attempt }}"}:
+                problems.append(f"{j}: missing the upload attempt")
+        for key in sorted(set(job) - allowed):
             problems.append(f"fork-tests.yml/{j}: {key}: is not allowed on a job with test steps (only "
                             f"{', '.join(sorted(JOB_KEYS))})")
         if job.get("if") not in JOB_IFS and job.get("if") != GATED_JOB_IFS.get(j):
@@ -4471,7 +4479,8 @@ RECORD_DOWNLOAD = {
     "with": {"pattern": "fork-test-records-*", "path": RECORDS_DIR},
 }
 RECORD_CHECK = "Require a record of every listed fork test"
-RECORD_CHECK_ENV = {"RECORDS": RECORDS_DIR, "RUN_ID": "${{ github.run_id }}",
+RECORD_CHECK_ENV = {"TOOLING_PREFIXES": " ".join(RUNNER_PARTS["tooling_tests"][0]),
+                    "RECORDS": RECORDS_DIR, "RUN_ID": "${{ github.run_id }}",
                     "RUN_ATTEMPT": "${{ github.run_attempt }}", "SHA": "${{ needs.changes.outputs.sha || github.sha }}",
                     # The tooling selection (#1390) and the jobs' results (a gated job skipped: no records wanted).
                     "TOOLING": "${{ needs.changes.outputs.tooling }}", "RESULTS": "${{ toJSON(needs) }}"}
@@ -4814,6 +4823,9 @@ QUIET_REFUSED = {
     "the fleet launcher's own run dropped": without_step("workflows", FLEET_TEST),
     "the owned-reads test's own run dropped": without_step("lint", "fork-owned-reads.test.py"),
     # the records not written or not uploaded,
+    "the kit call missing its split": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)["env"].pop(SPLIT_VAR),
+    "a per-job rollback": lambda jobs: test_step(jobs, "workflows", RUNNER)["env"].update(
+        FORK_CI_TEST_SPLIT="${{ vars.FORK_CI_TOOLING_BALANCE }}"),
     "the kit shards' runner step without the records folder": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)[
         "env"].pop(RECORDS_VAR),
     "the root test's own run without the records folder": lambda jobs: test_step(
@@ -5191,6 +5203,7 @@ def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", resu
         if tweak:
             tweak(folder)
         env = {"PATH": os.environ["PATH"], "RECORDS": str(folder), "RUN_ID": FIX_RUN, "RUN_ATTEMPT": str(attempt),
+               "TOOLING_PREFIXES": CHECK_STEP["env"]["TOOLING_PREFIXES"],
                "SHA": sha, "RECORD_JOBS": json.dumps(jobs), "TOOLING": tooling,
                "RESULTS": json.dumps(results or {}),
                "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "summary")}
@@ -5528,7 +5541,7 @@ def split_check(*, again_jobs=(), mutate=None, selection=None, fixed=False):
     kit["job"] = "tooling_tests"
     tooling = "all" if selection is None else json.dumps(selection)
     split = {"v": 1, "attempt": 1, "mode": "fixed" if fixed else "balanced", "selection": tooling,
-             "ordinary": files, "moved": [] if fixed else action["owed"]}
+             "sha": FIX_SHA, "run_id": FIX_RUN, "own": [], "ordinary": files, "moved": [] if fixed else action["owed"]}
     (kit if fixed else left)["results"] += action["results"]
     results = {"changes": {"result": "success", "outputs": {"split": json.dumps(split), "tooling": tooling}}}
     for job in jobs:

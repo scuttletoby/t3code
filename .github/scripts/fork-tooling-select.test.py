@@ -2,7 +2,7 @@
 """Tests of fork-tooling-select.py (#1390 tier 1): which fork tooling tests a pull request runs, one test per rule
 that runs every test, the gates of the tooling-only jobs, the map check (the trace check too), and the real map's
 cross-folder reads (each with a mutation that drops the read and must lose the catch). Run: python3 <this>."""
-import importlib.util, json, os, pathlib, re, shutil, subprocess, sys, tempfile, unittest
+import hashlib, importlib.util, json, os, pathlib, re, shutil, subprocess, sys, tempfile, unittest
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -437,6 +437,40 @@ class Selection(Fixture):
         # A rerun of the run reuses the Changes job's outputs; a new run of the same commit computes the same.
         first = self.picks(['fork-kit/beta/lib/b.py'], ['fork-kit/beta/tests/b.test.py'])
         self.assertEqual(first, self.run_select(['fork-kit/beta/lib/b.py'])[0])
+
+
+class Split(Fixture):
+    def test_only_the_proven_path_and_bytes_can_move(self):
+        fts = load_script()
+        shutil.copy(ROOT / fts.RUNNER, os.path.join(self.root, fts.RUNNER))
+        for t in TESTS:
+            if t not in LIST:
+                self.write(entry(t), 'unittest\n')
+        new, proven = 'fork-kit/a.test.py', 'fork-kit/z.test.py'
+        for t in (new, proven):
+            self.write(t, '# new\n')
+            self.write(entry(t), 'unittest\n')
+        self.track()
+        selected = json.dumps([new, proven])
+        plan = lambda: fts.split_plan(self.root, selected, 'true', '', 1)
+        self.assertEqual(plan()['moved'], [])
+        digest = hashlib.sha256(b'# new\n').hexdigest()
+        self.write('.github/fork-ci-workflows.sha256', f'{digest}  {proven}\n')
+        self.assertEqual(plan()['moved'], [proven])
+        self.assertEqual(fts.split_plan(self.root, selected, 'true', 'off', 1)['moved'], [])
+        with self.assertRaises(ValueError):
+            fts.split_plan(self.root, selected, 'false', '', 1)
+        renamed = 'fork-kit/zz.test.py'
+        for old, dest in [(proven, renamed), (entry(proven), entry(renamed))]:
+            git(self.root, 'mv', old, dest)
+        with self.assertRaises(ValueError):
+            plan()
+        selected = json.dumps([new, renamed])
+        split = plan()
+        self.assertEqual(split['moved'], [])
+        self.assertIn(renamed, split['ordinary'])
+        self.assertNotIn(proven, split['ordinary'])
+        self.assertEqual(fts.split_plan(self.root, '[]', 'false', '', 2)['mode'], 'fixed')
 
 
 class AppOnly(Fixture):

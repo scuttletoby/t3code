@@ -518,12 +518,34 @@ def app_only(root):
             'app-only release: the short jobs\' tooling tests, no tooling job')
 
 
+def split_plan(root, selection, gate, switch, attempt):
+    """Keep the original inventory independent of the runner's two sparse working trees."""
+    runs = run_by(root)
+    tests = tooling_tests(root)
+    ordinary = sorted(t for t in tests if t not in runs)
+    chosen = tests if selection == 'all' else json.loads(selection)
+    if (not ordinary or not isinstance(chosen, list) or not set(chosen) <= set(tests)
+            or len(set(chosen)) != len(chosen) or gate not in ('true', 'false')):
+        raise ValueError('incomplete tooling inventory or invalid selection')
+    if gate == 'false' and any(in_tooling_job(t, runs) for t in chosen if t != SECRET_TEST):
+        raise ValueError('selected tooling tests have no runner')
+    balance = gate == 'true' and switch != SWITCH_OFF
+    result = subprocess.run(['node', RUNNER, '--partition'], cwd=root, text=True, stdout=subprocess.PIPE,
+                            input=json.dumps({'tests': tests, 'ordinary': ordinary, 'balance': balance}),
+                            check=True, env={**os.environ, 'FORK_CI_TEST_SELECT': selection})
+    part = json.loads(result.stdout)
+    return {'v': 1, 'attempt': attempt, 'selection': selection, 'ordinary': ordinary, 'own': part['own'],
+            'mode': 'balanced' if balance else 'fixed', 'moved': part['moved']}
+
+
 def job_checkouts(t, runs, outs):
     """The sparse checkouts of the fork-tests.yml jobs that run test t, or None when one of them (or a job elsewhere,
     for a `run by` test) may have the whole tree."""
     if t in runs and not in_tooling_job(t, runs):
         return None
     pats = [outs.get('tooling_tests' if in_tooling_job(t, runs) else 'workflows')]
+    if t not in runs and in_tooling_job(t, runs):
+        pats.append(outs.get('workflows'))
     return None if any(not p for p in pats) else pats
 
 
@@ -686,6 +708,15 @@ def check(root):
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     root = os.path.abspath(os.environ.get('FORK_TOOLING_ROOT') or '.')
+    if argv == ['--split']:
+        env = os.environ
+        plan = split_plan(root, env['TOOLING'], env['TOOLING_JOB'], env.get('BALANCE'), int(env['GITHUB_RUN_ATTEMPT']))
+        plan['sha'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
+        plan['run_id'] = env['GITHUB_RUN_ID']
+        print(f"Tooling split: {plan['mode']}, {len(plan['moved'])} moved to workflows")
+        with open(env['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
+            f.write('split=' + json.dumps(plan, separators=(',', ':')) + '\n')
+        return 0
     if argv == ['--check']:
         ok, lines = check(root)
         print('\n'.join(lines))
@@ -693,7 +724,7 @@ def main(argv=None):
             print(f'::error title=tooling test map::{CONFIG} does not match the tooling tests (see the log)')
         return 0 if ok else 1
     if argv:
-        raise SystemExit('usage: fork-tooling-select.py [--check]')
+        raise SystemExit('usage: fork-tooling-select.py [--check|--split]')
     e = os.environ.get
     if e('APP_ONLY') == 'true':
         out, reason = app_only(root)

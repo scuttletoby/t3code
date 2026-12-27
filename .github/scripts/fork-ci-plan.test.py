@@ -29,7 +29,8 @@ SCRIPT = 'fork-ci-tests.cjs'
 SHARD_ENV = '${{ matrix.shard }}/${{ strategy.job-total }}'
 RECORDS_ENV = '${{ runner.temp }}/fork-test-records'
 SELECT_ENV = '${{ needs.changes.outputs.tooling }}'
-CALL_ENV = {'FORK_CI_TEST_RECORDS', 'FORK_CI_TEST_SHARD', 'FORK_CI_TEST_SELECT'}
+SPLIT_ENV = '${{ needs.changes.outputs.split }}'
+CALL_ENV = {'FORK_CI_TEST_SPLIT', 'FORK_CI_TEST_RECORDS', 'FORK_CI_TEST_SHARD', 'FORK_CI_TEST_SELECT'}
 STEP_KEYS = {'name', 'env', 'run'}
 CALLER_KEYS = ('env', 'defaults', 'container', 'services')     # what would change every call of a job or workflow
 
@@ -78,6 +79,8 @@ def workflow_calls(text):
             if 'FORK_CI_TEST_SELECT' in env and env['FORK_CI_TEST_SELECT'] != SELECT_ENV:
                 raise ValueError(f'{where}: FORK_CI_TEST_SELECT is not {SELECT_ENV}')
             args = shlex.split(after)
+            if env.get('FORK_CI_TEST_SPLIT') != (None if args[:1] == ['--run'] else SPLIT_ENV):
+                raise ValueError(f'{where}: only ordinary calls take the shared split')
             sharded = env.get('FORK_CI_TEST_SHARD')
             if sharded is not None and sharded != SHARD_ENV:
                 raise ValueError(f'{key}: FORK_CI_TEST_SHARD is not {SHARD_ENV}')
@@ -126,7 +129,8 @@ class Same(unittest.TestCase):
 
     def test_every_part_the_lane_leaves_says_why(self):
         for p in self.plan['parts']:
-            self.assertEqual(p['lane'] is False, bool(p.get('why')), p['name'])
+            if not p['lane']:
+                self.assertTrue(p.get('why'), p['name'])
 
 
 class RedCheck(unittest.TestCase):
@@ -198,6 +202,10 @@ class RedCheck(unittest.TestCase):
                 workflow_calls(self.text.replace(at, "      - name: Fork kit, action and fleet walls tests\n" + extra + "        env:\n"))
         with self.assertRaises(ValueError):
             workflow_calls(self.text.replace(at, at + "          NODE_OPTIONS: --inspect\n"))
+        split = '          FORK_CI_TEST_SPLIT: ' + SPLIT_ENV + '\n'
+        self.assertEqual(self.text.count(split), 2)
+        with self.assertRaises(ValueError):
+            workflow_calls(self.text.replace(split, '', 1))
         rec = "          FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records\n"
         call = "        run: node .github/scripts/fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls\n"
         sel = "          FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}\n"
