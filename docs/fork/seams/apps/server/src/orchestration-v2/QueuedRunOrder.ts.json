@@ -1,7 +1,14 @@
 {
-  "why": "#2880: Deliver ordinary messages before the grouped notice while preserving the order of other runs.",
+  "why": "#2880: Deliver ordinary messages before the grouped notice while preserving the order of other runs. #2931: Apply typed priority to agent and scheduled sends in the ordinary message lane too.",
   "added": [
     "import { noticesLast } from \"../fork/busyNotices.ts\";",
     "if (next === undefined) noticesLast(ordered, projection.messages);"
-  ]
+  ],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "// Fork: scheduled prompts and agent messages also use the ordinary message lane.",
+      "if (queued.every((run) => laneOf(run) === \"message\")) noticesLast(queued, projection.messages);"
+    ]
+  }
 }

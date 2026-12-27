@@ -1,0 +1,8 @@
+{
+  "why": "#2931: Exercise typed delivery at provider startup and in front of older wakes.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": ["import { typedQueueStories } from \"./forkTypedQueue.ts\";", "typedQueueStories();"]
+  }
+}
