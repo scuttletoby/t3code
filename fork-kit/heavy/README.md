@@ -28,7 +28,7 @@ Linux with systemd (user manager) and cgroup v2 only. Python 3 standard library 
 | `heavy docker-label`         | the owner label for a container a test starts (below)                                              |
 | `heavy --kind K <cmd>`       | waits in the memory queue until the job fits, then runs it (`--mb`, `--wait`, `--stall`, `--step`) |
 | `heavy queue [--json]`       | what the memory queue runs and holds, its figures, and the capacity rule's answer for a new job    |
-| `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too)                                                   |
+| `heavy waits [--days N]`     | minutes waited for memory per day (`--json` too); `--shadow`: what `capacity.mode` `real` would do |
 | `heavy --measure K <cmd>`    | runs it as usual and records its peak memory under the kind K (below)                              |
 | `heavy capacity ...`         | the front of the machine's capacity check: a kind becomes its measured MB (below)                  |
 | `heavy -- <command>`         | runs a program named like a heavy command, `status` or a flag                                      |
@@ -1028,12 +1028,13 @@ after another, up to the group's ceiling), the memory budget, the queue and note
   their peak; neither learning nor the rule reads it). It is as fine as the readings are frequent; a
   scope a kit before it followed keeps none unless its peak rises again. **Growth at once (#1816 item 6):** a reading also writes,
   at most every 15 s, one line to `agent-growth.jsonl` beside it: `{"atS", "agents", "tagged", "growMb", "untagged",
-  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting"}`, the live agents, the tagged ones, how far each tagged one is above its
+  "otherGrowMb", "agentsMb", "availableMb", "level", "waiting", "usedMb"}`, the live agents, the tagged ones, how far each tagged one is above its
   kind's usual use (largest first, at most 8), the same for the untagged ones (lines before them have neither: their
   growth was not seen), the demand of T3's agents slice and the machine's MemAvailable. What agents start outside
   their scope (Docker containers, `systemd-run` units) is in none of these (2 MB, then it moves to `.1`). A run's peak has no duration, so the runs cannot show how many agents are above their
   usual use at the same time; these lines do, and that number is what `growthRoom.agentsPerKeptGrowth` should
-  follow. Neither learning nor the rule reads it. **Per project (#882):** each run also
+  follow. `usedMb` is what all agents use, each counted up to its charge: `heavy.capacity.mode` (below) measures
+  their growth together from it. Each run also keeps `ranS`, how long it ran (#2850). **Per project (#882):** each run also
   keeps its agent's `project`, an opaque key (a hash, never a path) of the working folder of the scope's first
   process (the agent; T3 starts it in its thread's folder), a git worktree counted as its main checkout. A project with at least 10 runs in
   the window costs what its own runs give (the same rule); any other project, an agent whose folder cannot be read
@@ -1321,6 +1322,7 @@ Optional, in `/etc/fork-kit/machine.json` (`fork-kit/common/README.md`):
 "heavy": {
   "capacity": {
     "growthBlocks": false,
+    "mode": "reserve",
     "holds": [
       { "label": "ci-slice", "cgroup": "ci.slice/ci-runners.slice", "users": ["ci-*"] },
       { "label": "ci-light", "cgroup": "user.slice/user-1000.slice/user@1000.service/ci.slice/ci-light.slice" }
@@ -1356,6 +1358,46 @@ and peak queue lengths and estimates job pressure time by carrying a level to th
 gaps of at most 30 seconds. Compare `observedS` with the requested span. Missing intervals and short spikes
 are unknown. `earlyoomKills` counts confirmed process exits in the readable earlyoom journal. Missing
 sources show as unknown. Log rotation can shorten coverage.
+
+**One amount for all agents: `mode` (#2850).** Today's rule holds room for each agent up to its usual use and two or
+more whole growths, about 8 GB for ten agents that use 1.4 GB. The new rule holds one measured amount for all of
+them (packages/shared/src/capacity/README.md, "One amount for all agents").
+
+| `mode`    | Who decides  | Extra                                                                              |
+| --------- | ------------ | ---------------------------------------------------------------------------------- |
+| `reserve` | today's rule | nothing worked out, nothing logged (the default; any other value is `reserve` too) |
+| `shadow`  | today's rule | works out both answers and logs them                                               |
+| `real`    | the new rule | logs both answers; today's rule while there is no amount                           |
+
+The setting is read at every check, so the way back is `reserve`: it counts for the next check. T3 takes the rule from
+the kit's answer (`agentGrowth` in `heavy facts`) within about a minute, and never starts what the kit refuses. The
+slot filler asks `t3-capacity`, so it has the mode's answer without a setting.
+
+- **The amount** is worked out from `agent-growth.jsonl` at most every 10 minutes (`agent-growth-amount.json`): for each
+  number of agents with 2 hours of readings in the last 7 days, the p99 of how much all agents together grew in the
+  next 10 minutes. More agents never hold less than fewer. Above the highest measured number it rises in proportion to
+  the count: were each further agent to grow like the measured ones, all at once, that is what they would need.
+  Proportion is the safe side (growth that is not all at once adds up to less), and it ends by itself once the
+  machine has run that many agents for 2 hours.
+- **No amount, so today's rule:** less than a day of readings with agents in them, a recorder that sees no agents
+  (#2841), agents that never grew, or a user whose own agents this is not (a CI user reads its own log). `heavy facts`
+  and `t3-capacity --long` say so in a note.
+- **The shadow log** `capacity-shadow.jsonl`: a line when today's rule refuses a job (again every 10 minutes), when the
+  new rule would have started it, and when it later started for real. In mode `shadow` the kit keeps the starts it
+  would have made (`capacity-shadow-starts.json`), and each holds its charge for its kind's usual run time (the median
+  in `measured.jsonl`, for agents their runs' `ranS`; 1 hour while unknown) or until today's rule lets the job in. So
+  a second waiting job is judged beside the first, never against the same free memory. One heavy process is one job.
+  An agent start has no name of its own: per caller, kind and size one is counted at a time.
+- **The query:** `heavy waits --shadow --days 1` (`--json` for all fields): jobs refused, how many the new rule would
+  have started, and for each start the lowest available memory of the 15 minutes after it, then the same less all
+  charges held at that moment. `underMargin` and `underSevere` count those that went below the margin and the severe
+  line. `unknown`: the recorder had no reading then, or the 15 minutes are not over.
+- **Runs again:** a job that asks again is still one start, also after its time is over. **Stops half-way:** files are
+  written whole or not at all, the lock ends with its process, half-written log lines are skipped. **Old or empty
+  state:** missing, broken or future files are worked out again (the amount) or start empty (the starts held). Lines
+  of a kit before `usedMb` count with their agents' whole use less what is above the largest charge.
+- **Order:** install the kit on the machine first, then set the key: an older `heavy facts` refuses an unknown key and
+  gives no answer.
 
 **`ceilings` (#882 S7):** this machine's safety stop for a broken reading, in place of the rule's `ceilings` (each
 key optional, a whole number 1 to 256). Not a limit: memory, pressure and CPU decide. Set it where the machine has
@@ -1657,6 +1699,8 @@ file; uninstall removes it too.
   refuses and names the file; remove it, or run with `--no-sweep-timer`.
 - **Rollback past `heavy.capacity`:** remove the `capacity` key from the machine file's `heavy` section first; a
   release from before it refuses the whole section (as below).
+- **Rollback past `capacity.mode` (#2850):** remove the `mode` key first, for the same reason. The log and the two
+  files it leaves in `~/.local/state/heavy/` are not read by an older release.
 - **Rollback past `reserveDirs` (#844):** remove the `reserveDirs` key first: an older `heavy facts` refuses an
   unknown key, and then gives no answer (`t3-capacity` NOT OK naming the key). The reservation files in a `reserveDirs` folder are then not read by
   older releases.

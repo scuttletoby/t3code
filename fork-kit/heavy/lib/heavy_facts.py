@@ -83,7 +83,8 @@ project's writer cost as before. Other users' agents cost the start cost, never 
 older or newer file is no runs (the start cost; a v2 file's runs have no time, so they count as old, while its live
 scopes are kept); a busy file lock skips learning once.
 """
-import datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess, sys, time
+import collections, datetime, errno, fcntl, fnmatch, hashlib, json, math, os, pwd, re, select, signal, stat, subprocess
+import sys, time
 
 CACHE_SECONDS, CARRY_SECONDS, ANSWER_SECONDS, STALE_TMP_SECONDS = 5, 300, 5, 60
 EXIT_FREE, EXIT_BUSY, EXIT_ERROR = 0, 75, 1
@@ -886,17 +887,20 @@ def reserve_dir_spec(required):
 
 def capacity_settings(mf, section_spec, path=None, owner_uid=0):
     """heavy.capacity of the machine file (mf: fork-kit/common/machine_file.py): {'holds': [...], 'reserveDirs': [...],
-    'ceilings': {group: n}, 'growthBlocks': bool}. The trial requires literal true. A broken safety setting
-    raises mf.MachineFileError naming the key. `ceilings` ({"agent": n, "job": n}, either may be left out) is this
+    'ceilings': {group: n}, 'growthBlocks': bool, 'mode': one of MODES}. The trial requires literal true, and any
+    other `mode` is "reserve" (#2850: a typing mistake never turns the new rule on or keeps it on). A broken safety
+    setting raises mf.MachineFileError naming the key. `ceilings` ({"agent": n, "job": n}, either may be left out) is this
     machine's safety stop for a broken reading (#882 S7), in place of the rule's; memory and pressure still decide."""
     where = path or mf.default_path()
     section = mf.read_section('heavy', path, owner_uid, optional=True)
     if section is None:
-        return {'holds': [], 'reserveDirs': [], 'ceilings': {}, 'growthBlocks': False}
+        return {'holds': [], 'reserveDirs': [], 'ceilings': {}, 'growthBlocks': False, 'mode': 'reserve'}
     section = mf.fields(section, section_spec, f'{where}: heavy')
     # A bad opt-in value cannot turn the trial on. Keep strict validation of every other setting.
     raw = dict(section.get('capacity') or {})
     blocks = raw.pop('growthBlocks', False) is True
+    mode = raw.pop('mode', 'reserve')
+    mode = mode if isinstance(mode, str) and mode in MODES else 'reserve'
     cap = mf.fields(raw, {'holds': (list, [], None), 'reserveDirs': (list, [], None),
                           'ceilings': (dict, {}, None)},
                     f'{where}: heavy.capacity')
@@ -928,9 +932,11 @@ def capacity_settings(mf, section_spec, path=None, owner_uid=0):
         if any(d['user'] == o['user'] for o in dirs):
             raise mf.MachineFileError(f'{where}: heavy.capacity.reserveDirs[{i}]: user {d["user"]!r} is there twice')
         dirs.append(d)
-    return {'holds': holds, 'reserveDirs': dirs, 'ceilings': ceilings, 'growthBlocks': blocks}
+    return {'holds': holds, 'reserveDirs': dirs, 'ceilings': ceilings, 'growthBlocks': blocks, 'mode': mode}
 
 
+MODES = ('reserve', 'shadow', 'real')   # heavy.capacity.mode (#2850): agents hold room one by one; the same, with both
+#                                         answers logged; one measured amount for all agents
 MAX_CEILING = 256       # a machine's own safety stop (heavy.capacity.ceilings) is at most this many pieces of a group
 
 
@@ -1485,14 +1491,14 @@ def apply_box(readings, name):
     return boxed, next((f'{c["path"]}: {c["why"]}' for c in caps if c['why'] is not None), f'${BOX_ENV} {name[:200]}')
 
 
-def answer_in_box(rule, readings, name, *ask):
+def answer_in_box(rule, readings, name, *ask, **more):
     """#1711: answer() for a caller in the slice `name`: free only when the machine alone has room (judged exactly as
     without the slice: its own total, margin, level and CPU brake) and the slice has too. Two whole answers, never one
     from mixed numbers: the machine's margin worked out from a small slice's limit said OK on a full machine. The
     object is the refusing answer's, else the one with less free memory; level is the worse one's, fits the smaller."""
     boxed, why = apply_box(readings, name)
-    machine = answer(rule, dict(readings, notes=boxed['notes']), *ask)
-    box = answer(rule, boxed, *ask)
+    machine = answer(rule, dict(readings, notes=boxed['notes']), *ask, **more)
+    box = answer(rule, boxed, *ask, **more)
     if 'reason' in box[1]:
         box[1]['reason'] += f'; {why[:400]}'
     both = (machine, box)
@@ -1500,6 +1506,9 @@ def answer_in_box(rule, readings, name, *ask):
     levels = ('ok', 'elevated', 'severe')
     out['level'] = max((o['level'] for _, o in both), key=levels.index)
     out['growth']['otherAdmit'] = all(o['growth']['otherAdmit'] for _, o in both)
+    if 'realAdmit' in out['agentGrowth']:
+        for key in ('reserveAdmit', 'realAdmit'):
+            out['agentGrowth'][key] = all(o['agentGrowth'][key] for _, o in both)
     out['fits'] = {k: min(o['fits'][k] for _, o in both) for k in out['fits']}
     return code, out
 
@@ -1607,6 +1616,20 @@ AGENT_RUN_SECONDS = 30                          # a run read over less than this
 AGENT_GROWTH_FILE = 'agent-growth.jsonl'        # #1816 item 6: how far the live agents are above their usual use at once
 AGENT_GROWTH_SECONDS = 15                       # at most one line every 15 s (any reading: an even sample of the time)
 AGENT_GROWTH_MAX_BYTES = 1 << 21                # then it moves to .1 (one older file kept: about 8 days in all)
+AGENT_AMOUNT_FILE = 'agent-growth-amount.json'  # #2850: the amount last worked out from that log, and when
+AGENT_AMOUNT_SECONDS = 600                      # agents' growth within this time counts; worked out again as often
+AGENT_AMOUNT_DAY_SECONDS = 86400                # below this much time with agents in the log: no amount
+AGENT_AMOUNT_LOOKBACK_SECONDS = 7 * 86400       # older lines do not count
+AGENT_AMOUNT_GAP_SECONDS = 60                   # lines further apart are not one stretch of time
+AGENT_AMOUNT_COUNT_SECONDS = 2 * 3600           # one number of agents counts with this much time read at it
+AGENT_AMOUNT_PERCENTILE = 99
+SHADOW_FILE = 'capacity-shadow.jsonl'           # #2850: both rules' answers to one job (modes shadow and real)
+SHADOW_MAX_BYTES = 1 << 23                      # then it moves to .1 (one older file kept)
+SHADOW_STARTS_FILE = 'capacity-shadow-starts.json'      # the starts only the new rule would have made (Shadow)
+SHADOW_REPEAT_SECONDS = 600                     # a job both rules refuse has a line this often
+SHADOW_KEEP_SECONDS = 3600                      # an entry is kept this long after its last line or its run time
+SHADOW_MAX_JOBS = 512                           # entries kept; held ones always
+USUAL_SECONDS = 3600                            # the run time of a kind nobody has measured (long: the safe side)
 AGENT_GROWTH_TOP = 8                            # the largest growths a line keeps
 SCOPE_UNIT_RE = re.compile(r'^t3code-(.+)-[0-9a-f]{8}\.scope\Z')
 _AGENT_UNITS = []
@@ -1827,6 +1850,11 @@ def project_costs(rule, runs, now_ms):
 
 
 def _write_agent_runs(path, runs, live):
+    _write_state(path, {'v': AGENT_RUNS_VERSION, 'runs': runs, 'live': live})
+
+
+def _write_state(path, data):
+    """One private JSON file, whole or not at all."""
     folder, base = os.path.dirname(path), os.path.basename(path)
     hfold.private_folders(folder)
     for name in os.listdir(folder):               # a writer stopped half-way: its temporary file, once a minute old
@@ -1839,7 +1867,7 @@ def _write_agent_runs(path, runs, live):
     tmp = f'{path}.{os.getpid()}.{os.urandom(4).hex()}.tmp'
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
     try:
-        os.write(fd, json.dumps({'v': AGENT_RUNS_VERSION, 'runs': runs, 'live': live}, sort_keys=True).encode())
+        os.write(fd, json.dumps(data, sort_keys=True).encode())
     finally:
         os.close(fd)
     os.replace(tmp, path)
@@ -1917,7 +1945,9 @@ def learn_agents(rule, path, seen, notes, now_s=None, *, write=True):
                     if lasted or cr.short_run_counts(rule, before, kind, rec['mb'], now_s * 1000):
                         peak_s = rec['peak'] - rec['first'] if rec.get('peak') is not None and \
                             rec['first'] is not None and rec['peak'] >= rec['first'] else None
-                        runs[kind] = record_run(before, rec['mb'], now_s * 1000, peak_s, rec.get('project'))
+                        # ranS: how long it ran, to the reading that found it gone (#2850: usual_seconds)
+                        ran = None if rec['first'] is None else {'ranS': max(0, now_s - rec['first'])}
+                        runs[kind] = record_run(before, rec['mb'], now_s * 1000, peak_s, rec.get('project'), ran)
                 if len(live) > AGENT_LIVE_MAX:          # only scopes still there can be this many: keep this read's
                     keep = sorted(live, key=lambda s: (s not in seen, s))[:AGENT_LIVE_MAX]
                     notes.append(f'{len(live)} live agent scopes: only {AGENT_LIVE_MAX} are followed')
@@ -1937,14 +1967,14 @@ def learn_agents(rule, path, seen, notes, now_s=None, *, write=True):
     return costs
 
 
-def record_sample(path, record, now_s=None, *, make_state=False):
+def record_sample(path, record, now_s=None, *, make_state=False, max_bytes=AGENT_GROWTH_MAX_BYTES):
     """Bounded growth recorder. Time-limit the periodic samples only, never a queue decision."""
     try:
         try:
             st = os.stat(path, follow_symlinks=False)
             if now_s is not None and now_s - st.st_mtime < AGENT_GROWTH_SECONDS:
                 return
-            if st.st_size > AGENT_GROWTH_MAX_BYTES:
+            if st.st_size > max_bytes:
                 os.replace(path, path + '.1')
         except FileNotFoundError:
             # Only a job check can initialize state. A periodic facts sample may use an existing folder.
@@ -1981,7 +2011,251 @@ def record_decision(state_dir, kind, d):
     return growth.get('on') is True and growth.get('otherAdmit') is False
 
 
-def record_growth(rule, path, seen, agents, now_s, agents_mb, available_mb, seen_other, level, waiting):
+def used_to_charge(rule, facts, learned):
+    """#2850: the MB all agents of the reading use, each counted up to what it is charged: how far this rises is what
+    the rule's one amount for all agents has to cover. Past its charge an agent was never held room."""
+    facts, agent_costs, _on = per_project(rule, facts, learned)
+    used = 0
+    for p in facts['pieces']:
+        kind = cr.capacity_kind(rule, p['kind'])
+        if rule['kinds'][kind]['group'] == 'agent' and cr.is_num(p.get('demandMb')):
+            learned_cost = None if p.get('unlearned') is True else agent_costs
+            used += min(p['demandMb'], cr.cost_of(rule, kind, learned_cost, p.get('declaredMb'))['mb'])
+    return math.ceil(used)
+
+
+def growth_amounts(rule, rows, now_s):
+    """#2850: ([{agents, mb}] or None, seconds seen) from the recorder's lines, oldest first: for each number of agents
+    with AGENT_AMOUNT_COUNT_SECONDS of readings the p99 of how much all agents together grew within
+    AGENT_AMOUNT_SECONDS from there, each counted up to its charge (`usedMb`), never less than for fewer agents
+    (cr.agent_growth_mb reads it). None, so today's rule, below a day of time with agents in it. A line that saw no
+    agent of this user (#2841: a recorder blind to them looks the same as a machine without any) is no evidence and
+    ends the stretch, as a gap or a clock that went back does. A line of a kit before `usedMb` counts the agents'
+    whole use less what each of its growths has above the largest charge the rule allows, so an update does not start
+    the day again."""
+    rest = max(math.floor(k['startMb'] * rule['learnedBounds']['maxPercent'] / 100) - cr.usual_mb(rule, name)
+               for name, k in rule['kinds'].items() if k['group'] == 'agent')
+
+    def used_of(row):
+        if not any(type(row.get(k)) is int and row[k] > 0 for k in ('tagged', 'untagged')) or \
+                type(row.get('agents')) is not int or row['agents'] < 1:
+            return None
+        if 'usedMb' in row:
+            return ('usedMb', row['usedMb']) if cr.is_num(row['usedMb']) and row['usedMb'] >= 0 else None
+        grown = [row.get('growMb'), row.get('otherGrowMb', [])]
+        if not cr.is_num(row.get('agentsMb')) or not all(isinstance(g, list) and all(map(cr.is_num, g)) for g in grown):
+            return None
+        return 'agentsMb', max(0, row['agentsMb'] - sum(max(0, x - rest) for g in grown for x in g))
+
+    stretches, last = [], None
+    for row in rows:
+        at, used = row.get('atS'), used_of(row)
+        if type(at) is not int or not now_s - AGENT_AMOUNT_LOOKBACK_SECONDS <= at <= now_s or used is None:
+            last = None
+            continue
+        if last is None or last[1] != used[0] or not 0 <= at - last[0] <= AGENT_AMOUNT_GAP_SECONDS:
+            stretches.append([])
+        stretches[-1].append((at, used[1], row['agents']))
+        last = at, used[0]
+    seen_s = sum(s[-1][0] - s[0][0] for s in stretches)
+    if seen_s < AGENT_AMOUNT_DAY_SECONDS:
+        return None, seen_s
+    grew = {}                                   # agents: [seconds read, growth from each reading]
+    for s in stretches:
+        end, tops = 0, collections.deque()      # tops: the window's readings, each higher than those after it
+        for i, (at, used, agents) in enumerate(s):
+            if s[-1][0] < at + AGENT_AMOUNT_SECONDS:
+                break                           # not seen to its end
+            while end < len(s) and s[end][0] <= at + AGENT_AMOUNT_SECONDS:
+                while tops and s[tops[-1]][1] <= s[end][1]:
+                    tops.pop()
+                tops.append(end)
+                end += 1
+            while tops[0] < i:
+                tops.popleft()
+            of = grew.setdefault(agents, [0, []])
+            of[0] += s[i + 1][0] - at
+            of[1].append(s[tops[0]][1] - used)
+    points = []
+    for agents, (read_s, growth) in sorted(grew.items()):
+        if read_s < AGENT_AMOUNT_COUNT_SECONDS:
+            continue
+        mb = math.ceil(sorted(growth)[min(len(growth) - 1, len(growth) * AGENT_AMOUNT_PERCENTILE // 100)])
+        mb = max(mb, points[-1]['mb'] if points else 0)
+        if points and points[-1]['mb'] == mb:
+            points[-1]['agents'] = agents       # the same amount up to this count
+        elif mb > 0:                            # agents that never grew: a broken reading, not calm ones
+            points.append({'agents': agents, 'mb': mb})
+    return points or None, seen_s
+
+
+def _growth_points(value):
+    """`value` when it is what growth_amounts gives (or None), else ValueError."""
+    if value is not None:
+        pairs = [(p['agents'], p['mb']) for p in value]
+        if not pairs or any(type(n) is not int or n < 1 for p in pairs for n in p) or any(
+                a[0] >= b[0] or a[1] >= b[1] for a, b in zip(pairs, pairs[1:])):
+            raise ValueError('not measured amounts')
+    return value
+
+
+def agent_growth(hq, rule, state_dir, now_s):
+    """growth_amounts from this user's log, worked out at most every AGENT_AMOUNT_SECONDS: (points or None, seconds
+    seen). The kept answer is only a shortcut: missing, broken, older or from the future, it is worked out again."""
+    path, now_s = os.path.join(state_dir, AGENT_AMOUNT_FILE), math.floor(now_s)
+    try:
+        with open(path, encoding='utf-8') as f:
+            kept = cr.loads(f.read(1 << 14))
+        if (kept['v'] == 1 and type(kept['atS']) is int and 0 <= now_s - kept['atS'] < AGENT_AMOUNT_SECONDS
+                and type(kept['seenS']) is int):
+            return _growth_points(kept['byAgents']), kept['seenS']
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    try:
+        rows = [row for name in (AGENT_GROWTH_FILE + '.1', AGENT_GROWTH_FILE) for row in hq._records(state_dir, name)]
+    except OSError:
+        return None, 0
+    points, seen_s = growth_amounts(rule, rows, now_s)
+    try:
+        if writable_state_home():
+            _write_state(path, {'v': 1, 'atS': now_s, 'byAgents': points, 'seenS': seen_s})
+    except OSError:
+        pass
+    return points, seen_s
+
+
+def usual_seconds(hq, rule, state_dir, kind, rule_kind):
+    """The usual (median) run time of a kind: a job's from measured.jsonl (its own runs, else its parent kind's, else
+    every job's), an agent's from its finished runs; without any, USUAL_SECONDS."""
+    if rule['kinds'][rule_kind]['group'] == 'agent':
+        runs, _live, _ok = read_agent_runs(rule, os.path.join(state_dir, AGENT_RUNS_FILE), [])
+        times = [[r['ranS'] for r in runs.get(rule_kind, ()) if cr.is_num(r.get('ranS'))]]
+    else:
+        ran = [(r.get('kind'), r['seconds']) for suffix in ('.1', '') for r in hq._records(
+            state_dir, 'measured.jsonl' + suffix) if cr.is_num(r.get('seconds')) and r['seconds'] >= 0]
+        times = [[s for k, s in ran if k == kind], [s for k, s in ran if k == (kind or '').split('.')[0]],
+                 [s for _, s in ran]]
+    known = next((sorted(t) for t in times if t), None)
+    return USUAL_SECONDS if known is None else math.ceil(known[len(known) // 2])
+
+
+class Shadow:
+    """#2850: the starts mode shadow would have made and today's rule did not (SHADOW_STARTS_FILE, under its lock),
+    so that it never says yes to every waiting job against the same free memory. Each asker (`who`: a heavy job, or
+    for an agent its caller, kind and size, as an agent start has no name of its own) has one entry: started once,
+    held with its charge for its kind's usual run time, or until today's rule lets it in too and it runs for real.
+    After that it is done and never starts again; an agent asker's entry goes, as its next ask is another start.
+
+    Runs again: an asker with an entry changes nothing. Stops half-way: the lock goes with its process, the file is
+    whole or as before, and it is written before the log line (a start missing in the log, never one held by nobody).
+    Missing or broken file: no starts held. A clock that went back: an entry from the future goes. In mode real
+    nothing is held (the jobs run), the entries only keep each start to one line."""
+
+    def __init__(self, state_dir, who, now_s):
+        self.dir, self.who, self.now, self.lock = state_dir, who, math.floor(now_s), None
+        self.path, self.jobs = os.path.join(state_dir, SHADOW_STARTS_FILE), {}
+
+    def __enter__(self):
+        """Self, or None when the list cannot be read and written now: no shadow answer this time."""
+        try:
+            if not writable_state_home():
+                return None
+            hfold.private_folders(self.dir)
+            self.lock = os.open(self.path + '.lock', os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            end = time.monotonic() + AGENT_LOCK_SECONDS
+            while True:
+                try:
+                    fcntl.flock(self.lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= end:
+                        return None
+                    time.sleep(0.02)
+        except OSError:
+            return None
+        try:
+            with open(self.path, encoding='utf-8') as f:
+                kept = cr.loads(f.read(1 << 20))
+            for who, e in kept['jobs'].items() if kept['v'] == 1 else ():
+                if (type(e['atS']) is int and type(e['untilS']) is int and type(e['mb']) is int and e['mb'] >= 0
+                        and isinstance(e['kind'], str) and e['state'] in ('refused', 'held', 'done')
+                        and e['atS'] <= self.now and (
+                            self.now < max(e['atS'], e['untilS']) + SHADOW_KEEP_SECONDS or self.waits(who))):
+                    self.jobs[who] = e
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            pass
+        return self
+
+    def __exit__(self, *_exc):
+        if self.lock is not None:
+            os.close(self.lock)
+
+    @staticmethod
+    def waits(who):
+        """Whether that job's heavy still runs: its entry stays, or a long wait would start it a second time."""
+        pid, _, tick = who[4:].partition('-')
+        return bool(JOB_ID_RE.match(who)) and str(_start_tick(pid)) == tick
+
+    def held(self):
+        """The other askers' starts held now, as pieces of the rule: not there yet, so each owes its whole charge."""
+        return [{'kind': e['kind'], 'mb': e['mb']} for who, e in self.jobs.items()
+                if who != self.who and e['state'] == 'held' and self.now < e['untilS']]
+
+    def keep(self, out, name, kind, charge_mb, severe_percent, usual):
+        """Take this ask's two answers into the list, and into the log when they say something new. name: the kind as
+        asked, kind: the rule's; usual: a function, read only for a start."""
+        growth, memory = out['agentGrowth'], out['memory']
+        if 'realAdmit' not in growth or memory['marginMb'] is None:
+            return
+        reserve, real, mode = growth['reserveAdmit'], growth['realAdmit'], growth['mode']
+        e, event = self.jobs.get(self.who), None
+        job = self.who.startswith('job:')
+        if e is not None and not job and e['state'] == 'held' and self.now >= e['untilS']:
+            e = None                                    # its time is over: this is another start
+        state = e['state'] if e else None
+        if reserve:
+            if state == 'held':
+                event, state = 'started', 'done'
+            elif state == 'refused':
+                state = 'done'
+        elif state in (None, 'refused'):
+            event, state = ('start', 'held') if real else (None, 'refused')
+        until = self.now if event is None or event == 'started' else self.now + (usual() if mode == 'shadow' else 0)
+        new = e is None or e['state'] != state
+        if not new and (state != 'refused' or self.now - e['atS'] < SHADOW_REPEAT_SECONDS):
+            return
+        if state is None and real:
+            return                                      # both let it in and it was never refused: nothing to compare
+        if state is not None and (job or state != 'done'):
+            self.jobs[self.who] = {'kind': kind, 'mb': charge_mb, 'atS': self.now, 'untilS': until, 'state': state}
+        else:
+            self.jobs.pop(self.who, None)
+        for old in sorted((w for w, x in self.jobs.items() if x['state'] != 'held'),
+                          key=lambda w: self.jobs[w]['atS'])[:max(0, len(self.jobs) - SHADOW_MAX_JOBS)]:
+            del self.jobs[old]
+        try:
+            _write_state(self.path, {'v': 1, 'jobs': self.jobs})
+        except OSError:
+            return
+        line = {k: growth[k] for k in ('mode', 'mb', 'reserveAdmit', 'realAdmit', 'reserveOwedMb', 'realOwedMb')}
+        record_sample(os.path.join(self.dir, SHADOW_FILE), dict(
+            line, atS=self.now, id=self.who, event=event, kind=name or MB_KIND, level=out['level'],
+            chargeMb=charge_mb, untilS=until, heldMb=growth['heldMb'], agents=out['queue']['agents'],
+            availableMb=memory['availableMb'], marginMb=memory['marginMb'],
+            severeMb=memory['marginMb'] * severe_percent // 100), make_state=True, max_bytes=SHADOW_MAX_BYTES)
+
+
+FOR_ENV = 'HEAVY_FACTS_FOR'      # which job asks (heavy's own check): one shadow start per job (Shadow)
+JOB_ID_RE = re.compile(r'^job:[0-9]{1,10}-[0-9]{1,20}\Z')
+
+
+def asker(kind, mb):
+    """Who asks, for Shadow: the job heavy names in FOR_ENV, else the caller (caller_id) with what it asks for."""
+    named = os.environ.get(FOR_ENV) or ''
+    return named if JOB_ID_RE.match(named) else f'ask:{caller_id()}:{kind or ""}:{mb}'
+
+
+def record_growth(rule, path, seen, agents, now_s, agents_mb, available_mb, seen_other, level, waiting, used_mb):
     """#1816 item 6: one line in agent-growth.jsonl, at most every AGENT_GROWTH_SECONDS: how many agents were live
     (`agents`, every agent piece), how many of them are tagged (`seen`, learn_agents' readings), and the largest
     `growMb` of the tagged ones: their demand above their kind's usual use (cr.usual_mb), the part owed_of keeps
@@ -1990,7 +2264,8 @@ def record_growth(rule, path, seen, agents, now_s, agents_mb, available_mb, seen
     duration). agents_mb: the demand of T3's agents slice (all agents, tool children too); available_mb: the
     machine's MemAvailable: so short dips show next to the agents' growth (None: unknown). seen_other: the untagged
     agents (#1816: `untagged`, their growth `otherGrowMb`, above the usual use of the kind they are charged as).
-    Never read by the rule. Never blocks the answer: an error writes nothing this time."""
+    used_mb: used_to_charge, which growth_amounts reads for the rule's one amount for all agents (#2850).
+    Never blocks the answer: an error writes nothing this time."""
     def growths(readings):
         grow = (math.ceil(r['mb'] - cr.usual_mb(rule, r['kind'])) for r in readings.values()
                 if r.get('kind') in rule['kinds'])
@@ -1999,7 +2274,7 @@ def record_growth(rule, path, seen, agents, now_s, agents_mb, available_mb, seen
                          'growMb': growths(seen), 'untagged': len(seen_other), 'otherGrowMb': growths(seen_other),
                          'agentsMb': math.ceil(agents_mb) if cr.is_num(agents_mb) else None,
                          'availableMb': math.floor(available_mb) if cr.is_num(available_mb) else None,
-                         'level': level, 'waiting': waiting}, now_s)
+                         'level': level, 'waiting': waiting, 'usedMb': used_mb}, now_s)
 
 
 def read_machine(rule, where, carry, now):
@@ -2209,7 +2484,7 @@ def read_machine(rule, where, carry, now):
         box_mb = scope_demand(host, agent_box) if agent_box else None
         record_growth(rule, os.path.join(os.path.dirname(where['agentRuns']), AGENT_GROWTH_FILE), seen, agents,
                       now.timestamp(), box_mb, m.get('availableMb'), seen_other, readings['pressure']['job']['level'],
-                      waiting)
+                      waiting, used_to_charge(rule, readings['facts'], learned))
     return readings
 
 
@@ -2458,11 +2733,17 @@ def with_pending(rule, ask, learned, extra_mb):
     return dict(ask, declaredMb=declared - spec['startMb'] if spec.get('plusDeclared') else declared)
 
 
-def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None, step_cost=None, pending=()):
+def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=None, step_cost=None, pending=(),
+           mode='reserve', points=None, shadow=None):
     """(exit code, the free/v1 object) for one caller. job: the scope of the caller's own heavy job (own_job);
     project: the project of the agent the caller runs in (own_agent_project), whose cost a new agent is charged.
     step_cost: the learned cost map of the asked job's step (step_learned, `--step`), which replaces its kind's.
-    pending: (raw kind, count) of the caller's starts that run nowhere yet (`--pending`): added to the ask's cost."""
+    pending: (raw kind, count) of the caller's starts that run nowhere yet (`--pending`): added to the ask's cost.
+    mode: heavy.capacity.mode; points: the measured growth of all agents together (agent_growth), None without any:
+    then every mode answers as "reserve" (#2850). shadow: the starts it holds ([{kind, mb}], Shadow.held), None:
+    no start's ask, so only one answer."""
+    if mode == 'real' and points:
+        rule = dict(rule, agentGrowth=points)
     now_ms, learned, carry = readings['atMs'], readings['learned'], readings['carry'] or {}
     raw_kind = kind
     kind = ask_kind(rule, raw_kind) if raw_kind else (rule['unknownKinds']['job'] if need_mb is None else None)
@@ -2516,6 +2797,21 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     other = cr.decision(dict(eval_rule, growthBlocks=not blocks), facts_group, ask, dict(ask_learned, **agent_costs),
                         carry.get(group), now_ms)
     other_free = not basic and not busy_cpu and (within or other['admit'])
+    points = None if mode == 'reserve' else points
+    growth = {'mode': mode, 'mb': points and cr.agent_growth_mb(points, readings['queue']['agents']),
+              'byAgents': points}
+    if points and shadow is not None:           # #2850: both rules on this one reading
+        # The starts held are not there yet: each owes just its charge, and counts as one more of its group.
+        kinds = {f'held-{i}': {k: v for k, v in dict(rule['kinds'][cr.capacity_kind(rule, h['kind'])], startMb=max(
+            1, h['mb'])).items() if k != 'plusDeclared'} for i, h in enumerate(shadow)}
+        for name, by_rule, facts_by in (
+                ('reserve', dict(eval_rule, agentGrowth=None), facts_group),
+                ('real', dict(eval_rule, agentGrowth=points, kinds=dict(eval_rule['kinds'], **kinds)),
+                 dict(facts_group, pieces=facts_group['pieces'] + [{'kind': k, 'demandMb': None} for k in kinds]))):
+            by = cr.decision(by_rule, facts_by, ask, dict(ask_learned, **agent_costs), carry.get(group), now_ms)
+            growth[name + 'Admit'] = not basic and not busy_cpu and (within or by['admit'])
+            growth[name + 'OwedMb'] = by['owedMb']
+        growth['heldMb'] = sum(h['mb'] for h in shadow)
     fits = {}
     for k, spec in rule['kinds'].items():
         g = spec['group']
@@ -2538,7 +2834,7 @@ def answer(rule, readings, kind=None, need_mb=None, cwds=(), job=None, project=N
     avail = None if facts['availableMb'] is None else math.floor(facts['availableMb'])
     out = {'v': 1, 'free': free, 'at': datetime.datetime.fromtimestamp(now_ms / 1000, datetime.timezone.utc)
            .isoformat(timespec='seconds'), 'kind': kind, 'level': d['level'], 'tier': readings['tier'], 'fits': fits,
-           'growth': {'on': blocks, 'otherAdmit': other_free, 'otherOwedMb': other['owedMb']},
+           'growth': {'on': blocks, 'otherAdmit': other_free, 'otherOwedMb': other['owedMb']}, 'agentGrowth': growth,
            'memory': {'availableMb': avail,
                       'budgetMb': None if d['marginMb'] is None or avail is None else avail - d['marginMb'],
                       'reservedMb': None if d['owedMb'] is None else d['owedMb'] + d['reservedMb'],
@@ -3245,6 +3541,13 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
         if caps:
             readings = dict(readings, facts=dict(readings['facts']), notes=list(readings['notes']))
             readings['notes'] += apply_caps(readings['facts'], caps)
+        points = None
+        if settings['mode'] != 'reserve':       # #2850: per call, so the setting counts at once, both ways
+            points, seen_s = agent_growth(hq, rule, state_dir, now.timestamp())
+            if points is None:
+                readings = dict(readings, notes=list(readings['notes']) + [
+                    f'capacity mode {settings["mode"]}: {seen_s // 3600} h of agent growth seen, less than a day (or '
+                    'none that grew): agents hold room one by one, as in mode reserve'])
         step_cost = None
         if '--step' in opts:        # #2650: the asked job's step, read now (its own charge is never a cached one)
             step_notes = []
@@ -3252,10 +3555,23 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
             if step_notes:
                 readings = dict(readings, notes=list(readings['notes']) + step_notes)
         asked = (opts.get('--kind'), int(opts['--mb']) if '--mb' in opts else None, (os.getcwd(),), job,
-                 own_agent_project(), step_cost, opts.get('--pending', ()))
+                 own_agent_project(), step_cost, opts.get('--pending', ()), settings['mode'], points)
         box = os.environ.get(BOX_ENV)           # #1711: per call too, like the caps (the cache is the machine's); set
-        code, out = answer(rule, readings, *asked) if box is None else \
-            answer_in_box(rule, readings, box, *asked)                          # but empty is no slice's name: busy
+
+        def answered(shadow=None):
+            return answer(rule, readings, *asked, shadow=shadow) if box is None else \
+                answer_in_box(rule, readings, box, *asked, shadow=shadow)       # but empty is no slice's name: busy
+        if points and '--mb' in opts:           # a start's ask: without a size T3 only reads what a kind costs
+            kind = opts.get('--kind')
+            rule_kind = ask_kind(rule, kind) if kind else rule['unknownKinds']['job']
+            with Shadow(state_dir, asker(kind, opts['--mb']), now.timestamp()) as shadow:
+                code, out = answered(shadow and (shadow.held() if settings['mode'] == 'shadow' else []))
+                if shadow:
+                    shadow.keep(out, kind, rule_kind, out['memory']['costMb'] - out['memory'].get('pendingMb', 0),
+                                rule['pressure']['severe']['availableBelowMarginPercent'],
+                                lambda: usual_seconds(hq, rule, state_dir, kind, rule_kind))
+        else:
+            code, out = answered()
     except Exception as e:      # a reading this code did not expect: no answer, never "free"
         print(f'heavy: facts: {e.__class__.__name__}: {e}', file=sys.stderr)
         return EXIT_ERROR
@@ -3263,17 +3579,18 @@ def facts_main(argv, slice_name, queue_root, hq, now=None):
     return code
 
 
-def ask(heavy, kind=None, mb=None, timeout=ANSWER_SECONDS, fresh=False, step=None):
+def ask(heavy, kind=None, mb=None, timeout=ANSWER_SECONDS, fresh=False, step=None, job=None):
     """For the callers (t3-capacity, agent-slots, heavy's own start, #866): run `heavy facts`, at most `timeout`
     seconds, and judge the answer with free/v1's one reader. (verdict 'free', 'busy' or 'unavailable', reason, the
     object or None). fresh: read the machine now, not the 5 s cache (heavy's start: a job admitted a second ago must
-    count). step: the asked job's step (#2650; with kind only): one that has learned is charged its own peak."""
+    count). step: the asked job's step (#2650; with kind only): one that has learned is charged its own peak. job:
+    the asking heavy's job_id() (#2850)."""
     fc = load('free_contract', 'common/free_contract.py')
     argv = [heavy, 'facts'] + (['--kind', kind] if kind else []) + (['--step', step] if kind and step else []) + \
         (['--mb', str(mb)] if mb is not None else []) + (['--fresh'] if fresh else [])
     try:
         p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                             start_new_session=True)
+                             start_new_session=True, env=dict(os.environ, **{FOR_ENV: job}) if job else None)
     except OSError as e:
         return 'unavailable', f'heavy facts cannot run ({e.strerror})', None
     try:
@@ -3315,12 +3632,17 @@ def read_at(d):
         return None
 
 
-def checked(heavy, kind=None, mb=None, fresh=False, timeout=ANSWER_SECONDS, step=None):
+def job_id():
+    """This heavy's name for FOR_ENV: one process, one job."""
+    return f'job:{os.getpid()}-{_start_tick(os.getpid()) or 0}'
+
+
+def checked(heavy, kind=None, mb=None, fresh=False, timeout=ANSWER_SECONDS, step=None, job=None):
     """The one capacity check of t3-capacity and of heavy's own start (#866): ask(), then hold() for the same
     question, so a NOT OK holds HOLD_SECONDS for each of them alike (#861), and each waits in the same line for its
     turn (this process's caller_id()). (verdict, why, the object or None); a note of the hold goes into the object's
     notes."""
-    verdict, why, d = ask(heavy, kind, mb, timeout, fresh, step)
+    verdict, why, d = ask(heavy, kind, mb, timeout, fresh, step, job)
     d_ok = isinstance(d, dict)
     own = [r.get('name') for r in (d.get('reservations') if d_ok and isinstance(d.get('reservations'), list) else ())
            if isinstance(r, dict) and r.get('own') is True]
