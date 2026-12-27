@@ -23,6 +23,13 @@ inputs:
       keeps what finished (upload it with if: always()). Empty: trace-check.txt in the runner's temp folder.
     required: false
     default: ""
+  wrapper:
+    description: >-
+      A command the whole trace runs behind, once: the trace command is added at its end, so a queue or a capped slice
+      admits one job, not one per test, and strace starts inside it. Plain shell words; it must run what it is given
+      in the same folder and environment and end with its exit code. Empty: the trace runs directly.
+    required: false
+    default: ""
 outputs:
   report:
     description: The report file (written even when the run is cut off).
@@ -39,4 +46,17 @@ runs:
         RUN: ${{ inputs.run }}
         JOBS: ${{ inputs.jobs }}
         REPORT: ${{ inputs.report }}
-      run: python3 -I "$GITHUB_ACTION_PATH/../trace_check.py" --config "$CONFIG" --run "$RUN" --jobs "$JOBS" --report "${REPORT:-$RUNNER_TEMP/trace-check.txt}"
+        WRAPPER: ${{ inputs.wrapper }}
+      run: |
+        report="${REPORT:-$RUNNER_TEMP/trace-check.txt}"
+        trace=(python3 -I "$GITHUB_ACTION_PATH/../trace_check.py" --config "$CONFIG" --run "$RUN" --jobs "$JOBS" --report "$report")
+        if [ -z "$WRAPPER" ]; then "${trace[@]}"; exit; fi
+        # As an array: a line break stays a space and `;` or `|` is an error, so the trace never runs outside the wrapper.
+        eval "wrapper=($WRAPPER)"
+        rm -f -- "$report" # an earlier run's report never passes for this one's
+        "${wrapper[@]}" "${trace[@]}"
+        # A wrapper that ends well without a clean trace behind it checked nothing.
+        if ! tail -n 1 -- "$report" 2>/dev/null | grep -Eq '^trace-check: [0-9]+ tests, 0 misses, 0 not traced '; then
+          echo "trace-check: the wrapper ended with exit 0, but the report shows no clean trace; nothing counts as checked"
+          exit 1
+        fi
