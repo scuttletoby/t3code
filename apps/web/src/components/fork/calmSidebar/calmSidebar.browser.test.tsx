@@ -4,7 +4,7 @@ import type { EnvironmentThreadShell } from "@t3tools/client-runtime/state/model
 import { EnvironmentId, ProjectId, ThreadId } from "@t3tools/contracts/baseSchemas";
 import * as Atom from "effect/reactivity/Atom";
 import { describe, expect, it, vi } from "vite-plus/test";
-import { userEvent } from "vite-plus/test/browser";
+import { page, userEvent } from "vite-plus/test/browser";
 
 import "~/index.css";
 import { render } from "../../../../test/render";
@@ -181,6 +181,19 @@ describe("thread header role badge", () => {
       />,
     );
     expect(face(active.container)).toBe("working");
+  });
+
+  it("at phone width the badge is its icon, so the thread's title keeps its room", async () => {
+    state.shell = shell("lead");
+    await page.viewport(390, 800);
+    try {
+      await using screen = await render(<ForkThreadRoleBadge threadRef={ref} />);
+      const badge = screen.getByTestId("fork-thread-role-badge");
+      await expect.element(badge).toHaveTextContent("Orchestrator");
+      expect(badge.element().getBoundingClientRect().width).toBeLessThan(30);
+    } finally {
+      await page.viewport(1280, 800);
+    }
   });
 
   it("a thread without a role, or an archived role thread, shows no badge", async () => {

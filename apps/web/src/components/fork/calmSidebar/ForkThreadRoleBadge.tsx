@@ -1,14 +1,14 @@
 /**
- * Fork (calm sidebar): the role badge in the thread header, "Assistant", "Orchestrator" or
- * "Sub-orchestrator", for a thread that holds a role now (the same rule as the sidebar's role
- * rows). Shown whether the calm view is on or off: the role is the server's, the view only this
- * device's. The Assistant badge uses a neutral pill with its face instead of blue.
+ * Fork (calm sidebar): the header's badge for a thread that holds a role now, calm view on or off.
+ * Below `sm` it is its icon alone, or the title has no room; its end margin keeps it off the
+ * header's buttons, which are wider there than the room the header leaves for them.
  */
 /* oxlint-disable t3code/no-untranslated-copy -- Fork: the fork's own text is English only; upstream's translation catalogs hold no fork keys. */
 import { threadRuntimeIsActive } from "@t3tools/client-runtime/state/models";
 import { threadRole } from "@t3tools/client-runtime/state/thread-roles";
 import type { ScopedThreadRef } from "@t3tools/contracts/environment";
 import { useAtomValue } from "@effect/atom-react";
+import { NetworkIcon, SproutIcon } from "lucide-react";
 
 import { useThreadShell } from "../../../state/entities";
 import { Badge } from "../../ui/badge";
@@ -35,6 +35,12 @@ const TEXT = {
   },
 } as const;
 
+const ICON = {
+  orchestrator: NetworkIcon,
+  subOrchestrator: NetworkIcon,
+  gardener: SproutIcon,
+} as const;
+
 export function ForkThreadRoleBadge(props: { readonly threadRef: ScopedThreadRef }) {
   const thread = useThreadShell(props.threadRef);
   const roles = useAtomValue(forkThreadRolesAtom);
@@ -48,23 +54,39 @@ export function ForkThreadRoleBadge(props: { readonly threadRef: ScopedThreadRef
     return (
       <Tooltip>
         <TooltipTrigger
-          render={<Badge variant="outline" size="sm" data-testid="fork-thread-role-badge" />}
+          render={
+            <Badge
+              variant="outline"
+              size="sm"
+              className="max-sm:me-2.5"
+              data-testid="fork-thread-role-badge"
+            />
+          }
         >
           <span className="inline-flex items-center gap-1.5">
             <AssistantFaceIcon mood={assistantWorking ? "working" : "quiet"} />
-            <span>{TEXT.assistant.label}</span>
+            <span className="max-sm:sr-only">{TEXT.assistant.label}</span>
           </span>
         </TooltipTrigger>
         <TooltipPopup side="top">{TEXT.assistant.hint}</TooltipPopup>
       </Tooltip>
     );
   }
+  const Icon = ICON[role];
   return (
     <Tooltip>
       <TooltipTrigger
-        render={<Badge variant="info" size="sm" data-testid="fork-thread-role-badge" />}
+        render={
+          <Badge
+            variant="info"
+            size="sm"
+            className="max-sm:me-2.5"
+            data-testid="fork-thread-role-badge"
+          />
+        }
       >
-        {TEXT[role].label}
+        <Icon className="sm:hidden" aria-hidden />
+        <span className="max-sm:sr-only">{TEXT[role].label}</span>
       </TooltipTrigger>
       <TooltipPopup side="top">{TEXT[role].hint}</TooltipPopup>
     </Tooltip>
