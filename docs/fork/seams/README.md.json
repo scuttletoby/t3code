@@ -1,0 +1,10 @@
+{
+  "why": "Direct readers to the fork release before they follow the upstream download links. Keep the platform instructions in the fork guide.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "> **Installing this fork?** [Choose a fork download and set up your first account](./docs/fork/README.md#install-the-fork-today). The install instructions below are for stock T3 Code."
+    ]
+  }
+}
