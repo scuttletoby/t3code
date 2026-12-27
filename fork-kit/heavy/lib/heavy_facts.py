@@ -1606,7 +1606,6 @@ AGENT_LOCK_SECONDS = 0.5                        # another caller writing the sam
 AGENT_RUN_SECONDS = 30                          # a run read over less than this only raises a cost (SlotGate.runEnded)
 AGENT_GROWTH_FILE = 'agent-growth.jsonl'        # #1816 item 6: how far the live agents are above their usual use at once
 AGENT_GROWTH_SECONDS = 15                       # at most one line every 15 s (any reading: an even sample of the time)
-AGENT_GROWTH_MAX_BYTES = 1 << 21                # then it moves to .1 (one older file kept: about 8 days in all)
 AGENT_GROWTH_TOP = 8                            # the largest growths a line keeps
 SCOPE_UNIT_RE = re.compile(r'^t3code-(.+)-[0-9a-f]{8}\.scope\Z')
 _AGENT_UNITS = []
@@ -1938,24 +1937,19 @@ def learn_agents(rule, path, seen, notes, now_s=None, *, write=True):
 
 
 def record_sample(path, record, now_s=None, *, make_state=False):
-    """Bounded growth recorder. Time-limit the periodic samples only, never a queue decision."""
+    """One row in a growth log, kept by age (heavy_history). Time-limit the periodic samples only, never a queue
+    decision."""
     try:
         try:
             st = os.stat(path, follow_symlinks=False)
             if now_s is not None and now_s - st.st_mtime < AGENT_GROWTH_SECONDS:
                 return
-            if st.st_size > AGENT_GROWTH_MAX_BYTES:
-                os.replace(path, path + '.1')
         except FileNotFoundError:
             # Only a job check can initialize state. A periodic facts sample may use an existing folder.
             if make_state:
                 hfold.private_folders(os.path.dirname(path))
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600)
-        try:
-            os.write(fd, (json.dumps(record, separators=(',', ':')) + '\n').encode())
-        finally:
-            os.close(fd)
-    except OSError:
+        hist.append(path, record)
+    except (OSError, ValueError):
         pass
 
 
@@ -3391,4 +3385,5 @@ def load(name, rel):
 
 cr = load('capacity_rule', 'lib/capacity_rule.py')
 rd = load('capacity_readings', 'lib/capacity_readings.py')
+hist = load('heavy_history', 'lib/heavy_history.py')     # the growth logs' pieces, kept by age (#2850)
 hfold = load('heavy_folders', 'lib/heavy_folders.py')     # its state folders: 0700, parents too (#2189)

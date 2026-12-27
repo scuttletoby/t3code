@@ -20,7 +20,7 @@
                                   when given, or after --stall seconds without progress in position or room, with the
                                   line "heavy: gave up after waiting" on stderr: a command that exits 76 by itself
                                   has no such line). Dotted names A.B use the capacity rule kind of A while keeping
-                                  their own peak history under A.B. A step (--step, else the command line) that exited
+                                  their own peak history under A.B. A step (--step, else its script file) that exited
                                   0 before reserves its own learned peak, a new step the kind's. Without --mb the
                                   kind starts from its capacity rule start cost (test, test.unit: job-test's 768 MB),
                                   else 3072 MB. --first reserves at once ahead of CI when a person is waiting.
@@ -943,10 +943,12 @@ class ContainerWatch:
         if self.inner is not None:
             self.inner.sample()
 
-    def ended(self):
+    def ended(self, *how):
         """The command ended: no more Docker calls (heavy asks Docker once more only to remove the containers); the
-        last note stands for the last looks of the inner sampler."""
+        last note stands for the last looks of the inner sampler, which is told too (Measurer.ended)."""
         self.due = math.inf
+        if hasattr(self.inner, 'ended'):
+            self.inner.ended(*how)
 
     def look(self):
         try:
@@ -1411,7 +1413,8 @@ def capacity_check(slice_name=None):
     free (the capacity rule not installed with it, a broken machine file, a basic tier machine: #981): waiting would
     only end at --wait. slice_name: heavy's slice (its folder must be listable). level: the capacity rule's pressure
     level in that answer (level_of), which the queue needs while swap is low: one `heavy facts` run for both. short:
-    short_of. Last: whether the rule refused for memory alone (for --restartable)."""
+    short_of. Then whether the rule refused for memory alone (for --restartable), its memory figures, and the refusal
+    in one word for the wait log (refusal_of)."""
     hf = facts_module()
     heavy = hf.test_env('HEAVY_CHECK_HEAVY') or os.path.realpath(__file__)     # tests: a fake `heavy facts`
     hq = queue_module()
@@ -1427,8 +1430,26 @@ def capacity_check(slice_name=None):
         budget = isinstance(d, dict) and ': budget (' in str(d.get('reason'))
         memory = d.get('memory') if isinstance(d, dict) else None
         return (verdict == 'free', why, level_of(d), short_of(d), hf.record_decision(state_dir, kind, d), budget,
-                memory if isinstance(memory, dict) else {})
+                memory if isinstance(memory, dict) else {}, refusal_of(verdict, d))
     return check
+
+
+REFUSALS = {'budget': 'memory', 'severe': 'pressure', 'elevated': 'pressure', 'cpu': 'cpu', 'cores': 'cores',
+            'ceiling': 'count'}
+
+
+def refusal_of(verdict, d):
+    """Why the capacity rule said no, in one word for the wait log (heavy_queue.Refusals), None for a yes. cpu: the CPU
+    brake; cores: the sum of the jobs' cores; hold: free now, but a NOT OK of the last seconds still holds."""
+    if verdict == 'free':
+        return None
+    if not isinstance(d, dict):
+        return 'unknown'
+    if d.get('free') is True:
+        return 'hold'
+    reason = str(d.get('reason'))
+    words = (reason if reason.startswith('cpu ') else reason.partition(': ')[2]).split()
+    return REFUSALS.get(words[0], 'unknown') if words else 'unknown'
 
 
 def short_of(d):
@@ -1483,13 +1504,14 @@ REQUEUE = object()
 
 
 def run(argv, cfg, job=None):
+    call = kit_module('heavy_history').job_id()     # this call's one id, in every row it writes, restarts too
     if not job or not job.get('restartable'):
-        return run_once(argv, cfg, job)
+        return run_once(argv, cfg, job, call=call)
     mask = signal.pthread_sigmask(signal.SIG_BLOCK, [])
     chld = signal.getsignal(signal.SIGCHLD)
     attempt = 0
     while True:
-        result = run_once(argv, cfg, job, attempt)
+        result = run_once(argv, cfg, job, attempt, call)
         if result is not REQUEUE:
             return result
         # The old guard, scope and ticket are gone. A new command inherits the original signal mask.
@@ -1499,7 +1521,17 @@ def run(argv, cfg, job=None):
         say(f'requeueing {job["kind"]} from the beginning (restart {attempt})')
 
 
-def run_once(argv, cfg, job, attempt=0):
+def job_row(argv, step, call, attempt):
+    """What names this run in its measured.jsonl row (README, What a row holds): never a path, an argument or an
+    environment value."""
+    hist = kit_module('heavy_history')
+    project, commit = hist.repository('.')
+    row = {'id': call, 'attempt': attempt or None, 'job': hist.program(argv), 'step': step, 'project': project,
+           'commit': commit}
+    return {k: v for k, v in row.items() if v is not None}
+
+
+def run_once(argv, cfg, job, attempt=0, call=None):
     first = job and job.get('first')
     settings = None
     restart = False
@@ -1582,8 +1614,9 @@ def run_once(argv, cfg, job, attempt=0):
         try:
             queue = queue_for(hq, cfg, systemctl, slice_cg, limits, capacity=capacity, settings=settings)
             hq.check_kind(job['kind'])
-            # the job's step (its own learned peak; a new step gets the kind's value): --step, else its command line
-            step = hq.check_step(job['step']) if job.get('step') is not None else hq.step_key(argv)
+            queue.row = {'id': call, **({'attempt': attempt} if attempt else {})}
+            # the job's step (its own learned peak; a new step gets the kind's value): --step, else the script it runs
+            step = hq.check_step(job['step']) if job.get('step') is not None else hq.hist.script_step(argv)
             mb, how = queue.reservation(job['kind'], start_mb(job, hq), step=step)
             if ', capped at ' in how:       # a learned cost the queue clipped: say so, a job may need --mb
                 say(f'--kind {job["kind"]} reserves {mb} MB: {how}')
@@ -1610,6 +1643,7 @@ def run_once(argv, cfg, job, attempt=0):
                 say(f'{signal.Signals(e.sig).name} while waiting for memory; not running {argv[0]}')
             return finish(e.sig, None)
         sampler = hq.Sampler(queue, ticket)
+        sampler.old_step = None if job.get('step') is not None else hq.old_step_key(argv)
         # The command inherits the ticket's flock: a heavy killed with -9 keeps the job's reservation until the
         # processes it started are gone (a normal end deletes the ticket, so a process that lives on holds nothing).
         os.set_inheritable(ticket.fd, True)
@@ -1620,9 +1654,12 @@ def run_once(argv, cfg, job, attempt=0):
             hm = measure_module()
             hm.check_kind(measure_kind)
             box = queue.box if queue is not None else hq.Box(
-                cfg['slice'], slice_cg, None, cg_root=cgroup_root(),
+                cfg['slice'], slice_cg, None, cg_root=cgroup_root(), queue_root=queue_root(),
                 resolve=lambda: slice_cgroup(systemctl, cfg['slice']))
-            sampler = hm.Measurer(box, unit, measure_kind, hm.state_dir(), hq.cgroup_used, inner=sampler, out=say)
+            step = ticket.data.get('step') if ticket is not None else hq.hist.script_step(argv)
+            sampler = hm.Measurer(box, unit, measure_kind, hm.state_dir(), hq.cgroup_used, inner=sampler, out=say,
+                                  row=job_row(argv, step, call, attempt),
+                                  containers=lambda: box.containers_used(unit))
         except Exception as e:      # the measurement is never a reason not to run the job
             say(f'not recording the memory of {measure_kind}: {e}')
     watch_box = None
@@ -1721,11 +1758,11 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
 
     # The first INT/TERM/HUP/QUIT reaches the command (heavy passes it on when it was sent to heavy alone); heavy
     # gives the command the grace time to end, then stops the whole scope. A second one stops the scope at once.
-    got, status, deadline = None, None, None
+    got, status, deadline, cpu_s = None, None, None, None
     while status is None:
-        pid, st = os.waitpid(child.pid, os.WNOHANG)
+        pid, st, spent = os.wait4(child.pid, os.WNOHANG)
         if pid:
-            status = st
+            status, cpu_s = st, spent.ru_utime + spent.ru_stime
             break
         if deadline is not None and time.monotonic() >= deadline:
             break
@@ -1793,8 +1830,8 @@ def wait_and_clean(child, probe, systemctl, unit, keep, grace, watch, forward, s
     if queued:
         queue.ending(ticket)
     if sampler is not None:             # one more look before the leftovers stop; every run teaches the queue,
-        if isinstance(sampler, ContainerWatch):
-            sampler.ended()
+        if hasattr(sampler, 'ended'):
+            sampler.ended(cpu_s, restarting)
         sampler.sample()                # failed and killed ones too (the reservation only ever goes up)
         if status is not None:          # after a signal to heavy only a short try for the lock: it wants out
             sampler.status = status     # the exit code goes into the measured record

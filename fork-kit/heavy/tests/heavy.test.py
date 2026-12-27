@@ -1104,6 +1104,22 @@ os.read(0, 1)
         self.assertEqual(last.returncode, 76, err)
         out, err = job.communicate('finish\n', timeout=30)
         self.assertEqual((job.returncode, out, err.count('giving way')), (0, '', 2), err)
+        # one id for the whole call: each of its three starts and ends joins by it, each waiter has its own
+        rows = {}
+        for path in (os.path.join(self.dir, '.local', 'state', 'heavy', 'waits.log'),
+                     os.path.join(self.dir, 'measured', 'measured.jsonl')):
+            with open(path) as f:
+                rows[os.path.basename(path)] = [json.loads(line) for line in f]
+        waited = [x for x in rows['waits.log'] if x['kind'] == 'test.rig']
+        ran = [x for x in rows['measured.jsonl'] if x['kind'] == 'test.rig']
+        self.assertEqual({x['id'] for x in waited + ran}, {waited[0]['id']})
+        self.assertEqual([x.get('attempt', 0) for x in waited], [0, 1, 2])
+        self.assertEqual([(x.get('attempt', 0), x.get('gaveWay', False)) for x in ran],
+                         [(0, True), (1, True), (2, False)])
+        self.assertTrue(all(x['cpuS'] > 0 and x['endMb'] > 0 for x in ran), ran)
+        gave_up = [x for x in rows['waits.log'] if x['outcome'] == 'gave-up']
+        self.assertEqual([x['lastRefusal'] for x in gave_up], ['memory'])
+        self.assertEqual(len({x['id'] for x in rows['waits.log'] if x['kind'] == 'wake'}), 4 - 1)
         self.assertFalse(self.containers())
         self.assertFalse(hq.live_tickets(folder, False))
 
