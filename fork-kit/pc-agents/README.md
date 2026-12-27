@@ -327,7 +327,9 @@ T3 still cannot update itself (`limits.updates` stays off, T3 stays root's): roo
   `journalctl -u pc-agents-update`.
 - **Its inputs are root's:** the machine file, the journal, the release over HTTPS and its attestation, T3's own
   answer, and the control group's process list. Setup and the update take one lock (`/run/pc-agents/setup.lock`):
-  never two at once.
+  never two at once. If the timer fires during setup or an update, it logs the skip and waits for the next
+  timer. A second setup or an explicit `--clear` still reports the busy lock. Setup clears the update service's
+  previous failed state and preserves its journal and the saved update result.
 - **Only from the fork it installs from:** with `autoUpdate` on, setup, `check` and the update refuse a
   `t3ReleaseBaseUrl` other than the followed fork's downloads, naming both. With it off, the attestation is not
   checked (the version is yours to pick, step 3), only `SHA256SUMS`.
@@ -483,6 +485,19 @@ pc-agents as-agent -- /usr/bin/python3 -I -B /opt/pc-agents/current/checkout-cle
 Until they are there, every run refuses (exit 2), deletes nothing, and the unit fails (`systemctl --failed`, and
 unit-watch's alert where it runs). Its log is the tool's own, under the agent's home. Remove the key and run setup:
 the units go, the settings and the log stay.
+
+## Running heavy on WSL
+
+On WSL the T3 service delegates memory control below its own cgroup. Use systemd with `DelegateSubgroup`
+support (as on Ubuntu 24.04) and cgroup v2. T3 and the agents start in `heavy-agents`, leaving the service
+root empty. [heavy](../heavy/README.md#inside-a-delegated-service) can put jobs in sibling groups. Only this
+service's subtree is writable. The service's own CPU and memory limits remain root's, including changes by
+`giveWay`. Stopping T3 ends every job. The agent's user manager stays masked. No Docker service is needed.
+
+After updating the kit, rerun setup and check the walls. Install heavy separately without a user timer.
+From a T3 terminal, check `heavy --self-check`, `heavy facts --fresh` (full tier), `heavy queue --json` and
+`heavy --kind test -- cat /proc/self/cgroup`. The last path must be under the same service's `heavy.slice`.
+The separate `as-agent` helper has no delegation. Plain Linux units are unchanged.
 
 ## Give way (opt-in)
 

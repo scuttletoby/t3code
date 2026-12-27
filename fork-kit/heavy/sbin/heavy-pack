@@ -41,8 +41,9 @@ this file's bytes (else DRIFT), the installed heavy-install self-check passes, t
 per --user NAME (as root), the user whose jobs run under heavy: its systemd user manager runs, the memory
 controller is delegated to it, and `heavy --self-check` (the slice is loaded and capped) and `heavy queue --json`
 (the machine file's heavy section is valid; none at all means the defaults) answer as that user. That user's own
-umask does not matter (heavy makes its folders 0700). Exit 1 on a problem, 2 on a wrong call."""
-import base64, io, os, pwd, shutil, signal, subprocess, sys, tempfile, zipfile
+umask does not matter (heavy makes its folders 0700). Without a user manager, check the capped delegation from
+outside and run those two commands inside the service. Exit 1 on a problem, 2 on a wrong call."""
+import base64, glob, io, os, pwd, shutil, signal, subprocess, sys, tempfile, zipfile
 
 SHA = %(sha)r
 HASH = %(hash)r
@@ -193,8 +194,25 @@ def user_problems(name):
         return [f'--user {name}: no such user']
     uid = pw.pw_uid
     if not os.path.exists(p(f'/run/user/{uid}/systemd/private')):
-        return [f'{name}: its systemd user manager is not running (no /run/user/{uid}/systemd/private), and heavy '
-                f'starts every job there: `loginctl enable-linger {name}` starts it at boot (or start '
+        # Do not start a shell or heavy as a walled user outside its service. Only inspect kernel files here.
+        for agents in glob.glob(p(f'{CGROUP}/*.slice/*.service/heavy-agents')):
+            folder = os.path.dirname(agents)
+            try:
+                if any(os.stat(folder + '/' + key).st_uid != uid for key in
+                       ('', 'heavy-agents', 'cgroup.procs', 'cgroup.subtree_control')):
+                    continue
+                with open(folder + '/cgroup.controllers', encoding='ascii') as f:
+                    memory = 'memory' in f.read().split()
+                with open(folder + '/memory.max', encoding='ascii') as f:
+                    cap = f.read().strip()
+            except OSError:
+                continue
+            if memory and cap.isdigit() and int(cap) > 0:
+                print(f'{name}: capped delegation in {folder}; run heavy --self-check and heavy queue --json inside it')
+                return []
+        return [f'{name}: its systemd user manager is not running (no /run/user/{uid}/systemd/private), and '
+                f'no capped heavy-agents delegation was found. For a walled user check its service, never enable '
+                f'linger. For a user-manager install: `loginctl enable-linger {name}` (or start '
                 f'user@{uid}.service)']
     service = f'{CGROUP}/user.slice/user-{uid}.slice/user@{uid}.service'
     try:
