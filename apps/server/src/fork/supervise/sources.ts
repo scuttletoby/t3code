@@ -4,6 +4,8 @@
  * delivery state, the wait store, the PR watches, the links) and this maps them, so a test can give
  * it plain data. Nothing here is registered by an agent; everything is read again each tick.
  */
+import type { EffectivePullRequestHold } from "@t3tools/contracts";
+
 import { parseTaskLabels } from "../runRecords/runRecord.ts";
 import type { PushedHead } from "../budgets/loopDetector.ts";
 import { checkReport, mismatchText, type ReportRecords } from "./reportCheck.ts";
@@ -67,6 +69,8 @@ export interface CurrentPullRequest {
   readonly state: "open" | "closed" | "merged";
   readonly headSha: string | null;
   readonly conflicting: boolean;
+  /** The PR's labels as the forge reported them; absent when labels were not read. */
+  readonly labels?: ReadonlyArray<string>;
   readonly failedChecks: ReadonlyArray<string>;
   readonly passedChecks: ReadonlyArray<string>;
   readonly pendingChecks: ReadonlyArray<string>;
@@ -128,6 +132,8 @@ export interface SourcePullRequest {
   readonly pushes?: ReadonlyArray<PushedHead>;
   /** The ledger's go-on head for the PR. */
   readonly continuedAfter?: string;
+  /** Labels from the forge read; absent when not read or unreadable. */
+  readonly labels?: ReadonlyArray<string>;
 }
 
 /**
@@ -175,6 +181,8 @@ export interface SourceInput {
   readonly backgroundWaits?: ReadonlySet<string>;
   /** Parents' reads of their children's results. */
   readonly reads?: ReadonlyArray<SourceRead>;
+  /** Per-project pull request hold rules (`projectSettingsOverrides.<id>.pullRequestHold`). */
+  readonly pullRequestHolds?: ReadonlyMap<string, EffectivePullRequestHold>;
 }
 
 const ACTIVE_RUN = new Set(["preparing", "queued", "starting", "running", "waiting"]);
@@ -293,6 +301,7 @@ export function currentPullRequest(detail: {
   readonly state: "open" | "closed" | "merged";
   readonly headSha?: string | undefined;
   readonly mergeability: string;
+  readonly labels?: ReadonlyArray<{ readonly name: string }> | undefined;
   readonly checks: ReadonlyArray<{
     readonly name: string;
     readonly status: string;
@@ -307,6 +316,7 @@ export function currentPullRequest(detail: {
     state: detail.state,
     headSha: detail.headSha ?? null,
     conflicting: detail.mergeability === "conflicting",
+    ...(detail.labels === undefined ? {} : { labels: detail.labels.map((label) => label.name) }),
     failedChecks: named(["failure"]),
     passedChecks: named(["success", "skipped", "neutral"]),
     pendingChecks: named(["pending"]),
@@ -330,6 +340,7 @@ export function withCurrent(
       ...rest,
       state: now.state,
       ...(now.conflicting ? { mergeability: "conflicting" } : {}),
+      ...(now.labels === undefined ? {} : { labels: now.labels }),
       ...(entry.watch === undefined
         ? {}
         : {
@@ -511,11 +522,16 @@ export function buildSnapshot(input: SourceInput): {
       : [];
     const owner = read.find((entry) => entry.source === "created" || entry.source === "agent");
     const ledger = read.find((entry) => entry.pushes !== undefined);
+    const labels = read.find((entry) => entry.labels !== undefined)?.labels;
+    const holdProject = projectOf.get((watched ?? owner ?? newest).thread);
+    const hold = holdProject === undefined ? undefined : input.pullRequestHolds?.get(holdProject);
     pullRequests.push({
       id: pr,
       ...(owner === undefined ? {} : { owner: owner.thread }),
       ...(ledger?.pushes === undefined ? {} : { pushes: ledger.pushes }),
       ...(ledger?.continuedAfter === undefined ? {} : { continuedAfter: ledger.continuedAfter }),
+      ...(labels === undefined ? {} : { labels }),
+      ...(hold === undefined ? {} : { hold }),
       state: newest.state,
       head,
       // The watch keeps no check rollup or run history, so the stale-run and cancelled-run rules

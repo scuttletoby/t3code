@@ -21,6 +21,7 @@ import {
   type ArmedCheck,
   type ArmedPull,
 } from "./armedJudge.ts";
+import { DEFAULT_PULL_REQUEST_SKIP_LABELS } from "@t3tools/contracts";
 import * as Schema from "effect/Schema";
 
 const isPlanError = Schema.is(ReviewPlanError);
@@ -75,7 +76,7 @@ export interface StepLabels {
 export const DEFAULT_LABELS: StepLabels = {
   ready: "fork:merge-ready",
   blocked: BLOCKED_LABEL,
-  skip: ["do-not-touch"],
+  skip: [...DEFAULT_PULL_REQUEST_SKIP_LABELS],
 };
 
 /**

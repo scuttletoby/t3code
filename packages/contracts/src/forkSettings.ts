@@ -67,6 +67,10 @@ import {
   ReviewRulesProjectPatch,
   ReviewRulesRepoFromSettingsFile,
 } from "./reviewRules.ts";
+import {
+  PullRequestHoldFromSettingsFile,
+  PullRequestHoldProjectPatch,
+} from "./forkPullRequestHold.ts";
 import { ThreadRolesFromSettingsFile, ThreadRolesPatch } from "./threadRoles.ts";
 import { AssistantSettingsFromSettingsFile, AssistantSettingsPatch } from "./assistant.ts";
 import { ArmedSweepSettingsFromSettingsFile, ArmedSweepSettingsPatch } from "./forkArmedSweep.ts";
@@ -125,6 +129,7 @@ export * from "./forkOwnerQuestionList.ts";
 export * from "./forkOrchestratorState.ts";
 export * from "./forkOwnerQuestions.ts";
 export * from "./forkPromptMirror.ts";
+export * from "./forkPullRequestHold.ts";
 export * from "./forkRemovedProviderInstances.ts";
 export * from "./forkSupervisor.ts";
 export * from "./forkUsageLimitsDisplay.ts";
@@ -504,8 +509,9 @@ export const FORK_PROJECT_SCOPED_KEYS = [
 /**
  * Fork keys only a project has, never the server: a project's fact, not a setting it overrides.
  * `reviewRulesRepo`: the GitHub repo its lens tools act on when its workspace has no GitHub remote.
+ * `pullRequestHold`: a project's skip labels and hold check name for watched PRs put on hold.
  */
-export const FORK_PROJECT_ONLY_KEYS = ["reviewRulesRepo"] as const;
+export const FORK_PROJECT_ONLY_KEYS = ["reviewRulesRepo", "pullRequestHold"] as const;
 
 /** Drops a `null`: it is a save's "clear", never a project's own value. */
 const dropNull = <A>(raw: Option.Option<A>): Option.Option<A> =>
@@ -558,6 +564,11 @@ export const ForkProjectOverrideFields = {
    * value is kept as written and only the lens tools' repo lookup refuses (reviewRules.ts).
    */
   reviewRulesRepo: nullReadsAsUnset(ReviewRulesRepoFromSettingsFile),
+  /**
+   * A project's pull request hold check and skip labels (issue 3058). A bad value reads as off,
+   * kept as written; `null` reads as left out (unset).
+   */
+  pullRequestHold: nullReadsAsUnset(PullRequestHoldFromSettingsFile),
 } satisfies Record<
   (typeof FORK_PROJECT_SCOPED_KEYS)[number] | (typeof FORK_PROJECT_ONLY_KEYS)[number],
   unknown
@@ -578,6 +589,7 @@ export const FORK_PROJECT_KEYS_KEPT_WHEN_LEFT_OUT = {
   placementNeeds: null,
   accountOrder: null,
   reviewRulesRepo: null,
+  pullRequestHold: null,
 } as const satisfies Partial<Record<keyof typeof ForkProjectOverrideFields, "" | null>>;
 
 /** A project's overrides of fork settings in a patch (each project's set is replaced whole). */
@@ -617,6 +629,11 @@ export const ForkProjectOverridePatchFields = {
    * changed value that is not `owner/name` (forkSettingsPatch.ts). Left out keeps it; `null` clears it.
    */
   reviewRulesRepo: Schema.optionalKey(Schema.NullOr(Schema.String)),
+  /**
+   * Strict, but a kept unreadable value passes back as clients resend it. Left out keeps the stored
+   * value; `null` clears it.
+   */
+  pullRequestHold: Schema.optionalKey(Schema.NullOr(PullRequestHoldProjectPatch)),
 } satisfies Record<keyof typeof ForkProjectOverrideFields, unknown>;
 
 /**
