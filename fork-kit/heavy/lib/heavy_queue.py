@@ -984,8 +984,9 @@ class Queue:
 
     def passes(self, t, admitted, mine, spare=None):
         """#2850, mode real: whether a later job that takes `mine` bytes may start past reserved ticket t without
-        delaying it. Its passers are the admitted jobs that were not yet admitted when t arrived (a ticket with no
-        admission time counts as one). The bound: t still fits once every other admitted job has ended, with its
+        delaying it. A job that queued before t is a predecessor even if it started while t waited. Sequence
+        numbers rise under the queue lock while t is live. Later arrivals can never join the set of predecessors.
+        The bound: t still fits once every other admitted job has ended, with its
         passers and me still running: by the queue's figures (spare: the room t leaves once every admitted job has
         ended; None: not known, so not checked) and by the capacity rule's (what t was found short of, capShortMb, and
         the charge of each passer admitted after that figure, must come back from the others alone). So passers only ever take room t could not use before those jobs end, and t
@@ -996,15 +997,19 @@ class Queue:
         since = t.data.get('since')
         if type(since) not in (int, float):
             return False
-        before = [o for o in admitted
-                  if type(o.data.get('admittedAt')) in (int, float) and o.data['admittedAt'] < since]
+        short = t.data.get('capShortMb')
+        at = t.data.get('shortAt')
+        # A predecessor starting after a capacity quote did not contribute to its shortfall. Never count
+        # its exit against that quote. Older tickets without a quote time keep the arrival cutoff.
+        cutoff = (at if type(at) in (int, float) else since) if type(short) is int and short > 0 else None
+        before = [o for o in admitted if o.seq < t.seq and o.note is None
+                  and type(o.data.get('admittedAt')) in (int, float)
+                  and (cutoff is None or o.data['admittedAt'] < cutoff)]
         passers = [o for o in admitted if o not in before]
         if spare is not None and self.given_back(passers) + mine > spare:
             return False
-        short = t.data.get('capShortMb')
         if type(short) is int and short > 0:
             # passers admitted after t's last figure (or with no time to tell) are not in it yet: their charge too
-            at = t.data.get('shortAt')
             late = sum(o.mb * MB for o in passers if not (type(at) in (int, float) and type(
                 o.data.get('admittedAt')) in (int, float) and o.data['admittedAt'] < at))
             return self.given_back(before) >= short * MB + late + mine
@@ -2640,6 +2645,7 @@ def growth_report(state_dir, days, now):
             'lastWaiting': latest,
             'waitMedianS': round(statistics.median(times), 2) if times else None,
             'waitP95S': times[math.ceil(.95 * len(times)) - 1] if times else None,
+            'waitMaxS': times[-1] if times else None,
             'observedS': covered, 'elevatedS': durations['elevated'] if covered else None,
             'severeS': durations['severe'] if covered else None, 'earlyoomKills': _earlyoom(start, end),
             'starts': starts, 'comparedStarts': compared, 'trialOnlyStarts': only if compared else None}

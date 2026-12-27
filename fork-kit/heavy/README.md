@@ -332,11 +332,12 @@ its scope as a job).
   and that is reserved is not passed by a job of another slice, nor by a job without `--kind`, while a queued job runs
   in any of the user's slices (#2624; with none running, the capacity rule's first-job floor admits it).
   **In `heavy.capacity.mode` `real` (#2850) a later job that fits now may still pass a reserved one, but only room
-  the reserved job could not use anyway.** Its passers are the jobs admitted after it arrived. A job passes when the
-  reserved one still fits once every other admitted job has ended, with all its passers (and this job) still
-  running: by the queue's figures, and by the capacity check's, where what it was found short of (`capShortMb`), plus
-  the charge of each passer admitted after that figure (`shortAt`), must come back from those other jobs alone. So
-  the reserved job starts no later than the jobs that ran before it end, however many pass. Never past `--first`,
+  the reserved job could not use anyway.** The ticket sequence fixes which jobs arrived before the reserved
+  one, even when they started while it waited. A later job can pass if the reserved job will still fit once those
+  earlier running jobs end, even with every passer still running. This must hold for both the queue budget and
+  the capacity check. The earlier jobs must cover the shortfall (`capShortMb`) plus any passers admitted since
+  that figure (`shortAt`). Only jobs already running at that check count toward the shortfall. No new arrival
+  can join the set of earlier jobs, so repeated passes cannot keep extending the wait. Never past `--first`,
   past a job larger than the budget, or past one the admit command refused without a figure. While no
   queued job runs,
   later jobs let a job go first that the capacity check or the admit command refused beside the last one, until it is
@@ -1453,7 +1454,7 @@ Rows stay 14 days ([The log files](#the-log-files)). Checks stopped by the queue
 capacity have no comparison. Only real queued admissions get a `trialOnly` marker in the wait log.
 
 Run `heavy waits --growth --days 2` (optionally `--json`) for today and yesterday UTC. The report counts
-finished waits including stops and give-ups, their median and nearest-rank p95 in seconds, and actual starts
+finished waits including stops and give-ups, their median, nearest-rank p95 and maximum in seconds, and starts
 with a comparison. Older admissions still count towards starts and waits. `trialOnlyStarts` counts admissions
 while enabled that the uncapped rule would have refused. The existing agent recorder supplies the latest
 and peak queue lengths and estimates job pressure time by carrying a level to the next sample only across
