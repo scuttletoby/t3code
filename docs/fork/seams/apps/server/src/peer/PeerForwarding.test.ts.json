@@ -1,0 +1,10 @@
+{
+  "why": "For #2955: a forwarded launch without a mode takes the receiving machine's saved default. This test's box is an upgraded machine that kept Full access, while new installs start Supervised.",
+  "added": [],
+  "announced": {
+    "since": "2026-12-27",
+    "added": [
+      "yield* b.settings.updateSettings({ defaultRuntimeMode: \"full-access\" }); // Fork: an upgraded box"
+    ]
+  }
+}

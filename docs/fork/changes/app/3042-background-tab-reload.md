@@ -1,0 +1,5 @@
+- Change: A browser tab that has been in the background for a minute reloads itself when its server serves another web build, unless something on the page would be lost (unsaved file, typed text, open dialog, dictation, playing media). Once per build and tab. The desktop app is left out.
+- Why: Open tabs move to a new build without anyone pressing reload ([#3042](https://github.com/scuttletoby/t3code/issues/3042)).
+- Setting: none
+- Default: always
+- PR: [#3066](https://github.com/scuttletoby/t3code/pull/3066)
