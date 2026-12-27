@@ -290,6 +290,7 @@ describe("QueuedRunsAtReady", () => {
         const recovery = yield* ProviderRuntimeRecovery.ProviderRuntimeRecoveryService;
         const eventSink = yield* EventSink.EventSinkV2;
         const locks = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+        const projections = yield* ProjectionStore.ProjectionStoreV2;
         const old = yield* queuedThread("queued two days ago");
         yield* TestClock.adjust("2 days");
         const threads = new Map([["queued two days ago", old]]);
@@ -302,17 +303,28 @@ describe("QueuedRunsAtReady", () => {
           const now = yield* DateTime.now;
           for (const [name, thread] of threads) {
             const runs = savedAtStop[name]!(thread, now);
-            yield* eventSink.write({
-              events: runs.map((run, index) => ({
+            for (const [index, run] of runs.entries()) {
+              const event = {
                 id: EventId.make(`${thread.threadId}:saved:${index}`),
-                type: run.id.endsWith(":other") ? "run.created" : "run.updated",
                 threadId: thread.threadId,
                 runId: run.id,
                 providerInstanceId: run.providerInstanceId,
                 occurredAt: now,
                 payload: run,
-              })),
-            });
+              };
+              // A new server sees the completed turn in its projection. Re-emitting it here
+              // lets the old server's releaseUnattendedHolds run after recovery and start
+              // the agent report (or handoff) independently of the startup queue.
+              if (run.status === "completed" && run.id === thread.first.id) {
+                yield* projections.apply({ ...event, type: "run.updated" });
+              } else {
+                yield* eventSink.write({
+                  events: [
+                    { ...event, type: run.id.endsWith(":other") ? "run.created" : "run.updated" },
+                  ],
+                });
+              }
+            }
           }
           if (stop === "clean stop") yield* recovery.reconcile("shutdown");
           yield* recovery.recover;
