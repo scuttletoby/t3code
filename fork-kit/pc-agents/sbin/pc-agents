@@ -619,6 +619,8 @@ def setup(source, sha):
             if c['platform'] == 'wsl2' else 'Fix each FAIL above, then run setup again')) or 3
     since = int(time.time()) - 1   # T3's journal from here on is this run's, not an earlier crash's
     k.run(['/usr/bin/systemctl', 'reset-failed', k.UNIT, k.NETWORK])   # a rerun within the start limit's 10 minutes still starts
+    # Older timer runs failed on the setup lock. Clear their failed state, leaving the update journal intact.
+    k.run(['/usr/bin/systemctl', 'reset-failed', k.UPDATE + '.service'])
     ran = k.run(['/usr/bin/systemctl', 'is-active', k.UNIT]).returncode == 0
     r = k.run(['/usr/bin/systemctl', 'enable', '--now'] + units)
     if r.returncode == 0 and k.lstat(k.PENDING):
@@ -1784,6 +1786,9 @@ def main(argv):
             return say('run this as root') or 2
         with locked() as mine:
             if not mine:
+                if argv == ['auto-update']:
+                    say('setup or an update is running; skipped until the next timer')
+                    return 0
                 return say('another pc-agents setup or automatic update runs: try again once it ended') or 1
             return setup(argv[2], argv[4]) if argv[0] == 'setup' else auto_update(argv[1:] == ['--clear'])
     if argv == ['load-firewall']:

@@ -839,7 +839,10 @@ class Update(Updating):
         os.makedirs(self.path('/run/pc-agents'), exist_ok=True)
         with open(self.path(k.LOCK), 'w') as held:
             fcntl.flock(held, fcntl.LOCK_EX | fcntl.LOCK_NB)   # a setup that runs
-            for argv in (['auto-update'], ['auto-update', '--clear'], ['setup', '--source', '/', '--sha', SHA1]):
+            code, out = self.call(cli.main, ['auto-update'])
+            self.assertEqual(code, 0, out)
+            self.assertIn('next timer', out)
+            for argv in (['auto-update', '--clear'], ['setup', '--source', '/', '--sha', SHA1]):
                 code, out = self.call(cli.main, argv)
                 self.assertEqual(code, 1, out)
                 self.assertIn('another pc-agents setup or automatic update runs', out)
