@@ -288,7 +288,7 @@ def settings(machine_path=None, owner_uid=0):
     # #2850: heavy.capacity.mode "real" (checked by heavy_facts.capacity_settings, which every capacity check reads)
     # also gives back what running jobs no longer grow, here as in the capacity rule; any other mode: as before
     if isinstance(section['capacity'], dict) and section['capacity'].get('mode') == 'real':
-        cfg['giveBack'] = True
+        cfg['modeReal'] = True
     return cfg
 
 
@@ -1086,13 +1086,13 @@ class Queue:
         return self.use_of(admitted)[0]
 
     def gives_way(self, t):
-        """#2850, mode real (giveBack): whether admitted job t, marked --restartable for a kind in restartableKinds,
+        """#2850, mode real (modeReal): whether admitted job t, marked --restartable for a kind in restartableKinds,
         gives way now because the machine's memory is tight: MemAvailable below the capacity rule's margin (tight_mb)
         for TIGHT_SECONDS without a break, and t the newest admitted restartable job of this user's queues (every
         slice; one already ending still counts, so the next one waits for the room that one frees). It then restarts as
         for --first: requeued, and admitted again once there is room. A job that is not restartable is never stopped
         here; the margin, the pressure level and earlyoom stay as they are."""
-        if not self.cfg.get('giveBack') or t.data.get('restartable') is not True \
+        if not self.cfg.get('modeReal') or t.data.get('restartable') is not True \
                 or not restartable(self.cfg, t.kind, t.data.get('cmd') or ''):
             return False
         mem = meminfo_figures(self.box.meminfo)
@@ -1112,10 +1112,10 @@ class Queue:
         return type(mine[0]) in (int, float) and all(r <= mine for r in rival)
 
     def still_owed(self, t, used, outside):
-        """The bytes admitted job t still holds of its reservation: what it has not used yet; in mode real (giveBack,
+        """The bytes admitted job t still holds of its reservation: what it has not used yet; in mode real (modeReal,
         #2850) at most what it can still grow by its measured history (job_owes), as in the capacity rule."""
         debt = max(0, t.mb * MB - used - outside)
-        if not debt or not self.cfg.get('giveBack'):
+        if not debt or not self.cfg.get('modeReal'):
             return debt
         try:
             owes = job_owes(self.box.state_dir, t.data, (used + outside) / MB, self.now(), outside == 0)

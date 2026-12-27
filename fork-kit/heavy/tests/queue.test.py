@@ -643,10 +643,10 @@ class QueueTests(unittest.TestCase):
         self.measured('gradle', [(900, 9000)], end='stopped')        # a stopped run never counts
         t = self.running('gradle', 4992, 500, 100)
         self.assertEqual(self.q.owed([t]), 4492 * MB, 'mode reserve: the whole unused charge')
-        real = self.queue(giveBack=True)
+        real = self.queue(modeReal=True)
         self.assertEqual(real.owed([t]), 1804 * MB)
         mode = {'version': 1, 'heavy': {'capacity': {'mode': 'real'}}}
-        self.assertIs(self.hq().settings(self.machine(mode), os.getuid()).get('giveBack'), True, 'mode real')
+        self.assertIs(self.hq().settings(self.machine(mode), os.getuid()).get('modeReal'), True, 'mode real')
         for age, owed in ((299, 1804), (300, 4492), (1199, 4492), (1200, 0)):
             # older than every run that peaked: no longer like them, so its whole charge until 20 minutes
             t.data['admittedAt'] = self.clock.now() - age
@@ -681,7 +681,7 @@ class QueueTests(unittest.TestCase):
         hq = self.hq()
         tight = hq.tight_mb(hq.meminfo_figures(self.host.meminfo))
         self.assertEqual(tight, 4688, 'the rule\'s margin of 32000000 kB without swap')
-        q = self.queue(giveBack=True, restartableKinds=['test.old', 'test.new', 'test.plain'])
+        q = self.queue(modeReal=True, restartableKinds=['test.old', 'test.new', 'test.plain'])
         self.host.set_avail(tight)
         self.assertFalse(q.gives_way(new), 'at the margin is not under it')
         self.host.set_avail(tight - 1)
