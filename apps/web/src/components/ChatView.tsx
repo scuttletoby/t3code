@@ -1888,6 +1888,7 @@ export default function ChatView(props: ChatViewProps) {
     compactCommandIsActive,
     compactionRunning,
     activeRunId: activeRuntime?.activeRunId,
+    withoutStopping: true, // Fork (typed steer)
   });
   const isWorking = deriveTimelineWorking({
     phase,
@@ -3713,6 +3714,7 @@ export default function ChatView(props: ChatViewProps) {
     activeEnvironmentUnavailable,
     isSendBusy,
     sendQueuesBehindSetup,
+    canSteer, // Fork (typed steer)
     isDraftHeroState,
     panelAnimationsActive,
     panelAnimationDurationMs,
