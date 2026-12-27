@@ -1,7 +1,7 @@
 /**
  * Fork: the handoff's `agent` source (part 2). The old session gets one normal turn, the write turn,
  * with the person's `instructions`, and its reply is the handoff. The reply counts only when the
- * turn completed, no other message joined it, it starts with the marker line and it is within the
+ * turn completed, no other message joined it and it starts with the marker line; it is cut at the
  * command source's cap (docs/fork/handoff.md). Pure.
  */
 import type {
@@ -14,7 +14,7 @@ import { HANDOFF_COMMAND_MAX_BYTES, type HandoffCommandResult } from "./handoffC
 /** The reply's first line. Anything else means the agent did not write a handoff. */
 export const HANDOFF_AGENT_MARKER = "[T3 handoff notes]";
 
-/** What T3 asks the notes to stay under. Longer ones still count, up to the command source's cap. */
+/** What T3 asks the notes to stay under. Longer ones still count, cut at the command source's cap. */
 const HANDOFF_NOTES_ASKED_KB = 6;
 
 /** Used when the setting's `instructions` is empty. */
@@ -91,6 +91,22 @@ export const handoffWriteTimedOut = (items: ReadonlyArray<OrchestrationV2TurnIte
     (item) => item.type === "run_interrupt_request" && item.message === HANDOFF_WRITE_STOP_REASON,
   );
 
+/** The first line of notes over the cap. The whole reply stays in the thread. */
+export const HANDOFF_NOTES_CUT = `These notes were too long and are cut at ${HANDOFF_COMMAND_MAX_BYTES / 1024} KB, the newest reply first. The rest is in the replies in this thread that start with ${HANDOFF_AGENT_MARKER}: t3_thread_read.`;
+
+const utf8Bytes = (text: string) => new TextEncoder().encode(text).length;
+
+/** At most `max` UTF-8 bytes of `text`, up to its last whole line where it has one. */
+const cutToBytes = (text: string, max: number) => {
+  // `stream` leaves out a character the cut went through.
+  const cut = new TextDecoder().decode(new TextEncoder().encode(text).subarray(0, max), {
+    stream: true,
+  });
+  const lineEnd = cut.lastIndexOf("\n");
+  // One very long line: cut inside it, rather than lose all of it.
+  return (lineEnd > cut.length / 2 ? cut.slice(0, lineEnd) : cut).trimEnd();
+};
+
 /**
  * The handoff in a write turn that ended. `items` are the run's turn items: its user messages, its
  * replies and its stop requests. A failed turn, or one T3 stopped at its timeout, does not count
@@ -122,28 +138,25 @@ export function handoffAgentReply(
     .toSorted((left, right) => left.ordinal - right.ordinal)
     .map((item) => item.text.trim())
     .filter((text) => text !== "");
-  const overCap = (text: string) =>
-    new TextEncoder().encode(text).length > HANDOFF_COMMAND_MAX_BYTES;
   // The replies that start with the marker: a short "Done." after the notes does not hide them. A
-  // hook can make the session reply again, with only an addition to its first notes: all count,
-  // but for what is too long together.
+  // hook can make the session reply again, with only an addition to its first notes: all count.
   const marked = replies.filter((text) => text.split("\n")[0]?.trim() === HANDOFF_AGENT_MARKER);
-  const together = [
-    HANDOFF_AGENT_MARKER,
+  if (marked.length === 0) {
+    return {
+      ok: false,
+      reason:
+        replies.length === 0
+          ? "it wrote no reply"
+          : "its reply does not start with the marker line",
+    };
+  }
+  const notes = [
     ...new Set(marked.map((text) => text.split("\n").slice(1).join("\n").trim())),
-  ].join("\n\n");
-  const reply =
-    marked.length > 1 && !overCap(together) ? together : (marked.at(-1) ?? replies.at(-1));
-  if (reply === undefined) return { ok: false, reason: "it wrote no reply" };
-  if (overCap(reply)) {
-    return { ok: false, reason: `its reply is over ${HANDOFF_COMMAND_MAX_BYTES / 1024} KB` };
-  }
-  const [first, ...rest] = reply.split("\n");
-  if (first?.trim() !== HANDOFF_AGENT_MARKER) {
-    return { ok: false, reason: "its reply does not start with the marker line" };
-  }
-  const text = rest.join("\n").trim();
-  return text === ""
-    ? { ok: false, reason: "its reply has only the marker line" }
-    : { ok: true, text };
+  ].filter((text) => text !== "");
+  if (notes.length === 0) return { ok: false, reason: "its reply has only the marker line" };
+  const together = notes.join("\n\n");
+  if (utf8Bytes(together) <= HANDOFF_COMMAND_MAX_BYTES) return { ok: true, text: together };
+  // Too long: a cut hits the oldest reply's end, never the newest reply because it came second.
+  const newestFirst = [HANDOFF_NOTES_CUT, ...notes.toReversed()].join("\n\n");
+  return { ok: true, text: cutToBytes(newestFirst, HANDOFF_COMMAND_MAX_BYTES) };
 }
