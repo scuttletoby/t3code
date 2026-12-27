@@ -4176,7 +4176,8 @@ RECORDS_VAR, RECORDS_DIR = "FORK_CI_TEST_RECORDS", "${{ runner.temp }}/fork-test
 # A runner step also always takes the Changes job's tooling selection (#1390; fork-ci-result checks each record against
 # it, so a step with another value turns the run red, never green).
 SELECT_VAR, SELECT_VALUE = "FORK_CI_TEST_SELECT", "${{ needs.changes.outputs.tooling }}"
-STEP_ENV = {"FORK_CI_TEST_SHARD": "${{ matrix.shard }}/${{ strategy.job-total }}", RECORDS_VAR: RECORDS_DIR,
+SPLIT_VAR, SPLIT_VALUE = "FORK_CI_TEST_SPLIT", "${{ needs.changes.outputs.split }}"
+STEP_ENV = {SPLIT_VAR: SPLIT_VALUE, "FORK_CI_TEST_SHARD": "${{ matrix.shard }}/${{ strategy.job-total }}", RECORDS_VAR: RECORDS_DIR,
             SELECT_VAR: SELECT_VALUE}
 STEP_IFS = {"matrix.shard == 1"}
 JOB_KEYS = {"name", "if", "needs", "runs-on", "timeout-minutes", "strategy", "permissions", "steps"}
@@ -4336,6 +4337,8 @@ def test_step_problems(step):
                 calls.append(found["parts"])
             if found["own"] is not None:
                 owns.append(found["own"])
+    if bool(calls) != (SPLIT_VAR in env):
+        problems.append("only the ordinary calls must take the shared tooling split")
     if (calls or owns) and env.get(RECORDS_VAR) != RECORDS_DIR:
         problems.append(f"calls the runner without env {RECORDS_VAR}: {RECORDS_DIR} (no records: fork-ci-result "
                         "would see none of its tests run)")
@@ -4409,7 +4412,12 @@ def quiet_problems(wf, tests=RUN_BY_HERE, own_runs=None):
                 problems.append(f"{where}: continue-on-error (its failure would pass)")
         if not any(is_test_step(st) for st in job_steps):
             continue
-        for key in sorted(set(job) - JOB_KEYS):
+        allowed = JOB_KEYS
+        if j in RUNNER_PARTS:
+            allowed = JOB_KEYS | {"outputs"}
+            if job.get("outputs") != {"record_attempt": "${{ github.run_attempt }}"}:
+                problems.append(f"{j}: missing the upload attempt")
+        for key in sorted(set(job) - allowed):
             problems.append(f"fork-tests.yml/{j}: {key}: is not allowed on a job with test steps (only "
                             f"{', '.join(sorted(JOB_KEYS))})")
         if job.get("if") not in JOB_IFS and job.get("if") != GATED_JOB_IFS.get(j):
@@ -4471,7 +4479,8 @@ RECORD_DOWNLOAD = {
     "with": {"pattern": "fork-test-records-*", "path": RECORDS_DIR},
 }
 RECORD_CHECK = "Require a record of every listed fork test"
-RECORD_CHECK_ENV = {"RECORDS": RECORDS_DIR, "RUN_ID": "${{ github.run_id }}",
+RECORD_CHECK_ENV = {"TOOLING_PREFIXES": " ".join(RUNNER_PARTS["tooling_tests"][0]),
+                    "RECORDS": RECORDS_DIR, "RUN_ID": "${{ github.run_id }}",
                     "RUN_ATTEMPT": "${{ github.run_attempt }}", "SHA": "${{ needs.changes.outputs.sha || github.sha }}",
                     # The tooling selection (#1390) and the jobs' results (a gated job skipped: no records wanted).
                     "TOOLING": "${{ needs.changes.outputs.tooling }}", "RESULTS": "${{ toJSON(needs) }}"}
@@ -4814,6 +4823,9 @@ QUIET_REFUSED = {
     "the fleet launcher's own run dropped": without_step("workflows", FLEET_TEST),
     "the owned-reads test's own run dropped": without_step("lint", "fork-owned-reads.test.py"),
     # the records not written or not uploaded,
+    "the kit call missing its split": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)["env"].pop(SPLIT_VAR),
+    "a per-job rollback": lambda jobs: test_step(jobs, "workflows", RUNNER)["env"].update(
+        FORK_CI_TEST_SPLIT="${{ vars.FORK_CI_TOOLING_BALANCE }}"),
     "the kit shards' runner step without the records folder": lambda jobs: test_step(jobs, "tooling_tests", RUNNER)[
         "env"].pop(RECORDS_VAR),
     "the root test's own run without the records folder": lambda jobs: test_step(
@@ -5175,12 +5187,12 @@ WRITE_RECORDS = (
     "for (const [name, calls] of Object.entries(artifacts)) { fs.mkdirSync(path.join(folder, name), "
     "{ recursive: true }); for (const c of calls) r.writeRecords({ dir: path.join(folder, name), run_id: c.run_id, "
     "run_attempt: c.attempt, job: c.job }, c.name, { sha: c.sha, call: c.call, ...(c.every ? { every: c.every } "
-    ": {}), all: c.all, owed: c.owed, "
+    ": {}), split: c.split, all: c.all, owed: c.owed, "
     "results: c.results.map(([key, file, run, result, allowed]) => r.record(key, file, run, result, allowed, "
     "file.endsWith('.py') ? 'unittest' : null)) }); }")
 
 
-def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", results=None):
+def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", results=None, jobs=FIX_RECORD_JOBS):
     """The check's exit status and output on these records (tweak: changes the written files; tooling: the Changes
     job's selection; results: the jobs' results, as fork_ci_result's needs)."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -5191,7 +5203,8 @@ def run_check(artifacts, attempt=1, tweak=None, sha=FIX_SHA, tooling="all", resu
         if tweak:
             tweak(folder)
         env = {"PATH": os.environ["PATH"], "RECORDS": str(folder), "RUN_ID": FIX_RUN, "RUN_ATTEMPT": str(attempt),
-               "SHA": sha, "RECORD_JOBS": json.dumps(FIX_RECORD_JOBS), "TOOLING": tooling,
+               "TOOLING_PREFIXES": CHECK_STEP["env"]["TOOLING_PREFIXES"],
+               "SHA": sha, "RECORD_JOBS": json.dumps(jobs), "TOOLING": tooling,
                "RESULTS": json.dumps(results or {}),
                "GITHUB_STEP_SUMMARY": str(pathlib.Path(tmp) / "summary")}
         done = subprocess.run(["python3", "-I", "-"], input=CHECK_SCRIPT, env=env, capture_output=True, text=True,
@@ -5269,7 +5282,7 @@ check("records: the record check's script is read from its step", CHECK_SCRIPT i
       and "raise SystemExit" in CHECK_SCRIPT)
 
 # The names of each module the record check's script may use, and where it may write: only the step summary.
-SCRIPT_NAMES = {"json": {"load", "loads"}, "re": {"fullmatch"}, "os": {"environ", "listdir", "path", "devnull"},
+SCRIPT_NAMES = {"json": {"load", "loads", "dumps"}, "re": {"fullmatch"}, "os": {"environ", "listdir", "path", "devnull"},
                 "os.path": {"isdir", "join"}}
 SUMMARY = "os.environ.get('GITHUB_STEP_SUMMARY', os.devnull)"
 
@@ -5515,6 +5528,95 @@ for label, (selection, skipped, change, tooling, reason) in SELECTED_REFUSED.ite
 check("records: the check reads the Changes job's selection and the jobs' results",
       CHECK_STEP["env"].get("TOOLING") == "${{ needs.changes.outputs.tooling }}"
       and CHECK_STEP["env"].get("RESULTS") == "${{ toJSON(needs) }}", CHECK_STEP["env"])
+
+def split_check(*, again_jobs=(), mutate=None, selection=None, fixed=False, skip_kit=False, planned=1):
+    jobs = REAL_RECORD_JOBS
+    records = good_records()
+    left = leg(records, "workflows")[0]
+    kit = leg(records, "kit_tests")[0]
+    action = leg(records, "action_tests")[0]
+    files = sorted(left["owed"] + kit["owed"] + action["owed"])
+    records = {k: v for k, v in records.items() if "workflows" in k or "lint" in k}
+    records["fork-test-records-tooling_tests-0-1"] = [kit]
+    kit["job"] = "tooling_tests"
+    tooling = "all" if selection is None else json.dumps(selection)
+    split = {"v": 1, "attempt": planned, "mode": "fixed" if fixed else "balanced", "selection": tooling,
+             "sha": FIX_SHA, "run_id": FIX_RUN, "own": [], "ordinary": files, "moved": [] if fixed else action["owed"]}
+    (kit if fixed else left)["results"] += action["results"]
+    results = {"changes": {"result": "success", "outputs": {"split": json.dumps(split), "tooling": tooling}}}
+    for job in jobs:
+        results[job] = {"result": "success", "outputs": {"record_attempt": "2" if job in again_jobs else "1"}}
+        calls = leg(records, job)
+        del calls[1:]
+        c = calls[0]
+        if job == "lint":
+            c["results"] = []
+        else:
+            c.update(every=files, all=files if selection is None else selection, split=copy.deepcopy(split),
+                     call={"parts": RUNNER_PARTS[job][0], "shard": "1/1"})
+        if selection is not None:
+            c["results"] = [r for r in c["results"] if r[0] in selection]
+        c["owed"] = sorted(r[0] for r in c["results"])
+        if job in again_jobs:
+            again(records, job)
+    if skip_kit:
+        results["changes"]["outputs"]["tooling_tests"] = "false"
+        results["tooling_tests"] = {"result": "skipped"}
+        del records["fork-test-records-tooling_tests-0-1"]
+    if mutate:
+        mutate(records, results)
+    return run_check(records, attempt=2, tooling=tooling, results=results, jobs=jobs)
+
+
+for rerun in [(), ("workflows",), ("tooling_tests",), ("workflows", "tooling_tests")]:
+    status, out = split_check(again_jobs=rerun)
+    check(f"split: rerun {rerun} on the unchanged Changes plan", status == 0, out)
+status, out = split_check(again_jobs=tuple(REAL_RECORD_JOBS), planned=2)
+check("split: all jobs rerun on a new plan", status == 0, out)
+status, out = split_check(again_jobs=("workflows",), planned=2)
+check("split: one job from a previous plan cannot stand in", status == 1 and "Re-run all jobs" in out, out)
+status, out = split_check(selection=["fork-a.test.py"], fixed=True, skip_kit=True)
+check("split: only a script selected, no tooling job", status == 0, out)
+status, out = split_check(selection=["fork-kit/k1.test.py"], fixed=True, skip_kit=True)
+check("split: cannot skip a job with an assignment", status == 1 and "Re-run all jobs" in out, out)
+status, out = split_check(selection=[], fixed=True, skip_kit=True)
+check("split: explicitly empty selection", status == 0, out)
+status, out = split_check(fixed=True)
+check("split: shared rollback", status == 0, out)
+
+
+def lose_from_both(records, results):
+    key = "fork-ci/b.test.cjs"
+    drop_key(records, key)
+    for job in RUNNER_PARTS:
+        c = leg(records, job, attempt=2)[0]
+        c["every"] = c["all"] = [k for k in c["every"] if k != key]
+
+
+for label, mutate in {
+    "both omit the same file": lose_from_both,
+    "wrong plan version": lambda r, n: leg(r, "workflows", attempt=2)[0]["split"].update(v=True),
+    "malformed extra row": lambda r, n: leg(r, "workflows", attempt=2)[0]["results"].append(
+        [None, "fork-a.test.py", None, PY_OK, []]),
+    "missing new upload": lambda r, n: r.pop("fork-test-records-workflows-0-2"),
+    "missing job": lambda r, n: n.pop("tooling_tests"),
+    "failed job": lambda r, n: n["tooling_tests"].update(result="failure"),
+    "cancelled": lambda r, n: n["workflows"].update(result="cancelled"),
+    "old branch": lambda r, n: leg(r, "workflows", attempt=2)[0].pop("split"),
+    "two plans": lambda r, n: leg(r, "workflows", attempt=2)[0]["split"].update(moved=[]),
+    "new partition": lambda r, n: n["changes"]["outputs"].update(split=json.dumps(
+        {**leg(r, "workflows")[0]["split"], "attempt": 2, "moved": []})),
+    "missing plan": lambda r, n: n["changes"]["outputs"].pop("split"),
+    "truncated plan": lambda r, n: n["changes"]["outputs"].update(split="{"),
+    "wrong assignment": lambda r, n: [c.update(results=leg(r, other)[0]["results"], owed=leg(r, other)[0]["owed"])
+                                      for job, other in [("workflows", "tooling_tests"), ("tooling_tests", "workflows")]
+                                      for c in leg(r, job, attempt=2)],
+    "duplicate": lambda r, n: leg(r, "workflows", attempt=2)[0]["results"].append(row(r, "fork-ci/b.test.cjs")),
+    "partial": lambda r, n: leg(r, "workflows", attempt=2)[0]["results"].clear(),
+}.items():
+    status, out = split_check(again_jobs=("workflows", "tooling_tests"), mutate=mutate)
+    check(f"split: {label} fails with recovery instructions", status == 1 and "Re-run all jobs" in out, out)
+
 
 # Stopped half-way: a records file cut off, or a records folder that is not there.
 for label, tweak, reason in [

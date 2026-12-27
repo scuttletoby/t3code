@@ -226,6 +226,7 @@ jobs:
       # The fork tooling tests this run runs (the `tooling` step): `all`, or a JSON list of test files
       # (FORK_CI_TEST_SELECT of fork-ci-tests.cjs). The gates: does the tooling job have a test to run, and are the
       # secret scan's own among them (a pull request: only when the scanner's files change)?
+      split: ${{ steps.split.outputs.split }}
       tooling: ${{ steps.tooling.outputs.tooling || steps.app_only.outputs.tooling || 'all' }}
       tooling_tests: ${{ steps.tooling.outputs.tooling_tests || steps.app_only.outputs.tooling_tests || 'true' }}
       # (a run without the `tooling` step, a head run on main among them, runs them: a pull request's own run may not have)
@@ -278,6 +279,12 @@ jobs:
             /.github/fork-test-select.json
             /fork-kit/*/test-select.json
             /.github/scripts/fork-tooling-select.py
+            /.github/scripts/fork-ci-tests.cjs
+            /.github/fork-ci-workflows.sha256
+            /docs/fork/ci-tests/
+            /fork-kit/**/*.test.*
+            /fork-ci/**/*.test.*
+            /.github/scripts/**/*.test.*
             /.github/scripts/fork-light-lane.sh
             /.github/scripts/fork-light-lane.py
             /.github/scripts/fork-gh-guard.sh
@@ -315,6 +322,12 @@ jobs:
             /.github/fork-test-select.json
             /fork-kit/*/test-select.json
             /.github/scripts/fork-tooling-select.py
+            /.github/scripts/fork-ci-tests.cjs
+            /.github/fork-ci-workflows.sha256
+            /docs/fork/ci-tests/
+            /fork-kit/**/*.test.*
+            /fork-ci/**/*.test.*
+            /.github/scripts/**/*.test.*
             /.github/scripts/fork-light-lane.sh
             /.github/scripts/fork-light-lane.py
             /.github/scripts/fork-gh-guard.sh
@@ -629,6 +642,19 @@ jobs:
           APP_ONLY: "true"
         run: python3 -I .github/scripts/fork-tooling-select.py
 
+      # Resolve the switch once, including on releases. A failed-job rerun keeps these outputs.
+      - name: Plan the ordinary tooling tests
+        id: split
+        env:
+          TOOLING: ${{ steps.tooling.outputs.tooling || steps.app_only.outputs.tooling || 'all' }}
+          TOOLING_JOB: ${{ steps.tooling.outputs.tooling_tests || steps.app_only.outputs.tooling_tests || 'true' }}
+          BALANCE: ${{ vars.FORK_CI_TOOLING_BALANCE }}
+        run: |
+          python3 -I .github/scripts/fork-tooling-select.py --split || {
+            echo "::error::Cannot plan tooling tests. Update the branch from main and re-run all jobs."
+            exit 1
+          }
+
       # The main commit this run tested (#862): fork_ci_result posts it as a notice titled `tested main`, so the merge
       # conveyor can tell how many merges old a green run is. A pull request run into main (or a head run of a pull
       # request into main) tests GitHub's merge commit, whose first parent is the main commit the head was merged onto,
@@ -743,6 +769,8 @@ jobs:
   workflows:
     name: Workflow lint and upstream drift
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (!needs.changes.outputs.warmed_by) }}
+    outputs:
+      record_attempt: ${{ github.run_attempt }}
     needs: changes
     runs-on: ubuntu-24.04
     timeout-minutes: 120
@@ -882,8 +910,7 @@ jobs:
           tar -xJf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" "shellcheck-v${VERSION}/shellcheck"
           "$RUNNER_TEMP/shellcheck-v${VERSION}/shellcheck" .github/scripts/fork-fleet-launch.sh
 
-      # The tests under .github/scripts, checked against .github/fork-ci-tests.txt (the fork-kit/,
-      # fork-ci/ and fleet walls' ones run in tooling_tests, beside this job):
+      # The script tests and any ordinary files assigned here by Changes run together.
       # the fork's tests run here, longest first by their weight in the list; the others must be
       # named by the job or script that runs them. An unlisted test, or a listed one deleted from
       # history, fails; a listed one whose pull request has not merged yet is a note. Every test is
@@ -906,6 +933,7 @@ jobs:
           fi
       - name: Fork script tests
         env:
+          FORK_CI_TEST_SPLIT: ${{ needs.changes.outputs.split }}
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
           FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: node .github/scripts/fork-ci-tests.cjs '!fork-kit/' '!fork-ci/' '!.github/scripts/fork-fleet-walls'
@@ -955,15 +983,16 @@ jobs:
         if: ${{ github.event_name == 'pull_request' || (inputs.head && github.ref_name != github.event.repository.default_branch) }}
         run: node .github/scripts/fork-seam-check.cjs --no-upstream HEAD^1 HEAD
 
-  # Every other fork tooling test in one job: the composite actions' (fork-ci/), the fleet walls'
+  # Before balancing, this job owns the composite actions' (fork-ci/), the fleet walls'
   # (.github/scripts/fork-fleet-walls*), the host kits' (fork-kit/), the kits' that need root, and the secret scan's
-  # own. A pull request none of whose affected tests is here starts no runner for them (the `tooling` step of
-  # `changes`). One job, no shards (#1858): apart, each paid its own set-up. The tests are CPU-bound (all at once on
-  # the runner's cores), longest first by the weights in docs/fork/ci-tests/; those that change the machine (users,
-  # sudoers, linger) come after them.
+  # own. Only proven ordinary files may move to workflows. Changes skips this job when the original
+  # selection has nothing for it. One job, no shards (#1858). The ordinary tests start longest first by the
+  # weights in docs/fork/ci-tests/. Those that change the machine (users, sudoers, linger) come after them.
   tooling_tests:
     name: Fork tooling tests
     if: ${{ (github.repository_id == '1455037189' && (!github.event.pull_request || github.event.pull_request.head.repo.full_name == github.repository)) && (needs.changes.outputs.tooling_tests != 'false' && !needs.changes.outputs.warmed_by) }}
+    outputs:
+      record_attempt: ${{ github.run_attempt }}
     needs: changes
     runs-on: ubuntu-24.04
     # 120 minutes, a limit only for stuck work (owner 12-12: nothing fails only because a clock ran out);
@@ -1051,6 +1080,7 @@ jobs:
           fi
       - name: Fork kit, action and fleet walls tests
         env:
+          FORK_CI_TEST_SPLIT: ${{ needs.changes.outputs.split }}
           FORK_CI_TEST_RECORDS: ${{ runner.temp }}/fork-test-records
           FORK_CI_TEST_SELECT: ${{ needs.changes.outputs.tooling }}
         run: node .github/scripts/fork-ci-tests.cjs fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls
@@ -2520,7 +2550,7 @@ jobs:
           # Every `changes` output: the ones above, and those that do not narrow what a job tests.
           KNOWN = {gate for _, full in PARTS.values() for gate in full} | {
               'sha', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch', 'tier', 'tested_main', 'tested_tree',
-              'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify'}
+              'warmed_by', 'warmed_by_url', 'probe_seconds', 'shards', 'timings', 'main_verify', 'split'}
 
           try:
               needs = json.loads(os.environ.get('RESULTS') or 'null')
@@ -2532,11 +2562,15 @@ jobs:
           if unknown:
               print(f'::warning title=check-record::changes output {", ".join(unknown)} is not known here: every part '
                     'is recorded as selected')
+          # The split changes placement only. Neither job alone proves coverage of its original files.
+          pair = {'workflows', 'tooling_tests'}
+          complete = not unknown and gates.get('split') and all(
+              (needs.get(job) or {}).get('result') == 'success' for job in pair)
           results, coverage = [], []
           for part, (job, full) in PARTS.items():
               result = (needs.get(job) or {}).get('result')
               results.append(f'{part}={result if result in ("success", "failure", "cancelled", "skipped") else "skipped"}')
-              if unknown or any(gates.get(k) != v for k, v in full.items()):
+              if unknown or (part in pair and not complete) or any(gates.get(k) != v for k, v in full.items()):
                   coverage.append(f'{part}=selected')
           print('\n'.join(results + coverage))
           with open(os.environ['GITHUB_OUTPUT'], 'a', encoding='utf-8') as f:
@@ -2736,6 +2770,7 @@ jobs:
           SHA: ${{ needs.changes.outputs.sha || github.sha }}
           # Each job that runs listed fork tests, with its number of legs (fork-contracts.test.py keeps it so).
           RECORD_JOBS: '{"workflows": 1, "tooling_tests": 1, "lint": 1}'
+          TOOLING_PREFIXES: fork-kit/ fork-ci/ .github/scripts/fork-fleet-walls
           # The tooling tests this run ran (`all`, or a pull request's affected ones: the `tooling` step of `changes`,
           # #1390), and each job's result: a job that ran only tooling tests skips when its gate says it has none.
           TOOLING: ${{ needs.changes.outputs.tooling }}
@@ -2779,6 +2814,9 @@ jobs:
                   problems.append(f'{name}: no records artifact of a job, leg and attempt of this run')
                   continue
               leg, at = (m[1], int(m[2])), int(m[3])
+              if name != f'fork-test-records-{leg[0]}-{leg[1]}-{at}':
+                  problems.append(f'{name}: noncanonical artifact name')
+                  continue
               if leg not in newest or at > newest[leg][0]:
                   newest[leg] = (at, name)
           for job, count in sorted(legs.items()):
@@ -2792,6 +2830,42 @@ jobs:
           def names(value):
               ok = isinstance(value, list) and all(type(n) is str for n in value) and len(set(value)) == len(value)
               return value if ok else None
+
+          # The index inventory from Changes is independent of either checkout and of the partition.
+          assigned = {}
+          parts_seen = set()
+          prefixes = os.environ['TOOLING_PREFIXES'].split()
+          if 'tooling_tests' in legs:
+              try:
+                  split = json.loads(gates.get('split', ''))
+                  ordinary, moved = names(split['ordinary']), names(split['moved'])
+                  own = names(split['own'])
+                  if (type(split['v']) is not int or split['v'] != 1 or split['selection'] != tooling
+                          or split['sha'] != sha or split['run_id'] != run_id or own is None
+                          or type(split['attempt']) is not int or not 1 <= split['attempt'] <= attempt
+                          or split['mode'] not in ('balanced', 'fixed') or not ordinary or moved is None
+                          or split['mode'] == 'fixed' and moved or split['mode'] == 'balanced' and gone
+                          or selected is not None and names(selected) is None):
+                      raise ValueError('invalid plan, selection or gate')
+                  inventory = sorted(ordinary + own)
+                  original = [f for f in ordinary if selected is None or f in selected]
+                  kit = {f for f in original if f.startswith(tuple(prefixes))}
+                  if not set(moved) <= kit or 'tooling_tests' in gone and kit:
+                      raise ValueError('invalid moves or skipped tooling job')
+                  assigned = {'workflows': sorted(set(original) - kit | set(moved)),
+                              'tooling_tests': sorted(kit - set(moved))}
+                  for job in assigned:
+                      if job in gone:
+                          if (job, 0) in newest:
+                              problems.append(f'{job}: skipped job uploaded records')
+                          continue
+                      info = results[job]
+                      at = newest.get((job, 0), (0,))[0]
+                      if (info['result'] != 'success' or at < split['attempt']
+                              or info['outputs'].get('record_attempt') != str(at)):
+                          problems.append(f'{job}: no successful upload for the reported attempt and split')
+              except (KeyError, TypeError, ValueError) as e:
+                  problems.append(f'missing or invalid tooling split from Changes ({e})')
 
           def judge(row, where):
               key = row['key']
@@ -2833,10 +2907,11 @@ jobs:
                   except (OSError, ValueError) as e:
                       problems.append(f'{where}: unreadable ({e})')
                       continue
-                  if not isinstance(body, dict) or body.get('v') != 1:
+                  if not isinstance(body, dict) or type(body.get('v')) is not int or body.get('v') != 1:
                       problems.append(f'{where}: not a version 1 record')
                       continue
-                  if (body.get('run_id'), body.get('run_attempt'), body.get('job')) != (run_id, at, job):
+                  if (type(body.get('run_attempt')) is not int or
+                          (body.get('run_id'), body.get('run_attempt'), body.get('job')) != (run_id, at, job)):
                       problems.append(f'{where}: written by another run, attempt or job')
                       continue
                   if body.get('sha') != sha:
@@ -2846,8 +2921,16 @@ jobs:
                   if 'parts' in call:
                       if call.get('shard') != f'{index + 1}/{legs[job]}':
                           problems.append(f'{where}: shard {call.get("shard")}, not leg {index + 1}/{legs[job]}')
+                      if assigned:
+                          expected = prefixes if job == 'tooling_tests' else ['!' + p for p in prefixes]
+                          if (job not in assigned or job in parts_seen or call['parts'] != expected
+                                  or json.dumps(body.get('split'), sort_keys=True) != json.dumps(split, sort_keys=True)
+                                  or body.get('owed') != assigned[job]
+                                  or body.get('every') != inventory):
+                              problems.append(f'{where}: wrong tooling split, inventory or assignment')
+                          parts_seen.add(job)
                       every = body.get('every', body.get('all'))
-                      if not isinstance(body.get('all'), list) or not isinstance(every, list):
+                      if names(body.get('all')) is None or names(every) is None:
                           problems.append(f'{where}: no list of the tests to run')
                       elif selected is None and body['all'] != every:
                           problems.append(f'{where}: ran only some tests in a run that runs every one')
@@ -2864,7 +2947,11 @@ jobs:
                   if not isinstance(rows, list) or not isinstance(owed, list):
                       problems.append(f'{where}: no results')
                       continue
-                  rows = [r for r in rows if isinstance(r, dict) and isinstance(r.get('key'), str)]
+                  if not all(isinstance(r, dict) and isinstance(r.get('key'), str) and
+                             r.get('test') == r['key'].split(' ')[0] and r.get('own') is ('parts' not in call)
+                             and (type(r.get('status')) is int or r.get('timed_out')) for r in rows) or names(owed) is None:
+                      problems.append(f'{where}: damaged record')
+                      continue
                   if sorted(r['key'] for r in rows) != sorted(owed):
                       missing = sorted(set(owed) - {r['key'] for r in rows})
                       problems.append(f'{where}: results do not match what it owed (missing: {missing})')
@@ -2878,6 +2965,8 @@ jobs:
                           ran += row['tests'] - row['skipped']
                           skips += row['skipped']
 
+          if assigned and parts_seen != set(assigned) - gone:
+              problems.append('missing or unexpected ordinary tooling part')
           if wanted is None:
               problems.append('no part records: the tests to run are unknown')
           else:
@@ -2888,6 +2977,8 @@ jobs:
 
           for problem in problems:
               print(f'::error::{problem}')
+          if problems:
+              print('::error::Re-run all jobs in Fork tests to rebuild the split and both records together.')
           line = f'Fork test records: {len(recorded)} runs of listed tests, {ran} tests ran, {skips} skipped.'
           print(line)
           with open(os.environ.get('GITHUB_STEP_SUMMARY', os.devnull), 'a', encoding='utf-8') as f:
@@ -3139,7 +3230,7 @@ jobs:
           # scan's own tests run for a scanner change and in Fork tests full only; `light` skips no test job).
           NOT_SCOPE = {'sha', 'mobile_native', 'fork_only', 'runners', 'fleet_mode', 'fleet_attempt', 'fleet_watch',
                        'tested_main', 'probe_seconds', 'tested_tree', 'warmed_by', 'warmed_by_url',
-                       'secret_tests', 'shards', 'timings', 'light', 'main_verify'}
+                       'secret_tests', 'shards', 'timings', 'light', 'main_verify', 'split'}
           # Jobs a full suite need not have passed: no test of the tree (the outside refusal, the fleet's watcher, the
           # secret scan, which a release run and a push skip (Fork secret scan scans a push), the check record, the timing
           # refresh), or judged apart (the macOS lint, which runs only for some changes).
@@ -3163,6 +3254,8 @@ jobs:
               narrowed = sorted(k for k, want in FULL.items() if gates.get(k, '') != want)
               if narrowed:
                   return '', f'not every job or package ran ({", ".join(narrowed)})'
+              if not gates.get('split') or not {'workflows', 'tooling_tests'} <= results.keys():
+                  return '', 'incomplete tooling split'
               suite = sorted(set(results) - NOT_SUITE - {'changes'})
               if not suite:
                   return '', 'no test job'

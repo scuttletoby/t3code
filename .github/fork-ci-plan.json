@@ -8,7 +8,8 @@
       "check": "Workflow lint and upstream drift",
       "step": "Fork script tests",
       "args": ["!fork-kit/", "!fork-ci/", "!.github/scripts/fork-fleet-walls"],
-      "lane": true
+      "lane": true,
+      "why": "The lane runs both full prefix sets. Actions may transfer ordinary files between them using one Changes plan."
     },
     {
       "name": "fleet-launcher",
@@ -25,7 +26,8 @@
       "check": "Fork tooling tests",
       "step": "Fork kit, action and fleet walls tests",
       "args": ["fork-kit/", "fork-ci/", ".github/scripts/fork-fleet-walls"],
-      "lane": true
+      "lane": true,
+      "why": "The lane runs both full prefix sets. Actions may transfer ordinary files between them using one Changes plan."
     },
     {
       "name": "gh-apps-root",
