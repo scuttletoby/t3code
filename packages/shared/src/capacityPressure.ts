@@ -17,6 +17,8 @@ export interface PressureState {
   readonly level: CapacityLevel;
   /** When the readings last became quiet enough to step down; `null` when they are not. */
   readonly calmSinceMs: number | null;
+  /** First consecutive quiet sample with the job slice empty, during a severe hold. */
+  readonly idleSinceMs?: number | null;
   /**
    * Swap free at the last read (`swapFillingMb` compares the next one with it); `null` or absent:
    * none read (no swap, unreadable, or no read yet), so the swap trend is unknown.
@@ -73,6 +75,7 @@ export interface PressureReadings {
    */
   readonly capPsi?: CapacityPsi | null;
   readonly boxCapAtMs?: number | null;
+  readonly idleJobBox?: boolean;
   readonly osLevel: CapacityLevel | null | "unreadable";
 }
 
@@ -234,6 +237,7 @@ export function nextPressure(
   },
   previous: PressureState | null | undefined,
   nowMs: number | undefined,
+  idle = false,
 ): PressureState {
   if (raw.level === "severe") return { level: "severe", calmSinceMs: null };
   if (previous === null || previous === undefined) return { level: raw.level, calmSinceMs: null };
@@ -268,7 +272,23 @@ export function nextPressure(
       ? { level: to, calmSinceMs: null }
       : { level: previous.level, calmSinceMs: since };
   };
-  if (previous.level === "severe") return stepDown("elevated", rule.severeClearSeconds);
+  if (previous.level === "severe") {
+    const normal = stepDown("elevated", rule.severeClearSeconds);
+    if (normal.level !== "severe" || !idle || !raw.calm || !isFiniteNumber(nowMs)) return normal;
+    // The usual timer may include busy or elevated samples. Only consecutive quiet, empty
+    // readings can release the first-job floor early.
+    const since = previous.idleSinceMs;
+    const idleSinceMs =
+      isFiniteNumber(since) &&
+      normal.calmSinceMs !== null &&
+      normal.calmSinceMs <= since &&
+      since <= nowMs
+        ? since
+        : nowMs;
+    return nowMs - idleSinceMs >= rule.elevatedConfirmSeconds * 1000
+      ? { level: "elevated", calmSinceMs: null }
+      : { ...normal, idleSinceMs };
+  }
   if (raw.level === "elevated" || !raw.calm) return { level: "elevated", calmSinceMs: null };
   if (raw.trendKnown === false) {
     const since =

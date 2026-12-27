@@ -189,6 +189,8 @@ export interface CapacityFacts {
   readonly capPsi?: CapacityPsi | null | "unreadable";
   /** Sample time when capPsi came from a descendant and this box had room. */
   readonly boxCapAtMs?: number | null;
+  /** True only for a job-group sample with no running job and a verified empty slice. */
+  readonly idleJobBox?: boolean;
   readonly osLevel?: CapacityLevel | null | "unreadable";
   readonly pieces?: ReadonlyArray<CapacityPiece> | null;
   readonly reservations?: ReadonlyArray<CapacityReservation> | null;
@@ -297,6 +299,7 @@ function readFacts(rule: CapacityRule, facts: CapacityFacts): Readings | null {
     boxPsi: readPsi(facts.boxPsi),
     capPsi: capPsiOf(facts.capPsi),
     boxCapAtMs: facts.boxCapAtMs ?? null,
+    idleJobBox: facts.idleJobBox === true,
     osLevel,
   };
 }
@@ -374,6 +377,15 @@ function unreadableLevel(previous: PressureState | null | undefined): {
   return { level, pressure: { level, calmSinceMs: null } };
 }
 
+function quietPsi(rule: CapacityRule, psi: PressureReadings["psi"]): boolean {
+  return (
+    psi !== null &&
+    psi !== "unreadable" &&
+    psi.someAvg10Pct < rule.pressure.calm.psiSomeAvg10Pct &&
+    psi.fullAvg10Pct < rule.pressure.calm.psiFullAvg10Pct
+  );
+}
+
 function pressureOf(
   rule: CapacityRule,
   readings: Readings,
@@ -381,7 +393,9 @@ function pressureOf(
   input: { readonly previous?: PressureState | null; readonly nowMs?: number },
 ): { readonly pressure: PressureState; readonly signals: ReadonlyArray<string> } {
   const raw = rawLevel(rule.pressure, readings, marginMb, input.previous?.swapFreeMb, input.nowMs);
-  const next = nextPressure(rule.pressure, raw, input.previous, input.nowMs);
+  const idle =
+    readings.idleJobBox === true && readings.boxPsi === null && quietPsi(rule, readings.psi);
+  const next = nextPressure(rule.pressure, raw, input.previous, input.nowMs, idle);
   // The swap free of this read, for the next one's trend (`swapFillingMb`).
   const swap = readings.swap;
   const pressure = {
@@ -403,6 +417,10 @@ function levelSignals(
 ): ReadonlyArray<string> {
   if (pressure.level === "ok") return [];
   if (tripped.length > 0) return tripped;
+  if (isFiniteNumber(pressure.idleSinceMs) && isFiniteNumber(nowMs)) {
+    const elapsed = Math.floor((nowMs - pressure.idleSinceMs) / 1000);
+    return [`held: empty job slice calm ${elapsed} s of ${rule.pressure.elevatedConfirmSeconds} s`];
+  }
   const clearSeconds =
     pressure.level === "severe"
       ? rule.pressure.severeClearSeconds
@@ -530,7 +548,25 @@ export function capacityDecision(rule: CapacityRule, input: CapacityInput): Capa
 
   const coreLimit = Math.floor((readings.centiCores * rule.jobCoresPercent) / 100);
   const fail = ((): CapacityReason | null => {
-    if (pressure.level !== "ok") return "elevated";
+    if (pressure.level !== "ok") {
+      // Small machine-wide stalls can keep elevated set for minutes on a quiet job slice.
+      // Check raw PSI (full is a subset of some), then require normal CPU and budget room.
+      const { psi } = readings;
+      const { calm } = rule.pressure;
+      const quietJob =
+        spec.group === "job" &&
+        rule.floors.job > 0 &&
+        groupLive >= rule.floors.job &&
+        (readings.osLevel === null || readings.osLevel === "ok") &&
+        readings.swap !== "unreadable" &&
+        readings.availableMb * 100 >= marginMb * calm.availableAtLeastMarginPercent &&
+        psi !== null &&
+        psi !== "unreadable" &&
+        psi.fullAvg10Pct <= psi.someAvg10Pct &&
+        psi.someAvg10Pct < calm.psiSomeAvg10Pct &&
+        quietPsi(rule, readings.boxPsi);
+      if (!quietJob) return "elevated";
+    }
     if (spec.group === "job") {
       const jobCores = live.reduce(
         (sum, piece) => sum + (piece.group === "job" ? piece.cost.centiCores : 0),

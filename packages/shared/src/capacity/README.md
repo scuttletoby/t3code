@@ -72,7 +72,11 @@ A piece is admitted, in this order:
 
 1. **Refused at once:** unreadable readings; its group's ceiling reached; level `severe`.
 2. **Admitted (`fits`)** when the level is `ok`, a job's cores fit (`sum of live job cores + its cores <=
-   jobCoresPercent of cores`) and `cost <= free`.
+   jobCoresPercent of cores`) and `cost <= free`. At `elevated`, jobs above a positive job floor can also pass these same
+   checks if raw machine PSI some is below its calm threshold (full must be no higher than some),
+   raw slice PSI is calm, available memory meets the calm threshold, swap is readable or absent and
+   the OS reports no pressure. This includes a small machine full stall while the job slice is quiet.
+   The level stays elevated. Every start must fit the remaining budget and cores.
 3. **Else admitted under the floor (`floor`)** when fewer than `floors[group]` pieces of its group run and
    `available - owed - min(cost, start cost) >= severe line` (`margin x severe.availableBelowMarginPercent`).
    The floor passes the budget, the elevated brake, reservations and a bad learned cost; never a ceiling,
@@ -129,9 +133,13 @@ so one spike is no trend: the first keeps `ok` and notes its time in `elevatedSe
 `elevatedConfirmSeconds` (a burst of asks, a cached read), elevated or not, are the same sample and keep it; a later
 read that is not elevated clears it, and a later elevated one, however long after, confirms. Still at once: a part that could not be read, no clock, a clock that went back
 before `elevatedSeenMs`, and no previous state. `severe` steps
-down to `elevated` after `severeClearSeconds` without severe readings, `elevated` to `ok` after
+down to `elevated` after `severeClearSeconds` without severe readings. An empty job slice can take
+that step after `elevatedConfirmSeconds` of consecutive calm readings. This requires raw machine PSI
+below both calm thresholds, enough available memory for calm, no running jobs and a kernel reading
+that confirms the slice is empty. The separate `idleSinceMs` timer resets on any other reading.
+The first job can then use its existing floor. All groups step from `elevated` to `ok` after
 `elevatedClearSeconds` of readings under the `calm` limits. The caller keeps `{level, calmSinceMs, swapFreeMb,
-elevatedSeenMs}` between reads, one per box it asks for (the level includes that box's PSI); a kept state without
+elevatedSeenMs, idleSinceMs}` between reads, one per box it asks for (the level includes that box's PSI); a kept state without
 `elevatedSeenMs` (an older caller's) has none pending; no previous state means the raw level; no
 clock means no step down; a clock that went back restarts the wait.
 
@@ -177,6 +185,7 @@ numbers. A rule without it has no brake.
 | `psi`                                | the machine's memory PSI `{someAvg10Pct, fullAvg10Pct}` (0-100); `null`: the OS has none             | `"unreadable"`: elevated                       |
 | `boxPsi`                             | the same for the box (cgroup, slice) the asked piece goes into; absent or `null`: no box             | `"unreadable"`: elevated                       |
 | `boxCapAtMs`                         | time of the sample that verified the capped descendant and slice room, in ms                         | absent or mismatched: use raw slice PSI        |
+| `idleJobBox`                         | the kit verified the job slice is empty and no job is running                                        | absent or false: normal severe recovery        |
 | `osLevel`                            | `ok`, `elevated`, `severe`; `null`: none                                                             | anything else: elevated                        |
 
 ## Readings (where the facts come from)
