@@ -207,8 +207,16 @@ machine source that is not read, or read only in part, means no tag is deleted t
 lists in `"repos"` (OWNER/NAME; none listed: every repository); branches still go (machine pins name tags and
 shas). `"required": false` leaves it out with a note instead (only for a machine that holds no pins, e.g. a
 `"report": true` source for a machine that pushes only its worktrees: its pins count if it starts sending
-them). A sha pin
-is a full 40-character sha; a short one does not keep a tag.
+them).
+
+Each read of the pinned files builds a fresh index. A tag name can start anywhere and must end before a
+character other than an ASCII letter or digit, or at the end of the text. A commit or tag pin needs 40 hex
+digits and a file digest needs 64. Both accept either case and must be complete hex strings.
+
+Tag planning shares two minutes per pass across repositories. If it runs out, the current repository gets no
+tag plan or tag deletes, and the reason goes in `prune-plan.json`. The time is checked between tags and date
+lookups, so a lookup in progress can finish. Completed dates and annotated tag lookups stay cached for the next
+pass. Branch planning and the rest of the upkeep continue.
 
 `"order": "name"` on a family whose tags are all versions (`v1.2.3`, `v1.2.3-rc1`, `v1.2.3+build`; per folder)
 sorts by version number, a release above its pre-releases, and two builds of one version by their date.
