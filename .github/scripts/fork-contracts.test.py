@@ -159,6 +159,7 @@ import copy
 import hashlib
 import importlib.util
 import io
+import itertools
 import json
 import os
 import pathlib
@@ -5541,7 +5542,7 @@ def split_check(*, again_jobs=(), mutate=None, selection=None, fixed=False, skip
     kit["job"] = "tooling_tests"
     tooling = "all" if selection is None else json.dumps(selection)
     split = {"v": 1, "attempt": planned, "mode": "fixed" if fixed else "balanced", "selection": tooling,
-             "sha": FIX_SHA, "run_id": FIX_RUN, "own": [], "ordinary": files, "moved": [] if fixed else action["owed"]}
+             "secret": False, "sha": FIX_SHA, "run_id": FIX_RUN, "own": [], "ordinary": files, "moved": [] if fixed else action["owed"]}
     (kit if fixed else left)["results"] += action["results"]
     results = {"changes": {"result": "success", "outputs": {"split": json.dumps(split), "tooling": tooling}}}
     for job in jobs:
@@ -5616,6 +5617,82 @@ for label, mutate in {
 }.items():
     status, out = split_check(again_jobs=("workflows", "tooling_tests"), mutate=mutate)
     check(f"split: {label} fails with recovery instructions", status == 1 and "Re-run all jobs" in out, out)
+
+
+def replan(**change):
+    """Both halves and Changes agree on a plan with this change."""
+    def mutate(records, results):
+        plan = {**leg(records, "workflows")[0]["split"], **change}
+        results["changes"]["outputs"].update(split=json.dumps(plan))
+        for job in RUNNER_PARTS:
+            leg(records, job)[0]["split"] = plan
+    return mutate
+
+
+def skip_half(job, keep=False):
+    def mutate(records, results):
+        results[job] = {"result": "skipped", "outputs": {}}
+        if not keep:
+            del records[f"fork-test-records-{job}-0-1"]
+    return mutate
+
+
+NO_UPLOAD = "no successful upload for the reported attempt and split"
+BAD_PLAN = "missing or invalid tooling split from Changes"
+for label, reason, mutate in [
+    ("a skipped workflows half", "workflows (leg 1 of 1): uploaded no fork test records", skip_half("workflows")),
+    ("a skipped tooling half", "tooling_tests (leg 1 of 1): uploaded no fork test records", skip_half("tooling_tests")),
+    ("a skipped half that left records", f"workflows: {NO_UPLOAD}", skip_half("workflows", keep=True)),
+    ("no attempt number", f"workflows: {NO_UPLOAD}", lambda r, n: n["workflows"]["outputs"].pop("record_attempt")),
+    ("an empty attempt number", f"workflows: {NO_UPLOAD}",
+     lambda r, n: n["workflows"]["outputs"].update(record_attempt="")),
+    ("another attempt's number", f"workflows: {NO_UPLOAD}",
+     lambda r, n: n["workflows"]["outputs"].update(record_attempt="2")),
+    ("an artifact name with leading zeros", "noncanonical artifact name",
+     lambda r, n: r.update({"fork-test-records-workflows-00-01": r.pop("fork-test-records-workflows-0-1")})),
+    ("an artifact of no job", "no records artifact of a job, leg and attempt of this run",
+     lambda r, n: r.update({"fork-test-records-other-0-1": copy.deepcopy(leg(r, "workflows"))})),
+    ("a plan of another commit", BAD_PLAN, replan(sha="b" * 40)),
+    ("a plan of another run", BAD_PLAN, replan(run_id="1")),
+    ("a moved test that is no kit test", BAD_PLAN, replan(moved=["fork-a.test.py"])),
+    ("a test moved twice", BAD_PLAN, replan(moved=["fork-ci/b.test.cjs"] * 2)),
+]:
+    status, out = split_check(mutate=mutate)
+    check(f"split: {label} fails, saying why", status == 1 and reason in out and "Re-run all jobs" in out, out)
+status, out = split_check(selection=["fork-ci/b.test.cjs"], skip_kit=True)
+check("split: a balanced plan with no tooling job fails", status == 1 and BAD_PLAN in out, out)
+
+
+# A moved test leaves the tooling job for `workflows`, so all the tooling job gives an ordinary test is there too: its
+# runner, its files and the steps before its tests. A test that passes in one then has what it needs in the other.
+def placement_problems(jobs):
+    kit, wf = jobs["tooling_tests"], jobs["workflows"]
+    sparse = lambda job: job["steps"][0]["with"]["sparse-checkout"].split()
+    before = lambda job: list(itertools.takewhile(lambda st: RUNNER not in str(st.get("run", "")), job["steps"][1:]))
+    out = [f"files {p}" for p in sparse(kit) if p not in sparse(wf)]
+    if ([p for p in sparse(wf) if p.startswith("!")] != ["!/.repos/"]
+            or any(p.startswith(("!", "/.repos")) or not p.startswith("/") for p in sparse(kit))):
+        out.append("a pattern this check cannot compare")
+    out += [f"set-up {st.get('name')}" for st in before(kit) if st not in before(wf)]
+    if kit["runs-on"] != wf["runs-on"] or {**kit["steps"][0]["with"], "sparse-checkout": ""} != {
+            **wf["steps"][0]["with"], "sparse-checkout": ""}:
+        out.append("runner or checkout")
+    return out
+
+
+check("split: workflows has all that a moved tooling test had", not placement_problems(fork_tests["jobs"]),
+      placement_problems(fork_tests["jobs"]))
+for label, job, edit in [
+    ("a file only the tooling job checks out", "tooling_tests", lambda j: j["steps"][0]["with"].update(
+        {"sparse-checkout": j["steps"][0]["with"]["sparse-checkout"] + "/infra/\n"})),
+    ("a file workflows leaves out again", "workflows", lambda j: j["steps"][0]["with"].update(
+        {"sparse-checkout": j["steps"][0]["with"]["sparse-checkout"] + "!/fork-kit/heavy/\n"})),
+    ("a set-up step only the tooling job has", "tooling_tests", lambda j: j["steps"].insert(1, {"run": "sudo true"})),
+    ("another runner", "workflows", lambda j: j.update({"runs-on": "ubuntu-22.04"})),
+]:
+    broken = copy.deepcopy(fork_tests["jobs"])
+    edit(broken[job])
+    check(f"split: {label} is found", bool(placement_problems(broken)))
 
 
 # Stopped half-way: a records file cut off, or a records folder that is not there.

@@ -40,8 +40,9 @@ when every other test runs, and in every run that is no pull request (secret_gat
 without a record, which fails fork-ci-result (the records check), so a mistake here turns the run red, never green;
 the secret scan's tests leave no record, so anything unclear opens their gate.
 
-`--split` uses that original selection and gate. Only ordinary tests with a matching proof may move from
-tooling_tests to workflows. A closed gate or FORK_CI_TOOLING_BALANCE=off keeps the original parts.
+`--split` uses that original selection and gates. Ordinary tests may move from tooling_tests to workflows
+(plannedMoves() of fork-ci-tests.cjs says which). A closed gate or FORK_CI_TOOLING_BALANCE=off keeps the original
+parts.
 
 `--check` (the lint job, on the whole tree; its test also runs it in the sparse checkout of `workflows`), exit 1 when
 one fails:
@@ -219,6 +220,11 @@ class All(Exception):
     """Every tooling test runs; the message says why."""
 
 
+def switched_off(switch):
+    """Is a kill switch (a repository variable; None or empty: not set) off?"""
+    return (switch or '').strip().lower() == SWITCH_OFF
+
+
 def run_by(root):
     """{test: the file that runs it}: the list's `<test> run by <file>` lines. ValueError: another line, or none."""
     out = {}
@@ -280,7 +286,7 @@ def secret_gate(root, event, changed_path, switch, verify_base=''):
     scanner's own files (the map's reads of its tests), whatever else it runs: Fork tests full always runs them.
     Anything unclear is 'true'."""
     narrow = event == 'pull_request' or (event == 'push' and bool(verify_base))
-    if not narrow or (switch or '').strip().lower() == SWITCH_OFF:
+    if not narrow or switched_off(switch):
         return 'true'
     try:
         changed = changed_paths(root, changed_path)
@@ -449,7 +455,7 @@ def choose(root, event, base_ref, default_branch, switch, event_path, changed_pa
         push = event == 'push' and bool(verify_base)
         if event != 'pull_request' and not push:
             raise All(f'a {event or "(no event)"} run runs every tooling test')
-        if (switch or '').strip().lower() == SWITCH_OFF:
+        if switched_off(switch):
             raise All('FORK_CI_TOOLING_SELECT is off')
         if not push:
             if not default_branch or base_ref != default_branch:
@@ -519,24 +525,27 @@ def app_only(root):
             'app-only release: the short jobs\' tooling tests, no tooling job')
 
 
-def split_plan(root, selection, gate, switch, attempt):
+def split_plan(root, selection, gate, switch, attempt, secret):
     """Keep the original inventory independent of the runner's two sparse working trees."""
     runs = run_by(root)
     tests = tooling_tests(root)
     ordinary = sorted(t for t in tests if t not in runs)
     chosen = tests if selection == 'all' else json.loads(selection)
     if (not ordinary or not isinstance(chosen, list) or not set(chosen) <= set(tests)
-            or len(set(chosen)) != len(chosen) or gate not in ('true', 'false')):
+            or len(set(chosen)) != len(chosen) or gate not in ('true', 'false')
+            or secret not in ('true', 'false')):
         raise ValueError('incomplete tooling inventory or invalid selection')
     if gate == 'false' and any(in_tooling_job(t, runs) for t in chosen if t != SECRET_TEST):
         raise ValueError('selected tooling tests have no runner')
-    balance = gate == 'true' and switch != SWITCH_OFF
+    balance = gate == 'true' and not switched_off(switch)
+    secret = secret == 'true'
     result = subprocess.run(['node', RUNNER, '--partition'], cwd=root, text=True, stdout=subprocess.PIPE,
-                            input=json.dumps({'tests': tests, 'ordinary': ordinary, 'balance': balance}),
+                            input=json.dumps({'tests': tests, 'ordinary': ordinary, 'balance': balance,
+                                              'secret': secret}),
                             check=True, env={**os.environ, 'FORK_CI_TEST_SELECT': selection})
     part = json.loads(result.stdout)
     return {'v': 1, 'attempt': attempt, 'selection': selection, 'ordinary': ordinary, 'own': part['own'],
-            'mode': 'balanced' if balance else 'fixed', 'moved': part['moved']}
+            'secret': secret, 'mode': 'balanced' if balance else 'fixed', 'moved': part['moved']}
 
 
 def job_checkouts(t, runs, outs):
@@ -711,7 +720,8 @@ def main(argv=None):
     root = os.path.abspath(os.environ.get('FORK_TOOLING_ROOT') or '.')
     if argv == ['--split']:
         env = os.environ
-        plan = split_plan(root, env['TOOLING'], env['TOOLING_JOB'], env.get('BALANCE'), int(env['GITHUB_RUN_ATTEMPT']))
+        plan = split_plan(root, env['TOOLING'], env['TOOLING_JOB'], env.get('BALANCE'), int(env['GITHUB_RUN_ATTEMPT']),
+                          env['SECRET_TESTS'])
         plan['sha'] = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=root, text=True).strip()
         plan['run_id'] = env['GITHUB_RUN_ID']
         print(f"Tooling split: {plan['mode']}, {len(plan['moved'])} moved to workflows")

@@ -600,7 +600,7 @@ check("workflow: an app job's use of this repo's action pinned by commit names n
       == {"fork-ci/actions/checkout/x.sh"})
 # Only the two Changes checkouts may name the split inputs. Keep scanning every command and app
 # job for the same paths: changing the placement of tooling tests cannot affect an app gate.
-SPLIT_INPUTS = {"/.github/scripts/fork-ci-tests.cjs", "/.github/fork-ci-workflows.sha256", "/docs/fork/ci-tests/",
+SPLIT_INPUTS = {"/.github/scripts/fork-ci-tests.cjs", "/docs/fork/ci-tests/",
                 "/fork-kit/**/*.test.*", "/fork-ci/**/*.test.*", "/.github/scripts/**/*.test.*"}
 detector = copy.deepcopy(changes)
 for checkout in detector["steps"][:2]:

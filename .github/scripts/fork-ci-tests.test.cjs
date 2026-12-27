@@ -46,6 +46,7 @@ const {
   weightNote,
   judge,
   prChanges,
+  serialSeconds,
   expectedSeconds,
   moves,
   slowNote,
@@ -527,6 +528,39 @@ test("placement starts with the scripts' load, charges pins and breaks ties towa
     moves([], [], [], () => false),
     [],
   );
+  // 10 s in steps of its own hold tooling's 4 slots as 40 s of ordinary tests would, so a moves too.
+  const free = (f) => f !== "b.test.sh";
+  const moved = (more) => moves(files, ["script.test.sh"], entries, free, more);
+  assert.deepEqual(moved({ serial: { tooling_tests: 10, workflows: 0 } }), [
+    "d.test.sh",
+    "a.test.sh",
+    "c.test.sh",
+  ]);
+  assert.deepEqual(moved({ serial: { tooling_tests: 0, workflows: 10 } }), []);
+  // A changed test goes first, whatever the load; one that cannot move stays.
+  assert.deepEqual(moved({ changed: ["a.test.sh", "b.test.sh", "gone.test.sh"] }), ["a.test.sh"]);
+});
+
+test("the balance counts only the steps of their own that this run runs", () => {
+  const [heavy, root, fleet, secret] = [
+    "fork-kit/heavy/tests/heavy.test.py",
+    "fork-kit/gh-apps/tests/root.test.py",
+    ".github/scripts/fork-fleet.test.py",
+    ".github/scripts/fork-secret-scan.test.sh",
+  ];
+  const entries = readEntries(path.join(__dirname, "../.."));
+  assert.deepEqual(serialSeconds(entries, null, true), { tooling_tests: 350, workflows: 55 });
+  assert.deepEqual(serialSeconds(entries, null, false), { tooling_tests: 120, workflows: 55 });
+  assert.deepEqual(serialSeconds(entries, new Set([heavy]), false), {
+    tooling_tests: 95,
+    workflows: 0,
+  });
+  // The secret scan's gate decides for it, not the selection.
+  assert.deepEqual(serialSeconds(entries, new Set([root, fleet, secret]), false), {
+    tooling_tests: 25,
+    workflows: 55,
+  });
+  assert.deepEqual(serialSeconds([], null, true), { tooling_tests: 0, workflows: 0 });
 });
 
 // The tooling job in .github/workflows/fork-tests.yml: one job, so no shard matrix and no FORK_CI_TEST_SHARD (each
@@ -2515,7 +2549,6 @@ test("both jobs execute the shared split exactly once, including unmapped tests 
   const script = ".github/scripts/script.test.sh";
   const own = "fork-kit/own.test.py";
   const body = 'echo "ok one"\n' + END(1);
-  const digest = require("node:crypto").createHash("sha256").update(body).digest("hex");
   const sha = "a".repeat(40);
   const tests = {
     ".git/HEAD": sha + "\n",
@@ -2523,14 +2556,13 @@ test("both jobs execute the shared split exactly once, including unmapped tests 
     ".git/objects/info/packs": "",
     [kit]: body,
     [action]: body,
-    [unmapped]: body + "# changed\n",
+    // What it skips depends on the job, so it never moves.
+    [unmapped]:
+      '# fork-ci: may skip net\necho "ok one"\necho "skip net"\necho "all passed: 1 ok, 1 skipped"\n',
     [script]: body,
     [own]: "# fork-ci: run as root only T\n",
     "fork-ci/other.test.sh": "exit 1\n",
     ".github/workflows/fork-tests.yml": `run: node .github/scripts/fork-ci-tests.cjs --run ${own}\n`,
-    ".github/fork-ci-workflows.sha256": [kit, action, unmapped]
-      .map((f) => `${digest}  ${f}`)
-      .join("\n"),
   };
   const list = [
     `${kit} ~30s`,
@@ -2549,6 +2581,7 @@ test("both jobs execute the shared split exactly once, including unmapped tests 
     run_id: "4242",
     own: [own + " --run only T"],
     selection: JSON.stringify(selection),
+    secret: false,
     mode: "balanced",
     ordinary: [kit, action, unmapped, script, "fork-ci/other.test.sh"].sort(),
     moved: [kit],
@@ -2590,6 +2623,7 @@ test("both jobs execute the shared split exactly once, including unmapped tests 
     { ...split, attempt: 3 },
     { ...split, sha: "b".repeat(40) },
     { ...split, run_id: "4243" },
+    { ...split, secret: undefined },
   ]) {
     const { run, cleanup } = runRecording(tests, parts, list, {
       GITHUB_JOB: "tooling_tests",
@@ -2602,6 +2636,20 @@ test("both jobs execute the shared split exactly once, including unmapped tests 
     } finally {
       cleanup();
     }
+  }
+  // A pull request whose changed tests cannot be read (no merge commit here) has no plan: red before any test.
+  const { run, cleanup } = runRecording(tests, parts, list, {
+    GITHUB_JOB: "tooling_tests",
+    GITHUB_EVENT_NAME: "pull_request",
+    FORK_CI_TEST_SELECT: split.selection,
+    FORK_CI_TEST_SPLIT: JSON.stringify(split),
+  });
+  try {
+    assert.notEqual(run.status, 0);
+    assert.match(run.stderr, /Cannot read which tests this pull request changes/);
+    assert.doesNotMatch(run.stdout, /::group::/);
+  } finally {
+    cleanup();
   }
 });
 

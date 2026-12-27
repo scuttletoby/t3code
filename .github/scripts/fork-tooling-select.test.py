@@ -2,7 +2,7 @@
 """Tests of fork-tooling-select.py (#1390 tier 1): which fork tooling tests a pull request runs, one test per rule
 that runs every test, the gates of the tooling-only jobs, the map check (the trace check too), and the real map's
 cross-folder reads (each with a mutation that drops the read and must lose the catch). Run: python3 <this>."""
-import hashlib, importlib.util, json, os, pathlib, re, shutil, subprocess, sys, tempfile, unittest
+import importlib.util, json, os, pathlib, re, shutil, subprocess, sys, tempfile, unittest, unittest.mock
 
 sys.dont_write_bytecode = True
 ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -440,37 +440,63 @@ class Selection(Fixture):
 
 
 class Split(Fixture):
-    def test_only_the_proven_path_and_bytes_can_move(self):
-        fts = load_script()
-        shutil.copy(ROOT / fts.RUNNER, os.path.join(self.root, fts.RUNNER))
+    def setUp(self):
+        super().setUp()
+        self.fts = load_script()
+        shutil.copy(ROOT / self.fts.RUNNER, os.path.join(self.root, self.fts.RUNNER))
         for t in TESTS:
             if t not in LIST:
                 self.write(entry(t), 'unittest\n')
-        new, proven = 'fork-kit/a.test.py', 'fork-kit/z.test.py'
-        for t in (new, proven):
-            self.write(t, '# new\n')
-            self.write(entry(t), 'unittest\n')
+        self.long, self.short, self.skips = 'fork-kit/a.test.py', 'fork-kit/b.test.py', 'fork-kit/c.test.py'
+        for t, seconds in ((self.long, 40), (self.short, 20), (self.skips, 30)):
+            self.write(t, '# fork-ci: may skip T.test_net\n' if t == self.skips else '# new\n')
+            self.write(entry(t), f'~{seconds}s unittest\n')
         self.track()
-        selected = json.dumps([new, proven])
-        plan = lambda: fts.split_plan(self.root, selected, 'true', '', 1)
-        self.assertEqual(plan()['moved'], [])
-        digest = hashlib.sha256(b'# new\n').hexdigest()
-        self.write('.github/fork-ci-workflows.sha256', f'{digest}  {proven}\n')
-        self.assertEqual(plan()['moved'], [proven])
-        self.assertEqual(fts.split_plan(self.root, selected, 'true', 'off', 1)['moved'], [])
-        with self.assertRaises(ValueError):
-            fts.split_plan(self.root, selected, 'false', '', 1)
-        renamed = 'fork-kit/zz.test.py'
-        for old, dest in [(proven, renamed), (entry(proven), entry(renamed))]:
+        self.selected = [self.long, self.short, self.skips]
+
+    def plan(self, selected=None, gate='true', switch='', secret='false', event='push'):
+        with unittest.mock.patch.dict(os.environ, {'GITHUB_EVENT_NAME': event}):
+            return self.fts.split_plan(self.root, json.dumps(self.selected if selected is None else selected), gate,
+                                       switch, 1, secret)
+
+    def test_a_test_moves_with_no_list_to_renew_unless_it_declares_a_skip(self):
+        self.assertEqual(self.plan()['moved'], [self.short])
+        self.write(self.short, '# edited\n')
+        self.track()
+        self.assertEqual(self.plan()['moved'], [self.short])
+        # The scan's step keeps the tooling job busy, so the longest test leaves too; the one that skips never does.
+        self.assertEqual(self.plan(secret='true')['moved'], [self.long, self.short])
+        renamed = 'fork-kit/z.test.py'
+        for old, dest in [(self.short, renamed), (entry(self.short), entry(renamed))]:
             git(self.root, 'mv', old, dest)
         with self.assertRaises(ValueError):
-            plan()
-        selected = json.dumps([new, renamed])
-        split = plan()
-        self.assertEqual(split['moved'], [])
-        self.assertIn(renamed, split['ordinary'])
-        self.assertNotIn(proven, split['ordinary'])
-        self.assertEqual(fts.split_plan(self.root, '[]', 'false', '', 2)['mode'], 'fixed')
+            self.plan()
+        split = self.plan([self.long, renamed, self.skips])
+        self.assertEqual(split['moved'], [renamed])
+        self.assertNotIn(self.short, split['ordinary'])
+
+    def test_the_switch_reads_the_same_in_any_case_and_a_shut_gate_moves_nothing(self):
+        for off in ('off', 'OFF', ' Off '):
+            split = self.plan(switch=off)
+            self.assertEqual((split['mode'], split['moved']), ('fixed', []), off)
+        self.assertEqual(self.plan(switch='on')['mode'], 'balanced')
+        self.assertEqual(self.plan([], gate='false')['mode'], 'fixed')
+        for bad in ({'gate': 'false'}, {'gate': ''}, {'secret': ''}):
+            with self.assertRaises(ValueError):
+                self.plan(**bad)
+
+    def test_a_pull_request_runs_the_tests_it_changes_in_workflows(self):
+        with self.assertRaises(subprocess.CalledProcessError):   # no merge commit: the change is unknown
+            self.plan(event='pull_request')
+        git(self.root, 'checkout', '-q', '-b', 'change')
+        for t in (self.long, self.skips):
+            with open(os.path.join(self.root, t), 'a') as f:
+                f.write('# edited\n')
+        self.track()
+        git(self.root, 'checkout', '-q', 'main')
+        git(self.root, 'merge', '-q', '--no-ff', '-m', 'merge', 'change')
+        self.assertEqual(self.plan(event='pull_request')['moved'], [self.long])
+        self.assertEqual(self.plan(event='push')['moved'], [self.short])
 
 
 class AppOnly(Fixture):

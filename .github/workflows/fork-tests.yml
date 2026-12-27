@@ -282,7 +282,6 @@ jobs:
             /fork-kit/*/test-select.json
             /.github/scripts/fork-tooling-select.py
             /.github/scripts/fork-ci-tests.cjs
-            /.github/fork-ci-workflows.sha256
             /docs/fork/ci-tests/
             /fork-kit/**/*.test.*
             /fork-ci/**/*.test.*
@@ -325,7 +324,6 @@ jobs:
             /fork-kit/*/test-select.json
             /.github/scripts/fork-tooling-select.py
             /.github/scripts/fork-ci-tests.cjs
-            /.github/fork-ci-workflows.sha256
             /docs/fork/ci-tests/
             /fork-kit/**/*.test.*
             /fork-ci/**/*.test.*
@@ -651,6 +649,7 @@ jobs:
         env:
           TOOLING: ${{ steps.tooling.outputs.tooling || steps.app_only.outputs.tooling || 'all' }}
           TOOLING_JOB: ${{ steps.tooling.outputs.tooling_tests || steps.app_only.outputs.tooling_tests || 'true' }}
+          SECRET_TESTS: ${{ steps.tooling.outputs.secret_tests || steps.app_only.outputs.secret_tests || 'true' }}
           BALANCE: ${{ vars.FORK_CI_TOOLING_BALANCE }}
         run: |
           python3 -I .github/scripts/fork-tooling-select.py --split || {
@@ -1004,7 +1003,7 @@ jobs:
 
   # Before balancing, this job owns the composite actions' (fork-ci/), the fleet walls'
   # (.github/scripts/fork-fleet-walls*), the host kits' (fork-kit/), the kits' that need root, and the secret scan's
-  # own. Only proven ordinary files may move to workflows. Changes skips this job when the original
+  # own. Ordinary files may move to workflows (Changes plans it). Changes skips this job when the original
   # selection has nothing for it. One job, no shards (#1858). The ordinary tests start longest first by the
   # weights in docs/fork/ci-tests/. Those that change the machine (users, sudoers, linger) come after them.
   tooling_tests:
