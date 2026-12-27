@@ -1,8 +1,4 @@
 {
   "why": "#3023 (messages check): a person's explicit Queue send from web or mobile records explicitQueue on its run, as an agent's queued thread send already does (ThreadManagementService.ts), so a queued typed message shows whether the person chose the queue. One spread line next to the deliveryIntent line of startThreadTurn's queued/auto dispatch.",
-  "added": [],
-  "announced": {
-    "since": "2026-12-27",
-    "added": ["...(requestedMode === \"queue\" ? { explicitQueue: true as const } : {}),"]
-  }
+  "added": ["...(requestedMode === \"queue\" ? { explicitQueue: true as const } : {}),"]
 }

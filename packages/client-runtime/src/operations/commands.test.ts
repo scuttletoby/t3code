@@ -353,6 +353,7 @@ describe("V2 environment commands", () => {
           titleSeed: mode,
           dispatchMode: { type: expectedType },
           ...(mode === "queue" || mode === "start" ? {} : { deliveryIntent: mode }),
+          ...(mode === "queue" ? { explicitQueue: true } : {}),
         });
       }
       expect(projectionRequests).toEqual([]);
