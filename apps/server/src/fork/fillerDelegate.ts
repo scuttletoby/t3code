@@ -762,6 +762,8 @@ export interface MachineMemory {
    * or `macos`, or `windows` with a fresh memory reading. Also given with `noMemory`.
    */
   readonly capacityTier?: string;
+  /** Its `fileCacheMb`; left out by a machine that is no Linux and by an older T3. */
+  readonly fileCacheMb?: number;
   readonly error?: string;
   /** How long this read over its link took, in whole ms (a failed or timed-out read too): real-link latency. */
   readonly readMs?: number;
@@ -813,6 +815,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
   const pressure = record(machine?.pressure)?.memory;
   const labels = record(content.placement)?.labels;
   const sampledAt = count(host?.sampledAt);
+  const fileCacheMb = count(content.fileCacheMb);
   const learned = Object.entries(record(content.agentCostMb) ?? {}).filter(
     (entry): entry is [string, number] =>
       typeof entry[1] === "number" && Number.isInteger(entry[1]) && entry[1] > 0,
@@ -832,6 +835,7 @@ export function memoryOf(environmentId: string, result: McpSchema.CallToolResult
     ...(sampledAt === undefined ? {} : { sampledAt }),
     ...(learned.length === 0 ? {} : { learnedCostMb: Object.fromEntries(learned) }),
     ...capacityTier,
+    ...(fileCacheMb === undefined ? {} : { fileCacheMb: Math.floor(fileCacheMb) }),
   };
 }
 

@@ -20,6 +20,7 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
 
@@ -85,6 +86,11 @@ export const ResultFields = {
    * A slot filler on another machine sends no writer where its gate cannot pass.
    */
   capacityTier: Schema.optionalKey(Schema.String),
+  /**
+   * Linux only: the part of its available memory that holds file cache now, which new work reuses.
+   * For a WSL distro Windows counts it as used, so a slot filler needs it to judge both sides.
+   */
+  fileCacheMb: Schema.optionalKey(NonNegativeInt),
 };
 
 /**
@@ -187,6 +193,17 @@ const kitReading = Effect.gen(function* () {
   return Option.isNone(gate) ? unreadKit : yield* gate.value.kitReading;
 }).pipe(Effect.catchCause(() => Effect.succeed(unreadKit)));
 
+/** What `MemAvailable` counts beyond `MemFree`; left out where there is no /proc/meminfo. */
+const fileCache = Effect.gen(function* () {
+  const files = yield* Effect.serviceOption(FileSystem.FileSystem);
+  if (Option.isNone(files)) return undefined;
+  const meminfo = yield* files.value.readFileString("/proc/meminfo");
+  const kb = (key: string) =>
+    Number(new RegExp(`^${key}:\\s+(\\d+) kB$`, "mu").exec(meminfo)?.[1] ?? Number.NaN);
+  const mb = Math.floor((kb("MemAvailable") - kb("MemFree")) / 1024);
+  return Number.isNaN(mb) ? undefined : Math.max(0, mb);
+}).pipe(Effect.catchCause(() => Effect.undefined));
+
 /**
  * A hash of the host name: WSL takes the Windows computer name by default, so a Windows server and
  * the one in its WSL VM match. Two hosts with one name share a key and count as one: less room, never more.
@@ -216,15 +233,16 @@ export const read = Effect.gen(function* () {
         Effect.option,
         Effect.catchCause(() => Effect.succeedNone),
       );
-  const [hostResources, slots, self, usage, kit] = yield* Effect.all(
+  const [hostResources, slots, self, usage, kit, fileCacheMb] = yield* Effect.all(
     [
       hostRead,
       slotFacts(settings),
       selfFacts(settings),
       FleetUsageSnapshot.readSnapshot(),
       kitReading,
+      fileCache,
     ],
-    { concurrency: 5 },
+    { concurrency: 6 },
   );
   const drain = yield* (yield* WorkAdmission).drain;
   // Not available if any says so; each "no" keeps its reason, a drain first, then slots.
@@ -247,15 +265,17 @@ export const read = Effect.gen(function* () {
     ...(usage === null ? {} : { usage }),
     ...(Object.keys(kit.costs).length === 0 ? {} : { agentCostMb: kit.costs }),
     capacityTier: kit.tier,
+    ...(fileCacheMb === undefined ? {} : { fileCacheMb }),
   };
 }).pipe(Effect.withSpan("EnvironmentFacts.read"));
 
-// Placement's decode leaves `usage`, `agentCostMb` and `capacityTier` out: an answer it cannot read
+// Placement's decode leaves `usage` and what only the slot filler reads out: an answer it cannot read
 // there never refuses a machine (the slot filler reads them on its own).
 const {
   usage: _usage,
   agentCostMb: _agentCostMb,
   capacityTier: _capacityTier,
+  fileCacheMb: _fileCacheMb,
   ...PlacementResultFields
 } = ResultFields;
 const AnswerFacts = Schema.Struct(PlacementResultFields);

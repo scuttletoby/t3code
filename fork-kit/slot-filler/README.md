@@ -949,7 +949,8 @@ this rule keeps the shared checkout it started in. Lenses and other kinds still 
   go on. `status` prints the state and why.
 - `hosts.<host>.roomFloorMb` (optional): the MB `make-room` frees there ([Make room](#make-room)).
   `hosts.<host>.memoryOf` (optional): the machine of that host whose T3 reads the whole computer's memory, for a PC with
-  WSL the one on the Windows side. Without it that is the one with the most memory, and all of them must answer.
+  WSL the one on the Windows side. Without it `make-room` takes the one with the most memory, and all of them must
+  answer. Starts in the distro check it too ([Placement by memory](#placement-by-memory)).
 - `offline: true` parks a machine: nothing is asked there and its in-flight starts wait (see
   [Offline machines](#offline-machines)). Use it instead of removing the machine while starts still name it.
 - `projects` (a linked machine only): `{"owner/name": "<that machine's project id>"}`, the project with each
@@ -1544,6 +1545,15 @@ in one `GET /api/fork/delegate/memory` (T3 asks each over its link, 3 s each). A
   the machine rule says: low swap beside this machine's level ok is cold pages and starts go on; low swap with the
   level unknown waits, and so does low swap on a linked machine, whose T3 reports pressure `none` also when it could
   not read PSI there. earlyoom stays the last guard.
+- A WSL distro and the Windows around it (`host`): a start in the distro must also leave the floor of the whole
+  computer free, by the reading of the machine that sees it: the host's `memoryOf`, else the one whose T3 reports the
+  `capacityTier` `windows` (its reading must be fresh, as for a start there) or the `os:windows` label. `Windows' available - its own pending - max(0, the distro's pending + cost - its file cache) -
+  its floor >= 0`. The distro's file cache (`fileCacheMb`, what its `MemAvailable` counts beyond `MemFree`) is memory
+  Windows already counts as used, and the start reuses it first, so it counts as free for a start in the distro. For a
+  start on the Windows side it does not: Windows cannot use it until WSL gives it back ([Make room](#make-room)).
+  An older T3 in the distro sends no `fileCacheMb`: 0, the safe side. With `memoryOf` set, a Windows side that is
+  offline or gives no reading holds every start in the distro; without it and with no such label, only the distro's own
+  memory decides, as before. This is the filler's check: a T3 that starts a child itself checks its own machine only.
 - Memory pressure (this machine's capacity-rule level, or the level a linked T3 reports) at `elevated` or `severe`
   starts nothing there this run.
 - The capacity gate (#2459): a writer, or an item with `capacityMb`, goes to a linked machine only when its reading's

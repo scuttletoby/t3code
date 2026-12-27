@@ -7597,6 +7597,9 @@ MUTATIONS = {
     'an unclear start on a PC in use is only looked up': (
         "            hold = in_use\n", "",
         'Memory.test_an_unclear_start_on_a_pc_in_use_is_looked_up_never_started'),
+    'a start in WSL leaves the floor of the whole PC': (
+        "        on_host, why = self.host_room(name, it)\n", "        on_host, why = None, None\n",
+        'Memory.test_a_start_in_wsl_leaves_the_pcs_own_floor_free_and_its_file_cache_counts_as_free'),
     'make-room lets nothing start on its host': (
         "        why = self.room_holds(name)\n", "",
         'MakeRoom.test_stops_the_newest_jobs_until_enough_is_free_and_give_back_lets_them_go_on'),
@@ -7864,6 +7867,45 @@ class Memory(Base):
                             and 'north low on memory' in l for l in self.log_lines()))
         self.assertEqual(self.w.memory_reads, 5)          # once, then again after each of the 4 local starts
         self.assertEqual(self.w.api.mem_asked, [['env-north']])     # one call for the linked machines per pass
+
+    def test_a_start_in_wsl_leaves_the_pcs_own_floor_free_and_its_file_cache_counts_as_free(self):
+        self.cfg['machines'] = {'wsl': {'environmentId': 'env-wsl', 'host': 'pc'},
+                                'win': {'environmentId': 'env-win', 'host': 'pc', 'memoryFloorMb': 3072}}
+        self.cfg['usage']['remoteAccounts'] = {e: {'claudeAgent': 'claude-north'} for e in ('env-wsl', 'env-win')}
+        self.w.api.link_status = {'env-wsl': 'reachable', 'env-win': 'reachable'}
+        wsl, win = {'availableMb': 9000, 'totalMb': 15872}, {'availableMb': 4000, 'totalMb': 32768,
+                                                              'labels': ['os:windows']}
+
+        def why(name, **cfg):
+            self.cfg['hosts'] = {'pc': cfg}
+            self.w.api.mem = {'env-wsl': wsl, 'env-win': win}
+            f = sf.Filler(self.cfg, self.w)
+            f.read_pending([])
+            left, refused = f.mem_room(name, {'kind': 'writer'})
+            self.assertEqual(left is None, refused is not None)
+            return refused or left
+        # a writer takes 1536 MB: 4000 - 1536 is below the PC's 3072 MB, though the distro itself has 9000 MB free
+        self.assertIn('its computer is low on memory (win: 4000 MB available', why('wsl'))
+        wsl['fileCacheMb'] = 7600       # an older T3 says none (above); this much the start takes from its own cache
+        self.assertEqual(why('wsl'), 4000 - 3072)
+        self.old_record('r0', 5, task='t0', machine='win')      # a start on the Windows side still to come
+        self.assertIn('1536 MB pending', why('wsl'))
+        os.remove(os.path.join(self.q, 'started', 'r0.json'))
+        self.assertIn('win low on memory', why('win'))          # Windows has nothing of that cache
+        # which machine reads the whole PC: its label or tier (then a fresh reading), or memoryOf, which must give one
+        win.update(labels=[], capacityTier=sf.WINDOWS_TIER, sampledAt=int(NOW.timestamp() * 1000))
+        self.assertEqual(why('wsl'), 4000 - 3072)
+        win['sampledAt'] -= 600_000
+        self.assertIn('win memory reading is not from the last', why('wsl'))
+        del win['capacityTier']
+        self.assertEqual(why('wsl'), 9000 - 1536 - 1024)
+        self.assertEqual(why('wsl', memoryOf='win'), 4000 - 3072)
+        win.clear()
+        win['error'] = 'unreachable'
+        self.assertIn('the free memory of its computer is not known', why('wsl', memoryOf='win'))
+        self.item('w1')
+        self.run_filler()
+        self.assertEqual(self.w.api.starts, [])
 
     def test_machines_of_one_host_share_its_memory_and_its_caps(self):
         for m in self.cfg['machines'].values():
@@ -8723,7 +8765,7 @@ class Memory(Base):
                            'echo \'{"level": "ok", "tier": "full"}\'\n')
         self.assertEqual(sf.read_local_memory(mi, heavy), {'availableMb': 8000, 'totalMb': 16000, 'swapFreeMb': 2048,
                                                            'swapTotalMb': 4096, 'pressure': 'none',
-                                                           'kitTier': 'full'})
+                                                           'kitTier': 'full', 'fileCacheMb': 8000})
         for level in ('elevated', 'severe'):                  # heavy exits 75 when busy: its level still holds
             heavy = self.heavy(f"echo '{{\"level\": \"{level}\"}}'; exit 75\n")
             self.assertEqual(sf.read_local_memory(mi, heavy)['pressure'], level)

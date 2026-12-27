@@ -738,6 +738,11 @@ describe("a machine's memory from its t3_environment_read answer", () => {
       availableMb: 2048,
       capacityTier: "none",
     });
+    expect(FillerDelegate.memoryOf("e", answer({ ...bytes, fileCacheMb: 7600 }))).toEqual({
+      environmentId: "e",
+      availableMb: 2048,
+      fileCacheMb: 7600,
+    });
     expect(FillerDelegate.memoryOf("e", answer({ placement: { labels: [] } }))).toEqual({
       environmentId: "e",
       error: "no memory in its answer",

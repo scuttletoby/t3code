@@ -1,0 +1,5 @@
+- Change: a slot filler start in a WSL distro must also leave the floor of the whole PC free. The distro's file cache counts as free for such a start, since it reuses that memory first; for a start on the Windows side it does not.
+- Why: each side checked only its own memory, so starts in WSL could take the last memory of the Windows around it.
+- Setting: none
+- Default: on where the slot filler's config gives both machines one `host` and the Windows side's T3 says it runs Windows, or `hosts.<host>.memoryOf` names it
+- PR: [#2870](https://github.com/scuttletoby/t3code/pull/2870)
