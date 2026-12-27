@@ -3,9 +3,5 @@
   "added": [
     "import * as Linked from \"../../../fork/linkedAttachmentTool.ts\";",
     "...Linked.target,"
-  ],
-  "announced": {
-    "since": "2026-12-26",
-    "added": ["Linked.receiveTool,"]
-  }
+  ]
 }
