@@ -25,6 +25,7 @@ STATE_QUESTION = ('What happens when this runs again, stops half-way, or meets e
                   '(rerun, half-applied, legacy data, empty history)?')
 SKILL_URL = 'https://github.com/scuttletoby/t3code/blob/main/fork-kit/review/SKILL.md'
 LABEL = 'nightly-audit'
+LEFTOVERS = '<!-- nightly-audit-leftovers -->'
 DECISION_LABEL = 'status:needs-owner-decision'
 LENS_MODEL, LENS_EFFORT = 'claude-opus-5-5', 'high'     # the first lens seat's launch (model policy: never low)
 FIX_PRIORITY = 8        # a fix of a blocker or major starts before other queued work; minors and reds keep `priority`
@@ -106,8 +107,9 @@ def load_host(path):
         seen.add(p['name'])
         if not re.match(r'^[\w.-]+/[\w.-]+$', str(p.get('repo', ''))):
             raise Problem(f'{path}: project {p["name"]} needs "repo": "owner/name"')
-        if not isinstance(p.get('item', {}), dict):
-            raise Problem(f'{path}: project {p["name"]}: "item" must be an object (fields added to every queued item)')
+        for key in ('item', 'writerItem'):
+            if not isinstance(p.get(key, {}), dict):
+                raise Problem(f'{path}: project {p["name"]}: "{key}" must be an object')
     authors = cfg.get('reportAuthors')
     if authors is not None and (not isinstance(authors, list) or not authors
                                 or not all(isinstance(a, str) and a for a in authors)):
@@ -542,6 +544,9 @@ class Audit:
                 self.supersede(p, st, cur, night)
             cur = self.start(p, st, night)
         if cur is not None and cur['state'] == 'open':
+            if not st.get('commentsSince'):     # a writer can post even if this first tick stops before late()
+                st['commentsSince'] = stamp(self.now - datetime.timedelta(minutes=1))
+                self.save(p, st)
             self.advance(p, st, cur)
         self.late(p, st)
 
@@ -1191,10 +1196,24 @@ class Audit:
                 break
             page += 1
         authors, prefix = self.report_authors(p), f'na-{p["name"]}-'
-        found = [(c, [i for i in report_items(c.get('body')) if i.startswith(prefix)]) for c in got
-                 if (c.get('user') or {}).get('login') in authors]
-        found = [(c, ids) for c, ids in found if ids]
-        owners = self.item_owners(p, st, nights) if found else {}
+        found, leftovers = [], {}
+        for c in got:
+            if (c.get('user') or {}).get('login') not in authors:
+                continue
+            body = (c.get('body') or '').strip()
+            first, _, rest = body.partition('\n')
+            if first.strip() == LEFTOVERS:
+                issue = str(c.get('issue_url') or '').rsplit('/', 1)[-1]
+                if rest.strip() and c.get('html_url'):
+                    leftovers.setdefault(issue, {})[c['html_url']] = rest.strip()
+                continue
+            ids = [i for i in report_items(body) if i.startswith(prefix)]
+            if ids:
+                found.append((c, ids))
+        owners, reports = self.report_owners(p, st, nights) if found or leftovers else ({}, {})
+        for issue, entries in leftovers.items():
+            if issue in reports and not self.dry:
+                self.leftovers_issue(p, reports[issue], entries)
         touched = {}
         for c, ids in found:
             issue = str(c.get('issue_url') or '').rsplit('/', 1)[-1]
@@ -1228,10 +1247,9 @@ class Audit:
             st['commentsSince'] = until
             self.save(p, st)
 
-    def item_owners(self, p, st, nights):
-        """item id -> (night record, group) of the latest record that lists it: the open night, else the latest
-        ended night (a group a replaced night kept lives on in the later one). An unreadable record is skipped."""
-        out = {}
+    def report_owners(self, p, st, nights):
+        """A lens belongs to the latest night keeping its group. A report issue always belongs to its own night."""
+        out, reports = {}, {}
         recs = []
         for name in nights:
             try:
@@ -1243,6 +1261,8 @@ class Audit:
                 self.log(p['name'], f'night record {name} unreadable: its late reports are not read')
         cur = st.get('current')
         for rec in recs + ([cur] if cur else []):
+            if rec.get('issue'):
+                reports[str(rec['issue'])] = rec
             rec.setdefault('work', [])
             rec.setdefault('minors', [])
             rec.setdefault('decisions', [])
@@ -1250,7 +1270,40 @@ class Audit:
                 if isinstance(g, dict) and g.get('queued') and g.get('items'):
                     for iid in g['items']:
                         out[iid] = (rec, g)
-        return out
+        return out, reports
+
+    def leftovers_issue(self, p, rec, entries):
+        """Only the locked audit writes this issue. Its token and source links survive a lost response or cursor."""
+        path = f'repos/{p["repo"]}/issues'
+        token = f'<!-- nightly-audit-leftovers: {p["name"]} {rec["night"]} -->'
+        page = 1
+        while True:
+            batch = self.gh.api(f'{path}?labels={LABEL}&state=all&per_page=100&page={page}') or []
+            issue = next((i for i in batch if 'pull_request' not in i and token in (i.get('body') or '').splitlines()),
+                         None)
+            if issue or len(batch) < 100:
+                break
+            page += 1
+        lines = issue['body'].splitlines() if issue else [token, f'Writer leftovers from #{rec["issue"]}', '']
+        for url, text in entries.items():
+            prefix = f'- [Source]({url}) '
+            # Keep long lists on the linked comment so one writer cannot exhaust the issue body.
+            line = prefix + data(text if len(text) <= 1000 else text[:1000] + '…')
+            for n, old in enumerate(lines):
+                if old.startswith(prefix):
+                    lines[n] = line
+                    break
+            else:
+                lines.append(line)
+        body = '\n'.join(lines)
+        if not issue:
+            issue = self.gh.api(path, 'POST', {'title': f'Nightly audit {rec["night"]}: leftovers',
+                                               'labels': self.labels(rec, LABEL), 'body': body})
+        elif issue['body'].splitlines() != lines:
+            self.gh.api(f'{path}/{issue["number"]}', 'PATCH', {'body': body})
+        else:
+            return
+        self.log(p['name'], f'night {rec["night"]}: leftovers issue #{issue["number"]}')
 
     def work_from(self, p, st, rec, g):
         """The findings of every report read for the group become work once; one named again (by the same report or
@@ -1304,11 +1357,12 @@ class Audit:
         if w.get('capacityMb'):
             item['capacityMb'] = w['capacityMb']
         item.update(p.get('item', {}))
+        item.update(p.get('writerItem', {}))
         self.add_item(p, item)
         cur['work'].append(wid)
         self.save(p, st)
 
-    def writer_rules(self, p, cur, issue=None):
+    def writer_rules(self, p, cur, issue=None, alerts=False):
         issue = issue or cur['issue']
         return ['## How', '',
                 f'- Work in {p["repo"]} by its own AGENTS.md (its start, commit and pull request flow, its fast lane).'
@@ -1326,6 +1380,12 @@ class Audit:
                 'issue check.',
                 '- A finding that is wrong: say why in one comment on the report issue, change nothing for it.',
                 f'- Something only the owner can decide: an issue labelled `{DECISION_LABEL}`, recommendation first.',
+                *([] if alerts else [
+                    '- Mention small leftovers only in the pull request. Apart from owner decisions, only real risks '
+                    'and large or blocked work may have their own issues.',
+                    f'- For all other leftovers post ONE comment on report #{issue}. Put `{LEFTOVERS}` alone on the '
+                    'first line, then list the work and link your PR. Edit that comment for corrections. If there are '
+                    'none, post nothing. Never create the nightly leftovers issue yourself.']),
                 '- Final result: PR URL, head SHA, checks state.']
 
     def fix_brief(self, p, cur, g, new):
@@ -1389,7 +1449,7 @@ class Audit:
                 'only when the log does not say).',
                 '- Fix forward; never revert a migration or touch stored data without a backup.', '']
         self.queue_writer(p, st, cur, wid, f'Nightly suites red {p["name"]} {bad[:7]}',
-                          '\n'.join(out + self.writer_rules(p, cur)) + '\n')
+                          '\n'.join(out + self.writer_rules(p, cur, alerts=bool(alerts))) + '\n')
 
     def alert_issues(self, p, cur, wf):
         """[(number, title)] of the open issue a red suite's own alert opened (`alertIssue`: its exact title, opened by
@@ -1454,7 +1514,7 @@ class Audit:
         main head of this night passed and every change before it was reviewed."""
         for i in self.gh.api(f'repos/{p["repo"]}/issues?labels={LABEL}&state=open&per_page=100') or []:
             body = i.get('body') or ''
-            if '<!-- nightly-audit: ' + p['name'] + ' ' not in body:
+            if not any(line.startswith(f'<!-- nightly-audit: {p["name"]} ') for line in body.splitlines()):
                 continue
             if i['number'] != cur['issue']:
                 self.gh.api(f'repos/{p["repo"]}/issues/{i["number"]}/comments', 'POST',

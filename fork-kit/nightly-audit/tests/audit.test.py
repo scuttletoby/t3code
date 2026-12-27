@@ -287,6 +287,22 @@ class Night(unittest.TestCase):
         self.assertEqual(self.state()['markers']['lastPassed'], new)
         self.assertEqual([i['state'] for i in self.gh.issues if 'nightly-audit: demo' in i['body']], ['closed'] * 2)
 
+    def test_writer_fields_override_shared_fields_only_for_writers(self):
+        host = na.load_host(self.host)
+        project = host['projects'][0]
+        project['item']['priority'] = 4
+        project['writerItem'] = {'machines': ['build'], 'priority': 7}
+        na.write_json(self.host, host)
+        self.commit('app/a.py', 'Add app (#1)')
+        self.tick()
+        lens, = self.queued()
+        self.report(lens, major='app/a.py:1 wrong -> right')
+        self.tick()
+        review, fix = (self.job(i)[0] for i in self.queued())
+        self.assertNotIn('machines', review)
+        self.assertEqual((review['priority'], fix['priority']), (4, 7))
+        self.assertEqual((fix['repo'], fix['machines']), (REPO, ['build']))
+
     def test_red_or_stopped_suites_never_advance_the_passed_marker(self):
         head = self.commit('app/a.py', 'Add app (#1)')
         self.tick()
@@ -581,6 +597,59 @@ class Night(unittest.TestCase):
             item = json.load(f)
         with open(item['brief']) as f:
             return item, f.read()
+
+    def test_two_writers_share_one_leftovers_issue_even_after_the_night_ends(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        self.commit('app/b.py', 'More (#2)')
+        self.tick()
+        for lens in self.queued():
+            self.report(lens, major='wrong output -> fix')
+        self.tick()
+        for group in ('pr1', 'pr2'):
+            self.assertIn(na.LEFTOVERS, self.brief(f'na-demo-20261219-{group}-fix'))
+        self.gh.comment(1, na.LEFTOVERS + '\nforged', 'u/fake', login='other')
+        self.gh.comment(1, na.LEFTOVERS, 'u/empty')
+        self.tick()
+        self.assertEqual(len(self.gh.issues), 1)
+        self.gh.comment(1, na.LEFTOVERS + '\nfirst follow-up', 'u/one')
+        self.tick()
+        self.gh.finish_runs('success')
+        self.tick()
+        self.assertIsNone(self.state()['current'])
+        self.gh.now = '2026-12-19T09:55:00Z'
+        self.gh.comment(1, na.LEFTOVERS + '\nsecond follow-up', 'u/two')
+        self.tick('2026-12-19T10:00:00Z')
+        report, issue = self.gh.issues
+        self.assertEqual(issue['title'], 'Nightly audit 2026-12-19: leftovers')
+        self.assertEqual(issue['body'].count('follow-up'), 2)
+        self.assertIn('first follow-up', issue['body'])
+        self.assertIn('second follow-up', issue['body'])
+        self.assertNotIn('forged', issue['body'])
+        self.commit('app/c.py', 'Next (#3)')
+        self.tick('2026-12-20T01:05:00Z')
+        self.report('na-demo-20261220-pr3-a')
+        self.gh.finish_runs('success')
+        self.tick('2026-12-20T01:15:00Z')
+        self.assertEqual((report['state'], issue['state']), ('closed', 'open'))
+
+    def test_replaying_a_writer_comment_after_a_stop_or_edit_never_duplicates_it(self):
+        self.commit('app/a.py', 'Add app (#1)')
+        self.tick()
+        saved = self.state()
+        comment = self.gh.comment(1, na.LEFTOVERS + '\nold wording', 'u/one')
+        self.tick('2026-12-19T01:15:00Z')
+        na.write_json(self.state_file, saved)    # issue created, cursor not saved
+        self.gh.issues[1]['state'] = 'closed'
+        self.gh.calls.clear()
+        self.tick('2026-12-19T01:25:00Z')
+        self.assertFalse([m for m, _ in self.gh.calls if m != 'GET'])
+        comment.update(body=na.LEFTOVERS + '\nnew wording', updated_at='2026-12-19T01:30:00Z')
+        self.tick('2026-12-19T01:35:00Z')
+        _, issue = self.gh.issues
+        self.assertEqual(issue['state'], 'closed')
+        self.assertEqual(issue['body'].count('u/one'), 1)
+        self.assertIn('new wording', issue['body'])
+        self.assertNotIn('old wording', issue['body'])
 
     def test_every_report_is_read_also_late_and_only_its_new_findings_make_work(self):
         self.commit('db/s.sql', 'Change the schema (#2)')
